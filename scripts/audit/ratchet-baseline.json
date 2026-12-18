@@ -4,15 +4,15 @@
   "swallowedErrors": {
     "shared": 4,
     "cloud": 22,
-    "workstation": 151,
+    "workstation": 148,
     "admin": 43,
     "mp-weaver": 17,
     "mp-buyer": 2
   },
   "watchedFileLines": {
     "packages/workstation/src/egoDriver.ts": 3298,
-    "packages/workstation/src/autopilotEngine.ts": 3397,
-    "packages/workstation/src/drivers/egoCdpDriver.ts": 2179,
+    "packages/workstation/src/autopilotEngine.ts": 3395,
+    "packages/workstation/src/drivers/egoCdpDriver.ts": 2107,
     "packages/workstation/src/server.ts": 1909,
     "packages/cloud/src/services/fulfillment.ts": 1410,
     "packages/cloud/src/services/buyerMall.ts": 1204,
@@ -20,7 +20,7 @@
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {
-    "orderPackageStatusInLiteralOutsideRegistry": 16,
+    "orderPackageStatusInLiteralOutsideRegistry": 0,
     "directPostAlertWebhookOutsideAlertExit": 0
   }
 }

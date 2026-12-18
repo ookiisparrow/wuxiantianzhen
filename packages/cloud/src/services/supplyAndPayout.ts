@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, MINUTE_MS, formatCstCompactYmd, formatCstWeekKey, formatDoudianAddressAlias, formatYuan, AppError, ERROR_CODES, ZERO_FEN, addFen, asFen,
+  COLLECTIONS, MINUTE_MS, PACKAGE_STATUS_GROUPS, formatCstCompactYmd, formatCstWeekKey, formatDoudianAddressAlias, formatYuan, AppError, ERROR_CODES, ZERO_FEN, addFen, asFen,
   asNonNegativeFen, asPositiveFen, mulFen, subFen, LEDGER_ACCOUNT_CODES, type Fen, type AddressDoc, type LedgerEntryDoc, type LedgerLine,
   type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type SettlementBatchItem, type SystemConfigDoc, type UserDoc,
   type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc
@@ -9,7 +9,7 @@ import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { readConfigValue, readPositiveIntConfig } from "../kit/config.ts";
 import { decryptBankCard, encryptBankCard, maskBankCard } from "../kit/crypto.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { matchesLegalEntityScope, revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { ledgerKeyAccrue, ledgerKeyLossComp, ledgerKeyPayout, ledgerKeyYarnRefund, recruitFunnelId, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry, postLedgerPair } from "../kit/ledger.ts";
@@ -124,13 +124,13 @@ function assertWeaverCanClaimYarn(
   }
 }
 const isOpenSettlementStatus = (s: SettlementBatchDoc["status"]): boolean => s === "exported" || s === "confirming";
-async function loadSettlementBatch(db: DbAdapter, batchId: string, rejectVoidedMsg?: string): Promise<SettlementBatchDoc> {
+async function loadSettlementBatch(db: DbReadWrite, batchId: string, rejectVoidedMsg?: string): Promise<SettlementBatchDoc> {
   const batch = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId);
   if (!batch) throw new AppError(ERROR_CODES.NOT_FOUND, `结款批次不存在：${batchId}`);
   if (rejectVoidedMsg && batch.status === "voided") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `${rejectVoidedMsg}：${batchId}`);
   return batch;
 }
-async function releaseSettlementLockTx(tx: DbAdapter, batchId: string, nowUtcMs: number): Promise<void> {
+async function releaseSettlementLockTx(tx: DbReadWrite, batchId: string, nowUtcMs: number): Promise<void> {
   const lock = await tx.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, SETTLEMENT_LOCK_ID);
   if (lock?.activeBatchId === batchId) await tx.put(COLLECTIONS.CONFIG, { _id: SETTLEMENT_LOCK_ID, activeBatchId: undefined, value: { activeBatchId: null }, updatedAt: nowUtcMs });
 }
@@ -349,7 +349,7 @@ export async function createSettlementBatchAndExportBankCsv(
   const [openBatches, accounts, allReadyPkgs, returnedPkgs] = await Promise.all([
     db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["exported", "confirming"] } }, undefined, { limit: 1 }),
     db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["settled_ready", "lost_compensated"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PAYOUT_ELIGIBLE } }),
     scopeEntity ? db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "returned" }) : Promise.resolve([] as OrderPackageDoc[]),
   ]);
   if (openBatches.length > 0) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(openBatches[0]!._id));
@@ -481,7 +481,7 @@ export async function redownloadBankPayoutCsv(
   }
   return { batchId: batch._id, status: batch.status, payeeCount: csvRows.length, totalAmountFen: includedTotalFen, ...buildBankCsvOutputs(csvRows, params.excelSafeBankCard), decryptFailedWeavers };
 }
-async function hasPayoutLedgerEntryTx(tx: DbAdapter, batchId: string, item: SettlementBatchItem): Promise<boolean> {
+async function hasPayoutLedgerEntryTx(tx: DbReadWrite, batchId: string, item: SettlementBatchItem): Promise<boolean> {
   const baseKey = ledgerKeyPayout(batchId, item.weaverId);
   if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, baseKey)) return true;
   for (const [ent, amt] of Object.entries(item.entityAmounts ?? {})) {

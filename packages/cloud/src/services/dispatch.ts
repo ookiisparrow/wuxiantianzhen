@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -9,7 +9,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
@@ -130,7 +130,7 @@ const isStaleOffer = (pkg: OrderPackageDoc | null | undefined, off: DispatchOffe
 const sumReservedForPkg = (st: WeaverStockDoc, orderSet: ReadonlySet<string>, pkgId: string): number =>
   st.reservations.reduce((s, r) => s + (orderSet.has(r.orderId) || r.packageId === pkgId ? r.qty : 0), 0);
 async function revertOfferedPackageToWaiting(
-  tx: DbAdapter, offer: DispatchOfferDoc, pkg: OrderPackageDoc, offerTo: "rejected" | "cancelled" | "timeout", now: number, strictPkgConflictMsg?: string,
+  tx: DbReadWrite, offer: DispatchOfferDoc, pkg: OrderPackageDoc, offerTo: "rejected" | "cancelled" | "timeout", now: number, strictPkgConflictMsg?: string,
 ): Promise<OrderPackageDoc | null> {
   if (!(await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, offerTo, { respondedAt: now }, now)).moved) {
     if (strictPkgConflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
@@ -253,7 +253,7 @@ async function dispatchPoolTickLocked(
   const retryPkgIds = allDispatchable.filter((p) => p.attemptCount > 0).map((p) => p._id);
   const [allApprovedWeavers, activePkgs, styleMap, relevantOffers, relevantStocks, recentShipments] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved" }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.DISPATCH_WEAVER_IN_HAND } }),
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, waitingSkus),
     retryPkgIds.length > 0 ? findWhereChunked<DispatchOfferDoc>(db, COLLECTIONS.DISPATCH_OFFERS, "packageId", retryPkgIds) : Promise.resolve([] as DispatchOfferDoc[]),
     findWhereChunked<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, "skuCode", waitingSkus),

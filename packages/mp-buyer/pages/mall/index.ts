@@ -1,11 +1,8 @@
-import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev, type BuyerCatalogResponse, type BuyerProductRaw, type BuyerSellability } from "../../utils/cloud";
+import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev, readErrorCode, readErrorMessage, type BuyerCatalogResponse, type BuyerProductRaw, type BuyerProductView, type BuyerSellability } from "../../utils/cloud";
 import { BUYER_APP_VERSION_TEXT } from "../../utils/version";
 
 type SaleTab = "made_to_order" | "ready_stock";
-type MallProductView = {
-  _id: string; skuCode: string; saleType: SaleTab; title: string;
-  priceYuan: string; sellable: boolean; availableUnits: number; capacityLabel: string;
-};
+type MallProductView = BuyerProductView;
 
 const CATALOG_CACHE_TTL_MS = 15_000;
 
@@ -24,10 +21,10 @@ Page({
   onShow() {
     this._unloaded = false;
     this.setData({ versionText: `${BUYER_APP_VERSION_TEXT} · ${isBuyerLocalDev() ? "开发版" : "正式版"}` });
-    this.loadCatalog({ useCache: true });
+    void this.loadCatalog({ useCache: true });
   },
   onUnload() { this._unloaded = true; },
-  onRetryLoad() { this.loadCatalog({ useCache: false }); },
+  onRetryLoad() { void this.loadCatalog({ useCache: false }); },
 
   _applyProducts(products: MallProductView[], loadError = "") {
     if (!this._unloaded) this.setData({ products, visibleProducts: products.filter((p) => p.saleType === this.data.tab), loading: false, loadError });
@@ -37,7 +34,7 @@ Page({
     const seq = ++this._reqSeq;
     const gd = getAppGlobal();
     const cacheKey = gd?.localDev?.enabled ? String(gd.localDev.openid || "oid_b_demo_01") : "__wx__";
-    const cached = gd?._buyerCatalogCache as { key: string; products: MallProductView[]; fetchedAt: number } | undefined;
+    const cached = gd?._buyerCatalogCache;
     if (opts.useCache && cached?.key === cacheKey && Date.now() - cached.fetchedAt <= CATALOG_CACHE_TTL_MS) return this._applyProducts(cached.products);
     if (!this._unloaded && (!this.data.products.length || this.data.loadError)) this.setData({ loading: !this.data.products.length, loadError: "" });
     try {
@@ -58,8 +55,8 @@ Page({
       }
       const products = await req;
       if (!this._unloaded && seq === this._reqSeq) this._applyProducts(products);
-    } catch (err: any) {
-      if (!this._unloaded && seq === this._reqSeq) this.setData({ loading: false, loadError: err?.message || "加载商品失败，请检查网络后重试" });
+    } catch (err: unknown) {
+      if (!this._unloaded && seq === this._reqSeq) this.setData({ loading: false, loadError: readErrorMessage(err, "加载商品失败，请检查网络后重试") });
     }
   },
 
@@ -80,8 +77,8 @@ Page({
         await ensureBuyerLoggedIn({ silent: true });
         await callBuyerCloud("buyer.subscribeRestock", { productId: id }, { silent: true });
         wx?.showToast?.({ title: "已为您登记手艺人空档到货提醒", icon: "none" });
-      } catch (err: any) {
-        wx?.showToast?.({ title: err?.code === "PHONE_REQUIRED" ? "请先在「我的订单」授权手机号后再登记到货提醒" : err?.message || "登记到货提醒失败，请稍后重试", icon: "none", duration: 2600 });
+      } catch (err: unknown) {
+        wx?.showToast?.({ title: readErrorCode(err) === "PHONE_REQUIRED" ? "请先在「我的订单」授权手机号后再登记到货提醒" : readErrorMessage(err, "登记到货提醒失败，请稍后重试"), icon: "none", duration: 2600 });
       } finally { this._restockBusy = false; }
       return;
     }

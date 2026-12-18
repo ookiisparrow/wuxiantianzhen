@@ -1,8 +1,10 @@
-import { callWeaverCloud, uploadWeaverImage } from "../../utils/cloud";
+import { callWeaverCloud, readErrorMessage, uploadWeaverImage } from "../../utils/cloud";
 import { safeDecodeQueryParam, shouldShowLoadError } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
 type CanonicalTicketType = "yarn_issue" | "pattern_bug" | "order_issue" | "after_sale" | "other";
+type TicketRaw = { _id: string; type?: string; status?: string; content?: string; reply?: string; voiceFileId?: string };
+type TicketView = { _id: string; typeLabel: string; statusLabel: string; resolved: boolean; content: string; reply: string; hasVoice: boolean };
 const TICKET_ALIASES: Record<string, CanonicalTicketType> = {
   yarn_supply: "yarn_issue", pattern_help: "pattern_bug", logistics: "order_issue",
   yarn_issue: "yarn_issue", pattern_bug: "pattern_bug", order_issue: "order_issue", after_sale: "after_sale", other: "other",
@@ -17,7 +19,7 @@ createWeaverPage({
   data: {
     submitting: false, relatedId: "", ticketType: "yarn_issue" as CanonicalTicketType, content: "", recording: false, voiceSec: 0,
     voiceAvailable: typeof wx !== "undefined" && typeof wx?.getRecorderManager === "function",
-    photoFileIds: [] as string[], inlineError: "", tickets: [] as any[],
+    photoFileIds: [] as string[], inlineError: "", tickets: [] as TicketView[],
     typeOptions: [
       { value: "yarn_issue", label: "毛线少了或发错" }, { value: "pattern_bug", label: "图解看不懂" },
       { value: "order_issue", label: "快递没上门" }, { value: "other", label: "其他问题" },
@@ -26,7 +28,7 @@ createWeaverPage({
 
   onLoad(query: Record<string, string>) {
     const relatedId = safeDecodeQueryParam(query?.relatedId), kind = safeDecodeQueryParam(query?.kind);
-    const patch: Record<string, any> = { ...(relatedId ? { relatedId } : {}), ...(kind && KIND_TO_TYPE[kind] ? { ticketType: KIND_TO_TYPE[kind] } : {}) };
+    const patch: Record<string, unknown> = { ...(relatedId ? { relatedId } : {}), ...(kind && KIND_TO_TYPE[kind] ? { ticketType: KIND_TO_TYPE[kind] } : {}) };
     if (Object.keys(patch).length) this.setData(patch);
   },
   onShow() { void this.loadTickets(); },
@@ -36,7 +38,7 @@ createWeaverPage({
   async loadTickets() {
     const isStale = nextReqSeq(this);
     try {
-      const tickets: any[] = (await callWeaverCloud("weaver.myTickets", {}, { silent: true })) || [];
+      const tickets = (await callWeaverCloud<TicketRaw[]>("weaver.myTickets", {}, { silent: true })) || [];
       if (!isStale()) {
         this.setData({
           tickets: tickets.map((t) => ({
@@ -46,13 +48,13 @@ createWeaverPage({
           })),
         });
       }
-    } catch (err: any) {
-      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: err?.message || "暂时无法读取历史反馈，请稍后重试。" });
+    } catch (err: unknown) {
+      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: readErrorMessage(err, "暂时无法读取历史反馈，请稍后重试。") });
     }
   },
 
-  onPickType(e: any) { this.setData({ ticketType: normalizeType(String(e.currentTarget?.dataset?.val || "other")), inlineError: "" }); },
-  onContentInput(e: any) { this.setData({ content: String(e.detail?.value || ""), inlineError: "" }); },
+  onPickType(e: WxDatasetEvent<{ val?: string }>) { this.setData({ ticketType: normalizeType(String(e.currentTarget?.dataset?.val || "other")), inlineError: "" }); },
+  onContentInput(e: WxInputEvent) { this.setData({ content: String(e.detail?.value || ""), inlineError: "" }); },
 
   _ensureRecorder() {
     if (this._recorder) return this._recorder;

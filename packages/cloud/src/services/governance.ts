@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc
@@ -8,7 +8,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgent
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
@@ -180,7 +180,7 @@ async function refundLegacyPilotDeposit(
     const allDeps = await db.findWhere<PaymentDoc>(COLLECTIONS.PAYMENTS, { buyerUserId: weaverId }, (p) => p.orderId.startsWith("DEP_") && (p.status === "paid" || p.status === "closed"));
     depPay = allDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0))[0] ?? null;
   }
-  const markFunnelRefunded = (target: DbAdapter) =>
+  const markFunnelRefunded = (target: DbReadWrite) =>
     funnel ? target.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId, () => true, (f) => ({ ...f, depositStatus: "refunded", version: f.version + 1, updatedAt: now })) : Promise.resolve();
   let wxRefundId: string | undefined, depRes: { posted: boolean; alreadyExists: boolean };
   if (depPay) {
@@ -480,8 +480,8 @@ export async function runWeeklyGovernance(db: DbAdapter, nowUtcMs: number = Date
   const windowStart = nowUtcMs - 28 * DAY_MS;
   const [activeWeavers, inFlightPkgs, recentSettledPkgs, accounts, existingGateCfg] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed"] } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["settled_ready", "settled"] }, updatedAt: { $gte: windowStart } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.GOVERNANCE_IN_FLIGHT } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.SETTLED_OR_READY }, updatedAt: { $gte: windowStart } }),
     db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"),
   ]);

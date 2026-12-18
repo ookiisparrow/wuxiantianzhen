@@ -4,7 +4,7 @@
  */
 import {
   COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, formatCstYmd,
-  type AddressDoc, type BagStickerDoc, type CollectionName, type DispatchOfferDoc,
+  type AddressDoc, type BagStickerDoc, type DispatchOfferDoc,
   type ExternalOrderIndexDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type StyleDoc, type SystemConfigDoc,
@@ -13,7 +13,7 @@ import {
 import {
   accrueSettledPackage, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
   hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
-  type DbAdapter,
+  type BaseDoc, type CollectionDocMap, type DbAdapter, type WritableCollectionForDoc,
 } from "@wxtz/cloud";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./catalog.mjs";
 
@@ -74,8 +74,8 @@ type UserRequired = Pick<
 
 export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise<void> {
   const now = opts.nowUtcMs;
-  const putAll = async <T extends { _id: string }>(col: CollectionName, docs: readonly T[]) => {
-    for (const d of docs) await db.put(col, d);
+  const putAll = async <T extends BaseDoc>(col: WritableCollectionForDoc<T>, docs: readonly T[]) => {
+    for (const d of docs) await db.put<never, WritableCollectionForDoc<T>>(col, d as unknown as CollectionDocMap[WritableCollectionForDoc<T>]);
   };
 
   // 1) System config & catalog

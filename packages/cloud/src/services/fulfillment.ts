@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, REVIEW_REJECT_PART_TAGS, ZERO_FEN, addAwakeHoursCst, asNonNegativeFen,
+  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, REVIEW_REJECT_PART_TAGS, ZERO_FEN, addAwakeHoursCst, asNonNegativeFen,
   classifyGatewayError, computeDoudianPickupSchedule, formatCstYmd, inferCarrierCodeFromTrackingNo, normalizeCarrierCode, type AddressDoc, type Fen, type BagStickerDoc, type LedgerEntryDoc,
   type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type ReviewVerdict, type ShipmentDoc, type StyleDoc, type UserDoc
@@ -9,7 +9,7 @@ import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { runBounded, runBoundedSettled } from "../kit/concurrency.ts";
 import { hashReviewerPassword, sanitizeReviewerForClient, verifyReviewerPasswordAsync, type ClientSafeReviewerDoc } from "../kit/crypto.ts";
-import { findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findFirst, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { applyFunnelReviewOutcomeTx } from "../kit/funnelTransition.ts";
 import { bagStickerId, newReviewId, paymentId, reviewDecisionId, reviewerAccountId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx, syncShipFeeLedgerTx } from "../kit/ledger.ts";
@@ -290,7 +290,7 @@ export async function getBlindReviewCardForReviewer(db: DbAdapter, params: { rev
   const { weaverId: _w, finalDecisionBy: _d, exifMeta: _e, ...safeCard } = rev;
   return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? "funnel_redacted" : rev.targetId, skuName: style?.name };
 }
-async function dispatchReviewOutcomeTx(tx: DbAdapter, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number): Promise<string | undefined> {
+async function dispatchReviewOutcomeTx(tx: DbReadWrite, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number): Promise<string | undefined> {
   if (rev.scene === "shipment_qc") {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rev.targetId);
     if (pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt) {
@@ -1261,7 +1261,7 @@ export async function weaverVerifyWaybillByTrackingNo(
   const normTrack = normalizeTrackCmp(cleanTrack);
   const candidatePkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
     assignedWeaverId: params.weaverId,
-    status: { $in: ["ready_to_ship", "manual_hold", "cancelled_full", "cancelled_made"] },
+    status: { $in: PACKAGE_STATUS_GROUPS.SEALED_VERIFY_CANDIDATES },
   });
   if (candidatePkgs.length === 0) throw new AppError(ERROR_CODES.NOT_FOUND, "当前没有待核对的已封袋包裹");
   const shipMap = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, candidatePkgs.map((p) => shipmentId(p._id)));

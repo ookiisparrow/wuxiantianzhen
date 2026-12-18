@@ -2,13 +2,13 @@ import crypto from "node:crypto";
 import {
   COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
-  type BagStickerDoc, type CollectionName, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
+  type BagStickerDoc, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { readConfigValue } from "../kit/config.ts";
-import type { BaseDoc, DbAdapter } from "../kit/db.ts";
+import type { CollectionDocMap, DbAdapter, DbReadWrite, WritableCollectionName } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
 import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
@@ -28,12 +28,12 @@ const weaverNoReservationId = (code: string): string => `weaverNo_${code}`;
 const weaverSeqConfigId = (provCode: string, yearTwo: number): string => `weaverSeq_${provCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}`;
 const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string => `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
 const weaverSeqExhaustedError = (provCode: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
-async function upsertCasDocTx<T extends BaseDoc>(tx: DbAdapter, col: CollectionName, existing: T | null, guard: (cur: T) => boolean, nextDoc: T, onConflict: () => never): Promise<void> {
-  const ok = existing ? (await tx.atomicUpdate<T>(col, nextDoc._id, guard, () => nextDoc)).updated : (await tx.insert<T>(col, nextDoc)).inserted;
+async function upsertCasDocTx<C extends WritableCollectionName>(tx: DbReadWrite, col: C, existing: CollectionDocMap[C] | null, guard: (cur: CollectionDocMap[C]) => boolean, nextDoc: CollectionDocMap[C], onConflict: () => never): Promise<void> {
+  const ok = existing ? (await tx.atomicUpdate<never, C>(col, nextDoc._id, guard, () => nextDoc)).updated : (await tx.insert<never, C>(col, nextDoc)).inserted;
   if (!ok) onConflict();
 }
 async function updateFunnelCas(
-  db: DbAdapter, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
+  db: DbReadWrite, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
   patch: Partial<Omit<RecruitFunnelDoc, "_id" | "version" | "updatedAt">>, conflictMsg: string, now: number,
 ): Promise<RecruitFunnelDoc> {
   const upd = await db.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...doc, ...patch, version: doc.version + 1, updatedAt: now }));
@@ -41,7 +41,7 @@ async function updateFunnelCas(
   return upd.doc;
 }
 async function mustAdvanceFunnelStageTx(
-  tx: DbAdapter, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
+  tx: DbReadWrite, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
   funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
 ): Promise<RecruitFunnelDoc> {
   const res = await advanceFunnelStageTx(tx, funnel, toStage, now, funnelPatch, userPatch);
@@ -52,7 +52,7 @@ const buildFunnelPhotoReview = (p: { _id: string; scene: "funnel_portfolio" | "f
   _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
   photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
 });
-async function assertNoBlockingReviewTx(tx: DbAdapter, reviewId: string | undefined, pendingMsg: string, approvedMsg: string): Promise<void> {
+async function assertNoBlockingReviewTx(tx: DbReadWrite, reviewId: string | undefined, pendingMsg: string, approvedMsg: string): Promise<void> {
   if (!reviewId) return;
   const prevRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, reviewId);
   if (prevRev && (prevRev.status === "pending" || prevRev.status === "needs_admin")) throw new AppError(ERROR_CODES.CAS_CONFLICT, pendingMsg);
@@ -278,7 +278,7 @@ async function probeNextAvailableWeaverNo(db: DbAdapter, userId: string, provCod
   }
   throw weaverSeqExhaustedError(provCode);
 }
-async function reserveWeaverNoTx(tx: DbAdapter, p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number }): Promise<void> {
+async function reserveWeaverNoTx(tx: DbReadWrite, p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number }): Promise<void> {
   const failOccupied = (): never => { if (p.isFixed) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${p.weaverNo} 已被占用`); throw new Error(WEAVER_NO_COLLISION_SENTINEL); };
   const resKey = weaverNoReservationId(p.weaverNo), existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
   if (existingRes) {

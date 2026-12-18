@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, classifyGatewayError, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, classifyGatewayError, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
   type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
 import { pickDefaultAddress } from "../../kit/address.ts";
@@ -36,7 +36,7 @@ export const routes = {
     const [styleMap, rawWeavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
       getManyByIds<StyleDoc>(ctx.db, COLLECTIONS.STYLES, skuCodes),
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] } }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
     const weavers = rawWeavers.filter((w) => (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE);

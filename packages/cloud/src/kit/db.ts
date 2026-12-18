@@ -1,11 +1,102 @@
-import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionName, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import {
+  AppError,
+  COLLECTIONS,
+  ERROR_CODES,
+  assertPackageShipmentInvariant,
+  type AddressDoc,
+  type BagStickerDoc,
+  type CollectionName,
+  type DispatchOfferDoc,
+  type ExternalOrderIndexDoc,
+  type IndexedFieldFor,
+  type LedgerAccountDoc,
+  type LedgerEntryDoc,
+  type NotificationDoc,
+  type OrderDoc,
+  type OrderPackageDoc,
+  type PatternDoc,
+  type PatternModuleDoc,
+  type PaymentDoc,
+  type PhotoReviewDoc,
+  type ProductDoc,
+  type RecruitFunnelDoc,
+  type RefundDoc,
+  type ReviewDecisionDoc,
+  type ReviewerAccountDoc,
+  type SettlementBatchDoc,
+  type ShipmentDoc,
+  type StyleDoc,
+  type StyleEnrollmentDoc,
+  type SystemConfigDoc,
+  type TicketDoc,
+  type UserDoc,
+  type WeaverAccountDoc,
+  type WeaverStockDoc,
+  type YarnCatalogDoc,
+  type YarnClaimDoc,
+} from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
 
 export interface BaseDoc { _id: string }
+interface AuditLogDocShape {
+  _id: string;
+  actorUserId: string;
+  action: string;
+  targetId?: string;
+  summary: string;
+  createdAt: number;
+}
+export interface CollectionDocMap {
+  users: UserDoc;
+  addresses: AddressDoc;
+  recruitFunnel: RecruitFunnelDoc;
+  reviewers: ReviewerAccountDoc;
+  styles: StyleDoc;
+  products: ProductDoc;
+  patterns: PatternDoc;
+  patternModules: PatternModuleDoc;
+  weaverStock: WeaverStockDoc;
+  orders: OrderDoc;
+  orderPackages: OrderPackageDoc;
+  externalOrderIndex: ExternalOrderIndexDoc;
+  dispatchOffers: DispatchOfferDoc;
+  photoReviews: PhotoReviewDoc;
+  reviewDecisions: ReviewDecisionDoc;
+  shipments: ShipmentDoc;
+  payments: PaymentDoc;
+  refunds: RefundDoc;
+  tickets: TicketDoc;
+  yarnCatalog: YarnCatalogDoc;
+  yarnClaims: YarnClaimDoc;
+  bagStickers: BagStickerDoc;
+  ledgerAccounts: LedgerAccountDoc;
+  ledgerEntries: LedgerEntryDoc;
+  weaverAccounts: WeaverAccountDoc;
+  styleEnrollments: StyleEnrollmentDoc;
+  settlementBatches: SettlementBatchDoc;
+  notifications: NotificationDoc;
+  auditLog: AuditLogDocShape;
+  config: SystemConfigDoc | (BaseDoc & Record<string, unknown>);
+}
+export type AppendOnlyCollectionName = "ledgerEntries" | "auditLog";
+export type WritableCollectionName = Exclude<CollectionName, AppendOnlyCollectionName>;
 export type DbPrimitive = string | number | boolean;
 export interface DbRangeCondition { readonly $gt?: number; readonly $gte?: number; readonly $lt?: number; readonly $lte?: number }
 export type DbFilterCondition = DbPrimitive | { readonly $in: readonly DbPrimitive[] } | DbRangeCondition;
 export type DbFilter = Readonly<Record<string, DbFilterCondition | undefined>>;
+export type TypedDbFilter<C extends CollectionName> = {
+  readonly [K in IndexedFieldFor<C>]?: DbFilterCondition;
+};
+type IsAny<T> = 0 extends (1 & T) ? true : false;
+type DomainCollectionName = Exclude<CollectionName, "config">;
+type DomainCollectionDoc = CollectionDocMap[DomainCollectionName];
+export type CollectionForDoc<T extends BaseDoc> =
+  IsAny<T> extends true
+    ? CollectionName
+    : [T] extends [DomainCollectionDoc]
+      ? { [K in DomainCollectionName]: T extends CollectionDocMap[K] ? K : never }[DomainCollectionName]
+      : { [K in CollectionName]: T extends CollectionDocMap[K] ? K : never }[CollectionName];
+export type WritableCollectionForDoc<T extends BaseDoc> = Extract<CollectionForDoc<T>, WritableCollectionName>;
 export interface DbOrderBy { readonly field: string; readonly direction: "asc" | "desc" }
 export interface DbFindWhereOptions { readonly limit?: number; readonly orderBy?: DbOrderBy }
 export const TX_QUERY_FORBIDDEN_MSG = "CloudBase 事务内禁止执行集合范围查询 find/findWhere，请仅使用单文档 get/insert/put/atomicUpdate";
@@ -56,15 +147,39 @@ export function compareByOrderField(a: Record<string, unknown>, b: Record<string
 }
 export interface DbAdapter {
   readonly isTransaction?: boolean;
-  get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null>;
-  find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]>;
-  findWhere<T extends BaseDoc>(col: CollectionName, filter: DbFilter, refine?: (doc: T) => boolean, options?: DbFindWhereOptions): Promise<T[]>;
-  insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }>;
-  put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void>;
-  atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (current: T) => boolean, mutate: (current: T) => T): Promise<{ updated: boolean; doc: T | null }>;
-  remove(col: CollectionName, id: string): Promise<boolean>;
-  transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T>;
+  get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    id: string,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null>;
+  find<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    predicate: (doc: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
+  findWhere<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    filter: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
+    refine?: (doc: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
+    options?: DbFindWhereOptions,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    doc: [T] extends [never] ? CollectionDocMap[C] : T,
+  ): Promise<{ inserted: boolean }>;
+  put<T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
+    col: [T] extends [never] ? C : WritableCollectionForDoc<T>,
+    doc: [T] extends [never] ? CollectionDocMap[C] : T,
+  ): Promise<void>;
+  atomicUpdate<T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
+    col: [T] extends [never] ? C : WritableCollectionForDoc<T>,
+    id: string,
+    guard: (current: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
+    mutate: (current: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] : T,
+  ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }>;
+  remove(col: WritableCollectionName, id: string): Promise<boolean>;
+  transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T>;
 }
+export type DbReadWrite = Omit<DbAdapter, "find" | "findWhere">;
+export type TxDbAdapter = DbReadWrite & { readonly isTransaction: true };
 const DEFAULT_CHUNK_SIZE = 100;
 const CHUNK_CONCURRENCY = 8;
 function chunkArray<T>(items: readonly T[], chunkSize?: number): T[][] {
@@ -73,30 +188,48 @@ function chunkArray<T>(items: readonly T[], chunkSize?: number): T[][] {
   for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
   return chunks;
 }
-export async function getManyByIds<T extends BaseDoc>(db: DbAdapter, collection: CollectionName, ids: readonly string[], chunkSize = DEFAULT_CHUNK_SIZE): Promise<Map<string, T>> {
+export async function getManyByIds<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  db: DbReadWrite,
+  collection: [T] extends [never] ? C : CollectionForDoc<T>,
+  ids: readonly string[],
+  chunkSize = DEFAULT_CHUNK_SIZE,
+): Promise<Map<string, [T] extends [never] ? CollectionDocMap[C] : T>> {
+  type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
   const uniqueIds = [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))];
-  const result = new Map<string, T>();
+  const result = new Map<string, Doc>();
   if (uniqueIds.length === 0) return result;
-  if (db.isTransaction || uniqueIds.length <= 4) {
-    for (const doc of await Promise.all(uniqueIds.map((id) => db.get<T>(collection, id)))) if (doc) result.set(doc._id, doc);
+  if (db.isTransaction || uniqueIds.length <= 4 || !("findWhere" in db)) {
+    for (const doc of await Promise.all(uniqueIds.map((id) => (db as unknown as { get(c: CollectionName, i: string): Promise<Doc | null> }).get(collection, id)))) if (doc) result.set(doc._id, doc);
     return result;
   }
-  const batches = await runBounded(chunkArray(uniqueIds, chunkSize), CHUNK_CONCURRENCY, (chunk) => db.findWhere<T>(collection, { _id: { $in: chunk } }));
+  const batches = await runBounded(chunkArray(uniqueIds, chunkSize), CHUNK_CONCURRENCY, (chunk) => (db as unknown as { findWhere(c: CollectionName, f: DbFilter): Promise<Doc[]> }).findWhere(collection, { _id: { $in: chunk } }));
   for (const docs of batches) for (const doc of docs) result.set(doc._id, doc);
   return result;
 }
-export async function findWhereChunked<T extends BaseDoc>(
-  db: DbAdapter, collection: CollectionName, field: string, values: readonly unknown[], extraFilter?: DbFilter, chunkSize = DEFAULT_CHUNK_SIZE,
-): Promise<T[]> {
+export async function findWhereChunked<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  db: DbAdapter,
+  collection: [T] extends [never] ? C : CollectionForDoc<T>,
+  field: IndexedFieldFor<[T] extends [never] ? C : CollectionForDoc<T>>,
+  values: readonly unknown[],
+  extraFilter?: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
+  chunkSize = DEFAULT_CHUNK_SIZE,
+): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
+  type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
   const uniqueValues = [...new Set(values.filter((v): v is DbPrimitive => typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))))];
   if (uniqueValues.length === 0) return [];
-  const batches = await runBounded(chunkArray(uniqueValues, chunkSize), CHUNK_CONCURRENCY, (chunk) => db.findWhere<T>(collection, { ...(extraFilter ?? {}), [field]: { $in: chunk } }));
-  const seen = new Set<string>(), deduped: T[] = [];
+  const batches = await runBounded(chunkArray(uniqueValues, chunkSize), CHUNK_CONCURRENCY, (chunk) => (db as unknown as { findWhere(c: CollectionName, f: DbFilter): Promise<Doc[]> }).findWhere(collection, { ...(extraFilter ?? {}), [field]: { $in: chunk } }));
+  const seen = new Set<string>(), deduped: Doc[] = [];
   for (const docs of batches) for (const d of docs) if (!seen.has(d._id)) { seen.add(d._id); deduped.push(d); }
   return deduped;
 }
-export const findFirst = async <T extends BaseDoc>(db: DbAdapter, col: CollectionName, filter: DbFilter): Promise<T | null> =>
-  (await db.findWhere<T>(col, filter, undefined, { limit: 1 }))[0] ?? null;
+export async function findFirst<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  db: DbAdapter,
+  col: [T] extends [never] ? C : CollectionForDoc<T>,
+  filter: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
+): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
+  type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
+  return (await (db as unknown as { findWhere(c: CollectionName, f: DbFilter, r?: undefined, o?: DbFindWhereOptions): Promise<Doc[]> }).findWhere(col, filter as DbFilter, undefined, { limit: 1 }))[0] ?? null;
+}
 export const isRetryableTxConflictError = (err: unknown): boolean => {
   const code = typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
@@ -142,8 +275,8 @@ class MemoryDocBase {
   }
   async remove(col: CollectionName, id: string): Promise<boolean> { return this.ops.del(col, id); }
 }
-class TxMemoryView extends MemoryDocBase implements DbAdapter {
-  readonly isTransaction = true;
+class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
+  readonly isTransaction = true as const;
   private readonly parentStore: Map<CollectionName, Map<string, BaseDoc>>;
   private readonly getVersion: (col: CollectionName, id: string) => number;
   private readonly bumpVersion: (col: CollectionName, id: string) => void;
@@ -166,7 +299,7 @@ class TxMemoryView extends MemoryDocBase implements DbAdapter {
   }
   async find<T extends BaseDoc>(): Promise<T[]> { throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG); }
   async findWhere<T extends BaseDoc>(): Promise<T[]> { throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG); }
-  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> { return fn(this); }
+  async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> { return fn(this); }
   commitToParent(): void {
     for (const [col, rv] of this.readVersions) {
       for (const [id, expectedVer] of rv) {
@@ -250,7 +383,7 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
     if (orderBy && matched.length > 1) matched.sort((x, y) => compareByOrderField(x as unknown as Record<string, unknown>, y as unknown as Record<string, unknown>, orderBy));
     return (limit !== undefined && matched.length > limit ? matched.slice(0, limit) : matched).map((d) => structuredClone(d));
   }
-  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+  async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> {
     let release!: () => void;
     const prev = this.txTail;
     this.txTail = new Promise<void>((r) => { release = r; });

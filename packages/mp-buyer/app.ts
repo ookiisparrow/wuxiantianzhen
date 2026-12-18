@@ -2,11 +2,11 @@ import { initBuyerCloudRuntime } from "./utils/cloud";
 
 App({
   globalData: {
-    cloudEnvId: "", cloudResourceAppid: "", _cloudInstance: null as any, _cloudInitPromise: null as Promise<any> | null,
+    cloudEnvId: "", cloudResourceAppid: "", _cloudInstance: null as WxCloudInstance | null, _cloudInitPromise: null as Promise<WxCloudInstance> | null,
     referrerCreatorId: "", pendingCheckoutProductId: "",
     localDev: { enabled: false, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", lanOrigin: "", openid: "oid_b_demo_01" },
   },
-  onLaunch(opts: any) {
+  onLaunch(opts?: WxLaunchOptions) {
     const dev = this.globalData.localDev;
     try { dev.enabled = wx?.getAccountInfoSync?.()?.miniProgram?.envVersion === "develop"; } catch { dev.enabled = false; }
     let platform = "";

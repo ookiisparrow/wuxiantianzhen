@@ -665,3 +665,117 @@ void test("Workstation architecture guard: synthetic child order ID suffix logic
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+void test("Workstation architecture guard: canonical Doudian API endpoints come from single-source @wxtz/shared DOUDIAN_API_ENDPOINTS", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const { DOUDIAN_API_ENDPOINTS } = await import("@wxtz/shared");
+
+  // Endpoints fully centralized across all workstation source files (zero exemptions)
+  const STRICT_ENDPOINTS = [
+    DOUDIAN_API_ENDPOINTS.productList,
+    DOUDIAN_API_ENDPOINTS.productCheckReqComplete,
+    DOUDIAN_API_ENDPOINTS.orderSearchList,
+    DOUDIAN_API_ENDPOINTS.orderTabCount,
+    DOUDIAN_API_ENDPOINTS.orderExport,
+    DOUDIAN_API_ENDPOINTS.orderPackageConfig,
+    DOUDIAN_API_ENDPOINTS.onlineSendExpressInfo,
+    DOUDIAN_API_ENDPOINTS.onlineSendCheck,
+    DOUDIAN_API_ENDPOINTS.onlineSendTrackingMatch,
+    DOUDIAN_API_ENDPOINTS.onlineSendCreateAndDeliver,
+    DOUDIAN_API_ENDPOINTS.onlineSendCancelTrackNos,
+    DOUDIAN_API_ENDPOINTS.onlineSendSearchPackageList,
+    DOUDIAN_API_ENDPOINTS.aftersaleList,
+    DOUDIAN_API_ENDPOINTS.aftersaleCounts,
+    DOUDIAN_API_ENDPOINTS.parcelPackageList,
+    DOUDIAN_API_ENDPOINTS.parcelFastTagInfo,
+    DOUDIAN_API_ENDPOINTS.parcelExceptionAggr,
+    DOUDIAN_API_ENDPOINTS.addressAfterSaleList,
+    DOUDIAN_API_ENDPOINTS.addressPreCheck,
+    DOUDIAN_API_ENDPOINTS.settlementQueryList,
+  ];
+  const ALL_ENDPOINTS = Object.values(DOUDIAN_API_ENDPOINTS);
+
+  const scanEndpointLiterals = (rel: string, rawSrc: string, endpoints: readonly string[]): string[] => {
+    const out: string[] = [];
+    const { codeNoComments } = lexJsTs(rawSrc);
+    for (const ep of endpoints) {
+      if (codeNoComments.includes(ep)) {
+        out.push(`${rel}: hardcoded Doudian API endpoint "${ep}" — import DOUDIAN_API_ENDPOINTS from "@wxtz/shared" instead`);
+      }
+    }
+    return out;
+  };
+
+  // RED proofs on past duplicated literals in drivers and in-page snippets
+  assert.ok(
+    scanEndpointLiterals("drivers/egoCdpDriver.ts", `assertMatchedJson(cap, "/shopuser/power/getPackageList", "a", "b", "c");`, STRICT_ENDPOINTS).length === 1,
+    "Must catch hardcoded /shopuser/power/getPackageList literal",
+  );
+  assert.ok(
+    scanEndpointLiterals("egoDriver.ts", "const js = `await safeFetchJson(\"/api/order/searchlist?page=0\");`;", STRICT_ENDPOINTS).length === 1,
+    "Must catch hardcoded /api/order/searchlist inside template literal",
+  );
+
+  const violations: string[] = [];
+  for (const abs of walkProdTsFiles(SRC_DIR)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    const endpoints = rel === "ego/riskForensics.ts" ? STRICT_ENDPOINTS : ALL_ENDPOINTS;
+    violations.push(...scanEndpointLiterals(`packages/workstation/src/${rel}`, fs.readFileSync(abs, "utf8"), endpoints));
+  }
+  const sharedDir = path.resolve(SRC_DIR, "../../shared/src");
+  for (const abs of walkProdTsFiles(sharedDir)) {
+    const rel = path.relative(sharedDir, abs).replace(/\\/g, "/");
+    if (rel === "doudian/endpoints.ts") continue;
+    violations.push(...scanEndpointLiterals(`packages/shared/src/${rel}`, fs.readFileSync(abs, "utf8"), ALL_ENDPOINTS));
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+void test("Workstation architecture guard: DoudianOutboundOrderId blocks DoudianSyntheticSlotId at compile time and normalizes outbound IDs at runtime", async () => {
+  const {
+    formatOutboundDoudianOrderIds,
+    parseDoudianExternalOrderId,
+    toOutboundDoudianOrderId,
+  } = await import("@wxtz/shared");
+  type DoudianOutboundOrderId = import("@wxtz/shared").DoudianOutboundOrderId;
+  type DoudianSyntheticSlotId = import("@wxtz/shared").DoudianSyntheticSlotId;
+  type DoudianShopOrderId = import("@wxtz/shared").DoudianShopOrderId;
+  type DoudianRealSkuOrderId = import("@wxtz/shared").DoudianRealSkuOrderId;
+
+  // Compile-time type proof: synthetic slot ID MUST NOT be assignable to DoudianOutboundOrderId
+  const parsedSynth = parseDoudianExternalOrderId("6948500000000000300_2", "6948500000000000300");
+  assert.equal(parsedSynth.kind, "synthetic_slot");
+  const synthId: DoudianSyntheticSlotId = parsedSynth.rawId;
+  // @ts-expect-error DoudianSyntheticSlotId cannot be assigned directly to DoudianOutboundOrderId
+  const _rejectedSyntheticOutbound: DoudianOutboundOrderId = synthId;
+  void _rejectedSyntheticOutbound;
+
+  // Valid branded assignments compile cleanly
+  const validShop: DoudianOutboundOrderId = parsedSynth.parentId as DoudianShopOrderId;
+  const parsedReal = parseDoudianExternalOrderId("6948500000000000399", "6948500000000000300");
+  assert.equal(parsedReal.kind, "real_child");
+  const validReal: DoudianOutboundOrderId = parsedReal.rawId as DoudianRealSkuOrderId;
+  assert.equal(validShop, "6948500000000000300");
+  assert.equal(validReal, "6948500000000000399");
+
+  // Runtime boundary normalization proofs
+  assert.equal(toOutboundDoudianOrderId("6948500000000000300_2"), "6948500000000000300");
+  assert.equal(toOutboundDoudianOrderId("6948500000000000300_2", "6948500000000000300"), "6948500000000000300");
+  assert.equal(toOutboundDoudianOrderId("6948500000000000399", "6948500000000000300"), "6948500000000000399");
+  assert.equal(toOutboundDoudianOrderId("6948500000000000300", "6948500000000000300"), "6948500000000000300");
+  assert.equal(toOutboundDoudianOrderId("6948500000000000400"), "6948500000000000400");
+  assert.throws(() => toOutboundDoudianOrderId(""), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
+  assert.throws(() => toOutboundDoudianOrderId("   "), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
+
+  assert.deepEqual(
+    formatOutboundDoudianOrderIds([
+      " 6948500000000000300_1 ",
+      "6948500000000000300_2",
+      "6948500000000000300",
+      "6948500000000000399",
+      "",
+      "   ",
+    ]),
+    ["6948500000000000300", "6948500000000000399"],
+  );
+});

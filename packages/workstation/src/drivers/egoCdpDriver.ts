@@ -1,19 +1,23 @@
 import fs from "node:fs";
 import {
+  DOUDIAN_API_ENDPOINTS,
   classifyWorkstationFault,
   doesAftersaleRowMatchTargetOrder,
   evaluatePageCaptureOverflow,
+  formatOutboundDoudianOrderIds,
   inferCarrierCodeFromTrackingNo,
   normalizeCarrierCode,
   parseDoudianExternalOrderId,
   resolveRefundFulfillmentCard,
   stripSyntheticChildSuffix,
+  toOutboundDoudianOrderId,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
   type DoudianExportTriggerResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
+  type DoudianOutboundOrderId,
   type DispatchWaveResult,
   type ExpectedSenderAddress,
   type FrontierPushEvent,
@@ -93,6 +97,7 @@ import {
   reconcileWalAfterParcelsImport,
   type DouyinLogisticsImportResponse,
 } from "./dispatchWalReconciler.ts";
+import { decideAutoReshipPostBookOutcome, decideAutoReshipPostCancelStep, decideAutoReshipPreCancelGate } from "../kernel/dispatchReship.kernel.ts";
 
 export interface WorkstationCloudClient {
   invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T>;
@@ -313,7 +318,7 @@ function isolateRefundedDispatchGroups(
 export function assertValidOrderCapture(orderCap: PassiveCaptureResult, label: string): PassiveCaptureResult["responses"] {
   assertCaptureHealthy(orderCap, label);
   const failMsg = "按 Fail-Closed 中止防漏抓待发单";
-  const matched = assertMatchedJson(orderCap, "/api/order/searchlist", label, "订单", failMsg);
+  const matched = assertMatchedJson(orderCap, DOUDIAN_API_ENDPOINTS.orderSearchList, label, "订单", failMsg);
   let maxTotal = 0;
   const seenOrderKeys = new Set<string>();
   for (const r of matched) {
@@ -341,7 +346,7 @@ export function assertValidOrderCapture(orderCap: PassiveCaptureResult, label: s
 
 export function assertValidAftersaleCapture(afterCap: PassiveCaptureResult, label: string): PassiveCaptureResult["responses"] {
   const failMsg = "按 Fail-Closed 中止防漏拦退单";
-  const matched = assertMatchedJson(afterCap, "/after_sale/pc/list", label, "售后", failMsg);
+  const matched = assertMatchedJson(afterCap, DOUDIAN_API_ENDPOINTS.aftersaleList, label, "售后", failMsg);
   let maxTotal = 0, sumFirstPageTotals = 0, firstPageCount = 0;
   const seenAftersaleKeys = new Set<string>();
   for (const r of matched) {
@@ -611,7 +616,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   async fetchCurrentShelfProducts(): Promise<ParsedDoudianProduct[]> {
     const cap = await this.captureEndpoint("goodsList", "商品列表");
     if (cap.truncated) throw new Error(`商品列表分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
-    const matched = assertMatchedJson(cap, "/product/tproduct/list", "商品列表", "商品", "按 Fail-Closed 中止库存校准");
+    const matched = assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.productList, "商品列表", "商品", "按 Fail-Closed 中止库存校准");
     for (const r of matched) {
       const body = r.body as Record<string, unknown>;
       if (!Array.isArray(body.data) && !(isRecord(body.data) && Array.isArray(body.data.list))) {
@@ -968,7 +973,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     await reconcilePendingDispatchWalCore({
       walPath: this.opts.dispatchCheckpointPath, forceReconcile, nowFn: this.opts.nowFn ?? Date.now, cloud: this.opts.cloud,
       captureParcelCenter: (stopBeforeEpochSec) => this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec }),
-      assertMatchedParcelJson: (cap) => assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
+      assertMatchedParcelJson: (cap) => assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
     });
   }
 
@@ -1052,14 +1057,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     if (typeof this.opts.transport.queryAftersalesByOrderIds === "function") {
       queueRes = await fetchQueue();
       const beforeGroups = filterDispatchGroups(queueRes.groups ?? [], opts, nowFn());
-      const queryIds = [...new Set(
+      const queryIds: DoudianOutboundOrderId[] = formatOutboundDoudianOrderIds(
         beforeGroups
           .filter((g) => !g.blockedReason)
           .flatMap((g) => [
             ...parseGroupOrderIds(g, true),
-            ...(g.packages ?? []).flatMap((p) => p.parentExternalOrderIds ?? []).map((id) => stripSyntheticChildSuffix(id.trim())).filter(Boolean),
+            ...(g.packages ?? []).flatMap((p) => p.parentExternalOrderIds ?? []),
           ]),
-      )];
+      );
       const refundedSet = new Set<string>();
       const detectedRefundByExt = new Map<string, ParsedAftersaleRow>();
       const closedOrderIdSet = new Set<string>();
@@ -1333,9 +1338,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           const cap = await this.captureEndpoint("parcelCenter", "发后运单回补核对", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec: Math.floor(Date.now() / 1000) - 2 * 3600 });
           assertCaptureHealthy(cap, "发后运单回补核对");
           if (cap.truncated) throw new Error("发后运单回补分页采集不完整（truncated）");
-          const pkgResps = cap.responses.filter((r) => r.url.includes("/shopuser/power/getPackageList"));
+          const pkgResps = cap.responses.filter((r) => r.url.includes(DOUDIAN_API_ENDPOINTS.parcelPackageList));
           if (pkgResps.length === 0) continue;
-          const validResps = assertMatchedJson(cap, "/shopuser/power/getPackageList", "发后运单回补核对", "包裹", "跳过无效响应并重试");
+          const validResps = assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "发后运单回补核对", "包裹", "跳过无效响应并重试");
           const merged = mergeDoudianParcelResponses(validResps);
           for (const row of merged.logisticsRows) {
             const track = row.trackingNo?.trim();
@@ -1445,12 +1450,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const parcelStopSec = Math.min(this.cutoffSec(nowSec, 14, this.syncCursors.parcelWatermarkSec), nowSec - 14 * 86400);
     const parcelCap = await this.captureEndpoint("parcelCenter", "包裹中心", { paginate: true, maxPages: 60, preferMaxPageSize: true, stopBeforeEpochSec: parcelStopSec });
     assertCaptureHealthy(parcelCap, "包裹中心");
-    const parcelResps = assertMatchedJson(parcelCap, "/shopuser/power/getPackageList", "包裹中心", "包裹", "按 Fail-Closed 中止对账");
+    const parcelResps = assertMatchedJson(parcelCap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "包裹中心", "包裹", "按 Fail-Closed 中止对账");
     if (parcelCap.truncated) throw new Error("包裹中心分页采集不完整（truncated），按 Fail-Closed 中止对账");
     checkAbort();
     const signedCap = await this.captureEndpoint("parcelCenter", "包裹中心(21天签收)", { paginate: true, maxPages: 60, preferMaxPageSize: true, packageState: "3", stopBeforeEpochSec: nowSec - 21 * 86400 });
     assertCaptureHealthy(signedCap, "包裹中心(21天签收)");
-    const signedResps = assertMatchedJson(signedCap, "/shopuser/power/getPackageList", "包裹中心(21天签收)", "已签收包裹", "按 Fail-Closed 中止对账");
+    const signedResps = assertMatchedJson(signedCap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "包裹中心(21天签收)", "已签收包裹", "按 Fail-Closed 中止对账");
     if (signedCap.truncated) throw new Error("包裹中心 21 天签收分页采集不完整（truncated），按 Fail-Closed 中止对账");
     const parcelMerged = mergeDoudianParcelResponses([...parcelResps, ...signedResps]);
     let newlyPickedUp = parcelMerged.pickedUpCount, newlySigned = parcelMerged.signedCount;
@@ -1538,7 +1543,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return this.withBrowserLock("address_sync", opts?.lockToken, async (lockToken) => {
       const cap = await this.captureEndpoint("addressList", "地址库");
       if (cap.truncated) throw new Error(`地址库分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
-      assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库", "地址", "按 Fail-Closed 中止地址同步");
+      assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.addressAfterSaleList, "地址库", "地址", "按 Fail-Closed 中止地址同步");
       const addressBook = mergeDoudianAddressBookResponses(cap.responses);
       let enriched = action;
       if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
@@ -1560,7 +1565,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const bad = cap.responses.find((r) => r.status === 0 || r.status >= 500);
       if (bad) throw new Error(`地址库接口返回异常 HTTP ${bad.status}`);
       if (!cap.responses.some((r) => r.status === 200)) throw new Error("未捕获到有效的 HTTP 200 地址库响应，按 Fail-Closed 中止");
-      assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库探针", "地址", "按 Fail-Closed 中止探针");
+      assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.addressAfterSaleList, "地址库探针", "地址", "按 Fail-Closed 中止探针");
       if (cap.truncated) throw new Error("地址库分页采集不完整（truncated），请重试探针");
     }
     return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, finalUrl: cap.finalUrl, addressBook: mergeDoudianAddressBookResponses(cap.responses) };
@@ -1605,8 +1610,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<CancelPickupExecutionResult> {
     this.browserSession.assertOwnedLockToken(params.lockToken, "cancelScheduledPickup");
+    const outboundOrderId: DoudianOutboundOrderId = toOutboundDoudianOrderId(params.externalOrderId);
     const raw: CancelPickupExecutionResult = (await this.opts.transport.cancelOnlinePostPickup?.({
-      externalOrderId: params.externalOrderId,
+      externalOrderId: outboundOrderId,
       trackingNo: params.trackingNo,
       ...(params.weaverNo ? { weaverNo: params.weaverNo } : {}),
       locators: this.getLocators().writers.onlinePost,
@@ -1718,13 +1724,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const oldTrackingNo = String(task.trackingNo ?? "").trim();
       const weaverNo = String(task.weaverNo ?? "").trim();
       attempted++;
-      if (targetOrderIds.length === 0 || !oldTrackingNo) {
+      const basicGate = decideAutoReshipPreCancelGate({ targetOrderIds, oldTrackingNo, unrecognizedAftersaleStatusCount: 0, usedFallbackAftersaleScan: false, matchedActiveRefundCount: 0, cancelOnly: Boolean(task.cancelOnly) });
+      if (basicGate.kind === "block_before_cancel") {
         failed++;
-        const reason = "自动换发任务缺少订单号或原运单号";
-        details.push({
-          packageId: task.packageId, weaverNo, oldTrackingNo,
-          outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason),
-        });
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason: basicGate.reason, writeOutcome: failedOutcome(basicGate.reason) });
         continue;
       }
 
@@ -1752,21 +1755,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       // 取消原运单前先做实时退单核对（含无 queryAftersalesByOrderIds 时的全量售后回退扫描）
       const liveRefundedOrderIds: string[] = [];
       let activeRefundRows: ParsedAftersaleRow[] = [];
-      if (typeof this.opts.transport.queryAftersalesByOrderIds === "function") {
-        const queryIds = [...new Set(targetOrderIds.flatMap((oid) => [stripSyntheticChildSuffix(oid), taskParentMap[oid]].filter((x): x is string => Boolean(x))))];
+      let unrecognizedAftersaleStatusCount = 0;
+      const usedFallbackAftersaleScan = typeof this.opts.transport.queryAftersalesByOrderIds !== "function";
+      if (!usedFallbackAftersaleScan) {
+        const queryIds: DoudianOutboundOrderId[] = formatOutboundDoudianOrderIds(
+          targetOrderIds.flatMap((oid) => [oid, taskParentMap[oid]].filter((x): x is string => Boolean(x))),
+        );
         if (queryIds.length > 0) {
-          const cap = await this.opts.transport.queryAftersalesByOrderIds(queryIds);
+          const cap = await this.opts.transport.queryAftersalesByOrderIds!(queryIds);
           assertCaptureHealthy(cap, "换发取消前实时退单核对");
           const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "换发取消前实时退单核对"));
-          if (merged.unrecognizedStatusCount > 0) {
-            failed++;
-            const reason = `换发取消前退单核对含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止`;
-            details.push({
-              packageId: task.packageId, weaverNo, oldTrackingNo,
-              outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason),
-            });
-            continue;
-          }
+          unrecognizedAftersaleStatusCount = merged.unrecognizedStatusCount;
           activeRefundRows = merged.rows;
         }
       } else {
@@ -1778,15 +1777,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "换发取消前全量售后巡检"));
           fallbackAftersaleScan = { rows: merged.rows, unrecognizedStatusCount: merged.unrecognizedStatusCount };
         }
-        if (fallbackAftersaleScan.unrecognizedStatusCount > 0) {
-          failed++;
-          const reason = `换发取消前售后巡检含 ${fallbackAftersaleScan.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止`;
-          details.push({
-            packageId: task.packageId, weaverNo, oldTrackingNo,
-            outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason),
-          });
-          continue;
-        }
+        unrecognizedAftersaleStatusCount = fallbackAftersaleScan.unrecognizedStatusCount;
         activeRefundRows = fallbackAftersaleScan.rows;
       }
       for (const r of activeRefundRows) {
@@ -1798,24 +1789,16 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const matchedRows = activeRefundRows.filter((r) =>
         targetOrderIds.some((oid) => doesAftersaleRowMatchTargetOrder({ externalOrderId: oid, parentExternalOrderId: taskParentMap[oid] }, r)),
       );
-      if (matchedRows.length > 0) {
-        if (matchedRows.length > 0) {
+      const aftersaleGate = decideAutoReshipPreCancelGate({ targetOrderIds, oldTrackingNo, unrecognizedAftersaleStatusCount, usedFallbackAftersaleScan, matchedActiveRefundCount: matchedRows.length, cancelOnly: Boolean(task.cancelOnly) });
+      if (aftersaleGate.kind === "block_before_cancel") {
+        if (aftersaleGate.syncRefunds && matchedRows.length > 0) {
           await commitDouyinBatchToCloud({
-            cloud: this.opts.cloud,
-            orderRows: [],
-            refundRows: matchedRows,
-            doudianShopId: cfg.doudianShopId,
-            chunkSize: 250,
-            autoDispatchNow: false,
-            skipWhenAllEmpty: true,
+            cloud: this.opts.cloud, orderRows: [], refundRows: matchedRows, doudianShopId: cfg.doudianShopId,
+            chunkSize: 250, autoDispatchNow: false, skipWhenAllEmpty: true,
           });
         }
         failed++;
-        const reason = "换发取消前实时退单核对命中活跃售后，已阻止取消重约并同步售后状态";
-        details.push({
-          packageId: task.packageId, weaverNo, oldTrackingNo,
-          outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason),
-        });
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason: aftersaleGate.reason, writeOutcome: failedOutcome(aftersaleGate.reason) });
         continue;
       }
 
@@ -1824,17 +1807,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const reshipInput = !task.cancelOnly ? buildAutoReshipBaseInput({ task, targetOrderIds, taskParentMap, hasTaskParentMap, cfg, liveRefundedOrderIds, excludedCarriers, blockedCarriers }) : undefined;
       if (reshipInput) {
         const pre = await runAutoReshipPrequote({ transport: this.opts.transport, input: reshipInput, locators: this.getLocators().writers.onlinePost, lockToken, shouldAbort, preferDirectRpc: cfg.onlinePostDirectRpc });
-        if (pre.verdict === "risk") throw new Error(pre.reason || "CAPTCHA_REQUIRED: 自动换发报价预检触发风控");
-        if (pre.verdict === "block") {
+        const preGate = decideAutoReshipPreCancelGate({ targetOrderIds, oldTrackingNo, unrecognizedAftersaleStatusCount: 0, usedFallbackAftersaleScan: false, matchedActiveRefundCount: 0, cancelOnly: false, prequoteVerdict: pre.verdict, prequoteReason: pre.reason });
+        if (preGate.kind === "abort_risk") throw new Error(preGate.reason);
+        if (preGate.kind === "block_before_cancel") {
           failed++;
-          const reason = `自动换发报价预检拦截（未取消原运单）：${pre.reason || "无合规替补快递"}`;
-          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason) });
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason: preGate.reason, writeOutcome: failedOutcome(preGate.reason) });
           continue;
         }
       }
 
       opts?.assertWriteAllowed?.("cancel_pickup", weaverNo);
-      const cancelTargetOrderId = taskParentMap[targetOrderIds[0]!] ?? targetOrderIds[0]!;
+      const cancelTargetOrderId: DoudianOutboundOrderId = toOutboundDoudianOrderId(
+        taskParentMap[targetOrderIds[0]!] ?? targetOrderIds[0]!,
+        taskParentMap[targetOrderIds[0]!],
+      );
       const cRes = await this.cancelScheduledPickup({
         externalOrderId: cancelTargetOrderId,
         trackingNo: oldTrackingNo,
@@ -1842,7 +1828,24 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         lockToken,
       });
       if (cRes.outcome !== "cancelled") rethrowIfDoudianRiskError(cRes.detail);
-      if (cRes.outcome === "already_picked_up") {
+      const reshipCpKey = `reship:${task.packageId}`;
+      const recordCancelOnly = async (reason: string): Promise<{ ok: true } | { ok: false; error: string }> => {
+        try {
+          await this.opts.cloud!.invoke("admin.recordAutoReshipCancelOnly", {
+            packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            expectedTrackingNo: oldTrackingNo, reason,
+          });
+          return { ok: true };
+        } catch (err) {
+          if (classifyWorkstationFault(err).code === "CLOUD_AUTH_EXPIRED") throw err;
+          return { ok: false, error: errMsg(err) };
+        }
+      };
+      const postCancelStep = decideAutoReshipPostCancelStep({
+        cancelOutcome: cRes.outcome, cancelDetail: cRes.detail, cancelOnly: Boolean(task.cancelOnly),
+        shouldAbort: shouldAbort(), sameCloudEnv: !opts?.checkSameCloudEnv || opts.checkSameCloudEnv(),
+      });
+      if (postCancelStep.kind === "sync_already_picked_up") {
         try {
           const up = await this.opts.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", {
             rows: targetOrderIds.map((externalOrderId) => ({
@@ -1857,10 +1860,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           if (parsedUp.notFoundCount > 0 || parsedUp.hasAnyCasConflict) {
             failed++;
             const reason = `包裹已揽收但云端未命中或冲突（notFound=${(up?.notFoundIds ?? []).join(",")}, conflict=${(up?.casConflictExternalOrderIds ?? up?.casConflictIds ?? []).join(",")}）`;
-            details.push({
-              packageId: task.packageId, weaverNo, oldTrackingNo,
-              outcome: "cancel_failed", reason, writeOutcome: unknownOutcome(reason),
-            });
+            details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason, writeOutcome: unknownOutcome(reason) });
             continue;
           }
         } catch (err) {
@@ -1868,32 +1868,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           if (fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED" || fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED") throw err;
           failed++;
           const reason = `包裹已揽收但云端同步揽收状态失败：${errMsg(err)}`;
-          details.push({
-            packageId: task.packageId, weaverNo, oldTrackingNo,
-            outcome: "cancel_failed", reason, writeOutcome: unknownOutcome(reason),
-          });
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason, writeOutcome: unknownOutcome(reason) });
           continue;
         }
         alreadyPickedUp++;
-        details.push({
-          packageId: task.packageId, weaverNo, oldTrackingNo,
-          outcome: "already_picked_up", reason: cRes.detail,
-          writeOutcome: okOutcome({ outcome: "already_picked_up" }),
-        });
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "already_picked_up", reason: cRes.detail, writeOutcome: okOutcome({ outcome: "already_picked_up" }) });
         continue;
       }
-      if (cRes.outcome !== "cancelled") {
+      if (postCancelStep.kind === "fail_cancel") {
         failed++;
         const cancelOut = toCancelPickupOutcome(cRes);
-        details.push({
-          packageId: task.packageId, weaverNo, oldTrackingNo,
-          outcome: "cancel_failed", reason: cRes.detail,
-          writeOutcome: cancelOut.status === "unknown" ? cancelOut : failedOutcome(cRes.detail || "取消原运单失败"),
-        });
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason: cRes.detail, writeOutcome: cancelOut.status === "unknown" ? cancelOut : failedOutcome(postCancelStep.reason) });
         continue;
       }
-
-      if (task.cancelOnly) {
+      if (postCancelStep.kind === "reset_cancel_only_pickup") {
         try {
           await this.opts.cloud!.invoke("admin.resetCancelledDouyinPickup", { packageId: task.packageId, trackingNo: oldTrackingNo, reason: task.reason || "织女抖店地址变更自动撤旧单释放替换锁" });
           reshipped++;
@@ -1906,37 +1894,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         }
         continue;
       }
-
-      const reshipCpKey = `reship:${task.packageId}`;
-      const recordCancelOnly = async (reason: string): Promise<{ ok: true } | { ok: false; error: string }> => {
-        try {
-          await this.opts.cloud!.invoke("admin.recordAutoReshipCancelOnly", {
-            packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-            expectedTrackingNo: oldTrackingNo, reason,
-          });
-          return { ok: true };
-        } catch (err) {
-          if (classifyWorkstationFault(err).code === "CLOUD_AUTH_EXPIRED") throw err;
-          return { ok: false, error: errMsg(err) };
-        }
-      };
-
-      if (shouldAbort()) {
-        const cancelOnlyRes = await recordCancelOnly("收到停止指令，取消原运单后未执行重约");
-        const cancelOnlyWarn = cancelOnlyRes.ok
-          ? ""
-          : `（警告：原运单已在抖店取消，但上报云端 recordAutoReshipCancelOnly 失败：${cancelOnlyRes.error}）`;
+      if (postCancelStep.kind === "abort_after_cancel_record_cancel_only") {
+        const cancelOnlyRes = await recordCancelOnly(postCancelStep.reason);
+        if (postCancelStep.isEnvMismatch) throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发重约");
+        const cancelOnlyWarn = cancelOnlyRes.ok ? "" : `（警告：原运单已在抖店取消，但上报云端 recordAutoReshipCancelOnly 失败：${cancelOnlyRes.error}）`;
         failed++;
         const reason = `收到停止指令，取消原运单后未执行重约，已降级待重约${cancelOnlyWarn}`;
-        details.push({
-          packageId: task.packageId, weaverNo, oldTrackingNo,
-          outcome: "rebook_failed", reason, writeOutcome: failedOutcome(reason),
-        });
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "rebook_failed", reason, writeOutcome: failedOutcome(reason) });
         break;
-      }
-      if (opts?.checkSameCloudEnv && !opts.checkSameCloudEnv()) {
-        await recordCancelOnly("云端环境切换，取消原运单后未执行重约");
-        throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发重约");
       }
 
       try {
@@ -1972,17 +1937,6 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
       const execOutcome = toDispatchExecutionOutcome(exec);
       const isAmbiguousExec = Boolean(exec.ambiguous) || execOutcome.status === "unknown";
-      if (exec.authRedirected || exec.captchaDetected) {
-        if (!exec.submitted && !isAmbiguousExec) {
-          if (this.opts.dispatchCheckpointPath) {
-            removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
-          }
-          await recordCancelOnly(exec.error || (exec.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"));
-        }
-        throw new Error(exec.error || (exec.authRedirected ? "AUTH_EXPIRED: 自动换发重约期间抖店登录已失效" : "CAPTCHA_REQUIRED: 自动换发重约期间触发抖店安全验证"));
-      }
-
-      const hasPartialFailure = !exec.ok || isAmbiguousExec || Boolean(exec.failedOrderIds && exec.failedOrderIds.length > 0);
       const matchedWaybill = (exec.capturedWaybills ?? []).find(
         (w) => targetOrderIds.includes(w.externalOrderId.trim()) && w.trackingNo.trim() && w.trackingNo.trim() !== oldTrackingNo,
       );
@@ -1991,16 +1945,30 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       let newCarrierCode = matchedWaybill?.carrierCode?.trim()
         || normalizeCarrierCode(exec.secondSnapshot?.selectedCarrierText || exec.firstSnapshot?.selectedCarrierText);
 
-      if (exec.submitted && !hasPartialFailure && !newTrackingNo) {
+      const evalPostBook = (backfillAttempted: boolean) =>
+        decideAutoReshipPostBookOutcome({
+          submitted: exec.submitted, ok: exec.ok, ambiguous: isAmbiguousExec,
+          failedOrderIds: exec.failedOrderIds, error: exec.error, newTrackingNo, newCarrierCode,
+          authRedirected: exec.authRedirected, captchaDetected: exec.captchaDetected, backfillAttempted,
+        });
+
+      let postBook = evalPostBook(false);
+      if (postBook.kind === "abort_risk") {
+        if (postBook.shouldClearWalAndRecordCancelOnly) {
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
+          await recordCancelOnly(exec.error || (exec.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"));
+        }
+        throw new Error(postBook.error);
+      }
+
+      if (postBook.kind === "needs_parcel_backfill") {
         const candidateTokens = new Set(targetOrderIds.flatMap((oid) => [oid, stripSyntheticChildSuffix(oid), taskParentMap[oid]].filter((x): x is string => Boolean(x))));
         for (const delayMs of this.opts.waybillRetryDelaysMs ?? [0, 1200, 2500]) {
           if (newTrackingNo || shouldAbort()) break;
           if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
           try {
-            const pcCap = await this.captureEndpoint("parcelCenter", "换发重约运单回补", {
-              paginate: true, maxPages: 3, noAutoRecover: true,
-            });
-            const pcValid = assertMatchedJson(pcCap, "/shopuser/power/getPackageList", "换发重约运单回补", "包裹", "跳过无效响应并重试");
+            const pcCap = await this.captureEndpoint("parcelCenter", "换发重约运单回补", { paginate: true, maxPages: 3, noAutoRecover: true });
+            const pcValid = assertMatchedJson(pcCap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "换发重约运单回补", "包裹", "跳过无效响应并重试");
             const pcMerged = mergeDoudianParcelResponses(pcValid);
             const recovered = pcMerged.logisticsRows.find((r) => {
               const tn = String(r.trackingNo ?? "").trim();
@@ -2015,48 +1983,34 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             if (isRiskOrAuthFault(backfillErr)) throw backfillErr;
           }
         }
+        postBook = evalPostBook(true);
       }
 
-      if (exec.submitted && !hasPartialFailure && newTrackingNo) {
+      if (postBook.kind === "record_reship") {
+        const confirmedTrack = postBook.newTrackingNo;
+        const confirmedCarrier = postBook.newCarrierCode;
         if (this.opts.dispatchCheckpointPath) {
           upsertDispatchCheckpoint(this.opts.dispatchCheckpointPath, {
-            checkpointKey: reshipCpKey,
-            weaverId: task.weaverId,
-            weaverNo,
-            targetOrderIds: [...targetOrderIds],
+            checkpointKey: reshipCpKey, weaverId: task.weaverId, weaverNo, targetOrderIds: [...targetOrderIds],
             ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
-            packageId: task.packageId,
-            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-            status: "pending_waybill_upload",
-            trackingNos: [newTrackingNo],
-            waybills: targetOrderIds.map((oid) => ({
-              externalOrderId: oid,
-              trackingNo: newTrackingNo!,
-              ...(newCarrierCode ? { carrierCode: newCarrierCode } : {}),
-            })),
+            packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            status: "pending_waybill_upload", trackingNos: [confirmedTrack],
+            waybills: targetOrderIds.map((oid) => ({ externalOrderId: oid, trackingNo: confirmedTrack, ...(confirmedCarrier ? { carrierCode: confirmedCarrier } : {}) })),
             updatedAt: nowFn(),
           });
         }
         try {
           await this.opts.cloud.invoke("admin.recordAutoReship", {
-            packageId: task.packageId,
-            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-            newTrackingNo,
-            ...(newCarrierCode ? { newCarrierCode } : {}),
+            packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            newTrackingNo: confirmedTrack, ...(confirmedCarrier ? { newCarrierCode: confirmedCarrier } : {}),
           });
-          if (this.opts.dispatchCheckpointPath) {
-            removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
-          }
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
           reshipped++;
           details.push({
-            packageId: task.packageId,
-            weaverNo,
-            oldTrackingNo,
-            newTrackingNo,
-            ...(newCarrierCode ? { newCarrierCode } : {}),
-            outcome: "reshipped",
-            ...(task.reason ? { reason: task.reason } : {}),
-            writeOutcome: okOutcome({ outcome: "reshipped", newTrackingNo, ...(newCarrierCode ? { newCarrierCode } : {}) }),
+            packageId: task.packageId, weaverNo, oldTrackingNo, newTrackingNo: confirmedTrack,
+            ...(confirmedCarrier ? { newCarrierCode: confirmedCarrier } : {}),
+            outcome: "reshipped", ...(task.reason ? { reason: task.reason } : {}),
+            writeOutcome: okOutcome({ outcome: "reshipped", newTrackingNo: confirmedTrack, ...(confirmedCarrier ? { newCarrierCode: confirmedCarrier } : {}) }),
           });
         } catch (err) {
           const fc = classifyWorkstationFault(err).code;
@@ -2064,12 +2018,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           let rollbackCancelErr = "";
           if (/INVALID_STATE_TRANSITION|状态已变更|已取消|售后/.test(errMsg(err))) {
             try {
-              const cancelNewRes = await this.cancelScheduledPickup({
-                externalOrderId: cancelTargetOrderId,
-                trackingNo: newTrackingNo,
-                ...(weaverNo ? { weaverNo } : {}),
-                lockToken,
-              });
+              const cancelNewRes = await this.cancelScheduledPickup({ externalOrderId: cancelTargetOrderId, trackingNo: confirmedTrack, ...(weaverNo ? { weaverNo } : {}), lockToken });
               if (cancelNewRes?.outcome === "cancelled" && this.opts.dispatchCheckpointPath) {
                 removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
               }
@@ -2078,42 +2027,21 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             }
           }
           failed++;
-          const reason = `新运单 ${newTrackingNo} 已生成但云端登记换发失败：${errMsg(err)}${rollbackCancelErr}`;
-          details.push({
-            packageId: task.packageId,
-            weaverNo,
-            oldTrackingNo,
-            newTrackingNo,
-            ...(newCarrierCode ? { newCarrierCode } : {}),
-            outcome: "rebook_failed",
-            reason,
-            writeOutcome: unknownOutcome(reason),
-          });
+          const reason = `新运单 ${confirmedTrack} 已生成但云端登记换发失败：${errMsg(err)}${rollbackCancelErr}`;
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, newTrackingNo: confirmedTrack, ...(confirmedCarrier ? { newCarrierCode: confirmedCarrier } : {}), outcome: "rebook_failed", reason, writeOutcome: unknownOutcome(reason) });
         }
-      } else {
+      } else if (postBook.kind === "fail_rebook") {
         let cancelOnlyWarn = "";
-        if (!exec.submitted && !isAmbiguousExec) {
-          if (this.opts.dispatchCheckpointPath) {
-            removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
-          }
-          const cancelOnlyRes = await recordCancelOnly(exec.error || "换发重约未通过安全锁或下单失败");
+        if (postBook.shouldClearWalAndRecordCancelOnly) {
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId, { checkpointKey: reshipCpKey });
+          const cancelOnlyRes = await recordCancelOnly(postBook.cancelOnlyReason);
           if (!cancelOnlyRes.ok) {
             cancelOnlyWarn = `（警告：原运单已在抖店取消，但上报云端 recordAutoReshipCancelOnly 失败：${cancelOnlyRes.error}）`;
           }
         }
         failed++;
-        const baseReason = hasPartialFailure
-          ? (exec.failedOrderIds?.length ? `换发重约部分订单失败（${exec.failedOrderIds.join(",")}），已阻断换发落库，请人工核对` : (exec.error || "换发重约结果未确认或部分失败，已阻断落库"))
-          : (exec.error || (exec.submitted ? "换发重约已提交但未回读到新运单号，请人工核对" : "换发重约未通过安全锁或下单失败，已降级待重约"));
-        const reason = `${baseReason}${cancelOnlyWarn}`;
-        details.push({
-          packageId: task.packageId,
-          weaverNo,
-          oldTrackingNo,
-          outcome: "rebook_failed",
-          reason,
-          writeOutcome: (isAmbiguousExec || exec.submitted) ? unknownOutcome(reason) : failedOutcome(reason),
-        });
+        const reason = `${postBook.baseReason}${cancelOnlyWarn}`;
+        details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "rebook_failed", reason, writeOutcome: postBook.isUncertain ? unknownOutcome(reason) : failedOutcome(reason) });
       }
     }
 

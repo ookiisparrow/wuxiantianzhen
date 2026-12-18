@@ -1,4 +1,4 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, getGd, getWeaverLocalOpenid, isWeaverLocalDev, switchWeaverLocalOpenid } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, getGd, getWeaverLocalOpenid, isWeaverLocalDev, readErrorMessage, switchWeaverLocalOpenid } from "../../utils/cloud";
 import { formatPackageForV10, formatPauseUntilLabel, shouldShowLoadError, syncWeaverTabBadges, type FormattedPackage } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
@@ -77,8 +77,8 @@ createWeaverPage({
         starterKitStatus: data.starterKit?.status || "", starterKitTrackingNo: data.starterKit?.trackingNo || "",
         primaryOffer: offers[0] || null, otherOffers: offers.slice(1, 3), workCount, loadError: "", loading: false,
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法刷新订单，请稍后重试。" } : {}) });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法刷新订单，请稍后重试。") } : {}) });
     }
   },
 

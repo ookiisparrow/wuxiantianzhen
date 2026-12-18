@@ -1,10 +1,10 @@
 import { COLLECTIONS, DAY_MS, RECRUIT_FUNNEL_SPEC, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import type { DbReadWrite } from "./db.ts";
 
 export interface FunnelReviewOutcome { approved: boolean; rejectReason?: string; now: number }
 export interface FunnelTransitionResult { updated: boolean; nextStage?: RecruitFunnelDoc["stage"]; funnel?: RecruitFunnelDoc }
 export async function advanceFunnelStageTx(
-  tx: DbAdapter, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number,
+  tx: DbReadWrite, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number,
   funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>,
   userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
 ): Promise<FunnelTransitionResult> {
@@ -20,7 +20,7 @@ export async function advanceFunnelStageTx(
   return { updated: upd.updated, nextStage: upd.doc?.stage, funnel: upd.doc ?? undefined };
 }
 export async function applyFunnelReviewOutcomeTx(
-  tx: DbAdapter, review: Pick<PhotoReviewDoc, "_id" | "scene" | "targetId" | "weaverId">, outcome: FunnelReviewOutcome,
+  tx: DbReadWrite, review: Pick<PhotoReviewDoc, "_id" | "scene" | "targetId" | "weaverId">, outcome: FunnelReviewOutcome,
 ): Promise<FunnelTransitionResult> {
   if (review.scene !== "funnel_portfolio" && review.scene !== "funnel_trial") return { updated: false };
   const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, review.targetId);

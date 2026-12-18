@@ -38,13 +38,13 @@ createWeaverPage({
     await this.onSaveAddress();
   },
 
-  onRegionChange(e: any) {
+  onRegionChange(e: WxPickerEvent<string[]>) {
     const v = e.detail?.value || [];
     this._userEdited = true;
     this.setData({ province: v[0] || this.data.province, city: v[1] || this.data.city, district: String(v[2] ?? "").trim(), inlineError: "", savedNotice: "" });
   },
 
-  onFieldInput(e: any) {
+  onFieldInput(e: WxInputEvent<{ field?: string }>) {
     const field = String(e.currentTarget?.dataset?.field || "");
     if (!ALLOWED_FIELDS.has(field)) return;
     this._userEdited = true;

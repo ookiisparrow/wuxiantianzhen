@@ -263,7 +263,8 @@ test("S2/S4 Kuaidi100 webhook hardening (stale taskId, cancelled revert, transit
   let fired = false;
   const stallDb = wrapDb(qDb, async (c, f, r, o) => {
     const res = await qDb.findWhere(c, f, r, o);
-    if (!fired && c === COLLECTIONS.ORDER_PACKAGES && f.status === "making" && f.queueSeq === 1) {
+    const rawFilter = f as Record<string, unknown>;
+    if (!fired && c === COLLECTIONS.ORDER_PACKAGES && rawFilter.status === "making" && rawFilter.queueSeq === 1) {
       fired = true;
       await getHeadPatternForWeaver(qDb, { packageId: "pkg_stall_race", weaverId: "usr_w_qconc", nowUtcMs: reclaimNow - 1000 });
     }

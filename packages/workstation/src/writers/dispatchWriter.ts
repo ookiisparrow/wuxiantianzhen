@@ -2,9 +2,11 @@ import {
   classifyWorkstationFault,
   decideDispatchRecovery,
   normalizeCarrierCode,
+  toOutboundDoudianOrderId,
   type DispatchWaveOptions,
   type DispatchWaveResult,
   type DoudianDispatchGroupItem,
+  type DoudianOutboundOrderId,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
@@ -157,6 +159,9 @@ export async function runDispatchWaveWriter(
       const groupExcludedCarriers = [...new Set((unscheduledPkgs.length > 0 ? unscheduledPkgs : (group.packages ?? [])).flatMap((p) => p.excludedCarriers ?? []))];
       const parentOrderIdByTarget = buildParentOrderIdByTarget(group);
       const hasParentOrderMap = Object.keys(parentOrderIdByTarget).length > 0;
+      const outboundOrderIds: DoudianOutboundOrderId[] = [
+        ...new Set(targetOrderIds.map((oid) => toOutboundDoudianOrderId(oid, parentOrderIdByTarget[oid]))),
+      ];
       const submitHookInfo: WeaverSubmitHookInfo = {
         weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode,
         ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
@@ -181,6 +186,7 @@ export async function runDispatchWaveWriter(
           input: {
             weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
             targetOrderIds,
+            outboundOrderIds,
             ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
             ...(group.expectedSenderAddress ? { expectedSenderAddress: group.expectedSenderAddress } : {}),
             primaryCarrier: execPrimaryCarrier, fallbackCarrier: opts.fallbackCarrier,

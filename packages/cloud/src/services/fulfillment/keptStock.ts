@@ -1,5 +1,5 @@
 import { COLLECTIONS, addAwakeHoursCst, type OrderPackageDoc, type PhotoReviewDoc, type StyleDoc } from "@wxtz/shared";
-import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { newReviewId } from "../../kit/ids.ts";
 import { mustCasPatchDoc } from "../../kit/orderLifecycle.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../../kit/stockLock.ts";
@@ -39,7 +39,7 @@ export async function submitKeptStockQcWork(
   return { nextStatus: "cancelled_made", reviewId: revId, duplicateFlagged: duplicateFlag };
 }
 
-export async function finalizeKeptStockQcApprovalTx(tx: DbAdapter, pkg: OrderPackageDoc, now: number): Promise<void> {
+export async function finalizeKeptStockQcApprovalTx(tx: DbReadWrite, pkg: OrderPackageDoc, now: number): Promise<void> {
   const styleMap = await getManyByIds<StyleDoc>(tx, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))]);
   await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
   await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { pendingStockQcAt: undefined }, now, "入库审核状态并发变更，请重试");

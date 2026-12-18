@@ -20,6 +20,7 @@ export * from "./doudian/types.ts";
 export * from "./doudian/bizCode.ts";
 export * from "./doudian/riskTokens.ts";
 export * from "./doudian/urls.ts";
+export * from "./doudian/endpoints.ts";
 export * from "./doudian/rulesCore.ts";
 export * from "./doudian/faultClassifier.ts";
 export * from "./doudian/orderIdentity.ts";

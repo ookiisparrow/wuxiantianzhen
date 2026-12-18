@@ -53,8 +53,8 @@ createWeaverPage({
     } catch {}
   },
 
-  onFieldInput(e: any) {
-    const field = String(e.currentTarget?.dataset?.field || ""), val = String(e.detail?.value || ""), patch: Record<string, any> = {};
+  onFieldInput(e: WxInputEvent<{ field?: string }>) {
+    const field = String(e.currentTarget?.dataset?.field || ""), val = String(e.detail?.value || ""), patch: Record<string, unknown> = {};
     let { realName, bankCardNo } = this.data;
     if (field === "realName") { realName = patch.realName = val; }
     else if (field === "bankCardNo") {

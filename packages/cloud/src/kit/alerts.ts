@@ -1,19 +1,19 @@
 import { COLLECTIONS, HOUR_MS, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
 import type { NotificationPort } from "../ports/index.ts";
-import type { DbAdapter } from "./db.ts";
+import type { DbReadWrite } from "./db.ts";
 
 const insertAdminNotice = (
-  db: DbAdapter, _id: string, channel: NotificationDoc["channel"], scene: string,
+  db: DbReadWrite, _id: string, channel: NotificationDoc["channel"], scene: string,
   status: NotificationDoc["status"], payload: Record<string, unknown>, now: number,
 ) => db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id, userId: "usr_admin", channel, scene, status, payload, createdAt: now, updatedAt: now });
-export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; scene: string; payload: Record<string, unknown>; nowUtcMs: number }): Promise<string> {
+export async function emitAdminSystemAlert(db: DbReadWrite, p: { alertId: string; scene: string; payload: Record<string, unknown>; nowUtcMs: number }): Promise<string> {
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
 export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; lastAlertedAt?: number; pushClaimedAt?: number };
 
 export async function ensureIdempotentAlertTicket(
-  db: DbAdapter,
+  db: DbReadWrite,
   p: {
     _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string;
     nowUtcMs: number; alertSeverity?: "warn" | "critical"; reopenOnlyAfterMs?: number;
@@ -71,7 +71,7 @@ export async function ensureIdempotentAlertTicket(
   return false;
 }
 export async function sendDedupAdminUrgentSms(
-  db: DbAdapter,
+  db: DbReadWrite,
   p: {
     dedupId: string; scene: string; payload: Record<string, unknown>; phone: string;
     templateCode: string; smsParams: Record<string, string>; notifyPort: Pick<NotificationPort, "sendUrgentSms">; nowUtcMs: number;

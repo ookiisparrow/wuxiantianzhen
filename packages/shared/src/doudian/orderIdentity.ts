@@ -3,6 +3,7 @@ import type { OrderFulfillmentCard } from "./types.ts";
 export type DoudianShopOrderId = string & { readonly __brand: "DoudianShopOrderId" };
 export type DoudianRealSkuOrderId = string & { readonly __brand: "DoudianRealSkuOrderId" };
 export type DoudianSyntheticSlotId = string & { readonly __brand: "DoudianSyntheticSlotId" };
+export type DoudianOutboundOrderId = DoudianShopOrderId | DoudianRealSkuOrderId;
 
 export type ParsedDoudianExternalId =
   | { readonly kind: "parent_or_single"; readonly rawId: DoudianShopOrderId; readonly parentId: DoudianShopOrderId }
@@ -61,6 +62,44 @@ export function parseDoudianExternalOrderId(extId: string, parentExtId?: string)
     };
   }
   return { kind: "real_child", rawId: cleanId as DoudianRealSkuOrderId, parentId: cleanParent as DoudianShopOrderId };
+}
+
+export function toOutboundDoudianOrderId(extId: string, parentExtId?: string): DoudianOutboundOrderId {
+  const cleanId = String(extId ?? "").trim();
+  if (!cleanId) {
+    throw new Error("INVALID_DOUDIAN_OUTBOUND_ORDER_ID: 抖店出站订单号不能为空");
+  }
+  const parsed = parseDoudianExternalOrderId(cleanId, parentExtId);
+  switch (parsed.kind) {
+    case "synthetic_slot":
+      return parsed.parentId;
+    case "parent_or_single":
+    case "real_child":
+    case "real_standalone":
+      return parsed.rawId;
+    default: {
+      const _exhaustive: never = parsed;
+      return _exhaustive;
+    }
+  }
+}
+
+export function formatOutboundDoudianOrderIds(
+  ids: readonly string[],
+  parentExtId?: string,
+): DoudianOutboundOrderId[] {
+  const seen = new Set<DoudianOutboundOrderId>();
+  const out: DoudianOutboundOrderId[] = [];
+  for (const raw of ids) {
+    const clean = String(raw ?? "").trim();
+    if (!clean) continue;
+    const outbound = toOutboundDoudianOrderId(clean, parentExtId);
+    if (!seen.has(outbound)) {
+      seen.add(outbound);
+      out.push(outbound);
+    }
+  }
+  return out;
 }
 
 export type DoudianRefundResolution<T> =

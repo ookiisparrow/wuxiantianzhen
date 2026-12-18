@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type RegionCode, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type YarnCatalogDoc
 } from "@wxtz/shared";
@@ -928,7 +928,7 @@ export const routes = {
     const [users, enrollments, activePkgs, addrs] = await Promise.all([
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { funnelStage: "approved" }),
       ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
-      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE } }),
       ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { type: "weaver_send" }),
     ]);
     const stylesByWeaver = new Map<string, string[]>(), inHandByWeaver = new Map<string, number>(), addrByUser = indexDefaultAddressesByOwner(addrs);

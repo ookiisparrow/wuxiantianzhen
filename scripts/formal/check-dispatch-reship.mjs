@@ -29,7 +29,7 @@ const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "9fa8199";
-export const SYNC_COVERED_SHA256 = "531cb0418bc3af29994f92f448af0bce803135b97f5b58f203219e6296169580";
+export const SYNC_COVERED_SHA256 = "af0f1e1dd3cff2139517466fdd0b77cc42e8061ab5dbc7bf844b8de9aa8329c8";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",

@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, type AddressDoc, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
-import { InMemoryDb, bagStickerId, createMockExternalPorts, dispatchCloudAction, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type DbAdapter, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type TcbCloudDatabase, type WxCloudDatabase } from "../index.ts";
+import { InMemoryDb, bagStickerId, createMockExternalPorts, dispatchCloudAction, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
 const toExtra = (x?: ExtraCtx): Partial<CloudRequestContext> => (typeof x === "number" ? { nowUtcMs: x } : (x ?? {}));
-export const patchDoc = <T extends BaseDoc>(db: DbAdapter, col: CollectionName, id: string, patch: Partial<T> | ((cur: T) => T)) =>
-  db.atomicUpdate<T>(col, id, () => true, typeof patch === "function" ? patch : (cur) => ({ ...cur, ...patch }));
+export const patchDoc = <T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
+  db: DbAdapter,
+  col: C,
+  id: string,
+  patch: Partial<[T] extends [never] ? CollectionDocMap[C] : T> | ((cur: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] : T),
+) =>
+  db.atomicUpdate<never, C>(col, id, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as CollectionDocMap[C]);
 export const putMany = async (db: DbAdapter, items: ReadonlyArray<readonly [CollectionName, BaseDoc & Record<string, any>]>) => {
-  for (const [col, doc] of items) await db.put(col, doc);
+  for (const [col, doc] of items) {
+    if (col === COLLECTIONS.LEDGER_ENTRIES || col === COLLECTIONS.AUDIT_LOG) await db.insert<any>(col, doc);
+    else await db.put<any>(col, doc);
+  }
 };
 export function createHarness<D extends DbAdapter = InMemoryDb>(opts?: { now?: number; secret?: string; bankKey?: string; db?: D; ports?: ReturnType<typeof createMockExternalPorts>; extra?: Partial<CloudRequestContext> }) {
   const db = (opts?.db ?? new InMemoryDb()) as D, ports = opts?.ports ?? createMockExternalPorts();
@@ -64,7 +72,7 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
       return {
         doc: (id: string) => ({
           async get() {
-            const doc = await db.get<Record<string, unknown> & { _id: string }>(col, id);
+            const doc = await db.get<any>(col, id);
             if (!doc) {
               if (isTcb && hooks?.throwNotFound) throw Object.assign(new Error("Document not found"), { code: "DOCUMENT_NOT_FOUND" });
               return isTcb ? { data: [] } : {};
@@ -75,14 +83,14 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
           async set(arg: Record<string, unknown>) {
             const doc = isTcb ? arg : (arg as { data: Record<string, unknown> }).data;
             if (isTcb) assert.equal("data" in doc && Object.keys(doc).length === 1, false, "tcb flavor must pass plain doc, not { data }");
-            await db.put(col, { ...structuredClone(doc), _id: id });
+            await db.put<any>(col as WritableCollectionName, { ...structuredClone(doc), _id: id });
             return isTcb ? { updated: 1 } : { stats: { updated: 1 } };
           },
-          async remove() { const removed = (await db.remove(col, id)) ? 1 : 0; return isTcb ? { deleted: removed } : { stats: { removed } }; },
+          async remove() { const removed = (await db.remove(col as WritableCollectionName, id)) ? 1 : 0; return isTcb ? { deleted: removed } : { stats: { removed } }; },
         }),
         async add(arg: Record<string, unknown>) {
           const doc = isTcb ? arg : (arg as { data: Record<string, unknown> }).data, id = String(doc._id ?? `auto_${Date.now()}_${Math.random()}`);
-          if (!(await db.insert(col, { ...structuredClone(doc), _id: id })).inserted) throw new Error(isTcb ? `ERROR: duplicate key value violates unique constraint (23505) id=${id}` : `errCode: -502001 duplicate key _id=${id}`);
+          if (!(await db.insert<any>(col, { ...structuredClone(doc), _id: id })).inserted) throw new Error(isTcb ? `ERROR: duplicate key value violates unique constraint (23505) id=${id}` : `errCode: -502001 duplicate key _id=${id}`);
           return isTcb ? { id } : { _id: id };
         },
         where(query: Record<string, unknown>) {

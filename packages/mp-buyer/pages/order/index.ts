@@ -1,6 +1,6 @@
 import {
   callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev,
-  isWeChatCancelError, normalizePhoneDigits, requestBuyerPayment,
+  isWeChatCancelError, normalizePhoneDigits, readErrorCode, readErrorMessage, requestBuyerPayment,
   type BuyerAddressRaw, type BuyerOrderHistoryItem,
 } from "../../utils/cloud";
 
@@ -67,7 +67,7 @@ Page({
   onUnload() { this._unloaded = true; },
   onShow() {
     this._unloaded = false;
-    const gd = getAppGlobal(), patch: Record<string, any> = {}, nextLocal = Boolean(gd?.localDev?.enabled);
+    const gd = getAppGlobal(), patch: Record<string, unknown> = {}, nextLocal = Boolean(gd?.localDev?.enabled);
     if (nextLocal !== this.data.isLocalDev) patch.isLocalDev = nextLocal;
     if (gd?.pendingCheckoutProductId) {
       const pid = String(gd.pendingCheckoutProductId);
@@ -79,7 +79,7 @@ Page({
     void this.loadOrderHistory();
   },
 
-  _setActive(view: OrderView, extra: Record<string, any> = {}) {
+  _setActive(view: OrderView, extra: Record<string, unknown> = {}) {
     if (!this._unloaded) this.setData({ ...extra, currentOrderId: view.orderId, orderStatus: view.orderStatus, activeOrder: view });
   },
 
@@ -88,8 +88,8 @@ Page({
     this._busy = true;
     this.setData({ submitting: true, inlineError: "" });
     try { return await fn(); }
-    catch (err: any) {
-      if (!this._unloaded && fallbackErr) this.setData(err?.code === "PHONE_REQUIRED" ? { needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" } : { inlineError: err?.message || fallbackErr });
+    catch (err: unknown) {
+      if (!this._unloaded && fallbackErr) this.setData(readErrorCode(err) === "PHONE_REQUIRED" ? { needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" } : { inlineError: readErrorMessage(err, fallbackErr) });
       return undefined;
     } finally { this._busy = false; if (!this._unloaded) this.setData({ submitting: false }); }
   },
@@ -118,13 +118,13 @@ Page({
         orderStatus: o.status || "", packageId, packageStatus, trackingNo, carrierCode, latestRefundStatus: latestRefund?.status,
       }, this._pendingPayByOrder));
       const target = (this.data.currentOrderId ? orders.find((v) => v.orderId === this.data.currentOrderId) : undefined) || orders[0];
-      const patch: Record<string, any> = { orders, needsPhoneAuth: false, loadingOrders: false };
+      const patch: Record<string, unknown> = { orders, needsPhoneAuth: false, loadingOrders: false };
       if (!this.data.receiverAddrId && defaultAddr?._id) Object.assign(patch, { receiverAddrId: defaultAddr._id, addr: defaultAddr });
       if (target) Object.assign(patch, { currentOrderId: target.orderId, orderStatus: target.orderStatus, activeOrder: target });
       if (this.data.pendingRetryOrderId && !this._pendingPayByOrder[this.data.pendingRetryOrderId]) patch.pendingRetryOrderId = "";
       this.setData(patch);
-    } catch (err: any) {
-      if (!this._unloaded && seq === this._reqSeq) this.setData({ loadingOrders: false, ...(err?.code === "PHONE_REQUIRED" ? { needsPhoneAuth: true } : {}) });
+    } catch (err: unknown) {
+      if (!this._unloaded && seq === this._reqSeq) this.setData({ loadingOrders: false, ...(readErrorCode(err) === "PHONE_REQUIRED" ? { needsPhoneAuth: true } : {}) });
     }
   },
 
@@ -133,8 +133,8 @@ Page({
       await ensureBuyerLoggedIn(isBuyerLocalDev() && localPhone ? { phone: localPhone, silent: true } : { silent: true });
       if (!this._unloaded && this.data.needsPhoneAuth) this.setData({ needsPhoneAuth: false, inlineError: "" });
       return true;
-    } catch (err: any) {
-      if (err?.code !== "PHONE_REQUIRED") throw err;
+    } catch (err: unknown) {
+      if (readErrorCode(err) !== "PHONE_REQUIRED") throw err;
       if (!this._unloaded) this.setData({ needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" });
       return false;
     }
@@ -241,12 +241,12 @@ Page({
     if (this.data.receiverAddrId && entry.receiverAddrId && entry.receiverAddrId !== this.data.receiverAddrId) { clear(); return toast("收货地址已更换，请重新提交订单"); }
     await this._runBusy(() => this._invokePay(entry));
   },
-  async _callOrderAction(opts: {
+  async _callOrderAction<T = Record<string, unknown>>(opts: {
     action: string; payload: Record<string, unknown>; orderId: string; fallbackErr: string; awaitReload?: boolean;
-    onSuccess: (res: any) => { patch: Partial<OrderView> & { orderStatus: string }; toast: string; icon: "success" | "none" };
+    onSuccess: (res: T) => { patch: Partial<OrderView> & { orderStatus: string }; toast: string; icon: "success" | "none" };
   }) {
     await this._runBusy(async () => {
-      const { patch, toast: msg, icon } = opts.onSuccess(await callBuyerCloud<any>(opts.action, opts.payload));
+      const { patch, toast: msg, icon } = opts.onSuccess(await callBuyerCloud<T>(opts.action, opts.payload));
       if (opts.orderId === this.data.currentOrderId) this._setActive(makeOrderView({ ...(this.data.activeOrder || {}), orderId: opts.orderId, ...patch }));
       toast(msg, icon);
       if (opts.awaitReload) await this.loadOrderHistory(); else void this.loadOrderHistory();

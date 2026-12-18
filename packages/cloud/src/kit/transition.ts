@@ -3,7 +3,7 @@ import {
   REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type BagStickerDoc, type DispatchOfferDoc,
   type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
-import type { BaseDoc, DbAdapter } from "./db.ts";
+import type { BaseDoc, CollectionDocMap, DbReadWrite } from "./db.ts";
 
 export interface VersionedStatusDoc<S extends string> extends BaseDoc { status: S; version: number; updatedAt?: number }
 export interface StatusCollectionDocMap {
@@ -22,25 +22,28 @@ export type StatusPatchInput<C extends StatusCollectionName> =
   | Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>
   | ((current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>);
 export async function transitionStatus<C extends StatusCollectionName>(
-  db: DbAdapter, col: C, id: string, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
+  db: DbReadWrite, col: C, id: string, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
   from: StatusCollectionDocMap[C]["status"], to: StatusCollectionDocMap[C]["status"], expectedVersion: number,
   patch?: (current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
   if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${from} -> ${to}`, { col, id, from, to });
-  const res = await db.atomicUpdate<StatusCollectionDocMap[C]>(
-    col, id, (cur) => cur.status === from && cur.version === expectedVersion,
-    (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to, version: cur.version + 1, updatedAt: nowUtcMs }),
+  const res = await db.atomicUpdate<never, C>(
+    col, id, (cur) => (cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion,
+    (cur) => {
+      const typed = cur as StatusCollectionDocMap[C];
+      return { ...typed, ...(patch ? patch(typed) : {}), status: to, version: typed.version + 1, updatedAt: nowUtcMs } as CollectionDocMap[C];
+    },
   );
-  return { moved: res.updated, doc: res.doc };
+  return { moved: res.updated, doc: res.doc as StatusCollectionDocMap[C] | null };
 }
 export const transitionDoc = <C extends StatusCollectionName>(
-  db: DbAdapter, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
+  db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
   to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number,
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> =>
   transitionStatus(db, col, doc._id, SPEC_BY_COLLECTION[col] as StateSpec<StatusCollectionDocMap[C]["status"]>, doc.status, to, doc.version, patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch, nowUtcMs);
 export async function mustTransitionDoc<C extends StatusCollectionName>(
-  db: DbAdapter, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
+  db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
   to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number, conflictMsg?: string,
 ): Promise<StatusCollectionDocMap[C]> {
   const tr = await transitionDoc(db, col, doc, to, patch, nowUtcMs);

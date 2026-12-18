@@ -1,16 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type WxCloudDatabase } from "../index.ts";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkWeaver, mkYarn, seedCatalog } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
   return {
     get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
     insert: db.insert.bind(db), put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
-    transaction: <T>(fn: (tx: DbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
-      const faultyTx: DbAdapter = {
-        get: realTx.get.bind(realTx), find: realTx.find.bind(realTx), findWhere: realTx.findWhere.bind(realTx),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
+      const faultyTx: TxDbAdapter = {
+        isTransaction: true,
+        get: realTx.get.bind(realTx),
         put: realTx.put.bind(realTx), atomicUpdate: realTx.atomicUpdate.bind(realTx), remove: realTx.remove.bind(realTx),
         transaction: async (inner) => inner(faultyTx),
         insert: async (col, doc) => { if (col === COLLECTIONS.LEDGER_ENTRIES) throw new Error(errorMessage); return realTx.insert(col, doc); },
@@ -129,6 +130,7 @@ test("Blast-radius proof: WxCloudDbAdapter.transaction runs re-entrant postLedge
 
 test("Interrogate A1/A3/A4/B5: InMemoryDb forbids find/findWhere in tx, isolates uncommitted writes & rollbacks, and 0-payee batch never deadlocks", async () => {
   const db = new InMemoryDb();
+  // @ts-expect-error TxDbAdapter forbids findWhere at compile time; runtime also rejects with FORBIDDEN
   await assert.rejects(() => db.transaction(async (tx) => tx.findWhere(COLLECTIONS.ORDER_PACKAGES, { status: "signed" })), (err: any) => err?.code === ERROR_CODES.FORBIDDEN);
   await accrueSettledPackage(db, { packageId: "pkg_iso_1", weaverId: "usr_iso_1", craftFeeFen: asFen(2000), weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: asFen(2000), nowUtcMs: T0 });
   let sawDirtyRead = false; let resumeTx!: () => void;

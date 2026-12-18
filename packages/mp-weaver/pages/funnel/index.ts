@@ -1,4 +1,4 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, ensureWeaverLoggedIn, fetchWeaverDashboard, getWeaverLocalOpenid, isWeaverLocalDev, normalizePhoneDigits } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, ensureWeaverLoggedIn, fetchWeaverDashboard, getWeaverLocalOpenid, isWeaverLocalDev, normalizePhoneDigits, readErrorCode, readErrorMessage } from "../../utils/cloud";
 import { WEAVER_APP_VERSION_TEXT, shouldShowLoadError } from "../../utils/format";
 import { chooseAndUploadPhoto, createFiveTapTrigger, createWeaverPage, formatAddrLine, formatAddrSummary, nextReqSeq, pickWeChatAddress, runBusy, saveDefaultWeaverAddress, scanCodeWithFallback, validateAddressFields } from "../../utils/pageKit";
 
@@ -47,15 +47,16 @@ createWeaverPage({
     const ds = e?.currentTarget?.dataset, key = String(ds?.k || "");
     if (!key) return;
     const val = ds?.v === "true" ? true : ds?.v === "false" ? false : ds?.v;
-    const patch: Record<string, any> = { [key]: val, inlineError: "" };
+    const patch: Record<string, unknown> = { [key]: val, inlineError: "" };
     if (ds?.k2) patch[String(ds.k2)] = ds.v2 === "false" ? false : ds.v2;
     this.setData(patch);
   },
 
-  async syncStage(opts?: { useCache?: boolean } | any) {
+  async syncStage(opts?: { useCache?: boolean } | WxEvent) {
     const isStale = nextReqSeq(this);
     try {
-      const res = await fetchWeaverDashboard({ useCache: Boolean(opts?.useCache === true), silent: true });
+      const useCache = Boolean(opts && "useCache" in opts && opts.useCache === true);
+      const res = await fetchWeaverDashboard({ useCache, silent: true });
       if (isStale()) return;
       const user = res?.user, funnel = res?.funnel || null, addr = res?.defaultAddress || null, wh = funnel?.sampleWarehouse;
       if (user?._id) this._userId = String(user._id);
@@ -87,15 +88,15 @@ createWeaverPage({
         ...(stage === "pending_contract" && !this._userEdited ? { startedWithoutAddress: !hasAddr, onboardStep: hasAddr ? "contract" : "address" } : {}),
         inlineError: "",
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (isStale()) return;
-      const code = String(err?.code || "");
+      const code = readErrorCode(err);
       if (code === "PHONE_REQUIRED" || code === "UNAUTHORIZED") this.setData({ loggedIn: false });
-      else if (shouldShowLoadError(err)) this.setData({ inlineError: err?.message || "暂时无法获取进度，请稍后重试。" });
+      else if (shouldShowLoadError(err)) this.setData({ inlineError: readErrorMessage(err, "暂时无法获取进度，请稍后重试。") });
     }
   },
 
-  goStep(step: WizardStep, extra: Record<string, any> = {}) {
+  goStep(step: WizardStep, extra: Record<string, unknown> = {}) {
     const idx = STEP_ORDER.indexOf(step);
     this.setData({ ...extra, wizardStep: step, stepNum: idx >= 0 ? idx + 1 : 1, inlineError: "" });
   },
@@ -114,7 +115,7 @@ createWeaverPage({
     }, { fallbackErr });
   },
 
-  onGetPhoneNumber(e: any) {
+  onGetPhoneNumber(e: WxEvent<{ code?: string }>) {
     const code = e?.detail?.code;
     if (!code) return this.setData({ inlineError: "需要验证微信手机号才能继续报名，请重试。" });
     return this._completeEntry(async () => { await callWeaverCloud("auth.login", { phoneCode: code }); return true; }, "登录失败，请稍后重试。");
@@ -135,8 +136,8 @@ createWeaverPage({
     }, "请先完成微信一键登录。");
   },
 
-  onRegionChange(e: any) {
-    const v = e.detail.value || [];
+  onRegionChange(e: WxPickerEvent<string[]>) {
+    const v = e.detail?.value || [];
     this._userEdited = true;
     this.setData({ province: v[0] || "浙江省", city: v[1] || "杭州市", district: v[2] || this.data.district, inlineError: "" });
   },
@@ -144,8 +145,8 @@ createWeaverPage({
     if (!this.data.province || !this.data.city) return this.setData({ inlineError: "请先选择你所在的省和市。" });
     this.goStep("years");
   },
-  onSelectYears(e: any) { this.goStep("daily_time", { crochetYears: String(e.currentTarget?.dataset?.val || "") }); },
-  onSelectDailyTime(e: any) { this.goStep("portfolio", { dailyCapacityMin: Number(e.currentTarget?.dataset?.min || 240) }); },
+  onSelectYears(e: WxDatasetEvent<{ val?: string }>) { this.goStep("daily_time", { crochetYears: String(e.currentTarget?.dataset?.val || "") }); },
+  onSelectDailyTime(e: WxDatasetEvent<{ min?: string | number }>) { this.goStep("portfolio", { dailyCapacityMin: Number(e.currentTarget?.dataset?.min || 240) }); },
 
   async onUploadPortfolio() {
     const ts = Date.now();
@@ -157,7 +158,7 @@ createWeaverPage({
     if (this.data.portfolioPhotoFileIds.length < 3) return this.setData({ inlineError: `还需要再传 ${3 - this.data.portfolioPhotoFileIds.length} 张钩织作品照（共需 3 张）。` });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud("weaver.funnelStep1", {
+      const res = await callWeaverCloud<{ passedQuizAndRegion?: boolean; reason?: string }>("weaver.funnelStep1", {
         province: this.data.province, city: this.data.city, ageConfirmed: true,
         quizCorrectCount: this.data.quizCorrectCount, portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
       });
@@ -168,7 +169,7 @@ createWeaverPage({
     }, { fallbackErr: "提交失败，已保留照片请重试。" });
   },
 
-  async onPickTrialPhoto(e: any) {
+  async onPickTrialPhoto(e: WxDatasetEvent<{ slot?: string }>) {
     const slot = String(e.currentTarget?.dataset?.slot || "front");
     const up = await chooseAndUploadPhoto(this, { makeCloudPath: () => `funnel-trial/${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.jpg` });
     if (up?.fileIds[0]) this.setData(slot === "front" ? { trialFrontPhoto: up.fileIds[0] } : { trialSidePhoto: up.fileIds[0] });
@@ -188,7 +189,7 @@ createWeaverPage({
 
   onUnlockExamSample() {
     return runBusy(this, async () => {
-      const res = await callWeaverCloud("weaver.unlockExamSample", {});
+      const res = await callWeaverCloud<{ stage: string; examSampleCode?: string }>("weaver.unlockExamSample", {});
       if (this._unloaded) return;
       this.setData({ funnelStage: res.stage, examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01" });
       wx?.showToast?.({ title: "试钩图解已打开", icon: "success" });
@@ -248,7 +249,7 @@ createWeaverPage({
     if (!v.ok) return this.setData({ inlineError: "请先选择或填写完整的取件家庭地址" });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud("weaver.scheduleSampleShipment", { mode: "auto_pickup", pickupWindow: this.data.samplePickupWindow, ...this._addrPayload(v) });
+      const res = await callWeaverCloud<{ addressId?: string; senderAddress?: { _id?: string }; trackingNo?: string; pickupCode?: string; funnel?: { sampleTrackingNo?: string; samplePickupCode?: string; sampleShippedAt?: number } }>("weaver.scheduleSampleShipment", { mode: "auto_pickup", pickupWindow: this.data.samplePickupWindow, ...this._addrPayload(v) });
       if (this._unloaded) return;
       this._userEdited = false;
       const addrId = String(res?.addressId || res?.senderAddress?._id || "").trim();
@@ -279,7 +280,7 @@ createWeaverPage({
     if (trackingNo.length < 6) return this.setData({ inlineError: "请填写完整的快递单号（至少 6 位）" });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud("weaver.scheduleSampleShipment", { mode: "self_dropoff", trackingNo });
+      const res = await callWeaverCloud<{ funnel?: { sampleShippedAt?: number } }>("weaver.scheduleSampleShipment", { mode: "self_dropoff", trackingNo });
       if (this._unloaded) return;
       this.setData({ sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, sampleShippedAt: Number(res?.funnel?.sampleShippedAt || Date.now()) });
       wx?.showToast?.({ title: "快递单号已提交", icon: "success" });
@@ -294,7 +295,7 @@ createWeaverPage({
     } else if (this.data.startedWithoutAddress) this.setData({ onboardStep: "address", manualAddrMode: false });
   },
 
-  onFieldInput(e: any) {
+  onFieldInput(e: WxInputEvent<{ field?: string }>) {
     const field = String(e.currentTarget?.dataset?.field || ""), raw = String(e.detail?.value || "");
     if (field === "selfTrackingInput") return this.setData({ selfTrackingInput: raw.trim(), inlineError: "" });
     if (field !== "contactName" && field !== "contactPhone" && field !== "addrDetail") return;
@@ -324,7 +325,7 @@ createWeaverPage({
   onSignContract() {
     return runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud("weaver.signContract", { contractVersion: this.data.contractVersion, dailyCapacityMin: this.data.dailyCapacityMin });
+      const res = await callWeaverCloud<{ funnelStage?: string }>("weaver.signContract", { contractVersion: this.data.contractVersion, dailyCapacityMin: this.data.dailyCapacityMin });
       if (this._unloaded) return;
       this.setData({ funnelStage: res.funnelStage || "approved" });
       wx?.showToast?.({ title: "开通成功，可以接单啦", icon: "success" });

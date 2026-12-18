@@ -38,25 +38,38 @@ export type ReviewerSession = {
   token: string; expiresAt: number;
   reviewer: { _id: string; username: string; displayName: string; todayCount?: number; totalCount?: number; exquisiteCount?: number; passCount?: number; rejectCount?: number };
 };
-type CloudResult<T = any> = { ok: boolean; data?: T; code?: string; message?: string };
-type SubscribeState = { synced: boolean; mainSwitch: boolean; itemSettings: Record<string, string> };
+export type WeaverCloudRuntimeHost = Pick<WeaverGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
+export type WeaverLoginResponse = { user?: { _id?: string; phone?: string } };
+type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
+type SubscribeState = WxSubscribeState;
+
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+export function readErrorMessage(err: unknown, fallback = ""): string {
+  if (typeof err === "string" && err) return err;
+  if (isRecord(err)) {
+    if (typeof err.message === "string" && err.message) return err.message;
+    if (typeof err.errMsg === "string" && err.errMsg) return err.errMsg;
+  }
+  return fallback;
+}
+export const readErrorCode = (err: unknown): string => (isRecord(err) && typeof err.code === "string" ? err.code : "");
 
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const READ_ONLY_ACTIONS = new Set(["weaver.dashboard", "weaver.getHeadPattern", "weaver.getPatternSignedUrl", "weaver.myTickets"]);
 
-export const getGd = (): Record<string, any> | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
+export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});
-export const isWeChatCancelError = (err: unknown): boolean => String((err as any)?.errMsg || (err as any)?.message || "").toLowerCase().includes("cancel");
+export const isWeChatCancelError = (err: unknown): boolean => isRecord(err) && String(err.errMsg || err.message || "").toLowerCase().includes("cancel");
 export const normalizePhoneDigits = (raw: string): string => { const d = String(raw || "").replace(/\D+/g, ""); return (d.length === 13 && d.startsWith("86") ? d.slice(2) : d).slice(0, 11); };
 export const fenToYuanText = (fen: number | undefined | null): string => (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
 export const isWeaverLocalDev = (): boolean => Boolean(getGd()?.localDev?.enabled);
 export const getWeaverLocalOpenid = (): string => String(getGd()?.localDev?.openid || "oid_w_live_01");
-export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<any> =>
-  callWeaverCloud("auth.login", { ...(phone ? { phone } : {}), ...(nickname ? { nickname } : {}) });
+export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<WeaverLoginResponse> =>
+  callWeaverCloud<WeaverLoginResponse>("auth.login", { ...(phone ? { phone } : {}), ...(nickname ? { nickname } : {}) });
 
-export function initWeaverCloudRuntime(gd: Record<string, any>): void {
+export function initWeaverCloudRuntime(gd: WeaverCloudRuntimeHost): void {
   if (!wx?.cloud) return;
   const resourceAppid = String(gd?.cloudResourceAppid || "").trim(), resourceEnv = String(gd?.cloudEnvId || "").trim();
   if (resourceAppid && resourceEnv && typeof wx.cloud.Cloud === "function") {
@@ -68,7 +81,7 @@ export function initWeaverCloudRuntime(gd: Record<string, any>): void {
   void wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
 }
 
-async function getCloudClient(): Promise<any> {
+async function getCloudClient(): Promise<WxCloudInstance> {
   const gd = getGd();
   if (gd && !gd._cloudInitPromise && !gd._cloudInstance && gd.cloudResourceAppid && gd.cloudEnvId && wx?.cloud?.Cloud) initWeaverCloudRuntime(gd);
   const client = (await gd?._cloudInitPromise) || gd?._cloudInstance || wx?.cloud;
@@ -79,13 +92,14 @@ async function getCloudClient(): Promise<any> {
 function postLocalDev<T>(apiUrl: string, data: Record<string, unknown>): Promise<CloudResult<T>> {
   return new Promise((resolve, reject) => wx.request({
     url: apiUrl, method: "POST", header: { "Content-Type": "application/json" }, timeout: 15_000, data,
-    success({ statusCode, data: p }: any) {
-      if (typeof statusCode === "number" && statusCode >= 400) return reject(apiErr(typeof p?.message === "string" ? p.message : `请求失败 (${statusCode})`, typeof p?.code === "string" ? p.code : "HTTP_ERROR"));
-      if (!p || typeof p !== "object") return reject(apiErr("服务端返回数据格式异常，请稍后重试", "INVALID_RESPONSE"));
-      resolve(p as CloudResult<T>);
+    success({ statusCode, data: p }) {
+      const rec = isRecord(p) ? p : null;
+      if (typeof statusCode === "number" && statusCode >= 400) return reject(apiErr(typeof rec?.message === "string" ? rec.message : `请求失败 (${statusCode})`, typeof rec?.code === "string" ? rec.code : "HTTP_ERROR"));
+      if (!rec) return reject(apiErr("服务端返回数据格式异常，请稍后重试", "INVALID_RESPONSE"));
+      resolve(rec as unknown as CloudResult<T>);
     },
-    fail(err: any) {
-      const raw = String(err?.errMsg || "");
+    fail(err) {
+      const raw = readErrorMessage(err);
       reject(apiErr(raw.includes("url not in domain list") ? "手机预览请先点右上角「···」选「打开调试」，重启后即可连上电脑联调服务" : raw || "无法连接本机联调服务，请确认手机和电脑在同一 Wi-Fi 并已运行 npm run dev", "NETWORK_ERROR"));
     },
   }));
@@ -99,7 +113,7 @@ async function dispatchApi<T>(action: string, payload: Record<string, unknown>, 
     body = dev?.enabled && dev.apiUrl
       ? await postLocalDev<T>(dev.apiUrl, { action, app: "mp-weaver", openid: dev.openid || "oid_w_live_01", ...extra, payload })
       : (((await (await getCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-weaver", ...extra, payload } }))?.result || {}) as CloudResult<T>);
-  } catch (err: any) { return fail(err?.message || "网络异常，请稍后重试", err?.code || "NETWORK_ERROR"); }
+  } catch (err: unknown) { return fail(readErrorMessage(err, "网络异常，请稍后重试"), readErrorCode(err) || "NETWORK_ERROR"); }
   if (!body.ok) return fail(body.message || "请求失败，请稍后重试", body.code);
   return body.data as T;
 }
@@ -129,19 +143,19 @@ export async function fetchWeaverDashboard(opts: { useCache?: boolean; maxAgeMs?
   return req;
 }
 
-export async function callWeaverCloud<T = any>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export async function callWeaverCloud<T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
   const data = await dispatchApi<T>(action, payload, opts);
   if (!READ_ONLY_ACTIONS.has(action)) invalidateWeaverDashboardCache();
   return data;
 }
 
 function parseReviewerSession(raw: unknown): ReviewerSession | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, any>, token = typeof r.token === "string" ? r.token.trim() : "", rev = r.reviewer;
-  if (!token || !rev || typeof rev !== "object" || typeof rev._id !== "string" || typeof rev.username !== "string" || typeof rev.displayName !== "string") return null;
+  if (!isRecord(raw)) return null;
+  const token = typeof raw.token === "string" ? raw.token.trim() : "", rev = raw.reviewer;
+  if (!token || !isRecord(rev) || typeof rev._id !== "string" || typeof rev.username !== "string" || typeof rev.displayName !== "string") return null;
   const reviewer: ReviewerSession["reviewer"] = { _id: rev._id, username: rev.username, displayName: rev.displayName };
   for (const k of ["todayCount", "totalCount", "exquisiteCount", "passCount", "rejectCount"] as const) if (typeof rev[k] === "number") reviewer[k] = rev[k];
-  return { token, expiresAt: typeof r.expiresAt === "number" && Number.isFinite(r.expiresAt) ? r.expiresAt : 0, reviewer };
+  return { token, expiresAt: typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : 0, reviewer };
 }
 
 export function getReviewerSession(): ReviewerSession | null {
@@ -164,7 +178,7 @@ export function clearReviewerSession(): void {
   try { wx?.removeStorageSync?.(REVIEWER_SESSION_KEY); } catch {}
 }
 
-export function callReviewerCloud<T = any>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export function callReviewerCloud<T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
   const explicit = typeof payload.reviewerToken === "string" ? payload.reviewerToken.trim() : "";
   const reviewerToken = action !== "reviewer.login" ? explicit || getReviewerSession()?.token || "" : "";
   return dispatchApi<T>(action, reviewerToken ? { ...payload, reviewerToken } : { ...payload }, opts, reviewerToken ? { reviewerToken } : {});
@@ -177,7 +191,7 @@ export function refreshWeaverSubscribeState(): Promise<SubscribeState> {
     try {
       wx.getSetting({
         withSubscriptions: true,
-        success(res: any) {
+        success(res) {
           const sub = res?.subscriptionsSetting ?? {};
           const next: SubscribeState = { synced: true, mainSwitch: sub.mainSwitch !== false, itemSettings: sub.itemSettings && typeof sub.itemSettings === "object" ? { ...sub.itemSettings } : {} };
           if (gd) gd._subscribeState = next;
@@ -215,9 +229,9 @@ export function accumulateWeaverSubscribeQuota(options: { force?: boolean; coold
     try {
       wx.requestSubscribeMessage({
         tmplIds: activeIds,
-        success: (res: Record<string, any>) => finish(Boolean(res && activeIds.some((id) => res[id] === "accept"))),
+        success: (res) => finish(Boolean(res && activeIds.some((id) => res[id] === "accept"))),
         fail: () => finish(false),
-        complete: (res?: Record<string, any>) => {
+        complete: (res) => {
           if (settled) return;
           if (res && typeof res === "object" && activeIds.some((id) => id in res)) finish(activeIds.some((id) => res[id] === "accept"));
           else finish(!(typeof res?.errMsg === "string" && res.errMsg.includes(":fail")));
@@ -255,8 +269,8 @@ export async function uploadWeaverImage(filePath: string, cloudPath: string): Pr
     const origin = dev.devOrigin || String(dev.apiUrl).replace(/\/wxtz-api\/?$/, "");
     let base64 = "";
     try { const fsm = wx.getFileSystemManager?.(); if (fsm && filePath) base64 = String(fsm.readFileSync(filePath, "base64") || ""); } catch {}
-    const res = await postLocalDev<{ fileID?: string }>(`${origin}/__dev/upload`, { fileName: cloudPath.split("/").pop() || "photo.jpg", base64 });
-    const fileID = (res as any)?.fileID || res?.data?.fileID;
+    const res: CloudResult<{ fileID?: string }> & { fileID?: string } = await postLocalDev<{ fileID?: string }>(`${origin}/__dev/upload`, { fileName: cloudPath.split("/").pop() || "photo.jpg", base64 });
+    const fileID = (typeof res.fileID === "string" ? res.fileID : "") || res?.data?.fileID;
     if (!res.ok || !fileID) throw apiErr(res.message || "本地图片上传失败", res.code);
     return String(fileID);
   }

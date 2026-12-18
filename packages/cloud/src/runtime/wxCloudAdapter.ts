@@ -1,6 +1,6 @@
 import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionName, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { shipmentId } from "../kit/ids.ts";
-import { TX_QUERY_FORBIDDEN_MSG, compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition } from "../kit/db.ts";
+import { TX_QUERY_FORBIDDEN_MSG, compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition, type TxDbAdapter } from "../kit/db.ts";
 
 export interface WxCloudCommandExpr { and?(other: WxCloudCommandExpr): WxCloudCommandExpr }
 export interface WxCloudCommand {
@@ -295,11 +295,11 @@ export class WxCloudDbAdapter implements DbAdapter {
       catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
     });
   }
-  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
-    if (this.isTransaction) return fn(this);
+  async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> {
+    if (this.isTransaction) return fn(this as unknown as TxDbAdapter);
     return this.runTransactionWithRetry(async (tx) => {
       const adapter = new WxCloudDbAdapter(tx, true, this.sdkFlavor);
-      const res = await fn(adapter);
+      const res = await fn(adapter as unknown as TxDbAdapter);
       await adapter.verifyTxProductInvariants();
       return res;
     });

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, MINUTE_MS, AppError, ERROR_CODES, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen, buildNormalizedPackageAftersalePatch, classifyGatewayError, formatCstYmd, mulFen, subFen,
+  COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen, buildNormalizedPackageAftersalePatch, classifyGatewayError, formatCstYmd, mulFen, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition, type Fen, type AddressDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type LedgerLine, type NotificationDoc,
   type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
@@ -8,7 +8,7 @@ import {
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
 import { readConfigValue } from "../kit/config.ts";
-import { findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
+import { findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import {
   externalOrderIndexId, ledgerKeyAccrueYarn, ledgerKeyCourierClaim, ledgerKeyLossComp, ledgerKeyPay, ledgerKeyQualityRefund, ledgerKeyReturnAdvance,
@@ -45,7 +45,7 @@ function assertRefundTriggerAllowed(trigger: RefundDoc["trigger"], pkgStatus: Or
   const rule = trigger === "buyer_pre_dispatch" || trigger === "pilot_deposit" ? undefined : REFUND_TRIGGER_RULES[trigger];
   if (!rule || !rule.allowedFrom.includes(pkgStatus)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkgStatus}) 不支持退款类型 (${trigger})`);
 }
-async function loadPackageChecked(db: DbAdapter, packageId: string, opts?: { douyinOnlyMsg?: string; statuses?: readonly OrderPackageDoc["status"][]; statusErr?: (s: string) => string; requireWeaver?: boolean }): Promise<OrderPackageDoc> {
+async function loadPackageChecked(db: DbReadWrite, packageId: string, opts?: { douyinOnlyMsg?: string; statuses?: readonly OrderPackageDoc["status"][]; statusErr?: (s: string) => string; requireWeaver?: boolean }): Promise<OrderPackageDoc> {
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
   if (opts?.douyinOnlyMsg && pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, opts.douyinOnlyMsg.replace("{ch}", pkg.channel));
@@ -69,7 +69,7 @@ async function evaluateProductSellability(db: DbAdapter, prod: ProductDoc, param
   const [rawWeavers, inFlightPkgs, enrollments] = needsCap
     ? await Promise.all([
         db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }, (u) => u._id !== params.buyerUserId),
-        db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] } }),
+        db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
         style!.requiresEnrollment ? db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: style!._id, status: "certified" }) : Promise.resolve([] as StyleEnrollmentDoc[]),
       ])
     : stocks.length > 0
@@ -132,7 +132,7 @@ async function executeWxRefundWithRevert<T>(db: DbAdapter, refDoc: RefundDoc, no
     throw gwErr;
   }
 }
-async function transitionShipmentIfAllowedTx(tx: DbAdapter, pkgId: string, toStatus: ShipmentDoc["status"], now: number, patch?: Partial<ShipmentDoc>): Promise<void> {
+async function transitionShipmentIfAllowedTx(tx: DbReadWrite, pkgId: string, toStatus: ShipmentDoc["status"], now: number, patch?: Partial<ShipmentDoc>): Promise<void> {
   const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId));
   if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, toStatus)) {
     const voidPatch = toStatus === "cancelled" && sh.trackingNo
@@ -141,7 +141,7 @@ async function transitionShipmentIfAllowedTx(tx: DbAdapter, pkgId: string, toSta
     await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, toStatus, { ...voidPatch, ...patch }, now, "运单状态流转并发冲突");
   }
 }
-async function accrueLostPackageForWeaverTx(tx: DbAdapter, pkg: OrderPackageDoc, now: number, shipHint?: ShipmentDoc | null): Promise<void> {
+async function accrueLostPackageForWeaverTx(tx: DbReadWrite, pkg: OrderPackageDoc, now: number, shipHint?: ShipmentDoc | null): Promise<void> {
   if (!pkg.assignedWeaverId) return;
   const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
   const shipDoc = shipHint !== undefined ? shipHint : await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));

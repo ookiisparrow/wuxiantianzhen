@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, ZERO_FEN, addFen, asFen, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince, type AddressDoc,
+  AppError, COLLECTIONS, ERROR_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince, type AddressDoc,
   type DispatchOfferDoc, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type UserDoc,
   type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc
 } from "@wxtz/shared";
@@ -108,12 +108,12 @@ export const routes = {
     const [account, funnel, rawPackages, keptStockPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] = await Promise.all([
       ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
       ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
-      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE } }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: "cancelled_made" }, (p) => Boolean(p.pendingStockQcAt)),
       ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 }),
       ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
       getSkeinUnitFen(ctx.db), getConfigInt(ctx.db, "yarn", "minShipSkeins", 3, 1, 100), resolveDefaultWeaverSendAddress(ctx.db, u),
-      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["signed", "settled_ready", "settled", "lost_compensated"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_INCOME_HISTORY } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 }),
     ]);
     let packages = [...rawPackages, ...keptStockPkgs];
     const makingPkgs = packages.filter((p) => p.status === "making");
@@ -122,7 +122,7 @@ export const routes = {
     const hasUnsealedHead = packages.some((p) => (p.status === "photo_review" || p.status === "awaiting_seal") && !hasActiveAftersaleFreeze(p));
     if ((headMaking && hasActiveAftersaleFreeze(headMaking)) || (!hasUnsealedHead && activeMakingPkgs.length > 0 && !activeMakingPkgs.some((p) => p.queueSeq === 1))) {
       await compactWeaverQueue(ctx.db, u._id, now);
-      const refreshed = await ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } });
+      const refreshed = await ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE } });
       packages = [...refreshed, ...keptStockPkgs];
     }
     packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));

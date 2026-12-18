@@ -1,4 +1,4 @@
-import { fenToYuanText, type WeaverPackageRaw } from "./cloud";
+import { fenToYuanText, readErrorCode, type WeaverPackageRaw } from "./cloud";
 
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
@@ -69,7 +69,7 @@ export function safeDecodeQueryParam(raw: unknown): string {
 }
 
 export function shouldShowLoadError(err: unknown): boolean {
-  const code = String((err as any)?.code || "");
+  const code = readErrorCode(err);
   return code !== "UNAUTHORIZED" && code !== "FORBIDDEN" && code !== "PHONE_REQUIRED";
 }
 

@@ -3,7 +3,7 @@ import {
   isCorruptedExcelOrderId, type DouyinLogisticsCsvRow, type OrderPackageDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { runBounded } from "../../kit/concurrency.ts";
-import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
 import { accrueYarnOnShippedTx } from "../../kit/ledger.ts";
 import {
@@ -55,7 +55,7 @@ function computeShipmentPatch(
 }
 
 async function upsertOrAdvanceShipmentTx(
-  tx: DbAdapter, ship: ShipmentDoc | null, meta: ShipmentMetaInput,
+  tx: DbReadWrite, ship: ShipmentDoc | null, meta: ShipmentMetaInput,
   opts: { targetStatus?: "pickup_scheduled" | "in_transit" | "signed"; createIfMissing?: boolean; onlyFromStatus?: ShipmentDoc["status"]; patchIfAtTarget?: boolean; overwriteTracking?: boolean; pickedUpAt?: number; preservePickedUpAt?: boolean },
 ): Promise<{ ship: ShipmentDoc | null; moved: boolean }> {
   const { commonPatch, changed } = computeShipmentPatch(ship, meta, Boolean(opts.overwriteTracking), opts.targetStatus);

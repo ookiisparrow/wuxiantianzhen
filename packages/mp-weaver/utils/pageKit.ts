@@ -1,14 +1,14 @@
 import {
-  callWeaverCloud, chooseWeChatAddressNormalized, isWeChatCancelError, normalizePhoneDigits, uploadWeaverImage,
+  callWeaverCloud, chooseWeChatAddressNormalized, isWeChatCancelError, normalizePhoneDigits, readErrorMessage, uploadWeaverImage,
   type NormalizedWeChatAddress, type WeaverAddressDoc,
 } from "./cloud";
 import { REVIEWER_ENTRY_REQUIRED_TAPS, REVIEWER_ENTRY_TAP_WINDOW_MS } from "./format";
 
 export type TimerHandle = ReturnType<typeof setTimeout> | null;
-export interface WeaverPageCtx {
+export interface WeaverPageCtx<D extends Record<string, unknown> = Record<string, unknown>> {
   _busy?: boolean; _unloaded?: boolean; _reqSeq?: number; _inNativePicker?: boolean; _suppressNextOnShow?: boolean;
   _tapCount?: number; _lastTapAt?: number; _hintTimer?: TimerHandle; _navTimer?: TimerHandle;
-  data: Record<string, any>; setData(patch: Record<string, any>): void;
+  data: D; setData(patch: Record<string, unknown>, cb?: () => void): void;
 }
 
 export const formatAddrLine = (a?: WeaverAddressDoc | null): string =>
@@ -21,9 +21,12 @@ export function formatAddrSummary(addr: WeaverAddressDoc) {
   return { addrFullText: full, addrSummaryLine: full ? `${contact} · ${full.length > 20 ? `${full.slice(0, 20)}…` : full}` : "请补充收货地址和联系电话" };
 }
 
+const hasUnref = (v: unknown): v is { unref: () => void } =>
+  typeof v === "object" && v !== null && "unref" in v && typeof (v as { unref?: unknown }).unref === "function";
+
 export function startTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
   const t = setTimeout(fn, ms);
-  if (typeof (t as any)?.unref === "function") (t as any).unref();
+  if (hasUnref(t)) t.unref();
   return t;
 }
 export const clearTimer = (t?: TimerHandle): null => { if (t) clearTimeout(t); return null; };
@@ -37,26 +40,32 @@ export function nextReqSeq(page: WeaverPageCtx): () => boolean {
   return () => Boolean(page._unloaded) || seq !== page._reqSeq;
 }
 
-export function createWeaverPage<T extends Record<string, any>>(
-  def: T & ThisType<T & WeaverPageCtx>,
+export function createWeaverPage<
+  D extends Record<string, unknown>,
+  T extends Record<string, unknown>,
+>(
+  def: T & { data: D } & ThisType<T & WeaverPageCtx<D>>,
   opts?: { suppressPickerOnShow?: boolean },
 ): void {
-  const origLoad = def.onLoad, origShow = def.onShow, origHide = def.onHide, origUnload = def.onUnload;
-  Page({
+  const origLoad = typeof def.onLoad === "function" ? (def.onLoad as (this: WeaverPageCtx<D>, q: Record<string, string>) => unknown) : undefined;
+  const origShow = typeof def.onShow === "function" ? (def.onShow as (this: WeaverPageCtx<D>) => unknown) : undefined;
+  const origHide = typeof def.onHide === "function" ? (def.onHide as (this: WeaverPageCtx<D>) => unknown) : undefined;
+  const origUnload = typeof def.onUnload === "function" ? (def.onUnload as (this: WeaverPageCtx<D>) => unknown) : undefined;
+  Page<D, Record<string, unknown>>({
     _busy: false, _unloaded: false, _reqSeq: 0, _inNativePicker: false, _suppressNextOnShow: false,
     onNoop() {},
     ...def,
-    onLoad(this: any, q: any) { this._unloaded = false; return origLoad?.call(this, q); },
-    onShow(this: any) {
+    onLoad(this: WeaverPageCtx<D>, q: Record<string, string>) { this._unloaded = false; return origLoad?.call(this, q); },
+    onShow(this: WeaverPageCtx<D>) {
       this._unloaded = false;
       if (opts?.suppressPickerOnShow && this._suppressNextOnShow) { this._suppressNextOnShow = false; return; }
       return origShow?.call(this);
     },
-    onHide(this: any) {
+    onHide(this: WeaverPageCtx<D>) {
       if (opts?.suppressPickerOnShow && this._inNativePicker) this._suppressNextOnShow = true;
       return origHide?.call(this);
     },
-    onUnload(this: any) {
+    onUnload(this: WeaverPageCtx<D>) {
       this._unloaded = true;
       clearDelayedNav(this);
       return origUnload?.call(this);
@@ -67,17 +76,17 @@ export function createWeaverPage<T extends Record<string, any>>(
 export async function runBusy<T>(
   page: WeaverPageCtx,
   fn: () => Promise<T>,
-  opts: { errKey?: string; fallbackErr?: string; startPatch?: Record<string, any>; clearError?: boolean; ignoreCancel?: boolean; skipReset?: () => boolean; onError?: (err: any) => void } = {},
+  opts: { errKey?: string; fallbackErr?: string; startPatch?: Record<string, unknown>; clearError?: boolean; ignoreCancel?: boolean; skipReset?: () => boolean; onError?: (err: unknown) => void } = {},
 ): Promise<T | undefined> {
   if (page._busy) return undefined;
   const errKey = opts.errKey ?? "inlineError";
   page._busy = true;
   page.setData({ submitting: true, ...(opts.clearError === false ? {} : { [errKey]: "" }), ...opts.startPatch });
   try { return await fn(); }
-  catch (err: any) {
+  catch (err: unknown) {
     if (!page._unloaded && !(opts.ignoreCancel && isWeChatCancelError(err))) {
       if (opts.onError) opts.onError(err);
-      else if (opts.fallbackErr) page.setData({ [errKey]: err?.message || opts.fallbackErr });
+      else if (opts.fallbackErr) page.setData({ [errKey]: readErrorMessage(err, opts.fallbackErr) });
     }
     return undefined;
   } finally {
@@ -93,8 +102,8 @@ export function scanCodeWithFallback(page: WeaverPageCtx, opts: { onResult: (cod
   page._inNativePicker = true;
   wx.scanCode({
     onlyFromCamera: true,
-    success: (res: any) => { if (!page._unloaded) opts.onResult(String(res?.result || "").trim()); },
-    fail: (err: any) => { if (!page._unloaded && !isWeChatCancelError(err)) opts.onFail?.(); },
+    success: (res) => { if (!page._unloaded) opts.onResult(String(res?.result || "").trim()); },
+    fail: (err) => { if (!page._unloaded && !isWeChatCancelError(err)) opts.onFail?.(); },
     complete: () => { page._inNativePicker = false; },
   });
 }
@@ -103,7 +112,7 @@ const hashFile = (filePath: string): Promise<string> => new Promise((resolve) =>
   try {
     const fsm = wx?.getFileSystemManager?.();
     if (!fsm?.getFileInfo || !filePath) return resolve("");
-    fsm.getFileInfo({ filePath, digestAlgorithm: "md5", success: (r: any) => resolve(String(r?.digest || "").trim()), fail: () => resolve("") });
+    fsm.getFileInfo({ filePath, digestAlgorithm: "md5", success: (r) => resolve(String(r?.digest || "").trim()), fail: () => resolve("") });
   } catch { resolve(""); }
 });
 
@@ -124,8 +133,8 @@ export async function chooseAndUploadPhoto(
     const fileIds = await Promise.all(files.map((f, i) => uploadWeaverImage(f.tempFilePath, opts.makeCloudPath(i))));
     const hashes = opts.withHash ? await Promise.all(files.map((f) => hashFile(f.tempFilePath))) : [];
     return page._unloaded ? null : { fileIds, hashes };
-  } catch (err: any) {
-    if (!page._unloaded && !isWeChatCancelError(err)) page.setData({ inlineError: err?.message || "上传照片失败，请重试。" });
+  } catch (err: unknown) {
+    if (!page._unloaded && !isWeChatCancelError(err)) page.setData({ inlineError: readErrorMessage(err, "上传照片失败，请重试。") });
     return null;
   } finally {
     page._inNativePicker = page._busy = false;
@@ -148,7 +157,7 @@ export async function pickWeChatAddress(
   if (Object.keys(clear).length) page.setData(clear);
   page._inNativePicker = true;
   try { const chosen = await chooseWeChatAddressNormalized(opts.fallbackRegion); return page._unloaded ? null : chosen; }
-  catch (err: any) {
+  catch (err: unknown) {
     if (!page._unloaded && !isWeChatCancelError(err)) page.setData({ inlineError: opts.failMsg || "未能读取微信地址，请检查微信授权或改用手动填写。" });
     return null;
   } finally { page._inNativePicker = false; }

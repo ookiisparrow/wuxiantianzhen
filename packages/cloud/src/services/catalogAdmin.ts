@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
+  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
   canTransition, composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
   validateCrochetPattern, validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
   type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type PatternValidationWarning,
@@ -628,7 +628,7 @@ export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: {
   const [user, inFlight, cancelledPkgs] = await Promise.all([
     db.get<UserDoc>(COLLECTIONS.USERS, userId),
     findLock1InFlightDouyinPackages(db, userId),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: ["cancelled_full", "cancelled_made"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.CANCELLED } }),
   ]);
   const inFlightByStatus: Record<string, number> = {}, shopSet = new Set<string>();
   for (const p of inFlight) { inFlightByStatus[p.status] = (inFlightByStatus[p.status] ?? 0) + 1; shopSet.add(normalizeDoudianShopId(p.doudianShopId)); }

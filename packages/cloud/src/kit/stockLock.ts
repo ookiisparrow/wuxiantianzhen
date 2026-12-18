@@ -1,5 +1,5 @@
 import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbReadWrite } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
 export const STOCK_RESERVE_TTL_MS = 15 * MINUTE_MS;
@@ -74,7 +74,7 @@ function applyReclaimAndReserve(cur: WeaverStockDoc, expired: (r: Reservation) =
     version: cur.version + 1, updatedAt: now,
   };
 }
-export async function registerCancelledPackageToWeaverStock(db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number): Promise<void> {
+export async function registerCancelledPackageToWeaverStock(db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number): Promise<void> {
   if (!pkg.assignedWeaverId) return;
   const qtyBySku = new Map<string, number>();
   for (const item of pkg.itemsSnapshot) {
@@ -108,7 +108,7 @@ export async function registerCancelledPackageToWeaverStock(db: DbAdapter, pkg: 
   }
 }
 export async function reverseCancelledPackageWeaverStock(
-  db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number,
+  db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number,
 ): Promise<{ reversedQty: number; shortageQty: number }> {
   if (!pkg.assignedWeaverId) return { reversedQty: 0, shortageQty: 0 };
   const qtyBySku = new Map<string, number>();
@@ -162,7 +162,7 @@ export async function reverseCancelledPackageWeaverStock(
   }
   return { reversedQty, shortageQty };
 }
-export async function restoreClawedBackWeaverStockTx(db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number): Promise<number> {
+export async function restoreClawedBackWeaverStockTx(db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number): Promise<number> {
   if (!pkg.assignedWeaverId) return 0;
   const qtyBySku = new Map<string, number>();
   for (const item of pkg.itemsSnapshot) {
@@ -216,14 +216,14 @@ export async function restoreClawedBackWeaverStockTx(db: DbAdapter, pkg: OrderPa
   return restoredTotal;
 }
 export async function restockFilteredItemsTx(
-  db: DbAdapter, pkg: OrderPackageDoc, pred: (item: OrderPackageDoc["itemsSnapshot"][number]) => boolean, nowUtcMs: number,
+  db: DbReadWrite, pkg: OrderPackageDoc, pred: (item: OrderPackageDoc["itemsSnapshot"][number]) => boolean, nowUtcMs: number,
 ): Promise<boolean> {
   const items = pkg.itemsSnapshot.filter(pred);
   if (items.length === 0) return false;
   await registerCancelledPackageToWeaverStock(db, { ...pkg, itemsSnapshot: items }, nowUtcMs);
   return true;
 }
-export async function reserveReadyStock(db: DbAdapter, params: { weaverId: string; skuCode: string; orderId: string; qty: number; nowUtcMs?: number }): Promise<{ reserved: boolean; doc: WeaverStockDoc | null }> {
+export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: string; skuCode: string; orderId: string; qty: number; nowUtcMs?: number }): Promise<{ reserved: boolean; doc: WeaverStockDoc | null }> {
   if (!Number.isInteger(params.qty) || params.qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid reserve qty: ${params.qty}`);
   const now = params.nowUtcMs ?? Date.now(), expired = isExpiredUnpaidAt(now);
   const res = await db.atomicUpdate<WeaverStockDoc>(
@@ -241,9 +241,14 @@ export const findStockDocIdForOrderReservation = async (db: DbAdapter, orderId: 
   (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId)))[0]?._id;
 export interface CommitPaidStockReservationStrictResult { status: "committed" | "reclaimed" | "exhausted"; stockDocId?: string; weaverId?: string }
 export async function commitPaidStockReservationStrict(
-  db: DbAdapter, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number },
+  db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number },
 ): Promise<CommitPaidStockReservationStrictResult> {
-  const now = params.nowUtcMs ?? Date.now(), targetId = params.stockDocId ?? (await findStockDocIdForOrderReservation(db, params.orderId));
+  let targetId = params.stockDocId;
+  if (!targetId) {
+    if (!("findWhere" in db)) throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+    targetId = await findStockDocIdForOrderReservation(db as DbAdapter, params.orderId);
+  }
+  const now = params.nowUtcMs ?? Date.now();
   if (!targetId) return { status: "exhausted" };
   const fallbackQty = params.qty !== undefined && Number.isInteger(params.qty) && params.qty > 0 ? params.qty : undefined;
   const expired = isExpiredUnpaidAt(now, params.orderId);
@@ -268,11 +273,11 @@ export async function commitPaidStockReservationStrict(
   );
   return !res.updated || !res.doc ? { status: "exhausted", stockDocId: targetId } : { status: outcome, stockDocId: targetId, weaverId: res.doc.weaverId };
 }
-export async function commitPaidStockReservation(db: DbAdapter, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number }): Promise<string | undefined> {
+export async function commitPaidStockReservation(db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number }): Promise<string | undefined> {
   const s = await commitPaidStockReservationStrict(db, params);
   return s.status === "committed" || s.status === "reclaimed" ? s.weaverId : undefined;
 }
-export async function releaseReservationsByDocIdsTx(db: DbAdapter, docIds: readonly string[], matches: (r: Reservation) => boolean, nowUtcMs: number): Promise<{ releasedUnits: number; touchedDocs: number }> {
+export async function releaseReservationsByDocIdsTx(db: DbReadWrite, docIds: readonly string[], matches: (r: Reservation) => boolean, nowUtcMs: number): Promise<{ releasedUnits: number; touchedDocs: number }> {
   let releasedUnits = 0, touchedDocs = 0;
   for (const id of docIds) {
     let freed = 0;
@@ -305,7 +310,7 @@ export async function releaseStockReservationForOrderOrPackage(db: DbAdapter, pa
 }
 export const releaseExpiredReservations = (db: DbAdapter, nowUtcMs: number = Date.now()) => releaseReservationsMatching(db, isExpiredUnpaidAt(nowUtcMs), nowUtcMs);
 export async function consumeReadyStockForAcceptedOffer(
-  db: DbAdapter, params: { weaverId: string; skuCode: string; qty: number; orderIds: readonly string[]; packageId: string; nowUtcMs?: number },
+  db: DbReadWrite, params: { weaverId: string; skuCode: string; qty: number; orderIds: readonly string[]; packageId: string; nowUtcMs?: number },
 ): Promise<{ consumed: boolean }> {
   if (!Number.isInteger(params.qty) || params.qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid consume qty: ${params.qty}`);
   const now = params.nowUtcMs ?? Date.now(), orderSet = new Set(params.orderIds);

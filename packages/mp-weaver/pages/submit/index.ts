@@ -1,13 +1,15 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, isWeaverLocalDev } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, isWeaverLocalDev, readErrorCode, readErrorMessage } from "../../utils/cloud";
 import { computeLocalDouyinPickupEtaText, formatPackageForV10, safeDecodeQueryParam, shortBagTail, shouldShowLoadError } from "../../utils/format";
 import { chooseAndUploadPhoto, createWeaverPage, formatAddrLine, nextReqSeq, runBusy, scanCodeWithFallback } from "../../utils/pageKit";
 
 type SubmitStep = "front" | "side" | "photo_wait" | "seal" | "pickup" | "self_ship" | "douyin_wait" | "done";
 type PhotoSlotKey = "frontOnScaleCard" | "sidePlumpness" | "sealedPhotoFileId";
+type ToggleFlag = "usePaperFallback" | "showManualBag" | "showManualDouyinTrack" | "manualTrackingOpen";
 
 const ALLOWED_SLOTS = new Set<PhotoSlotKey>(["frontOnScaleCard", "sidePlumpness", "sealedPhotoFileId"]);
 const INPUT_FIELDS = new Set(["bagStickerCode", "douyinScanInput", "selfDropoffTrackingNo"]);
-const TOGGLE_FLAGS = new Set(["usePaperFallback", "showManualBag", "showManualDouyinTrack", "manualTrackingOpen"]);
+const TOGGLE_FLAGS = new Set<ToggleFlag>(["usePaperFallback", "showManualBag", "showManualDouyinTrack", "manualTrackingOpen"]);
+const isToggleFlag = (flag: string): flag is ToggleFlag => TOGGLE_FLAGS.has(flag as ToggleFlag);
 const STEP_TITLES: Record<SubmitStep, string> = {
   front: "交成品照", side: "交成品照", photo_wait: "看照片结果", seal: "装袋并扫码",
   pickup: "预约上门取件", self_ship: "自己去寄", douyin_wait: "核对快递面单", done: "已安排寄出",
@@ -104,7 +106,7 @@ createWeaverPage({
   },
 
   syncTitle(step: SubmitStep) { wx?.setNavigationBarTitle?.({ title: STEP_TITLES[step] || "交成品照" }); },
-  setStep(step: SubmitStep, extraPatch: Record<string, any> = {}) { this.setData({ ...extraPatch, step, inlineError: "" }); this.syncTitle(step); },
+  setStep(step: SubmitStep, extraPatch: Record<string, unknown> = {}) { this.setData({ ...extraPatch, step, inlineError: "" }); this.syncTitle(step); },
 
   async hydrateContext(opts: { useCache?: boolean } = {}) {
     const isStale = nextReqSeq(this);
@@ -127,7 +129,7 @@ createWeaverPage({
         : aftersaleFrozen ? "买家已申请售后处理，暂不可继续操作寄出" : "";
       const resolvedTracking = curPkg ? (fmt?.boundTrackingNo || "") : String(this.data.boundTrackingNo || "").trim();
       const pickupCode = curPkg ? String(curPkg.shipmentPreview?.pickupCode || "").trim() : this.data.pickupCode;
-      const patch: Record<string, any> = {
+      const patch: Record<string, unknown> = {
         channel, shippingMode: user?.shippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup", weaverShortCode,
         packageTitle: fmt?.title || this.data.packageTitle, bagShortDisplay: shortBagTail(bagCode),
         pickupAddrText: formatAddrLine(data.defaultAddress) || this.data.pickupAddrText,
@@ -170,14 +172,14 @@ createWeaverPage({
         if (curPkg?.status === "photo_review") return this.setStep("photo_wait", { ...patch, photoState: "waiting" as const });
       }
       this.setData(patch);
-    } catch (err: any) {
-      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: err?.message || "暂时无法同步订单状态，请稍后重试。" });
+    } catch (err: unknown) {
+      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: readErrorMessage(err, "暂时无法同步订单状态，请稍后重试。") });
     }
   },
 
   onToggleFlag(e: WxEvent) {
     const flag = String(e?.currentTarget?.dataset?.flag || "");
-    if (TOGGLE_FLAGS.has(flag)) this.setData({ [flag]: e?.currentTarget?.dataset?.val === "true" ? true : !(this.data as any)[flag], inlineError: "" });
+    if (isToggleFlag(flag)) this.setData({ [flag]: e?.currentTarget?.dataset?.val === "true" ? true : !this.data[flag], inlineError: "" });
   },
   onFieldInput(e: WxEvent<{ value?: string }>) {
     const field = String(e?.currentTarget?.dataset?.field || "");
@@ -285,9 +287,9 @@ createWeaverPage({
           douyinScanInput: resolved, labelVerified: true, showManualDouyinTrack: false, inlineError: "",
         });
         wx?.showToast?.({ title: "面单核对一致", icon: "success" });
-      } catch (err: any) {
-        const msg = String(err?.message || "");
-        const code = String(err?.code || "");
+      } catch (err: unknown) {
+        const msg = readErrorMessage(err);
+        const code = readErrorCode(err);
         if (code === "INVALID_STATE_TRANSITION" || /售后|退单|冻结|撤回/.test(msg)) {
           const notice = msg || "这笔订单已触发售后冻结，请勿贴单寄出，等待客服通知。";
           this.setData({ inlineError: notice, aftersaleFrozen: true, aftersaleNoticeText: notice });

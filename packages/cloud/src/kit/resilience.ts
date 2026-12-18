@@ -6,7 +6,7 @@ import {
 } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
-import type { DbAdapter } from "./db.ts";
+import type { DbAdapter, DbReadWrite } from "./db.ts";
 
 export type CircuitState = "closed" | "open" | "half_open";
 export interface CircuitBreakerOptions { name: string; failureThreshold?: number; cooldownMs?: number; now?: () => number; shouldCountFailure?: (err: unknown) => boolean }
@@ -91,12 +91,12 @@ function sanitizeIdPart(raw: string): string {
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
   return clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
 }
-export async function recordDeadLetter(db: DbAdapter, p: {
+export async function recordDeadLetter(db: DbReadWrite, p: {
   id?: string; service: string; operation: string; targetId?: string; errorMessage: string; payload?: Record<string, unknown>; nowUtcMs?: number;
 }): Promise<{ id: string; retryCount: number; created: boolean }> {
   const now = p.nowUtcMs ?? Date.now();
   const id = p.id?.trim() || (p.targetId ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}` : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`);
-  const writeEntry = async (store: DbAdapter) => {
+  const writeEntry = async (store: DbReadWrite) => {
     const existing = await store.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
     const basePayload = { service: p.service, operation: p.operation, ...(p.targetId ? { targetId: p.targetId } : {}), errorMessage: p.errorMessage.slice(0, 500), ...(p.payload ? { meta: p.payload } : {}) };
     if (existing && existing.scene === DLQ_SCENE) {

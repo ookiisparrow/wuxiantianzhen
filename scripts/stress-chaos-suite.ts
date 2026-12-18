@@ -441,7 +441,7 @@ async function scenarioS9() {
 async function scenarioS10() {
   const { db, seedCatalog, callAdmin, callCron } = createHarness();
   await seedCatalog();
-  await db.insert(COLLECTIONS.LEDGER_ACCOUNTS, { _id: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, name: "对公银行户", category: "asset", balanceFen: asFen(5_000_000), updatedAt: T0 });
+  await db.insert(COLLECTIONS.LEDGER_ACCOUNTS, { _id: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, name: "对公银行户", category: "asset", normalSide: "debit" });
   const weaverIds = Array.from({ length: 10 }, (_, i) => `usr_w_s10_${i + 1}`);
   for (let i = 0; i < weaverIds.length; i++) await db.insert(COLLECTIONS.USERS, makeWeaverDoc(weaverIds[i]!, 3001 + i, { dailyCapacityMin: 480 }));
 

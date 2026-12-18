@@ -30,11 +30,11 @@ const TEST_SECRET = "rootcause-a3-test-secret-0123456789";
 function withThrowingFindWhere(db: InMemoryDb, shouldThrow: (col: string) => string | null): InMemoryDb {
   const wrapped = Object.create(db) as InMemoryDb;
   const origFindWhere = db.findWhere.bind(db);
-  wrapped.findWhere = (async (col, filter, refine, opts) => {
+  wrapped.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
     const errMsg = shouldThrow(col);
     if (errMsg) throw new Error(errMsg);
     return origFindWhere(col, filter, refine, opts);
-  }) as DbAdapter["findWhere"];
+  }) as unknown as InMemoryDb["findWhere"];
   return wrapped;
 }
 

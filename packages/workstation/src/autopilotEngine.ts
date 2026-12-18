@@ -46,8 +46,8 @@ import {
   isUrgentGroupEligibleNow,
   resolveSafeStockCloudSettings,
   shouldMarkReconcileDayDone,
-  shouldRunAutoReshipAt,
 } from "./engine/scheduleBoundary.ts";
+import { AUTO_CANCEL_COOLDOWN_MS, collectExpiredCooldownKeys, decideAutoCancelItemAction, decideAutoCancelPostConfirmCooldown, decideAutoReshipEligibility } from "./kernel/dispatchReship.kernel.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type DoudianEgoCdpDriver, type ReadonlyAuditSummary, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import {
   assertLiveDoudianWriteAllowed,
@@ -1116,7 +1116,7 @@ export class WorkstationAutopilotEngine {
   }
 
   private pruneCancelPickupCooldowns(nowMs = this.nowFn()): void {
-    for (const [pkgId, until] of this.cancelPickupCooldownUntil) if (until <= nowMs) this.cancelPickupCooldownUntil.delete(pkgId);
+    for (const pkgId of collectExpiredCooldownKeys(this.cancelPickupCooldownUntil, nowMs)) this.cancelPickupCooldownUntil.delete(pkgId);
   }
 
   private saveDeltaProbe(snap: DoudianDeltaProbeSnapshot): void {
@@ -2631,10 +2631,9 @@ export class WorkstationAutopilotEngine {
   }
 
   private async runAutoReshipIfEligible(effectiveMode: WorkstationAutopilotMode = this.config.autopilotMode, lockToken?: BrowserLockToken): Promise<AutoReshipTasksResult | null> {
-    if (effectiveMode === "full_auto" && this.config.channelDriver === "doudian_openapi") { this.pushException({ kind: "system_error", severity: "warn", title: "企业 OpenAPI 通道处于实验态，全自动换发已按 Fail-Closed 保护", detail: "doudian_openapi 通道尚未完成企业真凭证联调（实验态），无人值守自动换发已拦截，请切回 ego_cdp 或改用确认档位。", sourcePhase: "auto_reship" }); return null; }
-    if (effectiveMode !== "full_auto" || this.config.channelDriver !== "ego_cdp") return null;
-    if (this.riskPaused || this.isAborting() || this.manualStopped) return null;
-    if (!shouldRunAutoReshipAt(this.nowFn())) return null;
+    const elig = decideAutoReshipEligibility({ effectiveMode, channelDriver: this.config.channelDriver, riskPaused: Boolean(this.riskPaused), aborting: this.isAborting(), manualStopped: this.manualStopped, nowUtcMs: this.nowFn() });
+    if (elig.kind === "block_experimental_openapi") { this.pushException({ kind: "system_error", severity: "warn", title: elig.title, detail: elig.detail, sourcePhase: "auto_reship" }); return null; }
+    if (elig.kind !== "eligible") return null;
     const driver = this.opts.egoDriver as EgoDriverWithR3Extensions;
     if (typeof driver?.executeAutoReshipTasks !== "function") return null;
     try {
@@ -2758,20 +2757,19 @@ export class WorkstationAutopilotEngine {
       let skippedCooldown = 0;
       let anyRemainingOrFailed = false;
       const cancelledTrackingNos = new Map<string, string>();
-      const cleanList = (arr?: readonly string[]) =>
-        [...new Set((arr ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
       for (const item of list) {
-        if (this.abortRequested || this.riskPaused) { anyRemainingOrFailed = true; break; }
-        if ((this.cancelPickupCooldownUntil.get(item.packageId) ?? 0) > nowMs) { skippedCooldown++; anyRemainingOrFailed = true; continue; }
-        const confirmedOids = cleanList(item.confirmedRefundOrderIds);
-        const aftersaleOids = cleanList(item.aftersaleOrderIds);
-        const primaryOid = String(item.primaryOrderId ?? "").trim();
-        const rawTargetOids = confirmedOids.length > 0 ? confirmedOids : aftersaleOids.length > 0 ? aftersaleOids : primaryOid ? [primaryOid] : cleanList(item.externalOrderIds);
-        const targetOids = [...new Set(rawTargetOids.map((rawId) => String(item.parentOrderIdByExtId?.[rawId] ?? "").trim() || rawId))];
-        if (targetOids.length === 0) continue;
+        const cleanTrackingNo = String(item.trackingNo ?? "").trim();
+        const itemAction = decideAutoCancelItemAction({
+          cooldownUntilMs: this.cancelPickupCooldownUntil.get(item.packageId), nowUtcMs: nowMs, abortRequested: this.abortRequested, riskPaused: Boolean(this.riskPaused),
+          trackingNo: cleanTrackingNo, alreadyCancelledTrackingNos: cancelledTrackingNos, confirmedRefundOrderIds: item.confirmedRefundOrderIds,
+          aftersaleOrderIds: item.aftersaleOrderIds, primaryOrderId: item.primaryOrderId, externalOrderIds: item.externalOrderIds, parentOrderIdByExtId: item.parentOrderIdByExtId,
+        });
+        if (itemAction.kind === "halt_loop") { anyRemainingOrFailed = true; break; }
+        if (itemAction.kind === "skip_cooldown") { skippedCooldown++; anyRemainingOrFailed = true; continue; }
+        if (itemAction.kind === "skip_empty_targets") continue;
+        const targetOids = itemAction.targetOrderIds;
         const displayOid = targetOids[0]!;
         const weaverNo = String(item.weaverNo ?? "").trim();
-        const cleanTrackingNo = String(item.trackingNo ?? "").trim();
         try {
           this.assertEngineWriteAllowed("cancel_pickup", {
             sourceCloudEndpointUrl: srcEndpoint,
@@ -2789,8 +2787,8 @@ export class WorkstationAutopilotEngine {
           let pkgOutcome: "cancelled" | "already_picked_up" | "cancel_failed" = "cancelled";
           const details: string[] = [];
           let hitRisk = false;
-          if (cleanTrackingNo && cancelledTrackingNos.has(cleanTrackingNo)) {
-            details.push(`同运单 ${cleanTrackingNo} 已随同批退单取消（${cancelledTrackingNos.get(cleanTrackingNo) || "cancelled"}）`);
+          if (itemAction.kind === "reuse_cancelled_tracking") {
+            details.push(`同运单 ${itemAction.trackingNo} 已随同批退单取消（${itemAction.previousDetail}）`);
           } else {
             const egoDriverExt = this.opts.egoDriver as EgoDriverWithR3Extensions;
             for (const oid of targetOids) {
@@ -2838,12 +2836,12 @@ export class WorkstationAutopilotEngine {
           }
           const combinedDetail = details.join("；");
           await this.cloud!.invoke("admin.confirmDouyinPickupCancelled", { packageId: item.packageId, outcome: pkgOutcome, reason: combinedDetail });
-          if (pkgOutcome === "cancelled" || pkgOutcome === "already_picked_up") this.cancelPickupCooldownUntil.delete(item.packageId);
+          const cooldownDecision = decideAutoCancelPostConfirmCooldown({ outcome: pkgOutcome, nowUtcMs: this.nowFn() });
+          if (cooldownDecision.kind === "clear_cooldown") this.cancelPickupCooldownUntil.delete(item.packageId);
           else {
             anyRemainingOrFailed = true;
-            const n = this.nowFn();
-            this.pruneCancelPickupCooldowns(n);
-            this.cancelPickupCooldownUntil.set(item.packageId, n + 30 * 60_000);
+            this.pruneCancelPickupCooldowns(cooldownDecision.retryAfterUtcMs - AUTO_CANCEL_COOLDOWN_MS);
+            this.cancelPickupCooldownUntil.set(item.packageId, cooldownDecision.retryAfterUtcMs);
           }
           if (pkgOutcome === "cancelled") {
             this.log("ok", `已自动取消抖店未揽收寄件单 ${targetOids.join("、")}（包裹 ${item.packageId} 已转织女余货）`);
@@ -2871,7 +2869,7 @@ export class WorkstationAutopilotEngine {
           }
           const n = this.nowFn();
           this.pruneCancelPickupCooldowns(n);
-          this.cancelPickupCooldownUntil.set(item.packageId, n + 30 * 60_000);
+          this.cancelPickupCooldownUntil.set(item.packageId, n + AUTO_CANCEL_COOLDOWN_MS);
           this.log("warn", `自动取消未揽收寄件单异常（包裹 ${item.packageId} · 单号 ${displayOid}）：${itemMsg}`);
           this.notifyHumanAlert("auto_cancel_error", `无限天真 · 退单 ${displayOid} 自动撤件异常`, `包裹 ${item.packageId} 自动撤件或回执写入异常（${itemMsg.slice(0, 120)}），请尽快在后台人工核实拦截`, "critical", item.packageId);
           continue;

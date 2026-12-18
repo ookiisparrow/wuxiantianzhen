@@ -36,6 +36,7 @@ export const CLOUD_INDEX_SPEC = {
         { field: "acceptingOrders", direction: 1 },
       ],
     },
+    { name: "idx_doudianAddrSyncState", keys: [{ field: "doudianAddrSyncState", direction: 1 }], sparse: true },
   ],
   [C.ADDRESSES]: [
     { name: "idx_owner_type", keys: [{ field: "ownerUserId", direction: 1 }, { field: "type", direction: 1 }] },
@@ -46,6 +47,8 @@ export const CLOUD_INDEX_SPEC = {
     { name: "idx_stage_starterKitStatus", keys: [{ field: "stage", direction: 1 }, { field: "starterKitStatus", direction: 1 }], sparse: true },
     { name: "idx_silentPool_stage", keys: [{ field: "silentPool", direction: 1 }, { field: "stage", direction: 1 }], sparse: true },
     { name: "idx_isDisqualified_compositeScore", keys: [{ field: "isDisqualified", direction: 1 }, { field: "compositeScore", direction: -1 }], sparse: true },
+    { name: "idx_samplePickupTaskId", keys: [{ field: "samplePickupTaskId", direction: 1 }], sparse: true },
+    { name: "idx_samplePickupOrderId", keys: [{ field: "samplePickupOrderId", direction: 1 }], sparse: true },
   ],
   [C.REVIEWERS]: [
     { name: "uk_username", keys: [{ field: "username", direction: 1 }], unique: true },
@@ -191,6 +194,8 @@ export const CLOUD_INDEX_SPEC = {
     { name: "idx_kuaidi100TaskId", keys: [{ field: "kuaidi100TaskId", direction: 1 }], sparse: true },
     { name: "idx_kuaidi100OrderId", keys: [{ field: "kuaidi100OrderId", direction: 1 }], sparse: true },
     { name: "idx_wxShippingSyncStatus_status", keys: [{ field: "wxShippingSyncStatus", direction: 1 }, { field: "status", direction: 1 }], sparse: true },
+    { name: "idx_voidedTrackingNos", keys: [{ field: "voidedTrackingNos", direction: 1 }], sparse: true },
+    { name: "idx_shippingCostFen", keys: [{ field: "shippingCostFen", direction: 1 }], sparse: true },
   ],
   [C.PAYMENTS]: [
     { name: "uk_wxTransactionId", keys: [{ field: "wxTransactionId", direction: 1 }], unique: true, sparse: true },
@@ -244,6 +249,7 @@ export const CLOUD_INDEX_SPEC = {
   ],
   [C.WEAVER_ACCOUNTS]: [
     { name: "idx_payableBalanceFen", keys: [{ field: "payableBalanceFen", direction: -1 }] },
+    { name: "uk_userId", keys: [{ field: "userId", direction: 1 }], unique: true, sparse: true },
   ],
   [C.STYLE_ENROLLMENTS]: [
     { name: "idx_skuCode_status", keys: [{ field: "skuCode", direction: 1 }, { field: "status", direction: 1 }] },

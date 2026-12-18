@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC,
+  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS,
   REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen,
   buildNormalizedPackageAftersalePatch, canTransition, classifyDoudianPreDispatchAction,
   isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
@@ -11,7 +11,7 @@ import {
 } from "@wxtz/shared";
 import { emitAdminSystemAlert } from "../kit/alerts.ts";
 import { runBounded } from "../kit/concurrency.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
   addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
@@ -177,7 +177,7 @@ async function validateAndPreloadDouyinImport(
   const confirmingByMergeKey = new Map<string, OrderPackageDoc[]>();
   if (newRowMergeEntries.length > 0) {
     const newRowMergeKeys = newRowMergeEntries.map((e) => e.mergeKey);
-    for (const pkg of await findWhereChunked<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, "mergeKey", newRowMergeKeys, { channel: "douyin_online", status: { $in: ["confirming", "manual_hold"] } })) {
+    for (const pkg of await findWhereChunked<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, "mergeKey", newRowMergeKeys, { channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.MERGEABLE_CONFIRMING } })) {
       if (pkg.mergeKey && (pkg.status === "confirming" || !pkg.assignedWeaverId)) pushToMapList(confirmingByMergeKey, pkg.mergeKey, pkg);
     }
     for (const { mergeKey, hasParent } of newRowMergeEntries) {
@@ -198,7 +198,7 @@ export async function previewDouyinImport(
   db: DbAdapter, params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
 ): Promise<DouyinImportPreview> { return (await validateAndPreloadDouyinImport(db, params)).preview; }
 const mustTransitionOrPatchAftersaleTx = (
-  tx: DbAdapter, pkg: OrderPackageDoc, patch: Partial<Omit<OrderPackageDoc, "_id" | "version" | "updatedAt">>, now: number,
+  tx: DbReadWrite, pkg: OrderPackageDoc, patch: Partial<Omit<OrderPackageDoc, "_id" | "version" | "updatedAt">>, now: number,
 ): Promise<OrderPackageDoc> =>
   mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, `包裹售后状态并发冲突 (${pkg._id})`);
 

@@ -1,4 +1,4 @@
-import { fetchWeaverDashboard, fenToYuanText } from "../../utils/cloud";
+import { fetchWeaverDashboard, fenToYuanText, readErrorMessage } from "../../utils/cloud";
 import { formatShortYuan, shouldShowLoadError, syncWeaverTabBadges } from "../../utils/format";
 import { createWeaverPage, nextReqSeq } from "../../utils/pageKit";
 
@@ -36,8 +36,8 @@ createWeaverPage({
         realName: user?.realName || "", bankName: user?.bankName || "", cardTail: tailMatch ? tailMatch[1]! : "",
         entries, loadError: "", loading: false,
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法加载收入明细，请稍后重试。" } : {}) });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法加载收入明细，请稍后重试。") } : {}) });
     }
   },
   onOpenPage(e: WxEvent) { const url = String(e?.currentTarget?.dataset?.url || ""); if (url) wx?.navigateTo?.({ url }); },

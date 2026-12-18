@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, allocateUnassignedBacklogToWeavers, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, PACKAGE_STATUS_GROUPS, allocateUnassignedBacklogToWeavers, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, normalizeDoudianShopId, type CapacityWeaverInput, type OrderPackageDoc, type ProductDoc, type StyleDoc, type StyleEnrollmentDoc,
   type TaxBrakeStockResult, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -65,8 +65,8 @@ export async function computeLiveSafeStockSnapshot(
   const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg] = await Promise.all([
     db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review"] } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["confirming", "waiting_dispatch"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.CAPACITY_ACTIVE_WORKLOAD } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.UNASSIGNED_BACKLOG } }),
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
     db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
     getTypedConfig(db, "finance"),

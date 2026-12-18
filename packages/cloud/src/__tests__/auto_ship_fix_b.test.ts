@@ -7,7 +7,7 @@ import {
 import {
   InMemoryDb, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
   runDailyDueAndStockAlerts, shipmentId, sweepOffersAndStalledPackages, weaverReportCourierNoShow,
-  weaverStockId, type DbAdapter,
+  weaverStockId, type DbAdapter, type TxDbAdapter,
 } from "../index.ts";
 import {
   T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkShipment, mkSnap, mkStock, mkWeaver, putMany, seedCatalog,
@@ -153,7 +153,7 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
     put: (c, d) => db.put(c, d),
     remove: (c, id) => db.remove(c, id),
     atomicUpdate: (c, id, g, m) => db.atomicUpdate(c, id, g, m),
-    async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+    async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> {
       if (!injectedFreeze) {
         injectedFreeze = true;
         await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_frz_race", () => true, (cur) => ({
