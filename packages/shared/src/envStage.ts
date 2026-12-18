@@ -142,13 +142,8 @@ export function inferEnvStageFromUrl(
   },
 ): EnvStage {
   const clean = String(url ?? "").trim();
-  if (!clean) return "local";
-  let parsed: URL;
-  try {
-    parsed = new URL(clean);
-  } catch {
-    return "local";
-  }
+  if (!clean || !URL.canParse(clean)) return "local";
+  const parsed = new URL(clean);
   if (isLoopbackHostname(parsed.hostname)) return "local";
   const norm = normalizeComparableUrl(clean);
   if (opts?.prodUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "prod";

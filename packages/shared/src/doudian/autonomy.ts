@@ -8,8 +8,7 @@ export const TRUSTED_CLOUDBASE_ENV_IDS: readonly string[] = ["cloud1-d8g0zdtwsc8
 
 function tryParseUrl(raw: string | undefined): URL | null {
   const clean = String(raw ?? "").trim();
-  if (!clean) return null;
-  try { return new URL(clean); } catch { return null; }
+  return clean && URL.canParse(clean) ? new URL(clean) : null;
 }
 
 export function redactSensitiveText(raw: string): string {

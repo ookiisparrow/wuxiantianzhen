@@ -1,0 +1,261 @@
+import { isCloudAuthRejection, isTrustedWorkstationOrigin } from "@wxtz/shared";
+import type { WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
+import { redactSensitiveText } from "../ego/riskForensics.ts";
+import { errMsg, isRecord } from "../fsUtils.ts";
+
+export interface CloudEndpointCallResult<T = unknown> {
+  ok?: boolean;
+  data?: T;
+  code?: string;
+  message?: string;
+}
+
+const parseCsvEnv = (raw?: string): string[] =>
+  String(raw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+
+export function isAllowedWorkstationOrigin(originHeader?: string, configuredEndpointUrl?: string): boolean {
+  if (!originHeader) return true;
+  const origin = originHeader.trim();
+  if (!origin || origin === "null") return false;
+  return isTrustedWorkstationOrigin(origin, {
+    extraAllowedOrigins: parseCsvEnv(process.env.WXTZ_WORKSTATION_ALLOWED_ORIGINS),
+    allowedExtensionIds: parseCsvEnv(process.env.WXTZ_ALLOWED_EXTENSION_IDS),
+    ...(configuredEndpointUrl ? { configuredEndpointUrl } : {}),
+  });
+}
+
+export function isAllowedCloudEndpointUrl(rawUrl: string): boolean {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean || !URL.canParse(clean)) return false;
+  const u = new URL(clean);
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  if (u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname.toLowerCase())) return true;
+  for (const allowed of parseCsvEnv(process.env.WXTZ_ALLOWED_CLOUD_ENDPOINTS)) {
+    if (clean === allowed || clean.startsWith(`${allowed.replace(/\/+$/, "")}/`)) return true;
+    if (URL.canParse(allowed)) {
+      if (new URL(allowed).origin.toLowerCase() === u.origin.toLowerCase()) return true;
+    } else if (u.hostname.toLowerCase() === allowed.toLowerCase()) {
+      return true;
+    }
+  }
+  return isTrustedWorkstationOrigin(u.origin, {
+    extraAllowedOrigins: parseCsvEnv(process.env.WXTZ_WORKSTATION_ALLOWED_ORIGINS),
+  });
+}
+
+export async function callCloudEndpointOnce<T = unknown>(
+  endpoint: string,
+  token: string,
+  action: string,
+  payload: Record<string, unknown>,
+): Promise<CloudEndpointCallResult<T>> {
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ action, adminToken: token, payload }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  const rawText = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    throw new Error(`Cloud HTTP ${res.status}: ${rawText.trim().slice(0, 200) || "non-JSON response"}`);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(`Cloud HTTP ${res.status}: ${rawText.trim().slice(0, 200) || "invalid JSON payload"}`);
+  }
+  if (!res.ok && parsed.ok === undefined) {
+    const fallbackCode = res.status === 401 ? "UNAUTHORIZED" : res.status === 403 ? "FORBIDDEN" : `HTTP_${res.status}`;
+    return {
+      ok: false,
+      code: typeof parsed.code === "string" && parsed.code.trim() ? parsed.code.trim() : fallbackCode,
+      message: typeof parsed.message === "string" ? parsed.message : `Cloud HTTP ${res.status}`,
+    };
+  }
+  return parsed as CloudEndpointCallResult<T>;
+}
+
+export function extractCloudErrorInfo(err: unknown): { code?: string; message: string } {
+  const message = errMsg(err);
+  if (err !== null && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return { code: (err as { code: string }).code.trim(), message };
+  }
+  const m = /^\s*\[([A-Z0-9_]+)\]\s*(.*)$/i.exec(message);
+  return m ? { code: m[1]!.trim(), message: m[2]!.trim() || message } : { message };
+}
+
+export type SharedRefreshResult =
+  | { ok: true; token: string; refreshToken: string; deviceId: string }
+  | { ok: false; isAuthRejection: boolean; message: string };
+
+export type RunSharedRefreshSessionFn = (params: {
+  endpoint: string;
+  deviceId: string;
+  refreshToken: string;
+  invokeRefresh: () => Promise<SharedRefreshResult>;
+}) => Promise<SharedRefreshResult>;
+
+export function createSharedRefreshRunner(): RunSharedRefreshSessionFn {
+  let inflightRefreshSession: { endpoint: string; promise: Promise<SharedRefreshResult> } | null = null;
+  return async (params) => {
+    const endpoint = params.endpoint.trim();
+    if (inflightRefreshSession && inflightRefreshSession.endpoint === endpoint) {
+      return inflightRefreshSession.promise;
+    }
+    const promise = params.invokeRefresh().finally(() => {
+      if (inflightRefreshSession?.promise === promise) inflightRefreshSession = null;
+    });
+    inflightRefreshSession = { endpoint, promise };
+    return promise;
+  };
+}
+
+export async function probeSwitchCloud<T = unknown>(params: {
+  endpoint: string;
+  token: string;
+  action: string;
+  payload: Record<string, unknown>;
+  cloudClientOverride?: WorkstationCloudClient;
+}): Promise<{ ok: true; data: T } | { ok: false; isAuthRejection: boolean; message: string }> {
+  if (params.cloudClientOverride) {
+    try {
+      const data = await params.cloudClientOverride.invoke<T>(params.action, params.payload);
+      return { ok: true, data };
+    } catch (err) {
+      const info = extractCloudErrorInfo(err);
+      return {
+        ok: false,
+        isAuthRejection: isCloudAuthRejection(info.code, info.message),
+        message: redactSensitiveText(info.message),
+      };
+    }
+  }
+  try {
+    const json = await callCloudEndpointOnce<T>(params.endpoint, params.token, params.action, params.payload);
+    if (json.ok) return { ok: true, data: json.data as T };
+    const msg = typeof json.message === "string" && json.message.trim() ? json.message.trim() : "云端后台调用失败";
+    return {
+      ok: false,
+      isAuthRejection: isCloudAuthRejection(json.code, msg),
+      message: redactSensitiveText(msg),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      isAuthRejection: false,
+      message: redactSensitiveText(errMsg(err)),
+    };
+  }
+}
+
+export function createHttpCloudClient(opts: {
+  getEndpoint: () => string;
+  getToken: () => string;
+  getDeviceId: () => string;
+  getRefreshToken: () => string;
+  runSharedRefreshSession: RunSharedRefreshSessionFn;
+  onTokenRefreshed: (next: { token: string; refreshToken?: string; deviceId?: string }) => void;
+}): WorkstationCloudClient & { waitForIdle(timeoutMs?: number): Promise<void> } {
+  const inflightCalls = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflightCalls.add(p);
+    return p.finally(() => { inflightCalls.delete(p); });
+  };
+
+  const refreshSingleFlight = async (endpoint: string, failedToken: string): Promise<string | null> => {
+    if (opts.getEndpoint().trim() !== endpoint) return null;
+    const currentToken = opts.getToken().trim();
+    if (currentToken && currentToken !== failedToken) return currentToken;
+    const sentDeviceId = opts.getDeviceId().trim();
+    const sentRefreshToken = opts.getRefreshToken().trim();
+    if (!sentDeviceId || !sentRefreshToken) return null;
+
+    const refreshed = await track(
+      opts.runSharedRefreshSession({
+        endpoint,
+        deviceId: sentDeviceId,
+        refreshToken: sentRefreshToken,
+        invokeRefresh: async () => {
+          try {
+            const json = await callCloudEndpointOnce<{ token?: string; refreshToken?: string; deviceId?: string }>(
+              endpoint, "", "admin.refreshSession", { deviceId: sentDeviceId, refreshToken: sentRefreshToken },
+            );
+            if (!json.ok) {
+              const msg = typeof json.message === "string" && json.message.trim() ? json.message.trim() : "云端免密续期失败";
+              return { ok: false, isAuthRejection: isCloudAuthRejection(json.code, msg), message: redactSensitiveText(msg) };
+            }
+            const nextToken = typeof json.data?.token === "string" ? json.data.token.trim() : "";
+            if (!nextToken) {
+              return { ok: false, isAuthRejection: true, message: "云端免密续期未返回有效令牌" };
+            }
+            const nextRefresh =
+              typeof json.data?.refreshToken === "string" && json.data.refreshToken.trim()
+                ? json.data.refreshToken.trim()
+                : sentRefreshToken;
+            const nextDevId =
+              typeof json.data?.deviceId === "string" && json.data.deviceId.trim()
+                ? json.data.deviceId.trim()
+                : sentDeviceId;
+            return { ok: true, token: nextToken, refreshToken: nextRefresh, deviceId: nextDevId };
+          } catch (err) {
+            return { ok: false, isAuthRejection: false, message: redactSensitiveText(errMsg(err)) };
+          }
+        },
+      }),
+    );
+
+    if (opts.getEndpoint().trim() !== endpoint) return null;
+    if (!refreshed.ok) return null;
+    const curDevId = opts.getDeviceId().trim();
+    const curRefresh = opts.getRefreshToken().trim();
+    if (curDevId === sentDeviceId && curRefresh === sentRefreshToken) {
+      opts.onTokenRefreshed({
+        token: refreshed.token,
+        ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+        deviceId: refreshed.deviceId,
+      });
+      return refreshed.token;
+    }
+    if (curDevId === refreshed.deviceId && curRefresh === refreshed.refreshToken && opts.getToken().trim() === refreshed.token) {
+      return refreshed.token;
+    }
+    return null;
+  };
+
+  return {
+    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+      return track((async () => {
+        const endpoint = opts.getEndpoint().trim();
+        if (!endpoint) throw new Error("工作站尚未绑定云端后台地址");
+        const sentToken = opts.getToken().trim();
+        let json = await callCloudEndpointOnce<T>(endpoint, sentToken, action, payload);
+        if (!json.ok && action !== "admin.refreshSession" && isCloudAuthRejection(json.code, json.message ?? "")) {
+          const nextToken = await refreshSingleFlight(endpoint, sentToken);
+          if (nextToken) json = await callCloudEndpointOnce<T>(endpoint, nextToken, action, payload);
+        }
+        if (!json.ok) {
+          const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
+          if (isCloudAuthRejection(json.code, json.message ?? "")) err.authScope = "cloud";
+          throw err;
+        }
+        return json.data as T;
+      })());
+    },
+    async waitForIdle(timeoutMs = 5_000): Promise<void> {
+      if (inflightCalls.size === 0) return;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...inflightCalls]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(50, timeoutMs));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+  };
+}

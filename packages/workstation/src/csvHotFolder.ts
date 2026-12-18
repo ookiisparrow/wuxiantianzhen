@@ -134,12 +134,12 @@ export function chunkShippingBillsByTrackingNo(
 
 function listCandidateFiles(dir: string): Array<{ fileName: string; filePath: string; mtimeMs: number }> {
   if (!dir || !fs.existsSync(dir)) return [];
-  try { if (!fs.statSync(dir).isDirectory()) return []; } catch { return []; }
+  try { if (!fs.statSync(dir).isDirectory()) return []; } catch (err) { console.warn("[csvHotFolder] stat dir failed:", errMsg(err)); return []; }
   const out: Array<{ fileName: string; filePath: string; mtimeMs: number }> = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!isSupportedName(entry.name) || entry.isDirectory()) continue;
     const filePath = path.join(dir, entry.name);
-    try { const st = fs.statSync(filePath); if (st.isFile()) out.push({ fileName: entry.name, filePath, mtimeMs: st.mtimeMs }); } catch {}
+    try { const st = fs.statSync(filePath); if (st.isFile()) out.push({ fileName: entry.name, filePath, mtimeMs: st.mtimeMs }); } catch (err) { console.warn("[csvHotFolder] stat file failed:", entry.name, errMsg(err)); }
   }
   return out.sort((a, b) => a.mtimeMs - b.mtimeMs || a.fileName.localeCompare(b.fileName));
 }
@@ -261,7 +261,9 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           rowCount: (bundle.refundRows ?? []).length,
           alreadyProcessedHash: true, skipArchive: true,
         });
-      } catch {}
+      } catch (err) {
+        console.warn("[csvHotFolder] parse processed refund file failed:", c.fileName, errMsg(err));
+      }
     }
   }
 

@@ -21,7 +21,7 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "01514ec";
+export const SYNC_COMMIT = "ef4e1fa";
 export const SYNC_COVERED_SHA256 = "f0eaac872271f27a389de412058b9c50859a8bf4fd72c4a58626d2d44e01f9ca";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",

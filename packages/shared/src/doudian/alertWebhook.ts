@@ -72,12 +72,7 @@ const PROVIDER_PAYLOAD_BUILDERS: Record<AlertWebhookProvider, (ctx: PayloadBuild
 
 function parseUrlSafe(rawUrl: string): URL | null {
   const clean = String(rawUrl ?? "").trim();
-  if (!clean) return null;
-  try {
-    return new URL(clean);
-  } catch {
-    return null;
-  }
+  return clean && URL.canParse(clean) ? new URL(clean) : null;
 }
 
 function trimClean(raw: string, maxLen: number): string {

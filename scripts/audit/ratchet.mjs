@@ -19,15 +19,7 @@ export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
   { name: "mp-buyer", relDir: "packages/mp-buyer" },
 ]);
 
-export const WATCHED_FILES = Object.freeze([
-  "packages/workstation/src/egoDriver.ts",
-  "packages/workstation/src/autopilotEngine.ts",
-  "packages/workstation/src/drivers/egoCdpDriver.ts",
-  "packages/workstation/src/server.ts",
-  "packages/cloud/src/services/fulfillment.ts",
-  "packages/cloud/src/services/buyerMall.ts",
-  "packages/admin/src/console.js",
-]);
+export const WATCHED_FILES = Object.freeze([]);
 
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
 const WATCHED_FILE_SET = new Set(WATCHED_FILES);

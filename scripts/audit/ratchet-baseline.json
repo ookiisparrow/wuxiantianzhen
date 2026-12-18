@@ -1,24 +1,16 @@
 {
   "schemaVersion": 3,
   "defaultMaxFileLines": 1200,
-  "maxProseCommentLines": 108,
+  "maxProseCommentLines": 105,
   "swallowedErrors": {
-    "shared": 3,
+    "shared": 0,
     "cloud": 0,
-    "workstation": 148,
+    "workstation": 28,
     "admin": 0,
-    "mp-weaver": 3,
-    "mp-buyer": 2
+    "mp-weaver": 0,
+    "mp-buyer": 0
   },
-  "watchedFileLines": {
-    "packages/workstation/src/egoDriver.ts": 3298,
-    "packages/workstation/src/autopilotEngine.ts": 3395,
-    "packages/workstation/src/drivers/egoCdpDriver.ts": 2107,
-    "packages/workstation/src/server.ts": 1909,
-    "packages/cloud/src/services/fulfillment.ts": 556,
-    "packages/cloud/src/services/buyerMall.ts": 384,
-    "packages/admin/src/console.js": 544
-  },
+  "watchedFileLines": {},
   "fileLineAllowlist": {},
   "r6ClassBans": {
     "orderPackageStatusInLiteralOutsideRegistry": 0,

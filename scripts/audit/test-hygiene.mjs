@@ -16,6 +16,7 @@ export const TEST_DIRS = Object.freeze([
   "packages/mp-weaver/__tests__",
   "packages/mp-buyer/__tests__",
   "scripts/lint/__tests__",
+  "scripts/hooks/__tests__",
 ]);
 
 const EXACT_SELF_TEST_FILE = "packages/cloud/src/__tests__/architecture-guards.test.ts";

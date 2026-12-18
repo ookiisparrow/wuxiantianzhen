@@ -148,7 +148,7 @@ export function getReviewerSession(): ReviewerSession | null {
   const check = (s: ReviewerSession | null) => (!s ? null : s.expiresAt > 0 && Date.now() >= s.expiresAt ? (clearReviewerSession(), null) : s);
   const mem = parseReviewerSession(gd?.reviewerSession);
   if (mem) return check(mem);
-  try { const stored = check(parseReviewerSession(wx?.getStorageSync?.(REVIEWER_SESSION_KEY))); if (stored && gd) gd.reviewerSession = stored; return stored; } catch { return null; }
+  try { const stored = check(parseReviewerSession(wx?.getStorageSync?.(REVIEWER_SESSION_KEY))); if (stored && gd) gd.reviewerSession = stored; return stored; } catch (err) { console.warn("[cloud] getReviewerSession storage failed:", err); return null; }
 }
 
 export function saveReviewerSession(session: ReviewerSession): void {

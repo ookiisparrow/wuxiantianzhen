@@ -67,23 +67,6 @@
         "typescript/no-explicit-any": "off",
         "wxtz/no-unapproved-suppression": "off"
       }
-    },
-    {
-      "files": [
-        "packages/workstation/src/csvHotFolder.ts",
-        "packages/workstation/src/drivers/egoCdpDriver.ts",
-        "packages/workstation/src/drivers/openApiDriver.ts",
-        "packages/workstation/src/ego/riskForensics.ts",
-        "packages/workstation/src/egoDriver.ts",
-        "packages/workstation/src/fsUtils.ts",
-        "packages/workstation/src/server.ts",
-        "packages/workstation/src/stateStore.ts",
-        "packages/workstation/src/wsServer.ts",
-        "packages/workstation/src/xlsxFallback.ts"
-      ],
-      "rules": {
-        "wxtz/no-empty-catch": "off"
-      }
     }
   ],
   "ignorePatterns": [

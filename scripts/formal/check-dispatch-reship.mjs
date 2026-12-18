@@ -28,8 +28,8 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "01514ec";
-export const SYNC_COVERED_SHA256 = "e94953d05159bde5ecdce8b7f56861a081a7ddf7d7212aa0da352670955f88e1";
+export const SYNC_COMMIT = "ef4e1fa";
+export const SYNC_COVERED_SHA256 = "74e348493cef15c415260fc7060284116268a6b4a8e090debc1c058b6bb4b859";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",

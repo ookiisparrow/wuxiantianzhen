@@ -132,8 +132,8 @@ export function writeFallbackXlsxToDisk(fallback: { fileName: string; buffer: Bu
       try {
         const st = fs.statSync(fullPath);
         if (st.isFile() && st.mtimeMs < cutoff) fs.unlinkSync(fullPath);
-      } catch {}
+      } catch (err) { console.warn("[xlsxFallback] cleanup expired fallback file failed:", name, err); }
     }
-  } catch {}
+  } catch (err) { console.warn("[xlsxFallback] scan fallback dir failed:", outputDir, err); }
   return filePath;
 }

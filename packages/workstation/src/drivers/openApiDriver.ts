@@ -211,7 +211,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       if (t.allowAutoIncrease === false && currentStock === undefined) {
         for (const [m, p] of [["sku.list", { product_id: t.productId ?? "", out_sku_id: t.skuCode }], ["product.detail", { product_id: t.productId ?? "", out_product_id: t.skuCode }]] as const) {
           if (currentStock !== undefined) break;
-          try { currentStock = extractCurrentStockFromOpenApiPayload(await this.callChecked(m, p), t.skuCode); } catch {}
+          try { currentStock = extractCurrentStockFromOpenApiPayload(await this.callChecked(m, p), t.skuCode); } catch (err) { console.warn("[openApiDriver] query current stock failed:", m, t.skuCode, err instanceof Error ? err.message : String(err)); }
         }
         if (currentStock === undefined) {
           details.push({ skuCode: t.skuCode, ...(t.productId ? { productId: t.productId } : {}), targetStock: t.targetStock, action: "skipped_not_found", message: "非自动补库白名单款式无法读取当前在架库存，按 Fail-Closed 跳过以防误调增库存" });

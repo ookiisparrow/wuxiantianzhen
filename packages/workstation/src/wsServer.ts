@@ -32,11 +32,11 @@ export class MinimalWsHub {
       socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     } catch {
       cleanup();
-      try { socket.destroy(); } catch {}
+      try { socket.destroy(); } catch (destroyErr) { console.warn("[wsServer] socket destroy failed:", destroyErr); }
       return false;
     }
     this.clients.add(socket);
-    if (initialPayload) try { socket.write(encodeFrame(0x01, Buffer.from(initialPayload, "utf8"))); } catch {}
+    if (initialPayload) try { socket.write(encodeFrame(0x01, Buffer.from(initialPayload, "utf8"))); } catch (err) { console.warn("[wsServer] initial payload write failed:", err); }
 
     let recvBuf = Buffer.alloc(0);
     const abortOversized = () => { recvBuf = Buffer.alloc(0); this.clients.delete(socket); socket.destroy(); };
@@ -62,7 +62,7 @@ export class MinimalWsHub {
         recvBuf = recvBuf.subarray(offset + maskLen + payloadLen);
         if (maskKey) for (let i = 0; i < rawPayload.length; i++) rawPayload[i] = rawPayload[i]! ^ maskKey[i % 4]!;
         if (opcode === 0x08) { this.clients.delete(socket); socket.end(); return; }
-        if (opcode === 0x09) try { socket.write(encodeFrame(0x0a, rawPayload.subarray(0, Math.min(rawPayload.length, 125)))); } catch {}
+        if (opcode === 0x09) try { socket.write(encodeFrame(0x0a, rawPayload.subarray(0, Math.min(rawPayload.length, 125)))); } catch (err) { console.warn("[wsServer] pong write failed:", err); }
         else if (opcode === 0x01 && this.onMessage) this.onMessage(rawPayload.toString("utf8"), socket);
       }
     };
@@ -79,5 +79,5 @@ export class MinimalWsHub {
       try { client.write(frame); } catch { this.clients.delete(client); }
     }
   }
-  closeAll(): void { for (const c of this.clients) try { c.destroy(); } catch {} this.clients.clear(); }
+  closeAll(): void { for (const c of this.clients) try { c.destroy(); } catch (err) { console.warn("[wsServer] client destroy failed:", err); } this.clients.clear(); }
 }

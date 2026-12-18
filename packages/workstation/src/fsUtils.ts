@@ -43,7 +43,8 @@ export function readJsonSafe(filePath?: string | null): unknown {
   if (!filePath || !fs.existsSync(filePath)) return undefined;
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  } catch {
+  } catch (err) {
+    console.warn(`[fsUtils] readJsonSafe failed for ${filePath}:`, errMsg(err));
     return undefined;
   }
 }
@@ -70,10 +71,16 @@ export function writeFileAtomic0600(
     }
     fs.renameSync(tmpPath, targetPath);
     tmpPath = undefined;
-    try { fs.chmodSync(targetPath, 0o600); } catch {}
+    try { fs.chmodSync(targetPath, 0o600); } catch (chmodErr) { console.warn(`[fsUtils] chmod 0600 failed for ${targetPath}:`, errMsg(chmodErr)); }
     return true;
   } catch (err) {
-    if (tmpPath) try { fs.unlinkSync(tmpPath); } catch {}
+    if (tmpPath) {
+      try { fs.unlinkSync(tmpPath); } catch (unlinkErr) {
+        if ((unlinkErr as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+          console.warn(`[fsUtils] cleanup temp file failed for ${tmpPath}:`, errMsg(unlinkErr));
+        }
+      }
+    }
     if (opts?.throwOnError) throw err;
     return false;
   }

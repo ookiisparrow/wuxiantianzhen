@@ -283,6 +283,7 @@ type RatchetCheckResult = {
 };
 
 type RatchetModule = {
+  WATCHED_FILES: readonly string[];
   checkRatchet: (opts?: { rootDir?: string; baseline?: RatchetCheckResult["baseline"]; packages?: readonly string[]; checkR6?: boolean; todayIso?: string }) => RatchetCheckResult;
   buildUpdatedBaseline: (opts?: { rootDir?: string; baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
   loadBaseline: () => RatchetCheckResult["baseline"];
@@ -305,8 +306,10 @@ test("Ratchet guard (shared+cloud): swallowed-error counts stay <= scripts/audit
 });
 
 test("Ratchet guard (shared+cloud): watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadRatchetModule();
+  const { WATCHED_FILES, checkRatchet } = await loadRatchetModule();
+  assert.equal(WATCHED_FILES.length, 0, "WATCHED_FILES must stay empty — all 6 packages enforce defaultMaxFileLines=1200 globally");
   const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  assert.deepEqual(Object.keys(res.baseline.watchedFileLines), [], "ratchet-baseline.json watchedFileLines must stay empty");
   const lineViolations = res.violations.filter(
     (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
   );
@@ -415,15 +418,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
       schemaVersion: 1,
       defaultMaxFileLines: 1200,
       swallowedErrors: { shared: 0, cloud: 0, workstation: 0, admin: 0, "mp-weaver": 0, "mp-buyer": 0 },
-      watchedFileLines: {
-        "packages/workstation/src/egoDriver.ts": 9999,
-        "packages/workstation/src/autopilotEngine.ts": 9999,
-        "packages/workstation/src/drivers/egoCdpDriver.ts": 9999,
-        "packages/workstation/src/server.ts": 9999,
-        "packages/cloud/src/services/fulfillment.ts": 9999,
-        "packages/cloud/src/services/buyerMall.ts": 9999,
-        "packages/admin/src/console.js": 9999,
-      },
+      watchedFileLines: {},
       fileLineAllowlist: {},
       r6ClassBans: {
         orderPackageStatusInLiteralOutsideRegistry: 0,
