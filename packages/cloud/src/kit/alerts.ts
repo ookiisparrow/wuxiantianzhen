@@ -81,9 +81,10 @@ export async function sendDedupAdminUrgentSms(
   try {
     const res = await p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams });
     if (res.delivered !== false) {
-      await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, p.dedupId, () => true, (n) => ({
+      const upd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, p.dedupId, () => true, (n) => ({
         ...n, status: "sent", payload: { ...(n.payload ?? {}), messageId: res.messageId }, updatedAt: p.nowUtcMs,
       }));
+      if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sendDedupAdminUrgentSms.markSentMissed", dedupId: p.dedupId }));
       return true;
     }
     await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId);

@@ -301,12 +301,12 @@ async function dispatchReviewOutcomeTx(tx: DbReadWrite, rev: PhotoReviewDoc, app
     const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
     if (pkg.assignedWeaverId) {
-      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
+      const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
         if (!approved) return { ...u, qcTier: "required", updatedAt: now };
         const nextCount = (u.completedOrderCount ?? 0) + 1;
-        const nextTier: UserDoc["qcTier"] = nextCount >= 20 ? (u.creditScore >= 120 ? "skip" : "sampled") : (u.qcTier ?? "required");
-        return { ...u, completedOrderCount: nextCount, qcTier: nextTier, updatedAt: now };
+        return { ...u, completedOrderCount: nextCount, qcTier: nextCount >= 20 ? (u.creditScore >= 120 ? "skip" : "sampled") : (u.qcTier ?? "required"), updatedAt: now };
       });
+      if (!uUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "dispatchReviewOutcomeTx.weaverMissing", weaverId: pkg.assignedWeaverId }));
     }
     return !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined;
   }
@@ -355,10 +355,11 @@ export async function submitReviewerDecision(
   const compactWeaverId = await db.transaction(async (tx) => {
     await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, rev, nextStatus, { voteCount: 1, verdict: params.verdict, rejectPartTags: params.verdict === "reject" ? validTags : undefined, rejectReason, finalDecisionBy: reviewer._id, decidedAt: now }, now, "该审照单已被其他审核员处理");
     await tx.insert<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, { _id: decisionId, reviewId: rev._id, reviewerId: reviewer._id, reviewerName: reviewer.displayName, skuCode: rev.skuCode, verdict: params.verdict, partTags: validTags, dwellMs: params.dwellMs, createdAt: now });
-    await tx.atomicUpdate<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewer._id, () => true, (cur) => ({
+    const revUpd = await tx.atomicUpdate<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewer._id, () => true, (cur) => ({
       ...cur, todayDate: todayYmd, todayCount: (cur.todayDate === todayYmd ? cur.todayCount : 0) + 1, totalCount: cur.totalCount + 1,
       exquisiteCount: cur.exquisiteCount + (params.verdict === "exquisite" ? 1 : 0), passCount: cur.passCount + (params.verdict === "pass" ? 1 : 0), rejectCount: cur.rejectCount + (params.verdict === "reject" ? 1 : 0), updatedAt: now,
     }));
+    if (!revUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `审核员账号不存在：${reviewer._id}`);
     return dispatchReviewOutcomeTx(tx, rev, nextStatus === "approved", rejectReason, now);
   });
   if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
@@ -600,8 +601,10 @@ export async function scheduleMpPickupForShipment(
 }
 async function syncWeChatShippingInfoBestEffort(db: DbAdapter, { pkg, ship, shippingPort, nowUtcMs }: { pkg: OrderPackageDoc; ship: ShipmentDoc; shippingPort?: WeChatShippingPort; nowUtcMs: number }): Promise<"uploaded" | "skipped" | "failed"> {
   if (!shippingPort || pkg.channel !== "mp_wechat" || ship.wxShippingSyncStatus === "uploaded" || (ship.wxShippingRetryCount ?? 0) >= MAX_WX_SHIPPING_RETRIES) return "skipped";
-  const patchSync = (patch: Partial<ShipmentDoc>, allowOverwrite = false) =>
-    db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => allowOverwrite || cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, ...patch, updatedAt: nowUtcMs }));
+  const patchSync = async (patch: Partial<ShipmentDoc>, allowOverwrite = false): Promise<void> => {
+    const upd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => allowOverwrite || cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, ...patch, updatedAt: nowUtcMs }));
+    if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "syncWeChatShippingInfo.patchSkipped", shipmentId: ship._id }));
+  };
   const trackingNo = ship.trackingNo?.trim() ?? "";
   if (!trackingNo) { await patchSync({ wxShippingSyncStatus: "pending" }); return "skipped"; }
   const distinctOrderIds = [...new Set(pkg.orderIds.filter(Boolean))];
@@ -624,14 +627,8 @@ async function syncWeChatShippingInfoBestEffort(db: DbAdapter, { pkg, ship, ship
   if (!buyerOpenid || validPayDocs.length === 0) {
     const missReason = !buyerOpenid ? "缺少买家 buyerOpenid" : "缺少微信支付单号或商户订单号";
     await patchSync({ wxShippingSyncStatus: "skipped", wxShippingLastError: missReason });
-    await ensureIdempotentAlertTicket(db, {
-      _id: `tkt_wx_ship_skip_${pkg._id}`, userId: pkg.buyerUserId ?? "admin", role: "buyer", type: "order_issue", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical",
-      content: `小程序包裹 ${pkg._id}（运单 ${trackingNo}）无法回传微信发货信息（${missReason}），存在商户号资金冻结风险，请立即人工核实`,
-    });
-    await emitAdminSystemAlert(db, {
-      alertId: `ntf_wx_ship_skip_${pkg._id}`, scene: "wx_shipping_upload_skipped", nowUtcMs,
-      payload: { packageId: pkg._id, shipmentId: ship._id, trackingNo, reason: missReason },
-    });
+    await ensureIdempotentAlertTicket(db, { _id: `tkt_wx_ship_skip_${pkg._id}`, userId: pkg.buyerUserId ?? "admin", role: "buyer", type: "order_issue", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical", content: `小程序包裹 ${pkg._id}（运单 ${trackingNo}）无法回传微信发货信息（${missReason}），存在商户号资金冻结风险，请立即人工核实` });
+    await emitAdminSystemAlert(db, { alertId: `ntf_wx_ship_skip_${pkg._id}`, scene: "wx_shipping_upload_skipped", nowUtcMs, payload: { packageId: pkg._id, shipmentId: ship._id, trackingNo, reason: missReason } });
     return "skipped";
   }
   if (validPayDocs.length < distinctOrderIds.length) {
@@ -654,7 +651,8 @@ async function syncWeChatShippingInfoBestEffort(db: DbAdapter, { pkg, ship, ship
       if (!uploadRes.uploaded && !uploadRes.alreadyUploaded) { deferredReason = uploadRes.deferredReason ?? "deferred"; break; }
     }
     if (deferredReason === "unresolved_carrier_auto") {
-      await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, wxShippingSyncStatus: "pending", wxShippingRetryCount: (cur.wxShippingRetryCount ?? 0) + 1, wxShippingLastError: deferredReason, updatedAt: nowUtcMs }));
+      const pendUpd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, wxShippingSyncStatus: "pending", wxShippingRetryCount: (cur.wxShippingRetryCount ?? 0) + 1, wxShippingLastError: deferredReason, updatedAt: nowUtcMs }));
+      if (!pendUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "syncWeChatShippingInfo.pendingSkipped", shipmentId: ship._id }));
       return "skipped";
     }
     if (deferredReason) throw new Error(`微信发货信息录入未完成：${deferredReason}`);
@@ -663,19 +661,13 @@ async function syncWeChatShippingInfoBestEffort(db: DbAdapter, { pkg, ship, ship
   } catch (err: unknown) {
     const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
     let capped = false;
-    await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => {
+    const failUpd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => {
       const nextRetries = (cur.wxShippingRetryCount ?? 0) + 1; capped = nextRetries >= MAX_WX_SHIPPING_RETRIES;
       return { ...cur, wxShippingSyncStatus: capped ? "skipped" : "failed", wxShippingRetryCount: nextRetries, wxShippingLastError: msg, updatedAt: nowUtcMs };
     });
-    if (capped) {
-      await ensureIdempotentAlertTicket(db, {
-        _id: `tkt_wx_ship_fail_${pkg._id}`, userId: pkg.buyerUserId ?? "admin", role: "buyer", type: "order_issue", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical",
-        content: `小程序包裹 ${pkg._id}（运单 ${trackingNo}）微信发货信息回传连续失败 ${MAX_WX_SHIPPING_RETRIES} 次（${msg}），存在资金冻结风险，请立即人工补录`,
-      });
-      await emitAdminSystemAlert(db, {
-        alertId: `ntf_wx_ship_fail_${pkg._id}`, scene: "wx_shipping_upload_exhausted", nowUtcMs,
-        payload: { packageId: pkg._id, shipmentId: ship._id, trackingNo, error: msg },
-      });
+    if (failUpd.updated && capped) {
+      await ensureIdempotentAlertTicket(db, { _id: `tkt_wx_ship_fail_${pkg._id}`, userId: pkg.buyerUserId ?? "admin", role: "buyer", type: "order_issue", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical", content: `小程序包裹 ${pkg._id}（运单 ${trackingNo}）微信发货信息回传连续失败 ${MAX_WX_SHIPPING_RETRIES} 次（${msg}），存在资金冻结风险，请立即人工补录` });
+      await emitAdminSystemAlert(db, { alertId: `ntf_wx_ship_fail_${pkg._id}`, scene: "wx_shipping_upload_exhausted", nowUtcMs, payload: { packageId: pkg._id, shipmentId: ship._id, trackingNo, error: msg } });
       await recordDeadLetter(db, { service: "wechat_shipping", operation: "upload_shipping_info", targetId: pkg._id, errorMessage: msg, payload: { shipmentId: ship._id, trackingNo }, nowUtcMs }).catch(() => {});
     }
     return "failed";
@@ -1216,7 +1208,10 @@ export async function sweepSettleEligiblePackages(db: DbAdapter, nowUtcMs: numbe
           const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
           if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg) || !(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
           await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}), craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, isReadyStockReuse: freshPkg.isReadyStockReuse, nowUtcMs });
-          if (!reworkedPkgIds.has(pkg._id)) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId!, () => true, (u) => ({ ...u, creditScore: Math.min(MAX_WEAVER_CREDIT_SCORE, (u.creditScore ?? 100) + 1), updatedAt: nowUtcMs }));
+          if (!reworkedPkgIds.has(pkg._id)) {
+            const crUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId!, () => true, (u) => ({ ...u, creditScore: Math.min(MAX_WEAVER_CREDIT_SCORE, (u.creditScore ?? 100) + 1), updatedAt: nowUtcMs }));
+            if (!crUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepSignedPackages.weaverMissing", weaverId: pkg.assignedWeaverId }));
+          }
           return true;
         });
         if (moved) { settledReadyCount++; batchSettled++; }

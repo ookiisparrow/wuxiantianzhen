@@ -317,7 +317,7 @@ export async function sendOperatorAlert(params: SendOperatorAlertParams): Promis
 
   const delivery = await dispatchToChannels(db, payload);
   if (delivery.sent) {
-    await db.atomicUpdate<NotificationDoc>(
+    const sentUpd = await db.atomicUpdate<NotificationDoc>(
       COLLECTIONS.NOTIFICATIONS,
       claimId,
       () => true,
@@ -328,6 +328,7 @@ export async function sendOperatorAlert(params: SendOperatorAlertParams): Promis
         updatedAt: now,
       }),
     );
+    if (!sentUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.markSentMissed", claimId, dedupKey }));
     if (outboxConfigKey) {
       await mergeSystemConfig(
         db,
@@ -430,7 +431,7 @@ export async function sendOperatorAlert(params: SendOperatorAlertParams): Promis
         updatedAt: now,
       });
     }
-    await db.atomicUpdate<NotificationDoc>(
+    const queuedUpd = await db.atomicUpdate<NotificationDoc>(
       COLLECTIONS.NOTIFICATIONS,
       claimId,
       () => true,
@@ -441,6 +442,7 @@ export async function sendOperatorAlert(params: SendOperatorAlertParams): Promis
         updatedAt: now,
       }),
     );
+    if (!queuedUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.markQueuedMissed", claimId, dedupKey }));
     return { active: true, sent: false, deduped: false, queuedForRetry: true, dlqId: effectiveDlqId, error: reason };
   }
 
@@ -655,7 +657,7 @@ export async function drainAlertOutbox(
     const effectiveDlqId = trimmedStr(pl.dlqId) || `dlq_alert_${sanitizeKey(dedupKey)}`;
 
     if (firstFailedAt > 0 && nowUtcMs - firstFailedAt > ALERT_OUTBOX_MAX_WINDOW_MS) {
-      await db.atomicUpdate<NotificationDoc>(
+      const expiredUpd = await db.atomicUpdate<NotificationDoc>(
         COLLECTIONS.NOTIFICATIONS,
         doc._id,
         (cur) => cur.status === "queued",
@@ -666,6 +668,7 @@ export async function drainAlertOutbox(
           updatedAt: nowUtcMs,
         }),
       );
+      if (!expiredUpd.updated) return;
       await recordDeadLetter(db, {
         id: effectiveDlqId,
         service: "alert_webhook",
@@ -709,7 +712,7 @@ export async function drainAlertOutbox(
     const nextAttempts = claimedAttempts + 1;
 
     if (whRes.sent) {
-      await db.atomicUpdate<NotificationDoc>(
+      const sentUpd = await db.atomicUpdate<NotificationDoc>(
         COLLECTIONS.NOTIFICATIONS,
         doc._id,
         () => true,
@@ -720,12 +723,13 @@ export async function drainAlertOutbox(
           updatedAt: nowUtcMs,
         }),
       );
+      if (!sentUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.outboxSentMissed", docId: doc._id, dedupKey }));
       await resolveDlqIfOpen(db, effectiveDlqId, nowUtcMs, `alert webhook delivered via ${whRes.channel ?? "primary"}`);
       deliveredCount += 1;
     } else {
       const reason = whRes.reason ?? (whRes.active ? "WEBHOOK_SEND_FAILED" : "WEBHOOK_NOT_CONFIGURED");
       const nextRetry = nowUtcMs + computeAlertBackoffMs(nextAttempts);
-      await db.atomicUpdate<NotificationDoc>(
+      const retryUpd = await db.atomicUpdate<NotificationDoc>(
         COLLECTIONS.NOTIFICATIONS,
         doc._id,
         () => true,
@@ -736,6 +740,7 @@ export async function drainAlertOutbox(
           updatedAt: nowUtcMs,
         }),
       );
+      if (!retryUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.outboxRetryMissed", docId: doc._id, dedupKey }));
       if (whRes.active) {
         await recordDeadLetter(db, {
           id: effectiveDlqId,

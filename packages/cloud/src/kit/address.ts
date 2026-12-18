@@ -86,7 +86,8 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "地址创建冲突，请重试");
     }
     for (const sibId of siblingsToDemote) {
-      await tx.atomicUpdate<AddressDoc>(COLLECTIONS.ADDRESSES, sibId, (c) => c.ownerUserId === params.ownerUserId && c.type === params.type && c.isDefault, (c) => ({ ...c, isDefault: false, updatedAt: now }));
+      const demoted = await tx.atomicUpdate<AddressDoc>(COLLECTIONS.ADDRESSES, sibId, (c) => c.ownerUserId === params.ownerUserId && c.type === params.type && c.isDefault, (c) => ({ ...c, isDefault: false, updatedAt: now }));
+      if (!demoted.updated && demoted.doc?.isDefault) throw new AppError(ERROR_CODES.CAS_CONFLICT, "默认地址切换并发冲突，请重试");
     }
   });
   return { address: nextDoc, addrChanged, wasDefault };

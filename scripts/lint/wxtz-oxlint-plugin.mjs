@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import path from "node:path";
+import { lexJsTs } from "../audit/js-lexer.mjs";
 
 const ALL_PACKAGES = new Set(["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
 const CLIENT_PACKAGES = new Set(["admin", "mp-weaver", "mp-buyer"]);
@@ -26,7 +28,12 @@ const KERNEL_FORBIDDEN_NODE_BUILTINS = new Set(["fs", "http", "https", "child_pr
 const KERNEL_FORBIDDEN_HOST_MODULES = new Set(["browsersession", "egodriver", "egocdpdriver"]);
 
 const PURE_KERNEL_FORBIDDEN_GLOBALS = new Set(["setTimeout", "setInterval", "fetch"]);
-const CAS_FN_NAMES = new Set(["transitionDoc", "transitionStatus", "casPatchDoc"]);
+const GLOBAL_SCOPE_NAMES = new Set(["globalThis", "window", "self"]);
+const CAS_FN_NAMES = new Set(["transitionDoc", "transitionStatus", "casPatchDoc", "atomicUpdate"]);
+const CAS_EXCLUDED_BASENAMES = new Set(["db.ts", "wxCloudAdapter.ts", "transition.ts", "orderLifecycle.ts"]);
+const CAS_RESULT_FIELDS = new Set(["moved", "updated", "doc"]);
+const PROMISE_AGGREGATOR_METHODS = new Set(["all", "allSettled", "race", "any"]);
+const ARRAY_INSPECT_METHODS = new Set(["every", "some", "map", "filter", "find", "findIndex", "flatMap", "reduce", "reduceRight"]);
 
 const SUPPRESSION_RE =
   /\b(?:oxlint-disable(?:-next-line|-line)?|eslint-disable(?:-next-line|-line)?)\b|@ts-(?:ignore|expect-error|nocheck)\b/;
@@ -42,6 +49,16 @@ function normalizeFilename(filename) {
 function extractPackagesRelPath(normFilename) {
   const match = normFilename.match(/(?:^|\/)(packages\/.+)$/);
   return match ? match[1] : null;
+}
+
+function findRepoRootFromFilename(normFilename, relPath) {
+  if (!relPath) return null;
+  const suffix = `/${relPath}`;
+  if (normFilename.endsWith(suffix)) {
+    return normFilename.slice(0, normFilename.length - suffix.length) || "/";
+  }
+  if (normFilename === relPath) return normalizeFilename(process.cwd());
+  return null;
 }
 
 function isTestOrReproPath(normFilename) {
@@ -63,11 +80,57 @@ function getMemberPropertyName(memberExpr) {
   return null;
 }
 
-function getCalleeName(callee) {
-  if (!callee) return null;
-  if (callee.type === "Identifier") return callee.name;
-  if (callee.type === "MemberExpression") return getMemberPropertyName(callee);
+function getImportedName(specifier) {
+  if (!specifier || specifier.type !== "ImportSpecifier") return null;
+  if (specifier.imported?.type === "Identifier") return specifier.imported.name;
+  if (specifier.imported?.type === "Literal" && typeof specifier.imported.value === "string") {
+    return specifier.imported.value;
+  }
   return null;
+}
+
+function getExportedLocalName(specifier) {
+  if (!specifier || specifier.type !== "ExportSpecifier") return null;
+  if (specifier.local?.type === "Identifier") return specifier.local.name;
+  if (specifier.local?.type === "Literal" && typeof specifier.local.value === "string") {
+    return specifier.local.value;
+  }
+  return null;
+}
+
+function getPropertyKeyName(prop) {
+  if (!prop || prop.type !== "Property" || prop.computed) {
+    if (prop?.computed && prop.key?.type === "Literal" && typeof prop.key.value === "string") {
+      return prop.key.value;
+    }
+    return null;
+  }
+  if (prop.key?.type === "Identifier") return prop.key.name;
+  if (prop.key?.type === "Literal" && typeof prop.key.value === "string") return prop.key.value;
+  return null;
+}
+
+function unwrapCalleeDown(expr) {
+  let cur = expr;
+  while (cur) {
+    switch (cur.type) {
+      case "ParenthesizedExpression":
+      case "ChainExpression":
+      case "TSAsExpression":
+      case "TSSatisfiesExpression":
+      case "TSNonNullExpression":
+      case "TSTypeAssertion":
+      case "TSInstantiationExpression":
+        cur = cur.expression;
+        break;
+      case "SequenceExpression":
+        cur = cur.expressions[cur.expressions.length - 1];
+        break;
+      default:
+        return cur;
+    }
+  }
+  return cur;
 }
 
 function stripModuleExt(segment) {
@@ -91,6 +154,14 @@ function extractNodeBuiltinRoot(spec) {
   return null;
 }
 
+function isForbiddenKernelSpecifier(spec) {
+  const builtinRoot = extractNodeBuiltinRoot(spec);
+  const leafName = getSpecifierLeafName(spec).toLowerCase();
+  const isForbiddenKernelBuiltin =
+    builtinRoot !== null && KERNEL_FORBIDDEN_NODE_BUILTINS.has(builtinRoot);
+  return isForbiddenKernelBuiltin || KERNEL_FORBIDDEN_HOST_MODULES.has(leafName);
+}
+
 function resolveTargetPackage(relPath, spec) {
   const scoped = spec.match(/^@wxtz\/([^/]+)/);
   if (scoped) {
@@ -108,38 +179,178 @@ function resolveTargetPackage(relPath, spec) {
   return null;
 }
 
-function unwrapDiscardedExpressions(expr, out) {
-  if (!expr) return;
-  switch (expr.type) {
-    case "ParenthesizedExpression":
-    case "ChainExpression":
-    case "TSAsExpression":
-    case "TSSatisfiesExpression":
-    case "TSNonNullExpression":
-    case "TSTypeAssertion":
-      unwrapDiscardedExpressions(expr.expression, out);
-      return;
-    case "AwaitExpression":
-      unwrapDiscardedExpressions(expr.argument, out);
-      return;
-    case "UnaryExpression":
-      if (expr.operator === "void") {
-        unwrapDiscardedExpressions(expr.argument, out);
-        return;
-      }
-      out.push(expr);
-      return;
-    case "SequenceExpression":
-      for (const item of expr.expressions) {
-        unwrapDiscardedExpressions(item, out);
-      }
-      return;
+function resolveLocalFile(fromAbs, spec) {
+  const base = path.resolve(path.dirname(fromAbs), spec);
+  const candidates = [base];
+  if (/\.[cm]?js$/.test(base)) {
+    candidates.push(
+      base.replace(/\.js$/, ".ts"),
+      base.replace(/\.js$/, ".tsx"),
+      base.replace(/\.mjs$/, ".mts"),
+      base.replace(/\.cjs$/, ".cts"),
+    );
+  }
+  candidates.push(
+    `${base}.ts`,
+    `${base}.mts`,
+    `${base}.cts`,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    path.join(base, "index.ts"),
+    path.join(base, "index.mts"),
+    path.join(base, "index.js"),
+  );
+  return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
+}
+
+function resolveModuleOnDisk(fromAbs, spec, repoRoot) {
+  if (spec.startsWith(".")) {
+    return resolveLocalFile(fromAbs, spec);
+  }
+  const scoped = spec.match(/^@wxtz\/([^/]+)(?:\/(.*))?$/);
+  if (scoped && repoRoot) {
+    const pkg = scoped[1];
+    const sub = scoped[2];
+    const pkgSrcDir = path.join(repoRoot, "packages", pkg, "src");
+    if (!sub) {
+      return resolveLocalFile(path.join(pkgSrcDir, "_anchor.ts"), "./index.ts");
+    }
+    return (
+      resolveLocalFile(path.join(pkgSrcDir, "_anchor.ts"), `./${sub}`) ??
+      resolveLocalFile(path.join(repoRoot, "packages", pkg, "_anchor.ts"), `./${sub}`)
+    );
+  }
+  return null;
+}
+
+function readQuotedLiteralAt(codeNoComments, quoteIdx) {
+  const quote = codeNoComments[quoteIdx];
+  if (quote !== "'" && quote !== '"') return null;
+  let i = quoteIdx + 1;
+  let out = "";
+  while (i < codeNoComments.length) {
+    const ch = codeNoComments[i];
+    if (ch === "\\" && i + 1 < codeNoComments.length) {
+      out += codeNoComments[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return out;
+    out += ch;
+    i += 1;
+  }
+  return null;
+}
+
+function isAllTypeClause(clause) {
+  const trimmed = clause.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  const items = trimmed
+    .slice(1, -1)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 && items.every((item) => /^type\s+/.test(item));
+}
+
+function extractRuntimeModuleSpecifiers(rawSrc) {
+  const { codeOnly, codeNoComments } = lexJsTs(rawSrc);
+  const specs = [];
+
+  const importFromRe = /(?:^|[;\n}])\s*import\s+(?!type\b(?:\s*[{*A-Za-z_$]))([^;=()]*?)\bfrom\s*(["'])/g;
+  for (const m of codeOnly.matchAll(importFromRe)) {
+    if (isAllTypeClause(m[1] ?? "")) continue;
+    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
+    if (spec) specs.push(spec);
+  }
+
+  const exportFromRe =
+    /(?:^|[;\n}])\s*export\s+(?!type\b(?:\s*[{*]))(\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^;=()]*?\})\s*from\s*(["'])/g;
+  for (const m of codeOnly.matchAll(exportFromRe)) {
+    if (isAllTypeClause(m[1] ?? "")) continue;
+    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
+    if (spec) specs.push(spec);
+  }
+
+  const sideEffectRe = /(?:^|[;\n}])\s*import\s*(["'])/g;
+  for (const m of codeOnly.matchAll(sideEffectRe)) {
+    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
+    if (spec) specs.push(spec);
+  }
+
+  const dynamicOrRequireRe = /(?:^|[^.\w$])(?:import|require)\s*\(\s*(["'])/g;
+  for (const m of codeOnly.matchAll(dynamicOrRequireRe)) {
+    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
+    if (spec) specs.push(spec);
+  }
+
+  return specs;
+}
+
+function isTypeOnlyImportDeclaration(node) {
+  if (node.importKind === "type") return true;
+  if (node.specifiers && node.specifiers.length > 0) {
+    return node.specifiers.every((s) => s.type === "ImportSpecifier" && s.importKind === "type");
+  }
+  return false;
+}
+
+function isTypeOnlyExportNamedDeclaration(node) {
+  if (node.exportKind === "type") return true;
+  if (node.specifiers && node.specifiers.length > 0) {
+    return node.specifiers.every((s) => s.exportKind === "type");
+  }
+  return false;
+}
+
+function containsSwitchExit(node) {
+  if (!node || typeof node !== "object") return false;
+  switch (node.type) {
+    case "BreakStatement":
+    case "ContinueStatement":
+      return true;
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+    case "ArrowFunctionExpression":
+    case "ClassDeclaration":
+    case "ClassExpression":
+    case "SwitchStatement":
+    case "ForStatement":
+    case "ForInStatement":
+    case "ForOfStatement":
+    case "WhileStatement":
+    case "DoWhileStatement":
+      return false;
+    case "BlockStatement":
+      return Array.isArray(node.body) && node.body.some(containsSwitchExit);
+    case "IfStatement":
+      return containsSwitchExit(node.consequent) || containsSwitchExit(node.alternate);
+    case "TryStatement":
+      return (
+        containsSwitchExit(node.block) ||
+        containsSwitchExit(node.handler) ||
+        containsSwitchExit(node.finalizer)
+      );
+    case "CatchClause":
+      return containsSwitchExit(node.body);
+    case "LabeledStatement":
+      return containsSwitchExit(node.body);
     default:
-      out.push(expr);
+      return false;
   }
 }
 
-function hasDirectThrowOrReturn(node) {
+function allPathsTerminateStatements(stmts, inSwitchCase = false) {
+  if (!Array.isArray(stmts)) return false;
+  for (const stmt of stmts) {
+    if (allPathsTerminate(stmt, inSwitchCase)) return true;
+    if (inSwitchCase && containsSwitchExit(stmt)) return false;
+  }
+  return false;
+}
+
+function allPathsTerminate(node, inSwitchCase = false) {
   if (!node || typeof node !== "object") return false;
   switch (node.type) {
     case "ThrowStatement":
@@ -152,21 +363,33 @@ function hasDirectThrowOrReturn(node) {
     case "ClassExpression":
       return false;
     case "BlockStatement":
-      return Array.isArray(node.body) && node.body.some(hasDirectThrowOrReturn);
+      return allPathsTerminateStatements(node.body, inSwitchCase);
     case "IfStatement":
-      return hasDirectThrowOrReturn(node.consequent) || hasDirectThrowOrReturn(node.alternate);
-    case "SwitchStatement":
-      return Array.isArray(node.cases) && node.cases.some(hasDirectThrowOrReturn);
-    case "SwitchCase":
-      return Array.isArray(node.consequent) && node.consequent.some(hasDirectThrowOrReturn);
-    case "TryStatement":
       return (
-        hasDirectThrowOrReturn(node.block) ||
-        hasDirectThrowOrReturn(node.handler) ||
-        hasDirectThrowOrReturn(node.finalizer)
+        Boolean(node.alternate) &&
+        allPathsTerminate(node.consequent, inSwitchCase) &&
+        allPathsTerminate(node.alternate, inSwitchCase)
+      );
+    case "SwitchStatement": {
+      const cases = node.cases;
+      if (!Array.isArray(cases) || !cases.some((c) => c.test === null)) return false;
+      for (let i = 0; i < cases.length; i += 1) {
+        const c = cases[i];
+        const terminates = allPathsTerminateStatements(c.consequent, true);
+        if (terminates) continue;
+        if (Array.isArray(c.consequent) && c.consequent.some(containsSwitchExit)) return false;
+        if (i === cases.length - 1) return false;
+      }
+      return true;
+    }
+    case "TryStatement":
+      if (node.finalizer && allPathsTerminate(node.finalizer, inSwitchCase)) return true;
+      return (
+        allPathsTerminate(node.block, inSwitchCase) &&
+        (!node.handler || allPathsTerminate(node.handler, inSwitchCase))
       );
     case "CatchClause":
-      return hasDirectThrowOrReturn(node.body);
+      return allPathsTerminate(node.body, inSwitchCase);
     case "ForStatement":
     case "ForInStatement":
     case "ForOfStatement":
@@ -174,10 +397,30 @@ function hasDirectThrowOrReturn(node) {
     case "DoWhileStatement":
     case "LabeledStatement":
     case "WithStatement":
-      return hasDirectThrowOrReturn(node.body);
+      return false;
     default:
       return false;
   }
+}
+
+function unwrapGlobalMemberChain(expr) {
+  const cur = unwrapCalleeDown(expr);
+  if (!cur) return null;
+  let parts;
+  if (cur.type === "Identifier") {
+    parts = [cur.name];
+  } else if (cur.type === "MemberExpression") {
+    const base = unwrapGlobalMemberChain(cur.object);
+    const prop = getMemberPropertyName(cur);
+    if (!base || prop === null) return null;
+    parts = [...base, prop];
+  } else {
+    return null;
+  }
+  while (parts.length > 1 && GLOBAL_SCOPE_NAMES.has(parts[0])) {
+    parts = parts.slice(1);
+  }
+  return parts;
 }
 
 const packageBoundaryRule = {
@@ -197,8 +440,11 @@ const packageBoundaryRule = {
     if (!relPath && !isKernelFile) return {};
 
     const sourcePkg = relPath ? relPath.split("/")[1] : null;
+    const isProdPackage = Boolean(sourcePkg && ALL_PACKAGES.has(sourcePkg));
     const isInPageFile =
       relPath !== null && relPath.startsWith("packages/workstation/src/ego/in-page/");
+    const repoRoot = findRepoRootFromFilename(normFilename, relPath);
+    const createRequireAliases = new Set();
 
     function checkSpecifier(sourceNode) {
       if (!sourceNode || sourceNode.type !== "Literal" || typeof sourceNode.value !== "string") {
@@ -259,30 +505,152 @@ const packageBoundaryRule = {
         }
       }
 
-      if (isKernelFile) {
-        const isForbiddenKernelBuiltin =
-          builtinRoot !== null && KERNEL_FORBIDDEN_NODE_BUILTINS.has(builtinRoot);
-        if (isForbiddenKernelBuiltin || KERNEL_FORBIDDEN_HOST_MODULES.has(leafName)) {
-          context.report({
-            node: sourceNode,
-            message: `Sub-layer boundary violation: *.kernel.ts cannot import "${spec}". Pass host I/O results as explicit parameters into *.kernel.ts.`,
-          });
+      if (isKernelFile && isForbiddenKernelSpecifier(spec)) {
+        context.report({
+          node: sourceNode,
+          message: `Sub-layer boundary violation: *.kernel.ts cannot import "${spec}". Pass host I/O results as explicit parameters into *.kernel.ts.`,
+        });
+      }
+    }
+
+    function checkKernelTransitiveImports(sourceNode) {
+      if (!isKernelFile || !sourceNode || sourceNode.type !== "Literal" || typeof sourceNode.value !== "string") {
+        return;
+      }
+      const rootSpec = sourceNode.value;
+      if (isForbiddenKernelSpecifier(rootSpec)) return;
+
+      const entryAbs = resolveModuleOnDisk(normFilename, rootSpec, repoRoot);
+      if (!entryAbs) return;
+
+      const visited = new Set([normFilename]);
+      const queue = [{ abs: entryAbs, via: rootSpec }];
+
+      while (queue.length > 0) {
+        const current = queue.shift();
+        if (visited.has(current.abs)) continue;
+        visited.add(current.abs);
+
+        let raw;
+        try {
+          raw = fs.readFileSync(current.abs, "utf8");
+        } catch {
+          continue;
+        }
+
+        const childSpecs = extractRuntimeModuleSpecifiers(raw);
+        for (const childSpec of childSpecs) {
+          if (isForbiddenKernelSpecifier(childSpec)) {
+            context.report({
+              node: sourceNode,
+              message: `Sub-layer boundary violation: *.kernel.ts transitively imports "${childSpec}" via "${current.via}". Pass host I/O results as explicit parameters into *.kernel.ts.`,
+            });
+            return;
+          }
+          const nextAbs = resolveModuleOnDisk(current.abs, childSpec, repoRoot);
+          if (nextAbs && !visited.has(nextAbs)) {
+            queue.push({ abs: nextAbs, via: `${current.via} -> ${childSpec}` });
+          }
         }
       }
     }
 
     return {
       ImportDeclaration(node) {
+        if (
+          isProdPackage &&
+          node.source?.type === "Literal" &&
+          (node.source.value === "node:module" || node.source.value === "module")
+        ) {
+          for (const spec of node.specifiers ?? []) {
+            if (getImportedName(spec) === "createRequire") {
+              if (spec.local?.type === "Identifier") {
+                createRequireAliases.add(spec.local.name);
+              }
+              context.report({
+                node: spec,
+                message: `Package boundary violation: importing createRequire from "${node.source.value}" is forbidden in production packages.`,
+              });
+            }
+          }
+        }
         checkSpecifier(node.source);
+        if (isKernelFile && !isTypeOnlyImportDeclaration(node)) {
+          checkKernelTransitiveImports(node.source);
+        }
       },
       ExportNamedDeclaration(node) {
-        if (node.source) checkSpecifier(node.source);
+        if (!node.source) return;
+        if (
+          isProdPackage &&
+          node.source.type === "Literal" &&
+          (node.source.value === "node:module" || node.source.value === "module")
+        ) {
+          for (const spec of node.specifiers ?? []) {
+            if (getExportedLocalName(spec) === "createRequire") {
+              context.report({
+                node: spec,
+                message: `Package boundary violation: re-exporting createRequire from "${node.source.value}" is forbidden in production packages.`,
+              });
+            }
+          }
+        }
+        checkSpecifier(node.source);
+        if (isKernelFile && !isTypeOnlyExportNamedDeclaration(node)) {
+          checkKernelTransitiveImports(node.source);
+        }
       },
       ExportAllDeclaration(node) {
         checkSpecifier(node.source);
+        if (isKernelFile && node.exportKind !== "type") {
+          checkKernelTransitiveImports(node.source);
+        }
       },
       ImportExpression(node) {
+        if (isProdPackage && (!node.source || node.source.type !== "Literal" || typeof node.source.value !== "string")) {
+          context.report({
+            node,
+            message: "Package boundary violation: dynamic import(...) must use a static string literal.",
+          });
+          return;
+        }
         checkSpecifier(node.source);
+        if (isKernelFile) {
+          checkKernelTransitiveImports(node.source);
+        }
+      },
+      CallExpression(node) {
+        if (!isProdPackage) return;
+        const callee = unwrapCalleeDown(node.callee);
+        if (!callee) return;
+        if (callee.type === "Identifier" && callee.name === "require") {
+          context.report({
+            node,
+            message: "Package boundary violation: calling require() is forbidden in production packages.",
+          });
+          return;
+        }
+        if (
+          callee.type === "MemberExpression" &&
+          getMemberPropertyName(callee) === "require" &&
+          callee.object?.type === "Identifier" &&
+          (GLOBAL_SCOPE_NAMES.has(callee.object.name) || callee.object.name === "module")
+        ) {
+          context.report({
+            node,
+            message: "Package boundary violation: calling require() is forbidden in production packages.",
+          });
+          return;
+        }
+        const isCreateRequireCall =
+          (callee.type === "Identifier" && (callee.name === "createRequire" || createRequireAliases.has(callee.name))) ||
+          (callee.type === "MemberExpression" && getMemberPropertyName(callee) === "createRequire");
+        if (isCreateRequireCall) {
+          context.report({
+            node,
+            message: "Package boundary violation: calling createRequire() is forbidden in production packages.",
+          });
+        }
       },
     };
   },
@@ -302,51 +670,43 @@ const pureKernelRule = {
 
     return {
       CallExpression(node) {
-        const { callee } = node;
-        if (callee.type === "MemberExpression") {
-          const prop = getMemberPropertyName(callee);
-          if (callee.object?.type === "Identifier") {
-            if (callee.object.name === "Date" && prop === "now") {
-              context.report({
-                node,
-                message:
-                  "Pure kernel violation: Date.now() is forbidden in *.kernel.ts. Pass nowUtcMs as an explicit parameter.",
-              });
-              return;
-            }
-            if (callee.object.name === "Math" && prop === "random") {
-              context.report({
-                node,
-                message:
-                  "Pure kernel violation: Math.random() is forbidden in *.kernel.ts. Pass deterministic inputs or a seed as explicit parameters.",
-              });
-              return;
-            }
-            if (
-              (callee.object.name === "globalThis" || callee.object.name === "window") &&
-              prop !== null &&
-              PURE_KERNEL_FORBIDDEN_GLOBALS.has(prop)
-            ) {
-              context.report({
-                node,
-                message: `Pure kernel violation: ${prop}() is forbidden in *.kernel.ts. Keep timers and network I/O outside the kernel.`,
-              });
-              return;
-            }
-          }
-        } else if (callee.type === "Identifier" && PURE_KERNEL_FORBIDDEN_GLOBALS.has(callee.name)) {
+        const parts = unwrapGlobalMemberChain(node.callee);
+        if (!parts || parts.length === 0) return;
+
+        if (parts.length === 2 && parts[0] === "Date" && parts[1] === "now") {
           context.report({
             node,
-            message: `Pure kernel violation: ${callee.name}() is forbidden in *.kernel.ts. Keep timers and network I/O outside the kernel.`,
+            message:
+              "Pure kernel violation: Date.now() is forbidden in *.kernel.ts. Pass nowUtcMs as an explicit parameter.",
+          });
+          return;
+        }
+        if (parts.length === 1 && parts[0] === "Date") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: Date() is forbidden in *.kernel.ts. Pass an explicit timestamp parameter instead.",
+          });
+          return;
+        }
+        if (parts.length === 2 && parts[0] === "Math" && parts[1] === "random") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: Math.random() is forbidden in *.kernel.ts. Pass deterministic inputs or a seed as explicit parameters.",
+          });
+          return;
+        }
+        if (parts.length === 1 && PURE_KERNEL_FORBIDDEN_GLOBALS.has(parts[0])) {
+          context.report({
+            node,
+            message: `Pure kernel violation: ${parts[0]}() is forbidden in *.kernel.ts. Keep timers and network I/O outside the kernel.`,
           });
         }
       },
       NewExpression(node) {
-        if (
-          node.callee?.type === "Identifier" &&
-          node.callee.name === "Date" &&
-          node.arguments.length === 0
-        ) {
+        const parts = unwrapGlobalMemberChain(node.callee);
+        if (parts && parts.length === 1 && parts[0] === "Date" && node.arguments.length === 0) {
           context.report({
             node,
             message:
@@ -355,7 +715,7 @@ const pureKernelRule = {
         }
       },
       CatchClause(node) {
-        if (!hasDirectThrowOrReturn(node.body)) {
+        if (!allPathsTerminate(node.body)) {
           context.report({
             node,
             message:
@@ -366,6 +726,607 @@ const pureKernelRule = {
     };
   },
 };
+
+function resolveIdentifierVariable(context, identNode) {
+  if (!identNode || identNode.type !== "Identifier") return null;
+  const scope = context.sourceCode.getScope(identNode);
+  const directRef = scope.references?.find((r) => r.identifier === identNode);
+  if (directRef?.resolved) return directRef.resolved;
+  let cur = scope;
+  while (cur) {
+    const found = cur.set?.get(identNode.name) ?? cur.variables?.find((v) => v.name === identNode.name);
+    if (found) return found;
+    cur = cur.upper;
+  }
+  return null;
+}
+
+function getObjectPatternKeyForVar(pattern, targetName) {
+  if (!pattern || pattern.type !== "ObjectPattern") return null;
+  for (const prop of pattern.properties ?? []) {
+    if (prop.type !== "Property") continue;
+    const keyName = getPropertyKeyName(prop);
+    if (!keyName) continue;
+    if (prop.value?.type === "Identifier" && prop.value.name === targetName) {
+      return keyName;
+    }
+  }
+  return null;
+}
+
+function isCasReference(context, expr, visitedVars = new Set()) {
+  const cur = unwrapCalleeDown(expr);
+  if (!cur) return false;
+
+  if (cur.type === "MemberExpression") {
+    const prop = getMemberPropertyName(cur);
+    return prop !== null && CAS_FN_NAMES.has(prop);
+  }
+
+  if (
+    cur.type === "CallExpression" &&
+    cur.callee?.type === "MemberExpression" &&
+    getMemberPropertyName(cur.callee) === "bind"
+  ) {
+    return isCasReference(context, cur.callee.object, visitedVars);
+  }
+
+  if (cur.type !== "Identifier") return false;
+
+  const variable = resolveIdentifierVariable(context, cur);
+  if (!variable) return CAS_FN_NAMES.has(cur.name);
+  if (visitedVars.has(variable)) return false;
+  visitedVars.add(variable);
+
+  for (const def of variable.defs ?? []) {
+    if (def.type === "ImportBinding" && def.node?.type === "ImportSpecifier") {
+      const impName = getImportedName(def.node);
+      if (impName && CAS_FN_NAMES.has(impName)) return true;
+    }
+    if (def.type === "FunctionName" && def.node?.type === "TSDeclareFunction") {
+      if (CAS_FN_NAMES.has(cur.name)) return true;
+    }
+    if (def.type === "Variable" && def.node?.type === "VariableDeclarator") {
+      if (def.node.id?.type === "Identifier") {
+        if (def.node.init) {
+          if (isCasReference(context, def.node.init, visitedVars)) return true;
+        } else if (
+          CAS_FN_NAMES.has(cur.name) &&
+          !(variable.references ?? []).some((r) => r.isWrite?.() && r.identifier?.parent?.type === "AssignmentExpression")
+        ) {
+          return true;
+        }
+      } else if (def.node.id?.type === "ObjectPattern") {
+        const keyName = getObjectPatternKeyForVar(def.node.id, variable.name);
+        if (keyName && CAS_FN_NAMES.has(keyName)) return true;
+      }
+    }
+  }
+
+  for (const ref of variable.references ?? []) {
+    if (!ref.isWrite?.()) continue;
+    const parent = ref.identifier?.parent;
+    if (parent?.type === "AssignmentExpression" && parent.left === ref.identifier) {
+      if (isCasReference(context, parent.right, visitedVars)) return true;
+    }
+  }
+
+  return (variable.defs?.length ?? 0) === 0 && CAS_FN_NAMES.has(cur.name);
+}
+
+function walkUpTransparentExpr(node) {
+  let cur = node;
+  while (cur && cur.parent) {
+    const p = cur.parent;
+    if (
+      p.type === "ParenthesizedExpression" ||
+      p.type === "ChainExpression" ||
+      p.type === "TSAsExpression" ||
+      p.type === "TSSatisfiesExpression" ||
+      p.type === "TSNonNullExpression" ||
+      p.type === "TSTypeAssertion" ||
+      p.type === "AwaitExpression"
+    ) {
+      cur = p;
+      continue;
+    }
+    if (p.type === "SequenceExpression") {
+      if (p.expressions[p.expressions.length - 1] === cur) {
+        cur = p;
+        continue;
+      }
+      return { node: cur, parent: p, truncatedInSequence: true };
+    }
+    if (p.type === "ConditionalExpression" && (p.consequent === cur || p.alternate === cur)) {
+      cur = p;
+      continue;
+    }
+    if (p.type === "LogicalExpression" && p.right === cur) {
+      cur = p;
+      continue;
+    }
+    return { node: cur, parent: p, truncatedInSequence: false };
+  }
+  return { node: cur, parent: null, truncatedInSequence: false };
+}
+
+function isSimpleValueConsumed(context, expr, visitedVars = new Set()) {
+  const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(expr);
+  if (truncatedInSequence || !parent) return false;
+
+  if (parent.type === "ExpressionStatement") return false;
+  if (parent.type === "UnaryExpression" && parent.operator === "void") return false;
+
+  if (parent.type === "VariableDeclarator" && parent.init === cur) {
+    return isBindingNodeConsumed(context, parent.id, parent, "projected", visitedVars);
+  }
+  if (parent.type === "AssignmentExpression" && parent.right === cur) {
+    if (parent.parent?.type === "ExpressionStatement") {
+      return isAssignmentTargetConsumed(context, parent.left, "projected", visitedVars);
+    }
+    return isSimpleValueConsumed(context, parent, visitedVars);
+  }
+  return true;
+}
+
+function isProjectedVarConsumed(context, variable, visitedVars = new Set()) {
+  if (!variable || visitedVars.has(variable)) return false;
+  visitedVars.add(variable);
+
+  for (const ref of variable.references ?? []) {
+    if (!ref.isRead?.()) continue;
+    const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(ref.identifier);
+    if (truncatedInSequence || !parent) continue;
+    if (parent.type === "ExpressionStatement") continue;
+    if (parent.type === "UnaryExpression" && parent.operator === "void") continue;
+    if (parent.type === "VariableDeclarator" && parent.init === cur) {
+      if (isBindingNodeConsumed(context, parent.id, parent, "projected", visitedVars)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isWholeCasVarConsumed(context, variable, visitedVars = new Set()) {
+  if (!variable || visitedVars.has(variable)) return false;
+  visitedVars.add(variable);
+
+  for (const ref of variable.references ?? []) {
+    if (!ref.isRead?.()) continue;
+    if (isCasExprConsumed(context, ref.identifier, "cas", visitedVars)) return true;
+  }
+  return false;
+}
+
+function isArrayVarConsumed(context, variable, elemIdx, visitedVars = new Set()) {
+  if (!variable || visitedVars.has(variable)) return false;
+  visitedVars.add(variable);
+
+  for (const ref of variable.references ?? []) {
+    if (!ref.isRead?.()) continue;
+    const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(ref.identifier);
+    if (truncatedInSequence || !parent) continue;
+    if (parent.type === "ExpressionStatement") continue;
+    if (parent.type === "UnaryExpression" && parent.operator === "void") continue;
+
+    if (parent.type === "CallExpression" && parent.arguments.includes(cur)) {
+      if (
+        parent.callee?.type === "MemberExpression" &&
+        parent.callee.object?.type === "Identifier" &&
+        parent.callee.object.name === "Promise" &&
+        PROMISE_AGGREGATOR_METHODS.has(getMemberPropertyName(parent.callee) ?? "")
+      ) {
+        if (isPromiseCollectionConsumed(context, parent, elemIdx, visitedVars)) return true;
+        continue;
+      }
+      return true;
+    }
+    if (parent.type === "MemberExpression" && parent.object === cur) {
+      const prop = getMemberPropertyName(parent);
+      if (parent.parent?.type === "CallExpression" && parent.parent.callee === parent && prop && ARRAY_INSPECT_METHODS.has(prop)) {
+        if (isArrayIterMethodConsumed(context, parent.parent, visitedVars)) return true;
+        continue;
+      }
+      if (parent.computed && parent.property?.type === "Literal" && typeof parent.property.value === "number") {
+        if (isCasExprConsumed(context, parent, "cas", visitedVars)) return true;
+        continue;
+      }
+      if (prop === "length") continue;
+    }
+    if (parent.type === "ForOfStatement" && parent.right === cur) {
+      if (isBindingNodeConsumed(context, parent.left, parent, "cas", visitedVars)) return true;
+      continue;
+    }
+    if (parent.type === "ReturnStatement") return true;
+    if (parent.type === "ArrowFunctionExpression" && parent.expression && parent.body === cur) return true;
+    if (parent.type === "SpreadElement" && parent.parent?.type === "ArrayExpression") {
+      const arr = parent.parent;
+      const idx = arr.elements.indexOf(parent);
+      if (isArrayLiteralConsumed(context, arr, idx, visitedVars)) return true;
+    }
+  }
+  return false;
+}
+
+function isSettledResultVarConsumed(context, variable, visitedVars = new Set()) {
+  if (!variable || visitedVars.has(variable)) return false;
+  visitedVars.add(variable);
+
+  for (const ref of variable.references ?? []) {
+    if (!ref.isRead?.()) continue;
+    const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(ref.identifier);
+    if (truncatedInSequence || !parent) continue;
+    if (parent.type === "ExpressionStatement") continue;
+    if (parent.type === "UnaryExpression" && parent.operator === "void") continue;
+    if (parent.type === "MemberExpression" && parent.object === cur) {
+      const prop = getMemberPropertyName(parent);
+      if (prop === "status") return true;
+      if (prop === "value") {
+        if (isCasExprConsumed(context, parent, "cas", visitedVars)) return true;
+        continue;
+      }
+    }
+    if (parent.type === "ReturnStatement") return true;
+    if (parent.type === "CallExpression" && parent.arguments.includes(cur)) return true;
+  }
+  return false;
+}
+
+function isBindingNodeConsumed(context, pattern, declNode, mode, visitedVars = new Set()) {
+  if (!pattern) return false;
+  const declaredVars = context.sourceCode.getDeclaredVariables(declNode) ?? [];
+  const findVar = (name) => declaredVars.find((v) => v.name === name) ?? null;
+
+  if (pattern.type === "Identifier") {
+    const v = findVar(pattern.name);
+    if (mode === "cas") return isWholeCasVarConsumed(context, v, visitedVars);
+    if (mode === "settled") return isSettledResultVarConsumed(context, v, visitedVars);
+    if (mode === "array") return isArrayVarConsumed(context, v, null, visitedVars);
+    return isProjectedVarConsumed(context, v, visitedVars);
+  }
+
+  if (pattern.type === "ObjectPattern") {
+    if (!pattern.properties || pattern.properties.length === 0) return false;
+    for (const prop of pattern.properties) {
+      if (prop.type === "RestElement") {
+        if (isBindingNodeConsumed(context, prop.argument, declNode, mode, visitedVars)) return true;
+        continue;
+      }
+      if (prop.type === "Property") {
+        const keyName = getPropertyKeyName(prop);
+        if (mode === "cas" && !CAS_RESULT_FIELDS.has(keyName ?? "")) continue;
+        const childMode = mode === "cas" ? "projected" : mode;
+        if (isBindingNodeConsumed(context, prop.value, declNode, childMode, visitedVars)) return true;
+      }
+    }
+    return false;
+  }
+
+  if (pattern.type === "ArrayPattern") {
+    return false;
+  }
+
+  return false;
+}
+
+function isAssignmentTargetConsumed(context, target, mode, visitedVars = new Set()) {
+  if (!target) return false;
+  if (target.type === "Identifier") {
+    const v = resolveIdentifierVariable(context, target);
+    if (mode === "cas") return isWholeCasVarConsumed(context, v, visitedVars);
+    if (mode === "settled") return isSettledResultVarConsumed(context, v, visitedVars);
+    return isProjectedVarConsumed(context, v, visitedVars);
+  }
+  if (target.type === "ObjectPattern") {
+    if (!target.properties || target.properties.length === 0) return false;
+    for (const prop of target.properties) {
+      if (prop.type === "RestElement") {
+        if (isAssignmentTargetConsumed(context, prop.argument, mode, visitedVars)) return true;
+      } else if (prop.type === "Property") {
+        const keyName = getPropertyKeyName(prop);
+        const childMode = mode === "cas" && CAS_RESULT_FIELDS.has(keyName ?? "") ? "projected" : mode;
+        if (isAssignmentTargetConsumed(context, prop.value, childMode, visitedVars)) return true;
+      }
+    }
+    return false;
+  }
+  if (target.type === "ArrayPattern") return false;
+  return true;
+}
+
+function isFunctionParamConsumedInBody(context, fnNode, paramPattern, mode, visitedVars = new Set()) {
+  const declaredVars = context.sourceCode.getDeclaredVariables(fnNode) ?? [];
+  const checkPattern = (pat, curMode) => {
+    if (!pat) return { used: false, returnedOnly: false };
+    if (pat.type === "Identifier") {
+      const v = declaredVars.find((dv) => dv.name === pat.name);
+      if (!v || visitedVars.has(v)) return { used: false, returnedOnly: false };
+      visitedVars.add(v);
+      let hasDirectInspect = false;
+      let hasReturnForward = false;
+      for (const ref of v.references ?? []) {
+        if (!ref.isRead?.()) continue;
+        const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(ref.identifier);
+        if (truncatedInSequence || !parent) continue;
+        if (parent.type === "ExpressionStatement") continue;
+        if (parent.type === "UnaryExpression" && parent.operator === "void") continue;
+        if (parent.type === "ReturnStatement") {
+          hasReturnForward = true;
+          continue;
+        }
+        if (parent.type === "ArrowFunctionExpression" && parent.expression && parent.body === cur) {
+          hasReturnForward = true;
+          continue;
+        }
+        if (curMode === "cas") {
+          if (parent.type === "MemberExpression" && parent.object === cur) {
+            const prop = getMemberPropertyName(parent);
+            if (!CAS_RESULT_FIELDS.has(prop ?? "")) continue;
+            const memWalk = walkUpTransparentExpr(parent);
+            if (memWalk.truncatedInSequence || !memWalk.parent) continue;
+            if (memWalk.parent.type === "ExpressionStatement") continue;
+            if (memWalk.parent.type === "UnaryExpression" && memWalk.parent.operator === "void") continue;
+            if (
+              memWalk.parent.type === "ReturnStatement" ||
+              (memWalk.parent.type === "ArrowFunctionExpression" && memWalk.parent.expression && memWalk.parent.body === memWalk.node)
+            ) {
+              hasReturnForward = true;
+              continue;
+            }
+            hasDirectInspect = true;
+            continue;
+          }
+          if (parent.type === "CallExpression" && parent.arguments.includes(cur)) {
+            hasDirectInspect = true;
+            continue;
+          }
+          if (parent.type === "VariableDeclarator" && parent.init === cur) {
+            if (isBindingNodeConsumed(context, parent.id, parent, "cas", visitedVars)) {
+              hasDirectInspect = true;
+            }
+            continue;
+          }
+        } else {
+          hasDirectInspect = true;
+        }
+      }
+      return { used: hasDirectInspect || hasReturnForward, returnedOnly: !hasDirectInspect && hasReturnForward };
+    }
+    if (pat.type === "ObjectPattern") {
+      if (!pat.properties || pat.properties.length === 0) return { used: false, returnedOnly: false };
+      let anyUsed = false;
+      let anyDirect = false;
+      for (const prop of pat.properties) {
+        if (prop.type === "RestElement") {
+          const r = checkPattern(prop.argument, curMode);
+          if (r.used) anyUsed = true;
+          if (r.used && !r.returnedOnly) anyDirect = true;
+        } else if (prop.type === "Property") {
+          const keyName = getPropertyKeyName(prop);
+          const childMode = curMode === "cas" && CAS_RESULT_FIELDS.has(keyName ?? "") ? "projected" : curMode;
+          const r = checkPattern(prop.value, childMode);
+          if (r.used) anyUsed = true;
+          if (r.used && !r.returnedOnly) anyDirect = true;
+        }
+      }
+      return { used: anyUsed, returnedOnly: anyUsed && !anyDirect };
+    }
+    return { used: false, returnedOnly: false };
+  };
+
+  return checkPattern(paramPattern, mode);
+}
+
+function isArrayIterMethodConsumed(context, callExpr, visitedVars = new Set()) {
+  const prop = getMemberPropertyName(callExpr.callee);
+  const cb = callExpr.arguments?.[0];
+  if (cb && (cb.type === "ArrowFunctionExpression" || cb.type === "FunctionExpression")) {
+    const paramIdx = prop === "reduce" || prop === "reduceRight" ? 1 : 0;
+    const param = cb.params?.[paramIdx];
+    if (!param) return false;
+    const analysis = isFunctionParamConsumedInBody(context, cb, param, "cas", visitedVars);
+    if (!analysis.used) return false;
+    if (analysis.returnedOnly) {
+      return isSimpleValueConsumed(context, callExpr, visitedVars);
+    }
+    return true;
+  }
+  return isSimpleValueConsumed(context, callExpr, visitedVars);
+}
+
+function isPromiseCollectionConsumed(context, promiseCall, elemIdx, visitedVars = new Set()) {
+  const method = getMemberPropertyName(promiseCall.callee);
+  const isSettled = method === "allSettled";
+  const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(promiseCall);
+  if (truncatedInSequence || !parent) return false;
+
+  if (parent.type === "ExpressionStatement") return false;
+  if (parent.type === "UnaryExpression" && parent.operator === "void") return false;
+
+  if (parent.type === "ReturnStatement") return true;
+  if (parent.type === "ArrowFunctionExpression" && parent.expression && parent.body === cur) return true;
+
+  if (parent.type === "MemberExpression" && parent.object === cur) {
+    const prop = getMemberPropertyName(parent);
+    if (parent.parent?.type === "CallExpression" && parent.parent.callee === parent) {
+      const chainCall = parent.parent;
+      if (prop && ARRAY_INSPECT_METHODS.has(prop)) {
+        return isArrayIterMethodConsumed(context, chainCall, visitedVars);
+      }
+      if (prop === "forEach") {
+        const cb = chainCall.arguments?.[0];
+        if (!cb || (cb.type !== "ArrowFunctionExpression" && cb.type !== "FunctionExpression")) return false;
+        const param = cb.params?.[0];
+        if (!param) return false;
+        return isFunctionParamConsumedInBody(context, cb, param, isSettled ? "settled" : "cas", visitedVars).used;
+      }
+      if (prop === "then") {
+        const cb = chainCall.arguments?.[0];
+        if (cb && (cb.type === "ArrowFunctionExpression" || cb.type === "FunctionExpression")) {
+          const param = cb.params?.[0];
+          if (!param) return false;
+          const analysis = isFunctionParamConsumedInBody(context, cb, param, "array", visitedVars);
+          if (!analysis.used) return false;
+          if (analysis.returnedOnly) return isSimpleValueConsumed(context, chainCall, visitedVars);
+          return true;
+        }
+        return isSimpleValueConsumed(context, chainCall, visitedVars);
+      }
+      if (prop === "catch" || prop === "finally") {
+        return isPromiseCollectionConsumed(context, chainCall, elemIdx, visitedVars);
+      }
+    }
+    if (parent.computed && parent.property?.type === "Literal" && typeof parent.property.value === "number") {
+      if (elemIdx === null || parent.property.value === elemIdx) {
+        return isCasExprConsumed(context, parent, isSettled ? "settled" : "cas", visitedVars);
+      }
+    }
+    return false;
+  }
+
+  if (parent.type === "VariableDeclarator" && parent.init === cur) {
+    const id = parent.id;
+    const declaredVars = context.sourceCode.getDeclaredVariables(parent) ?? [];
+    if (id.type === "ArrayPattern") {
+      if (elemIdx === null) return false;
+      const elems = id.elements ?? [];
+      if (elemIdx < elems.length) {
+        const targetElem = elems[elemIdx];
+        if (!targetElem) return false;
+        if (targetElem.type === "RestElement") {
+          const rv = declaredVars.find((v) => v.name === targetElem.argument?.name);
+          return isArrayVarConsumed(context, rv, 0, visitedVars);
+        }
+        return isBindingNodeConsumed(context, targetElem, parent, isSettled ? "settled" : "cas", visitedVars);
+      }
+      const last = elems[elems.length - 1];
+      if (last?.type === "RestElement" && last.argument?.type === "Identifier") {
+        const rv = declaredVars.find((v) => v.name === last.argument.name);
+        return isArrayVarConsumed(context, rv, elemIdx - (elems.length - 1), visitedVars);
+      }
+      return false;
+    }
+    if (id.type === "Identifier") {
+      const arrVar = declaredVars.find((v) => v.name === id.name);
+      return isArrayVarConsumed(context, arrVar, elemIdx, visitedVars);
+    }
+    return false;
+  }
+
+  if (parent.type === "CallExpression" && parent.arguments.includes(cur)) return true;
+  return false;
+}
+
+function isArrayLiteralConsumed(context, arrExpr, elemIdx, visitedVars = new Set()) {
+  const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(arrExpr);
+  if (truncatedInSequence || !parent) return false;
+  if (parent.type === "ExpressionStatement") return false;
+  if (parent.type === "UnaryExpression" && parent.operator === "void") return false;
+
+  if (parent.type === "CallExpression" && parent.arguments.includes(cur)) {
+    if (
+      parent.callee?.type === "MemberExpression" &&
+      parent.callee.object?.type === "Identifier" &&
+      parent.callee.object.name === "Promise" &&
+      PROMISE_AGGREGATOR_METHODS.has(getMemberPropertyName(parent.callee) ?? "")
+    ) {
+      return isPromiseCollectionConsumed(context, parent, elemIdx, visitedVars);
+    }
+    return true;
+  }
+  if (parent.type === "VariableDeclarator" && parent.init === cur && parent.id?.type === "Identifier") {
+    const arrVar = (context.sourceCode.getDeclaredVariables(parent) ?? []).find((v) => v.name === parent.id.name);
+    return isArrayVarConsumed(context, arrVar, elemIdx, visitedVars);
+  }
+  if (parent.type === "ReturnStatement") return true;
+  if (parent.type === "ArrowFunctionExpression" && parent.expression && parent.body === cur) return true;
+  return false;
+}
+
+function isCasExprConsumed(context, expr, mode = "cas", visitedVars = new Set()) {
+  const { node: cur, parent, truncatedInSequence } = walkUpTransparentExpr(expr);
+  if (truncatedInSequence || !parent) return false;
+
+  if (parent.type === "ExpressionStatement") return false;
+  if (parent.type === "UnaryExpression" && (parent.operator === "void" || parent.operator === "!")) {
+    return false;
+  }
+  if (parent.type === "ConditionalExpression" && parent.test === cur) return false;
+  if (parent.type === "LogicalExpression" && parent.left === cur) return false;
+
+  if (parent.type === "ReturnStatement") return true;
+  if (parent.type === "ArrowFunctionExpression" && parent.expression && parent.body === cur) return true;
+
+  if (parent.type === "MemberExpression" && parent.object === cur) {
+    const prop = getMemberPropertyName(parent);
+    if (parent.parent?.type === "CallExpression" && parent.parent.callee === parent) {
+      const chainCall = parent.parent;
+      if (prop === "then") {
+        const onFulfilled = chainCall.arguments?.[0];
+        if (
+          !onFulfilled ||
+          (onFulfilled.type === "Identifier" && onFulfilled.name === "undefined") ||
+          (onFulfilled.type === "Literal" && onFulfilled.value === null)
+        ) {
+          return isCasExprConsumed(context, chainCall, mode, visitedVars);
+        }
+        if (onFulfilled.type === "ArrowFunctionExpression" || onFulfilled.type === "FunctionExpression") {
+          const param = onFulfilled.params?.[0];
+          if (!param) return false;
+          const analysis = isFunctionParamConsumedInBody(context, onFulfilled, param, mode, visitedVars);
+          if (!analysis.used) return false;
+          if (analysis.returnedOnly) {
+            return isSimpleValueConsumed(context, chainCall, visitedVars);
+          }
+          return true;
+        }
+        return true;
+      }
+      if (prop === "catch" || prop === "finally") {
+        return isCasExprConsumed(context, chainCall, mode, visitedVars);
+      }
+      return false;
+    }
+
+    if (mode === "cas") {
+      if (!CAS_RESULT_FIELDS.has(prop ?? "")) return false;
+      return isSimpleValueConsumed(context, parent, visitedVars);
+    }
+    if (mode === "settled") {
+      if (prop === "status") return isSimpleValueConsumed(context, parent, visitedVars);
+      if (prop === "value") return isCasExprConsumed(context, parent, "cas", visitedVars);
+      return false;
+    }
+    return isSimpleValueConsumed(context, parent, visitedVars);
+  }
+
+  if (parent.type === "ArrayExpression") {
+    const elemIdx = parent.elements.indexOf(cur);
+    return isArrayLiteralConsumed(context, parent, elemIdx, visitedVars);
+  }
+
+  if (parent.type === "VariableDeclarator" && parent.init === cur) {
+    return isBindingNodeConsumed(context, parent.id, parent, mode, visitedVars);
+  }
+
+  if (parent.type === "AssignmentExpression" && parent.right === cur) {
+    if (parent.parent?.type === "ExpressionStatement") {
+      return isAssignmentTargetConsumed(context, parent.left, mode, visitedVars);
+    }
+    return isCasExprConsumed(context, parent, mode, visitedVars);
+  }
+
+  if (parent.type === "CallExpression" && parent.arguments.includes(cur)) {
+    return true;
+  }
+
+  if (parent.type === "Property" && parent.value === cur && parent.parent?.type === "ObjectExpression") {
+    return isSimpleValueConsumed(context, parent.parent, visitedVars);
+  }
+
+  return false;
+}
 
 const noDiscardedCasRule = {
   meta: {
@@ -380,22 +1341,17 @@ const noDiscardedCasRule = {
     if (!/(?:^|\/)packages\/cloud\/src\//.test(normFilename)) return {};
     if (isTestOrReproPath(normFilename)) return {};
     const base = path.posix.basename(normFilename);
-    if (base === "transition.ts" || base === "orderLifecycle.ts") return {};
+    if (CAS_EXCLUDED_BASENAMES.has(base)) return {};
 
     return {
-      ExpressionStatement(node) {
-        const terminals = [];
-        unwrapDiscardedExpressions(node.expression, terminals);
-        for (const expr of terminals) {
-          if (expr.type !== "CallExpression") continue;
-          const calleeName = getCalleeName(expr.callee);
-          if (calleeName && CAS_FN_NAMES.has(calleeName)) {
-            context.report({
-              node: expr,
-              message:
-                "Do not discard CAS result; use mustTransitionDoc / mustCasPatchDoc or inspect .moved / .updated",
-            });
-          }
+      CallExpression(node) {
+        if (!isCasReference(context, node.callee)) return;
+        if (!isCasExprConsumed(context, node, "cas")) {
+          context.report({
+            node,
+            message:
+              "Do not discard CAS result; use mustTransitionDoc / mustCasPatchDoc or inspect .moved / .updated",
+          });
         }
       },
     };

@@ -1,4 +1,4 @@
-import { COLLECTIONS, DAY_MS, RECRUIT_FUNNEL_SPEC, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, RECRUIT_FUNNEL_SPEC, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
 import type { DbReadWrite } from "./db.ts";
 
 export interface FunnelReviewOutcome { approved: boolean; rejectReason?: string; now: number }
@@ -15,7 +15,8 @@ export async function advanceFunnelStageTx(
     (cur) => ({ ...cur, ...(funnelPatch ? funnelPatch(cur) : {}), stage: toStage, version: cur.version + 1, updatedAt: now }),
   );
   if (upd.updated && (toStage !== funnel.stage || userPatch)) {
-    await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, funnel.userId, () => true, (u) => ({ ...u, funnelStage: toStage, ...(userPatch ? userPatch(u) : {}), updatedAt: now }));
+    const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, funnel.userId, () => true, (u) => ({ ...u, funnelStage: toStage, ...(userPatch ? userPatch(u) : {}), updatedAt: now }));
+    if (!userUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `漏斗关联用户不存在 (${funnel.userId})`);
   }
   return { updated: upd.updated, nextStage: upd.doc?.stage, funnel: upd.doc ?? undefined };
 }

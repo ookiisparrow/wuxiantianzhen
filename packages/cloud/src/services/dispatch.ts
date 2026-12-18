@@ -97,11 +97,12 @@ async function acquireDispatchTickLock(db: DbAdapter, holderId: string, now: num
   return false;
 }
 async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<void> {
-  await db.atomicUpdate<DispatchTickLockDoc>(
+  const rel = await db.atomicUpdate<DispatchTickLockDoc>(
     COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,
     (cur) => cur.holderId === holderId || cur.value?.holderId === holderId,
     () => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: now }),
-  ).catch(() => {});
+  ).catch(() => ({ updated: false, doc: null }));
+  if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId }));
 }
 async function emitDispatchHoldAlert(db: DbAdapter, pkg: OrderPackageDoc, reason: string, now: number): Promise<void> {
   const ticketId = pkg.lastManualResetAttempt ? `tkt_dispatch_hold_${pkg._id}_r${pkg.lastManualResetAttempt}` : `tkt_dispatch_hold_${pkg._id}`;
@@ -600,7 +601,8 @@ export async function respondDispatchOffer(
     }
     await mustTransitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, "accepted", { respondedAt: now, yarnAvailabilityConfirmed: true }, now, "派单邀约已被处理或取消");
     const pkgTr = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, freshPkg.isReadyStockReuse ? "awaiting_seal" : "making", freshPkg.isReadyStockReuse ? { acceptedAt: now, lastProgressAt: now } : { queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }, now, "包裹状态已变化（可能已被买家取消），无法接单");
-    await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }));
+    const weaverUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }));
+    if (!weaverUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `织女账号不存在：${params.weaverId}`);
     return freshPkg.isReadyStockReuse ? { status: pkgTr.status } : { status: pkgTr.status, queueSeq: nextSeq };
   });
   if (result.status === "making") {
@@ -636,9 +638,10 @@ export async function getHeadPatternForWeaver(
   const patterns = uniqueSkus.map((sku) => { const st = styleMap.get(sku); return st ? patternMap.get(st.patternId) : undefined; }).filter((p): p is PatternDoc => Boolean(p));
   const primary = (params.skuCode ? patterns.find((p) => p.skuCode === params.skuCode) : undefined) ?? patterns[0];
   if (!primary) throw new AppError(ERROR_CODES.NOT_FOUND, "Pattern not found for style");
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && cur.assignedWeaverId === params.weaverId && cur.queueSeq === 1, (cur) => {
+  const progUpd = await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && cur.assignedWeaverId === params.weaverId && cur.queueSeq === 1, (cur) => {
     const next: OrderPackageDoc = { ...cur, lastProgressAt: now, version: cur.version + 1, updatedAt: now }; delete next.stallPromptedAt; return next;
   });
+  if (!progUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态或排队顺序已变更，请刷新后重试");
   return { pattern: primary, patterns, watermarkText: `${weaver?.weaverNo ?? params.weaverId} · 无限天真严禁外传`, urlExpiresAt: now + 5 * 60 * 1000 };
 }
 export async function releaseMakingOrderVoluntarily(
@@ -662,7 +665,10 @@ export async function releaseMakingOrderVoluntarily(
     if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复转单");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", RECLAIM_MAKING_PATCH, now, "包裹状态已变更，无法重复转单");
-    if (penalty > 0) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - penalty), updatedAt: now }));
+    if (penalty > 0) {
+      const penUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - penalty), updatedAt: now }));
+      if (!penUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseMakingOrder.weaverMissing", weaverId: params.weaverId }));
+    }
   });
   await compactWeaverQueue(db, params.weaverId, now);
   return { penaltyApplied: penalty };
@@ -702,11 +708,19 @@ export async function sweepOffersAndStalledPackages(
   if (expiredOffers.length > 0) {
     const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, expiredOffers.map((o) => o.packageId));
     for (const off of expiredOffers) {
-      if (isStaleOffer(pkgMap.get(off.packageId), off)) { const { moved: _staleOfferCancelled } = await transitionDoc(db, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); continue; }
+      if (isStaleOffer(pkgMap.get(off.packageId), off)) {
+        const { moved: staleOfferCancelled } = await transitionDoc(db, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
+        if (!staleOfferCancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.staleCancelMissed", offerId: off._id }));
+        continue;
+      }
       try {
         const timedOut = await db.transaction(async (tx) => {
           const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
-          if (isStaleOffer(curPkg, off)) { const { moved: _staleOfferCancelled } = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); return false; }
+          if (isStaleOffer(curPkg, off)) {
+            const { moved: staleOfferCancelled } = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
+            if (!staleOfferCancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.txStaleCancelMissed", offerId: off._id }));
+            return false;
+          }
           const frozen = hasActiveAftersaleFreeze(curPkg!);
           const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, off.weaverId);
           const addrBlockedDouyin = Boolean(
@@ -718,12 +732,12 @@ export async function sweepOffersAndStalledPackages(
           if (!(await revertOfferedPackageToWaiting(tx, off, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
           if (!skipPenalty) {
             let hitTimeoutStreak = false;
-            await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
+            const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
               const nextTo = u.consecutiveTimeouts + 1;
               if (nextTo >= 3) hitTimeoutStreak = true;
               return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
             });
-            if (hitTimeoutStreak) {
+            if (userUpd.updated && hitTimeoutStreak) {
               await emitAdminSystemAlert(tx, {
                 alertId: `alert_weaver_timeout_streak_${off.weaverId}_${nowUtcMs}`,
                 scene: "weaver_consecutive_timeouts",

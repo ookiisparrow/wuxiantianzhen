@@ -150,7 +150,7 @@ async function runTrackedCronJob<T>(
   }
   const attempts = readConfigValue<number>(acquiredDoc, "attempts", acquiredAttempts);
   const finalizeCronLease = async (patch: Record<string, unknown>): Promise<void> => {
-    await ctx.db.atomicUpdate<SystemConfigDoc>(
+    const leaseUpd = await ctx.db.atomicUpdate<SystemConfigDoc>(
       COLLECTIONS.CONFIG,
       ledgerKey,
       (cur) => trimmedStr(readConfigValue<unknown>(cur, "holderId", "")) === leaseId,
@@ -164,6 +164,7 @@ async function runTrackedCronJob<T>(
         return { ...merged, _id: ledgerKey, value: merged, updatedBy: "system_cron", updatedAt: now };
       },
     );
+    if (!leaseUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "cron.finalizeLeaseMissed", ledgerKey, leaseId }));
   };
   try {
     const result = await fn();
@@ -880,22 +881,13 @@ export const routes = {
             });
             if (res.sent) {
               await runBounded(claimed, 6, async (tkt) => {
-                await ctx.db.atomicUpdate<AlertTicketDoc>(
-                  COLLECTIONS.TICKETS,
-                  tkt._id,
-                  (cur) => cur.status === "open",
-                  (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }),
-                );
+                const ack = await ctx.db.atomicUpdate<AlertTicketDoc>(COLLECTIONS.TICKETS, tkt._id, (cur) => cur.status === "open", (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }));
+                if (ack.updated) pushed++;
               });
-              pushed = claimed.length;
             } else {
               await runBounded(claimed, 6, async (tkt) => {
-                await ctx.db.atomicUpdate<AlertTicketDoc>(
-                  COLLECTIONS.TICKETS,
-                  tkt._id,
-                  (cur) => cur.pushClaimedAt === now,
-                  (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
-                );
+                const rel = await ctx.db.atomicUpdate<AlertTicketDoc>(COLLECTIONS.TICKETS, tkt._id, (cur) => cur.pushClaimedAt === now, (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }));
+                if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "criticalTicketAlerts.releaseClaimMissed", ticketId: tkt._id }));
               });
               if (!res.deduped) {
                 failed = claimed.length;
@@ -923,20 +915,11 @@ export const routes = {
                 meta: { ticketId: tkt._id, relatedId: tkt.relatedId, realert: decision.isRealert },
               });
               if (res.sent) {
-                await ctx.db.atomicUpdate<AlertTicketDoc>(
-                  COLLECTIONS.TICKETS,
-                  tkt._id,
-                  (cur) => cur.status === "open",
-                  (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }),
-                );
-                pushed++;
+                const ack = await ctx.db.atomicUpdate<AlertTicketDoc>(COLLECTIONS.TICKETS, tkt._id, (cur) => cur.status === "open", (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }));
+                if (ack.updated) pushed++;
               } else {
-                await ctx.db.atomicUpdate<AlertTicketDoc>(
-                  COLLECTIONS.TICKETS,
-                  tkt._id,
-                  (cur) => cur.pushClaimedAt === now,
-                  (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
-                );
+                const rel = await ctx.db.atomicUpdate<AlertTicketDoc>(COLLECTIONS.TICKETS, tkt._id, (cur) => cur.pushClaimedAt === now, (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }));
+                if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "criticalTicketAlerts.releaseClaimMissed", ticketId: tkt._id }));
                 if (!res.deduped) {
                   failed++;
                   if (res.error) ticketAlertErrors.push(`${tkt._id}: ${res.error}`);
@@ -988,13 +971,8 @@ export const routes = {
               nowUtcMs: now,
             });
             if (smsOk) {
-              await ctx.db.atomicUpdate<NotificationDoc>(
-                COLLECTIONS.NOTIFICATIONS,
-                doc._id,
-                (cur) => cur.status === "queued",
-                (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), smsEscalatedAt: now }, updatedAt: now }),
-              );
-              dlqSmsEscalated += 1;
+              const escUpd = await ctx.db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, doc._id, (cur) => cur.status === "queued", (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), smsEscalatedAt: now }, updatedAt: now }));
+              if (escUpd.updated) dlqSmsEscalated += 1;
             }
           }
           continue;
@@ -1051,20 +1029,11 @@ export const routes = {
           }
         }
         if (sentOrQueued) {
-          await ctx.db.atomicUpdate<NotificationDoc>(
-            COLLECTIONS.NOTIFICATIONS,
-            doc._id,
-            (cur) => cur.status === "queued",
-            (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertedAt: now, alertClaimedAt: 0 }, updatedAt: now }),
-          );
-          dlqAlerted += 1;
+          const ack = await ctx.db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, doc._id, (cur) => cur.status === "queued", (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertedAt: now, alertClaimedAt: 0 }, updatedAt: now }));
+          if (ack.updated) dlqAlerted += 1;
         } else {
-          await ctx.db.atomicUpdate<NotificationDoc>(
-            COLLECTIONS.NOTIFICATIONS,
-            doc._id,
-            (cur) => cur.status === "queued",
-            (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertClaimedAt: 0 }, updatedAt: now }),
-          );
+          const rel = await ctx.db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, doc._id, (cur) => cur.status === "queued", (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertClaimedAt: 0 }, updatedAt: now }));
+          if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "dlqWatch.releaseClaimMissed", docId: doc._id }));
         }
       }
       out.dlqWatch = { scanned: openDlqDocs.length, alerted: dlqAlerted, smsEscalated: dlqSmsEscalated };

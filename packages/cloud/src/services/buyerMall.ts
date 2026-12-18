@@ -414,23 +414,12 @@ export async function resolvePendingRefundByAdmin(
     return db.transaction(async (tx) => {
       const rejected = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, ref, "rejected", { operatorId: params.adminUserId, completedAt: now }, now, "退款单状态竞争冲突");
       if (!otherOpenOrderIds.has(ref.orderId)) {
-        await tx.atomicUpdate<OrderPackageDoc>(
-          COLLECTIONS.ORDER_PACKAGES,
-          ref.packageId,
+        const pkgUpd = await tx.atomicUpdate<OrderPackageDoc>(
+          COLLECTIONS.ORDER_PACKAGES, ref.packageId,
           (cur) => cur.aftersaleState === "pending_review" || cur.aftersaleState === "in_transit_intercept" || cur.aftersaleState === "signed_return_pending",
-          (cur) => {
-            const afterPatch = buildNormalizedPackageAftersalePatch({
-              pkg: cur,
-              mutateMap: (m) => {
-                for (const openOid of otherOpenOrderIds) m[openOid] = "pending_review";
-                delete m[ref.orderId];
-              },
-              now,
-              note: `退款单 ${ref._id} 已被驳回，恢复正常履约`,
-            });
-            return { ...cur, ...afterPatch, version: cur.version + 1, updatedAt: now };
-          },
+          (cur) => ({ ...cur, ...buildNormalizedPackageAftersalePatch({ pkg: cur, mutateMap: (m) => { for (const openOid of otherOpenOrderIds) m[openOid] = "pending_review"; delete m[ref.orderId]; }, now, note: `退款单 ${ref._id} 已被驳回，恢复正常履约` }), version: cur.version + 1, updatedAt: now }),
         );
+        if (!pkgUpd.updated && pkgUpd.doc?.aftersaleState && pkgUpd.doc.aftersaleState !== "resolved") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹售后状态并发变更，请重试");
       }
       return rejected;
     });
@@ -469,9 +458,11 @@ export async function resolvePendingRefundByAdmin(
       const weaverId = depPay?.buyerUserId ?? ref.operatorId ?? "";
       if (weaverId && depPay) {
         const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now, `deposit_out:${depPay._id}`);
-        await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+        const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+        if (!payUpd.updated && payUpd.doc?.status === "paid") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
         if (res.posted && ref.packageId) {
-          await tx.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, ref.packageId, () => true, (f) => ({ ...f, depositStatus: "refunded", version: f.version + 1, updatedAt: now }));
+          const fUpd = await tx.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, ref.packageId, () => true, (f) => ({ ...f, depositStatus: "refunded", version: f.version + 1, updatedAt: now }));
+          if (!fUpd.updated && fUpd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更");
         }
       }
       return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef, "succeeded", { wxRefundId: depWxRefundId, completedAt: now }, now, "保证金退款单状态竞争冲突");
@@ -587,7 +578,8 @@ export async function resolvePendingRefundByAdmin(
     if (ref.trigger === "buyer_in_making" && qcPassedForStock) await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
     await postLedgerPair(tx, { _id: ledgerSpec._id, eventType: ledgerSpec.eventType, bizId: ledgerSpec.bizId, legalEntityId: pkg.legalEntityId, debitAccount: ledgerSpec.debit, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: amt, memo: ledgerSpec.memo, createdAt: now });
     if (ref.trigger === "quality_defect" && pkg.assignedWeaverId) {
-      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, Math.min(105, (u.creditScore ?? 100) - 15)), updatedAt: now }));
+      const crUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, Math.min(105, (u.creditScore ?? 100) - 15)), updatedAt: now }));
+      if (!crUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "reviewRefund.weaverMissing", weaverId: pkg.assignedWeaverId }));
     } else if (ref.trigger === "logistics_loss") await accrueLostPackageForWeaverTx(tx, pkg, now);
     if (ord) await markPackageOrdersRefundedTx(tx, [ord._id], now);
     return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, tr1Doc, "succeeded", {

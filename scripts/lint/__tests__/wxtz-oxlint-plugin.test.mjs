@@ -334,3 +334,239 @@ test("wxtz/no-raw-innerhtml rejects raw HTML sinks in packages/admin/src and all
 
   assert.equal(good.status, 0, good.output);
 });
+
+test("wxtz/package-boundary (B03) rejects createRequire, require(), and non-literal dynamic import() while allowing static literals", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/badModule.ts": [
+        'import { createRequire } from "node:module";',
+        'import { createRequire as mkReq } from "module";',
+        'declare const require: (id: string) => unknown;',
+        'const mod = "../../cloud/src/main.ts";',
+        'const part = "main.ts";',
+        "export const a = createRequire(import.meta.url)(mod);",
+        "export const b = mkReq(import.meta.url)(mod);",
+        'export const c = require("../../cloud/src/main.ts");',
+        'export const d = globalThis.require("../../cloud/src/main.ts");',
+        "export const e = () => import(mod);",
+        "export const f = () => import(`../../cloud/src/${part}`);",
+        "export const g = () => import(`../../cloud/src/main.ts`);",
+        'export const h = () => import("./a" + ".ts");',
+      ].join("\n"),
+      "packages/cloud/src/reexportBad.ts": 'export { createRequire } from "node:module";\n',
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const line of [1, 2, 6, 7, 8, 9, 10, 11, 12, 13]) {
+    assert.ok(
+      bad.output.includes(`badModule.ts:${line}:`) && bad.output.includes("Package boundary violation"),
+      `Expected B03 violation on badModule.ts:${line}:\n${bad.output}`,
+    );
+  }
+  assert.match(bad.output, /badModule\.ts:10:.*dynamic import\(\.\.\.\) must use a static string literal/);
+  assert.match(bad.output, /reexportBad\.ts:1:.*Package boundary violation/);
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/goodDyn.ts": [
+        'export const loadAuth = () => import("./routes/auth.ts");',
+        'export const loadSdk = () => import("@cloudbase/node-sdk");',
+      ].join("\n"),
+      "packages/workstation/src/__tests__/require.test.ts": [
+        'import { createRequire } from "node:module";',
+        "export const r = createRequire(import.meta.url);",
+      ].join("\n"),
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-discarded-cas (B04) rejects atomicUpdate, aliases, chains, Promise.all, and unused bindings while allowing checked results", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/services/badCasHardened.ts": [
+        'import { transitionDoc as td } from "../kit/transition.ts";',
+        "declare function transitionDoc(...args: unknown[]): Promise<{ moved: boolean; doc: unknown }>;",
+        "declare function casPatchDoc(...args: unknown[]): Promise<{ updated: boolean; doc: unknown }>;",
+        "declare const db: { atomicUpdate: (...args: unknown[]) => Promise<{ updated: boolean; doc: unknown }> };",
+        "export async function run(flag: boolean) {",
+        '  await db.atomicUpdate("cfg", "k", () => true, (c: unknown) => c);',
+        "  const fn = transitionDoc;",
+        "  await fn();",
+        "  const fnCast = transitionDoc as typeof transitionDoc;",
+        "  await fnCast();",
+        "  const au = db.atomicUpdate;",
+        "  await au();",
+        "  const { atomicUpdate: au2 } = db;",
+        "  await au2();",
+        "  await td();",
+        "  await (0, transitionDoc)();",
+        "  await transitionDoc().then(() => {});",
+        "  await transitionDoc().then((_r) => {});",
+        "  await transitionDoc().then((r) => { void r; });",
+        "  await transitionDoc().then((r) => r.moved);",
+        "  await Promise.all([transitionDoc()]);",
+        "  await Promise.allSettled([db.atomicUpdate()]);",
+        "  const [] = await Promise.all([transitionDoc()]);",
+        "  const [, second] = await Promise.all([transitionDoc(), Promise.resolve(1)]);",
+        "  void second;",
+        "  const results = await Promise.all([db.atomicUpdate()]);",
+        "  void results;",
+        "  const _res = await transitionDoc();",
+        "  const voided = await transitionDoc();",
+        "  void voided;",
+        "  const truthyOnly = await transitionDoc();",
+        "  if (truthyOnly) { return 1; }",
+        "  const {} = await db.atomicUpdate();",
+        "  const { updated: _u } = await db.atomicUpdate();",
+        "  const { updated } = await db.atomicUpdate();",
+        "  void updated;",
+        "  let lateRes: unknown;",
+        "  lateRes = await db.atomicUpdate();",
+        "  void lateRes;",
+        "  return flag ? 2 : 3;",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-discarded-cas": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  const expectedMsg = "Do not discard CAS result";
+  for (const line of [6, 8, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 29, 31, 33, 34, 35, 38]) {
+    assert.ok(
+      bad.output.includes(`badCasHardened.ts:${line}:`) && bad.output.includes(expectedMsg),
+      `Expected discarded CAS diagnostic on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/services/goodCasHardened.ts": [
+        'import { transitionDoc as td } from "../kit/transition.ts";',
+        "declare function transitionDoc(...args: unknown[]): Promise<{ moved: boolean; doc: unknown }>;",
+        "declare function casPatchDoc(...args: unknown[]): Promise<{ updated: boolean; doc: unknown }>;",
+        "declare const db: { atomicUpdate: (...args: unknown[]) => Promise<{ updated: boolean; doc: unknown }> };",
+        "export async function ok(items: string[]) {",
+        "  const upd = await db.atomicUpdate();",
+        "  if (!upd.updated) return false;",
+        "  const { updated } = await db.atomicUpdate();",
+        "  if (!updated) return false;",
+        "  const { moved: aliasedOk } = await td();",
+        "  if (!aliasedOk) return false;",
+        "  const okProj = await casPatchDoc().then((r) => r.updated);",
+        "  if (!okProj) return false;",
+        '  await transitionDoc().then((r) => { if (!r.moved) throw new Error("fail"); });',
+        "  const updates = items.map(() => db.atomicUpdate());",
+        "  if (!(await Promise.all(updates)).every((r) => r.updated)) return false;",
+        "  const [first] = await Promise.all([db.atomicUpdate()]);",
+        "  if (!first.updated) return false;",
+        "  const [settled] = await Promise.allSettled([db.atomicUpdate()]);",
+        '  return settled.status === "fulfilled" && settled.value.updated;',
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/kit/db.ts": "export async function raw(db: { atomicUpdate: () => Promise<void> }) { await db.atomicUpdate(); }\n",
+      "packages/cloud/src/runtime/wxCloudAdapter.ts": "export async function raw(db: { atomicUpdate: () => Promise<void> }) { await db.atomicUpdate(); }\n",
+    },
+    { "wxtz/no-discarded-cas": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/pure-kernel and package-boundary (B05) enforce globalThis/Date/Math, strict catch CFG, and transitive kernel imports", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/stateStore.ts": 'import fs from "node:fs";\nexport function loadWorkstationState() { return fs; }\n',
+      "packages/workstation/src/hopA.ts": 'import { b } from "./hopB.js";\nexport const a = b;\n',
+      "packages/workstation/src/hopB.ts": 'import { execSync } from "node:child_process";\nexport const b = execSync;\n',
+      "packages/workstation/src/hopDyn.ts": 'export const load = () => import("node:http");\n',
+      "packages/shared/src/index.ts": 'import fs from "node:fs";\nexport const leak = fs;\n',
+      "packages/workstation/src/badHardened.kernel.ts": [
+        'import { loadWorkstationState } from "./stateStore.ts";',
+        'import { a } from "./hopA.ts";',
+        'import { load } from "./hopDyn.ts";',
+        'import { leak } from "@wxtz/shared";',
+        "export function impure(flag: boolean, x: number) {",
+        "  const t1 = globalThis.Date.now();",
+        "  const t2 = window.Date.now();",
+        "  const t3 = self.Date.now();",
+        '  const t4 = Date["now"]();',
+        "  const t5 = Date();",
+        "  const t6 = globalThis.Date();",
+        "  const d1 = new globalThis.Date();",
+        "  const d2 = new window.Date();",
+        "  const d3 = new self.Date();",
+        "  const r1 = globalThis.Math.random();",
+        "  const r2 = window.Math.random();",
+        "  const r3 = self.Math.random();",
+        '  const r4 = Math["random"]();',
+        "  self.setTimeout(() => {}, 10);",
+        '  globalThis["fetch"]("https://example.invalid");',
+        "  try { return [t1, t2, t3, t4, t5, t6, d1, d2, d3, r1, r2, r3, r4, loadWorkstationState, a, load, leak]; } catch { if (flag) return -1; }",
+        "  try { return 1; } catch { switch (x) { case 1: return 1; } }",
+        "  try { return 1; } catch { switch (x) { case 1: return 1; default: break; } }",
+        "  try { return 1; } catch { for (const k of [1]) { return k; } }",
+        "  try { return 1; } catch (e) { try { void e; } catch { return 2; } }",
+        "  return 0;",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/pure-kernel": "error", "wxtz/package-boundary": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const line of [1, 2, 3, 4]) {
+    assert.ok(
+      bad.output.includes(`badHardened.kernel.ts:${line}:`) && bad.output.includes("transitively imports"),
+      `Expected transitive import violation on line ${line}:\n${bad.output}`,
+    );
+  }
+  for (let line = 6; line <= 25; line += 1) {
+    assert.ok(
+      bad.output.includes(`badHardened.kernel.ts:${line}:`) && bad.output.includes("Pure kernel violation"),
+      `Expected pure-kernel violation on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/stateStore.ts": 'import fs from "node:fs";\nexport type State = { ok: boolean };\nexport function load() { return fs; }\n',
+      "packages/workstation/src/pureHelper.ts": [
+        'import type { State } from "./stateStore.ts";',
+        'import { sharedPure } from "@wxtz/shared";',
+        "export function helper(s: State) { return s.ok ? sharedPure() : 0; }",
+      ].join("\n"),
+      "packages/shared/src/index.ts": "export function sharedPure() { return 42; }\n",
+      "packages/workstation/src/goodHardened.kernel.ts": [
+        'import type { State } from "./stateStore.ts";',
+        'import { helper } from "./pureHelper.ts";',
+        "export function decide(nowUtcMs: number, flag: boolean, s: State, parse: () => number) {",
+        "  const iso = new globalThis.Date(nowUtcMs).toISOString();",
+        "  try {",
+        "    return { iso, h: helper(s), n: parse() };",
+        "  } catch (err) {",
+        "    if (flag) {",
+        "      switch (nowUtcMs) {",
+        "        case 1:",
+        "        case 2:",
+        "          return 1;",
+        "        default:",
+        "          throw err;",
+        "      }",
+        "    } else {",
+        "      try { return parse(); } catch { return 0; }",
+        "    }",
+        "  }",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/pure-kernel": "error", "wxtz/package-boundary": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});

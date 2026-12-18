@@ -221,7 +221,8 @@ export async function submitWeeklyYarnClaim(
       totalQty, materialsCostFen: materialsCost, shippingFeeFen: actualShippingFen, poolDebitFen, status: "confirmed", version: nextAttemptVersion, createdAt: now,
     };
     await tx.put(COLLECTIONS.YARN_CLAIMS, doc);
-    await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }));
+    const draftUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }));
+    if (!draftUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${params.weaverId}`);
     return doc;
   });
 }
@@ -623,7 +624,8 @@ export async function confirmSettlementBatchPaid(
     });
     return { paidPayees, failedPayees, settledPackages };
   } catch (err) {
-    await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined })).catch(() => {});
+    const rel = await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined })).catch(() => ({ updated: false, doc: null }));
+    if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "confirmSettlementBatch.releaseLeaseMissed", batchId: cleanBatchId, leaseOwner }));
     throw err;
   }
 }

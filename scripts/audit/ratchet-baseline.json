@@ -1,6 +1,7 @@
 {
   "schemaVersion": 3,
   "defaultMaxFileLines": 1200,
+  "maxProseCommentLines": 123,
   "swallowedErrors": {
     "shared": 4,
     "cloud": 22,
@@ -14,8 +15,8 @@
     "packages/workstation/src/autopilotEngine.ts": 3395,
     "packages/workstation/src/drivers/egoCdpDriver.ts": 2107,
     "packages/workstation/src/server.ts": 1909,
-    "packages/cloud/src/services/fulfillment.ts": 1410,
-    "packages/cloud/src/services/buyerMall.ts": 1204,
+    "packages/cloud/src/services/fulfillment.ts": 1405,
+    "packages/cloud/src/services/buyerMall.ts": 1196,
     "packages/admin/src/console.js": 2184
   },
   "fileLineAllowlist": {},

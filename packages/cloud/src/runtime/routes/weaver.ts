@@ -193,7 +193,7 @@ export const routes = {
     if (addr.isDefault || addr._id === u.defaultSendAddrId || saved.wasDefault) {
       const nextCityQuotaKey = addr.province && addr.city ? `${addr.province}-${addr.city}` : undefined;
       const nextRegionCode = addr.province ? tryInferRegionFromProvince(addr.province) ?? undefined : undefined;
-      await ctx.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, u._id, () => true, (cur) => {
+      const userUpd = await ctx.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, u._id, () => true, (cur) => {
         const isEffectiveDefault = addr.isDefault || addr._id === cur.defaultSendAddrId;
         const shouldTripDirty = isEffectiveDefault && saved.addrChanged && cur.pool === "live" && cur.doudianAddrSyncState === "synced";
         if (shouldTripDirty) trippedDirty = true;
@@ -208,6 +208,7 @@ export const routes = {
           updatedAt: now,
         };
       });
+      if (!userUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `织女账号不存在：${u._id}`);
     }
     if (trippedDirty) {
       await revertPendingOffersAndAlertDirtyAddress(ctx.db, u._id, "修改了默认发件地址", now);

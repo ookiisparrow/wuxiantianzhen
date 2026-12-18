@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
+import { checkSuppressionGuard } from "./suppression-guard.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
@@ -633,9 +634,13 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
     }
   }
 
+  const suppressionReport = checkSuppressionGuard({ rootDir, todayIso: opts.todayIso });
+
   return {
     swallowedErrors,
     invalidSwallowExemptions,
+    suppressionViolations: suppressionReport.formattedViolations,
+    proseCommentLines: suppressionReport.proseCommentLines,
     watchedFileLines,
     oversizedNonWatchedFiles,
     allFileLines,
@@ -647,6 +652,8 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
       swallowedByFile,
       statusInLiteralByFile,
       directWebhookByFile,
+      suppressionViolationDetails: suppressionReport.violations,
+      proseCommentLinesByFile: suppressionReport.proseCommentLinesByFile,
     },
   };
 }
@@ -673,6 +680,36 @@ export function checkRatchet(opts = {}) {
   for (const inv of measured.invalidSwallowExemptions) {
     const pkg = inv.split("/")[1];
     if (pkgSet.has(pkg)) violations.push(`swallowExemption: ${inv}`);
+  }
+
+  for (const sv of measured.details.suppressionViolationDetails ?? []) {
+    if (sv.relPath.startsWith("packages/")) {
+      const pkg = sv.relPath.split("/")[1];
+      if (pkgSet.has(pkg)) {
+        violations.push(`suppressionGuard: ${sv.relPath}:${sv.line}: [${sv.ruleId}] ${sv.message}`);
+      }
+    } else if (!opts.packages) {
+      violations.push(`suppressionGuard: ${sv.relPath}:${sv.line}: [${sv.ruleId}] ${sv.message}`);
+    }
+  }
+
+  if (!opts.packages) {
+    const curProse = measured.proseCommentLines;
+    const baseProse = baseline.maxProseCommentLines;
+    if (typeof baseProse !== "number") {
+      violations.push("Missing maxProseCommentLines in ratchet-baseline.json");
+    } else if (curProse > baseProse) {
+      const topProseFiles = Object.entries(measured.details.proseCommentLinesByFile ?? {})
+        .sort(([, a], [, b]) => b - a)
+        .slice(0, 6)
+        .map(([rel, count]) => `${rel}(${count})`)
+        .join(", ");
+      violations.push(
+        `maxProseCommentLines: ${curProse} > baseline ${baseProse} (+${curProse - baseProse}) — trim redundant prose comments${topProseFiles ? ` (top: ${topProseFiles})` : ""}`,
+      );
+    } else if (curProse < baseProse) {
+      improvements.push(`maxProseCommentLines: ${baseProse} -> ${curProse}`);
+    }
   }
 
   for (const pkg of RATCHET_PACKAGES) {
@@ -804,10 +841,21 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
     nextR6[key] = typeof old === "number" && !allowIncrease ? Math.min(old, cur) : cur;
   }
 
-  if (measured.invalidSwallowExemptions.length > 0) {
+  const curProse = measured.proseCommentLines;
+  const oldProse = prev?.maxProseCommentLines;
+  if (typeof oldProse === "number" && curProse > oldProse) {
+    increases.push(`maxProseCommentLines: ${oldProse} -> ${curProse}`);
+  }
+  const nextMaxProse =
+    typeof oldProse === "number" && !allowIncrease ? Math.min(oldProse, curProse) : curProse;
+
+  if (measured.invalidSwallowExemptions.length > 0 || measured.suppressionViolations.length > 0) {
     return {
       ok: false,
-      increases: measured.invalidSwallowExemptions.map((s) => `swallowExemption: ${s}`),
+      increases: [
+        ...measured.invalidSwallowExemptions.map((s) => `swallowExemption: ${s}`),
+        ...measured.suppressionViolations.map((s) => `suppressionGuard: ${s}`),
+      ],
       nextBaseline: null,
       measured,
     };
@@ -820,6 +868,7 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
   const nextBaseline = {
     schemaVersion: 3,
     defaultMaxFileLines: maxFileLines,
+    maxProseCommentLines: nextMaxProse,
     swallowedErrors: nextSwallowed,
     watchedFileLines: nextWatched,
     fileLineAllowlist: nextAllow,
@@ -865,6 +914,8 @@ function main() {
             watchedFileLines: res.measured.watchedFileLines,
             oversizedNonWatchedFiles: res.measured.oversizedNonWatchedFiles,
             r6ClassBans: res.measured.r6ClassBans,
+            proseCommentLines: res.measured.proseCommentLines,
+            suppressionViolations: res.measured.suppressionViolations,
           },
           baseline: res.baseline,
         },

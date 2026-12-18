@@ -13,6 +13,19 @@ import {
 import { COLLECTIONS, ZERO_FEN, asFen } from "@wxtz/shared";
 
 const { STATE, callAdmin, resetSensitiveAdminState } = await import(new URL("../f3b3Core.js", import.meta.url).href);
+const { lexJsTs } = (await import(new URL("../../../../scripts/audit/js-lexer.mjs", import.meta.url).href)) as {
+  lexJsTs: (src: string) => { codeNoComments: string };
+};
+
+function stripMpComments(absPath: string, raw: string): string {
+  const ext = path.extname(absPath).toLowerCase();
+  if (ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".wxs") {
+    return lexJsTs(raw).codeNoComments;
+  }
+  if (ext === ".wxml") return raw.replace(/<!--[\s\S]*?-->/g, "");
+  if (ext === ".wxss") return raw.replace(/\/\*[\s\S]*?\*\//g, "");
+  return raw;
+}
 
 const ROOT = process.cwd(), SECRET = "wxtz-admin-client-integration-secret-2026", noop = () => {};
 const MP_W = "../../../mp-weaver/pages", MP_B = "../../../mp-buyer/pages";
@@ -162,7 +175,7 @@ test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-C
   }
 });
 
-test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
+test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
   const uxGuardUrl = pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
   const { FORBIDDEN_WEAVER_COPY, findWeaverCopyLeaks, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
     FORBIDDEN_WEAVER_COPY: ReadonlyArray<{ term: string; replace: string }>;
@@ -230,8 +243,21 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0.96);"), false);
   assert.equal(hasUnguardedHover(".btn:hover { opacity: 0.8; }"), true);
   assert.equal(hasUnguardedHover("@media (hover: hover) { .btn:hover { opacity: 0.8; } }"), false);
+  assert.equal(
+    FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'const u = "https://example.com"; wx.getLocation({ type: "wgs84" });')),
+    true,
+    "stripMpComments must preserve code after https:// URL literal on the same line",
+  );
+  assert.equal(
+    FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", '// wx.getLocation({ type: "wgs84" });\n/* wx.getLocation({ type: "wgs84" }); */')),
+    false,
+    "stripMpComments must still strip real line and block comments",
+  );
+  const cloudProbe = stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const label = "听一遍 😀";');
+  assert.equal(findWeaverCopyLeaks(cloudProbe).some(({ term }) => term === "听一遍"), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(cloudProbe), true);
   for (const abs of wFiles) {
-    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""), rel = path.relative(ROOT, abs);
+    const raw = stripMpComments(abs, fs.readFileSync(abs, "utf8")), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
     assert.equal(FORBIDDEN_GET_LOCATION_RE.test(raw), false, `${rel} must not call wx.getLocation (use wx.chooseAddress or wx.getFuzzyLocation)`);
     for (const { term, replace } of FORBIDDEN_WEAVER_COPY) {
@@ -242,14 +268,14 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
       assert.deepEqual(metricLeaks, [], `${rel} leaked English length unit(s): ${metricLeaks.join(", ")} (use 厘米/毫米)`);
     }
     if (rel.endsWith(".wxss")) {
-      const cssNoComments = fs.readFileSync(abs, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const cssNoComments = raw;
       assert.equal(FORBIDDEN_EASE_IN_RE.test(cssNoComments), false, `${rel} must not use ease-in timing`);
       assert.equal(FORBIDDEN_SCALE_ZERO_RE.test(cssNoComments), false, `${rel} must not use scale(0)`);
       assert.equal(hasUnguardedHover(cssNoComments), false, `${rel} must not use unguarded :hover outside @media (hover: hover)`);
     }
   }
   assert.match(read("packages/mp-weaver/app.wxss"), /prefers-reduced-motion/, "packages/mp-weaver/app.wxss must declare prefers-reduced-motion");
-  const patTs = read("packages/mp-weaver/pages/pattern/index.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const patTs = stripMpComments("packages/mp-weaver/pages/pattern/index.ts", read("packages/mp-weaver/pages/pattern/index.ts"));
   for (const re of [/setKeepScreenOn\(\{\s*keepScreenOn:\s*true\s*\}\)/, /vibrateShort\(\{\s*type:\s*"light"\s*\}\)/, /setVisualEffectOnCapture/]) assert.match(patTs, re);
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
   assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
@@ -258,8 +284,10 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("公益手工挂件"), true);
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("慈善义卖"), true);
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("零抽佣直购"), true);
+  assert.equal(FORBIDDEN_BUYER_COPY_RE.test(stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const label = "公益手工";')), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const badge = "🎉";')), true);
   for (const abs of bFiles) {
-    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    const raw = stripMpComments(abs, fs.readFileSync(abs, "utf8"));
     assert.equal(FORBIDDEN_BUYER_COPY_RE.test(raw), false, `${path.relative(ROOT, abs)} must not contain forbidden buyer copy (公益/慈善/零抽佣)`);
   }
   const adminViewSources = [

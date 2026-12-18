@@ -86,13 +86,13 @@ export const routes = {
           (c) => c.status === "unpaid",
           (c) => ({ ...c, status: "closed", updatedAt: now }),
         );
-        const cleanupTasks: Promise<unknown>[] = [
+        const [payClosed] = await Promise.allSettled([
           ctx.db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
-        ];
-        if (closedOrder.updated) {
-          cleanupTasks.push(releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }));
+          ...(closedOrder.updated ? [releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now })] : []),
+        ]);
+        if (payClosed.status === "fulfilled" && !payClosed.value.updated) {
+          console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
         }
-        await Promise.allSettled(cleanupTasks);
       }
       throw prepayErr;
     }

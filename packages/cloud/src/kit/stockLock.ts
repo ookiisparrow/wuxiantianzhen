@@ -90,7 +90,7 @@ export async function registerCancelledPackageToWeaverStock(db: DbReadWrite, pkg
         creditedByPkg: { [pkg._id]: totalQty }, oldestCreatedAt: nowUtcMs, version: 1, updatedAt: nowUtcMs,
       })).inserted) continue;
     }
-    await db.atomicUpdate<WeaverStockDoc>(
+    const stockUpd = await db.atomicUpdate<WeaverStockDoc>(
       COLLECTIONS.WEAVER_STOCK, id,
       (cur) => !cur.items.some((i) => i.sourcePkgId === pkg._id) && !(cur.creditedByPkg && (cur.creditedByPkg[pkg._id] ?? 0) > 0),
       (cur) => {
@@ -105,6 +105,7 @@ export async function registerCancelledPackageToWeaverStock(db: DbReadWrite, pkg
         };
       },
     );
+    if (!stockUpd.updated && !stockUpd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `余货入库并发冲突 (${id})`);
   }
 }
 export async function reverseCancelledPackageWeaverStock(
@@ -120,7 +121,7 @@ export async function reverseCancelledPackageWeaverStock(
   for (const [skuCode] of qtyBySku.entries()) {
     const id = weaverStockId(pkg.assignedWeaverId, skuCode);
     let skuReversed = 0, skuShortage = 0;
-    await db.atomicUpdate<WeaverStockDoc>(
+    const revUpd = await db.atomicUpdate<WeaverStockDoc>(
       COLLECTIONS.WEAVER_STOCK, id,
       (cur) => {
         const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
@@ -157,8 +158,10 @@ export async function reverseCancelledPackageWeaverStock(
         };
       },
     );
-    reversedQty += skuReversed;
-    shortageQty += skuShortage;
+    if (revUpd.updated) {
+      reversedQty += skuReversed;
+      shortageQty += skuShortage;
+    }
   }
   return { reversedQty, shortageQty };
 }

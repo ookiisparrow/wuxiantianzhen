@@ -113,11 +113,15 @@ export async function submitFunnelEntryStep1(
       sampleAttempts: 0, depositStatus: "abolished", cooldownUntil: exceeded ? now + 30 * DAY_MS : undefined, version: (existing?.version ?? 0) + 1, updatedAt: now,
     };
     if (quizOk) {
-      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`, ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now }));
+      const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`, ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now }));
+      if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
     }
     await upsertCasDocTx(tx, COLLECTIONS.RECRUIT_FUNNEL, existing, (cur) => cur.version === existing!.version, doc, () => { throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试"); });
     if (!quizOk) {
-      if (exceeded) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
+      if (exceeded) {
+        const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
+        if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
+      }
       return { passedQuizAndRegion: false, stage: doc.stage, silentPool, reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答" };
     }
     await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }));

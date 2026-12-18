@@ -35,7 +35,8 @@ export async function applyShippedWeaverStatsBatch(
   }
   if (byWeaver.size === 0) return;
   await runBounded([...byWeaver.entries()], 16, async ([weaverId, weaverItems]) => {
-    await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => weaverItems.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+    const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => weaverItems.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+    if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "applyShippedWeaverStatsBatch.userMissing", weaverId }));
   });
 }
 export async function updateWeaverSpeedFactorOnShipped(db: DbAdapter, pkg: OrderPackageDoc, shippedAtMs: number): Promise<number | null> {
