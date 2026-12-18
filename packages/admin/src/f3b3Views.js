@@ -1,3 +1,4 @@
+import { html, setHtml, setOuterHtml, trustedHtml } from "./safeHtml.js";
 import {
   APP_BUILD_DATE, APP_VERSION, DB_MODE_META, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
   byteLen, calcProductEconomics, computeDualEnvState, escHtml as esc, fenToInputYuan, fenToYuan,
@@ -34,7 +35,8 @@ function renderAutopilotBanner() {
       : "仅手动";
   const riskUrl = riskPaused?.exportPageUrl && isValidHttpUrl(riskPaused.exportPageUrl) ? String(riskPaused.exportPageUrl).trim() : "";
   const frontierOn = Boolean(ws?.frontierStatus?.installed && ws?.frontierStatus?.wsReadyState === 1);
-  const syncMode = ["page_json", "scheduled_csv"].includes(ws?.config?.syncMode) ? ws.config.syncMode : "auto";
+  const rawSyncMode = ws?.config?.syncMode;
+  const syncMode = rawSyncMode === "page_json" || rawSyncMode === "scheduled_csv" ? rawSyncMode : "auto";
   const autoOn = ws?.config?.autopilotEnabled !== false, wsRun = Boolean(ws?.running), disWs = !STATE.wsOnline ? "disabled" : "";
   const openCnt = STATE.tasks.length + (Array.isArray(ws?.exceptions) ? ws.exceptions.length : 0);
   const coolingCnt = (STATE.overview?.coolingOrders || []).length, recon = STATE.overview?.latestReconcileStatus;
@@ -210,12 +212,12 @@ function renderInboxView() {
     ].map(([v, h, sub]) => `<label class="radio-card${t.pickupChoice === v ? " selected" : ""}"><input type="radio" name="pickup_${tid}" value="${v}" `
       + `data-task-pickup="${esc(t.raw.userId)}" ${t.pickupChoice === v ? "checked" : ""} /><div><strong>${h}</strong><div class="q-sub">${sub}</div></div></label>`).join("")}</div>` : "";
     const useAutofill = t.kind === "address_sync" && STATE.wsOnline && !t.missingSendAddr;
-    const more = [
+    const more = /** @type {Array<[string, string]>} */ ([
       useAutofill && [`data-resolve="${tid}"`, "抖店已改好，标记完成"], t.secondaryLabel && [`data-secondary="${tid}"`, esc(t.secondaryLabel)],
       t.hasRetakeBtn && [`data-retake="${tid}"`, "退回重拍照片"],
       t.hasStationReturnBtn && [`data-as-station-inbox="${esc(t.raw.packageId)}"`, "改退回余货站（先付 50%）"],
       t.kind === "aftersale" && ["data-open-aftersales", "去售后详情页"], t.kind === "address_sync" && ['data-settings-sec="weaver"', "去织女名册查看"],
-    ].filter(Boolean).map(([a, l]) => `<button class="popover-item" ${a} type="button">${l}</button>`);
+    ].filter(Boolean)).map(([a, l]) => `<button class="popover-item" ${a} type="button">${l}</button>`);
     cards.push(taskCard(
       `<span class="task-tag-pill">${esc(cat.label)}</span><h3 class="type-heading">${esc(t.title)}</h3>${copyVal ? copyPill(copyVal, esc(copyLbl), "tap-btn") : ""}`,
       `${esc(t.sub || "")}${t.missingSendAddr ? " · 织女还没在小程序填发货地址" : ""}`,
@@ -498,7 +500,7 @@ function renderProductStudioView() {
 }
 
 function captureActiveFocus(root) {
-  /** @type {any} */
+  /** @type {(Element & import("./adminTypes.d.ts").AdminControlFields) | null} */
   const el = document.activeElement;
   if (!el || !root.contains(el) || !el.id) return null;
   const isTxt = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
@@ -536,7 +538,7 @@ export function renderWorkstationRailOnly() {
     if (lbl) lbl.textContent = short;
   }
   const banner = byId("dispatchCard");
-  if (banner && isAdminAuthed() && STATE.tab === "inbox") { const snap = captureActiveFocus(banner); banner.outerHTML = renderAutopilotBanner(); restoreActiveFocus(snap); }
+  if (banner && isAdminAuthed() && STATE.tab === "inbox") { const snap = captureActiveFocus(banner); setOuterHtml(banner, trustedHtml(renderAutopilotBanner())); restoreActiveFocus(snap); }
 }
 
 const ICO_LOCK = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
@@ -765,21 +767,21 @@ export function renderAll() {
     const act = activeParent === item.key, pill = item.key === "inbox" && openCnt > 0 ? `<span class="nav-count-pill tabular">${openCnt}</span>` : "";
     return `<button class="seg-nav-btn tap-btn${act ? " active" : ""}" data-tab="${item.key}" aria-current="${act ? "page" : "false"}" type="button"><span>${esc(item.lbl)}</span>${pill}</button>`;
   }).join("");
-  root.innerHTML = `<header class="glass-topbar app-topbar env-is-${esc(dbMode)}${dual.kind === "split_ws_on_local" ? " env-is-split" : ""} tabular" id="topChromeHeader">
+  setHtml(root, html`<header class="glass-topbar app-topbar env-is-${dbMode}${dual.kind === "split_ws_on_local" ? " env-is-split" : ""} tabular" id="topChromeHeader">
     <div class="glass-topbar-inner">
-      <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span><span class="topbar-version-tag tabular" id="appVersionBadge" title="前端版本 v${esc(APP_VERSION)} · 构建日期 ${esc(APP_BUILD_DATE)} · 当前：${dbMode === "local" ? "开发版" : "正式版"}">v${esc(APP_VERSION)}</span>${envHtml}</div>
-      <nav class="seg-nav desktop-nav-seg" aria-label="主导航">${navBtns}</nav>
+      <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span><span class="topbar-version-tag tabular" id="appVersionBadge" title="前端版本 v${APP_VERSION} · 构建日期 ${APP_BUILD_DATE} · 当前：${dbMode === "local" ? "开发版" : "正式版"}">v${APP_VERSION}</span>${trustedHtml(envHtml)}</div>
+      <nav class="seg-nav desktop-nav-seg" aria-label="主导航">${trustedHtml(navBtns)}</nav>
       <div class="topbar-actions-group">
         <button class="topbar-chip tap-btn" id="btnOpenSpotlight" type="button" aria-label="搜索单号、织女或设置" title="搜订单号、快递号、织女或设置 (⌘K)">
           <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
           <span class="hide-sm">搜索</span><kbd class="hide-sm">⌘K</kbd></button>
-        <button class="topbar-status-btn tap-btn${st.cls ? ` ${st.cls}` : ""}" id="btnHelperStatus" type="button" aria-label="查看系统状态：${esc(short)}" title="${esc(st.title)}">
-          <span class="helper-dot" aria-hidden="true"></span><span class="hide-sm">${esc(short)}</span></button>
+        <button class="topbar-status-btn tap-btn${st.cls ? ` ${st.cls}` : ""}" id="btnHelperStatus" type="button" aria-label="查看系统状态：${short}" title="${st.title}">
+          <span class="helper-dot" aria-hidden="true"></span><span class="hide-sm">${short}</span></button>
         <button class="topbar-chip tap-btn" id="btnOpenAuth" type="button" title="管理员账号与退出">${isAdminAuthed() ? "账号" : "登录"}</button>
       </div>
     </div>
-    <nav class="mobile-nav-row" aria-label="移动端主导航"><div class="seg-nav">${navBtns}</div></nav>
-  </header>${rescueBannerHtml}<div class="main-shell"><div class="workspace-pane">${tabHtml}</div></div>`;
+    <nav class="mobile-nav-row" aria-label="移动端主导航"><div class="seg-nav">${trustedHtml(navBtns)}</div></nav>
+  </header>${trustedHtml(rescueBannerHtml)}<div class="main-shell"><div class="workspace-pane">${trustedHtml(tabHtml)}</div></div>`);
   if (typeof window !== "undefined" && window.scrollY > 4) byId("topChromeHeader")?.classList.add("is-scrolled");
   restoreActiveFocus(focusSnap);
 }

@@ -1,3 +1,5 @@
+import { escHtml } from "./safeHtml.js";
+export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
 export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
@@ -48,8 +50,6 @@ export const YARN_SWATCH_HEX = {
   "YARN-PURPLE-09": "#D1C1E5", "YARN-GRAY-10": "#C5CBD4", "YARN-BROWN-11": "#8E664C", "YARN-BLACK-12": "#23262B",
 };
 export const DEVICE_TYPE_LABELS = { win11_helper: "Win11 电脑助手", chrome_ext: "Chrome 伴侣（已退役）" };
-const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-export const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => HTML_ESC[c]);
 export const isSafeImageHref = (u) => /^(https?:\/\/|\/(?!\/))/.test(String(u ?? "").trim());
 export const errMsg = (e) => (e instanceof Error ? e.message : String(e ?? "未知错误"));
 export const fenToYuan = (fen, digits = 2) => (Number(fen || 0) / 100).toFixed(digits);
@@ -297,7 +297,7 @@ export function defaultProdDraft() {
 
 function initialAuthedState() {
   return {
-    adminToken: "", adminUser: "", serverEnvStage: "", overview: null, settings: null, health: null, deadLetters: [],
+    adminToken: "", adminUser: "", serverEnvStage: /** @type {import("./adminTypes.d.ts").AdminEnvStage} */ (""), overview: null, settings: null, health: null, deadLetters: [],
     studioAssets: { patterns: [], styles: [], products: [], yarns: [] },
     weavers: [], d1SlotsUsed: 0, d2SlotsUsed: 0, reviewers: [],
     recruitState: {
@@ -317,6 +317,7 @@ function initialAuthedState() {
     issuedDeviceBanner: null, lastDeletePreflight: null, bagStickerModal: null, wsRiskIncidents: [], wsRiskIncidentsLoading: false, logs: [],
   };
 }
+/** @type {import("./adminTypes.d.ts").AdminState} */
 export const STATE = {
   ...initialAuthedState(),
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY), adminToken: storageGet(JWT_SESSION_KEY),
@@ -371,7 +372,8 @@ async function parseJsonResponse(res) {
   catch { throw new Error(`[HTTP_${res.status}] 后台返回非 JSON 响应：${raw.slice(0, 140)}`); }
 }
 
-export async function callAdmin(action, payload = {}, opts = {}) {
+/** @type {import("./adminTypes.d.ts").CallAdminFn} */
+export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ (async function callAdmin(action, payload = {}, opts = {}) {
   const url = String(STATE.endpointUrl || "").trim();
   if (!url) throw new Error("请先在登录弹窗填写后台 HTTP 地址");
   const token = opts.skipAuth ? "" : String(STATE.adminToken || "").trim();
@@ -390,7 +392,7 @@ export async function callAdmin(action, payload = {}, opts = {}) {
     throw new Error(`[${json.code || "ERROR"}] ${json.message || "后台请求失败"}`);
   }
   return json.data;
-}
+});
 export const formatWorkstationError = (err) => {
   const raw = errMsg(err);
   return /Failed to fetch|NetworkError|Load failed|ECONNREFUSED|fetch failed/i.test(raw) ? "本机电脑助手未启动（请在终端运行 npm run workstation）" : raw;
@@ -623,12 +625,12 @@ export async function syncCredentialsToWorkstation(force = false) {
 }
 const WS_BACKOFF_MS = [4000, 8000, 15000];
 const MODE_FROM_WS = { assist_fill: "assist", full_auto: "full", confirm_once: "confirm" };
-let wsConn = null, wsReconnectTimer = null, wsReconnectStep = 0;
+let wsConn = /** @type {WebSocket | null} */ (null), wsReconnectTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null), wsReconnectStep = 0;
 
 export function connectWorkstationWs(onUpdate, opts = {}) {
   if (typeof WebSocket === "undefined") return { started: false, reason: "unsupported" };
   if (opts?.forceReconnect) {
-    clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectStep = 0;
+    if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectStep = 0;
     lastSyncedCredentialKey = "";
     if (wsConn) { const prev = wsConn; wsConn = null; STATE.wsOnline = false; try { prev.close(); } catch {} }
   } else if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
@@ -828,7 +830,14 @@ export function buildInboxTasksFromOverview(ov) {
   return tasks;
 }
 
-async function authedLoad(fetchFn, applyFn, fallback = undefined) {
+/**
+ * @template T
+ * @template [F=undefined]
+ * @param {() => Promise<T>} fetchFn
+ * @param {(res: T) => void} applyFn
+ * @param {F} [fallback]
+ */
+async function authedLoad(fetchFn, applyFn, fallback = /** @type {F} */ (undefined)) {
   if (!isAdminAuthed()) return fallback;
   const epoch = STATE.authEpoch, res = await fetchFn();
   if (epoch !== STATE.authEpoch || !isAdminAuthed()) return fallback;
@@ -873,7 +882,7 @@ export function loadStyleIntoStudio(skuCode) {
       }))
     : defaultProdDraft().parts;
   const custSku = Array.isArray(prod?.skus) ? prod.skus.find((s) => s?.customizable || /-CUST$/i.test(String(s?.skuCode || ""))) : null;
-  const custExtra = custSku && Number.isFinite(Number(custSku.priceFen)) && Number.isFinite(Number(prod?.priceFen)) ? Math.max(0, Number(custSku.priceFen) - Number(prod.priceFen)) : 1000;
+  const custExtra = custSku && Number.isFinite(Number(custSku.priceFen)) && prod && Number.isFinite(Number(prod.priceFen)) ? Math.max(0, Number(custSku.priceFen) - Number(prod.priceFen)) : 1000;
   const yuan = (fen, fb) => Number((Number(fen ?? fb) / 100).toFixed(2));
   STATE.activeProdKey = skuCode; STATE.prodDraftRestored = false;
   STATE.prod = {
@@ -888,7 +897,7 @@ export function loadStyleIntoStudio(skuCode) {
     royaltyYuan: yuan(st.royaltyFen, 0), trafficPct: Math.round(Number(st.trafficCommissionBp ?? 0) / 100),
     qcOwner: st.qcOwner || "reviewer_or_admin", douyinTemplateId: STATE.prod?.douyinTemplateId || "3858030749064233873",
     leafCategoryId: STATE.prod?.leafCategoryId || "1000005698", publishMode: "save_draft",
-    selectedYarns: /** @type {any} */ (selectedYarns), activePartIdx: 0, parts, curPreviewRound: 0,
+    selectedYarns, activePartIdx: 0, parts, curPreviewRound: 0,
   };
 }
 export const loadWeaversAndReviewers = () => authedLoad(
@@ -935,7 +944,7 @@ export const loadSystemHealth = () => authedLoad(async () => {
 }, ({ errors, healthRes, dlqRes }) => {
   STATE.healthError = errors.join("；");
   if (healthRes) STATE.health = healthRes;
-  STATE.deadLetters = Array.isArray(dlqRes?.items) ? dlqRes.items : Array.isArray(dlqRes) ? dlqRes : STATE.deadLetters;
+  STATE.deadLetters = Array.isArray(dlqRes) ? dlqRes : Array.isArray(dlqRes?.items) ? dlqRes.items : STATE.deadLetters;
 });
 
 export async function loadTabData(tab) {
@@ -973,7 +982,7 @@ export function calcProductEconomics() {
     if (y && !y.active) outOfStockYarns.push(y.name || code);
     if (netG <= 0) continue;
     const uW = Math.max(1, Math.round(Number(y?.unitWeightG || 50)));
-    const uCost = Math.max(0, Number.isFinite(Number(y?.raw?.unitCostFen)) ? Math.round(Number(y.raw.unitCostFen)) : Math.round((y?.costYuan ?? 4) * 100));
+    const uCost = Math.max(0, y && Number.isFinite(Number(y.raw?.unitCostFen)) ? Math.round(Number(y.raw.unitCostFen)) : Math.round((y?.costYuan ?? 4) * 100));
     rawYarnFen += Math.floor((netG * uCost + uW - 1) / uW);
     yarnWithWasteFen += Math.floor((Math.floor((netG * (10000 + wasteRateBp) + 9999) / 10000) * uCost + uW - 1) / uW);
   }

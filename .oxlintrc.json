@@ -17,6 +17,7 @@
     "typescript/await-thenable": "error",
     "typescript/no-for-in-array": "error",
     "typescript/ban-ts-comment": "error",
+    "typescript/no-explicit-any": "error",
     "eqeqeq": "error",
     "no-unused-vars": [
       "error",
@@ -39,7 +40,7 @@
     "wxtz/pure-kernel": "error",
     "wxtz/no-discarded-cas": "error",
     "wxtz/no-unapproved-suppression": "error",
-    "wxtz/no-raw-innerhtml": "off"
+    "wxtz/no-raw-innerhtml": "error"
   },
   "overrides": [
     {
@@ -47,8 +48,15 @@
       "rules": {
         "no-unused-vars": "off",
         "typescript/ban-ts-comment": "off",
+        "typescript/no-explicit-any": "off",
         "typescript/no-floating-promises": "off",
         "wxtz/no-unapproved-suppression": "off"
+      }
+    },
+    {
+      "files": ["scripts/**"],
+      "rules": {
+        "typescript/no-explicit-any": "off"
       }
     },
     {

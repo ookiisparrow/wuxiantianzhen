@@ -16,7 +16,7 @@
     "packages/workstation/src/server.ts": 1909,
     "packages/cloud/src/services/fulfillment.ts": 1410,
     "packages/cloud/src/services/buyerMall.ts": 1204,
-    "packages/admin/src/console.js": 2188
+    "packages/admin/src/console.js": 2184
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {

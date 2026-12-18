@@ -1,3 +1,4 @@
+import { html, setHtml, trustedHtml } from "../safeHtml.js";
 import {
   DB_MODE_META, FORBIDDEN_TITLE_WORDS, STATE, STITCH_VIDEOS, byteLen, calcProductEconomics, escHtml as esc,
   fenToYuan, formatCstDateTime, getActiveDbMode, getYarnLib, isAdminAuthed, renderQrSvg,
@@ -61,31 +62,31 @@ export function patchProductDerivedUI() {
   setBadge("yarnCostBadge", eco.yarnPoolDeficit ? "b-err" : "b-brand", `线费 ¥${eco.rawYarnCost.toFixed(2)} · 含损耗 ¥${eco.materialCostWithWaste.toFixed(2)}`);
   const gm = byId("yarnPoolGuardMount");
   if (gm) {
-    gm.innerHTML = (hasOut ? `<div class="guard-note" role="alert">包含已断色毛线（${esc(eco.outOfStockYarns.join("、"))}），请先取消勾选或去「毛线断色」恢复后再上架。</div>` : "")
-      + (eco.yarnPoolDeficit ? `<div class="guard-note" role="alert">毛线补贴（¥${Number(p.yarnPoolYuan || 0).toFixed(2)}）低于实际用线成本（¥${eco.materialCostWithWaste.toFixed(2)}），请调高毛线补贴。</div>` : "");
+    setHtml(gm, html`${hasOut ? html`<div class="guard-note" role="alert">包含已断色毛线（${eco.outOfStockYarns.join("、")}），请先取消勾选或去「毛线断色」恢复后再上架。</div>` : ""}${eco.yarnPoolDeficit ? html`<div class="guard-note" role="alert">毛线补贴（¥${Number(p.yarnPoolYuan || 0).toFixed(2)}）低于实际用线成本（¥${eco.materialCostWithWaste.toFixed(2)}），请调高毛线补贴。</div>` : ""}`);
   }
   const blocked = eco.yarnPoolDeficit || hasOut || !titleOk;
-  for (const id of ["btnProdPubAll", "btnProdPubMini"]) if (byId(id)) byId(id).disabled = blocked;
-  if (byId("btnProdDownloadXlsx")) byId("btnProdDownloadXlsx").disabled = blocked || !STATE.wsOnline;
+  for (const id of ["btnProdPubAll", "btnProdPubMini"]) { const b = byId(id); if (b) b.disabled = blocked; }
+  const dlXlsx = byId("btnProdDownloadXlsx");
+  if (dlXlsx) dlXlsx.disabled = blocked || !STATE.wsOnline;
   const mb = byId("marginBarMount");
   if (mb) {
     const warn = (!p.isZeroProfitSku && eco.marginPct < 20) || eco.yarnPoolDeficit;
     const head = p.isZeroProfitSku ? `零利润款结余 ¥${eco.netProfit.toFixed(2)}` : `每件毛利 ¥${eco.netProfit.toFixed(2)}（${eco.marginPct.toFixed(1)}%）`;
-    mb.innerHTML = `<strong class="${warn ? "c-err" : "c-ok"}">${esc(head)}</strong>
-      <span class="q-sub">工钱 ¥${esc(p.craftFeeYuan)} · 线费 ¥${esc(p.yarnPoolYuan)} · 运费 ¥${esc(p.shipShareYuan)} · 辅料 ¥${esc(p.accessoryYuan)}</span>`;
+    setHtml(mb, html`<strong class="${warn ? "c-err" : "c-ok"}">${head}</strong>
+      <span class="q-sub">工钱 ¥${p.craftFeeYuan} · 线费 ¥${p.yarnPoolYuan} · 运费 ¥${p.shipShareYuan} · 辅料 ¥${p.accessoryYuan}</span>`);
   }
-  const pm = byId("phonePreviewMount") || byId("phonePreviewBody");
-  if (pm && (!byId("phonePreviewModal") || byId("phonePreviewModal").open)) pm.innerHTML = `<div class="phone-frame">${renderPhonePreviewHtml()}</div>`;
+  const pm = byId("phonePreviewMount") || byId("phonePreviewBody"), pmModal = byId("phonePreviewModal");
+  if (pm && (!pmModal || pmModal.open)) setHtml(pm, html`<div class="phone-frame">${trustedHtml(renderPhonePreviewHtml())}</div>`);
 }
 
 export function renderCoolingModalBody() {
-  const cfg = getSettingsDefaults().doudian, list = STATE.overview?.coolingOrders || [];
-  byId("coolTitle").textContent = `新单冷静期队列（预售 ${cfg.presaleCoolMin} 分 / 现货 ${cfg.spotCoolMin} 分 · 共 ${list.length} 笔）`;
-  byId("coolingList").innerHTML = list.length ? list.map((o) => ri(
+  const cfg = getSettingsDefaults().doudian, list = STATE.overview?.coolingOrders || [], coolTitle = byId("coolTitle");
+  if (coolTitle) coolTitle.textContent = `新单冷静期队列（预售 ${cfg.presaleCoolMin} 分 / 现货 ${cfg.spotCoolMin} 分 · 共 ${list.length} 笔）`;
+  setHtml(byId("coolingList"), list.length ? trustedHtml(list.map((o) => ri(
     `<div><strong>${esc(o.externalOrderIds?.[0] || o.packageId)} · ${esc(o.skuSummary)}</strong>
       <div class="q-sub">渠道 ${esc(o.channel)} · ${o.remainMin > 0 ? `预计剩余 ${o.remainMin} 分钟自动派单` : "冷静期已满，等待下一轮派单"}</div></div>`,
     fx6(`${badge(o.remainMin > 0 ? "b-brand" : "b-ok", o.remainMin > 0 ? "冷静观察中" : "待下轮派单")}${btn("btn-primary btn-xs tap-btn", "立即放行派单", `data-release-cooling="${esc(o.packageId)}"`)}${btn("btn-warn btn-xs tap-btn", "暂挂防自动发件", `data-hold-pkg="${esc(o.packageId)}"`)}`), "",
-  )).join("") : `<div class="q-sub">当前无处于冷静期等待中的订单包裹。</div>`;
+  )).join("")) : html`<div class="q-sub">当前无处于冷静期等待中的订单包裹。</div>`);
 }
 
 export function renderAuthModalBody() {
@@ -102,7 +103,7 @@ export function renderAuthModalBody() {
     ? `<label class="inline-chk fs-xs"><input type="checkbox" id="chkAuthPersist30d" ${persistChecked ? "checked" : ""} /><span>同时签发 30 天免密设备凭证并写入本机电脑助手</span></label>`
     : "";
   const submitLabel = STATE.pendingProdSwitchAfterLogin ? "验证口令并切回正式云端" : "验证口令并登录";
-  el.innerHTML = isAdminAuthed()
+  setHtml(el, trustedHtml(isAdminAuthed()
     ? `${subBox(`${kv("当前数据库", envBadge)}${kv("当前登录账号", `<strong>${esc(STATE.adminUser)}</strong>`)}
         ${kv("后台网关地址", `<span class="mono-code">${esc(STATE.endpointUrl)}</span>`)}
         ${kv("当前抖店驱动通道", badge("b-brand", cfg.doudian.driver === "ego_cdp" ? "个体店浏览器 (ego_cdp)" : "有限公司官方 API (doudian_openapi)"))}
@@ -113,7 +114,7 @@ export function renderAuthModalBody() {
       ${persistHtml}
       <details><summary class="q-sub" style="cursor:pointer;user-select:none">高级：查看或修改后台网关地址</summary>
         <div style="margin-top:6px">${dlgFld("inpAuthEndpoint", "CloudBase / 本地 HTTP 网关地址", `<input id="inpAuthEndpoint" value="${esc(STATE.endpointUrl || `${location.origin}/wxtz-api`)}" />`)}</div></details>
-      <div class="fx-e">${btn("btn-primary btn-sm", submitLabel, 'id="btnAdminLoginSubmit"')}</div>`;
+      <div class="fx-e">${btn("btn-primary btn-sm", submitLabel, 'id="btnAdminLoginSubmit"')}</div>`));
 }
 
 export function renderSafeStockModalBody() {
@@ -123,12 +124,12 @@ export function renderSafeStockModalBody() {
   const planHtml = entries.length ? `<div class="section-split">${entries.map(([sku, v]) =>
     subBox(`<div class="kv-line"><strong>${esc(sku)}</strong>${badge("b-brand", `推荐可售 ${v.totalSafeQty} 件`)}</div><div class="q-sub">现货余货 ${v.readyStock} + 排产净产能 ${v.craftCapacity}</div>`),
   ).join("")}</div>` : `<div class="q-sub">点击「重新实时演算可售库存」读取实时产能与余货上限。</div>`;
-  byId("safeStockBody").innerHTML = `<div class="form-grid-2">
+  setHtml(byId("safeStockBody"), trustedHtml(`<div class="form-grid-2">
       ${dlgFld("inpSsHorizon", "制作窗口天数 H（天）", `<input id="inpSsHorizon" type="number" min="1" max="30" value="${s.horizonDays}" />`)}
       ${dlgFld("inpSsWeight", `主款 sasa 工时占比（%，papa 自动 ${100 - s.sasaWeightPct}%）`, `<input id="inpSsWeight" type="number" min="0" max="100" step="5" value="${s.sasaWeightPct}" />`)}
     </div><div class="fx">${btn("btn-soft btn-xs", "重新实时演算可售库存", 'id="btnSsCalc"')}${btn("btn-ghost btn-xs", "下载官方 .xlsx 库存表", `id="btnSsXlsx"${wsDis}`)}</div>${planHtml}
     <div class="${tax.salesYuan >= tax.warnYuan ? "guard-note" : "transparent-box"}">本月已卖 ¥${fmt(tax.salesYuan, 2)} · 提醒线 ¥${fmt(tax.warnYuan)} · 刹车线 ¥${fmt(tax.brakeYuan)}（距刹车还剩 ¥${fmt(rem)}）</div>
-    <div class="modal-foot">${btn("btn-ghost btn-sm", "关闭", 'id="btnSsCancel"')}${btn("btn-primary btn-sm", "通过本机助手同步库存到抖店", `id="btnSsPush"${wsDis}`)}</div>`;
+    <div class="modal-foot">${btn("btn-ghost btn-sm", "关闭", 'id="btnSsCancel"')}${btn("btn-primary btn-sm", "通过本机助手同步库存到抖店", `id="btnSsPush"${wsDis}`)}</div>`));
 }
 
 export function renderOfflineShipModalBody() {
@@ -137,9 +138,9 @@ export function renderOfflineShipModalBody() {
   const row = (lbl, val, copyLbl, brk = false) =>
     `<div class="kv-line"><span class="q-sub">${lbl}</span>${btn("btn-soft btn-compact", "一键复制", `data-copy-txt="${esc(val)}" data-copy-lbl="${copyLbl}"`)}</div>`
     + `<div class="mono-code${brk ? " break" : ""}">${esc(val || "无")}</div>`;
-  byId("offlineShipBody").innerHTML = `${subBox(`<div class="kv-line"><strong>${esc(w.weaverNo)}（${w.pkgs} 包）</strong>${badge(w.mixRiskCls, esc(w.mixRisk))}</div>
+  setHtml(byId("offlineShipBody"), trustedHtml(`${subBox(`<div class="kv-line"><strong>${esc(w.weaverNo)}（${w.pkgs} 包）</strong>${badge(w.mixRiskCls, esc(w.mixRisk))}</div>
     ${row("1. 逗号分隔订单号串", w.orderNos.join(","), "逗号订单号串", true)}${row("2. 织女短码", w.weaverNo, "织女短码")}${row("3. 抖店动态发件别名", w.senderAlias, "动态发件别名")}`)}
-    <div class="fx-e">${btn("btn-ghost btn-sm", "关闭", 'id="btnOffShipCancel"')}</div>`;
+    <div class="fx-e">${btn("btn-ghost btn-sm", "关闭", 'id="btnOffShipCancel"')}</div>`));
 }
 
 export function renderSettlementModalBody() {
@@ -151,7 +152,7 @@ export function renderSettlementModalBody() {
   const okFen = Math.max(0, totalFen - failed.reduce((s, it) => s + Number(it.amountFen || 0), 0));
   const isOpen = b.status === "exported" || b.status === "confirming", dis = !isOpen ? "disabled" : "";
   const stBadge = badge(b.status === "paid" || b.status === "settled" ? "b-ok" : b.status === "voided" ? "b-muted" : "b-warn", esc(b.status));
-  byId("settlementBody").innerHTML = `${subBox(`<div class="kv-line"><strong>批次 ${esc(bid)}</strong>${stBadge}</div>
+  setHtml(byId("settlementBody"), trustedHtml(`${subBox(`<div class="kv-line"><strong>批次 ${esc(bid)}</strong>${stBadge}</div>
       <div class="kv-line"><span>原始批次总额：¥${fenToYuan(totalFen)}（${b.payeeCount || items.length} 人）</span><strong>本次核销落账：¥${fenToYuan(okFen)}（剔除退票 ${failed.length} 人）</strong></div>`)}
     ${items.length ? `<div class="sec-lbl"><span>勾选网银退票失败织女（failedWeaverIds，自动退回待结余额）</span></div><div class="col g6">${items.map((it) => {
       const f = STATE.settleFailedMap.has(it.weaverId);
@@ -159,28 +160,29 @@ export function renderSettlementModalBody() {
         <div><strong>${esc(it.weaverNo || it.weaverId)} · ${esc(it.realName || "")}</strong><div class="q-sub">应发 ¥${fenToYuan(it.amountFen || 0)}</div></div></label>`, badge(f ? "b-err" : "b-ok", f ? "退票剔除" : "正常汇出"));
     }).join("")}</div>` : `<div class="q-sub">点击下方按钮确认整批 ¥${fenToYuan(totalFen)} 已完成对公网银汇出并写入复式账本。</div>`}
     <div class="fx-b bt">${btn("btn-err btn-sm", "作废整批（voidSettlementBatch）", `id="btnSettleVoid" ${dis}`)}
-      <div class="fx">${btn("btn-ghost btn-sm", "取消", 'id="btnSettleCancel"')}${btn("btn-primary btn-sm", `确认核销 ¥${fenToYuan(okFen)} 并写复式账本`, `id="btnSettleConfirm" ${dis}`)}</div></div>`;
+      <div class="fx">${btn("btn-ghost btn-sm", "取消", 'id="btnSettleCancel"')}${btn("btn-primary btn-sm", `确认核销 ¥${fenToYuan(okFen)} 并写复式账本`, `id="btnSettleConfirm" ${dis}`)}</div></div>`));
 }
 
 export function renderReviewerModalBody() {
-  const rev = (STATE.reviewers || []).find((r) => r._id === STATE.editingReviewerId);
-  byId("revModalTitle").textContent = rev ? `编辑专职审核员 · ${rev.displayName}` : "新增专职审核员账号";
-  byId("reviewerModalBody").innerHTML = `${dlgFld("inpRevName", "审核员姓名", `<input id="inpRevName" value="${esc(rev ? rev.displayName : "")}" placeholder="例如：周岚" />`)}
+  const rev = (STATE.reviewers || []).find((r) => r._id === STATE.editingReviewerId), revTitle = byId("revModalTitle");
+  if (revTitle) revTitle.textContent = rev ? `编辑专职审核员 · ${rev.displayName}` : "新增专职审核员账号";
+  setHtml(byId("reviewerModalBody"), trustedHtml(`${dlgFld("inpRevName", "审核员姓名", `<input id="inpRevName" value="${esc(rev ? rev.displayName : "")}" placeholder="例如：周岚" />`)}
     ${dlgFld("inpRevAcc", "织女端隐藏入口登录账号", `<input id="inpRevAcc" value="${esc(rev ? rev.username : "")}" ${rev ? "readonly" : ""} placeholder="例如：reviewer_zhou" />`)}
     ${dlgFld("inpRevPwd", rev ? "重置登录口令（留空不修改）" : "初始登录口令", `<input id="inpRevPwd" type="password" placeholder="${rev ? "留空不修改" : "设置至少 6 位口令"}" />`)}
     ${dlgFld("selRevBound", "防自审绑定织女（boundUserId，禁止审核该织女成品）",
       `<select id="selRevBound"><option value="">无关联织女（外部专职审核员）</option>${optList((STATE.weavers || []).map((w) => [w.userId, `${w.weaverNo} · ${w.name}（${w.region}）`]), rev?.boundUserId)}</select>`)}
-    <div class="fx-e" style="padding-top:6px">${btnSet([["btn-ghost", "取消", 'id="btnRevCancel"'], ["btn-primary", "保存审核员配置", 'id="btnRevSave"']], "btn-sm")}</div>`;
+    <div class="fx-e" style="padding-top:6px">${btnSet([["btn-ghost", "取消", 'id="btnRevCancel"'], ["btn-primary", "保存审核员配置", 'id="btnRevSave"']], "btn-sm")}</div>`));
 }
 
 export function renderVideoPickerModalBody() {
-  const t = STATE.vidPickTarget, part = t && STATE.prod.parts[t.partIdx], rd = part?.rounds?.[t.roundIdx];
-  if (!rd) return;
-  byId("vidPickTitle").textContent = `为 ${part.name} · ${rd.r} 挂载针法短视频`;
-  byId("videoPickerBody").innerHTML = `<div class="q-sub">挂载后织女端歌词式图解仅在这一圈亮起短视频图标，播放时不抢听书音频焦点。</div>
+  const t = STATE.vidPickTarget, part = t ? STATE.prod.parts[t.partIdx] : null, rd = t && part?.rounds?.[t.roundIdx];
+  if (!t || !part || !rd) return;
+  const vidTitle = byId("vidPickTitle");
+  if (vidTitle) vidTitle.textContent = `为 ${part.name} · ${rd.r} 挂载针法短视频`;
+  setHtml(byId("videoPickerBody"), trustedHtml(`<div class="q-sub">挂载后织女端歌词式图解仅在这一圈亮起短视频图标，播放时不抢听书音频焦点。</div>
     ${STITCH_VIDEOS.map((v) => ri(`<div><strong>${esc(v.title)}</strong><div class="q-sub">${esc(v.id)}</div></div>`,
       btn(`${rd.videoId === v.id ? "btn-primary" : "btn-soft"} btn-xs`, rd.videoId === v.id ? "当前已挂 ✓" : "选择挂载", `data-pick-vid="${esc(v.id)}"`))).join("")}
-    <div class="fx-b" style="padding-top:6px">${btnSet([["btn-ghost", "清除本圈短视频", 'data-pick-vid=""'], ["btn-ghost", "关闭", 'id="btnVidPickDone"']])}</div>`;
+    <div class="fx-b" style="padding-top:6px">${btnSet([["btn-ghost", "清除本圈短视频", 'data-pick-vid=""'], ["btn-ghost", "关闭", 'id="btnVidPickDone"']])}</div>`));
 }
 
 export function renderLightboxContent() {
@@ -188,16 +190,23 @@ export function renderLightboxContent() {
   const task = [...STATE.tasks, ...STATE.resolvedToday].find((t) => t.id === STATE.lbTaskId);
   if (!task?.photos) return;
   const ph = task.photos[STATE.lbPhotoIdx] || task.photos[0];
-  byId("lbTitle").textContent = `实拍放大 · ${ph.label}（${STATE.lbPhotoIdx + 1} / ${task.photos.length}）`;
-  ref.textContent = STATE.lbCompareRef ? "隐藏标准参考图" : "并排对照标准参考图";
-  ref.className = `btn ${STATE.lbCompareRef ? "btn-primary" : "btn-soft"} btn-xs`;
-  byId("lbChecklist").textContent = "必检：尺寸比例 · 五官对称 · 填充饱满无露棉 · 收口无线头";
-  lb.className = `lightbox-grid${STATE.lbCompareRef ? " split" : ""}`;
-  lb.innerHTML = `<div class="lightbox-img">${badge("b-brand", `织女实拍 · ${esc(ph.label)}`)}${ph.url ? `<img src="${esc(ph.url)}" alt="${esc(ph.label)}" />` : `<strong class="fs-md">${esc(ph.cap)}</strong>`}</div>
-    ${STATE.lbCompareRef ? `<div class="lightbox-img ref">${badge("b-ok", esc(ph.refTitle))}<strong class="fs-md">${esc(ph.refCap)}</strong><span class="fs-xs c-ok">来源：产品图解台 SKU 质检标准基准</span></div>` : ""}`;
+  const lbTitle = byId("lbTitle"), lbChk = byId("lbChecklist");
+  if (lbTitle) lbTitle.textContent = `实拍放大 · ${ph.label}（${STATE.lbPhotoIdx + 1} / ${task.photos.length}）`;
+  if (ref) {
+    ref.textContent = STATE.lbCompareRef ? "隐藏标准参考图" : "并排对照标准参考图";
+    ref.className = `btn ${STATE.lbCompareRef ? "btn-primary" : "btn-soft"} btn-xs`;
+  }
+  if (lbChk) lbChk.textContent = "必检：尺寸比例 · 五官对称 · 填充饱满无露棉 · 收口无线头";
+  if (lb) {
+    lb.className = `lightbox-grid${STATE.lbCompareRef ? " split" : ""}`;
+    setHtml(lb, html`<div class="lightbox-img">${trustedHtml(badge("b-brand", `织女实拍 · ${esc(ph.label)}`))}${ph.url ? html`<img src="${ph.url}" alt="${ph.label}" />` : html`<strong class="fs-md">${ph.cap}</strong>`}</div>
+    ${STATE.lbCompareRef ? html`<div class="lightbox-img ref">${trustedHtml(badge("b-ok", esc(ph.refTitle)))}<strong class="fs-md">${ph.refCap}</strong><span class="fs-xs c-ok">来源：产品图解台 SKU 质检标准基准</span></div>` : ""}`);
+  }
   const locked = task.done || (task.id === STATE.selectedId && Boolean(task.rejectChips) && STATE.rejectChips.size > 0);
-  ok.disabled = locked;
-  ok.textContent = task.done ? "本单已处理" : locked ? `已选 ${STATE.rejectChips.size} 项瑕疵（无法放行）` : task.primaryLabel;
+  if (ok) {
+    ok.disabled = locked;
+    ok.textContent = task.done ? "本单已处理" : locked ? `已选 ${STATE.rejectChips.size} 项瑕疵（无法放行）` : task.primaryLabel;
+  }
 }
 
 export function renderSelfCheckModalBody() {
@@ -219,9 +228,9 @@ export function renderSelfCheckModalBody() {
     </div>
     <div class="fx">${!STATE.wsOnline ? btn("btn-primary btn-xs tap-btn", "重新连接本机助手", 'id="btnModalReconnectWs"') : ""}
       ${btn("btn-ghost btn-xs tap-btn", "去设置查看云端体检", "data-jump-health")}</div>`;
-  if (!STATE.wsOnline) { el.innerHTML = `${strip}${subBox('<strong class="fs-sm">本机电脑助手未连接</strong><div class="q-sub">启动助手后点右上角「全面检查」可测一遍流程（不会真的发件）。</div>')}`; return; }
-  if (STATE.selfCheckError) { el.innerHTML = `${strip}<div class="guard-note">系统体检调用失败：${esc(STATE.selfCheckError)}</div>`; return; }
-  if (!sc) { el.innerHTML = `${strip}${subBox(`<div class="q-sub">${busy ? "正在运行本机与抖店只读体检，请稍候…" : "尚未运行系统体检，点击右上角「全面检查」开始检查。"}</div>`)}`; return; }
+  if (!STATE.wsOnline) { setHtml(el, trustedHtml(`${strip}${subBox('<strong class="fs-sm">本机电脑助手未连接</strong><div class="q-sub">启动助手后点右上角「全面检查」可测一遍流程（不会真的发件）。</div>')}`)); return; }
+  if (STATE.selfCheckError) { setHtml(el, html`${trustedHtml(strip)}<div class="guard-note">系统体检调用失败：${STATE.selfCheckError}</div>`); return; }
+  if (!sc) { setHtml(el, trustedHtml(`${strip}${subBox(`<div class="q-sub">${busy ? "正在运行本机与抖店只读体检，请稍候…" : "尚未运行系统体检，点击右上角「全面检查」开始检查。"}</div>`)}`)); return; }
   const ST = { pass: ["通过", "b-ok"], warn: ["提醒", "b-warn"], fail: ["异常", "b-err"], skip: ["跳过", "b-muted"] };
   const LAYERS = { L1: "1. 本地与云端连接状态", L2: "2. 抖店登录态与防风控状态", L3: "3. 抖店地址余量、待发匹配与退单核对", L4: "4. 在线寄件页面与真单填单演练" };
   const grouped = Object.entries(LAYERS).map(([ly, title]) => {
@@ -242,31 +251,29 @@ export function renderSelfCheckModalBody() {
     <div class="q-sub">快递：${esc(dr.selectedCarrierText || "未选中")} · 试算运费：${estF}（上限 ¥${fenToYuan(dr.maxFreightFen)}）· 页面已重置：${dr.resetDone ? "是" : "否"}</div>
     ${dr.blockingReasons?.length ? `<div class="field-error">${esc(dr.blockingReasons.join("；"))}</div>` : ""}`) : "";
   const scBadge = badge(sc.status === "green" ? "b-ok" : sc.status === "yellow" ? "b-warn" : "b-err", sc.status === "green" ? "绿灯可发" : sc.status === "yellow" ? "黄灯提醒（不阻断）" : "红灯异常（建议先处理）");
-  el.innerHTML = `${strip}${subBox(`<div class="kv-line"><strong>${sc.mode === "full" ? "全量体检结果" : "开屏快速体检结果"}${sc.fromCache ? "（5 分钟内缓存）" : ""}</strong>${scBadge}</div>
-    <div class="q-sub">${esc(sc.summaryText)} · 耗时 ${Number(sc.durationMs || 0)} ms · 体检于 ${esc(formatCstDateTime(sc.checkedAt))}${busy ? " · 正在重新体检…" : ""}</div>`)}${drHtml}${grouped}`;
+  setHtml(el, trustedHtml(`${strip}${subBox(`<div class="kv-line"><strong>${sc.mode === "full" ? "全量体检结果" : "开屏快速体检结果"}${sc.fromCache ? "（5 分钟内缓存）" : ""}</strong>${scBadge}</div>
+    <div class="q-sub">${esc(sc.summaryText)} · 耗时 ${Number(sc.durationMs || 0)} ms · 体检于 ${esc(formatCstDateTime(sc.checkedAt))}${busy ? " · 正在重新体检…" : ""}</div>`)}${drHtml}${grouped}`));
 }
 
 export function renderYarnModalBody() {
   const el = byId("yarnModalBody");
   if (!el) return;
-  el.innerHTML = `<div class="yarn-grid-modal">${getYarnLib().map((y) =>
-    `<button class="btn ${y.active ? "btn-ghost" : "btn-danger"} btn-sm tap-btn" style="justify-content:space-between;padding:8px 10px" data-toggle-yarn-stock="${esc(y.code)}" type="button">
-      <span class="fx min0" style="display:inline-flex"><span class="yarn-swatch" style="background:${y.hex}" aria-hidden="true"></span><span class="trunc">${esc(y.name)}</span></span>
-      ${badge(y.active ? "b-ok" : "b-err", y.active ? "有货" : "断色")}</button>`,
-  ).join("")}</div>`;
+  setHtml(el, html`<div class="yarn-grid-modal">${getYarnLib().map((y) => html`<button class="btn ${y.active ? "btn-ghost" : "btn-danger"} btn-sm tap-btn" style="justify-content:space-between;padding:8px 10px" data-toggle-yarn-stock="${y.code}" type="button">
+      <span class="fx min0" style="display:inline-flex"><span class="yarn-swatch" style="background:${y.hex}" aria-hidden="true"></span><span class="trunc">${y.name}</span></span>
+      ${trustedHtml(badge(y.active ? "b-ok" : "b-err", y.active ? "有货" : "断色"))}</button>`)}</div>`);
 }
 
 export function renderPhonePreviewModalBody() {
   const el = byId("phonePreviewBody"), tb = byId("btnPrevRoleToggle");
   if (tb) tb.textContent = STATE.previewRole === "weaver" ? "切买家视角" : "切织女视角";
-  if (el) el.innerHTML = `<div class="phone-frame">${renderPhonePreviewHtml()}</div>`;
+  if (el) setHtml(el, html`<div class="phone-frame">${trustedHtml(renderPhonePreviewHtml())}</div>`);
 }
 
 export function renderWeaverDrawerBody() {
   const titleEl = byId("weaverDrawerTitle"), bodyEl = byId("weaverDrawerBody");
   if (!bodyEl) return;
   const w = (STATE.weavers || []).find((x) => x.userId === STATE.activeDrawerWeaverId);
-  if (!w) { bodyEl.innerHTML = `<div class="q-sub">未找到织女信息</div>`; return; }
+  if (!w) { setHtml(bodyEl, html`<div class="q-sub">未找到织女信息</div>`); return; }
   if (titleEl) titleEl.textContent = `${w.name || w.weaverNo} · ${w.weaverNo}`;
   const hasPapa = (w.certifiedStyles || []).includes("TZ-PAPA-01"), uid = esc(w.userId);
   const rows = [
@@ -283,9 +290,9 @@ export function renderWeaverDrawerBody() {
     [hasPapa ? "btn-ok" : "btn-ghost", hasPapa ? "已认证趴趴款" : "认证趴趴款", `data-toggle-style="${uid}:TZ-PAPA-01:${hasPapa ? 0 : 1}"`],
     ["btn-primary", "标为地址已同步", `data-resync-addr="${uid}:synced"`], ["btn-ghost", "删址前检查", `data-preflight-del="${uid}:${esc(w.weaverNo)}"`],
   ];
-  bodyEl.innerHTML = `<div class="grouped-list tabular">${rows.map(([k, v]) => grpRow(`<span class="q-sub">${k}</span>`, v)).join("")}${addrRow}</div>
+  setHtml(bodyEl, trustedHtml(`<div class="grouped-list tabular">${rows.map(([k, v]) => grpRow(`<span class="q-sub">${k}</span>`, v)).join("")}${addrRow}</div>
     ${STATE.lastDeletePreflight?.weaverNo === w.weaverNo ? `<div class="transparent-box">${STATE.lastDeletePreflight.ok ? "检查通过，可删地址" : "暂不能删地址"}：${esc(STATE.lastDeletePreflight.summary)}</div>` : ""}
-    <div class="fx">${btnSet(actions, "btn-xs tap-btn")}</div>`;
+    <div class="fx">${btnSet(actions, "btn-xs tap-btn")}</div>`));
 }
 
 export function renderSpotlightBody() {
@@ -318,7 +325,7 @@ export function renderSpotlightBody() {
     ["csv", "", "手动导入抖店表格", "爆单或离线时的手动兜底导表"],
   ].filter(([, , l, d]) => !ql || `${l} ${d}`.toLowerCase().includes(ql));
   for (const [tab, sec, l, d] of shortcuts.slice(0, 5)) rows.push(sRow(`data-spot-nav="${esc(tab)}:${esc(sec)}"`, `<strong>${esc(l)}</strong>`, esc(d), `<span class="q-sub">前往 ▸</span>`));
-  el.innerHTML = rows.length ? rows.join("") : emptyRow("没有找到匹配项，可输入完整抖店订单号按回车查询", "18px");
+  setHtml(el, trustedHtml(rows.length ? rows.join("") : emptyRow("没有找到匹配项，可输入完整抖店订单号按回车查询", "18px")));
 }
 
 export function renderBagStickerQrModalBody() {
@@ -326,30 +333,30 @@ export function renderBagStickerQrModalBody() {
   if (!bodyEl) return;
   const data = STATE.bagStickerModal;
   if (!data) {
-    bodyEl.innerHTML = `<div class="q-sub">请先选择一位织女查看未用袋码。</div>`;
+    setHtml(bodyEl, html`<div class="q-sub">请先选择一位织女查看未用袋码。</div>`);
     return;
   }
   const items = Array.isArray(data.items) ? data.items : [];
   if (titleEl) titleEl.textContent = `${data.weaverNo || data.weaverId || "织女"} 未用袋码（余 ${Number(data.unusedCount || 0)} 枚）`;
   if (!items.length) {
-    bodyEl.innerHTML = `<div class="sub-panel"><div class="q-sub">这位织女当前没有未使用的专属袋码，请先点「生成并下载袋码表」。</div></div>`;
+    setHtml(bodyEl, html`<div class="sub-panel"><div class="q-sub">这位织女当前没有未使用的专属袋码，请先点「生成并下载袋码表」。</div></div>`);
     return;
   }
-  const selectedCode = items.some((x) => x.code === data.selectedCode) ? data.selectedCode : items[0].code;
+  const selectedCode = data.selectedCode && items.some((x) => x.code === data.selectedCode) ? data.selectedCode : items[0].code;
   data.selectedCode = selectedCode;
   const listHtml = items.map((it) => {
     const active = it.code === selectedCode;
-    return `<button class="row-item sm tap-btn" data-pick-bag-qr="${esc(it.code)}" type="button" style="width:100%;text-align:left;cursor:pointer;${active ? "border-color:var(--brand);background:var(--brand-soft)" : ""}">
-      <span class="mono-code fs-xs"><strong>${esc(it.code)}</strong></span>
-      <span class="q-sub fs-xs">${esc(it.batchId || "")}${active ? " · 当前显示" : ""}</span>
+    return html`<button class="row-item sm tap-btn" data-pick-bag-qr="${it.code}" type="button" style="width:100%;text-align:left;cursor:pointer;${active ? "border-color:var(--brand);background:var(--brand-soft)" : ""}">
+      <span class="mono-code fs-xs"><strong>${it.code}</strong></span>
+      <span class="q-sub fs-xs">${it.batchId || ""}${active ? " · 当前显示" : ""}</span>
     </button>`;
-  }).join("");
-  bodyEl.innerHTML = `
+  });
+  setHtml(bodyEl, html`
     <div class="sub-panel col g8" style="align-items:center;padding:14px">
-      ${renderQrSvg(selectedCode, 220)}
-      <div class="mono-code fs-md"><strong>${esc(selectedCode)}</strong></div>
-      <div class="fx g6">${copyPill(selectedCode, "复制当前袋码")}<span class="q-sub fs-xs">织女小程序直接扫此码即可完成封袋</span></div>
+      ${trustedHtml(renderQrSvg(selectedCode, 220))}
+      <div class="mono-code fs-md"><strong>${selectedCode}</strong></div>
+      <div class="fx g6">${trustedHtml(copyPill(selectedCode, "复制当前袋码"))}<span class="q-sub fs-xs">织女小程序直接扫此码即可完成封袋</span></div>
     </div>
     <div class="q-sub fs-xs">点击下方任意未用袋码可切换二维码（共显示前 ${items.length} / ${Number(data.unusedCount || items.length)} 枚）：</div>
-    <div class="col g4" style="max-height:220px;overflow-y:auto">${listHtml}</div>`;
+    <div class="col g4" style="max-height:220px;overflow-y:auto">${listHtml}</div>`);
 }

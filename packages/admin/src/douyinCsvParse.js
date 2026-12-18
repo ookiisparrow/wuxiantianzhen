@@ -82,7 +82,7 @@ export function parseCsvText(text) {
     if (ch === 34 || excelQ) {
       const prefix = excelQ ? "=" : "";
       i += excelQ ? 2 : 1;
-      let seg = i, parts = null, closed = false;
+      let seg = i, parts = /** @type {string[] | null} */ (null), closed = false;
       while (i < len) {
         if (src.charCodeAt(i) === 34) {
           if (i + 1 < len && src.charCodeAt(i + 1) === 34) {

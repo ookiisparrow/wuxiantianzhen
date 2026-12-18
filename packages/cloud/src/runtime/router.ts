@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, type ProductDoc } from "@wxtz/shared";
+import {
+  AppError, ERROR_CODES, type CloudActionInput, type CloudActionOutput, type ProductDoc, type SharedCloudActionName,
+} from "@wxtz/shared";
 import type { ApiResponse, CloudRequestContext, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig } from "./routes/types.ts";
 
 export type { ApiResponse, CloudRequestContext, ProductDoc, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig };
@@ -66,11 +68,14 @@ const CHUNK_ACTION_GROUPS = [
   ]),
 ] as const;
 export type CloudActionName = (typeof CHUNK_ACTION_GROUPS)[number][1][number];
+type _EnsureContractParity = Exclude<CloudActionName, SharedCloudActionName> | Exclude<SharedCloudActionName, CloudActionName>;
+type _AssertNever<T extends never> = T;
+export type _CloudContractParityCheck = _AssertNever<_EnsureContractParity>;
 const ACTION_CHUNK_LOADERS: Readonly<Record<string, ChunkLoader>> = Object.freeze(
   Object.fromEntries(CHUNK_ACTION_GROUPS.flatMap(([loader, actions]) => actions.map((a) => [a, loader] as const))),
 );
 export const REGISTERED_CLOUD_ACTIONS: readonly CloudActionName[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS) as CloudActionName[]);
-export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, any> = {}): Promise<ApiResponse> {
+export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, unknown> = {}): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
   const requestId = `req_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
   const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY;
@@ -94,4 +99,11 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
     return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId };
   }
+}
+export async function dispatchTypedCloudAction<A extends CloudActionName>(
+  ctx: CloudRequestContext,
+  action: A,
+  payload: CloudActionInput<A>,
+): Promise<ApiResponse<CloudActionOutput<A>>> {
+  return (await dispatchCloudAction(ctx, action, payload as Record<string, unknown>)) as ApiResponse<CloudActionOutput<A>>;
 }

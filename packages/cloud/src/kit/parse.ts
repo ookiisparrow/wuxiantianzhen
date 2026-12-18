@@ -84,3 +84,7 @@ export function requirePlainObject(value: unknown, field: string): Record<string
   assertNoForbiddenKeys(value, field, 0);
   return value as Record<string, unknown>;
 }
+export function requireRecordArray(value: unknown, field: string, maxLen = 5000): Record<string, unknown>[] {
+  const arr = requireArray(value, field, maxLen);
+  return arr.map((item, idx) => requirePlainObject(item, `${field}[${idx}]`));
+}

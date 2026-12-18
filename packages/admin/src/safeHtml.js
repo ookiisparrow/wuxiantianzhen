@@ -1,0 +1,103 @@
+const SAFE_HTML_TAG = Symbol.for("wxtz.safeHtml");
+/** @type {Record<string, string>} */
+const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+/** @param {unknown} s */
+export function escHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => HTML_ESC[c] ?? c);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is import("./safeHtml.d.ts").SafeHtml}
+ */
+export function isSafeHtml(value) {
+  return Boolean(value && typeof value === "object" && SAFE_HTML_TAG in value && /** @type {{ [SAFE_HTML_TAG]?: unknown }} */ (value)[SAFE_HTML_TAG] === true);
+}
+
+/**
+ * @param {string} raw
+ * @returns {import("./safeHtml.d.ts").SafeHtml}
+ */
+function makeSafeHtml(raw) {
+  return /** @type {import("./safeHtml.d.ts").SafeHtml} */ (/** @type {unknown} */ (Object.freeze({
+    [SAFE_HTML_TAG]: true,
+    raw,
+    toString() { return raw; },
+  })));
+}
+
+/**
+ * Mark an already-escaped HTML fragment string as trusted SafeHtml.
+ * @param {string | import("./safeHtml.d.ts").SafeHtml} raw
+ * @returns {import("./safeHtml.d.ts").SafeHtml}
+ */
+export function trustedHtml(raw) {
+  if (isSafeHtml(raw)) return raw;
+  return makeSafeHtml(String(raw ?? ""));
+}
+
+/**
+ * @param {import("./safeHtml.d.ts").HtmlInterpolant} value
+ * @returns {string}
+ */
+function stringifyInterpolant(value) {
+  if (value === null || value === undefined || value === false) return "";
+  if (isSafeHtml(value)) return value.raw;
+  if (Array.isArray(value)) {
+    let out = "";
+    for (let i = 0; i < value.length; i++) out += stringifyInterpolant(value[i]);
+    return out;
+  }
+  return escHtml(value);
+}
+
+/**
+ * Auto-escaping HTML tagged template literal.
+ * Interpolated raw strings/numbers are HTML-escaped; SafeHtml values are preserved;
+ * null/undefined/false render as empty strings; arrays are flattened recursively.
+ * @param {TemplateStringsArray} strings
+ * @param {...import("./safeHtml.d.ts").HtmlInterpolant} values
+ * @returns {import("./safeHtml.d.ts").SafeHtml}
+ */
+export function html(strings, ...values) {
+  let out = strings[0] ?? "";
+  for (let i = 0; i < values.length; i++) {
+    out += stringifyInterpolant(values[i]) + (strings[i + 1] ?? "");
+  }
+  return makeSafeHtml(out);
+}
+
+/**
+ * Unwrap a SafeHtml value into its raw HTML string. Rejects unbranded strings at runtime.
+ * @param {import("./safeHtml.d.ts").SafeHtml} markup
+ * @returns {string}
+ */
+export function renderSafeHtml(markup) {
+  if (!isSafeHtml(markup)) {
+    throw new TypeError("SafeHtml sink requires a SafeHtml value from html`...` or trustedHtml(...)");
+  }
+  return markup.raw;
+}
+
+/**
+ * Sole sanctioned .innerHTML sink in packages/admin/src.
+ * @param {import("./safeHtml.d.ts").InnerHtmlSink | null | undefined} el
+ * @param {import("./safeHtml.d.ts").SafeHtml} markup
+ */
+export function setHtml(el, markup) {
+  const content = renderSafeHtml(markup);
+  if (!el) return;
+  el.innerHTML = content;
+}
+
+/**
+ * Sole sanctioned .outerHTML sink in packages/admin/src.
+ * @param {import("./safeHtml.d.ts").OuterHtmlSink | null | undefined} el
+ * @param {import("./safeHtml.d.ts").SafeHtml} markup
+ */
+export function setOuterHtml(el, markup) {
+  const content = renderSafeHtml(markup);
+  if (!el) return;
+  el.outerHTML = content;
+}

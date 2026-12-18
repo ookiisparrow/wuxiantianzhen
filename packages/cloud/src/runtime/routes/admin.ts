@@ -18,7 +18,7 @@ import { externalOrderIndexId, recruitFunnelId, styleEnrollmentId } from "../../
 import { hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
 import {
   allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalPositiveInt, optionalString, optionalStringArray,
-  requireArray, requireBoolean, requireEnum, requireFiniteNumber, requirePlainObject, requireString
+  requireArray, requireBoolean, requireEnum, requireFiniteNumber, requirePlainObject, requireRecordArray, requireString
 } from "../../kit/parse.ts";
 import { transitionDoc } from "../../kit/transition.ts";
 import * as mall from "../../services/buyerMall.ts";
@@ -82,8 +82,8 @@ function expandRegionGatesToActiveRegions(rawGates: unknown): RegionCode[] {
   return [...out];
 }
 const parseDouyinCsvArgs = (p: Record<string, unknown>) => ({
-  orderRows: requireArray(p.orderRows, "orderRows", 5000) as douyin.DouyinOrderCsvRow[],
-  refundRows: p.refundRows !== undefined && p.refundRows !== null ? (requireArray(p.refundRows, "refundRows", 5000) as douyin.DouyinRefundCsvRow[]) : undefined,
+  orderRows: requireRecordArray(p.orderRows, "orderRows", 5000) as unknown as douyin.DouyinOrderCsvRow[],
+  refundRows: p.refundRows !== undefined && p.refundRows !== null ? (requireRecordArray(p.refundRows, "refundRows", 5000) as unknown as douyin.DouyinRefundCsvRow[]) : undefined,
   confirmZeroRefundsToday: optionalBoolean(p.confirmZeroRefundsToday, "confirmZeroRefundsToday") ?? false,
 });
 const auditedCall = <R>(

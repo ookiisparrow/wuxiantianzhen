@@ -1,4 +1,5 @@
 /// <reference path="../typings/wx.d.ts" />
+import type { BuyerCloudAction } from "../../shared/src/contracts/cloudContracts.ts";
 
 export type BuyerSellability = { sellable: boolean; availableReadyUnits?: number; availableUnits?: number };
 export type BuyerProductRaw = {
@@ -75,7 +76,7 @@ async function getBuyerCloudClient(): Promise<WxCloudInstance> {
   return client;
 }
 
-export async function callBuyerCloud<T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export async function callBuyerCloud<T = Record<string, unknown>, A extends string = string>(action: A & (string extends A ? unknown : BuyerCloudAction), payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
   const localDev = getAppGlobal()?.localDev;
   const fail = (msg: string, code?: string): never => {
     if (!opts.silent) wx?.showToast?.({ title: msg, icon: "none", duration: 2600 });

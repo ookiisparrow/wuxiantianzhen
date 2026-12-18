@@ -1,4 +1,5 @@
 /// <reference path="../typings/wx.d.ts" />
+import type { ReviewerCloudAction, WeaverCloudAction } from "../../shared/src/contracts/cloudContracts.ts";
 
 export type WeaverAddressDoc = {
   _id?: string; contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
@@ -57,7 +58,7 @@ export const readErrorCode = (err: unknown): string => (isRecord(err) && typeof 
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-const READ_ONLY_ACTIONS = new Set(["weaver.dashboard", "weaver.getHeadPattern", "weaver.getPatternSignedUrl", "weaver.myTickets"]);
+const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(["weaver.dashboard", "weaver.getHeadPattern", "weaver.getPatternSignedUrl", "weaver.myTickets"]);
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});
@@ -143,7 +144,7 @@ export async function fetchWeaverDashboard(opts: { useCache?: boolean; maxAgeMs?
   return req;
 }
 
-export async function callWeaverCloud<T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export async function callWeaverCloud<T = Record<string, unknown>>(action: WeaverCloudAction, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
   const data = await dispatchApi<T>(action, payload, opts);
   if (!READ_ONLY_ACTIONS.has(action)) invalidateWeaverDashboardCache();
   return data;
@@ -178,7 +179,7 @@ export function clearReviewerSession(): void {
   try { wx?.removeStorageSync?.(REVIEWER_SESSION_KEY); } catch {}
 }
 
-export function callReviewerCloud<T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export function callReviewerCloud<T = Record<string, unknown>, A extends string = string>(action: A & (string extends A ? unknown : ReviewerCloudAction), payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
   const explicit = typeof payload.reviewerToken === "string" ? payload.reviewerToken.trim() : "";
   const reviewerToken = action !== "reviewer.login" ? explicit || getReviewerSession()?.token || "" : "";
   return dispatchApi<T>(action, reviewerToken ? { ...payload, reviewerToken } : { ...payload }, opts, reviewerToken ? { reviewerToken } : {});

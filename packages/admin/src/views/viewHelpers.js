@@ -1,6 +1,6 @@
 import { STATE, escHtml as esc, getYarnLib } from "../f3b3Core.js";
 
-/** @type {(id: string) => any} */
+/** @type {(id: string) => (HTMLElement & import("../adminTypes.d.ts").AdminControlFields) | null} */
 export const byId = (id) => document.getElementById(id);
 export const badge = (cls, txt, extra = "") => `<span class="badge ${cls}"${extra}>${txt}</span>`;
 export const btn = (cls, label, attrs = "") => `<button class="btn ${cls}" ${attrs} type="button">${label}</button>`;

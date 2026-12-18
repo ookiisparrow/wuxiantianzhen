@@ -25,8 +25,8 @@ import {
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type SalesChannelPort,
-  type StockSyncResult,
-  type StockSyncTarget,
+  type SharedCloudActionName,
+  type StockSyncResult, type StockSyncTarget,
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
@@ -100,7 +100,7 @@ import {
 import { decideAutoReshipPostBookOutcome, decideAutoReshipPostCancelStep, decideAutoReshipPreCancelGate } from "../kernel/dispatchReship.kernel.ts";
 
 export interface WorkstationCloudClient {
-  invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T>;
+  invoke<T = unknown, A extends string = string>(action: A & (string extends A ? unknown : SharedCloudActionName), payload?: Record<string, unknown>): Promise<T>;
 }
 
 export interface EgoCdpDriverOptions {

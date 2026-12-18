@@ -1,13 +1,11 @@
-import {
-  mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows,
-  mapDouyinShippingBillRows, parseSpreadsheetBytes,
-} from "./douyinCsvParse.js";
+import { mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseSpreadsheetBytes } from "./douyinCsvParse.js";
+import { html, setHtml } from "./safeHtml.js";
 import {
   CLOUD_JWT_SESSION_KEY, DB_MODE_META, DB_MODE_STORAGE_KEY, DEFAULT_STAGING_API_URL, ENDPOINT_SESSION_KEY,
   HHMM_RE, JWT_SESSION_KEY, NAV_TABS, PROD_JWT_SESSION_KEY, STAGING_JWT_SESSION_KEY, STATE, WORKSTATION_HTTP,
   WS_TOKEN_STORAGE_KEY, addLog, bootstrapEndpoint, calcProductEconomics, callAdmin, callWorkstation,
   computeDispatchWaveTimeoutMs, computeDualEnvState, connectWorkstationWs, copyTextSafe, downloadBlobFile, downloadTextFile, encodePairingCode,
-  errMsg, escHtml, fenToYuan, formatWorkstationError, getActiveDbMode, getStoredStageJwt, isAdminAuthed,
+  errMsg, fenToYuan, formatWorkstationError, getActiveDbMode, getStoredStageJwt, isAdminAuthed,
   isLoopbackOriginPage, isValidHttpUrl, loadCatalogStudio, loadRecruitState, loadSettings, loadStyleIntoStudio,
   loadSystemHealth, loadTabData, loadTickets, loadWeaversAndReviewers, loadWorkstationRiskIncidents,
   localStorageGet, localStorageSet, parseBoundedInt, parseHHMMMinutes,
@@ -36,16 +34,16 @@ export {
 const VALID_TABS = new Set(NAV_TABS.map((x) => x.key));
 const TAB_ALIASES = { orders: "inbox", dispatch: "inbox", qc: "inbox", catalog: "product", studio: "product", weavers: "people" };
 const MODE_TO_WS = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
-/** @type {(id: string) => any} */
+/** @type {(id: string) => (HTMLElement & import("./adminTypes.d.ts").AdminControlFields) | null} */
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 const val = (id, fb = "") => String($(id)?.value ?? fb).trim();
 const safeRenderAll = () => { if ($("appRoot")) renderAll(); };
 const refreshDrawerIfOpen = () => { if ($("weaverDrawerModal")?.open) renderWeaverDrawerBody(); };
-let toastTimer = null, toastRemainingMs = 0, toastStartedAt = 0, manualStopSeq = 0;
-let pendingConfirmAction = null, lastDialogTrigger = null, tabLoadSeq = 0;
+let toastTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null), toastRemainingMs = 0, toastStartedAt = 0, manualStopSeq = 0;
+let pendingConfirmAction = /** @type {(() => unknown) | null} */ (null), lastDialogTrigger = /** @type {HTMLElement | null} */ (null), tabLoadSeq = 0;
 
-function hideToast() { clearTimeout(toastTimer); toastTimer = null; toastRemainingMs = 0; $("toast")?.classList.remove("show"); }
-function scheduleToastHide(ms) { clearTimeout(toastTimer); toastRemainingMs = Math.max(800, ms); toastStartedAt = Date.now(); toastTimer = setTimeout(hideToast, toastRemainingMs); }
+function hideToast() { if (toastTimer !== null) clearTimeout(toastTimer); toastTimer = null; toastRemainingMs = 0; $("toast")?.classList.remove("show"); }
+function scheduleToastHide(ms) { if (toastTimer !== null) clearTimeout(toastTimer); toastRemainingMs = Math.max(800, ms); toastStartedAt = Date.now(); toastTimer = setTimeout(hideToast, toastRemainingMs); }
 const pauseToastTimer = () => { if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; toastRemainingMs = Math.max(1200, toastRemainingMs - (Date.now() - toastStartedAt)); } };
 const resumeToastTimer = () => { if (!toastTimer && toastRemainingMs > 0 && $("toast")?.classList.contains("show")) scheduleToastHide(toastRemainingMs); };
 function showToast(msg, ms = 3600, opts = {}) {
@@ -75,7 +73,7 @@ function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
     .then(async () => { await refreshOverview(); safeRenderAll(); }).catch(() => {});
 }
 
-let authCloseBoundEl = null;
+let authCloseBoundEl = /** @type {HTMLElement | null} */ (null);
 function resetAuthModalTransientState() {
   STATE.pendingProdSwitchAfterLogin = false;
   STATE.authInlineError = "";
@@ -88,13 +86,13 @@ function openDialog(id) {
     dlg.addEventListener?.("close", resetAuthModalTransientState);
   }
   lastDialogTrigger = typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) dlg.showModal?.();
 }
 function closeDialog(id) {
   const dlg = $(id);
   if (id === "authModal") resetAuthModalTransientState();
   if (!dlg?.open) return;
-  dlg.close();
+  dlg.close?.();
   if (lastDialogTrigger && document.contains(lastDialogTrigger)) lastDialogTrigger.focus();
   lastDialogTrigger = null;
 }
@@ -106,10 +104,11 @@ function openSpotlight() {
   const inp = $("spotlightInput");
   if (inp) { inp.value = ""; inp.focus(); }
 }
-function openConfirmDialog({ title, desc, details = [], okLabel = "确认执行", danger = false, onConfirm }) {
-  $("cfmTitle").textContent = title; $("cfmDesc").textContent = desc;
-  $("cfmDetails").innerHTML = details.map((d) => `<div class="row-item sm"><span>${escHtml(d.k)}</span><strong>${escHtml(d.v)}</strong></div>`).join("");
-  Object.assign($("btnCfmOk"), { textContent: okLabel, className: `btn ${danger ? "btn-danger" : "btn-primary"} btn-sm` });
+function openConfirmDialog({ title, desc, details = /** @type {Array<{ k: string; v: string }>} */ ([]), okLabel = "确认执行", danger = false, onConfirm }) {
+  const cfmTitle = $("cfmTitle"), cfmDesc = $("cfmDesc"), btnCfmOk = $("btnCfmOk");
+  if (cfmTitle) cfmTitle.textContent = title; if (cfmDesc) cfmDesc.textContent = desc;
+  setHtml($("cfmDetails"), html`${details.map((d) => html`<div class="row-item sm"><span>${d.k}</span><strong>${d.v}</strong></div>`)}`);
+  if (btnCfmOk) Object.assign(btnCfmOk, { textContent: okLabel, className: `btn ${danger ? "btn-danger" : "btn-primary"} btn-sm` });
   pendingConfirmAction = onConfirm;
   openDialog("confirmModal");
 }
@@ -125,7 +124,7 @@ function syncUrlFromState() {
 function readInitialUrlState() {
   const sp = new URLSearchParams(location.search), raw = sp.get("t"), t = raw ? (TAB_ALIASES[raw] || raw) : "";
   if (t && VALID_TABS.has(t)) STATE.tab = t;
-  if (sp.get("id")) STATE.selectedId = sp.get("id");
+  const idParam = sp.get("id"); if (idParam) STATE.selectedId = idParam;
 }
 
 function handleActionError(err, label) {
@@ -184,12 +183,9 @@ async function fetchSpotlightCard(id) {
 }
 const lookupSpotlightOrder = (id) => String(id || "").trim() && runAction(() => fetchSpotlightCard(id), "查订单进度");
 async function refreshOpenLookupCardsForPackage(packageId) {
-  if (STATE.spotlightLookupCard?.packageId === packageId && STATE.spotlightLookupCard.externalOrderId) {
-    await fetchSpotlightCard(STATE.spotlightLookupCard.externalOrderId).catch(() => {});
-  }
-  if (STATE.csLookupCard?.packageId === packageId && STATE.csLookupCard.externalOrderId) {
-    STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: STATE.csLookupCard.externalOrderId }).catch(() => STATE.csLookupCard);
-  }
+  const spot = STATE.spotlightLookupCard, cs = STATE.csLookupCard;
+  if (spot && spot.packageId === packageId && spot.externalOrderId) await fetchSpotlightCard(spot.externalOrderId).catch(() => {});
+  if (cs && cs.packageId === packageId && cs.externalOrderId) STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: cs.externalOrderId }).catch(() => STATE.csLookupCard);
 }
 
 async function switchTab(nextTab) {
@@ -548,7 +544,7 @@ export async function commitCsvStep12() {
   const orderRows = Array.isArray(STATE.csvOrderRows) ? STATE.csvOrderRows : [];
   const closedEntries = Array.isArray(STATE.csvClosedRefundEntries) && STATE.csvClosedRefundEntries.length > 0
     ? STATE.csvClosedRefundEntries
-    : (Array.isArray(STATE.csvClosedRefundExternalIds) ? STATE.csvClosedRefundExternalIds.map((externalOrderId) => ({ externalOrderId })) : []);
+    : (Array.isArray(STATE.csvClosedRefundExternalIds) ? STATE.csvClosedRefundExternalIds.map((externalOrderId) => /** @type {import("./douyinCsvParse.d.ts").DouyinClosedRefundEntry} */ ({ externalOrderId })) : []);
   const hasClosed = closedEntries.length > 0;
   if (!orderRows.length && !(Array.isArray(STATE.csvRefundRows) && STATE.csvRefundRows.length) && !hasClosed) {
     throw new Error("请先上传抖店订单表或退单表 CSV（或载入测试订单）");
@@ -628,7 +624,7 @@ export async function commitCsvStep12() {
         }),
         ...closedEntryChunks.map(closedPayloadOf),
       ];
-  let firstRes = null;
+  let firstRes = /** @type {Record<string, unknown> | null} */ (null);
   for (const pl of commitPayloads) {
     const res = await callAdmin("admin.commitDouyinCsv", pl);
     if (!firstRes && res) { firstRes = res; Object.assign(committed, res); for (const k of KEYS) committed[k] = Number(res[k] ?? 0); }
@@ -744,7 +740,7 @@ async function ensureLoopbackWorkstationOnline() {
   return Boolean(await probeLoopbackWorkstationStatus(5000, { markOnline: true }));
 }
 
-async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false, ensureAutopilot = false, ignoreStoredJwt = false, snapOverride = null } = {}) {
+async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false, ensureAutopilot = false, ignoreStoredJwt = false, snapOverride = /** @type {import("./adminTypes.d.ts").WorkstationSnapshot | null} */ (null) } = {}) {
   if (!isLoopbackOriginPage() || !STATE.prodApiUrl) return false;
   const snap = snapOverride || (STATE.wsOnline ? STATE.wsSnapshot : null);
   if (!snap) return false;
@@ -1972,7 +1968,7 @@ export function handleGlobalInput(e) {
     STATE.prod[k] = kind === "num" ? Number(el.value || 0) : el.value;
     saveProductDraftLocally(); if (patch) patchProductDerivedUI(); return;
   }
-  if (el.hasAttribute("data-yarn-g")) { STATE.prod.selectedYarns[el.getAttribute("data-yarn-g")] = Number(el.value || 0); saveProductDraftLocally(); return patchProductDerivedUI(); }
+  if (el.hasAttribute("data-yarn-g")) { const yc = el.getAttribute("data-yarn-g"); if (yc !== null) { STATE.prod.selectedYarns[yc] = Number(el.value || 0); saveProductDraftLocally(); return patchProductDerivedUI(); } }
   if (el.hasAttribute("data-rd-f")) {
     const [idx, field] = String(el.getAttribute("data-rd-f") || "").split(":"), rd = getActivePart().rounds?.[Number(idx)];
     if (rd) { rd[field] = field === "sts" ? Number(el.value || 0) : el.value; saveProductDraftLocally(); patchProductDerivedUI(); }
@@ -1999,12 +1995,12 @@ export async function handleGlobalChange(e) {
     return wsCfgPatch("切换同步策略", { syncMode }, `工作站同步策略已切换：${syncMode}`, `同步策略已切换为 ${syncMode}`, true);
   }
   if (el.hasAttribute("data-task-pickup")) {
-    const uid = el.getAttribute("data-task-pickup"), task = STATE.tasks.find((t) => t.raw?.userId === uid);
-    STATE.pickupChoices.set(uid, el.value); if (task) task.pickupChoice = el.value; return renderAll();
+    const uid = el.getAttribute("data-task-pickup") || "", task = STATE.tasks.find((t) => t.raw?.userId === uid);
+    if (uid) STATE.pickupChoices.set(uid, el.value); if (task) task.pickupChoice = el.value; return renderAll();
   }
   if (el.hasAttribute("data-settle-fail")) {
-    const wid = el.getAttribute("data-settle-fail");
-    if (el instanceof HTMLInputElement && el.checked) STATE.settleFailedMap.set(wid, true); else STATE.settleFailedMap.delete(wid);
+    const wid = el.getAttribute("data-settle-fail") || "";
+    if (wid) { if (el instanceof HTMLInputElement && el.checked) STATE.settleFailedMap.set(wid, true); else STATE.settleFailedMap.delete(wid); }
     return renderSettlementModalBody();
   }
   if (["csvOrderFile", "csvRefundFile", "csvLogFile", "csvBillFile"].includes(el.id)) return runAction(() => handleCsvFileSelection(el), "解析文件");
@@ -2027,9 +2023,9 @@ async function triggerSelfCheck(mode = "light", force = false) {
   } finally { renderWorkstationRailOnly(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody(); }
 }
 const maybeRunAutoLightSelfCheck = () => { if (!STATE.autoSelfCheckTriggered && STATE.wsOnline && isAdminAuthed()) { STATE.autoSelfCheckTriggered = true; void triggerSelfCheck("light", false); } };
-let lastWsExcSig = "", lastWsOnline = null, lastWsCfgSig = "", lastWsDualSig = "";
+let lastWsExcSig = "", lastWsOnline = /** @type {boolean | null} */ (null), lastWsCfgSig = "", lastWsDualSig = "";
 function isEditingTextInput(root) {
-  /** @type {any} */
+  /** @type {(Element & import("./adminTypes.d.ts").AdminControlFields) | null} */
   const el = typeof document !== "undefined" ? document.activeElement : null;
   if (!el || !root?.contains?.(el)) return false;
   const tag = String(el.tagName || "").toUpperCase();
@@ -2079,7 +2075,7 @@ const handleWorkstationWsUpdate = () => {
     lastWsExcSig = excSig;
     lastWsDualSig = dualSig;
     const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
-    /** @type {any} */
+    /** @type {(Element & import("./adminTypes.d.ts").AdminControlFields) | null} */
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     const activeDraft = activeEl && root?.contains?.(activeEl) && activeEl.id && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
       ? { id: activeEl.id, value: activeEl.value, start: activeEl.selectionStart, end: activeEl.selectionEnd }
@@ -2150,7 +2146,7 @@ async function boot() {
   document.addEventListener("compositionend", (e) => { if (e.target instanceof HTMLInputElement && e.target.id === "inpPeopleSearch") { STATE.peopleSearch = e.target.value; STATE.peoplePage = 1; renderAll(); } });
   document.addEventListener("keydown", handleGlobalKeydown);
   renderAll(); await bootstrapEndpoint();
-  let bootedWsSnap = null;
+  let bootedWsSnap = /** @type {import("./adminTypes.d.ts").WorkstationSnapshot | null} */ (null);
   if (isLoopbackOriginPage()) {
     const savedBeforeProbe = localStorageGet(DB_MODE_STORAGE_KEY);
     bootedWsSnap = await probeLoopbackWorkstationStatus(1800, { markOnline: false });
