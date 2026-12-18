@@ -25,3 +25,21 @@
 - **规范冲突优先级**：`AGENTS.md` 与项目规则 > 触控/无障碍专项（Emil / WCAG） > 通用审美（`impeccable` / `frontend-design`）。
 - **发件 WAL / 撤件 / 自动换快递改动**：修改 `scripts/formal/check-dispatch-reship.mjs` 覆盖列表源码时，读 [.agents/skills/verify-dispatch-reship-formal/SKILL.md](.agents/skills/verify-dispatch-reship-formal/SKILL.md) 并跑 `npm run formal:dispatch-reship`。
 - **日常协作**：非平凡任务 `/poteto-mode`，跨包/外部适配器先 `/architect`，多模块合入前 `/interrogate`，改底层公共函数先 `/blast-radius`。
+
+## 5. 规则与强制执行器对照表
+
+每条已知重复缺陷类均对应 `npm run verify`（与远端 CI [.github/workflows/verify.yml](.github/workflows/verify.yml)）中的自动门禁；若规则已成架构不可能项，直接删表项不留废话。
+
+| 规则 / 约束 | 强制执行器（`npm run verify` 自动拦截） |
+| :--- | :--- |
+| 禁旧云环境 ID / 旧 AppID / 旧包名 / `archive/` 写入或引用 / 双 `cloudbaserc` 漂移 | [scripts/guard-env.mjs](scripts/guard-env.mjs) + [packages/cloud/src/__tests__/architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| 云端路由分片双向穷举 + 四端动作名存在性 + `LEDGER_ENTRIES` 仅追加 + 客户端禁直连 DB | [packages/cloud/src/runtime/router.ts](packages/cloud/src/runtime/router.ts) + [packages/cloud/src/__tests__/architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| CAS 返回值必检、告警单出口、开放状态统一登记、CST 营业时钟唯一真源、吞异常与大文件行数棘轮 | [scripts/audit/ratchet.mjs](scripts/audit/ratchet.mjs) + [packages/shared/src/__tests__/business_clock_guard.test.ts](packages/shared/src/__tests__/business_clock_guard.test.ts) + [packages/cloud/src/__tests__/architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| 严禁跳过测试（`skip`/`todo`/`only`）与坏状态写绿测试 | [scripts/audit/test-hygiene.mjs](scripts/audit/test-hygiene.mjs) + [scripts/run-tests.mjs](scripts/run-tests.mjs) |
+| 抖店发件/撤件/换快递源码与 TLA+ 模型/常量/突变体/`SKILL.md` 内容哈希零漂移 | [scripts/formal/check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs) + [packages/cloud/src/__tests__/architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| 工作站写浏览器必持同实例 `BrowserLockToken`、无循环依赖、无 `[0]` 导出轮询兜底 | [packages/workstation/src/browserSession.ts](packages/workstation/src/browserSession.ts) + [packages/workstation/src/__tests__/architecture-guards.test.ts](packages/workstation/src/__tests__/architecture-guards.test.ts) + `.oxlintrc.json` |
+| 抖店业务码 6 字段提取唯一真源（禁手写 `[*.code, *.err_no, ...]` / 链式 `??`） | [packages/shared/src/doudian/bizCode.ts](packages/shared/src/doudian/bizCode.ts) + [packages/workstation/src/__tests__/architecture-guards.test.ts](packages/workstation/src/__tests__/architecture-guards.test.ts) |
+| 抖店风控/登录失效码表与正则唯一真源 + 三层分类一致性（零历史白名单） | [packages/shared/src/doudian/riskTokens.ts](packages/shared/src/doudian/riskTokens.ts) + [packages/workstation/src/rules/doudianRiskRules.ts](packages/workstation/src/rules/doudianRiskRules.ts) + [packages/workstation/src/__tests__/architecture-guards.test.ts](packages/workstation/src/__tests__/architecture-guards.test.ts) |
+| 抖店 `/ffa/` 页面 URL 唯一真源且与 `doudian-locators.json` 强制同步 | [packages/shared/src/doudian/urls.ts](packages/shared/src/doudian/urls.ts) + [packages/workstation/src/__tests__/architecture-guards.test.ts](packages/workstation/src/__tests__/architecture-guards.test.ts) |
+| 抖店合成子单号后缀（`_\d+$`）判定与剥离唯一真源 | [packages/shared/src/doudian/orderIdentity.ts](packages/shared/src/doudian/orderIdentity.ts) + [packages/workstation/src/__tests__/architecture-guards.test.ts](packages/workstation/src/__tests__/architecture-guards.test.ts) |
+| 本地提交/推送必持 11/11 全绿整树哈希回执 | [scripts/pre-commit-guard.mjs](scripts/pre-commit-guard.mjs) + [scripts/pre-push-guard.mjs](scripts/pre-push-guard.mjs) + [packages/cloud/src/__tests__/solo_workflow_guards.test.ts](packages/cloud/src/__tests__/solo_workflow_guards.test.ts) |
