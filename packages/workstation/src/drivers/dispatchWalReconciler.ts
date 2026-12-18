@@ -1,4 +1,4 @@
-import { classifyWorkstationFault } from "@wxtz/shared";
+import { classifyWorkstationFault, stripSyntheticChildSuffix } from "@wxtz/shared";
 import type { PassiveCaptureResult } from "../egoDriver.ts";
 import { chunkArray } from "../fsUtils.ts";
 import { mergeDoudianParcelResponses } from "../jsonParsers.ts";
@@ -127,10 +127,6 @@ function isFatalAuthOrRiskFault(err: unknown): boolean {
     fc === "DOUDIAN_RISK_CHALLENGE" ||
     fc === "DOUDIAN_RATE_LIMITED"
   );
-}
-
-function stripSyntheticChildSuffix(orderId: string): string {
-  return orderId.replace(/_\d+$/, "");
 }
 
 export async function reconcilePendingDispatchWalCore(deps: {

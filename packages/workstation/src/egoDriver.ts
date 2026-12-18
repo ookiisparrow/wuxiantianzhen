@@ -12,8 +12,10 @@ import {
   evaluateFourDispatchGates,
   extractWeaverShortCode,
   findFirstNonZeroDoudianBizCode,
+  hasSyntheticChildSuffix,
   isCancelledShippedWaybillText,
   normalizeCarrierCode,
+  stripSyntheticChildSuffix,
   validateDoubleSnapshotEqual,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
@@ -659,7 +661,7 @@ export function extractDomWaybillsFromCdpAndRows(params: {
   for (const tid of cleanTargets) {
     const mapped = String(params.parentOrderIdByTarget?.[tid] ?? "").trim();
     if (mapped && mapped !== tid) addParentLink(mapped, tid);
-    if (/_\d+$/.test(tid)) addParentLink(tid.replace(/_\d+$/, ""), tid);
+    if (hasSyntheticChildSuffix(tid)) addParentLink(stripSyntheticChildSuffix(tid), tid);
   }
   const trackNos = new Set<string>();
   const waybillByOrderId = new Map<string, { trackingNo: string; carrierCode?: string }>();
@@ -706,7 +708,7 @@ export function extractDomWaybillsFromCdpAndRows(params: {
     const directHits = rowIds.filter((id) => targetSet.has(id));
     const matchedTargets = directHits.length > 0
       ? directHits
-      : [...new Set(rowIds.flatMap((id) => shopOrderToTargetIds[id] ?? shopOrderToTargetIds[id.replace(/_\d+$/, "")] ?? []))];
+      : [...new Set(rowIds.flatMap((id) => shopOrderToTargetIds[id] ?? shopOrderToTargetIds[stripSyntheticChildSuffix(id)] ?? []))];
     for (const tid of matchedTargets) {
       if (!waybillByOrderId.has(tid)) recordWaybill(tid, primaryTrack, row.carrierCode);
     }
@@ -3134,7 +3136,7 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
         captchaExpr: `Boolean(_out?.detail && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.detail)))`,
         riskFlags: (r) => ({ captchaDetected: Boolean(r.detail && DOUDIAN_CAPTCHA_ERR_RE.test(r.detail)), authRedirected: Boolean(r.detail && DOUDIAN_AUTH_ERR_RE.test(r.detail)) }),
         buildBody: () => `
-const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(externalOrderId.trim().replace(/_\d+$/, ""))}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
+const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(stripSyntheticChildSuffix(externalOrderId))}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
 ${ensureOriginSnippet(pageUrl, 2200)}
 if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
 ${buildNodePacedFetchSnippet()}

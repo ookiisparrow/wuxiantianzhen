@@ -11,6 +11,15 @@ export type ParsedDoudianExternalId =
   | { readonly kind: "synthetic_slot"; readonly rawId: DoudianSyntheticSlotId; readonly parentId: DoudianShopOrderId; readonly slotNo: number };
 
 const SYNTH_SUFFIX_RE = /^(\d+)$/;
+const SYNTH_CHILD_SUFFIX_RE = /_\d+$/;
+
+export function hasSyntheticChildSuffix(orderId: string): boolean {
+  return SYNTH_CHILD_SUFFIX_RE.test(String(orderId ?? "").trim());
+}
+
+export function stripSyntheticChildSuffix(orderId: string): string {
+  return String(orderId ?? "").trim().replace(SYNTH_CHILD_SUFFIX_RE, "");
+}
 
 export function isSyntheticChildOfParent(extId: string, parentId: string): boolean {
   const cleanExt = String(extId ?? "").trim();

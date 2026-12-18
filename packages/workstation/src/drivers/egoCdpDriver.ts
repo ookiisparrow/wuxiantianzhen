@@ -7,6 +7,7 @@ import {
   normalizeCarrierCode,
   parseDoudianExternalOrderId,
   resolveRefundFulfillmentCard,
+  stripSyntheticChildSuffix,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
@@ -221,8 +222,6 @@ function assertMatchedJson(
   }
   return matched;
 }
-
-const stripSyntheticChildSuffix = (oid: string): string => oid.replace(/_\d+$/, "");
 
 function sameCategoryCounts(a?: Record<string, number>, b?: Record<string, number>): boolean {
   const keysA = a ? Object.keys(a) : [];

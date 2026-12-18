@@ -1,4 +1,4 @@
-import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode } from "@wxtz/shared";
+import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode, stripSyntheticChildSuffix } from "@wxtz/shared";
 import { isRecord } from "../fsUtils.ts";
 import { failedOutcome, okOutcome, unknownOutcome, type Outcome } from "../outcome.ts";
 import {
@@ -197,7 +197,7 @@ export function processRpcBookingResult(
   const targetsByParent = new Map<string, string[]>();
   const targetsByShopOrder = new Map<string, string[]>();
   for (const tid of cleanTargets) {
-    const p = tid.replace(/_\d+$/, "");
+    const p = stripSyntheticChildSuffix(tid);
     targetsByParent.set(p, [...(targetsByParent.get(p) ?? []), tid]);
   }
   for (const [sid, ids] of Object.entries(shopOrderToTargetIds ?? {})) {
@@ -231,7 +231,7 @@ export function processRpcBookingResult(
         if (targetSet.has(id)) { out.add(id); continue; }
         const byShop = targetsByShopOrder.get(id);
         if (byShop?.length) { for (const tid of byShop) out.add(tid); continue; }
-        const parent = id.replace(/_\d+$/, "");
+        const parent = stripSyntheticChildSuffix(id);
         const byShopParent = targetsByShopOrder.get(parent);
         if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); continue; }
         const byParent = targetsByParent.get(parent);
@@ -250,7 +250,7 @@ export function processRpcBookingResult(
     const byShop = targetsByShopOrder.get(oid);
     if (byShop?.length) { for (const tid of byShop) out.add(tid); matched = true; }
     if (!matched) {
-      const parent = oid.replace(/_\d+$/, "");
+      const parent = stripSyntheticChildSuffix(oid);
       const byShopParent = targetsByShopOrder.get(parent);
       if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); }
       else { const m = targetsByParent.get(parent); if (m?.length) for (const tid of m) out.add(tid); }

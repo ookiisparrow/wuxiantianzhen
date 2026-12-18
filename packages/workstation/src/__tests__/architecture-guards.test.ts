@@ -617,3 +617,51 @@ void test("Workstation architecture guard: Doudian /ffa/ page URLs come from sin
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+void test("Workstation architecture guard: synthetic child order ID suffix logic lives solely in @wxtz/shared orderIdentity.ts", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const { hasSyntheticChildSuffix, stripSyntheticChildSuffix } = await import("@wxtz/shared");
+
+  const INLINE_SUFFIX_RE = /\/_\\d\+\$\//;
+  const LOCAL_STRIP_DEF_RE = /\b(?:function\s+stripSyntheticChildSuffix|const\s+stripSyntheticChildSuffix\s*=)/;
+
+  const scanSyntheticChildDup = (rel: string, rawSrc: string): string[] => {
+    const out: string[] = [];
+    const { codeNoComments } = lexJsTs(rawSrc);
+    if (LOCAL_STRIP_DEF_RE.test(codeNoComments)) {
+      out.push(`${rel}: duplicate local stripSyntheticChildSuffix definition — import stripSyntheticChildSuffix from "@wxtz/shared"`);
+    }
+    if (INLINE_SUFFIX_RE.test(codeNoComments)) {
+      out.push(`${rel}: inline /_\\d+$/ regex — use hasSyntheticChildSuffix / stripSyntheticChildSuffix from "@wxtz/shared" (doudian/orderIdentity.ts)`);
+    }
+    return out;
+  };
+
+  // RED proofs on real past duplicates across dispatchWalReconciler, egoCdpDriver, selfCheck, and admin
+  assert.ok(scanSyntheticChildDup("drivers/dispatchWalReconciler.ts", `function stripSyntheticChildSuffix(id: string) { return id.replace(/_\\d+$/, ""); }`).length >= 2);
+  assert.ok(scanSyntheticChildDup("drivers/egoCdpDriver.ts", `const stripSyntheticChildSuffix = (oid: string): string => oid.replace(/_\\d+$/, "");`).length >= 2);
+  assert.ok(scanSyntheticChildDup("selfCheck.ts", `const stripped = clean.replace(/_\\d+$/, "");`).length === 1);
+  assert.ok(scanSyntheticChildDup("routes/admin.ts", `pkg.externalOrderIds.some((id) => /_\\d+$/.test(id));`).length === 1);
+
+  // Behavior sanity
+  assert.equal(hasSyntheticChildSuffix("6948500000000000300_2"), true);
+  assert.equal(hasSyntheticChildSuffix("6948500000000000300"), false);
+  assert.equal(stripSyntheticChildSuffix(" 6948500000000000300_2 "), "6948500000000000300");
+
+  // Live codebase check across shared, cloud, and workstation (excluding single-source orderIdentity.ts)
+  const rootDir = path.resolve(SRC_DIR, "../../..");
+  const scanDirs = [
+    path.join(rootDir, "packages/shared/src"),
+    path.join(rootDir, "packages/cloud/src"),
+    path.join(rootDir, "packages/workstation/src"),
+  ];
+  const violations: string[] = [];
+  for (const dir of scanDirs) {
+    for (const abs of walkProdTsFiles(dir)) {
+      const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
+      if (rel === "packages/shared/src/doudian/orderIdentity.ts") continue;
+      violations.push(...scanSyntheticChildDup(rel, fs.readFileSync(abs, "utf8")));
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});

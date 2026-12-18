@@ -1,4 +1,4 @@
-import { classifyWorkstationFault, doesAftersaleRowMatchTargetOrder, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import { classifyWorkstationFault, doesAftersaleRowMatchTargetOrder, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, stripSyntheticChildSuffix, type DoudianDispatchGroupItem } from "@wxtz/shared";
 import type { BrowserLockToken } from "./browserSession.ts";
 import { buildParentOrderIdByTarget, parseGroupOrderIds } from "./domainHelpers.ts";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
@@ -60,7 +60,7 @@ function isOrderHitByRefundSet(
     return refundRows.some((r) => doesAftersaleRowMatchTargetOrder({ externalOrderId: clean, parentExternalOrderId: parentMap?.[clean] }, r));
   }
   if (refundSet.has(clean)) return true;
-  const stripped = clean.replace(/_\d+$/, "");
+  const stripped = stripSyntheticChildSuffix(clean);
   if (stripped !== clean && refundSet.has(stripped)) return true;
   const mappedParent = String(parentMap?.[clean] ?? "").trim();
   if (mappedParent && refundSet.has(mappedParent)) return true;

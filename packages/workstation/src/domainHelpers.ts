@@ -1,6 +1,7 @@
 import {
   evaluateFourDispatchGates,
   hasUrgentDoudianRiskTag,
+  stripSyntheticChildSuffix,
   validateDoubleSnapshotEqual,
   type DoudianDispatchGroupItem,
   type ParsedClosedRefundEntry,
@@ -11,7 +12,7 @@ import { chunkArray } from "./fsUtils.ts";
 export function parseGroupOrderIds(group: DoudianDispatchGroupItem, stripChildSuffix = false): string[] {
   return String(group.unscheduledCommaOrderIds ?? group.commaOrderIds ?? "")
     .split(",")
-    .map((s) => (stripChildSuffix ? s.trim().replace(/_\d+$/, "") : s.trim()))
+    .map((s) => (stripChildSuffix ? stripSyntheticChildSuffix(s) : s.trim()))
     .filter(Boolean);
 }
 

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, classifyDoudianPreDispatchAction, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type RegionCode, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type YarnCatalogDoc
 } from "@wxtz/shared";
@@ -808,7 +808,7 @@ export const routes = {
       : [];
     const isAmbiguousSynthPkg =
       pkg.externalOrderIds.length > 1 &&
-      (pkg.externalOrderIds.some((id) => /_\d+$/.test(id)) &&
+      (pkg.externalOrderIds.some((id) => hasSyntheticChildSuffix(id)) &&
         ((typeof pkg.aftersaleNote === "string" && pkg.aftersaleNote.includes("多SKU合成子单")) ||
           (pkg.aftersaleOrderIds !== undefined && pkg.aftersaleOrderIds.length === pkg.externalOrderIds.length)));
     if ((!explicitIds || explicitIds.length === 0) && isAmbiguousSynthPkg) {
