@@ -51,7 +51,7 @@ export const adminHealthRoutes = {
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog"),
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
     ]);
-    const matchedCancelIds = new Set(
+    const matchedCancelIds = new Set<string>(
       pendingCancelPkgs
         .filter((p) => p.channel === "douyin_online" && normalizeDoudianShopId(p.doudianShopId) === normalizedShop)
         .map((p) => p._id),

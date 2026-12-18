@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen, buildNormalizedPackageAftersalePatch, classifyGatewayError, formatCstYmd, mulFen, subFen,
+  COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, ZERO_FEN, addFen, asNonNegativeFen, asOrderId, asPositiveFen, asRefundId, buildNormalizedPackageAftersalePatch, classifyGatewayError, formatCstYmd, mulFen, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition, type Fen, type AddressDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type LedgerLine, type NotificationDoc,
   type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
@@ -155,7 +155,7 @@ async function accrueLostPackageForWeaverTx(tx: DbReadWrite, pkg: OrderPackageDo
 const sumOrdersPaidFen = (orderIds: readonly string[], orderMap: ReadonlyMap<string, OrderDoc>): Fen =>
   orderIds.reduce<Fen>((t, oid) => { const ord = orderMap.get(oid); return ord ? addFen(t, ord.totalPaidFen) : t; }, ZERO_FEN);
 async function loadPkgRefundContext(db: DbAdapter, pkg: OrderPackageDoc) {
-  const primaryOrderId = pkg.orderIds[0] ?? pkg._id;
+  const primaryOrderId = asOrderId(pkg.orderIds[0] ?? pkg._id);
   const [priorRefs, orderMap] = await Promise.all([
     db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
@@ -184,7 +184,7 @@ export async function createMpBuyerOrder(
   const now = params.nowUtcMs ?? Date.now(), qty = params.qty ?? 1;
   if (!Number.isInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
   const cleanIdem = params.idempotencyKey?.trim();
-  const ordId = cleanIdem ? `ord_idem_${crypto.createHash("sha256").update(`${params.buyerUserId}::${cleanIdem}`).digest("hex").slice(0, 20)}` : newOrderId();
+  const ordId = cleanIdem ? asOrderId(`ord_idem_${crypto.createHash("sha256").update(`${params.buyerUserId}::${cleanIdem}`).digest("hex").slice(0, 20)}`) : newOrderId();
   let reopeningClosedOrder = false;
   if (cleanIdem) {
     const existingOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
@@ -1122,7 +1122,7 @@ export async function recordPackageLogisticsLoss(
   if (params.buyerRefundFen !== undefined && orderMap.size > 0 && buyerRefundFen > totalOrderPaidFen) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `丢件买家赔付金额 (${buyerRefundFen}) 不得超过关联订单实付总额 (${totalOrderPaidFen})`);
   }
-  const rId = `ref_loss_${pkg._id}`, needsWxRefund = pkg.channel === "mp_wechat" && buyerRefundFen > 0;
+  const rId = asRefundId(`ref_loss_${pkg._id}`), needsWxRefund = pkg.channel === "mp_wechat" && buyerRefundFen > 0;
   if (needsWxRefund && !params.paymentPort && params.requirePaymentPort) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "小程序渠道丢件赔付必须配置微信支付网关 paymentPort");
   const shouldCallWxGateway = needsWxRefund && Boolean(params.paymentPort);
   const baseLossRef = {
@@ -1135,7 +1135,7 @@ export async function recordPackageLogisticsLoss(
     const targets = pkg.orderIds.length > 0 ? pkg.orderIds : [primaryOrderId];
     for (let idx = 0; idx < targets.length && remaining > 0; idx++) {
       const oid = targets[idx]!, ord = orderMap.get(oid), sliceFen = asPositiveFen(Math.min(remaining, ord ? (ord.totalPaidFen as number) : remaining));
-      plannedRefDocs.push({ ...baseLossRef, _id: idx === 0 ? rId : `${rId}_${idx}`, orderId: oid, amountFen: sliceFen, status: "refunding" });
+      plannedRefDocs.push({ ...baseLossRef, _id: idx === 0 ? rId : asRefundId(`${rId}_${idx}`), orderId: oid, amountFen: sliceFen, status: "refunding" });
       remaining -= sliceFen as number;
     }
   } else plannedRefDocs.push({ ...baseLossRef, _id: rId, orderId: primaryOrderId, amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, status: "succeeded", completedAt: now });

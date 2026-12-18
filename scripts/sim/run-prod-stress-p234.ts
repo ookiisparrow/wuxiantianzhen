@@ -8,7 +8,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN,
-  asFen, cstMonthBounds,
+  asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asProductId, asSkuCode, asUserId, cstMonthBounds,
   type AddressDoc, type CollectionName, type ExternalOrderIndexDoc, type LedgerEntryDoc,
   type OrderDoc, type OrderPackageDoc, type ProductDoc, type RegionCode, type ShipmentDoc,
   type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc,
@@ -497,7 +497,7 @@ const seedDoc = (simDb: SimulatedTcbDatabase, col: CollectionName, doc: unknown)
 function buildStyleDoc(idx: number): StyleDoc {
   const sku = `TZ-STRESS-0${idx + 1}`;
   return {
-    _id: sku, name: `无限天真压测挂件0${idx + 1}号`, riskClass: "core", standardMin: 60 + idx * 15,
+    _id: asSkuCode(sku), name: `无限天真压测挂件0${idx + 1}号`, riskClass: "core", standardMin: 60 + idx * 15,
     patternId: `pat_${sku}`, yarnBom: [{ yarnCode: "YARN_WHITE_01", netWeightG: 15 }], wasteRateBp: 1500,
     extraAccessoryCostFen: asFen(200), materialCostFen: asFen(450), yarnPoolAccrualFen: asFen(500),
     craftFeeFen: asFen(2000 + idx * 200), weaverShipShareFen: ZERO_FEN, ownerType: "platform",
@@ -508,7 +508,7 @@ function buildStyleDoc(idx: number): StyleDoc {
 
 function buildProductDoc(style: StyleDoc, idx: number, saleType: ProductDoc["saleType"] = "made_to_order"): ProductDoc {
   return {
-    _id: `prod_${style._id}`, skuCode: style._id, saleType, title: style.name,
+    _id: asProductId(`prod_${style._id}`), skuCode: style._id, saleType, title: style.name,
     coverFileIds: [`cloud://cover_${style._id}.jpg`], detailFileIds: [`cloud://detail_${style._id}.jpg`],
     priceFen: asFen(5800 + idx * 500), buyerShipFeeFen: ZERO_FEN,
     etaText: saleType === "ready_stock" ? "24小时内发货" : "3-5天发出",
@@ -521,7 +521,7 @@ function buildWeaverAndAddr(idPrefix: string, idx: number, opts: { doudianAddrSy
   const uid = `usr_${idPrefix}_${String(idx + 1).padStart(4, "0")}`, addrId = `addr_send_${uid}`, weaverNo = `W${String(idx + 1).padStart(4, "0")}`;
   const phone = `138${String(10000000 + idx).slice(0, 8)}`;
   const user: UserDoc = {
-    _id: uid, weaverOpenid: `wx_w_${uid}`, phone, nickname: `织女${weaverNo}`, realName: `织女${weaverNo}`,
+    _id: asUserId(uid), weaverOpenid: `wx_w_${uid}`, phone, nickname: `织女${weaverNo}`, realName: `织女${weaverNo}`,
     roles: ["weaver"], tags: [], verifyLevel: "full", weaverNo, regionCode: loc.region, poolTier: "priority",
     shippingMode: "auto_pickup", pool: "live", cityQuotaKey: `${loc.province}-${loc.city}`, funnelStage: "approved",
     contractSignedAt: now - 30 * DAY_MS, contractVersion: "2026-v1", acceptingOrders: true, acceptsTrial: true,
@@ -530,7 +530,7 @@ function buildWeaverAndAddr(idPrefix: string, idx: number, opts: { doudianAddrSy
     doudianAddrSyncState: opts.doudianAddrSyncState ?? "synced", defaultSendAddrId: addrId, createdAt: now - 40 * DAY_MS, updatedAt: now - DAY_MS,
   };
   const addr: AddressDoc = {
-    _id: addrId, ownerUserId: uid, type: "weaver_send", contactName: `织女${weaverNo}`, contactPhone: phone,
+    _id: asAddressId(addrId), ownerUserId: uid, type: "weaver_send", contactName: `织女${weaverNo}`, contactPhone: phone,
     province: loc.province, city: loc.city, district: loc.district, detail: `手作街 ${idx + 1} 号`,
     isDefault: true, createdAt: now - 40 * DAY_MS, updatedAt: now - DAY_MS,
   };
@@ -564,7 +564,7 @@ const makeBuyerCtx = (db: DbAdapter, openid: string, now: number): CloudRequestC
 
 function makeAccrueLedgerEntry(id: string, bizId: string, wid: string, craftFen: number, yarnFen: number, memo: string, createdAt: number): LedgerEntryDoc {
   return {
-    _id: id, eventType: "pkg_accrue", bizId, legalEntityId: "sole_prop", payeeId: wid, subAccountIds: [wid],
+    _id: asLedgerEntryId(id), eventType: "pkg_accrue", bizId, legalEntityId: "sole_prop", payeeId: wid, subAccountIds: [wid],
     lines: [
       { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(craftFen), creditFen: ZERO_FEN },
       { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: wid, debitFen: ZERO_FEN, creditFen: asFen(craftFen) },
@@ -721,7 +721,7 @@ async function runP2(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
   const finalPackages = halfDb.getCollectionDocs<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES);
   const finalIndices = halfDb.getCollectionDocs<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX);
   const uniqueExtOrderIds = new Set(finalOrders.map((o) => o.externalOrderId));
-  const orderIdSet = new Set(finalOrders.map((o) => o._id)), pkgIdSet = new Set(finalPackages.map((p) => p._id));
+  const orderIdSet = new Set<string>(finalOrders.map((o) => o._id)), pkgIdSet = new Set<string>(finalPackages.map((p) => p._id));
   const duplicateOrders = finalOrders.length - uniqueExtOrderIds.size;
   const pkgExtIds = finalPackages.flatMap((p) => p.externalOrderIds);
   const duplicatePackages = pkgExtIds.length - new Set(pkgExtIds).size;
@@ -780,7 +780,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
   for (let i = 0; i < 10_000; i++) {
     const ts = monthStartMs + 1000 + Math.floor((i / 10_000) * monthSpanMs);
     seedDoc(simDb, COLLECTIONS.ORDERS, {
-      _id: `ord_p3_${String(i + 1).padStart(6, "0")}`, channel: "douyin_online", legalEntityId: "sole_prop", doudianShopId: "D1",
+      _id: asOrderId(`ord_p3_${String(i + 1).padStart(6, "0")}`), channel: "douyin_online", legalEntityId: "sole_prop", doudianShopId: "D1",
       externalOrderId: `6941202630${String(i + 1).padStart(8, "0")}7`, skuCode: styles[i % styles.length]!._id, qty: 1,
       totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: i < 7000 ? "fulfilled" : "paid", paidAt: ts, createdAt: ts, updatedAt: ts,
     } satisfies OrderDoc);
@@ -790,7 +790,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     const st = styles[i % styles.length]!, loc = PROVINCES[i % PROVINCES.length]!;
     const extId = `6941202630${String(i + ordOffset).padStart(8, "0")}7`;
     return {
-      _id: pkgId, channel: "douyin_online", legalEntityId: "sole_prop", doudianShopId: "D1", poolTarget: "live",
+      _id: asPackageId(pkgId), channel: "douyin_online", legalEntityId: "sole_prop", doudianShopId: "D1", poolTarget: "live",
       orderIds: [`ord_p3_${String(i + ordOffset).padStart(6, "0")}`], externalOrderIds: [extId],
       buyerProvince: loc.province, buyerCity: loc.city,
       itemsSnapshot: [{
@@ -988,8 +988,8 @@ async function runP4SingleWave(opts: { baseRttMs: number; jitterMs: number; rttS
 
   simDb.setRttEnabled(false);
   seedBaseConfigs(simDb, now);
-  const flashStyle: StyleDoc = { ...buildStyleDoc(0), _id: "TZ-FLASH-01", name: "限量现货闪购款-小兔子挂件", patternId: "pat_TZ-FLASH-01" };
-  const flashProduct: ProductDoc = { ...buildProductDoc(flashStyle, 0, "ready_stock"), _id: "prod_TZ-FLASH-01", priceFen: asFen(6800), etaText: "24小时现货发出", updatedAt: now - DAY_MS };
+  const flashStyle: StyleDoc = { ...buildStyleDoc(0), _id: asSkuCode("TZ-FLASH-01"), name: "限量现货闪购款-小兔子挂件", patternId: "pat_TZ-FLASH-01" };
+  const flashProduct: ProductDoc = { ...buildProductDoc(flashStyle, 0, "ready_stock"), _id: asProductId("prod_TZ-FLASH-01"), priceFen: asFen(6800), etaText: "24小时现货发出", updatedAt: now - DAY_MS };
   seedDoc(simDb, COLLECTIONS.STYLES, flashStyle);
   seedDoc(simDb, COLLECTIONS.PRODUCTS, flashProduct);
 
@@ -1007,12 +1007,12 @@ async function runP4SingleWave(opts: { baseRttMs: number; jitterMs: number; rttS
     const userId = `usr_buyer_p4_${String(i + 1).padStart(3, "0")}`, openid = `wx_b_p4_${String(i + 1).padStart(3, "0")}`, addrId = `addr_b_p4_${String(i + 1).padStart(3, "0")}`;
     const phone = `137${String(20000000 + i).slice(0, 8)}`;
     seedDoc(simDb, COLLECTIONS.USERS, {
-      _id: userId, buyerOpenid: openid, phone, nickname: `抢购买家${i + 1}`, roles: ["buyer"], tags: [], verifyLevel: "phone",
+      _id: asUserId(userId), buyerOpenid: openid, phone, nickname: `抢购买家${i + 1}`, roles: ["buyer"], tags: [], verifyLevel: "phone",
       funnelStage: "none", acceptingOrders: false, acceptsTrial: false, restDays: [], dailyCapacityMin: 0, speedFactor: 1,
       stockQuota: {}, creditScore: 100, consecutiveTimeouts: 0, createdAt: now - 10 * DAY_MS, updatedAt: now - DAY_MS,
     } satisfies UserDoc);
     seedDoc(simDb, COLLECTIONS.ADDRESSES, {
-      _id: addrId, ownerUserId: userId, type: "buyer_recv", contactName: `抢购买家${i + 1}`, contactPhone: phone,
+      _id: asAddressId(addrId), ownerUserId: userId, type: "buyer_recv", contactName: `抢购买家${i + 1}`, contactPhone: phone,
       province: loc.province, city: loc.city, district: loc.district, detail: `测试路 ${i + 1} 号`, isDefault: true, createdAt: now - 10 * DAY_MS, updatedAt: now - DAY_MS,
     } satisfies AddressDoc);
     return { userId, openid, addrId, idemKey: `flash_key_b${String(i + 1).padStart(3, "0")}` };

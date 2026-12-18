@@ -15,7 +15,7 @@
     "packages/workstation/src/autopilotEngine.ts": 3395,
     "packages/workstation/src/drivers/egoCdpDriver.ts": 2107,
     "packages/workstation/src/server.ts": 1909,
-    "packages/cloud/src/services/fulfillment.ts": 1405,
+    "packages/cloud/src/services/fulfillment.ts": 1404,
     "packages/cloud/src/services/buyerMall.ts": 1196,
     "packages/admin/src/console.js": 2156
   },

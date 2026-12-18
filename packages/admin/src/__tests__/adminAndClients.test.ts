@@ -10,7 +10,7 @@ import {
   DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
-import { COLLECTIONS, ZERO_FEN, asFen } from "@wxtz/shared";
+import { COLLECTIONS, ZERO_FEN, asFen, type ShipmentDoc } from "@wxtz/shared";
 
 const { STATE, callAdmin, resetSensitiveAdminState } = await import(new URL("../f3b3Core.js", import.meta.url).href);
 const { lexJsTs } = (await import(new URL("../../../../scripts/audit/js-lexer.mjs", import.meta.url).href)) as {
@@ -597,10 +597,23 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   assert.ok(sub.data.douyinSealEtaText.length > 0 && sub.data.step === "seal");
   sub.setData({ bagStickerCode: "BAG-ETA-001", sealedPhotoFileId: "cloud://seal-eta-1.jpg" }); await sub.onNextToShip();
   assert.ok(sub.data.inlineError === "" && sub.data.step === "douyin_wait" && /明天上午/.test(sub.data.expectedPickupText));
-  await db.put(COLLECTIONS.SHIPMENTS, {
-    _id: shipmentId("pkg_eta_1"), packageId: "pkg_eta_1", fulfillMode: "douyin_online", carrierCode: "YUNDA", trackingNo: "YD778899112233",
-    courierName: "周师傅", courierPhone: "13800138000", expectedPickupText: "预计明天上午 9 点后快递员上门取件", pickupRetryCount: 0, status: "pickup_scheduled", version: 2, updatedAt: now + 1000,
-  });
+  const shipUpd = await db.atomicUpdate<ShipmentDoc>(
+    COLLECTIONS.SHIPMENTS,
+    shipmentId("pkg_eta_1"),
+    () => true,
+    (cur) => ({
+      ...cur,
+      carrierCode: "YUNDA",
+      trackingNo: "YD778899112233",
+      courierName: "周师傅",
+      courierPhone: "13800138000",
+      expectedPickupText: "预计明天上午 9 点后快递员上门取件",
+      status: "pickup_scheduled",
+      version: cur.version + 1,
+      updatedAt: now + 1000,
+    }),
+  );
+  assert.equal(shipUpd.updated, true);
   await sub.hydrateContext({ useCache: false }); sub.onCallCourier(); sub.onReportCourierNoShow(); await tick();
   assert.deepEqual([sub.data.trackingLast4, sub.data.courierName, sub.data.courierPhone, dialed, sub.data.reshipRequested], ["2233", "周师傅", "13800138000", ["13800138000"], true]);
   assert.match(sub.data.expectedPickupText, /已通知客服为您加急处理/); sub.onUnload();

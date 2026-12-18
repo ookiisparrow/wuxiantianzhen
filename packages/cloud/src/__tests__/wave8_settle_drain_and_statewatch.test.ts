@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, asTicketId,
   type OrderPackageDoc, type RefundDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket, type AlertTicketDoc } from "../kit/alerts.ts";
@@ -72,7 +72,7 @@ test("Wave 8 [M7-06]: stateWatch covers ready_to_ship, settled_ready & signed-wi
 
   // processing critical ticket older than 4h reopens to open for re-alerting
   await h.db.insert<AlertTicketDoc>(COLLECTIONS.TICKETS, {
-    _id: "tkt_w8_proc_reopen", userId: "admin", role: "weaver", type: "order_issue", relatedId: "pkg_w8_sw_r",
+    _id: asTicketId("tkt_w8_proc_reopen"), userId: "admin", role: "weaver", type: "order_issue", relatedId: "pkg_w8_sw_r",
     content: "高危告警", photoFileIds: [], status: "processing", alertSeverity: "critical",
     version: 1, createdAt: T0 - 5 * HOUR_MS, updatedAt: T0 - 5 * HOUR_MS, pushedAt: T0 - 5 * HOUR_MS,
   });

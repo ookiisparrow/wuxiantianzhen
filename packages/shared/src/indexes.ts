@@ -53,6 +53,7 @@ export const CLOUD_INDEX_SPEC = {
   [C.REVIEWERS]: [
     { name: "uk_username", keys: [{ field: "username", direction: 1 }], unique: true },
     { name: "idx_status_todayDate", keys: [{ field: "status", direction: 1 }, { field: "todayDate", direction: 1 }] },
+    { name: "idx_status_createdAt", keys: [{ field: "status", direction: 1 }, { field: "createdAt", direction: 1 }] },
     { name: "idx_boundUserId", keys: [{ field: "boundUserId", direction: 1 }], sparse: true },
   ],
   [C.STYLES]: [
@@ -196,6 +197,7 @@ export const CLOUD_INDEX_SPEC = {
     { name: "idx_wxShippingSyncStatus_status", keys: [{ field: "wxShippingSyncStatus", direction: 1 }, { field: "status", direction: 1 }], sparse: true },
     { name: "idx_voidedTrackingNos", keys: [{ field: "voidedTrackingNos", direction: 1 }], sparse: true },
     { name: "idx_shippingCostFen", keys: [{ field: "shippingCostFen", direction: 1 }], sparse: true },
+    { name: "idx_updatedAt", keys: [{ field: "updatedAt", direction: -1 }] },
   ],
   [C.PAYMENTS]: [
     { name: "uk_wxTransactionId", keys: [{ field: "wxTransactionId", direction: 1 }], unique: true, sparse: true },
@@ -236,6 +238,7 @@ export const CLOUD_INDEX_SPEC = {
     { name: "idx_weaverId_status", keys: [{ field: "weaverId", direction: 1 }, { field: "status", direction: 1 }] },
     { name: "idx_status", keys: [{ field: "status", direction: 1 }] },
     { name: "idx_batchId", keys: [{ field: "batchId", direction: 1 }], sparse: true },
+    { name: "idx_code", keys: [{ field: "code", direction: 1 }] },
   ],
   [C.LEDGER_ACCOUNTS]: [
     { name: "idx_category", keys: [{ field: "category", direction: 1 }] },

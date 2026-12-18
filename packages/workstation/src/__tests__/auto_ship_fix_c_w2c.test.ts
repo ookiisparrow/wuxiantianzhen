@@ -6,6 +6,8 @@ import {
   COLLECTIONS,
   DAY_MS,
   asFen,
+  asOrderId,
+  asPackageId,
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
@@ -52,7 +54,7 @@ async function setupSeededPkg(opts: {
   const allOrders = [{ orderId: opts.orderId, extOrderId: opts.extOrderId }, ...(opts.extraOrders ?? [])];
   for (const o of allOrders) {
     await db.put<OrderDoc>(COLLECTIONS.ORDERS, {
-      _id: o.orderId,
+      _id: asOrderId(o.orderId),
       channel: "douyin_online",
       doudianShopId: "D1",
       externalOrderId: o.extOrderId,
@@ -85,8 +87,8 @@ async function setupSeededPkg(opts: {
     weaverShipShareFen: style.weaverShipShareFen,
     saleType: "made_to_order" as const,
   }));
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: opts.pkgId,
+  assert.equal((await db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    _id: asPackageId(opts.pkgId),
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -108,9 +110,9 @@ async function setupSeededPkg(opts: {
     ...(opts.aftersaleOrderIds ? { aftersaleOrderIds: opts.aftersaleOrderIds } : {}),
     version: 1,
     updatedAt: NOW - 1800_000,
-  });
+  })).inserted, true);
   if (opts.shipStatus) {
-    await db.put<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+    assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(opts.pkgId),
       packageId: opts.pkgId,
       fulfillMode: "douyin_online",
@@ -120,7 +122,7 @@ async function setupSeededPkg(opts: {
       status: opts.shipStatus,
       version: 1,
       updatedAt: NOW - 1800_000,
-    });
+    })).inserted, true);
   }
   return { db, cloud, weaverId };
 }
@@ -729,7 +731,13 @@ test("W2C-10 (S1-3/S1-10): CSV hot-folder post-ingest helper alerts making refun
   });
   const idx = await db.get<{ _id: string; packageId: string }>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidMaking));
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx!.packageId);
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg!, status: "making", assignedWeaverId: "usr_w1", acceptedAt: NOW - 3_600_000 });
+  const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    pkg!._id,
+    () => true,
+    (cur) => ({ ...cur, status: "making", assignedWeaverId: "usr_w1", acceptedAt: NOW - 3_600_000, version: cur.version + 1 }),
+  );
+  assert.equal(pkgUpd.updated, true);
 
   await withTempDir("wxtz-w2c-s110-", async (hotDir) => {
     const aftersalesWindowsDays: number[] = [];
@@ -828,7 +836,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
   const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
   await db.put<OrderDoc>(COLLECTIONS.ORDERS, {
-    _id: "ord_good",
+    _id: asOrderId("ord_good"),
     channel: "douyin_online",
     doudianShopId: "D1",
     externalOrderId: "6948000000000005002",
@@ -847,8 +855,8 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     packageId: "pkg_good",
     createdAt: NOW - 3600_000,
   });
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_good",
+  assert.equal((await db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    _id: asPackageId("pkg_good"),
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -870,8 +878,8 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     aftersaleOrderIds: ["6948000000000005002"],
     version: 1,
     updatedAt: NOW - 1000_000,
-  });
-  await db.put<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+  })).inserted, true);
+  assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_good"),
     packageId: "pkg_good",
     fulfillMode: "douyin_online",
@@ -881,15 +889,20 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     status: "pickup_scheduled",
     version: 1,
     updatedAt: NOW - 1000_000,
-  });
-  const poisonPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_poison"))!;
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    ...poisonPkg,
-    status: "signed",
-    aftersaleState: "cancel_pickup_pending",
-    version: poisonPkg.version + 1,
-    updatedAt: NOW,
-  });
+  })).inserted, true);
+  const poisonUpd = await db.atomicUpdate<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    "pkg_poison",
+    () => true,
+    (cur) => ({
+      ...cur,
+      status: "signed",
+      aftersaleState: "cancel_pickup_pending",
+      version: cur.version + 1,
+      updatedAt: NOW,
+    }),
+  );
+  assert.equal(poisonUpd.updated, true);
 
   const cancelledIds: string[] = [];
   const alerts: Array<{ event?: string; severity?: string }> = [];

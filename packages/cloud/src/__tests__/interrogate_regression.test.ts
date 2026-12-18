@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, computeSafeLiveStockPlan, computeWeaverStyleUnits, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type ShipmentDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asPackageId, computeSafeLiveStockPlan, computeWeaverStyleUnits, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type ShipmentDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { CircuitBreaker, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getAnalyticsSummaryFast, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, ledgerKeyShipFee, listPendingReviewsForReviewer, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordDeadLetter, recordPhysicalSampleInspection, recordWeaverDeposit, refundWeaverDeposit, releaseExpiredReservations, releaseMakingOrderVoluntarily, releaseWaitCapacityToContract, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, shipmentId, styleEnrollmentId, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, updateWeaverSpeedFactorOnShipped, upsertReviewerAccount, verifyAdminJwt, weaverAccountId, weaverStockId, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_SECRET, createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkOrder, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness } from "./_helpers.ts";
 
@@ -191,7 +191,7 @@ test("R15-R17: Douyin partial-merge refund, funnel region spoof/self-unlock bloc
   };
   const adapter = new WxCloudDbAdapter(paginatedDb);
   for (let i = 0; i < 1005; i++) {
-    await adapter.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { _id: `le_${i}`, eventType: "mp_pay", bizId: `ord_${i}`, lines: [{ accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: asFen(100) }], memo: "seed", createdAt: i });
+    await adapter.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { _id: asLedgerEntryId(`le_${i}`), eventType: "mp_pay", bizId: `ord_${i}`, lines: [{ accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: asFen(100) }], memo: "seed", createdAt: i });
   }
   assert.equal((await adapter.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, 1005);
   await assert.rejects(() => adapter.get(COLLECTIONS.LEDGER_ENTRIES, "THROW_TIMEOUT"), /ETIMEDOUT/);
@@ -472,7 +472,7 @@ test("Campaign 1 & 4 regression: incremental ledger checkpoint, completedOrderCo
   await h.db.put(COLLECTIONS.WEAVER_ACCOUNTS, accBefore);
   const pkgShipped = mkPkg("pkg_c1_ship", { assignedWeaverId: "usr_w_c1", status: "shipped", totalMin: 60, acceptedAt: T0 });
   await updateWeaverSpeedFactorOnShipped(h.db, pkgShipped, T0 + 60 * MINUTE_MS);
-  await updateWeaverSpeedFactorOnShipped(h.db, { ...pkgShipped, _id: "pkg_c1_zero", acceptedAt: T0 }, T0);
+  await updateWeaverSpeedFactorOnShipped(h.db, { ...pkgShipped, _id: asPackageId("pkg_c1_zero"), acceptedAt: T0 }, T0);
   assert.equal((await h.admin<{ weavers: Array<{ userId: string; completedCount: number }> }>("admin.listWeavers", {})).weavers.find((w) => w.userId === "usr_w_c1")?.completedCount, 2);
   const a1 = await getAnalyticsSummaryFast(h.db, T0 + 10_000);
   assert.equal((await getAnalyticsSummaryFast(h.db, T0 + 60_000)).computedAt, a1.computedAt);

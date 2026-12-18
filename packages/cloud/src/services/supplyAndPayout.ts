@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, MINUTE_MS, PACKAGE_STATUS_GROUPS, formatCstCompactYmd, formatCstWeekKey, formatDoudianAddressAlias, formatYuan, AppError, ERROR_CODES, ZERO_FEN, addFen, asFen,
-  asNonNegativeFen, asPositiveFen, mulFen, subFen, LEDGER_ACCOUNT_CODES, type Fen, type AddressDoc, type LedgerEntryDoc, type LedgerLine,
+  asLedgerEntryId, asNonNegativeFen, asPositiveFen, asSettlementBatchId, mulFen, subFen, LEDGER_ACCOUNT_CODES, type Fen, type AddressDoc, type LedgerEntryDoc, type LedgerLine,
   type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type SettlementBatchItem, type SystemConfigDoc, type UserDoc,
   type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc
 } from "@wxtz/shared";
@@ -220,7 +220,18 @@ export async function submitWeeklyYarnClaim(
       _id: claimId, weaverId: params.weaverId, weekKey, sendAddrId: addr._id, items: resolvedItems,
       totalQty, materialsCostFen: materialsCost, shippingFeeFen: actualShippingFen, poolDebitFen, status: "confirmed", version: nextAttemptVersion, createdAt: now,
     };
-    await tx.put(COLLECTIONS.YARN_CLAIMS, doc);
+    if (!existing) {
+      const claimIns = await tx.insert(COLLECTIONS.YARN_CLAIMS, doc);
+      if (!claimIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `本周 (${weekKey}) 线材申领创建并发冲突`);
+    } else {
+      const claimUpd = await tx.atomicUpdate<YarnClaimDoc>(
+        COLLECTIONS.YARN_CLAIMS,
+        claimId,
+        (cur) => cur.status === "cancelled" && cur.version === existing.version,
+        () => doc,
+      );
+      if (!claimUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, `本周 (${weekKey}) 线材申领状态并发冲突`);
+    }
     const draftUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }));
     if (!draftUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${params.weaverId}`);
     return doc;
@@ -235,7 +246,7 @@ export async function cancelWeeklyYarnClaim(db: DbAdapter, params: { claimId: st
     const nextClaim = await mustTransitionDoc(tx, COLLECTIONS.YARN_CLAIMS, claim, "cancelled", undefined, now, "线材申领单状态已变更，请刷新后重试");
     const supplierCost = addFen(claim.materialsCostFen, claim.shippingFeeFen);
     const poolRefund = claim.poolDebitFen ?? supplierCost;
-    const refundKey = claim.version > 1 ? `${ledgerKeyYarnRefund(claim._id)}:v${claim.version}` : ledgerKeyYarnRefund(claim._id);
+    const refundKey = claim.version > 1 ? asLedgerEntryId(`${ledgerKeyYarnRefund(claim._id)}:v${claim.version}`) : ledgerKeyYarnRefund(claim._id);
     const lines: LedgerLine[] = [
       { accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE, debitFen: supplierCost, creditFen: ZERO_FEN },
       { accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, subAccountId: claim.weaverId, debitFen: ZERO_FEN, creditFen: poolRefund },
@@ -458,7 +469,7 @@ export async function createSettlementBatchAndExportBankCsv(
     }
     const isEmpty = items.length === 0;
     const batchDoc: SettlementBatchDoc = {
-      _id: batchId, batchDate: ymd, ...(scopeEntity ? { legalEntityId: scopeEntity } : {}), payeeCount: items.length, totalAmountFen: totalFen, items,
+      _id: asSettlementBatchId(batchId), batchDate: ymd, ...(scopeEntity ? { legalEntityId: scopeEntity } : {}), payeeCount: items.length, totalAmountFen: totalFen, items,
       status: isEmpty ? "paid" : "exported", createdAt: nowUtcMs, ...(isEmpty ? { paidAt: nowUtcMs } : {}),
     };
     if (!(await tx.insert(COLLECTIONS.SETTLEMENT_BATCHES, batchDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `结款批次并发冲突：${batchId}`);

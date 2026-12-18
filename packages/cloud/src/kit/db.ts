@@ -1,15 +1,21 @@
 import {
   AppError,
+  CLOUD_INDEX_SPEC,
   COLLECTIONS,
   ERROR_CODES,
   assertPackageShipmentInvariant,
   checkOrderPackageDisjointAftersaleSets,
+  type AcceptEntityId,
   type AddressDoc,
+  type AuditLogId,
   type BagStickerDoc,
+  type CollectionIdBrandMap,
   type CollectionName,
   type DispatchOfferDoc,
   type ExternalOrderIndexDoc,
+  type ExtractEntityBrand,
   type IndexedFieldFor,
+  type LedgerAccountCode,
   type LedgerAccountDoc,
   type LedgerEntryDoc,
   type NotificationDoc,
@@ -40,7 +46,7 @@ import { runBounded } from "./concurrency.ts";
 
 export interface BaseDoc { _id: string }
 interface AuditLogDocShape {
-  _id: string;
+  _id: AuditLogId;
   actorUserId: string;
   action: string;
   targetId?: string;
@@ -79,14 +85,36 @@ export interface CollectionDocMap {
   auditLog: AuditLogDocShape;
   config: SystemConfigDoc | (BaseDoc & Record<string, unknown>);
 }
-export type AppendOnlyCollectionName = "ledgerEntries" | "auditLog";
+export const APPEND_ONLY_COLLECTION_LIST = [COLLECTIONS.LEDGER_ENTRIES, COLLECTIONS.AUDIT_LOG] as const;
+export const APPEND_ONLY_COLLECTIONS: ReadonlySet<CollectionName> = new Set(APPEND_ONLY_COLLECTION_LIST);
+export const STATE_MACHINE_COLLECTION_LIST = [
+  COLLECTIONS.ORDER_PACKAGES,
+  COLLECTIONS.DISPATCH_OFFERS,
+  COLLECTIONS.PHOTO_REVIEWS,
+  COLLECTIONS.SHIPMENTS,
+  COLLECTIONS.REFUNDS,
+  COLLECTIONS.TICKETS,
+  COLLECTIONS.YARN_CLAIMS,
+  COLLECTIONS.BAG_STICKERS,
+  COLLECTIONS.RECRUIT_FUNNEL,
+] as const;
+export const STATE_MACHINE_COLLECTIONS: ReadonlySet<CollectionName> = new Set(STATE_MACHINE_COLLECTION_LIST);
+export type AppendOnlyCollectionName = (typeof APPEND_ONLY_COLLECTION_LIST)[number];
 export type WritableCollectionName = Exclude<CollectionName, AppendOnlyCollectionName>;
+export type StateMachineCollectionName = (typeof STATE_MACHINE_COLLECTION_LIST)[number];
+export type PuttableCollectionName = Exclude<WritableCollectionName, StateMachineCollectionName>;
 export type DbPrimitive = string | number | boolean;
 export interface DbRangeCondition { readonly $gt?: number; readonly $gte?: number; readonly $lt?: number; readonly $lte?: number }
 export type DbFilterCondition = DbPrimitive | { readonly $in: readonly DbPrimitive[] } | DbRangeCondition;
 export type DbFilter = Readonly<Record<string, DbFilterCondition | undefined>>;
+export type DbIdFilterCondition<C extends CollectionName> =
+  | AcceptEntityId<CollectionIdBrandMap[C]>
+  | { readonly $in: readonly AcceptEntityId<CollectionIdBrandMap[C]>[] }
+  | DbRangeCondition;
 export type TypedDbFilter<C extends CollectionName> = {
-  readonly [K in IndexedFieldFor<C>]?: DbFilterCondition;
+  readonly [K in Exclude<IndexedFieldFor<C>, "_id">]?: DbFilterCondition;
+} & {
+  readonly _id?: DbIdFilterCondition<C>;
 };
 type IsAny<T> = 0 extends (1 & T) ? true : false;
 type DomainCollectionName = Exclude<CollectionName, "config">;
@@ -98,8 +126,45 @@ export type CollectionForDoc<T extends BaseDoc> =
       ? { [K in DomainCollectionName]: T extends CollectionDocMap[K] ? K : never }[DomainCollectionName]
       : { [K in CollectionName]: T extends CollectionDocMap[K] ? K : never }[CollectionName];
 export type WritableCollectionForDoc<T extends BaseDoc> = Extract<CollectionForDoc<T>, WritableCollectionName>;
-export interface DbOrderBy { readonly field: string; readonly direction: "asc" | "desc" }
-export interface DbFindWhereOptions { readonly limit?: number; readonly orderBy?: DbOrderBy }
+export type PuttableCollectionForDoc<T extends BaseDoc> = Extract<CollectionForDoc<T>, PuttableCollectionName>;
+type RelaxEntityIdInput<T extends string> =
+  T extends LedgerAccountCode
+    ? LedgerAccountCode & AcceptEntityId<ExtractEntityBrand<T>>
+    : AcceptEntityId<ExtractEntityBrand<T>>;
+type DbRelaxedDocInput<Doc extends BaseDoc> = Doc extends BaseDoc
+  ? [ExtractEntityBrand<Doc["_id"]>] extends [never]
+    ? Doc
+    : { [K in keyof Doc]: K extends "_id" ? RelaxEntityIdInput<Doc[K]> : Doc[K] }
+  : never;
+export type DbDocInput<Doc extends BaseDoc> = Doc | DbRelaxedDocInput<Doc>;
+export interface DbOrderBy<C extends CollectionName = CollectionName> { readonly field: IndexedFieldFor<C>; readonly direction: "asc" | "desc" }
+export interface DbFindWhereOptions<C extends CollectionName = CollectionName> { readonly limit?: number; readonly orderBy?: DbOrderBy<C> }
+export const INDEXED_FIELDS_BY_COLLECTION: Readonly<Record<CollectionName, ReadonlySet<string>>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CLOUD_INDEX_SPEC).map(([col, defs]) => {
+      const fields = new Set<string>(["_id"]);
+      for (const def of defs) {
+        for (const k of def.keys) fields.add(k.field);
+      }
+      return [col, fields];
+    }),
+  ) as unknown as Record<CollectionName, ReadonlySet<string>>,
+);
+export function assertIndexedFindWhere(col: CollectionName, filter: DbFilter, options?: DbFindWhereOptions): void {
+  const allowed = INDEXED_FIELDS_BY_COLLECTION[col];
+  if (!allowed) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Unknown collection for findWhere: ${String(col)}`, { col });
+  }
+  for (const [key, cond] of Object.entries(filter)) {
+    if (cond === undefined) continue;
+    if (!allowed.has(key)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Unindexed filter field "${key}" on collection "${col}"`, { col, field: key });
+    }
+  }
+  if (options?.orderBy !== undefined && !allowed.has(options.orderBy.field)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Unindexed orderBy field "${options.orderBy.field}" on collection "${col}"`, { col, field: options.orderBy.field });
+  }
+}
 export const TX_QUERY_FORBIDDEN_MSG = "CloudBase 事务内禁止执行集合范围查询 find/findWhere，请仅使用单文档 get/insert/put/atomicUpdate";
 type CompiledCondition =
   | { kind: "eq"; value: DbPrimitive }
@@ -150,33 +215,36 @@ export interface DbAdapter {
   readonly isTransaction?: boolean;
   get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    id: string,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>]>,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null>;
   find<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    predicate: (doc: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
+    predicate: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
   findWhere<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    filter: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
-    refine?: (doc: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
-    options?: DbFindWhereOptions,
+    filter: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+    refine?: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+    options?: DbFindWhereOptions<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
   insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    doc: [T] extends [never] ? CollectionDocMap[C] : T,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
   ): Promise<{ inserted: boolean }>;
-  put<T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
-    col: [T] extends [never] ? C : WritableCollectionForDoc<T>,
-    doc: [T] extends [never] ? CollectionDocMap[C] : T,
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
   ): Promise<void>;
   atomicUpdate<T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
     col: [T] extends [never] ? C : WritableCollectionForDoc<T>,
-    id: string,
-    guard: (current: [T] extends [never] ? CollectionDocMap[C] : T) => boolean,
-    mutate: (current: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] : T,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : WritableCollectionForDoc<T>>]>,
+    guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+    mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }>;
-  remove(col: WritableCollectionName, id: string): Promise<boolean>;
+  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+    col: C,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+  ): Promise<boolean>;
   transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T>;
 }
 export type DbReadWrite = Omit<DbAdapter, "find" | "findWhere">;
@@ -192,7 +260,7 @@ function chunkArray<T>(items: readonly T[], chunkSize?: number): T[][] {
 export async function getManyByIds<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
   db: DbReadWrite,
   collection: [T] extends [never] ? C : CollectionForDoc<T>,
-  ids: readonly string[],
+  ids: readonly AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>]>[],
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<Map<string, [T] extends [never] ? CollectionDocMap[C] : T>> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
@@ -210,9 +278,9 @@ export async function getManyByIds<T extends BaseDoc = never, C extends Collecti
 export async function findWhereChunked<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
   db: DbAdapter,
   collection: [T] extends [never] ? C : CollectionForDoc<T>,
-  field: IndexedFieldFor<[T] extends [never] ? C : CollectionForDoc<T>>,
+  field: IndexedFieldFor<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   values: readonly unknown[],
-  extraFilter?: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
+  extraFilter?: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
@@ -226,7 +294,7 @@ export async function findWhereChunked<T extends BaseDoc = never, C extends Coll
 export async function findFirst<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
   db: DbAdapter,
   col: [T] extends [never] ? C : CollectionForDoc<T>,
-  filter: TypedDbFilter<[T] extends [never] ? C : CollectionForDoc<T>>,
+  filter: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
 ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
   return (await (db as unknown as { findWhere(c: CollectionName, f: DbFilter, r?: undefined, o?: DbFindWhereOptions): Promise<Doc[]> }).findWhere(col, filter as DbFilter, undefined, { limit: 1 }))[0] ?? null;
@@ -305,10 +373,13 @@ class MemoryDocBase {
     return { inserted: true };
   }
   async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
+    if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     if (!doc._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
   }
   async atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     const existing = this.ops.read(col, id) as T | null;
     if (!existing) return { updated: false, doc: null };
     if (!guard(existing)) return { updated: false, doc: structuredClone(existing) };
@@ -318,7 +389,11 @@ class MemoryDocBase {
     this.ops.write(col, id, stored);
     return { updated: true, doc: structuredClone(stored) };
   }
-  async remove(col: CollectionName, id: string): Promise<boolean> { return this.ops.del(col, id); }
+  async remove(col: CollectionName, id: string): Promise<boolean> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
+    if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
+    return this.ops.del(col, id);
+  }
 }
 class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
   readonly isTransaction = true as const;
@@ -417,6 +492,7 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
     return out;
   }
   async findWhere<T extends BaseDoc>(col: CollectionName, filter: DbFilter, refine?: (doc: T) => boolean, options?: DbFindWhereOptions): Promise<T[]> {
+    assertIndexedFindWhere(col, filter, options);
     const b = this.store.get(col);
     if (!b || b.size === 0) return [];
     const limit = options?.limit !== undefined && Number.isFinite(options.limit) ? Math.max(0, Math.floor(options.limit)) : undefined;

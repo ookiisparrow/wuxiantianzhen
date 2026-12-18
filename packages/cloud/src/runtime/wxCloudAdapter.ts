@@ -1,6 +1,10 @@
 import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionName, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { shipmentId } from "../kit/ids.ts";
-import { TX_QUERY_FORBIDDEN_MSG, compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition, type TxDbAdapter } from "../kit/db.ts";
+import {
+  APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertIndexedFindWhere,
+  compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter,
+  type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition, type TxDbAdapter
+} from "../kit/db.ts";
 
 export interface WxCloudCommandExpr { and?(other: WxCloudCommandExpr): WxCloudCommandExpr }
 export interface WxCloudCommand {
@@ -211,6 +215,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   async findWhere<T extends BaseDoc>(col: CollectionName, filter: DbFilter, refine?: (doc: T) => boolean, options?: DbFindWhereOptions): Promise<T[]> {
     if (this.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+    assertIndexedFindWhere(col, filter, options);
     if (options?.limit !== undefined && Number.isFinite(options.limit) && Math.floor(options.limit) <= 0) return [];
     let normalizedFilter: Record<string, DbFilter[string]> | null = null;
     for (const [k, cond] of Object.entries(filter)) {
@@ -245,6 +250,8 @@ export class WxCloudDbAdapter implements DbAdapter {
     });
   }
   async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
+    if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(col, doc._id);
     return this.serializeIfTx(async () => {
       await this.writeDoc(this.db, col, stripId(doc), doc._id);
@@ -252,6 +259,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     });
   }
   async atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     assertSafeDocId(col, id);
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
@@ -284,6 +292,8 @@ export class WxCloudDbAdapter implements DbAdapter {
     return this.isTransaction ? this.serializeIfTx(() => exec(this.db)) : this.runTransactionWithRetry(exec);
   }
   async remove(col: CollectionName, id: string): Promise<boolean> {
+    if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
+    if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
     assertSafeDocId(col, id);
     return this.serializeIfTx(async () => {
       try {

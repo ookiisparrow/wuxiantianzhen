@@ -64,6 +64,7 @@ import {
   mkStyle,
   mkWeaver,
   mkYarn,
+  patchDoc,
   putMany,
 } from "./_helpers.ts";
 
@@ -258,7 +259,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
   assert.equal(whAbn.refundHandled?.refundStatus, "failed");
   assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_refund_failed_ref_l604"))?.alertSeverity, "critical");
 
-  await h.db.put(COLLECTIONS.REFUNDS, mkRefund("ref_l604_closed", "ord_l604", "pkg_l604", { status: "refunding", amountFen: asFen(5000) }));
+  await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_l604_closed", "ord_l604", "pkg_l604", { status: "refunding", amountFen: asFen(5000) }));
   const evClosed = makeSignedWxPayEvent({
     eventType: "REFUND.CLOSED",
     payload: { out_refund_no: "ref_l604_closed", refund_status: "CLOSED" },
@@ -303,10 +304,8 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.status, "manual_hold");
 
   // Sub-case B: in_progress callback with taskId promotes ready_to_ship -> pickup_scheduled
-  await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
-    [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 1, status: "ready_to_ship" })],
-  ]);
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, () => mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "ready_to_ship" }));
+  await patchDoc(h.db, COLLECTIONS.SHIPMENTS, sId, () => mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 1, status: "ready_to_ship" }));
   await handleKuaidi100Webhook(h.db, {
     taskId: "kd_task_first", thirdOrderId: `${pkgId}_r0`, state: "in_progress",
     trackingNo: "SF1111111111", courierName: "张师傅", nowUtcMs: T0 + 4000,
@@ -317,10 +316,8 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
   assert.equal(shipB?.pickupAmbiguousRetryCount, 0);
 
   // Sub-case C: picked_up / signed callback on cancelled shipment reconciles package & shipment AND raises critical ticket
-  await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "manual_hold" })],
-    [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 5, status: "cancelled" })],
-  ]);
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, () => mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "manual_hold" }));
+  await patchDoc(h.db, COLLECTIONS.SHIPMENTS, sId, () => mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 5, status: "cancelled" }));
   const whPickup = await handleKuaidi100Webhook(h.db, {
     taskId: "kd_task_first", thirdOrderId: `${pkgId}_r0`, state: "picked_up",
     trackingNo: "SF1111111111", carrierCode: "sf", nowUtcMs: T0 + 5000,
@@ -340,7 +337,7 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
     async scheduleDoorstepPickup() {
       // Concurrently freeze package so DB transition does not move and triggers orphan cancel!
       const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgOrphan);
-      await h.db.put(COLLECTIONS.ORDER_PACKAGES, { ...p!, aftersaleState: "pending_review" as const, version: p!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgOrphan, { aftersaleState: "pending_review", version: p!.version + 1 });
       return { taskId: "kd_orphan_99", orderId: "kd_ord_99", carrierCode: "sf", trackingNo: "SF999" };
     },
     async cancelPickup() { throw new Error("Kuaidi100 cancel 503"); },
@@ -396,7 +393,7 @@ test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverR
     ...h.ports.logistics,
     async cancelPickup() {
       const cur = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s1);
-      await h.db.put(COLLECTIONS.SHIPMENTS, { ...cur!, courierPhone: "13800138000", version: cur!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.SHIPMENTS, s1, { courierPhone: "13800138000", version: cur!.version + 1 });
     },
     async scheduleDoorstepPickup() {
       return { taskId: "task_ns_2", orderId: "ord_ns_2", carrierCode: "sf", trackingNo: "SF200" };
@@ -416,9 +413,9 @@ test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverR
   const relLogistics = {
     async cancelPickup() {
       const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg2);
-      await h.db.put(COLLECTIONS.ORDER_PACKAGES, { ...p!, version: p!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg2, { version: p!.version + 1 });
       const s = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s2);
-      await h.db.put(COLLECTIONS.SHIPMENTS, { ...s!, courierPhone: "13900001111", version: s!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.SHIPMENTS, s2, { courierPhone: "13900001111", version: s!.version + 1 });
     },
   };
   const relPkg = await releaseAftersaleHold(h.db, { packageId: pkg2, adminUserId: "adm_1", logisticsPort: relLogistics, nowUtcMs: T0 + 1000 });
@@ -440,9 +437,9 @@ test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverR
     ...h.ports.logistics,
     async cancelPickup() {
       const s = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s3);
-      await h.db.put(COLLECTIONS.SHIPMENTS, { ...s!, courierPhone: "13700001111", version: s!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.SHIPMENTS, s3, { courierPhone: "13700001111", version: s!.version + 1 });
       const r = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_cas_1");
-      await h.db.put(COLLECTIONS.REFUNDS, { ...r!, version: r!.version + 1 });
+      await patchDoc(h.db, COLLECTIONS.REFUNDS, "ref_cas_1", { version: r!.version + 1 });
     },
   };
   const refDone = await resolvePendingRefundByAdmin(h.db, {

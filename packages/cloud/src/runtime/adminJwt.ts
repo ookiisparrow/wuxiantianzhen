@@ -1,12 +1,12 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, ERROR_CODES } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, type AuditLogId } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import { newAuditId } from "../kit/ids.ts";
 import { isPlainRecord } from "../ports/http.ts";
 
 export interface AdminTokenPayload { sub: string; role: "admin"; exp: number }
 export interface ReviewerTokenPayload { sub: string; username: string; displayName: string; role: "reviewer"; exp: number; tv?: number }
-export interface AuditLogDoc { _id: string; actorUserId: string; action: string; targetId?: string; summary: string; createdAt: number }
+export interface AuditLogDoc { _id: AuditLogId; actorUserId: string; action: string; targetId?: string; summary: string; createdAt: number }
 function assertJwtSecret(secret: string, label: string): string {
   const clean = typeof secret === "string" ? secret.trim() : "";
   if (clean.length < 16) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `${label} JWT secret must be at least 16 chars`);

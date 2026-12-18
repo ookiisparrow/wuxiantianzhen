@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, formatCstWeekKey, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asProductId, formatCstWeekKey, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, bagStickerId, bindWeaverBankCard, buildDoudianDispatchQueue, cancelWeeklyYarnClaim, commitDouyinImport, compactWeaverQueue, computeCurrentMonthSalesFen, createMockExternalPorts, createSettlementBatchAndExportBankCsv, dispatchOfferId, dispatchPoolTick, encryptBankCardV2, exportSupplierCsvAndMarkDispatched, getHeadPatternForWeaver, handleKuaidi100Webhook, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyShipFee, listTickets, loginOrMergeUser, paymentId, postLedgerEntry, previewDouyinImport, reassignManualHoldPackage, reconcileStuckRefundingDocs, recordCourierClaimRecovery, recordPackageLogisticsLoss, recordPhysicalSampleInspection, recruitFunnelId, releaseExpiredReservations, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, runWeeklyGovernance, sealAndSubmitShipment, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOfferPreExpirySmsReminders, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, upsertProduct, upsertReviewerAccount, upsertStyleWithBom, upsertSystemConfig, upsertYarnCatalogItem, weaverAccountId, weaverStockId, type DbAdapter } from "../index.ts";
-import { T0, createHarness, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkReview, mkShipment, mkSticker, mkStock, mkWeaver, mkYarn, putMany, seedCatalog } from "./_helpers.ts";
+import { T0, createHarness, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkReview, mkShipment, mkSticker, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog } from "./_helpers.ts";
 
 async function seedOptWeaver(db: InMemoryDb, suffix: string, overrides: Partial<UserDoc> = {}, now = T0): Promise<{ user: UserDoc; addrId: string }> {
   const phone = `138${suffix.padStart(8, "0").slice(-8)}`;
@@ -55,7 +55,7 @@ test("Fulfillment & CatalogAdmin P0: self_ship guard + wxShippingSync, reviewer 
   assert.equal((await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId("BAG-HOLD-1")))?.status, "void");
   await assert.rejects(() => upsertYarnCatalogItem(db, mkYarn("YARN-BAD", { unitCostFen: "" as any })), (e: any) => e.code === ERROR_CODES.VALIDATION_ERROR || e.code === ERROR_CODES.INVALID_AMOUNT);
   await assert.rejects(() => upsertStyleWithBom(db, { _id: "TZ-BAD", name: "坏", riskClass: "invalid_risk" as any, standardMin: 60, patternId: "pat_sasa_01", yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], yarnPoolAccrualFen: asFen(500), craftFeeFen: asFen(1000), weaverShipShareFen: ZERO_FEN, ownerType: "platform", qcOwner: "reviewer_or_admin", requiresEnrollment: false, status: "active" }), (e: any) => e.code === ERROR_CODES.VALIDATION_ERROR);
-  await assert.rejects(() => upsertProduct(db, { _id: "prod_bad", skuCode: "TZ-SASA-01", saleType: "illegal" as any, title: "坏", coverFileIds: [], detailFileIds: [], priceFen: asFen(1000), buyerShipFeeFen: ZERO_FEN, etaText: "3天", sortOrder: 1, isOnSale: true }), (e: any) => e.code === ERROR_CODES.VALIDATION_ERROR);
+  await assert.rejects(() => upsertProduct(db, { _id: asProductId("prod_bad"), skuCode: "TZ-SASA-01", saleType: "illegal" as any, title: "坏", coverFileIds: [], detailFileIds: [], priceFen: asFen(1000), buyerShipFeeFen: ZERO_FEN, etaText: "3天", sortOrder: 1, isOnSale: true }), (e: any) => e.code === ERROR_CODES.VALIDATION_ERROR);
   await assert.rejects(() => upsertSystemConfig(db, "settlementBatchLock", { activeBatchId: null }, "usr_admin_1"), (e: any) => e.code === ERROR_CODES.FORBIDDEN);
 });
 
@@ -169,15 +169,15 @@ test("S2/S4/S5 Order lifecycle: prepay failure releases lock, late wxpay -> manu
   assert.deepEqual([payA.manualHoldReason, (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, payA.packageId))?.status, (await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `ntf_stock_expired_${payA.packageId}`))?.scene], ["ready_stock_expired_after_pay", "manual_hold", "ready_stock_expired_after_pay"]);
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_stuck_ref", { buyerUserId: "usr_b_ref" }));
   await h.db.put(COLLECTIONS.PAYMENTS, mkPayment("ord_stuck_ref", { buyerUserId: "usr_b_ref", status: "paid", paidAt: h.now - HOUR_MS }));
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stuck_ref", { orderIds: ["ord_stuck_ref"], status: "cancelled_full" }));
-  await h.db.put(COLLECTIONS.REFUNDS, mkRefund("ref_ord_stuck_ref_1", "ord_stuck_ref", "pkg_stuck_ref", { trigger: "buyer_pre_dispatch", autoApproved: true, weaverCraftPolicy: "none", status: "refunding", createdAt: h.now - 10 * MINUTE_MS }));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stuck_ref", { orderIds: ["ord_stuck_ref"], status: "cancelled_full" }));
+  await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_ord_stuck_ref_1", "ord_stuck_ref", "pkg_stuck_ref", { trigger: "buyer_pre_dispatch", autoApproved: true, weaverCraftPolicy: "none", status: "refunding", createdAt: h.now - 10 * MINUTE_MS }));
   assert.equal((await reconcileStuckRefundingDocs(h.db, { ...h.ports.payment, async queryRefund({ outRefundNo }) { return { status: "SUCCESS", wxRefundId: `wxref_${outRefundNo}` }; } }, h.now)).completed, 1);
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_stuck_ref"))?.status, "refunded");
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_rts_cancel", { buyerUserId: "usr_b_rts" }));
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rts_cancel", { orderIds: ["ord_rts_cancel"], assignedWeaverId: "usr_w_rts", bagQrCode: "BAG_RTS_001", status: "ready_to_ship" }));
-  await h.db.put(COLLECTIONS.BAG_STICKERS, mkSticker("BAG_RTS_001", "usr_w_rts", { status: "bound", boundPackageId: "pkg_rts_cancel" }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_rts_cancel", { kuaidi100TaskId: "kd_task_rts_99", kuaidi100OrderId: "kd_ord_rts_99" }));
-  await h.db.put(COLLECTIONS.REFUNDS, mkRefund("ref_ord_rts_cancel_1", "ord_rts_cancel", "pkg_rts_cancel"));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rts_cancel", { orderIds: ["ord_rts_cancel"], assignedWeaverId: "usr_w_rts", bagQrCode: "BAG_RTS_001", status: "ready_to_ship" }));
+  await h.db.insert(COLLECTIONS.BAG_STICKERS, mkSticker("BAG_RTS_001", "usr_w_rts", { status: "bound", boundPackageId: "pkg_rts_cancel" }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_rts_cancel", { kuaidi100TaskId: "kd_task_rts_99", kuaidi100OrderId: "kd_ord_rts_99" }));
+  await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_ord_rts_cancel_1", "ord_rts_cancel", "pkg_rts_cancel"));
   await h.admin("admin.resolveRefund", { refundId: "ref_ord_rts_cancel_1", approve: true }, { invocationSource: "http_gateway" });
   assert.deepEqual([
     (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_rts_cancel"))?.status,
@@ -186,8 +186,8 @@ test("S2/S4/S5 Order lifecycle: prepay failure releases lock, late wxpay -> manu
     h.ports.logs.pickups.some((p) => "cancel" in p && p.cancel === "kd_task_rts_99"),
   ], ["cancelled_made", "cancelled", "void", true]);
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_loss_mp", { buyerUserId: "usr_b_loss" }));
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_loss_mp", { orderIds: ["ord_loss_mp"], assignedWeaverId: "usr_w_loss", status: "shipped" }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_loss_mp", { trackingNo: "ZT_LOSS_01", status: "in_transit" }));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_loss_mp", { orderIds: ["ord_loss_mp"], assignedWeaverId: "usr_w_loss", status: "shipped" }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_loss_mp", { trackingNo: "ZT_LOSS_01", status: "in_transit" }));
   await assert.rejects(() => recordPackageLogisticsLoss(h.db, { packageId: "pkg_loss_mp", adminUserId: "usr_admin", buyerRefundFen: 9999, paymentPort: h.ports.payment, nowUtcMs: h.now }), (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR);
   const lossRef = await recordPackageLogisticsLoss(h.db, { packageId: "pkg_loss_mp", adminUserId: "usr_admin", paymentPort: h.ports.payment, nowUtcMs: h.now });
   assert.deepEqual([lossRef.status, (await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_loss_mp")))?.status, (await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_loss_mp"))?.status], ["succeeded", "lost_or_damaged", "refunded"]);
@@ -197,8 +197,8 @@ test("S2/S4/S5 Order lifecycle: prepay failure releases lock, late wxpay -> manu
   await hSelf.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_b_self_default", bSelf._id, "buyer_recv"));
   for (const [sfx, track] of [["1", "SELF_ZT_0001"], ["2", "SELF_ZT_0002"]] as const) {
     await hSelf.db.put(COLLECTIONS.ORDERS, mkOrder(`ord_ss_${sfx}`, { buyerUserId: bSelf._id, receiverAddrId: "addr_b_self_default", createdAt: hSelf.now - 2 * DAY_MS + Number(sfx) * 1000 }));
-    await hSelf.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_ss_${sfx}`, { orderIds: [`ord_ss_${sfx}`], buyerUserId: bSelf._id, assignedWeaverId: "usr_w_ss", status: "shipped", reviewMode: "skip" }));
-    await hSelf.db.put(COLLECTIONS.SHIPMENTS, mkShipment(`pkg_ss_${sfx}`, { fulfillMode: "weaver_self_ship", trackingNo: track, carrierCode: "zhongtong", selfShipReimbFen: asFen(800), status: "in_transit" }));
+    await hSelf.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_ss_${sfx}`, { orderIds: [`ord_ss_${sfx}`], buyerUserId: bSelf._id, assignedWeaverId: "usr_w_ss", status: "shipped", reviewMode: "skip" }));
+    await hSelf.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(`pkg_ss_${sfx}`, { fulfillMode: "weaver_self_ship", trackingNo: track, carrierCode: "zhongtong", selfShipReimbFen: asFen(800), status: "in_transit" }));
   }
   const listData = await hSelf.buyer("oid_b_self", "buyer.listOrders", {}, { invocationSource: "mp_client" });
   assert.deepEqual([listData.orders.length, listData.defaultAddress?._id, listData.orders[0].trackingNo], [2, "addr_b_self_default", "SELF_ZT_0002"]);
@@ -211,33 +211,33 @@ test("S2/S4/S5 Order lifecycle: prepay failure releases lock, late wxpay -> manu
 
 test("S2/S4 Kuaidi100 webhook hardening (stale taskId, cancelled revert, transit_alert dedup, settled_fee variance, funnel cOrder) & Queue concurrency CAS", async () => {
   const db = new InMemoryDb();
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_wh_1", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_kd_wh_1", { kuaidi100TaskId: "task_live_1", kuaidi100OrderId: "ord_live_1" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_wh_1", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_kd_wh_1", { kuaidi100TaskId: "task_live_1", kuaidi100OrderId: "ord_live_1" }));
   assert.equal((await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", taskId: "task_stale_0", state: "pickup_failed", nowUtcMs: T0 })).retries, 0);
   assert.equal((await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", taskId: "task_live_1", state: "pickup_failed", nowUtcMs: T0 + 1000 })).shipmentStatus, "ready_to_ship");
   const shipF1 = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_kd_wh_1")))!;
   assert.deepEqual([shipF1.kuaidi100TaskId, shipF1.kuaidi100OrderId], [undefined, undefined]);
-  await db.put(COLLECTIONS.SHIPMENTS, { ...shipF1, status: "pickup_scheduled", kuaidi100TaskId: "task_live_2", kuaidi100OrderId: "ord_live_2", version: shipF1.version + 1 });
+  await patchDoc(db, COLLECTIONS.SHIPMENTS, shipF1._id, { status: "pickup_scheduled", kuaidi100TaskId: "task_live_2", kuaidi100OrderId: "ord_live_2", version: shipF1.version + 1 });
   assert.equal((await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", taskId: "task_live_2", state: "cancelled", nowUtcMs: T0 + 2000 })).retries, 2);
   assert.equal((await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", state: "picked_up", trackingNo: "ZT_P1", carrierCode: "zhongtong", shippingCostFen: 600, nowUtcMs: T0 + 3000 })).packageStatus, "shipped");
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_kd_wh_1")))?.wxShippingSyncStatus, "pending");
   await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", state: "transit_alert", nowUtcMs: T0 + 4000 });
   await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", state: "transit_alert", nowUtcMs: T0 + 5000 });
-  const tickets = await db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { relatedId: "pkg_kd_wh_1" });
+  const tickets = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_kd_wh_1");
   assert.deepEqual([tickets.length, tickets[0]!._id], [1, "tkt_transit_alert_pkg_kd_wh_1"]);
   await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", state: "settled_fee", shippingCostFen: 730, nowUtcMs: T0 + 6000 });
   await handleKuaidi100Webhook(db, { packageId: "pkg_kd_wh_1", state: "settled_fee", shippingCostFen: 680, nowUtcMs: T0 + 7000 });
   const entries = await Promise.all([ledgerKeyShipFee("pkg_kd_wh_1"), "ship_fee_adj:pkg_kd_wh_1:730", "ship_fee_adj:pkg_kd_wh_1:680"].map((id) => db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, id)));
   assert.ok(entries.every(Boolean));
   assert.equal(entries.reduce((sum, e) => sum + e!.lines.reduce((s, l) => (l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM ? s + l.debitFen - l.creditFen : s), 0), 0), 680);
-  await db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel("usr_sample_c", { stage: "sample_inspect", sampleAttempts: 0, sampleShippingMode: "auto_pickup", samplePickupTaskId: "kd_sample_task_77" }));
+  await db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel("usr_sample_c", { stage: "sample_inspect", sampleAttempts: 0, sampleShippingMode: "auto_pickup", samplePickupTaskId: "kd_sample_task_77" }));
   assert.equal((await handleKuaidi100Webhook(db, { taskId: "kd_sample_task_77", orderId: "kd_sample_ord_77", state: "picked_up", trackingNo: "SF_SAMPLE_777", nowUtcMs: T0 + 8000 })).scene, "funnel_sample");
   assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId("usr_sample_c")))?.sampleTrackingNo, "SF_SAMPLE_777");
   const qDb = new InMemoryDb();
   await seedCatalog(qDb, { now: T0 });
   await qDb.put(COLLECTIONS.USERS, mkWeaver("usr_w_qconc"));
   for (const [id, seq, dt] of [["pkg_q1", 1, -2000], ["pkg_q2", 2, -1000], ["pkg_q3", 3, 0]] as const) {
-    await qDb.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(id, { assignedWeaverId: "usr_w_qconc", queueSeq: seq, acceptedAt: T0 + dt, lastProgressAt: T0 + dt }));
+    await qDb.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(id, { assignedWeaverId: "usr_w_qconc", queueSeq: seq, acceptedAt: T0 + dt, lastProgressAt: T0 + dt }));
   }
   let resumeStale!: () => void;
   const waitResume = new Promise<void>((r) => { resumeStale = r; });
@@ -259,7 +259,7 @@ test("S2/S4 Kuaidi100 webhook hardening (stale taskId, cancelled revert, transit
   assert.deepEqual([(await qDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q2"))?.queueSeq, (await qDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q3"))?.queueSeq], [1, 2]);
   const stallPromptAt = Date.UTC(2026, 10, 25, 2, 0, 0);
   const reclaimNow = Date.UTC(2026, 10, 25, 9, 0, 0);
-  await qDb.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_race", { assignedWeaverId: "usr_w_qconc", queueSeq: 1, acceptedAt: stallPromptAt - 25 * HOUR_MS, lastProgressAt: stallPromptAt - 25 * HOUR_MS, stallPromptedAt: stallPromptAt, version: 3 }));
+  await qDb.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_race", { assignedWeaverId: "usr_w_qconc", queueSeq: 1, acceptedAt: stallPromptAt - 25 * HOUR_MS, lastProgressAt: stallPromptAt - 25 * HOUR_MS, stallPromptedAt: stallPromptAt, version: 3 }));
   let fired = false;
   const stallDb = wrapDb(qDb, async (c, f, r, o) => {
     const res = await qDb.findWhere(c, f, r, o);
@@ -286,7 +286,7 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
     confirmZeroRefundsToday: true, doudianShopId: "D1", dispatchableAtMs: T0, nowUtcMs: T0,
   });
   for (const p of await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true)) {
-    await db.put(COLLECTIONS.ORDER_PACKAGES, { ...p, status: p.externalOrderIds.includes("DY_POST_SHIP") ? "shipped" : "signed", assignedWeaverId: "usr_w_dy" });
+    await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, p._id, { status: p.externalOrderIds.includes("DY_POST_SHIP") ? "shipped" : "signed", assignedWeaverId: "usr_w_dy" });
   }
   const postRef = await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "DY_POST_SHIP", refundStatus: "refunding" }, { externalOrderId: "DY_POST_SIGN", refundStatus: "refunded" }], dispatchableAtMs: T0, nowUtcMs: T0 + 1000 });
   assert.deepEqual(postRef.needsAdminRefundExternalIds.sort(), ["DY_POST_SHIP", "DY_POST_SIGN"]);
@@ -300,13 +300,13 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
   await dbShop.put(COLLECTIONS.USERS, mkWeaver("usr_w_d2", { pool: "live", doudianShopId: "D2", doudianAddrSyncState: "synced" }));
   assert.equal((await dispatchPoolTick(dbShop, { nowUtcMs: T0 + 2000 })).dispatchedCount, 1);
   const d2Pkg = (await dbShop.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true))[0]!;
-  await dbShop.put(COLLECTIONS.ORDER_PACKAGES, { ...d2Pkg, status: "ready_to_ship" });
+  await patchDoc(dbShop, COLLECTIONS.ORDER_PACKAGES, d2Pkg._id, { status: "ready_to_ship" });
   assert.deepEqual([(await buildDoudianDispatchQueue(dbShop, { shopId: "D1" })).length, (await buildDoudianDispatchQueue(dbShop, { shopId: "D2" }))[0]?.doudianShopId], [0, "D2"]);
   const h5b = createHarness();
   const ids = ["usr_sc_1", "usr_sc_2", "usr_sc_3", "usr_sc_4", "usr_sc_5"];
   for (const uid of ids) {
     await h5b.db.put(COLLECTIONS.USERS, mkWeaver(uid, { funnelStage: "pending_contract", acceptingOrders: false, weaverNo: undefined }));
-    await h5b.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid, { stage: "pending_contract", sampleInspectResult: "pass" }));
+    await h5b.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid, { stage: "pending_contract", sampleInspectResult: "pass" }));
   }
   assert.equal(new Set((await Promise.all(ids.map((uid) => h5b.weaver<UserDoc>(`oid_${uid}`, "weaver.signContract", { contractVersion: "v2026.12" }, { invocationSource: "mp_client" })))).map((u) => u.weaverNo)).size, 5);
   const revId = (await h5b.admin("admin.upsertReviewer", { username: "rev_funnel_1", displayName: "漏斗审照员", password: "password123" }))._id as string;
@@ -316,8 +316,8 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
     ["usr_ft_fail", "trial_make", "rev_ft_fail2", "funnel_trial", { trialAttempts: 2, trialReviewId: "rev_ft_fail2", sampleAttempts: 0 }],
   ] as const) {
     await h5b.db.put(COLLECTIONS.USERS, mkWeaver(uid, { funnelStage: stg, acceptingOrders: false }));
-    await h5b.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid, { stage: stg, ...extra }));
-    await h5b.db.put(COLLECTIONS.PHOTO_REVIEWS, mkReview(revKey, { scene, targetId: recruitFunnelId(uid), weaverId: uid }));
+    await h5b.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid, { stage: stg, ...extra }));
+    await h5b.db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview(revKey, { scene, targetId: recruitFunnelId(uid), weaverId: uid }));
   }
   await submitReviewerDecision(h5b.db, { reviewId: "rev_fp_1", reviewerId: revId, verdict: "reject", partTags: ["收口线头"], dwellMs: 2500, nowUtcMs: T0 + 1000 });
   assert.equal((await h5b.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId("usr_fp_1")))?.portfolioRejected, true);
@@ -342,7 +342,7 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
   await h5c.db.put(COLLECTIONS.USERS, mkWeaver("usr_pay_2", { realName: "钱二", bankCardEncrypted: c2.encrypted, bankCardLast4: c2.last4, weaverNo: "ZJ26102" }));
   await h5c.db.put(COLLECTIONS.USERS, mkWeaver("usr_pay_corrupt", { realName: "孙三", bankCardEncrypted: "enc:v1:corrupted:bad:cipher", bankCardLast4: "9999", weaverNo: "ZJ26103" }));
   for (const [wid, pid, amt] of [["usr_pay_1", "pkg_pay_1", 2800], ["usr_pay_2", "pkg_pay_2", 3200], ["usr_pay_corrupt", "pkg_pay_3", 2500]] as const) {
-    await h5c.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip" }));
+    await h5c.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip" }));
     await postLedgerEntry(h5c.db, { _id: `accrue:${pid}`, eventType: "pkg_accrue", bizId: pid, memo: "accrue", createdAt: h5c.now - DAY_MS, lines: [{ accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(amt), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: wid, debitFen: ZERO_FEN, creditFen: asFen(amt) }] });
   }
   const exp1 = await h5c.admin("admin.exportBankPayoutCsv");
@@ -360,8 +360,8 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
   ], ["settled", "settled_ready", 3200]);
   const h5d = createHarness();
   await h5d.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_settle"));
-  for (const pid of ["pkg_settle_ok", "pkg_settle_dispute"]) await h5d.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: "usr_w_settle", status: "signed", reviewMode: "skip", signedAt: h5d.now - 8 * DAY_MS, settleEligibleAt: h5d.now - DAY_MS }));
-  await h5d.db.put(COLLECTIONS.REFUNDS, mkRefund("ref_dispute_1", "ord_pkg_settle_dispute", "pkg_settle_dispute", { trigger: "quality_defect", weaverCraftPolicy: "forfeit_craft_only" }));
+  for (const pid of ["pkg_settle_ok", "pkg_settle_dispute"]) await h5d.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: "usr_w_settle", status: "signed", reviewMode: "skip", signedAt: h5d.now - 8 * DAY_MS, settleEligibleAt: h5d.now - DAY_MS }));
+  await h5d.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_dispute_1", "ord_pkg_settle_dispute", "pkg_settle_dispute", { trigger: "quality_defect", weaverCraftPolicy: "forfeit_craft_only" }));
   const sRes = await sweepSettleEligiblePackages(h5d.db, h5d.now);
   assert.deepEqual([sRes.settledReadyCount, sRes.skippedOpenRefundCount], [1, 1]);
   const acc = (await h5d.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_settle")))!;
@@ -378,8 +378,8 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
   assert.deepEqual([coldGov.activeWeaverCount, coldGov.recommendOpenRecruitment], [0, true]);
   const hPf = createHarness();
   await hPf.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_pf", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" }));
-  await hPf.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pf_d1", { channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", assignedWeaverId: "usr_w_pf", status: "making", itemsSnapshot: [] }));
-  await hPf.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pf_d2", { channel: "douyin_online", doudianShopId: "D2", poolTarget: "live", assignedWeaverId: "usr_w_pf", status: "manual_hold", itemsSnapshot: [] }));
+  await hPf.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pf_d1", { channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", assignedWeaverId: "usr_w_pf", status: "making", itemsSnapshot: [] }));
+  await hPf.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pf_d2", { channel: "douyin_online", doudianShopId: "D2", poolTarget: "live", assignedWeaverId: "usr_w_pf", status: "manual_hold", itemsSnapshot: [] }));
   const pf = await hPf.admin("admin.checkWeaverAddressDeletePreflight", { userId: "usr_w_pf" });
   assert.deepEqual([pf.canDelete, pf.inFlightByStatus, pf.blockingShopIds.sort()], [false, { making: 1, manual_hold: 1 }, ["D1", "D2"]]);
   const exitDb = new InMemoryDb();
@@ -394,7 +394,7 @@ test("Defect #3 regression: explicit weaverNo validates 7-char avoid-4 province 
   for (const [id, prov, city] of [["usr_wno_sc1", "四川省", "成都市"], ["usr_wno_sc2", "四川省", "成都市"], ["usr_wno_zj1", "浙江省", "杭州市"]] as const) {
     await h.db.put(COLLECTIONS.USERS, mkWeaver(id, { roles: [], funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, regionCode: prov === "四川省" ? "sw_ygc" : "jzh", cityQuotaKey: `${prov}-${city}`, defaultSendAddrId: `addr_${id}` }));
     await h.db.put(COLLECTIONS.ADDRESSES, mkAddr(`addr_${id}`, id, "weaver_send", { province: prov, city }));
-    await h.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(id, { silentPool: prov === "四川省" ? "reserve" : "priority" }));
+    await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(id, { silentPool: prov === "四川省" ? "reserve" : "priority" }));
   }
   for (const bad of ["ZJ26108", "SC26104", "SC26100", "XX26101", "<b>任意串</b>", "WV-JZH-001"]) {
     assert.equal((await h.adminErr("admin.funnelApproveContract", { userId: "usr_wno_sc1", weaverNo: bad, contractVersion: "v2026.11" })).code, ERROR_CODES.VALIDATION_ERROR, `Expected VALIDATION_ERROR for ${bad}`);

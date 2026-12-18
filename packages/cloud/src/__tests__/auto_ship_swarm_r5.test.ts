@@ -12,7 +12,7 @@ import {
   shipmentId,
 } from "../index.ts";
 import {
-  T0, createHarness, mkOrder, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog,
+  T0, createHarness, mkOrder, mkPkg, mkShipment, mkWeaver, patchDoc, putMany, seedCatalog,
 } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
@@ -61,7 +61,7 @@ test("R5-M2 & M5 & M8: holdPackage -> releaseManualHold restores previous status
   await holdPackageByAdmin(h.db, { packageId: pkg._id, reason: "再次挂起", operatorId: "admin_1", nowUtcMs: T0 + 3000 });
   const curHeld = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
   assert.ok(curHeld);
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, { ...curHeld, aftersaleState: "pending_review", version: curHeld.version + 1 });
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, curHeld._id, { aftersaleState: "pending_review", version: curHeld.version + 1 });
   await assert.rejects(
     () => releaseManualHoldPackage(h.db, { packageId: pkg._id, adminUserId: "admin_1", nowUtcMs: T0 + 4000 }),
     /售后|冻结|退单/,

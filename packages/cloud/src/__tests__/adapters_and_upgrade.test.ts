@@ -73,8 +73,8 @@ test("Kuaidi100 bOrder (privacyNumber/needDesensitization/thirdOrderId), cOrder,
   await db.put(COLLECTIONS.ADDRESSES, sender);
   await db.put(COLLECTIONS.ADDRESSES, receiver);
   await db.put(COLLECTIONS.ORDERS, mkOrder("ord_fail_01", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_fail_01", { orderIds: ["ord_fail_01"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_fail_01", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_fail_01", { orderIds: ["ord_fail_01"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_fail_01", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
   const secretVal = "SUPER_SECRET_DO_NOT_LEAK_999";
   const failPort = createKuaidi100LogisticsPort({ key: "KD_KEY_FAIL", secret: secretVal, callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_FAIL" }, { fetchImpl: async () => makeJsonResponse({ result: false, returnCode: "500", message: "账户预充余额不足" }) });
   await assert.rejects(() => failPort.scheduleDoorstepPickup({ packageId: "pkg_fail_01", sender, receiver, privacyWaybill: true }), (err: any) => err?.code === ERROR_CODES.EXTERNAL_GATEWAY_ERROR && !String(err?.message).includes(secretVal) && !JSON.stringify(err?.details ?? {}).includes(secretVal));
@@ -91,8 +91,8 @@ test("Kuaidi100 E2E HTTP form-urlencoded webhook, out-of-order status=13, and st
   await db.put(COLLECTIONS.ADDRESSES, sender);
   await db.put(COLLECTIONS.ADDRESSES, receiver);
   await db.put(COLLECTIONS.ORDERS, mkOrder("ord_e2e_kd", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_e2e_kd", { orderIds: ["ord_e2e_kd"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_e2e_kd", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_e2e_kd", { orderIds: ["ord_e2e_kd"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_e2e_kd", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
   let outbound = 0;
   const salt = "WXTZ_PROD_SALT_2026";
   const main = createCloudMainHandler({
@@ -121,8 +121,8 @@ test("Kuaidi100 E2E HTTP form-urlencoded webhook, out-of-order status=13, and st
   assert.deepEqual([pkgSigned?.status, pkgSigned?.settleEligibleAt, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_e2e_kd"))?.status, (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "pkg_e2e_kd" && e._id === ledgerKeyShipFee("pkg_e2e_kd"))).length], ["signed", pkgSigned!.signedAt! + 7 * DAY_MS, "fulfilled", 1]);
   for (const [ordId, pkgId, tid, oid] of [["ord_ooo_kd", "pkg_ooo_kd", "TASK_OOO_1", "ORD_OOO_1"], ["ord_s15_kd", "pkg_s15_kd", "TASK_S15_1", "ORD_S15_1"]] as const) {
     await db.put(COLLECTIONS.ORDERS, mkOrder(ordId));
-    await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [ordId], status: "ready_to_ship", reviewMode: "skip" }));
-    await db.put(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { kuaidi100TaskId: tid, kuaidi100OrderId: oid }));
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [ordId], status: "ready_to_ship", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { kuaidi100TaskId: tid, kuaidi100OrderId: oid }));
   }
   const normOoo = normalizeKuaidi100WebhookPayload({ data: { orderId: "ORD_OOO_1", status: 13, kuaidinum: "ZT_OOO_777", kuaidicom: "zhongtong", freight: "5.80" } });
   assert.equal((await handleKuaidi100Webhook(db, { ...normOoo, nowUtcMs: T0 + 10_000 })).packageStatus, "signed");
@@ -250,8 +250,8 @@ test("WeChat OpenAPI ports: stable_token caching/40001 singleflight/short TTL, p
   const autoDb = new InMemoryDb();
   await autoDb.put(COLLECTIONS.USERS, mkWeaver("usr_b_auto", { roles: ["buyer"], buyerOpenid: "oid_b_auto" }));
   await autoDb.put(COLLECTIONS.PAYMENTS, mkPayment("ord_auto_1", { buyerUserId: "usr_b_auto", mchId: "1600000001", wxTransactionId: "420000111", status: "paid", paidAt: T0 - HOUR_MS }));
-  await autoDb.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_auto_1", { orderIds: ["ord_auto_1"], buyerUserId: "usr_b_auto", status: "shipped", reviewMode: "skip" }));
-  await autoDb.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_auto_1", { trackingNo: "UNKNOWN_AUTO_123", carrierCode: "auto", wxShippingSyncStatus: "pending", status: "in_transit" }));
+  await autoDb.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_auto_1", { orderIds: ["ord_auto_1"], buyerUserId: "usr_b_auto", status: "shipped", reviewMode: "skip" }));
+  await autoDb.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_auto_1", { trackingNo: "UNKNOWN_AUTO_123", carrierCode: "auto", wxShippingSyncStatus: "pending", status: "in_transit" }));
   assert.equal((await sweepPendingWeChatShippingUploads(autoDb, hardPorts.shipping, T0)).failedCount, 0);
   const autoShip = await autoDb.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_auto_1"));
   assert.deepEqual([autoShip?.wxShippingSyncStatus, autoShip?.wxShippingRetryCount ?? 0], ["pending", 0]);

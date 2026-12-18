@@ -15,14 +15,14 @@ import { accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import { resolveInTransitReturn } from "../services/buyerMall.ts";
 import { submitFunnelTrialPhotos } from "../services/funnel.ts";
 import { computeCurrentMonthSalesFen, runDailyDueAndStockAlerts } from "../services/governance.ts";
-import { T0, TEST_BANK_KEY, mkAddr, mkFunnel, mkOrder, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, mkYarn } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, mkAddr, mkFunnel, mkOrder, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, mkYarn, patchDoc } from "./_helpers.ts";
 
 test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped batches split payout entries per legalEntityId", async () => {
   const db = new InMemoryDb();
   const card = encryptBankCard("6214830012349901", TEST_BANK_KEY);
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_ent", { realName: "林婉", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_ltd", { assignedWeaverId: "usr_w_ent", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_ltd", { assignedWeaverId: "usr_w_ent", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
   await accrueSettledPackage(db, { packageId: "pkg_ent_sp", weaverId: "usr_w_ent", legalEntityId: "sole_prop", craftFeeFen: asFen(2000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   await accrueSettledPackage(db, { packageId: "pkg_ent_ltd", weaverId: "usr_w_ent", legalEntityId: "ltd", craftFeeFen: asFen(3000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 10 });
 
@@ -40,14 +40,14 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   );
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp2", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp2", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
   await accrueSettledPackage(db, { packageId: "pkg_ent_sp2", weaverId: "usr_w_ent", legalEntityId: "sole_prop", craftFeeFen: asFen(1500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 300 });
   const expSp = await createSettlementBatchAndExportBankCsv(db, T0 + 400, TEST_BANK_KEY, "sole_prop");
   assert.equal(expSp.totalAmountFen, asFen(1500));
 
   const dbLease = new InMemoryDb();
   await dbLease.put(COLLECTIONS.USERS, mkWeaver("usr_w_lease2", { realName: "周晴", bankName: "工行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await dbLease.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease2", { assignedWeaverId: "usr_w_lease2", status: "settled_ready", reviewMode: "skip" }));
+  await dbLease.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease2", { assignedWeaverId: "usr_w_lease2", status: "settled_ready", reviewMode: "skip" }));
   await accrueSettledPackage(dbLease, { packageId: "pkg_lease2", weaverId: "usr_w_lease2", craftFeeFen: asFen(2500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   const expLease = await createSettlementBatchAndExportBankCsv(dbLease, T0 + 100, TEST_BANK_KEY);
   const origTx = dbLease.transaction.bind(dbLease);
@@ -91,7 +91,7 @@ test("[L-F2 & L-F7] computeTaxBrakeSafeStock fails closed on invalid inputs, cap
 
 test("[L-F4 & L-F5] reconcileDouyinShippingBills flags partial overlap conflict unconditionally and rejects mixed positive+negative net<0 batch", async () => {
   const db = new InMemoryDb();
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ov1", { trackingNo: "JT_OV_1", fulfillMode: "douyin_online", status: "in_transit" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ov1", { trackingNo: "JT_OV_1", fulfillMode: "douyin_online", status: "in_transit" }));
   await reconcileDouyinShippingBills(db, {
     bills: [{ trackingNo: "JT_OV_1", billKey: "kA;kB", totalCostFen: asFen(500) }],
     nowUtcMs: T0,
@@ -105,7 +105,7 @@ test("[L-F4 & L-F5] reconcileDouyinShippingBills flags partial overlap conflict 
   });
   assert.deepEqual(ovRes.casConflictTrackingNos, ["JT_OV_1"]);
 
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_neg1", { trackingNo: "JT_NEG_1", fulfillMode: "douyin_online", status: "in_transit" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_neg1", { trackingNo: "JT_NEG_1", fulfillMode: "douyin_online", status: "in_transit" }));
   await assert.rejects(
     () =>
       reconcileDouyinShippingBills(db, {
@@ -124,11 +124,11 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   await db.put(COLLECTIONS.STYLES, mkStyle("TZ-SASA-01", { craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) }));
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_ret", { weaverNo: "ZJ26777" }));
   await db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_1", { totalPaidFen: asFen(5800) }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
     channel: "douyin_online", orderIds: ["ord_ret_1"], assignedWeaverId: "usr_w_ret", status: "shipped",
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
   }));
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_1", { status: "in_transit" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_1", { status: "in_transit" }));
 
   await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_ret_1", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), nowUtcMs: T0,
@@ -153,11 +153,11 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
   await db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_2", { totalPaidFen: asFen(5800) }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
     channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
   }));
-  await db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
   await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_ret", value: { weaverId: "usr_w_ret", balanceFen: 510 }, updatedAt: T0 + 9 * DAY_MS });
   const secondReuseShip = await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_ret_2", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 9 * DAY_MS + 100,
@@ -178,8 +178,8 @@ test("[L-F3 crash-recovery] Split-entity payout entries block voidSettlementBatc
   const db = new InMemoryDb();
   const card = encryptBankCard("6214830012349902", TEST_BANK_KEY);
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_split_crash", { realName: "沈清", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_sp", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_ltd", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_sp", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_ltd", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
   await accrueSettledPackage(db, { packageId: "pkg_sc_sp", weaverId: "usr_w_split_crash", legalEntityId: "sole_prop", craftFeeFen: asFen(2000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   await accrueSettledPackage(db, { packageId: "pkg_sc_ltd", weaverId: "usr_w_split_crash", legalEntityId: "ltd", craftFeeFen: asFen(3000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 10 });
 
@@ -262,7 +262,7 @@ test("[L-F10, S-F1, S-F2] Yarn claim rejects invalid skeinRedeemUnitFen, blind r
   assert.match(funnelAfter1?.portfolioReviewId ?? "", /^rev_portfolio_[0-9a-f]{18}$/);
   assert.equal((funnelAfter1?.portfolioReviewId ?? "").includes(applicantId), false);
 
-  await db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(applicantId, { stage: "trial_make", trialAttempts: 0 }));
+  await patchDoc(db, COLLECTIONS.RECRUIT_FUNNEL, `funnel_${applicantId}`, () => mkFunnel(applicantId, { stage: "trial_make", trialAttempts: 0 }));
   const trialRes = await submitFunnelTrialPhotos(db, {
     userId: applicantId, frontPhotoFileId: "cloud://f.jpg", sidePhotoFileId: "cloud://s.jpg", nowUtcMs: T0 + 100,
   });

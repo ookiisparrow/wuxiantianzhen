@@ -1,20 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  AppError,
   COLLECTIONS,
+  ERROR_CODES,
   LEDGER_ACCOUNT_CODES,
   ORDER_PACKAGE_STATUS_SPEC,
   PACKAGE_STATUS_GROUPS,
   ZERO_FEN,
   asFen,
+  asLedgerEntryId,
+  type AuditLogId,
   type CollectionName,
   type LedgerEntryDoc,
+  type OrderDoc,
   type OrderPackageDoc,
   type SystemConfigDoc,
   type UserDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  WxCloudDbAdapter,
+  casPatchDoc,
   findFirst,
   findWhereChunked,
   type AlertTicketDoc,
@@ -23,7 +30,7 @@ import {
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
-import { T0, mkPkg, mkWeaver } from "./_helpers.ts";
+import { T0, makeMockWxDb, mkOrder, mkPkg, mkWeaver } from "./_helpers.ts";
 
 // Exhaustive 30-collection compile-time proof for CollectionDocMap
 type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
@@ -44,6 +51,8 @@ async function _compileTimeNegativeProofs(
   user: UserDoc,
   entry: LedgerEntryDoc,
   audit: AuditLogDoc,
+  pkg: OrderPackageDoc,
+  ord: OrderDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -73,7 +82,7 @@ async function _compileTimeNegativeProofs(
   // @ts-expect-error AUDIT_LOG is append-only (remove forbidden)
   await db.remove(COLLECTIONS.AUDIT_LOG, "id");
 
-  // 4. Unindexed findWhere / findFirst / findWhereChunked fields must fail
+  // 4. Unindexed findWhere / findFirst / findWhereChunked / orderBy fields must fail (B11)
   // @ts-expect-error bogusUnindexedField is not in IndexedFieldFor<"users">
   await db.findWhere(COLLECTIONS.USERS, { bogusUnindexedField: "x" });
   // @ts-expect-error bogusUnindexedField is not in IndexedFieldFor<"users"> even with explicit <UserDoc>
@@ -82,15 +91,39 @@ async function _compileTimeNegativeProofs(
   await findFirst(db, COLLECTIONS.ORDERS, { bogusField: "x" });
   // @ts-expect-error bogusField is not indexed on orders
   await findWhereChunked(db, COLLECTIONS.ORDERS, "bogusField", ["x"]);
+  // @ts-expect-error unindexedField.nested is not indexed for orderBy on orders
+  await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField.nested", direction: "asc" } });
+  // @ts-expect-error unindexedField is not indexed for orderBy even with explicit <OrderDoc>
+  await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField", direction: "desc" } });
 
-  // Positive proofs: valid subtypes, config lock docs, append-only insert, and TxDbAdapter literal
+  // 5. State-machine collections reject put / remove & status/stage casPatchDoc (B10)
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (put forbidden)
+  await db.put(COLLECTIONS.ORDER_PACKAGES, pkg);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled even with explicit <OrderPackageDoc>
+  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (remove forbidden)
+  await db.remove(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+  // @ts-expect-error casPatchDoc forbids status/stage mutation on state-machine collections
+  await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { status: "making" }, T0);
+
+  // 6. Branded entity IDs prevent cross-collection confusion (B12)
+  // @ts-expect-error PackageId must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, pkg._id);
+  // @ts-expect-error PackageId must not be used as OrderDoc._id on COLLECTIONS.ORDERS insert
+  await db.insert(COLLECTIONS.ORDERS, { ...ord, _id: pkg._id });
+  // @ts-expect-error PackageId must not be passed in COLLECTIONS.ORDERS _id filter
+  await db.findWhere(COLLECTIONS.ORDERS, { _id: pkg._id });
+
+  // Positive proofs: valid subtypes, config lock docs, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _isTx: true = tx.isTransaction;
   const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, "tkt_1");
   const _cfg: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch");
   const _lock: { _id: string; activeBatchId?: string } | null = await db.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, "settlementLock");
+  const _typedOrder: OrderDoc | null = await db.get(COLLECTIONS.ORDERS, ord._id);
+  const _ordered = await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "createdAt", direction: "desc" } });
   await db.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
   await db.insert(COLLECTIONS.AUDIT_LOG, audit);
-  void [_isTx, _alert, _cfg, _lock];
+  void [_isTx, _alert, _cfg, _lock, _typedOrder, _ordered];
 }
 void _compileTimeNegativeProofs;
 
@@ -130,7 +163,7 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
   assert.equal(activePkgs[0]?.assignedWeaverId, "usr_typed_1");
 
   const entry: LedgerEntryDoc = {
-    _id: "adj:typed_guard_1",
+    _id: asLedgerEntryId("adj:typed_guard_1"),
     eventType: "adjustment",
     bizId: "pkg_typed_1",
     lines: [
@@ -149,4 +182,97 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
   assert.equal(txInserted.inserted, true);
   const storedEntry = await db.get(COLLECTIONS.LEDGER_ENTRIES, "adj:typed_guard_1");
   assert.equal(storedEntry?.bizId, "pkg_typed_1");
+});
+
+test("Runtime B10/B11/B13 guards enforce state-table put/remove ban, index-only queries, and append-only immutability on InMemoryDb, tx, and WxCloudDbAdapter", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const pkg = mkPkg("pkg_rt_guard_1", { status: "making" });
+  const ord = mkOrder("ord_rt_guard_1");
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await mem.insert(COLLECTIONS.ORDERS, ord);
+  const entry: LedgerEntryDoc = {
+    _id: asLedgerEntryId("adj:rt_guard_1"),
+    eventType: "adjustment",
+    bizId: "pkg_rt_guard_1",
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(100), creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: "usr_rt_1", debitFen: ZERO_FEN, creditFen: asFen(100) },
+    ],
+    memo: "runtime guard test",
+    createdAt: T0,
+  };
+  const audit: AuditLogDoc = { _id: "aud_rt_1" as AuditLogId, action: "test", actorUserId: "usr_admin", summary: "runtime guard test", createdAt: T0 };
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.ORDER_PACKAGES, pkg),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).findWhere(COLLECTIONS.ORDERS, { status: "paid", unindexedField: 1 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => (adapter as any).findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField.nested", direction: "asc" } }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.LEDGER_ENTRIES, entry),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.LEDGER_ENTRIES, entry._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, entry._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.AUDIT_LOG, audit),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.AUDIT_LOG, audit._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).atomicUpdate(COLLECTIONS.AUDIT_LOG, audit._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+
+  await mem.transaction(async (tx) => {
+    await assert.rejects(
+      () => (tx as any).put(COLLECTIONS.ORDER_PACKAGES, pkg),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).remove(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).put(COLLECTIONS.LEDGER_ENTRIES, entry),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, entry._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (casPatchDoc as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { status: "making" }, T0),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  });
+
+  const emptyMem = new InMemoryDb();
+  await assert.rejects(
+    () => (emptyMem as any).findWhere(COLLECTIONS.ORDERS, { status: "paid", unindexedField: 1 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
 });

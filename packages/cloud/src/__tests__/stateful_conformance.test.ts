@@ -9,6 +9,8 @@ import {
   MINUTE_MS,
   ZERO_FEN,
   asFen,
+  asLedgerEntryId,
+  asSettlementBatchId,
   type DispatchOfferDoc,
   type LedgerEntryDoc,
   type OrderDoc,
@@ -536,7 +538,7 @@ test("Suite 1: DispatchReship.tla stateful trace conformance across real cloud a
         status: "ready_to_ship",
         assignedWeaverId: weaverId,
       });
-      await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment(pkg._id, {
+      await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkg._id, {
         fulfillMode: "douyin_online",
         status: "ready_to_ship",
         doudianAddressAlias: "D1-W001-林芳",
@@ -877,7 +879,7 @@ test("Suite 2: Ready-stock buyer.createOrder x gateway ok/failed/circuit_open x 
 test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and duplicate package across active settlement batches", async () => {
   const db = new InMemoryDb();
   const entry: LedgerEntryDoc = {
-    _id: "led_m1_accrue",
+    _id: asLedgerEntryId("led_m1_accrue"),
     eventType: "pkg_accrue",
     bizId: "pkg_m1",
     payeeId: "usr_w_m1",
@@ -899,7 +901,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
     updatedAt: T0,
   };
   const batchA: SettlementBatchDoc = {
-    _id: "batch_m1_a",
+    _id: asSettlementBatchId("batch_m1_a"),
     batchDate: "2026-11-25",
     payeeCount: 1,
     totalAmountFen: asFen(2800),
@@ -908,7 +910,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
     createdAt: T0,
   };
   const batchB: SettlementBatchDoc = {
-    _id: "batch_m1_b",
+    _id: asSettlementBatchId("batch_m1_b"),
     batchDate: "2026-11-26",
     payeeCount: 1,
     totalAmountFen: asFen(2800),
@@ -960,7 +962,7 @@ test("Suite 3 Mutant 3 (Law 3 / Law 6): blocks overlapping confirmedRefundOrderI
   });
 
   // InMemoryDb write hook blocks this illegal state immediately
-  await assert.rejects(() => db.put(COLLECTIONS.ORDER_PACKAGES, badPkg), /Law6|overlap/);
+  await assert.rejects(() => db.insert(COLLECTIONS.ORDER_PACKAGES, badPkg), /Law6|overlap/);
 
   // World oracle also catches pre-existing corrupted state read from any external DbAdapter
   const corruptedDb: DbAdapter = {

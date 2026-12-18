@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, asPhotoReviewId, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
-  type BagStickerDoc, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
+  type BagStickerDoc, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { readConfigValue } from "../kit/config.ts";
-import type { CollectionDocMap, DbAdapter, DbReadWrite, WritableCollectionName } from "../kit/db.ts";
+import type { CollectionDocMap, DbAdapter, DbDocInput, DbReadWrite, WritableCollectionName } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
 import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
@@ -20,16 +20,18 @@ import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 500;
 const WEAVER_NO_COLLISION_SENTINEL = "WXTZ_WEAVER_NO_COLLISION_RETRY";
-const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): string => {
+const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): PhotoReviewId => {
   const digest = crypto.createHash("sha256").update(`wxtz-blind-rev:${kind}:${userId}:c${cycleNo}:a${attemptNo}`).digest("hex").slice(0, 18);
-  return `rev_${kind}_${digest}`;
+  return asPhotoReviewId(`rev_${kind}_${digest}`);
 };
 const weaverNoReservationId = (code: string): string => `weaverNo_${code}`;
 const weaverSeqConfigId = (provCode: string, yearTwo: number): string => `weaverSeq_${provCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}`;
 const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string => `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
 const weaverSeqExhaustedError = (provCode: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
 async function upsertCasDocTx<C extends WritableCollectionName>(tx: DbReadWrite, col: C, existing: CollectionDocMap[C] | null, guard: (cur: CollectionDocMap[C]) => boolean, nextDoc: CollectionDocMap[C], onConflict: () => never): Promise<void> {
-  const ok = existing ? (await tx.atomicUpdate<never, C>(col, nextDoc._id, guard, () => nextDoc)).updated : (await tx.insert<never, C>(col, nextDoc)).inserted;
+  const ok = existing
+    ? (await tx.atomicUpdate<never, C>(col, nextDoc._id, guard, () => nextDoc)).updated
+    : (await tx.insert<never, C>(col, nextDoc as DbDocInput<CollectionDocMap[C]>)).inserted;
   if (!ok) onConflict();
 }
 async function updateFunnelCas(
@@ -48,7 +50,7 @@ async function mustAdvanceFunnelStageTx(
   if (!res.updated || !res.funnel) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return res.funnel;
 }
-const buildFunnelPhotoReview = (p: { _id: string; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: string; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
+const buildFunnelPhotoReview = (p: { _id: PhotoReviewId; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: string; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
   _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
   photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
 });
@@ -124,7 +126,8 @@ export async function submitFunnelEntryStep1(
       }
       return { passedQuizAndRegion: false, stage: doc.stage, silentPool, reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答" };
     }
-    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }));
+    const reviewIns = await tx.insert(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }));
+    if (!reviewIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "历史作品集审核单生成冲突，请重试");
     return { passedQuizAndRegion: true, stage: "apply_entry", silentPool };
   });
 }
@@ -154,7 +157,8 @@ export async function submitFunnelTrialPhotos(
     if (cur.trialAttempts >= 2) throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
     const attemptNo = cur.trialAttempts + 1, reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
     const funnel = await updateFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
-    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: params.userId, photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now }));
+    const reviewIns = await tx.insert(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: params.userId, photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now }));
+    if (!reviewIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "试钩照片审核单生成冲突，请重试");
     return { funnel, reviewId };
   });
 }

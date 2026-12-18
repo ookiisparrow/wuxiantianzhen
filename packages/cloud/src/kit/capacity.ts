@@ -75,8 +75,8 @@ export async function computeLiveSafeStockSnapshot(
   const liveWeavers = rawLiveWeavers.filter((w) => isLiveCapacityEligibleWeaver(w, opts.nowUtcMs, opts.shopFilter));
   const { byWeaver } = indexCertifiedEnrollments(enrollments);
   const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
-  const eligibleStockIds = new Set(liveWeavers.filter((w) => !stalledWeavers.has(w._id) && !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));
-  const styleMap = new Map(styles.map((st) => [st._id, st]));
+  const eligibleStockIds = new Set<string>(liveWeavers.filter((w) => !stalledWeavers.has(w._id) && !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));
+  const styleMap = new Map<string, StyleDoc>(styles.map((st) => [st._id, st]));
   const sharedCapOpts = {
     nowUtcMs: opts.nowUtcMs,
     horizonDays: opts.horizonDays,
@@ -158,7 +158,7 @@ export function evaluateStyleSellabilityBatch(params: {
   const sharedOpts = { nowUtcMs: params.nowUtcMs, horizonDays, precomputedHorizonDates: buildHorizonDateSet(params.nowUtcMs, horizonDays) };
   const { bySku: certifiedBySku } = indexCertifiedEnrollments(params.enrollments);
   const backlog = summarizeWeaverBacklog(params.inFlightPkgs);
-  const weaverById = new Map(params.weavers.map((w) => [w._id, w]));
+  const weaverById = new Map<string, UserDoc>(params.weavers.map((w) => [w._id, w]));
   const eligibleWeaverIds = new Set<string>();
   const freeMinByWeaver = new Map<string, number>();
   for (const w of params.weavers) {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, asShipmentId, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
@@ -433,8 +433,15 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
     assert.equal(stockRes.details.find((d) => d.skuCode === "SKU-LEG-01")?.action, "skipped_aligned");
 
     const targetPkg = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001")))[0]!;
-    await db.put(COLLECTIONS.ORDER_PACKAGES, { ...targetPkg, status: "ready_to_ship", assignedWeaverId: "usr_w_live_01", updatedAt: now + 1000 });
-    await db.put(COLLECTIONS.SHIPMENTS, { _id: `ship_${targetPkg._id}`, packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);
+    const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES,
+      targetPkg._id,
+      () => true,
+      (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: "usr_w_live_01", version: cur.version + 1, updatedAt: now + 1000 }),
+    );
+    assert.equal(pkgUpd.updated, true);
+    const shipIns = await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId(`ship_${targetPkg._id}`), packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);
+    assert.equal(shipIns.inserted, true);
 
     const waveRes = await ws2.engine.executeDispatchWave({ mode: "full_auto", singleWeaverId: "usr_w_live_01" });
     assert.equal(parcelPollAttempt, 2);

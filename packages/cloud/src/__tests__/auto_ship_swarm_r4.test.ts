@@ -188,8 +188,8 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   // M3-05: 60 older unresolved auto shipments must NOT starve a newer healthy shipment
   for (let i = 0; i < 60; i++) {
     const pid = `pkg_stuck_${i}`;
-    await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
-    await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
+    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
   }
   const buyerM305 = mkWeaver("usr_buyer_1", { roles: ["buyer"], buyerOpenid: "oid_buyer_m305" });
   const healthyOrd = mkOrder("ord_healthy_m305", { channel: "mp_wechat", buyerUserId: buyerM305._id, externalOrderId: "420000999" });
@@ -222,12 +222,12 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   // M5-04: WxCloudDbAdapter transaction enforces Package×Shipment invariant
   const mockWx = makeMockWxDb(h.db);
   const wxAdapter = new WxCloudDbAdapter(mockWx);
-  await wxAdapter.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
-  await wxAdapter.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
+  await wxAdapter.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
+  await wxAdapter.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
   await assert.rejects(
     () => wxAdapter.transaction(async (tx) => {
       const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_wx_inv"))!;
-      await tx.put(COLLECTIONS.ORDER_PACKAGES, { ...p, status: "shipped", version: p.version + 1 });
+      await tx.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p._id, () => true, (cur) => ({ ...cur, status: "shipped", version: cur.version + 1 }));
     }),
     /Law5/,
   );

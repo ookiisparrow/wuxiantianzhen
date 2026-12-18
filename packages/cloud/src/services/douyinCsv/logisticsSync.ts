@@ -159,11 +159,29 @@ export async function syncDouyinPackageLogistics(
             if (!ins.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹补建运单并发冲突 (${sId})`);
             curShip = freshShip;
           } else {
-            const shipPatch = {
-              ...commonPatch, status: shipTarget,
+            const pickupMetaPatch = {
+              ...commonPatch,
               ...(hasRealPickup ? { pickedUpAt: curShip.pickedUpAt ?? pickedUpAtMs ?? signedAtMs ?? now } : {}),
             };
-            curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipPatch, now, `取消包裹更新运单并发冲突 (${sId})`);
+            if (curShip.status === shipTarget) {
+              curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, pickupMetaPatch, now, `取消包裹更新运单并发冲突 (${sId})`);
+            } else if (canTransition(SHIPMENT_STATUS_SPEC, curShip.status, shipTarget)) {
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipTarget, pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+            } else if (curShip.status === "pickup_scheduled" && shipTarget === "signed") {
+              const midShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, midShip, "signed", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+            } else {
+              const shipConflict = await tx.atomicUpdate<ShipmentDoc>(
+                COLLECTIONS.SHIPMENTS,
+                curShip._id,
+                (c) => c.version === curShip!.version && c.status === curShip!.status,
+                (c) => ({ ...c, ...pickupMetaPatch, status: shipTarget, version: c.version + 1, updatedAt: now }),
+              );
+              if (!shipConflict.updated || !shipConflict.doc) {
+                throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹更新运单并发冲突 (${sId})`);
+              }
+              curShip = shipConflict.doc;
+            }
           }
           let phantomStockShortage = 0;
           if (hasRealPickup && curPkg.status === "cancelled_made" && curPkg.assignedWeaverId) {

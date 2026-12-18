@@ -13,6 +13,8 @@ import {
   MINUTE_MS,
   asFen,
   asNonNegativeFen,
+  asOrderId,
+  asWeaverAccountId,
   formatCstCompactYmd,
   type NotificationDoc,
   type OrderDoc,
@@ -609,7 +611,7 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
 
     // Seed ledger mismatch so dailySettleAndReconcile triggers dailyReconcileWebhook_<ymd>
     await h.db.put<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
-      _id: "acc_usr_mismatch_outbox",
+      _id: asWeaverAccountId("acc_usr_mismatch_outbox"),
       userId: "usr_mismatch_outbox",
       yarnPoolBalanceFen: asFen(5000),
       payableBalanceFen: asNonNegativeFen(0),
@@ -620,7 +622,7 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
 
     // Seed paid order exceeding tax alert threshold (8,000,000 fen) so dailyDueAndStockAlert triggers dailyDueWebhook_<ymd>
     await h.db.put<OrderDoc>(COLLECTIONS.ORDERS, {
-      _id: "ord_tax_redline_outbox",
+      _id: asOrderId("ord_tax_redline_outbox"),
       channel: "mp_wechat",
       buyerUserId: "usr_buyer_1",
       legalEntityId: "sole_prop",

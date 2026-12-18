@@ -61,8 +61,8 @@ async function assertGlobalInvariants(
     db.find<TicketDoc>(COLLECTIONS.TICKETS, () => true),
     db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true),
   ]);
-  const shipByPkg = new Map(ships.map((s) => [s.packageId, s]));
-  const orderById = new Map(orders.map((o) => [o._id, o]));
+  const shipByPkg = new Map<string, ShipmentDoc>(ships.map((s) => [s.packageId, s]));
+  const orderById = new Map<string, OrderDoc>(orders.map((o) => [o._id, o]));
 
   // Invariant 1: Every (pkg, ship) satisfies cross-collection product-automaton invariant
   for (const pkg of pkgs) {
@@ -265,7 +265,7 @@ test("Stateful property-based fuzzing: 60 seeded multi-topology sequences x 25 i
           if (idxA && !mergedScheduled) {
             const p = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idxA.packageId);
             if (p && p.status === "confirming" && !hasActiveFreeze(p)) {
-              await db.put(COLLECTIONS.ORDER_PACKAGES, { ...p, status: "ready_to_ship", assignedWeaverId: `usr_w_d1_${seq}`, version: p.version + 1, updatedAt: now });
+              await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p._id, (c) => c.version === p.version, (c) => ({ ...c, status: "ready_to_ship", assignedWeaverId: `usr_w_d1_${seq}`, version: c.version + 1, updatedAt: now }));
               await importDouyinLogisticsCsv(db, {
                 rows: [{ externalOrderId: mergedA, trackingNo: mergedTrack, carrierCode: "yunda" }],
                 nowUtcMs: now,

@@ -104,7 +104,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const shipMap = new Map<string, ShipmentDoc>(pickupScheduledShips.map((s) => [s._id, s]));
   const shipByPkgId = new Map<string, ShipmentDoc>();
   for (const s of pickupScheduledShips) if (s.packageId) shipByPkgId.set(s.packageId, s);
-  const activePkgIdSet = new Set(activePkgs.map((p) => p._id));
+  const activePkgIdSet = new Set<string>(activePkgs.map((p) => p._id));
   const scheduledOtherPkgIds = [...new Set(pickupScheduledShips.map((s) => s.packageId).filter((id): id is string => Boolean(id) && !activePkgIdSet.has(id)))];
   const scheduledOtherPkgMap = scheduledOtherPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds) : new Map<string, OrderPackageDoc>();
   const scopedCancelled = [...scheduledOtherPkgMap.values()].filter(

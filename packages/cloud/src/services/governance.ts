@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asRefundId,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc
@@ -188,7 +188,7 @@ async function refundLegacyPilotDeposit(
   let wxRefundId: string | undefined, depRes: { posted: boolean; alreadyExists: boolean };
   if (depPay) {
     if (depPay.status === "paid" && paymentPort) {
-      const rId = `REF_DEP_${depPay._id}`;
+      const rId = asRefundId(`REF_DEP_${depPay._id}`);
       let refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
       if (refDoc?.status === "succeeded") {
         return { refundedFen: ZERO_FEN, wxRefundId: refDoc.wxRefundId, refundId: rId, refundStatus: "succeeded" };
@@ -339,7 +339,7 @@ export async function sweepRestockWatchNotifications(
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
   ]);
   const readyStockSkus = new Set(stocks.map((s) => s.skuCode));
-  const eligibleWeaverIds = new Set(activeWeavers.filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0).map((w) => w._id));
+  const eligibleWeaverIds = new Set<string>(activeWeavers.filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0).map((w) => w._id));
   let watches: NotificationDoc[], styleMap: Map<string, StyleDoc>, certifiedBySku: Map<string, Set<string>>;
   if (cleanSku) {
     watches = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "restock_watch", status: "watching", skuCode: cleanSku }, undefined, { orderBy: { field: "updatedAt", direction: "asc" }, limit: maxWatches });

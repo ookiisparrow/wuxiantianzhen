@@ -203,7 +203,7 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   const card = encryptBankCard("6214830012348821", TEST_BANK_KEY);
   const seedPayee = async (db: InMemoryDb, wid: string, pid: string, name: string, bank: string, amt: number) => {
     await db.put(COLLECTIONS.USERS, mkWeaver(wid, { realName: name, bankName: bank, bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-    await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip" }));
     await accrueSettledPackage(db, { packageId: pid, weaverId: wid, craftFeeFen: asFen(amt), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   };
   const db1 = new InMemoryDb();

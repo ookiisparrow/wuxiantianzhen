@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, classifyGatewayError,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asPhotoReviewId, asRefundId, classifyGatewayError,
   type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import {
@@ -35,7 +35,7 @@ test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx
   const { buyerId: cbBuyerId } = await seedBuyerWithAddr(hCb, "oid_b_cb_ref", "13900040199");
   const ordCb = mkOrder("ord_cb_ref", { buyerUserId: cbBuyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkgCb = mkPkg("pkg_cb_ref", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: cbBuyerId, orderIds: [ordCb._id], status: "making", assignedWeaverId: "usr_w_cb" });
-  const refCb: RefundDoc = { _id: "ref_cb_open", orderId: ordCb._id, packageId: pkgCb._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "熔断重试测试", version: 1, createdAt: T0 };
+  const refCb: RefundDoc = { _id: asRefundId("ref_cb_open"), orderId: ordCb._id, packageId: pkgCb._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "熔断重试测试", version: 1, createdAt: T0 };
   await putMany(hCb.db, [[COLLECTIONS.ORDERS, ordCb], [COLLECTIONS.ORDER_PACKAGES, pkgCb], [COLLECTIONS.REFUNDS, refCb]]);
   await assert.rejects(
     () => resolvePendingRefundByAdmin(hCb.db, {
@@ -96,7 +96,7 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   const ord2 = mkOrder("ord_w4_m502_2", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg2 = mkPkg("pkg_w4_m502_2", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord2._id], status: "shipped", shippedAt: T0, aftersaleState: "in_transit_intercept" });
   const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: T0 };
-  const ref2: RefundDoc = { _id: "ref_w4_m502_2", orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
+  const ref2: RefundDoc = { _id: asRefundId("ref_w4_m502_2"), orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.SHIPMENTS, ship2], [COLLECTIONS.REFUNDS, ref2]]);
 
   const resolved = await resolveInTransitReturn(h.db, { packageId: pkg2._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: h.ports.payment, nowUtcMs: T0 + 400 });
@@ -177,7 +177,7 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   const reviewer = await upsertReviewerAccount(h.db, { username: "rev_w4", displayName: "审图员", password: "Password123!", nowUtcMs: T0 });
   const weaver = mkWeaver("usr_w_w4_qc", { pool: "live", weaverNo: "ZJ26405", creditScore: 110, completedOrderCount: 19, qcTier: "required" });
   const pkg = mkPkg("pkg_w4_qc", { assignedWeaverId: weaver._id, status: "making", queueSeq: 1 });
-  const revDup: PhotoReviewDoc = { _id: "rev_w4_dup", scene: "shipment_qc", targetId: "pkg_other", weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
+  const revDup: PhotoReviewDoc = { _id: asPhotoReviewId("rev_w4_dup"), scene: "shipment_qc", targetId: "pkg_other", weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
   await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.PHOTO_REVIEWS, revDup]]);
 
   // Submit work -> pending review

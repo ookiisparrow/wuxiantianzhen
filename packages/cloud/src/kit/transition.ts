@@ -1,7 +1,8 @@
 import {
   AppError, BAG_STICKER_STATUS_SPEC, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC,
-  REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type BagStickerDoc, type DispatchOfferDoc,
-  type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
+  REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type AcceptEntityId, type BagStickerDoc,
+  type CollectionIdBrandMap, type DispatchOfferDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StateSpec,
+  type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
 import type { BaseDoc, CollectionDocMap, DbReadWrite } from "./db.ts";
 
@@ -22,7 +23,7 @@ export type StatusPatchInput<C extends StatusCollectionName> =
   | Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>
   | ((current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>);
 export async function transitionStatus<C extends StatusCollectionName>(
-  db: DbReadWrite, col: C, id: string, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
+  db: DbReadWrite, col: C, id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
   from: StatusCollectionDocMap[C]["status"], to: StatusCollectionDocMap[C]["status"], expectedVersion: number,
   patch?: (current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),

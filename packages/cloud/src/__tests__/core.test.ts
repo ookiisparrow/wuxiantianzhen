@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type OrderPackageDoc, type RefundDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPackageId, asPatternModuleId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type OrderPackageDoc, type RefundDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
@@ -107,7 +107,7 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   const stkAfter = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stk1!._id);
   assert.deepEqual([stkAfter?.availableQty, stkAfter?.reservedQty, stkAfter?.reservations.length], [0, 0, 0]);
   const tenDaysLater = T0 + 10 * DAY_MS;
-  await registerCancelledPackageToWeaverStock(db, { ...pkgCancel, _id: "pkg_cancel_stk_2" }, tenDaysLater);
+  await registerCancelledPackageToWeaverStock(db, { ...pkgCancel, _id: asPackageId("pkg_cancel_stk_2") }, tenDaysLater);
   assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stk1!._id))?.oldestCreatedAt, tenDaysLater);
   const lazyDb = new InMemoryDb();
   await lazyDb.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_lazy", "TZ-SASA-01"));
@@ -147,8 +147,8 @@ test("Crypto (GCM tag, V2 key rotation, prod plaintext guard, scrypt <=128 char)
   assert.throws(() => addAwakeHoursCst(Date.now(), Number.POSITIVE_INFINITY), (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR);
   assert.throws(() => calculateBomMaterialCost([{ yarnCode: "Y1", netWeightG: 20 }], { Y1: { unitWeightG: 50, unitCostFen: -100 as any } }), (e: any) => e?.code === ERROR_CODES.INVALID_AMOUNT);
   assert.throws(() => composeModularPatternAndBom([
-    { module: { _id: "m1", name: "A", category: "body", standardMin: 30, yarnBom: [{ yarnCode: "Y1", netWeightG: 20 }], extraAccessoryCostFen: ZERO_FEN, steps: [{ rowNo: 1, text: "R1" }], authorUserId: "u1", status: "approved", updatedAt: 1 } },
-    { module: { _id: "m2", name: "B", category: "head", standardMin: 30, yarnBom: [{ yarnCode: "Y1", netWeightG: -5 }], extraAccessoryCostFen: ZERO_FEN, steps: [{ rowNo: 1, text: "R1" }], authorUserId: "u1", status: "approved", updatedAt: 1 } },
+    { module: { _id: asPatternModuleId("m1"), name: "A", category: "body", standardMin: 30, yarnBom: [{ yarnCode: "Y1", netWeightG: 20 }], extraAccessoryCostFen: ZERO_FEN, steps: [{ rowNo: 1, text: "R1" }], authorUserId: "u1", status: "approved", updatedAt: 1 } },
+    { module: { _id: asPatternModuleId("m2"), name: "B", category: "head", standardMin: 30, yarnBom: [{ yarnCode: "Y1", netWeightG: -5 }], extraAccessoryCostFen: ZERO_FEN, steps: [{ rowNo: 1, text: "R1" }], authorUserId: "u1", status: "approved", updatedAt: 1 } },
   ], { Y1: { unitWeightG: 50, unitCostFen: asFen(500) } }), (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR);
   const plan = computeSafeLiveStockPlan([{ userId: "w1", acceptingOrders: true, restDays: [], dailyCapacityMin: 240, speedFactor: 1, backlogMin: 0 }], [{ style: { skuCode: "A", standardMin: 60 }, shareWeight: 100, availableReadyStock: 0 }, { style: { skuCode: "B", standardMin: 60 }, shareWeight: Number.NaN, availableReadyStock: 2 }], { nowUtcMs: Date.UTC(2026, 11, 5, 10, 0, 0), horizonDays: 3 });
   assert.ok(plan.A!.craftCapacity > 0 && plan.B!.totalSafeQty === 2);

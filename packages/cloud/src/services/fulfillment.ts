@@ -143,20 +143,19 @@ async function finalizeSealAndDispatchShipment(
     const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);
     const mergedVoided = [...new Set([...(prevShip?.voidedTrackingNos ?? []), ...(prevShip?.trackingNo && prevShip.trackingNo !== shipDoc.trackingNo ? [prevShip.trackingNo] : []), ...(shipDoc.voidedTrackingNos ?? [])])];
     const finalShipDoc: ShipmentDoc = mergedVoided.length > 0 ? { ...shipDoc, voidedTrackingNos: mergedVoided } : shipDoc;
-    if (freshPkg.pendingRiskHoldReason) {
-      const heldShipDoc: ShipmentDoc = isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
-      await tx.put(COLLECTIONS.SHIPMENTS, heldShipDoc);
-      const heldPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, p.now, p.conflictMsg);
-      return { status: "manual_hold", heldRiskReason: freshPkg.pendingRiskHoldReason, latestPkg: heldPkg, latestShip: heldShipDoc };
-    }
-    await tx.put(COLLECTIONS.SHIPMENTS, finalShipDoc);
+    const targetShipDoc: ShipmentDoc = freshPkg.pendingRiskHoldReason && isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
+    const shipOk = prevShip
+      ? await tx.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, targetShipDoc._id, (c) => c.version === prevShip.version, () => ({ ...targetShipDoc, version: prevShip.version + 1 }))
+      : (await tx.insert(COLLECTIONS.SHIPMENTS, targetShipDoc)).inserted ? { updated: true, doc: targetShipDoc } : { updated: false, doc: null };
+    if (!shipOk.updated || !shipOk.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, p.conflictMsg);
+    if (freshPkg.pendingRiskHoldReason) return { status: "manual_hold", heldRiskReason: freshPkg.pendingRiskHoldReason, latestPkg: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, p.now, p.conflictMsg), latestShip: shipOk.doc };
     if (isSelfShipped) {
       const shippedPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "shipped", { shippedAt: p.now }, p.now, p.conflictMsg);
       const { yarnAccrualTotal } = sumPackageCraftAndYarn(shippedPkg);
       if (yarnAccrualTotal > 0) await accrueYarnOnShippedTx(tx, { packageId: shippedPkg._id, weaverId: p.weaverId, legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: shippedPkg.isReadyStockReuse, nowUtcMs: p.now });
-      return { status: "shipped", latestPkg: shippedPkg, latestShip: finalShipDoc, usedEmergencyBagCode };
+      return { status: "shipped", latestPkg: shippedPkg, latestShip: shipOk.doc, usedEmergencyBagCode };
     }
-    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: finalShipDoc, usedEmergencyBagCode };
+    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: shipOk.doc, usedEmergencyBagCode };
   });
   let finalStatus: OrderPackageDoc["status"] = txOutcome.status;
   if (txOutcome.usedEmergencyBagCode) {
@@ -725,7 +724,7 @@ export async function handleKuaidi100Webhook(
       }
     }
   }
-  const computeWxPatch = (curPkg: OrderPackageDoc, s: ShipmentDoc): Partial<ShipmentDoc> => {
+  const computeWxPatch = (curPkg: OrderPackageDoc, s: ShipmentDoc): Partial<Pick<ShipmentDoc, "wxShippingSyncStatus" | "wxShippingRetryCount" | "wxShippingLastError">> => {
     if (curPkg.channel !== "mp_wechat" || s.wxShippingSyncStatus === "uploaded") return {};
     const nextTrack = params.trackingNo ?? s.trackingNo;
     const nextCarrier = mergeCarrierCode(params.carrierCode, s.carrierCode);

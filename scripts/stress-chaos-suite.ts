@@ -10,14 +10,15 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN,
-  asFen, computeDoudianPickupSchedule, computeTaxBrakeSafeStock,
+  asAddressId, asFen, asPackageId, asProductId, asShipmentId, asUserId,
+  computeDoudianPickupSchedule, computeTaxBrakeSafeStock,
   type AddressDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
   type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
   CircuitBreaker, InMemoryDb, accrueSettledPackage, computeKuaidi100Signature, createMockExternalPorts,
-  dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileAllWeaverAccounts, recordDeadLetter,
+  dispatchCloudAction, encryptBankCard, loginOrMergeUser, mustTransitionDoc, reconcileAllWeaverAccounts, recordDeadLetter,
   recordWeaverDeposit, signAdminJwt, weaverStockId, type DbAdapter,
 } from "@wxtz/cloud";
 import {
@@ -34,27 +35,29 @@ const makeAdminToken = (now = T0) => signAdminJwt({ sub: "usr_admin_chaos", role
 
 function makeWeaverDoc(id: string, idx: number, overrides: Partial<UserDoc> = {}): UserDoc {
   return {
-    _id: id, roles: ["weaver"], openidWeaver: `oid_w_${id}`, phone: `138${String(10000000 + idx)}`,
+    _id: asUserId(id), roles: ["weaver"], weaverOpenid: `oid_w_${id}`, phone: `138${String(10000000 + idx)}`,
     nickname: `织女${idx}`, realName: `林织${idx}`, weaverNo: `ZJ26${String(1000 + idx)}`,
-    pool: "live", funnelStage: "approved", doudianShopId: "D1", doudianAddrSyncState: "synced",
+    pool: "live", funnelStage: "approved", verifyLevel: "payee", tags: [], acceptsTrial: false, restDays: [],
+    stockQuota: {}, consecutiveTimeouts: 0, doudianShopId: "D1", doudianAddrSyncState: "synced",
     doudianAddressAlias: `D1-ZJ26${String(1000 + idx)}-林织${idx}`, regionCode: "jzh",
     dailyCapacityMin: 300, speedFactor: 1.0, creditScore: 100, acceptingOrders: true,
     shippingMode: "auto_pickup", completedOrderCount: 0, createdAt: T0 - 30 * DAY_MS, updatedAt: T0,
     ...overrides,
-  } as UserDoc;
+  };
 }
 
 function makePkg(id: string, overrides: Partial<OrderPackageDoc> = {}): OrderPackageDoc {
   return {
-    _id: id, orderIds: [`ord_${id}`], externalOrderIds: [`DY_${id}`], channel: "douyin_online",
+    _id: asPackageId(id), orderIds: [`ord_${id}`], externalOrderIds: [`DY_${id}`], channel: "douyin_online",
     poolTarget: "live", status: "waiting_dispatch", totalMin: 60, attemptCount: 1,
+    buyerProvince: "浙江省", buyerCity: "杭州市", isReadyStockReuse: false, reviewMode: "required",
     itemsSnapshot: [{
       skuCode: "SKU-HOT-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-W1", consumedG: 20 }],
       materialCostFen: asFen(200), craftFeeFen: asFen(2200), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order",
     }],
-    dispatchableAt: T0 - 1000, version: 1, createdAt: T0 - 2000, updatedAt: T0,
+    dispatchableAt: T0 - 1000, version: 1, updatedAt: T0,
     ...overrides,
-  } as OrderPackageDoc;
+  };
 }
 
 function createHarness(db: DbAdapter = new InMemoryDb()) {
@@ -110,15 +113,15 @@ async function scenarioS1() {
     oldestCreatedAt: T0 - DAY_MS, version: 1, updatedAt: T0,
   } as WeaverStockDoc);
   await db.insert<ProductDoc>(COLLECTIONS.PRODUCTS, {
-    _id: "prod_hot_ready", skuCode: "SKU-HOT-01", saleType: "ready_stock", title: "现货爆款天真挂件",
+    _id: asProductId("prod_hot_ready"), skuCode: "SKU-HOT-01", saleType: "ready_stock", title: "现货爆款天真挂件",
     priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "48小时发", isOnSale: true, sortOrder: 1, coverFileIds: [], detailFileIds: [], updatedAt: T0,
-  } as ProductDoc);
+  });
 
   const buyerCalls = [];
   for (let b = 1; b <= 40; b++) {
     const oid = `oid_buyer_${b}`, phone = `139${String(20000000 + b)}`, addrId = `addr_buyer_${b}`;
     const { user } = await loginOrMergeUser(db, { app: "mp-buyer", openid: oid, phone, nowUtcMs: T0 });
-    await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: addrId, ownerUserId: user._id, type: "buyer_recv", contactName: `陈买家${b}`, contactPhone: phone, province: "上海市", city: "上海市", district: "徐汇区", detail: `测试路${b}号`, isDefault: true, updatedAt: T0 } as AddressDoc);
+    await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: asAddressId(addrId), ownerUserId: user._id, type: "buyer_recv", contactName: `陈买家${b}`, contactPhone: phone, province: "上海市", city: "上海市", district: "徐汇区", detail: `测试路${b}号`, isDefault: true, createdAt: T0, updatedAt: T0 });
     buyerCalls.push(callMp("mp-buyer", oid, "buyer.createOrder", { productId: "prod_hot_ready", receiverAddrId: addrId, qty: 1 }));
   }
   const buyRes = await Promise.all(buyerCalls);
@@ -160,7 +163,7 @@ async function scenarioS2() {
   assert.equal(overdraftWins, 0);
 
   await accrueSettledPackage(db, { packageId: "pkg_s2_c", weaverId: wid, craftFeeFen: asFen(2200), yarnPoolAccrualFen: asFen(2000), weaverShipShareFen: asFen(300), nowUtcMs: T0 - 2 * DAY_MS });
-  await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: "addr_s2_w", ownerUserId: wid, type: "weaver_send", contactName: "林织201", contactPhone: "13810000201", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚1号", isDefault: true, updatedAt: T0 } as AddressDoc);
+  await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: asAddressId("addr_s2_w"), ownerUserId: wid, type: "weaver_send", contactName: "林织201", contactPhone: "13810000201", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚1号", isDefault: true, createdAt: T0, updatedAt: T0 });
   const claimWins = (await Promise.all(Array.from({ length: 10 }, () => callMp("mp-weaver", "oid_w_s2", "weaver.submitYarnClaim", { items: [{ yarnCode: "YARN-W1", qty: 3 }], sendAddrId: "addr_s2_w" })))).filter((r) => r.ok).length;
   const acc = (await db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { userId: wid }))[0];
   assert(claimWins >= 1 && claimWins <= 2 && (acc?.yarnPoolBalanceFen ?? -1) >= 0);
@@ -185,7 +188,7 @@ async function scenarioS3() {
   await seedCatalog();
   await db.insert(COLLECTIONS.USERS, makeWeaverDoc("usr_w_s3", 301));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s3_oo", { assignedWeaverId: "usr_w_s3", channel: "mp_wechat", poolTarget: "mp", status: "ready_to_ship" }));
-  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s3_oo", packageId: "pkg_s3_oo", fulfillMode: "kuaidi100_pickup", kd100TaskId: "kd_task_s3", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
+  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_pkg_s3_oo"), packageId: "pkg_s3_oo", fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_task_s3", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 });
 
   const sendKd = (paramObj: Record<string, unknown>, signOverride?: string) => {
     const paramRaw = JSON.stringify(paramObj);
@@ -234,8 +237,11 @@ async function scenarioS4() {
 
   assert.equal((await callMp("mp-weaver", "oid_w_s4", "weaver.submitFinishedWork", { packageId: "pkg_s4_active", photoSlots: { frontOnScaleCard: "f1.jpg", sidePlumpness: "s1.jpg" }, imageHashes: ["h_a", "h_b"], bagStickerCode: "BAG-S4-001" })).ok, false);
   assert.equal((await callMp("mp-weaver", "oid_w_s4", "weaver.requestExit", { reason: "家里有事" })).ok, false);
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s4_active");
-  await db.put(COLLECTIONS.ORDER_PACKAGES, { ...pkg!, status: "settled", updatedAt: T0 + 1000 });
+  let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s4_active");
+  assert(pkg);
+  for (const nextStatus of ["ready_to_ship", "shipped", "signed", "settled_ready", "settled"] as const) {
+    pkg = await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, nextStatus, undefined, T0 + 1000);
+  }
   assert.equal((await callMp("mp-weaver", "oid_w_s4", "weaver.requestExit", { reason: "正常退场" }, T0 + 2000)).ok, true);
   assert.equal((await reconcileAllWeaverAccounts(db, [wid], { incremental: false, nowUtcMs: T0 + 3000 })).ok, true);
   return { skipGuardBlocked: true, exitBlockedWhileBusy: true, cleanExitLedgerZeroMismatch: true };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, HOUR_MS,
+  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, HOUR_MS, asAddressId,
   type AddressDoc, type ExternalOrderIndexDoc, type OrderPackageDoc,
 } from "@wxtz/shared";
 import { commitDouyinImport, getDoudianCopilotStateSnapshot } from "../services/douyinCsv.ts";
@@ -43,7 +43,7 @@ test("Wave 7 [M4-06 & M5-07 cloud]: autoReshipTasks includes expectedSenderAddre
   const h = createHarness();
   await seedCatalog(h.db, { now: T0 });
   const addr: AddressDoc = {
-    _id: "addr_w7_send", ownerUserId: "usr_w7_reship", type: "weaver_send",
+    _id: asAddressId("addr_w7_send"), ownerUserId: "usr_w7_reship", type: "weaver_send",
     contactName: "林姨", contactPhone: "13800137701", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路7号",
     isDefault: true, createdAt: T0, updatedAt: T0,
   };

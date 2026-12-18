@@ -6,6 +6,8 @@ import {
   HOUR_MS,
   MINUTE_MS,
   asNonNegativeFen,
+  asPackageId,
+  asTicketId,
   formatCstCompactYmd,
   type NotificationDoc,
   type OrderPackageDoc,
@@ -128,7 +130,7 @@ test("L3-03: ongoing workstation outage and open critical ticket re-alert every 
     updatedAt: t0,
   });
   await db.insert<TicketDoc & { alertSeverity?: string }>(COLLECTIONS.TICKETS, {
-    _id: "tkt_a3_realert_1",
+    _id: asTicketId("tkt_a3_realert_1"),
     userId: "usr_admin",
     role: "weaver",
     type: "order_issue",
@@ -209,7 +211,7 @@ test("L3-04: failing cloud webhook records DLQ and surfaces out.errors, and WXTZ
     updatedAt: t0,
   });
   await db.insert<TicketDoc & { alertSeverity?: string }>(COLLECTIONS.TICKETS, {
-    _id: "tkt_a3_l3_04",
+    _id: asTicketId("tkt_a3_l3_04"),
     userId: "usr_admin",
     role: "weaver",
     type: "order_issue",
@@ -270,7 +272,7 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
   await saveCloudAlertWebhookConfig(db, { url: "https://open.feishu.cn/open-apis/bot/v2/hook/a3-l3-06", enabled: true }, now);
 
   const pkg: OrderPackageDoc = {
-    _id: "pkg_settle_fail_a3",
+    _id: asPackageId("pkg_settle_fail_a3"),
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",

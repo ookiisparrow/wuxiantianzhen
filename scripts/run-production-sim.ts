@@ -502,7 +502,7 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
 
   function auditInvariants(dayLabel: string, nowMs: number) {
     const db = readDb(), pkgs = db.orderPackages ?? [], accounts = db.weaverAccounts ?? [], entries = db.ledgerEntries ?? [];
-    const userMap = new Map((db.users ?? []).map((u) => [u._id, u])), shipByPkg = new Map((db.shipments ?? []).map((s) => [s.packageId, s]));
+    const userMap = new Map<string, UserDoc>((db.users ?? []).map((u) => [u._id, u])), shipByPkg = new Map((db.shipments ?? []).map((s) => [s.packageId, s]));
     const isolationViolations = pkgs.filter((p) => {
       if (p.channel !== "douyin_online" || !p.assignedWeaverId || ["cancelled_full", "settled"].includes(p.status)) return false;
       const u = userMap.get(p.assignedWeaverId);

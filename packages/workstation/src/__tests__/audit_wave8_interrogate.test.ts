@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asShipmentId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -2157,9 +2157,10 @@ test("[D-1] openApiDriver and parseDoudianOrderSearchListJson emit empty maskedP
     refundRows: [],
     confirmZeroRefundsToday: true,
   });
-  const pkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    externalOrderIds: { $in: ["6992000000000000001", "6992000000000000002"] },
-  });
+  const pkgs = await db.find<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    (p) => p.externalOrderIds.includes("6992000000000000001") || p.externalOrderIds.includes("6992000000000000002"),
+  );
   assert.equal(commit.createdPackages, 2);
   assert.equal(pkgs.length, 2);
 });
@@ -2212,7 +2213,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
     const now = 1_764_200_000_000;
     const { db, cloud } = await makeSeededCloud(now);
     await db.insert(COLLECTIONS.SHIPMENTS, {
-      _id: "ship_d3_1",
+      _id: asShipmentId("ship_d3_1"),
       packageId: "pkg_d3_1",
       fulfillMode: "douyin_online",
       trackingNo: "YT7700112233",

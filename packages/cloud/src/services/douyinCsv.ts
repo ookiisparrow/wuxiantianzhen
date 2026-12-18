@@ -17,7 +17,7 @@ import {
   addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
   cancelPendingDispatchOfferTx, casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
   hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersRefundedTx,
-  mustCasPatchDoc, pushToMapList,
+  mustCasPatchDoc, pushToMapList, type CasPatchInput,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
@@ -198,7 +198,7 @@ export async function previewDouyinImport(
   db: DbAdapter, params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
 ): Promise<DouyinImportPreview> { return (await validateAndPreloadDouyinImport(db, params)).preview; }
 const mustTransitionOrPatchAftersaleTx = (
-  tx: DbReadWrite, pkg: OrderPackageDoc, patch: Partial<Omit<OrderPackageDoc, "_id" | "version" | "updatedAt">>, now: number,
+  tx: DbReadWrite, pkg: OrderPackageDoc, patch: CasPatchInput<typeof COLLECTIONS.ORDER_PACKAGES>, now: number,
 ): Promise<OrderPackageDoc> =>
   mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, `包裹售后状态并发冲突 (${pkg._id})`);
 
@@ -607,8 +607,7 @@ export async function commitDouyinImport(
           await releaseReservationsByDocIdsTx(tx, [pkg.reservedStockDocId], (r) => r.orderId === ord._id, now);
         }
         const splitPendingQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && detachedItems.some(isRestockableItem);
-        const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", now });
-        if (splitPendingQc) await tx.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...splitPkg, pendingStockQcAt: now });
+        const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", ...(splitPendingQc ? { pendingStockQcAt: now } : {}), now });
         await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
         await markPackageOrdersRefundedTx(tx, [ord._id], now);
         if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);

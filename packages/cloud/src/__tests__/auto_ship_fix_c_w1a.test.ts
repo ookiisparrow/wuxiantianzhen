@@ -33,7 +33,7 @@ import {
   shipmentId,
   weaverStockId,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkStyle, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkStyle, mkWeaver, patchDoc, putMany, seedCatalog, T0 } from "./_helpers.ts";
 
 test("W1A-1 (S1-1 / S6-1): commitDouyinImport same-batch new order + refund (by child or parent ID) atomically cancels or freezes", async () => {
   const db = new InMemoryDb();
@@ -438,7 +438,7 @@ test("W1A-9 (S7-1): deduplicateDouyinLogisticsRows preserves parentExternalOrder
   });
   const [pkg] = await h.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online" });
   assert.ok(pkg);
-  await h.db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg, assignedWeaverId: "usr_w1", status: "ready_to_ship", version: pkg.version + 1, updatedAt: T0 });
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg._id, { assignedWeaverId: "usr_w1", status: "ready_to_ship", version: pkg.version + 1, updatedAt: T0 });
 
   const anomRes = await h.admin<{ ticketsCreated: number; logisticsSynced: number }>("admin.reportDoudianAnomalies", {
     items: [{

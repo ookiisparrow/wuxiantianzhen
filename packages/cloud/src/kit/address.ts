@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, type AddressDoc, type UserDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, type AcceptEntityId, type AddressDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import { newAddressId } from "./ids.ts";
 import { requireString } from "./parse.ts";
@@ -25,7 +25,7 @@ export function indexDefaultAddressesByOwner(addrs: readonly AddressDoc[]): Map<
 export const formatSmartAddress = (a?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail"> | null): string =>
   a ? `${a.contactName} ${a.contactPhone} ${a.province}${a.city}${a.district}${a.detail}`.trim() : "";
 export async function resolveDefaultWeaverSendAddress(
-  db: DbAdapter, user: Pick<UserDoc, "_id" | "defaultSendAddrId">, preloadedAddrs?: readonly AddressDoc[],
+  db: DbAdapter, user: { _id: AcceptEntityId<"UserId">; defaultSendAddrId?: string }, preloadedAddrs?: readonly AddressDoc[],
 ): Promise<AddressDoc | null> {
   if (preloadedAddrs) {
     const owned = preloadedAddrs.filter((a) => a.ownerUserId === user._id && a.type === "weaver_send");

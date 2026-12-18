@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asFen, asNonNegativeFen, asPositiveFen, subFen, LEDGER_ACCOUNT_CODES,
-  type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
+  COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asFen, asLedgerEntryId, asNonNegativeFen, asPositiveFen, subFen, LEDGER_ACCOUNT_CODES,
+  type AcceptEntityId, type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
 } from "@wxtz/shared";
-import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbReadWrite } from "./db.ts";
+import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbDocInput, type DbReadWrite } from "./db.ts";
 import { ledgerKeyAccrue, ledgerKeyAccrueYarn, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyShipFee, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
 
 const VALID_LEDGER_ACCOUNT_CODES: ReadonlySet<string> = new Set(Object.values(LEDGER_ACCOUNT_CODES));
@@ -11,7 +11,7 @@ type DepositCashAccount = typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof 
 interface LiabilityDelta { yarn: number; payable: number; deposit: number }
 export interface PostLedgerEntryOptions { skipAccountDelta?: boolean; allowNegativeYarnFloorFen?: number }
 export interface PostLedgerPairParams {
-  _id: string; eventType: LedgerEntryDoc["eventType"]; bizId: string; legalEntityId?: string; payeeId?: string;
+  _id: AcceptEntityId<"LedgerEntryId">; eventType: LedgerEntryDoc["eventType"]; bizId: string; legalEntityId?: string; payeeId?: string;
   settlementBatchId?: string; debitAccount: LedgerLine["accountCode"]; debitSubAccountId?: string;
   creditAccount: LedgerLine["accountCode"]; creditSubAccountId?: string; amountFen: Fen; memo: string;
   createdAt?: number; options?: boolean | PostLedgerEntryOptions;
@@ -112,15 +112,19 @@ async function applyWeaverAccountDeltas(tx: DbReadWrite, sortedDeltas: ReadonlyA
     }
   }
 }
-export async function postLedgerEntry(db: DbReadWrite, entry: LedgerEntryDoc, optionsOrSkip: boolean | PostLedgerEntryOptions = false): Promise<{ posted: boolean; alreadyExists: boolean }> {
+export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerEntryDoc>, optionsOrSkip: boolean | PostLedgerEntryOptions = false): Promise<{ posted: boolean; alreadyExists: boolean }> {
   assertBalancedLines(entry.lines);
   const skipAccountDelta = typeof optionsOrSkip === "boolean" ? optionsOrSkip : Boolean(optionsOrSkip.skipAccountDelta);
   const yarnFloorFen = typeof optionsOrSkip === "object" && optionsOrSkip.allowNegativeYarnFloorFen !== undefined ? optionsOrSkip.allowNegativeYarnFloorFen : 0;
   if (!Number.isSafeInteger(yarnFloorFen) || yarnFloorFen > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `allowNegativeYarnFloorFen must be a non-positive safe integer, got: ${yarnFloorFen}`);
   const subs = [...new Set(entry.lines.map((l) => l.subAccountId).filter((s): s is string => Boolean(s)))];
-  const entryToInsert: LedgerEntryDoc = (!entry.payeeId && subs.length === 1) || (subs.length > 0 && !entry.subAccountIds)
-    ? { ...entry, ...(!entry.payeeId && subs.length === 1 ? { payeeId: subs[0] } : {}), ...(subs.length > 0 && !entry.subAccountIds ? { subAccountIds: subs } : {}) }
-    : entry;
+  const brandedId = asLedgerEntryId(entry._id);
+  const entryToInsert: LedgerEntryDoc = {
+    ...entry,
+    _id: brandedId,
+    ...(!entry.payeeId && subs.length === 1 ? { payeeId: subs[0] } : {}),
+    ...(subs.length > 0 && !entry.subAccountIds ? { subAccountIds: subs } : {}),
+  };
   const sortedDeltas = skipAccountDelta ? [] : collectSortedAccountDeltas(entryToInsert.lines);
   if (!db.isTransaction) for (const [userId] of sortedDeltas) await ensureWeaverAccount(db, userId, entryToInsert.createdAt);
   const execTx = () => db.transaction(async (tx) => {
@@ -198,14 +202,14 @@ export async function syncShipFeeLedgerTx(
   let nextSeq = useBaseKey ? 1 : curSeq + 1;
   let entryId = baseKey;
   if (!useBaseKey) {
-    const simpleAdjId = `ship_fee_adj:${p.packageId}:${target}`;
+    const simpleAdjId = asLedgerEntryId(`ship_fee_adj:${p.packageId}:${target}`);
     if (!(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, simpleAdjId))) {
       entryId = simpleAdjId;
     } else {
-      entryId = `ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`;
+      entryId = asLedgerEntryId(`ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`);
       while (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) {
         nextSeq++;
-        entryId = `ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`;
+        entryId = asLedgerEntryId(`ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`);
       }
     }
   }
@@ -319,7 +323,7 @@ export async function debitYarnPoolAtomic(db: DbReadWrite, params: {
     ...(poolDebit !== supplierCost ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, poolDebit < supplierCost ? subFen(supplierCost, poolDebit) : ZERO_FEN, poolDebit > supplierCost ? subFen(poolDebit, supplierCost) : ZERO_FEN)] : []),
   ];
   return postLedgerEntry(db, {
-    _id: params.attemptNo && params.attemptNo > 1 ? `${baseKey}:v${params.attemptNo}` : baseKey,
+    _id: params.attemptNo && params.attemptNo > 1 ? asLedgerEntryId(`${baseKey}:v${params.attemptNo}`) : baseKey,
     eventType: "yarn_out", bizId: params.claimId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}),
     payeeId: params.weaverId, lines, memo: `线材申领 ${params.claimId} 扣减个人线材池并按实价记应付供应商`, createdAt: params.nowUtcMs ?? Date.now(),
   });

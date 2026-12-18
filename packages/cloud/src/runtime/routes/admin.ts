@@ -442,7 +442,7 @@ export const routes = {
     });
     const shipByPkg = new Map<string, ShipmentDoc>();
     for (const s of relatedShipments) if (s.packageId && !shipByPkg.has(s.packageId)) shipByPkg.set(s.packageId, s);
-    const kitUserById = new Map(starterKitUsers.map((u) => [u._id, u])), kitAddrByUser = indexDefaultAddressesByOwner(starterKitAddrs);
+    const kitUserById = new Map<string, UserDoc>(starterKitUsers.map((u) => [u._id, u])), kitAddrByUser = indexDefaultAddressesByOwner(starterKitAddrs);
     return {
       envStage: ctx.envStage ?? resolveEnvStageFromEnv(process.env),
       ...(ctx.envId ? { envId: ctx.envId } : {}),
