@@ -1,10 +1,10 @@
 {
   "schemaVersion": 3,
   "defaultMaxFileLines": 1200,
-  "maxProseCommentLines": 117,
+  "maxProseCommentLines": 109,
   "swallowedErrors": {
     "shared": 3,
-    "cloud": 16,
+    "cloud": 13,
     "workstation": 148,
     "admin": 9,
     "mp-weaver": 4,

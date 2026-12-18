@@ -24,7 +24,7 @@ export interface DouyinImportPreview {
 export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
 export interface DoudianDispatchGroup {
   weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string;
-  doudianAddrSyncState: UserDoc["doudianAddrSyncState"] | "pending_sync";
+  doudianAddrSyncState: NonNullable<UserDoc["doudianAddrSyncState"]>;
   expectedSenderAddress?: ExpectedSenderAddress;
   blockedReason?: "dirty_addr_changed" | "not_synced"; blockedCarriers?: string[];
   preferJdUrgentRelay?: boolean; earliestDeadlineAt?: number;

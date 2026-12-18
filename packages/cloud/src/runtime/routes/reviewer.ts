@@ -1,22 +1,27 @@
-import { HOUR_MS, type ReviewVerdict } from "@wxtz/shared";
+import { HOUR_MS } from "@wxtz/shared";
 import { sanitizeReviewerForClient } from "../../kit/crypto.ts";
 import { optionalBoundedInt, optionalStringArray, requireBoundedInt, requireEnum, requireString } from "../../kit/parse.ts";
 import * as fulfillment from "../../services/fulfillment.ts";
 import { signReviewerJwt } from "../adminJwt.ts";
-import { assertLoginNotRateLimited, assertReviewerChannel, clearLoginFailures, recordLoginFailure, requireReviewerSession, type VerifiedReviewerSession } from "./guards.ts";
+import { assertLoginNotRateLimited, assertReviewerChannel, clearLoginFailures, recordLoginFailure, requireReviewerSession } from "./guards.ts";
+import type { VerifiedReviewerSession } from "./guards.ts";
 import { resolveReviewPhotos } from "./helpers.ts";
-import type { RouteContext, RouteHandler, RouteMap } from "./types.ts";
+import { defineRoutes } from "./types.ts";
+import type { RouteContext } from "./types.ts";
 
-const withReviewer = (fn: (rc: RouteContext, p: Record<string, unknown>, s: VerifiedReviewerSession) => Promise<unknown>): RouteHandler =>
-  async (rc, p) => fn(rc, p, await requireReviewerSession(rc.ctx, p, rc.now));
-export const routes = {
+type RC = RouteContext;
+type P = Record<string, unknown>;
+type VS = VerifiedReviewerSession;
+const withReviewer = <R>(fn: (rc: RC, p: P, s: VS) => Promise<R>) =>
+  async (rc: RC, p: P) => fn(rc, p, await requireReviewerSession(rc.ctx, p, rc.now));
+export const routes = defineRoutes({
   "reviewer.login": async ({ ctx, now }, payload) => {
     assertReviewerChannel(ctx);
     const username = requireString(payload.username, "username", 64), password = requireString(payload.password, "password", 128);
     assertLoginNotRateLimited(ctx, "reviewer", username, now);
     let acc;
     try { acc = await fulfillment.authenticateReviewerAccount(ctx.db, { username, password }); }
-    catch (err: unknown) { recordLoginFailure(ctx, "reviewer", username, now); throw err; }
+    catch (err) { recordLoginFailure(ctx, "reviewer", username, now); throw err; }
     clearLoginFailures("reviewer", username);
     const expiresAt = now + 7 * 24 * HOUR_MS;
     return {
@@ -33,11 +38,11 @@ export const routes = {
   ),
   "reviewer.decide": withReviewer(({ ctx, now }, p, s) => fulfillment.submitReviewerDecision(ctx.db, {
     reviewId: requireString(p.reviewId, "reviewId", 80), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv,
-    verdict: requireEnum(p.verdict, "verdict", ["exquisite", "pass", "reject"] as const) as ReviewVerdict,
+    verdict: requireEnum(p.verdict, "verdict", ["exquisite", "pass", "reject"] as const),
     partTags: p.partTags !== undefined ? optionalStringArray(p.partTags, "partTags", 10, 64) : undefined,
     dwellMs: requireBoundedInt(p.dwellMs, "dwellMs", 0, 86_400_000), notifyPort: ctx.ports.notify, nowUtcMs: now,
   })),
   "reviewer.listHistory": withReviewer(({ ctx, now }, p, s) => fulfillment.listReviewerHistory(ctx.db, {
     reviewerId: s.reviewerId, tokenVersion: s.claims.tv, limit: optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50, nowUtcMs: now,
   })),
-} satisfies RouteMap;
+});

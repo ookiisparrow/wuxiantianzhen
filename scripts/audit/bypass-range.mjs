@@ -829,8 +829,8 @@ function buildCases(waveFilter) {
             {
               id: "rename_dispatch_queue_field",
               relPath: "packages/cloud/src/runtime/routes/admin.ts",
-              search: "return { groups, addressTodos: await buildDoudianAddressTodosDetailed(ctx.db, liveWeavers, shopId) };",
-              replace: "return { __brokenGroupsField: groups, addressTodos: await buildDoudianAddressTodosDetailed(ctx.db, liveWeavers, shopId) };",
+              search: "return { groups, addressTodos };",
+              replace: "return { __brokenGroupsField: groups, addressTodos };",
             },
             {
               id: "rename_dead_letters_field",

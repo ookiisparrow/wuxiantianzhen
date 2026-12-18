@@ -1668,6 +1668,136 @@ const noEmptyCatchRule = {
   },
 };
 
+const ROUTE_FILE_RE = /(?:^|\/)packages\/cloud\/src\/runtime\/routes\/.+\.ts$/;
+const FORBIDDEN_ROUTE_DB_METHODS = new Set([
+  "get",
+  "find",
+  "findWhere",
+  "insert",
+  "put",
+  "remove",
+  "atomicUpdate",
+  "atomicUpdateWhere",
+  "delete",
+]);
+const FORBIDDEN_ROUTE_DB_HELPERS = new Set([
+  "findFirst",
+  "findWhereChunked",
+  "getManyByIds",
+  "casPatchDoc",
+  "mustCasPatchDoc",
+  "transitionDoc",
+  "transitionStatus",
+  "mergeSystemConfig",
+]);
+
+function unwrapTransparentNode(node) {
+  let cur = node;
+  while (cur) {
+    if (
+      cur.type === "ChainExpression" ||
+      cur.type === "ParenthesizedExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSTypeAssertion"
+    ) {
+      cur = cur.expression;
+    } else {
+      return cur;
+    }
+  }
+  return cur;
+}
+
+function isDbReceiver(expr) {
+  const target = unwrapTransparentNode(expr);
+  if (!target) return false;
+  if (target.type === "Identifier") return target.name === "db";
+  if (target.type === "MemberExpression") return getMemberPropertyName(target) === "db";
+  return false;
+}
+
+function isAsConstExpression(node) {
+  const ann = node?.typeAnnotation;
+  if (!ann) return false;
+  if (ann.type === "TSConstKeyword") return true;
+  return (
+    ann.type === "TSTypeReference" &&
+    ann.typeName?.type === "Identifier" &&
+    ann.typeName.name === "const"
+  );
+}
+
+const noRouteDirectDbRule = {
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Forbid direct db operations and low-level DB helper imports inside runtime/routes/*.ts.",
+    },
+    schema: [],
+  },
+  create(context) {
+    const normFilename = normalizeFilename(context.filename);
+    if (!ROUTE_FILE_RE.test(normFilename) || isTestOrReproPath(normFilename)) return {};
+
+    return {
+      ImportDeclaration(node) {
+        for (const spec of node.specifiers ?? []) {
+          const imported = getImportedName(spec);
+          if (imported && FORBIDDEN_ROUTE_DB_HELPERS.has(imported)) {
+            context.report({
+              node: spec,
+              message: `Route handler must not import DB helper "${imported}". Move database queries into services/* or kit/*.`,
+            });
+          }
+        }
+      },
+      CallExpression(node) {
+        const callee = unwrapTransparentNode(node.callee);
+        if (!callee || callee.type !== "MemberExpression") return;
+        const propName = getMemberPropertyName(callee);
+        if (!propName || !FORBIDDEN_ROUTE_DB_METHODS.has(propName)) return;
+        if (!isDbReceiver(callee.object)) return;
+        context.report({
+          node,
+          message: `Route handler must not call direct DB method ".${propName}()". Pass db into a service helper instead.`,
+        });
+      },
+    };
+  },
+};
+
+const noRouteTypeAssertionRule = {
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Forbid non-const type assertions (as T / <T>x) inside runtime/routes/*.ts.",
+    },
+    schema: [],
+  },
+  create(context) {
+    const normFilename = normalizeFilename(context.filename);
+    if (!ROUTE_FILE_RE.test(normFilename) || isTestOrReproPath(normFilename)) return {};
+
+    return {
+      TSAsExpression(node) {
+        if (isAsConstExpression(node)) return;
+        context.report({
+          node,
+          message: "Route handler must not use non-const `as` type assertions. Validate at boundaries or move into services/*.",
+        });
+      },
+      TSTypeAssertion(node) {
+        context.report({
+          node,
+          message: "Route handler must not use angle-bracket type assertions `<T>x`.",
+        });
+      },
+    };
+  },
+};
+
 export default {
   meta: {
     name: "wxtz",
@@ -1680,5 +1810,7 @@ export default {
     "no-raw-innerhtml": noRawInnerHtmlRule,
     "no-jsdoc-any": noJsdocAnyRule,
     "no-empty-catch": noEmptyCatchRule,
+    "no-route-direct-db": noRouteDirectDbRule,
+    "no-route-type-assertion": noRouteTypeAssertionRule,
   },
 };

@@ -54,7 +54,9 @@
     "wxtz/no-unapproved-suppression": "error",
     "wxtz/no-raw-innerhtml": "error",
     "wxtz/no-jsdoc-any": "error",
-    "wxtz/no-empty-catch": "error"
+    "wxtz/no-empty-catch": "error",
+    "wxtz/no-route-direct-db": "error",
+    "wxtz/no-route-type-assertion": "error"
   },
   "overrides": [
     {

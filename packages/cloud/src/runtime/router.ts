@@ -12,14 +12,21 @@ function memoizeChunk(importer: () => Promise<{ routes: RouteMap }>): ChunkLoade
   return () => (cached ??= importer().then((m) => m.routes).catch((err: unknown) => { cached = null; throw err; }));
 }
 type MissingChunkActions<Expected extends string, Actual extends readonly string[]> = Exclude<Expected, Actual[number]>;
+type TypedActionRouteMap<A extends SharedCloudActionName = SharedCloudActionName> = {
+  readonly [K in A]: (rc: RouteContext, payload: Record<string, unknown>) => Promise<CloudActionOutput<K>>;
+};
 function defineActionChunk<
   M extends { readonly routes: RouteMap },
-  const A extends readonly (keyof M["routes"] & string)[],
+  const A extends readonly (keyof M["routes"] & SharedCloudActionName)[],
 >(
   importer: () => Promise<M>,
   actions: A,
-  ..._missing: [MissingChunkActions<keyof M["routes"] & string, A>] extends [never]
-    ? []
+  ..._missing: [
+    MissingChunkActions<keyof M["routes"] & string, A>,
+  ] extends [never]
+    ? M["routes"] extends TypedActionRouteMap<A[number]>
+      ? []
+      : [contractMismatch: M["routes"]]
     : [missingActions: readonly ["MISSING_ACTION_IN_ROUTER_CHUNK_TABLE:", MissingChunkActions<keyof M["routes"] & string, A>]]
 ): readonly [ChunkLoader, A] {
   return [memoizeChunk(importer), actions] as const;

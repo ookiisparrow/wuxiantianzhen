@@ -22,6 +22,8 @@ const ALL_WXTZ_RULES = {
   "wxtz/no-raw-innerhtml": "error",
   "wxtz/no-jsdoc-any": "error",
   "wxtz/no-empty-catch": "error",
+  "wxtz/no-route-direct-db": "error",
+  "wxtz/no-route-type-assertion": "error",
 };
 
 function runOxlintOnFixtures(files, rules = ALL_WXTZ_RULES) {
@@ -709,6 +711,116 @@ test("wxtz/no-empty-catch rejects empty catch blocks in production packages and 
       "scripts/catchScript.mjs": "export function s() { try { return 1; } catch {} }\n",
     },
     { "wxtz/no-empty-catch": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-route-direct-db rejects direct db calls and helper imports in routes while allowing service pass-through and Map/Set methods", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/badRoute.ts": [
+        'import { findFirst, findWhereChunked, getManyByIds, casPatchDoc, mustCasPatchDoc, transitionDoc, transitionStatus, mergeSystemConfig } from "../../kit/db.ts";',
+        "export async function run(rc: { ctx: { db: any } }, db: any) {",
+        '  await db.get("col", "id");',
+        '  await rc.ctx.db.find("col", {});',
+        '  await rc.ctx.db.findWhere("col", {});',
+        '  await rc.ctx.db.insert("col", {});',
+        '  await rc.ctx.db.put("col", {});',
+        '  await rc.ctx.db.remove("col", "id");',
+        '  await rc.ctx.db.atomicUpdate("col", "id", () => true, (x: unknown) => x);',
+        '  await rc.ctx.db.atomicUpdateWhere("col", {}, () => true, (x: unknown) => x);',
+        '  await rc.ctx.db.delete("col", "id");',
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-route-direct-db": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const helper of [
+    "findFirst",
+    "findWhereChunked",
+    "getManyByIds",
+    "casPatchDoc",
+    "mustCasPatchDoc",
+    "transitionDoc",
+    "transitionStatus",
+    "mergeSystemConfig",
+  ]) {
+    assert.ok(
+      bad.output.includes(`"${helper}"`),
+      `Expected no-route-direct-db import diagnostic for ${helper}:\n${bad.output}`,
+    );
+  }
+  for (const line of [3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+    assert.ok(
+      bad.output.includes(`badRoute.ts:${line}:`),
+      `Expected no-route-direct-db call diagnostic on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/goodRoute.ts": [
+        "const svc = (db: unknown) => db;",
+        "export function run(rc: { ctx: { db: unknown } }, map: Map<string, string>, set: Set<string>) {",
+        '  map.get("a");',
+        '  set.delete("b");',
+        '  ["a", "b"].find((x) => x === "a");',
+        "  return svc(rc.ctx.db);",
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/services/someService.ts": [
+        'import { findFirst } from "../kit/db.ts";',
+        'export async function q(db: any) { return findFirst(db, "col", {}); }',
+      ].join("\n"),
+      "packages/cloud/src/runtime/routes/__tests__/route.test.ts": [
+        'import { getManyByIds } from "../../../kit/db.ts";',
+        'export async function t(ctx: any) { await getManyByIds(ctx.db, "col", []); return ctx.db.get("col", "1"); }',
+      ].join("\n"),
+    },
+    { "wxtz/no-route-direct-db": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes while allowing `as const` and non-route files", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/badCast.ts": [
+        "export function run(ctx: { db: unknown }, x: unknown) {",
+        "  const a = x as Record<string, unknown>;",
+        "  const b = x as unknown as { id: string };",
+        "  const c = ctx.db as object;",
+        "  const d = <string>x;",
+        "  return { a, b, c, d };",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-route-type-assertion": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const line of [2, 3, 4, 5]) {
+    assert.ok(
+      bad.output.includes(`badCast.ts:${line}:`),
+      `Expected no-route-type-assertion diagnostic on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/runtime/routes/goodCast.ts": [
+        'export const MODES = ["accept", "reject"] as const;',
+        'export const TAG = "foo" as const;',
+        'export const OBJ = { status: "sent" as const };',
+      ].join("\n"),
+      "packages/cloud/src/services/serviceCast.ts": "export const s = (x: unknown) => x as string;\n",
+      "packages/cloud/src/runtime/routes/__tests__/cast.test.ts": "export const t = (x: unknown) => x as string;\n",
+    },
+    { "wxtz/no-route-type-assertion": "error" },
   );
 
   assert.equal(good.status, 0, good.output);

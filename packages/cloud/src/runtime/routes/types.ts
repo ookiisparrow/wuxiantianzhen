@@ -1,4 +1,4 @@
-import type { EnvStage } from "@wxtz/shared";
+import type { CloudActionOutput, EnvStage, SharedCloudActionName } from "@wxtz/shared";
 import type { DbAdapter } from "../../kit/db.ts";
 import type { MiniProgramApp } from "../../kit/auth.ts";
 import type { ExternalPorts, WxPayWebhookVerifierKey } from "../../ports/index.ts";
@@ -21,3 +21,12 @@ export type ApiResponse<T = unknown> =
 export interface RouteContext { ctx: CloudRequestContext; now: number; bankCryptoSecret?: string; requestId: string; legalEntityId?: string }
 export type RouteHandler = (rc: RouteContext, payload: Record<string, unknown>) => Promise<unknown>;
 export type RouteMap = Readonly<Record<string, RouteHandler>>;
+export function defineRoutes<
+  const T extends {
+    readonly [K in keyof T]: K extends SharedCloudActionName
+      ? (rc: RouteContext, payload: Record<string, unknown>) => Promise<CloudActionOutput<K>>
+      : never;
+  },
+>(routes: T): T {
+  return routes;
+}

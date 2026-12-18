@@ -88,3 +88,21 @@ export function requireRecordArray(value: unknown, field: string, maxLen = 5000)
   const arr = requireArray(value, field, maxLen);
   return arr.map((item, idx) => requirePlainObject(item, `${field}[${idx}]`));
 }
+export function parseYarnQtyItems(value: unknown, field = "items", maxItems = 100): Array<{ yarnCode: string; qty: number }> {
+  const raw = requireArray(value, field, maxItems);
+  return raw.map((item, idx) => {
+    const obj = requirePlainObject(item, `${field}[${idx}]`);
+    const qty = typeof obj.qty === "number" ? obj.qty : Number.NaN;
+    return { yarnCode: typeof obj.yarnCode === "string" ? obj.yarnCode : "", qty };
+  });
+}
+export function compactObject<T extends object>(obj: T): T {
+  for (const [k, v] of Object.entries(obj)) if (v === undefined) Reflect.deleteProperty(obj, k);
+  return obj;
+}
+export function readPlainRecord(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) out[k] = v;
+  return out;
+}

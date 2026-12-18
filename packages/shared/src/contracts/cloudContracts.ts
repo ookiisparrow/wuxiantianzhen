@@ -1,5 +1,12 @@
 import type { EnvStage } from "../envStage.ts";
 import type {
+  DoudianListingDraftSpec,
+  DoudianPublishAction,
+  DoudianShipMode,
+  TaxBrakeStockResult,
+} from "../channelPort.ts";
+import type { PatternValidationWarning } from "../crochetValidator.ts";
+import type {
   DoudianAddressTodoItem,
   DoudianDispatchGroupItem,
   DouyinLogisticsCsvRow,
@@ -8,16 +15,47 @@ import type {
   DouyinShippingBillInputRow,
   OrderFulfillmentCard,
 } from "../doudian/types.ts";
+import type { Fen, YarnBomEntry } from "../money.ts";
 import type {
   AddressDoc,
+  DispatchOfferDoc,
   DoudianAddrSyncState,
+  NotificationDoc,
+  OrderDoc,
+  OrderPackageDoc,
+  PatternDoc,
+  PatternModuleDoc,
+  PatternStep,
+  PaymentDoc,
+  PhotoReviewDoc,
   ProductDoc,
+  RecruitFunnelDoc,
+  RefundDoc,
   RegionCode,
+  ReviewDecisionDoc,
+  ReviewerAccountDoc,
   ReviewVerdict,
+  SettlementBatchDoc,
+  ShipmentDoc,
   ShippingMode,
+  SilentPoolTier,
+  StyleDoc,
+  StyleEnrollmentDoc,
   TicketDoc,
+  UserDoc,
+  VerifyLevel,
   WeaverPool,
+  YarnCatalogDoc,
+  YarnClaimDoc,
 } from "../schemas.ts";
+import type {
+  OrderPackageStatus,
+  PhotoReviewStatus,
+  RecruitFunnelStage,
+  RefundStatus,
+  ShipmentStatus,
+  TicketStatus,
+} from "../status.ts";
 
 export type CloudActionDomain =
   | "auth"
@@ -215,228 +253,380 @@ export interface CloudEmptyPayload {
   [key: string]: never;
 }
 
-export interface CloudUnknownContract {
-  req: Record<string, unknown>;
-  res: unknown;
+export type ClientSafeUserView = Omit<UserDoc, "bankCardEncrypted" | "idCardHash"> & {
+  hasBankCard: boolean; bankCardMasked?: string;
+};
+
+export type WeaverDashboardSafeUserView = Omit<
+  ClientSafeUserView,
+  "buyerOpenid" | "weaverOpenid" | "unionid" | "legacyBuyerOpenids" | "legacyWeaverOpenids" | "legacyUnionids" | "poolTier"
+>;
+
+export type WeaverSafeYarnView = Omit<YarnCatalogDoc, "supplierId" | "supplierSkuCode" | "unitCostFen">;
+export type WeaverSafePackageBaseView = Omit<OrderPackageDoc, "buyerUserId" | "mergeKey">;
+
+export interface WeaverShipmentPreviewView {
+  status: ShipmentStatus; trackingNo?: string; carrierCode?: string; pickupCode?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string; expectedPickupText?: string;
+  dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
+}
+
+export interface WeaverDashboardPackageView extends WeaverSafePackageBaseView {
+  shipmentPreview?: WeaverShipmentPreviewView; offerExpireAt?: number;
+  latestRejectPartTags?: string[]; latestRejectReason?: string;
+}
+
+export interface WeaverSampleWarehouseAddressView {
+  contactName: string; contactPhone: string; province: string; city: string; district: string; detail: string; fullAddress?: string;
+}
+
+export interface WeaverDashboardFunnelView {
+  stage: RecruitFunnelStage; portfolioSubmitted: boolean; portfolioApproved: boolean; portfolioRejected: boolean;
+  portfolioRejectReason?: string; examSampleCode?: string; trialSubmitted: boolean; trialAttempts: number;
+  trialReviewStatus: PhotoReviewStatus | null; trialRejected: boolean; trialRejectReason?: string;
+  sampleShippingMode?: ShippingMode; sampleTrackingNo?: string; samplePickupWindow?: string;
+  samplePickupCode?: string; sampleShippedAt?: number; sampleWarehouse: WeaverSampleWarehouseAddressView | null;
+  cooldownUntil?: number; canReapply: boolean;
+}
+
+export interface WeaverIncomeEntryView {
+  packageId: string; title: string; qty: number; craftFeeFen: Fen; status: OrderPackageStatus;
+  signedAt?: number; settleEligibleAt?: number; updatedAt: number;
+}
+
+export interface WeaverStarterKitView {
+  status: NonNullable<RecruitFunnelDoc["starterKitStatus"]>; trackingNo?: string; carrier?: string; shippedAt?: number; receivedAt?: number;
+}
+
+export interface WeaverDashboardResponse {
+  user: WeaverDashboardSafeUserView; defaultAddress: AddressDoc | null; funnel: WeaverDashboardFunnelView | null;
+  account: { payableBalanceFen: Fen; pendingConfirmFen: Fen; monthEarnedFen: Fen };
+  incomeEntries: WeaverIncomeEntryView[]; starterKit: WeaverStarterKitView | null;
+  yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
+  baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: YarnClaimDoc[];
+}
+
+export type ClientSafeReviewerView = Omit<ReviewerAccountDoc, "passwordHash">;
+
+export interface ReviewerStatsView {
+  todayDone: number; totalDone: number; exquisiteCount: number; passCount: number; rejectCount: number;
+}
+
+export interface ReviewerPendingReviewItemView {
+  _id: string; scene: PhotoReviewDoc["scene"]; skuCode?: string; skuName?: string; customEmbroideryText?: string;
+  photoSlots?: PhotoReviewDoc["photoSlots"]; photoFileIds: string[]; createdAt: number; slaDeadlineAt: number;
+}
+
+export interface BuyerOrderHistoryItemView {
+  order: OrderDoc; packageId?: string; packageStatus?: OrderPackageStatus; dueAt?: number; shippedAt?: number;
+  signedAt?: number; trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentStatus;
+  prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
+  latestRefund?: Pick<RefundDoc, "_id" | "status" | "trigger" | "amountFen" | "createdAt" | "completedAt">;
+}
+
+export interface DeadLetterItemView {
+  id: string; service: string; operation: string; targetId?: string; errorMessage: string; retryCount: number;
+  status: "open" | "resolved"; payload?: Record<string, unknown>; createdAt: number; updatedAt: number;
+  resolvedBy?: string; resolvedAt?: number; resolutionNote?: string;
+}
+
+export type HealthCheckSeverityView = "green" | "yellow" | "red";
+export interface HealthCheckItemView { status: HealthCheckSeverityView; summary: string; metrics: Record<string, unknown> }
+
+export interface AdminHealthCheckResponse {
+  healthy: boolean; status: HealthCheckSeverityView; checkedAt: number;
+  checks: {
+    ledgerReconcile: HealthCheckItemView; cloudCrons: HealthCheckItemView; deadLetters: HealthCheckItemView;
+    manualBacklog: HealthCheckItemView; analyticsFreshness: HealthCheckItemView; doudianSlots: HealthCheckItemView;
+    taxHeadroom: HealthCheckItemView; workstationHeartbeat: HealthCheckItemView;
+  };
+  envStage: EnvStage; envId?: string;
+}
+
+export interface BagStickerBatchResultView {
+  batchId: string; weaverId: string; weaverNo: string; createdCount: number; skippedCount: number; codes: string[]; csvContent: string;
+}
+
+export interface DispatchPoolTickResultView {
+  promotedConfirming: number; dispatchedCount: number; movedToManualHold: number;
+  outsideDispatchWindow?: boolean; lockContended?: boolean;
+}
+
+export interface DouyinCommitResultView {
+  createdPackages: number; mergedOrders: number; cancelledPreMake: number; cancelledInMake: number;
+  earlyRefundChoiceQueued: number; heldForRiskReview: number; pendingReviewHeld: number; autoUnfrozenCount: number;
+  cancelPickupPendingPackageIds: string[]; inTransitInterceptPackageIds: string[]; signedReturnPendingPackageIds: string[];
+  pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
+  skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
+}
+
+export interface AdminWeaverListItemView {
+  userId: string; weaverNo: string; name: string; region: string; pool: WeaverPool; shippingMode: ShippingMode;
+  doudianShopId: string; doudianAddrSyncState: DoudianAddrSyncState; doudianAddressAlias: string;
+  creditScore: number; acceptingOrders: boolean; inHandCount: number; completedCount: number;
+  certifiedStyles: string[]; smartAddr: string;
+}
+
+export type UpsertWeaverProfileContractInput = {
+  userId?: string; phone: string; realName: string; nickname?: string; weaverNo: string;
+  regionCode?: RegionCode; pool?: WeaverPool; doudianShopId?: string; doudianAddrSyncState?: DoudianAddrSyncState;
+  shippingMode?: ShippingMode; acceptingOrders?: boolean; dailyCapacityMin?: number; creditScore?: number;
+  bankName?: string; bankCardNo?: string; tags?: string[];
+  sendAddress: { contactName?: string; contactPhone?: string; province: string; city: string; district?: string; detail: string };
+  stockBySku?: Record<string, number>;
+};
+
+export type UpsertYarnContractInput = {
+  _id: string; name: string; brand?: string; itemType: "yarn" | "accessory_kit" | "material_pack";
+  isBase12?: boolean; isMaterialPack?: boolean; packItems?: Array<{ yarnCode: string; qty: number }>;
+  unitWeightG: number; unitCostFen: number; supplierId?: string; supplierSkuCode: string;
+  status?: "active" | "out_of_stock" | "archived";
+};
+
+export type UpsertPatternModuleContractInput = {
+  _id: string; name: string; category: "body" | "head" | "outfit" | "accessory" | "joint";
+  standardMin: number; yarnBom: YarnBomEntry[]; extraAccessoryCostFen?: number; steps: PatternStep[];
+  authorUserId?: string; status?: "draft" | "approved" | "archived";
+};
+
+export type UpsertPatternContractInput = {
+  _id?: string; skuCode: string; version?: number; sourceModuleIds?: string[];
+  parts?: Array<{ partName: string; moduleId?: string; steps: PatternStep[] }>;
+  colorSlotOverridesByModule?: Record<string, Record<string, string>>;
+  authorUserId?: string; copyrightDocId?: string; status?: "draft" | "approved";
+};
+
+export type UpsertStyleContractInput = {
+  _id?: string; skuCode?: string; name: string; riskClass?: "core" | "trial"; standardMin: number; patternId: string;
+  yarnBom: YarnBomEntry[]; wasteRateBp?: number; extraAccessoryCostFen?: number; yarnPoolAccrualFen: number;
+  craftFeeFen: number; weaverShipShareFen?: number; ownerType?: "platform" | "creator"; creatorUserId?: string;
+  tutorialVideoUrl?: string; qcOwner?: "reviewer_or_admin" | "creator_led"; royaltyFen?: number; creatorQcFeeFen?: number;
+  trafficCommissionBp?: number; requiresEnrollment?: boolean; enrollmentQuota?: number; enrollmentMinOrderCount?: number;
+  licenseDocId?: string; doudianProductId?: string; autoSyncDoudianStock?: boolean; isZeroProfitSku?: boolean;
+  customCraftBonusFen?: number; status?: "draft" | "active" | "archived";
+};
+
+export type UpsertProductContractInput = {
+  _id?: string; skuCode: string; saleType?: "made_to_order" | "ready_stock"; title: string;
+  coverFileIds?: string[]; detailFileIds?: string[]; priceFen: number; buyerShipFeeFen?: number;
+  etaText?: string; sortOrder?: number; isOnSale?: boolean;
+};
+
+export type PublishUnifiedCatalogItemContractInput = {
+  skuCode: string; name?: string; title: string; patternId: string; standardMin?: number; yarnBom?: YarnBomEntry[];
+  wasteRateBp?: number; extraAccessoryCostFen?: number; craftFeeFen: number; yarnPoolAccrualFen: number;
+  weaverShipShareFen?: number; platformOverheadFen?: number; priceFen: number; buyerShipFeeFen?: number;
+  saleType?: "made_to_order" | "ready_stock"; shipMode?: DoudianShipMode; enableCustomEmbroiderySku?: boolean;
+  customEmbroideryExtraFen?: number; coverFileIds?: string[]; detailFileIds?: string[]; mainImagePaths?: string[];
+  detailImagePaths?: string[]; etaText?: string; sortOrder?: number; isOnSale?: boolean; productId?: string;
+  templateProductId?: string; leafCategoryId?: string; publishAction?: DoudianPublishAction;
+  riskClass?: "core" | "trial"; requiresEnrollment?: boolean; doudianProductId?: string;
+  autoSyncDoudianStock?: boolean; isZeroProfitSku?: boolean; customCraftBonusFen?: number;
+  isCreatorCollab?: boolean; creatorName?: string; royaltyFen?: number; trafficCommissionBp?: number;
+  horizonDays?: number; doudianShopId?: string;
+};
+
+export interface PublishUnifiedCatalogItemContractResult {
+  style: StyleDoc; customStyle?: StyleDoc; product: ProductDoc; patternId: string;
+  doudianDraftSpec: DoudianListingDraftSpec; warnings: string[];
+  initialSafeStock: number; baseSafeStock: number; readyStock: number; craftCapacity: number;
+  currentMonthSalesFen: number; taxBrake: TaxBrakeStockResult;
+}
+
+export type WatchdogSubtaskOutcome<T> = T | { error: string };
+
+export interface WatchdogWorkstationHeartbeatOutcome {
+  checked: boolean; stale: boolean; neverSeen?: boolean; criticalHalt?: boolean; riskPaused?: boolean;
+  pausedMin?: number; ageMin?: number; alerted: boolean; deduped?: boolean; smsSent?: boolean; webhookSent?: boolean;
+}
+
+export interface FiveMinuteWatchdogResponse {
+  offers?: WatchdogSubtaskOutcome<{ timedOutOffers: number; promptedStalls: number; reclaimedStalls: number; awaitingSealAlerts: number }>;
+  stock?: WatchdogSubtaskOutcome<{ releasedUnits: number; touchedDocs: number }>;
+  sla?: WatchdogSubtaskOutcome<{ autoApproved: number; escalatedToAdmin: number; autoClosedCancelled?: number }>;
+  unpaidOrders?: WatchdogSubtaskOutcome<{ closedOrders: number; releasedStockUnits: number; healedPaidOrders: number; healFailedOrders?: number; queryFailedOrders?: number; healErrors?: string[] }>;
+  smsReminders?: WatchdogSubtaskOutcome<{ smsSentCount: number; failedCount: number; skippedCount: number; logInsertFailedCount: number }>;
+  pickupRetries?: WatchdogSubtaskOutcome<{ retriedCount: number; scheduledCount: number; escalatedToManualHold: number; errors: Array<{ packageId: string; error: string }> }>;
+  overdueMpPickups?: WatchdogSubtaskOutcome<{ checkedCount: number; reshippedCount: number; escalatedCount: number; skippedCount: number }>;
+  selfShipAutoConfirm?: WatchdogSubtaskOutcome<{ checkedCount: number; confirmedCount: number; skippedCount: number }>;
+  wxShippingRetries?: WatchdogSubtaskOutcome<{ checkedCount: number; uploadedCount: number; failedCount: number }>;
+  stuckRefunds?: WatchdogSubtaskOutcome<{ checked: number; completed: number; failed: number; stillProcessing: number; errors: Array<{ refundId: string; error: string }> }>;
+  stateWatch?: WatchdogSubtaskOutcome<{
+    staleAftersaleAlerted: number; staleManualHoldAlerted: number; staleShippedAlerted: number; overduePickupAlerted: number;
+    staleSettlementBatchAlerted: number; staleNeedsAdminQcAlerted: number; staleReadyToShipAlerted: number; staleSettledReadyAlerted: number;
+    staleSignedRefundAlerted: number; totalAlerted: number;
+  }>;
+  workstationHeartbeat?: WatchdogSubtaskOutcome<WatchdogWorkstationHeartbeatOutcome>;
+  scheduledCronCatchup?: WatchdogSubtaskOutcome<{
+    checked: number; caughtUp: string[]; failed?: Record<string, string>; exhausted?: string[]; skippedBackoff?: string[];
+  }>;
+  pendingAlertWebhooks?: WatchdogSubtaskOutcome<{
+    checkedCount: number; retriedCount: number; deliveredCount: number; stillPendingCount: number; expiredCount?: number; backoffSkippedCount?: number;
+  }>;
+  criticalTicketAlerts?: WatchdogSubtaskOutcome<{
+    scanned: number; pushed: number; failed: number; skippedNoWebhook?: boolean; batched?: boolean;
+  }>;
+  dlqWatch?: WatchdogSubtaskOutcome<{ scanned: number; alerted: number; smsEscalated: number }>;
+  errors?: Record<string, string>;
+}
+
+export interface DailyDueAndStockAlertResponse {
+  nearDuePackageIds: string[]; staleStockDocIds: string[]; currentMonthSalesFen: Fen; legalEntityId?: string;
+  taxAlertThresholdFen: Fen; solePropMonthlyCeilingFen: Fen; taxAlertTriggered: boolean;
+  alertNotificationId?: string; taxAlertSmsSent?: boolean;
+  restockWatch: { checkedCount: number; notifiedCount: number; skippedNoCapacityCount: number; failedCount: number; error?: string };
+  alertWebhookSent?: boolean;
+}
+
+export interface WeeklyGovernanceResponse {
+  activeWeaverCount: number; recent4WeekPackages: number; avgWeeklyOrdersPerWeaver: number;
+  recommendOpenRecruitment: boolean; accruedPayableFen: Fen; unaccruedInFlightCraftFen: Fen; projected14dCashOutflowFen: Fen;
 }
 
 export interface CloudContractMap extends Record<SharedCloudActionName, { req: Record<string, unknown>; res: unknown }> {
   "auth.login": {
     req: { phoneCode?: string; phone?: string; nickname?: string };
-    res: { user: Record<string, unknown>; created?: boolean; merged?: boolean };
+    res: { user: ClientSafeUserView; created: boolean; mergedByPhone: boolean };
   };
 
   "weaver.funnelStep1": {
     req: { province: string; city: string; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[] };
-    res: { passedQuizAndRegion?: boolean; reason?: string; [key: string]: unknown };
+    res: { passedQuizAndRegion: boolean; stage: RecruitFunnelStage; silentPool?: SilentPoolTier; reason?: string };
   };
-  "weaver.unlockExamSample": {
-    req: Record<string, unknown>;
-    res: { stage: string; examSampleCode?: string; [key: string]: unknown };
-  };
+  "weaver.unlockExamSample": { req: Record<string, unknown>; res: RecruitFunnelDoc };
   "weaver.submitTrialPhotos": {
     req: { frontPhotoFileId: string; sidePhotoFileId: string };
-    res: Record<string, unknown>;
+    res: { funnel: RecruitFunnelDoc; reviewId: string };
   };
   "weaver.scheduleSampleShipment": {
     req: {
-      mode: ShippingMode;
-      pickupWindow?: string;
-      trackingNo?: string;
-      contactName?: string;
-      contactPhone?: string;
-      province?: string;
-      city?: string;
-      district?: string;
-      detail?: string;
+      mode: ShippingMode; pickupWindow?: string; trackingNo?: string;
+      contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
     };
-    res: { addressId?: string; trackingNo?: string; pickupCode?: string; funnel?: Record<string, unknown>; [key: string]: unknown };
+    res: { funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string; addressId?: string };
   };
-  "weaver.signContract": {
-    req: { contractVersion?: string; dailyCapacityMin?: number };
-    res: Record<string, unknown>;
-  };
-  "weaver.confirmStarterKitReceived": {
-    req: Record<string, unknown>;
-    res: Record<string, unknown>;
-  };
-  "weaver.dashboard": {
-    req: Record<string, unknown>;
-    res: {
-      user: Record<string, unknown>;
-      defaultAddress: AddressDoc | null;
-      funnel: Record<string, unknown> | null;
-      account: { payableBalanceFen: number; pendingConfirmFen: number; monthEarnedFen: number };
-      incomeEntries: Array<{ packageId: string; title: string; qty: number; craftFeeFen: number; status: string; signedAt?: number; settleEligibleAt?: number; updatedAt: number }>;
-      starterKit: Record<string, unknown> | null;
-      yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
-      baseYarns: Array<Record<string, unknown>>;
-      packages: Array<Record<string, unknown>>;
-      yarnClaims: Array<Record<string, unknown>>;
-    };
-  };
+  "weaver.signContract": { req: { contractVersion?: string; dailyCapacityMin?: number }; res: ClientSafeUserView };
+  "weaver.confirmStarterKitReceived": { req: Record<string, unknown>; res: RecruitFunnelDoc };
+  "weaver.dashboard": { req: Record<string, unknown>; res: WeaverDashboardResponse };
   "weaver.saveBankCard": {
     req: { realName: string; bankName: string; bankCardNo: string };
-    res: Record<string, unknown>;
+    res: { weaverId: string; realName: string; bankName: string; bankCardLast4: string; bankCardMasked: string; verifyLevel: VerifyLevel };
   };
-  "weaver.saveAddress": {
-    req: CloudAddressInput & Record<string, unknown>;
-    res: AddressDoc;
-  };
+  "weaver.saveAddress": { req: CloudAddressInput & Record<string, unknown>; res: AddressDoc };
   "weaver.reportTrackingNo": {
     req: { packageId: string; trackingNo: string; carrierCode?: string };
-    res: Record<string, unknown>;
+    res: { shipment: ShipmentDoc; labelVerifiedAt: number };
   };
   "weaver.verifyWaybillByTrackingNo": {
     req: { trackingNo: string; carrierCode?: string };
-    res: { packageId: string; bagQrCode?: string; skuSummary?: string; aftersaleState?: string; [key: string]: unknown };
+    res: { packageId: string; bagQrCode?: string; skuSummary: string; shipment: ShipmentDoc; labelVerifiedAt: number };
   };
   "weaver.reportCourierNoShow": {
     req: { packageId: string; reason?: string };
-    res: { mode?: string; expectedPickupText?: string; [key: string]: unknown };
+    res: { mode: "auto_reship_queued" | "escalated_to_admin"; expectedPickupText: string };
   };
   "weaver.resolveEarlyRefundChoice": {
     req: { packageId: string; choice: "release_new" | "keep_as_stock" };
-    res: { stockRegistered?: boolean; [key: string]: unknown };
+    res: { status: "cancelled_full" | "cancelled_made"; stockRegistered: boolean; pendingQcForStock?: boolean };
   };
   "weaver.respondOffer": {
     req: { packageId: string; decision: "accept" | "reject" };
-    res: { status?: string; [key: string]: unknown };
+    res: { status: OrderPackageStatus; queueSeq?: number };
   };
   "weaver.getHeadPattern": {
     req: { packageId: string; skuCode?: string };
-    res: { pattern?: Record<string, unknown>; patterns: Array<Record<string, unknown>>; watermarkText: string; urlExpiresAt: number; [key: string]: unknown };
+    res: { pattern: PatternDoc; patterns: PatternDoc[]; watermarkText: string; urlExpiresAt: number };
   };
   "weaver.getPatternSignedUrl": {
     req: { packageId: string; skuCode?: string };
-    res: { patterns: Array<Record<string, unknown>>; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number; [key: string]: unknown };
+    res: { pattern: PatternDoc; patterns: PatternDoc[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number };
   };
-  "weaver.releaseOrder": {
-    req: { packageId: string; reason?: string };
-    res: Record<string, unknown>;
-  };
+  "weaver.releaseOrder": { req: { packageId: string; reason?: string }; res: { penaltyApplied: number } };
   "weaver.submitFinishedWork": {
     req: {
-      packageId: string;
-      photoSlots: { frontOnScaleCard: string; sidePlumpness: string };
-      sealedPhotoFileId?: string;
-      imageHashes?: string[];
-      bagStickerCode?: string;
-      pickupWindow?: string;
-      selfDropoffTrackingNo?: string;
-      selfDropoffCarrierCode?: string;
+      packageId: string; photoSlots: { frontOnScaleCard: string; sidePlumpness: string }; sealedPhotoFileId?: string;
+      imageHashes?: string[]; bagStickerCode?: string; pickupWindow?: string;
+      selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
     };
-    res: { nextStatus?: string; status?: string; reviewId?: string; stockRegistered?: boolean; expectedPickupText?: string; [key: string]: unknown };
+    res: { nextStatus: OrderPackageStatus; reviewId?: string; duplicateFlagged?: boolean; expectedPickupText?: string; dispatchEligibleAt?: number };
   };
   "weaver.sealAndSubmit": {
     req: {
-      packageId: string;
-      bagStickerCode: string;
-      sealedPhotoFileId: string;
-      pickupWindow?: string;
-      selfDropoffTrackingNo?: string;
-      selfDropoffCarrierCode?: string;
+      packageId: string; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string;
+      selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
     };
-    res: { nextStatus?: string; status?: string; expectedPickupText?: string; [key: string]: unknown };
+    res: { status: OrderPackageStatus; expectedPickupText?: string; dispatchEligibleAt?: number };
   };
   "weaver.saveYarnDraft": {
     req: { items: Array<{ yarnCode: string; qty: number }> };
-    res: Record<string, unknown>;
+    res: { redeemableSkeins: number; savedYarnDraft: Record<string, number> };
   };
   "weaver.submitYarnClaim": {
     req: { sendAddrId: string; items: Array<{ yarnCode: string; qty: number }> };
-    res: { redeemableSkeins: number; [key: string]: unknown };
+    res: YarnClaimDoc & { redeemableSkeins: number };
   };
-  "weaver.cancelYarnClaim": {
-    req: { claimId: string };
-    res: Record<string, unknown>;
-  };
-  "weaver.confirmYarnReceived": {
-    req: { claimId: string; confirmPhotoFileId?: string };
-    res: Record<string, unknown>;
-  };
+  "weaver.cancelYarnClaim": { req: { claimId: string }; res: YarnClaimDoc };
+  "weaver.confirmYarnReceived": { req: { claimId: string; confirmPhotoFileId?: string }; res: YarnClaimDoc };
   "weaver.setAcceptingOrders": {
     req: { acceptingOrders: boolean; pauseUntil?: number; restDays?: string[] };
-    res: Record<string, unknown>;
+    res: ClientSafeUserView;
   };
-  "weaver.requestExit": {
-    req: Record<string, unknown>;
-    res: Record<string, unknown>;
-  };
-  "weaver.submitTicket": {
-    req: CloudTicketSubmitInput & Record<string, unknown>;
-    res: TicketDoc;
-  };
-  "weaver.myTickets": {
-    req: { limit?: number };
-    res: TicketDoc[];
-  };
+  "weaver.requestExit": { req: Record<string, unknown>; res: { refundedFen: Fen; wxRefundId?: string } };
+  "weaver.submitTicket": { req: CloudTicketSubmitInput & Record<string, unknown>; res: TicketDoc };
+  "weaver.myTickets": { req: { limit?: number }; res: TicketDoc[] };
 
   "reviewer.login": {
     req: { username: string; password: string };
-    res: { token: string; expiresAt: number; reviewer: Record<string, unknown> };
+    res: { token: string; expiresAt: number; reviewer: ClientSafeReviewerView };
   };
   "reviewer.listPending": {
     req: { limit?: number; reviewerToken?: string };
-    res: { pendingReviews: Array<Record<string, unknown>>; stats?: Record<string, unknown>; [key: string]: unknown };
+    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView & { pendingCount: number }; pendingReviews: ReviewerPendingReviewItemView[] };
   };
   "reviewer.getCard": {
     req: { reviewId: string; reviewerToken?: string };
-    res: Record<string, unknown>;
+    res: Omit<PhotoReviewDoc, "weaverId" | "finalDecisionBy" | "exifMeta"> & { skuName?: string };
   };
   "reviewer.decide": {
     req: { reviewId: string; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; reviewerToken?: string };
-    res: Record<string, unknown>;
+    res: { reviewStatus: PhotoReviewStatus; verdict: ReviewVerdict; decisionId: string };
   };
   "reviewer.listHistory": {
     req: { limit?: number; reviewerToken?: string };
-    res: Record<string, unknown>;
+    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView; decisions: ReviewDecisionDoc[] };
   };
 
   "buyer.listCatalog": {
     req: { includeSellability?: boolean };
     res: {
-      products: ProductDoc[];
-      readyStockBySku: Record<string, number>;
+      products: ProductDoc[]; readyStockBySku: Record<string, number>;
       sellabilityByProductId?: Record<string, { sellable: boolean; availableReadyUnits: number; reason?: string }>;
     };
   };
-  "buyer.saveAddress": {
-    req: CloudAddressInput & Record<string, unknown>;
-    res: AddressDoc;
-  };
+  "buyer.saveAddress": { req: CloudAddressInput & Record<string, unknown>; res: AddressDoc };
   "buyer.checkSellability": {
     req: { productId: string; qty?: number };
-    res: { sellable: boolean; availableReadyUnits?: number; reason?: string; [key: string]: unknown };
+    res: { sellable: boolean; availableReadyUnits: number; reason?: "temporarily_sold_out" | "off_sale" };
   };
   "buyer.createOrder": {
     req: { productId: string; receiverAddrId: string; qty?: number; referrerCreatorId?: string; idempotencyKey?: string };
-    res: { order: Record<string, unknown>; payment: Record<string, unknown>; prepay: { prepayId: string; payParams: Record<string, unknown> }; [key: string]: unknown };
+    res: {
+      order: OrderDoc; payment: PaymentDoc; reservedStockWeaverId?: string; reservedStockDocId?: string;
+      timeExpireIso: string; reused: boolean; prepay: { prepayId: string; payParams: Record<string, string> };
+    };
   };
-  "buyer.listOrders": {
-    req: { limit?: number };
-    res: { orders: Array<Record<string, unknown>>; defaultAddress: AddressDoc | null };
-  };
+  "buyer.listOrders": { req: { limit?: number }; res: { orders: BuyerOrderHistoryItemView[]; defaultAddress: AddressDoc | null } };
   "buyer.confirmReceipt": {
     req: { packageId: string; orderId?: string };
-    res: Record<string, unknown>;
+    res: { packageId: string; packageStatus: OrderPackageStatus; shipmentStatus?: ShipmentStatus; signedAt: number; settleEligibleAt: number; fulfilledOrders: number };
   };
   "buyer.requestRefund": {
     req: { orderId: string; reason?: string; trigger?: "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect" | "logistics_loss" };
-    res: Record<string, unknown>;
+    res: RefundDoc;
   };
-  "buyer.subscribeRestock": {
-    req: { productId: string };
-    res: Record<string, unknown>;
-  };
-  "buyer.submitTicket": {
-    req: CloudTicketSubmitInput & Record<string, unknown>;
-    res: TicketDoc;
-  };
-  "buyer.myTickets": {
-    req: { limit?: number };
-    res: TicketDoc[];
-  };
+  "buyer.subscribeRestock": { req: { productId: string }; res: NotificationDoc };
+  "buyer.submitTicket": { req: CloudTicketSubmitInput & Record<string, unknown>; res: TicketDoc };
+  "buyer.myTickets": { req: { limit?: number }; res: TicketDoc[] };
 
   "admin.login": {
     req: { passcode: string; operatorSub?: string; rememberDevice?: boolean; deviceLabel?: string; deviceType?: "win11_helper" | "chrome_ext" };
@@ -460,105 +650,93 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   };
   "admin.overview": {
     req: Record<string, unknown>;
-    res: {
-      envStage?: EnvStage;
-      currentMonthSalesFen?: number;
-      doudianDispatchGroups?: DoudianDispatchGroupItem[];
-      [key: string]: unknown;
-    };
+    res: { envStage?: EnvStage; currentMonthSalesFen?: number; doudianDispatchGroups?: DoudianDispatchGroupItem[]; [key: string]: unknown };
   };
-  "admin.shipStarterKit": CloudUnknownContract;
-  "admin.funnelPassPortfolio": CloudUnknownContract;
-  "admin.funnelApproveContract": CloudUnknownContract;
-  "admin.funnelSampleInspect": CloudUnknownContract;
-  "admin.funnelReleaseWaitCapacity": CloudUnknownContract;
-  "admin.funnelPassTrialPhotos": CloudUnknownContract;
-  "admin.arbitratePhotoReview": CloudUnknownContract;
-  "admin.upsertReviewer": CloudUnknownContract;
-  "admin.listReviewers": CloudUnknownContract;
-  "admin.reassignManualHold": CloudUnknownContract;
-  "admin.releaseManualHold": CloudUnknownContract;
-  "admin.listTickets": CloudUnknownContract;
-  "admin.resolveTicket": CloudUnknownContract;
-  "admin.setConfig": {
-    req: { key: string; value: Record<string, unknown> };
-    res: Record<string, unknown>;
+  "admin.shipStarterKit": { req: { userId: string; trackingNo: string; carrier?: string; costFen?: number }; res: RecruitFunnelDoc };
+  "admin.funnelPassPortfolio": { req: { userId: string; examSampleCode?: string }; res: { approvedCount: number } };
+  "admin.funnelApproveContract": {
+    req: { userId: string; weaverNo?: string; contractVersion?: string; dailyCapacityMin?: number };
+    res: ClientSafeUserView;
   };
-  "admin.getConfig": {
-    req: { key: string };
-    res: Record<string, unknown> | null;
+  "admin.funnelSampleInspect": {
+    req: { userId: string; trackingNo: string; passed: boolean; shippingModeConfirmed?: ShippingMode };
+    res: RecruitFunnelDoc;
   };
+  "admin.funnelReleaseWaitCapacity": { req: { userId: string }; res: RecruitFunnelDoc };
+  "admin.funnelPassTrialPhotos": { req: { userId: string }; res: RecruitFunnelDoc };
+  "admin.arbitratePhotoReview": {
+    req: { reviewId: string; approve: boolean; rejectPartTags?: string[]; rejectReason?: string };
+    res: { reviewStatus: PhotoReviewStatus };
+  };
+  "admin.upsertReviewer": {
+    req: { username: string; displayName: string; password?: string; status?: "active" | "disabled"; boundUserId?: string };
+    res: ClientSafeReviewerView;
+  };
+  "admin.listReviewers": { req: { limit?: number }; res: ClientSafeReviewerView[] };
+  "admin.reassignManualHold": { req: { packageId: string; targetWeaverId?: string }; res: { package: OrderPackageDoc; offer?: DispatchOfferDoc } };
+  "admin.releaseManualHold": { req: { packageId: string; reason?: string }; res: { package: OrderPackageDoc } };
+  "admin.listTickets": { req: { status?: TicketStatus; userId?: string; role?: "buyer" | "weaver"; limit?: number }; res: TicketDoc[] };
+  "admin.resolveTicket": { req: { ticketId: string; reply: string; nextStatus?: "processing" | "resolved" }; res: TicketDoc };
+  "admin.setConfig": { req: { key: string; value: Record<string, unknown> }; res: Record<string, unknown> };
+  "admin.getConfig": { req: { key: string }; res: Record<string, unknown> | null };
   "admin.getSettingsSnapshot": {
     req: Record<string, unknown>;
     res: {
-      doudian?: Record<string, unknown>;
-      dispatch?: Record<string, unknown>;
-      yarn?: Record<string, unknown>;
-      settlementPolicy?: Record<string, unknown>;
-      finance?: Record<string, unknown>;
-      payment?: Record<string, unknown>;
-      authMigration?: Record<string, unknown>;
-      warehouse?: Record<string, unknown>;
-      legal?: Record<string, unknown>;
-      alertWebhook?: { hasUrl?: boolean; enabled?: boolean; [key: string]: unknown };
-      [key: string]: unknown;
+      doudian?: Record<string, unknown>; dispatch?: Record<string, unknown>; yarn?: Record<string, unknown>;
+      settlementPolicy?: Record<string, unknown>; finance?: Record<string, unknown>; payment?: Record<string, unknown>;
+      authMigration?: Record<string, unknown>; warehouse?: Record<string, unknown>; legal?: Record<string, unknown>;
+      alertWebhook?: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" }; [key: string]: unknown;
     };
   };
-  "admin.updateSettings": {
-    req: Record<string, unknown>;
-    res: Record<string, unknown>;
+  "admin.updateSettings": { req: Record<string, unknown>; res: Record<string, unknown> };
+  "admin.generateBagStickers": { req: { weaverId: string; batchId?: string; codes?: string[]; qty?: number }; res: BagStickerBatchResultView };
+  "admin.listWeaverUnusedBagStickers": {
+    req: { weaverId: string; limit?: number };
+    res: { weaverId: string; weaverNo: string; realName: string; unusedCount: number; items: Array<{ code: string; batchId: string }> };
   };
-  "admin.generateBagStickers": CloudUnknownContract;
-  "admin.listWeaverUnusedBagStickers": CloudUnknownContract;
-  "admin.recordBagStickerReplenish": CloudUnknownContract;
-  "admin.confirmPackageSigned": CloudUnknownContract;
-  "admin.upsertWeaverProfile": CloudUnknownContract;
-  "admin.manageWeaverStatus": CloudUnknownContract;
+  "admin.recordBagStickerReplenish": {
+    req: { weaverId: string; mode: "solo" | "yarn"; qty?: number; note?: string; batchId?: string; idempotencyKey?: string };
+    res: {
+      weaverId: string; weaverNo: string; mode: "solo" | "yarn"; qty: number; status: "sent";
+      batchId: string; createdCount: number; remainingCountAfter: number; codes: string[]; csvContent: string; idempotentReplay?: boolean;
+    };
+  };
+  "admin.confirmPackageSigned": {
+    req: { packageId: string; signedAtMs?: number };
+    res: { packageId: string; packageStatus: OrderPackageStatus; shipmentStatus?: ShipmentStatus; signedAt: number; settleEligibleAt: number; fulfilledOrders: number };
+  };
+  "admin.upsertWeaverProfile": { req: UpsertWeaverProfileContractInput; res: { user: ClientSafeUserView; address: AddressDoc; stockCount: number } };
+  "admin.manageWeaverStatus": {
+    req: { userId: string; clearPenaltyPause?: boolean; penaltyPauseUntil?: number; creditScore?: number; acceptingOrders?: boolean };
+    res: ClientSafeUserView;
+  };
   "admin.liveSafeStockPlan": {
     req: { horizonDays?: number; doudianShopId?: string; shareWeights?: Record<string, number> };
-    res: Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number; taxBrake?: Record<string, unknown> }>;
+    res: Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number; taxBrake: TaxBrakeStockResult }>;
   };
   "admin.previewDouyinCsv": {
     req: { orderRows: DouyinOrderCsvRow[]; refundRows?: DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean };
-    res: { valid: boolean; blockingErrors: string[]; validOrderCount: number; [key: string]: unknown };
+    res: { valid: boolean; blockingErrors: string[]; newOrderCount: number; validOrderCount?: number; mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number };
   };
   "admin.commitDouyinCsv": {
     req: {
-      orderRows: DouyinOrderCsvRow[];
-      refundRows?: DouyinRefundCsvRow[];
-      confirmZeroRefundsToday?: boolean;
-      autoDispatchNow?: boolean;
-      skipCoolingOff?: boolean;
-      dispatchableAtMs?: number;
-      saleMode?: "presale" | "spot";
-      closedRefundExternalIds?: string[];
-      closedRefundEntries?: Array<{ externalOrderId: string; parentExternalOrderId?: string }>;
-      maxSingleCustomerMin?: number;
-      doudianShopId?: string;
-      enableEarlyMakeRefundChoice?: boolean;
+      orderRows: DouyinOrderCsvRow[]; refundRows?: DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean;
+      autoDispatchNow?: boolean; skipCoolingOff?: boolean; dispatchableAtMs?: number; saleMode?: "presale" | "spot";
+      closedRefundExternalIds?: string[]; closedRefundEntries?: Array<{ externalOrderId: string; parentExternalOrderId?: string }>;
+      maxSingleCustomerMin?: number; doudianShopId?: string; enableEarlyMakeRefundChoice?: boolean;
     };
     res: {
-      createdPackages: number;
-      mergedOrders: number;
-      cancelledPreMake: number;
-      autoDispatchedCount?: number;
-      cancelPickupPendingPackageIds?: string[];
-      [key: string]: unknown;
+      createdPackages: number; mergedOrders: number; cancelledPreMake: number;
+      autoDispatchedCount?: number; cancelPickupPendingPackageIds?: string[]; [key: string]: unknown;
     };
   };
-  "admin.holdPackage": CloudUnknownContract;
-  "admin.setAlertWebhook": {
-    req: { url?: string; enabled?: boolean };
-    res: { enabled: boolean; hasUrl: boolean; [key: string]: unknown };
-  };
-  "admin.releaseCoolingPackage": CloudUnknownContract;
-  "admin.promoteWeaverPool": {
-    req: { userId: string; pool: WeaverPool; doudianShopId?: string; markSynced?: boolean };
-    res: Record<string, unknown>;
-  };
+  "admin.holdPackage": { req: { packageId: string; reason?: string }; res: { package: OrderPackageDoc } };
+  "admin.setAlertWebhook": { req: { url?: string; enabled?: boolean }; res: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" } };
+  "admin.releaseCoolingPackage": { req: { packageId: string }; res: { packageId: string; dispatchedCount: number; tick: DispatchPoolTickResultView } };
+  "admin.promoteWeaverPool": { req: { userId: string; pool: WeaverPool; doudianShopId?: string; markSynced?: boolean }; res: ClientSafeUserView };
   "admin.syncWeaverDoudianAddress": {
     req: { userId: string; state: DoudianAddrSyncState; doudianShopId?: string; fallbackCarrierTag?: string; markAddressDeleted?: boolean };
-    res: Record<string, unknown>;
+    res: ClientSafeUserView;
   };
   "admin.listDoudianDispatchQueue": {
     req: { doudianShopId?: string; onlyEligibleNow?: boolean };
@@ -566,28 +744,15 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   };
   "admin.getCopilotStateSnapshot": {
     req: { doudianShopId?: string };
-    res: {
-      addressTodos: DoudianAddressTodoItem[];
-      addressDeletionTodos: Array<Record<string, unknown>>;
-      doudianSettings: Record<string, unknown>;
-      [key: string]: unknown;
-    };
+    res: { addressTodos: DoudianAddressTodoItem[]; addressDeletionTodos: Array<Omit<DoudianAddressTodoItem, "smartFillLine"> & { smartFillLine?: string }>; doudianSettings: { driver?: string; [key: string]: unknown }; [key: string]: unknown };
   };
   "admin.recordAutoReship": {
-    req: {
-      packageId: string;
-      failedCarrierCode?: string;
-      newTrackingNo: string;
-      newCarrierCode?: string;
-      courierName?: string;
-      courierPhone?: string;
-      stationPhone?: string;
-    };
-    res: { shipment: Record<string, unknown>; carrierAutoBlocked?: string; [key: string]: unknown };
+    req: { packageId: string; failedCarrierCode?: string; newTrackingNo: string; newCarrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string };
+    res: { shipment: ShipmentDoc; carrierAutoBlocked?: string };
   };
   "admin.recordAutoReshipCancelOnly": {
     req: { packageId: string; failedCarrierCode?: string; expectedTrackingNo?: string; reason?: string };
-    res: { shipment: Record<string, unknown>; carrierAutoBlocked?: string; [key: string]: unknown };
+    res: { shipment: ShipmentDoc; carrierAutoBlocked?: string };
   };
   "admin.recordSyncedDoudianFlags": {
     req: { items: Array<{ packageId: string; flagColor: "none" | "yellow" | "red" | "green" }> };
@@ -597,36 +762,15 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     req: { bills: DouyinShippingBillInputRow[]; tolerateNegativeNet?: boolean };
     res: { updatedCount: number; notFoundTrackingNos: string[]; casConflictTrackingNos?: string[]; skippedReversalCount?: number; negativeNetTrackingNos?: string[] };
   };
-  "admin.lookupOrderFulfillmentCard": {
-    req: { externalOrderId: string };
-    res: OrderFulfillmentCard;
-  };
-  "admin.batchLookupOrderFulfillmentCards": {
-    req: { externalOrderIds?: string[] };
-    res: { cards: Record<string, OrderFulfillmentCard> };
-  };
+  "admin.lookupOrderFulfillmentCard": { req: { externalOrderId: string }; res: OrderFulfillmentCard };
+  "admin.batchLookupOrderFulfillmentCards": { req: { externalOrderIds?: string[] }; res: { cards: Record<string, OrderFulfillmentCard> } };
   "admin.reportDoudianAnomalies": {
-    req: {
-      items: Array<{
-        externalOrderId: string;
-        parentExternalOrderId?: string;
-        trackingNo?: string;
-        carrierCode?: string;
-        anomalyTypes: string[];
-        anomalyDesc?: string;
-      }>;
-    };
+    req: { items: Array<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo?: string; carrierCode?: string; anomalyTypes: string[]; anomalyDesc?: string }> };
     res: { ticketsCreated: number; ticketsSkippedExisting: number; logisticsSynced: number };
   };
   "admin.importDouyinLogistics": {
     req: { rows?: DouyinLogisticsCsvRow[] };
-    res: {
-      pickupScheduledUpdated: number;
-      shippedUpdated: number;
-      signedUpdated: number;
-      mergedDuplicatesCount: number;
-      [key: string]: unknown;
-    };
+    res: { pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; mergedDuplicatesCount: number; [key: string]: unknown };
   };
   "admin.resetCancelledDouyinPickup": {
     req: { packageId?: string; trackingNo?: string; reason?: string };
@@ -636,103 +780,127 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     req: { userId?: string; weaverNo?: string; doudianShopId?: string; allowDirtyAddressReplace?: boolean };
     res: { userId: string; weaverNo?: string; userExists: boolean; canDelete: boolean; reason?: string; inFlightPackageIds: string[]; [key: string]: unknown };
   };
-  "admin.exportSupplierYarnCsv": CloudUnknownContract;
-  "admin.redownloadSupplierYarnCsv": CloudUnknownContract;
-  "admin.exportBankPayoutCsv": CloudUnknownContract;
-  "admin.redownloadBankPayoutCsv": CloudUnknownContract;
-  "admin.voidSettlementBatch": CloudUnknownContract;
-  "admin.confirmBankPayoutPaid": CloudUnknownContract;
-  "admin.resolveRefund": CloudUnknownContract;
-  "admin.recordDouyinReturnAtStation": CloudUnknownContract;
-  "admin.completeReturnStationResale": CloudUnknownContract;
-  "admin.recordPackageLogisticsLoss": CloudUnknownContract;
-  "admin.recordCourierClaimRecovery": CloudUnknownContract;
-  "admin.releaseAftersaleHold": CloudUnknownContract;
+  "admin.exportSupplierYarnCsv": {
+    req: { weekKey: string };
+    res: { exportBatchId: string; exportedClaimCount: number; csvContent: string; skippedMissingAddressClaimIds: string[] };
+  };
+  "admin.redownloadSupplierYarnCsv": { req: { exportBatchId: string }; res: { exportBatchId: string; exportedClaimCount: number; csvContent: string } };
+  "admin.exportBankPayoutCsv": {
+    req: { excelSafeBankCard?: boolean };
+    res: {
+      batchId: string; payeeCount: number; totalAmountFen: Fen; csvContent: string; excelSafeCsvContent: string;
+      decryptFailedWeavers: Array<{ weaverId: string; reason: string }>; skippedUnboundWeavers: string[];
+    };
+  };
+  "admin.redownloadBankPayoutCsv": {
+    req: { batchId: string; excelSafeBankCard?: boolean };
+    res: {
+      batchId: string; status: SettlementBatchDoc["status"]; payeeCount: number; totalAmountFen: Fen;
+      csvContent: string; excelSafeCsvContent: string; decryptFailedWeavers: Array<{ weaverId: string; reason: string }>;
+    };
+  };
+  "admin.voidSettlementBatch": { req: { batchId: string; reason: string }; res: SettlementBatchDoc };
+  "admin.confirmBankPayoutPaid": {
+    req: { batchId: string; failedWeaverIds?: string[]; failReasons?: Record<string, string> };
+    res: { paidPayees: number; failedPayees: number; settledPackages: number };
+  };
+  "admin.resolveRefund": { req: { refundId: string; approve: boolean }; res: RefundDoc };
+  "admin.recordDouyinReturnAtStation": {
+    req: { packageId: string; advanceRatioBp?: number; advanceFen?: number; reason?: string };
+    res: { refund: RefundDoc; advanceFen: Fen; remainingBalanceFen: Fen; yarnAccrualFen: Fen };
+  };
+  "admin.completeReturnStationResale": {
+    req: { refundId: string; resaleOrderId: string; resalePriceFen?: number };
+    res: { refund: RefundDoc; paidBalanceFen: Fen };
+  };
+  "admin.recordPackageLogisticsLoss": { req: { packageId: string; buyerRefundFen?: number; reason?: string }; res: RefundDoc };
+  "admin.recordCourierClaimRecovery": {
+    req: { refundId: string; claimedFen?: number; claimRefNo?: string; writeOff?: boolean };
+    res: RefundDoc;
+  };
+  "admin.releaseAftersaleHold": { req: { packageId: string; reason?: string; resetScheduledWaybill?: boolean }; res: OrderPackageDoc };
   "admin.confirmDouyinPickupCancelled": {
     req: { packageId: string; outcome: "cancelled" | "already_picked_up" | "cancel_failed"; reason?: string };
-    res: { package: Record<string, unknown>; [key: string]: unknown };
+    res: { package: OrderPackageDoc; outcome: "cancelled" | "already_picked_up" | "cancel_failed" };
   };
-  "admin.resolveInTransitReturn": CloudUnknownContract;
-  "admin.confirmPendingAftersaleRefund": CloudUnknownContract;
-  "admin.updateAftersaleReturnTracking": CloudUnknownContract;
-  "admin.upsertYarn": CloudUnknownContract;
-  "admin.upsertPatternModule": CloudUnknownContract;
-  "admin.upsertPattern": CloudUnknownContract;
-  "admin.upsertStyle": CloudUnknownContract;
-  "admin.bindStyleDoudianProduct": {
-    req: { skuCode: string; doudianProductId?: string; autoSyncDoudianStock?: boolean };
-    res: Record<string, unknown>;
-  };
-  "admin.upsertProduct": CloudUnknownContract;
-  "admin.listCatalogStudioAssets": {
-    req: Record<string, unknown>;
-    res: { styles?: Array<Record<string, unknown>>; products?: Array<Record<string, unknown>>; [key: string]: unknown };
-  };
-  "admin.publishUnifiedCatalogItem": CloudUnknownContract;
-  "admin.listWeavers": CloudUnknownContract;
-  "admin.toggleStyleEnrollment": CloudUnknownContract;
-  "admin.getRecruitAdminState": {
-    req: Record<string, unknown>;
-    res: { activeRecruitRegions?: RegionCode[]; [key: string]: unknown };
-  };
-  "admin.getAnalyticsSummary": {
-    req: { refresh?: boolean };
-    res: Record<string, unknown>;
-  };
-  "admin.systemHealthCheck": {
-    req: Record<string, unknown>;
-    res: { ok?: boolean; envStage: EnvStage; envId?: string; [key: string]: unknown };
-  };
-  "admin.workstationHeartbeat": {
+  "admin.resolveInTransitReturn": {
     req: {
-      shopId?: string;
-      phase?: string;
-      autopilotEnabled?: boolean;
-      running?: boolean;
-      riskPaused?: boolean;
-      riskReason?: string;
-      criticalHaltReason?: string;
-      hasAlertWebhook?: boolean;
-      pendingHumanConfirmCount?: number;
-      pendingHumanConfirmOldestAt?: number;
-      alertDeliveryFailed?: boolean;
-      alertDeliveryError?: string;
+      packageId: string; outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return";
+      interceptFeeFen?: number; returnTrackingNo?: string; advanceRatioBp?: number; advanceFen?: number; reason?: string;
     };
     res: {
-      ok: true;
-      shopId: string;
-      lastHeartbeatAt: number;
-      pendingCancelPickupCount: number;
-      pendingCancelPickupPackageIds: string[];
+      outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return";
+      packageId: string; packageStatus: OrderPackageStatus; refund?: RefundDoc; interceptFeeFen?: Fen;
+    };
+  };
+  "admin.confirmPendingAftersaleRefund": {
+    req: { packageId: string; confirmedExternalOrderIds?: string[]; resolvedRealRefundIds?: string[]; reason?: string };
+    res: DouyinCommitResultView;
+  };
+  "admin.updateAftersaleReturnTracking": { req: { packageId: string; returnTrackingNo: string; note?: string }; res: OrderPackageDoc };
+  "admin.upsertYarn": { req: UpsertYarnContractInput; res: YarnCatalogDoc & { impactedStyleIds: string[] } };
+  "admin.upsertPatternModule": { req: UpsertPatternModuleContractInput; res: PatternModuleDoc };
+  "admin.upsertPattern": { req: UpsertPatternContractInput; res: PatternDoc & { validationWarnings?: PatternValidationWarning[] } };
+  "admin.upsertStyle": { req: UpsertStyleContractInput; res: StyleDoc };
+  "admin.bindStyleDoudianProduct": { req: { skuCode: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }; res: StyleDoc };
+  "admin.upsertProduct": { req: UpsertProductContractInput; res: ProductDoc };
+  "admin.listCatalogStudioAssets": {
+    req: Record<string, unknown>;
+    res: { yarns: YarnCatalogDoc[]; patternModules: PatternModuleDoc[]; patterns: PatternDoc[]; styles: StyleDoc[]; products: ProductDoc[]; goldenTemplate?: { defaultCategoryId?: string; [key: string]: unknown } };
+  };
+  "admin.publishUnifiedCatalogItem": { req: PublishUnifiedCatalogItemContractInput; res: PublishUnifiedCatalogItemContractResult };
+  "admin.listWeavers": {
+    req: Record<string, unknown>;
+    res: { weavers: AdminWeaverListItemView[]; d1SlotsUsed: number; d2SlotsUsed: number; doudianSlotLimit: number };
+  };
+  "admin.toggleStyleEnrollment": { req: { weaverId: string; skuCode: string; certified: boolean }; res: StyleEnrollmentDoc };
+  "admin.getRecruitAdminState": { req: Record<string, unknown>; res: { activeRecruitRegions?: RegionCode[]; [key: string]: unknown } };
+  "admin.getAnalyticsSummary": { req: { refresh?: boolean }; res: Record<string, unknown> };
+  "admin.systemHealthCheck": { req: Record<string, unknown>; res: AdminHealthCheckResponse };
+  "admin.workstationHeartbeat": {
+    req: {
+      shopId?: string; phase?: string; autopilotEnabled?: boolean; running?: boolean; riskPaused?: boolean;
+      riskReason?: string; criticalHaltReason?: string; hasAlertWebhook?: boolean;
+      pendingHumanConfirmCount?: number; pendingHumanConfirmOldestAt?: number;
+      alertDeliveryFailed?: boolean; alertDeliveryError?: string;
+    };
+    res: {
+      ok: true; shopId: string; lastHeartbeatAt: number;
+      pendingCancelPickupCount: number; pendingCancelPickupPackageIds: string[];
       cloudCron: { fiveMinuteWatchdogLastOkAt: number | null; dispatchTickLastOkAt: number | null };
     };
   };
-  "admin.listDeadLetters": {
-    req: { limit?: number };
-    res: { items: Array<Record<string, unknown>>; count: number };
-  };
-  "admin.resolveDeadLetter": {
-    req: { id: string; note?: string };
-    res: Record<string, unknown>;
-  };
+  "admin.listDeadLetters": { req: { limit?: number }; res: { items: DeadLetterItemView[]; count: number } };
+  "admin.resolveDeadLetter": { req: { id: string; note?: string }; res: DeadLetterItemView };
 
   "system.health": {
     req: Record<string, unknown>;
     res: { ok: true; service: "wxtz-api"; envStage: EnvStage; envId?: string; collections: number };
   };
-  "webhook.wxpay": CloudUnknownContract;
-  "webhook.kuaidi100": CloudUnknownContract;
-  "cron.dispatchTick": {
-    req: { maxWaitingPerTick?: number };
-    res: Record<string, unknown>;
+  "webhook.wxpay": {
+    req: { headers?: Record<string, string | undefined>; rawBody?: string; orderId?: string; wxTransactionId?: string };
+    res:
+      | { ignoredEventType: string; refundHandled?: { refundId: string; refundStatus: RefundStatus } }
+      | { ignoredTradeState: string }
+      | { packageId: string; alreadyProcessed: boolean; manualHoldReason?: "ready_stock_expired_after_pay" | "late_pay_after_close" };
   };
-  "cron.fiveMinuteWatchdog": CloudUnknownContract;
-  "cron.dailySettleAndReconcile": {
-    req: { forceFullScan?: boolean };
-    res: Record<string, unknown>;
+  "webhook.kuaidi100": {
+    req: {
+      paramRaw?: string; param?: string; sign?: string; packageId?: string; thirdOrderId?: string; taskId?: string;
+      orderId?: string; state?: string; trackingNo?: string; carrierCode?: string; courierName?: string;
+      courierPhone?: string; pickupCode?: string; shippingCostFen?: number;
+    };
+    res: {
+      packageId: string; shipmentStatus: ShipmentStatus; packageStatus: OrderPackageStatus;
+      handled?: boolean; scene?: "shipment" | "funnel_sample"; funnelId?: string;
+      retries?: number; movedToManualHold?: boolean; wxShippingSyncStatus?: ShipmentDoc["wxShippingSyncStatus"];
+    };
   };
-  "cron.dailyDueAndStockAlert": CloudUnknownContract;
-  "cron.weeklyGovernance": CloudUnknownContract;
+  "cron.dispatchTick": { req: { maxWaitingPerTick?: number }; res: Record<string, unknown> };
+  "cron.fiveMinuteWatchdog": { req: Record<string, unknown>; res: FiveMinuteWatchdogResponse };
+  "cron.dailySettleAndReconcile": { req: { forceFullScan?: boolean }; res: Record<string, unknown> };
+  "cron.dailyDueAndStockAlert": { req: Record<string, unknown>; res: DailyDueAndStockAlertResponse };
+  "cron.weeklyGovernance": { req: Record<string, unknown>; res: WeeklyGovernanceResponse };
 }
 
 export type CloudActionInput<A extends SharedCloudActionName> = CloudContractMap[A]["req"];
