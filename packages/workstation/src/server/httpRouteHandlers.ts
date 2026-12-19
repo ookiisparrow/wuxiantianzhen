@@ -419,6 +419,19 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     switchEnvInFlight = true;
     try {
       if (target === "prod") {
+        let explicitAutopilotMode: WorkstationConfig["autopilotMode"] | undefined;
+        if (body.autopilotMode !== undefined) {
+          if (typeof body.autopilotMode !== "string") {
+            return badReq(res, `不支持的自动驾驶档位：${String(body.autopilotMode)}`);
+          }
+          const trimmedMode = body.autopilotMode.trim();
+          if (trimmedMode !== "") {
+            if (!VALID_AUTOPILOT_MODES.has(trimmedMode)) {
+              return badReq(res, `不支持的自动驾驶档位：${trimmedMode}`);
+            }
+            explicitAutopilotMode = trimmedMode as WorkstationConfig["autopilotMode"];
+          }
+        }
         const curProfile = deps.getProdProfile();
         let targetEndpoint: string;
         if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim()) {
@@ -516,12 +529,12 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         await deps.httpCloudClient?.waitForIdle(2_000);
         if (rejectIfSwitchEnvBlocked()) return;
         const profileNow = deps.getProdProfile();
-        const isFreshProdBind = prevStage !== "prod" && !profileNow;
+        const isFreshProdBind = prevStage !== "prod" && !curProfile;
         const desiredAutopilot: boolean | undefined = typeof body.autopilotEnabled === "boolean" ? body.autopilotEnabled
           : body.ensureAutopilot === true ? true
             : typeof profileNow?.autopilotEnabled === "boolean" ? profileNow.autopilotEnabled
-              : isFreshProdBind ? true : undefined;
-        const desiredMode = isFreshProdBind && !body.autopilotMode ? ("full_auto" as const) : undefined;
+              : isFreshProdBind ? false : undefined;
+        const desiredMode = explicitAutopilotMode ?? profileNow?.autopilotMode ?? (isFreshProdBind ? ("confirm_once" as const) : undefined);
         if (desiredAutopilot === true) engine.clearManualStop();
         deps.setLiveCreds({
           cloudEndpointUrl: targetEndpoint,
