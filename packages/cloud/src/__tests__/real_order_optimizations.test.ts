@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, ERROR_CODES, asPackageId, type OrderPackageDoc, type ShipmentDoc, type TicketDoc } from "@wxtz/shared";
+import { COLLECTIONS, ERROR_CODES, asFen, asOrderId, asPackageId, type OrderPackageDoc, type ShipmentDoc, type TicketDoc } from "@wxtz/shared";
 import { externalOrderIndexId, shipmentId } from "../index.ts";
-import { createHarness, mkDyRow, mkPkg, mkShipment, mkWeaver, patchDoc, seedCatalog, seedDoc } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkWeaver, patchDoc, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to_ship idempotently and enforces guards", async () => {
   const h = createHarness({ now: Date.UTC(2026, 11, 14, 4, 0, 0) });
@@ -66,7 +66,20 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
   assert.equal(res2.packageId, "pkg_dy_reset_1");
 
   // Guard: in_transit shipment cannot be reset
-  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, { ...pkg, _id: asPackageId("pkg_dy_transit"), status: "shipped" } satisfies OrderPackageDoc);
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_dy_transit", {
+    channel: "douyin_online",
+    externalOrderId: "6932425771616600013",
+    status: "paid",
+    totalPaidFen: asFen(5800),
+  }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, {
+    ...pkg,
+    _id: asPackageId("pkg_dy_transit"),
+    orderIds: [asOrderId("ord_pkg_dy_transit")],
+    externalOrderIds: ["6932425771616600013"],
+    bagQrCode: "ZJ26101-B261211-003",
+    status: "shipped",
+  } satisfies OrderPackageDoc);
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_transit", { status: "in_transit", trackingNo: "321524506485999" }));
   const badState = await h.adminErr("admin.resetCancelledDouyinPickup", { packageId: "pkg_dy_transit" });
   assert.equal(badState.code, ERROR_CODES.INVALID_STATE_TRANSITION);

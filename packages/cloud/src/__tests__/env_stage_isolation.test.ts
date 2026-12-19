@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ALL_COLLECTION_NAMES, COLLECTIONS, DEFAULT_STAGING_ENV_ID, ERROR_CODES,
+  asAddressId, asPatternId, asProductId, asSkuCode, asUserId,
   type AddressDoc, type BagStickerDoc, type PatternDoc, type ProductDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
 import { InMemoryDb, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, signAdminJwt } from "../index.ts";
@@ -187,20 +188,20 @@ test("seedDevBaseline includes runnable TZ-TEST-01 bound to 3858465159429357869 
   const h = createHarness({ now, extra: { envStage: "local", envId: "local-dev" } });
   await seedDevBaseline(h.db, { nowUtcMs: now, bankCryptoSecret: h.bankKey });
 
-  const pat = await h.db.get<PatternDoc>(COLLECTIONS.PATTERNS, "pat_test_01");
+  const pat = await h.db.get<PatternDoc>(COLLECTIONS.PATTERNS, asPatternId("pat_test_01"));
   assert.equal(pat?.skuCode, "TZ-TEST-01");
   assert.equal(pat?.status, "approved");
 
-  const style = await h.db.get<StyleDoc>(COLLECTIONS.STYLES, "TZ-TEST-01");
+  const style = await h.db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-TEST-01"));
   assert.equal(style?.doudianProductId, "3858465159429357869");
   assert.equal(style?.autoSyncDoudianStock, false);
 
-  const readyProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, "prod_test_ready");
-  const mtoProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, "prod_test_mto");
+  const readyProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId("prod_test_ready"));
+  const mtoProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId("prod_test_mto"));
   assert.equal(readyProd?.skuCode, "TZ-TEST-01");
   assert.equal(mtoProd?.skuCode, "TZ-TEST-01");
 
-  const weaver = await h.db.get<UserDoc>(COLLECTIONS.USERS, "usr_e2e_weaver_zj01");
+  const weaver = await h.db.get<UserDoc>(COLLECTIONS.USERS, asUserId("usr_e2e_weaver_zj01"));
   assert.equal(weaver?.weaverNo, "ZJ26901");
   assert.equal(weaver?.pool, "live");
   assert.equal(weaver?.doudianShopId, "D1");
@@ -208,7 +209,7 @@ test("seedDevBaseline includes runnable TZ-TEST-01 bound to 3858465159429357869 
   assert.equal(weaver?.doudianAddressAlias, "D1-ZJ26901-测试织女甲");
   assert.equal(weaver?.acceptingOrders, true);
 
-  const addr = await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, "addr_e2e_zj01");
+  const addr = await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId("addr_e2e_zj01"));
   assert.equal(addr?.ownerUserId, "usr_e2e_weaver_zj01");
 
   const stickers = await h.db.find<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, (s) => s.weaverId === "usr_e2e_weaver_zj01");

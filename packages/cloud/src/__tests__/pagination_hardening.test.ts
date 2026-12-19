@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asNotificationId, asTicketId, type NotificationDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, asNotificationId, asPackageId, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -168,7 +168,7 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
 
   const res = await dispatchPoolTick(db, { nowUtcMs: T0 + 120_000, maxWaitingPerTick: 3 });
   assert.equal(res.dispatchedCount, 1);
-  const tailPkg = await db.get<any>(COLLECTIONS.ORDER_PACKAGES, "pkg_match_tail");
+  const tailPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_match_tail"));
   assert.equal(tailPkg?.status, "offered");
   assert.equal(tailPkg?.assignedWeaverId, "usr_w_match_1");
 });

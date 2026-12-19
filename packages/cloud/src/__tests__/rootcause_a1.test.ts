@@ -9,6 +9,12 @@ import {
   MINUTE_MS,
   WEAVER_DEPOSIT_FEN,
   asFen,
+  asOrderId,
+  asPackageId,
+  asPaymentId,
+  asRefundId,
+  asTicketId,
+  asUserId,
   type LedgerEntryDoc,
   type NotificationDoc,
   type OrderDoc,
@@ -139,7 +145,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   });
   const whA = await h.callOk("webhook.wxpay", { headers: evSuccessA.headers, rawBody: evSuccessA.rawBody }, T0 + 120_000);
   assert.equal(whA.refundHandled?.refundStatus, "succeeded");
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_a1_to"))?.status, "refunded");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_a1_to")))?.status, "refunded");
 
   // Path B: transient queryRefund error during reconcileStuckRefundingDocs keeps live refund in "refunding" AND surfaces error + critical ticket + DLQ
   await putMany(h.db, [
@@ -156,8 +162,8 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   assert.equal(recRes.failed, 0);
   assert.equal(recRes.errors.length, 1);
   assert.equal(recRes.errors[0]!.refundId, "ref_a1_live");
-  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_a1_live"))?.status, "refunding");
-  const recTicket = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_refund_reconcile_ref_a1_live");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_a1_live")))?.status, "refunding");
+  const recTicket = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_reconcile_ref_a1_live"));
   assert.equal(recTicket?.alertSeverity, "critical");
 
   // Path C: definitive gateway rejection -> "failed" + critical alert ticket, AND a subsequent REFUND.SUCCESS webhook can still settle a "failed" refund!
@@ -172,7 +178,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   await assert.rejects(() => requestMpBuyerRefund(h.db, { orderId: "ord_a1_def", buyerUserId: "usr_b1", reason: "取消", paymentPort: h.ports.payment, nowUtcMs: T0 + 200_000 }));
   const defRefs = await h.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: "ord_a1_def" });
   assert.equal(defRefs[0]!.status, "failed");
-  const defTicket = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_wx_refund_failed_${defRefs[0]!._id}`);
+  const defTicket = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_wx_refund_failed_${defRefs[0]!._id}`));
   assert.equal(defTicket?.alertSeverity, "critical");
 
   // Late REFUND.SUCCESS settles that "failed" refund without calling initiateRefund again!
@@ -186,7 +192,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   const whFailed = await h.callOk("webhook.wxpay", { headers: evSuccessFailed.headers, rawBody: evSuccessFailed.rawBody }, T0 + 250_000);
   assert.equal(whFailed.refundHandled?.refundStatus, "succeeded");
   assert.equal(calledInitAgain, false);
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_a1_def"))?.status, "refunded");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_a1_def")))?.status, "refunded");
 
   // Path D (L2-03 logistics loss): ambiguous timeout keeps RefundDoc="refunding", reconciler finishes and accrues weaver craft fee
   await putMany(h.db, [
@@ -197,12 +203,12 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   ]);
   h.ports.payment.initiateRefund = async () => { throw new Error("WXPAY_502_GATEWAY_TIMEOUT"); };
   await assert.rejects(() => recordPackageLogisticsLoss(h.db, { packageId: "pkg_a1_loss", adminUserId: "adm_1", paymentPort: h.ports.payment, nowUtcMs: T0 + 300_000 }));
-  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_loss_pkg_a1_loss"))?.status, "refunding");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_loss_pkg_a1_loss")))?.status, "refunding");
   h.ports.payment.queryRefund = async () => ({ status: "SUCCESS", wxRefundId: "wx_loss_ok" });
   const recLoss = await reconcileStuckRefundingDocs(h.db, h.ports.payment, T0 + 300_000 + 10 * MINUTE_MS);
   assert.equal(recLoss.completed, 2);
-  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_a1_live"))?.status, "succeeded");
-  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_loss_pkg_a1_loss"))?.status, "succeeded");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_a1_live")))?.status, "succeeded");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_loss_pkg_a1_loss")))?.status, "succeeded");
   const wAcc = await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w1"));
   assert.ok((wAcc?.payableBalanceFen ?? 0) > 0, "Weaver craft fee accrued after loss refund reconciled");
 
@@ -217,7 +223,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
   });
   const whBroken = await h.call("webhook.wxpay", { headers: evBroken.headers, rawBody: evBroken.rawBody }, { nowUtcMs: T0 + 400_000 });
   assert.equal(whBroken.ok, false);
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_refund_failed_ref_a1_missing_pkg"))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_a1_missing_pkg")))?.alertSeverity, "critical");
 });
 
 test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers finalize only on SUCCESS, REFUND.ABNORMAL/CLOSED raise critical ticket", async () => {
@@ -257,7 +263,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
   });
   const whAbn = await h.callOk("webhook.wxpay", { headers: evAbn.headers, rawBody: evAbn.rawBody }, T0 + 1000);
   assert.equal(whAbn.refundHandled?.refundStatus, "failed");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_refund_failed_ref_l604"))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_l604")))?.alertSeverity, "critical");
 
   await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_l604_closed", "ord_l604", "pkg_l604", { status: "refunding", amountFen: asFen(5000) }));
   const evClosed = makeSignedWxPayEvent({
@@ -267,7 +273,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
   });
   const whClosed = await h.callOk("webhook.wxpay", { headers: evClosed.headers, rawBody: evClosed.rawBody }, T0 + 2000);
   assert.equal(whClosed.refundHandled?.refundStatus, "failed");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_refund_failed_ref_l604_closed"))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_l604_closed")))?.alertSeverity, "critical");
 });
 
 test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous timeout, in_progress promotes ready_to_ship, picked_up/signed on cancelled reconciles & alerts, orphan/sweep alert", async () => {
@@ -301,53 +307,64 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
   assert.equal(r2.retries, 0);
   assert.equal(r2.movedToManualHold, true);
   assert.deepEqual(sentIds, [`${pkgId}_r0`, `${pkgId}_r0`]);
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.status, "manual_hold");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId)))?.status, "manual_hold");
 
   // Sub-case B: in_progress callback with taskId promotes ready_to_ship -> pickup_scheduled
-  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, () => mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "ready_to_ship" }));
-  await patchDoc(h.db, COLLECTIONS.SHIPMENTS, sId, () => mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 1, status: "ready_to_ship" }));
+  const pkgIdB = "pkg_a1_kd_b";
+  const sIdB = shipmentId(pkgIdB);
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_a1_kd_b", { buyerUserId: "usr_b1", receiverAddrId: "addr_b1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgIdB, { orderIds: ["ord_a1_kd_b"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgIdB, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 1, status: "ready_to_ship" })],
+  ]);
   await handleKuaidi100Webhook(h.db, {
-    taskId: "kd_task_first", thirdOrderId: `${pkgId}_r0`, state: "in_progress",
+    taskId: "kd_task_first", thirdOrderId: `${pkgIdB}_r0`, state: "in_progress",
     trackingNo: "SF1111111111", courierName: "张师傅", nowUtcMs: T0 + 4000,
   });
-  const shipB = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+  const shipB = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sIdB);
   assert.equal(shipB?.status, "pickup_scheduled");
   assert.equal(shipB?.kuaidi100TaskId, "kd_task_first");
   assert.equal(shipB?.pickupAmbiguousRetryCount, 0);
 
   // Sub-case C: picked_up / signed callback on cancelled shipment reconciles package & shipment AND raises critical ticket
-  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, () => mkPkg(pkgId, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "manual_hold" }));
-  await patchDoc(h.db, COLLECTIONS.SHIPMENTS, sId, () => mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 5, status: "cancelled" }));
+  const pkgIdC = "pkg_a1_kd_c";
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_a1_kd_c", { buyerUserId: "usr_b1", receiverAddrId: "addr_b1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgIdC, { orderIds: ["ord_a1_kd_c"], assignedWeaverId: "usr_w1", status: "manual_hold" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgIdC, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, pickupAmbiguousRetryCount: 5, status: "cancelled" })],
+  ]);
   const whPickup = await handleKuaidi100Webhook(h.db, {
-    taskId: "kd_task_first", thirdOrderId: `${pkgId}_r0`, state: "picked_up",
-    trackingNo: "SF1111111111", carrierCode: "sf", nowUtcMs: T0 + 5000,
+    taskId: "kd_task_cancel_reconcile", thirdOrderId: `${pkgIdC}_r0`, state: "picked_up",
+    trackingNo: "SF1111111112", carrierCode: "sf", nowUtcMs: T0 + 5000,
   });
   assert.equal(whPickup.shipmentStatus, "in_transit");
   assert.equal(whPickup.packageStatus, "shipped");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_kd100_cancelled_ship_reconciled_${pkgId}`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_kd100_cancelled_ship_reconciled_${pkgIdC}`)))?.alertSeverity, "critical");
 
   // Sub-case D (L3-06): orphan cancel failure & sweepUnscheduledMpPickups unexpected error raise critical tickets
   const pkgOrphan = "pkg_a1_orphan";
   await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgOrphan, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_a1_orphan", { buyerUserId: "usr_b1", receiverAddrId: "addr_b1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgOrphan, { orderIds: ["ord_a1_orphan"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
     [COLLECTIONS.SHIPMENTS, mkShipment(pkgOrphan, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status: "ready_to_ship" })],
   ]);
   const orphanLogistics = {
     ...h.ports.logistics,
     async scheduleDoorstepPickup() {
       // Concurrently freeze package so DB transition does not move and triggers orphan cancel!
-      const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgOrphan);
+      const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgOrphan));
       await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgOrphan, { aftersaleState: "pending_review", version: p!.version + 1 });
       return { taskId: "kd_orphan_99", orderId: "kd_ord_99", carrierCode: "sf", trackingNo: "SF999" };
     },
     async cancelPickup() { throw new Error("Kuaidi100 cancel 503"); },
   };
   await scheduleMpPickupForShipment(h.db, pkgOrphan, orphanLogistics, T0 + 6000);
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_kd100_orphan_cancel_${pkgOrphan}_kd_orphan_99`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_kd100_orphan_cancel_${pkgOrphan}_kd_orphan_99`)))?.alertSeverity, "critical");
 
   const pkgSweepErr = "pkg_a1_sweep_err";
   await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgSweepErr, { orderIds: ["ord_a1_kd"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_a1_sweep_err", { buyerUserId: "usr_b1", receiverAddrId: "addr_b1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgSweepErr, { orderIds: ["ord_a1_sweep_err"], assignedWeaverId: "usr_w1", status: "ready_to_ship" })],
     [COLLECTIONS.SHIPMENTS, mkShipment(pkgSweepErr, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status: "ready_to_ship" })],
   ]);
   const badDb = Object.create(h.db);
@@ -360,7 +377,7 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
   const okLogistics = { ...h.ports.logistics, scheduleDoorstepPickup: async () => ({ taskId: "kd_sw_1", orderId: "kd_sw_ord", carrierCode: "sf" }), cancelPickup: async () => {} };
   const sweepRes = await sweepUnscheduledMpPickups(badDb, okLogistics, T0 + 7000);
   assert.equal(sweepRes.errors.length, 1);
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_kd100_sweep_err_${pkgSweepErr}`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_kd100_sweep_err_${pkgSweepErr}`)))?.alertSeverity, "critical");
 });
 
 test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverReportCourierNoShow, releaseAftersaleHold, and resolvePendingRefundByAdmin retry CAS after cancel", async () => {
@@ -412,7 +429,7 @@ test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverR
   ]);
   const relLogistics = {
     async cancelPickup() {
-      const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg2);
+      const p = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkg2));
       await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg2, { version: p!.version + 1 });
       const s = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s2);
       await patchDoc(h.db, COLLECTIONS.SHIPMENTS, s2, { courierPhone: "13900001111", version: s!.version + 1 });
@@ -438,7 +455,7 @@ test("L4-05: kuaidi100.cancelPickup treats already-cancelled as success; weaverR
     async cancelPickup() {
       const s = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s3);
       await patchDoc(h.db, COLLECTIONS.SHIPMENTS, s3, { courierPhone: "13700001111", version: s!.version + 1 });
-      const r = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_cas_1");
+      const r = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_cas_1"));
       await patchDoc(h.db, COLLECTIONS.REFUNDS, "ref_cas_1", { version: r!.version + 1 });
     },
   };
@@ -484,7 +501,7 @@ test("L4-06: buyer.createOrder caches prepayId on PaymentDoc, reuses without clo
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, wsId))?.reservedQty, 1);
 
   // Fresh order hitting ambiguous prepay timeout MUST NOT close order or release stock
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: "usr_w1", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
+  await h.db.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: asUserId("usr_w1"), skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
   await h.buyerErr("oid_b1", "buyer.createOrder", { idempotencyKey: "idem_a1_ambig", receiverAddrId: "addr_b1", productId: "prod_rs_01", qty: 1 }, T0 + 3000);
   const ambigOrds = (await h.db.find<OrderDoc>(COLLECTIONS.ORDERS, (o) => o._id !== first.order._id));
   assert.equal(ambigOrds[0]?.status, "unpaid");
@@ -504,11 +521,11 @@ test("L4-07: recordAutoReshipOutcome and recordAutoReshipCancelOnly are idempote
   await recordAutoReshipOutcome(db, { packageId: pkgId, failedCarrierCode: "yunda", newTrackingNo: "SF_NEW_1", newCarrierCode: "sf", nowUtcMs: T0 + 1000 });
   await recordAutoReshipOutcome(db, { packageId: pkgId, failedCarrierCode: "yunda", newTrackingNo: "SF_NEW_1", newCarrierCode: "sf", nowUtcMs: T0 + 2000 });
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId))?.autoReshipCount, 1);
-  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, "usr_w1"))?.carrierNoShowCounts?.yunda, 1);
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, asUserId("usr_w1")))?.carrierNoShowCounts?.yunda, 1);
 
   await recordAutoReshipCancelOnly(db, { packageId: pkgId, failedCarrierCode: "sf", reason: "cancel", nowUtcMs: T0 + 3000 });
   await recordAutoReshipCancelOnly(db, { packageId: pkgId, failedCarrierCode: "sf", reason: "cancel", nowUtcMs: T0 + 4000 });
-  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, "usr_w1"))?.carrierNoShowCounts?.sf, 1);
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, asUserId("usr_w1")))?.carrierNoShowCounts?.sf, 1);
 });
 
 test("L4-09: refundLegacyPilotDeposit persists RefundDoc and defers ledger on PROCESSING, then settles on REFUND.SUCCESS", async () => {
@@ -527,9 +544,9 @@ test("L4-09: refundLegacyPilotDeposit persists RefundDoc and defers ledger on PR
   h.ports.payment.initiateRefund = async () => ({ wxRefundId: "wx_ref_dep_proc", status: "PROCESSING" });
   const exitRes = await requestWeaverExit(h.db, { weaverId: "usr_w_dep", paymentPort: h.ports.payment, nowUtcMs: T0 + 1000 });
   assert.equal(exitRes.refundedFen, 0);
-  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, "pay_dep_1"))?.status, "paid");
+  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, asPaymentId("pay_dep_1")))?.status, "paid");
   assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_dep")))?.depositFen, WEAVER_DEPOSIT_FEN);
-  const depRef = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "REF_DEP_pay_dep_1");
+  const depRef = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("REF_DEP_pay_dep_1"));
   assert.equal(depRef?.status, "refunding");
   assert.equal(depRef?.trigger, "pilot_deposit");
 
@@ -541,9 +558,9 @@ test("L4-09: refundLegacyPilotDeposit persists RefundDoc and defers ledger on PR
   });
   const whRes = await h.callOk("webhook.wxpay", { headers: ev.headers, rawBody: ev.rawBody }, T0 + 5000);
   assert.equal(whRes.refundHandled?.refundStatus, "succeeded");
-  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, "pay_dep_1"))?.status, "closed");
+  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, asPaymentId("pay_dep_1")))?.status, "closed");
   assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_dep")))?.depositFen, 0);
-  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "REF_DEP_pay_dep_1"))?.status, "succeeded");
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("REF_DEP_pay_dep_1")))?.status, "succeeded");
 });
 
 test("L4-10 & L3-06: scheduleFunnelSampleShipment books & commits new pickup BEFORE cancelling old, and alerts on failed cancel", async () => {
@@ -585,7 +602,7 @@ test("L4-10 & L3-06: scheduleFunnelSampleShipment books & commits new pickup BEF
     pickupWindow: "明天 10:00-12:00", nowUtcMs: T0 + 2000,
   });
   assert.equal(okRes.taskId, "kd_sample_new");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_kd100_sample_cancel_${fId}_kd_sample_old`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_kd100_sample_cancel_${fId}_kd_sample_old`)))?.alertSeverity, "critical");
   const dlqs = await h.db.find<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, (n) => n.scene === "dlq_external_call");
   assert.ok(dlqs.length >= 1);
 });

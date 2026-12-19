@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
@@ -127,7 +127,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   const salt = "kd100_test_salt_2026";
   const paramRaw = JSON.stringify({ packageId: "pkg_kd_bleed", state: "in_transit", trackingNo: "ZT_REAL_01" });
   await h.callOk("webhook.kuaidi100", { paramRaw, sign: computeKuaidi100Signature(paramRaw, salt), state: "signed", shippingCostFen: 999999, trackingNo: "ZT_SPOOFED" }, { invocationSource: "http_gateway", webhookSecrets: { kuaidi100Salt: salt } });
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_bleed"))?.status, "shipped");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_kd_bleed")))?.status, "shipped");
   const shipAfter = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_kd_bleed"));
   assert.deepEqual([shipAfter?.trackingNo, shipAfter?.shippingCostFen], ["ZT_REAL_01", undefined]);
   const wxCrypto = createWxPayTestCrypto();
@@ -140,7 +140,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   assert.equal((await h.callErr("webhook.wxpay", { headers: { ...okEvt.headers, "Wechatpay-Signature": Buffer.from("forged-signature").toString("base64") }, rawBody: okEvt.rawBody }, gwCtx)).code, ERROR_CODES.FORBIDDEN);
   const refundEvt = signEvt({ mchid: "1600000001", out_trade_no: "WXTZ_ord_wxv3_1", out_refund_no: "ref_done", refund_id: "5030998877", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } }, "REFUND.SUCCESS");
   assert.equal((await h.callOk("webhook.wxpay", refundEvt, gwCtx)).ignoredEventType, "REFUND.SUCCESS");
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_wxv3_1"))?.status, "unpaid");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_wxv3_1")))?.status, "unpaid");
   const httpHandler = createCloudMainHandler({ wxCloud: makeMockWxCloud(h.db), ports: h.ports, adminJwtSecret: h.secret, wxpayMchId: "1600000001", webhookSecrets });
   const httpRefund = await httpHandler({ httpMethod: "POST", path: "/webhook/wxpay", headers: refundEvt.headers, body: refundEvt.rawBody });
   assert.deepEqual([httpRefund.statusCode, JSON.parse(httpRefund.body).code], [200, "SUCCESS"]);
@@ -153,7 +153,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
     assert.equal((await h.callErr("webhook.wxpay", evt, gwCtx)).code, ERROR_CODES.FORBIDDEN);
     assert.equal((await httpHandler({ httpMethod: "POST", path: "/webhook/wxpay", headers: evt.headers, body: evt.rawBody })).statusCode, 403);
   }
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_wxv3_1"))?.status, "unpaid");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_wxv3_1")))?.status, "unpaid");
   const pkgId = (await h.callOk("webhook.wxpay", {
     headers: { "wechatpay-timestamp": okEvt.headers["Wechatpay-Timestamp"]!, "wechatpay-nonce": okEvt.headers["Wechatpay-Nonce"]!, "wechatpay-signature": okEvt.headers["Wechatpay-Signature"]! },
     rawBody: okEvt.rawBody,
@@ -398,7 +398,7 @@ test("Privacy boundary guard: weaver.* routes never leak buyer plaintext phone, 
   assert.throws(() => assertNoBuyerPiiLeak({ packages: [{ note: "电话13987654321" }] }, "self-test-phone"));
 
   const wId = (await h.weaver("oid_w_pii", "auth.login", { phone: "13600008881", nickname: "织女隐私测" })).user._id as string;
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wId, () => true, (u) => ({
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(wId), () => true, (u) => ({
     ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, weaverNo: "ZJ26881",
   }));
   await h.weaver("oid_w_pii", "weaver.saveAddress", {

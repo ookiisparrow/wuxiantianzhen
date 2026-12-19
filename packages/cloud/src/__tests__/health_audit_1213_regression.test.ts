@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen, computeTaxBrakeSafeStock,
+  COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen, asRecruitFunnelId, asSettlementBatchId, computeTaxBrakeSafeStock,
   type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc,
 } from "@wxtz/shared";
 import {
@@ -27,7 +27,7 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   await accrueSettledPackage(db, { packageId: "pkg_ent_ltd", weaverId: "usr_w_ent", legalEntityId: "ltd", craftFeeFen: asFen(3000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 10 });
 
   const exp = await createSettlementBatchAndExportBankCsv(db, T0 + 100, TEST_BANK_KEY);
-  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, exp.batchId);
+  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp.batchId));
   assert.deepEqual(batchDoc?.items[0]?.entityAmounts, { ltd: asFen(3000), sole_prop: asFen(2000) });
 
   const paid = await confirmSettlementBatchPaid(db, exp.batchId, T0 + 200);
@@ -55,7 +55,7 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   dbLease.transaction = async (fn) => {
     txCount++;
     if (txCount === 2) {
-      await dbLease.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, expLease.batchId, () => true, (b) => ({
+      await dbLease.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(expLease.batchId), () => true, (b) => ({
         ...b,
         confirmLeaseOwner: "stolen_owner",
       }));
@@ -264,7 +264,7 @@ test("[L-F10, S-F1, S-F2] Yarn claim rejects invalid skeinRedeemUnitFen, blind r
     userId: applicantId, province: "浙江省", city: "杭州市", ageConfirmed: true, quizCorrectCount: 8,
     portfolioPhotoFileIds: ["cloud://p1.jpg", "cloud://p2.jpg", "cloud://p3.jpg"], activeRecruitRegions: ["jzh"], nowUtcMs: T0,
   });
-  const funnelAfter1 = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, `funnel_${applicantId}`);
+  const funnelAfter1 = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(`funnel_${applicantId}`));
   assert.match(funnelAfter1?.portfolioReviewId ?? "", /^rev_portfolio_[0-9a-f]{18}$/);
   assert.equal((funnelAfter1?.portfolioReviewId ?? "").includes(applicantId), false);
 

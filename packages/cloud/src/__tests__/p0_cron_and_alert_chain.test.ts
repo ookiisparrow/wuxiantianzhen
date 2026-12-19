@@ -13,6 +13,7 @@ import {
   MINUTE_MS,
   asFen,
   asNonNegativeFen,
+  asNotificationId,
   asOrderId,
   asWeaverAccountId, asUserId,
   formatCstCompactYmd,
@@ -186,7 +187,7 @@ test("P0-1.3: cronJob_* writes running pre-marker, records failed + alert + webh
     assert.equal(failedDoc?.value?.attempts, 1);
     assert.match(String(failedDoc?.value?.lastError), /SETTLE_STAGE_TIMEOUT_SIM/);
 
-    const failAlert = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `alert_cron_fail_dailySettleAndReconcile_${ymd}`);
+    const failAlert = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_cron_fail_dailySettleAndReconcile_${ymd}`));
     assert.ok(failAlert, "expected cron_job_failed system alert");
     assert.equal(failAlert.scene, "cron_job_failed");
     assert.ok(webhook.requests.some((r) => r.body.event === "cron_job_failed" && String(r.body.title).includes("dailySettleAndReconcile")));
@@ -242,7 +243,7 @@ test("P0-1.3: cronJob_* writes running pre-marker, records failed + alert + webh
 
     const wdExhausted = await h.cron("cron.fiveMinuteWatchdog", {}, cst0230 + 10 * MINUTE_MS);
     assert.deepEqual(wdExhausted.scheduledCronCatchup.exhausted, ["dailySettleAndReconcile"]);
-    const exAlert = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `alert_cron_exhausted_dailySettleAndReconcile_${ymd}`);
+    const exAlert = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_cron_exhausted_dailySettleAndReconcile_${ymd}`));
     assert.ok(exAlert);
     assert.equal(exAlert.scene, "cron_job_exhausted");
     assert.ok(webhook.requests.some((r) => r.body.event === "cron_job_exhausted"));
@@ -302,7 +303,7 @@ test("P0-2.1: never_seen workstation heartbeat in prod and with active device se
       smsSent: true,
       webhookSent: true,
     });
-    const alertDoc = await hProd.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `alert_ws_never_seen_${tStart}`);
+    const alertDoc = await hProd.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_ws_never_seen_${tStart}`));
     assert.ok(alertDoc);
     assert.equal(webhook.requests.length, 1);
     assert.equal(webhook.requests[0]?.body.event, "heartbeat_never_seen");
@@ -624,7 +625,7 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
     await h.db.insert(COLLECTIONS.ORDERS, {
       _id: asOrderId("ord_tax_redline_outbox"),
       channel: "mp_wechat",
-      buyerUserId: "usr_buyer_1",
+      buyerUserId: asUserId("usr_buyer_1"),
       legalEntityId: "sole_prop",
       skuCode: "SKU_TEST",
       qty: 1,

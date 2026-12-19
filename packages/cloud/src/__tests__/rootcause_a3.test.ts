@@ -318,7 +318,7 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     assert.equal(data.failedCount, 1);
     assert.ok(webhookBodies.length >= 1, "settle.failedCount > 0 must send webhook alert");
     const ymd = formatCstCompactYmd(now);
-    const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_daily_settle_fail_${ymd}`);
+    const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_daily_settle_fail_${ymd}`));
     assert.ok(tkt, "settle.failedCount > 0 must create critical alert ticket");
     const health = await runSystemHealthCheck(db, { nowUtcMs: now, currentMonthSalesFen: 0, envStage: "prod" });
     assert.equal(health.checks.ledgerReconcile.status, "red", "ledgerReconcile must be red when settle.failedCount > 0");

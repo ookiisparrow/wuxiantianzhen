@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, asFen, asTicketId, type PhotoReviewDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asFen, asPackageId, asPhotoReviewId, asShipmentId, asTicketId, type PhotoReviewDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -44,8 +44,8 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     updatedAt: booked1530,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
-    _id: "shp_pkg_1530",
-    packageId: "pkg_1530",
+    _id: asShipmentId("shp_pkg_1530"),
+    packageId: asPackageId("pkg_1530"),
     fulfillMode: "douyin_online",
     trackingNo: "758000111222",
     carrierCode: "zhongtong",
@@ -79,8 +79,8 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     updatedAt: booked1030,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
-    _id: "shp_pkg_1030",
-    packageId: "pkg_1030",
+    _id: asShipmentId("shp_pkg_1030"),
+    packageId: asPackageId("pkg_1030"),
     fulfillMode: "douyin_online",
     trackingNo: "758000111333",
     carrierCode: "yunda",
@@ -178,7 +178,7 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
     nowUtcMs: t2230,
   });
   assert.equal(sub.nextStatus, "photo_review");
-  const reviewDoc = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, sub.reviewId!);
+  const reviewDoc = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(sub.reviewId!));
   assert.equal(reviewDoc?.slaDeadlineAt, t0830);
 
   const sweepOvernight = await sweepPhotoReviewSla(db, t0030);

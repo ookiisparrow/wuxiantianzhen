@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, asOrderId, asPackageId, asSkuCode, asUserId,
+  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, asOrderId, asPackageId, asSettlementBatchId, asSkuCode, asUserId,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc,
 } from "@wxtz/shared";
@@ -220,14 +220,14 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
   } as ShipmentDoc);
 
   await confirmDouyinPickupCancelled(db, { packageId: "pkg_p2", outcome: "cancelled", adminUserId: "admin_1", nowUtcMs: T0 + 1000 });
-  const p2Held = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_p2");
+  const p2Held = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_p2"));
   assert.equal(p2Held?.status, "manual_hold");
   assert.equal(p2Held?.preHoldStatus, "awaiting_seal");
 
   await commitDouyinImport(db, {
     orderRows: [], refundRows: [], closedRefundExternalIds: ["EXT_P2"], dispatchableAtMs: T0 + 2000, nowUtcMs: T0 + 2000,
   });
-  const p2AfterWithdraw = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_p2");
+  const p2AfterWithdraw = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_p2"));
   assert.equal(p2AfterWithdraw?.aftersaleState, undefined);
   assert.equal(p2AfterWithdraw?.status, "awaiting_seal");
 });
@@ -236,7 +236,7 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_self", { pool: "mp", shippingMode: "self_dropoff", doudianAddrSyncState: undefined }));
   await db.insert(COLLECTIONS.BAG_STICKERS, {
-    _id: bagStickerId("BAG_SELF_A2"), code: "BAG_SELF_A2", batchId: "b1", weaverId: "usr_self", status: "unused", version: 1,
+    _id: bagStickerId("BAG_SELF_A2"), code: "BAG_SELF_A2", batchId: "b1", weaverId: asUserId("usr_self"), status: "unused", version: 1,
   });
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_self_a2", {
     channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
@@ -270,8 +270,8 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   const ticketsDay11 = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_kd_a2" && /未签收/.test(t.content));
   assert.equal(ticketsDay11.length, 1);
   assert.equal(ticketsDay11[0]?.alertSeverity, "critical");
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_a2"))?.status, "shipped");
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_self_a2"))?.status, "signed");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_kd_a2")))?.status, "shipped");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_self_a2")))?.status, "signed");
 });
 
 test("L2-07: getDoudianCopilotStateSnapshot includes manual_hold + pickup_scheduled in urgentCancelShipments & pickupTrackingOrderIds", async () => {
@@ -316,7 +316,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
     dispatchableAtMs: T0,
     nowUtcMs: T0 + 1000,
   });
-  const heldSplit = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_split");
+  const heldSplit = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_split"));
   assert.equal(heldSplit?.status, "manual_hold");
   assert.equal(heldSplit?.preHoldStatus, "awaiting_seal");
   const relSplit = await releaseManualHoldPackage(db, { packageId: "pkg_split", adminUserId: "admin_1", nowUtcMs: T0 + 2000 });
@@ -380,7 +380,7 @@ test("L2-09: stale exported/confirming SettlementBatchDoc (>24h) raises critical
   } as WeaverAccountDoc);
 
   const b1 = await createSettlementBatchAndExportBankCsv(db, T0, secret);
-  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, b1.batchId);
+  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(b1.batchId));
   assert.equal(batchDoc?.status, "exported");
 
   const t26h = T0 + 26 * HOUR_MS;
