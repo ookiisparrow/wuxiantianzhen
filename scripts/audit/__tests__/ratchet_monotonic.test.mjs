@@ -267,3 +267,60 @@ test("ratchet CLI passes when baseline file did not exist in base commit yet", (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ratchet CLI --tighten lowers baseline strictly downward, is idempotent, and refuses increases", () => {
+  const base = makeBaseBaseline({
+    watchedFileLines: {},
+    maxProseCommentLines: 5,
+    swallowedErrors: {
+      shared: 0,
+      cloud: 1,
+      workstation: 0,
+      admin: 0,
+      "mp-weaver": 0,
+      "mp-buyer": 0,
+    },
+    fileLineAllowlist: {
+      "packages/cloud/src/large.ts": 1300,
+    },
+  });
+  const { dir } = initRatchetTempRepo(base);
+  try {
+    fs.mkdirSync(path.join(dir, "packages/shared/src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "packages/shared/src/clean.ts"), "// one line\nexport const x = 1;\n", "utf8");
+
+    const comboRes = runRatchetCli(dir, ["--tighten", "--allow-increase"]);
+    assert.equal(comboRes.status, 1);
+    assert.match(comboRes.stderr, /Cannot combine --tighten with --allow-increase/);
+
+    const tightenRes = runRatchetCli(dir, ["--tighten"]);
+    assert.equal(tightenRes.status, 0, tightenRes.stderr);
+    assert.match(tightenRes.stdout, /maxProseCommentLines: 5 -> 1/);
+    assert.match(tightenRes.stdout, /swallowedErrors\["cloud"\]: 1 -> 0/);
+    assert.match(tightenRes.stdout, /fileLineAllowlist\["packages\/cloud\/src\/large\.ts"\]: 1300 -> removed/);
+
+    const updated = JSON.parse(fs.readFileSync(path.join(dir, "scripts/audit/ratchet-baseline.json"), "utf8"));
+    assert.equal(updated.maxProseCommentLines, 1);
+    assert.equal(updated.swallowedErrors.cloud, 0);
+    assert.deepEqual(updated.fileLineAllowlist, {});
+
+    const againRes = runRatchetCli(dir, ["--tighten", "--json"]);
+    assert.equal(againRes.status, 0, againRes.stderr);
+    const againJson = JSON.parse(againRes.stdout);
+    assert.equal(againJson.tightened, false);
+    assert.deepEqual(againJson.tightenedFields, []);
+
+    fs.writeFileSync(
+      path.join(dir, "packages/shared/src/clean.ts"),
+      "// line 1\n// line 2\n// line 3\nexport const x = 1;\n",
+      "utf8",
+    );
+    const refuseRes = runRatchetCli(dir, ["--tighten"]);
+    assert.equal(refuseRes.status, 1);
+    assert.match(refuseRes.stderr, /maxProseCommentLines: 1 -> 3/);
+    const untouched = JSON.parse(fs.readFileSync(path.join(dir, "scripts/audit/ratchet-baseline.json"), "utf8"));
+    assert.equal(untouched.maxProseCommentLines, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

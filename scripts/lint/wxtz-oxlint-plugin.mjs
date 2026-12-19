@@ -870,7 +870,7 @@ const packageBoundaryRule = {
         if (/(?:^|\/)(?:__tests__|__repro__)(?:\/|$)/.test(normalizedRelTarget) || /(?:^|\/)(?:__tests__|__repro__)(?:\/|$)/.test(spec)) {
           context.report({
             node: sourceNode,
-            message: `Package boundary violation: production file cannot import test/repro module "${spec}".`,
+            message: `Package boundary violation: production file cannot import test/repro module "${spec}". Move reusable helpers into the package's src/ directory (or packages/shared/src/index.ts for cross-package sharing).`,
           });
           return;
         }
@@ -884,7 +884,7 @@ const packageBoundaryRule = {
           ) {
             context.report({
               node: sourceNode,
-              message: `Package boundary violation: cannot import "${spec}" outside packages/${outsideSrcMatch[1]}/src/.`,
+              message: `Package boundary violation: cannot import "${spec}" outside packages/${outsideSrcMatch[1]}/src/. Re-export it from packages/${outsideSrcMatch[1]}/src/index.ts or move it inside src/.`,
             });
             return;
           }
@@ -897,7 +897,7 @@ const packageBoundaryRule = {
           if (spec.startsWith("@wxtz/") || (target && target.pkg !== "shared")) {
             context.report({
               node: sourceNode,
-              message: `Package boundary violation: packages/shared cannot import "${spec}". Keep packages/shared at the bottom of the DAG and define shared interfaces/types inside @wxtz/shared.`,
+              message: `Package boundary violation: packages/shared cannot import "${spec}". Keep packages/shared/src/ at the bottom of the DAG and define shared interfaces/types inside @wxtz/shared (packages/shared/src/index.ts).`,
             });
             return;
           }
@@ -905,7 +905,7 @@ const packageBoundaryRule = {
           if (target && target.pkg !== "shared" && target.pkg !== "cloud") {
             context.report({
               node: sourceNode,
-              message: `Package boundary violation: packages/cloud cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared.`,
+              message: `Package boundary violation: packages/cloud cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared (packages/shared/src/index.ts).`,
             });
             return;
           }
@@ -913,7 +913,7 @@ const packageBoundaryRule = {
           if (target && target.pkg !== "shared" && target.pkg !== "workstation") {
             context.report({
               node: sourceNode,
-              message: `Package boundary violation: packages/workstation cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared or communicate via HTTP API.`,
+              message: `Package boundary violation: packages/workstation cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared (packages/shared/src/index.ts) or call cloud via HTTP API.`,
             });
             return;
           }
@@ -921,7 +921,7 @@ const packageBoundaryRule = {
           if (target && target.pkg !== "shared" && target.pkg !== sourcePkg) {
             context.report({
               node: sourceNode,
-              message: `Package boundary violation: packages/${sourcePkg} cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared and talk to cloud via RPC/HTTP.`,
+              message: `Package boundary violation: packages/${sourcePkg} cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared (packages/shared/src/index.ts) and talk to cloud via RPC/HTTP.`,
             });
             return;
           }
@@ -949,7 +949,7 @@ const packageBoundaryRule = {
         if (isForbiddenBuiltin || IN_PAGE_FORBIDDEN_HOST_MODULES.has(leafName) || isKernelTarget || isParentOrOutsideInPage) {
           context.report({
             node: sourceNode,
-            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot import "${spec}". Only sibling ./* imports are allowed; pass host data as explicit arguments.`,
+            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot import "${spec}". Only sibling ./* imports are allowed; pass host data via evalInPage() in packages/workstation/src/ego/in-page/pageCommon.ts.`,
           });
           return;
         }
@@ -958,7 +958,7 @@ const packageBoundaryRule = {
       if (isKernelFile && isForbiddenKernelSpecifier(spec)) {
         context.report({
           node: sourceNode,
-          message: `Sub-layer boundary violation: *.kernel.ts cannot import "${spec}". Pass host I/O results as explicit parameters into *.kernel.ts.`,
+          message: `Sub-layer boundary violation: *.kernel.ts cannot import "${spec}". Pass host I/O results as explicit parameters into *.kernel.ts and keep I/O in drivers/* or stateStore.ts.`,
         });
       }
     }
@@ -993,7 +993,7 @@ const packageBoundaryRule = {
           if (isForbiddenKernelSpecifier(childSpec)) {
             context.report({
               node: sourceNode,
-              message: `Sub-layer boundary violation: *.kernel.ts transitively imports "${childSpec}" via "${current.via}". Pass host I/O results as explicit parameters into *.kernel.ts.`,
+              message: `Sub-layer boundary violation: *.kernel.ts transitively imports "${childSpec}" via "${current.via}". Pass host I/O results as explicit parameters into *.kernel.ts and keep I/O in drivers/* or stateStore.ts.`,
             });
             return;
           }
@@ -1010,13 +1010,13 @@ const packageBoundaryRule = {
         if (repoRelPath && /(?:^|\/)(?:__tests__|__repro__)\//.test(repoRelPath)) {
           context.report({
             node,
-            message: `Non-canonical test/repro directory "${repoRelPath}" is forbidden; move under canonical TEST_DIRS/REPRO_DIRS.`,
+            message: `Non-canonical test/repro directory "${repoRelPath}" is forbidden; move under canonical TEST_DIRS/REPRO_DIRS in scripts/audit/test-hygiene.mjs.`,
           });
         }
         if (sourcePkg && SRC_SCOPED_PACKAGE_SET.has(sourcePkg) && relPath && !relPath.startsWith(`packages/${sourcePkg}/src/`)) {
           context.report({
             node,
-            message: `Package boundary violation: code file "${relPath}" under packages/${sourcePkg}/ must reside inside src/.`,
+            message: `Package boundary violation: code file "${relPath}" under packages/${sourcePkg}/ must reside inside packages/${sourcePkg}/src/ (or __tests__/).`,
           });
         }
       },
@@ -1029,7 +1029,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}".`,
+            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}". Pass host values as arguments via evalInPage() in packages/workstation/src/ego/in-page/pageCommon.ts.`,
           });
         }
       },
@@ -1042,7 +1042,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}".`,
+            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}". Pass host values as arguments via evalInPage() in packages/workstation/src/ego/in-page/pageCommon.ts.`,
           });
         }
       },
@@ -1063,7 +1063,7 @@ const packageBoundaryRule = {
               context.report({
                 node: spec,
                 message:
-                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot import "atomicTransitionStateDoc". Use kit/transition.ts or kit/funnelTransition.ts helpers instead.',
+                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot import "atomicTransitionStateDoc". Use packages/cloud/src/kit/transition.ts (transitionStatus/transitionDoc/mustTransitionDoc) or packages/cloud/src/kit/funnelTransition.ts (advanceFunnelStageTx) instead.',
               });
             }
           }
@@ -1079,7 +1079,7 @@ const packageBoundaryRule = {
               context.report({
                 node: spec,
                 message:
-                  `Sub-layer boundary violation: "${relPath}" cannot import BrowserSession as a value/namespace. Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` + \`type BrowserLockToken\`.`,
+                  `Sub-layer boundary violation: "${relPath}" cannot import BrowserSession as a value/namespace. Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` + \`type BrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
               });
               continue;
             }
@@ -1091,7 +1091,7 @@ const packageBoundaryRule = {
               context.report({
                 node: spec,
                 message:
-                  `Sub-layer boundary violation: "${relPath}" cannot value-import "BrowserSession". Use \`import type { BrowserSession }\` instead.`,
+                  `Sub-layer boundary violation: "${relPath}" cannot value-import "BrowserSession". Use \`import type { BrowserSession }\` from packages/workstation/src/browserSession.ts instead.`,
               });
             }
           }
@@ -1106,7 +1106,7 @@ const packageBoundaryRule = {
             if (spec.type === "ImportNamespaceSpecifier" || spec.type === "ImportDefaultSpecifier") {
               context.report({
                 node: spec,
-                message: `Package boundary violation: namespace/default import from "${node.source.value}" is forbidden in production packages.`,
+                message: `Package boundary violation: namespace/default import from "${node.source.value}" is forbidden in production packages. Use static ESM imports (import ... from "...") instead.`,
               });
               continue;
             }
@@ -1116,7 +1116,7 @@ const packageBoundaryRule = {
               }
               context.report({
                 node: spec,
-                message: `Package boundary violation: importing createRequire from "${node.source.value}" is forbidden in production packages.`,
+                message: `Package boundary violation: importing createRequire from "${node.source.value}" is forbidden in production packages. Use static ESM imports (import ... from "...") instead.`,
               });
             }
           }
@@ -1136,7 +1136,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}".`,
+            message: `Sub-layer boundary violation: packages/workstation/src/ego/in-page/** cannot declare Node global "${node.id.name}". Pass host values as arguments via evalInPage() in packages/workstation/src/ego/in-page/pageCommon.ts.`,
           });
         }
         if (node.id?.type === "ObjectPattern") {
@@ -1150,7 +1150,7 @@ const packageBoundaryRule = {
               if (prop.type === "Property" && getPropertyKeyName(prop) === "constructor") {
                 context.report({
                   node: prop,
-                  message: `Sub-layer boundary violation: "${relPath}" cannot access .constructor on BrowserSession.`,
+                  message: `Sub-layer boundary violation: "${relPath}" cannot access .constructor on BrowserSession. Use assertBrowserLockToken() / isActiveBrowserLockToken() from packages/workstation/src/browserSession.ts instead.`,
                 });
               }
             }
@@ -1167,7 +1167,7 @@ const packageBoundaryRule = {
               context.report({
                 node: prop,
                 message:
-                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot destructure "atomicTransitionStateDoc" from kit/db. Use kit/transition.ts or kit/funnelTransition.ts helpers instead.',
+                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot destructure "atomicTransitionStateDoc" from kit/db. Use packages/cloud/src/kit/transition.ts (transitionStatus/transitionDoc/mustTransitionDoc) or packages/cloud/src/kit/funnelTransition.ts helpers instead.',
               });
             }
             const localName =
@@ -1201,7 +1201,7 @@ const packageBoundaryRule = {
               context.report({
                 node: spec,
                 message:
-                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot re-export "atomicTransitionStateDoc".',
+                  'Sub-layer boundary violation: packages/cloud/src/services/** cannot re-export "atomicTransitionStateDoc". Use packages/cloud/src/kit/transition.ts (transitionStatus/transitionDoc/mustTransitionDoc) or packages/cloud/src/kit/funnelTransition.ts helpers instead.',
               });
             }
           }
@@ -1218,7 +1218,7 @@ const packageBoundaryRule = {
               context.report({
                 node: spec,
                 message:
-                  `Sub-layer boundary violation: "${relPath}" cannot value re-export "BrowserSession".`,
+                  `Sub-layer boundary violation: "${relPath}" cannot value re-export "BrowserSession". Re-export \`export type { BrowserSession }\` from packages/workstation/src/browserSession.ts instead.`,
               });
             }
           }
@@ -1232,7 +1232,7 @@ const packageBoundaryRule = {
             if (getExportedLocalName(spec) === "createRequire") {
               context.report({
                 node: spec,
-                message: `Package boundary violation: re-exporting createRequire from "${node.source.value}" is forbidden in production packages.`,
+                message: `Package boundary violation: re-exporting createRequire from "${node.source.value}" is forbidden in production packages. Use static ESM imports (import ... from "...") instead.`,
               });
             }
           }
@@ -1251,7 +1251,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Package boundary violation: re-exporting from "${node.source.value}" is forbidden in production packages.`,
+            message: `Package boundary violation: re-exporting from "${node.source.value}" is forbidden in production packages. Use static ESM imports (import ... from "...") instead.`,
           });
         }
         if (
@@ -1264,7 +1264,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: "${relPath}" cannot re-export from "${node.source.value}".`,
+            message: `Sub-layer boundary violation: "${relPath}" cannot re-export from "${node.source.value}". Use \`export type { BrowserSession }\` from packages/workstation/src/browserSession.ts instead.`,
           });
         }
         checkSpecifier(node.source);
@@ -1276,7 +1276,7 @@ const packageBoundaryRule = {
         if (isProdPackage && (!node.source || node.source.type !== "Literal" || typeof node.source.value !== "string")) {
           context.report({
             node,
-            message: "Package boundary violation: dynamic import(...) must use a static string literal.",
+            message: "Package boundary violation: dynamic import(...) must use a static string literal (e.g., import(\"./routes/auth.ts\")) so bundlers and DAG checks can resolve it.",
           });
           return;
         }
@@ -1289,7 +1289,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${node.source.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\`.`,
+            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${node.source.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
           });
           return;
         }
@@ -1318,7 +1318,7 @@ const packageBoundaryRule = {
           context.report({
             node,
             message:
-              "Package boundary violation: passing bare `process` as a value/argument is forbidden in production packages. Access safe fields like process.env or process.argv directly.",
+              "Package boundary violation: passing bare `process` as a value/argument is forbidden in production packages. Pass explicit fields like process.env.<KEY> or process.argv instead.",
           });
         }
       },
@@ -1329,7 +1329,7 @@ const packageBoundaryRule = {
             context.report({
               node,
               message:
-                'Package boundary violation: referencing "getBuiltinModule" is forbidden in production packages and *.kernel.ts.',
+                'Package boundary violation: referencing "getBuiltinModule" is forbidden in production packages and *.kernel.ts. Use explicit static node:* ESM imports (e.g., import fs from "node:fs") in host modules instead.',
             });
           }
         }
@@ -1341,7 +1341,7 @@ const packageBoundaryRule = {
           context.report({
             node,
             message:
-              'Package boundary violation: referencing "getBuiltinModule" is forbidden in production packages and *.kernel.ts.',
+              'Package boundary violation: referencing "getBuiltinModule" is forbidden in production packages and *.kernel.ts. Use explicit static node:* ESM imports (e.g., import fs from "node:fs") in host modules instead.',
           });
         }
       },
@@ -1351,7 +1351,7 @@ const packageBoundaryRule = {
           context.report({
             node,
             message:
-              'Package boundary violation: accessing "getBuiltinModule" is forbidden in production packages and *.kernel.ts.',
+              'Package boundary violation: accessing "getBuiltinModule" is forbidden in production packages and *.kernel.ts. Use explicit static node:* ESM imports (e.g., import fs from "node:fs") in host modules instead.',
           });
           return;
         }
@@ -1363,7 +1363,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: `Sub-layer boundary violation: "${relPath}" cannot access .constructor / ["constructor"] on BrowserSession.`,
+            message: `Sub-layer boundary violation: "${relPath}" cannot access .constructor / ["constructor"] on BrowserSession. Use assertBrowserLockToken() / isActiveBrowserLockToken() from packages/workstation/src/browserSession.ts instead.`,
           });
           return;
         }
@@ -1377,7 +1377,7 @@ const packageBoundaryRule = {
           context.report({
             node,
             message:
-              'Sub-layer boundary violation: packages/cloud/src/services/** cannot access "atomicTransitionStateDoc" from kit/db namespace.',
+              'Sub-layer boundary violation: packages/cloud/src/services/** cannot access "atomicTransitionStateDoc" from kit/db namespace. Use packages/cloud/src/kit/transition.ts (transitionStatus/transitionDoc/mustTransitionDoc) or packages/cloud/src/kit/funnelTransition.ts helpers instead.',
           });
         }
       },
@@ -1400,7 +1400,7 @@ const packageBoundaryRule = {
         if (callee.type === "Identifier" && callee.name === "require") {
           context.report({
             node,
-            message: "Package boundary violation: calling require() is forbidden in production packages.",
+            message: "Package boundary violation: calling require() is forbidden in production packages. Use static ESM imports (import ... from \"...\") instead.",
           });
           return;
         }
@@ -1412,7 +1412,7 @@ const packageBoundaryRule = {
         ) {
           context.report({
             node,
-            message: "Package boundary violation: calling require() is forbidden in production packages.",
+            message: "Package boundary violation: calling require() is forbidden in production packages. Use static ESM imports (import ... from \"...\") instead.",
           });
           return;
         }
@@ -1423,7 +1423,7 @@ const packageBoundaryRule = {
         if (isCreateRequireCall) {
           context.report({
             node,
-            message: "Package boundary violation: calling createRequire() is forbidden in production packages.",
+            message: "Package boundary violation: calling createRequire() is forbidden in production packages. Use static ESM imports (import ... from \"...\") instead.",
           });
           return;
         }
@@ -1434,7 +1434,7 @@ const packageBoundaryRule = {
         if (isGetBuiltinModuleCall) {
           context.report({
             node,
-            message: "Package boundary violation: calling process.getBuiltinModule() is forbidden in production packages.",
+            message: "Package boundary violation: calling process.getBuiltinModule() is forbidden in production packages. Use explicit static node:* ESM imports (e.g., import fs from \"node:fs\") in host modules instead.",
           });
           return;
         }
@@ -1450,7 +1450,7 @@ const packageBoundaryRule = {
           ) {
             context.report({
               node,
-              message: `Sub-layer boundary violation: "${relPath}" cannot call ${protoParts[0]}.getPrototypeOf() on BrowserSession.`,
+              message: `Sub-layer boundary violation: "${relPath}" cannot call ${protoParts[0]}.getPrototypeOf() on BrowserSession. Use assertBrowserLockToken() / isActiveBrowserLockToken() from packages/workstation/src/browserSession.ts instead.`,
             });
             return;
           }
@@ -1472,7 +1472,7 @@ const packageBoundaryRule = {
             ) {
               context.report({
                 node,
-                message: `Sub-layer boundary violation: "${relPath}" cannot invoke ${firstTarget[0]}.getPrototypeOf() on BrowserSession via Reflect.apply.`,
+                message: `Sub-layer boundary violation: "${relPath}" cannot invoke ${firstTarget[0]}.getPrototypeOf() on BrowserSession via Reflect.apply. Use assertBrowserLockToken() / isActiveBrowserLockToken() from packages/workstation/src/browserSession.ts instead.`,
               });
               return;
             }
@@ -1487,7 +1487,7 @@ const packageBoundaryRule = {
           context.report({
             node,
             message:
-              "Package boundary violation: computed dynamic call process[expr]() is forbidden in production packages.",
+              "Package boundary violation: computed dynamic call process[expr]() is forbidden in production packages. Access explicit properties like process.env.<KEY> or process.cwd() directly.",
           });
         }
       },
@@ -3275,7 +3275,7 @@ const noEmptyCatchRule = {
           context.report({
             node,
             message:
-              "Empty catch block is forbidden in production packages. Log, rethrow, or explicitly handle the error.",
+              "Empty catch block is forbidden in production packages. Log and rethrow, or return failedOutcome()/unknownOutcome() from packages/shared/src/outcome.ts (or packages/workstation/src/outcome.ts in workstation).",
           });
         }
       },
@@ -3626,7 +3626,7 @@ const noRouteTypeAssertionRule = {
         if (variable && (variable.defs?.length ?? 0) > 0) return;
         context.report({
           node,
-          message: `Route handler must not reference "${node.name}". Validate and construct payloads inside services/* or kit/*.`,
+          message: `Route handler must not reference "${node.name}". Validate and construct payloads via packages/cloud/src/kit/parse.ts helpers (e.g., requireString/requirePlainObject) or services/*.`,
         });
       },
       CallExpression(node) {
@@ -3636,21 +3636,23 @@ const noRouteTypeAssertionRule = {
           context.report({
             node,
             message:
-              "Route handler must not call JSON.parse(). Validate and parse JSON payloads inside services/* or kit/*.",
+              "Route handler must not call JSON.parse(). Parse and validate JSON payloads inside services/* or validate objects with packages/cloud/src/kit/parse.ts (requirePlainObject/requireString).",
           });
           return;
         }
         if (parts && parts.length === 2 && parts[0] === "Object" && parts[1] === "create") {
           context.report({
             node,
-            message: "Route handler must not call Object.create().",
+            message:
+              "Route handler must not call Object.create(). Build plain records with object literals or sanitize inputs with readPlainRecord()/requirePlainObject() in packages/cloud/src/kit/parse.ts.",
           });
           return;
         }
         if (parts && parts.length === 2 && parts[0] === "Reflect" && parts[1] === "construct") {
           context.report({
             node,
-            message: "Route handler must not call Reflect.construct().",
+            message:
+              "Route handler must not call Reflect.construct(). Construct typed objects directly in services/* or validate inputs with packages/cloud/src/kit/parse.ts.",
           });
           return;
         }
@@ -3665,7 +3667,8 @@ const noRouteTypeAssertionRule = {
           if (unwrappedArg?.type === "MemberExpression" && getResolvedMemberPropertyName(context, unwrappedArg) === "json") {
             context.report({
               node,
-              message: "Route handler must not invoke .json() via Reflect.apply().",
+              message:
+                "Route handler must not invoke .json() via Reflect.apply(). Parse and validate payloads inside services/* using packages/cloud/src/kit/parse.ts helpers.",
             });
             return;
           }
@@ -3673,7 +3676,8 @@ const noRouteTypeAssertionRule = {
         if (target?.type === "MemberExpression" && getResolvedMemberPropertyName(context, target) === "json") {
           context.report({
             node,
-            message: "Route handler must not call .json() / [\"json\"](). Validate payloads inside services/* or kit/*.",
+            message:
+              "Route handler must not call .json() / [\"json\"](). Validate payloads inside services/* using packages/cloud/src/kit/parse.ts (requirePlainObject/requireString/requireArray).",
           });
         }
       },
@@ -3682,7 +3686,7 @@ const noRouteTypeAssertionRule = {
         if (parts && parts.length === 1 && ROUTE_FORBIDDEN_GLOBALS.has(parts[0])) {
           context.report({
             node,
-            message: `Route handler must not reference "${parts[0]}".`,
+            message: `Route handler must not reference "${parts[0]}". Validate and construct payloads via packages/cloud/src/kit/parse.ts helpers or services/*.`,
           });
           return;
         }
@@ -3692,7 +3696,7 @@ const noRouteTypeAssertionRule = {
             context.report({
               node,
               message:
-                "Route handler must not reference JSON.parse. Validate and parse JSON payloads inside services/* or kit/*.",
+                "Route handler must not reference JSON.parse. Parse and validate JSON payloads inside services/* or validate objects with packages/cloud/src/kit/parse.ts (requirePlainObject/requireString).",
             });
             return;
           }
@@ -3700,7 +3704,8 @@ const noRouteTypeAssertionRule = {
             if (node.parent?.type === "CallExpression" && node.parent.callee === node) return;
             context.report({
               node,
-              message: "Route handler must not reference Object.create.",
+              message:
+                "Route handler must not reference Object.create. Build plain records with object literals or readPlainRecord()/requirePlainObject() in packages/cloud/src/kit/parse.ts.",
             });
             return;
           }
@@ -3708,7 +3713,8 @@ const noRouteTypeAssertionRule = {
             if (node.parent?.type === "CallExpression" && node.parent.callee === node) return;
             context.report({
               node,
-              message: "Route handler must not reference Reflect.construct.",
+              message:
+                "Route handler must not reference Reflect.construct. Construct typed objects directly in services/* or validate inputs with packages/cloud/src/kit/parse.ts.",
             });
             return;
           }
@@ -3718,20 +3724,22 @@ const noRouteTypeAssertionRule = {
         if (isAsConstExpression(node)) return;
         context.report({
           node,
-          message: "Route handler must not use non-const `as` type assertions. Validate at boundaries or move into services/*.",
+          message:
+            "Route handler must not use non-const `as` type assertions. Parse and validate values with packages/cloud/src/kit/parse.ts (requireString/requireEnum/requireInt/requirePlainObject) or move logic into services/*.",
         });
       },
       TSTypeAssertion(node) {
         context.report({
           node,
-          message: "Route handler must not use angle-bracket type assertions `<T>x`.",
+          message:
+            "Route handler must not use angle-bracket type assertions `<T>x`. Parse and validate values with packages/cloud/src/kit/parse.ts (requireString/requireEnum/requireInt/requirePlainObject) or move logic into services/*.",
         });
       },
       TSTypePredicate(node) {
         context.report({
           node,
           message:
-            "Route handler must not declare user-defined type predicates (`x is T` / `asserts x`). Validate at boundaries or move into services/*.",
+            "Route handler must not declare user-defined type predicates (`x is T` / `asserts x`). Use packages/cloud/src/kit/parse.ts validators (e.g., isPlainObject/requirePlainObject) or move guards into services/*.",
         });
       },
     };

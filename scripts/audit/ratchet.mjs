@@ -1393,6 +1393,37 @@ export function checkRatchet(opts = {}) {
   return { ok: violations.length === 0, violations, warnings, improvements, measured, baseline };
 }
 
+export function diffTightenedBaselineFields(prevBaseline, nextBaseline) {
+  const tightened = [];
+  if (!isPlainObject(prevBaseline) || !isPlainObject(nextBaseline)) return tightened;
+  for (const key of ["defaultMaxFileLines", "maxProseCommentLines"]) {
+    if (isFiniteNumber(prevBaseline[key]) && isFiniteNumber(nextBaseline[key]) && nextBaseline[key] < prevBaseline[key]) {
+      tightened.push(`${key}: ${prevBaseline[key]} -> ${nextBaseline[key]}`);
+    }
+  }
+  for (const section of ["swallowedErrors", "watchedFileLines", "r6ClassBans"]) {
+    const prevMap = prevBaseline[section];
+    const nextMap = nextBaseline[section];
+    if (!isPlainObject(prevMap) || !isPlainObject(nextMap)) continue;
+    for (const [key, prevVal] of Object.entries(prevMap).sort(([a], [b]) => a.localeCompare(b))) {
+      if (isFiniteNumber(prevVal) && isFiniteNumber(nextMap[key]) && nextMap[key] < prevVal) {
+        tightened.push(`${section}["${key}"]: ${prevVal} -> ${nextMap[key]}`);
+      }
+    }
+  }
+  const prevAllow = isPlainObject(prevBaseline.fileLineAllowlist) ? prevBaseline.fileLineAllowlist : {};
+  const nextAllow = isPlainObject(nextBaseline.fileLineAllowlist) ? nextBaseline.fileLineAllowlist : {};
+  for (const [rel, prevVal] of Object.entries(prevAllow).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!isFiniteNumber(prevVal)) continue;
+    if (!Object.hasOwn(nextAllow, rel)) {
+      tightened.push(`fileLineAllowlist["${rel}"]: ${prevVal} -> removed`);
+    } else if (isFiniteNumber(nextAllow[rel]) && nextAllow[rel] < prevVal) {
+      tightened.push(`fileLineAllowlist["${rel}"]: ${prevVal} -> ${nextAllow[rel]}`);
+    }
+  }
+  return tightened;
+}
+
 export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_PATH, allowIncrease = false } = {}) {
   const hasExisting = fs.existsSync(baselinePath);
   const prev = hasExisting ? loadBaseline(baselinePath) : null;
@@ -1473,11 +1504,18 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
     fileLineAllowlist: nextAllow,
     r6ClassBans: nextR6,
   };
-  return { ok: true, increases, nextBaseline, measured };
+  return {
+    ok: true,
+    increases,
+    tightened: diffTightenedBaselineFields(prev, nextBaseline),
+    nextBaseline,
+    measured,
+  };
 }
 
 function parseRatchetCliArgs(argv, env = process.env) {
   let doUpdate = false;
+  let doTighten = false;
   let allowIncrease = false;
   let asJson = false;
   let explicitBase = false;
@@ -1487,6 +1525,8 @@ function parseRatchetCliArgs(argv, env = process.env) {
     const arg = argv[i];
     if (arg === "--update") {
       doUpdate = true;
+    } else if (arg === "--tighten") {
+      doTighten = true;
     } else if (arg === "--allow-increase") {
       allowIncrease = true;
     } else if (arg === "--json") {
@@ -1504,6 +1544,10 @@ function parseRatchetCliArgs(argv, env = process.env) {
     }
   }
 
+  if (doTighten && allowIncrease) {
+    throw new Error("Cannot combine --tighten with --allow-increase");
+  }
+
   if (!explicitBase) {
     baseRef = normalizeBaseRef(env?.WXTZ_DIFF_BASE);
   }
@@ -1513,7 +1557,7 @@ function parseRatchetCliArgs(argv, env = process.env) {
       ? env.WXTZ_ALLOW_BASELINE_INCREASE_REASON.trim()
       : "";
 
-  return { doUpdate, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason };
+  return { doUpdate, doTighten, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason };
 }
 
 function main() {
@@ -1524,7 +1568,36 @@ function main() {
     console.error(`Invalid ratchet CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
-  const { doUpdate, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason } = cli;
+  const { doUpdate, doTighten, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason } = cli;
+
+  if (doTighten) {
+    if (!fs.existsSync(BASELINE_PATH)) {
+      console.error(`Missing ratchet baseline file for --tighten: ${path.relative(ROOT, BASELINE_PATH)}`);
+      process.exit(1);
+    }
+    const res = buildUpdatedBaseline({ allowIncrease: false });
+    if (!res.ok) {
+      console.error("Refusing to tighten ratchet baseline (increase or guard violation detected):");
+      for (const item of res.increases) console.error(`  - ${item}`);
+      process.exit(1);
+    }
+    if (res.tightened.length === 0) {
+      if (asJson) {
+        console.log(JSON.stringify({ tightened: false, tightenedFields: [], baseline: res.nextBaseline }, null, 2));
+      } else {
+        console.log("Ratchet baseline already tight (no fields lowered).");
+      }
+      return;
+    }
+    fs.writeFileSync(BASELINE_PATH, `${JSON.stringify(res.nextBaseline, null, 2)}\n`, "utf8");
+    if (asJson) {
+      console.log(JSON.stringify({ tightened: true, tightenedFields: res.tightened, baseline: res.nextBaseline }, null, 2));
+    } else {
+      console.log(`Tightened ${path.relative(ROOT, BASELINE_PATH)}:`);
+      for (const item of res.tightened) console.log(`  - ${item}`);
+    }
+    return;
+  }
 
   if (doUpdate) {
     const res = buildUpdatedBaseline({ allowIncrease });
