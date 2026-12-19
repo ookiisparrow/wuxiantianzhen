@@ -430,11 +430,70 @@ function findLocalFunctionDefs(codeOnly, rawSrc) {
 
 const HELPER_NAME_CALL_RE = /\b(assert[A-Z]\w*|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*|run[A-Z]\w*Test\w*|test[A-Z]\w*)\s*\(/g;
 
+function unwrapBranchBlock(code) {
+  const trimmed = code.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+  const b = extractBalancedAligned(trimmed, trimmed, 0, "{", "}");
+  return b && b.endIdx === trimmed.length - 1 ? b.bodyCodeOnly : trimmed;
+}
+
+function stripNonGuaranteedIfStatements(codeOnly, localFnDefs, visited) {
+  let out = "";
+  let pos = 0;
+  const ifRe = /(?<!\.)\bif\s*\(/g;
+  while (pos < codeOnly.length) {
+    ifRe.lastIndex = pos;
+    const m = ifRe.exec(codeOnly);
+    if (!m) {
+      out += codeOnly.slice(pos);
+      break;
+    }
+    const condBal = extractBalancedAligned(codeOnly, codeOnly, m.index + m[0].length - 1, "(", ")");
+    if (!condBal) {
+      out += codeOnly.slice(pos, m.index + m[0].length);
+      pos = m.index + m[0].length;
+      continue;
+    }
+    const consStart = condBal.endIdx + 1;
+    const consEnd = extractStatementOrBlockEnd(codeOnly, consStart);
+    if (consEnd < 0) {
+      out += codeOnly.slice(pos, consStart);
+      pos = consStart;
+      continue;
+    }
+    let afterCons = consEnd;
+    while (afterCons < codeOnly.length && /\s/.test(codeOnly[afterCons])) afterCons += 1;
+    const elseM = codeOnly.slice(afterCons).match(/^else\b/);
+    out += codeOnly.slice(pos, m.index);
+    if (!elseM) {
+      pos = consEnd;
+      continue;
+    }
+    const elseStart = afterCons + elseM[0].length;
+    const elseEnd = extractStatementOrBlockEnd(codeOnly, elseStart);
+    if (elseEnd < 0) {
+      pos = elseStart;
+      continue;
+    }
+    const thenBody = unwrapBranchBlock(codeOnly.slice(consStart, consEnd));
+    const elseBody = unwrapBranchBlock(codeOnly.slice(elseStart, elseEnd));
+    const branchHasGuarantee = (branch) =>
+      /\bthrow\b/.test(stripNonGuaranteedIfStatements(branch, localFnDefs, new Set(visited))) ||
+      bodyHasEffectiveAssertion(branch, localFnDefs, new Set(visited));
+    if (branchHasGuarantee(thenBody) && branchHasGuarantee(elseBody)) {
+      out += codeOnly.slice(m.index, elseEnd);
+    }
+    pos = elseEnd;
+  }
+  return out;
+}
+
 function bodyHasEffectiveAssertion(bodyCodeOnly, localFnDefs, visited = new Set()) {
-  if (/\b(?:assert|expect)\s*[.(]/.test(bodyCodeOnly)) return true;
+  const guaranteedBody = stripNonGuaranteedIfStatements(bodyCodeOnly, localFnDefs, visited);
+  if (/\b(?:assert|expect)\s*[.(]/.test(guaranteedBody)) return true;
   HELPER_NAME_CALL_RE.lastIndex = 0;
   let m;
-  while ((m = HELPER_NAME_CALL_RE.exec(bodyCodeOnly)) !== null) {
+  while ((m = HELPER_NAME_CALL_RE.exec(guaranteedBody)) !== null) {
     const helperName = m[1];
     const localDefs = localFnDefs.get(helperName);
     if (!localDefs || localDefs.length === 0) return true;
@@ -617,6 +676,23 @@ function findLoopTestGating(codeOnly, testCallRe, baseLine, relPath, violations)
       const line = baseLine + lineNumberAt(codeOnly, bodyStart + hit.index) - 1;
       violations.push(
         `${relPath}:${line}: forbidden loop-wrapped test registration — tests in __tests__/ must be declared unconditionally`,
+      );
+    }
+  }
+  const switchRe = /\bswitch\s*\(/g;
+  while ((m = switchRe.exec(codeOnly)) !== null) {
+    const condBal = extractBalancedAligned(codeOnly, codeOnly, m.index + m[0].length - 1, "(", ")");
+    if (!condBal) continue;
+    const bodyStart = condBal.endIdx + 1;
+    const bodyEnd = extractStatementOrBlockEnd(codeOnly, bodyStart);
+    if (bodyEnd < 0) continue;
+    const bodySlice = codeOnly.slice(bodyStart, bodyEnd);
+    testCallRe.lastIndex = 0;
+    const hit = testCallRe.exec(bodySlice);
+    if (hit) {
+      const line = baseLine + lineNumberAt(codeOnly, bodyStart + hit.index) - 1;
+      violations.push(
+        `${relPath}:${line}: forbidden switch-gated test registration — tests in __tests__/ must be declared unconditionally`,
       );
     }
   }

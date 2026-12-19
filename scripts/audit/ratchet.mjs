@@ -275,6 +275,16 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0, trivial
       return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
     }
   }
+  const builtinCallMatch = c.match(/^(?:Math|JSON|Array|Object)\s*\.\s*[A-Za-z_$][\w$]*\s*\(/);
+  if (builtinCallMatch) {
+    const openIdx = builtinCallMatch[0].length - 1;
+    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
+    }
+  }
   // Array literal of trivial literals: [], [null], [0, ""]
   if (c.startsWith("[") && c.endsWith("]")) {
     const b = extractBalancedAligned(c, r, 0, "[", "]");
@@ -821,6 +831,40 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
       continue;
     }
     const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
+    if (!handlerArg) continue;
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
+    if (kind) {
+      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      if (!consumeExemption([hitLine, hitLine - 1])) {
+        hits.push({
+          line: hitLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+
+  const reflectApplyRe = /\bReflect\s*\.\s*apply\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = reflectApplyRe.exec(codeOnly)) !== null) {
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (args.length < 3) continue;
+    const targetStripped = stripOuterParensAndTsCasts(args[0].codeOnly, args[0].raw).codeOnly;
+    const targetMethodM = targetStripped.match(/(?:\.\s*(catch|then)|\[\s*(["'`])(catch|then)\2\s*\])\s*$/);
+    const method = targetMethodM ? (targetMethodM[1] ?? targetMethodM[3]) : null;
+    if (!method) continue;
+    const argList = stripOuterParensAndTsCasts(args[2].codeOnly, args[2].raw);
+    if (!argList.codeOnly.startsWith("[") || !argList.codeOnly.endsWith("]")) continue;
+    const arrBal = extractBalancedAligned(argList.codeOnly, argList.raw, 0, "[", "]");
+    if (!arrBal || arrBal.endIdx !== argList.codeOnly.length - 1) continue;
+    const callArgs = splitTopLevelCommasAligned(arrBal.bodyCodeOnly, arrBal.bodyRaw);
+    if (method === "then" && callArgs.length >= 2 && isIdenticalNonTrivialIdentArrow(callArgs[0], callArgs[1])) {
+      continue;
+    }
+    const handlerArg = method === "catch" ? callArgs[0] : callArgs.length >= 2 ? callArgs[1] : null;
     if (!handlerArg) continue;
     const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
     if (kind) {

@@ -372,25 +372,28 @@ test("Ratchet guard (audit script): --update refuses to raise baseline numbers w
   const os = await import("node:os");
   const { buildUpdatedBaseline, loadBaseline } = await loadRatchetModule();
   const realBase = loadBaseline();
-  const tmpFile = path.join(os.tmpdir(), `wxtz-ratchet-test-${process.pid}-${Date.now()}.json`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ratchet-update-"));
+  const tmpFile = path.join(tmpRoot, "baseline.json");
   try {
+    const sampleFile = path.join(tmpRoot, "packages/cloud/src/syntheticSwallow.ts");
+    fs.mkdirSync(path.dirname(sampleFile), { recursive: true });
+    fs.writeFileSync(sampleFile, "export function f(fn: () => number): number { try { return fn(); } catch { return 0; } }\n", "utf8");
     const stricter = {
       ...realBase,
       swallowedErrors: {
         ...realBase.swallowedErrors,
-        cloud: Math.max(0, (realBase.swallowedErrors.cloud ?? 1) - 1),
+        cloud: 0,
       },
     };
     fs.writeFileSync(tmpFile, JSON.stringify(stricter, null, 2), "utf8");
-    if ((realBase.swallowedErrors.cloud ?? 0) > 0) {
-      const blocked = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: false });
-      assert.equal(blocked.ok, false, "Expected upward baseline update to be refused without allowIncrease");
-      assert.ok(blocked.increases.some((s) => s.includes("swallowedErrors.cloud")));
-      const allowed = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: true });
-      assert.equal(allowed.ok, true, "Expected allowIncrease=true to permit baseline update");
-    }
+    const blocked = buildUpdatedBaseline({ rootDir: tmpRoot, baselinePath: tmpFile, allowIncrease: false });
+    assert.equal(blocked.ok, false, "Expected upward baseline update to be refused without allowIncrease");
+    assert.ok(blocked.increases.some((s) => s.includes("swallowedErrors.cloud")));
+    const allowed = buildUpdatedBaseline({ rootDir: tmpRoot, baselinePath: tmpFile, allowIncrease: true });
+    assert.equal(allowed.ok, true, "Expected allowIncrease=true to permit baseline update");
+    assert.ok(allowed.increases.some((s) => s.includes("swallowedErrors.cloud")));
   } finally {
-    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
