@@ -162,15 +162,15 @@ test("Wave 3 [M1-04 / M2-06]: commitDouyinBatchToCloud propagates skipCoolingOff
   await commitDouyinBatchToCloud({
     cloud,
     orderRows: [
-      { externalOrderId: "6962000000000000701" },
-      { externalOrderId: "6962000000000000702" },
-      { externalOrderId: "6962000000000000703" },
+      { externalOrderId: "6962000000000000701", skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0701" },
+      { externalOrderId: "6962000000000000702", skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0702" },
+      { externalOrderId: "6962000000000000703", skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0703" },
     ],
     refundRows: [],
     chunkSize: 2,
     autoDispatchNow: true,
     skipCoolingOff: true,
-  } as Parameters<typeof commitDouyinBatchToCloud>[0] & { skipCoolingOff?: boolean });
+  });
   assert.equal(payloads.length, 2);
   assert.equal(payloads[0]!.autoDispatchNow, false);
   assert.equal(payloads[1]!.autoDispatchNow, true);

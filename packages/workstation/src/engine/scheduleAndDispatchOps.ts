@@ -42,13 +42,15 @@ function bumpRelayFailure(ctx: EngineContext, kindLabel: "跨夜补发" | "加�
 export async function syncCloudSettingsOp(ctx: EngineContext, syncedAtMs = ctx.deps.nowFn()): Promise<CloudWorkstationSettings | null> {
   const { st, deps } = ctx;
   if (!st.cloud) return null;
-  let snap: CloudWorkstationSettings;
-  try { snap = await st.cloud.invoke<CloudWorkstationSettings>("admin.getSettingsSnapshot", {}); }
+  let rawSnap: unknown;
+  try { rawSnap = await st.cloud.invoke("admin.getSettingsSnapshot", {}); }
   catch (err) { if (isNotFoundErr(err)) return null; throw err; }
-  if (!snap || typeof snap !== "object") return null;
+  if (!rawSnap || typeof rawSnap !== "object") return null;
+  const sanitized = sanitizeCloudSettings(rawSnap);
+  const snap: CloudWorkstationSettings = sanitized ?? {};
   st.cloudSettings = snap;
   st.lastCloudSettingsSyncedAt = syncedAtMs;
-  deps.opts.onCloudSettingsPersist?.(sanitizeCloudSettings(snap));
+  deps.opts.onCloudSettingsPersist?.(sanitized);
   const cloudDriver = snap.doudian?.driver;
   if ((cloudDriver === "ego_cdp" || cloudDriver === "doudian_openapi") && cloudDriver !== st.config.channelDriver) {
     try {

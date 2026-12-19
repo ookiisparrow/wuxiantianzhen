@@ -314,11 +314,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     opts.doudianOrigin ?? (!opts.transport ? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || DOUDIAN_ORIGIN) : (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined));
   const isLiveDoudianTarget = Boolean(resolvedDoudianOrigin && !isLoopbackHttpUrl(resolvedDoudianOrigin));
 
+  const browserSession = new BrowserSession({ nowFn: opts.nowFn });
   const transport = opts.transport ?? createEgoCliTransport({
     spaceName: process.env.WXTZ_EGO_SPACE_NAME?.trim() || "wxtz-doudian-workstation",
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     forensics,
     incidentsDir: resolvedIncidentsDir,
+    browserSession,
     getCloudEndpointUrl: () => {
       const activeRun = engineRef?.getActiveRunCloudEndpointUrl();
       return activeRun && isLoopbackHttpUrl(activeRun) ? activeRun : (engineRef?.getConfig().cloudEndpointUrl || cloudEndpointUrl);
@@ -333,7 +335,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const resolvedDispatchWalPath =
     opts.dispatchCheckpointPath !== undefined ? opts.dispatchCheckpointPath : resolvedStatePath ? `${resolvedStatePath}.dispatch-wal.json` : null;
 
-  const browserSession = new BrowserSession({ nowFn: opts.nowFn });
   const egoDriver = new DoudianEgoCdpDriver({ transport, cloud, browserSession,
     doudianShopId: mergedInit.doudianShopId ?? "D1",
     primaryCarrier: mergedInit.primaryCarrier ?? DEFAULT_PRIMARY_CARRIER,

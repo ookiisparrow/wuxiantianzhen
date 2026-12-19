@@ -911,10 +911,10 @@ test("[M5-03] child refund C2 does not strip sibling C1 from closedOrderIds, com
   await commitDouyinBatchToCloud({
     cloud: mockCloud,
     orderRows: [
-      { externalOrderId: c1, parentExternalOrderId: parentId },
-      { externalOrderId: c2, parentExternalOrderId: parentId },
+      { externalOrderId: c1, parentExternalOrderId: parentId, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0001" },
+      { externalOrderId: c2, parentExternalOrderId: parentId, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0002" },
     ],
-    refundRows: [{ externalOrderId: c2, parentExternalOrderId: parentId }],
+    refundRows: [{ externalOrderId: c2, parentExternalOrderId: parentId, refundStatus: "refunding" }],
     closedRefundExternalIds: [c1],
   });
   assert.deepEqual(sentClosedIds, [c1], "child refund C2 must NOT suppress closedRefundExternalIds for sibling C1");

@@ -18,7 +18,7 @@ import {
   type FrontierPushEvent,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
-import type { BrowserLockToken } from "../browserSession.ts";
+import type { BrowserLockToken, BrowserSession } from "../browserSession.ts";
 import { isRecord } from "../fsUtils.ts";
 import type { Outcome } from "../outcome.ts";
 import {
@@ -367,6 +367,7 @@ export interface TransportForensicsPayload {
 export interface EgoCliTransportOptions {
   egoBinPath?: string; spaceName?: string; keepSpaceOpen?: boolean; persistentSession?: boolean;
   doudianOrigin?: string; forensics?: RiskForensicsStore; incidentsDir?: string | null;
+  browserSession?: BrowserSession;
   getCloudEndpointUrl?: () => string; getSourceCloudEndpointUrl?: () => string | undefined;
   getCloudEnvStage?: () => EnvStage | undefined; getSourceEnvStage?: () => EnvStage | undefined;
   getPendingCancelWeaverNo?: () => string | undefined;

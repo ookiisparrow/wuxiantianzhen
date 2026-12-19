@@ -2,7 +2,16 @@ import fs from "node:fs";
 import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, type DoudianDeltaProbeSnapshot, type DoudianDispatchGroupItem, type DoudianListingDraftSpec } from "@wxtz/shared";
+import {
+  DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  type CloudActionInput,
+  type CloudActionOutput,
+  type CloudCallArgs,
+  type DoudianDeltaProbeSnapshot,
+  type DoudianDispatchGroupItem,
+  type DoudianListingDraftSpec,
+  type SharedCloudActionName,
+} from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt } from "@wxtz/cloud";
 import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 import { WorkstationAutopilotEngine, type WorkstationAutopilotEngineOptions } from "../autopilotEngine.ts";
@@ -38,6 +47,36 @@ export async function makeSeededCloud(now = 1_764_200_000_000, dbOpts?: { enforc
   const db = new InMemoryDb(dbOpts);
   await seedDevBaseline(db, { nowUtcMs: now, bankCryptoSecret: TEST_BANK_KEY });
   return { db, cloud: makeCloudClient(db, now) };
+}
+
+export type TypedMockCloudHandlers = {
+  readonly [A in SharedCloudActionName]?: (
+    ...args: CloudCallArgs<A>
+  ) => CloudActionOutput<A> | Promise<CloudActionOutput<A>>;
+};
+
+export function createTypedMockCloudClient(
+  handlers: TypedMockCloudHandlers,
+  onCall?: <A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>) => void,
+): {
+  invoke<A extends SharedCloudActionName>(
+    action: A,
+    ...args: CloudCallArgs<A>
+  ): Promise<CloudActionOutput<A>>;
+} {
+  return {
+    async invoke<A extends SharedCloudActionName>(
+      action: A,
+      ...args: CloudCallArgs<A>
+    ): Promise<CloudActionOutput<A>> {
+      onCall?.(action, ...args);
+      const fn = handlers[action];
+      if (!fn) {
+        throw new Error(`[NOT_FOUND] Unhandled mock cloud action: ${action}`);
+      }
+      return await fn(...args);
+    },
+  };
 }
 
 export function makeMockCloud(

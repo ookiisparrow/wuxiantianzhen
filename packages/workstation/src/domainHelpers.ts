@@ -3,11 +3,14 @@ import {
   hasUrgentDoudianRiskTag,
   stripSyntheticChildSuffix,
   validateDoubleSnapshotEqual,
+  type CloudActionInput,
   type DoudianDispatchGroupItem,
+  type DouyinOrderCsvRow,
+  type DouyinRefundCsvRow,
   type ParsedClosedRefundEntry,
 } from "@wxtz/shared";
 import type { DispatchPageSnapshot } from "./egoDriver.ts";
-import { chunkArray } from "./fsUtils.ts";
+import { chunkArray, isRecord } from "./fsUtils.ts";
 
 export function parseGroupOrderIds(group: DoudianDispatchGroupItem, stripChildSuffix = false): string[] {
   return String(group.unscheduledCommaOrderIds ?? group.commaOrderIds ?? "")
@@ -155,10 +158,15 @@ export function chunkOrdersByParent<TOrder extends { externalOrderId: string; pa
 }
 
 export async function commitDouyinBatchToCloud<
-  TOrder extends { externalOrderId: string; parentExternalOrderId?: string },
-  TRefund extends { externalOrderId: string; parentExternalOrderId?: string },
+  TOrder extends DouyinOrderCsvRow = DouyinOrderCsvRow,
+  TRefund extends DouyinRefundCsvRow = DouyinRefundCsvRow,
 >(params: {
-  cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
+  cloud: {
+    invoke(
+      action: "admin.commitDouyinCsv",
+      payload: CloudActionInput<"admin.commitDouyinCsv">,
+    ): Promise<unknown>;
+  };
   orderRows: readonly TOrder[]; refundRows: readonly TRefund[];
   closedRefundExternalIds?: readonly string[];
   closedRefundEntries?: readonly ParsedClosedRefundEntry[];
@@ -231,14 +239,13 @@ export async function commitDouyinBatchToCloud<
   const coolOpt = params.skipCoolingOff !== undefined ? { skipCoolingOff: params.skipCoolingOff } : {};
   const confirmZeroRefundsToday = params.refundRows.length === 0;
 
-  const send = async (payload: Record<string, unknown>) => {
+  const send = async (payload: Omit<CloudActionInput<"admin.commitDouyinCsv">, "doudianShopId">) => {
     if (params.shouldAbort?.()) throw new Error("ABORTED: 紧急急停已触发，同步已中止");
-    const res = await params.cloud.invoke<{
-      createdPackages?: number; mergedOrders?: number; cancelledPreMake?: number;
-      autoDispatchedCount?: number; cancelPickupPendingPackageIds?: unknown;
-      skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
-    }>("admin.commitDouyinCsv", { ...payload, ...(params.doudianShopId ? { doudianShopId: params.doudianShopId } : {}) });
-    if (!res || typeof res !== "object") return;
+    const res: unknown = await params.cloud.invoke("admin.commitDouyinCsv", {
+      ...payload,
+      ...(params.doudianShopId ? { doudianShopId: params.doudianShopId } : {}),
+    });
+    if (!isRecord(res)) return;
     createdPackages += Number(res.createdPackages ?? 0);
     mergedOrders += Number(res.mergedOrders ?? 0);
     cancelledPreMake += Number(res.cancelledPreMake ?? 0);
@@ -248,7 +255,15 @@ export async function commitDouyinBatchToCloud<
       for (const id of res.cancelPickupPendingPackageIds) if (typeof id === "string" && id.trim()) cancelPickupSet.add(id.trim());
     }
     if (Array.isArray(res.skippedOrderErrors)) {
-      for (const e of res.skippedOrderErrors) if (e && typeof e.externalOrderId === "string") skippedOrderErrors.push(e);
+      for (const e of res.skippedOrderErrors) {
+        if (isRecord(e) && typeof e.externalOrderId === "string" && typeof e.reason === "string") {
+          skippedOrderErrors.push({
+            externalOrderId: e.externalOrderId,
+            ...(typeof e.parentExternalOrderId === "string" ? { parentExternalOrderId: e.parentExternalOrderId } : {}),
+            reason: e.reason,
+          });
+        }
+      }
     }
   };
 
