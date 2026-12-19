@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +12,8 @@ import {
 } from "./test-hygiene.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
+export const BASELINE_REL_PATH = "scripts/audit/ratchet-baseline.json";
+export const BASELINE_PATH = path.join(ROOT, BASELINE_REL_PATH);
 export const DEFAULT_MAX_FILE_LINES = 1200;
 
 export const RATCHET_PACKAGES = Object.freeze(["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
@@ -1106,6 +1108,115 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
   };
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function normalizeBaseRef(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /^0+$/.test(trimmed)) return null;
+  if (trimmed.startsWith("-")) {
+    throw new Error(`Invalid base git ref: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+function resolveBaselineRelPath(rootDir, baselinePath) {
+  if (baselinePath) {
+    const rel = path.relative(rootDir, baselinePath).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel;
+    }
+  }
+  return BASELINE_REL_PATH;
+}
+
+function loadBaselineFromGitRef(rootDir, baseRef, relPath = BASELINE_REL_PATH) {
+  const resolvedSha = execFileSync("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  const listed = execFileSync("git", ["ls-tree", "--name-only", resolvedSha, "--", relPath], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!listed) {
+    return { exists: false, baseline: null, resolvedSha };
+  }
+  const rawJson = execFileSync("git", ["show", `${resolvedSha}:${relPath}`], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return { exists: true, baseline: JSON.parse(rawJson), resolvedSha };
+}
+
+export function compareBaselinesMonotonic(baseBaseline, currentBaseline) {
+  const regressions = [];
+  if (!isPlainObject(baseBaseline)) {
+    return { ok: false, regressions: ["base baseline must be an object"] };
+  }
+  if (!isPlainObject(currentBaseline)) {
+    return { ok: false, regressions: ["current baseline must be an object"] };
+  }
+
+  for (const key of ["defaultMaxFileLines", "maxProseCommentLines"]) {
+    if (!Object.hasOwn(baseBaseline, key) || !isFiniteNumber(baseBaseline[key])) continue;
+    const baseVal = baseBaseline[key];
+    const curVal = currentBaseline[key];
+    if (!Object.hasOwn(currentBaseline, key) || !isFiniteNumber(curVal)) {
+      regressions.push(`${key}: removed or invalid (base ${baseVal})`);
+    } else if (curVal > baseVal) {
+      regressions.push(`${key}: ${baseVal} -> ${curVal} (+${curVal - baseVal})`);
+    }
+  }
+
+  for (const section of ["swallowedErrors", "watchedFileLines", "r6ClassBans"]) {
+    const baseMap = baseBaseline[section];
+    if (!isPlainObject(baseMap)) continue;
+    const curMap = currentBaseline[section];
+    if (!isPlainObject(curMap)) {
+      regressions.push(`${section}: removed or invalid section`);
+      continue;
+    }
+    for (const [key, baseVal] of Object.entries(baseMap).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!isFiniteNumber(baseVal)) continue;
+      const curVal = curMap[key];
+      if (!Object.hasOwn(curMap, key) || !isFiniteNumber(curVal)) {
+        regressions.push(`${section}["${key}"]: removed or invalid (base ${baseVal})`);
+      } else if (curVal > baseVal) {
+        regressions.push(`${section}["${key}"]: ${baseVal} -> ${curVal} (+${curVal - baseVal})`);
+      }
+    }
+  }
+
+  const baseAllow = isPlainObject(baseBaseline.fileLineAllowlist) ? baseBaseline.fileLineAllowlist : {};
+  const rawCurAllow = currentBaseline.fileLineAllowlist;
+  if (rawCurAllow !== undefined && !isPlainObject(rawCurAllow)) {
+    regressions.push("fileLineAllowlist: invalid object");
+  } else {
+    const curAllow = rawCurAllow ?? {};
+    for (const [rel, curVal] of Object.entries(curAllow).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!isFiniteNumber(curVal)) {
+        regressions.push(`fileLineAllowlist["${rel}"]: invalid limit ${String(curVal)}`);
+      } else if (!Object.hasOwn(baseAllow, rel) || !isFiniteNumber(baseAllow[rel])) {
+        regressions.push(`fileLineAllowlist["${rel}"]: added ${curVal} (not in base allowlist)`);
+      } else if (curVal > baseAllow[rel]) {
+        regressions.push(`fileLineAllowlist["${rel}"]: ${baseAllow[rel]} -> ${curVal} (+${curVal - baseAllow[rel]})`);
+      }
+    }
+  }
+
+  return { ok: regressions.length === 0, regressions };
+}
+
 export function loadBaseline(baselinePath = BASELINE_PATH) {
   if (!fs.existsSync(baselinePath)) {
     throw new Error(`Missing ratchet baseline file: ${baselinePath}`);
@@ -1123,7 +1234,45 @@ export function checkRatchet(opts = {}) {
 
   const measured = measureRatchetMetrics(rootDir, maxFileLines, { todayIso: opts.todayIso });
   const violations = [];
+  const warnings = [];
   const improvements = [];
+
+  let baseRef = null;
+  if (opts.baseRef !== undefined && opts.baseRef !== null) {
+    try {
+      baseRef = normalizeBaseRef(opts.baseRef);
+    } catch (err) {
+      violations.push(`baselineRegression[${String(opts.baseRef)}]: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (baseRef) {
+    const rawReason =
+      opts.allowBaselineIncreaseReason !== undefined
+        ? opts.allowBaselineIncreaseReason
+        : process.env.WXTZ_ALLOW_BASELINE_INCREASE_REASON;
+    const allowReason = typeof rawReason === "string" ? rawReason.trim() : "";
+    const relBaselinePath = resolveBaselineRelPath(rootDir, opts.baselinePath);
+    try {
+      const baseLoad = loadBaselineFromGitRef(rootDir, baseRef, relBaselinePath);
+      if (baseLoad.exists) {
+        const cmp = compareBaselinesMonotonic(baseLoad.baseline, baseline);
+        if (!cmp.ok) {
+          if (allowReason.length > 0) {
+            warnings.push(
+              `[NEEDS_HUMAN_REVIEW] Ratchet baseline regression vs ${baseRef} allowed by WXTZ_ALLOW_BASELINE_INCREASE_REASON="${allowReason}": ${cmp.regressions.join("; ")}`,
+            );
+          } else {
+            for (const reg of cmp.regressions) {
+              violations.push(`baselineRegression[${baseRef}]: ${reg}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      violations.push(`baselineRegression[${baseRef}]: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   for (const inv of measured.invalidSwallowExemptions) {
     const pkg = inv.split("/")[1];
@@ -1241,7 +1390,7 @@ export function checkRatchet(opts = {}) {
     }
   }
 
-  return { ok: violations.length === 0, violations, improvements, measured, baseline };
+  return { ok: violations.length === 0, violations, warnings, improvements, measured, baseline };
 }
 
 export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_PATH, allowIncrease = false } = {}) {
@@ -1327,11 +1476,55 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
   return { ok: true, increases, nextBaseline, measured };
 }
 
+function parseRatchetCliArgs(argv, env = process.env) {
+  let doUpdate = false;
+  let allowIncrease = false;
+  let asJson = false;
+  let explicitBase = false;
+  let baseRef = null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--update") {
+      doUpdate = true;
+    } else if (arg === "--allow-increase") {
+      allowIncrease = true;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else if (arg === "--base") {
+      if (i + 1 >= argv.length) {
+        throw new Error("Missing git ref argument for --base");
+      }
+      explicitBase = true;
+      baseRef = normalizeBaseRef(argv[i + 1]);
+      i += 1;
+    } else if (arg.startsWith("--base=")) {
+      explicitBase = true;
+      baseRef = normalizeBaseRef(arg.slice("--base=".length));
+    }
+  }
+
+  if (!explicitBase) {
+    baseRef = normalizeBaseRef(env?.WXTZ_DIFF_BASE);
+  }
+
+  const allowBaselineIncreaseReason =
+    typeof env?.WXTZ_ALLOW_BASELINE_INCREASE_REASON === "string"
+      ? env.WXTZ_ALLOW_BASELINE_INCREASE_REASON.trim()
+      : "";
+
+  return { doUpdate, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason };
+}
+
 function main() {
-  const args = new Set(process.argv.slice(2));
-  const doUpdate = args.has("--update");
-  const allowIncrease = args.has("--allow-increase");
-  const asJson = args.has("--json");
+  let cli;
+  try {
+    cli = parseRatchetCliArgs(process.argv.slice(2), process.env);
+  } catch (err) {
+    console.error(`Invalid ratchet CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  const { doUpdate, allowIncrease, asJson, baseRef, allowBaselineIncreaseReason } = cli;
 
   if (doUpdate) {
     const res = buildUpdatedBaseline({ allowIncrease });
@@ -1351,13 +1544,20 @@ function main() {
     return;
   }
 
-  const res = checkRatchet();
+  const res = checkRatchet({
+    baseRef,
+    allowBaselineIncreaseReason,
+  });
+  for (const w of res.warnings) {
+    console.warn(w);
+  }
   if (asJson) {
     console.log(
       JSON.stringify(
         {
           ok: res.ok,
           violations: res.violations,
+          warnings: res.warnings,
           improvements: res.improvements,
           measured: {
             swallowedErrors: res.measured.swallowedErrors,
@@ -1386,7 +1586,13 @@ function main() {
   process.exit(res.ok ? 0 : 1);
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function resolveEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) && resolveEntryPath(process.argv[1]) === resolveEntryPath(fileURLToPath(import.meta.url));
 if (isEntrypoint) {
   main();
 }
