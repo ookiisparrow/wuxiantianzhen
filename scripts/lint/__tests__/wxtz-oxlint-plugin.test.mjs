@@ -733,11 +733,19 @@ test("wxtz/no-route-direct-db rejects direct db calls and helper imports in rout
         '  await rc.ctx.db.delete("col", "id");',
         "}",
       ].join("\n"),
+      "packages/cloud/src/runtime/routes/__tests__/route.test.ts": [
+        'import { getManyByIds } from "../../../kit/db.ts";',
+        'export async function t(ctx: any) { await getManyByIds(ctx.db, "col", []); return ctx.db.get("col", "1"); }',
+      ].join("\n"),
     },
     { "wxtz/no-route-direct-db": "error" },
   );
 
   assert.notEqual(bad.status, 0);
+  assert.ok(
+    bad.output.includes("routes/__tests__/route.test.ts:1:"),
+    `Expected nested routes/__tests__ to be rejected by no-route-direct-db (FB-02):\n${bad.output}`,
+  );
   for (const helper of [
     "findFirst",
     "findWhereChunked",
@@ -775,8 +783,8 @@ test("wxtz/no-route-direct-db rejects direct db calls and helper imports in rout
         'import { findFirst } from "../kit/db.ts";',
         'export async function q(db: any) { return findFirst(db, "col", {}); }',
       ].join("\n"),
-      "packages/cloud/src/runtime/routes/__tests__/route.test.ts": [
-        'import { getManyByIds } from "../../../kit/db.ts";',
+      "packages/cloud/src/__tests__/route.test.ts": [
+        'import { getManyByIds } from "../kit/db.ts";',
         'export async function t(ctx: any) { await getManyByIds(ctx.db, "col", []); return ctx.db.get("col", "1"); }',
       ].join("\n"),
     },
@@ -798,11 +806,16 @@ test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes 
         "  return { a, b, c, d };",
         "}",
       ].join("\n"),
+      "packages/cloud/src/runtime/routes/__tests__/cast.test.ts": "export const t = (x: unknown) => x as string;\n",
     },
     { "wxtz/no-route-type-assertion": "error" },
   );
 
   assert.notEqual(bad.status, 0);
+  assert.ok(
+    bad.output.includes("routes/__tests__/cast.test.ts:1:"),
+    `Expected nested routes/__tests__ to be rejected by no-route-type-assertion (FB-02):\n${bad.output}`,
+  );
   for (const line of [2, 3, 4, 5]) {
     assert.ok(
       bad.output.includes(`badCast.ts:${line}:`),
@@ -818,7 +831,7 @@ test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes 
         'export const OBJ = { status: "sent" as const };',
       ].join("\n"),
       "packages/cloud/src/services/serviceCast.ts": "export const s = (x: unknown) => x as string;\n",
-      "packages/cloud/src/runtime/routes/__tests__/cast.test.ts": "export const t = (x: unknown) => x as string;\n",
+      "packages/cloud/src/__tests__/cast.test.ts": "export const t = (x: unknown) => x as string;\n",
     },
     { "wxtz/no-route-type-assertion": "error" },
   );

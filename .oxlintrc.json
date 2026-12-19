@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "import"],
+  "plugins": ["typescript", "import", "unicorn"],
   "jsPlugins": ["./scripts/lint/wxtz-oxlint-plugin.mjs"],
   "categories": {
     "correctness": "off",
@@ -56,11 +56,24 @@
     "wxtz/no-jsdoc-any": "error",
     "wxtz/no-empty-catch": "error",
     "wxtz/no-route-direct-db": "error",
-    "wxtz/no-route-type-assertion": "error"
+    "wxtz/no-route-type-assertion": "error",
+    "unicorn/no-abusive-eslint-disable": "error"
   },
   "overrides": [
     {
-      "files": ["**/__tests__/**"],
+      "files": [
+        "packages/shared/src/__tests__/**",
+        "packages/cloud/src/__tests__/**",
+        "packages/admin/src/__tests__/**",
+        "packages/workstation/src/__tests__/**",
+        "packages/mp-weaver/src/__tests__/**",
+        "packages/mp-buyer/src/__tests__/**",
+        "packages/mp-weaver/__tests__/**",
+        "packages/mp-buyer/__tests__/**",
+        "scripts/lint/__tests__/**",
+        "scripts/hooks/__tests__/**",
+        "scripts/audit/__tests__/**"
+      ],
       "rules": {
         "no-unused-vars": "off",
         "typescript/ban-ts-comment": "off",

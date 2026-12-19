@@ -4,6 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
 import { checkSuppressionGuard, isForbiddenApprover } from "./suppression-guard.mjs";
+import {
+  CANONICAL_REPRO_DIR_SET,
+  CANONICAL_TEST_DIR_SET,
+  SRC_SCOPED_PACKAGE_SET,
+} from "./test-hygiene.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
@@ -21,7 +26,7 @@ export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
 
 export const WATCHED_FILES = Object.freeze([]);
 
-const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
+const EXCLUDE_DIRS = new Set(["node_modules", "dist", ".git"]);
 const WATCHED_FILE_SET = new Set(WATCHED_FILES);
 
 const ALLOW_SWALLOW_MARKER_RE = /@wxtz-allow-swallow\b/g;
@@ -221,7 +226,7 @@ function findTopLevelTernarySplit(c, r) {
   return null;
 }
 
-function isTrivialTemplateLiteralAligned(c, r) {
+function isTrivialTemplateLiteralAligned(c, r, trivialVars = null) {
   if (!c.startsWith("`") || !c.endsWith("`") || c.length < 2) return false;
   let i = 1;
   const end = c.length - 1;
@@ -229,7 +234,7 @@ function isTrivialTemplateLiteralAligned(c, r) {
     if (c[i] === "$" && c[i + 1] === "{") {
       const b = extractBalancedAligned(c, r, i + 1, "{", "}");
       if (!b || b.endIdx >= end) return false;
-      if (!isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw)) return false;
+      if (!isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, 0, trivialVars)) return false;
       i = b.endIdx + 1;
       continue;
     }
@@ -239,23 +244,35 @@ function isTrivialTemplateLiteralAligned(c, r) {
   return true;
 }
 
-function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
+function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0, trivialVars = null) {
   if (depth > 16) return false;
   const cur = stripOuterParensAndTsCasts(codeOnlyRaw, rawAligned);
   const c = cur.codeOnly;
   const r = cur.raw;
   if (!c) return true;
   if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|void\s+0|void\s+[A-Za-z_$][\w$]*)$/.test(c)) return true;
+  if (trivialVars && trivialVars.has(c)) return true;
   // Quoted string or no-substitution template literal (codeOnly has quotes with spaces inside)
   if (/^(?:' *'|" *"|` *`)$/.test(c)) return true;
-  if (isTrivialTemplateLiteralAligned(c, r)) return true;
+  if (isTrivialTemplateLiteralAligned(c, r, trivialVars)) return true;
   // Promise.resolve(<trivial>)
   const prMatch = c.match(/^Promise\s*\.\s*resolve\s*\(/);
   if (prMatch) {
     const openIdx = prMatch[0].length - 1;
     const b = extractBalancedAligned(c, r, openIdx, "(", ")");
     if (b && b.endIdx === c.length - 1) {
-      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, depth + 1);
+      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, depth + 1, trivialVars);
+    }
+  }
+  // Primitive coercion wrappers of trivial values: Number(0), String(""), Boolean(0), Object(null)
+  const wrapMatch = c.match(/^(?:Number|String|Boolean|BigInt|Object|Array|Symbol)\s*\(/);
+  if (wrapMatch) {
+    const openIdx = wrapMatch[0].length - 1;
+    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
     }
   }
   // Array literal of trivial literals: [], [null], [0, ""]
@@ -264,7 +281,7 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
     if (b && b.endIdx === c.length - 1) {
       if (!b.bodyCodeOnly.trim()) return true;
       const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1));
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
     }
   }
   // Object literal (nested allowed) of trivial literals: { ok: false, result: { stage: "skipped" } }
@@ -295,22 +312,22 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
         if (colonIdx < 0) return false;
         const keyCode = trimmed.codeOnly.slice(0, colonIdx).trim();
         if (!/^(?:[A-Za-z_$][\w$]*|' *'|" *")$/.test(keyCode)) return false;
-        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1), depth + 1);
+        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1), depth + 1, trivialVars);
       });
     }
   }
   // Comma sequence expression of trivial expressions: (0, 0)
   const commaParts = splitTopLevelCommasAligned(c, r);
   if (commaParts.length > 1) {
-    return commaParts.every((p) => p.codeOnly.trim().length > 0 && isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1));
+    return commaParts.every((p) => p.codeOnly.trim().length > 0 && isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
   }
   // Ternary expression of trivial expressions: true ? 0 : 1
   const tern = findTopLevelTernarySplit(c, r);
   if (tern) {
     return (
-      isTrivialLiteralExprAligned(tern.condCode, tern.condRaw, depth + 1)
-      && isTrivialLiteralExprAligned(tern.consCode, tern.consRaw, depth + 1)
-      && isTrivialLiteralExprAligned(tern.altCode, tern.altRaw, depth + 1)
+      isTrivialLiteralExprAligned(tern.condCode, tern.condRaw, depth + 1, trivialVars)
+      && isTrivialLiteralExprAligned(tern.consCode, tern.consRaw, depth + 1, trivialVars)
+      && isTrivialLiteralExprAligned(tern.altCode, tern.altRaw, depth + 1, trivialVars)
     );
   }
   // Binary constant expression of trivial expressions: 0 + 0, "" + "", null ?? []
@@ -318,8 +335,8 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
     const bin = findTopLevelBinarySplit(c, r, groupOps);
     if (bin) {
       return (
-        isTrivialLiteralExprAligned(bin.leftCode, bin.leftRaw, depth + 1)
-        && isTrivialLiteralExprAligned(bin.rightCode, bin.rightRaw, depth + 1)
+        isTrivialLiteralExprAligned(bin.leftCode, bin.leftRaw, depth + 1, trivialVars)
+        && isTrivialLiteralExprAligned(bin.rightCode, bin.rightRaw, depth + 1, trivialVars)
       );
     }
   }
@@ -329,7 +346,7 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
     const restC = c.slice(unaryM[0].length);
     const restR = r.slice(unaryM[0].length);
     if (restC.trim().length > 0) {
-      return isTrivialLiteralExprAligned(restC, restR, depth + 1);
+      return isTrivialLiteralExprAligned(restC, restR, depth + 1, trivialVars);
     }
   }
   return false;
@@ -410,6 +427,7 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) 
   const stmts = splitTopLevelStatementsAligned(bodyCodeOnly, bodyRaw);
   if (stmts.length === 0) return "empty_catch";
 
+  const trivialVars = new Set();
   let lastKind = null;
   for (const s of stmts) {
     const c = s.codeOnly;
@@ -426,14 +444,27 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) 
       c !== "return" &&
       c !== "throw" &&
       c !== "debugger" &&
-      (isTrivialLiteralExprAligned(c, r) || /^[A-Za-z_$][\w$]*$/.test(c))
+      (isTrivialLiteralExprAligned(c, r, 0, trivialVars) || /^[A-Za-z_$][\w$]*$/.test(c))
     ) {
       lastKind = "silent_noop_expr";
       continue;
     }
-    if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*[A-Za-z_$][\w$]*$/.test(c)) {
-      lastKind = "silent_void";
-      continue;
+    const declM = c.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*/);
+    if (declM) {
+      const rhsCode = c.slice(declM[0].length);
+      const rhsRaw = r.slice(declM[0].length);
+      const rhsStripped = stripOuterParensAndTsCasts(rhsCode, rhsRaw);
+      if (isTrivialLiteralExprAligned(rhsCode, rhsRaw, 0, trivialVars)) {
+        trivialVars.add(declM[1]);
+        lastKind = "silent_void";
+        continue;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)) {
+        if (trivialVars.has(rhsStripped.codeOnly)) trivialVars.add(declM[1]);
+        lastKind = "silent_void";
+        continue;
+      }
+      return null;
     }
     if (isSingleBranchIfSilent(c, r, catchParamName)) {
       lastKind = "silent_partial_if";
@@ -442,7 +473,7 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) 
     const assignM = c.match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=\s*([\s\S]+)$/);
     if (assignM) {
       const eqIdx = c.indexOf("=");
-      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1))) {
+      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1), 0, trivialVars)) {
         lastKind = "silent_assign_literal";
         continue;
       }
@@ -458,7 +489,7 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) 
       }
       const restStripped = stripOuterParensAndTsCasts(restCode, restRaw);
       if (
-        isTrivialLiteralExprAligned(restCode, restRaw) ||
+        isTrivialLiteralExprAligned(restCode, restRaw, 0, trivialVars) ||
         /^[A-Za-z_$][\w$]*$/.test(restStripped.codeOnly)
       ) {
         lastKind = "silent_return_literal";
@@ -668,6 +699,36 @@ function isIdenticalNonTrivialIdentArrow(arg0, arg1) {
   return !/^(?:undefined|null|NaN|Infinity|true|false|noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(m[1]);
 }
 
+function resolvePromiseMethodKey(rawKey, codeNoComments, searchBeforeIdx) {
+  const trimmed = rawKey.trim();
+  const litM = trimmed.match(/^(["'`])(catch|then)\1$/);
+  if (litM) return litM[2];
+  if (!/^[A-Za-z_$][\w$]*$/.test(trimmed)) return null;
+  const prefix = codeNoComments.slice(0, searchBeforeIdx);
+  const esc = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(["'\`])(catch|then)\\1`, "g");
+  let lastMethod = null;
+  let vm;
+  while ((vm = varRe.exec(prefix)) !== null) lastMethod = vm[2];
+  if (lastMethod) return lastMethod;
+  const paramLitRe = new RegExp(`\\b${esc}\\s*:\\s*(["'])(catch|then)\\1`, "g");
+  while ((vm = paramLitRe.exec(prefix)) !== null) lastMethod = vm[2];
+  if (lastMethod) return lastMethod;
+  const paramTypeRe = new RegExp(`\\b${esc}\\s*:\\s*([A-Za-z_$][\\w$]*)`, "g");
+  let typeName = null;
+  while ((vm = paramTypeRe.exec(prefix)) !== null) typeName = vm[1];
+  if (typeName) {
+    const tEsc = typeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const genRe = new RegExp(`\\b${tEsc}\\s+extends\\s+(["'])(catch|then)\\1`, "g");
+    while ((vm = genRe.exec(prefix)) !== null) lastMethod = vm[2];
+    if (lastMethod) return lastMethod;
+    const aliasRe = new RegExp(`\\btype\\s+${tEsc}\\s*=\\s*(["'])(catch|then)\\1`, "g");
+    while ((vm = aliasRe.exec(prefix)) !== null) lastMethod = vm[2];
+    if (lastMethod) return lastMethod;
+  }
+  return null;
+}
+
 function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
   const { codeOnly, codeNoComments } = lex;
 
@@ -721,10 +782,37 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     }
   }
 
-  // 2. .catch<...>(handler) and .then<...>(onFulfilled, onRejected)
+  // 2. .catch<...>(handler), .then<...>(onFulfilled, onRejected), and computed p[c](...)
   const promiseHandlerRe = /\.\s*(catch|then)\s*(?:<[^>()]*>)?\s*\(/g;
   while ((m = promiseHandlerRe.exec(codeOnly)) !== null) {
     const method = m[1];
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
+      continue;
+    }
+    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
+    if (!handlerArg) continue;
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
+    if (kind) {
+      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      if (!consumeExemption([hitLine, hitLine - 1])) {
+        hits.push({
+          line: hitLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+
+  const computedCallRe = /(?<=[A-Za-z0-9_$)\]])\s*\[\s*([^\]\r\n]+)\s*\]\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = computedCallRe.exec(codeOnly)) !== null) {
+    const rawKey = codeNoComments.slice(m.index + m[0].indexOf("[") + 1, m.index + m[0].lastIndexOf("]"));
+    const method = resolvePromiseMethodKey(rawKey, codeNoComments, m.index);
+    if (!method) continue;
     const parenIdx = m.index + m[0].length - 1;
     const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
     if (!bal) continue;
@@ -813,15 +901,17 @@ export function scanSwallowedErrors(rawSrc, opts = {}) {
   return { hits, invalidExemptions };
 }
 
-function walkProdSourceFiles(dir) {
+function walkProdSourceFiles(dir, rootDir = ROOT) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
-    if (/^__(?:t11b_inpage_neg_probe|t12c_admin_contract_probe)_\d+\.(?:ts|js)$/.test(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...walkProdSourceFiles(full));
+      const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+      if (entry.name === "__tests__" && CANONICAL_TEST_DIR_SET.has(rel)) continue;
+      if (entry.name === "__repro__" && CANONICAL_REPRO_DIR_SET.has(rel)) continue;
+      out.push(...walkProdSourceFiles(full, rootDir));
     } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name)) {
       out.push(full);
     }
@@ -906,8 +996,9 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
   }
 
   for (const pkgSpec of ALL_LINE_GUARD_PACKAGES) {
-    const srcRoot = path.join(rootDir, pkgSpec.relDir);
-    for (const abs of walkProdSourceFiles(srcRoot)) {
+    const walkRelDir = SRC_SCOPED_PACKAGE_SET.has(pkgSpec.name) ? `packages/${pkgSpec.name}` : pkgSpec.relDir;
+    const srcRoot = path.join(rootDir, walkRelDir);
+    for (const abs of walkProdSourceFiles(srcRoot, rootDir)) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
       const raw = fs.readFileSync(abs, "utf8");
       const lines = countLines(raw);

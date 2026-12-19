@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lexJsTs } from "./js-lexer.mjs";
+import {
+  CANONICAL_REPRO_DIR_SET,
+  CANONICAL_TEST_DIR_SET,
+  EXACT_SYNCED_GENERATED_FILE_SET,
+  SRC_SCOPED_PACKAGE_SET,
+} from "./test-hygiene.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -19,8 +25,7 @@ export const MAX_SUPPRESSION_EXEMPTION_DAYS = 90;
 export const MIN_SUPPRESSION_REASON_LEN = 4;
 export const MIN_SUPPRESSION_APPROVER_LEN = 2;
 
-const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", "miniprogram_npm", ".git"]);
-const EXCLUDE_BASENAMES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedPrimitives.ts"]);
+const EXCLUDE_DIRS = new Set(["node_modules", "dist", "miniprogram_npm", ".git"]);
 const JS_TS_EXT_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/;
 const MISPLACED_TEST_FILE_RE = /\.test\.(?:[cm]?[tj]s|[tj]sx)$/i;
 const FORBIDDEN_APPROVER_RE =
@@ -398,18 +403,29 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
   return { violations, proseCommentLines };
 }
 
-export function walkGuardSourceFiles(absDir) {
+export function walkGuardSourceFiles(absDir, rootDir = ROOT, dirViolations = null) {
   if (!fs.existsSync(absDir)) return [];
   const out = [];
   for (const entry of fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
     const full = path.join(absDir, entry.name);
+    const relPath = path.relative(rootDir, full).replace(/\\/g, "/");
     if (entry.isDirectory()) {
-      out.push(...walkGuardSourceFiles(full));
+      if (entry.name === "__tests__" && CANONICAL_TEST_DIR_SET.has(relPath)) continue;
+      if (entry.name === "__repro__" && CANONICAL_REPRO_DIR_SET.has(relPath)) continue;
+      if (dirViolations && (entry.name === "__tests__" || entry.name === "__repro__")) {
+        dirViolations.push({
+          relPath,
+          line: 1,
+          ruleId: "FB02_noncanonical_test_dir",
+          message: `Non-canonical ${entry.name}/ directory "${relPath}" is forbidden; use canonical TEST_DIRS/REPRO_DIRS only`,
+        });
+      }
+      out.push(...walkGuardSourceFiles(full, rootDir, dirViolations));
     } else if (
       entry.isFile()
       && JS_TS_EXT_RE.test(entry.name)
-      && !EXCLUDE_BASENAMES.has(entry.name)
+      && !EXACT_SYNCED_GENERATED_FILE_SET.has(relPath)
     ) {
       out.push(full);
     }
@@ -431,12 +447,21 @@ export function checkSuppressionGuard(opts = {}) {
   let scannedScriptFiles = 0;
 
   for (const pkgSpec of PROD_PACKAGE_DIRS) {
-    const absDir = path.join(rootDir, pkgSpec.relDir);
-    for (const absFile of walkGuardSourceFiles(absDir)) {
+    const walkRelDir = SRC_SCOPED_PACKAGE_SET.has(pkgSpec.name) ? `packages/${pkgSpec.name}` : pkgSpec.relDir;
+    const absDir = path.join(rootDir, walkRelDir);
+    for (const absFile of walkGuardSourceFiles(absDir, rootDir, violations)) {
       const relPath = path.relative(rootDir, absFile).replace(/\\/g, "/");
       const rawSrc = fs.readFileSync(absFile, "utf8");
       const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "prod" });
       scannedProdFiles += 1;
+      if (SRC_SCOPED_PACKAGE_SET.has(pkgSpec.name) && !relPath.startsWith(`${pkgSpec.relDir}/`)) {
+        violations.push({
+          relPath,
+          line: 1,
+          ruleId: "FB02_outside_src",
+          message: `Code file under packages/${pkgSpec.name}/ outside src/ is forbidden`,
+        });
+      }
       if (MISPLACED_TEST_FILE_RE.test(path.basename(relPath))) {
         violations.push({
           relPath,
@@ -454,7 +479,7 @@ export function checkSuppressionGuard(opts = {}) {
   }
 
   const scriptsAbsDir = path.join(rootDir, "scripts");
-  for (const absFile of walkGuardSourceFiles(scriptsAbsDir)) {
+  for (const absFile of walkGuardSourceFiles(scriptsAbsDir, rootDir, violations)) {
     const relPath = path.relative(rootDir, absFile).replace(/\\/g, "/");
     const rawSrc = fs.readFileSync(absFile, "utf8");
     const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "scripts" });

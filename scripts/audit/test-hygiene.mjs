@@ -17,7 +17,21 @@ export const TEST_DIRS = Object.freeze([
   "packages/mp-buyer/__tests__",
   "scripts/lint/__tests__",
   "scripts/hooks/__tests__",
+  "scripts/audit/__tests__",
 ]);
+
+export const REPRO_DIRS = Object.freeze(TEST_DIRS.map((d) => d.replace(/\/__tests__$/, "/__repro__")));
+export const CANONICAL_TEST_DIR_SET = new Set(TEST_DIRS);
+export const CANONICAL_REPRO_DIR_SET = new Set(REPRO_DIRS);
+export const EXACT_SYNCED_GENERATED_FILES = Object.freeze([
+  "packages/admin/src/sharedDoudianRules.js",
+  "packages/workstation/src/ego/sharedRulesSnippet.ts",
+  "packages/mp-weaver/utils/sharedPrimitives.ts",
+  "packages/mp-buyer/utils/sharedPrimitives.ts",
+]);
+export const EXACT_SYNCED_GENERATED_FILE_SET = new Set(EXACT_SYNCED_GENERATED_FILES);
+export const SRC_SCOPED_PACKAGES = Object.freeze(["shared", "cloud", "workstation", "admin"]);
+export const SRC_SCOPED_PACKAGE_SET = new Set(SRC_SCOPED_PACKAGES);
 
 const EXACT_SELF_TEST_FILE = "packages/cloud/src/__tests__/architecture-guards.test.ts";
 
@@ -377,6 +391,237 @@ function extractStatementOrBlockEnd(codeOnly, startIdx) {
   return codeOnly.length;
 }
 
+function findLocalFunctionDefs(codeOnly, rawSrc) {
+  const defs = new Map();
+  const addDef = (name, bodyCodeOnly, bodyRaw) => {
+    if (!defs.has(name)) defs.set(name, []);
+    defs.get(name).push({ bodyCodeOnly, bodyRaw });
+  };
+
+  const fnDeclRe = /\bfunction\s+([A-Za-z_$][\w$]*)\s*(?:<[^>()]*>)?\s*\(/g;
+  let m;
+  while ((m = fnDeclRe.exec(codeOnly)) !== null) {
+    const pBal = extractBalancedAligned(codeOnly, rawSrc, m.index + m[0].length - 1, "(", ")");
+    if (!pBal) continue;
+    const braceIdx = skipReturnTypeToBrace(codeOnly, pBal.endIdx + 1);
+    if (braceIdx < 0) continue;
+    const bBal = extractBalancedAligned(codeOnly, rawSrc, braceIdx, "{", "}");
+    if (bBal) addDef(m[1], bBal.bodyCodeOnly, bBal.bodyRaw);
+  }
+
+  const varFnRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*/g;
+  while ((m = varFnRe.exec(codeOnly)) !== null) {
+    const startIdx = m.index + m[0].length;
+    const restCode = codeOnly.slice(startIdx);
+    const restRaw = rawSrc.slice(startIdx);
+    const cb = extractCallbackInfo(restCode, restRaw);
+    if (!cb) continue;
+    if (cb.isBlock) {
+      addDef(m[1], cb.bodyCodeOnly, cb.bodyRaw);
+    } else {
+      const stmtEnd = extractStatementOrBlockEnd(restCode, cb.bodyStartOffset);
+      const end = stmtEnd > cb.bodyStartOffset ? stmtEnd : restCode.length;
+      addDef(m[1], restCode.slice(cb.bodyStartOffset, end), restRaw.slice(cb.bodyStartOffset, end));
+    }
+  }
+
+  return defs;
+}
+
+const HELPER_NAME_CALL_RE = /\b(assert[A-Z]\w*|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*|run[A-Z]\w*Test\w*|test[A-Z]\w*)\s*\(/g;
+
+function bodyHasEffectiveAssertion(bodyCodeOnly, localFnDefs, visited = new Set()) {
+  if (/\b(?:assert|expect)\s*[.(]/.test(bodyCodeOnly)) return true;
+  HELPER_NAME_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = HELPER_NAME_CALL_RE.exec(bodyCodeOnly)) !== null) {
+    const helperName = m[1];
+    const localDefs = localFnDefs.get(helperName);
+    if (!localDefs || localDefs.length === 0) return true;
+    if (visited.has(helperName)) continue;
+    visited.add(helperName);
+    for (const def of localDefs) {
+      if (/\bthrow\b/.test(def.bodyCodeOnly) || bodyHasEffectiveAssertion(def.bodyCodeOnly, localFnDefs, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findTestRegisteringHelperNames(localFnDefs, testCallRe) {
+  const registering = new Set();
+  const bodyContainsCall = (body, re) => {
+    re.lastIndex = 0;
+    return re.test(body);
+  };
+  for (const [name, defs] of localFnDefs.entries()) {
+    if (defs.some((d) => bodyContainsCall(d.bodyCodeOnly, testCallRe))) {
+      registering.add(name);
+    }
+  }
+  let changed = true;
+  while (changed && registering.size > 0) {
+    changed = false;
+    const helperCallRe = new RegExp(`(?<!\\.)\\b(?:${[...registering].map(escapeRegExp).join("|")})\\s*\\(`, "g");
+    for (const [name, defs] of localFnDefs.entries()) {
+      if (registering.has(name)) continue;
+      if (defs.some((d) => bodyContainsCall(d.bodyCodeOnly, helperCallRe))) {
+        registering.add(name);
+        changed = true;
+      }
+    }
+  }
+  return registering;
+}
+
+function findOwnScopeLabeledBlockBreakOffset(bodyCodeOnly) {
+  const braceStack = [];
+  let funcBraceDepth = 0;
+  const parenStack = [];
+  let nextBraceIsFunc = false;
+  let nextBraceLabel = null;
+  const blockLabels = new Set();
+  let prevWord = "";
+  let prevNonWs = "";
+  let pendingFnParenDepth = -1;
+
+  for (let i = 0; i < bodyCodeOnly.length; i += 1) {
+    const ch = bodyCodeOnly[i];
+    if (/\s/.test(ch)) continue;
+
+    if (ch === "=" && bodyCodeOnly[i + 1] === ">") {
+      let j = i + 2;
+      while (j < bodyCodeOnly.length && /\s/.test(bodyCodeOnly[j])) j += 1;
+      if (bodyCodeOnly[j] === "{") nextBraceIsFunc = true;
+      prevWord = "";
+      prevNonWs = ">";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "<") {
+      const closeAngle = skipGenericParamsIfMethod(bodyCodeOnly, i, prevWord);
+      if (closeAngle >= 0) {
+        i = closeAngle;
+        prevNonWs = ">";
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < bodyCodeOnly.length && isIdentChar(bodyCodeOnly[i])) i += 1;
+      const word = bodyCodeOnly.slice(start, i);
+      i -= 1;
+      if (word === "break" && prevNonWs !== "." && funcBraceDepth === 0) {
+        let j = i + 1;
+        while (j < bodyCodeOnly.length && /[ \t]/.test(bodyCodeOnly[j])) j += 1;
+        const labelM = bodyCodeOnly.slice(j).match(/^([A-Za-z_$][\w$]*)/);
+        if (labelM && blockLabels.has(labelM[1])) {
+          return start;
+        }
+      }
+      if (word === "function" && prevNonWs !== ".") {
+        pendingFnParenDepth = parenStack.length;
+      }
+      if (funcBraceDepth === 0 && (prevNonWs === "" || prevNonWs === ";" || prevNonWs === "{" || prevNonWs === "}")) {
+        let j = i + 1;
+        while (j < bodyCodeOnly.length && /\s/.test(bodyCodeOnly[j])) j += 1;
+        if (bodyCodeOnly[j] === ":") {
+          let k = j + 1;
+          while (k < bodyCodeOnly.length && /\s/.test(bodyCodeOnly[k])) k += 1;
+          if (bodyCodeOnly[k] === "{") {
+            nextBraceLabel = word;
+          }
+        }
+      }
+      prevWord = word;
+      prevNonWs = word[word.length - 1];
+      continue;
+    }
+
+    if (ch === "(") {
+      const isFnHeader = pendingFnParenDepth === parenStack.length;
+      const isMethodCandidate = Boolean(prevWord) && !CONTROL_PAREN_KEYWORDS.has(prevWord);
+      parenStack.push({ isFnHeader, isMethodCandidate });
+      if (isFnHeader) pendingFnParenDepth = -1;
+      prevWord = "";
+      prevNonWs = "(";
+      continue;
+    }
+
+    if (ch === ")") {
+      const meta = parenStack.pop();
+      if (meta && (meta.isFnHeader || meta.isMethodCandidate)) {
+        const braceIdx = skipReturnTypeToBrace(bodyCodeOnly, i + 1);
+        if (braceIdx >= 0) nextBraceIsFunc = true;
+      }
+      prevWord = "";
+      prevNonWs = ")";
+      continue;
+    }
+
+    if (ch === "{") {
+      const labelHere = !nextBraceIsFunc && funcBraceDepth === 0 ? nextBraceLabel : null;
+      if (labelHere) blockLabels.add(labelHere);
+      braceStack.push({ isFunc: nextBraceIsFunc, label: labelHere });
+      if (nextBraceIsFunc) funcBraceDepth += 1;
+      nextBraceIsFunc = false;
+      nextBraceLabel = null;
+      prevWord = "";
+      prevNonWs = "{";
+      continue;
+    }
+
+    if (ch === "}") {
+      const popped = braceStack.pop();
+      if (popped?.isFunc) funcBraceDepth = Math.max(0, funcBraceDepth - 1);
+      if (popped?.label) blockLabels.delete(popped.label);
+      prevWord = "";
+      prevNonWs = "}";
+      continue;
+    }
+
+    if (ch === ";" || ch === ",") {
+      if (pendingFnParenDepth === parenStack.length) pendingFnParenDepth = -1;
+      nextBraceIsFunc = false;
+      nextBraceLabel = null;
+    }
+    prevWord = "";
+    prevNonWs = ch;
+  }
+  return -1;
+}
+
+function findLoopTestGating(codeOnly, testCallRe, baseLine, relPath, violations) {
+  const loopRe = /\b(?:for|while)\s*\(|\bdo\s*(?=\{|\S)/g;
+  let m;
+  while ((m = loopRe.exec(codeOnly)) !== null) {
+    let bodyStart = -1;
+    if (m[0].startsWith("do")) {
+      bodyStart = m.index + 2;
+      if (/\bdo\s*$/.test(codeOnly.slice(Math.max(0, m.index - 2), m.index + 2)) === false) continue;
+    } else {
+      const condBal = extractBalancedAligned(codeOnly, codeOnly, m.index + m[0].length - 1, "(", ")");
+      if (!condBal) continue;
+      bodyStart = condBal.endIdx + 1;
+    }
+    const bodyEnd = extractStatementOrBlockEnd(codeOnly, bodyStart);
+    if (bodyEnd < 0) continue;
+    const bodySlice = codeOnly.slice(bodyStart, bodyEnd);
+    testCallRe.lastIndex = 0;
+    const hit = testCallRe.exec(bodySlice);
+    if (hit) {
+      const line = baseLine + lineNumberAt(codeOnly, bodyStart + hit.index) - 1;
+      violations.push(
+        `${relPath}:${line}: forbidden loop-wrapped test registration — tests in __tests__/ must be declared unconditionally`,
+      );
+    }
+  }
+}
+
 function findConditionalTestGating(codeOnly, testCallRe, baseLine, relPath, violations) {
   const ifRe = /\bif\s*\(/g;
   let m;
@@ -464,13 +709,22 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
   //    - early own-scope `return` inside test/suite callback bodies
   //    - conditional `if (...) test(...)` / `else test(...)` / short-circuit test registration
   const visitedCallOffsets = new Set();
+  const localFnDefs = findLocalFunctionDefs(codeOnly, codeNoComments);
   const nsAlt = namespaceIds.size > 0 ? [...namespaceIds].map(escapeRegExp).join("|") : "";
   const topCondParts = [`(?<!\\.)\\b(?:${fnNamesPattern})\\s*\\(`];
   if (nsAlt) topCondParts.push(`\\b(?:${nsAlt})\\s*\\.\\s*(?:test|it|describe|suite)\\s*\\(`);
+  const rawTopCondTestCallRe = new RegExp(topCondParts.join("|"), "g");
+  const testRegHelpers = findTestRegisteringHelperNames(localFnDefs, rawTopCondTestCallRe);
+  const helperAlt = testRegHelpers.size > 0 ? [...testRegHelpers].map(escapeRegExp).join("|") : "";
+  if (helperAlt) topCondParts.push(`(?<!\\.)\\b(?:${helperAlt})\\s*\\(`);
   const topCondTestCallRe = new RegExp(topCondParts.join("|"), "g");
   findConditionalTestGating(codeOnly, topCondTestCallRe, 1, relPath, violations);
+  findLoopTestGating(codeOnly, topCondTestCallRe, 1, relPath, violations);
 
-  const shortCircuitRe = new RegExp(`(?:&&|\\|\\||\\?\\?|\\?)\\s*(?:await\\s+)?(?:(?<!\\.)\\b(?:${fnNamesPattern})${nsAlt ? `|\\b(?:${nsAlt})\\s*\\.\\s*(?:test|it|describe|suite)` : ""})\\s*\\(`, "g");
+  const shortCircuitTargetParts = [`(?<!\\.)\\b(?:${fnNamesPattern})`];
+  if (nsAlt) shortCircuitTargetParts.push(`\\b(?:${nsAlt})\\s*\\.\\s*(?:test|it|describe|suite)`);
+  if (helperAlt) shortCircuitTargetParts.push(`(?<!\\.)\\b(?:${helperAlt})`);
+  const shortCircuitRe = new RegExp(`(?:&&|\\|\\||\\?\\?|\\?)\\s*(?:await\\s+)?(?:${shortCircuitTargetParts.join("|")})\\s*\\(`, "g");
   while ((m = shortCircuitRe.exec(codeOnly)) !== null) {
     const line = lineNumberAt(codeOnly, m.index);
     violations.push(
@@ -542,9 +796,7 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
     const absBodyOffset = baseCodeOnly === codeOnly ? bodyOffsetInBase : absOpenParen + bodyOffsetInBase;
 
     if (!isSuite) {
-      const hasAssertionOrHelper =
-        /\b(?:assert|expect)\s*[.(]/.test(cb.bodyCodeOnly)
-        || /\b(?:assert[A-Z]\w*|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*|run[A-Z]\w*Test\w*|test[A-Z]\w*)\s*\(/.test(cb.bodyCodeOnly);
+      const hasAssertionOrHelper = bodyHasEffectiveAssertion(cb.bodyCodeOnly, localFnDefs);
       if (!hasAssertionOrHelper) {
         violations.push(
           `${relPath}:${callLine}: zero-assertion ${callee}() body — every test in __tests__/ must assert observable behavior`,
@@ -556,6 +808,13 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
           const retLine = bodyStartLine + lineNumberAt(cb.bodyCodeOnly, earlyRetOffset) - 1;
           violations.push(
             `${relPath}:${retLine}: forbidden early return inside ${callee}() body — tests in __tests__/ must not bail out before asserting`,
+          );
+        }
+        const earlyBreakOffset = findOwnScopeLabeledBlockBreakOffset(cb.bodyCodeOnly);
+        if (earlyBreakOffset >= 0) {
+          const breakLine = bodyStartLine + lineNumberAt(cb.bodyCodeOnly, earlyBreakOffset) - 1;
+          violations.push(
+            `${relPath}:${breakLine}: forbidden labeled break bailout inside ${callee}() body — tests in __tests__/ must not bail out before asserting`,
           );
         }
       }
@@ -573,6 +832,7 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
     if (subPatterns.length > 0) {
       const subCallRe = new RegExp(subPatterns.join("|"), "g");
       findConditionalTestGating(cb.bodyCodeOnly, new RegExp(subPatterns.join("|"), "g"), bodyStartLine, relPath, violations);
+      findLoopTestGating(cb.bodyCodeOnly, new RegExp(subPatterns.join("|"), "g"), bodyStartLine, relPath, violations);
       let sm;
       while ((sm = subCallRe.exec(cb.bodyCodeOnly)) !== null) {
         const subCalleeRaw = (sm[1] ?? sm[2] ?? "").replace(/\s+/g, "");
