@@ -19,7 +19,10 @@ export interface CloudContractMap
 
 export type CloudActionInput<A extends SharedCloudActionName> = CloudContractMap[A]["req"];
 export type CloudActionOutput<A extends SharedCloudActionName> = CloudContractMap[A]["res"];
-export type HasRequiredKeys<T> = Record<never, never> extends T ? false : true;
+export type HasRequiredKeys<T> =
+  true extends (T extends unknown ? (Record<never, never> extends T ? false : true) : never)
+    ? true
+    : false;
 export type CloudCallArgs<A extends SharedCloudActionName> =
   HasRequiredKeys<CloudActionInput<A>> extends true
     ? [payload: CloudActionInput<A>]

@@ -281,7 +281,11 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-claim-recover": (id) => handleCourierClaim(id, false),
   "data-claim-bad": (id) => handleCourierClaim(id, true),
   "data-rf-op": (v) => { const [op, refundId] = v.split(":"); return runAdminAction("退款审批", "admin.resolveRefund", { refundId, approve: op === "approve" }, op === "approve" ? "已同意原路退款" : "已驳回退款申请", { log: `退款单审批：${refundId} -> ${op}` }); },
-  "data-driver": (driver) => saveSettingsPatch("切换驱动", { doudian: { driver } }, `切换抖店通道驱动：${driver}`, `抖店自动化通道已切换为 ${driver}`, { extra: () => (STATE.wsOnline ? callWorkstation("/api/workstation/config", { channelDriver: driver }).catch((err) => { console.warn("[admin] channelDriver:", errMsg(err)); }) : null) }),
+  "data-driver": (rawDriver) => {
+    const driver = rawDriver === "doudian_openapi" ? "doudian_openapi" : rawDriver === "ego_cdp" ? "ego_cdp" : null;
+    if (!driver) return;
+    return saveSettingsPatch("切换驱动", { doudian: { driver } }, `切换抖店通道驱动：${driver}`, `抖店自动化通道已切换为 ${driver}`, { extra: () => (STATE.wsOnline ? callWorkstation("/api/workstation/config", { channelDriver: driver }).catch((err) => { console.warn("[admin] channelDriver:", errMsg(err)); }) : null) });
+  },
   "data-revoke-dev": (deviceId) => openConfirmDialog({
     title: `吊销设备凭证 ${deviceId}`,
     desc: "吊销后该设备无法再使用免密 refreshToken 续期，需要重新签发配对码。",
@@ -427,7 +431,7 @@ export async function handleGlobalChange(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
   if (el.hasAttribute("data-policy-select")) {
-    const shipPolicy = ["dual", "single", "manual"].includes(el.value) ? el.value : "dual";
+    const shipPolicy = el.value === "single" || el.value === "manual" ? el.value : "dual";
     return saveSettingsPatch("保存发件时间", { doudian: { shipPolicy } }, `调整自动发件时间：${shipPolicy}`, "发件时间规则已保存", { extra: syncWsSettingsIfOnline });
   }
   if (el.hasAttribute("data-ws-sync-mode")) {

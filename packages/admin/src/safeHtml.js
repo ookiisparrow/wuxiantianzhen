@@ -1,4 +1,10 @@
-const SAFE_HTML_TAG = Symbol("wxtz.safeHtml");
+/** @type {WeakMap<object, string>} */
+const SAFE_HTML_RAW = new WeakMap();
+const SAFE_HTML_PROTO = Object.freeze({
+  toString() {
+    return SAFE_HTML_RAW.get(this) ?? "";
+  },
+});
 /** @type {Record<string, string>} */
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -12,7 +18,7 @@ export function escHtml(s) {
  * @returns {value is import("./safeHtml.d.ts").SafeHtml}
  */
 export function isSafeHtml(value) {
-  return Boolean(value && typeof value === "object" && SAFE_HTML_TAG in value && /** @type {{ [SAFE_HTML_TAG]?: unknown }} */ (value)[SAFE_HTML_TAG] === true);
+  return Boolean(value && typeof value === "object" && SAFE_HTML_RAW.has(value));
 }
 
 /**
@@ -20,11 +26,9 @@ export function isSafeHtml(value) {
  * @returns {import("./safeHtml.d.ts").SafeHtml}
  */
 function makeSafeHtml(raw) {
-  return /** @type {import("./safeHtml.d.ts").SafeHtml} */ (/** @type {unknown} */ (Object.freeze({
-    [SAFE_HTML_TAG]: true,
-    raw,
-    toString() { return raw; },
-  })));
+  const token = Object.freeze(Object.create(SAFE_HTML_PROTO));
+  SAFE_HTML_RAW.set(token, raw);
+  return /** @type {import("./safeHtml.d.ts").SafeHtml} */ (/** @type {unknown} */ (token));
 }
 
 /**
@@ -33,7 +37,10 @@ function makeSafeHtml(raw) {
  */
 function stringifyInterpolant(value) {
   if (value === null || value === undefined || value === false) return "";
-  if (isSafeHtml(value)) return value.raw;
+  if (value && typeof value === "object") {
+    const raw = SAFE_HTML_RAW.get(value);
+    if (typeof raw === "string") return raw;
+  }
   if (Array.isArray(value)) {
     let out = "";
     for (let i = 0; i < value.length; i++) out += stringifyInterpolant(value[i]);
@@ -101,10 +108,11 @@ export function html(strings, ...values) {
  * @returns {string}
  */
 export function renderSafeHtml(markup) {
-  if (!isSafeHtml(markup)) {
+  const raw = markup && typeof markup === "object" ? SAFE_HTML_RAW.get(markup) : undefined;
+  if (typeof raw !== "string") {
     throw new TypeError("SafeHtml sink requires a SafeHtml value from html`...`");
   }
-  return markup.raw;
+  return raw;
 }
 
 /**

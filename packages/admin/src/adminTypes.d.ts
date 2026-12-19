@@ -264,24 +264,7 @@ export interface AdminBagStickersSummary {
 
 export type AdminSettings = CloudActionOutput<"admin.getSettingsSnapshot">;
 
-export interface HealthCheckItem {
-  status?: "green" | "yellow" | "red" | string;
-  summary?: string;
-  metrics?: Record<string, unknown>;
-}
-
-export interface SystemHealthReport {
-  healthy?: boolean;
-  status?: "green" | "yellow" | "red" | string;
-  checkedAt?: number;
-  envStage?: string;
-  envId?: string;
-  checks?: {
-    workstationHeartbeat?: HealthCheckItem;
-    deadLetters?: HealthCheckItem;
-    ledgerReconcile?: HealthCheckItem;
-  };
-}
+export type SystemHealthReport = CloudActionOutput<"admin.systemHealthCheck">;
 
 export interface DeadLetterItem {
   id: string;
@@ -295,94 +278,12 @@ export interface DeadLetterItem {
   updatedAt?: number;
 }
 
-export interface StudioYarnItem {
-  _id: string;
-  supplierSkuCode?: string;
-  name?: string;
-  brand?: string;
-  itemType?: "yarn" | "accessory_kit" | "material_pack";
-  isBase12?: boolean;
-  isMaterialPack?: boolean;
-  packItems?: Array<{ yarnCode: string; qty: number }>;
-  supplierId?: string;
-  unitCostFen?: number;
-  unitWeightG?: number;
-  status?: string;
-}
+export type StudioAssets = Omit<
+  CloudActionOutput<"admin.listCatalogStudioAssets">,
+  "patternModules" | "goldenTemplate"
+> & Partial<Pick<CloudActionOutput<"admin.listCatalogStudioAssets">, "patternModules" | "goldenTemplate">>;
 
-export interface StudioPatternRound {
-  round?: string;
-  r?: string;
-  rowNo?: number;
-  text?: string;
-  instruction?: string;
-  stitchCount?: number;
-  sts?: number;
-  note?: string;
-  tip?: string;
-  imageFileId?: string;
-  videoId?: string;
-}
-
-export interface StudioPatternPart {
-  partName?: string;
-  name?: string;
-  moduleId?: string;
-  steps?: StudioPatternRound[];
-  rounds?: StudioPatternRound[];
-}
-
-export interface StudioPatternItem {
-  _id: string;
-  skuCode?: string;
-  parts?: StudioPatternPart[];
-}
-
-export interface StudioStyleItem {
-  _id: string;
-  skuCode?: string;
-  name?: string;
-  patternId?: string;
-  doudianProductId?: string;
-  yarnBom?: Array<{ yarnCode: string; netWeightG: number }>;
-  standardMin?: number;
-  craftFeeFen?: number;
-  yarnPoolAccrualFen?: number;
-  wasteRateBp?: number;
-  weaverShipShareFen?: number;
-  extraAccessoryCostFen?: number;
-  customCraftBonusFen?: number;
-  isZeroProfitSku?: boolean;
-  autoSyncDoudianStock?: boolean;
-  ownerType?: string;
-  creatorUserId?: string;
-  royaltyFen?: number;
-  trafficCommissionBp?: number;
-  qcOwner?: string;
-  status?: string;
-}
-
-export interface StudioProductItem {
-  _id?: string;
-  skuCode?: string;
-  title?: string;
-  status?: string;
-  saleType?: string;
-  priceFen?: number;
-  customizable?: boolean;
-  skus?: Array<{
-    skuCode?: string;
-    customizable?: boolean;
-    priceFen?: number;
-  }>;
-}
-
-export interface StudioAssets {
-  patterns: StudioPatternItem[];
-  styles: StudioStyleItem[];
-  products: StudioProductItem[];
-  yarns: StudioYarnItem[];
-}
+export type StudioStyleItem = StudioAssets["styles"][number];
 
 export interface AdminWeaver {
   userId: string;
@@ -410,33 +311,9 @@ export interface AdminReviewer {
   boundUserId?: string;
 }
 
-export interface RecruitAdminState {
-  passPercentile: number;
-  quizBank: Array<Record<string, unknown>>;
-  waitingByRegion: Record<string, Array<string | { userId?: string }>>;
-  regionGates: Array<{ key: string; name: string; open: boolean }>;
-}
+export type RecruitAdminState = CloudActionOutput<"admin.getRecruitAdminState">;
 
-export interface AnalyticsStyleMetric {
-  skuCode: string;
-  name?: string;
-  soldQty: number;
-  reworkRatePct: number;
-  craftFeeFen: number;
-  riskClass?: string;
-}
-
-export interface AnalyticsSummary {
-  styleMetrics: AnalyticsStyleMetric[];
-  excessStock: {
-    weaverExcessQty: number;
-    returnStationQty: number;
-    totalQty: number;
-  };
-  auditLogs: Array<Record<string, unknown>>;
-  computedAt?: number;
-  windowDays?: number;
-}
+export type AnalyticsSummary = CloudActionOutput<"admin.getAnalyticsSummary">;
 
 export interface AdminTicket {
   _id: string;

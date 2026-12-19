@@ -236,7 +236,7 @@ export async function runAdminAction(label, action, payload, msg, opts = {}) {
   }, label);
 }
 
-/** @param {Record<string, unknown>} patch @param {string} log @param {string} toast @param {{ reloadOnMiss?: boolean; extra?: (res: Record<string, unknown>) => unknown }} [opts] */
+/** @param {import("@wxtz/shared").AdminUpdateSettingsInput} patch @param {string} log @param {string} toast @param {{ reloadOnMiss?: boolean; extra?: (res: Record<string, unknown>) => unknown }} [opts] */
 export async function applySettingsPatch(patch, log, toast, opts = {}) {
   const res = await callAdmin("admin.updateSettings", patch);
   if (res?.snapshot) STATE.settings = res.snapshot;
@@ -247,7 +247,7 @@ export async function applySettingsPatch(patch, log, toast, opts = {}) {
   renderAll();
 }
 
-/** @param {string} label @param {Record<string, unknown>} patch @param {string} log @param {string} toast @param {{ reloadOnMiss?: boolean; extra?: (res: Record<string, unknown>) => unknown }} [opts] */
+/** @param {string} label @param {import("@wxtz/shared").AdminUpdateSettingsInput} patch @param {string} log @param {string} toast @param {{ reloadOnMiss?: boolean; extra?: (res: Record<string, unknown>) => unknown }} [opts] */
 export const saveSettingsPatch = (label, patch, log, toast, opts = {}) =>
   runAction(() => applySettingsPatch(patch, log, toast, opts), label);
 

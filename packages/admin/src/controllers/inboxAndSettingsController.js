@@ -646,8 +646,7 @@ export const handleToggleRegion = (rkey) => runRecruitCfg(
 
 /** @param {string} rkey */
 export function handleReleaseWait(rkey) {
-  const uidObj = STATE.recruitState.waitingByRegion?.[rkey]?.[0];
-  const uid = uidObj && typeof uidObj === "object" && "userId" in uidObj && typeof uidObj.userId === "string" ? uidObj.userId : String(uidObj ?? "");
+  const uid = String(STATE.recruitState.waitingByRegion?.[rkey]?.[0] ?? "");
   return uid && runAdminAction("开闸放行", "admin.funnelReleaseWaitCapacity", { userId: uid }, `已放行 ${uid} 进入待签约阶段`, {
     log: `大区 ${rkey} 开闸放行等候池织女：${uid}`,
     reload: () => Promise.all([loadRecruitState(), refreshOverview()]),

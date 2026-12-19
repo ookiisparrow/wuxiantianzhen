@@ -186,7 +186,7 @@ export function buildStockXlsxTargets(plan) {
   /** @type {Map<string, StudioStyleItem>} */
   const styleBySku = new Map();
   for (const st of styles) {
-    const code = String(st?._id || st?.skuCode || "").trim();
+    const code = String(st?._id || "").trim();
     if (code) styleBySku.set(code, st);
   }
   /** @type {Map<string, number>} */

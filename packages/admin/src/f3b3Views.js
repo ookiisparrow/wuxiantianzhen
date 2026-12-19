@@ -448,7 +448,7 @@ function renderProductStudioView() {
         ${styles.length ? styles.map((st) => {
           const po = (STATE.studioAssets.products || []).find((x) => x.skuCode === st._id);
           const firstY = Array.isArray(st.yarnBom) ? (st.yarnBom[0]?.yarnCode || "") : (Object.keys(st.yarnBom || {})[0] || "");
-          const hex = lib.find((y) => y.code === firstY)?.hex || "#CFD7E8", live = po?.status !== "draft" && po?.status !== "inactive";
+          const hex = lib.find((y) => y.code === firstY)?.hex || "#CFD7E8", live = po ? po.isOnSale !== false : true;
           return html`<button class="prod-list-btn tap-btn${STATE.activeProdKey === st._id ? " active" : ""}" data-load-prod="${st._id}" type="button">
             <span class="fx g10 f1 min0"><span class="yarn-swatch" style="background:${hex}" aria-hidden="true"></span>
               <span class="f1 min0"><strong class="fs-md trunc" style="display:block;color:var(--ink)">${po?.title || st._id}</strong>

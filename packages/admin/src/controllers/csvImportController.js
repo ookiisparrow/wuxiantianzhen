@@ -309,7 +309,7 @@ function safeStockPayload() {
   const sasaPct = parseBoundedInt($("inpSsWeight")?.value, "主款占比", 0, 100);
   const activeStyles = (STATE.studioAssets?.styles || [])
     .filter((s) => !s?.status || s.status === "active")
-    .map((s) => String(s._id || s.skuCode || "").trim())
+    .map((s) => String(s._id || "").trim())
     .filter(Boolean);
   const otherStyles = activeStyles.filter((code) => code !== "TZ-SASA-01");
   /** @type {Record<string, number>} */

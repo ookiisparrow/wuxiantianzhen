@@ -314,7 +314,7 @@ function initialAuthedState() {
         { key: "national", name: "全国其余省份（候补静默排队）", open: false },
       ],
     },
-    analytics: { styleMetrics: [], excessStock: { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 }, auditLogs: [] },
+    analytics: { styleMetrics: [], excessStock: { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 }, auditLogs: [], computedAt: 0, windowDays: 0 },
     tickets: [], tasks: [], resolvedToday: [], selectedId: "",
     kitTrackingById: {}, kitTrackErrorById: {}, csSelectedId: "", csDraft: "", csLookupQuery: "", csLookupCard: null,
     activeSettleBatchId: "", csvOrderRows: [], csvRefundRows: undefined, csvClosedRefundExternalIds: [], csvClosedRefundEntries: [],
@@ -907,15 +907,14 @@ export function loadStyleIntoStudio(/** @type {string} */ skuCode) {
   if (!Object.keys(selectedYarns).length && STATE.studioAssets.yarns[0]) setDictEntry(selectedYarns, STATE.studioAssets.yarns[0]._id, 20);
   const parts = Array.isArray(pat?.parts) && pat.parts.length
     ? pat.parts.map((pt) => ({
-        name: pt.partName || pt.name || "主体",
-        rounds: (pt.steps || pt.rounds || []).map((rd, i) => ({
-          r: rd.round || rd.r || `R${rd.rowNo ?? i + 1}`, text: rd.text || rd.instruction || "",
-          sts: Number(rd.stitchCount ?? rd.sts ?? 6), note: rd.note || rd.tip || "", videoId: rd.videoId || "",
+        name: pt.partName || "主体",
+        rounds: (pt.steps || []).map((rd, i) => ({
+          r: `R${rd.rowNo ?? i + 1}`, text: rd.text || "",
+          sts: Number(rd.stitchCount ?? 6), note: rd.note || "", videoId: rd.videoId || "",
         })),
       }))
     : defaultProdDraft().parts;
-  const custSku = Array.isArray(prod?.skus) ? prod.skus.find((s) => s?.customizable || /-CUST$/i.test(String(s?.skuCode || ""))) : null;
-  const custExtra = custSku && Number.isFinite(Number(custSku.priceFen)) && prod && Number.isFinite(Number(prod.priceFen)) ? Math.max(0, Number(custSku.priceFen) - Number(prod.priceFen)) : 1000;
+  const custExtra = 1000;
   const yuan = (/** @type {unknown} */ fen, /** @type {number} */ fb) => Number((Number(fen ?? fb) / 100).toFixed(2));
   STATE.activeProdKey = skuCode; STATE.prodDraftRestored = false;
   STATE.prod = {
@@ -924,7 +923,7 @@ export function loadStyleIntoStudio(/** @type {string} */ skuCode) {
     priceYuan: prod ? yuan(prod.priceFen, 5800) : 58, craftFeeYuan: yuan(st.craftFeeFen, 2800),
     yarnPoolYuan: yuan(st.yarnPoolAccrualFen, 400), wasteRateBp: Number(st.wasteRateBp ?? 1000),
     shipShareYuan: yuan(st.weaverShipShareFen, 300), accessoryYuan: yuan(st.extraAccessoryCostFen, 0),
-    enableCustom: Boolean(prod?.customizable ?? true), customExtraYuan: yuan(custExtra, 1000),
+    enableCustom: true, customExtraYuan: yuan(custExtra, 1000),
     customCraftBonusYuan: yuan(st.customCraftBonusFen, 500), isZeroProfitSku: Boolean(st.isZeroProfitSku), autoSyncDoudianStock: st.autoSyncDoudianStock !== false,
     isCreatorCollab: st.ownerType === "creator", creatorName: st.creatorUserId || "",
     royaltyYuan: yuan(st.royaltyFen, 0), trafficPct: Math.round(Number(st.trafficCommissionBp ?? 0) / 100),
