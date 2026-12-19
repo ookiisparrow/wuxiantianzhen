@@ -24,11 +24,13 @@ import { createWorkstationServer, type WorkstationServerOptions } from "../serve
 export const TEST_SECRET = "wxtz-workstation-test-secret-2026-min32";
 export const TEST_BANK_KEY = "wxtz-workstation-bank-key-2026-min32";
 
+const DEFAULT_TEST_BROWSER_SESSION = new BrowserSession();
+
 export function withTestBrowserLock<T>(
   fn: (lockToken: BrowserLockToken) => Promise<T>,
   opName = "test_browser_write",
 ): Promise<T> {
-  return new BrowserSession().runExclusive(opName, fn);
+  return DEFAULT_TEST_BROWSER_SESSION.runExclusive(opName, fn);
 }
 
 export function makeCloudClient(db: InMemoryDb, now: number, sub = "usr_admin_ws"): WorkstationCloudClient {

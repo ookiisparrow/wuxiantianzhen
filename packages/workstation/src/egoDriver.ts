@@ -5,7 +5,7 @@ import {
   assertOutboundDoudianOrderId,
   assertOutboundDoudianOrderIds,
 } from "@wxtz/shared";
-import { assertBrowserLockToken } from "./browserSession.ts";
+import { assertBrowserLockToken, createBrowserLockOwnerGuard } from "./browserSession.ts";
 import {
   evaluateCancelPickupAfterState,
   evaluatePackageCombineConfig,
@@ -125,6 +125,7 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
     recoverBrowserNetwork,
     buildNodePacedFetchSnippet,
   } = runtime;
+  const assertTransportLock = createBrowserLockOwnerGuard(opts.browserSession);
   const passive = createPassiveCaptureMethods(runtime);
   const listingAndAddress = createListingAndAddressMethods(runtime, {
     fetchProductSkuPreview: passive.fetchProductSkuPreview,
@@ -152,15 +153,31 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
     queryAftersalesByOrderIds: passive.queryAftersalesByOrderIds,
     fetchProductSkuPreview: passive.fetchProductSkuPreview,
     drainFrontierEvents: passive.drainFrontierEvents,
-    triggerExportReport: passive.triggerExportReport,
+    async triggerExportReport(params) {
+      assertTransportLock(params.lockToken, "triggerExportReport");
+      return passive.triggerExportReport(params);
+    },
     probeOnlinePostDom: passive.probeOnlinePostDom,
 
-    executeDirectStockUpdate: listingAndAddress.executeDirectStockUpdate,
-    executeCloneListing: listingAndAddress.executeCloneListing,
-    executeStockDrawerUpdate: listingAndAddress.executeStockDrawerUpdate,
-    executeAddressModalPrefill: listingAndAddress.executeAddressModalPrefill,
+    async executeDirectStockUpdate(params) {
+      assertTransportLock(params.lockToken, "executeDirectStockUpdate");
+      return listingAndAddress.executeDirectStockUpdate(params);
+    },
+    async executeCloneListing(params) {
+      assertTransportLock(params.lockToken, "executeCloneListing");
+      return listingAndAddress.executeCloneListing(params);
+    },
+    async executeStockDrawerUpdate(params) {
+      assertTransportLock(params.lockToken, "executeStockDrawerUpdate");
+      return listingAndAddress.executeStockDrawerUpdate(params);
+    },
+    async executeAddressModalPrefill(params) {
+      assertTransportLock(params.lockToken, "executeAddressModalPrefill");
+      return listingAndAddress.executeAddressModalPrefill(params);
+    },
 
     async executeOnlinePostGroup({ input, locators, beforeSubmitClick, shouldAbort: callShouldAbort, lockToken }) {
+      assertTransportLock(lockToken, "executeOnlinePostGroup");
       assertBrowserLockToken(lockToken, "executeOnlinePostGroup");
       assertOutboundDoudianOrderIds(input.targetOrderIds);
       const checkAborted = () => Boolean(callShouldAbort?.() || opts.shouldAbort?.());
@@ -345,6 +362,7 @@ return {
     },
 
     async cancelOnlinePostPickup({ externalOrderId, trackingNo, weaverNo, locators, lockToken }) {
+      assertTransportLock(lockToken, "cancelOnlinePostPickup");
       assertBrowserLockToken(lockToken, "cancelOnlinePostPickup");
       const outboundOid = assertOutboundDoudianOrderId(externalOrderId);
       const wNo = String(weaverNo ?? opts.getPendingCancelWeaverNo?.() ?? "").trim();

@@ -18,6 +18,23 @@ export function assertBrowserLockToken(token: BrowserLockToken, opLabel = "brows
   }
 }
 
+export function createBrowserLockOwnerGuard(
+  initialSession?: BrowserSession,
+): (token: BrowserLockToken, opLabel?: string) => void {
+  let boundSession: BrowserSession | undefined = initialSession;
+  return (token: BrowserLockToken, opLabel = "browser_write"): void => {
+    const owner = token && typeof token === "object" ? ACTIVE_LOCK_OWNERS.get(token) : undefined;
+    if (!owner) {
+      throw new Error(`BROWSER_LOCK_REQUIRED: ${opLabel} 必须在 BrowserSession.runExclusive 持锁上下文内调用`);
+    }
+    if (!boundSession) {
+      boundSession = owner;
+      return;
+    }
+    boundSession.assertOwnedLockToken(token, opLabel);
+  };
+}
+
 export class BrowserSession {
   private readonly nowFn: () => number;
   private locked = false;

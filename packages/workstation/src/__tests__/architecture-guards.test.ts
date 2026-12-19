@@ -159,7 +159,690 @@ type LexerModule = {
     openCh: string,
     closeCh: string,
   ) => { bodyCodeOnly: string; bodyRaw: string; endIdx: number } | null;
+  splitTopLevelCommasAligned: (
+    codeOnly: string,
+    rawAligned: string,
+  ) => Array<{ codeOnly: string; raw: string }>;
 };
+
+export type VirtualSourceFile = {
+  readonly rel: string;
+  readonly raw: string;
+};
+
+type TypeAliasEntry = {
+  readonly rel: string;
+  readonly codeOnly: string;
+  readonly raw: string;
+};
+
+const READONLY_OR_LIFECYCLE_METHODS = new Set([
+  "capturePassiveJson",
+  "runDeltaProbe",
+  "captureMultiplexedSweep",
+  "queryAftersalesByOrderIds",
+  "fetchProductSkuPreview",
+  "drainFrontierEvents",
+  "probeOnlinePostDom",
+  "recoverBrowserNetwork",
+  "close",
+]);
+
+const ALLOWED_SESSION_CTORS = new Set([
+  "browserSession.ts",
+  "autopilotEngine.ts",
+  "drivers/egoCdpDriver.ts",
+  "server.ts",
+]);
+
+function skipAngleBalanced(src: string, openIdx: number): number | null {
+  if (src[openIdx] !== "<") return null;
+  let angleDepth = 1;
+  for (let i = openIdx + 1; i < src.length; i++) {
+    if (src[i] === "=" && src[i + 1] === ">") {
+      i++;
+      continue;
+    }
+    if (src[i] === "<") angleDepth++;
+    else if (src[i] === ">") {
+      angleDepth--;
+      if (angleDepth === 0) return i;
+    }
+  }
+  return null;
+}
+
+function splitTopLevelUnionOrIntersection(
+  codeOnly: string,
+  raw: string,
+  sep: "|" | "&",
+): Array<{ codeOnly: string; raw: string }> {
+  const parts: Array<{ codeOnly: string; raw: string }> = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let start = 0;
+  for (let i = 0; i < codeOnly.length; i++) {
+    const ch = codeOnly[i];
+    if (ch === "=" && codeOnly[i + 1] === ">") {
+      i++;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "<") angleDepth++;
+    else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1);
+    else if (
+      ch === sep
+      && codeOnly[i + 1] !== sep
+      && codeOnly[i - 1] !== sep
+      && parenDepth === 0
+      && braceDepth === 0
+      && bracketDepth === 0
+      && angleDepth === 0
+    ) {
+      parts.push({ codeOnly: codeOnly.slice(start, i), raw: raw.slice(start, i) });
+      start = i + 1;
+    }
+  }
+  parts.push({ codeOnly: codeOnly.slice(start), raw: raw.slice(start) });
+  return parts;
+}
+
+function readTypeSpan(
+  codeOnly: string,
+  raw: string,
+  startIdx: number,
+): { codeOnly: string; raw: string; endIdx: number } {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let i = startIdx;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === "=" && codeOnly[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") {
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) break;
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "<") {
+      if (skipAngleBalanced(codeOnly, i) !== null) angleDepth++;
+    } else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (ch === ";" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+      return {
+        codeOnly: codeOnly.slice(startIdx, i),
+        raw: raw.slice(startIdx, i),
+        endIdx: i + 1,
+      };
+    } else if (ch === "\n" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+      const before = codeOnly.slice(startIdx, i).trim();
+      const after = codeOnly.slice(i + 1).trimStart();
+      const continuesBefore = before.length === 0 || /[|&:,=?<.(]$/.test(before) || before.endsWith("=>");
+      const continuesAfter = /^[|&?:.=]/.test(after);
+      if (!continuesBefore && !continuesAfter) {
+        return {
+          codeOnly: codeOnly.slice(startIdx, i),
+          raw: raw.slice(startIdx, i),
+          endIdx: i + 1,
+        };
+      }
+    }
+    i++;
+  }
+  return {
+    codeOnly: codeOnly.slice(startIdx, i),
+    raw: raw.slice(startIdx, i),
+    endIdx: i,
+  };
+}
+
+function unwrapOuterParens(
+  codeOnly: string,
+  raw: string,
+  extractBalancedAligned: LexerModule["extractBalancedAligned"],
+): { codeOnly: string; raw: string } {
+  let c = codeOnly;
+  let r = raw;
+  while (true) {
+    const lead = c.length - c.trimStart().length;
+    const trail = c.length - c.trimEnd().length;
+    const cEnd = c.length - trail;
+    if (lead >= cEnd || c[lead] !== "(") break;
+    const bal = extractBalancedAligned(c, r, lead, "(", ")");
+    if (!bal || bal.endIdx !== cEnd - 1) break;
+    c = bal.bodyCodeOnly;
+    r = bal.bodyRaw;
+  }
+  return { codeOnly: c.trim(), raw: r.trim() };
+}
+
+function lookupTypeAliases(
+  name: string,
+  fileAliases: Map<string, TypeAliasEntry>,
+  globalAliases: Map<string, TypeAliasEntry[]>,
+): TypeAliasEntry[] {
+  const local = fileAliases.get(name);
+  if (local) return [local];
+  return globalAliases.get(name) ?? [];
+}
+
+function collectTypeAliases(
+  lexedFiles: ReadonlyArray<{ rel: string; codeOnly: string; codeNoComments: string }>,
+): {
+  byFile: Map<string, Map<string, TypeAliasEntry>>;
+  global: Map<string, TypeAliasEntry[]>;
+} {
+  const byFile = new Map<string, Map<string, TypeAliasEntry>>();
+  const global = new Map<string, TypeAliasEntry[]>();
+  const braceDepthAt = (src: string, target: number): number => {
+    let d = 0;
+    for (let i = 0; i < target; i++) {
+      if (src[i] === "{") d++;
+      else if (src[i] === "}") d = Math.max(0, d - 1);
+    }
+    return d;
+  };
+  for (const f of lexedFiles) {
+    const fileMap = new Map<string, TypeAliasEntry>();
+    byFile.set(f.rel, fileMap);
+    const re = /\btype\s+([A-Za-z_$][\w$]*)\s*/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(f.codeOnly)) !== null) {
+      const name = m[1];
+      if (!name || braceDepthAt(f.codeOnly, m.index) !== 0) continue;
+      let cursor = m.index + m[0].length;
+      if (f.codeOnly[cursor] === "<") {
+        const endAngle = skipAngleBalanced(f.codeOnly, cursor);
+        if (endAngle === null) continue;
+        cursor = endAngle + 1;
+        while (cursor < f.codeOnly.length && /\s/.test(f.codeOnly[cursor] ?? "")) cursor++;
+      }
+      if (f.codeOnly[cursor] !== "=" || f.codeOnly[cursor + 1] === "=" || f.codeOnly[cursor + 1] === ">") continue;
+      const span = readTypeSpan(f.codeOnly, f.codeNoComments, cursor + 1);
+      const entry: TypeAliasEntry = { rel: f.rel, codeOnly: span.codeOnly, raw: span.raw };
+      fileMap.set(name, entry);
+      const arr = global.get(name) ?? [];
+      arr.push(entry);
+      global.set(name, arr);
+    }
+  }
+  return { byFile, global };
+}
+
+function resolveCallableParams(
+  typeCodeOnly: string,
+  typeRaw: string,
+  fileAliases: Map<string, TypeAliasEntry>,
+  byFile: Map<string, Map<string, TypeAliasEntry>>,
+  globalAliases: Map<string, TypeAliasEntry[]>,
+  extractBalancedAligned: LexerModule["extractBalancedAligned"],
+  visited = new Set<string>(),
+): Array<{ paramsCodeOnly: string; paramsRaw: string; originRel?: string }> {
+  const unwrapped = unwrapOuterParens(typeCodeOnly, typeRaw, extractBalancedAligned);
+  if (!unwrapped.codeOnly) return [];
+  const unionParts = splitTopLevelUnionOrIntersection(unwrapped.codeOnly, unwrapped.raw, "|");
+  if (unionParts.length > 1) {
+    return unionParts.flatMap((p) => {
+      const t = p.codeOnly.trim();
+      if (t === "undefined" || t === "null" || t === "never" || t === "void") return [];
+      return resolveCallableParams(p.codeOnly, p.raw, fileAliases, byFile, globalAliases, extractBalancedAligned, visited);
+    });
+  }
+  const interParts = splitTopLevelUnionOrIntersection(unwrapped.codeOnly, unwrapped.raw, "&");
+  if (interParts.length > 1) {
+    return interParts.flatMap((p) =>
+      resolveCallableParams(p.codeOnly, p.raw, fileAliases, byFile, globalAliases, extractBalancedAligned, visited));
+  }
+  let c = unwrapped.codeOnly;
+  let r = unwrapped.raw;
+  if (c.startsWith("<")) {
+    const endAngle = skipAngleBalanced(c, 0);
+    if (endAngle === null) return [];
+    const restStart = endAngle + 1;
+    const trimmedLen = c.slice(restStart).length - c.slice(restStart).trimStart().length;
+    c = c.slice(restStart + trimmedLen);
+    r = r.slice(restStart + trimmedLen);
+  }
+  if (c.startsWith("(")) {
+    const bal = extractBalancedAligned(c, r, 0, "(", ")");
+    if (!bal) return [];
+    const after = c.slice(bal.endIdx + 1).trimStart();
+    if (after.startsWith("=>")) {
+      return [{ paramsCodeOnly: bal.bodyCodeOnly, paramsRaw: bal.bodyRaw }];
+    }
+    return [];
+  }
+  const aliasMatch = c.match(/^([A-Za-z_$][\w$]*)/);
+  if (!aliasMatch?.[1]) return [];
+  let rest = c.slice(aliasMatch[0].length).trimStart();
+  if (rest.startsWith("<")) {
+    const endAngle = skipAngleBalanced(rest, 0);
+    if (endAngle === null) return [];
+    rest = rest.slice(endAngle + 1).trimStart();
+  }
+  if (rest.length > 0) return [];
+  const aliasName = aliasMatch[1];
+  const entries = lookupTypeAliases(aliasName, fileAliases, globalAliases);
+  const out: Array<{ paramsCodeOnly: string; paramsRaw: string; originRel?: string }> = [];
+  for (const entry of entries) {
+    const key = `${entry.rel}::${aliasName}`;
+    if (visited.has(key)) continue;
+    const nextVisited = new Set(visited);
+    nextVisited.add(key);
+    const nextFileAliases = byFile.get(entry.rel) ?? fileAliases;
+    for (const hit of resolveCallableParams(
+      entry.codeOnly,
+      entry.raw,
+      nextFileAliases,
+      byFile,
+      globalAliases,
+      extractBalancedAligned,
+      nextVisited,
+    )) {
+      out.push({ ...hit, originRel: hit.originRel ?? entry.rel });
+    }
+  }
+  return out;
+}
+
+function expandParamObjectAliases(
+  paramsCodeOnly: string,
+  paramsRaw: string,
+  fileAliases: Map<string, TypeAliasEntry>,
+  globalAliases: Map<string, TypeAliasEntry[]>,
+  visited = new Set<string>(),
+): string {
+  const chunks = [paramsRaw];
+  const typeRefRe = /:\s*([A-Za-z_$][\w$]*)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = typeRefRe.exec(paramsCodeOnly)) !== null) {
+    const refName = m[1];
+    if (!refName || refName === "BrowserLockToken") continue;
+    for (const entry of lookupTypeAliases(refName, fileAliases, globalAliases)) {
+      const key = `${entry.rel}::${refName}`;
+      if (visited.has(key)) continue;
+      const nextVisited = new Set(visited);
+      nextVisited.add(key);
+      chunks.push(expandParamObjectAliases(entry.codeOnly, entry.raw, fileAliases, globalAliases, nextVisited));
+    }
+  }
+  return chunks.join("\n");
+}
+
+function parseEgoTransportMutatingMethods(
+  lexedFiles: ReadonlyArray<{ rel: string; codeOnly: string; codeNoComments: string }>,
+  extractBalancedAligned: LexerModule["extractBalancedAligned"],
+): Array<{ rel: string; name: string; paramsBlock: string }> {
+  const { byFile, global } = collectTypeAliases(lexedFiles);
+  const ifaceBlocks: Array<{ rel: string; bodyCodeOnly: string; bodyRaw: string }> = [];
+  for (const f of lexedFiles) {
+    const ifaceRe = /\b(?:export\s+)?interface\s+EgoBrowserTransport\b[^{]*\{/g;
+    let m: RegExpExecArray | null;
+    while ((m = ifaceRe.exec(f.codeOnly)) !== null) {
+      const openBrace = m.index + m[0].length - 1;
+      const bal = extractBalancedAligned(f.codeOnly, f.codeNoComments, openBrace, "{", "}");
+      if (bal) ifaceBlocks.push({ rel: f.rel, bodyCodeOnly: bal.bodyCodeOnly, bodyRaw: bal.bodyRaw });
+    }
+  }
+  const mutatingMethods: Array<{ rel: string; name: string; paramsBlock: string }> = [];
+  for (const block of ifaceBlocks) {
+    const fileAliases = byFile.get(block.rel) ?? new Map<string, TypeAliasEntry>();
+    const c = block.bodyCodeOnly;
+    const r = block.bodyRaw;
+    let i = 0;
+    while (i < c.length) {
+      while (i < c.length && /[\s;]/.test(c[i] ?? "")) i++;
+      if (i >= c.length) break;
+      const rest = c.slice(i);
+      const m = rest.match(/^(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*\??\s*/);
+      if (!m?.[1]) {
+        i++;
+        continue;
+      }
+      const name = m[1];
+      let cursor = i + m[0].length;
+      if (c[cursor] === "<") {
+        const endAngle = skipAngleBalanced(c, cursor);
+        if (endAngle !== null) {
+          cursor = endAngle + 1;
+          while (cursor < c.length && /\s/.test(c[cursor] ?? "")) cursor++;
+        }
+      }
+      if (c[cursor] === "(") {
+        const pBal = extractBalancedAligned(c, r, cursor, "(", ")");
+        if (pBal) {
+          if (!READONLY_OR_LIFECYCLE_METHODS.has(name)) {
+            const expanded = expandParamObjectAliases(pBal.bodyCodeOnly, pBal.bodyRaw, fileAliases, global);
+            mutatingMethods.push({ rel: block.rel, name, paramsBlock: expanded });
+          }
+          const span = readTypeSpan(c, r, pBal.endIdx + 1);
+          i = Math.max(pBal.endIdx + 1, span.endIdx);
+          continue;
+        }
+      }
+      if (c[cursor] === ":") {
+        const span = readTypeSpan(c, r, cursor + 1);
+        if (!READONLY_OR_LIFECYCLE_METHODS.has(name)) {
+          const callables = resolveCallableParams(
+            span.codeOnly,
+            span.raw,
+            fileAliases,
+            byFile,
+            global,
+            extractBalancedAligned,
+          );
+          for (const callable of callables) {
+            const originAliases = callable.originRel ? (byFile.get(callable.originRel) ?? fileAliases) : fileAliases;
+            const expanded = expandParamObjectAliases(
+              callable.paramsCodeOnly,
+              callable.paramsRaw,
+              originAliases,
+              global,
+            );
+            mutatingMethods.push({ rel: block.rel, name, paramsBlock: expanded });
+          }
+        }
+        i = Math.max(cursor + 1, span.endIdx);
+        continue;
+      }
+      i = Math.max(i + 1, cursor);
+    }
+  }
+  return mutatingMethods;
+}
+
+export async function scanEgoBrowserTransportLockViolations(
+  files: readonly VirtualSourceFile[],
+): Promise<string[]> {
+  const { lexJsTs, extractBalancedAligned } = await loadJsLexer();
+  const lexedFiles = files.map((file) => {
+    const lex = lexJsTs(file.raw);
+    return {
+      rel: file.rel.replace(/\\/g, "/"),
+      codeNoComments: lex.codeNoComments,
+      codeOnly: lex.codeOnly,
+    };
+  });
+  const mutatingMethods = parseEgoTransportMutatingMethods(lexedFiles, extractBalancedAligned);
+  if (mutatingMethods.length === 0) {
+    return ["Could not locate any mutating methods on interface EgoBrowserTransport"];
+  }
+  const combinedCodeNoComments = lexedFiles.map((s) => s.codeNoComments).join("\n");
+  const violations: string[] = [];
+  for (const method of mutatingMethods) {
+    if (/\blockToken\s*\?:/.test(method.paramsBlock)) {
+      violations.push(`${method.rel}: ${method.name} declares optional 'lockToken?:' — BrowserLockToken MUST be required`);
+    } else if (/\blockToken\s*:\s*(?:BrowserLockToken\s*\|\s*(?:undefined|null)|(?:undefined|null)\s*\|\s*BrowserLockToken)/.test(method.paramsBlock)) {
+      violations.push(`${method.rel}: ${method.name} declares nullable/optional union 'lockToken: BrowserLockToken | undefined' — BrowserLockToken MUST be required`);
+    } else if (!/\blockToken\s*:\s*BrowserLockToken\b/.test(method.paramsBlock)) {
+      violations.push(`${method.rel}: ${method.name} is missing required 'lockToken: BrowserLockToken' parameter (if read-only, add to READONLY_OR_LIFECYCLE_METHODS)`);
+    }
+    const assertRe = new RegExp(`assertBrowserLockToken\\s*\\(\\s*[^,]+,\\s*["']${method.name}["']\\s*\\)`);
+    if (!assertRe.test(combinedCodeNoComments)) {
+      violations.push(`packages/workstation/src: implementation of ${method.name} must call assertBrowserLockToken(lockToken, "${method.name}")`);
+    }
+  }
+  return violations;
+}
+
+function unwrapExprIdentifierOrMember(raw: string): string {
+  let cur = raw.trim();
+  while (cur.length > 0) {
+    cur = cur.replace(/!+$/, "").trim();
+    const castMatch = cur.match(/^([\s\S]+?)\s+(?:as|satisfies)\s+[\s\S]+$/);
+    if (castMatch?.[1]) {
+      cur = castMatch[1].trim();
+      continue;
+    }
+    if (cur.startsWith("(") && cur.endsWith(")")) {
+      let depth = 0;
+      let wrapsAll = true;
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] === "(") depth++;
+        else if (cur[i] === ")") {
+          depth--;
+          if (depth === 0 && i < cur.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (wrapsAll) {
+        cur = cur.slice(1, -1).trim();
+        continue;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
+function readBalancedRhs(codeOnly: string, raw: string, startIdx: number): string {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let i = startIdx;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if ((ch === ";" || ch === "\n") && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      break;
+    }
+    i++;
+  }
+  return raw.slice(startIdx, i);
+}
+
+function isBrowserSessionExpr(
+  rawExpr: string,
+  sessionAliases: Set<string>,
+  namespaceAliases: Set<string>,
+): boolean {
+  const cleaned = unwrapExprIdentifierOrMember(rawExpr);
+  if (sessionAliases.has(cleaned)) return true;
+  const member = cleaned.match(/^([A-Za-z_$][\w$]*)\s*(?:\.\s*BrowserSession|\[\s*["']BrowserSession["']\s*\])$/);
+  return Boolean(member?.[1] && namespaceAliases.has(member[1]));
+}
+
+function isReflectConstructExpr(
+  rawExpr: string,
+  reflectAliases: Set<string>,
+): boolean {
+  const cleaned = unwrapExprIdentifierOrMember(rawExpr);
+  const member = cleaned.match(/^([A-Za-z_$][\w$]*)\s*(?:\.\s*construct|\[\s*["']construct["']\s*\])$/);
+  return Boolean(member?.[1] && reflectAliases.has(member[1]));
+}
+
+function scanFileBrowserSessionCtors(
+  rel: string,
+  codeOnly: string,
+  codeNoComments: string,
+  extractBalancedAligned: LexerModule["extractBalancedAligned"],
+  splitTopLevelCommasAligned: LexerModule["splitTopLevelCommasAligned"],
+): string[] {
+  const sessionAliases = new Set<string>(["BrowserSession"]);
+  const namespaceAliases = new Set<string>();
+  const reflectAliases = new Set<string>(["Reflect"]);
+  const reflectConstructAliases = new Set<string>();
+
+  const importNamedRe = /\bimport\s*(?!type\b)\{([^}]+)\}\s*from\s*["']([^"']+)["']/g;
+  for (const m of codeOnly.matchAll(importNamedRe)) {
+    const rawMatch = codeNoComments.slice(m.index, m.index + m[0].length);
+    const rawHit = rawMatch.match(/\bimport\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/);
+    const specList = rawHit?.[1] ?? "";
+    const modPath = (rawHit?.[2] ?? "").replace(/\\/g, "/");
+    if (!/(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/.test(modPath)) continue;
+    for (const part of specList.split(",")) {
+      const clean = part.trim();
+      if (!clean || /^type\s+/.test(clean)) continue;
+      const hit = clean.match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+      if (hit?.[1] === "BrowserSession") sessionAliases.add(hit[2] ?? hit[1]);
+    }
+  }
+  const importNsRe = /\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']/g;
+  for (const m of codeOnly.matchAll(importNsRe)) {
+    const rawMatch = codeNoComments.slice(m.index, m.index + m[0].length);
+    const rawHit = rawMatch.match(/\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']/);
+    const ns = rawHit?.[1];
+    const modPath = (rawHit?.[2] ?? "").replace(/\\/g, "/");
+    if (ns && /(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/.test(modPath)) namespaceAliases.add(ns);
+  }
+
+  const varAssigns: Array<{ name: string; rhs: string }> = [];
+  const varRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?!=|>)/g;
+  let vm: RegExpExecArray | null;
+  while ((vm = varRe.exec(codeOnly)) !== null) {
+    if (vm[1]) varAssigns.push({ name: vm[1], rhs: readBalancedRhs(codeOnly, codeNoComments, vm.index + vm[0].length) });
+  }
+  const destructAssigns: Array<{ body: string; rhs: string }> = [];
+  const destructRe = /\b(?:const|let|var)\s*\{([^}]+)\}\s*(?::[^=;\n]+)?=\s*(?!=|>)/g;
+  let dm: RegExpExecArray | null;
+  while ((dm = destructRe.exec(codeOnly)) !== null) {
+    const openBrace = dm.index + dm[0].indexOf("{");
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, openBrace, "{", "}");
+    if (!bal) continue;
+    const rhs = readBalancedRhs(codeOnly, codeNoComments, dm.index + dm[0].length);
+    destructAssigns.push({ body: bal.bodyRaw, rhs });
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const a of varAssigns) {
+      const rhs = unwrapExprIdentifierOrMember(a.rhs);
+      if (isBrowserSessionExpr(rhs, sessionAliases, namespaceAliases) && !sessionAliases.has(a.name)) {
+        sessionAliases.add(a.name);
+        changed = true;
+      }
+      if (namespaceAliases.has(rhs) && !namespaceAliases.has(a.name)) {
+        namespaceAliases.add(a.name);
+        changed = true;
+      }
+      if (reflectAliases.has(rhs) && !reflectAliases.has(a.name)) {
+        reflectAliases.add(a.name);
+        changed = true;
+      }
+      if (isReflectConstructExpr(rhs, reflectAliases) && !reflectConstructAliases.has(a.name)) {
+        reflectConstructAliases.add(a.name);
+        changed = true;
+      }
+    }
+    for (const d of destructAssigns) {
+      const rhs = unwrapExprIdentifierOrMember(d.rhs);
+      for (const part of d.body.split(",")) {
+        const clean = part.trim().split("=")[0]?.trim() ?? "";
+        const hit = clean.match(/^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/);
+        if (!hit?.[1]) continue;
+        const local = hit[2] ?? hit[1];
+        if (namespaceAliases.has(rhs) && hit[1] === "BrowserSession" && !sessionAliases.has(local)) {
+          sessionAliases.add(local);
+          changed = true;
+        }
+        if (reflectAliases.has(rhs) && hit[1] === "construct" && !reflectConstructAliases.has(local)) {
+          reflectConstructAliases.add(local);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  let newCount = 0;
+  const newRe = /\bnew\s+/g;
+  let nm: RegExpExecArray | null;
+  while ((nm = newRe.exec(codeOnly)) !== null) {
+    let i = nm.index + nm[0].length;
+    let parenDepth = 0;
+    const start = i;
+    while (i < codeOnly.length) {
+      const ch = codeOnly[i];
+      if (ch === "(") {
+        if (i === start || parenDepth > 0 || codeOnly.slice(start, i).trim() === "") {
+          parenDepth++;
+          i++;
+          continue;
+        }
+        break;
+      }
+      if (ch === ")") {
+        if (parenDepth === 0) break;
+        parenDepth--;
+        i++;
+        continue;
+      }
+      if (parenDepth === 0 && (ch === ";" || ch === "," || ch === "\n" || ch === "}" || ch === "]")) break;
+      i++;
+    }
+    const targetExpr = codeNoComments.slice(start, i);
+    if (isBrowserSessionExpr(targetExpr, sessionAliases, namespaceAliases)) newCount++;
+  }
+
+  let reflectCount = 0;
+  const identRe = /\b([A-Za-z_$][\w$]*)\b/g;
+  let im: RegExpExecArray | null;
+  while ((im = identRe.exec(codeOnly)) !== null) {
+    const token = im[1];
+    if (!token) continue;
+    let openParenIdx = -1;
+    if (reflectAliases.has(token)) {
+      const tailRaw = codeNoComments.slice(im.index + token.length);
+      const access = tailRaw.match(/^\s*(?:\.\s*construct|\[\s*["']construct["']\s*\])\s*\(/);
+      if (access) openParenIdx = im.index + token.length + access[0].length - 1;
+    } else if (reflectConstructAliases.has(token)) {
+      const tailCode = codeOnly.slice(im.index + token.length);
+      const call = tailCode.match(/^\s*\(/);
+      if (call) openParenIdx = im.index + token.length + call[0].length - 1;
+    }
+    if (openParenIdx < 0) continue;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, openParenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    const firstArg = args[0]?.raw ?? "";
+    if (isBrowserSessionExpr(firstArg, sessionAliases, namespaceAliases)) reflectCount++;
+  }
+
+  const out: string[] = [];
+  if (reflectCount > 0) {
+    out.push(`${rel}: forbidden Reflect.construct(BrowserSession, ...) (${reflectCount})`);
+  }
+  if (newCount > 0 && !ALLOWED_SESSION_CTORS.has(rel)) {
+    out.push(`${rel}: forbidden BrowserSession construction outside composition root (${newCount})`);
+  }
+  if (rel === "server.ts" && newCount !== 1) {
+    out.push(`server.ts: expected exactly 1 new BrowserSession(), found ${newCount}`);
+  }
+  return out;
+}
+
+export async function scanBrowserSessionCtorViolations(
+  files: readonly VirtualSourceFile[],
+): Promise<string[]> {
+  const { lexJsTs, extractBalancedAligned, splitTopLevelCommasAligned } = await loadJsLexer();
+  const out: string[] = [];
+  for (const file of files) {
+    const rel = file.rel.replace(/\\/g, "/");
+    const { codeOnly, codeNoComments } = lexJsTs(file.raw);
+    out.push(...scanFileBrowserSessionCtors(rel, codeOnly, codeNoComments, extractBalancedAligned, splitTopLevelCommasAligned));
+  }
+  return out;
+}
 
 async function loadJsLexer(): Promise<LexerModule> {
   const rootDir = path.resolve(SRC_DIR, "../../..");
@@ -260,111 +943,28 @@ void test("Workstation architecture guard: zero duplicated risk/auth regexes acr
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 
-void test("Workstation architecture guard: EVERY non-readonly method on EgoBrowserTransport (incl. merged interfaces & arrow props) requires non-optional BrowserLockToken and enforces assertBrowserLockToken", async () => {
+void test("Workstation architecture guard: EVERY non-readonly method on EgoBrowserTransport (incl. merged interfaces, generic methods, arrow props, and function-type-alias props) requires non-optional BrowserLockToken and enforces assertBrowserLockToken", async () => {
   const { lexJsTs, extractBalancedAligned } = await loadJsLexer();
-  const READONLY_OR_LIFECYCLE_METHODS = new Set([
-    "capturePassiveJson",
-    "runDeltaProbe",
-    "captureMultiplexedSweep",
-    "queryAftersalesByOrderIds",
-    "fetchProductSkuPreview",
-    "drainFrontierEvents",
-    "probeOnlinePostDom",
-    "recoverBrowserNetwork",
-    "close",
-  ]);
-
-  const allProdFiles = walkProdTsFiles(SRC_DIR);
-  const allSources = allProdFiles.map((abs) => {
-    const raw = fs.readFileSync(abs, "utf8");
-    const lex = lexJsTs(raw);
-    return { rel: path.relative(SRC_DIR, abs).replace(/\\/g, "/"), raw, codeNoComments: lex.codeNoComments, codeOnly: lex.codeOnly };
+  const files: VirtualSourceFile[] = walkProdTsFiles(SRC_DIR).map((abs) => ({
+    rel: path.relative(SRC_DIR, abs).replace(/\\/g, "/"),
+    raw: fs.readFileSync(abs, "utf8"),
+  }));
+  const lexed = files.map((f) => {
+    const lex = lexJsTs(f.raw);
+    return { rel: f.rel, codeOnly: lex.codeOnly, codeNoComments: lex.codeNoComments };
   });
-
-  // Collect ALL export interface EgoBrowserTransport declarations (handles declaration merging across blocks/files)
-  const ifaceBlocks: Array<{ rel: string; bodyCodeOnly: string; bodyRaw: string }> = [];
-  for (const f of allSources) {
-    const ifaceRe = /\bexport\s+interface\s+EgoBrowserTransport\b[^{]*\{/g;
-    let m: RegExpExecArray | null;
-    while ((m = ifaceRe.exec(f.codeOnly)) !== null) {
-      const openBrace = m.index + m[0].length - 1;
-      const bal = extractBalancedAligned(f.codeOnly, f.codeNoComments, openBrace, "{", "}");
-      if (bal) ifaceBlocks.push({ rel: f.rel, bodyCodeOnly: bal.bodyCodeOnly, bodyRaw: bal.bodyRaw });
-    }
-  }
-  assert.ok(ifaceBlocks.length >= 1, "Could not locate export interface EgoBrowserTransport anywhere in packages/workstation/src");
-
-  const mutatingMethods: Array<{ rel: string; name: string; paramsBlock: string }> = [];
-  for (const block of ifaceBlocks) {
-    let braceDepth = 0;
-    let i = 0;
-    const c = block.bodyCodeOnly;
-    const r = block.bodyRaw;
-    while (i < c.length) {
-      const ch = c[i];
-      if (ch === "{") { braceDepth++; i++; continue; }
-      if (ch === "}") { braceDepth--; i++; continue; }
-      if (braceDepth === 0) {
-        const rest = c.slice(i);
-        // Match BOTH method signature `name?(params)` AND arrow property `name?: (params) => ...`
-        const m = rest.match(/^\s*(?:readonly\s+)?([A-Za-z_]\w*)\??\s*(?::\s*)?\(/);
-        if (m && m[1]) {
-          const name = m[1];
-          const openParen = i + m[0].length - 1;
-          const pBal = extractBalancedAligned(c, r, openParen, "(", ")");
-          if (pBal) {
-            if (!READONLY_OR_LIFECYCLE_METHODS.has(name)) {
-              mutatingMethods.push({ rel: block.rel, name, paramsBlock: pBal.bodyRaw });
-            }
-            i = pBal.endIdx + 1;
-            continue;
-          }
-        }
-      }
-      i++;
-    }
-  }
-
+  const mutatingMethods = parseEgoTransportMutatingMethods(lexed, extractBalancedAligned);
   assert.ok(mutatingMethods.length >= 7, `Expected >=7 mutating methods on EgoBrowserTransport, found ${mutatingMethods.map((m) => m.name).join(", ")}`);
-  // Strip comments before checking assertBrowserLockToken so `// assertBrowserLockToken(...)` cannot spoof the check
-  const combinedCodeNoComments = allSources.map((s) => s.codeNoComments).join("\n");
-  const violations: string[] = [];
-  for (const method of mutatingMethods) {
-    if (/\blockToken\s*\?:/.test(method.paramsBlock)) {
-      violations.push(`${method.rel}: ${method.name} declares optional 'lockToken?:' — BrowserLockToken MUST be required`);
-    } else if (/\blockToken\s*:\s*(?:BrowserLockToken\s*\|\s*(?:undefined|null)|(?:undefined|null)\s*\|\s*BrowserLockToken)/.test(method.paramsBlock)) {
-      violations.push(`${method.rel}: ${method.name} declares nullable/optional union 'lockToken: BrowserLockToken | undefined' — BrowserLockToken MUST be required`);
-    } else if (!/\blockToken\s*:\s*BrowserLockToken\b/.test(method.paramsBlock)) {
-      violations.push(`${method.rel}: ${method.name} is missing required 'lockToken: BrowserLockToken' parameter (if read-only, add to READONLY_OR_LIFECYCLE_METHODS)`);
-    }
-    const assertRe = new RegExp(`assertBrowserLockToken\\s*\\(\\s*[^,]+,\\s*["']${method.name}["']\\s*\\)`);
-    if (!assertRe.test(combinedCodeNoComments)) {
-      violations.push(`packages/workstation/src: implementation of ${method.name} must call assertBrowserLockToken(lockToken, "${method.name}")`);
-    }
-  }
+  const violations = await scanEgoBrowserTransportLockViolations(files);
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 
 void test("Workstation architecture guard: BrowserSession has single-owner wiring, forbids rogue instantiations, and rejects cross-session tokens at runtime", async () => {
-  const { lexJsTs } = await loadJsLexer();
-  const ALLOWED_SESSION_CTORS = new Set([
-    "browserSession.ts",
-    "autopilotEngine.ts",
-    "drivers/egoCdpDriver.ts",
-    "server.ts",
-  ]);
-  const ctorViolations: string[] = [];
-  for (const abs of walkProdTsFiles(SRC_DIR)) {
-    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
-    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
-    const matches = codeNoComments.match(/\bnew\s+BrowserSession\s*\(/g) ?? [];
-    if (matches.length > 0 && !ALLOWED_SESSION_CTORS.has(rel)) {
-      ctorViolations.push(`${rel}: forbidden new BrowserSession() outside composition root (share the single session owned by server.ts/engine)`);
-    }
-    if (rel === "server.ts" && matches.length !== 1) {
-      ctorViolations.push(`server.ts: expected exactly 1 new BrowserSession(), found ${matches.length}`);
-    }
-  }
+  const files: VirtualSourceFile[] = walkProdTsFiles(SRC_DIR).map((abs) => ({
+    rel: path.relative(SRC_DIR, abs).replace(/\\/g, "/"),
+    raw: fs.readFileSync(abs, "utf8"),
+  }));
+  const ctorViolations = await scanBrowserSessionCtorViolations(files);
   assert.deepEqual(ctorViolations, [], ctorViolations.join("\n"));
 
   const serverSrc = fs.readFileSync(path.join(SRC_DIR, "server.ts"), "utf8");
