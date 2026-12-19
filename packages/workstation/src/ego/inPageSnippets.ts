@@ -2,6 +2,7 @@ import {
   DOUDIAN_API_ENDPOINTS,
   DOUDIAN_BIZ_CODE_JS_SNIPPET,
   DOUDIAN_DOM_CAPTCHA_TEXT_RE,
+  DOUDIAN_ORIGIN,
 } from "@wxtz/shared";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
@@ -58,6 +59,7 @@ export const DOUDIAN_DIRECT_REQUEST_JS = buildDoudianDirectRequestSnippet({
     settlementQueryList: DOUDIAN_API_ENDPOINTS.settlementQueryList,
   },
   clockSkewHeadroomSec: DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
+  defaultOrigin: DOUDIAN_ORIGIN,
 });
 
 export const ONLINE_POST_ORDER_PARSER_JS = buildOnlinePostOrderParserSnippet({

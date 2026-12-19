@@ -1,5 +1,6 @@
 import {
   DOUDIAN_API_ENDPOINTS,
+  DOUDIAN_ORIGIN,
   DOUDIAN_PAGE_URLS,
   assertOutboundDoudianOrderIds,
   findFirstNonZeroDoudianBizCode,
@@ -23,6 +24,14 @@ import {
 import { buildExportTriggerScriptSnippet, finalizeExportTriggerResult } from "./exportCenterDriver.ts";
 import { buildFrontierDrainPageBody } from "./frontierListener.ts";
 import { DOM_HELPERS_JS, DOUDIAN_DIRECT_REQUEST_JS, META_PARSER_JS } from "./inPageSnippets.ts";
+import {
+  evalCheckLoginAndVc,
+  evalCheckPageRiskDom,
+  evalLocationHref,
+  evalSnippetResult,
+  evalWaitDomReady,
+} from "./in-page/pageCommon.ts";
+import { evalClickNextPage, evalProbeOnlinePostDom, evalSwitchPageSize } from "./in-page/passiveCaptureDom.ts";
 import { CDP_PASSIVE_DRAIN_SNIPPET_JS } from "./responseGuard.ts";
 
 const ALL_PARCEL_EXCEPTION_SUBTYPES = [
@@ -196,19 +205,19 @@ ${META_PARSER_JS}
 let directCaptured = null;
 if (DIRECT_FETCH_KIND) {
   try {
-    let curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-    if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
+    let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+    if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)}) || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
       await page.goto(TARGET_URL, { timeout: 35000 });
-      await page.evaluate(async () => { const d = Date.now() + 2500; while (document.readyState === "loading" && Date.now() < d) await new Promise((r) => setTimeout(r, 60)); });
-      curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return TARGET_URL; });
+      await ${evalWaitDomReady()};
+      curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return TARGET_URL; });
     }
-    const preDiag = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); });
+    const preDiag = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)};
     if (preDiag.authRedirected || preDiag.captchaDetected) directCaptured = { ok: false, ...preDiag, responses: [] };
     else {
       ${buildNodePacedFetchSnippet()}
       ${DOUDIAN_DIRECT_REQUEST_JS}
       const nowSec = Math.floor(Date.now() / 1000);
-      const curOrigin = (() => { try { return new URL(curHref || TARGET_URL).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return "https://fxg.jinritemai.com"; } })();
+      const curOrigin = (() => { try { return new URL(curHref || TARGET_URL).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
       directCaptured = await runDirectPagination({
         kind: DIRECT_FETCH_KIND, maxPages: MAX_PAGES, paginate: PAGINATE, stopBeforeSec: STOP_BEFORE_SEC, minPagesWatermark: MIN_PAGES_WATERMARK,
         interPageMs: 140, parallelOrders: true, currentUrl: curHref || TARGET_URL, currentOrigin: curOrigin,
@@ -264,18 +273,7 @@ if (accCount > 0) pageSizeObserved = accCount;
 let fullPageSize = PAGE_SIZE_TARGET;
 
 if (PAGINATE && PREFER_MAX_PAGE_SIZE && (maxTotal > accCount || lastHasMore === true) && accCount < PAGE_SIZE_TARGET) {
-  const switched = await page.evaluate(async ({ curSize, targetMax }) => {
-    ${DOM_HELPERS_JS}
-    const changer = [...document.querySelectorAll("[class*='pagination-options-size-changer'], [class*='page-size'], [class*='size-changer']")].find(isVis);
-    if (!changer) return 0;
-    changer.scrollIntoView({ block: "center" }); await sleepIn(150);
-    changer.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); changer.click(); await sleepIn(320);
-    const opts = [...document.querySelectorAll("[class*='-select-item-option'], [role='option'], li[class*='option']")].filter(isVis)
-      .map((el) => ({ el, size: Number((el.textContent || "").match(/(\\d+)\\s*条\\/页/)?.[1] || 0) }))
-      .filter((x) => x.size > curSize && x.size <= targetMax).sort((a, b) => b.size - a.size);
-    if (!opts[0]) { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return 0; }
-    opts[0].el.click(); return opts[0].size;
-  }, { curSize: accCount, targetMax: PAGE_SIZE_TARGET });
+  const switched = await ${evalSwitchPageSize(DOM_HELPERS_JS, "{ curSize: accCount, targetMax: PAGE_SIZE_TARGET }")};
   if (switched > 0) {
     const rb = await drainResponses(4800, 1);
     let rc = 0, rt = 0, rh = null;
@@ -316,27 +314,12 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
   if (needMore() && hitWm(lastBounds)) stopReason = "watermark_reached";
   else {
     while (needMore() && pagesCaptured < MAX_PAGES) {
-      const step = await page.evaluate(() => {
-        ${DOM_HELPERS_JS}
-        if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || ""))) return { clicked: false, authRedirected: true, captchaDetected: false };
-        if (isVcDomActive()) return { clicked: false, authRedirected: false, captchaDetected: true };
-        for (const sel of ["li.ecom-g-pagination-next", "li.aurora-pagination-next", "li.ant-pagination-next", "button.btn-next", "[class*='pagination-next']", "button[aria-label*='下一页']"]) {
-          for (const el of document.querySelectorAll(sel)) {
-            if (!isVis(el) || isDisabled(el)) continue;
-            const inner = el.querySelector("button, a");
-            if (inner && isDisabled(inner)) continue;
-            (inner || el).click(); return { clicked: true, authRedirected: false, captchaDetected: false };
-          }
-        }
-        const txtBtn = [...document.querySelectorAll("button, li, a")].find((el) => isVis(el) && !isDisabled(el) && norm(el, true) === "下一页");
-        if (txtBtn) { txtBtn.click(); return { clicked: true, authRedirected: false, captchaDetected: false }; }
-        return { clicked: false, authRedirected: false, captchaDetected: false };
-      });
+      const step = await ${evalClickNextPage(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString())};
       if (step.authRedirected || step.captchaDetected) { paginationAuthRedirected ||= step.authRedirected; paginationCaptchaDetected ||= step.captchaDetected; stopReason = "empty_page"; truncated = true; break; }
       if (!step.clicked) { stopReason = "next_button_missing"; truncated = true; break; }
       await sleep(250);
       const nextBatch = await drainResponses(4000, 1);
-      const postRisk = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authRedirected: ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || "")), captchaDetected: isVcDomActive() }; }).catch((e) => { console.warn("[ego] postRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
+      const postRisk = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString())}.catch((e) => { console.warn("[ego] postRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
       if (postRisk.authRedirected || postRisk.captchaDetected) { paginationAuthRedirected ||= postRisk.authRedirected; paginationCaptchaDetected ||= postRisk.captchaDetected; stopReason = "empty_page"; truncated = true; break; }
       if (nextBatch.length === 0 || nextBatch.some((r) => r.status === 0 || r.status >= 400)) { stopReason = "empty_page"; truncated = true; break; }
       pagesCaptured++;
@@ -357,7 +340,7 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
     if (!truncated && stopReason !== "watermark_reached" && needMore() && pagesCaptured >= MAX_PAGES) { stopReason = "max_pages_reached"; truncated = true; }
   }
 }
-const pageDiag = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); });
+const pageDiag = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)};
 return {
   pageUrl: TARGET_URL, ...pageDiag,
   authRedirected: Boolean(pageDiag.authRedirected || paginationAuthRedirected || passiveApiAuthRedirected),
@@ -415,7 +398,7 @@ const [tabCnt, afCnt] = await Promise.all([
   safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 10000),
   safeFetchJson("${DOUDIAN_API_ENDPOINTS.aftersaleCounts}?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg", { credentials: "include" }, 10000),
 ]);
-const midDom = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authNow: ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || "")), vcActive: isVcDomActive() }; }).catch((e) => { console.warn("[ego] midDom evaluate failed:", e?.message || e); return { authNow: false, vcActive: false }; });
+const midDom = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString(), { auth: "authNow", captcha: "vcActive" })}.catch((e) => { console.warn("[ego] midDom evaluate failed:", e?.message || e); return { authNow: false, vcActive: false }; });
 const b1Auth = Boolean(tabCnt?.authRedirected || afCnt?.authRedirected || midDom.authNow), b1Cap = Boolean(tabCnt?.captchaDetected || afCnt?.captchaDetected || midDom.vcActive);
 if (b1Auth || b1Cap) return { ok: false, checkedAt: Date.now(), authRedirected: b1Auth, captchaDetected: b1Cap, durationMs: Date.now() - startedAt };
 await sleep(120);
@@ -483,7 +466,7 @@ if (preCaptcha || authBlocked) {
 ${META_PARSER_JS}
 ${DOUDIAN_DIRECT_REQUEST_JS}
 const lookbackDays = ${clampedLookback}, signedLookbackDays = ${clampedSignedLookback};
-const curOrigin = (() => { try { return new URL(curHref || "https://fxg.jinritemai.com").origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return "https://fxg.jinritemai.com"; } })();
+const curOrigin = (() => { try { return new URL(curHref || ${JSON.stringify(DOUDIAN_ORIGIN)}).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
 const nowSec = Math.floor(Date.now() / 1000), startSec = nowSec - lookbackDays * 86400;
 const signedStartSec = signedLookbackDays > 0 ? nowSec - signedLookbackDays * 86400 : 0;
 const sharedStop = { captcha: false, auth: false };
@@ -543,8 +526,8 @@ ${buildNodePacedFetchSnippet()}
 ${META_PARSER_JS}
 ${DOUDIAN_DIRECT_REQUEST_JS}
 const ids = ${JSON.stringify(cleanIds)}, pageUrl = ${JSON.stringify(pageUrl)};
-curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return pageUrl; });
-const curOrigin = (() => { try { return new URL(curHref || pageUrl).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return "https://fxg.jinritemai.com"; } })();
+curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return pageUrl; });
+const curOrigin = (() => { try { return new URL(curHref || pageUrl).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
 const responses = [];
 let pagesCaptured = 0, totalReported = 0, truncated = false, stopReason = "completed";
 for (let offset = 0; offset < ids.length; offset += 80) {
@@ -605,7 +588,7 @@ ${ensureOriginSnippet(DOUDIAN_PAGE_URLS.orderList)}
 ${buildNodePacedFetchSnippet()}
 const preSlot = await waitNodeRateSlot("${DOUDIAN_API_ENDPOINTS.orderExport}");
 if (preSlot?.abortedByCaptcha) return { ok: false, reportKind: ${JSON.stringify(reportKind)}, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证", exportPageUrl: "", saveDir: ${JSON.stringify(saveDir)} };
-return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, ...(curTaskId ? { resumeTaskId: curTaskId } : {}), maxPollTries: curTaskId ? 2 : 1, pollDelayMs: curTaskId ? 500 : 0, inPageRateOpts: getSeededInPageRateOpts() })});`,
+return await ${evalSnippetResult(buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, ...(curTaskId ? { resumeTaskId: curTaskId } : {}), maxPollTries: curTaskId ? 2 : 1, pollDelayMs: curTaskId ? 500 : 0, inPageRateOpts: getSeededInPageRateOpts() }))};`,
       });
       let raw = await runExportStep(resumeTaskId);
       let activeTaskId = raw.taskId || resumeTaskId;
@@ -633,21 +616,7 @@ if (preCaptcha) {
 }
 if (!authBlocked && !navigatedToTarget) await sleep(300);
 const finalUrl = String(await page.url());
-const probe = await page.evaluate(({ loc }) => {
-  ${DOM_HELPERS_JS}
-  const risk = checkPageRiskDom();
-  const captchaDetected = Boolean(risk.captchaDetected || isVcDomActive());
-  const authRedirected = Boolean(risk.authRedirected);
-  const foundSelectors = [], missingSelectors = [], check = (name, ok) => (ok ? foundSelectors : missingSelectors).push(name);
-  check("orderSearchInput", isVis(findOrderInput(loc)));
-  check("searchButton", Boolean([...document.querySelectorAll("button")].find((b) => isVis(b) && norm(b).includes(loc.searchButtonText || "查询"))));
-  check("shippedTab", Boolean(findTab(new RegExp(loc.shippedTabText || "已寄件"))));
-  check("ordersTable", isVis(document.querySelector("table, tbody, [class*='table']")));
-  const visibleRowCount = [...document.querySelectorAll("tbody tr")].filter(isVis).length;
-  if ([...document.querySelectorAll("button, a, [role='button']")].find((el) => isVis(el) && norm(el).includes(loc.openDrawerButtonText || "发起寄件"))) foundSelectors.push("openDrawerButton");
-  else if (visibleRowCount > 0) missingSelectors.push("openDrawerButton");
-  return { authRedirected, captchaDetected, foundSelectors, missingSelectors, visibleRowCount };
-}, { loc: LOC });
+const probe = await ${evalProbeOnlinePostDom(DOM_HELPERS_JS, "{ loc: LOC }")};
 const authRedirected = Boolean(probe.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(finalUrl));
 return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors.length === 0, finalUrl, authRedirected, captchaDetected: probe.captchaDetected, foundSelectors: probe.foundSelectors, missingSelectors: probe.missingSelectors, visibleRowCount: probe.visibleRowCount };`,
       });

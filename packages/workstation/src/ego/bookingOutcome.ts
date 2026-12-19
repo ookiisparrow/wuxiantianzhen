@@ -1,5 +1,5 @@
 import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode, stripSyntheticChildSuffix } from "@wxtz/shared";
-import { isRecord } from "../fsUtils.ts";
+import { errMsg, isRecord } from "../fsUtils.ts";
 import { failedOutcome, okOutcome, unknownOutcome, type Outcome } from "../outcome.ts";
 import {
   DOUDIAN_AUTH_ERR_RE,
@@ -95,8 +95,8 @@ export function evaluatePackageCombineConfig(body: unknown): { ok: true } | { ok
     if (!trimmed) return { ok: false, alert: "合并寄件配置 getPackageConfig config_value 为空，按 Fail-Closed 严禁自动发件" };
     try {
       parsed = JSON.parse(trimmed);
-    } catch {
-      return { ok: false, alert: "合并寄件配置 getPackageConfig config_value 非合法 JSON，按 Fail-Closed 严禁自动发件" };
+    } catch (parseErr) {
+      return { ok: false, alert: `合并寄件配置 getPackageConfig config_value 非合法 JSON（${errMsg(parseErr)}），按 Fail-Closed 严禁自动发件` };
     }
   } else {
     return { ok: false, alert: "合并寄件配置 getPackageConfig 缺少 config_value，按 Fail-Closed 严禁自动发件" };

@@ -75,7 +75,7 @@ export function buildExportTriggerScriptSnippet(params: {
   const MAX_POLL_TRIES_OVERRIDE = ${maxPollTries}, POLL_DELAY_MS_OVERRIDE = ${pollDelayMs};
   const COOLDOWN_RE = /冷却|频繁|分钟内只能|间隔请保持|3\\s*分钟|5\\s*分钟|请勿重复|稍后再试|操作过于频繁/i;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch { return ""; } };
+  const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch (err) { console.warn("[exportCenter] read ttwid failed:", err?.message || err); return ""; } };
 
   function checkExportGate(res) {
     if (!res) return { blocked: true, status: "failed", reason: "导出请求无响应" };
@@ -147,7 +147,7 @@ export function buildExportTriggerScriptSnippet(params: {
       const looksLikeJson = ct.includes("application/json") || trimmedHead.startsWith("{");
       if (looksLikeJson && bytes.length <= 262144) {
         let parsed = null;
-        try { parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)); } catch (parseErr) { parsed = null; void parseErr; }
+        try { parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)); } catch (parseErr) { parsed = null; console.warn("[exportCenter] JSON-like export body parse failed:", parseErr?.message || parseErr); }
         if (parsed && typeof parsed === "object") {
           const br = classifyInPageRisk(resp.status, vh, parsed, false);
           if (br.kind !== "ok") {

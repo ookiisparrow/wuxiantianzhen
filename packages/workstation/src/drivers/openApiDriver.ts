@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE,
+  DOUDIAN_OPENAPI_ORIGIN,
   assertOutboundDoudianOrderId,
   extractDoudianBizCodeEntries,
   extractDoudianOrderTags,
@@ -69,7 +70,7 @@ function assertOpenApiResponseOk(res: unknown, method?: string): void {
 }
 
 export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, fetchImpl: typeof fetch = fetch): DoudianOpenApiTransport {
-  const baseUrl = (config.baseUrl ?? "https://openapi-fxg.jinritemai.com").replace(/\/+$/, "");
+  const baseUrl = (config.baseUrl ?? DOUDIAN_OPENAPI_ORIGIN).replace(/\/+$/, "");
   return {
     async call<T = Record<string, unknown>>(method: string, paramObj: Record<string, unknown>): Promise<T> {
       if (!config.appKey.trim() || !config.appSecret.trim() || !config.accessToken.trim()) {
@@ -160,7 +161,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   }
 
   get usesBrowserForDispatch(): boolean { return Boolean(this.opts.dispatchFallback); }
-  getBaseUrl(): string { return (this.opts.config.baseUrl ?? "https://openapi-fxg.jinritemai.com").trim() || "https://openapi-fxg.jinritemai.com"; }
+  getBaseUrl(): string { return (this.opts.config.baseUrl ?? DOUDIAN_OPENAPI_ORIGIN).trim() || DOUDIAN_OPENAPI_ORIGIN; }
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 

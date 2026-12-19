@@ -1,4 +1,7 @@
 export const DOUDIAN_ORIGIN = "https://fxg.jinritemai.com";
+export const DOUDIAN_OPENAPI_ORIGIN = "https://openapi-fxg.jinritemai.com";
+export const DOUDIAN_HOSTNAME = "fxg.jinritemai.com";
+export const DOUDIAN_ROOT_DOMAIN = "jinritemai.com";
 
 export const DOUDIAN_PAGE_URLS = Object.freeze({
   goodsList: `${DOUDIAN_ORIGIN}/ffa/g/list`,

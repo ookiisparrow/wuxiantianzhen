@@ -126,7 +126,7 @@ export class WorkstationTaskQueue {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.drainPromise.catch(() => {}),
+        this.drainPromise.catch((err) => { console.warn(`[wxtz-workstation] taskQueue waitForIdle drain failed: ${errMsg(err)}`); }),
         new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, timeoutMs)); timer.unref?.(); }),
       ]);
     } finally {
@@ -152,7 +152,7 @@ export class WorkstationTaskQueue {
     }
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      if (!this.disposed) void this.drain().catch(() => {});
+      if (!this.disposed) void this.drain().catch((err) => { console.warn(`[wxtz-workstation] taskQueue retry drain failed: ${errMsg(err)}`); });
     }, Math.max(10, delay));
     this.retryTimer.unref?.();
   }

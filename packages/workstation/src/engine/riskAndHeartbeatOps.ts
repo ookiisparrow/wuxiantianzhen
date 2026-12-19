@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { classifyWorkstationFault, type AlertWebhookSeverity, type EnvStage, type FrontierPushEvent } from "@wxtz/shared";
+import { DOUDIAN_OPENAPI_ORIGIN, classifyWorkstationFault, type AlertWebhookSeverity, type EnvStage, type FrontierPushEvent } from "@wxtz/shared";
 import { buildAlertCooldownKey, type WorkstationAlertDeliveryResult } from "../alertNotifier.ts";
 import type { DoudianEgoCdpDriver, ReadonlyAuditSummary } from "../drivers/egoCdpDriver.ts";
 import {
@@ -357,7 +357,7 @@ export function assertNotRiskPausedOp(ctx: EngineContext, actionLabel: string): 
 export function resolveFirewallDoudianOriginOp(ctx: EngineContext, action?: DoudianOutboundWriteAction): string | undefined {
   if (ctx.st.config.channelDriver === "doudian_openapi" && action !== "cancel_pickup" && action !== "dispatch_submit") {
     const openApiUrl = typeof ctx.deps.opts.adapter.getOpenApiBaseUrl === "function" ? ctx.deps.opts.adapter.getOpenApiBaseUrl()?.trim() : undefined;
-    return openApiUrl || "https://openapi-fxg.jinritemai.com";
+    return openApiUrl || DOUDIAN_OPENAPI_ORIGIN;
   }
   return ctx.deps.doudianOrigin;
 }

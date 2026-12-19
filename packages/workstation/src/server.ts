@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  DOUDIAN_ORIGIN,
   inferEnvStageFromUrl,
   isCloudAuthRejection,
   validateDoudianListingDraft,
@@ -310,7 +311,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     opts.incidentsDir !== undefined ? opts.incidentsDir : resolvedStatePath ? path.join(path.dirname(resolvedStatePath), "risk-incidents") : null;
   const forensics = new RiskForensicsStore({ incidentsDir: resolvedIncidentsDir });
   const resolvedDoudianOrigin =
-    opts.doudianOrigin ?? (!opts.transport ? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || "https://fxg.jinritemai.com") : (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined));
+    opts.doudianOrigin ?? (!opts.transport ? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || DOUDIAN_ORIGIN) : (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined));
   const isLiveDoudianTarget = Boolean(resolvedDoudianOrigin && !isLoopbackHttpUrl(resolvedDoudianOrigin));
 
   const transport = opts.transport ?? createEgoCliTransport({

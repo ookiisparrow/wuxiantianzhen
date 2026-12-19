@@ -84,8 +84,9 @@ const checkBizOk = (body) => Boolean(body && typeof body === "object" && !Array.
 export function buildDoudianDirectRequestSnippet(params: {
   endpoints: DoudianDirectEndpoints;
   clockSkewHeadroomSec: number;
+  defaultOrigin: string;
 }): string {
-  const { endpoints, clockSkewHeadroomSec } = params;
+  const { endpoints, clockSkewHeadroomSec, defaultOrigin } = params;
   return `
 const buildDoudianDirectReq = (kind, idx, o) => {
   const p1 = idx + 1, nowSec = o.nowSec, searchIds = o.searchIds || [];
@@ -131,8 +132,8 @@ const buildDoudianDirectReq = (kind, idx, o) => {
 
 async function runDirectPagination(cfg) {
   const { kind, maxPages, reqOpts, paginate = true, stopBeforeSec = 0, minPagesWatermark = 1, interPageMs = 140, parallelOrders = false, sharedStop = null, failOpenOnPage0 = false } = cfg;
-  const curHref = cfg.currentUrl ? String(cfg.currentUrl) : (() => { try { return typeof location !== "undefined" && location?.href ? location.href : ""; } catch { return ""; } })();
-  const curOrigin = cfg.currentOrigin ? String(cfg.currentOrigin) : (() => { try { return typeof location !== "undefined" && location?.origin ? location.origin : "https://fxg.jinritemai.com"; } catch { return "https://fxg.jinritemai.com"; } })();
+  const curHref = cfg.currentUrl ? String(cfg.currentUrl) : (() => { try { return typeof location !== "undefined" && location?.href ? location.href : ""; } catch (err) { console.warn("[ego] read location.href failed:", err?.message || err); return ""; } })();
+  const curOrigin = cfg.currentOrigin ? String(cfg.currentOrigin) : (() => { try { return typeof location !== "undefined" && location?.origin ? location.origin : ${JSON.stringify(defaultOrigin)}; } catch (err) { console.warn("[ego] read location.origin failed:", err?.message || err); return ${JSON.stringify(defaultOrigin)}; } })();
   const sleepFn = typeof sleepIn === "function" ? sleepIn : (ms) => new Promise((r) => setTimeout(r, ms));
   const pageSize = kind === "shippingBill" || kind === "addressList" ? 200 : 100;
   const pageLimit = paginate ? Math.max(1, maxPages) : 1;

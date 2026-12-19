@@ -21,6 +21,14 @@ import {
   type DispatchPageSnapshot,
 } from "./egoTypes.ts";
 import { DOM_HELPERS_JS, ONLINE_POST_ORDER_PARSER_JS } from "./inPageSnippets.ts";
+import { evalLocationHref } from "./in-page/pageCommon.ts";
+import {
+  evalClickSubmitOrderButton,
+  evalDryRunResetOnlinePost,
+  evalHighlightConfirmButton,
+  evalProbeSubmitOutcome,
+  evalScrapeShippedWaybills,
+} from "./in-page/onlinePostDom.ts";
 
 export interface OnlinePostDomPhase1Result {
   firstSnapshot: DispatchPageSnapshot;
@@ -54,7 +62,7 @@ export async function runOnlinePostRpcGroup(
     riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
     buildBody: () => `
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, inp = INPUT;
-let curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
 if (!curHref || !curHref.includes("/logistics/online-post") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
   await page.goto(LOC.pageUrl || ${JSON.stringify(DOUDIAN_PAGE_URLS.onlinePost)}, { timeout: 35000 }); await sleep(600);
 }
@@ -386,7 +394,7 @@ return {
       buildBody: () => `
 const booking = ${JSON.stringify(rpcPhase1.bookingPayload)};
 ${ensureOriginSnippet(locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost, 600)}
-const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; }));
+const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; }));
 if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(_p3Url)) {
   return { bookRes: { ok: false, authRedirected: true, preflightAborted: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
 }
@@ -523,38 +531,15 @@ let submitted = false, ambiguous = false, awaitingHumanConfirm = false, resetDon
 
 if (INPUT.dryRunReset) {
   resetDone = true;
-  await page.evaluate(async ({ loc }) => {
-    ${DOM_HELPERS_JS}
-    const drawer = findDrawer(loc.drawerContainer);
-    if (drawer) {
-      const closeBtn = drawer.querySelector("button[aria-label='Close'], [class*='drawer-close'], [class*='modal-close']") || [...drawer.querySelectorAll("button")].find((b) => isVis(b) && /^(?:取\\s*消|关\\s*闭)$/.test(norm(b)));
-      if (closeBtn) closeBtn.click();
-    }
-    await sleepIn(300);
-    const searchEl = findOrderInput(loc);
-    if (searchEl && "value" in searchEl) setNative(searchEl, "");
-    for (const cb of document.querySelectorAll("tbody input[type='checkbox']:checked")) if (isVis(cb)) cb.click();
-  }, { loc: LOC });
+  await ${evalDryRunResetOnlinePost(DOM_HELPERS_JS, "{ loc: LOC }")};
   localSteps.push("自检真单演练：已完成双快照回读，未点击提交，并已关闭抽屉清空搜索态");
 } else if (INPUT.mode === "confirm_once") {
   awaitingHumanConfirm = true;
-  await page.evaluate(({ loc }) => {
-    ${DOM_HELPERS_JS}
-    const re = new RegExp(loc.submitButtonRegex || "^(?:寄件并发货|确认寄件并发货|立即下单)(?:[（(]\\\\d+[）)])?$");
-    const btn = [...document.querySelectorAll("button")].find((b) => isVis(b) && re.test(norm(b, true)));
-    if (btn) { btn.scrollIntoView({ block: "center" }); btn.style.outline = "3px solid #d96b43"; btn.style.boxShadow = "0 0 0 6px rgba(217, 107, 67, 0.28)"; }
-  }, { loc: LOC });
+  await ${evalHighlightConfirmButton(DOM_HELPERS_JS, "{ loc: LOC }")};
   localSteps.push("5 锁全绿，已高亮「寄件并发货」按钮并保留页面，等待运营点 1 下确认"); _keepPage = true;
 } else if (INPUT.mode === "full_auto") {
   await page.events();
-  const clickRes = await page.evaluate(({ loc }) => {
-    ${DOM_HELPERS_JS}
-    const drawer = findDrawer(loc.drawerContainer) || document;
-    const re = new RegExp(loc.submitButtonRegex || "^(?:寄件并发货|确认寄件并发货|立即下单)(?:[（(]\\\\d+[）)])?$");
-    const btn = [...drawer.querySelectorAll("button, [role='button']")].find((b) => isVis(b) && !isDisabled(b) && re.test(norm(b, true)));
-    if (!btn) return { clicked: false };
-    btn.click(); return { clicked: true, label: norm(btn) };
-  }, { loc: LOC });
+  const clickRes = await ${evalClickSubmitOrderButton(DOM_HELPERS_JS, "{ loc: LOC }")};
   if (!clickRes.clicked) { submitError = "未找到可点击的抽屉下单按钮「寄件并发货」"; _keepPage = true; }
   else {
     localSteps.push("Node 双快照 5 锁全绿，已点击「" + clickRes.label + "」提交下单");
@@ -582,38 +567,7 @@ if (INPUT.dryRunReset) {
         }
       }
       for (const rid of [...pendingBodyReqIds.keys()]) await tryReadBody(rid);
-      const probe = await page.evaluate(({ loc, targetIds, parentMap }) => {
-        ${DOM_HELPERS_JS}
-        if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || ""))) {
-          return { state: "auth", reason: "AUTH_EXPIRED: 下单等待期间页面跳转至登录页" };
-        }
-        if (isVcDomActive()) {
-          return { state: "captcha", reason: "CAPTCHA_REQUIRED: 下单等待期间抖店弹出安全验证" };
-        }
-        const drawer = findDrawer(loc.drawerContainer);
-        for (const m of document.querySelectorAll("[role='alert'], [role='status'], [class*='-message'], [class*='-notification'], [class*='-modal-content']")) {
-          if (!isVis(m) || (drawer && (m === drawer || m.contains(drawer)))) continue;
-          const t = norm(m);
-          if (${DOUDIAN_AUTH_ERR_RE.toString()}.test(t)) return { state: "auth", reason: "AUTH_EXPIRED: " + t.slice(0, 100) };
-          if (${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(t)) return { state: "captcha", reason: "CAPTCHA_REQUIRED: " + t.slice(0, 100) };
-          if (/(?:失败\\s*[1-9]\\d*\\s*单|部分失败|下单失败|寄件失败)/.test(t)) return { state: /成功\\s*[1-9]\\d*\\s*单/.test(t) ? "partial" : "ambiguous", reason: t.slice(0, 120) };
-          if (/余额不足|欠费|超区|无法下单/.test(t)) return { state: "ambiguous", reason: t.slice(0, 100) };
-        }
-        const toast = [...document.querySelectorAll("[class*='-message-success'], [class*='-notification'], [role='status']")].find((el) => isVis(el) && /寄件成功|下单成功|发货成功|预约成功/.test(norm(el)));
-        if (toast) return { state: "ok", text: norm(toast) };
-        if (!drawer && targetIds.length > 0) {
-          const isLoading = [...document.querySelectorAll("[class*='spin-spinning'], [class*='loading'], [class*='skeleton'], [aria-busy='true']")].some(isVis);
-          const visRows = [...document.querySelectorAll("tbody tr")].filter((tr) => isVis(tr) && norm(tr).length > 0 && !/暂无数据|无数据/.test(norm(tr)));
-          const hasExplicitEmptyState = [...document.querySelectorAll("[class*='-empty'], [class*='empty-description'], tbody td")].some((el) => isVis(el) && /暂无数据|没有找到|无数据|空列表/.test(norm(el)));
-          if (!isLoading && (hasExplicitEmptyState || visRows.length > 0)) {
-            const seenBodyIds = new Set(extractIds(document.body?.innerText || ""));
-            if (targetIds.every((id) => !seenBodyIds.has(id) && !seenBodyIds.has(id.replace(/_\\d+$/, "")) && !(parentMap?.[id] && seenBodyIds.has(String(parentMap[id]).trim())))) {
-              return { state: "ok", text: "抽屉已关闭且目标单已移出待寄件" };
-            }
-          }
-        }
-        return null;
-      }, { loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP });
+      const probe = await ${evalProbeSubmitOutcome(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString(), DOUDIAN_AUTH_ERR_RE.toString(), DOUDIAN_CAPTCHA_ERR_RE.toString(), "{ loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP }")};
       if (probe) {
         settled = probe;
         if (probe.state === "ok") submitted = true;
@@ -654,33 +608,7 @@ if (INPUT.dryRunReset) {
       return covered.size;
     };
     if (submitted && (TARGET_IDS.length === 0 || countCdpCoveredTargets() < TARGET_IDS.length)) {
-      const scraped = await page.evaluate(async ({ loc, targetIds, parentMap, cancelledReSrc }) => {
-        ${DOM_HELPERS_JS}
-        const cancelledRe = new RegExp(cancelledReSrc), tab = findTab(new RegExp("^" + (loc.shippedTabText || "已寄件")));
-        if (tab) { tab.click(); await sleepIn(700); }
-        const foundTracks = [], rows = [];
-        const matchTokens = [...new Set(targetIds.flatMap((id) => [id, id.replace(/_\\d+$/, ""), String(parentMap?.[id] || "").trim()].filter(Boolean)))];
-        const targetTokenSet = new Set(matchTokens);
-        for (const tr of document.querySelectorAll("tbody tr")) {
-          const t = isVis(tr) ? (tr.textContent || "") : "";
-          const rk = (tr.getAttribute("data-row-key") || "").trim();
-          if (!t || cancelledRe.test(t) || !matchTokens.some((tok) => t.includes(tok) || rk === tok)) continue;
-          const rowIds = [...new Set([...(/^\\d{18,22}$/.test(rk) ? [rk] : []), ...extractIds(t)])];
-          const rowTracks = [];
-          for (const m of t.matchAll(/\\b((?:SF|JT|YT|ZT|YD|JD[A-Z]{0,2}|STO|EMS|DPK)?\\d{10,18})\\b/gi)) {
-            if (!/^1[3-9]\\d{9}$/.test(m[1]) && !/^1[6-9]\\d{11}$/.test(m[1]) && !targetTokenSet.has(m[1])) {
-              foundTracks.push(m[1]);
-              rowTracks.push(m[1]);
-            }
-          }
-          if (rowTracks.length > 0) {
-            const carrierCode = normCarrier(t) || undefined;
-            rows.push({ orderIds: rowIds, trackingNos: [...new Set(rowTracks)], ...(carrierCode ? { carrierCode } : {}) });
-          }
-        }
-        ensurePendingTab();
-        return { tracks: [...new Set(foundTracks)], rows };
-      }, { loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP, cancelledReSrc: CANCELLED_ROW_RE.source });
+      const scraped = await ${evalScrapeShippedWaybills(DOM_HELPERS_JS, "{ loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP, cancelledReSrc: CANCELLED_ROW_RE.source }")};
       scrapedTrackingNos.push(...(scraped?.tracks || []));
       scrapedWaybillRows.push(...(scraped?.rows || []));
     }

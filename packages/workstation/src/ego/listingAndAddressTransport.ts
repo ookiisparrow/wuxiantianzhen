@@ -12,6 +12,19 @@ import {
   type StockDrawerExecutionResult,
 } from "./egoTypes.ts";
 import { DOM_HELPERS_JS } from "./inPageSnippets.ts";
+import {
+  evalClickNewAddressButton,
+  evalEditAndSaveStockDrawer,
+  evalFillAndReadbackCloneSkus,
+  evalFillPresaleDays,
+  evalFindButtonCoords,
+  evalOpenStockDrawer,
+  evalPrefillAddressModal,
+  evalReadStockAfterSave,
+  evalSearchGoodsList,
+  evalVerifyInputSelector,
+} from "./in-page/listingAndAddressDom.ts";
+import { evalCheckPageRiskDom, evalLocationHref } from "./in-page/pageCommon.ts";
 import { CDP_RESPONSE_GUARD_JS } from "./responseGuard.ts";
 
 export function createListingAndAddressMethods(
@@ -111,13 +124,13 @@ return {};`,
         buildBody: () => `
 const SPEC = ${JSON.stringify(spec)}, LOC = ${JSON.stringify(locators)}, SHOT_PATH = ${JSON.stringify(screenshotPath ?? "")}, VERIFY_ONLY = ${JSON.stringify(verifySelectorOnly ?? null)};
 await page.goto(${JSON.stringify(cloneUrl)}, { timeout: 45000 });
-const preRisk = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); }).catch((e) => { console.warn("[ego] clone preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
+const preRisk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] clone preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
 if (preRisk.authRedirected || preRisk.captchaDetected) {
   return { ok: false, mode: "ReadyForHumanPublish", readback: { title: "", skuCodes: [], pricesFen: [], stocks: [] }, checkPassed: false, checkMessages: [], error: preRisk.authRedirected ? "AUTH_EXPIRED: 建品页跳转登录，抖店登录已失效" : "CAPTCHA_REQUIRED: 建品页触发抖店安全验证" };
 }
 await page.waitForSelector(LOC.titleInput, { state: "visible", timeout: 25000 });
 if (VERIFY_ONLY?.candidateSelector) {
-  const matched = await page.evaluate((sel) => { try { const el = document.querySelector(sel); const r = el?.getBoundingClientRect(); return Boolean(r && r.width > 0 && r.height > 0 && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")); } catch (e) { console.warn("[ego] verify selector failed:", sel, e?.message || e); return false; } }, VERIFY_ONLY.candidateSelector);
+  const matched = await ${evalVerifyInputSelector("VERIFY_ONLY.candidateSelector")};
   return { ok: Boolean(matched), mode: "ReadyForHumanPublish", readback: { title: "", skuCodes: [], pricesFen: [], stocks: [] }, checkPassed: Boolean(matched), checkMessages: [] };
 }
 const warnings = [], errText = (e) => (e?.message ? String(e.message).slice(0, 120) : String(e || "unknown"));
@@ -125,11 +138,7 @@ await page.fill(LOC.titleInput, SPEC.title);
 if (SPEC.shipMode?.kind === "presale") {
   try { await page.click("text=" + (LOC.shipPresaleText || "全款预售"), { timeout: 3000 }); } catch (e) { warnings.push("切换全款预售发货模式失败：" + errText(e)); }
   try {
-    const okDays = await page.evaluate((days) => {
-      ${DOM_HELPERS_JS}
-      const el = [...document.querySelectorAll("input")].find((i) => /预售|天后发货|发货天数/.test(i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "") && /天|请输入/.test((i.getAttribute("placeholder") || "") + (i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")));
-      return el ? setNative(el, String(days), true) : false;
-    }, SPEC.shipMode.days);
+    const okDays = await ${evalFillPresaleDays(DOM_HELPERS_JS, "SPEC.shipMode.days")};
     if (!okDays) warnings.push("未找到预售发货天数输入框，未能写入预售天数（" + String(SPEC.shipMode.days ?? "") + "天）");
   } catch (e) { warnings.push("填写预售发货天数失败：" + errText(e)); }
 } else if (SPEC.shipMode?.kind === "spot") {
@@ -149,39 +158,7 @@ if (Array.isArray(SPEC.detailImagePaths) && SPEC.detailImagePaths.length > 0) {
   try { await page.click("text=" + LOC.detailFromMainButtonText, { timeout: 3000 }); }
   catch (e) { warnings.push("点击「" + String(LOC.detailFromMainButtonText || "从主图填入") + "」失败：" + errText(e)); }
 }
-const readback = await page.evaluate(async ({ titleSel, stockSel, erpSel, priceSel, skus }) => {
-  ${DOM_HELPERS_JS}
-  const locateRows = () => {
-    const allInputs = [...document.querySelectorAll("input")], stockEls = [...document.querySelectorAll(stockSel)], erpEls = [...document.querySelectorAll(erpSel)], fbPrices = [...document.querySelectorAll(priceSel)];
-    const getRow = (i) => {
-      const stockEl = stockEls[i] || null, erpEl = erpEls[i] || null;
-      const row = stockEl?.closest("tr, [class*='row'], [class*='sku'], [class*='item']") || erpEl?.closest("tr, [class*='row'], [class*='sku'], [class*='item']");
-      const prev = stockEl ? allInputs[allInputs.indexOf(stockEl) - 1] : null;
-      const priceEl = row?.querySelector('input.ecom-g-input-number-input[placeholder="请输入"]') || (prev?.type === "text" && prev.className.includes("input-number") ? prev : null) || fbPrices[i] || null;
-      return { stockEl, erpEl: row?.querySelector(erpSel) || erpEl, priceEl };
-    };
-    return { count: Math.max(stockEls.length, erpEls.length), getRow };
-  };
-  if (Array.isArray(skus) && skus.length > 0) {
-    const { getRow } = locateRows();
-    for (let i = 0; i < skus.length; i++) {
-      const { stockEl, erpEl, priceEl } = getRow(i), sku = skus[i];
-      if (priceEl) setNative(priceEl, (sku.priceFen / 100).toFixed(2).replace(/\\.00$/, ""), true);
-      if (stockEl) setNative(stockEl, String(sku.initialSafeStock), true);
-      if (erpEl) setNative(erpEl, sku.skuCode, true);
-    }
-    await sleepIn(800);
-  }
-  const title = document.querySelector(titleSel)?.value?.trim() || "";
-  const { count, getRow } = locateRows(), skuCodes = [], pricesFen = [], stocks = [];
-  for (let i = 0; i < count; i++) {
-    const { stockEl, erpEl, priceEl } = getRow(i);
-    const code = erpEl?.value?.trim() || "", p = Math.round(Number.parseFloat(String(priceEl?.value || "").replace(/[^\\d.]/g, "")) * 100), st = Number.parseInt(stockEl?.value || "", 10);
-    if (!code && !Number.isFinite(p) && !Number.isFinite(st)) continue;
-    skuCodes.push(code); pricesFen.push(Number.isFinite(p) && p > 0 ? p : 0); stocks.push(Number.isFinite(st) ? st : -1);
-  }
-  return { title, skuCodes, pricesFen, stocks };
-}, { titleSel: LOC.titleInput, stockSel: LOC.stockInput, erpSel: LOC.erpCodeInput, priceSel: LOC.priceInput, skus: SPEC.skus });
+const readback = await ${evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "{ titleSel: LOC.titleInput, stockSel: LOC.stockInput, erpSel: LOC.erpCodeInput, priceSel: LOC.priceInput, skus: SPEC.skus }")};
 
 const takeShot = async () => { if (!SHOT_PATH) return ""; try { await page.screenshot({ path: SHOT_PATH }); return fs.existsSync(SHOT_PATH) ? SHOT_PATH : ""; } catch (e) { console.warn("[ego] screenshot failed:", e?.message || e); return ""; } };
 const preOk = readback.title.trim() === String(SPEC.title || "").trim() && Array.isArray(SPEC.skus) && SPEC.skus.length > 0 && readback.skuCodes.length === SPEC.skus.length
@@ -200,13 +177,7 @@ const clickTrusted = async (label, timeoutMs) => {
   const clean = String(label || "").trim();
   if (!clean) return false;
   for (const sel of ["button:has-text(" + JSON.stringify(clean) + ")", "text=" + clean]) { try { await page.click(sel, { timeout: timeoutMs }); return true; } catch (e) { console.warn("[ego] clickTrusted selector failed:", sel, e?.message || e); } }
-  const coords = await page.evaluate((target) => {
-    ${DOM_HELPERS_JS}
-    const btn = [...document.querySelectorAll("button, [role='button']")].find((b) => isVis(b) && norm(b, true).includes(target.replace(/\\s+/g, "")));
-    if (!btn) return null;
-    btn.scrollIntoView({ block: "center" }); const r = btn.getBoundingClientRect();
-    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-  }, clean).catch((e) => { console.warn("[ego] clickTrusted coords lookup failed:", e?.message || e); return null; });
+  const coords = await ${evalFindButtonCoords(DOM_HELPERS_JS, "clean")}.catch((e) => { console.warn("[ego] clickTrusted coords lookup failed:", e?.message || e); return null; });
   if (!coords) return false;
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
     await page.cdp("Input.dispatchMouseEvent", { type, x: coords.x, y: coords.y, ...(type !== "mouseMoved" ? { button: "left", clickCount: 1 } : {}) });
@@ -222,7 +193,7 @@ if (SPEC.publishAction === "save_draft" || SPEC.publishAction === "submit_publis
   await sleep(2000);
   mode = SPEC.publishAction === "save_draft" ? "SaveDraft" : "SubmittedForReview";
 }
-const savedShot = await takeShot(), pidMatch = /[?&]id=(\\d+)/.exec(await page.evaluate(() => location.href));
+const savedShot = await takeShot(), pidMatch = /[?&]id=(\\d+)/.exec(await ${evalLocationHref()});
 return {
   ok: true, mode, ...(pidMatch?.[1] ? { productId: pidMatch[1] } : {}), readback,
   checkPassed: warnings.length === 0, checkMessages: [...warnings], ...(warnings.length ? { warnings } : {}), ...(savedShot ? { screenshotPath: savedShot } : {}),
@@ -247,7 +218,7 @@ return {
         buildBody: () => `
 const SKU = ${JSON.stringify(skuCode)}, PROD_ID = ${JSON.stringify(productId ?? "")}, TARGET = ${Math.max(0, Math.floor(targetStock))}, LOC = ${JSON.stringify(locators)};
 const checkDrawerRisk = async (stage) => {
-  const risk = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); }).catch((e) => { console.warn("[ego] checkDrawerRisk evaluate failed:", e?.message || e); return { finalUrl: "", authRedirected: false, captchaDetected: false }; });
+  const risk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] checkDrawerRisk evaluate failed:", e?.message || e); return { finalUrl: "", authRedirected: false, captchaDetected: false }; });
   if (risk.authRedirected) {
     return { ok: false, skuCode: SKU, ...(PROD_ID ? { productId: PROD_ID } : {}), error: "AUTH_EXPIRED: 库存抽屉" + stage + "检测到抖店登录已失效（" + String(risk.finalUrl || "") + "）" };
   }
@@ -261,23 +232,10 @@ await page.goto(LOC.goodsListUrl, { timeout: 35000 }); await sleep(2200);
 const riskAfterGoto = await checkDrawerRisk("打开商品列表页");
 if (riskAfterGoto) return riskAfterGoto;
 if ((PROD_ID || SKU) && LOC.searchInput) {
-  await page.evaluate(({ sel, q }) => {
-    ${DOM_HELPERS_JS}
-    const inp = document.querySelector(sel);
-    if (!inp || !(inp instanceof HTMLInputElement)) return;
-    setNative(inp, q); inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-    const btn = [...document.querySelectorAll("button")].find((b) => /^(?:查询|搜索)$/.test(norm(b))); if (btn) btn.click();
-  }, { sel: LOC.searchInput, q: PROD_ID || SKU });
+  await ${evalSearchGoodsList(DOM_HELPERS_JS, "{ sel: LOC.searchInput, q: PROD_ID || SKU }")};
   await sleep(1400);
 }
-const opened = await page.evaluate(({ sku, prodId, triggers }) => {
-  ${DOM_HELPERS_JS}
-  const hit = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")].find((r) => (prodId && (r.innerText || "").includes(prodId)) || (sku && matchSkuExact(r.innerText || "", sku)));
-  if (!hit) return { found: false };
-  const btn = [...hit.querySelectorAll("button, a, span")].find((el) => triggers.some((label) => norm(el) === label));
-  if (!btn) return { found: true, triggerMissing: true };
-  btn.click(); return { found: true, clicked: true };
-}, { sku: SKU, prodId: PROD_ID, triggers: LOC.openTriggerTexts });
+const opened = await ${evalOpenStockDrawer(DOM_HELPERS_JS, "{ sku: SKU, prodId: PROD_ID, triggers: LOC.openTriggerTexts }")};
 if (!opened.clicked) {
   const riskNotFound = await checkDrawerRisk("查找目标商品");
   if (riskNotFound) return riskNotFound;
@@ -287,23 +245,7 @@ await page.waitForSelector(LOC.drawerContainer, { state: "visible", timeout: 100
 await sleep(900); await page.events();
 const riskBeforeSave = await checkDrawerRisk("保存前");
 if (riskBeforeSave) return riskBeforeSave;
-const res = await page.evaluate(({ drawerSel, inputSel, saveRegexStr, target, sku }) => {
-  ${DOM_HELPERS_JS}
-  const drawer = document.querySelector(drawerSel);
-  if (!drawer) return { ok: false, error: "库存抽屉未渲染" };
-  const tbodyRows = [...drawer.querySelectorAll("tbody tr")], matchedRow = sku ? tbodyRows.find((tr) => matchSkuExact(tr.innerText || "", sku)) : undefined;
-  if (tbodyRows.length > 1 && sku && !matchedRow) return { ok: false, error: "多规格抽屉未精确定位目标商家编码 " + sku.trim().toUpperCase() + "，拒绝盲改最后一行" };
-  const scope = matchedRow || tbodyRows[0] || drawer;
-  const scopeNums = [...scope.querySelectorAll("input.optimus_fems-input-number-input, input[type='text'], input[type='number']")], allNums = [...drawer.querySelectorAll(inputSel)];
-  const input = scopeNums[scopeNums.length - 1] || (tbodyRows.length <= 1 ? allNums[allNums.length - 1] : null);
-  if (!input) return { ok: false, error: "库存输入框未找到" };
-  const prev = Number.parseInt(String(input.value || "").replace(/[^\\d]/g, ""), 10);
-  setNative(input, String(target), true);
-  if (Number.parseInt(String(input.value || "").replace(/[^\\d-]/g, ""), 10) !== target) return { ok: false, error: "改后库存输入读回不一致（期望 " + target + "，实际 " + String(input.value || "") + "）" };
-  const saveBtn = [...drawer.querySelectorAll("button")].find((b) => new RegExp(saveRegexStr).test(norm(b)));
-  if (!saveBtn) return { ok: false, error: "未匹配到「保 存」按钮" };
-  saveBtn.click(); return { ok: true, previousStock: Number.isFinite(prev) ? prev : undefined, isMultiSkuDrawer: tbodyRows.length > 1 };
-}, { drawerSel: LOC.drawerContainer, inputSel: LOC.stockNumberInput, saveRegexStr: LOC.saveButtonRegex, target: TARGET, sku: SKU });
+const res = await ${evalEditAndSaveStockDrawer(DOM_HELPERS_JS, "{ drawerSel: LOC.drawerContainer, inputSel: LOC.stockNumberInput, saveRegexStr: LOC.saveButtonRegex, target: TARGET, sku: SKU }")};
 
 ${CDP_RESPONSE_GUARD_JS}
 let saveApiConfirmed = false, saveApiError = undefined, observedStock = undefined;
@@ -325,18 +267,7 @@ if (res.ok) {
   }
   const riskAfterSave = await checkDrawerRisk("保存后");
   if (riskAfterSave) return riskAfterSave;
-  const domRead = await page.evaluate(({ sku, prodId, drawerSel }) => {
-    ${DOM_HELPERS_JS}
-    const rows = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")];
-    const hit = (sku ? rows.find((r) => matchSkuExact(r.innerText || "", sku)) : undefined)
-      || (prodId ? rows.find((r) => (r.innerText || "").includes(prodId) && (!sku || !r.innerText || !/[A-Z]{2,}-[A-Z0-9_-]+/i.test(r.innerText))) : undefined);
-    const sm = hit ? /(?:可售库存|库存)[：:\\s]*(\\d+)/.exec(hit.innerText || "") : null;
-    return {
-      drawerStillOpen: Boolean(document.querySelector(drawerSel)),
-      errToast: [...document.querySelectorAll("[role='alert'], [class*='-message-error']")].map((e) => norm(e)).find(Boolean) || undefined,
-      domStock: sm ? Number.parseInt(sm[1], 10) : undefined,
-    };
-  }, { sku: SKU, prodId: PROD_ID, drawerSel: LOC.drawerContainer });
+  const domRead = await ${evalReadStockAfterSave(DOM_HELPERS_JS, "{ sku: SKU, prodId: PROD_ID, drawerSel: LOC.drawerContainer }")};
   if (domRead.errToast && !saveApiError) saveApiError = domRead.errToast;
   if (res.isMultiSkuDrawer && saveApiConfirmed && !domRead.drawerStillOpen) observedStock = TARGET;
   else if (typeof domRead.domStock === "number" && Number.isFinite(domRead.domStock)) observedStock = domRead.domStock;
@@ -365,46 +296,13 @@ return {
         buildBody: () => `
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)};
 await page.goto(LOC.pageUrl, { timeout: 35000 }); await sleep(2200);
-const preRisk = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); }).catch((e) => { console.warn("[ego] address preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
+const preRisk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] address preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
 if (preRisk.authRedirected || preRisk.captchaDetected) {
   return { ok: false, readyForSmsInput: false, error: preRisk.authRedirected ? "AUTH_EXPIRED: 地址管理页跳转登录，抖店登录已失效" : "CAPTCHA_REQUIRED: 地址管理页触发抖店安全验证" };
 }
-await page.evaluate(({ btnText }) => {
-  ${DOM_HELPERS_JS}
-  const btn = [...document.querySelectorAll("button, a, span")].find((el) => isVis(el) && new RegExp("^(?:\\\\+\\\\s*)?(?:" + (btnText || "新建地址") + "|新增地址|添加地址)$").test(norm(el, true)));
-  if (btn) btn.click();
-}, { btnText: LOC.newAddressButtonText });
+await ${evalClickNewAddressButton(DOM_HELPERS_JS, "{ btnText: LOC.newAddressButtonText }")};
 await sleep(1400);
-const res = await page.evaluate(async ({ inp, loc }) => {
-  ${DOM_HELPERS_JS}
-  const modal = [...document.querySelectorAll(loc.drawerContainer || ".aurora-drawer-section, .auxo-modal-content, .ant-modal-content, [role='dialog']")].find((m) => isVis(m) && /联系人|详细地址|新建地址|新增地址|发货地址/.test(m.innerText || "")) || null;
-  if (!modal) return { ok: false, error: "未检测到可见的新建地址弹窗/抽屉，已中止预填", readback: { alias: "", contactPhone: "", detail: "", aftersaleRemark: "", hasSmsCodeInput: false, smartFillClicked: false } };
-  const smart = modal.querySelector(loc.smartFillTextarea);
-  let smartFillClicked = false;
-  if (smart && isVis(smart) && inp.smartFillLine) {
-    setNative(smart, inp.smartFillLine, true); await sleepIn(180);
-    const smartBtn = [...modal.querySelectorAll("button, a, span")].find((b) => isVis(b) && norm(b, true) === (loc.smartFillActionText || "智能识别"));
-    if (smartBtn) { smartBtn.click(); smartFillClicked = true; await sleepIn(650); }
-  }
-  const nameEl = modal.querySelector(loc.contactNameInput), phoneEl = modal.querySelector(loc.contactPhoneInput), detailEl = modal.querySelector(loc.detailAddressInput), remarkEl = modal.querySelector(loc.aftersaleRemarkInput), smsEl = modal.querySelector(loc.smsCodeInput || "input[placeholder*='验证码']");
-  if (nameEl) setNative(nameEl, inp.alias, true);
-  if (phoneEl) setNative(phoneEl, inp.contactPhone, true);
-  if (detailEl) setNative(detailEl, inp.detail, true);
-  if (remarkEl) setNative(remarkEl, "", true);
-  if (smsEl && isVis(smsEl)) smsEl.focus();
-  const regionEl = [...modal.querySelectorAll("[class*='cascader'], [class*='region'], [class*='area'], input[placeholder*='省'], input[placeholder*='地区']")].find(isVis);
-  const regionInputVals = regionEl ? [...regionEl.querySelectorAll("input")].filter(isVis).map((el) => String(el.value || "").trim()).filter(Boolean) : [];
-  const regionText = regionEl ? (String(regionEl.value || "").trim() || regionInputVals.join("/") || norm(regionEl)) : "";
-  const hasRegionValue = !regionEl || (Boolean(regionText) && !/^请选择/.test(regionText));
-  const readback = { alias: String(nameEl?.value || "").trim(), contactPhone: String(phoneEl?.value || "").trim(), detail: String(detailEl?.value || "").trim(), aftersaleRemark: String(remarkEl?.value || "").trim(), hasSmsCodeInput: Boolean(smsEl && isVis(smsEl)), smartFillClicked };
-  if (inp.dryRunCloseModal) {
-    const closeBtn = modal.querySelector("button[aria-label='Close'], [class*='modal-close'], [class*='drawer-close']") || [...modal.querySelectorAll("button")].find((b) => isVis(b) && /^取\\s*消$/.test(norm(b)));
-    if (closeBtn) closeBtn.click();
-  }
-  const needSmart = Boolean(inp.smartFillLine && smart && isVis(smart));
-  const ok = Boolean(nameEl && phoneEl && detailEl && readback.alias === inp.alias && readback.contactPhone === inp.contactPhone && readback.detail === inp.detail && readback.aftersaleRemark === "" && (!needSmart || smartFillClicked) && hasRegionValue);
-  return { ok, readback };
-}, { inp: INPUT, loc: LOC });
+const res = await ${evalPrefillAddressModal(DOM_HELPERS_JS, "{ inp: INPUT, loc: LOC }")};
 return { ok: res.ok, readyForSmsInput: res.ok && !INPUT.dryRunCloseModal, readback: res.readback, ...(!res.ok ? { error: res.error || "新建地址弹窗字段预填或读回校验未通过（须核实别名、手机、详址、省市区且售后备注为空）" } : {}) };`,
       });
     },

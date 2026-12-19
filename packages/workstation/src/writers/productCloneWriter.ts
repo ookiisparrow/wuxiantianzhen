@@ -7,6 +7,7 @@ import {
 import { attemptAriaSelectorHeal, loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
+import { errMsg } from "../fsUtils.ts";
 import { rethrowIfDoudianRiskError } from "../rules/doudianRiskRules.ts";
 import { DEFAULT_XLSX_FALLBACK_DIR, generateProductImportXlsx, writeFallbackXlsxToDisk } from "../xlsxFallback.ts";
 
@@ -48,7 +49,7 @@ export async function runProductCloneWriter(
       verifyCandidate: async (candidateSelector) => {
         try {
           return Boolean((await opts.transport.executeCloneListing({ cloneUrl, spec, locators: opts.locators.writers.productClone, lockToken: opts.lockToken, verifySelectorOnly: { fieldKey: targetFieldKey, candidateSelector } })).ok);
-        } catch { return false; }
+        } catch (err) { console.warn(`[productCloneWriter] verifyCandidate failed: ${errMsg(err)}`); return false; }
       },
     });
     if (healed.healed && healed.selector) {

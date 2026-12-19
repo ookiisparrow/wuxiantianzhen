@@ -114,7 +114,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   await runCheck("cloud_health", "L1", "云端账本与死信探针", async () => {
     if (!cloudReachable || !input.cloud) return { status: "skipped", summary: "云端未连通，已跳过探针" };
     try {
-      await input.sendCloudHeartbeat?.().catch(() => false);
+      await input.sendCloudHeartbeat?.().catch((err) => { console.warn(`[selfCheck] sendCloudHeartbeat failed: ${errMsg(err)}`); return false; });
       const health = await input.cloud.invoke<{
         status?: "green" | "yellow" | "red";
         checks?: Record<string, { status?: "green" | "yellow" | "red"; summary?: string; metrics?: Record<string, unknown> } | undefined>;

@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DOUDIAN_API_ENDPOINTS, DOUDIAN_BIZ_CODE_JS_SNIPPET, WorkstationFaultError } from "@wxtz/shared";
+import { DOUDIAN_API_ENDPOINTS, DOUDIAN_BIZ_CODE_JS_SNIPPET, DOUDIAN_ORIGIN, WorkstationFaultError } from "@wxtz/shared";
 import { errMsg, isRecord } from "../fsUtils.ts";
 import { DOUDIAN_LOGIN_URL_RE } from "../rules/doudianRiskRules.ts";
 import {
@@ -26,6 +26,7 @@ import {
   type OutboundRateBudgetConfig,
 } from "./riskForensics.ts";
 import { buildInPageRiskFetchSnippet, type InPageRiskFetchOptions } from "./riskGuard.ts";
+import { evalLocationHref, evalPing, evalRatePeek, evalSafeFetchJson } from "./in-page/pageCommon.ts";
 
 const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
 const egoSessionExecutionQueues = new Map<string, Promise<unknown>>();
@@ -215,7 +216,7 @@ page = existingPages[0] ?? (await task.adopt((await task.tabs())[0].page));`;
   return `const SPACE_NAME = ${JSON.stringify(spaceName)};
 ${EGO_SIDECAR_SESSIONS_EXPR} = ${EGO_SIDECAR_SESSIONS_EXPR} || {};
 let cached = ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME], task = cached?.task || null, page = cached?.page || null;
-if (task && page) { try { await page.evaluate(() => 1); } catch (e) { console.warn("[ego] cached page health check failed:", e?.message || e); task = null; page = null; } }
+if (task && page) { try { await ${evalPing()}; } catch (e) { console.warn("[ego] cached page health check failed:", e?.message || e); task = null; page = null; } }
 if (!task || !page) { ${openFresh} ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page }; }`;
 }
 
@@ -346,8 +347,8 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
 
   const finishSnippet = persistent ? `/* persistent */` : opts.keepSpaceOpen ? `await task.finish({ keep: [page.label] });` : `await task.finish({ keep: [] });`;
   const ensureOriginSnippet = (gotoUrl: string, waitMs = 0) => `
-let curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
+let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)}) || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
   await page.goto(${JSON.stringify(gotoUrl)}, { timeout: 35000 });
   ${waitMs > 0 ? `await sleep(${waitMs});` : ""}
 }`;
@@ -362,10 +363,11 @@ const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
 const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
 const _POST_GOTO_WAIT_MS = ${Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs ?? 0))};
 const _isAuthProbeBizOk = (r) => Boolean(r?.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) && !firstNonZeroDoudianBizCode(r.body));
-let curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
 let authBlocked = LOGIN_URL_RE.test(curHref);
 let preCaptcha = false;
-let onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+const _DOUDIAN_ORIGIN_PREFIX = ${JSON.stringify(`${DOUDIAN_ORIGIN}/`)};
+let onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
 let navigatedToTarget = false;
 if (authBlocked || !onDoudianOrigin) {
   const _tabs = typeof task?.tabs === "function" ? await task.tabs().catch((e) => { console.warn("[ego] task.tabs failed:", e?.message || e); return []; }) : [];
@@ -374,14 +376,14 @@ if (authBlocked || !onDoudianOrigin) {
     const _samePage = _t.page === page || (_t.label && page?.label && _t.label === page.label) || (_t.targetId && page?.targetId && _t.targetId === page.targetId);
     if (_samePage) continue;
     const _u = String(_t.url || (typeof _t.page.url === "function" ? await _t.page.url().catch((e) => { console.warn("[ego] tab page.url failed:", e?.message || e); return ""; }) : "") || "");
-    if (_u.startsWith("https://fxg.jinritemai.com/") && !LOGIN_URL_RE.test(_u)) {
+    if (_u.startsWith(_DOUDIAN_ORIGIN_PREFIX) && !LOGIN_URL_RE.test(_u)) {
       const _adopted = _t.label ? _t.page : (typeof task?.adopt === "function" ? await task.adopt(_t.page).catch((e) => { console.warn("[ego] task.adopt failed:", e?.message || e); return null; }) : _t.page);
       if (_adopted) {
         page = _adopted;
         if (${EGO_SIDECAR_SESSIONS_EXPR}) ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page };
-        curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read adopted location.href failed:", e?.message || e); return _u; });
+        curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read adopted location.href failed:", e?.message || e); return _u; });
         authBlocked = LOGIN_URL_RE.test(curHref);
-        onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+        onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
         break;
       }
     }
@@ -391,9 +393,9 @@ if (!authBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !curHref.includes(_
   await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
   if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
   navigatedToTarget = true;
-  curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+  curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
   authBlocked = LOGIN_URL_RE.test(curHref);
-  onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+  onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
 }
 if (authBlocked && !navigatedToTarget) {
   let _shouldGoto = _FORCE_NAV_ON_LOGIN;
@@ -410,9 +412,9 @@ if (authBlocked && !navigatedToTarget) {
     await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
     if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
     navigatedToTarget = true;
-    curHref = await page.evaluate(() => location.href).catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+    curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
     authBlocked = LOGIN_URL_RE.test(curHref);
-    onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+    onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
   }
 }`;
 
@@ -549,10 +551,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
 let _pacedFetchChain = Promise.resolve();
 const waitNodeRateSlot = async (url) => {
   for (let g = 0; g < 240; g++) {
-    const peek = await page.evaluate((u) => {
-      ${inPageRisk}
-      return _peekNetRateWaitMs(u);
-    }, url);
+    const peek = await ${evalRatePeek(inPageRisk, "url")};
     if (peek?.abortedByCaptcha) return { abortedByCaptcha: true };
     if (!peek || !(peek.waitMs > 0)) return { abortedByCaptcha: false };
     await sleep(Math.min(peek.waitMs, 350));
@@ -564,10 +563,7 @@ const _runSinglePageFetch = async (url, init, timeoutMs = 10000, allowLoginPage 
   if (slot?.abortedByCaptcha) {
     return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", preflightAborted: true, captchaDetected: true, authRedirected: false, body: null };
   }
-  return await page.evaluate(async ({ u, i, t, a }) => {
-    ${inPageRisk}
-    return await safeFetchJson(u, i, t, false, a);
-  }, { u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) });
+  return await ${evalSafeFetchJson(inPageRisk, "{ u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) }")};
 };
 const safeFetchJson = (url, init, timeoutMs = 10000, allowLoginPage = false) => {
   const next = _pacedFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs, allowLoginPage));

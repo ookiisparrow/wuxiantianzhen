@@ -71,10 +71,10 @@ void test("Single-source rules constants & shipDefaults export expected values",
 });
 
 void test("RC5-a: 已取件/已收件/待自提 parity between in-page PICKED_UP_RE and evaluateCancelPickupAfterState", () => {
-  const egoDriverPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../egoDriver.ts");
-  const src = fs.readFileSync(egoDriverPath, "utf8");
+  const dispatchDomPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../ego/in-page/dispatchDom.ts");
+  const src = fs.readFileSync(dispatchDomPath, "utf8");
   const m = src.match(/const PICKED_UP_RE\s*=\s*(\/[^/\n]+\/);/);
-  assert.ok(m?.[1], "应能在 egoDriver.ts 中找到页面内 PICKED_UP_RE");
+  assert.ok(m?.[1], "应能在 ego/in-page/dispatchDom.ts 中找到页面内 PICKED_UP_RE");
   const inPagePickedUpRe = new RegExp(m[1].slice(1, -1));
 
   for (const label of ["已揽收", "已取件", "已收件", "运输中", "派送中", "派件中", "待自提", "已签收", "已发出"]) {

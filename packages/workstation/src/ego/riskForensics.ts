@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   CST_OFFSET_MS,
   DOUDIAN_API_ENDPOINTS,
+  DOUDIAN_ORIGIN,
   formatCstYmd,
   inferEnvStageFromUrl,
   loadStagingDoudianAllowlistFromEnv,
@@ -12,6 +13,7 @@ import {
   type StagingDoudianAllowlist,
 } from "@wxtz/shared";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
+import { evalForensicsDrain } from "./in-page/pageCommon.ts";
 
 export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
 
@@ -41,19 +43,7 @@ export function buildForensicsDrainAndScreenshotSnippet(
 const _forensicsSnap = await (async () => {
   let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
   try {
-    const drained = await page.evaluate(() => {
-      ${drainExpr}
-      const log = rawLog.slice(-60);
-      const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
-      const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
-      if (d) { d.timestamps = []; d.heavyTimestamps = []; }
-      const lastRisk = [...log].reverse().find((r) => r && (r.riskKind === "captcha" || r.riskKind === "auth_expired")) || null;
-      return {
-        flightLog: log,
-        rateDelta: { timestamps: deltaTimestamps, heavyTimestamps: deltaHeavyTimestamps },
-        pageUrl: String(location.href || ""), triggerPath: lastRisk?.path ? String(lastRisk.path) : "", verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
-      };
-    });
+    const drained = await ${evalForensicsDrain(drainExpr)};
     if (drained && typeof drained === "object") {
       if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
       if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
@@ -207,7 +197,7 @@ export function assertLiveDoudianWriteAllowed(input: {
   stagingAllowlist?: StagingDoudianAllowlist;
 }): void {
   if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
-  const origin = String(input.doudianOrigin || "https://fxg.jinritemai.com").trim();
+  const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
 
   const effectiveStage = resolveEffectiveWriteStage({
@@ -310,7 +300,7 @@ export function sanitizeDoudianUrlPath(rawUrl: string): string {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
   try {
-    const parsed = new URL(trimmed, "https://fxg.jinritemai.com");
+    const parsed = new URL(trimmed, DOUDIAN_ORIGIN);
     const cleanPath = parsed.pathname.split("/").map((seg) => (seg ? redactSensitiveText(decodeSafe(seg)) : seg)).join("/");
     const kept = [...parsed.searchParams.entries()]
       .filter(([k]) => !isSensitiveQueryKey(k))
@@ -347,7 +337,7 @@ export function isHeavyGoodsDoudianPath(
   const clean = String(rawPath ?? "").trim();
   if (!clean) return false;
   let pathname = clean;
-  try { pathname = new URL(clean, "https://fxg.jinritemai.com").pathname; } catch { pathname = clean.split("?", 1)[0] ?? clean; }
+  try { pathname = new URL(clean, DOUDIAN_ORIGIN).pathname; } catch { pathname = clean.split("?", 1)[0] ?? clean; }
   return prefixes.some((prefix) => pathname.startsWith(prefix) || pathname.includes(prefix));
 }
 

@@ -29,10 +29,6 @@ export function isSyntheticChildOfParent(extId: string, parentId: string): boole
   return SYNTH_SUFFIX_RE.test(cleanExt.slice(cleanParent.length + 1));
 }
 
-export function asDoudianShopOrderId(raw: string): DoudianShopOrderId {
-  return String(raw ?? "").trim() as DoudianShopOrderId;
-}
-
 export function parseDoudianExternalOrderId(extId: string, parentExtId?: string): ParsedDoudianExternalId {
   const cleanId = String(extId ?? "").trim();
   const cleanParent = String(parentExtId ?? "").trim();

@@ -1,5 +1,6 @@
 import {
   DOUDIAN_API_ENDPOINTS,
+  DOUDIAN_ORIGIN,
   evaluatePageCaptureOverflow,
   resolveRefundFulfillmentCard,
   type DoudianDeltaProbeSnapshot,
@@ -70,7 +71,7 @@ function sameCategoryCounts(a?: Record<string, number>, b?: Record<string, numbe
 
 function isFirstPageUrl(url: string): boolean {
   try {
-    const parsed = new URL(url, "https://fxg.jinritemai.com");
+    const parsed = new URL(url, DOUDIAN_ORIGIN);
     const page = parsed.searchParams.get("page") ?? parsed.searchParams.get("page_no") ?? parsed.searchParams.get("pageNo");
     return page === "1" || page === "0";
   } catch {

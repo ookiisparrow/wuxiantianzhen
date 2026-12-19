@@ -1,4 +1,5 @@
 import {
+  DOUDIAN_ORIGIN,
   classifyWorkstationFault,
   evaluateFourDispatchGates,
   hasSyntheticChildSuffix,
@@ -29,7 +30,7 @@ import {
 import { extractCaptureItemTimeBoundsShared, parseDoudianTimestampToSecShared } from "./inPageSnippets.ts";
 import type { OutboundRateBudgetConfig, RiskForensicsStore } from "./riskForensics.ts";
 
-export const DEFAULT_DOUDIAN_ORIGIN = "https://fxg.jinritemai.com";
+export const DEFAULT_DOUDIAN_ORIGIN = DOUDIAN_ORIGIN;
 export const EGO_SIDECAR_SESSIONS_EXPR = "globalThis.__wxtzSessions";
 const SKU_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 const MOBILE_NUMBER_RE = /^1[3-9]\d{9}$/;

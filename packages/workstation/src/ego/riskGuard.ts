@@ -4,6 +4,7 @@ import {
   DOUDIAN_CAPTCHA_BIZ_CODE,
   DOUDIAN_CAPTCHA_HTML_SNIPPET_RE,
   DOUDIAN_DECISION_KEYWORD_RE_SRC,
+  DOUDIAN_ORIGIN,
   DOUDIAN_RATE_LIMIT_BIZ_CODE,
   DOUDIAN_WEB_AUTH_BIZ_CODES,
 } from "@wxtz/shared";
@@ -40,7 +41,7 @@ function parseVerifyHeaderType(rawHeader) {
     try {
       const p = JSON.parse(text);
       if (p && typeof p === "object" && !Array.isArray(p)) return String(p.subtype ?? p.verify_type ?? p.type ?? "").trim() || "";
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] parse verify header JSON failed:", err?.message || err); }
     return "";
   };
   const direct = tryJson(trimmed);
@@ -49,7 +50,7 @@ function parseVerifyHeaderType(rawHeader) {
     const dec = typeof Buffer !== "undefined" ? Buffer.from(trimmed, "base64").toString("utf8") : (typeof atob === "function" ? atob(trimmed) : "");
     const fromB64 = dec ? tryJson(dec) : "";
     if (fromB64) return fromB64;
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] decode verify header base64 failed:", err?.message || err); }
   return "bdturing_header";
 }
 function classifyInPageRisk(status, verifyHeader, body, vcActive) {
@@ -142,7 +143,7 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
     : ``;
   const storagePersistStmt = stealthState
     ? ``
-    : `try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(_LEGACY_RATE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}`;
+    : `try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(_LEGACY_RATE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch (err) { console.warn("[riskGuard] persist legacy rate state failed:", err?.message || err); }`;
   const csrfHolderExpr = stealthState ? `_getStealthStore()` : `window`;
   const csrfKeyExpr = stealthState ? `"csrfRefreshInFlight"` : `"__wxtzCsrfRefreshInFlight"`;
 
@@ -179,7 +180,7 @@ const _netCallRateDelta = ${deltaInitExpr};
 if (!Array.isArray(_netCallRateDelta.timestamps)) _netCallRateDelta.timestamps = [];
 if (!Array.isArray(_netCallRateDelta.heavyTimestamps)) _netCallRateDelta.heavyTimestamps = [];
 const SENSITIVE_QUERY_KEY_SET = new Set(${JSON.stringify([...SENSITIVE_QUERY_KEYS])});
-const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "https://fxg.jinritemai.com");
+const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : ${JSON.stringify(DOUDIAN_ORIGIN)});
 ${RISK_CLASSIFIER_JS}
 
 const _RT_TOKEN_RE = new RegExp("\\\\b" + "wx" + "tzrt_[A-Za-z0-9_-]{8,}\\\\b", "g");
@@ -213,13 +214,13 @@ function sanitizeFlightUrl(rawUrl) {
 }
 function isHeavyGoodsPathInPage(rawUrl) {
   let p = String(rawUrl || "");
-  try { p = new URL(p, _originBase()).pathname; } catch {}
+  try { p = new URL(p, _originBase()).pathname; } catch (err) { console.warn("[riskGuard] parse path failed:", err?.message || err); }
   return _NET_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
 }
 function _getNetFlightLog() {
   ${flightLogBody}
 }
-function _pushNetFlightRecord(rec) { try { const log = _getNetFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch {} }
+function _pushNetFlightRecord(rec) { try { const log = _getNetFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch (err) { console.warn("[riskGuard] push flight record failed:", err?.message || err); } }
 
 function _getNetRateState() {
   const now = Date.now();
@@ -234,7 +235,7 @@ function _getNetRateState() {
       const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(_LEGACY_RATE_KEY) : null;
       if (raw) { const p = JSON.parse(raw); if (p && typeof p === "object") stored = { timestamps: filt(p.timestamps), heavyTimestamps: filt(p.heavyTimestamps) }; }
       ${storagePurgeStmt}
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] read legacy rate state failed:", err?.message || err); }
     const mergeUnion = (a, b) => [...new Set([...(a || []), ...(b || [])])].sort((x, y) => x - y);
     const baseTs = mergeUnion(stored?.timestamps, seedTs);
     const baseHts = mergeUnion(stored?.heavyTimestamps, seedHts);
@@ -289,11 +290,11 @@ function isCaptchaDomVisible() {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
     }
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] captcha DOM check failed:", err?.message || err); }
   return false;
 }
 function isVerifyCenterActive() { return window.__vc_is_render__ === true || isCaptchaDomVisible(); }
-function getDoudianInitialToken() { try { return String(window.__INITIAL_USER_INFO__?.data?.token || window.__INITIAL_USER_INFO__?.token || "").trim(); } catch { return ""; } }
+function getDoudianInitialToken() { try { return String(window.__INITIAL_USER_INFO__?.data?.token || window.__INITIAL_USER_INFO__?.token || "").trim(); } catch (err) { console.warn("[riskGuard] read initial token failed:", err?.message || err); return ""; } }
 function hasTokenInInit(initObj) {
   try {
     if (!initObj || typeof initObj !== "object") return false;
@@ -303,7 +304,7 @@ function hasTokenInInit(initObj) {
       else if (typeof h === "object") { for (const [k, v] of Object.entries(h)) if (/^(?:x-)?__token$/i.test(k) && String(v || "").trim()) return true; }
     }
     if (typeof initObj.body === "string" && /(?:^|[?&])__token=|["']__token["']\\s*:/.test(initObj.body)) return true;
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] inspect init token failed:", err?.message || err); }
   return false;
 }
 function withDoudianToken(rawUrl, token) {
@@ -331,10 +332,10 @@ function replaceTokenInInit(initObj, token) {
     if (typeof initObj.body === "string") {
       if (/(?:^|&)__token=/.test(initObj.body)) next.body = initObj.body.replace(/((?:^|&)__token=)[^&]*/, "$1" + encodeURIComponent(token));
       else if (/["']__token["']\\s*:/.test(initObj.body)) {
-        try { const p = JSON.parse(initObj.body); if (p && typeof p === "object" && "__token" in p) { p.__token = token; next.body = JSON.stringify(p); } } catch {}
+        try { const p = JSON.parse(initObj.body); if (p && typeof p === "object" && "__token" in p) { p.__token = token; next.body = JSON.stringify(p); } } catch (err) { console.warn("[riskGuard] replace JSON body token failed:", err?.message || err); }
       }
     }
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] replace init token failed:", err?.message || err); }
   return next;
 }
 async function runWithVerifySentinel(timeoutMs, work) {
@@ -346,7 +347,7 @@ async function runWithVerifySentinel(timeoutMs, work) {
     timer = window.setInterval(() => {
       if (settled) { stop(); return; }
       if (isVerifyCenterActive()) { settled = true; stop(); resolve({ _sentinel: "captcha" }); }
-      else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch {} resolve({ _sentinel: "timeout" }); }
+      else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch (err) { console.warn("[riskGuard] abort timed out fetch failed:", err?.message || err); } resolve({ _sentinel: "timeout" }); }
     }, Math.min(100, Math.max(15, Math.floor(timeoutMs / 2) || 15)));
   });
   const runner = (async () => {
@@ -375,7 +376,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
         const codes = extractDoudianBizCodes(r.body);
         bizCode = codes.find((c) => c !== "0") ?? codes[0] ?? "";
       }
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] extract bizCode failed:", err?.message || err); }
     _pushNetFlightRecord({
       ts: Date.now(), method: reqMethod, path: safeReqPath, status: Number(r.status || 0),
       durationMs: Math.max(0, Date.now() - reqStartedAt), ...(bizCode ? { bizCode } : {}),
@@ -466,7 +467,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") window.__INITIAL_USER_INFO__ = { data: { token: tok } };
                 else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") window.__INITIAL_USER_INFO__.data = { token: tok };
                 else window.__INITIAL_USER_INFO__.data.token = tok;
-              } catch {}
+              } catch (err) { console.warn("[riskGuard] cache refreshed token failed:", err?.message || err); }
               return { token: tok, status: csrfResp.status };
             } catch (err) { return { token: "", error: err }; } finally { _csrfHolder[_csrfKey] = null; }
           })();
@@ -483,7 +484,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
           settle();
           return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), remainingMs, true, _allowLoginPage) };
         }
-      } catch {}
+      } catch (err) { console.warn("[riskGuard] csrf refresh failed:", err?.message || err); }
     }
     settle();
     return { ok: true, status: resp.status, body, captchaDetected: false, authRedirected: false };

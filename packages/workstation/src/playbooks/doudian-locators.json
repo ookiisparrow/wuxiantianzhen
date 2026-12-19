@@ -7,33 +7,33 @@
   },
   "passiveJsonEndpoints": {
     "goodsList": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/g/list",
+      "pageUrl": "/ffa/g/list",
       "urlPatterns": ["/product/tproduct/list"]
     },
     "orderList": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up",
+      "pageUrl": "/ffa/morder/order/list?tab=stock_up",
       "urlPatterns": ["/api/order/searchlist", "/api/order/tabcnt"]
     },
     "aftersaleList": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list",
+      "pageUrl": "/ffa/merchant-aftersale-workbench/aftersale/list",
       "urlPatterns": ["/after_sale/pc/list", "/shopuser/aftersale/counts"]
     },
     "parcelCenter": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
+      "pageUrl": "/ffa/logistics/parcelCenter",
       "urlPatterns": ["/shopuser/power/getPackageList"]
     },
     "addressList": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/address-list",
+      "pageUrl": "/ffa/morder/logistics/address-list",
       "urlPatterns": ["/shopuser/tshopuser/getAfterSaleList", "shopAddressPreCheck"]
     },
     "shippingBill": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping",
+      "pageUrl": "/ffa/settlement_center/merchant-shipping",
       "urlPatterns": ["/api/sc/onlinedeliver/settlement/QuerySettlementList"]
     }
   },
   "writers": {
     "productClone": {
-      "cloneUrlTemplate": "https://fxg.jinritemai.com/ffa/g/create?copyid={templateProductId}&cid={leafCategoryId}&entrance=copy",
+      "cloneUrlTemplate": "/ffa/g/create?copyid={templateProductId}&cid={leafCategoryId}&entrance=copy",
       "titleInput": "#pg-title-input",
       "mainImageFileInput": "input[type=\"file\"][accept*=\"image\"]",
       "smartCrop34ButtonText": "从1:1主图智能裁剪",
@@ -46,20 +46,20 @@
       "checkFormButtonText": "填写检查",
       "saveDraftButtonText": "保存草稿",
       "publishButtonText": "发布商品",
-      "xlsxToolsUrl": "https://fxg.jinritemai.com/ffa/menu_tools/goods_tools"
+      "xlsxToolsUrl": "/ffa/menu_tools/goods_tools"
     },
     "stockDrawer": {
-      "goodsListUrl": "https://fxg.jinritemai.com/ffa/g/list",
+      "goodsListUrl": "/ffa/g/list",
       "searchInput": "input[placeholder*=\"商家编码\"], input[placeholder*=\"商品名称\"], input[placeholder*=\"商品ID\"]",
       "openTriggerTexts": ["补充库存", "编辑库存"],
       "drawerContainer": ".auxo-drawer-content, .auxo-drawer-content-wrapper, .ant-drawer-content",
       "stockNumberInput": "tbody input.optimus_fems-input-number-input, input.optimus_fems-input-number-input, input[type=\"number\"]",
       "saveButtonRegex": "^保\\s*存$",
       "cancelButtonRegex": "^取\\s*消$",
-      "xlsxStockUrl": "https://fxg.jinritemai.com/ffa/morder/stock-manage/list"
+      "xlsxStockUrl": "/ffa/morder/stock-manage/list"
     },
     "onlinePost": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/online-post",
+      "pageUrl": "/ffa/morder/logistics/online-post",
       "orderIdInput": "#order_id",
       "orderSearchTextarea": "#order_id, textarea[placeholder*=\"订单\"], input[placeholder*=\"订单号\"], input[placeholder*=\"单号\"]",
       "aftersaleStatusInput": "#aftersale_status",
@@ -73,7 +73,7 @@
       "shippedTabText": "已寄件"
     },
     "addressModal": {
-      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/address-list",
+      "pageUrl": "/ffa/morder/logistics/address-list",
       "newAddressButtonText": "新建地址",
       "drawerContainer": ".aurora-drawer-section, .auxo-modal-content, .ant-modal-content, [role=\"dialog\"]",
       "smartFillTextarea": "textarea[placeholder*=\"粘贴\"], textarea[placeholder*=\"智能\"]",
