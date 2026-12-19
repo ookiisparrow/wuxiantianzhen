@@ -27,107 +27,290 @@ const JDK_DIR = path.join(TOOLS_DIR, "jdk");
 const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
-// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
+// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES (Tier-1) in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "86f2bc7dd2427f2fecf030cc3cf44158fba342ff47fe48404517f389f3ebdfad";
+export const SYNC_COVERED_SHA256 = "2ee3623baa1a3a5b83b612050cf2e1f20b2e675b30bbe5a328a18c510116716d";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
-  "packages/shared/src/doudian/extractors.ts",
-  "packages/workstation/src/drivers/dispatchWalReconciler.ts",
-  "packages/workstation/src/drivers/egoCdpDriver.ts",
   "packages/workstation/src/ego/bookingOutcome.ts",
-  "packages/workstation/src/csvHotFolder.ts",
-  "packages/workstation/src/egoDriver.ts",
-  "packages/workstation/src/writers/dispatchWriter.ts",
-  "packages/workstation/src/stateStore.ts",
-  "packages/workstation/src/autopilotEngine.ts",
-  "packages/workstation/src/server.ts",
-  "packages/cloud/src/services/fulfillment.ts",
+  "packages/workstation/src/kernel/dispatchReship.kernel.ts",
   "packages/cloud/src/services/douyinCsv/reshipAndReset.ts",
   "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
   "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
   "packages/cloud/src/services/douyinCsv.ts",
-  "packages/cloud/src/services/buyerMall.ts",
-  "packages/cloud/src/runtime/routes/adminDispatch.ts",
+  "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
   "formal/dispatch-reship/DispatchReship.tla",
   "formal/dispatch-reship/DispatchReship.cfg",
 ]);
 
-const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
-  "packages/workstation/src/",
-  "packages/cloud/src/",
-  "packages/shared/src/",
-]);
+// Explicit direct-import allowlist for Tier-1 files (fail-closed sidecar guard):
+// any newly added local sidecar imported by a Tier-1 file trips drift immediately
+// unless formally audited into COVERED_FILES or added here.
+export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
+  new Set([
+    "packages/shared/src/businessClock.ts",
+    "packages/shared/src/cst.ts",
+    "packages/shared/src/schemas.ts",
+    "packages/workstation/src/fsUtils.ts",
+    "packages/workstation/src/outcome.ts",
+    "packages/workstation/src/rules/doudianRiskRules.ts",
+    "packages/cloud/src/kit/address.ts",
+    "packages/cloud/src/kit/alerts.ts",
+    "packages/cloud/src/kit/concurrency.ts",
+    "packages/cloud/src/kit/config.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/ids.ts",
+    "packages/cloud/src/kit/ledger.ts",
+    "packages/cloud/src/kit/orderLifecycle.ts",
+    "packages/cloud/src/kit/queue.ts",
+    "packages/cloud/src/kit/speed.ts",
+    "packages/cloud/src/kit/stockLock.ts",
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/ports/index.ts",
+    "packages/cloud/src/services/douyinCsv/mergeBudget.ts",
+    "packages/cloud/src/services/douyinCsv/shared.ts",
+    "packages/cloud/src/services/douyinCsv/shippingBills.ts",
+    "packages/cloud/src/services/buyerMall/helpers.ts",
+  ]),
+);
 
-// Existing unrelated modules imported by monolithic hubs (adminDispatch.ts / egoCdpDriver.ts / server.ts).
-// Traversal stops at these known non-dispatch subtrees to avoid false-positive drift when editing
-// dispatch/governance or product/stock writers, while ANY newly created sidecar
-// imported by a covered file is still captured automatically (fail-closed).
-const UNRELATED_HUB_IMPORTS = new Set([
-  // Cloud unrelated services / QC / express100 / admin console / generic ports & auth middleware
-  "packages/cloud/src/services/adminConsoleService.ts",
-  "packages/cloud/src/services/governance.ts",
-  "packages/cloud/src/services/dispatch.ts",
-  "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
-  "packages/cloud/src/services/fulfillment/keptStock.ts",
-  "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
-  "packages/cloud/src/ports/wxpay.ts",
-  "packages/cloud/src/ports/kuaidi100.ts",
-  "packages/cloud/src/ports/wechat.ts",
-  "packages/cloud/src/ports/http.ts",
-  "packages/cloud/src/ports/index.ts",
-  "packages/cloud/src/ports/webhooks.ts",
-  "packages/cloud/src/runtime/adminJwt.ts",
-  "packages/cloud/src/runtime/routes/guards.ts",
-  "packages/cloud/src/runtime/routes/types.ts",
-  "packages/cloud/src/kit/auth.ts",
-  "packages/cloud/src/kit/crypto.ts",
-  "packages/cloud/src/kit/routeAuth.ts",
-  "packages/cloud/src/kit/config.ts",
-  "packages/cloud/src/kit/address.ts",
-  "packages/cloud/src/kit/parse.ts",
-  "packages/cloud/src/kit/ids.ts",
-  "packages/cloud/src/kit/ledger.ts",
-  "packages/cloud/src/kit/capacity.ts",
-  "packages/cloud/src/kit/speed.ts",
-  "packages/cloud/src/kit/funnelTransition.ts",
-  "packages/cloud/src/kit/eligibility.ts",
-  "packages/cloud/src/kit/stockLock.ts",
-  // Shared generic utility modules (non-dispatch-reship state machine)
-  "packages/shared/src/regions.ts",
-  "packages/shared/src/money.ts",
-  "packages/shared/src/errors.ts",
-  "packages/shared/src/ids.ts",
-  "packages/shared/src/cst.ts",
-  "packages/shared/src/businessClock.ts",
-  "packages/shared/src/collections.ts",
-  "packages/shared/src/clientPrimitives.ts",
-  // Workstation unrelated catalog/listing/stock/address/http-server/selfCheck/passive-capture hubs
-  "packages/workstation/src/drivers/cdpCatalogAndPullOps.ts",
-  "packages/workstation/src/drivers/openApiDriver.ts",
-  "packages/workstation/src/writers/productCloneWriter.ts",
-  "packages/workstation/src/writers/stockDrawerWriter.ts",
-  "packages/workstation/src/writers/addressPrefillWriter.ts",
-  "packages/workstation/src/ego/exportCenterDriver.ts",
-  "packages/workstation/src/ego/listingAndAddressTransport.ts",
-  "packages/workstation/src/ego/passiveCaptureTransport.ts",
-  "packages/workstation/src/ego/frontierListener.ts",
-  "packages/workstation/src/ego/responseGuard.ts",
-  "packages/workstation/src/server/httpRouteHandlers.ts",
-  "packages/workstation/src/server/cloudHttpClient.ts",
-  "packages/workstation/src/server/stateMigrationAndLock.ts",
-  "packages/workstation/src/engine/addressAutoSync.ts",
-  "packages/workstation/src/engine/cruiseAndStockOps.ts",
-  "packages/workstation/src/engine/livenessGuard.ts",
-  "packages/workstation/src/engine/poisonOrderAlerts.ts",
-  "packages/workstation/src/engine/processGuards.ts",
-  "packages/workstation/src/engine/riskAndHeartbeatOps.ts",
-  "packages/workstation/src/selfCheck.ts",
-  "packages/workstation/src/ariaHealer.ts",
-  "packages/workstation/src/xlsxFallback.ts",
-  "packages/workstation/src/alertNotifier.ts",
-  "packages/workstation/src/jsonParsers.ts",
-  "packages/workstation/src/wsServer.ts",
+function inOrder(code, markers) {
+  let pos = 0;
+  for (const m of markers) {
+    const idx = typeof m === "string" ? code.indexOf(m, pos) : code.slice(pos).search(m) + pos;
+    if (idx < pos || (typeof m !== "string" && !m.test(code.slice(pos)))) return false;
+    pos = idx + 1;
+  }
+  return true;
+}
+
+// Tier-2 lexical shell invariants across all 11 imperative shells (comment-stripped via lexJsTs).
+export const TIER2_SHELL_GUARDS = Object.freeze([
+  {
+    file: "packages/workstation/src/drivers/dispatchWalReconciler.ts",
+    invariants: Object.freeze([
+      {
+        id: "extract_failed_logistics_cas_fallback",
+        description: "casConflictIds without casConflictExternalOrderIds marks entire chunk failed",
+        check: (c) => /casPkgIds\.length\s*>\s*0\s*&&\s*casExternal\.length\s*===\s*0/.test(c) && /failedExternalOrderIds\.add\s*\(\s*clean\s*\)/.test(c),
+      },
+      {
+        id: "phase_a1_before_a2_before_b",
+        description: "WAL reconcile runs Phase A1 recordAutoReship before Phase A2 importDouyinLogistics before Phase B captureParcelCenter",
+        check: (c) => inOrder(c, ['"admin.recordAutoReship"', '"admin.importDouyinLogistics"', "deps.captureParcelCenter("]),
+      },
+      {
+        id: "truncated_capture_fail_closed_throw",
+        description: "Truncated parcel capture throws Fail-Closed instead of clearing WAL",
+        check: (c) => /if\s*\(\s*cap\.truncated\s*\)\s*\{\s*throw\s+new\s+Error\s*\(/.test(c),
+      },
+      {
+        id: "G_WalStuckFailClosed_throw",
+        description: "Unresolved WAL checkpoints throw DispatchWalStuckError (Fail-Closed)",
+        check: (c) => /if\s*\(\s*postDecision\.kind\s*===\s*["']stuck["']\s*\)\s*\{\s*throw\s+new\s+DispatchWalStuckError\s*\(\s*postDecision\.stuckEntries\s*\)/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/drivers/egoCdpDriver.ts",
+    invariants: Object.freeze([
+      {
+        id: "with_browser_lock_asserts_owned_token",
+        description: "withBrowserLock verifies caller lockToken or serializes via runExclusive",
+        check: (c) => /this\.browserSession\.assertOwnedLockToken\s*\(\s*providedToken\s*,\s*opName\s*\)/.test(c) && /this\.browserSession\.runExclusive\s*\(\s*opName\s*,\s*fn\s*\)/.test(c),
+      },
+      {
+        id: "cancel_pickup_asserts_owned_token",
+        description: "cancelScheduledPickup requires an owned BrowserLockToken",
+        check: (c) => /this\.browserSession\.assertOwnedLockToken\s*\(\s*params\.lockToken\s*,\s*["']cancelScheduledPickup["']\s*\)/.test(c),
+      },
+      {
+        id: "dispatch_and_reship_use_browser_lock",
+        description: "executeDispatchWave and executeAutoReshipTasks serialize under withBrowserLock",
+        check: (c) => /this\.withBrowserLock\s*\(\s*["']dispatch_wave["']/.test(c) && /this\.withBrowserLock\s*\(\s*["']auto_reship["']/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/writers/dispatchWriter.ts",
+    invariants: Object.freeze([
+      {
+        id: "assert_browser_lock_token",
+        description: "runDispatchWaveWriter asserts owned BrowserLockToken",
+        check: (c) => /assertBrowserLockToken\s*\(\s*opts\.lockToken\s*,\s*["']runDispatchWaveWriter["']\s*\)/.test(c),
+      },
+      {
+        id: "on_before_submit_before_exec",
+        description: "WAL onBeforeWeaverSubmit hook runs prior to submit in both direct and pipelined modes",
+        check: (c) => inOrder(c, ["opts.onBeforeWeaverSubmit?.(submitHookInfo)", "opts.transport.executeOnlinePostGroup("]) && /beforeSubmitClick\s*:[\s\S]{0,400}opts\.onBeforeWeaverSubmit\?\.\(\s*submitHookInfo\s*\)[\s\S]{0,120}beforeSubmitCalled\s*=\s*true/.test(c),
+      },
+      {
+        id: "ambiguous_guard_prevents_wal_clear",
+        description: "onWeaverNotSubmitted never clears WAL when booking outcome is ambiguous/unknown",
+        check: (c) => /const\s+isAmbiguous\s*=\s*Boolean\s*\(\s*exec\.ambiguous\s*\)\s*\|\|\s*execOutcome\.status\s*===\s*["']unknown["']/.test(c) && /if\s*\(\s*beforeSubmitCalled\s*&&\s*!isAmbiguous\s*\)\s*\{\s*await\s+opts\.onWeaverNotSubmitted\?\.\(\s*submitHookInfo\s*\)/.test(c),
+      },
+      {
+        id: "uncertain_or_ambiguous_halts_wave",
+        description: "Uncertain post-submit errors and ambiguous results halt the wave Fail-Closed",
+        check: (c) => /if\s*\(\s*!isUncertainPostSubmit\s*\)\s*\{\s*throw\s+err\s*;\s*\}/.test(c) && /if\s*\(\s*isAmbiguous\s*\)\s*\{[\s\S]{0,260}haltedEarly\s*=\s*true\s*;\s*break\s*;/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/stateStore.ts",
+    invariants: Object.freeze([
+      {
+        id: "corrupt_wal_throws_stuck_error",
+        description: "Corrupt, non-array, or partially invalid WAL files throw DispatchWalStuckError",
+        check: (c) => (c.match(/throw\s+new\s+DispatchWalStuckError\s*\(/g) ?? []).length >= 3 && /valid\.length\s*!==\s*parsed\.length/.test(c),
+      },
+      {
+        id: "save_checkpoints_throw_on_error",
+        description: "saveDispatchCheckpoints persists atomically with throwOnError: true",
+        check: (c) => /function\s+saveDispatchCheckpoints[\s\S]{0,260}writeFileAtomic0600\s*\([^;]*throwOnError\s*:\s*true/.test(c),
+      },
+      {
+        id: "has_submitting_catch_fail_closed",
+        description: "hasSubmittingDispatchCheckpoint checks submitting/pending_waybill_upload and returns true on error",
+        check: (c) => /function\s+hasSubmittingDispatchCheckpoint[\s\S]{0,260}c\.status\s*===\s*["']submitting["']\s*\|\|\s*c\.status\s*===\s*["']pending_waybill_upload["'][\s\S]{0,240}catch\s*\([^)]*\)\s*\{[\s\S]{0,200}return\s+true\s*;/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/cloud/src/services/fulfillment.ts",
+    invariants: Object.freeze([
+      {
+        id: "noshow_checks_aftersale_freeze",
+        description: "weaverReportCourierNoShow blocks auto-reship while aftersale freeze is active",
+        check: (c) => /if\s*\(\s*hasActiveAftersaleFreeze\s*\(\s*pkg\s*\)\s*\)\s*throw\s+new\s+AppError\s*\(/.test(c),
+      },
+      {
+        id: "noshow_enforces_auto_reship_max_count",
+        description: "weaverReportCourierNoShow enforces AUTO_RESHIP_MAX_COUNT ceiling",
+        check: (c) => /if\s*\(\s*\(\s*ship\.autoReshipCount\s*\?\?\s*0\s*\)\s*>=\s*AUTO_RESHIP_MAX_COUNT\s*\)/.test(c),
+      },
+      {
+        id: "noshow_requires_pickup_scheduled",
+        description: "weaverReportCourierNoShow requires pickup_scheduled status on check and CAS patch",
+        check: (c) => /ship\.status\s*!==\s*["']pickup_scheduled["']/.test(c) && /mustCasPatchDoc\s*\([^;]*\(\s*cur\s*\)\s*=>\s*cur\.status\s*===\s*["']pickup_scheduled["']/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/drivers/cdpAutoReshipOps.ts",
+    invariants: Object.freeze([
+      {
+        id: "G_PreGateWalReconcile_reship",
+        description: "Auto-reship reconciles pending WAL before fetching copilot snapshot",
+        check: (c) => inOrder(c, ["hasSubmittingDispatchCheckpoint(deps.walPath)", "await deps.reconcilePendingDispatchWal(false)", '"admin.getCopilotStateSnapshot"']),
+      },
+      {
+        id: "G_ReshipCancelBeforeBook_ordering",
+        description: "Auto-reship cancels old pickup and evaluates post-cancel gate before booking new waybill",
+        check: (c) => inOrder(c, ["await deps.cancelScheduledPickup(", "decideAutoReshipPostCancelStep(", "await deps.transport.executeOnlinePostGroup("]),
+      },
+      {
+        id: "G_ReshipCancelBeforeBook_fail_cancel_stops",
+        description: "fail_cancel branch continues loop without booking a replacement waybill",
+        check: (c) => /if\s*\(\s*postCancelStep\.kind\s*===\s*["']fail_cancel["']\s*\)\s*\{[\s\S]{0,420}\bcontinue\s*;/.test(c),
+      },
+      {
+        id: "reship_wal_submitting_and_pending_upload",
+        description: "Auto-reship persists submitting before click and pending_waybill_upload before recordAutoReship",
+        check: (c) => /beforeSubmitClick\s*:[\s\S]{0,500}status\s*:\s*["']submitting["']/.test(c) && inOrder(c, ['status: "pending_waybill_upload"', '"admin.recordAutoReship"']),
+      },
+      {
+        id: "reship_rollback_cancel_on_invalid_state",
+        description: "INVALID_STATE_TRANSITION triggers rollback cancel and clears WAL only when cancelled",
+        check: (c) => /\/INVALID_STATE_TRANSITION[^/]*\/\.test\s*\(\s*errMsg\s*\(\s*err\s*\)\s*\)/.test(c) && /cancelNewRes\s*=\s*await\s+deps\.cancelScheduledPickup\s*\(/.test(c) && /cancelNewRes\?\.\s*outcome\s*===\s*["']cancelled["']\s*&&\s*deps\.walPath/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/drivers/cdpDispatchWaveOps.ts",
+    invariants: Object.freeze([
+      {
+        id: "G_PreGateWalReconcile_wave",
+        description: "Dispatch wave reconciles pending WAL before fetching queue or invoking writer",
+        check: (c) => inOrder(c, ["await deps.reconcilePendingDispatchWal(", "fetchQueue()", "runDispatchWaveWriter("]),
+      },
+      {
+        id: "wave_wal_submitting_before_submit",
+        description: "onBeforeWeaverSubmit persists submitting WAL checkpoint",
+        check: (c) => /onBeforeWeaverSubmit\s*:[\s\S]{0,400}upsertDispatchCheckpoint\s*\([\s\S]{0,300}status\s*:\s*["']submitting["']/.test(c),
+      },
+      {
+        id: "wave_not_submitted_only_clears_submitting",
+        description: "onWeaverNotSubmitted removes checkpoint only when status === submitting",
+        check: (c) => /onWeaverNotSubmitted\s*:[\s\S]{0,500}if\s*\(\s*existing\?\.\s*status\s*===\s*["']submitting["']\s*\)\s*\{\s*removeDispatchCheckpoint\s*\(/.test(c),
+      },
+      {
+        id: "wave_after_submit_writes_pending_upload_and_uses_cas_check",
+        description: "onAfterWeaverSubmitted writes pending_waybill_upload and verifies CAS conflict flags",
+        check: (c) => /extractFailedLogisticsImportIds\s*\(/.test(c) && /!parsed\.hasAnyCasConflict/.test(c) && /status\s*:\s*["']pending_waybill_upload["']/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/engine/cruiseAndStockOps.ts",
+    invariants: Object.freeze([
+      {
+        id: "G_PreGateWalReconcile_autocancel",
+        description: "processPendingAutoCancelsOp reconciles pending WAL before reading admin.overview",
+        check: (c) => inOrder(c, ["deps.opts.egoDriver.hasPendingDispatchCheckpoint()", "await deps.opts.egoDriver.reconcilePendingDispatchWal(false)", '"admin.overview"']),
+      },
+      {
+        id: "autocancel_confirms_cloud_and_alerts_failures",
+        description: "Auto-cancel reports outcome via confirmDouyinPickupCancelled and alerts on picked_up/failed",
+        check: (c) => /["']admin\.confirmDouyinPickupCancelled["']/.test(c) && /["']auto_cancel_picked_up["']/.test(c) && /["']auto_cancel_failed["']/.test(c),
+      },
+      {
+        id: "autoreship_alerts_wal_stuck_and_failures",
+        description: "runAutoReshipIfEligibleOp alerts on pending WAL, DispatchWalStuckError, and reship failures",
+        check: (c) => /res\.pendingWalEntries\?\.\s*length/.test(c) && /err\s+instanceof\s+DispatchWalStuckError/.test(c) && /["']dispatch_wal_stuck["']/.test(c) && /["']auto_reship_failed["']/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/drivers/cdpCatalogAndPullOps.ts",
+    invariants: Object.freeze([
+      {
+        id: "G_PreGateWalReconcile_pull",
+        description: "pullOrdersAndAftersalesOp reconciles pending WAL before delta probe / order pull",
+        check: (c) => inOrder(c, ["!opts?.skipPrePullWalReconcile && deps.hasPendingDispatchCheckpoint()", "await deps.reconcilePendingDispatchWal(false)", "deps.transport.runDeltaProbe"]),
+      },
+      {
+        id: "post_parcel_import_wal_reconcile",
+        description: "reconcileParcelsAndBillsOp extracts failed IDs and runs reconcileWalAfterParcelsImport",
+        check: (c) => inOrder(c, ["extractFailedLogisticsImportIds(", "await reconcileWalAfterParcelsImport("]),
+      },
+    ]),
+  },
+  {
+    file: "packages/workstation/src/server/cloudHttpClient.ts",
+    invariants: Object.freeze([
+      {
+        id: "error_includes_code_bracket_prefix",
+        description: "HTTP error message retains [${json.code ?? \"CLOUD_ERR\"}] bracket prefix for INVALID_STATE_TRANSITION matching",
+        check: (c) => /new\s+Error\s*\(\s*`\[\$\{\s*json\.code\s*\?\?\s*["']CLOUD_ERR["']\s*\}\]\s*\$\{\s*json\.message\b/.test(c),
+      },
+      {
+        id: "extract_cloud_error_parses_bracket_prefix",
+        description: "extractCloudErrorInfo preserves leading [CODE] bracket parser",
+        check: (c) => /\/\^\\s\*\\\[\(\[A-Z0-9_\]\+\)\\\]\\s\*\(\.\*\)\$\/i/.test(c),
+      },
+    ]),
+  },
+  {
+    file: "packages/cloud/src/services/adminConsoleService.ts",
+    invariants: Object.freeze([
+      {
+        id: "aftersale_cases_synthesizes_orphan_pickup_cancel",
+        description: "admin.overview synthesizes cancel_pickup_pending for cancelled douyin_online packages still in pickup_scheduled",
+        check: (c) => /db\.findWhere<ShipmentDoc>\s*\(\s*C\.SHIPMENTS\s*,\s*\{\s*status\s*:\s*["']pickup_scheduled["']\s*\}\s*\)/.test(c) && /p\.channel\s*===\s*["']douyin_online["']\s*&&\s*\(\s*p\.status\s*===\s*["']cancelled_full["']\s*\|\|\s*p\.status\s*===\s*["']cancelled_made["']\s*\|\|\s*Boolean\s*\(\s*p\.earlyRefundPendingAt\s*\)\s*\)/.test(c) && /aftersaleState\s*:\s*["']cancel_pickup_pending["']/.test(c),
+      },
+    ]),
+  },
 ]);
 
 export const REQUIRED_MAIN_INVARIANTS = Object.freeze([
@@ -314,9 +497,11 @@ function resolveLocalModule(fromAbs, spec) {
   return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
 }
 
+// Matches static `from "..."`, side-effect `import "..."`, and dynamic `import("...")` or ``import(`...`)`` (multiline safe)
+const RELATIVE_IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
+
 export function collectEffectiveCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
-  const queue = [...rootFiles];
 
   // Always track mutant configs on disk so tampering/deleting mutants trips drift
   const mutantsDir = path.join(rootDir, "formal/dispatch-reship/mutants");
@@ -327,34 +512,58 @@ export function collectEffectiveCoveredFiles(rootDir = ROOT, rootFiles = COVERED
       }
     }
   }
+  return [...seen].sort();
+}
 
-  // Matches static `from "..."`, side-effect `import "..."`, and dynamic `import("...")` or ``import(`...`)`` (multiline safe)
-  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
-
-  while (queue.length > 0) {
-    const rel = queue.shift();
+export function checkTier1RelativeSidecars(
+  rootDir = ROOT,
+  rootFiles = COVERED_FILES,
+  allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
+) {
+  const errors = [];
+  const tier1Set = new Set(rootFiles);
+  for (const rel of [...rootFiles].sort()) {
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
     const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
-    importRe.lastIndex = 0;
+    RELATIVE_IMPORT_RE.lastIndex = 0;
     let m;
-    while ((m = importRe.exec(codeNoComments)) !== null) {
+    while ((m = RELATIVE_IMPORT_RE.exec(codeNoComments)) !== null) {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
       const resolved = resolveLocalModule(abs, spec);
-      if (!resolved) continue;
+      if (!resolved) {
+        errors.push(`Tier-1 file ${rel} has unresolved relative import "${spec}" (fail-closed)`);
+        continue;
+      }
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
-      if (seen.has(targetRel)) continue;
-      if (targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
-      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
-      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
-        seen.add(targetRel);
-        queue.push(targetRel);
+      if (tier1Set.has(targetRel) || allowedImports.has(targetRel)) continue;
+      errors.push(
+        `Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`,
+      );
+    }
+  }
+  return [...new Set(errors)];
+}
+
+export function checkTier2ShellGuards(rootDir = ROOT) {
+  const checkedFiles = TIER2_SHELL_GUARDS.map((entry) => entry.file).sort();
+  const failures = [];
+  for (const entry of TIER2_SHELL_GUARDS) {
+    const abs = path.join(rootDir, entry.file);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      failures.push(`${entry.file}: missing Tier-2 shell file`);
+      continue;
+    }
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    for (const inv of entry.invariants) {
+      if (!inv.check(codeNoComments)) {
+        failures.push(`${entry.file} [${inv.id}]: ${inv.description}`);
       }
     }
   }
-  return [...seen].sort();
+  return { ok: failures.length === 0, checkedFiles, failures };
 }
 
 export function checkModelConstantParity(rootDir = ROOT) {
@@ -543,11 +752,14 @@ export function validateMutantConfigs(mutantsDir, targetMutant = null) {
 
 export function evaluateFormalDrift(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
+  const rootFiles = opts.coveredFiles ?? COVERED_FILES;
   const syncCommit = opts.syncCommit ?? SYNC_COMMIT;
   const syncCoveredSha256 = opts.syncCoveredSha256 !== undefined ? opts.syncCoveredSha256 : SYNC_COVERED_SHA256;
-  const effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir, opts.coveredFiles ?? COVERED_FILES);
+  const effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir, rootFiles);
   const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
   const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
+  const sidecarMismatches = checkTier1RelativeSidecars(rootDir, rootFiles);
+  const tier2Report = checkTier2ShellGuards(rootDir);
   const constantMismatches = checkModelConstantParity(rootDir);
   const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, {
     skipGit: opts.skipGit,
@@ -589,6 +801,8 @@ export function evaluateFormalDrift(opts = {}) {
   const hasDrift = Boolean(
     fileDrift
     || gitError
+    || sidecarMismatches.length > 0
+    || !tier2Report.ok
     || constantMismatches.length > 0
     || skillMismatches.length > 0
     || cfgMismatches.length > 0,
@@ -602,6 +816,9 @@ export function evaluateFormalDrift(opts = {}) {
     coveredHashMatched,
     coveredHashMismatch,
     effectiveCoveredFiles,
+    sidecarMismatches,
+    tier2CheckedFiles: tier2Report.checkedFiles,
+    tier2Failures: tier2Report.failures,
     committedDiff: coveredHashMatched ? "" : committedDiff,
     workingDiff: coveredHashMatched ? "" : workingDiff,
     constantMismatches,
@@ -613,18 +830,20 @@ export function evaluateFormalDrift(opts = {}) {
 
 function printDriftReport() {
   const report = evaluateFormalDrift();
-  console.log(`\n=== Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  console.log(`\n=== Dual-Tier Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, tier1Sha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} Tier-1 files, ${report.tier2CheckedFiles.length} Tier-2 shells) ===`);
   if (report.coveredHashMismatch) {
     console.error(`[DRIFT] ${report.coveredHashMismatch}`);
   }
   if (report.committedDiff) {
-    console.error("[DRIFT] Committed changes in covered files since SYNC_COMMIT:");
+    console.error("[DRIFT] Committed changes in Tier-1 covered files since SYNC_COMMIT:");
     console.error(report.committedDiff);
   }
   if (report.workingDiff) {
-    console.error("[DRIFT] Uncommitted working-tree changes in covered files:");
+    console.error("[DRIFT] Uncommitted working-tree changes in Tier-1 covered files:");
     console.error(report.workingDiff);
   }
+  for (const m of report.sidecarMismatches) console.error(`[SIDECAR] ${m}`);
+  for (const m of report.tier2Failures) console.error(`[TIER2] ${m}`);
   for (const m of report.constantMismatches) console.error(`[PARITY] ${m}`);
   for (const m of report.skillMismatches) console.error(`[PARITY] ${m}`);
   for (const m of report.cfgMismatches) console.error(`[CONFIG] ${m}`);
@@ -632,7 +851,7 @@ function printDriftReport() {
     console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
   }
   if (report.ok) {
-    console.log("Clean: zero drift in covered files (content-hash verified across transitive sidecars & model files) and full model/constant/config/SKILL parity.");
+    console.log("Clean: zero drift in Tier-1 covered files (non-transitive SHA-256 + fail-closed relative-sidecar guard), all Tier-2 shell invariants passed, and full model/constant/config/SKILL parity.");
   }
   return report;
 }

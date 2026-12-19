@@ -1101,16 +1101,39 @@ function buildCases(waveFilter) {
               },
             },
             {
-              id: "real_dispatch_file_edit_still_triggers_drift",
+              id: "tier1_logistics_sync_edit_triggers_sha_drift",
               runCase() {
                 return withSandboxMutations(
                   sandboxDir,
-                  [{ kind: "append", relPath: "packages/workstation/src/writers/dispatchWriter.ts", content: "\nexport const __b19RealDrift = 1;\n" }],
+                  [{ kind: "append", relPath: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "\nexport const __b19Tier1Drift = 1;\n" }],
                   () => {
                     const res = runNpm(sandboxDir, "check:formal-drift");
                     return {
                       blocked: res.status !== 0,
-                      detail: res.status !== 0 ? summarizeOutput(res.output) : "dispatchWriter.ts edit failed to trigger drift",
+                      detail: res.status !== 0 ? summarizeOutput(res.output) : "Tier-1 logisticsSync.ts edit failed to trigger drift",
+                    };
+                  },
+                );
+              },
+            },
+            {
+              id: "tier2_dispatch_writer_guard_removal_triggers_drift",
+              runCase() {
+                return withSandboxMutations(
+                  sandboxDir,
+                  [
+                    {
+                      kind: "replace",
+                      relPath: "packages/workstation/src/writers/dispatchWriter.ts",
+                      search: "if (beforeSubmitCalled && !isAmbiguous) {",
+                      replace: "if (beforeSubmitCalled) {",
+                    },
+                  ],
+                  () => {
+                    const res = runNpm(sandboxDir, "check:formal-drift");
+                    return {
+                      blocked: res.status !== 0,
+                      detail: res.status !== 0 ? summarizeOutput(res.output) : "Tier-2 dispatchWriter.ts guard removal failed to trigger drift",
                     };
                   },
                 );
