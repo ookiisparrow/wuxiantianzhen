@@ -236,7 +236,7 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   addErr = new Error("errCode: -502001 duplicate key error");
   assert.deepEqual(await wxAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_dup", value: {}, updatedAt: T0 }), { inserted: false });
   addErr = null;
-  assert.equal(await wxAdapter.remove(COLLECTIONS.USERS, "usr_nonexistent"), false);
+  assert.equal(await wxAdapter.remove(COLLECTIONS.USERS, asUserId("usr_nonexistent")), false);
   for (let i = 0; i < 230; i++) await wxAdapter.insert(COLLECTIONS.CONFIG, { _id: `cfg_${i}`, value: { i }, updatedAt: i });
   whereCalls.length = 0; cmdInSizes.length = 0;
   const top5 = await wxAdapter.findWhere<{ _id: string; updatedAt: number }>(COLLECTIONS.CONFIG, { _id: { $in: Array.from({ length: 230 }, (_, i) => `cfg_${i}`) } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 5 });

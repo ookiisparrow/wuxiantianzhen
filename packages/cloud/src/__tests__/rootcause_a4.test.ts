@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, asFen, type PhotoReviewDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asFen, asTicketId, type PhotoReviewDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -183,7 +183,7 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
 
   const sweepOvernight = await sweepPhotoReviewSla(db, t0030);
   assert.equal(sweepOvernight.escalatedToAdmin, 0);
-  assert.equal(await db.get(COLLECTIONS.TICKETS, `tkt_qc_sla_${sub.reviewId}`), null);
+  assert.equal(await db.get(COLLECTIONS.TICKETS, asTicketId(`tkt_qc_sla_${sub.reviewId}`)), null);
 
   const listAt0800 = await listPendingReviewsForReviewer(db, { reviewerId: rev._id, nowUtcMs: t0800 });
   assert.equal(listAt0800.pendingReviews.length, 1);

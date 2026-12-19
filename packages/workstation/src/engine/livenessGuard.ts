@@ -303,13 +303,15 @@ export function buildCloudHeartbeatPayload(params: {
     ...(includePendingConfirmField
       ? {
           pendingHumanConfirmCount: summary.pendingHumanConfirmCount,
-          pendingHumanConfirmOldestAt: summary.pendingHumanConfirmOldestAt,
+          ...(summary.pendingHumanConfirmOldestAt !== null
+            ? { pendingHumanConfirmOldestAt: summary.pendingHumanConfirmOldestAt }
+            : {}),
         }
       : {}),
     ...(includeAlertDeliveryField
       ? {
           alertDeliveryFailed,
-          ...(safeAlertError ? { alertDeliveryError: safeAlertError } : { alertDeliveryError: null }),
+          ...(safeAlertError ? { alertDeliveryError: safeAlertError } : {}),
         }
       : {}),
   };

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError,
+  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asTicketId,
   type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
@@ -92,13 +92,13 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
   assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_overnight"))?.status, "waiting_dispatch");
   assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_near24_fresh"))?.status, "waiting_dispatch");
   // At 08:00, pkg_overnight waited 0h inside dispatchWindow (since 08:00) so no wait ticket yet; pkg_near24_fresh (<24h ddl) gets wait ticket
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_overnight")), false);
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_near24_fresh")), true);
+  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_overnight"))), false);
+  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_near24_fresh"))), true);
 
   // At 10:00 CST (2h after window start) still no weaver -> tkt_dispatch_wait_pkg_overnight is emitted, status stays waiting_dispatch
   await dispatchPoolTick(dbMorning, { nowUtcMs: morning0800Ms + 2 * HOUR_MS, dispatchWindow: { start: "08:00", end: "21:00" } });
   assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_overnight"))?.status, "waiting_dispatch");
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_overnight")), true);
+  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_overnight"))), true);
 
   // When a weaver comes online at 10:30 CST, both packages are dispatched automatically
   await dbMorning.insert(COLLECTIONS.USERS, mkWeaver("usr_w_morning", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" }));

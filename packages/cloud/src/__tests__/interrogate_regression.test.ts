@@ -196,7 +196,7 @@ test("R15-R17: Douyin partial-merge refund, funnel region spoof/self-unlock bloc
     await adapter.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { _id: asLedgerEntryId(`le_${i}`), eventType: "mp_pay", bizId: `ord_${i}`, lines: [{ accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: asFen(100) }], memo: "seed", createdAt: i });
   }
   assert.equal((await adapter.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, 1005);
-  await assert.rejects(() => adapter.get(COLLECTIONS.LEDGER_ENTRIES, "THROW_TIMEOUT"), /ETIMEDOUT/);
+  await assert.rejects(() => adapter.get(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId("THROW_TIMEOUT")), /ETIMEDOUT/);
 });
 
 test("F01-F03: Kuaidi100 7d post-signoff window, in_transit lost guard, and moved===true side-effect gate", async () => {
