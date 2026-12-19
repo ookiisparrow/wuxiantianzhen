@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asSkuCode, formatCstYmd, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asSkuCode, asUserId, formatCstYmd, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminManageWeaverStatus, bagStickerId, commitDouyinImport, confirmSettlementBatchPaid, createCloudMainHandler, createMockExternalPorts, createSettlementBatchAndExportBankCsv, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, getDefaultSampleWarehouseAddress, handleWxPaySuccessWebhook, ledgerKeyPay, paymentId, postLedgerPair, reassignManualHoldPackage, reconcileAllWeaverAccounts, recordDouyinReturnAtStation, recordPackageLogisticsLoss, releaseAftersaleHold, requestContextStorage, requestMpBuyerRefund, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId, signAdminJwt, submitFinishedWork, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepRestockWatchNotifications, sweepSettleEligiblePackages, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverReportTrackingNo, weaverStockId, type CloudBaseSdkLike, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkDyRow, mkOrder, mkPayment, mkPkg, mkProduct, mkRefund, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -150,7 +150,7 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   const ltdBatch2 = await createSettlementBatchAndExportBankCsv(dbS, T0 + 13 * MINUTE_MS, TEST_BANK_KEY, "ltd");
   assert.equal(ltdBatch2.payeeCount, 2);
   await dbS.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(ltdBatch2.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 14 * MINUTE_MS }));
-  const resumed = await confirmSettlementBatchPaid(dbS, ltdBatch2.batchId, T0 + 15 * MINUTE_MS, { failedWeaverIds: ["usr_s_w2"], failReasons: { usr_s_w2: "银行卡户名不符退票" } });
+  const resumed = await confirmSettlementBatchPaid(dbS, ltdBatch2.batchId, T0 + 15 * MINUTE_MS, { failedWeaverIds: [asUserId("usr_s_w2")], failReasons: { usr_s_w2: "银行卡户名不符退票" } });
   assert.equal(resumed.paidPayees, 1); assert.equal(resumed.failedPayees, 1);
   assert.equal((await dbS.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(ltdBatch2.batchId)))?.status, "paid");
   assert.equal((await dbS.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_s_w2")))?.payableBalanceFen, asFen(2400));
@@ -207,7 +207,7 @@ test("F-06 & F-07: MP manual_hold refund, pending_review seal freeze, strict can
   assert.equal(shipAfterRel?.status, "ready_to_ship"); assert.equal(shipAfterRel?.trackingNo, undefined);
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mh_restock", { status: "manual_hold", assignedWeaverId: wId, bagQrCode: "BAG-F06-1", isReadyStockReuse: false }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_mh_restock", { status: "ready_to_ship" }));
-  await reassignManualHoldPackage(h.db, { packageId: "pkg_mh_restock", nowUtcMs: h.now + 1000 });
+  await reassignManualHoldPackage(h.db, { packageId: asPackageId("pkg_mh_restock"), nowUtcMs: h.now + 1000 });
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wId, "TZ-SASA-01")))?.availableQty, 1);
 });
 
@@ -224,7 +224,7 @@ test("F-08: Sellability weaver filter (resting/inactive/low-credit) and upsertWe
   await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_good_mp", "TZ-SASA-01", { availableQty: 1 }));
   const sellOk = await h.callOk("buyer.checkSellability", { productId: "prod_rs_01", qty: 1 });
   assert.equal(sellOk.sellable, true); assert.equal(sellOk.availableReadyUnits, 1);
-  const baseProf = { userId: "usr_prof_f08", realName: "周织女", weaverNo: "ZJ26808", pool: "live" as const, doudianShopId: "D1", doudianAddrSyncState: "synced" as const, sendAddress: { contactPhone: "+86 138 0099 8877", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚 1 号" } };
+  const baseProf = { userId: asUserId("usr_prof_f08"), realName: "周织女", weaverNo: "ZJ26808", pool: "live" as const, doudianShopId: "D1", doudianAddrSyncState: "synced" as const, sendAddress: { contactPhone: "+86 138 0099 8877", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚 1 号" } };
   const created = await upsertWeaverProfileService(h.db, { ...baseProf, phone: "+86 138-0099-8877", stockBySku: { "TZ-SASA-01": 2 } }, { now: h.now });
   assert.equal(created.user.phone, "13800998877"); assert.equal(created.address.contactPhone, "13800998877");
   const sid = weaverStockId("usr_prof_f08", "TZ-SASA-01");
@@ -275,9 +275,9 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   const h = createHarness();
   await seedCatalog(h.db, { now: h.now, products: true });
   await putMany(h.db, [[COLLECTIONS.STYLES, mkStyle("SKU-OOS-OLD", { status: "archived" })], [COLLECTIONS.STYLES, mkStyle("SKU-RESTOCKED", { status: "active" })], [COLLECTIONS.USERS, mkWeaver("usr_w_restock")], [COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_restock", "SKU-RESTOCKED", { availableQty: 2, items: [{ sourceType: "cancelled_order", createdAt: T0 }, { sourceType: "cancelled_order", createdAt: T0 }] })]]);
-  for (let i = 0; i < 110; i++) await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId(`ntf_oos_${i}`), userId: `usr_b_oos_${i}`, channel: "restock_watch", scene: "restock_reminder", skuCode: "SKU-OOS-OLD", status: "watching", payload: { title: "旧缺货款" }, createdAt: h.now - 10_000 + i, updatedAt: h.now - 10_000 + i });
+  for (let i = 0; i < 110; i++) await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId(`ntf_oos_${i}`), userId: `usr_b_oos_${i}`, channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-OOS-OLD"), status: "watching", payload: { title: "旧缺货款" }, createdAt: h.now - 10_000 + i, updatedAt: h.now - 10_000 + i });
   await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_b_lucky", { buyerOpenid: "oid_b_lucky", roles: ["buyer"], funnelStage: "none", acceptingOrders: false }));
-  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId("ntf_restocked_1"), userId: "usr_b_lucky", channel: "restock_watch", scene: "restock_reminder", skuCode: "SKU-RESTOCKED", status: "watching", payload: { title: "新补货款" }, createdAt: h.now, updatedAt: h.now });
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId("ntf_restocked_1"), userId: "usr_b_lucky", channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-RESTOCKED"), status: "watching", payload: { title: "新补货款" }, createdAt: h.now, updatedAt: h.now });
   assert.equal((await sweepRestockWatchNotifications(h.db, { notifyPort: h.ports.notify, now: h.now + 100 })).notifiedCount, 1);
   assert.equal((await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("ntf_restocked_1")))?.status, "notified");
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_urgent_cancel", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", updatedAt: h.now - DAY_MS }));

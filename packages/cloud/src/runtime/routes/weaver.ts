@@ -1,5 +1,5 @@
-import { AppError, ERROR_CODES } from "@wxtz/shared";
-import type { CloudActionInput, UserDoc } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asAddressId, asPackageId, asSkuCode, asYarnClaimId } from "@wxtz/shared";
+import type { CloudActionInput, PackageId, UserDoc } from "@wxtz/shared";
 import { sanitizeUserForClient } from "../../kit/crypto.ts";
 import { optionalBoolean, optionalInt, optionalPositiveInt, optionalString, optionalStringArray, parseYarnQtyItems, requireBoolean, requireBoundedInt, requireEnum, requirePlainObject, requireString } from "../../kit/parse.ts";
 import * as dispatch from "../../services/dispatch.ts";
@@ -10,7 +10,7 @@ import * as supply from "../../services/supplyAndPayout.ts";
 import * as weaverPortal from "../../services/weaverPortalService.ts";
 import { recordAdminAudit } from "../adminJwt.ts";
 import { assertApprovedWeaver, requireApprovedWeaver, requireMiniProgramUser } from "./guards.ts";
-import { MAX_UGC_IMAGES_PER_REQUEST, getConfigInt, handleTicketList, handleTicketSubmit, resolveMediaUrlBatch, sanitizeWeaverUserForDashboard, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
+import { MAX_UGC_IMAGES_PER_REQUEST, getConfigInt, handleTicketList, handleTicketSubmit, parseSaveAddressPayload, resolveMediaUrlBatch, sanitizeWeaverUserForDashboard, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
 import { defineRoutes } from "./types.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
@@ -21,10 +21,10 @@ const withWeaver = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) 
 const withApproved = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireApprovedWeaver(rc.ctx));
 const assertNotExiting = (u: UserDoc, label: string) => { if (u.exitStatus === "exiting" || u.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, `当前账号处于退出中或已退出状态，无法${label}`); };
 async function loadHeadPattern({ ctx, now }: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>) {
-  const u = await requireApprovedWeaver(ctx);
-  return dispatch.getHeadPatternForWeaver(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, skuCode: optionalString(p.skuCode, "skuCode", 64), nowUtcMs: now });
+  const u = await requireApprovedWeaver(ctx), rawSku = optionalString(p.skuCode, "skuCode", 64);
+  return dispatch.getHeadPatternForWeaver(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, skuCode: rawSku ? asSkuCode(rawSku) : undefined, nowUtcMs: now });
 }
-async function prepareShipmentSubmit(ctx: Ctx, u: UserDoc, packageId: string, expectedStatus: "making" | "awaiting_seal", errMsg: string, mediaIds: readonly string[], rawTrackingNo?: string, sealingNow = expectedStatus === "awaiting_seal") {
+async function prepareShipmentSubmit(ctx: Ctx, u: UserDoc, packageId: PackageId, expectedStatus: "making" | "awaiting_seal", errMsg: string, mediaIds: readonly string[], rawTrackingNo?: string, sealingNow = expectedStatus === "awaiting_seal") {
   const trackingNo = rawTrackingNo ? validateTrackingNo(rawTrackingNo, "selfDropoffTrackingNo") : undefined;
   assertApprovedWeaver(u);
   const { standardSelfShipReimbFen } = await weaverPortal.assertWeaverPackageReadyForSubmit(ctx.db, u, packageId, expectedStatus, errMsg, Boolean(trackingNo), sealingNow);
@@ -50,7 +50,8 @@ export const routes = defineRoutes({
   "weaver.scheduleSampleShipment": withWeaver(({ ctx, now }, p, u) => {
     const mode = requireEnum(p.mode, "mode", ["auto_pickup", "self_dropoff"] as const), pickupWindow = optionalString(p.pickupWindow, "pickupWindow", 80), rawTrackingNo = optionalString(p.trackingNo, "trackingNo", 64);
     const trackingNo = mode === "self_dropoff" && rawTrackingNo ? validateTrackingNo(rawTrackingNo, "trackingNo") : rawTrackingNo;
-    return weaverPortal.scheduleWeaverSampleShipment(ctx.db, u, p, { mode, pickupWindow, trackingNo }, now, (args) => funnelSvc.scheduleFunnelSampleShipment(ctx.db, ctx.ports.logistics, args));
+    const senderAddressInput = mode === "auto_pickup" && typeof p.detail === "string" && p.detail.trim().length > 0 ? parseSaveAddressPayload(p, u.phone) : undefined;
+    return weaverPortal.scheduleWeaverSampleShipment(ctx.db, u, { mode, pickupWindow, trackingNo, senderAddressInput }, now, (args) => funnelSvc.scheduleFunnelSampleShipment(ctx.db, ctx.ports.logistics, args));
   }),
   "weaver.signContract": withWeaver(async ({ ctx, now }, p, u) => {
     const contractVersion = optionalString(p.contractVersion, "contractVersion", 64) ?? await weaverPortal.resolveLegalContractVersion(ctx.db);
@@ -67,21 +68,21 @@ export const routes = defineRoutes({
     };
   }),
   "weaver.saveBankCard": withWeaver(({ ctx, now, bankCryptoSecret }, p, u) => supply.bindWeaverBankCard(ctx.db, { weaverId: u._id, realName: requireString(p.realName, "realName", 64), bankName: requireString(p.bankName, "bankName", 64), bankCardNo: requireString(p.bankCardNo, "bankCardNo", 32), bankCryptoSecret: bankCryptoSecret ?? "", nowUtcMs: now })),
-  "weaver.saveAddress": withWeaver(({ ctx, now }, p, u) => weaverPortal.saveWeaverSendAddress(ctx.db, u, p, now)),
-  "weaver.reportTrackingNo": withApproved(({ ctx, now }, p, u) => fulfillment.weaverReportTrackingNo(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, trackingNo: validateTrackingNo(requireString(p.trackingNo, "trackingNo", 64), "trackingNo"), carrierCode: optionalString(p.carrierCode, "carrierCode", 32), nowUtcMs: now })),
+  "weaver.saveAddress": withWeaver(({ ctx, now }, p, u) => weaverPortal.saveWeaverSendAddress(ctx.db, u, parseSaveAddressPayload(p), now)),
+  "weaver.reportTrackingNo": withApproved(({ ctx, now }, p, u) => fulfillment.weaverReportTrackingNo(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, trackingNo: validateTrackingNo(requireString(p.trackingNo, "trackingNo", 64), "trackingNo"), carrierCode: optionalString(p.carrierCode, "carrierCode", 32), nowUtcMs: now })),
   "weaver.verifyWaybillByTrackingNo": withApproved(({ ctx, now }, p, u) => fulfillment.weaverVerifyWaybillByTrackingNo(ctx.db, { weaverId: u._id, trackingNo: validateTrackingNo(requireString(p.trackingNo, "trackingNo", 64), "trackingNo"), carrierCode: optionalString(p.carrierCode, "carrierCode", 32), nowUtcMs: now })),
-  "weaver.reportCourierNoShow": withApproved(({ ctx, now }, p, u) => fulfillment.weaverReportCourierNoShow(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, reason: optionalString(p.reason, "reason", 200), logisticsPort: ctx.ports.logistics, nowUtcMs: now })),
-  "weaver.resolveEarlyRefundChoice": withApproved(({ ctx, now }, p, u) => fulfillment.weaverResolveEarlyRefundChoice(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, choice: requireEnum(p.choice, "choice", ["release_new", "keep_as_stock"] as const), nowUtcMs: now })),
-  "weaver.respondOffer": withWeaver(({ ctx, now }, p, u) => { const packageId = requireString(p.packageId, "packageId", 80), action = requireEnum(p.decision, "decision", ["accept", "reject"] as const); assertApprovedWeaver(u); return dispatch.respondDispatchOffer(ctx.db, { packageId, weaverId: u._id, action, nowUtcMs: now }); }),
+  "weaver.reportCourierNoShow": withApproved(({ ctx, now }, p, u) => fulfillment.weaverReportCourierNoShow(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, reason: optionalString(p.reason, "reason", 200), logisticsPort: ctx.ports.logistics, nowUtcMs: now })),
+  "weaver.resolveEarlyRefundChoice": withApproved(({ ctx, now }, p, u) => fulfillment.weaverResolveEarlyRefundChoice(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, choice: requireEnum(p.choice, "choice", ["release_new", "keep_as_stock"] as const), nowUtcMs: now })),
+  "weaver.respondOffer": withWeaver(({ ctx, now }, p, u) => { const packageId = asPackageId(requireString(p.packageId, "packageId", 80)), action = requireEnum(p.decision, "decision", ["accept", "reject"] as const); assertApprovedWeaver(u); return dispatch.respondDispatchOffer(ctx.db, { packageId, weaverId: u._id, action, nowUtcMs: now }); }),
   "weaver.getHeadPattern": loadHeadPattern,
   "weaver.getPatternSignedUrl": async (rc, p) => {
     const head = await loadHeadPattern(rc, p), imageIds = head.patterns.flatMap((pat) => pat.parts.flatMap((part) => part.steps.flatMap((s) => (s.imageFileId ? [s.imageFileId] : []))));
     const resolved = rc.ctx.resolveMediaUrls || rc.ctx.resolveMediaUrl ? await resolveMediaUrlBatch(rc.ctx, imageIds) : null;
     return { ...head, signedUrls: Object.fromEntries(imageIds.map((fid) => [fid, resolved ? (resolved[fid] ?? fid) : `https://tcb-ephemeral.wxtz.local/${encodeURIComponent(fid)}?exp=${head.urlExpiresAt}&wm=${encodeURIComponent(head.watermarkText)}`])) };
   },
-  "weaver.releaseOrder": withApproved(async ({ ctx, now }, p, u) => dispatch.releaseMakingOrderVoluntarily(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, cancelFreeHours: await getConfigInt(ctx.db, "dispatch", "cancelFreeHours", 12, 1, 48), nowUtcMs: now })),
+  "weaver.releaseOrder": withApproved(async ({ ctx, now }, p, u) => dispatch.releaseMakingOrderVoluntarily(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, cancelFreeHours: await getConfigInt(ctx.db, "dispatch", "cancelFreeHours", 12, 1, 48), nowUtcMs: now })),
   "weaver.submitFinishedWork": withWeaver(async ({ ctx, now }, p, u) => {
-    const packageId = requireString(p.packageId, "packageId", 80), slotsObj = requirePlainObject(p.photoSlots, "photoSlots");
+    const packageId = asPackageId(requireString(p.packageId, "packageId", 80)), slotsObj = requirePlainObject(p.photoSlots, "photoSlots");
     const photoSlots = { frontOnScaleCard: requireString(slotsObj.frontOnScaleCard, "photoSlots.frontOnScaleCard"), sidePlumpness: requireString(slotsObj.sidePlumpness, "photoSlots.sidePlumpness") };
     const sealedPhotoFileId = optionalString(p.sealedPhotoFileId, "sealedPhotoFileId"), bagStickerCode = optionalString(p.bagStickerCode, "bagStickerCode", 64);
     const [{ trackingNo, standardSelfShipReimbFen }, reviewSlaHours] = await Promise.all([
@@ -91,15 +92,15 @@ export const routes = defineRoutes({
     return fulfillment.submitFinishedWork(ctx.db, { packageId, weaverId: u._id, photoSlots, sealedPhotoFileId, imageHashes: optionalStringArray(p.imageHashes, "imageHashes", 8, 128), bagStickerCode, pickupWindow: optionalString(p.pickupWindow, "pickupWindow", 80), selfDropoffTrackingNo: trackingNo, selfDropoffCarrierCode: optionalString(p.selfDropoffCarrierCode, "selfDropoffCarrierCode", 32), standardSelfShipReimbFen, reviewSlaHours, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now });
   }),
   "weaver.sealAndSubmit": withWeaver(async ({ ctx, now }, p, u) => {
-    const packageId = requireString(p.packageId, "packageId", 80), bagStickerCode = requireString(p.bagStickerCode, "bagStickerCode", 64), sealedPhotoFileId = requireString(p.sealedPhotoFileId, "sealedPhotoFileId");
+    const packageId = asPackageId(requireString(p.packageId, "packageId", 80)), bagStickerCode = requireString(p.bagStickerCode, "bagStickerCode", 64), sealedPhotoFileId = requireString(p.sealedPhotoFileId, "sealedPhotoFileId");
     const { trackingNo, standardSelfShipReimbFen } = await prepareShipmentSubmit(ctx, u, packageId, "awaiting_seal", "Package is not ready for sealing by this weaver", [sealedPhotoFileId], optionalString(p.selfDropoffTrackingNo, "selfDropoffTrackingNo", 64));
     return fulfillment.sealAndSubmitShipment(ctx.db, { packageId, weaverId: u._id, bagStickerCode, sealedPhotoFileId, pickupWindow: optionalString(p.pickupWindow, "pickupWindow", 80), selfDropoffTrackingNo: trackingNo, selfDropoffCarrierCode: optionalString(p.selfDropoffCarrierCode, "selfDropoffCarrierCode", 32), standardSelfShipReimbFen, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now });
   }),
   "weaver.saveYarnDraft": withWeaver(({ ctx, now }, p, u) => { assertNotExiting(u, "预选毛线"); const items = parseYarnQtyItems(p.items, "items", 100); return weaverPortal.saveWeaverYarnDraftPortal(ctx.db, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN, (skeinRedeemUnitFen) => supply.saveWeaverYarnDraft(ctx.db, { weaverId: u._id, items, skeinRedeemUnitFen, nowUtcMs: now })); }),
-  "weaver.submitYarnClaim": withWeaver(({ ctx, now }, p, u) => { assertNotExiting(u, "提交毛线申领"); const sendAddrId = requireString(p.sendAddrId, "sendAddrId", 80), items = parseYarnQtyItems(p.items, "items", 100); return weaverPortal.submitWeaverYarnClaimPortal(ctx.db, u._id, sendAddrId, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN, supply.computeRedeemableSkeins, ({ shippingFeeFen, skeinRedeemUnitFen }) => supply.submitWeeklyYarnClaim(ctx.db, { weaverId: u._id, sendAddrId, items, shippingFeeFen, skeinRedeemUnitFen, nowUtcMs: now })); }),
-  "weaver.cancelYarnClaim": withWeaver(({ ctx, now }, p, u) => supply.cancelWeeklyYarnClaim(ctx.db, { claimId: requireString(p.claimId, "claimId", 100), weaverId: u._id, nowUtcMs: now })),
+  "weaver.submitYarnClaim": withWeaver(({ ctx, now }, p, u) => { assertNotExiting(u, "提交毛线申领"); const sendAddrId = asAddressId(requireString(p.sendAddrId, "sendAddrId", 80)), items = parseYarnQtyItems(p.items, "items", 100); return weaverPortal.submitWeaverYarnClaimPortal(ctx.db, u._id, sendAddrId, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN, supply.computeRedeemableSkeins, ({ shippingFeeFen, skeinRedeemUnitFen }) => supply.submitWeeklyYarnClaim(ctx.db, { weaverId: u._id, sendAddrId, items, shippingFeeFen, skeinRedeemUnitFen, nowUtcMs: now })); }),
+  "weaver.cancelYarnClaim": withWeaver(({ ctx, now }, p, u) => supply.cancelWeeklyYarnClaim(ctx.db, { claimId: asYarnClaimId(requireString(p.claimId, "claimId", 100)), weaverId: u._id, nowUtcMs: now })),
   "weaver.confirmYarnReceived": withWeaver(async ({ ctx, now }, p, u) => {
-    const claimId = requireString(p.claimId, "claimId", 100), confirmPhotoFileId = optionalString(p.confirmPhotoFileId, "confirmPhotoFileId");
+    const claimId = asYarnClaimId(requireString(p.claimId, "claimId", 100)), confirmPhotoFileId = optionalString(p.confirmPhotoFileId, "confirmPhotoFileId");
     if (confirmPhotoFileId) { await weaverPortal.assertYarnClaimReadyForConfirm(ctx.db, u._id, claimId); await submitImageChecksBatch(ctx, [confirmPhotoFileId], 2, 1); }
     return supply.confirmYarnClaimReceived(ctx.db, { claimId, weaverId: u._id, confirmPhotoFileId, nowUtcMs: now });
   }),

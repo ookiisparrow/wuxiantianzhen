@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asYarnCode } from "@wxtz/shared";
-import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, PatternDoc, RegionCode, StyleEnrollmentDoc, SystemConfigDoc, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asUserId, asYarnCode } from "@wxtz/shared";
+import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, Fen, PatternDoc, PatternModuleId, RegionCode, SkuCode, StyleEnrollmentDoc, SystemConfigDoc, UserId, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
 import type { WarehouseAddressValue } from "../kit/config.ts";
 import { timingSafeHexEqual } from "../kit/crypto.ts";
@@ -293,7 +293,7 @@ export function prepareSetConfigInput(p: Obj) {
   }
   return compact({ key, value, syncedRecruitRegions });
 }
-export async function toggleStyleEnrollmentRecord(db: DbAdapter, opts: { weaverId: string; skuCode: string; certified: boolean; adminSub: string; now: number }): Promise<StyleEnrollmentDoc> {
+export async function toggleStyleEnrollmentRecord(db: DbAdapter, opts: { weaverId: UserId; skuCode: SkuCode; certified: boolean; adminSub: string; now: number }): Promise<StyleEnrollmentDoc> {
   const docId = styleEnrollmentId(opts.skuCode, opts.weaverId), legacyId = asStyleEnrollmentId(`enr_${opts.weaverId}_${opts.skuCode}`);
   return db.transaction(async (tx) => {
     const [existing, legacy] = await Promise.all([tx.get<StyleEnrollmentDoc>(C.STYLE_ENROLLMENTS, docId), tx.get<StyleEnrollmentDoc>(C.STYLE_ENROLLMENTS, legacyId)]);
@@ -315,19 +315,20 @@ function parseBom(rawBom: unknown, allowEmpty: boolean): YarnBomEntry[] {
   if (rawBom === null || rawBom === undefined) { if (allowEmpty) return []; throw vErr("款级线材克重 BOM 不能为空"); }
   const list = reqA(rawBom, "yarnBom");
   if (!allowEmpty && list.length === 0) throw vErr("款级线材克重 BOM 不能为空");
-  return list.map((raw, i) => { const p = `yarnBom[${i}]`, b = reqO(raw, p); return compact({ yarnCode: sR(b, "yarnCode"), netWeightG: reqPI(b.netWeightG, `${p}.netWeightG`), slotKey: b.slotKey !== undefined ? sR(b, "slotKey") : undefined }); });
+  return list.map((raw, i) => { const p = `yarnBom[${i}]`, b = reqO(raw, p); return compact({ yarnCode: asYarnCode(sR(b, "yarnCode")), netWeightG: reqPI(b.netWeightG, `${p}.netWeightG`), slotKey: b.slotKey !== undefined ? sR(b, "slotKey") : undefined }); });
 }
 export function parseUpsertYarnPayload(raw: Obj): YarnCatalogDoc {
   const itemType = reqE(raw.itemType, "itemType", ["yarn", "accessory_kit", "material_pack"] as const), status = reqE(raw.status ?? "active", "status", ["active", "out_of_stock", "archived"] as const), unitWeightG = reqNI(raw.unitWeightG, "unitWeightG");
   if (itemType === "yarn" && unitWeightG <= 0) throw vErr("毛线单团克重须为正整数克");
-  const packItems = raw.packItems !== undefined ? reqA(raw.packItems, "packItems").map((pi, i) => { const o = reqO(pi, `packItems[${i}]`); return { yarnCode: sR(o, "yarnCode"), qty: reqPI(o.qty, `packItems[${i}].qty`) }; }) : undefined;
+  const packItems = raw.packItems !== undefined ? reqA(raw.packItems, "packItems").map((pi, i) => { const o = reqO(pi, `packItems[${i}]`); return { yarnCode: asYarnCode(sR(o, "yarnCode")), qty: reqPI(o.qty, `packItems[${i}].qty`) }; }) : undefined;
   return compact({ _id: asYarnCode(sR(raw, "_id")), name: sR(raw, "name"), brand: allowEmptyString(raw.brand, "brand", ""), itemType, isBase12: Boolean(raw.isBase12), isMaterialPack: Boolean(raw.isMaterialPack || itemType === "material_pack"), packItems, unitWeightG, unitCostFen: status === "active" ? asPositiveFen(reqPI(raw.unitCostFen, "unitCostFen")) : asNonNegativeFen(reqNI(raw.unitCostFen, "unitCostFen")), supplierId: sO(raw, "supplierId") ?? "SUP_JZH_MAIN", supplierSkuCode: sR(raw, "supplierSkuCode"), status });
 }
 export function parseUpsertPatternModulePayload(raw: Obj) {
-  return compact({ _id: asPatternModuleId(sR(raw, "_id")), name: sR(raw, "name"), category: reqE(raw.category, "category", ["body", "head", "outfit", "accessory", "joint"] as const), standardMin: reqPI(raw.standardMin, "standardMin"), yarnBom: parseBom(raw.yarnBom, true), extraAccessoryCostFen: nO(raw, "extraAccessoryCostFen"), steps: parseSteps(raw.steps, "图解部件 steps"), authorUserId: sO(raw, "authorUserId") ?? "usr_admin", status: reqE(raw.status ?? "approved", "status", ["draft", "approved", "archived"] as const) });
+  return compact({ _id: asPatternModuleId(sR(raw, "_id")), name: sR(raw, "name"), category: reqE(raw.category, "category", ["body", "head", "outfit", "accessory", "joint"] as const), standardMin: reqPI(raw.standardMin, "standardMin"), yarnBom: parseBom(raw.yarnBom, true), extraAccessoryCostFen: raw.extraAccessoryCostFen !== undefined ? asNonNegativeFen(reqNI(raw.extraAccessoryCostFen, "extraAccessoryCostFen")) : undefined, steps: parseSteps(raw.steps, "图解部件 steps"), authorUserId: sO(raw, "authorUserId") ?? "usr_admin", status: reqE(raw.status ?? "approved", "status", ["draft", "approved", "archived"] as const) });
 }
 export function parseUpsertPatternPayload(raw: Obj) {
-  const parts = raw.parts !== null && raw.parts !== undefined ? reqA(raw.parts, "parts").map((item, i) => { const o = reqO(item, `parts[${i}]`); return compact({ partName: sR(o, "partName"), moduleId: sO(o, "moduleId") || undefined, steps: parseSteps(o.steps, `parts[${i}].steps`) }); }) : undefined;
+  const parts = raw.parts !== null && raw.parts !== undefined ? reqA(raw.parts, "parts").map((item, i) => { const o = reqO(item, `parts[${i}]`), rawModId = sO(o, "moduleId"); return compact({ partName: sR(o, "partName"), moduleId: rawModId ? asPatternModuleId(rawModId) : undefined, steps: parseSteps(o.steps, `parts[${i}].steps`) }); }) : undefined;
+  const rawSourceMods = saO(raw, "sourceModuleIds"), sourceModuleIds: PatternModuleId[] | undefined = raw.sourceModuleIds !== undefined ? rawSourceMods?.map((mid) => asPatternModuleId(mid)) : undefined;
   let colorSlotOverridesByModule: Record<string, Record<string, string>> | undefined;
   if (raw.colorSlotOverridesByModule !== undefined && raw.colorSlotOverridesByModule !== null) {
     const outer = reqO(raw.colorSlotOverridesByModule, "colorSlotOverridesByModule"), pOuter: Record<string, Record<string, string>> = {};
@@ -338,27 +339,29 @@ export function parseUpsertPatternPayload(raw: Obj) {
     }
     colorSlotOverridesByModule = pOuter;
   }
-  return compact({ _id: raw._id !== undefined ? asPatternId(sR(raw, "_id")) : undefined, skuCode: sR(raw, "skuCode"), version: reqPI(raw.version ?? 1, "version"), sourceModuleIds: saO(raw, "sourceModuleIds"), parts: parts satisfies PatternDoc["parts"] | undefined, colorSlotOverridesByModule, authorUserId: sO(raw, "authorUserId") ?? "usr_admin", copyrightDocId: sO(raw, "copyrightDocId") || undefined, status: reqE(raw.status ?? "approved", "status", ["draft", "approved"] as const) });
+  return compact({ _id: raw._id !== undefined ? asPatternId(sR(raw, "_id")) : undefined, skuCode: asSkuCode(sR(raw, "skuCode")), version: reqPI(raw.version ?? 1, "version"), sourceModuleIds, parts: parts satisfies PatternDoc["parts"] | undefined, colorSlotOverridesByModule, authorUserId: sO(raw, "authorUserId") ?? "usr_admin", copyrightDocId: sO(raw, "copyrightDocId") || undefined, status: reqE(raw.status ?? "approved", "status", ["draft", "approved"] as const) });
 }
+const pickNonNegFens = <const K extends string>(raw: Obj, keys: readonly K[]): Partial<Record<K, Fen>> =>
+  pickBy(raw, keys, (v, k) => { const n = optionalNonNegativeInt(v, k); return n !== undefined ? asNonNegativeFen(n) : undefined; });
 export function parseUpsertStylePayload(raw: Obj) {
   const _id = sO(raw, "_id"), skuCode = sO(raw, "skuCode");
   if (!_id && !skuCode) throw vErr("参数 skuCode 不能为空");
   return compact({
-    _id, skuCode, name: sR(raw, "name"), standardMin: reqPI(raw.standardMin, "standardMin"), patternId: asPatternId(sR(raw, "patternId")), yarnBom: parseBom(raw.yarnBom, false),
+    _id: _id ? asSkuCode(_id) : undefined, skuCode: skuCode ? asSkuCode(skuCode) : undefined, name: sR(raw, "name"), standardMin: reqPI(raw.standardMin, "standardMin"), patternId: asPatternId(sR(raw, "patternId")), yarnBom: parseBom(raw.yarnBom, false),
     riskClass: eO(raw, "riskClass", ["core", "trial"] as const), ownerType: eO(raw, "ownerType", ["platform", "creator"] as const), qcOwner: eO(raw, "qcOwner", ["reviewer_or_admin", "creator_led"] as const),
     status: eO(raw, "status", ["draft", "active", "archived"] as const), trafficCommissionBp: optBI(raw.trafficCommissionBp, "trafficCommissionBp", 0, 10000), wasteRateBp: optI(raw.wasteRateBp, "wasteRateBp"),
-    yarnPoolAccrualFen: reqNI(raw.yarnPoolAccrualFen, "yarnPoolAccrualFen"), craftFeeFen: reqPI(raw.craftFeeFen, "craftFeeFen"),
+    yarnPoolAccrualFen: asNonNegativeFen(reqNI(raw.yarnPoolAccrualFen, "yarnPoolAccrualFen")), craftFeeFen: asPositiveFen(reqPI(raw.craftFeeFen, "craftFeeFen")),
     ...pickStrs(raw, [["creatorUserId"], ["tutorialVideoUrl"], ["doudianProductId", 64], ["licenseDocId"]] as const),
-    ...pickNonNegs(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "royaltyFen", "creatorQcFeeFen", "enrollmentQuota", "enrollmentMinOrderCount"] as const),
+    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "royaltyFen", "creatorQcFeeFen", "customCraftBonusFen"] as const),
+    ...pickNonNegs(raw, ["enrollmentQuota", "enrollmentMinOrderCount"] as const),
     ...pickBools(raw, ["autoSyncDoudianStock", "requiresEnrollment", "isZeroProfitSku"] as const),
-    customCraftBonusFen: raw.customCraftBonusFen !== undefined ? asNonNegativeFen(reqNI(raw.customCraftBonusFen, "customCraftBonusFen")) : undefined,
   });
 }
 export function parseUpsertProductPayload(raw: Obj) {
   return compact({
     _id: raw._id !== undefined ? asProductId(sR(raw, "_id")) : undefined, skuCode: asSkuCode(sR(raw, "skuCode")),
-    saleType: reqE(raw.saleType ?? "made_to_order", "saleType", ["made_to_order", "ready_stock"] as const), title: sR(raw, "title"), priceFen: reqPI(raw.priceFen, "priceFen"),
-    buyerShipFeeFen: nO(raw, "buyerShipFeeFen"), coverFileIds: saO(raw, "coverFileIds"), detailFileIds: saO(raw, "detailFileIds"), etaText: sO(raw, "etaText"), sortOrder: optIntOrFb(raw.sortOrder), isOnSale: bO(raw, "isOnSale"),
+    saleType: reqE(raw.saleType ?? "made_to_order", "saleType", ["made_to_order", "ready_stock"] as const), title: sR(raw, "title"), priceFen: asPositiveFen(reqPI(raw.priceFen, "priceFen")),
+    buyerShipFeeFen: raw.buyerShipFeeFen !== undefined ? asNonNegativeFen(nO(raw, "buyerShipFeeFen") ?? 0) : undefined, coverFileIds: saO(raw, "coverFileIds"), detailFileIds: saO(raw, "detailFileIds"), etaText: sO(raw, "etaText"), sortOrder: optIntOrFb(raw.sortOrder), isOnSale: bO(raw, "isOnSale"),
   });
 }
 function parseShipMode(raw: unknown): DoudianShipMode | undefined {
@@ -370,16 +373,18 @@ function parseShipMode(raw: unknown): DoudianShipMode | undefined {
 }
 export function parsePublishUnifiedCatalogPayload(raw: Obj) {
   const trafficCommissionBp = typeof raw.trafficCommissionBp === "number" && Number.isFinite(raw.trafficCommissionBp) ? Math.max(0, Math.min(5000, Math.round(raw.trafficCommissionBp))) : optI(raw.trafficCommissionBp, "trafficCommissionBp");
+  const rawProdId = sO(raw, "productId", 80);
   const input = compact({
-    skuCode: sR(raw, "skuCode", 40), title: sR(raw, "title", 120), patternId: sR(raw, "patternId", 80), standardMin: optPI(raw.standardMin, "standardMin"),
+    skuCode: asSkuCode(sR(raw, "skuCode", 40)), title: sR(raw, "title", 120), patternId: asPatternId(sR(raw, "patternId", 80)), standardMin: optPI(raw.standardMin, "standardMin"),
     yarnBom: raw.yarnBom !== undefined ? parseBom(raw.yarnBom, false) : undefined, wasteRateBp: optBI(raw.wasteRateBp, "wasteRateBp", 0, 10000),
-    craftFeeFen: reqPI(raw.craftFeeFen, "craftFeeFen"), yarnPoolAccrualFen: reqNI(raw.yarnPoolAccrualFen, "yarnPoolAccrualFen"), priceFen: reqPI(raw.priceFen, "priceFen"),
+    craftFeeFen: asPositiveFen(reqPI(raw.craftFeeFen, "craftFeeFen")), yarnPoolAccrualFen: asNonNegativeFen(reqNI(raw.yarnPoolAccrualFen, "yarnPoolAccrualFen")), priceFen: asPositiveFen(reqPI(raw.priceFen, "priceFen")),
     saleType: eO(raw, "saleType", ["made_to_order", "ready_stock"] as const), shipMode: parseShipMode(raw.shipMode),
     coverFileIds: saO(raw, "coverFileIds", 20, 300), detailFileIds: saO(raw, "detailFileIds", 30, 300), mainImagePaths: saO(raw, "mainImagePaths", 20, 500), detailImagePaths: saO(raw, "detailImagePaths", 30, 500),
     sortOrder: optIntOrFb(raw.sortOrder), trafficCommissionBp, publishAction: eO(raw, "publishAction", ["save_draft", "pause_before_publish", "submit_publish"] as const) satisfies DoudianPublishAction | undefined,
     riskClass: eO(raw, "riskClass", ["core", "trial"] as const),
-    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["productId", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64]] as const),
-    ...pickNonNegs(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen"] as const),
+    productId: rawProdId ? asProductId(rawProdId) : undefined,
+    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64]] as const),
+    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen"] as const),
     ...pickBools(raw, ["enableCustomEmbroiderySku", "isOnSale", "requiresEnrollment", "autoSyncDoudianStock", "isZeroProfitSku", "isCreatorCollab"] as const),
   });
   return compact({ horizonDays: optBI(raw.horizonDays, "horizonDays", 1, 90), doudianShopId: sO(raw, "doudianShopId", 32), input });
@@ -396,11 +401,13 @@ export function parseUpsertWeaverProfilePayload(raw: Obj) {
     }
     stockBySku = ps;
   }
+  const rawUid = sO(raw, "userId", 80);
   return compact({
+    userId: rawUid ? asUserId(rawUid) : undefined,
     phone: sR(raw, "phone", 32), realName: sR(raw, "realName", 40), weaverNo: sR(raw, "weaverNo", 32), regionCode: eO(raw, "regionCode", REGION_CODES), pool: eO(raw, "pool", ["live", "mp"] as const),
     doudianAddrSyncState: eO(raw, "doudianAddrSyncState", ["pending_sync", "synced", "dirty_addr_changed", "cold_evicted", "retired"] as const) satisfies DoudianAddrSyncState | undefined,
     shippingMode: eO(raw, "shippingMode", ["auto_pickup", "self_dropoff"] as const), acceptingOrders: bO(raw, "acceptingOrders"),
     dailyCapacityMin: optBI(raw.dailyCapacityMin, "dailyCapacityMin", 60, 960), creditScore: optBI(raw.creditScore, "creditScore", 0, 130),
-    tags: saO(raw, "tags", 20), sendAddress, stockBySku, ...pickStrs(raw, [["userId", 80], ["nickname", 60], ["doudianShopId", 32], ["bankName", 64], ["bankCardNo", 32]] as const),
+    tags: saO(raw, "tags", 20), sendAddress, stockBySku, ...pickStrs(raw, [["nickname", 60], ["doudianShopId", 32], ["bankName", 64], ["bankCardNo", 32]] as const),
   });
 }

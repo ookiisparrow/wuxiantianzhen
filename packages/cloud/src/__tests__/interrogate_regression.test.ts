@@ -53,7 +53,7 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
   await h.db.insert(COLLECTIONS.ADDRESSES, mkAddr("addr_w_r07", wId, "weaver_send", { contactPhone: "13600000407" }));
   await accrueSettledPackage(h.db, { packageId: "pkg_seed_r07", weaverId: wId, craftFeeFen: asFen(2800), weaverShipShareFen: asFen(300), yarnPoolAccrualFen: asFen(1500), nowUtcMs: h.now });
   const c1 = await submitWeeklyYarnClaim(h.db, { weaverId: wId, sendAddrId: "addr_w_r07", items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }], shippingFeeFen: asFen(250), nowUtcMs: h.now + 100 });
-  await cancelWeeklyYarnClaim(h.db, { claimId: c1._id, weaverId: wId, nowUtcMs: h.now + 200 });
+  await cancelWeeklyYarnClaim(h.db, { claimId: c1._id, weaverId: asUserId(wId), nowUtcMs: h.now + 200 });
   await assert.rejects(() => submitWeeklyYarnClaim(h.db, { weaverId: wId, sendAddrId: "addr_w_r07", items: [{ yarnCode: "YARN-WHITE-01", qty: 20 }], shippingFeeFen: asFen(250), nowUtcMs: h.now + 300 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INSUFFICIENT_YARN_POOL);
   for (const code of ["BAG_R04_A", "BAG_R04_B"]) await h.db.insert(COLLECTIONS.BAG_STICKERS, mkSticker(code, wId));
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r04_seal", { assignedWeaverId: wId, queueSeq: 1, status: "awaiting_seal", itemsSnapshot: [mkSnap({ materialCostFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN })] }));
@@ -133,7 +133,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   assert.equal(computeWeaverStyleUnits(bounded, { skuCode: "ENROLL-ONLY", standardMin: 60, requiresEnrollment: true }, undefined, { nowUtcMs: T0, horizonDays: 5 }).units, 0);
   await db.insert(COLLECTIONS.STYLES, mkStyle("KOL-STYLE-01", { ownerType: "creator", creatorUserId: "usr_kol", qcOwner: "creator_led", requiresEnrollment: true, craftFeeFen: asFen(3000), materialCostFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN }));
   await db.insert(COLLECTIONS.PRODUCTS, mkProduct("prod_kol_r12", { skuCode: "KOL-STYLE-01", title: "联名款", priceFen: asFen(8800) }));
-  await db.insert<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { _id: styleEnrollmentId("KOL-STYLE-01", w2._id), skuCode: "KOL-STYLE-01", weaverId: w2._id, creatorUserId: "usr_kol", status: "certified", createdAt: T0 });
+  await db.insert<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { _id: styleEnrollmentId("KOL-STYLE-01", w2._id), skuCode: asSkuCode("KOL-STYLE-01"), weaverId: w2._id, creatorUserId: "usr_kol", status: "certified", createdAt: T0 });
   assert.equal((await checkProductSellability(db, { productId: "prod_kol_r12", nowUtcMs: T0 })).sellable, true);
   await commitDouyinImport(db, { orderRows: [mkDyRow("DY_ROT_1", { province: "浙江", maskedName: "周*", maskedPhone: "138****0001" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 100, nowUtcMs: T0 + 100 });
   await dispatchPoolTick(db, { nowUtcMs: T0 + 100 });
@@ -425,7 +425,7 @@ test("Track A Bugs 1-4: 100% net craftFeeFen, skip-mode photo archive & dup inte
   const entryA = (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === claimA._id))[0]!;
   assert.equal(entryA.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE)?.creditFen, 4250);
   assert.equal(entryA.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST)?.creditFen, 850);
-  await cancelWeeklyYarnClaim(db, { claimId: claimA._id, weaverId: "usr_w_b3a", nowUtcMs: T0 + 2000 });
+  await cancelWeeklyYarnClaim(db, { claimId: claimA._id, weaverId: asUserId("usr_w_b3a"), nowUtcMs: T0 + 2000 });
   assert.equal((await reconcileWeaverAccount(db, "usr_w_b3a")).computed.yarnPoolBalanceFen, 5100);
   let netSup = 0, netVar = 0;
   for (const e of await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (x) => x.bizId === claimA._id)) {
@@ -454,7 +454,7 @@ test("Stress-test Round 1 P0/P1 regressions: bindStyleDoudianProduct, toggleStyl
   await putMany(h.db, [[COLLECTIONS.YARN_CATALOG, mkYarn("YARN-W1", { unitCostFen: asFen(400) })], [COLLECTIONS.STYLES, mkStyle("SKU-HARD-01", { patternId: "pat_hard", requiresEnrollment: true })], [COLLECTIONS.USERS, mkWeaver("usr_w_enr", { weaverNo: "ZJ26801", pool: "live", doudianAddrSyncState: "synced", creditScore: 125 })], [COLLECTIONS.ADDRESSES, mkAddr("addr_w_enr", "usr_w_enr", "weaver_send")]]);
   const bound = await h.admin<{ _id: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }>("admin.bindStyleDoudianProduct", { skuCode: "SKU-HARD-01", doudianProductId: "385899990001", autoSyncDoudianStock: true });
   assert.equal(bound.doudianProductId, "385899990001"); assert.equal(bound.autoSyncDoudianStock, true);
-  await h.db.put(COLLECTIONS.STYLE_ENROLLMENTS, { _id: asStyleEnrollmentId("enr_usr_w_enr_SKU-HARD-01"), skuCode: "SKU-HARD-01", weaverId: "usr_w_enr", creatorUserId: "usr_admin", status: "certified", certifiedBy: "usr_admin", certifiedAt: T0, createdAt: T0 });
+  await h.db.put(COLLECTIONS.STYLE_ENROLLMENTS, { _id: asStyleEnrollmentId("enr_usr_w_enr_SKU-HARD-01"), skuCode: asSkuCode("SKU-HARD-01"), weaverId: asUserId("usr_w_enr"), creatorUserId: "usr_admin", status: "certified", certifiedBy: "usr_admin", certifiedAt: T0, createdAt: T0 });
   const enrolled = await h.admin<{ _id: string; status: string }>("admin.toggleStyleEnrollment", { weaverId: "usr_w_enr", skuCode: "SKU-HARD-01", certified: true });
   assert.equal(enrolled._id, "enroll_SKU-HARD-01_usr_w_enr"); assert.equal(enrolled.status, "certified");
   assert.equal((await h.db.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, asStyleEnrollmentId("enr_usr_w_enr_SKU-HARD-01")))?.status, "revoked");

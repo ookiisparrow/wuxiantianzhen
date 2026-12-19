@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asPhotoReviewId,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asPhotoReviewId, asSettlementBatchId, asUserId,
   classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv,
   type AddressDoc, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow, type DouyinRefundCsvRow,
   type DouyinShippingBillInputRow, type EnvStage, type ExternalOrderIndexDoc, type Fen,
@@ -72,12 +72,12 @@ export function parseDouyinShippingBillRows(raw: unknown): DouyinShippingBillInp
   return reqRA(raw, "bills", 5000).map((r) => compact({ trackingNo: str0(r.trackingNo), totalCostFen: typeof r.totalCostFen === "number" ? r.totalCostFen : Number.NaN, billKey: typeof r.billKey === "string" ? r.billKey : undefined }));
 }
 export function parseConfirmBankPayoutPaidArgs(p: Obj) {
-  const batchId = reqS(p.batchId, "batchId", 80), failedWeaverIds = p.failedWeaverIds !== undefined ? optSA(p.failedWeaverIds, "failedWeaverIds", 500, 80) : undefined;
+  const batchId = asSettlementBatchId(reqS(p.batchId, "batchId", 80)), failedWeaverIds = p.failedWeaverIds !== undefined ? optSA(p.failedWeaverIds, "failedWeaverIds", 500, 80)?.map((id) => asUserId(id)) : undefined;
   const failReasons = p.failReasons !== undefined && p.failReasons !== null ? Object.fromEntries(Object.entries(reqO(p.failReasons, "failReasons")).flatMap(([w, v]) => { const c = optS(v, `failReasons.${w}`, 300); return c ? [[w, c] as const] : []; })) : undefined;
   return compact({ batchId, failedWeaverIds, failReasons });
 }
 export function parseGenerateBagStickersArgs(p: Obj, now: number) {
-  const weaverId = reqS(p.weaverId, "weaverId", 80);
+  const weaverId = asUserId(reqS(p.weaverId, "weaverId", 80));
   if (p.codes !== undefined && p.codes !== null) return { weaverId, batchId: reqS(p.batchId, "batchId", 80), codes: reqA(p.codes, "codes", 1000).map((c, i) => reqS(c, `codes[${i}]`, 64)), nowUtcMs: now };
   return { weaverId, qty: optionalBoundedInt(p.qty, "qty", 1, 1000), batchId: optS(p.batchId, "batchId", 80), nowUtcMs: now };
 }
@@ -227,7 +227,7 @@ export async function reportDoudianAnomaliesWorkflow(db: DbAdapter, opts: { rawI
   }
   return { ticketsCreated, ticketsSkippedExisting, logisticsSynced: logRes.pickupScheduledUpdated + logRes.shippedUpdated };
 }
-export async function findWeaverUserIdByNo(db: DbAdapter, weaverNo: string): Promise<string | undefined> { return (await findFirst<UserDoc>(db, C.USERS, { weaverNo }))?._id; }
+export async function findWeaverUserIdByNo(db: DbAdapter, weaverNo: string): Promise<UserId | undefined> { return (await findFirst<UserDoc>(db, C.USERS, { weaverNo }))?._id; }
 export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter, opts: { packageId: string; confirmedExternalOrderIds?: string[]; resolvedRealRefundIds: string[]; reason?: string; now: number; commitRefunds: (ids: string[], r: string) => Promise<TRes> }): Promise<TRes> {
   const pkgId = asPackageId(opts.packageId);
   const pkg = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);

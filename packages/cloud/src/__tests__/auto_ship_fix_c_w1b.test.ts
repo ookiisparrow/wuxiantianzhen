@@ -391,7 +391,7 @@ test("S2-8 [BLOCKS]: reassignManualHoldPackage blocks aftersale-frozen packages 
   ]);
 
   await assert.rejects(
-    () => reassignManualHoldPackage(db, { packageId: "pkg_s2_8_mh_frz", targetWeaverId: w1._id, nowUtcMs: T0 + HOUR_MS }),
+    () => reassignManualHoldPackage(db, { packageId: asPackageId("pkg_s2_8_mh_frz"), targetWeaverId: w1._id, nowUtcMs: T0 + HOUR_MS }),
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
 
@@ -419,7 +419,7 @@ test("S2-8 [BLOCKS]: reassignManualHoldPackage blocks aftersale-frozen packages 
     },
   };
   await assert.rejects(
-    () => reassignManualHoldPackage(raceDb, { packageId: "pkg_s2_8_mh_race", targetWeaverId: w1._id, nowUtcMs: T0 + HOUR_MS }),
+    () => reassignManualHoldPackage(raceDb, { packageId: asPackageId("pkg_s2_8_mh_race"), targetWeaverId: w1._id, nowUtcMs: T0 + HOUR_MS }),
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
 });

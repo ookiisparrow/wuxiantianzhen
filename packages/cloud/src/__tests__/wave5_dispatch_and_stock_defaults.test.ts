@@ -44,7 +44,7 @@ test("Wave 5 [M8-06 D6]: newly published/bound styles default autoSyncDoudianSto
   // 1) Unbound legacy style via upsertStyleWithBom stays undefined (protected)
   await h.db.put(COLLECTIONS.PATTERNS, { _id: asPatternId("pat_leg_w5"), skuCode: "SKU-LEG-W5", version: 1, status: "approved", authorUserId: "usr_admin", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }], updatedAt: T0 });
   await upsertStyleWithBom(h.db, {
-    _id: "SKU-LEG-W5", name: "旧款测试", riskClass: "core", standardMin: 40, patternId: "pat_leg_w5",
+    _id: asSkuCode("SKU-LEG-W5"), name: "旧款测试", riskClass: "core", standardMin: 40, patternId: asPatternId("pat_leg_w5"),
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }], wasteRateBp: 1000, extraAccessoryCostFen: 0,
     yarnPoolAccrualFen: 300, craftFeeFen: 1200, weaverShipShareFen: 300, status: "active",
   });
@@ -52,18 +52,18 @@ test("Wave 5 [M8-06 D6]: newly published/bound styles default autoSyncDoudianSto
   assert.equal(leg?.autoSyncDoudianStock, undefined, "unbound legacy style must NOT silently auto-enable stock increase");
 
   // 2) Binding a doudianProductId on a style with undefined autoSyncDoudianStock defaults to true
-  const bound = await bindStyleDoudianProduct(h.db, { skuCode: "SKU-LEG-W5", doudianProductId: "385899990099" });
+  const bound = await bindStyleDoudianProduct(h.db, { skuCode: asSkuCode("SKU-LEG-W5"), doudianProductId: "385899990099" });
   assert.equal(bound.autoSyncDoudianStock, true, "newly bound Doudian product must default autoSyncDoudianStock=true");
 
   // 3) Explicitly turning it off stays false even on subsequent productId rebind
-  await bindStyleDoudianProduct(h.db, { skuCode: "SKU-LEG-W5", autoSyncDoudianStock: false });
-  const rebound = await bindStyleDoudianProduct(h.db, { skuCode: "SKU-LEG-W5", doudianProductId: "385899990100" });
+  await bindStyleDoudianProduct(h.db, { skuCode: asSkuCode("SKU-LEG-W5"), autoSyncDoudianStock: false });
+  const rebound = await bindStyleDoudianProduct(h.db, { skuCode: asSkuCode("SKU-LEG-W5"), doudianProductId: "385899990100" });
   assert.equal(rebound.autoSyncDoudianStock, false, "explicit autoSyncDoudianStock=false must stay protected");
 
   // 4) publishUnifiedProduct defaults autoSyncDoudianStock=true for new products
   const pub = await publishUnifiedCatalogItem(h.db, {
-    skuCode: "TZ-NEW-W5", title: "原创手工毛线钩织可爱小挂件新款", priceFen: 6800, craftFeeFen: 1500, yarnPoolAccrualFen: 300, standardMin: 45,
-    yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }], patternId: "pat_sasa_01",
+    skuCode: asSkuCode("TZ-NEW-W5"), title: "原创手工毛线钩织可爱小挂件新款", priceFen: 6800, craftFeeFen: 1500, yarnPoolAccrualFen: 300, standardMin: 45,
+    yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }], patternId: asPatternId("pat_sasa_01"),
   }, T0);
   assert.equal(pub.style.autoSyncDoudianStock, true, "newly published unified style must default autoSyncDoudianStock=true");
 });
