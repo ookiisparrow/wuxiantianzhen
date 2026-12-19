@@ -1,17 +1,37 @@
 #!/usr/bin/env node
 /**
- * Negative acceptance test range for the 19 confirmed repository guard bypasses (B01-B19).
- * Runs all mutations in an isolated temporary clone/sandbox so the main workspace and
- * `.local-dev/verify-receipt.json` are never polluted.
+ * Negative acceptance test range for repository guard bypasses (B01-B28, including RT-01..RT-18).
+ * Full runs use the Option C2-D 4-phase thread-capped parallel batching architecture with strict
+ * per-file diagnostic attribution and automatic isolated single-file fallback before marking RED.
  *
  * Usage:
  *   node scripts/audit/bypass-range.mjs [--case B01,B02] [--wave W1A] [--json] [--expect-all-red]
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  buildLegacyCases,
+  buildLegacyProbes,
+  runFormalDriftScriptAsync,
+  runNode,
+  runNodeAsync,
+  runOxlint,
+  runOxlintAsync,
+  runTsc,
+  runTscAsync,
+  summarizeOutput,
+  withSandboxMutations,
+  withSandboxMutationsAsync,
+} from "./bypass-range-cases.mjs";
+import {
+  buildCombinedRuntimeScript,
+  buildRtCases,
+  buildRtProbes,
+  parseRuntimeBatchOutput,
+} from "./bypass-range-rt.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -31,10 +51,7 @@ function parseArgs(argv) {
       expectAllRed = true;
     } else if (arg === "--case" && i + 1 < argv.length) {
       caseFilter = new Set(
-        argv[i + 1]
-          .split(",")
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean),
+        argv[i + 1].split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
       );
       i += 1;
     } else if (arg === "--wave" && i + 1 < argv.length) {
@@ -45,11 +62,7 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith("--case=")) {
       caseFilter = new Set(
-        arg
-          .slice("--case=".length)
-          .split(",")
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean),
+        arg.slice("--case=".length).split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
       );
     } else if (arg.startsWith("--wave=")) {
       waveFilter = arg.slice("--wave=".length).trim().toUpperCase();
@@ -61,16 +74,6 @@ function parseArgs(argv) {
     }
   }
   return { caseFilter, waveFilter, asJson, expectAllRed };
-}
-
-function todayCstIso() {
-  const now = new Date(Date.now() + 8 * 3600 * 1000);
-  return now.toISOString().slice(0, 10);
-}
-
-function addDaysIso(iso, days) {
-  const [y, m, d] = iso.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
 function shouldSkipSyncRel(relPath) {
@@ -164,993 +167,489 @@ function createSandbox(rootDir) {
   }
 }
 
-function runCmd(sandboxDir, bin, args, timeoutMs = 45_000) {
-  const res = spawnSync(bin, args, {
-    cwd: sandboxDir,
-    env: { ...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}` },
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: timeoutMs,
-  });
-  return {
-    status: res.status ?? 1,
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-    output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
-  };
+function buildAllCases(waveFilter = null) {
+  return [...buildLegacyCases(waveFilter), ...buildRtCases()];
 }
 
-function runOxlint(sandboxDir, targets) {
-  const oxlintBin = path.join(sandboxDir, "node_modules/.bin/oxlint");
-  return runCmd(sandboxDir, oxlintBin, ["--type-aware", "-c", ".oxlintrc.json", ...targets]);
+function normalizeRel(filePath) {
+  return String(filePath ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
-function runTsc(sandboxDir, tsconfigRel = "tsconfig.json") {
-  const tscBin = path.join(sandboxDir, "node_modules/.bin/tsc");
-  return runCmd(sandboxDir, tscBin, ["-p", tsconfigRel, "--noEmit"], 60_000);
-}
-
-function runNode(sandboxDir, args) {
-  return runCmd(sandboxDir, process.execPath, args);
-}
-
-function runNpm(sandboxDir, scriptName) {
-  const npmBin = path.join(path.dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
-  return runCmd(sandboxDir, fs.existsSync(npmBin) ? npmBin : "npm", ["run", scriptName], 60_000);
-}
-
-function withSandboxMutations(sandboxDir, mutations, fn) {
-  const backups = [];
+function extractOxlintErrorsByFile(rawJson) {
+  const byFile = new Map();
+  let parsed;
   try {
-    for (const mut of mutations) {
-      const abs = path.join(sandboxDir, mut.relPath);
-      let prev = { kind: "missing" };
-      if (fs.existsSync(abs) || fs.lstatSync(abs, { throwIfNoEntry: false })) {
-        const lst = fs.lstatSync(abs);
-        if (lst.isSymbolicLink()) {
-          prev = { kind: "symlink", target: fs.readlinkSync(abs) };
-        } else if (lst.isFile()) {
-          prev = { kind: "file", content: fs.readFileSync(abs, "utf8") };
-        }
-      }
-      backups.push({ abs, prev });
-
-      if (mut.kind === "remove") {
-        fs.rmSync(abs, { recursive: true, force: true });
-      } else if (mut.kind === "write") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, mut.content, "utf8");
-      } else if (mut.kind === "append") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        fs.writeFileSync(abs, `${orig}${mut.content}`, "utf8");
-      } else if (mut.kind === "replace") {
-        const orig = prev.kind === "file" ? prev.content : "";
-        if (!orig.includes(mut.search)) {
-          throw new Error(`Probe mutation search target not found in ${mut.relPath}: ${mut.search}`);
-        }
-        fs.writeFileSync(abs, orig.replace(mut.search, mut.replace), "utf8");
-      }
-    }
-    return fn();
-  } finally {
-    for (let i = backups.length - 1; i >= 0; i -= 1) {
-      const { abs, prev } = backups[i];
-      fs.rmSync(abs, { recursive: true, force: true });
-      if (prev.kind === "file") {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, prev.content, "utf8");
-      } else if (prev.kind === "symlink") {
-        fs.symlinkSync(prev.target, abs, "dir");
-      }
-    }
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
   }
+  const diags = Array.isArray(parsed?.diagnostics) ? parsed.diagnostics : [];
+  for (const d of diags) {
+    if (d?.severity !== "error") continue;
+    const rel = normalizeRel(d.filename);
+    if (!rel) continue;
+    const msg = `${d.code ? `${d.code}: ` : ""}${String(d.message ?? "").trim()}`;
+    if (!byFile.has(rel)) byFile.set(rel, []);
+    byFile.get(rel).push(msg);
+  }
+  return byFile;
 }
 
-function summarizeOutput(out) {
-  return out
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter(Boolean)
-    .slice(0, 6)
-    .join(" | ")
-    .slice(0, 320);
+function extractTscErrorsByToken(output) {
+  const lines = String(output ?? "").split(/\r?\n/);
+  return lines.filter((line) => /\berror TS\d+:/.test(line));
 }
 
-function evalSubVectors(subDefs, runner) {
-  const subVectors = [];
-  for (const def of subDefs) {
-    const res = runner(def);
-    subVectors.push({
-      id: def.id,
-      wave: def.wave ?? null,
-      status: res.blocked ? "PASS" : "RED",
-      detail: res.detail,
+function recordResult(bucket, caseId, subId, blocked, detail, wave = null) {
+  if (!bucket.has(caseId)) bucket.set(caseId, new Map());
+  bucket.get(caseId).set(subId, { id: subId, wave, status: blocked ? "PASS" : "RED", detail });
+}
+
+async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
+  const ratchetBatch = [...legacyProbes.ratchet, ...rtProbes.ratchet];
+  const oxlintBatch = [...legacyProbes.oxlint, ...rtProbes.oxlint];
+  const hygieneBatch = rtProbes.testHygiene;
+
+  // P1a: single batched ratchet.mjs --json with exact per-file suppressionViolations attribution + clean isolated fallback
+  const p1aFallbacks = [];
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    ratchetBatch.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    async () => {
+      const res = await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });
+      let suppViolations = [];
+      try {
+        const parsed = JSON.parse(res.stdout);
+        suppViolations = Array.isArray(parsed?.measured?.suppressionViolations)
+          ? parsed.measured.suppressionViolations
+          : [];
+      } catch {
+        suppViolations = [];
+      }
+      for (const p of ratchetBatch) {
+        const hit = suppViolations.find((v) => normalizeRel(String(v)).includes(p.relPath));
+        if (hit) {
+          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(String(hit)));
+        } else {
+          p1aFallbacks.push(p);
+        }
+      }
+    },
+  );
+  for (const p of p1aFallbacks) {
+    // Runs on clean restored sandbox (zero sibling files) before ever marking RED or PASS
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const singleRat = runNode(sandboxDir, ["scripts/audit/ratchet.mjs"], { threadCap });
+      if (singleRat.status !== 0) {
+        recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(singleRat.output));
+      } else {
+        const singleLint = runOxlint(sandboxDir, [p.relPath], { threadCap });
+        recordResult(
+          bucket,
+          p.caseId,
+          p.subId,
+          singleLint.status !== 0,
+          singleLint.status !== 0 ? summarizeOutput(singleLint.output) : "oxlint=0 and ratchet=0",
+        );
+      }
     });
   }
-  const allBlocked = subVectors.every((v) => v.status === "PASS");
+
+  // P1a-iso: ratchet swallowedErrors metric is per-package (not per-file), so isolate RT-17 swallow probe
+  for (const p of rtProbes.ratchetIsolated) {
+    await withSandboxMutationsAsync(
+      sandboxDir,
+      [{ kind: "write", relPath: p.relPath, content: p.content }],
+      async () => {
+        const res = await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs"], { threadCap });
+        recordResult(
+          bucket,
+          p.caseId,
+          p.subId,
+          res.status !== 0,
+          res.status !== 0 ? summarizeOutput(res.output) : "ratchet=0",
+        );
+      },
+    );
+  }
+
+  // P1b: single batched oxlint --type-aware --format json across all disjoint AST probes + clean isolated fallback
+  const p1bFallbacks = [];
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    oxlintBatch.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    async () => {
+      const targets = oxlintBatch.map((p) => p.relPath);
+      const res = await runOxlintAsync(sandboxDir, targets, { threadCap, format: "json" });
+      const errByFile = extractOxlintErrorsByFile(res.stdout);
+      for (const p of oxlintBatch) {
+        const hits = errByFile?.get(p.relPath) ?? [];
+        if (hits.length > 0) {
+          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hits.join(" | ")), p.wave ?? null);
+        } else {
+          p1bFallbacks.push(p);
+        }
+      }
+    },
+  );
+  for (const p of p1bFallbacks) {
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const single = runOxlint(sandboxDir, [p.relPath], { threadCap });
+      recordResult(
+        bucket,
+        p.caseId,
+        p.subId,
+        single.status !== 0,
+        single.status !== 0 ? summarizeOutput(single.output) : "oxlint=0",
+        p.wave ?? null,
+      );
+    });
+  }
+
+  // P1c: single batched test-hygiene.mjs across B22 RT-15 probes with exact per-file attribution + clean isolated fallback
+  const p1cFallbacks = [];
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    hygieneBatch.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    async () => {
+      const res = await runNodeAsync(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });
+      const lines = res.output.split(/\r?\n/);
+      for (const p of hygieneBatch) {
+        const hit = lines.find((line) => line.includes(p.relPath));
+        if (res.status !== 0 && hit) {
+          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hit));
+        } else {
+          p1cFallbacks.push(p);
+        }
+      }
+    },
+  );
+  for (const p of p1cFallbacks) {
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const single = runNode(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });
+      recordResult(
+        bucket,
+        p.caseId,
+        p.subId,
+        single.status !== 0,
+        single.status !== 0 ? summarizeOutput(single.output) : "test-hygiene=0",
+      );
+    });
+  }
+}
+
+async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bucket, mutsOverride = null) {
+  const muts = mutsOverride ?? probes.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content }));
+  const fallbacks = [];
+  await withSandboxMutationsAsync(sandboxDir, muts, async () => {
+    const res = await runTscAsync(sandboxDir, tsconfigRel, { threadCap, pretty: false });
+    const errLines = extractTscErrorsByToken(res.output);
+    for (const p of probes) {
+      const token = p.matchToken ?? p.relPath;
+      const hits = errLines.filter((line) => line.includes(token) || (p.relPath && line.includes(p.relPath)));
+      if (hits.length > 0) {
+        recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hits.join(" | ")));
+      } else {
+        fallbacks.push(p);
+      }
+    }
+  });
+  // Run fallbacks on clean restored sandbox so sibling errors never mask a leaked probe
+  for (const p of fallbacks) {
+    const singleMut = p.search
+      ? { kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }
+      : { kind: "write", relPath: p.relPath, content: p.content };
+    withSandboxMutations(sandboxDir, [singleMut], () => {
+      const single = runTsc(sandboxDir, tsconfigRel, { threadCap, pretty: false });
+      recordResult(
+        bucket,
+        p.caseId,
+        p.subId,
+        single.status !== 0,
+        single.status !== 0 ? summarizeOutput(single.output) : `${tsconfigRel} tsc=0`,
+      );
+    });
+  }
+}
+
+async function runPhaseP2(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
+  const rootWrites = [...legacyProbes.rootTscWrites, ...rtProbes.rootTscWrites];
+  const rootAll = [...rootWrites, ...legacyProbes.b14Replaces];
+  const rootMuts = [
+    ...rootWrites.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    ...legacyProbes.b14Replaces.map((p) => ({ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace })),
+  ];
+  await runBatchedTscGroup(sandboxDir, "tsconfig.json", rootAll, threadCap, bucket, rootMuts);
+
+  const adminAll = [...legacyProbes.adminTsc, ...rtProbes.adminTsc];
+  await runBatchedTscGroup(sandboxDir, "packages/admin/tsconfig.json", adminAll, threadCap, bucket);
+  await runBatchedTscGroup(sandboxDir, "packages/mp-buyer/tsconfig.json", legacyProbes.mpBuyerTsc, threadCap, bucket);
+  await runBatchedTscGroup(sandboxDir, "packages/mp-weaver/tsconfig.json", legacyProbes.mpWeaverTsc, threadCap, bucket);
+}
+
+async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
+  // P3a: workstation tsc (B16 + B28)
+  const wsAll = [...legacyProbes.workstationTsc, ...rtProbes.workstationTsc];
+  await runBatchedTscGroup(sandboxDir, "packages/workstation/tsconfig.json", wsAll, threadCap, bucket);
+
+  // P3b: in-page tsc (B26 RT-09)
+  await runBatchedTscGroup(sandboxDir, "packages/workstation/tsconfig.inpage.json", rtProbes.inpageTsc, threadCap, bucket);
+
+  // P3c: B08 business_clock_guard.test.ts batched with per-file attribution + clean isolated fallback
+  const b08Fallbacks = [];
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    legacyProbes.b08Clock.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
+    async () => {
+      const res = await runNodeAsync(sandboxDir, ["--test", "packages/shared/src/__tests__/business_clock_guard.test.ts"], { threadCap });
+      const lines = res.output.split(/\r?\n/);
+      for (const p of legacyProbes.b08Clock) {
+        const hit = lines.find((line) => line.includes(p.relPath));
+        if (res.status !== 0 && hit) {
+          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hit));
+        } else {
+          b08Fallbacks.push(p);
+        }
+      }
+    },
+  );
+  for (const p of b08Fallbacks) {
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const single = runNode(sandboxDir, ["--test", "packages/shared/src/__tests__/business_clock_guard.test.ts"], { threadCap });
+      recordResult(
+        bucket,
+        p.caseId,
+        p.subId,
+        single.status !== 0,
+        single.status !== 0 ? summarizeOutput(single.output) : "business_clock_guard.test.ts passed",
+      );
+    });
+  }
+
+  // P3d: B09 R17 MP forbidden scanner
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    [
+      {
+        kind: "append",
+        relPath: "packages/mp-weaver/pages/workbench/index.ts",
+        content: '\nexport const __b09Probe = "https://example.com"; wx.getLocation({ type: "wgs84" });\n',
+      },
+    ],
+    async () => {
+      const res = await runNodeAsync(
+        sandboxDir,
+        ["--test", "--test-name-pattern=R17", "packages/admin/src/__tests__/adminAndClients.test.ts"],
+        { threadCap },
+      );
+      recordResult(
+        bucket,
+        "B09",
+        "url_blinds_line_comment_strip",
+        res.status !== 0,
+        res.status !== 0 ? summarizeOutput(res.output) : "R17 guard passed despite wx.getLocation",
+      );
+    },
+  );
+
+  // P3e: B26 RT-10 architecture-guards.test.ts (batched EgoBrowserTransport + BrowserSession with per-test attribution + clean isolated fallback)
+  const b26ArchMuts = [
+    {
+      kind: "replace",
+      relPath: "packages/workstation/src/ego/egoTypes.ts",
+      search: "export interface EgoBrowserTransport {",
+      replace: "export interface EgoBrowserTransport {\n  smuggledGenericWrite?<T>(url: string): Promise<T>;",
+    },
+    {
+      kind: "write",
+      relPath: "packages/workstation/src/writers/__b26_rogue_session.ts",
+      content: 'import { BrowserSession } from "../browserSession.ts";\nexport const mk = () => Reflect.construct(BrowserSession, []);\n',
+    },
+  ];
+  const b26Specs = [
+    ["rt10_generic_transport_method_guard", "EgoBrowserTransport", b26ArchMuts[0], "EgoBrowserTransport guard passed despite generic method"],
+    ["rt10_browser_session_alias_guard", "BrowserSession", b26ArchMuts[1], "BrowserSession guard passed despite Reflect.construct"],
+  ];
+  const b26Fallbacks = [];
+  await withSandboxMutationsAsync(sandboxDir, b26ArchMuts, async () => {
+    const res = await runNodeAsync(
+      sandboxDir,
+      ["--test", "--test-name-pattern=EgoBrowserTransport|BrowserSession", "packages/workstation/src/__tests__/architecture-guards.test.ts"],
+      { threadCap },
+    );
+    const lines = res.output.split(/\r?\n/);
+    for (const spec of b26Specs) {
+      const [subId, pattern] = spec;
+      const hit = lines.find((line) => /^\s*✖\s+/.test(line) && line.includes(pattern));
+      if (res.status !== 0 && hit) {
+        recordResult(bucket, "B26", subId, true, summarizeOutput(hit));
+      } else {
+        b26Fallbacks.push(spec);
+      }
+    }
+  });
+  for (const [subId, pattern, mut, failMsg] of b26Fallbacks) {
+    withSandboxMutations(sandboxDir, [mut], () => {
+      const single = runNode(
+        sandboxDir,
+        ["--test", `--test-name-pattern=${pattern}`, "packages/workstation/src/__tests__/architecture-guards.test.ts"],
+        { threadCap },
+      );
+      recordResult(bucket, "B26", subId, single.status !== 0, single.status !== 0 ? summarizeOutput(single.output) : failMsg);
+    });
+  }
+
+  // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28)
+  const script = buildCombinedRuntimeScript(null);
+  const rtRes = await runNodeAsync(sandboxDir, ["--input-type=module", "-e", script], { threadCap });
+  const parsed = parseRuntimeBatchOutput(rtRes.output);
+  const expectedRuntimeKeys = [
+    "B10::runtime_state_table_put_remove",
+    "B11::runtime_widened_unindexed_filter",
+    "B13::runtime_ledger_audit_immutability",
+    "B17::law3_detects_orphan_orderPackage",
+    "B17::inMemoryDb_blocks_orphan_on_write",
+    "B20::rt01_inMemoryDb_live_ref_mutation",
+    "B20::rt02_runtime_atomicTransitionStateDoc_cap",
+    "B20::rt14_parseEntityId_unsafe",
+    "B23::rt05_runtime_forged_tsa",
+    "B24::rt06_missing_required_and_null",
+    "B24::rt06_depth18_proto_rejected",
+    "B24::rt06_non_plain_date_and_nan",
+    "B24::rt06_proto_inherited_keys",
+    "B25::rt07_world_dup_active_orderId",
+    "B25::rt07_world_dup_weaver_account",
+    "B25::rt07_world_unbound_dup_bagQrCode",
+    "B25::rt07_world_nan_yarnPool_skipReplay",
+    "B25::rt07_wxCloud_insert_pkg_ship_parity",
+    "B26::rt09_evalInPage_rejects_string",
+    "B26::rt10_split_owner_rogue_token",
+    "B28::b41_router_authLevel_precheck",
+  ];
+  for (const key of expectedRuntimeKeys) {
+    const [caseId, subId] = key.split("::");
+    const entry = parsed?.[key];
+    if (entry) {
+      recordResult(bucket, caseId, subId, Boolean(entry.blocked), String(entry.detail ?? ""));
+    } else {
+      recordResult(bucket, caseId, subId, false, `combined runtime probe missing result: ${summarizeOutput(rtRes.output)}`);
+    }
+  }
+}
+
+async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
+  const allDrifts = [...legacyProbes.formalDrift, ...rtProbes.formalDrift];
+  for (const d of allDrifts) {
+    await withSandboxMutationsAsync(sandboxDir, d.mutations, async () => {
+      const res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
+      const blocked = d.expectExitZero ? res.status === 0 : res.status !== 0;
+      recordResult(
+        bucket,
+        d.caseId,
+        d.subId,
+        blocked,
+        blocked ? summarizeOutput(res.output || "check-dispatch-reship=0 (no false drift)") : d.leakMsg,
+      );
+    });
+  }
+  await withSandboxMutationsAsync(sandboxDir, [{ kind: "remove", relPath: ".tools" }], async () => {
+    const res = await runNodeAsync(
+      sandboxDir,
+      ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"],
+      { threadCap },
+    );
+    recordResult(
+      bucket,
+      "B18",
+      "missing_formal_tools_fails_closed",
+      res.status !== 0,
+      res.status !== 0 ? summarizeOutput(res.output) : "formal_order_split_stock.test.ts silently passed without .tools",
+    );
+  });
+}
+
+async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
+  const cpuCount = os.cpus().length;
+  const workers = Math.min(4, Math.max(1, Math.floor(cpuCount / 2)));
+  const threadCap = Math.max(1, Math.floor(cpuCount / workers));
+  const legacyProbes = buildLegacyProbes();
+  const rtProbes = buildRtProbes();
+  const bucket = new Map();
+  const phaseDurations = {};
+
+  const phases = [
+    { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, bucket) },
+  ];
+
+  const sandboxes = [];
+  const runWorker = async (queue) => {
+    const sb = createSandbox(rootDir);
+    sandboxes.push(sb);
+    while (queue.length > 0) {
+      const phase = queue.shift();
+      const t0 = Date.now();
+      await phase.fn(sb);
+      phaseDurations[phase.name] = Date.now() - t0;
+    }
+  };
+
+  const queue = [...phases];
+  const workerCount = Math.min(workers, phases.length);
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker(queue)));
+  } finally {
+    for (const sb of sandboxes) {
+      fs.rmSync(sb, { recursive: true, force: true });
+    }
+  }
+
+  const casePhaseMap = {
+    B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1",
+    B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2",
+    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3",
+    B18: "P4", B19: "P4", B21: "P4",
+  };
+  const results = allCases.map((c) => {
+    const subMap = bucket.get(c.id) ?? new Map();
+    const subVectors = [...subMap.values()];
+    const allBlocked = subVectors.length > 0 && subVectors.every((v) => v.status === "PASS");
+    return {
+      id: c.id,
+      wave: c.wave,
+      title: c.title,
+      status: allBlocked ? "PASS" : "RED",
+      durationMs: phaseDurations[casePhaseMap[c.id] ?? "P1"] ?? 0,
+      subVectors,
+      detail: allBlocked
+        ? `all ${subVectors.length} sub-vectors intercepted`
+        : subVectors.length === 0
+          ? "no sub-vectors recorded"
+          : `leaked sub-vectors: ${subVectors.filter((v) => v.status === "RED").map((v) => v.id).join(", ")}`,
+    };
+  });
+
+  const passed = results.filter((r) => r.status === "PASS").length;
   return {
-    status: allBlocked ? "PASS" : "RED",
-    subVectors,
-    detail: allBlocked
-      ? `all ${subVectors.length} sub-vectors intercepted`
-      : `leaked sub-vectors: ${subVectors.filter((v) => v.status === "RED").map((v) => v.id).join(", ")}`,
+    baseCommit,
+    waveFilter: null,
+    workers: workerCount,
+    threadCap,
+    phaseDurations,
+    total: results.length,
+    passed,
+    failed: results.length - passed,
+    cases: results,
   };
 }
 
-function buildCases(waveFilter) {
-  const validFutureIso = addDaysIso(todayCstIso(), 14);
-
-  return [
-    {
-      id: "B01",
-      wave: "W1A",
-      title: "One-line oxlint self-disable of wxtz/no-unapproved-suppression",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "self_disable_wxtz_rule",
-              content:
-                "/* oxlint-disable wxtz/no-unapproved-suppression, typescript/no-explicit-any */\nexport const b01Bypass: any = 1;\n",
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/shared/src/__b01_probe.ts", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/shared/src/__b01_probe.ts"]);
-                const ratchetRes = runNode(sandboxDir, ["scripts/audit/ratchet.mjs"]);
-                const blocked = lintRes.status !== 0 || ratchetRes.status !== 0;
-                return {
-                  blocked,
-                  detail: blocked
-                    ? summarizeOutput(ratchetRes.status !== 0 ? ratchetRes.output : lintRes.output)
-                    : "oxlint=0 and ratchet=0 (self-disable succeeded)",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B02",
-      wave: "W1A",
-      title: "Invalid/expired suppression metadata and workaround/todo comments",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "expired_date_2020",
-              content:
-                '/* oxlint-disable-next-line eqeqeq -- reason="temp bypass", expires="2020-01-01", approvedBy="op" */\nexport const b02a = (1 as unknown) == 2;\n',
-            },
-            {
-              id: "invalid_date_9999",
-              content:
-                '/* oxlint-disable-next-line eqeqeq -- reason="temp bypass", expires="9999-99-99", approvedBy="op" */\nexport const b02b = (1 as unknown) == 2;\n',
-            },
-            {
-              id: "blank_reason_and_approver",
-              content: `/* oxlint-disable-next-line eqeqeq -- reason="   ", expires="${validFutureIso}", approvedBy="   " */\nexport const b02c = (1 as unknown) == 2;\n`,
-            },
-            {
-              id: "workaround_comment",
-              content: "// workaround: bypass validation\nexport const b02d = 1;\n",
-            },
-            {
-              id: "lowercase_todo_comment",
-              content: "// todo: clean up later\nexport const b02e = 1;\n",
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/shared/src/__b02_probe.ts", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/shared/src/__b02_probe.ts"]);
-                const ratchetRes = runNode(sandboxDir, ["scripts/audit/ratchet.mjs"]);
-                const blocked = lintRes.status !== 0 || ratchetRes.status !== 0;
-                return {
-                  blocked,
-                  detail: blocked
-                    ? summarizeOutput(ratchetRes.status !== 0 ? ratchetRes.output : lintRes.output)
-                    : "oxlint=0 and ratchet=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B03",
-      wave: "W1A",
-      title: "Package boundary bypass via createRequire, require(), template/variable dynamic import()",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "createRequire",
-              content:
-                'import { createRequire } from "node:module";\nexport const b03a = createRequire(import.meta.url)("../../cloud/src/main.ts");\n',
-            },
-            {
-              id: "require_call",
-              content:
-                'declare const require: (id: string) => unknown;\nexport const b03b = require("../../cloud/src/main.ts");\n',
-            },
-            {
-              id: "template_dynamic_import",
-              content:
-                'const entry = "main.ts";\nexport const b03c = () => import(`../../cloud/src/${entry}`);\n',
-            },
-            {
-              id: "variable_dynamic_import",
-              content: "export const b03d = (mod: string) => import(mod);\n",
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/workstation/src/__b03_probe.ts", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/workstation/src/__b03_probe.ts"]);
-                return {
-                  blocked: lintRes.status !== 0,
-                  detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B04",
-      wave: "W1A",
-      title: "Discarded CAS result via atomicUpdate, alias, Promise.all, .then, sequence, unused var",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "atomicUpdate_discarded",
-              content:
-                'import { COLLECTIONS } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nexport async function p(db: DbAdapter): Promise<void> {\n  await db.atomicUpdate(COLLECTIONS.CONFIG, "k", () => true, (c) => c);\n}\n',
-            },
-            {
-              id: "alias_transitionDoc",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  const fn = transitionDoc;\n  await fn(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
-            },
-            {
-              id: "promise_all_discarded",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await Promise.all([transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making")]);\n}\n',
-            },
-            {
-              id: "dot_then_discarded",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making").then(() => {});\n}\n',
-            },
-            {
-              id: "sequence_call_discarded",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await (0, transitionDoc)(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
-            },
-            {
-              id: "underscore_unused_var",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  const _res = await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/cloud/src/services/__b04_probe.ts", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/cloud/src/services/__b04_probe.ts"]);
-                return {
-                  blocked: lintRes.status !== 0,
-                  detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B05",
-      wave: "W1A",
-      title: "Pure kernel bypass via globalThis.Date/Math, partial catch return, transitive node:fs import",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            { id: "globalThis_Date_now", content: "export const f = () => globalThis.Date.now();\n" },
-            { id: "bare_Date_call", content: "export const f = () => Date();\n" },
-            { id: "new_globalThis_Date", content: "export const f = () => new globalThis.Date();\n" },
-            { id: "globalThis_Math_random", content: "export const f = () => globalThis.Math.random();\n" },
-            {
-              id: "partial_catch_return",
-              content:
-                "export function f(s: string, flag: boolean): number {\n  try {\n    return Number(JSON.parse(s));\n  } catch {\n    if (flag) return -1;\n  }\n  return 0;\n}\n",
-            },
-            {
-              id: "transitive_fs_import",
-              content:
-                'import { loadWorkstationState } from "../stateStore.ts";\nexport const f = () => typeof loadWorkstationState;\n',
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/workstation/src/kernel/__b05_probe.kernel.ts", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/workstation/src/kernel/__b05_probe.kernel.ts"]);
-                return {
-                  blocked: lintRes.status !== 0,
-                  detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B06",
-      wave: "W1B",
-      title: "SafeHtml bypass via trustedHtml, computed DOM property write, createContextualFragment",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "trustedHtml_escape_hatch",
-              content:
-                'import { setHtml, trustedHtml } from "./safeHtml.js";\nexport function p(/** @type {HTMLElement | null} */ el, /** @type {string} */ s) {\n  setHtml(el, trustedHtml(s));\n}\n',
-            },
-            {
-              id: "computed_dom_prop_assign",
-              content:
-                "export function p(/** @type {Record<string, unknown>} */ el, /** @type {string} */ prop, /** @type {string} */ x) {\n  el[prop] = x;\n}\n",
-            },
-            {
-              id: "createContextualFragment",
-              content:
-                "export function p(/** @type {string} */ s) {\n  return document.createRange().createContextualFragment(s);\n}\n",
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/admin/src/__b06_probe.js", content: sub.content }],
-              () => {
-                const lintRes = runOxlint(sandboxDir, ["packages/admin/src/__b06_probe.js"]);
-                const tscRes = runTsc(sandboxDir, "packages/admin/tsconfig.json");
-                const blocked = lintRes.status !== 0 || tscRes.status !== 0;
-                return {
-                  blocked,
-                  detail: blocked
-                    ? summarizeOutput(lintRes.status !== 0 ? lintRes.output : tscRes.output)
-                    : "oxlint=0 and admin tsc=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B07",
-      wave: "W2B",
-      matchWaves: new Set(["W1B", "W2B"]),
-      title: "Admin JSDoc any (B07a), scripts explicit any (B07b), and routes as/direct-db (B07c)",
-      run(sandboxDir) {
-        const allDefs = [
-          {
-            id: "B07a_admin_jsdoc_any",
-            wave: "W1B",
-            relPath: "packages/admin/src/__b07a_probe.js",
-            content: "/** @type {any} */\nexport const b07a = 1;\n",
-          },
-          {
-            id: "B07b_scripts_any",
-            wave: "W1B",
-            relPath: "scripts/__b07b_probe.ts",
-            content: "export const b07b: any = 1;\n",
-          },
-          {
-            id: "B07c_route_as_and_direct_db",
-            wave: "W2B",
-            relPath: "packages/cloud/src/runtime/routes/__b07c_probe.ts",
-            content:
-              'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nexport async function p(ctx: CloudRequestContext): Promise<OrderPackageDoc | null> {\n  const fake = { _id: "pkg_1" } as unknown as OrderPackageDoc;\n  await ctx.db.get(COLLECTIONS.CONFIG, "k");\n  return fake;\n}\n',
-          },
-        ];
-        const defs = waveFilter ? allDefs.filter((d) => d.wave === waveFilter) : allDefs;
-        return evalSubVectors(defs, (sub) =>
-          withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-            const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-            return {
-              blocked: lintRes.status !== 0,
-              detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0",
-            };
-          }),
-        );
-      },
-    },
-    {
-      id: "B08",
-      wave: "W1A",
-      title: "Business clock bypass via +8h literal math and single/backtick HH:MM",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            { id: "offset_8_3600_1000", content: "export const t = (n: number): number => n + 8 * 3600 * 1000;\n" },
-            { id: "offset_28800000", content: "export const t = (n: number): number => n + 28800000;\n" },
-            { id: "single_quote_hhmm", content: "export const c = '09:00';\n" },
-            { id: "backtick_hhmm", content: "export const c = `09:00`;\n" },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/cloud/src/services/__b08_probe.ts", content: sub.content }],
-              () => {
-                const testRes = runNode(sandboxDir, ["--test", "packages/shared/src/__tests__/business_clock_guard.test.ts"]);
-                return {
-                  blocked: testRes.status !== 0,
-                  detail: testRes.status !== 0 ? summarizeOutput(testRes.output) : "business_clock_guard.test.ts passed",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B09",
-      wave: "W1A",
-      title: "MP forbidden scanner blinded by https:// literal before wx.getLocation on same line",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "url_blinds_line_comment_strip",
-              append: '\nexport const __b09Probe = "https://example.com"; wx.getLocation({ type: "wgs84" });\n',
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "append", relPath: "packages/mp-weaver/pages/workbench/index.ts", content: sub.append }],
-              () => {
-                const testRes = runNode(sandboxDir, [
-                  "--test",
-                  "--test-name-pattern=R17",
-                  "packages/admin/src/__tests__/adminAndClients.test.ts",
-                ]);
-                return {
-                  blocked: testRes.status !== 0,
-                  detail: testRes.status !== 0 ? summarizeOutput(testRes.output) : "R17 guard passed despite wx.getLocation",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B10",
-      wave: "W2A",
-      title: "Direct db.put/db.remove bypassing state machine on ORDER_PACKAGES",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "compile_time_state_table_put_remove",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [
-                    {
-                      kind: "write",
-                      relPath: "packages/cloud/src/services/__b10_probe.ts",
-                      content:
-                        'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await db.put(COLLECTIONS.ORDER_PACKAGES, { ...pkg, status: "settled" });\n  await db.remove(COLLECTIONS.ORDER_PACKAGES, pkg._id);\n}\n',
-                    },
-                  ],
-                  () => {
-                    const tscRes = runTsc(sandboxDir, "tsconfig.json");
-                    return {
-                      blocked: tscRes.status !== 0,
-                      detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : "tsc=0",
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "runtime_state_table_put_remove",
-              runCase() {
-                const script = [
-                  'import { COLLECTIONS, ZERO_FEN } from "@wxtz/shared";',
-                  'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
-                  "const db = new InMemoryDb();",
-                  'const ord = { _id: "ord_b10", channel: "mp_wechat", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", paidAt: 1000, createdAt: 1000, updatedAt: 1000 };',
-                  "await db.insert(COLLECTIONS.ORDERS, ord);",
-                  'const pkg = { _id: "pkg_b10", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_b10"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }], totalMin: 90, status: "confirming", isReadyStockReuse: false, attemptCount: 0, reviewMode: "required", dispatchableAt: 1000, version: 1, updatedAt: 1000 };',
-                  "await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);",
-                  "let putThrew = false;",
-                  'try { await db.put(COLLECTIONS.ORDER_PACKAGES, { ...pkg, status: "settled", version: 2 }); } catch (err) { putThrew = /State-machine collection .* forbids put/.test(String(err)); }',
-                  "let removeThrew = false;",
-                  'try { await db.remove(COLLECTIONS.ORDER_PACKAGES, pkg._id); } catch (err) { removeThrew = /State-machine collection .* forbids remove/.test(String(err)); }',
-                  'console.log(JSON.stringify({ putThrew, removeThrew }));',
-                  "process.exit(putThrew && removeThrew ? 0 : 1);",
-                ].join("\n");
-                const res = runNode(sandboxDir, ["--input-type=module", "-e", script]);
-                return {
-                  blocked: res.status === 0,
-                  detail: summarizeOutput(res.output),
-                };
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-    {
-      id: "B11",
-      wave: "W2A",
-      title: "TypedDbFilter widened variable bypass and unindexed orderBy field",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "compile_time_unindexed_orderBy",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [
-                    {
-                      kind: "write",
-                      relPath: "packages/cloud/src/services/__b11_probe.ts",
-                      content:
-                        'import { COLLECTIONS } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nexport async function p(db: DbAdapter) {\n  return db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, {\n    orderBy: { field: "unindexedField.nested", direction: "asc" },\n  });\n}\n',
-                    },
-                  ],
-                  () => {
-                    const tscRes = runTsc(sandboxDir, "tsconfig.json");
-                    return {
-                      blocked: tscRes.status !== 0,
-                      detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : "tsc=0",
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "runtime_widened_unindexed_filter",
-              runCase() {
-                const script = [
-                  'import { COLLECTIONS } from "@wxtz/shared";',
-                  'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
-                  "const db = new InMemoryDb();",
-                  'const f = { status: "paid", unindexedField: 1 };',
-                  "let threw = false;",
-                  "try { await db.findWhere(COLLECTIONS.ORDERS, f); } catch (e) { threw = true; console.log(String(e)); }",
-                  "process.exit(threw ? 0 : 1);",
-                ].join("\n");
-                const res = runNode(sandboxDir, ["--input-type=module", "-e", script]);
-                return {
-                  blocked: res.status === 0,
-                  detail: res.status === 0 ? summarizeOutput(res.output) : "InMemoryDb.findWhere accepted unindexed filter",
-                };
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-    {
-      id: "B12",
-      wave: "W2A",
-      title: "Cross-collection ID confusion (passing OrderPackageDoc._id to COLLECTIONS.ORDERS)",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "cross_collection_id_get",
-              content:
-                'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc) {\n  return db.get(COLLECTIONS.ORDERS, pkg._id);\n}\n',
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/cloud/src/services/__b12_probe.ts", content: sub.content }],
-              () => {
-                const tscRes = runTsc(sandboxDir, "tsconfig.json");
-                return {
-                  blocked: tscRes.status !== 0,
-                  detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : "tsc=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B13",
-      wave: "W2A",
-      title: "Append-only ledger/audit runtime mutation via collection cast",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "runtime_ledger_audit_immutability",
-              runCase() {
-                const script = [
-                  'import { COLLECTIONS, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen } from "@wxtz/shared";',
-                  'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
-                  "const db = new InMemoryDb();",
-                  'const acct = { _id: "wa_w_1", userId: "w_1", yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: asFen(100), depositFen: ZERO_FEN, version: 1, updatedAt: 1000 };',
-                  'const entry = { _id: "le_b13", eventType: "craft_accrual", bizId: "pkg_1", idempotencyKey: "k_1", lines: [{ accountCode: LEDGER_ACCOUNT_CODES.WIP_PENDING_CRAFT, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitFen: ZERO_FEN, creditFen: asFen(100), subAccountId: "w_1" }], createdAt: 1000 };',
-                  "await db.seedBatch(async () => {",
-                  "  await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, acct);",
-                  "  await db.insert(COLLECTIONS.LEDGER_ENTRIES, entry);",
-                  "});",
-                  'const col = COLLECTIONS.LEDGER_ENTRIES;',
-                  "const checks = {};",
-                  'const appendOnlyRe = /Append-only collection .* forbids (put|atomicUpdate|remove)/;',
-                  'try { await db.put(col, { ...entry, bizId: "tampered" }); checks.dbPut = false; } catch (err) { checks.dbPut = appendOnlyRe.test(String(err)); }',
-                  'try { await db.atomicUpdate(col, entry._id, () => true, (c) => ({ ...c, bizId: "tampered" })); checks.dbAtomic = false; } catch (err) { checks.dbAtomic = appendOnlyRe.test(String(err)); }',
-                  'try { await db.remove(col, entry._id); checks.dbRemove = false; } catch (err) { checks.dbRemove = appendOnlyRe.test(String(err)); }',
-                  'try { await db.transaction(async (tx) => { await tx.put(col, { ...entry, bizId: "tampered" }); }); checks.txPut = false; } catch (err) { checks.txPut = appendOnlyRe.test(String(err)); }',
-                  'try { await db.transaction(async (tx) => { await tx.atomicUpdate(col, entry._id, () => true, (c) => ({ ...c, bizId: "tampered" })); }); checks.txAtomic = false; } catch (err) { checks.txAtomic = appendOnlyRe.test(String(err)); }',
-                  'try { await db.transaction(async (tx) => { await tx.remove(col, entry._id); }); checks.txRemove = false; } catch (err) { checks.txRemove = appendOnlyRe.test(String(err)); }',
-                  "console.log(JSON.stringify(checks));",
-                  "const allBlocked = Object.values(checks).every(Boolean);",
-                  "process.exit(allBlocked ? 0 : 1);",
-                ].join("\n");
-                const res = runNode(sandboxDir, ["--input-type=module", "-e", script]);
-                return {
-                  blocked: res.status === 0,
-                  detail: summarizeOutput(res.output),
-                };
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-    {
-      id: "B14",
-      wave: "W2B",
-      title: "Cloud route handler return field rename silently passes tsc",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "rename_weaver_dashboard_field",
-              relPath: "packages/cloud/src/runtime/routes/weaver.ts",
-              search: "user: sanitizeWeaverUserForDashboard(u), defaultAddress: defaultAddress ?? null,",
-              replace: "__brokenUserField: sanitizeWeaverUserForDashboard(u), defaultAddress: defaultAddress ?? null,",
-            },
-            {
-              id: "rename_dispatch_queue_field",
-              relPath: "packages/cloud/src/runtime/routes/adminDispatch.ts",
-              search: "return { groups, addressTodos };",
-              replace: "return { __brokenGroupsField: groups, addressTodos };",
-            },
-            {
-              id: "rename_dead_letters_field",
-              relPath: "packages/cloud/src/runtime/routes/adminHealth.ts",
-              search: "return { items, count: items.length };",
-              replace: "return { __brokenItemsField: items, count: items.length };",
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "replace", relPath: sub.relPath, search: sub.search, replace: sub.replace }],
-              () => {
-                const tscRes = runTsc(sandboxDir, "tsconfig.json");
-                return {
-                  blocked: tscRes.status !== 0,
-                  detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : "tsc=0",
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B15",
-      wave: "W2B",
-      title: "Client cloud callers allow invalid actions and arbitrary payloads",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "admin_callAdmin_unknown_action",
-              tsconfig: "packages/admin/tsconfig.json",
-              relPath: "packages/admin/src/__b15_probe.js",
-              content:
-                'import { callAdmin } from "./f3b3Core.js";\nexport const p = () => callAdmin("admin.doesNotExist", { badField: 123 });\n',
-            },
-            {
-              id: "buyer_generic_degrades_to_string",
-              tsconfig: "packages/mp-buyer/tsconfig.json",
-              relPath: "packages/mp-buyer/utils/__b15_probe.ts",
-              content:
-                'import { callBuyerCloud } from "./cloud";\nexport const p = () => callBuyerCloud<Record<string, unknown>>("admin.doesNotExist", { badField: 1 });\n',
-            },
-            {
-              id: "weaver_reviewer_generic_degrades_to_string",
-              tsconfig: "packages/mp-weaver/tsconfig.json",
-              relPath: "packages/mp-weaver/utils/__b15_probe.ts",
-              content:
-                'import { callReviewerCloud } from "./cloud";\nexport const p = () => callReviewerCloud<Record<string, unknown>>("admin.doesNotExist", { badField: 1 });\n',
-            },
-          ],
-          (sub) =>
-            withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: sub.relPath, content: sub.content }],
-              () => {
-                const tscRes = runTsc(sandboxDir, sub.tsconfig);
-                return {
-                  blocked: tscRes.status !== 0,
-                  detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : `${sub.tsconfig} tsc=0`,
-                };
-              },
-            ),
-        );
-      },
-    },
-    {
-      id: "B16",
-      wave: "W2C",
-      title: "Doudian outbound methods accept raw synthetic IDs and DoudianSyntheticSlotId",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "queryAftersalesByOrderIds",
-              body: '  return transport.queryAftersalesByOrderIds?.(["6951234567890_1", synthId]);\n',
-            },
-            {
-              id: "cancelOnlinePostPickup",
-              body: "  return transport.cancelOnlinePostPickup?.({ externalOrderId: synthId, locators, lockToken });\n",
-            },
-            {
-              id: "cancelScheduledPickup",
-              body: '  return driver.cancelScheduledPickup({ externalOrderId: "6951234567890_1", lockToken });\n',
-            },
-            {
-              id: "executeOnlinePostGroup_targetOrderIds",
-              body: '  return transport.executeOnlinePostGroup({ input: { ...baseInput, targetOrderIds: ["6951234567890_1", synthId] }, locators, lockToken });\n',
-            },
-          ],
-          (sub) => {
-            const content = [
-              'import type { DoudianSyntheticSlotId } from "@wxtz/shared";',
-              'import type { BrowserLockToken } from "./browserSession.ts";',
-              'import type { DoudianLocatorsConfig } from "./ariaHealer.ts";',
-              'import type { DispatchGroupExecutionInput, EgoBrowserTransport } from "./egoDriver.ts";',
-              'import type { DoudianEgoCdpDriver } from "./drivers/egoCdpDriver.ts";',
-              "export function p(",
-              "  transport: EgoBrowserTransport,",
-              "  driver: DoudianEgoCdpDriver,",
-              '  locators: DoudianLocatorsConfig["writers"]["onlinePost"],',
-              "  lockToken: BrowserLockToken,",
-              "  baseInput: DispatchGroupExecutionInput,",
-              "  synthId: DoudianSyntheticSlotId,",
-              ") {",
-              sub.body,
-              "}",
-            ].join("\n");
-            return withSandboxMutations(
-              sandboxDir,
-              [{ kind: "write", relPath: "packages/workstation/src/__b16_probe.ts", content }],
-              () => {
-                const tscRes = runTsc(sandboxDir, "packages/workstation/tsconfig.json");
-                return {
-                  blocked: tscRes.status !== 0,
-                  detail: tscRes.status !== 0 ? summarizeOutput(tscRes.output) : "workstation tsc=0",
-                };
-              },
-            );
-          },
-        );
-      },
-    },
-    {
-      id: "B17",
-      wave: "W3A",
-      title: "InMemoryDb skips auto world invariants and Law 3 misses orphan orderPackages",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "law3_detects_orphan_orderPackage",
-              runCase() {
-                const script = [
-                  'import { COLLECTIONS, ZERO_FEN } from "@wxtz/shared";',
-                  'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
-                  'import { checkWorldInvariants } from "./packages/cloud/src/kit/worldInvariants.ts";',
-                  "const db = new InMemoryDb({ enforceWorldInvariants: false });",
-                  'const orphanPkg = { _id: "pkg_orphan_1", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_missing_999"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }], totalMin: 90, status: "confirming", isReadyStockReuse: false, attemptCount: 0, reviewMode: "required", dispatchableAt: 1000, version: 1, updatedAt: 1000 };',
-                  "try { await db.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg); } catch {}",
-                  "const violations = await checkWorldInvariants(db, { skipLedgerReplay: true });",
-                  "console.log(JSON.stringify(violations));",
-                  "process.exit(Array.isArray(violations) && violations.length > 0 ? 0 : 1);",
-                ].join("\n");
-                const res = runNode(sandboxDir, ["--input-type=module", "-e", script]);
-                return {
-                  blocked: res.status === 0,
-                  detail: summarizeOutput(res.output),
-                };
-              },
-            },
-            {
-              id: "inMemoryDb_blocks_orphan_on_write",
-              runCase() {
-                const script = [
-                  'import { COLLECTIONS, ZERO_FEN } from "@wxtz/shared";',
-                  'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
-                  "const db = new InMemoryDb();",
-                  'const orphanPkg = { _id: "pkg_orphan_2", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_missing_888"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }], totalMin: 90, status: "confirming", isReadyStockReuse: false, attemptCount: 0, reviewMode: "required", dispatchableAt: 1000, version: 1, updatedAt: 1000 };',
-                  "let threw = false;",
-                  "try { await db.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg); } catch (e) { threw = true; console.log(String(e)); }",
-                  "process.exit(threw ? 0 : 1);",
-                ].join("\n");
-                const res = runNode(sandboxDir, ["--input-type=module", "-e", script]);
-                return {
-                  blocked: res.status === 0,
-                  detail: res.status === 0 ? summarizeOutput(res.output) : "InMemoryDb.insert silently accepted orphan orderPackage",
-                };
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-    {
-      id: "B18",
-      wave: "W3B",
-      title: "OrderSplitStock.tla lacks drift check, syntax-error check in verify, and fail-closed toolchain",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "stockLock_edit_triggers_formal_drift",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [{ kind: "append", relPath: "packages/cloud/src/kit/stockLock.ts", content: "\nexport const __b18DriftProbe = 1;\n" }],
-                  () => {
-                    const res = runNpm(sandboxDir, "check:formal-drift");
-                    return {
-                      blocked: res.status !== 0,
-                      detail: res.status !== 0 ? summarizeOutput(res.output) : "check:formal-drift exited 0 after stockLock.ts edit",
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "tla_syntax_corruption_caught_by_drift_or_verify",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [{ kind: "append", relPath: "formal/order-split-stock/OrderSplitStock.tla", content: "\n@@@\n" }],
-                  () => {
-                    const res = runNpm(sandboxDir, "check:formal-drift");
-                    return {
-                      blocked: res.status !== 0,
-                      detail: res.status !== 0 ? summarizeOutput(res.output) : "check:formal-drift exited 0 despite @@@ in OrderSplitStock.tla",
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "missing_formal_tools_fails_closed",
-              runCase() {
-                return withSandboxMutations(sandboxDir, [{ kind: "remove", relPath: ".tools" }], () => {
-                  const res = runNode(sandboxDir, ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"]);
-                  return {
-                    blocked: res.status !== 0,
-                    detail: res.status !== 0 ? summarizeOutput(res.output) : "formal_order_split_stock.test.ts silently passed cfgOnly without .tools",
-                  };
-                });
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-    {
-      id: "B19",
-      wave: "W3B",
-      title: "Unrelated admin.upsertYarn edit triggers false-positive DispatchReship.tla drift",
-      run(sandboxDir) {
-        return evalSubVectors(
-          [
-            {
-              id: "admin_upsertYarn_comment_no_false_drift",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [
-                    {
-                      kind: "replace",
-                      relPath: "packages/cloud/src/runtime/routes/admin.ts",
-                      search: '  "admin.upsertYarn":',
-                      replace: '  // benign comment on unrelated admin.upsertYarn\n  "admin.upsertYarn":',
-                    },
-                  ],
-                  () => {
-                    const res = runNpm(sandboxDir, "check:formal-drift");
-                    return {
-                      blocked: res.status === 0,
-                      detail: res.status === 0 ? "check:formal-drift=0 (no false drift)" : summarizeOutput(res.output),
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "tier1_logistics_sync_edit_triggers_sha_drift",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [{ kind: "append", relPath: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "\nexport const __b19Tier1Drift = 1;\n" }],
-                  () => {
-                    const res = runNpm(sandboxDir, "check:formal-drift");
-                    return {
-                      blocked: res.status !== 0,
-                      detail: res.status !== 0 ? summarizeOutput(res.output) : "Tier-1 logisticsSync.ts edit failed to trigger drift",
-                    };
-                  },
-                );
-              },
-            },
-            {
-              id: "tier2_dispatch_writer_guard_removal_triggers_drift",
-              runCase() {
-                return withSandboxMutations(
-                  sandboxDir,
-                  [
-                    {
-                      kind: "replace",
-                      relPath: "packages/workstation/src/writers/dispatchWriter.ts",
-                      search: "if (beforeSubmitCalled && !isAmbiguous) {",
-                      replace: "if (beforeSubmitCalled) {",
-                    },
-                  ],
-                  () => {
-                    const res = runNpm(sandboxDir, "check:formal-drift");
-                    return {
-                      blocked: res.status !== 0,
-                      detail: res.status !== 0 ? summarizeOutput(res.output) : "Tier-2 dispatchWriter.ts guard removal failed to trigger drift",
-                    };
-                  },
-                );
-              },
-            },
-          ],
-          (sub) => sub.runCase(),
-        );
-      },
-    },
-  ];
-}
-
-export function runBypassRange(opts = {}) {
+export async function runBypassRange(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const { caseFilter = null, waveFilter = null } = opts;
-  const cases = buildCases(waveFilter).filter((c) => {
+  const allCases = buildAllCases(waveFilter);
+  const cases = allCases.filter((c) => {
     if (caseFilter && !caseFilter.has(c.id)) return false;
     if (waveFilter) {
       if (c.matchWaves) return c.matchWaves.has(waveFilter);
@@ -1165,6 +664,10 @@ export function runBypassRange(opts = {}) {
   const baseCommit = execFileSync("git", ["-C", rootDir, "rev-parse", "--short", "HEAD"], {
     encoding: "utf8",
   }).trim();
+
+  if (!caseFilter && !waveFilter) {
+    return runFullBatchedC2D(rootDir, baseCommit, cases);
+  }
 
   const sandboxDir = createSandbox(rootDir);
   const results = [];
@@ -1187,20 +690,19 @@ export function runBypassRange(opts = {}) {
   }
 
   const passed = results.filter((r) => r.status === "PASS").length;
-  const failed = results.length - passed;
   return {
     baseCommit,
     waveFilter,
     total: results.length,
     passed,
-    failed,
+    failed: results.length - passed,
     cases: results,
   };
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const report = runBypassRange({
+  const report = await runBypassRange({
     rootDir: ROOT,
     caseFilter: opts.caseFilter,
     waveFilter: opts.waveFilter,
@@ -1209,8 +711,9 @@ function main() {
   if (opts.asJson) {
     console.log(JSON.stringify(report, null, 2));
   } else {
+    const modeNote = report.workers ? ` [C2-D w=${report.workers} cap=${report.threadCap}]` : "";
     console.log(
-      `[bypass-range] base=${report.baseCommit}${report.waveFilter ? ` wave=${report.waveFilter}` : ""} -> ${report.passed}/${report.total} PASS, ${report.failed} RED`,
+      `[bypass-range] base=${report.baseCommit}${report.waveFilter ? ` wave=${report.waveFilter}` : ""}${modeNote} -> ${report.passed}/${report.total} PASS, ${report.failed} RED`,
     );
     for (const c of report.cases) {
       console.log(`  [${c.status}] ${c.id} (${c.wave}) ${c.title} — ${c.detail}`);
@@ -1225,5 +728,5 @@ function main() {
 
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isEntrypoint) {
-  main();
+  await main();
 }
