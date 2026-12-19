@@ -7,10 +7,10 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, atomicTransitionStateDoc, bagStickerId,
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, atomicSpecValidatedTransition, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
-import { COLLECTIONS, ZERO_FEN, asFen, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, ZERO_FEN, asBagStickerId, asFen, asOrderId, asPackageId, asPaymentId, asProductId, asRecruitFunnelId, asSkuCode, asUserId, asYarnCode, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc } from "@wxtz/shared";
 
 const { STATE, callAdmin, resetSensitiveAdminState } = await import(new URL("../f3b3Core.js", import.meta.url).href);
 const { lexJsTs } = (await import(new URL("../../../../scripts/audit/js-lexer.mjs", import.meta.url).href)) as {
@@ -55,15 +55,19 @@ async function loginUser(
   db: InMemoryDb, ports: ReturnType<typeof createMockExternalPorts>,
   app: "mp-weaver" | "mp-buyer", openid: string, phone: string, nowUtcMs: number, patch?: Record<string, any>,
 ) {
-  const uid = ((await dispatchCloudAction({ db, ports, app, openid, adminJwtSecret: SECRET, nowUtcMs }, "auth.login", { phone })) as any).data.user._id as string;
+  const uid = asUserId(((await dispatchCloudAction({ db, ports, app, openid, adminJwtSecret: SECRET, nowUtcMs }, "auth.login", { phone })) as any).data.user._id as string);
   if (patch) await db.atomicUpdate(COLLECTIONS.USERS, uid, () => true, (u: any) => ({ ...u, ...patch }));
   return uid;
 }
-const mkPkg = (id: string, now: number, extra: Record<string, any>) => ({
-  _id: id, channel: "douyin_online", status: "awaiting_seal", reviewMode: "required", isReadyStockReuse: false,
-  orderIds: [], externalOrderIds: [], itemsSnapshot: [], dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now, ...extra,
+const mkPkg = (id: string, now: number, extra: Partial<OrderPackageDoc> = {}): OrderPackageDoc => ({
+  _id: asPackageId(id), channel: "douyin_online", poolTarget: extra.channel === "mp_wechat" ? "mp" : "live", status: "awaiting_seal", reviewMode: "required", isReadyStockReuse: false,
+  orderIds: [], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [], totalMin: 90,
+  attemptCount: 1, dispatchableAt: now, dueAt: now + 72 * 3600_000, version: 1, updatedAt: now, ...extra,
 });
-const mkItem = (skuCode: string, skuName: string, fen = 2800) => [{ skuCode, skuName, qty: 1, craftFeeFen: asFen(fen), yarnBomSnapshot: [] }];
+const mkItem = (skuCode: string, skuName: string, fen = 2800): PackageItemSnapshot[] => [{
+  skuCode, skuName, qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN,
+  craftFeeFen: asFen(fen), yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order",
+}];
 
 function ensureMpTsHooks() {
   if (mpHooksRegistered) return;
@@ -171,7 +175,7 @@ test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-C
       [true, 0, 8_000_000, []],
     );
     await db.insert(COLLECTIONS.USERS, {
-      _id: "usr_w_api_set", roles: ["weaver"], funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26188", realName: "林巧手",
+      _id: asUserId("usr_w_api_set"), phone: "13600000188", roles: ["weaver"], tags: [], funnelStage: "approved", acceptingOrders: true, acceptsTrial: true, restDays: [], stockQuota: {}, weaverNo: "ZJ26188", realName: "林巧手",
       regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
     });
     const snap0 = await callAdmin("admin.getSettingsSnapshot");
@@ -333,17 +337,17 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
 test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, integer skein pre-save & partial claim)", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 10, 24, 5, 0, 0);
   await db.insert(COLLECTIONS.YARN_CATALOG, {
-    _id: "YARN-WHITE-01", name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true,
+    _id: asYarnCode("YARN-WHITE-01"), name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true,
     isMaterialPack: false, unitWeightG: 50, unitCostFen: asFen(400), supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "active",
   });
   await db.insert(COLLECTIONS.STYLES, {
-    _id: "TZ-SASA-01", name: "天真宝宝·sasa", riskClass: "core", standardMin: 90, patternId: "pat_1",
+    _id: asSkuCode("TZ-SASA-01"), name: "天真宝宝·sasa", riskClass: "core", standardMin: 90, patternId: "pat_1",
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], wasteRateBp: 1000, extraAccessoryCostFen: ZERO_FEN, materialCostFen: asFen(176),
     yarnPoolAccrualFen: asFen(300), craftFeeFen: asFen(2800), weaverShipShareFen: asFen(300), ownerType: "platform", qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN, trafficCommissionBp: 0, requiresEnrollment: false, status: "active",
   });
   await db.insert(COLLECTIONS.PRODUCTS, {
-    _id: "prod_ready_1", skuCode: "TZ-SASA-01", saleType: "ready_stock", title: "现货·天真宝宝", coverFileIds: ["c1"],
+    _id: asProductId("prod_ready_1"), skuCode: "TZ-SASA-01", saleType: "ready_stock", title: "现货·天真宝宝", coverFileIds: ["c1"],
     detailFileIds: ["d1"], priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "48h发", sortOrder: 1, isOnSale: true, updatedAt: now,
   });
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_r18", "13618181818", now, { weaverNo: "WV-R18", pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300 });
@@ -370,7 +374,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   assert.ok(ord.data.productId === "prod_ready_1" && ord.data.currentOrderId.startsWith("ord_") && ord.data.orderStatus === "paid_waiting_dispatch");
   const candId = await loginUser(db, ports, "mp-weaver", "oid_w_cand_r18", "13619191919", now);
   await db.insert(COLLECTIONS.RECRUIT_FUNNEL, {
-    _id: `funnel_${candId}`, userId: candId, stage: "pending_contract", regionCheckPassed: true, ageConfirmed: true,
+    _id: asRecruitFunnelId(`funnel_${candId}`), userId: candId, stage: "pending_contract", regionCheckPassed: true, ageConfirmed: true,
     quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, sampleInspectResult: "pass", depositStatus: "abolished", version: 3, updatedAt: now,
   });
   rt.openid = "oid_w_cand_r18";
@@ -615,13 +619,13 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_eta", "13800001122", now, {
     funnelStage: "approved", weaverNo: "ZJ26999", acceptingOrders: true, activeOrderLimit: 3, shippingMode: "auto_pickup", creditLevel: "normal",
   });
-  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("BAG-ETA-001"), code: "BAG-ETA-001", weaverId: wId, status: "unused", version: 1, createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("BAG-ETA-001"), code: "BAG-ETA-001", weaverId: wId, batchId: "batch_eta", status: "unused", version: 1 });
   const item = mkItem("SKU-ETA", "小橘猫挂件", 2500);
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_eta_1", channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_refund_early", channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderIds: ["ord_eta_1"], assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_eta_1"), channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_refund_early"), channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderIds: [asOrderId("ord_eta_1")], assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_refund_early", now, {
-    orderIds: ["ord_refund_early"], status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, createdAt: now - 600_000,
+    orderIds: [asOrderId("ord_refund_early")], status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, acceptedAt: now - 600_000, updatedAt: now - 600_000,
   }));
   const rt = createMockMpRuntime({ db, ports, now, openid: "oid_w_eta", wx: { makePhoneCall: (o?: { phoneNumber?: string }) => { if (o?.phoneNumber) dialed.push(o.phoneNumber); } } });
   const sub = await rt.loadW("submit");
@@ -629,7 +633,7 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   assert.ok(sub.data.douyinSealEtaText.length > 0 && sub.data.step === "seal");
   sub.setData({ bagStickerCode: "BAG-ETA-001", sealedPhotoFileId: "cloud://seal-eta-1.jpg" }); await sub.onNextToShip();
   assert.ok(sub.data.inlineError === "" && sub.data.step === "douyin_wait" && /明天上午/.test(sub.data.expectedPickupText));
-  const shipUpd = await atomicTransitionStateDoc(
+  const shipUpd = await atomicSpecValidatedTransition(
     db,
     COLLECTIONS.SHIPMENTS,
     shipmentId("pkg_eta_1"),
@@ -653,19 +657,19 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   const wk = await rt.loadW("work"); await wk.loadWork({ useCache: false });
   assert.deepEqual([wk.data.showEarlyRefundSheet, wk.data.earlyRefundPkg?._id], [true, "pkg_refund_early"]);
   await wk.onResolveEarlyRefund(wxEvt({ choice: "release_new" }));
-  assert.deepEqual([wk.data.showEarlyRefundSheet, (await db.get<any>(COLLECTIONS.ORDER_PACKAGES, "pkg_refund_early"))?.status], [false, "cancelled_full"]);
+  assert.deepEqual([wk.data.showEarlyRefundSheet, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_refund_early")))?.status], [false, "cancelled_full"]);
   wk.onUnload();
 });
 
 test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, separate voiceFileId & buyer post-ship guard", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 11, 8, 6, 0, 0);
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_sd", "13688881111", now, { funnelStage: "approved", acceptingOrders: true, shippingMode: "self_dropoff", weaverNo: "ZJ26881" });
-  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: "stk_BAG-SD-001", code: "BAG-SD-001", weaverId: wId, status: "unused", version: 1, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_sd_1", channel: "mp_wechat", skuCode: "SKU-A", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_sd_2", channel: "mp_wechat", skuCode: "SKU-B", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_clean", now, { channel: "mp_wechat", orderIds: ["ord_sd_1"], assignedWeaverId: wId, itemsSnapshot: mkItem("SKU-A", "小丸子") }));
+  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: asBagStickerId("stk_BAG-SD-001"), code: "BAG-SD-001", weaverId: wId, batchId: "batch_sd", status: "unused", version: 1 });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_sd_1"), channel: "mp_wechat", skuCode: "SKU-A", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_sd_2"), channel: "mp_wechat", skuCode: "SKU-B", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_clean", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_sd_1")], assignedWeaverId: wId, itemsSnapshot: mkItem("SKU-A", "小丸子") }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_frozen", now, {
-    channel: "mp_wechat", orderIds: ["ord_sd_2"], assignedWeaverId: wId, aftersaleState: "pending_review", itemsSnapshot: mkItem("SKU-B", "小棉花"),
+    channel: "mp_wechat", orderIds: [asOrderId("ord_sd_2")], assignedWeaverId: wId, aftersaleState: "pending_review", itemsSnapshot: mkItem("SKU-B", "小棉花"),
   }));
   const rtW = createMockMpRuntime({ db, ports, now, openid: "oid_w_sd" });
   const runSub = async (packageId: string, sealedPhotoFileId: string) => {
@@ -683,10 +687,10 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   tp.onUnload();
   const rev = await rtW.loadW("reviewer"); assert.ok(rev); rev.onUnload();
   const bId = await loginUser(db, ports, "mp-buyer", "oid_b_w2", "13966667777", now);
-  const baseOrd = { channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-A", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: 0, createdAt: now, updatedAt: now };
-  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: "ord_b_shipped", status: "paid", paidAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: "ord_b_closed", status: "closed" });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: ["ord_b_shipped"], status: "shipped", totalMin: 60 }));
+  const baseOrd = { channel: "mp_wechat" as const, buyerUserId: bId, productId: asProductId("prod_1"), skuCode: "SKU-A", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: ZERO_FEN, createdAt: now, updatedAt: now };
+  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_shipped"), status: "paid", paidAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_closed"), status: "closed" });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: [asOrderId("ord_b_shipped")], status: "shipped", totalMin: 60 }));
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w2" }).loadB("order"); await bOrd.loadOrderHistory();
   const vShip = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped"), vClosed = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
   assert.deepEqual([vShip.canPostShipAfterSale, vShip.canInTransitAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, true, "已关闭", false]); bOrd.onUnload();
@@ -696,11 +700,11 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.now();
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_w9_cli", "13688889991", now, { funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26991" });
   const item = mkItem("SKU-W9", "小萨萨");
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_1", channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_2", channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: ["ord_w9_1"], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
-  await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: "pkg_w9_unsched", fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: ["ord_w9_2"], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_1"), channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_2"), channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_w9_1")], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
+  await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: asPackageId("pkg_w9_unsched"), fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_w9_2")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));
   const wk = await createMockMpRuntime({ db, ports, now, openid: "oid_w_w9_cli" }).loadW("work");
   await wk.loadWork({ useCache: false });
   const allWk = [wk.data.headWork, ...(wk.data.otherWork || [])].filter(Boolean);
@@ -711,8 +715,8 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   wk.onUnload();
 
   const bId = await loginUser(db, ports, "mp-buyer", "oid_b_w9_cli", "13966669991", now);
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_unpaid", channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-W9", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: 0, paymentId: "pay_ord_w9_unpaid", status: "unpaid", createdAt: now - 60_000, updatedAt: now - 60_000 });
-  await db.insert(COLLECTIONS.PAYMENTS, { _id: "pay_ord_w9_unpaid", orderId: "ord_w9_unpaid", buyerUserId: bId, mchId: "MCH_DEFAULT", outTradeNo: "WXTZ_ord_w9_unpaid", amountFen: asFen(4900), prepayId: "prepay_w9_1", prepayPayParams: { package: "prepay_id=prepay_w9_1" }, prepayCreatedAt: now - 60_000, status: "init" });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_unpaid"), channel: "mp_wechat", buyerUserId: bId, productId: asProductId("prod_1"), skuCode: "SKU-W9", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: ZERO_FEN, paymentId: asPaymentId("pay_ord_w9_unpaid"), status: "unpaid", createdAt: now - 60_000, updatedAt: now - 60_000 });
+  await db.insert(COLLECTIONS.PAYMENTS, { _id: asPaymentId("pay_ord_w9_unpaid"), orderId: asOrderId("ord_w9_unpaid"), buyerUserId: bId, mchId: "MCH_DEFAULT", outTradeNo: "WXTZ_ord_w9_unpaid", amountFen: asFen(4900), prepayId: "prepay_w9_1", prepayPayParams: { package: "prepay_id=prepay_w9_1" }, prepayCreatedAt: now - 60_000, status: "init" });
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w9_cli" }).loadB("order");
   await bOrd.loadOrderHistory();
   const vUnpaid = bOrd.data.orders.find((o: any) => o.orderId === "ord_w9_unpaid");

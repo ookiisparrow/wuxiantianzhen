@@ -8,13 +8,16 @@ import {
   asFen,
   asOrderId,
   asPackageId,
+  asSkuCode,
   asUserId,
+  type ExternalOrderIndexDoc,
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
   type StyleDoc,
+  type UserDoc,
 } from "@wxtz/shared";
-import { atomicTransitionStateDoc, commitDouyinImport, externalOrderIndexId, shipmentId } from "@wxtz/cloud";
+import { commitDouyinImport, externalOrderIndexId, mustTransitionDoc, shipmentId } from "@wxtz/cloud";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import type { SalesChannelAdapter } from "../channelRouter.ts";
@@ -51,7 +54,7 @@ async function setupSeededPkg(opts: {
 }) {
   const { db, cloud } = await makeSeededCloud(NOW, opts.enforceWorldInvariants !== undefined ? { enforceWorldInvariants: opts.enforceWorldInvariants } : undefined);
   const skuCode = "TZ-SASA-01";
-  const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
+  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
   const allOrders = [{ orderId: opts.orderId, extOrderId: opts.extOrderId }, ...(opts.extraOrders ?? [])];
   for (const o of allOrders) {
@@ -70,7 +73,7 @@ async function setupSeededPkg(opts: {
       updatedAt: NOW - 3600_000,
     });
   }
-  const style = (await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode))!;
+  const style = (await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(skuCode)))!;
   const itemsSnapshot = allOrders.map(() => ({
     skuCode,
     skuName: style.name,
@@ -733,16 +736,23 @@ test("W2C-10 (S1-3/S1-10): CSV hot-folder post-ingest helper alerts making refun
     dispatchableAtMs: NOW,
     nowUtcMs: NOW,
   });
-  const idx = await db.get<{ _id: string; packageId: string }>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidMaking));
+  const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidMaking));
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx!.packageId);
-  const pkgUpd = await atomicTransitionStateDoc(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg!._id,
-    () => true,
-    (cur) => ({ ...cur, status: "making", assignedWeaverId: asUserId("usr_w1"), acceptedAt: NOW - 3_600_000, version: cur.version + 1 }),
-  );
-  assert.equal(pkgUpd.updated, true);
+  assert.ok(pkg);
+  const makingPath: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making"];
+  const makingStart = makingPath.indexOf(pkg.status);
+  assert.ok(makingStart >= 0, `Unexpected package status ${pkg.status}`);
+  let curPkg = pkg;
+  for (let i = makingStart + 1; i < makingPath.length; i++) {
+    curPkg = await mustTransitionDoc(
+      db,
+      COLLECTIONS.ORDER_PACKAGES,
+      curPkg,
+      makingPath[i]!,
+      i === makingPath.length - 1 ? { assignedWeaverId: asUserId("usr_w1"), acceptedAt: NOW - 3_600_000 } : undefined,
+      NOW,
+    );
+  }
 
   await withTempDir("wxtz-w2c-s110-", async (hotDir) => {
     const aftersalesWindowsDays: number[] = [];
@@ -833,13 +843,14 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     pkgId: "pkg_poison",
     orderId: "ord_poison",
     extOrderId: "6948000000000005001",
+    status: "signed",
     shipStatus: "pickup_scheduled",
     trackingNo: "YD5001",
     aftersaleState: "cancel_pickup_pending",
     aftersaleOrderIds: ["6948000000000005001"],
     enforceWorldInvariants: false,
   });
-  const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
+  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
   await db.insert<OrderDoc>(COLLECTIONS.ORDERS, {
     _id: asOrderId("ord_good"),
@@ -864,7 +875,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     externalOrderIds: ["6948000000000005002"],
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
-    itemsSnapshot: [(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_poison"))!.itemsSnapshot[0]!],
+    itemsSnapshot: [(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_poison")))!.itemsSnapshot[0]!],
     totalMin: 90,
     status: "ready_to_ship",
     assignedWeaverId: asUserId(weaverId),
@@ -896,20 +907,6 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     version: 1,
     updatedAt: NOW - 1000_000,
   })).inserted, true);
-  const poisonUpd = await atomicTransitionStateDoc(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    asPackageId("pkg_poison"),
-    () => true,
-    (cur) => ({
-      ...cur,
-      status: "signed",
-      aftersaleState: "cancel_pickup_pending",
-      version: cur.version + 1,
-      updatedAt: NOW,
-    }),
-  );
-  assert.equal(poisonUpd.updated, true);
 
   const cancelledIds: string[] = [];
   const alerts: Array<{ event?: string; severity?: string }> = [];
@@ -1061,7 +1058,7 @@ test("W2C-12 (S6-14/S6-9c): cloud pendingCancelPickupCount wakes auto-cancel eve
       assert.deepEqual(cancelledIds, []);
 
       await cloud.invoke("admin.confirmPendingAftersaleRefund", { packageId: "pkg_s6_9c" });
-      assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s6_9c"))?.aftersaleState, "cancel_pickup_pending");
+      assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s6_9c")))?.aftersaleState, "cancel_pickup_pending");
 
       const second = await engine.runOrdersAndStockCruise({ pullOnly: true });
       assert.equal(second.orders.captureMetrics?.deltaProbeShortCircuited, true);

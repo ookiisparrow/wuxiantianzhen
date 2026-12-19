@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, isValidWeaverShortCode, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, asPackageId, isValidWeaverShortCode, type OrderPackageDoc, type UserDoc } from "@wxtz/shared";
 import { reconcileWeaverAccount } from "../index.ts";
 import { SEED, seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 import { makeSimWeavers } from "../../../../scripts/sim/_lib/twinFixtures.ts";
@@ -34,7 +34,7 @@ test("Dev seed drives every admin workspace and the core mini-program flows with
   assert.deepEqual(["weaverId" in seededItem, seededItem.customEmbroideryText, seededItem.skuName], [false, "L.M", "天真宝宝·sasa 挂件"]);
   assert.equal("weaverId" in (await h.reviewer("oid_seed_reviewer_guest", reviewerToken, "reviewer.getCard", { reviewId: SEED.reviews.reviewerPending }, mpRev)), false);
   assert.equal((await h.reviewer("oid_seed_reviewer_guest", reviewerToken, "reviewer.decide", { reviewId: SEED.reviews.reviewerPending, verdict: "exquisite", dwellMs: 2500 }, mpRev)).reviewStatus, "approved");
-  assert.equal((await h.db.get<{ _id: string; status: string }>(COLLECTIONS.ORDER_PACKAGES, SEED.packages.reviewerPending))?.status, "awaiting_seal");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(SEED.packages.reviewerPending)))?.status, "awaiting_seal");
   const histData = await h.reviewer("oid_seed_reviewer_guest", reviewerToken, "reviewer.listHistory", {}, mpRev);
   assert.deepEqual([histData.decisions.length, histData.stats.todayDone, histData.stats.exquisiteCount], [3, 3, 11]);
   const order = await h.buyer(SEED.buyer.openid, "buyer.createOrder", { productId: "prod_sasa_mto", receiverAddrId: "addr_b_demo_01", qty: 1 }, mpRev);

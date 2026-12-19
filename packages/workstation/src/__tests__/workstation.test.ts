@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { COLLECTIONS, asShipmentId, asUserId, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
-import { atomicTransitionStateDoc } from "@wxtz/cloud";
+import { mustTransitionDoc } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
@@ -434,14 +434,20 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
     assert.equal(stockRes.details.find((d) => d.skuCode === "SKU-LEG-01")?.action, "skipped_aligned");
 
     const targetPkg = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001")))[0]!;
-    const pkgUpd = await atomicTransitionStateDoc(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      targetPkg._id,
-      () => true,
-      (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: asUserId("usr_w_live_01"), version: cur.version + 1, updatedAt: now + 1000 }),
-    );
-    assert.equal(pkgUpd.updated, true);
+    const readyPath: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
+    const readyStart = readyPath.indexOf(targetPkg.status);
+    assert.ok(readyStart >= 0, `Unexpected package status ${targetPkg.status}`);
+    let curTarget = targetPkg;
+    for (let i = readyStart + 1; i < readyPath.length; i++) {
+      curTarget = await mustTransitionDoc(
+        db,
+        COLLECTIONS.ORDER_PACKAGES,
+        curTarget,
+        readyPath[i]!,
+        i === readyPath.length - 1 ? { assignedWeaverId: asUserId("usr_w_live_01") } : undefined,
+        now + 1000,
+      );
+    }
     const shipIns = await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId(`ship_${targetPkg._id}`), packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);
     assert.equal(shipIns.inserted, true);
 
@@ -452,7 +458,7 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
 
     const recRes = await ws2.engine.reconcileParcelsAndBills();
     assert.equal(recRes.billsReconciled, 1);
-    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, `ship_${targetPkg._id}`))?.shippingCostFen, 380);
+    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId(`ship_${targetPkg._id}`)))?.shippingCostFen, 380);
   });
 });
 

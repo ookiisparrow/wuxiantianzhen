@@ -14,12 +14,13 @@ import {
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
+  type UserDoc,
 } from "@wxtz/shared";
 import {
-  atomicTransitionStateDoc,
   buildDoudianDispatchQueue,
   commitDouyinImport,
   externalOrderIndexId,
+  mustTransitionDoc,
   reconcileDouyinShippingBills,
   shipmentId,
 } from "@wxtz/cloud";
@@ -170,11 +171,27 @@ test("W2B-01 (S1-1 / S6-1): same-batch new order + refund atomically intercepts 
   });
 });
 
+async function stepPkgToReadyToShip(
+  db: Parameters<typeof mustTransitionDoc>[0],
+  pkg: OrderPackageDoc,
+  now: number,
+  patch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> = {},
+): Promise<OrderPackageDoc> {
+  const path: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
+  const start = path.indexOf(pkg.status);
+  assert.ok(start >= 0, `Unexpected package status ${pkg.status}`);
+  let cur = pkg;
+  for (let i = start + 1; i < path.length; i++) {
+    cur = await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, cur, path[i]!, i === path.length - 1 ? patch : undefined, now);
+  }
+  return cur;
+}
+
 test("W2B-02 (S6-2): closed parent aftersale + active child refund in same pull must NOT auto-unfreeze package", async () => {
   const parentId = "6948000000000002000";
   const childId = "6948000000000002001";
   const { db, cloud } = await makeSeededCloud(NOW);
-  const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
+  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
 
   await commitDouyinImport(db, {
@@ -187,14 +204,7 @@ test("W2B-02 (S6-2): closed parent aftersale + active child refund in same pull 
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", childId));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  const pkgUpd = await atomicTransitionStateDoc(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg._id,
-    () => true,
-    (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: asUserId(weaverId), acceptedAt: NOW - 3600_000, version: cur.version + 1 }),
-  );
-  assert.equal(pkgUpd.updated, true);
+  await stepPkgToReadyToShip(db, pkg, NOW - 3600_000, { assignedWeaverId: asUserId(weaverId), acceptedAt: NOW - 3600_000 });
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", carrierCode: "yunda", pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: NOW - 1800_000,
   })).inserted, true);
@@ -461,14 +471,7 @@ test("W2B-08 (S1-9): order missing skuCode still fetches aftersaleList and commi
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidShip));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  const pkgUpd = await atomicTransitionStateDoc(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg._id,
-    () => true,
-    (cur) => ({ ...cur, status: "ready_to_ship", version: cur.version + 1 }),
-  );
-  assert.equal(pkgUpd.updated, true);
+  await stepPkgToReadyToShip(db, pkg, NOW);
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", trackingNo: "YD900100001", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: NOW,
   })).inserted, true);
@@ -728,16 +731,9 @@ test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentE
     });
     const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6948111111111111001"));
     const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
-    const [weaver] = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live", doudianAddrSyncState: "synced" });
+    const [weaver] = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", doudianAddrSyncState: "synced" });
     assert.ok(pkg && weaver);
-    const pkgUpd = await atomicTransitionStateDoc(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      () => true,
-      (cur) => ({ ...cur, assignedWeaverId: asUserId(weaver._id), status: "ready_to_ship", version: cur.version + 1, updatedAt: NOW }),
-    );
-    assert.equal(pkgUpd.updated, true);
+    await stepPkgToReadyToShip(db, pkg, NOW, { assignedWeaverId: weaver._id });
 
     const parcelSec = Math.floor(NOW / 1000) + 3600;
     const driver = new DoudianEgoCdpDriver({

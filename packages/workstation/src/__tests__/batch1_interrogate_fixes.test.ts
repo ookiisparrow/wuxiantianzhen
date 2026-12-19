@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { COLLECTIONS, WorkstationFaultError, classifyWorkstationFault, toOutboundDoudianOrderId } from "@wxtz/shared";
+import { COLLECTIONS, WorkstationFaultError, ZERO_FEN, asOrderId, asPackageId, asUserId, classifyWorkstationFault, toOutboundDoudianOrderId, type PackageItemSnapshot } from "@wxtz/shared";
 import { InMemoryDb, batchLookupDoudianOrderFulfillmentCards, externalOrderIndexId } from "@wxtz/cloud";
 import { attemptAriaSelectorHeal } from "../ariaHealer.ts";
 import { SalesChannelAdapter } from "../channelRouter.ts";
@@ -162,73 +162,117 @@ test("[014fa68-Fix1] OpenAPI driver populates highRiskMakingRefundCards so engin
 
 test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sibling C2 while preserving legacy parent & synthetic-slot alerts", async () => {
   const db = new InMemoryDb();
-  await db.put(COLLECTIONS.USERS, { _id: "usr_w1", weaverNo: "ZJ26101", role: "weaver" });
+  const now = Date.now();
+  const mkSnap = (skuCode: string, skuName: string): PackageItemSnapshot => ({
+    skuCode, skuName, qty: 1, standardMin: 90, yarnBomSnapshot: [],
+    materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN,
+    weaverShipShareFen: ZERO_FEN, saleType: "made_to_order",
+  });
+  const w1Id = asUserId("usr_w1");
+  await db.put(COLLECTIONS.USERS, {
+    _id: w1Id, phone: "13800000101", roles: ["weaver"], tags: [], verifyLevel: "none", funnelStage: "approved",
+    weaverNo: "ZJ26101", acceptingOrders: true, acceptsTrial: true, restDays: [], dailyCapacityMin: 240,
+    speedFactor: 1, stockQuota: {}, creditScore: 100, consecutiveTimeouts: 0, createdAt: now, updatedAt: now,
+  });
 
   // Scenario A: Real child C1 is making under parent P1; unimported real sibling C2 is refunded -> MUST NOT false-alert
   const parent1 = "6948500000000000100";
   const makingC1 = "6948500000000000101";
   const unimportedC2 = "6948500000000000102";
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_c1", channel: "douyin_online", externalOrderId: makingC1, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
+  const ordC1 = asOrderId("ord_c1"), pkgC1 = asPackageId("pkg_c1_making");
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordC1, channel: "douyin_online", externalOrderId: makingC1, skuCode: "TZ-MOMO-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_c1_making",
+    _id: pkgC1,
+    channel: "douyin_online",
+    poolTarget: "live",
     status: "making",
-    assignedWeaverId: "usr_w1",
-    orderIds: ["ord_c1"],
+    assignedWeaverId: w1Id,
+    orderIds: [ordC1],
     externalOrderIds: [makingC1],
-    itemsSnapshot: [{ skuCode: "TZ-MOMO-01", skuName: "毛毛挂件", qty: 1 }],
-    acceptedAt: Date.now() - 3600_000,
-    updatedAt: Date.now(),
+    buyerProvince: "浙江省",
+    buyerCity: "杭州市",
+    itemsSnapshot: [mkSnap("TZ-MOMO-01", "毛毛挂件")],
+    totalMin: 90,
+    isReadyStockReuse: false,
+    attemptCount: 1,
+    reviewMode: "skip",
+    dispatchableAt: now - 7200_000,
+    acceptedAt: now - 3600_000,
+    version: 1,
+    updatedAt: now,
   })).inserted, true);
   await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", makingC1),
-    orderId: "ord_c1",
-    packageId: "pkg_c1_making",
+    orderId: ordC1,
+    packageId: pkgC1,
     parentExternalOrderId: parent1,
-    createdAt: Date.now() - 7200_000,
+    createdAt: now - 7200_000,
   });
 
   // Scenario B: Legacy single-ID order stored directly under parent P2; refund arrives as (child, P2) -> MUST alert
   const legacyParent2 = "6948500000000000200";
   const legacyChild2 = "6948500000000000201";
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_p2", channel: "douyin_online", externalOrderId: legacyParent2, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
+  const ordP2 = asOrderId("ord_p2"), pkgP2 = asPackageId("pkg_legacy_p2");
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordP2, channel: "douyin_online", externalOrderId: legacyParent2, skuCode: "TZ-MOMO-02", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_legacy_p2",
+    _id: pkgP2,
+    channel: "douyin_online",
+    poolTarget: "live",
     status: "making",
-    assignedWeaverId: "usr_w1",
-    orderIds: ["ord_p2"],
+    assignedWeaverId: w1Id,
+    orderIds: [ordP2],
     externalOrderIds: [legacyParent2],
-    itemsSnapshot: [{ skuCode: "TZ-MOMO-02", skuName: "云朵挂件", qty: 1 }],
-    acceptedAt: Date.now() - 3600_000,
-    updatedAt: Date.now(),
+    buyerProvince: "浙江省",
+    buyerCity: "杭州市",
+    itemsSnapshot: [mkSnap("TZ-MOMO-02", "云朵挂件")],
+    totalMin: 90,
+    isReadyStockReuse: false,
+    attemptCount: 1,
+    reviewMode: "skip",
+    dispatchableAt: now - 7200_000,
+    acceptedAt: now - 3600_000,
+    version: 1,
+    updatedAt: now,
   })).inserted, true);
   await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", legacyParent2),
-    orderId: "ord_p2",
-    packageId: "pkg_legacy_p2",
-    createdAt: Date.now() - 7200_000,
+    orderId: ordP2,
+    packageId: pkgP2,
+    createdAt: now - 7200_000,
   });
 
   // Scenario C: Synthetic slot P3_1 is making under parent P3; refund arrives as real child (child3, P3) -> MUST alert
   const synthParent3 = "6948500000000000300";
   const synthSlot3 = `${synthParent3}_1`;
   const realChild3 = "6948500000000000301";
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_p3", channel: "douyin_online", externalOrderId: synthSlot3, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
+  const ordP3 = asOrderId("ord_p3"), pkgP3 = asPackageId("pkg_synth_p3");
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordP3, channel: "douyin_online", externalOrderId: synthSlot3, skuCode: "TZ-MOMO-03", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_synth_p3",
+    _id: pkgP3,
+    channel: "douyin_online",
+    poolTarget: "live",
     status: "making",
-    assignedWeaverId: "usr_w1",
-    orderIds: ["ord_p3"],
+    assignedWeaverId: w1Id,
+    orderIds: [ordP3],
     externalOrderIds: [synthSlot3],
-    itemsSnapshot: [{ skuCode: "TZ-MOMO-03", skuName: "星星挂件", qty: 1 }],
-    acceptedAt: Date.now() - 3600_000,
-    updatedAt: Date.now(),
+    buyerProvince: "浙江省",
+    buyerCity: "杭州市",
+    itemsSnapshot: [mkSnap("TZ-MOMO-03", "星星挂件")],
+    totalMin: 90,
+    isReadyStockReuse: false,
+    attemptCount: 1,
+    reviewMode: "skip",
+    dispatchableAt: now - 7200_000,
+    acceptedAt: now - 3600_000,
+    version: 1,
+    updatedAt: now,
   })).inserted, true);
   await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", synthSlot3),
-    orderId: "ord_p3",
-    packageId: "pkg_synth_p3",
+    orderId: ordP3,
+    packageId: pkgP3,
     parentExternalOrderId: synthParent3,
-    createdAt: Date.now() - 7200_000,
+    createdAt: now - 7200_000,
   });
 
   const realCloud = makeMockCloud({

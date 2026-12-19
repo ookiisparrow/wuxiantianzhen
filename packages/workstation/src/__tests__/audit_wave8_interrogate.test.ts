@@ -2266,7 +2266,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
     fs.writeFileSync(path.join(hotDir, "bills_chunk_split.csv"), `\uFEFF${lines.join("\r\n")}`, "utf8");
 
     const scanRes = await scanAndIngestCsvHotFolder({ hotFolderDir: hotDir, cloud, archiveProcessed: false });
-    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_d3_1");
+    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId("ship_d3_1"));
     assert.deepEqual(scanRes.errors, []);
     assert.equal(scanRes.committedBills, 251);
     assert.equal(ship?.shippingCostFen, 380);

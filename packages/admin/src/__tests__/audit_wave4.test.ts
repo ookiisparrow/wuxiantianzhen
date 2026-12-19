@@ -335,7 +335,7 @@ test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doub
   await db.insert(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_w4_bill"), packageId: pkgId, fulfillMode: "douyin_online", status: "in_transit",
     trackingNo: "JT_W4_BILL_01", pickupRetryCount: 0, pickedUpAt: 1_765_000_000_000,
-    version: 1, createdAt: 1_765_000_000_000, updatedAt: 1_765_000_000_000,
+    version: 1, updatedAt: 1_765_000_000_000,
   });
   const bill = (csv: string, now: number) => reconcileDouyinShippingBills(db, { bills: mapDouyinShippingBillRows(parseCsvText(`运单号,费用项,结算金额(元)\n${csv}`)).bills, nowUtcMs: now });
   await bill("JT_W4_BILL_01,配送费（预扣）,3.50\n", 1_765_000_000_000);
