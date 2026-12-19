@@ -12,7 +12,7 @@ description: >-
 
 Drives `packages/admin` in `ego-browser` against an isolated local `wxtz-api` server (`scripts/dev-server.ts`) and verifies persisted mutations via read-only DB inspection. Read [features/README.md](./features/README.md) first to select the journey(s) matching your change.
 
-Runtime wrappers: run Node via `./scripts/with-node.sh`; run browser checks via `/Users/sparrow/.local/bin/ego-browser` (run `/Users/sparrow/.local/bin/ego-browser skill` once per session). Request `BypassSandbox: true` only when the sandbox blocks Node, local ports, or macOS XPC.
+Runtime wrappers: run Node via `./scripts/with-node.sh`; run browser checks via `ego-browser` (default `~/.local/bin/ego-browser` or `$EGO_BROWSER_BIN`; run `ego-browser skill` once per session). Request `BypassSandbox: true` only when the sandbox blocks Node, local ports, or macOS XPC.
 
 ## 1. Launch & Doctor
 
@@ -32,7 +32,7 @@ Never drive an instance failing `doctor` (`ok: true`, matching `gitHead`, `runId
 When opened on `baseUrl` (`http://127.0.0.1:<port>/`), `packages/admin` auto-bootstraps from `GET /__dev/bootstrap` (or sign in via `#authModal` using `#inpAuthPasscode` and `#btnAdminLoginSubmit`):
 
 ```bash
-/Users/sparrow/.local/bin/ego-browser nodejs <<'EOF'
+~/.local/bin/ego-browser nodejs <<'EOF'
 const fs = await import("node:fs");
 const meta = JSON.parse(fs.readFileSync("/tmp/wxtz-verify-<RUN_ID>/instance.json", "utf8"));
 const task = await taskSpace("verify-wxtz-<RUN_ID>");
@@ -50,7 +50,7 @@ Live navigation handles:
 
 Close `taskSpace` cleanly when done:
 ```bash
-/Users/sparrow/.local/bin/ego-browser nodejs -e 'const task = await taskSpace(<SPACE_ID>); await task.finish({ keep: [] });'
+~/.local/bin/ego-browser nodejs -e 'const task = await taskSpace(<SPACE_ID>); await task.finish({ keep: [] });'
 ```
 
 ### B. Cloud API & Read-only DB Inspection (`control-wxtz.mjs`)

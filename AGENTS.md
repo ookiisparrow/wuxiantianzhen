@@ -14,7 +14,7 @@
 
 ## 3. 本机环境与 HTML 手机预览
 
-- **Node 与浏览器**：Node v22 经 [with-node.sh](scripts/with-node.sh) 调用（`./scripts/with-node.sh ...`）；浏览器用 `/Users/sparrow/.local/bin/ego-browser`（首用先跑 `/Users/sparrow/.local/bin/ego-browser skill`）。沙盒拦截路径、端口或 Git 锁时，仅对受阻单步申请宿主机权限。
+- **Node 与浏览器**：Node v22 经 [with-node.sh](scripts/with-node.sh) 调用（`./scripts/with-node.sh ...`）；浏览器用 `ego-browser`（默认 `~/.local/bin/ego-browser` 或环境变量 `EGO_BROWSER_BIN`，首用先跑 `ego-browser skill`）。沙盒拦截路径、端口或 Git 锁时，仅对受阻单步申请宿主机权限。
 - 新增/移动跨包文件后单独跑单测前，先运行 `npm run link:workspaces`。
 - **HTML 预览**：交付 `design/**`、`docs/**` 下 `.html` 时，确认 `npm run preview:html`（`:3890`）或 `npm run dev`（`:3880`）局域网返回 `200 OK`，回复附文件链接、手机直达 URL（`http://<LAN_IP>:3890/<relPath>`）与总目录（`http://<LAN_IP>:3890/`）。
 
