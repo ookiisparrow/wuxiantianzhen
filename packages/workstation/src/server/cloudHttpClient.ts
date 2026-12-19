@@ -1,4 +1,11 @@
-import { isCloudAuthRejection, isTrustedWorkstationOrigin } from "@wxtz/shared";
+import {
+  isCloudAuthRejection,
+  isTrustedWorkstationOrigin,
+  type CloudActionInput,
+  type CloudActionOutput,
+  type CloudCallArgs,
+  type SharedCloudActionName,
+} from "@wxtz/shared";
 import type { WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
 import { redactSensitiveText } from "../ego/riskForensics.ts";
 import { errMsg, isRecord } from "../fsUtils.ts";
@@ -47,7 +54,7 @@ export async function callCloudEndpointOnce<T = unknown>(
   endpoint: string,
   token: string,
   action: string,
-  payload: Record<string, unknown>,
+  payload: unknown,
 ): Promise<CloudEndpointCallResult<T>> {
   const res = await fetch(endpoint, {
     method: "POST",
@@ -111,16 +118,25 @@ export function createSharedRefreshRunner(): RunSharedRefreshSessionFn {
   };
 }
 
-export async function probeSwitchCloud<T = unknown>(params: {
+function invokeWithPayload<A extends SharedCloudActionName>(
+  client: WorkstationCloudClient,
+  action: A,
+  payload: CloudActionInput<A>,
+): Promise<CloudActionOutput<A>> {
+  const fn: (a: A, p: CloudActionInput<A>) => Promise<CloudActionOutput<A>> = client.invoke;
+  return fn.call(client, action, payload);
+}
+
+export async function probeSwitchCloud<A extends SharedCloudActionName>(params: {
   endpoint: string;
   token: string;
-  action: string;
-  payload: Record<string, unknown>;
+  action: A;
+  payload: CloudActionInput<A>;
   cloudClientOverride?: WorkstationCloudClient;
-}): Promise<{ ok: true; data: T } | { ok: false; isAuthRejection: boolean; message: string }> {
+}): Promise<{ ok: true; data: CloudActionOutput<A> } | { ok: false; isAuthRejection: boolean; message: string }> {
   if (params.cloudClientOverride) {
     try {
-      const data = await params.cloudClientOverride.invoke<T>(params.action, params.payload);
+      const data = await invokeWithPayload(params.cloudClientOverride, params.action, params.payload);
       return { ok: true, data };
     } catch (err) {
       const info = extractCloudErrorInfo(err);
@@ -132,8 +148,8 @@ export async function probeSwitchCloud<T = unknown>(params: {
     }
   }
   try {
-    const json = await callCloudEndpointOnce<T>(params.endpoint, params.token, params.action, params.payload);
-    if (json.ok) return { ok: true, data: json.data as T };
+    const json = await callCloudEndpointOnce<CloudActionOutput<A>>(params.endpoint, params.token, params.action, params.payload);
+    if (json.ok) return { ok: true, data: json.data as CloudActionOutput<A> };
     const msg = typeof json.message === "string" && json.message.trim() ? json.message.trim() : "云端后台调用失败";
     return {
       ok: false,
@@ -224,22 +240,26 @@ export function createHttpCloudClient(opts: {
   };
 
   return {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+    async invoke<A extends SharedCloudActionName>(
+      action: A,
+      ...args: CloudCallArgs<A>
+    ): Promise<CloudActionOutput<A>> {
+      const payload = args[0] ?? {};
       return track((async () => {
         const endpoint = opts.getEndpoint().trim();
         if (!endpoint) throw new Error("工作站尚未绑定云端后台地址");
         const sentToken = opts.getToken().trim();
-        let json = await callCloudEndpointOnce<T>(endpoint, sentToken, action, payload);
+        let json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, sentToken, action, payload);
         if (!json.ok && action !== "admin.refreshSession" && isCloudAuthRejection(json.code, json.message ?? "")) {
           const nextToken = await refreshSingleFlight(endpoint, sentToken);
-          if (nextToken) json = await callCloudEndpointOnce<T>(endpoint, nextToken, action, payload);
+          if (nextToken) json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, nextToken, action, payload);
         }
         if (!json.ok) {
           const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
           if (isCloudAuthRejection(json.code, json.message ?? "")) err.authScope = "cloud";
           throw err;
         }
-        return json.data as T;
+        return json.data as CloudActionOutput<A>;
       })());
     },
     async waitForIdle(timeoutMs = 5_000): Promise<void> {

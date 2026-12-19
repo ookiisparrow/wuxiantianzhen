@@ -1,6 +1,6 @@
 import {
   evaluateAftersaleGuard, normalizeDoudianShopId, resolveRefundFulfillmentCard,
-  type DoudianExportReportKind, type DoudianExportTriggerResult, type EnvStage,
+  type DoudianExportReportKind, type DoudianExportTriggerResult,
   type OrderFulfillmentCard, type OrdersPullResult, type StockSyncResult,
 } from "@wxtz/shared";
 import type { BrowserLockToken } from "../browserSession.ts";
@@ -269,7 +269,7 @@ export async function hasCloudSafeStockDropOp(ctx: EngineContext): Promise<boole
   if (!st.cloud || st.lastSyncedTargetStockBySku.size === 0) return false;
   try {
     const horizonDays = isPosNum(st.cloudSettings?.dispatch?.douyinHorizonDays) ? st.cloudSettings.dispatch.douyinHorizonDays : 5;
-    const plan = await st.cloud.invoke<Record<string, { totalSafeQty?: number }>>("admin.liveSafeStockPlan", { horizonDays, doudianShopId: st.config.doudianShopId });
+    const plan = await st.cloud.invoke("admin.liveSafeStockPlan", { horizonDays, doudianShopId: st.config.doudianShopId });
     for (const [skuCode, lastTarget] of st.lastSyncedTargetStockBySku.entries()) {
       const entry = plan?.[skuCode];
       if (entry && typeof entry.totalSafeQty === "number" && Number.isFinite(entry.totalSafeQty) && entry.totalSafeQty < lastTarget) return true;
@@ -353,14 +353,7 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
     if (st.config.channelDriver === "ego_cdp" && deps.opts.egoDriver.hasPendingDispatchCheckpoint()) await deps.opts.egoDriver.reconcilePendingDispatchWal(false);
     ctx.clearResolvedDispatchWalCardsIfDiskClean();
     const srcEndpoint = st.config.cloudEndpointUrl.trim();
-    const ov = await st.cloud!.invoke<{
-      envStage?: EnvStage;
-      aftersaleCases?: Array<{
-        packageId: string; channel?: string; doudianShopId?: string; aftersaleState: string;
-        externalOrderIds?: string[]; aftersaleOrderIds?: string[]; confirmedRefundOrderIds?: string[];
-        parentOrderIdByExtId?: Record<string, string>; primaryOrderId?: string; trackingNo?: string; weaverNo?: string;
-      }>;
-    }>("admin.overview", {});
+    const ov = await st.cloud!.invoke("admin.overview", {});
     ctx.recordOverviewEnvStage(ov, srcEndpoint);
     const srcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage(), nowMs = deps.nowFn();
     ctx.pruneCancelPickupCooldowns(nowMs);
@@ -640,11 +633,11 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
     const warnThresholdFen = isPosNum(cloudSnap?.entity?.monthlyRevenueTaxAlertFen) ? cloudSnap.entity.monthlyRevenueTaxAlertFen : undefined;
     const hardStopFen = isPosNum(cloudSnap?.entity?.taxBrakeFen) ? cloudSnap.entity.taxBrakeFen : undefined;
     const [plan, overview, assets] = await Promise.all([
-      st.cloud.invoke<Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number; taxBrake?: { brakeLevel?: string; reason?: string; adjustedSafeQty?: number } }>>(
+      st.cloud.invoke(
         "admin.liveSafeStockPlan", { horizonDays, ...(opts?.shareWeights ? { shareWeights: opts.shareWeights } : {}), doudianShopId: st.config.doudianShopId },
       ),
-      st.cloud.invoke<{ currentMonthSalesFen?: number; envStage?: EnvStage }>("admin.overview", {}),
-      st.cloud.invoke<{ styles?: Array<{ _id: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }>; products?: Array<{ skuCode: string; priceFen: number }> }>("admin.listCatalogStudioAssets", {}),
+      st.cloud.invoke("admin.overview", {}),
+      st.cloud.invoke("admin.listCatalogStudioAssets", {}),
     ]);
     ctx.recordOverviewEnvStage(overview, planSrc);
     const planSrcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage(), currentMonthSalesFen = Number(overview?.currentMonthSalesFen ?? 0);

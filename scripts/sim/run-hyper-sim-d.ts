@@ -10,10 +10,13 @@ import net from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import type {
+  CloudActionOutput,
+  CloudCallArgs,
   DispatchWaveResult,
   DoudianListingResult,
   OrdersPullResult,
   ParcelsReconcileResult,
+  SharedCloudActionName,
   StockSyncResult,
   WeaverAddressSyncResult,
 } from "@wxtz/shared";
@@ -129,10 +132,10 @@ async function runD6ClockAndScheduleTorture(): Promise<Record<string, unknown>> 
     }),
     egoDriver: new DoudianEgoCdpDriver({ transport: dummyTransport, dispatchCheckpointPath: null }),
     cloud: {
-      invoke: async <T>(action: string) =>
+      invoke: async <A extends SharedCloudActionName>(action: A, ..._args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> =>
         (action === "admin.getSettingsSnapshot"
           ? { envStage: "local", doudian: { shipPolicy: "single", driver: "ego_cdp" } }
-          : { groups: [] }) as T,
+          : { groups: [] }) as CloudActionOutput<A>,
     },
     doudianOrigin: "http://127.0.0.1:3905",
     nowFn: () => fakeNowMs,

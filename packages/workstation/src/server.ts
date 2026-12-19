@@ -549,7 +549,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     const hasCreds = Boolean(liveCfg.cloudAdminToken.trim() || (liveCfg.deviceId?.trim() && liveCfg.deviceRefreshToken?.trim()));
     if (!localUrl || !hasCreds) return;
     try {
-      const snap = (prefetchedSettings ?? (await cloud.invoke<{ alertWebhook?: { hasUrl?: boolean } }>("admin.getSettingsSnapshot", {}))) as
+      const snap = (prefetchedSettings ?? (await cloud.invoke("admin.getSettingsSnapshot", {}))) as
         | { alertWebhook?: { hasUrl?: boolean } }
         | null
         | undefined;

@@ -8,9 +8,7 @@ import {
   parseDoudianExternalOrderId,
   stripSyntheticChildSuffix,
   toOutboundDoudianOrderId,
-  type DoudianDispatchGroupItem,
   type DoudianOutboundOrderId,
-  type ExpectedSenderAddress,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { BrowserLockToken } from "../browserSession.ts";
@@ -63,7 +61,6 @@ import {
 import {
   collectPendingReshipWalEntries,
   extractFailedLogisticsImportIds,
-  type DouyinLogisticsImportResponse,
 } from "./dispatchWalReconciler.ts";
 
 export async function cancelScheduledPickupOp(
@@ -138,30 +135,13 @@ export async function executeAutoReshipTasksOp(
     await deps.reconcilePendingDispatchWal(false);
   }
   const cfg = deps.getDispatchConfig();
-  const snap = await deps.cloud.invoke<{
-    autoReshipTasks?: Array<{
-      packageId: string;
-      externalOrderIds: string[];
-      parentExternalOrderIds?: string[];
-      weaverId: string;
-      weaverNo: string;
-      doudianAddressAlias: string;
-      expectedSenderAddress?: ExpectedSenderAddress;
-      trackingNo: string;
-      failedCarrierCode?: string;
-      excludedCarriers?: string[];
-      blockedCarriers?: string[];
-      preferJdUrgentRelay?: boolean;
-      cancelOnly?: boolean;
-      reason?: string;
-    }>;
-  }>("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
+  const snap = await deps.cloud.invoke("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
   const tasks = Array.isArray(snap?.autoReshipTasks) ? snap.autoReshipTasks : [];
   if (tasks.length === 0) return finishReship();
 
   const parentMapByOrderId = new Map<string, string>();
   try {
-    const queueRes = await deps.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>(
+    const queueRes = await deps.cloud.invoke(
       "admin.listDoudianDispatchQueue",
       { ...(cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {}), onlyEligibleNow: false },
     );
@@ -310,7 +290,7 @@ export async function executeAutoReshipTasksOp(
     });
     if (postCancelStep.kind === "sync_already_picked_up") {
       try {
-        const up = await deps.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", {
+        const up = await deps.cloud.invoke("admin.importDouyinLogistics", {
           rows: targetOrderIds.map((externalOrderId) => ({
             externalOrderId,
             ...(taskParentMap[externalOrderId] ? { parentExternalOrderId: taskParentMap[externalOrderId] } : {}),

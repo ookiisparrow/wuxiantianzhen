@@ -33,7 +33,7 @@ import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type WorkstationCloudClient } from "./egoCdpDriver.ts";
-import { extractFailedLogisticsImportIds, type DouyinLogisticsImportResponse } from "./dispatchWalReconciler.ts";
+import { extractFailedLogisticsImportIds } from "./dispatchWalReconciler.ts";
 
 export interface DoudianOpenApiConfig { appKey: string; appSecret: string; accessToken: string; shopId?: string; baseUrl?: string; }
 export interface DoudianOpenApiTransport { call<T = Record<string, unknown>>(method: string, paramJson: Record<string, unknown>): Promise<T>; }
@@ -477,7 +477,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let sumS = 0, sumSg = 0, sawS = false, sawSg = false;
         for (const chunk of chunkArray(rows, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 物流对账已中止");
-          const r = await this.opts.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+          const r = await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
           if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
           if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
           if (Array.isArray(r?.notFoundIds)) parcelsNotFound += r.notFoundIds.length;
@@ -491,7 +491,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let sumUpd = 0, sawUpd = false;
         for (const chunk of chunkShippingBillsByTrackingNo(bills, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 运费账单对账已中止");
-          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[]; negativeNetTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
+          const r = await this.opts.cloud.invoke("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
           if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
           if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
           if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;
@@ -618,7 +618,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         : null;
     if (action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
       const shopId = this.getCurrentShopId();
-      const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+      const pre = await this.opts.cloud.invoke("admin.checkWeaverAddressDeletePreflight", {
         ...(action.weaverId ? { userId: action.weaverId } : {}),
         ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
         ...(shopId ? { doudianShopId: shopId } : {}),

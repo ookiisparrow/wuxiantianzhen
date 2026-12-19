@@ -4,7 +4,6 @@ import {
   evaluatePageCaptureOverflow,
   resolveRefundFulfillmentCard,
   type DoudianDeltaProbeSnapshot,
-  type DoudianDispatchGroupItem,
   type OrderFulfillmentCard,
   type OrdersPullResult,
   type ParcelsReconcileResult,
@@ -46,7 +45,6 @@ import {
 import {
   extractFailedLogisticsImportIds,
   reconcileWalAfterParcelsImport,
-  type DouyinLogisticsImportResponse,
 } from "./dispatchWalReconciler.ts";
 
 function isSkuLocked(skuLockInfos: Record<string, unknown>, skuId: string): boolean {
@@ -619,7 +617,7 @@ export async function reconcileParcelsAndBillsOp(deps: {
     const failedLogisticsOrderIds = new Set<string>();
     for (const chunk of chunkArray(parcelMerged.logisticsRows, 250)) {
       if (chunk.length === 0) continue;
-      const r = await deps.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+      const r = await deps.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
       if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
       if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
       const parsed = extractFailedLogisticsImportIds(r, chunk.map((row) => row.externalOrderId));
@@ -632,7 +630,7 @@ export async function reconcileParcelsAndBillsOp(deps: {
     await reconcileWalAfterParcelsImport({ walPath: deps.walPath, logisticsRows: parcelMerged.logisticsRows, failedLogisticsOrderIds, cloud: deps.cloud });
     for (const chunk of chunkArray(parcelMerged.anomalyItems, 200)) {
       if (chunk.length === 0) continue;
-      const r = await deps.cloud.invoke<{ ticketsCreated?: number }>("admin.reportDoudianAnomalies", { items: chunk });
+      const r = await deps.cloud.invoke("admin.reportDoudianAnomalies", { items: chunk });
       if (typeof r?.ticketsCreated === "number") { sawAnom = true; sumAnom += r.ticketsCreated; }
     }
     if (sawAnom) anomaliesReported = sumAnom;
@@ -640,7 +638,7 @@ export async function reconcileParcelsAndBillsOp(deps: {
       try {
         const cancelledSet = new Set(parcelMerged.cancelledTrackingNos), activeOrderSet = new Set(parcelMerged.logisticsRows.map((r) => r.externalOrderId));
         const shopId = deps.getCurrentShopId();
-        const qRes = await deps.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", { ...(shopId ? { doudianShopId: shopId } : {}), onlyEligibleNow: false });
+        const qRes = await deps.cloud.invoke("admin.listDoudianDispatchQueue", { ...(shopId ? { doudianShopId: shopId } : {}), onlyEligibleNow: false });
         for (const g of qRes?.groups ?? []) {
           for (const p of g.packages ?? []) {
             const tNo = String(p.trackingNo ?? "").trim();
@@ -674,7 +672,7 @@ export async function reconcileParcelsAndBillsOp(deps: {
     for (const chunk of chunkShippingBillsByTrackingNo(billMerged.bills, 250)) {
       if (chunk.length === 0) continue;
       try {
-        const r = await deps.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[]; skippedReversalCount?: number; negativeNetTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
+        const r = await deps.cloud.invoke("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
         if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
         if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
         if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;

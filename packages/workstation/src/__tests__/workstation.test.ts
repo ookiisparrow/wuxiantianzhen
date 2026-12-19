@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, asShipmentId, asUserId, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import {
+  COLLECTIONS,
+  asShipmentId,
+  asUserId,
+  type CloudActionOutput,
+  type CloudCallArgs,
+  type OrderPackageDoc,
+  type SharedCloudActionName,
+  type ShipmentDoc,
+} from "@wxtz/shared";
 import { mustTransitionDoc } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
@@ -316,11 +325,12 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
   const capturedHorizonDays: number[] = [];
   let simulatedMonthSalesFen = 250_000;
   const spyCloud: WorkstationCloudClient = {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-      if (action === "admin.liveSafeStockPlan") { capturedHorizonDays.push(Number(payload.horizonDays)); return { "TZ-SASA-01": { readyStock: 2, craftCapacity: 10, totalSafeQty: 12 } } as T; }
-      if (action === "admin.overview") return { currentMonthSalesFen: simulatedMonthSalesFen } as T;
-      if (action === "admin.listCatalogStudioAssets") return { products: [{ skuCode: "TZ-SASA-01", priceFen: 5800 }] } as T;
-      return baseCloud.invoke<T>(action, payload);
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
+      if (action === "admin.liveSafeStockPlan") { capturedHorizonDays.push(Number(payload.horizonDays)); return { "TZ-SASA-01": { readyStock: 2, craftCapacity: 10, totalSafeQty: 12 } } as CloudActionOutput<A>; }
+      if (action === "admin.overview") return { currentMonthSalesFen: simulatedMonthSalesFen } as CloudActionOutput<A>;
+      if (action === "admin.listCatalogStudioAssets") return { products: [{ skuCode: "TZ-SASA-01", priceFen: 5800 }] } as CloudActionOutput<A>;
+      return baseCloud.invoke(action, ...args);
     },
   };
 

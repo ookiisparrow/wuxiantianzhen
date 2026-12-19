@@ -377,7 +377,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       let enriched = action;
       if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
         const shopId = this.getCurrentShopId();
-        const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+        const pre = await this.opts.cloud.invoke("admin.checkWeaverAddressDeletePreflight", {
           ...(action.weaverId ? { userId: action.weaverId } : {}), ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
           ...(shopId ? { doudianShopId: shopId } : {}), ...(action.allowDirtyAddressReplace ? { allowDirtyAddressReplace: true } : {}),
         });

@@ -468,7 +468,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
             deviceId: candidateDeviceId,
             refreshToken: candidateRefreshToken,
             invokeRefresh: async () => {
-              const r = await probeSwitchCloud<{ token?: string; refreshToken?: string; deviceId?: string }>({
+              const r = await probeSwitchCloud({
                 endpoint: targetEndpoint, token: "", action: "admin.refreshSession",
                 payload: { deviceId: candidateDeviceId, refreshToken: candidateRefreshToken }, cloudClientOverride: deps.optsCloudClient,
               });

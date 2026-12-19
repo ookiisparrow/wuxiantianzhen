@@ -115,19 +115,16 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     if (!cloudReachable || !input.cloud) return { status: "skipped", summary: "云端未连通，已跳过探针" };
     try {
       await input.sendCloudHeartbeat?.().catch((err) => { console.warn(`[selfCheck] sendCloudHeartbeat failed: ${errMsg(err)}`); return false; });
-      const health = await input.cloud.invoke<{
-        status?: "green" | "yellow" | "red";
-        checks?: Record<string, { status?: "green" | "yellow" | "red"; summary?: string; metrics?: Record<string, unknown> } | undefined>;
-      }>("admin.systemHealthCheck", {});
+      const health = await input.cloud.invoke("admin.systemHealthCheck", {});
       const st = health?.status ?? "green";
       const checks = health?.checks ?? {};
       const openDlq = Number(checks.deadLetters?.metrics?.openCount ?? 0);
       const redSummaries = Object.values(checks)
-        .filter((c): c is { status: "red"; summary: string } => c?.status === "red" && typeof c.summary === "string" && c.summary.trim().length > 0)
-        .map((c) => c.summary.trim());
+        .filter((c) => c?.status === "red" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c!.summary.trim());
       const yellowSummaries = Object.values(checks)
-        .filter((c): c is { status: "yellow"; summary: string } => c?.status === "yellow" && typeof c.summary === "string" && c.summary.trim().length > 0)
-        .map((c) => c.summary.trim());
+        .filter((c) => c?.status === "yellow" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c!.summary.trim());
       const detail = [...new Set([
         ...redSummaries,
         ...yellowSummaries,
@@ -173,7 +170,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
 
   const activeShopId = input.getDoudianShopId?.()?.trim() || input.doudianShopId?.trim() || undefined;
   const loadOverviewGroups = async () => {
-    const ov = await input.cloud!.invoke<{ doudianDispatchGroups?: DoudianDispatchGroupItem[] }>("admin.overview", {});
+    const ov = await input.cloud!.invoke("admin.overview", {});
     return (ov?.doudianDispatchGroups ?? []).filter(
       (g) => (!activeShopId || !g.doudianShopId || g.doudianShopId === activeShopId) && (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0,
     );
@@ -183,7 +180,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     let qRes: { groups?: DoudianDispatchGroupItem[] } | undefined;
     let qErr: unknown;
     try {
-      qRes = await input.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+      qRes = await input.cloud.invoke("admin.listDoudianDispatchQueue", {
         ...(activeShopId ? { doudianShopId: activeShopId } : {}), onlyEligibleNow: false,
       });
     } catch (err) {

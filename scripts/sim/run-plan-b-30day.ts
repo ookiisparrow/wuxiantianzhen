@@ -11,8 +11,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   DAY_MS, HOUR_MS, MINUTE_MS, computeTaxBrakeSafeStock, evaluatePageCaptureOverflow, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
-  type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
-  type OrdersPullResult, type RegionCode, type ShipmentDoc, type StockSyncTarget, type UserDoc,
+  type CloudActionOutput, type CloudCallArgs, type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
+  type OrdersPullResult, type RegionCode, type SharedCloudActionName, type ShipmentDoc, type StockSyncTarget, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
@@ -389,14 +389,15 @@ async function main(): Promise<void> {
 
     let maxOrderChunkSeen = 0, maxRefundChunkSeen = 0, commitChunksCount = 0;
     const hotFolderCloudClient: WorkstationCloudClient = {
-      async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+      async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+        const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
         if (action === "admin.commitDouyinCsv") {
           commitChunksCount++;
           const oLen = Array.isArray(payload.orderRows) ? payload.orderRows.length : 0, rLen = Array.isArray(payload.refundRows) ? payload.refundRows.length : 0;
           assert.ok(oLen <= 250 && rLen <= 250);
           maxOrderChunkSeen = Math.max(maxOrderChunkSeen, oLen); maxRefundChunkSeen = Math.max(maxRefundChunkSeen, rLen);
         }
-        return api.admin<T>(action, payload);
+        return api.admin<CloudActionOutput<A>>(action, payload);
       },
     };
 

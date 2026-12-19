@@ -12,8 +12,8 @@ import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN,
   asAddressId, asFen, asLedgerAccountId, asOrderId, asPackageId, asProductId, asShipmentId, asUserId,
   computeDoudianPickupSchedule, computeTaxBrakeSafeStock,
-  type AddressDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type PhotoReviewDoc,
-  type ProductDoc, type RecruitFunnelDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
+  type AddressDoc, type CloudActionOutput, type CloudCallArgs, type OrderDoc, type OrderPackageDoc, type PatternDoc, type PhotoReviewDoc,
+  type ProductDoc, type RecruitFunnelDoc, type SharedCloudActionName, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
   type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
@@ -88,10 +88,10 @@ function createHarness(db: DbAdapter = new InMemoryDb()) {
   const callCron = (action: string, nowUtcMs = T0) =>
     dispatchCloudAction({ db, ports, invocationSource: "internal", adminJwtSecret: SECRET, nowUtcMs }, action, {});
   const cloudClient: WorkstationCloudClient = {
-    async invoke<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-      const r = await callAdmin(action, payload);
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const r = await callAdmin(action, Object.fromEntries(Object.entries(args[0] ?? {})));
       if (!r.ok) throw new Error(`${r.code}: ${r.message}`);
-      return r.data as T;
+      return r.data as CloudActionOutput<A>;
     },
   };
   return { db, ports, adminToken, seedCatalog, callAdmin, callMp, callCron, cloudClient };

@@ -66,7 +66,7 @@ export async function batchLookupFulfillmentCards(
   for (const chunk of chunkArray(uniqueIds, 200)) {
     if (shouldAbort?.()) throw new Error("紧急急停已触发，退单碰撞检查已中止");
     try {
-      const res = await cloud.invoke<{ cards?: Record<string, OrderFulfillmentCard> }>("admin.batchLookupOrderFulfillmentCards", { externalOrderIds: chunk });
+      const res = await cloud.invoke("admin.batchLookupOrderFulfillmentCards", { externalOrderIds: chunk });
       if (isRecord(res?.cards)) {
         for (const [oid, card] of Object.entries(res.cards)) if (card) cards.set(oid, card as OrderFulfillmentCard);
         continue;
@@ -77,7 +77,7 @@ export async function batchLookupFulfillmentCards(
     for (const oid of chunk) {
       if (shouldAbort?.()) throw new Error("紧急急停已触发，退单碰撞检查已中止");
       try {
-        const card = await cloud.invoke<OrderFulfillmentCard>("admin.lookupOrderFulfillmentCard", { externalOrderId: oid });
+        const card = await cloud.invoke("admin.lookupOrderFulfillmentCard", { externalOrderId: oid });
         if (card) cards.set(oid, card);
       } catch (singleErr) {
         throw new Error(`退单履约状态查询失败：${errMsg(singleErr)}`);
@@ -240,7 +240,7 @@ export async function executeDispatchWaveOp(
     };
   };
   const fetchQueue = () =>
-    cloud.invoke<{ groups: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+    cloud.invoke("admin.listDoudianDispatchQueue", {
       ...(cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {}),
       onlyEligibleNow,
     });
@@ -482,7 +482,7 @@ export async function executeDispatchWaveOp(
             weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
             status: "pending_waybill_upload", trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
           });
-          const task = cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: exactRows }).then(applyUploadRes);
+          const task = cloud.invoke("admin.importDouyinLogistics", { rows: exactRows }).then(applyUploadRes);
           task.catch((err) => {
             console.warn(`[cdp] pipelined importDouyinLogistics failed for ${weaverNo}: ${errMsg(err)}`);
           });
@@ -497,7 +497,7 @@ export async function executeDispatchWaveOp(
           trackingNos: immediateTracks, ...(exactRows.length > 0 ? { waybills: exactRows } : {}), updatedAt: Date.now(),
         });
         if (hasImmediate) {
-          const upRes = await cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: exactRows });
+          const upRes = await cloud.invoke("admin.importDouyinLogistics", { rows: exactRows });
           applyUploadRes(upRes);
         }
       },
@@ -569,7 +569,7 @@ export async function executeDispatchWaveOp(
     if (recoveredRows.length > 0) {
       const failedBackfillIds = new Set<string>();
       for (const chunk of chunkArray(recoveredRows, 250)) {
-        const r = await cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+        const r = await cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
         const parsed = extractFailedLogisticsImportIds(r, chunk.map((c) => c.externalOrderId));
         for (const id of parsed.failedExternalOrderIds) failedBackfillIds.add(id);
       }

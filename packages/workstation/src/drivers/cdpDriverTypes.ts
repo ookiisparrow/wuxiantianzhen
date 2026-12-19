@@ -1,5 +1,7 @@
 import {
   classifyWorkstationFault,
+  type CloudActionOutput,
+  type CloudCallArgs,
   type DoudianDispatchGroupItem,
   type SharedCloudActionName,
 } from "@wxtz/shared";
@@ -28,10 +30,10 @@ import type {
 } from "../stateStore.ts";
 
 export interface WorkstationCloudClient {
-  invoke<T = unknown, A extends string = string>(
-    action: A & (string extends A ? unknown : SharedCloudActionName),
-    payload?: Record<string, unknown>,
-  ): Promise<T>;
+  invoke<A extends SharedCloudActionName>(
+    action: A,
+    ...args: CloudCallArgs<A>
+  ): Promise<CloudActionOutput<A>>;
 }
 
 export interface EgoCdpDriverOptions {

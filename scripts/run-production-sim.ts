@@ -16,9 +16,12 @@ import {
   inferRegionFromProvince,
   nextNonFourShortSeq,
   type AddressDoc,
+  type CloudActionOutput,
+  type CloudCallArgs,
   type LedgerEntryDoc,
   type OrderPackageDoc,
   type PhotoReviewDoc,
+  type SharedCloudActionName,
   type ShipmentDoc,
   type UserDoc,
   type WeaverAccountDoc,
@@ -367,7 +370,10 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
     async executeAddressModalPrefill() { return { ok: true, readyForSmsInput: true }; },
   });
 
-  const cloudClient: WorkstationCloudClient = { invoke: <T>(action: string, payload: Record<string, unknown> = {}) => mustAdmin<T>(action, payload) };
+  const cloudClient: WorkstationCloudClient = {
+    invoke: <A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>) =>
+      mustAdmin<CloudActionOutput<A>>(action, Object.fromEntries(Object.entries(args[0] ?? {}))),
+  };
   const wsStatePath = path.join(DATA_DIR, "workstation-state.json");
   const ws1 = createWorkstationServer({ transport: createReplayTransport({ productOutIdEmpty: true }), cloudClient, statePath: wsStatePath, waybillRetryDelaysMs: [0, 0] });
   ws1.engine.updateConfig({ cloudEndpointUrl: "https://example-cloud.tcloudbase.com/wxtz-api", cloudAdminToken: "jwt_test_123", deviceRefreshToken: "ref_test_456", autopilotMode: "full_auto" });
@@ -413,10 +419,11 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
 
   const pollState = { attempt: 0, targetOrderId: "6932900000000000001" };
   const fakeQueueCloud: WorkstationCloudClient = {
-    async invoke<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-      if (action === "admin.listDoudianDispatchQueue") return { groups: [{ weaverId: "usr_sim_w_001", weaverNo: "ZJ26101", doudianAddressAlias: "D1-ZJ26101-压测织女001", packageCount: 1, unscheduledPackageCount: 1, commaOrderIds: "6932900000000000001", unscheduledCommaOrderIds: "6932900000000000001", riskLevel: "normal", packages: [] }] } as unknown as T;
-      if (action === "admin.importDouyinLogistics") return { pickupScheduledUpdated: Array.isArray(payload.rows) ? payload.rows.length : 0, shippedUpdated: 0, signedUpdated: 0 } as unknown as T;
-      return mustAdmin<T>(action, payload);
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
+      if (action === "admin.listDoudianDispatchQueue") return { groups: [{ weaverId: "usr_sim_w_001", weaverNo: "ZJ26101", doudianAddressAlias: "D1-ZJ26101-压测织女001", packageCount: 1, unscheduledPackageCount: 1, commaOrderIds: "6932900000000000001", unscheduledCommaOrderIds: "6932900000000000001", riskLevel: "normal", packages: [] }] } as CloudActionOutput<A>;
+      if (action === "admin.importDouyinLogistics") return { pickupScheduledUpdated: Array.isArray(payload.rows) ? payload.rows.length : 0, shippedUpdated: 0, signedUpdated: 0 } as CloudActionOutput<A>;
+      return mustAdmin<CloudActionOutput<A>>(action, payload);
     },
   };
   const asyncWave = await new DoudianEgoCdpDriver({ transport: createReplayTransport({ asyncWaybillPollState: pollState }), cloud: fakeQueueCloud, waybillRetryDelaysMs: [0, 0] }).executeDispatchWave({ mode: "full_auto", singleWeaverId: "usr_sim_w_001" });

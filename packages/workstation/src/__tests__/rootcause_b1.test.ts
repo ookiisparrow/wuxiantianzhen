@@ -24,6 +24,7 @@ import {
   type EgoBrowserTransport,
   type PassiveCaptureResult,
 } from "../index.ts";
+import { makeMockCloud } from "./_helpers.ts";
 
 const stubCloneListing = async (): Promise<CloneListingExecutionResult> => ({
   ok: true,
@@ -386,21 +387,14 @@ process.stdin.on("end", () => {
       },
       executeAddressModalPrefill: async () => ({ ok: true, readyForSmsInput: false }),
     },
-    cloud: {
-      invoke: async (action, payload) => {
-        if (action === "admin.listDoudianDispatchQueue") {
-          return {
-            groups: [makeDispatchGroup(["ORD_A", "ORD_B", "ORD_C"])],
-          } as never;
-        }
-        if (action === "admin.importDouyinLogistics") {
-          const rows = (payload?.rows as Array<{ externalOrderId: string; trackingNo: string }>) ?? [];
-          uploadedRows.push(...rows);
-          return { pickupScheduledUpdated: rows.length, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] } as never;
-        }
-        return {} as never;
+    cloud: makeMockCloud({
+      "admin.listDoudianDispatchQueue": () => ({ groups: [makeDispatchGroup(["ORD_A", "ORD_B", "ORD_C"])] }),
+      "admin.importDouyinLogistics": (payload) => {
+        const rows = (payload?.rows as Array<{ externalOrderId: string; trackingNo: string }>) ?? [];
+        uploadedRows.push(...rows);
+        return { pickupScheduledUpdated: rows.length, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] };
       },
-    },
+    }),
     dispatchCheckpointPath: walPath,
     waybillRetryDelaysMs: [0],
   });
@@ -444,24 +438,15 @@ test("[L4-01] applyUploadRes, reconcilePendingDispatchWal, and reconcileParcelsA
       },
       executeAddressModalPrefill: async () => ({ ok: true, readyForSmsInput: false }),
     },
-    cloud: {
-      invoke: async (action) => {
-        if (action === "admin.listDoudianDispatchQueue") {
-          return {
-            groups: [makeDispatchGroup(["ORD_OK", "ORD_CONFLICT"])],
-          } as never;
-        }
-        if (action === "admin.importDouyinLogistics") {
-          return {
-            pickupScheduledUpdated: 1,
-            notFoundIds: [],
-            casConflictIds: ["pkg_internal_99"],
-            casConflictExternalOrderIds: ["ORD_CONFLICT"],
-          } as never;
-        }
-        return {} as never;
-      },
-    },
+    cloud: makeMockCloud({
+      "admin.listDoudianDispatchQueue": () => ({ groups: [makeDispatchGroup(["ORD_OK", "ORD_CONFLICT"])] }),
+      "admin.importDouyinLogistics": () => ({
+        pickupScheduledUpdated: 1,
+        notFoundIds: [],
+        casConflictIds: ["pkg_internal_99"],
+        casConflictExternalOrderIds: ["ORD_CONFLICT"],
+      }),
+    }),
     dispatchCheckpointPath: walWave,
     waybillRetryDelaysMs: [0],
   });
@@ -496,19 +481,14 @@ test("[L4-01] applyUploadRes, reconcilePendingDispatchWal, and reconcileParcelsA
       executeOnlinePostGroup: async () => ({ ok: true, firstSnapshot: makePassSnapshots([]).firstSnapshot, submitted: false, capturedTrackingNos: [], steps: [] }),
       executeAddressModalPrefill: async () => ({ ok: true, readyForSmsInput: false }),
     },
-    cloud: {
-      invoke: async (action) => {
-        if (action === "admin.importDouyinLogistics") {
-          return {
-            pickupScheduledUpdated: 0,
-            notFoundIds: [],
-            casConflictIds: ["pkg_internal_99"],
-            casConflictExternalOrderIds: ["ORD_CONFLICT"],
-          } as never;
-        }
-        return {} as never;
-      },
-    },
+    cloud: makeMockCloud({
+      "admin.importDouyinLogistics": () => ({
+        pickupScheduledUpdated: 0,
+        notFoundIds: [],
+        casConflictIds: ["pkg_internal_99"],
+        casConflictExternalOrderIds: ["ORD_CONFLICT"],
+      }),
+    }),
     dispatchCheckpointPath: walReconcile,
   });
 
@@ -542,20 +522,15 @@ test("[L4-01] applyUploadRes, reconcilePendingDispatchWal, and reconcileParcelsA
       executeOnlinePostGroup: async () => ({ ok: true, firstSnapshot: makePassSnapshots([]).firstSnapshot, submitted: false, capturedTrackingNos: [], steps: [] }),
       executeAddressModalPrefill: async () => ({ ok: true, readyForSmsInput: false }),
     },
-    cloud: {
-      invoke: async (action) => {
-        if (action === "admin.importDouyinLogistics") {
-          return {
-            shippedUpdated: 0,
-            signedUpdated: 0,
-            notFoundIds: [],
-            casConflictIds: ["pkg_internal_99"],
-            casConflictExternalOrderIds: ["ORD_CONFLICT"],
-          } as never;
-        }
-        return {} as never;
-      },
-    },
+    cloud: makeMockCloud({
+      "admin.importDouyinLogistics": () => ({
+        shippedUpdated: 0,
+        signedUpdated: 0,
+        notFoundIds: [],
+        casConflictIds: ["pkg_internal_99"],
+        casConflictExternalOrderIds: ["ORD_CONFLICT"],
+      }),
+    }),
     dispatchCheckpointPath: walParcels,
   });
 
@@ -605,34 +580,31 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
     executeAddressModalPrefill: async () => ({ ok: true, readyForSmsInput: false }),
   };
 
-  const cloud = {
-    invoke: async (action: string, payload: Record<string, unknown> = {}) => {
-      cloudCalls.push({ action, payload });
-      if (action === "admin.getCopilotStateSnapshot") {
-        return {
-          autoReshipTasks: [
-            {
-              packageId: "pkg_reship_1",
-              externalOrderIds: ["ORD_RESHIP_A"],
-              weaverId: "usr_w1",
-              weaverNo: "ZJ26108",
-              doudianAddressAlias: "D1-ZJ26108-林姨",
-              trackingNo: "YD11100000001",
-              failedCarrierCode: "yunda",
-              excludedCarriers: ["yunda"],
-              reason: "超时未揽收自动改派",
-            },
-          ],
-        } as never;
-      }
-      if (action === "admin.listDoudianDispatchQueue") return { groups: [] } as never;
-      if (action === "admin.recordAutoReship") {
+  const cloud = makeMockCloud(
+    {
+      "admin.getCopilotStateSnapshot": () => ({
+        autoReshipTasks: [
+          {
+            packageId: "pkg_reship_1",
+            externalOrderIds: ["ORD_RESHIP_A"],
+            weaverId: "usr_w1",
+            weaverNo: "ZJ26108",
+            doudianAddressAlias: "D1-ZJ26108-林姨",
+            trackingNo: "YD11100000001",
+            failedCarrierCode: "yunda",
+            excludedCarriers: ["yunda"],
+            reason: "超时未揽收自动改派",
+          },
+        ],
+      }),
+      "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
+      "admin.recordAutoReship": (payload) => {
         if (failRecordAutoReship) throw new Error("CLOUD_502_TEMP_ERROR");
-        return { ok: true, packageId: payload.packageId } as never;
-      }
-      return {} as never;
+        return { ok: true, packageId: payload.packageId };
+      },
     },
-  };
+    (action, payload) => { cloudCalls.push({ action, payload }); },
+  );
 
   const driver = new DoudianEgoCdpDriver({
     browserSession: session,
@@ -680,29 +652,23 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
 
   const engineDriver = new DoudianEgoCdpDriver({
     transport,
-    cloud: {
-      invoke: async (action: string) => {
-        if (action === "admin.getCopilotStateSnapshot") return { autoReshipTasks: [] } as never;
-        if (action === "admin.listDoudianDispatchQueue") return { groups: [] } as never;
-        if (action === "admin.recordAutoReship") throw new Error("STILL_STUCK");
-        return {} as never;
-      },
-    },
+    cloud: makeMockCloud({
+      "admin.getCopilotStateSnapshot": () => ({ autoReshipTasks: [] }),
+      "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
+      "admin.recordAutoReship": () => { throw new Error("STILL_STUCK"); },
+    }),
     dispatchCheckpointPath: walPathEngine,
   });
 
   const engine = new WorkstationAutopilotEngine({
     adapter: new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver: engineDriver }),
     egoDriver: engineDriver,
-    cloud: {
-      invoke: async (action: string) => {
-        if (action === "admin.getCopilotStateSnapshot") return { autoReshipTasks: [] } as never;
-        if (action === "admin.listDoudianDispatchQueue") return { groups: [] } as never;
-        if (action === "admin.getDoudianSettings") return { settings: {} } as never;
-        if (action === "admin.workstationHeartbeat") return { ok: true } as never;
-        return {} as never;
-      },
-    },
+    cloud: makeMockCloud({
+      "admin.getCopilotStateSnapshot": () => ({ autoReshipTasks: [] }),
+      "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
+      "admin.getDoudianSettings": () => ({ settings: {} }),
+      "admin.workstationHeartbeat": () => ({ ok: true }),
+    }),
     nowFn: () => Date.parse("2026-12-14T03:00:00Z"),
     deferAutostart: true,
     initialConfig: {

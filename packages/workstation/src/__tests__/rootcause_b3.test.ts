@@ -15,7 +15,7 @@ import { buildInPageRiskFetchSnippet } from "../ego/riskGuard.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
 import { mergeDoudianOrderResponses, parseDoudianOrderSearchListJson } from "../jsonParsers.ts";
 import { runStockDrawerSyncWriter } from "../writers/stockDrawerWriter.ts";
-import { withTestBrowserLock } from "./_helpers.ts";
+import { makeMockCloud, withTestBrowserLock } from "./_helpers.ts";
 
 function makeMockWindow(mockFetch: unknown, href = "https://fxg.jinritemai.com/ffa/morder/order/list") {
   return {
@@ -697,15 +697,12 @@ test("L3-10: runSafeStockCruise falls back to cached cloudSettings on transient 
       return { driver: "ego_cdp", updated: targets.length, skippedAligned: 0, readbackMismatches: [] };
     },
   } as never;
-  const fakeCloud = {
-    async invoke<T = unknown>(action: string): Promise<T> {
-      if (action === "admin.getSettingsSnapshot") throw new Error("Transient 503");
-      if (action === "admin.liveSafeStockPlan") return { "SKU-1": { readyStock: 0, craftCapacity: 10, totalSafeQty: 10 } } as T;
-      if (action === "admin.overview") return { currentMonthSalesFen: 9_600_000, envStage: "prod" } as T;
-      if (action === "admin.listCatalogStudioAssets") return { styles: [{ _id: "SKU-1", doudianProductId: "p1", autoSyncDoudianStock: true }], products: [{ skuCode: "SKU-1", priceFen: 5800 }] } as T;
-      return {} as T;
-    },
-  };
+  const fakeCloud = makeMockCloud({
+    "admin.getSettingsSnapshot": () => { throw new Error("Transient 503"); },
+    "admin.liveSafeStockPlan": () => ({ "SKU-1": { readyStock: 0, craftCapacity: 10, totalSafeQty: 10 } }),
+    "admin.overview": () => ({ currentMonthSalesFen: 9_600_000, envStage: "prod" }),
+    "admin.listCatalogStudioAssets": () => ({ styles: [{ _id: "SKU-1", doudianProductId: "p1", autoSyncDoudianStock: true }], products: [{ skuCode: "SKU-1", priceFen: 5800 }] }),
+  });
 
   // With cached ltd settings -> preserves ltd exemption (targetStock stays 10, NOT zeroed by sole-prop brake)
   const cachedEngine = new WorkstationAutopilotEngine({

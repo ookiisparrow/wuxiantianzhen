@@ -22,6 +22,7 @@ import {
   type DispatchWalStuckEntry,
   type DispatchWeaverCheckpoint,
 } from "../stateStore.ts";
+import type { WorkstationCloudClient } from "./cdpDriverTypes.ts";
 
 export interface DouyinLogisticsImportResponse {
   pickupScheduledUpdated?: number;
@@ -139,7 +140,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
   walPath: string | null | undefined;
   forceReconcile: boolean;
   nowFn: () => number;
-  cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
+  cloud: WorkstationCloudClient;
   captureParcelCenter: (stopBeforeEpochSec: number) => Promise<PassiveCaptureResult>;
   assertMatchedParcelJson: (cap: PassiveCaptureResult) => PassiveCaptureResult["responses"];
 }): Promise<void> {
@@ -175,7 +176,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
   if (plan.dispatchSavedRows.length > 0) {
     const failedIds = new Set<string>();
     for (const chunk of chunkArray(plan.dispatchSavedRows, 250)) {
-      const r = await cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+      const r = await cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
       const parsed = extractFailedLogisticsImportIds(r, chunk.map((w) => w.externalOrderId));
       for (const id of parsed.failedExternalOrderIds) failedIds.add(id);
     }
@@ -222,7 +223,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
         if (matchDecision.fallbackDispatchRows.length > 0) {
           const failedIds = new Set<string>();
           for (const chunk of chunkArray(matchDecision.fallbackDispatchRows, 250)) {
-            const r = await cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+            const r = await cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
             const parsed = extractFailedLogisticsImportIds(r, chunk.map((x) => x.externalOrderId));
             for (const id of parsed.failedExternalOrderIds) failedIds.add(id);
           }
@@ -253,7 +254,7 @@ export async function reconcileWalAfterParcelsImport(params: {
   walPath: string | null | undefined;
   logisticsRows: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo?: string; carrierCode?: string }>;
   failedLogisticsOrderIds: ReadonlySet<string>;
-  cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
+  cloud: WorkstationCloudClient;
 }): Promise<void> {
   const { walPath, logisticsRows, failedLogisticsOrderIds, cloud } = params;
   if (!walPath || logisticsRows.length === 0) return;

@@ -18,7 +18,7 @@ import {
   CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD, DESKTOP_NOTIFY_COOLDOWN_MS, MAX_DESKTOP_NOTIFY_KEYS,
   buildCloudHeartbeatPayload, evaluateCloudCronStaleness, filterActiveExceptionsAfterMaintenance,
   formatAlertDeliveryRecord, isBrowserDisconnectError, isManualOnlyRiskPause,
-  pruneBoundedTimestampMap, type CloudCronTimestamps,
+  pruneBoundedTimestampMap,
 } from "./livenessGuard.ts";
 
 export function pushExceptionOp(ctx: EngineContext, item: Omit<WorkstationExceptionCard, "id" | "createdAt">): void {
@@ -185,7 +185,7 @@ export async function sendCloudHeartbeatOp(ctx: EngineContext): Promise<boolean>
     lastAlertDelivery: st.lastAlertDelivery,
   });
   try {
-    const hbRes = await st.cloud.invoke<{ ok?: boolean; pendingCancelPickupCount?: number; cloudCron?: CloudCronTimestamps }>("admin.workstationHeartbeat", hbBuilt.payload);
+    const hbRes = await st.cloud.invoke("admin.workstationHeartbeat", hbBuilt.payload);
     if (st.consecutiveCloudHeartbeatFailures > 0) {
       st.consecutiveCloudHeartbeatFailures = 0;
       deps.alertNotifier.clearCooldown?.("cloud_heartbeat_failed");
@@ -367,7 +367,7 @@ export async function ensureCloudEnvStageResolvedOp(ctx: EngineContext): Promise
   if (!st.cloud || st.resolvedCloudEnvStage !== undefined) return;
   const endpoint = st.config.cloudEndpointUrl.trim();
   if (!endpoint || isLoopbackHttpUrl(endpoint)) return;
-  const ov = await st.cloud.invoke<{ envStage?: EnvStage }>("admin.overview", {});
+  const ov = await st.cloud.invoke("admin.overview", {});
   ctx.recordOverviewEnvStage(ov, endpoint);
 }
 

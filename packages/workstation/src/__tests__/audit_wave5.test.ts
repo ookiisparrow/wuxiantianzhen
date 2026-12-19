@@ -556,7 +556,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
 
     const { db: dbTax, cloud: taxCloud } = await makeSeededCloud(now);
     await dbTax.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_tax_warn"), buyerUserId: asUserId("usr_b_tax"), channel: "mp_wechat", legalEntityId: "sole_prop", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(8_750_000), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now });
-    const directPlan = await taxCloud.invoke<Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number }>>("admin.liveSafeStockPlan", { horizonDays: 5 });
+    const directPlan = await taxCloud.invoke("admin.liveSafeStockPlan", { horizonDays: 5 });
     const syncedTargets: Array<{ skuCode: string; targetStock: number }> = [];
     await withEngine({
       cloud: taxCloud, initialConfig: { doudianShopId: "D1" },

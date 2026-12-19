@@ -2152,7 +2152,7 @@ test("[D-1] openApiDriver and parseDoudianOrderSearchListJson emit empty maskedP
   });
   assert.equal(parsed.rows[0]?.maskedPhone, "");
   assert.equal(parsed.rows[1]?.maskedPhone, "");
-  const commit = await cloud.invoke<{ createdPackages: number; mergedOrders: number }>("admin.commitDouyinCsv", {
+  const commit = await cloud.invoke("admin.commitDouyinCsv", {
     orderRows: parsed.rows,
     refundRows: [],
     confirmZeroRefundsToday: true,

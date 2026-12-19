@@ -262,7 +262,7 @@ export async function tickDailyScheduleOp(
     if (shouldCheckMissedCatchup || shouldCheckUrgentRelay) {
       let fetchedGroups: DoudianDispatchGroupItem[] = [], queueFetchOk = false;
       try {
-        const qRes = await st.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+        const qRes = await st.cloud.invoke("admin.listDoudianDispatchQueue", {
           ...(st.config.doudianShopId ? { doudianShopId: st.config.doudianShopId } : {}), onlyEligibleNow: true,
         });
         fetchedGroups = Array.isArray(qRes?.groups) ? qRes.groups : [];
@@ -371,7 +371,7 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
     if (isLiveWrite && !isStagingLive) ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage });
     let queuedGroups: DoudianDispatchGroupItem[] | undefined;
     if (st.cloud && (st.config.autoSkipBadAddress === false || isStagingLive)) {
-      const qRes = await st.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+      const qRes = await st.cloud.invoke("admin.listDoudianDispatchQueue", {
         ...(st.config.doudianShopId ? { doudianShopId: st.config.doudianShopId } : {}), onlyEligibleNow: !opts?.singleWeaverId && !opts?.urgentOnly,
       });
       queuedGroups = filterDispatchGroups(qRes?.groups ?? [], opts ?? {}, deps.nowFn());

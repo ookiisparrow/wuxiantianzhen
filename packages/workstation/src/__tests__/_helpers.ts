@@ -37,10 +37,11 @@ export function makeCloudClient(db: InMemoryDb, now: number, sub = "usr_admin_ws
   const ports = createMockExternalPorts();
   const adminToken = signAdminJwt({ sub, role: "admin", exp: now + 3_600_000 }, TEST_SECRET);
   return {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
       const res = await dispatchCloudAction({ db, ports, adminJwtSecret: TEST_SECRET, adminToken, bankCryptoSecret: TEST_BANK_KEY, nowUtcMs: now }, action, payload);
       if (!res.ok) throw new Error(`[${res.code}] ${res.message}`);
-      return res.data as T;
+      return res.data as CloudActionOutput<A>;
     },
   };
 }
@@ -86,10 +87,11 @@ export function makeMockCloud(
   onCall?: (action: string, payload: Record<string, unknown>) => void,
 ): WorkstationCloudClient {
   return {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
       onCall?.(action, payload);
       const fn = handlers[action];
-      return (fn ? await fn(payload) : {}) as T;
+      return (fn ? await fn(payload) : {}) as CloudActionOutput<A>;
     },
   };
 }
