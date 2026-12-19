@@ -78,6 +78,7 @@ const OFFSET_EXEMPT_FILES = new Set([
   "packages/shared/src/businessClock.ts",
   "packages/workstation/src/ego/sharedRulesSnippet.ts",
   "packages/admin/src/sharedDoudianRules.js",
+  "packages/admin/src/sharedDoudianCsvParse.js",
 ]);
 
 // Exact ratchet allowlist for pre-existing hardcoded +8h CST millisecond offsets across all 6 packages (burned to 0).
@@ -85,7 +86,7 @@ const OFFSET_RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {};
 const MAX_OFFSET_RATCHET_COUNT = 0;
 
 const SKIP_SCAN_DIRS = new Set(["node_modules", "dist", "__tests__", "__repro__", "miniprogram_npm"]);
-const SKIP_SCAN_FILES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedPrimitives.ts"]);
+const SKIP_SCAN_FILES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedDoudianCsvParse.js", "sharedPrimitives.ts"]);
 
 async function loadJsLexer(): Promise<{ lexJsTs: (src: string) => { codeNoComments: string } }> {
   const url = pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href;

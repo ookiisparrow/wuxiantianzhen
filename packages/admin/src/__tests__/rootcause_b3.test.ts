@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mapDouyinOrderRows, parseCsvText } from "../douyinCsvParse.js";
+import { mapDouyinOrderRows, parseCsvText } from "../sharedDoudianCsvParse.js";
 
 test("L6-05: admin mapDouyinOrderRows enforces pending-only order status allowlist and fails closed on 100% non-pending export", () => {
   const allNonPendingCsv = [

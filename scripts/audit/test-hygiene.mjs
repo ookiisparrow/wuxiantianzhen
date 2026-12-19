@@ -25,6 +25,9 @@ export const CANONICAL_TEST_DIR_SET = new Set(TEST_DIRS);
 export const CANONICAL_REPRO_DIR_SET = new Set(REPRO_DIRS);
 export const EXACT_SYNCED_GENERATED_FILES = Object.freeze([
   "packages/admin/src/sharedDoudianRules.js",
+  "packages/admin/src/sharedDoudianRules.d.ts",
+  "packages/admin/src/sharedDoudianCsvParse.js",
+  "packages/admin/src/sharedDoudianCsvParse.d.ts",
   "packages/workstation/src/ego/sharedRulesSnippet.ts",
   "packages/mp-weaver/utils/sharedPrimitives.ts",
   "packages/mp-buyer/utils/sharedPrimitives.ts",
@@ -737,6 +740,99 @@ function findConditionalTestGating(codeOnly, testCallRe, baseLine, relPath, viol
   }
 }
 
+function unwrapOuterParens(expr) {
+  let s = expr.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    const bal = extractBalancedAligned(s, s, 0, "(", ")");
+    if (!bal || bal.endIdx !== s.length - 1) break;
+    s = bal.bodyCodeOnly.trim();
+  }
+  return s;
+}
+
+function parseConstantLiteral(rawExpr) {
+  const s = unwrapOuterParens(rawExpr);
+  if (!s) return null;
+  if (s === "true") return { kind: "boolean", value: true, truthy: true };
+  if (s === "false") return { kind: "boolean", value: false, truthy: false };
+  if (s === "null") return { kind: "null", value: null, truthy: false };
+  if (s === "undefined") return { kind: "undefined", value: undefined, truthy: false };
+  if (s.startsWith("!") && !s.startsWith("!=")) {
+    const inner = parseConstantLiteral(s.slice(1));
+    return inner ? { kind: "boolean", value: !inner.truthy, truthy: !inner.truthy } : null;
+  }
+  if (/^-?(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)$/.test(s)) {
+    const num = Number(s.replace(/_/g, ""));
+    if (Number.isFinite(num)) return { kind: "number", value: num, truthy: num !== 0 };
+  }
+  if (/^"([^"\\]|\\.)*"$/.test(s)) {
+    try {
+      const value = JSON.parse(s);
+      return { kind: "string", value, truthy: value.length > 0 };
+    } catch {
+      return null;
+    }
+  }
+  if (/^'([^'\\]|\\.)*'$/.test(s)) {
+    const body = s.slice(1, -1).replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+    return { kind: "string", value: body, truthy: body.length > 0 };
+  }
+  if (/^`([^`\\$]|\\.)*`$/.test(s)) {
+    const body = s.slice(1, -1).replace(/\\`/g, "`").replace(/\\\\/g, "\\");
+    return { kind: "string", value: body, truthy: body.length > 0 };
+  }
+  if (/^\[\s*\]$/.test(s)) return { kind: "empty_array", value: "[]", truthy: true };
+  if (/^\{\s*\}$/.test(s)) return { kind: "empty_object", value: "{}", truthy: true };
+  return null;
+}
+
+function isTriviallyTrueAssertion(method, args) {
+  const firstRaw = args[0]?.raw ?? "";
+  if (!method || method === "ok") {
+    const lit = parseConstantLiteral(firstRaw);
+    if (lit && lit.truthy) return true;
+    const cmpM = unwrapOuterParens(firstRaw).match(/^(.+?)\s*(===|!==|==|!=)\s*(.+)$/);
+    if (cmpM) {
+      const left = parseConstantLiteral(cmpM[1]);
+      const right = parseConstantLiteral(cmpM[3]);
+      if (left && right && left.kind === right.kind) {
+        const same = Object.is(left.value, right.value);
+        if ((cmpM[2] === "===" || cmpM[2] === "==") && same) return true;
+        if ((cmpM[2] === "!==" || cmpM[2] === "!=") && !same) return true;
+      }
+    }
+    return false;
+  }
+  if (args.length < 2) return false;
+  const left = parseConstantLiteral(firstRaw);
+  const right = parseConstantLiteral(args[1]?.raw ?? "");
+  if (!left || !right || left.kind !== right.kind) return false;
+  const isEmptyContainer = left.kind === "empty_array" || left.kind === "empty_object";
+  const same = Object.is(left.value, right.value);
+  if (method === "equal" || method === "strictEqual") return !isEmptyContainer && same;
+  if (method === "deepEqual" || method === "deepStrictEqual") return same;
+  if (method === "notEqual" || method === "notStrictEqual") return !isEmptyContainer && !same;
+  if (method === "notDeepEqual" || method === "notDeepStrictEqual") return !same;
+  return false;
+}
+
+function findTrivialAssertions(codeOnly, codeNoComments, relPath, violations) {
+  const assertCallRe = /(?<!\.)\bassert(?:\s*\.\s*(ok|equal|strictEqual|deepEqual|deepStrictEqual|notEqual|notStrictEqual|notDeepEqual|notDeepStrictEqual))?\s*\(/g;
+  let m;
+  while ((m = assertCallRe.exec(codeOnly)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, openParen, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (!isTriviallyTrueAssertion(m[1] ?? "", args)) continue;
+    const line = lineNumberAt(codeOnly, m.index);
+    const snippet = codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 70);
+    violations.push(
+      `${relPath}:${line}: trivial always-true assertion (${snippet}) — assert real observable behavior instead`,
+    );
+  }
+}
+
 export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
   const violations = [];
   const lex = lexJsTs(rawSrc);
@@ -955,6 +1051,8 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
       inspectTestCall(callee, member === "describe" || member === "suite", args, callLine, openParen, codeOnly);
     }
   }
+
+  findTrivialAssertions(codeOnly, codeNoComments, relPath, violations);
 
   // 4. Bad-status-quo / characterization-as-green patterns (exempt ONLY exact cloud architecture-guards.test.ts self-tests)
   if (!isSelfTestFile) {

@@ -10,11 +10,30 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRIM_FILE = path.join(ROOT, "packages/shared/src/clientPrimitives.ts");
 const SRC_FILE = path.join(ROOT, "packages/shared/src/doudian/rulesCore.ts");
 const ORDER_IDENTITY_FILE = path.join(ROOT, "packages/shared/src/doudian/orderIdentity.ts");
+const EXTRACTORS_FILE = path.join(ROOT, "packages/shared/src/doudian/extractors.ts");
+const CSV_PARSERS_FILE = path.join(ROOT, "packages/shared/src/doudian/csvParsers.ts");
 const ADMIN_OUT = path.join(ROOT, "packages/admin/src/sharedDoudianRules.js");
+const ADMIN_DTS_OUT = path.join(ROOT, "packages/admin/src/sharedDoudianRules.d.ts");
+const ADMIN_CSV_OUT = path.join(ROOT, "packages/admin/src/sharedDoudianCsvParse.js");
+const ADMIN_CSV_DTS_OUT = path.join(ROOT, "packages/admin/src/sharedDoudianCsvParse.d.ts");
 const INPAGE_OUT = path.join(ROOT, "packages/workstation/src/ego/sharedRulesSnippet.ts");
 const MP_WEAVER_OUT = path.join(ROOT, "packages/mp-weaver/utils/sharedPrimitives.ts");
 const MP_BUYER_OUT = path.join(ROOT, "packages/mp-buyer/utils/sharedPrimitives.ts");
 const ALLOWED_RULES_IMPORT_RE = /^\s*import\s+(?:type\s+)?\{[^}]*\}\s*from\s*["']\.\.\/clientPrimitives\.ts["'];?\r?\n?/gm;
+const ALLOWED_CSV_IMPORT_RE = /^\s*import\s+(?:type\s+)?\{[^}]*\}\s*from\s*["'](?:\.\.\/cst\.ts|\.\/extractors\.ts|\.\/rulesCore\.ts)["'];?\r?\n?/gm;
+
+function extractExportNames(tsSource) {
+  const valueNames = [...tsSource.matchAll(/^export\s+(?:async\s+)?(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)\b/gm)].map((m) => m[1]);
+  const typeNames = [...tsSource.matchAll(/^export\s+(?:type|interface)\s+([A-Za-z_$][\w$]*)\b/gm)].map((m) => m[1]);
+  return { valueNames, typeNames };
+}
+
+function buildReexportDts(header, valueEntries, typeEntries) {
+  const blocks = [header];
+  if (valueEntries.length > 0) blocks.push(`export {\n${valueEntries.map((n) => `  ${n},`).join("\n")}\n} from "@wxtz/shared";`);
+  if (typeEntries.length > 0) blocks.push(`export type {\n${typeEntries.map((n) => `  ${n},`).join("\n")}\n} from "@wxtz/shared";`);
+  return `${blocks.join("\n\n")}\n`;
+}
 
 function cleanStripped(raw) {
   return raw
@@ -37,6 +56,62 @@ export function buildSharedBrowserArtifacts() {
   const combinedSource = `${cleanStripped(primSource)}\n${cleanStripped(rulesWithoutAllowedImport)}`;
   const strippedEsm = cleanStripped(stripTypeScriptTypes(combinedSource, { mode: "strip" }));
   const adminJs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${strippedEsm}`;
+  const primExports = extractExportNames(primSource);
+  const rulesExports = extractExportNames(rulesWithoutAllowedImport);
+  const adminDts = buildReexportDts(
+    "// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs",
+    [...primExports.valueNames, ...rulesExports.valueNames],
+    [...primExports.typeNames, ...rulesExports.typeNames],
+  );
+
+  const extractorsSource = fs.readFileSync(EXTRACTORS_FILE, "utf8");
+  const mergeMatch = extractorsSource.match(/export\s+interface\s+MergeableLogisticsRow\s*\{[\s\S]*?\n\}\n\nexport\s+function\s+mergeLogisticsIntoMap[\s\S]*?\n\}/);
+  if (!mergeMatch) {
+    throw new Error("Could not extract mergeLogisticsIntoMap from packages/shared/src/doudian/extractors.ts");
+  }
+  const csvSource = fs.readFileSync(CSV_PARSERS_FILE, "utf8");
+  const csvWithoutAllowedImports = csvSource.replace(ALLOWED_CSV_IMPORT_RE, "");
+  if (/^\s*import\s+/m.test(csvWithoutAllowedImports)) {
+    throw new Error('packages/shared/src/doudian/csvParsers.ts may only import from "../cst.ts", "./extractors.ts", or "./rulesCore.ts"');
+  }
+  const mergeInternalTs = mergeMatch[0].replace(/^export\s+function\s+mergeLogisticsIntoMap/m, "function mergeLogisticsIntoMap");
+  const csvCombined = `${cleanStripped(mergeInternalTs)}\n${cleanStripped(csvWithoutAllowedImports)}`;
+  const csvStripped = cleanStripped(stripTypeScriptTypes(csvCombined, { mode: "strip" }));
+  const csvHeader = [
+    "// AUTO-GENERATED FROM packages/shared/src/doudian/csvParsers.ts (+ mergeLogisticsIntoMap from extractors.ts) — DO NOT EDIT.",
+    "// Run: node scripts/sync-shared-browser.mjs",
+    "",
+    "import {",
+    "  AFTERSALE_CLOSED_SUCCESS_RE,",
+    "  CST_OFFSET_MS,",
+    "  classifyDoudianAftersaleStage,",
+    "  classifyDoudianOrderStatus,",
+    "  excelSerialToCstUtcMs,",
+    "  extractDoudianOrderTags,",
+    "  isCorruptedExcelOrderId,",
+    "  normalizeCarrierCodeForCsv,",
+    "  normalizeCstBillTimeText,",
+    '} from "./sharedDoudianRules.js";',
+  ].join("\n");
+  const csvAliases = [
+    "export {",
+    "  decodeCsvText as decodeCsvBytes,",
+    "  normalizeCsvCarrierCode as normalizeCarrierCode,",
+    "  parseCsvCstDateTimeMs as parseCstDateTimeMs,",
+    "};",
+  ].join("\n");
+  const adminCsvJs = `${csvHeader}\n\n${csvStripped}\n${csvAliases}\n`;
+  const csvExports = extractExportNames(csvWithoutAllowedImports);
+  const adminCsvDts = buildReexportDts(
+    "// AUTO-GENERATED FROM packages/shared/src/doudian/csvParsers.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs",
+    [
+      ...csvExports.valueNames,
+      "decodeCsvText as decodeCsvBytes",
+      "normalizeCsvCarrierCode as normalizeCarrierCode",
+      "parseCsvCstDateTimeMs as parseCstDateTimeMs",
+    ],
+    csvExports.typeNames,
+  );
 
   const orderIdentitySource = fs.readFileSync(ORDER_IDENTITY_FILE, "utf8");
   const synthSuffixMatch = orderIdentitySource.match(/const\s+SYNTH_CHILD_SUFFIX_RE\s*=\s*(\/[^;\n]+\/)\s*;/);
@@ -60,13 +135,16 @@ export function buildSharedBrowserArtifacts() {
   const readOnlyWeaverBlock = `export const READ_ONLY_WEAVER_ACTIONS = Object.freeze([\n${readOnlyWeaverActions.map((a) => `  ${JSON.stringify(a)},`).join("\n")}\n] as const);\n`;
   const mpWeaverSharedPrimitivesTs = `// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${cleanStripped(primSource)}\n${readOnlyWeaverBlock}`;
 
-  return { adminJs, inPageTs, sharedPrimitivesTs, mpWeaverSharedPrimitivesTs };
+  return { adminJs, adminDts, adminCsvJs, adminCsvDts, inPageTs, sharedPrimitivesTs, mpWeaverSharedPrimitivesTs };
 }
 
 export function syncSharedBrowser({ checkOnly = false } = {}) {
-  const { adminJs, inPageTs, sharedPrimitivesTs, mpWeaverSharedPrimitivesTs } = buildSharedBrowserArtifacts();
+  const { adminJs, adminDts, adminCsvJs, adminCsvDts, inPageTs, sharedPrimitivesTs, mpWeaverSharedPrimitivesTs } = buildSharedBrowserArtifacts();
   const targets = [
     { filePath: ADMIN_OUT, expected: adminJs, label: "packages/admin/src/sharedDoudianRules.js" },
+    { filePath: ADMIN_DTS_OUT, expected: adminDts, label: "packages/admin/src/sharedDoudianRules.d.ts" },
+    { filePath: ADMIN_CSV_OUT, expected: adminCsvJs, label: "packages/admin/src/sharedDoudianCsvParse.js" },
+    { filePath: ADMIN_CSV_DTS_OUT, expected: adminCsvDts, label: "packages/admin/src/sharedDoudianCsvParse.d.ts" },
     { filePath: INPAGE_OUT, expected: inPageTs, label: "packages/workstation/src/ego/sharedRulesSnippet.ts" },
     { filePath: MP_WEAVER_OUT, expected: mpWeaverSharedPrimitivesTs, label: "packages/mp-weaver/utils/sharedPrimitives.ts" },
     { filePath: MP_BUYER_OUT, expected: sharedPrimitivesTs, label: "packages/mp-buyer/utils/sharedPrimitives.ts" },

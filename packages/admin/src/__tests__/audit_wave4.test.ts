@@ -6,13 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseCsvText,
-} from "../douyinCsvParse.js";
+} from "../sharedDoudianCsvParse.js";
 import { calculateBomMaterialCost, asFen, asOrderId, asPackageId, COLLECTIONS } from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, reconcileDouyinShippingBills, shipmentId } from "@wxtz/cloud";
 import { isAllowedDevOrigin, isJsonContentType, isPrivilegedDevAction, resolveDevSecrets } from "../../../../scripts/dev-server.ts";
 
 const [csvMod, coreMod, viewsMod, consoleMod, daemonMod] = await Promise.all([
-  "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js", "../../../../scripts/manage-daemons.mjs",
+  "../sharedDoudianCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js", "../../../../scripts/manage-daemons.mjs",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 const { isBadOrderId } = csvMod, { renderAll, renderLightboxContent, renderPhonePreviewHtml, readyStats } = viewsMod, { evaluateDaemonPortStatus, parseLsofPids } = daemonMod;
 const { STATE, buildInboxTasksFromOverview, buildWorkstationWsUrl, calcProductEconomics, callAdmin, callWorkstation, isAuthFailureResponse, resetSensitiveAdminState, resolveLoopbackWorkstationPort } = coreMod;

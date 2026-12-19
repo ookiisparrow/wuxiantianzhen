@@ -14,7 +14,7 @@ import {
   type ShipmentDoc,
 } from "@wxtz/shared";
 import { mustTransitionDoc } from "@wxtz/cloud";
-import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
+import { parseSpreadsheetBytes } from "../../../admin/src/sharedDoudianCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
   attemptAriaSelectorHeal, createEgoCliTransport, createWorkstationServer, evaluateJsonAddressDeleteLocks,

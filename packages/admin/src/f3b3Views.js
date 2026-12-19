@@ -157,7 +157,7 @@ const TASK_CAT_MAP = new Map([
   ["ticket", ["chat", "买家客服"]], ["ticket_alert", ["chat", "买家客服"]], ["funnel", ["recruit", "新人与发包"]], ["starter_kit", ["recruit", "新人与发包"]],
 ]);
 /** @param {import("./adminTypes.d.ts").AdminInboxTask} t @returns {{ key: string; label: string }} */
-const mapTaskCat = (t) => { const [key, label] = TASK_CAT_MAP.get(t.kind) || ["pay", "工资与签收"]; return { key, label }; };
+const mapTaskCat = (t) => { const [key = "pay", label = "工资与签收"] = TASK_CAT_MAP.get(t.kind) || []; return { key, label }; };
 
 function getDedupedOpenTickets() {
   const alertIds = new Set(
@@ -180,8 +180,8 @@ function renderInboxView() {
   if (openTkts.length) counts.set("chat", (counts.get("chat") || 0) + openTkts.length);
   if (STATE.inboxFilter !== "all" && !counts.get(STATE.inboxFilter)) STATE.inboxFilter = "all";
   const filters = [["all", "全部"], ["alert", "助手提醒"], ["addr", "改地址"], ["qc", "看照片"], ["refund", "退单拦截"], ["chat", "买家客服"], ["recruit", "新人与发包"], ["pay", "工资与签收"]]
-    .filter(([k]) => k === "all" || (counts.get(k) || 0) > 0);
-  const filterHtml = (counts.get("all") || 0) > 0 ? html`<div class="filter-pills" role="tablist" aria-label="按类别筛选待处理">${filters.map(([k, lbl]) =>
+    .filter(([k = ""]) => k === "all" || (counts.get(k) || 0) > 0);
+  const filterHtml = (counts.get("all") || 0) > 0 ? html`<div class="filter-pills" role="tablist" aria-label="按类别筛选待处理">${filters.map(([k = "", lbl = ""]) =>
     html`<button class="filter-pill tap-btn${STATE.inboxFilter === k ? " active" : ""}" data-inbox-filter="${k}" role="tab" aria-selected="${STATE.inboxFilter === k ? "true" : "false"}" type="button">${lbl} ${counts.get(k) || 0}</button>`,
   )}</div>` : "";
   /** @type {SafeHtml[]} */

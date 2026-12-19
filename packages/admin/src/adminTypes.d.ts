@@ -1,15 +1,22 @@
 import type {
   AdminCloudAction,
+  AdminOverviewCoolingOrderView,
+  AdminWeaverListItemView,
+  ClientSafeReviewerView,
   CloudActionOutput,
   CloudCallWithOptsArgs,
+  DeadLetterItemView,
+  DoudianDispatchGroupItem,
+  DouyinLogisticsCsvRow,
+  DouyinOrderCsvRow,
+  DouyinRefundCsvRow,
+  DouyinShippingBillInputRow,
+  OrderFulfillmentCard,
+  ParsedClosedRefundEntry,
+  RefundDoc,
+  SettlementBatchDoc,
+  TicketDoc,
 } from "@wxtz/shared";
-import type {
-  DouyinClosedRefundEntry,
-  DouyinOrderRow,
-  DouyinParcelLogisticsRow,
-  DouyinRefundRow,
-  DouyinShippingBillRow,
-} from "./douyinCsvParse.d.ts";
 
 export type DbMode = "local" | "staging" | "prod";
 export type AdminEnvStage = "" | DbMode;
@@ -115,99 +122,49 @@ export interface AdminInboxTask {
   batchId?: string;
 }
 
-export interface AdminDispatchPackage {
+export type AdminDispatchPackage = Partial<DoudianDispatchGroupItem["packages"][number]> & {
   _id?: string;
-  packageId?: string;
   status?: string;
   packageStatus?: string;
-  shipmentStatus?: string;
-  trackingNo?: string;
   externalOrderId?: string;
-  externalOrderIds?: string[];
   orderId?: string;
   orderIds?: string[];
-  skuSummary?: string;
   weaverNo?: string;
   manualHoldReason?: string;
-  preferJdUrgentRelay?: boolean;
-  promisedShipDeadlineAt?: number;
-  doudianRiskTags?: string[];
   scheduledPickupAt?: number;
   pickupWindowText?: string;
-  bagQrCode?: string;
   pickedUpAt?: number;
   itemsSnapshot?: Array<{ skuCode?: string; qty?: number }>;
-}
+};
 
-export interface AdminDispatchGroup {
-  weaverId?: string;
-  weaverNo?: string;
-  doudianShopId?: string;
-  doudianAddressAlias?: string;
-  doudianAddrSyncState?: string;
-  unscheduledPackageCount?: number;
-  packageCount?: number;
-  pickupScheduledCount?: number;
-  deferredPackageCount?: number;
-  unscheduledCommaOrderIds?: string;
-  commaOrderIds?: string;
-  riskLevel?: string;
-  preferJdUrgentRelay?: boolean;
-  urgentPackageCount?: number;
-  earliestDeadlineAt?: number;
+export type AdminDispatchGroup = Partial<Omit<DoudianDispatchGroupItem, "packages">> & {
   riskTags?: string[];
-  blockedReason?: string;
-  blockedCarriers?: string[];
   packages?: AdminDispatchPackage[];
   scheduledPickupPackages?: AdminDispatchPackage[];
-}
+};
 
-export interface AdminCoolingOrder {
-  packageId: string;
-  externalOrderIds?: string[];
-  skuSummary?: string;
-  channel?: string;
-  remainMin: number;
-}
+export type AdminCoolingOrder = Pick<AdminOverviewCoolingOrderView, "packageId" | "remainMin"> &
+  Partial<Pick<AdminOverviewCoolingOrderView, "externalOrderIds" | "skuSummary">> & { channel?: string };
 
-export interface AdminSettlementItem {
-  weaverId: string;
-  weaverNo?: string;
-  realName?: string;
-  amountFen?: number;
-}
+export type AdminSettlementItem = Partial<SettlementBatchDoc["items"][number]> & { weaverId: string };
 
-export interface AdminSettlementBatch {
-  _id?: string;
+export type AdminSettlementBatch = Partial<Omit<SettlementBatchDoc, "items" | "status">> & {
   batchId?: string;
   status?: string;
-  totalAmountFen?: number;
-  payeeCount?: number;
   items?: AdminSettlementItem[];
-}
+};
 
-export interface AdminReturnStationItem {
+export type AdminReturnStationItem = Partial<Omit<RefundDoc, "_id" | "packageId" | "returnStationStatus">> & {
   _id: string;
   packageId?: string;
   skuCode?: string;
-  returnAdvanceFen?: number;
-  returnBalanceFen?: number;
   returnStationStatus?: string;
-}
+};
 
-export interface AdminCourierClaim {
-  _id: string;
-  packageId?: string;
-}
+export type AdminCourierClaim = Pick<RefundDoc, "_id"> & { packageId?: string };
 
-export interface AdminPendingRefund {
-  _id: string;
-  orderId?: string;
-  packageId?: string;
-  trigger?: string;
-  amountFen?: number;
-  reason?: string;
-}
+export type AdminPendingRefund = Pick<RefundDoc, "_id"> &
+  Partial<Pick<RefundDoc, "orderId" | "packageId" | "trigger" | "amountFen" | "reason">>;
 
 export interface AdminReconcileStatus {
   ok?: boolean;
@@ -217,66 +174,39 @@ export interface AdminReconcileStatus {
   [key: string]: unknown;
 }
 
-export interface AdminTaxPolicy {
-  monthlyRevenueTaxAlertFen?: number;
-  taxBrakeFen?: number;
-  solePropMonthlyCeilingFen?: number;
-}
-
 export type AdminOverview = CloudActionOutput<"admin.overview">;
 
-export interface AdminAlertWebhookStatus {
-  source?: "env" | "db" | "none" | string;
-  enabled?: boolean;
-  hasUrl?: boolean;
-  maskedUrl?: string;
-}
+export type AdminTaxPolicy = Partial<AdminOverview["taxPolicy"]>;
 
-export interface AdminAuthorizedDevice {
+export type AdminAlertWebhookStatus = Partial<Omit<CloudActionOutput<"admin.setAlertWebhook">, "source">> & {
+  source?: CloudActionOutput<"admin.setAlertWebhook">["source"] | string;
+};
+
+export type AdminAuthorizedDevice = Partial<Omit<CloudActionOutput<"admin.listDeviceSessions">[number], "deviceId" | "deviceType">> & {
   deviceId: string;
-  name?: string;
   deviceType?: string;
-  active?: boolean;
-  revoked?: boolean;
-  expiresAt?: number;
-}
+};
 
-export interface AdminBagStickersSummary {
-  bagStockTotal?: number;
-  lowStockThreshold?: number;
-  weavers?: Array<{
-    weaverId: string;
-    weaverNo?: string;
-    name?: string;
-    realName?: string;
-    unusedCount?: number;
-  }>;
-  lowStockQueue?: Array<{
-    weaverId: string;
-    weaverNo?: string;
-    name?: string;
-    realName?: string;
-    status?: string;
-    remainingCount?: number;
-    unusedCount?: number;
-  }>;
-}
+export type AdminBagStickersSummary = Partial<Omit<AdminSettings["bagStickers"], "weavers" | "lowStockQueue">> & {
+  weavers?: Array<Partial<AdminSettings["bagStickers"]["weavers"][number]> & { weaverId: string; name?: string }>;
+  lowStockQueue?: Array<
+    Partial<Omit<AdminSettings["bagStickers"]["lowStockQueue"][number], "weaverId" | "status">> & {
+      weaverId: string;
+      name?: string;
+      status?: string;
+      unusedCount?: number;
+    }
+  >;
+};
 
 export type AdminSettings = CloudActionOutput<"admin.getSettingsSnapshot">;
 
 export type SystemHealthReport = CloudActionOutput<"admin.systemHealthCheck">;
 
-export interface DeadLetterItem {
+export type DeadLetterItem = Partial<Omit<DeadLetterItemView, "id" | "status">> & {
   id: string;
-  service?: string;
-  operation?: string;
-  targetId?: string;
-  errorMessage?: string;
-  retryCount?: number;
   status?: string;
-  createdAt?: number;
-  updatedAt?: number;
-}
+};
 
 export type StudioAssets = Omit<
   CloudActionOutput<"admin.listCatalogStudioAssets">,
@@ -285,76 +215,39 @@ export type StudioAssets = Omit<
 
 export type StudioStyleItem = StudioAssets["styles"][number];
 
-export interface AdminWeaver {
-  userId: string;
-  weaverNo: string;
-  name?: string;
-  region?: string;
-  pool?: string;
-  shippingMode?: string;
-  doudianShopId?: string;
-  acceptingOrders?: boolean;
-  doudianAddrSyncState?: string;
-  doudianAddressAlias?: string;
-  creditScore: number;
-  completedCount?: number;
-  inHandCount?: number;
-  certifiedStyles?: string[];
-  smartAddr?: string;
-}
+export type AdminWeaver = Pick<AdminWeaverListItemView, "userId" | "weaverNo" | "creditScore"> &
+  Partial<Omit<AdminWeaverListItemView, "userId" | "weaverNo" | "creditScore" | "pool" | "shippingMode" | "doudianAddrSyncState">> & {
+    pool?: string;
+    shippingMode?: string;
+    doudianAddrSyncState?: string;
+  };
 
-export interface AdminReviewer {
-  _id: string;
-  displayName: string;
-  username: string;
-  status?: string;
-  boundUserId?: string;
-}
+export type AdminReviewer = Pick<ClientSafeReviewerView, "_id" | "displayName" | "username"> &
+  Partial<Pick<ClientSafeReviewerView, "boundUserId">> & { status?: string };
 
 export type RecruitAdminState = CloudActionOutput<"admin.getRecruitAdminState">;
 
 export type AnalyticsSummary = CloudActionOutput<"admin.getAnalyticsSummary">;
 
-export interface AdminTicket {
+export type AdminTicket = Partial<Omit<TicketDoc, "_id" | "status" | "type" | "role">> & {
   _id: string;
   status?: string;
   type?: string;
   role?: string;
-  userId?: string;
-  relatedId?: string;
   title?: string;
-  content?: string;
-  reply?: string;
   adminReply?: string;
-  createdAt?: number;
-  updatedAt?: number;
   orderId?: string;
   externalOrderId?: string;
   senderName?: string;
   weaverName?: string;
   summary?: string;
   messages?: Array<{ text?: string }>;
-}
+};
 
-export interface LookupOrderCard {
-  found: boolean;
-  externalOrderId?: string;
-  matchedExternalOrderId?: string;
-  matchedBy?: "direct" | "parent";
-  packageId?: string;
-  packageStatus?: string;
-  shipmentStatus?: string;
+export type LookupOrderCard = OrderFulfillmentCard & {
   weaverRegion?: string;
-  weaverNo?: string;
   safeProofText?: string;
-  skuSummary?: string;
-  bagQrCode?: string;
-  trackingNo?: string;
-  carrierCode?: string;
-  pickedUpAt?: number;
-  signedAt?: number;
-  anomalyTypes?: string[];
-}
+};
 
 export interface SelfCheckItem {
   layer: string;
@@ -603,12 +496,12 @@ export interface VideoPickTarget {
   roundIdx: number;
 }
 
-export interface SafeStockPlanEntry {
-  totalSafeQty: number;
-  readyStock: number;
-  craftCapacity: number;
+export type SafeStockPlanEntry = Pick<
+  CloudActionOutput<"admin.liveSafeStockPlan">[string],
+  "totalSafeQty" | "readyStock" | "craftCapacity"
+> & {
   [key: string]: unknown;
-}
+};
 
 export interface SafeStockState {
   horizonDays: number;
@@ -659,17 +552,17 @@ export interface AdminState {
   csLookupQuery: string;
   csLookupCard: LookupOrderCard | null;
   activeSettleBatchId: string;
-  csvOrderRows: DouyinOrderRow[];
-  csvRefundRows: DouyinRefundRow[] | undefined;
+  csvOrderRows: DouyinOrderCsvRow[];
+  csvRefundRows: DouyinRefundCsvRow[] | undefined;
   csvClosedRefundExternalIds: string[];
-  csvClosedRefundEntries: DouyinClosedRefundEntry[];
+  csvClosedRefundEntries: ParsedClosedRefundEntry[];
   csvOrderFileName: string;
   csvRefundFileName: string;
   csvStep12Summary: string;
-  csvLogRows: DouyinParcelLogisticsRow[];
+  csvLogRows: DouyinLogisticsCsvRow[];
   csvLogFileName: string;
   csvStep3Summary: string;
-  csvBills: DouyinShippingBillRow[];
+  csvBills: DouyinShippingBillInputRow[];
   csvBillFileName: string;
   csvStep4Summary: string;
   issuedDeviceBanner: IssuedDeviceBanner | null;

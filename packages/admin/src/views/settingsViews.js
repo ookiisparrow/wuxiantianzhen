@@ -115,7 +115,7 @@ function renderSettingsWeaverSection(cfg) {
   const pageItems = filtered.slice((page - 1) * ps, page * ps);
   const bs = cfg.bagStickers || { bagStockTotal: 0, lowStockThreshold: 10, weavers: [], lowStockQueue: [] };
   const bagW = Array.isArray(bs.weavers) ? bs.weavers : [], lowQ = Array.isArray(bs.lowStockQueue) ? bs.lowStockQueue : [];
-  if (!STATE.bagBindWeaver && bagW.length) STATE.bagBindWeaver = bagW[0].weaverId;
+  if (!STATE.bagBindWeaver && bagW[0]) STATE.bagBindWeaver = bagW[0].weaverId;
   const pendLow = lowQ.filter((x) => x.status === "pending"), visLow = STATE.showAllLowBagQueue ? lowQ : (pendLow.length ? pendLow : lowQ.slice(0, 15));
   const rec = STATE.recruitState || { passPercentile: 30, regionGates: [], waitingByRegion: {} }, revs = STATE.reviewers || [];
   const bagOpts = bagW.length

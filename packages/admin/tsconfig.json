@@ -12,8 +12,8 @@
     "checkJs": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "noImplicitAny": true,
-    "strictNullChecks": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "types": []
   },
@@ -21,6 +21,7 @@
     "src/**/*.js"
   ],
   "exclude": [
-    "src/sharedDoudianRules.js"
+    "src/sharedDoudianRules.js",
+    "src/sharedDoudianCsvParse.js"
   ]
 }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const [csvMod, coreMod, viewsMod, consoleMod] = await Promise.all([
-  "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
+  "../sharedDoudianCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 
 const { mapDouyinRefundRows, mapDouyinShippingBillRows, parseCsvText } = csvMod;

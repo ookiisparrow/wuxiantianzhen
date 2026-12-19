@@ -280,7 +280,7 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-resale-settle": handleResaleSettle,
   "data-claim-recover": (id) => handleCourierClaim(id, false),
   "data-claim-bad": (id) => handleCourierClaim(id, true),
-  "data-rf-op": (v) => { const [op, refundId] = v.split(":"); return runAdminAction("退款审批", "admin.resolveRefund", { refundId, approve: op === "approve" }, op === "approve" ? "已同意原路退款" : "已驳回退款申请", { log: `退款单审批：${refundId} -> ${op}` }); },
+  "data-rf-op": (v) => { const [op, refundId] = v.split(":"); if (!refundId) return; return runAdminAction("退款审批", "admin.resolveRefund", { refundId, approve: op === "approve" }, op === "approve" ? "已同意原路退款" : "已驳回退款申请", { log: `退款单审批：${refundId} -> ${op}` }); },
   "data-driver": (rawDriver) => {
     const driver = rawDriver === "doudian_openapi" ? "doudian_openapi" : rawDriver === "ego_cdp" ? "ego_cdp" : null;
     if (!driver) return;
@@ -323,7 +323,8 @@ export async function handleGlobalClick(e) {
   }
   if (!btn || btn.disabled || btn.hasAttribute?.("disabled")) return;
   if (btn.closest("#manualMenuPopover") && !btn.hasAttribute("data-toggle-manual-menu")) STATE.manualMenuOpen = false;
-  if (btn.id && CLOSE_DIALOGS[btn.id]) return closeDialog(CLOSE_DIALOGS[btn.id]);
+  const closeDlgId = btn.id ? CLOSE_DIALOGS[btn.id] : undefined;
+  if (closeDlgId) return closeDialog(closeDlgId);
   const modalSpec = btn.id ? MODAL_BY_ID[btn.id] : undefined;
   if (modalSpec) return openModal(modalSpec[0], modalSpec[1]);
   const toggleKey = btn.id ? TOGGLE_STATE_ID[btn.id] : undefined;
@@ -490,7 +491,7 @@ export function handleGlobalKeydown(e) {
     $("btnAdminLoginSubmit")?.click();
   } else if (e.target.id === "inpCsLookupOrder") {
     e.preventDefault();
-    void CLICK_BY_ID.btnCsLookupOrder();
+    void CLICK_BY_ID.btnCsLookupOrder?.(/** @type {HTMLElement} */ (e.target));
   }
 }
 

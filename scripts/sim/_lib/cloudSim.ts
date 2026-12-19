@@ -9,7 +9,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { LEDGER_ACCOUNT_CODES, type LedgerEntryDoc, type WeaverAccountDoc } from "@wxtz/shared";
-import { parseCsvText } from "../../../packages/admin/src/douyinCsvParse.js";
+import { parseCsvText } from "../../../packages/admin/src/sharedDoudianCsvParse.js";
 
 export { parseCsvText };
 

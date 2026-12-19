@@ -5,7 +5,7 @@ import {
   decodeCsvBytes, mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows,
   mapDouyinShippingBillRows, normalizeCarrierCode, parseCstDateTimeMs, parseCsvText,
   parseSpreadsheetBytes, signedYuanToFen, yuanToFen,
-} from "../douyinCsvParse.js";
+} from "../sharedDoudianCsvParse.js";
 
 const ORD_HDR = "子订单编号,商家编码,商品数量,订单应付金额,省,市,收件人,收件人手机号";
 const mapOrd = (body: string) => mapDouyinOrderRows(parseCsvText(`${ORD_HDR}\r\n${body}`));

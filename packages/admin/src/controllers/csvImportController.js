@@ -1,4 +1,4 @@
-import { mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseSpreadsheetBytes } from "../douyinCsvParse.js";
+import { mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseSpreadsheetBytes } from "../sharedDoudianCsvParse.js";
 import {
   STATE, addLog, calcProductEconomics, callAdmin, callWorkstation, loadCatalogStudio, loadStyleIntoStudio,
   parseBoundedInt, refreshOverview,
@@ -76,7 +76,7 @@ export async function commitCsvStep12() {
   const closedEntries = Array.isArray(STATE.csvClosedRefundEntries) && STATE.csvClosedRefundEntries.length > 0
     ? STATE.csvClosedRefundEntries
     : (Array.isArray(STATE.csvClosedRefundExternalIds)
-      ? STATE.csvClosedRefundExternalIds.map((externalOrderId) => /** @type {import("../douyinCsvParse.d.ts").DouyinClosedRefundEntry} */ ({ externalOrderId }))
+      ? STATE.csvClosedRefundExternalIds.map((externalOrderId) => /** @type {import("@wxtz/shared").ParsedClosedRefundEntry} */ ({ externalOrderId }))
       : []);
   const hasClosed = closedEntries.length > 0;
   if (!orderRows.length && !(Array.isArray(STATE.csvRefundRows) && STATE.csvRefundRows.length) && !hasClosed) {
@@ -101,8 +101,9 @@ export async function commitCsvStep12() {
   const preview = await previewCsvChunk(firstPayload, "CSV 预检未通过，请核对文件后重试");
   let totalValid = Number(preview.validOrderCount ?? preview.newOrderCount ?? (orderChunks[0]?.length ?? 0));
   for (let i = 1; i < orderChunks.length; i++) {
-    const r = await previewCsvChunk({ orderRows: orderChunks[i], refundRows: [], confirmZeroRefundsToday: true }, `第 ${i + 1} 批订单 CSV 预检未通过，请核对文件后重试`);
-    totalValid += Number(r.validOrderCount ?? r.newOrderCount ?? orderChunks[i].length);
+    const chunk = orderChunks[i] ?? [];
+    const r = await previewCsvChunk({ orderRows: chunk, refundRows: [], confirmZeroRefundsToday: true }, `第 ${i + 1} 批订单 CSV 预检未通过，请核对文件后重试`);
+    totalValid += Number(r.validOrderCount ?? r.newOrderCount ?? chunk.length);
   }
   for (let j = 1; j < refundChunks.length; j++) {
     await previewCsvChunk({ orderRows: [], refundRows: refundChunks[j], confirmZeroRefundsToday: true }, `第 ${j + 1} 批退单 CSV 预检未通过，请核对文件后重试`);
@@ -117,7 +118,7 @@ export async function commitCsvStep12() {
     pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, needsAdminRefundExternalIds: [],
   };
   const isMultiChunk = orderChunks.length > 1 || refundChunks.length > 1;
-  const closedPayloadOf = (/** @type {import("../douyinCsvParse.d.ts").DouyinClosedRefundEntry[]} */ c) => {
+  const closedPayloadOf = (/** @type {import("@wxtz/shared").ParsedClosedRefundEntry[]} */ c) => {
     const matched = [];
     const seen = new Set();
     for (const e of c) {
