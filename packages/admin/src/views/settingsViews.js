@@ -165,9 +165,9 @@ function renderSettingsWeaverSection(cfg) {
 
 /** @param {SettingsDefaults} cfg @returns {SafeHtml} */
 function renderSettingsMoneySection(cfg) {
-  const ov = STATE.overview || {}, allBatches = [...(ov.openSettlementBatches || []), ...(ov.settledBatches || [])];
-  const returns = ov.returnStationItems || [], claims = ov.pendingCourierClaims || [], refunds = ov.pendingRefunds || [];
-  const recon = ov.latestReconcileStatus, reconMis = Number(recon?.mismatchCount ?? (Array.isArray(recon?.mismatches) ? recon.mismatches.length : 0));
+  const ov = STATE.overview, allBatches = [...(ov?.openSettlementBatches || []), ...(ov?.settledBatches || [])];
+  const returns = ov?.returnStationItems || [], claims = ov?.pendingCourierClaims || [], refunds = ov?.pendingRefunds || [];
+  const recon = ov?.latestReconcileStatus, reconMis = Number(recon?.mismatchCount ?? (Array.isArray(recon?.mismatches) ? recon.mismatches.length : 0));
   const reconOk = !recon || (recon.ok === true && reconMis === 0), tax = getTaxMetrics();
   /** @param {string} lbl @param {string} val @param {string} [cls] @returns {SafeHtml} */
   const kpi = (lbl, val, cls = "") => cardBox(html`<div class="q-sub">${lbl}</div><div class="kpi-val ${cls}">${val}</div>`, "p16");
@@ -186,7 +186,7 @@ function renderSettingsMoneySection(cfg) {
         html`<button class="btn btn-primary btn-sm tap-btn" id="btnExportBankPayout" type="button">生成打款表</button>`)}
     </div>
     ${allBatches.length ? cardBox(allBatches.map((b) => {
-      const bid = b._id || b.batchId || "", isOpen = b.status === "exported" || b.status === "confirming";
+      const bid = b._id || "", isOpen = b.status === "exported" || b.status === "confirming";
       const stB = badge(isOpen ? "b-warn" : b.status === "voided" ? "b-muted" : "b-ok", isOpen ? "待核销" : b.status === "voided" ? "已作废" : "已打款");
       const openBtns = isOpen ? btnSet([["btn-primary", "核销 / 退票", html`data-open-settle="${bid}"`], ["btn-danger", "作废", html`data-void-batch="${bid}"`]]) : "";
       return ri(html`<div><strong>${bid}</strong> · ¥${fenToYuan(b.totalAmountFen || 0)}（${b.payeeCount || 0} 人） ${stB}</div>`, fx6(html`${btn("btn-ghost btn-xs", "重下表格", html`data-redownload-batch="${bid}"`)}${openBtns}`));
@@ -360,9 +360,9 @@ export function renderCsvView() {
       ${stepBox("第 3 步 · 包裹中心物流表", "csvLogFile", "③ 包裹中心导出表 (.xlsx / .csv / .zip)", STATE.csvLogFileName, `${STATE.csvLogRows.length} 单`, "step3", "导入物流与揽收", STATE.csvStep3Summary)}
       ${stepBox("第 4 步 · 在线寄件运费账单", "csvBillFile", "④ 在线寄件运费账单 (.xlsx / .csv / .zip)", STATE.csvBillFileName, `${STATE.csvBills.length} 笔`, "step4", "核对运费账单", STATE.csvStep4Summary)}`)}
     ${holdableReadyPkgs.length ? cardBox(html`<strong class="fs-md">待发包裹人工拦截（暂挂防自动发件）</strong>${holdableReadyPkgs.map((pkg) => {
-      const pid = pkg._id || pkg.packageId || "";
-      const ext = (pkg.externalOrderIds || []).join(" / ") || pkg.orderId || pid;
-      const sku = (pkg.itemsSnapshot || []).map((it) => `${it.skuCode}×${it.qty}`).join("、") || pkg.skuSummary || "";
+      const pid = pkg._id || "";
+      const ext = (pkg.externalOrderIds || []).join(" / ") || pkg.orderIds?.[0] || pid;
+      const sku = (pkg.itemsSnapshot || []).map((it) => `${it.skuCode}×${it.qty}`).join("、");
       return ri(
         html`<div><strong>${pid} · ${ext}</strong><div class="q-sub">状态 ${pkg.status || ""}${sku ? ` · ${sku}` : ""}</div></div>`,
         btn("btn-warn btn-xs", "暂挂防自动发件", html`data-hold-pkg="${pid}"`),

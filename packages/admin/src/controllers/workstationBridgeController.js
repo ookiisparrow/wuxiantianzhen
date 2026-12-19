@@ -612,8 +612,8 @@ export const restartLocalDaemon = () => isLoopbackOriginPage() && runAction(asyn
 async function syncCloudAlertWebhook(patch) {
   if (!isAdminAuthed()) return null;
   const view = await callAdmin("admin.setAlertWebhook", patch);
-  if (view && typeof view === "object" && "source" in view) {
-    STATE.settings = { ...(STATE.settings || {}), alertWebhook: view };
+  if (STATE.settings && view && typeof view === "object" && "source" in view) {
+    STATE.settings = { ...STATE.settings, alertWebhook: view };
   } else {
     await loadSettings().catch(warnCatch("reloadSettings"));
   }

@@ -825,7 +825,7 @@ export function buildInboxTasksFromOverview(/** @type {import("./adminTypes.d.ts
   }
   for (const w of ov.doudianAddressTodos || []) {
     if (w.doudianAddrSyncState === "cold_evicted") continue;
-    const who = w.realName || w.doudianAddressAlias || w.weaverNo || "织女";
+    const who = w.doudianAddressAlias || w.weaverNo || "织女";
     const title = w.doudianAddrSyncState === "dirty_addr_changed" ? `${who}换了收货地址，抖店里还没改` : `${who}还没录进抖店地址库`;
     mk(`addr:${w.userId}`, "address_sync", title, w.smartFillLine || "在抖店地址库保存后点确认，系统会自动接着发", "确认已填好", "暂不启用", w,
       { addrSmartText: w.smartFillLine || w.doudianAddressAlias || w.weaverNo || w.userId, missingSendAddr: !w.address });
@@ -844,19 +844,19 @@ export function buildInboxTasksFromOverview(/** @type {import("./adminTypes.d.ts
       k.smartAddr || "复制地址寄出后，填入快递单号点确认", "确认已寄出", "稍后处理", k, { addrSmartText: k.smartAddr || "" });
   }
   for (const b of ov.openSettlementBatches || []) {
-    const bid = b._id || b.batchId || "";
+    const bid = b._id || "";
     mk(`payout:${bid}`, "payout", `工资已算好，${b.payeeCount || 0} 人共 ¥${fenToYuan(b.totalAmountFen || 0)}`,
       "网银汇款完成后点确认入账，有退票可单人勾选剔除", "核销并入账", "下载打款表", b, { batchId: bid });
   }
   for (const tk of ov.openTickets || []) {
-    const content = String(tk.content || tk.title || "");
+    const content = String(tk.content || "");
     if (tk.type === "after_sale" || tk.type === "order_issue" || /包裹异常|退单预警|超时/.test(content)) {
       mk(`tkt:${tk._id}`, "ticket_alert", content.slice(0, 68) || `异常工单 ${tk._id}`,
         content.length > 68 ? content : "来自抖店包裹/售后自动巡检预警，联系处理后可直接标记办结。", "标记已处理", "去客服页查看详情", tk);
     }
   }
   for (const pkg of ov.inTransitPackages || []) {
-    const pid = pkg.packageId || pkg._id || "", ext = pkg.externalOrderIds?.[0] || pkg.externalOrderId || pkg.orderId || pid;
+    const pid = pkg.packageId || "", ext = pkg.orderId || pid;
     if (pid) mk(`sign:${pid}`, "manual_sign", `在途包裹 ${pkg.trackingNo || ext}`,
       `订单 ${ext} · 如物流已实际签收但抖店未回传，可直接点确认签收解冻织女工价。`, "确认已签收（解冻工价）", "稍后再看", pkg);
   }

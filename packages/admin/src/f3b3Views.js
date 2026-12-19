@@ -54,10 +54,10 @@ function renderAutopilotBanner() {
     : !STATE.wsOnline ? (openCnt > 0 ? `本机助手未连接 · ${openCnt} 件事待处理` : "本机助手未连接")
       : !autoOn ? "已暂停自动运行" : openCnt === 0 ? "自动运行中 · 没事需要处理" : `自动运行中 · ${openCnt} 件事等你点`;
   const weaverQuick = STATE.showWeaverRows ? html`<div class="bt col g6">${rs.list.length ? rs.list.map((w) => {
-    const holdPkgs = (w.packages || []).filter((p) => isPackageEligibleForManualHold({ status: p.status || "ready_to_ship", ...p }));
+    const holdPkgs = (w.packages || []).filter((p) => isPackageEligibleForManualHold({ status: "ready_to_ship", ...p }));
     const pkgRows = holdPkgs.length
       ? html`<div class="col g4" style="padding-left:10px">${holdPkgs.map((p) => {
-          const pid = p.packageId || p._id || "";
+          const pid = p.packageId || "";
           const ext = (p.externalOrderIds || []).join(" / ") || pid;
           return ri(
             html`<div class="q-sub mono-code">${pid} · ${ext}${p.skuSummary ? ` · ${p.skuSummary}` : ""}</div>`,
@@ -72,10 +72,10 @@ function renderAutopilotBanner() {
   }) : html`<div class="q-sub">当前没有待发包裹</div>`}</div>` : "";
   const manualHoldList = Array.isArray(STATE.overview?.manualHoldPackages) ? STATE.overview.manualHoldPackages : [];
   const manualHoldStrip = manualHoldList.length ? html`<div class="bt col g6">${manualHoldList.slice(0, 5).map((p) => {
-    const pid = p._id || p.packageId || "";
-    const ext = (p.externalOrderIds || []).join(" / ") || p.orderId || pid;
+    const pid = p._id || "";
+    const ext = (p.externalOrderIds || []).join(" / ") || p.orderIds?.[0] || pid;
     return ri(
-      html`<div class="q-sub mono-code">暂挂 · ${pid} · ${ext}${p.manualHoldReason ? ` · ${p.manualHoldReason}` : ""}</div>`,
+      html`<div class="q-sub mono-code">暂挂 · ${pid} · ${ext}${p.pendingRiskHoldReason ? ` · ${p.pendingRiskHoldReason}` : ""}</div>`,
       html`<div class="fx g6">${btn("btn-primary btn-xs tap-btn", "解除暂挂", html`data-release-hold-pkg="${pid}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", html`data-reassign-hold-pkg="${pid}"`)}</div>`,
     );
   })}</div>` : "";
@@ -284,8 +284,8 @@ const AS_STAGE = new Map([
 
 /** @returns {SafeHtml} */
 function renderAftersaleKanbanView() {
-  const ov = STATE.overview || {}, cases = Array.isArray(ov.aftersaleCases) ? ov.aftersaleCases : [];
-  const station = Array.isArray(ov.returnStationItems) ? ov.returnStationItems : [], refunds = Array.isArray(ov.pendingRefunds) ? ov.pendingRefunds : [];
+  const ov = STATE.overview, cases = Array.isArray(ov?.aftersaleCases) ? ov.aftersaleCases : [];
+  const station = Array.isArray(ov?.returnStationItems) ? ov.returnStationItems : [], refunds = Array.isArray(ov?.pendingRefunds) ? ov.pendingRefunds : [];
   const filter = STATE.aftersaleFilter || "all";
   /** @param {string} st @returns {number} */
   const cnt = (st) => cases.filter((c) => c.aftersaleState === st).length;
@@ -335,8 +335,8 @@ function renderAftersaleKanbanView() {
 /** @returns {SafeHtml} */
 function renderCsView() {
   if (!isAdminAuthed()) return renderUnauthedCard();
-  const tickets = STATE.tickets || [], ov = STATE.overview || {};
-  const asTotal = (ov.aftersaleCases?.length || 0) + (ov.returnStationItems?.length || 0) + (ov.pendingRefunds?.length || 0);
+  const tickets = STATE.tickets || [], ov = STATE.overview;
+  const asTotal = (ov?.aftersaleCases?.length || 0) + (ov?.returnStationItems?.length || 0) + (ov?.pendingRefunds?.length || 0);
   const modeBar = html`<div class="fx-b" style="margin-bottom:8px"><div class="fx g6">
     ${segBar([["tickets", `工单沟通 (${tickets.length})`], ["aftersales", `售后退货看板 (${asTotal})`]], STATE.csViewMode === "aftersales" ? "aftersales" : "tickets", "data-cs-mode")}
   </div>${btn("btn-ghost btn-xs", "刷新售后状态", html`data-refresh-overview`)}</div>`;

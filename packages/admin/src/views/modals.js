@@ -157,13 +157,13 @@ export function renderOfflineShipModalBody() {
 
 export function renderSettlementModalBody() {
   const all = [...(STATE.overview?.openSettlementBatches || []), ...(STATE.overview?.settledBatches || [])];
-  const b = all.find((x) => (x._id || x.batchId) === STATE.activeSettleBatchId) || all[0];
+  const b = all.find((x) => x._id === STATE.activeSettleBatchId) || all[0];
   if (!b) return;
-  const bid = b._id || b.batchId || "", items = Array.isArray(b.items) ? b.items : [], totalFen = Number(b.totalAmountFen || 0);
+  const bid = b._id || "", items = Array.isArray(b.items) ? b.items : [], totalFen = Number(b.totalAmountFen || 0);
   const failed = items.filter((it) => STATE.settleFailedMap.has(it.weaverId));
   const okFen = Math.max(0, totalFen - failed.reduce((s, it) => s + Number(it.amountFen || 0), 0));
   const isOpen = b.status === "exported" || b.status === "confirming", disAttr = !isOpen ? html` disabled` : "";
-  const stBadge = badge(b.status === "paid" || b.status === "settled" ? "b-ok" : b.status === "voided" ? "b-muted" : "b-warn", b.status || "");
+  const stBadge = badge(b.status === "paid" ? "b-ok" : b.status === "voided" ? "b-muted" : "b-warn", b.status || "");
   setHtml(byId("settlementBody"), html`${subBox(html`<div class="kv-line"><strong>批次 ${bid}</strong>${stBadge}</div>
       <div class="kv-line"><span>原始批次总额：¥${fenToYuan(totalFen)}（${b.payeeCount || items.length} 人）</span><strong>本次核销落账：¥${fenToYuan(okFen)}（剔除退票 ${failed.length} 人）</strong></div>`)}
     ${items.length ? html`<div class="sec-lbl"><span>勾选网银退票失败织女（failedWeaverIds，自动退回待结余额）</span></div><div class="col g6">${items.map((it) => {

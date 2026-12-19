@@ -223,30 +223,7 @@ export interface AdminTaxPolicy {
   solePropMonthlyCeilingFen?: number;
 }
 
-export interface AdminOverview {
-  envStage?: AdminEnvStage;
-  d1SlotsUsed?: number;
-  d2SlotsUsed?: number;
-  currentMonthSalesFen?: number;
-  taxPolicy?: AdminTaxPolicy;
-  coolingOrders?: AdminCoolingOrder[];
-  doudianDispatchGroups?: AdminDispatchGroup[];
-  manualHoldPackages?: AdminDispatchPackage[];
-  inTransitPackages?: AdminDispatchPackage[];
-  readyPackages?: AdminDispatchPackage[];
-  aftersaleCases?: AdminInboxTaskRaw[];
-  returnStationItems?: AdminReturnStationItem[];
-  pendingCourierClaims?: AdminCourierClaim[];
-  pendingRefunds?: AdminPendingRefund[];
-  escalatedReviews?: AdminInboxTaskRaw[];
-  doudianAddressTodos?: AdminInboxTaskRaw[];
-  funnelCandidates?: AdminInboxTaskRaw[];
-  pendingStarterKits?: AdminInboxTaskRaw[];
-  openSettlementBatches?: AdminSettlementBatch[];
-  settledBatches?: AdminSettlementBatch[];
-  openTickets?: AdminTicket[];
-  latestReconcileStatus?: AdminReconcileStatus | null;
-}
+export type AdminOverview = CloudActionOutput<"admin.overview">;
 
 export interface AdminAlertWebhookStatus {
   source?: "env" | "db" | "none" | string;
@@ -285,64 +262,7 @@ export interface AdminBagStickersSummary {
   }>;
 }
 
-export interface AdminSettings {
-  doudian?: {
-    driver?: string;
-    shipPolicy?: string;
-    presaleCoolMin?: number;
-    spotCoolMin?: number;
-  };
-  dispatch?: {
-    dispatchStart?: string;
-    dispatchEnd?: string;
-    reviewSlaHours?: number;
-    miniappHorizonDays?: number;
-    douyinHorizonDays?: number;
-    cancelFreeHours?: number;
-    stallPingHours?: number;
-    stallReclaimHours?: number;
-    stockClearDays?: number;
-    [key: string]: unknown;
-  };
-  yarn?: {
-    skeinRedeemUnitFen?: number;
-    minShipSkeins?: number;
-    shippingFeeInProvFen?: number;
-    shippingFeeCrossProvFen?: number;
-  };
-  settlementPolicy?: {
-    douyinReturnAdvanceBp?: number;
-  };
-  entity?: {
-    legalEntityId?: string;
-    activeMchId?: string;
-    oldMchId?: string;
-    newMchId?: string;
-    selfShipReimbFen?: number;
-    monthlyRevenueTaxAlertFen?: number;
-    taxBrakeFen?: number;
-    solePropMonthlyCeilingFen?: number;
-    currentMonthSalesFen?: number;
-    d1SlotsUsed?: number;
-    d2SlotsUsed?: number;
-    doudianSlotLimit?: number;
-    allowOpenidRebind?: boolean;
-    allowUnionidRebind?: boolean;
-  };
-  warehouse?: {
-    returnAddr?: string;
-  };
-  legal?: {
-    contractVersion?: string;
-    contractTitle?: string;
-    contractSummary?: string;
-    contractBody?: string;
-    [key: string]: unknown;
-  };
-  alertWebhook?: AdminAlertWebhookStatus | null;
-  devices?: AdminAuthorizedDevice[];
-  bagStickers?: AdminBagStickersSummary;
-}
+export type AdminSettings = CloudActionOutput<"admin.getSettingsSnapshot">;
 
 export interface HealthCheckItem {
   status?: "green" | "yellow" | "red" | string;

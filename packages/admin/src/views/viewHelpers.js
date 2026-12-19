@@ -120,7 +120,6 @@ export function getActivePart() {
 }
 
 const URGENT_DOUDIAN_TAG_RE = /催发货|明日达|优先发货|超时未发货|客服承诺早发货/;
-const URGENT_RISK_TAG_RE = /加急|临期|超时|urgent/i;
 /** @type {ReadonlyArray<readonly [string, string]>} */
 const CARRIER_OPTIONS = [
   ["韵达快递", "韵达快递"], ["中通快递", "中通快递"], ["极兔速递", "极兔速递"], ["申通快递", "申通快递"],
@@ -232,10 +231,8 @@ export function getDispatchGroups() {
     .map((g) => {
       const orderNos = String(g.unscheduledCommaOrderIds ?? g.commaOrderIds ?? "").split(",").map((s) => s.trim()).filter(Boolean);
       const pkgs = Number(g.unscheduledPackageCount ?? g.packageCount ?? orderNos.length ?? 0);
-      const isUrgent = g.riskLevel === "urgent" || g.riskLevel === "deadline_urgent" || Boolean(g.preferJdUrgentRelay)
-        || Number(g.urgentPackageCount || 0) > 0
+      const isUrgent = Boolean(g.preferJdUrgentRelay)
         || (typeof g.earliestDeadlineAt === "number" && Number.isFinite(g.earliestDeadlineAt) && g.earliestDeadlineAt > 0 && g.earliestDeadlineAt <= urgentCutoffMs)
-        || (Array.isArray(g.riskTags) && g.riskTags.some((t) => URGENT_RISK_TAG_RE.test(String(t))))
         || (Array.isArray(g.packages) && g.packages.some((p) =>
           Boolean(p?.preferJdUrgentRelay)
           || (typeof p?.promisedShipDeadlineAt === "number" && Number.isFinite(p.promisedShipDeadlineAt) && p.promisedShipDeadlineAt > 0 && p.promisedShipDeadlineAt <= urgentCutoffMs)
@@ -262,10 +259,10 @@ export function readyStats() {
 
 export function getTaxMetrics() {
   const salesFen = Number(STATE.overview?.currentMonthSalesFen ?? STATE.settings?.entity?.currentMonthSalesFen ?? 0);
-  const tp = STATE.overview?.taxPolicy || STATE.settings?.entity || {};
+  const tp = STATE.overview?.taxPolicy || STATE.settings?.entity;
   return {
-    salesYuan: salesFen / 100, warnYuan: Number(tp.monthlyRevenueTaxAlertFen ?? 8_000_000) / 100,
-    brakeYuan: Number(tp.taxBrakeFen ?? 9_500_000) / 100, limitYuan: Number(tp.solePropMonthlyCeilingFen ?? 10_000_000) / 100,
+    salesYuan: salesFen / 100, warnYuan: Number(tp?.monthlyRevenueTaxAlertFen ?? 8_000_000) / 100,
+    brakeYuan: Number(tp?.taxBrakeFen ?? 9_500_000) / 100, limitYuan: Number(tp?.solePropMonthlyCeilingFen ?? 10_000_000) / 100,
   };
 }
 
@@ -286,15 +283,15 @@ function mergeDef(base, src) {
 }
 
 export function getSettingsDefaults() {
-  const s = STATE.settings || {}, e = s.entity || {};
+  const s = STATE.settings, e = s?.entity;
   return {
-    doudian: mergeDef({ driver: "ego_cdp", shipPolicy: "dual", presaleCoolMin: 120, spotCoolMin: 30 }, s.doudian),
+    doudian: mergeDef({ driver: "ego_cdp", shipPolicy: "dual", presaleCoolMin: 120, spotCoolMin: 30 }, s?.doudian),
     dispatch: mergeDef({
       dispatchStart: "08:00", dispatchEnd: "21:00", reviewSlaHours: 2, miniappHorizonDays: 3, douyinHorizonDays: 5,
       cancelFreeHours: 12, stallPingHours: 24, stallReclaimHours: 6, stockClearDays: 7,
-    }, s.dispatch),
-    yarn: mergeDef({ skeinRedeemUnitFen: 510, minShipSkeins: 3, shippingFeeInProvFen: 250, shippingFeeCrossProvFen: 400 }, s.yarn),
-    settlementPolicy: { douyinReturnAdvanceBp: s.settlementPolicy?.douyinReturnAdvanceBp ?? 5000 },
+    }, s?.dispatch),
+    yarn: mergeDef({ skeinRedeemUnitFen: 510, minShipSkeins: 3, shippingFeeInProvFen: 250, shippingFeeCrossProvFen: 400 }, s?.yarn),
+    settlementPolicy: { douyinReturnAdvanceBp: s?.settlementPolicy?.douyinReturnAdvanceBp ?? 5000 },
     entity: {
       ...mergeDef({
         activeMchId: "MCH_DEFAULT", oldMchId: "", newMchId: "", selfShipReimbFen: 500,
@@ -302,17 +299,17 @@ export function getSettingsDefaults() {
         currentMonthSalesFen: STATE.overview?.currentMonthSalesFen ?? 0,
         d1SlotsUsed: STATE.d1SlotsUsed ?? 0, d2SlotsUsed: STATE.d2SlotsUsed ?? 0, doudianSlotLimit: 500,
       }, e),
-      legalEntityId: e.legalEntityId === "ltd" ? "ltd" : "sole_prop",
-      allowOpenidRebind: Boolean(e.allowOpenidRebind || e.allowUnionidRebind),
+      legalEntityId: e?.legalEntityId === "ltd" ? "ltd" : "sole_prop",
+      allowOpenidRebind: Boolean(e?.allowOpenidRebind || e?.allowUnionidRebind),
     },
-    warehouse: { returnAddr: s.warehouse?.returnAddr || "" },
+    warehouse: { returnAddr: s?.warehouse?.returnAddr || "" },
     legal: mergeDef({
       contractVersion: "v2026.12", contractTitle: "《织女订单承揽合作协议》",
       contractSummary: "含个体户升有限公司自动承继条款与零押金声明，主键全部使用内部 usr_/ord_/pkg_ ID", contractBody: "",
-    }, s.legal),
-    alertWebhook: s.alertWebhook || null,
-    devices: Array.isArray(s.devices) ? s.devices : [],
-    bagStickers: s.bagStickers || { bagStockTotal: 0, lowStockThreshold: 10, weavers: [], lowStockQueue: [] },
+    }, s?.legal),
+    alertWebhook: s?.alertWebhook || null,
+    devices: Array.isArray(s?.devices) ? s.devices : [],
+    bagStickers: s?.bagStickers || { bagStockTotal: 0, lowStockThreshold: 10, weavers: [], lowStockQueue: [] },
   };
 }
 
