@@ -68,9 +68,12 @@ function collectDefaultTestFiles() {
   return walkTestFiles(ROOT).map((abs) => path.relative(ROOT, abs));
 }
 
-export function runStrictTests(testFiles, opts = {}) {
+const SERIAL_IN_TREE_PROBE_TEST_RE =
+  /(?:^|[\\/])(?:wave2b_t11b_inpage_dom_types|wave2b_t12c_admin_contract_types)\.test\.ts$/;
+
+function runSingleBatch(batchFiles, opts = {}, extraNodeArgs = []) {
   const cwd = opts.cwd ?? ROOT;
-  const tapFile = path.join(os.tmpdir(), `wxtz-test-tap-${process.pid}-${Date.now()}.tap`);
+  const tapFile = path.join(os.tmpdir(), `wxtz-test-tap-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tap`);
   try {
     const childEnv = { ...process.env };
     delete childEnv.NODE_TEST_CONTEXT;
@@ -78,11 +81,12 @@ export function runStrictTests(testFiles, opts = {}) {
       process.execPath,
       [
         "--test",
+        ...extraNodeArgs,
         "--test-reporter=spec",
         "--test-reporter-destination=stdout",
         "--test-reporter=tap",
         `--test-reporter-destination=${tapFile}`,
-        ...testFiles,
+        ...batchFiles,
       ],
       { cwd, env: childEnv, stdio: opts.quiet ? ["ignore", "pipe", "pipe"] : "inherit", encoding: "utf8" },
     );
@@ -92,6 +96,38 @@ export function runStrictTests(testFiles, opts = {}) {
   } finally {
     if (fs.existsSync(tapFile)) fs.unlinkSync(tapFile);
   }
+}
+
+export function runStrictTests(testFiles, opts = {}) {
+  const serialFiles = testFiles.filter((f) => SERIAL_IN_TREE_PROBE_TEST_RE.test(f));
+  const parallelFiles = testFiles.filter((f) => !SERIAL_IN_TREE_PROBE_TEST_RE.test(f));
+  if (serialFiles.length === 0 || parallelFiles.length === 0) {
+    const extraArgs = serialFiles.length > 1 ? ["--test-concurrency=1"] : [];
+    return runSingleBatch(testFiles, opts, extraArgs);
+  }
+
+  const first = runSingleBatch(parallelFiles, opts);
+  const second = runSingleBatch(serialFiles, opts, ["--test-concurrency=1"]);
+  const addNums = (a, b) => (a === null || b === null ? null : a + b);
+  const summary = {
+    tests: addNums(first.summary.tests, second.summary.tests),
+    pass: addNums(first.summary.pass, second.summary.pass),
+    fail: addNums(first.summary.fail, second.summary.fail),
+    cancelled: addNums(first.summary.cancelled, second.summary.cancelled),
+    skipped: addNums(first.summary.skipped, second.summary.skipped),
+    todo: addNums(first.summary.todo, second.summary.todo),
+    skippedLines: [...first.summary.skippedLines, ...second.summary.skippedLines],
+    onlyDiagnostics: [...first.summary.onlyDiagnostics, ...second.summary.onlyDiagnostics],
+  };
+  const reasons = [...first.reasons, ...second.reasons];
+  const exitCode = first.exitCode !== 0 ? first.exitCode : second.exitCode;
+  return {
+    ok: first.ok && second.ok,
+    summary,
+    reasons,
+    exitCode,
+    tapText: `${first.tapText}\n${second.tapText}`,
+  };
 }
 
 function main() {

@@ -818,6 +818,7 @@ function walkProdSourceFiles(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
+    if (/^__(?:t11b_inpage_neg_probe|t12c_admin_contract_probe)_\d+\.(?:ts|js)$/.test(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...walkProdSourceFiles(full));

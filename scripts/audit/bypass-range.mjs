@@ -79,7 +79,9 @@ function parseArgs(argv) {
 
 function shouldSkipSyncRel(relPath) {
   const norm = relPath.replace(/\\/g, "/");
+  const base = path.posix.basename(norm);
   return (
+    /^__(?:t11b_inpage_neg_probe|t12c_admin_contract_probe)_\d+\.(?:ts|js)$/.test(base) ||
     norm.startsWith(".local-dev/") ||
     norm === ".local-dev" ||
     norm.startsWith(".verify-artifacts/") ||
