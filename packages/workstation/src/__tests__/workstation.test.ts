@@ -3,7 +3,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import {
+  COLLECTIONS,
+  asShipmentId,
+  asUserId,
+  type CloudActionOutput,
+  type CloudCallArgs,
+  type OrderPackageDoc,
+  type SharedCloudActionName,
+  type ShipmentDoc,
+} from "@wxtz/shared";
+import { mustTransitionDoc } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
@@ -315,11 +325,12 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
   const capturedHorizonDays: number[] = [];
   let simulatedMonthSalesFen = 250_000;
   const spyCloud: WorkstationCloudClient = {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-      if (action === "admin.liveSafeStockPlan") { capturedHorizonDays.push(Number(payload.horizonDays)); return { "TZ-SASA-01": { readyStock: 2, craftCapacity: 10, totalSafeQty: 12 } } as T; }
-      if (action === "admin.overview") return { currentMonthSalesFen: simulatedMonthSalesFen } as T;
-      if (action === "admin.listCatalogStudioAssets") return { products: [{ skuCode: "TZ-SASA-01", priceFen: 5800 }] } as T;
-      return baseCloud.invoke<T>(action, payload);
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
+      if (action === "admin.liveSafeStockPlan") { capturedHorizonDays.push(Number(payload.horizonDays)); return { "TZ-SASA-01": { readyStock: 2, craftCapacity: 10, totalSafeQty: 12 } } as CloudActionOutput<A>; }
+      if (action === "admin.overview") return { currentMonthSalesFen: simulatedMonthSalesFen } as CloudActionOutput<A>;
+      if (action === "admin.listCatalogStudioAssets") return { products: [{ skuCode: "TZ-SASA-01", priceFen: 5800 }] } as CloudActionOutput<A>;
+      return baseCloud.invoke(action, ...args);
     },
   };
 
@@ -433,8 +444,22 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
     assert.equal(stockRes.details.find((d) => d.skuCode === "SKU-LEG-01")?.action, "skipped_aligned");
 
     const targetPkg = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001")))[0]!;
-    await db.put(COLLECTIONS.ORDER_PACKAGES, { ...targetPkg, status: "ready_to_ship", assignedWeaverId: "usr_w_live_01", updatedAt: now + 1000 });
-    await db.put(COLLECTIONS.SHIPMENTS, { _id: `ship_${targetPkg._id}`, packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);
+    const readyPath: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
+    const readyStart = readyPath.indexOf(targetPkg.status);
+    assert.ok(readyStart >= 0, `Unexpected package status ${targetPkg.status}`);
+    let curTarget = targetPkg;
+    for (let i = readyStart + 1; i < readyPath.length; i++) {
+      curTarget = await mustTransitionDoc(
+        db,
+        COLLECTIONS.ORDER_PACKAGES,
+        curTarget,
+        readyPath[i]!,
+        i === readyPath.length - 1 ? { assignedWeaverId: asUserId("usr_w_live_01") } : undefined,
+        now + 1000,
+      );
+    }
+    const shipIns = await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId(`ship_${targetPkg._id}`), packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);
+    assert.equal(shipIns.inserted, true);
 
     const waveRes = await ws2.engine.executeDispatchWave({ mode: "full_auto", singleWeaverId: "usr_w_live_01" });
     assert.equal(parcelPollAttempt, 2);
@@ -443,7 +468,7 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
 
     const recRes = await ws2.engine.reconcileParcelsAndBills();
     assert.equal(recRes.billsReconciled, 1);
-    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, `ship_${targetPkg._id}`))?.shippingCostFen, 380);
+    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId(`ship_${targetPkg._id}`)))?.shippingCostFen, 380);
   });
 });
 
@@ -670,7 +695,7 @@ test("M11: Aftersale JSON stage classification (pending_review / confirmed / clo
     assert.equal(reportedOutcomes[1]?.outcome, "already_picked_up");
     assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.title.includes("已被揽收")));
   } finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
   }
 });
 
@@ -710,7 +735,7 @@ test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecogniz
     assert.equal(item?.status, "fail");
     assert.match(item?.summary ?? "", /未识别/);
   } finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
   }
 
   const badHttpTransport = makeTransport({
@@ -736,7 +761,7 @@ test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecogniz
     assert.match(item?.summary ?? "", /完整性校验/);
     assert.doesNotMatch(item?.summary ?? "", /未识别/);
   } finally {
-    wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
+    await wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
   }
 });
 

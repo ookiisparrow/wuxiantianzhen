@@ -66,14 +66,18 @@ export function decryptBankCard(stored: string, secret?: string, opts?: DecryptB
   if (keys.length === 0) deriveAes256Key(secret ?? "");
   const iv = Buffer.from(ivB64, "base64"), tag = Buffer.from(tagB64, "base64"), ciphertext = Buffer.from(cipherB64, "base64");
   if (iv.length !== 12 || tag.length !== 16) throw new AppError(ERROR_CODES.FORBIDDEN, "银行卡密文解密或完整性校验失败");
+  let lastDecryptErr: unknown;
   for (const key of keys) {
     try {
       const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
       decipher.setAuthTag(tag);
       const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
       if (/^\d{16,19}$/.test(plain)) return plain;
-    } catch {}
+    } catch (err) {
+      lastDecryptErr = err;
+    }
   }
+  if (lastDecryptErr) console.warn("[crypto] decryptBankCard failed across candidate keys:", lastDecryptErr instanceof Error ? lastDecryptErr.message : String(lastDecryptErr));
   throw new AppError(ERROR_CODES.FORBIDDEN, "银行卡密文解密或完整性校验失败");
 }
 export interface ClientSafeUserDoc extends Omit<UserDoc, "bankCardEncrypted" | "idCardHash"> { hasBankCard: boolean; bankCardMasked?: string }
@@ -102,7 +106,10 @@ export function verifyReviewerPassword(password: string, storedHash: string): bo
   const p = prepareScryptCheck(password, storedHash);
   if (!p) return false;
   try { return timingSafeBufEqual(crypto.scryptSync(password, p.saltHex, 64, SCRYPT_OPTIONS), p.expectedBuf); }
-  catch { return false; }
+  catch (err: unknown) {
+    console.warn("[cloud:crypto] verifyReviewerPassword failed:", err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 export async function verifyReviewerPasswordAsync(password: string, storedHash: string): Promise<boolean> {
   const p = prepareScryptCheck(password, storedHash);
@@ -110,7 +117,10 @@ export async function verifyReviewerPasswordAsync(password: string, storedHash: 
   try {
     const derived = await new Promise<Buffer>((res, rej) => crypto.scrypt(password, p.saltHex, 64, SCRYPT_OPTIONS, (e, k) => (e ? rej(e) : res(k))));
     return timingSafeBufEqual(derived, p.expectedBuf);
-  } catch { return false; }
+  } catch (err: unknown) {
+    console.warn("[cloud:crypto] verifyReviewerPasswordAsync failed:", err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 export type ClientSafeReviewerDoc = Omit<ReviewerAccountDoc, "passwordHash">;
 export const sanitizeReviewerForClient = ({ passwordHash: _p, ...rest }: ReviewerAccountDoc): ClientSafeReviewerDoc => rest;

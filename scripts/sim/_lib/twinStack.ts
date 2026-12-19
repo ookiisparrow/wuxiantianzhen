@@ -149,7 +149,8 @@ export function startCloudProxy(targetOrigin: string): Promise<CloudProxyControl
   let activeRule: (CloudProxyRule & { fired: boolean }) | null = null;
   const hitCounts = new Map<string, number>();
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer((req, res) => {
+    void (async () => {
     try {
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
@@ -215,6 +216,7 @@ export function startCloudProxy(targetOrigin: string): Promise<CloudProxyControl
         res.end(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : String(err) }));
       }
     }
+    })();
   });
 
   return new Promise((resolve, reject) => {

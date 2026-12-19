@@ -1,5 +1,5 @@
 import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import { atomicPatchStateDoc, type DbAdapter } from "./db.ts";
 import { hasActiveAftersaleFreeze } from "./orderLifecycle.ts";
 
 export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtcMs: number): Promise<void> {
@@ -23,14 +23,17 @@ export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtc
       .map((item, i) => ({ item, targetSeq: baseOffset + i + 1 }))
       .filter(({ item, targetSeq }) => item.queueSeq !== targetSeq)
       .map(({ item, targetSeq }) =>
-        db.atomicUpdate<OrderPackageDoc>(
+        atomicPatchStateDoc(
+          db,
           COLLECTIONS.ORDER_PACKAGES, item._id,
           (cur) => cur.status === "making" && cur.assignedWeaverId === weaverId && cur.version === item.version && cur.queueSeq === item.queueSeq,
-          (cur) => {
-            const next: OrderPackageDoc = { ...cur, queueSeq: targetSeq, lastProgressAt: targetSeq === 1 ? nowUtcMs : cur.lastProgressAt, version: cur.version + 1, updatedAt: nowUtcMs };
-            if (targetSeq === 1) delete next.stallPromptedAt;
-            return next;
-          },
+          (cur) => ({
+            queueSeq: targetSeq,
+            lastProgressAt: targetSeq === 1 ? nowUtcMs : cur.lastProgressAt,
+            ...(targetSeq === 1 ? { stallPromptedAt: undefined } : {}),
+            version: cur.version + 1,
+            updatedAt: nowUtcMs,
+          }),
         ),
       );
     if (updates.length === 0 || (await Promise.all(updates)).every((r) => r.updated)) return;

@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAllowedExternalEndpointUrl, redactSensitiveText } from "@wxtz/shared";
+import {
+  DOUDIAN_HOSTNAME,
+  DOUDIAN_ORIGIN,
+  DOUDIAN_ROOT_DOMAIN,
+  findFirstNonZeroDoudianBizCode,
+  isAllowedExternalEndpointUrl,
+  redactSensitiveText,
+} from "@wxtz/shared";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
 const BASE_LOCATORS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "playbooks", "doudian-locators.json");
@@ -26,10 +33,11 @@ function isAllowedLocatorUrl(rawUrl: string): boolean {
   if (!clean) return false;
   try {
     const u = new URL(clean);
-    if (u.protocol === "https:") return u.hostname === "fxg.jinritemai.com" || u.hostname.endsWith(".jinritemai.com");
+    if (u.protocol === "https:") return u.hostname === DOUDIAN_HOSTNAME || u.hostname.endsWith(`.${DOUDIAN_ROOT_DOMAIN}`);
     if (u.protocol === "http:") return u.hostname === "127.0.0.1" || u.hostname === "localhost";
     return false;
-  } catch {
+  } catch (err) {
+    console.warn("[ariaHealer] invalid locator URL:", clean, errMsg(err));
     return false;
   }
 }
@@ -43,13 +51,28 @@ function isValidLocatorPatchValue(key: string, baseVal: unknown, patchVal: unkno
   if (!clean || clean.length > 260) return false;
   if (/url$/i.test(key)) return isAllowedLocatorUrl(clean);
   if (/regex$/i.test(key)) {
-    try { new RegExp(clean); return true; } catch { return false; }
+    try { new RegExp(clean); return true; } catch (err) { console.warn("[ariaHealer] invalid locator regex:", key, errMsg(err)); return false; }
   }
   return true;
 }
 
+function resolveRelativeDoudianUrl(val: string): string {
+  return val.startsWith("/") ? `${DOUDIAN_ORIGIN}${val}` : val;
+}
+
 export function loadEffectiveLocators(overridePath?: string): DoudianLocatorsConfig {
   const base = JSON.parse(fs.readFileSync(BASE_LOCATORS_PATH, "utf8")) as DoudianLocatorsConfig;
+  for (const ep of Object.values(base.passiveJsonEndpoints)) {
+    if (typeof ep.pageUrl === "string") ep.pageUrl = resolveRelativeDoudianUrl(ep.pageUrl);
+  }
+  for (const section of WRITER_SECTIONS) {
+    const sec = base.writers[section] as Record<string, unknown>;
+    for (const [k, v] of Object.entries(sec)) {
+      if (typeof v === "string" && (/(?:url|template)$/i.test(k) && v.startsWith("/"))) {
+        sec[k] = resolveRelativeDoudianUrl(v);
+      }
+    }
+  }
   const raw = readJsonSafe(overridePath);
   if (!isRecord(raw) || !isRecord(raw.writers)) return base;
   const merged = structuredClone(base);
@@ -109,15 +132,12 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
     if (body.ok === false || (typeof body.error === "string" && body.error.trim())) {
       return { healed: false, reason: `自愈接口返回错误：${String(body.error || "ok=false").slice(0, 120)}` };
     }
-    for (const rc of [body.code, body.errno, body.err_no, body.status_code, body.sub_code]) {
-      if (rc !== undefined && rc !== null && String(rc).trim() !== "" && String(rc).trim() !== "0") {
-        return { healed: false, reason: `自愈接口返回业务异常码 ${String(rc)}` };
-      }
-    }
+    const badCode = findFirstNonZeroDoudianBizCode(body);
+    if (badCode) return { healed: false, reason: `自愈接口返回业务异常码 ${badCode}` };
     const candidate = typeof body.selector === "string" ? body.selector.trim() : "";
     if (!candidate || candidate.length > 200) return { healed: false, reason: "自愈模型未返回有效候选定位器" };
     if (/regex$/i.test(opts.fieldKey)) {
-      try { new RegExp(candidate); } catch { return { healed: false, reason: "候选定位器正则语法无效，已丢弃" }; }
+      try { new RegExp(candidate); } catch (err) { return { healed: false, reason: `候选定位器正则语法无效（${errMsg(err)}），已丢弃` }; }
     }
     if (!(await opts.verifyCandidate(candidate))) return { healed: false, reason: `候选定位器「${candidate}」未通过 L0 读回硬断言，已丢弃` };
     if (opts.overridePath) persistLocatorOverride(opts.overridePath, opts.section, opts.fieldKey, candidate);

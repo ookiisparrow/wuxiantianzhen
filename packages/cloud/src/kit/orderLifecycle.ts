@@ -1,11 +1,11 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
-  type CollectionName, type DispatchOfferDoc, type Fen, type OrderDoc, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
+  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
+  type DispatchOfferDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc
 } from "@wxtz/shared";
-import type { BaseDoc, DbAdapter } from "./db.ts";
+import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type WritableCollectionName } from "./db.ts";
 import { bagStickerId, dispatchOfferId, newPackageId, shipmentId } from "./ids.ts";
-import { transitionDoc } from "./transition.ts";
+import { transitionDoc, transitionOrderStatus } from "./transition.ts";
 
 export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "settled", "cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated",
@@ -40,7 +40,7 @@ export function escalateAftersaleOnLogisticsAdvance(
   return {};
 }
 export async function advanceShipmentToSignedTx(
-  tx: DbAdapter,
+  tx: DbReadWrite,
   ship: ShipmentDoc | null | undefined,
   now: number,
   extraPatch?: Partial<Omit<ShipmentDoc, "_id" | "status" | "version">>,
@@ -97,7 +97,7 @@ export function sumPackageCraftAndYarn(pkg: Pick<OrderPackageDoc, "itemsSnapshot
   }
   return { craftTotal, yarnAccrualTotal, materialTotal, weaverShipShareTotal, totalQty };
 }
-export async function cancelPendingDispatchOfferTx(tx: DbAdapter, pkgId: string, nowUtcMs: number, attemptNoHint?: number): Promise<{ cancelled: boolean; offerId?: string }> {
+export async function cancelPendingDispatchOfferTx(tx: DbReadWrite, pkgId: AcceptEntityId<"PackageId">, nowUtcMs: number, attemptNoHint?: number): Promise<{ cancelled: boolean; offerId?: string }> {
   const attemptNo = attemptNoHint ?? (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.attemptCount ?? 0;
   if (attemptNo <= 0) return { cancelled: false };
   const off = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkgId, attemptNo));
@@ -108,7 +108,7 @@ export async function cancelPendingDispatchOfferTx(tx: DbAdapter, pkgId: string,
 export interface CancelShipmentAndStickerResult {
   shipmentCancelled: boolean; stickerVoided: boolean; cancelledTaskId?: string; cancelledOrderId?: string; fulfillMode?: ShipmentDoc["fulfillMode"];
 }
-export async function cancelPackageShipmentAndStickerTx(tx: DbAdapter, pkg: Pick<OrderPackageDoc, "_id" | "bagQrCode">, nowUtcMs: number): Promise<CancelShipmentAndStickerResult> {
+export async function cancelPackageShipmentAndStickerTx(tx: DbReadWrite, pkg: Pick<OrderPackageDoc, "_id" | "bagQrCode">, nowUtcMs: number): Promise<CancelShipmentAndStickerResult> {
   let shipmentCancelled = false, stickerVoided = false;
   let cancelledTaskId: string | undefined, cancelledOrderId: string | undefined, fulfillMode: ShipmentDoc["fulfillMode"] | undefined;
   const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
@@ -124,27 +124,27 @@ export async function cancelPackageShipmentAndStickerTx(tx: DbAdapter, pkg: Pick
   }
   return { shipmentCancelled, stickerVoided, ...(cancelledTaskId ? { cancelledTaskId } : {}), ...(cancelledOrderId ? { cancelledOrderId } : {}), ...(fulfillMode ? { fulfillMode } : {}) };
 }
-export async function closeOpenQcReviewsTx(tx: DbAdapter, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number }): Promise<number> {
+export async function closeOpenQcReviewsTx(tx: DbReadWrite, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number }): Promise<number> {
   let closed = 0;
   for (const revId of reviewIds) {
-    const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, revId);
+    const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(revId));
     if (!curRev || (curRev.status !== "pending" && curRev.status !== "needs_admin")) continue;
     if ((await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, curRev, "rejected", { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs }, params.nowUtcMs)).moved) closed++;
   }
   return closed;
 }
 export async function markOrdersStatusTx(
-  tx: DbAdapter, orderIds: readonly string[], guard: (cur: OrderDoc) => boolean, nextStatus: OrderDoc["status"], nowUtcMs: number,
+  tx: DbReadWrite, orderIds: readonly string[], guard: (cur: OrderDoc) => boolean, nextStatus: OrderDoc["status"], nowUtcMs: number,
 ): Promise<number> {
   let updatedCount = 0;
   for (const orderId of new Set(orderIds.filter(Boolean))) {
-    if ((await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, orderId, guard, (cur) => ({ ...cur, status: nextStatus, updatedAt: nowUtcMs }))).updated) updatedCount++;
+    if ((await transitionOrderStatus(tx, asOrderId(orderId), nextStatus, guard, undefined, nowUtcMs)).updated) updatedCount++;
   }
   return updatedCount;
 }
-export const markPackageOrdersFulfilledTx = (tx: DbAdapter, pkg: Pick<OrderPackageDoc, "orderIds">, nowUtcMs: number): Promise<number> =>
+export const markPackageOrdersFulfilledTx = (tx: DbReadWrite, pkg: Pick<OrderPackageDoc, "orderIds">, nowUtcMs: number): Promise<number> =>
   markOrdersStatusTx(tx, pkg.orderIds ?? [], (cur) => cur.status === "paid", "fulfilled", nowUtcMs);
-export const markPackageOrdersRefundedTx = (tx: DbAdapter, orderIds: readonly string[], nowUtcMs: number): Promise<number> =>
+export const markPackageOrdersRefundedTx = (tx: DbReadWrite, orderIds: readonly string[], nowUtcMs: number): Promise<number> =>
   markOrdersStatusTx(tx, orderIds, (cur) => cur.status !== "refunded", "refunded", nowUtcMs);
 export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuCode: string, qtyToDeduct: number) {
   let remaining = qtyToDeduct;
@@ -165,29 +165,49 @@ export const pushToMapList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
 export const addToMapSet = <K, V>(map: Map<K, Set<V>>, key: K, val: V): void => {
   (map.get(key) ?? map.set(key, new Set()).get(key)!).add(val);
 };
-export async function casPatchDoc<T extends BaseDoc & { version: number; updatedAt?: number }>(
-  db: DbAdapter, col: CollectionName, cur: T, patch: Partial<Omit<T, "_id" | "version" | "updatedAt">>, now: number,
-  extraGuard?: (doc: T) => boolean,
-): Promise<{ updated: boolean; doc: T | null }> {
-  return db.atomicUpdate<T>(
-    col, cur._id, (d) => d.version === cur.version && (!extraGuard || extraGuard(d)),
-    (d) => ({ ...d, ...patch, version: d.version + 1, updatedAt: now }),
-  );
+export type VersionedCollectionName = {
+  [K in WritableCollectionName]: CollectionDocMap[K] extends { version: number } ? K : never;
+}[WritableCollectionName];
+export type CasPatchInput<C extends VersionedCollectionName> =
+  Partial<Omit<CollectionDocMap[C], "_id" | "version" | "updatedAt" | (C extends StateMachineCollectionName ? "status" | "stage" : never)>> &
+  (C extends StateMachineCollectionName ? { readonly status?: never; readonly stage?: never } : unknown);
+export async function casPatchDoc<C extends VersionedCollectionName>(
+  db: DbReadWrite, col: C, cur: CollectionDocMap[C], patch: CasPatchInput<C>, now: number,
+  extraGuard?: (doc: CollectionDocMap[C]) => boolean,
+): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
+  if (STATE_MACHINE_COLLECTIONS.has(col)) {
+    if ("status" in patch || "stage" in patch) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, `禁止通过 casPatchDoc 修改状态机集合 ${col} 的 status/stage`);
+    }
+    const smCol = col as unknown as StateMachineCollectionName;
+    const res = await atomicPatchStateDoc(
+      db,
+      smCol,
+      cur._id as never,
+      (d) => (d as CollectionDocMap[C]).version === cur.version && (!extraGuard || extraGuard(d as CollectionDocMap[C])),
+      (d) => ({ ...patch, version: (d as CollectionDocMap[C]).version + 1, updatedAt: now } as never),
+    );
+    return { updated: res.updated, doc: res.doc as CollectionDocMap[C] | null };
+  }
+  return db.atomicUpdate<never, PuttableCollectionName>(
+    col as PuttableCollectionName, cur._id as never, (d) => (d as CollectionDocMap[C]).version === cur.version && (!extraGuard || extraGuard(d as CollectionDocMap[C])),
+    (d) => ({ ...d, ...patch, version: (d as CollectionDocMap[C]).version + 1, updatedAt: now }) as never,
+  ) as Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }>;
 }
-export async function mustCasPatchDoc<T extends BaseDoc & { version: number; updatedAt?: number }>(
-  db: DbAdapter, col: CollectionName, cur: T, patch: Partial<Omit<T, "_id" | "version" | "updatedAt">>, now: number,
-  conflictMsg: string, extraGuard?: (doc: T) => boolean,
-): Promise<T> {
+export async function mustCasPatchDoc<C extends VersionedCollectionName>(
+  db: DbReadWrite, col: C, cur: CollectionDocMap[C], patch: CasPatchInput<C>, now: number,
+  conflictMsg: string, extraGuard?: (doc: CollectionDocMap[C]) => boolean,
+): Promise<CollectionDocMap[C]> {
   const upd = await casPatchDoc(db, col, cur, patch, now, extraGuard);
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return upd.doc;
 }
 export async function insertSplitCancelledPackageTx(
-  tx: DbAdapter,
+  tx: DbReadWrite,
   basePkg: OrderPackageDoc,
   p: {
-    orderIds: string[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
-    totalMin: number; status: "cancelled_full" | "cancelled_made" | "returned"; aftersaleNote?: string; now: number;
+    orderIds: OrderId[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
+    totalMin: number; status: "cancelled_full" | "cancelled_made" | "returned"; pendingStockQcAt?: number; aftersaleNote?: string; now: number;
   },
 ): Promise<OrderPackageDoc> {
   const splitPkg: OrderPackageDoc = {
@@ -195,6 +215,7 @@ export async function insertSplitCancelledPackageTx(
     itemsSnapshot: p.itemsSnapshot, totalMin: p.totalMin, status: p.status, aftersaleState: "resolved",
     aftersaleOrderIds: p.externalOrderIds, orderAftersaleMap: undefined, pendingAftersaleOrderIds: undefined,
     confirmedRefundOrderIds: undefined, earlyRefundPendingAt: undefined,
+    ...(p.pendingStockQcAt !== undefined ? { pendingStockQcAt: p.pendingStockQcAt } : {}),
     ...(p.aftersaleNote ? { aftersaleNote: p.aftersaleNote } : {}),
     bagQrCode: undefined, queueSeq: undefined, stallPromptedAt: undefined, version: 1, updatedAt: p.now,
   };

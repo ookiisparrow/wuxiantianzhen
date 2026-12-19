@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, type AddressDoc, type UserDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, asAddressId, asUserId, type AcceptEntityId, type AddressDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import { newAddressId } from "./ids.ts";
 import { requireString } from "./parse.ts";
@@ -25,14 +25,14 @@ export function indexDefaultAddressesByOwner(addrs: readonly AddressDoc[]): Map<
 export const formatSmartAddress = (a?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail"> | null): string =>
   a ? `${a.contactName} ${a.contactPhone} ${a.province}${a.city}${a.district}${a.detail}`.trim() : "";
 export async function resolveDefaultWeaverSendAddress(
-  db: DbAdapter, user: Pick<UserDoc, "_id" | "defaultSendAddrId">, preloadedAddrs?: readonly AddressDoc[],
+  db: DbAdapter, user: { _id: AcceptEntityId<"UserId">; defaultSendAddrId?: string }, preloadedAddrs?: readonly AddressDoc[],
 ): Promise<AddressDoc | null> {
   if (preloadedAddrs) {
     const owned = preloadedAddrs.filter((a) => a.ownerUserId === user._id && a.type === "weaver_send");
     return (user.defaultSendAddrId ? owned.find((a) => a._id === user.defaultSendAddrId) : undefined) ?? pickDefaultAddress(owned);
   }
   if (user.defaultSendAddrId) {
-    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, user.defaultSendAddrId);
+    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(user.defaultSendAddrId));
     if (direct && direct.ownerUserId === user._id && direct.type === "weaver_send") return direct;
   }
   return pickDefaultAddress(await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: user._id, type: "weaver_send" }));
@@ -61,7 +61,7 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
   const requestedId = typeof params.addressId === "string" && params.addressId.trim() ? params.addressId.trim() : undefined;
   let existing: AddressDoc | null = null;
   if (requestedId) {
-    existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, requestedId);
+    existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(requestedId));
     if (!existing) throw new AppError(ERROR_CODES.NOT_FOUND, "地址不存在，无法更新");
     if (existing.ownerUserId !== params.ownerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权修改他人地址");
     if (existing.type !== params.type) throw new AppError(ERROR_CODES.FORBIDDEN, "无权跨类型覆盖地址");
@@ -71,7 +71,7 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
   const siblings = await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: params.ownerUserId, type: params.type });
   const prevDefault = (params.prevDefaultAddrId ? siblings.find((s) => s._id === params.prevDefaultAddrId) : undefined) ?? sortAddressesForDefault(siblings).find((s) => s.isDefault);
   const nextDoc: AddressDoc = {
-    _id: addrId, ownerUserId: params.ownerUserId, type: params.type,
+    _id: addrId, ownerUserId: asUserId(params.ownerUserId), type: params.type,
     contactName, contactPhone, province, city, district, detail, isDefault,
     createdAt: existing?.createdAt ?? now, updatedAt: now,
   };
@@ -86,7 +86,8 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "地址创建冲突，请重试");
     }
     for (const sibId of siblingsToDemote) {
-      await tx.atomicUpdate<AddressDoc>(COLLECTIONS.ADDRESSES, sibId, (c) => c.ownerUserId === params.ownerUserId && c.type === params.type && c.isDefault, (c) => ({ ...c, isDefault: false, updatedAt: now }));
+      const demoted = await tx.atomicUpdate<AddressDoc>(COLLECTIONS.ADDRESSES, sibId, (c) => c.ownerUserId === params.ownerUserId && c.type === params.type && c.isDefault, (c) => ({ ...c, isDefault: false, updatedAt: now }));
+      if (!demoted.updated && demoted.doc?.isDefault) throw new AppError(ERROR_CODES.CAS_CONFLICT, "默认地址切换并发冲突，请重试");
     }
   });
   return { address: nextDoc, addrChanged, wasDefault };

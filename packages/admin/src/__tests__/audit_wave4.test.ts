@@ -7,7 +7,7 @@ import path from "node:path";
 import {
   mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseCsvText,
 } from "../douyinCsvParse.js";
-import { calculateBomMaterialCost, asFen, COLLECTIONS } from "@wxtz/shared";
+import { calculateBomMaterialCost, asFen, asOrderId, asPackageId, COLLECTIONS } from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, reconcileDouyinShippingBills, shipmentId } from "@wxtz/cloud";
 import { isAllowedDevOrigin, isJsonContentType, isPrivilegedDevAction, resolveDevSecrets } from "../../../../scripts/dev-server.ts";
 
@@ -319,9 +319,25 @@ test("[Q-08] manage-daemons detects PORT_CONFLICT when another PID holds the por
 
 test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doubling, strict dev origin, logout authEpoch & preview.valid guard", async () => {
   const db = new InMemoryDb();
-  await db.insert(COLLECTIONS.SHIPMENTS, {
-    _id: shipmentId("pkg_w4_bill"), packageId: "pkg_w4_bill", fulfillMode: "douyin_online", status: "in_transit",
-    trackingNo: "JT_W4_BILL_01", pickupRetryCount: 0, version: 1, createdAt: 1_765_000_000_000, updatedAt: 1_765_000_000_000,
+  const ordId = asOrderId("ord_w4_bill"), pkgId = asPackageId("pkg_w4_bill");
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: ordId, channel: "douyin_online", doudianShopId: "D1", skuCode: "TZ-SASA-01", qty: 1,
+    totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid",
+    createdAt: 1_765_000_000_000, updatedAt: 1_765_000_000_000,
+  });
+  await db.seedBatch(async () => {
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: pkgId, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
+      orderIds: [ordId], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市",
+      itemsSnapshot: [], totalMin: 90, status: "shipped", isReadyStockReuse: false,
+      attemptCount: 1, reviewMode: "skip", dispatchableAt: 1_765_000_000_000,
+      version: 1, updatedAt: 1_765_000_000_000,
+    });
+    await db.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_w4_bill"), packageId: pkgId, fulfillMode: "douyin_online", status: "in_transit",
+      trackingNo: "JT_W4_BILL_01", pickupRetryCount: 0, pickedUpAt: 1_765_000_000_000,
+      version: 1, updatedAt: 1_765_000_000_000,
+    });
   });
   const bill = (csv: string, now: number) => reconcileDouyinShippingBills(db, { bills: mapDouyinShippingBillRows(parseCsvText(`运单号,费用项,结算金额(元)\n${csv}`)).bills, nowUtcMs: now });
   await bill("JT_W4_BILL_01,配送费（预扣）,3.50\n", 1_765_000_000_000);

@@ -539,7 +539,16 @@ test("[P1-03 & P1-09] parseGroupOrderIds uses nullish coalescing and commitDouyi
     },
     (_action, payload) => calls.push(payload),
   );
-  const orderRows = Array.from({ length: 5 }, (_, i) => ({ externalOrderId: `ORD_${i + 1}` }));
+  const orderRows = Array.from({ length: 5 }, (_, i) => ({
+    externalOrderId: `ORD_${i + 1}`,
+    skuCode: "TZ-SASA-01",
+    qty: 1,
+    paidFen: 5800,
+    province: "浙江省",
+    city: "杭州市",
+    maskedName: "林*",
+    maskedPhone: "138****0001",
+  }));
   const refundRows = Array.from({ length: 5 }, (_, i) => ({ externalOrderId: `ORD_${i + 1}`, refundStatus: "refunding" as const }));
   const closedRefundExternalIds = ["CLS_1", "CLS_2", "CLS_3"];
 

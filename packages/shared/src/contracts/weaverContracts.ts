@@ -1,0 +1,206 @@
+import type { Fen } from "../money.ts";
+import type {
+  AddressDoc,
+  OrderPackageDoc,
+  PatternDoc,
+  PhotoReviewDoc,
+  RecruitFunnelDoc,
+  ReviewDecisionDoc,
+  ReviewVerdict,
+  ShipmentDoc,
+  ShippingMode,
+  SilentPoolTier,
+  TicketDoc,
+  VerifyLevel,
+  YarnCatalogDoc,
+  YarnClaimDoc,
+} from "../schemas.ts";
+import type {
+  OrderPackageStatus,
+  PhotoReviewStatus,
+  RecruitFunnelStage,
+  ShipmentStatus,
+} from "../status.ts";
+import type {
+  ClientSafeReviewerView,
+  ClientSafeUserView,
+  CloudAddressInput,
+  CloudEmptyPayload,
+  CloudTicketSubmitInput,
+} from "./sharedContractTypes.ts";
+
+export type WeaverDashboardSafeUserView = Omit<
+  ClientSafeUserView,
+  "buyerOpenid" | "weaverOpenid" | "unionid" | "legacyBuyerOpenids" | "legacyWeaverOpenids" | "legacyUnionids" | "poolTier"
+>;
+
+export type WeaverSafeYarnView = Omit<YarnCatalogDoc, "supplierId" | "supplierSkuCode" | "unitCostFen">;
+export type WeaverSafePackageBaseView = Omit<OrderPackageDoc, "buyerUserId" | "mergeKey">;
+
+export interface WeaverShipmentPreviewView {
+  status: ShipmentStatus; trackingNo?: string; carrierCode?: string; pickupCode?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string; expectedPickupText?: string;
+  dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
+}
+
+export interface WeaverDashboardPackageView extends WeaverSafePackageBaseView {
+  shipmentPreview?: WeaverShipmentPreviewView; offerExpireAt?: number;
+  latestRejectPartTags?: string[]; latestRejectReason?: string;
+}
+
+export interface WeaverSampleWarehouseAddressView {
+  contactName: string; contactPhone: string; province: string; city: string; district: string; detail: string; fullAddress?: string;
+}
+
+export interface WeaverDashboardFunnelView {
+  stage: RecruitFunnelStage; portfolioSubmitted: boolean; portfolioApproved: boolean; portfolioRejected: boolean;
+  portfolioRejectReason?: string; examSampleCode?: string; trialSubmitted: boolean; trialAttempts: number;
+  trialReviewStatus: PhotoReviewStatus | null; trialRejected: boolean; trialRejectReason?: string;
+  sampleShippingMode?: ShippingMode; sampleTrackingNo?: string; samplePickupWindow?: string;
+  samplePickupCode?: string; sampleShippedAt?: number; sampleWarehouse: WeaverSampleWarehouseAddressView | null;
+  cooldownUntil?: number; canReapply: boolean;
+}
+
+export interface WeaverIncomeEntryView {
+  packageId: string; title: string; qty: number; craftFeeFen: Fen; status: OrderPackageStatus;
+  signedAt?: number; settleEligibleAt?: number; updatedAt: number;
+}
+
+export interface WeaverStarterKitView {
+  status: NonNullable<RecruitFunnelDoc["starterKitStatus"]>; trackingNo?: string; carrier?: string; shippedAt?: number; receivedAt?: number;
+}
+
+export interface WeaverDashboardResponse {
+  user: WeaverDashboardSafeUserView; defaultAddress: AddressDoc | null; funnel: WeaverDashboardFunnelView | null;
+  account: { payableBalanceFen: Fen; pendingConfirmFen: Fen; monthEarnedFen: Fen };
+  incomeEntries: WeaverIncomeEntryView[]; starterKit: WeaverStarterKitView | null;
+  yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
+  baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: YarnClaimDoc[];
+}
+
+export interface ReviewerStatsView {
+  todayDone: number; totalDone: number; exquisiteCount: number; passCount: number; rejectCount: number;
+}
+
+export interface ReviewerPendingReviewItemView {
+  _id: string; scene: PhotoReviewDoc["scene"]; skuCode?: string; skuName?: string; customEmbroideryText?: string;
+  photoSlots?: PhotoReviewDoc["photoSlots"]; photoFileIds: string[]; createdAt: number; slaDeadlineAt: number;
+}
+
+export interface AuthContractMap {
+  "auth.login": {
+    req: { phoneCode?: string; phone?: string; nickname?: string };
+    res: { user: ClientSafeUserView; created: boolean; mergedByPhone: boolean };
+  };
+}
+
+export interface WeaverContractMap {
+  "weaver.funnelStep1": {
+    req: { province: string; city: string; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[] };
+    res: { passedQuizAndRegion: boolean; stage: RecruitFunnelStage; silentPool?: SilentPoolTier; reason?: string };
+  };
+  "weaver.unlockExamSample": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
+  "weaver.submitTrialPhotos": {
+    req: { frontPhotoFileId: string; sidePhotoFileId: string };
+    res: { funnel: RecruitFunnelDoc; reviewId: string };
+  };
+  "weaver.scheduleSampleShipment": {
+    req: {
+      mode: ShippingMode; pickupWindow?: string; trackingNo?: string; addressId?: string;
+      contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
+    };
+    res: { funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string; addressId?: string };
+  };
+  "weaver.signContract": { req: { contractVersion?: string; dailyCapacityMin?: number }; res: ClientSafeUserView };
+  "weaver.confirmStarterKitReceived": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
+  "weaver.dashboard": { req: CloudEmptyPayload; res: WeaverDashboardResponse };
+  "weaver.saveBankCard": {
+    req: { realName: string; bankName: string; bankCardNo: string };
+    res: { weaverId: string; realName: string; bankName: string; bankCardLast4: string; bankCardMasked: string; verifyLevel: VerifyLevel };
+  };
+  "weaver.saveAddress": { req: CloudAddressInput; res: AddressDoc };
+  "weaver.reportTrackingNo": {
+    req: { packageId: string; trackingNo: string; carrierCode?: string };
+    res: { shipment: ShipmentDoc; labelVerifiedAt: number };
+  };
+  "weaver.verifyWaybillByTrackingNo": {
+    req: { trackingNo: string; carrierCode?: string };
+    res: { packageId: string; bagQrCode?: string; skuSummary: string; shipment: ShipmentDoc; labelVerifiedAt: number };
+  };
+  "weaver.reportCourierNoShow": {
+    req: { packageId: string; reason?: string };
+    res: { mode: "auto_reship_queued" | "escalated_to_admin"; expectedPickupText: string };
+  };
+  "weaver.resolveEarlyRefundChoice": {
+    req: { packageId: string; choice: "release_new" | "keep_as_stock" };
+    res: { status: "cancelled_full" | "cancelled_made"; stockRegistered: boolean; pendingQcForStock?: boolean };
+  };
+  "weaver.respondOffer": {
+    req: { packageId: string; decision: "accept" | "reject" };
+    res: { status: OrderPackageStatus; queueSeq?: number };
+  };
+  "weaver.getHeadPattern": {
+    req: { packageId: string; skuCode?: string };
+    res: { pattern: PatternDoc; patterns: PatternDoc[]; watermarkText: string; urlExpiresAt: number };
+  };
+  "weaver.getPatternSignedUrl": {
+    req: { packageId: string; skuCode?: string };
+    res: { pattern: PatternDoc; patterns: PatternDoc[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number };
+  };
+  "weaver.releaseOrder": { req: { packageId: string; reason?: string }; res: { penaltyApplied: number } };
+  "weaver.submitFinishedWork": {
+    req: {
+      packageId: string; photoSlots: { frontOnScaleCard: string; sidePlumpness: string }; sealedPhotoFileId?: string;
+      imageHashes?: string[]; bagStickerCode?: string; pickupWindow?: string;
+      selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
+    };
+    res: { nextStatus: OrderPackageStatus; reviewId?: string; duplicateFlagged?: boolean; expectedPickupText?: string; dispatchEligibleAt?: number };
+  };
+  "weaver.sealAndSubmit": {
+    req: {
+      packageId: string; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string;
+      selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
+    };
+    res: { status: OrderPackageStatus; expectedPickupText?: string; dispatchEligibleAt?: number };
+  };
+  "weaver.saveYarnDraft": {
+    req: { items: Array<{ yarnCode: string; qty: number }> };
+    res: { redeemableSkeins: number; savedYarnDraft: Record<string, number> };
+  };
+  "weaver.submitYarnClaim": {
+    req: { sendAddrId: string; items: Array<{ yarnCode: string; qty: number }> };
+    res: YarnClaimDoc & { redeemableSkeins: number };
+  };
+  "weaver.cancelYarnClaim": { req: { claimId: string }; res: YarnClaimDoc };
+  "weaver.confirmYarnReceived": { req: { claimId: string; confirmPhotoFileId?: string }; res: YarnClaimDoc };
+  "weaver.setAcceptingOrders": {
+    req: { acceptingOrders: boolean; pauseUntil?: number; restDays?: string[] };
+    res: ClientSafeUserView;
+  };
+  "weaver.requestExit": { req: CloudEmptyPayload; res: { refundedFen: Fen; wxRefundId?: string } };
+  "weaver.submitTicket": { req: CloudTicketSubmitInput; res: TicketDoc };
+  "weaver.myTickets": { req: { limit?: number }; res: TicketDoc[] };
+}
+
+export interface ReviewerContractMap {
+  "reviewer.login": {
+    req: { username: string; password: string };
+    res: { token: string; expiresAt: number; reviewer: ClientSafeReviewerView };
+  };
+  "reviewer.listPending": {
+    req: { limit?: number; reviewerToken?: string };
+    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView & { pendingCount: number }; pendingReviews: ReviewerPendingReviewItemView[] };
+  };
+  "reviewer.getCard": {
+    req: { reviewId: string; reviewerToken?: string };
+    res: Omit<PhotoReviewDoc, "weaverId" | "finalDecisionBy" | "exifMeta"> & { skuName?: string };
+  };
+  "reviewer.decide": {
+    req: { reviewId: string; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; reviewerToken?: string };
+    res: { reviewStatus: PhotoReviewStatus; verdict: ReviewVerdict; decisionId: string };
+  };
+  "reviewer.listHistory": {
+    req: { limit?: number; reviewerToken?: string };
+    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView; decisions: ReviewDecisionDoc[] };
+  };
+}

@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, allocateUnassignedBacklogToWeavers, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, PACKAGE_STATUS_GROUPS, allocateUnassignedBacklogToWeavers, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, normalizeDoudianShopId, type CapacityWeaverInput, type OrderPackageDoc, type ProductDoc, type StyleDoc, type StyleEnrollmentDoc,
   type TaxBrakeStockResult, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -65,8 +65,8 @@ export async function computeLiveSafeStockSnapshot(
   const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg] = await Promise.all([
     db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review"] } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["confirming", "waiting_dispatch"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.CAPACITY_ACTIVE_WORKLOAD } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.UNASSIGNED_BACKLOG } }),
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
     db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
     getTypedConfig(db, "finance"),
@@ -75,8 +75,8 @@ export async function computeLiveSafeStockSnapshot(
   const liveWeavers = rawLiveWeavers.filter((w) => isLiveCapacityEligibleWeaver(w, opts.nowUtcMs, opts.shopFilter));
   const { byWeaver } = indexCertifiedEnrollments(enrollments);
   const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
-  const eligibleStockIds = new Set(liveWeavers.filter((w) => !stalledWeavers.has(w._id) && !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));
-  const styleMap = new Map(styles.map((st) => [st._id, st]));
+  const eligibleStockIds = new Set<string>(liveWeavers.filter((w) => !stalledWeavers.has(w._id) && !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));
+  const styleMap = new Map<string, StyleDoc>(styles.map((st) => [st._id, st]));
   const sharedCapOpts = {
     nowUtcMs: opts.nowUtcMs,
     horizonDays: opts.horizonDays,
@@ -158,7 +158,7 @@ export function evaluateStyleSellabilityBatch(params: {
   const sharedOpts = { nowUtcMs: params.nowUtcMs, horizonDays, precomputedHorizonDates: buildHorizonDateSet(params.nowUtcMs, horizonDays) };
   const { bySku: certifiedBySku } = indexCertifiedEnrollments(params.enrollments);
   const backlog = summarizeWeaverBacklog(params.inFlightPkgs);
-  const weaverById = new Map(params.weavers.map((w) => [w._id, w]));
+  const weaverById = new Map<string, UserDoc>(params.weavers.map((w) => [w._id, w]));
   const eligibleWeaverIds = new Set<string>();
   const freeMinByWeaver = new Map<string, number>();
   for (const w of params.weavers) {

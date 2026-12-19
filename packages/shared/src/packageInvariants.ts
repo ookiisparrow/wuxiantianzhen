@@ -43,6 +43,20 @@ const TERMINAL_CANCELLED_OR_RETURNED_STATUSES: ReadonlySet<OrderPackageStatus> =
   "quality_refunded",
 ]);
 
+export function checkOrderPackageDisjointAftersaleSets(
+  pkg: Pick<OrderPackageDoc, "_id" | "confirmedRefundOrderIds" | "pendingAftersaleOrderIds">,
+): string[] {
+  const confirmed = pkg.confirmedRefundOrderIds;
+  const pending = pkg.pendingAftersaleOrderIds;
+  if (!confirmed?.length || !pending?.length) return [];
+  const confirmedSet = new Set(confirmed.map((id) => id.trim()).filter(Boolean));
+  const overlap = [...new Set(pending.map((id) => id.trim()).filter((id) => id.length > 0 && confirmedSet.has(id)))];
+  if (overlap.length === 0) return [];
+  return [
+    `Law6: package ${pkg._id} confirmedRefundOrderIds and pendingAftersaleOrderIds overlap on order ID(s): ${overlap.join(", ")}`,
+  ];
+}
+
 export function checkPackageShipmentInvariant(
   pkg: OrderPackageDoc,
   ship: ShipmentDoc | null | undefined,
@@ -78,12 +92,18 @@ export function checkPackageShipmentInvariant(
     }
   }
 
-  if (POST_PICKUP_PACKAGE_STATUSES.has(pkg.status) && ship && PRE_PICKUP_OR_CANCELLED_SHIPMENT_STATUSES.has(ship.status)) {
-    violations.push(
-      `Law3: post-pickup package ${pkg._id} ("${pkg.status}") cannot pair with pre-pickup/cancelled shipment status "${ship.status}"`,
-    );
+  if (POST_PICKUP_PACKAGE_STATUSES.has(pkg.status)) {
+    if (!ship) {
+      violations.push(
+        `Law3: post-pickup package ${pkg._id} ("${pkg.status}") requires a ShipmentDoc`,
+      );
+    } else if (PRE_PICKUP_OR_CANCELLED_SHIPMENT_STATUSES.has(ship.status)) {
+      violations.push(
+        `Law3: post-pickup package ${pkg._id} ("${pkg.status}") cannot pair with pre-pickup/cancelled shipment status "${ship.status}"`,
+      );
+    }
   }
-  if (((pkg.status === "shipped" && Boolean(ship)) || ship?.status === "in_transit") && typeof ship?.pickedUpAt !== "number") {
+  if ((pkg.status === "shipped" || ship?.status === "in_transit") && typeof ship?.pickedUpAt !== "number") {
     violations.push(
       `Law3: package ${pkg._id} ("${pkg.status}") with shipment "${ship?.status}" must record numeric pickedUpAt`,
     );
@@ -112,6 +132,8 @@ export function checkPackageShipmentInvariant(
       `Law5: package ${pkg._id} in "${pkg.status}" cannot remain in aftersaleState="cancel_pickup_pending" (must escalate to in_transit_intercept or signed_return_pending)`,
     );
   }
+
+  violations.push(...checkOrderPackageDisjointAftersaleSets(pkg));
 
   return violations;
 }

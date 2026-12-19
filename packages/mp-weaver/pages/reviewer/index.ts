@@ -1,4 +1,5 @@
-import { callReviewerCloud, clearReviewerSession, getReviewerSession } from "../../utils/cloud";
+import type { CloudActionOutput, CloudCallPayload, ReviewerCloudAction } from "../../../shared/src/contracts/cloudContracts.ts";
+import { callReviewerCloud, clearReviewerSession, getReviewerSession, readErrorCode, readErrorMessage } from "../../utils/cloud";
 import { clearTimer, createWeaverPage, runBusy, startTimer, type TimerHandle } from "../../utils/pageKit";
 
 export type ReviewVerdict = "exquisite" | "pass" | "reject";
@@ -6,6 +7,12 @@ type ReviewerTab = "queue" | "history";
 type RawReviewItem = {
   _id: string; scene: string; skuCode?: string; skuName?: string; customEmbroideryText?: string;
   photoSlots?: { frontOnScaleCard?: string; sidePlumpness?: string }; photoFileIds?: string[]; createdAt: number;
+};
+type ReviewerListMeta = {
+  reviewer?: { displayName?: string; username?: string };
+  stats?: {
+    pendingCount?: number; todayDone?: number; totalDone?: number; exquisiteCount?: number; passCount?: number; rejectCount?: number;
+  };
 };
 type ActiveReviewCardView = {
   _id: string; scene: string; displayTitle: string; sceneLabel: string; createdText: string; customEmbroideryText: string;
@@ -54,7 +61,7 @@ function enrichCard(r: RawReviewItem): ActiveReviewCardView {
   };
 }
 
-const emptyCardPatch = (extra: Record<string, any> = {}) => ({
+const emptyCardPatch = (extra: Record<string, unknown> = {}) => ({
   activeCard: null, rejectPanelOpen: false, selectedPartTags: [] as string[], partTagOptions: buildPartTagOptions(),
   photoFailed: {} as Record<string, boolean>, hasPhotoError: false, inlineError: "", ...extra,
 });
@@ -78,9 +85,9 @@ createWeaverPage({
     this._timer = startTimer(() => { this._timer = null; if (!this._unloaded && this.data.activeCard) this.setData({ minDwellReady: true }); }, delayMs);
   },
 
-  _handleAuthFailure(err: any): boolean {
-    const code = String(err?.code || "");
-    if (code === "UNAUTHORIZED" || (code === "FORBIDDEN" && !String(err?.message || "").includes("本人"))) {
+  _handleAuthFailure(err: unknown): boolean {
+    const code = readErrorCode(err);
+    if (code === "UNAUTHORIZED" || (code === "FORBIDDEN" && !readErrorMessage(err).includes("本人"))) {
       if (this._redirectingAuth) return true;
       this._redirectingAuth = true;
       this._timer = clearTimer(this._timer);
@@ -91,7 +98,7 @@ createWeaverPage({
     return false;
   },
 
-  _metaFrom(res: any, pendingCount: number) {
+  _metaFrom(res: ReviewerListMeta | null | undefined, pendingCount: number) {
     const s = res?.stats || {};
     return {
       reviewerName: res?.reviewer?.displayName || res?.reviewer?.username || this.data.reviewerName,
@@ -116,7 +123,7 @@ createWeaverPage({
   onExitReviewer() {
     wx?.showModal?.({
       title: "退出审核", content: "退出后需重新输入审核账号登录。", confirmText: "确认退出", cancelText: "取消",
-      success: (res: any) => {
+      success: (res) => {
         if (!res?.confirm) return;
         this._timer = clearTimer(this._timer);
         clearReviewerSession();
@@ -134,11 +141,17 @@ createWeaverPage({
   },
   onRefreshPending() { if (!this.data.loading) void this.loadPending(); },
 
-  async _fetchList(action: string, payload: Record<string, unknown>, errMsg: string, onData: (res: any) => Promise<void> | void, silentLoading = false) {
+  async _fetchList<A extends ReviewerCloudAction>(
+    action: A,
+    payload: CloudCallPayload<A>,
+    errMsg: string,
+    onData: (res: CloudActionOutput<A>) => Promise<void> | void,
+    silentLoading = false,
+  ) {
     const isStale = this._nextListSeq();
     if (!silentLoading) this.setData({ loading: true, loadError: "" });
-    try { const res = await callReviewerCloud<any>(action, payload, { silent: true }); if (!isStale()) await onData(res); }
-    catch (err: any) { if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: err?.message || errMsg, loading: false }); }
+    try { const res = await callReviewerCloud(action, payload, { silent: true }); if (!isStale()) await onData(res); }
+    catch (err: unknown) { if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: readErrorMessage(err, errMsg), loading: false }); }
   },
 
   loadPending(opts: { autoOpenNext?: boolean; silentLoading?: boolean } = {}) {
@@ -156,11 +169,11 @@ createWeaverPage({
 
   loadHistory() {
     return this._fetchList("reviewer.listHistory", { limit: 30 }, "加载审核记录失败，请重试", (res) => {
-      const decisions = (Array.isArray(res?.decisions) ? res.decisions : []).map((d: any) => {
-        const vm = VERDICT_META[d.verdict as ReviewVerdict] || VERDICT_META.pass;
+      const decisions = (Array.isArray(res?.decisions) ? res.decisions : []).map((d) => {
+        const vm = VERDICT_META[d.verdict] || VERDICT_META.pass;
         return {
-          _id: d._id, reviewId: d.reviewId, displayId: redactBlindReviewId(d.reviewId || d._id),
-          displayTitle: d.skuName || d.skuCode || SCENE_LABELS[d.scene] || "匿名审图单",
+          _id: d._id, reviewId: d.reviewId || "", displayId: redactBlindReviewId(d.reviewId || d._id),
+          displayTitle: d.skuCode || "匿名审图单",
           verdictText: vm.text, verdictPillClass: vm.pillClass, tagsText: (Array.isArray(d.partTags) ? d.partTags : []).join("、"), timeText: fmtTime(d.createdAt),
         };
       });
@@ -176,15 +189,15 @@ createWeaverPage({
     const isStale = this._nextCardSeq();
     if (!opts.silentLoading) this.setData({ loading: true, loadError: "", inlineError: "" });
     try {
-      const raw = await callReviewerCloud<RawReviewItem>("reviewer.getCard", { reviewId }, { silent: true });
+      const raw = await callReviewerCloud("reviewer.getCard", { reviewId }, { silent: true });
       if (isStale()) return;
       if (!raw?._id) return this.setData({ loadError: "未找到该待审卡片，请刷新列表", loading: false });
       this._timer = clearTimer(this._timer);
       const card = enrichCard(raw);
       this.setData(emptyCardPatch({ activeCard: card, hasPhotoError: !card.photos.slice(0, 2).every((p) => Boolean(p.url)), cardOpenedAt: Date.now(), minDwellReady: false, loading: false }));
       this._scheduleDwellReady(MIN_DWELL_MS);
-    } catch (err: any) {
-      if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: err?.message || "打开审核卡片失败，请重试", loading: false });
+    } catch (err: unknown) {
+      if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: readErrorMessage(err, "打开审核卡片失败，请重试"), loading: false });
     } finally { this._openingCard = false; }
   },
 
@@ -250,8 +263,8 @@ createWeaverPage({
       skipReset: () => this._redirectingAuth,
       onError: (err) => {
         if (this._handleAuthFailure(err)) return;
-        if (String(err?.code || "") === "CAS_CONFLICT") return void advance("该单已被其他审核员处理", "none");
-        this.setData({ inlineError: err?.message || "提交判定失败，请重试" });
+        if (readErrorCode(err) === "CAS_CONFLICT") return void advance("该单已被其他审核员处理", "none");
+        this.setData({ inlineError: readErrorMessage(err, "提交判定失败，请重试") });
       },
     });
   },

@@ -225,7 +225,7 @@ async function main(): Promise<void> {
 
       const beforePosts = (await chaosState()).submittedOnlinePosts.length;
       let sigkillSent = false;
-      let killDone: Promise<void> | null = null;
+      let killDone: Promise<void> = Promise.resolve();
       assert(stack.cloudProxy, "cloudProxy missing");
       const importHitsBefore = stack.cloudProxy.getActionHitCount("admin.importDouyinLogistics");
       stack.cloudProxy.armIntercept({
@@ -254,7 +254,7 @@ async function main(): Promise<void> {
         sigkillSent && dispatchErrored,
         `A3 sigkill assertion failed: ${JSON.stringify({ sigkillSent, dispatchErrored, importHitsBefore, importHitsAfter, submittedOnlinePosts: postsAfterCrashAttempt, dispRes })}`,
       );
-      if (killDone) await killDone;
+      await killDone;
 
       const postCrashTwin = await chaosState();
       assert.equal(postCrashTwin.submittedOnlinePosts.length, beforePosts + 1);

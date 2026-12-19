@@ -1,10 +1,11 @@
-import { COLLECTIONS, MINUTE_MS, type Fen, type OrderDoc, type PaymentDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, type Fen, type OrderDoc, type PaymentDoc } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { runBounded } from "../../kit/concurrency.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
-import { STOCK_RESERVE_TTL_MS, releaseStockReservationForOrderOrPackage } from "../../kit/stockLock.ts";
+import { STOCK_RESERVE_TTL_MS, findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../../kit/stockLock.ts";
+import { transitionOrderStatus } from "../../kit/transition.ts";
 import type { PaymentPort } from "../../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
@@ -97,24 +98,32 @@ export async function sweepExpiredUnpaidOrdersCore(
         }
         if (q.tradeState === "USERPAYING") return;
       }
-      const closed = await db.atomicUpdate<OrderDoc>(
-        COLLECTIONS.ORDERS,
-        ord._id,
-        (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff,
-        (cur) => ({ ...cur, status: "closed", updatedAt: nowUtcMs }),
-      );
-      if (!closed.updated) return;
+      const stockDocIds = ord.reservedStockDocId ? [ord.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, ord._id);
+      const outcome = await db.transaction(async (tx) => {
+        const closed = await transitionOrderStatus(
+          tx,
+          ord._id,
+          "closed",
+          (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff,
+          undefined,
+          nowUtcMs,
+        );
+        if (!closed.updated) return { closed: false, releasedUnits: 0 };
+        const payClosed = await tx.atomicUpdate<PaymentDoc>(
+          COLLECTIONS.PAYMENTS,
+          paymentId(ord._id),
+          (c) => c.status === "init",
+          (c) => ({ ...c, status: "closed" }),
+        );
+        if (!payClosed.updated && payClosed.doc?.status === "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单关闭并发冲突");
+        const released = stockDocIds.length > 0
+          ? (await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === ord._id, nowUtcMs)).releasedUnits
+          : 0;
+        return { closed: true, releasedUnits: released };
+      });
+      if (!outcome.closed) return;
       closedOrders++;
-      const payClosed = await db.atomicUpdate<PaymentDoc>(
-        COLLECTIONS.PAYMENTS,
-        paymentId(ord._id),
-        (c) => c.status === "init",
-        (c) => ({ ...c, status: "closed" }),
-      );
-      if (!payClosed.updated) {
-        // Payment may already be closed/paid; order closure already committed above.
-      }
-      if (ord.reservedStockDocId) releasedStockUnits += await releaseStockReservationForOrderOrPackage(db, { orderIds: [ord._id], nowUtcMs });
+      releasedStockUnits += outcome.releasedUnits;
     });
     if (page.length < targetLimit) break;
   }

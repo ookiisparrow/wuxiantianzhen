@@ -1,124 +1,20 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { ALL_COLLECTION_NAMES, COLLECTIONS as C } from "@wxtz/shared";
+import { ALL_COLLECTION_NAMES, CLOUD_INDEX_SPEC } from "@wxtz/shared";
 
-const idx = (name, keys, opts) => ({
-  name,
-  keys: keys.map((k) => (k.startsWith("-") ? { field: k.slice(1), direction: -1 } : { field: k, direction: 1 })),
-  ...opts,
-});
-const U = { unique: true }, S = { sparse: true }, US = { unique: true, sparse: true };
+export { CLOUD_INDEX_SPEC };
 
-export const CLOUD_INDEX_SPEC = {
-  [C.USERS]: [
-    idx("uk_phone", ["phone"], U), idx("uk_buyerOpenid", ["buyerOpenid"], US),
-    idx("uk_weaverOpenid", ["weaverOpenid"], US), idx("idx_unionid", ["unionid"], S),
-    idx("uk_weaverNo", ["weaverNo"], US), idx("idx_funnelStage", ["funnelStage"]),
-    idx("idx_pool_funnel_accepting", ["pool", "funnelStage", "acceptingOrders"]),
-    idx("idx_roles_funnel_accepting", ["roles", "funnelStage", "acceptingOrders"]),
-  ],
-  [C.ADDRESSES]: [idx("idx_owner_type", ["ownerUserId", "type"]), idx("idx_type", ["type"])],
-  [C.RECRUIT_FUNNEL]: [
-    idx("idx_stage_updatedAt", ["stage", "-updatedAt"]),
-    idx("idx_stage_starterKitStatus", ["stage", "starterKitStatus"], S),
-    idx("idx_silentPool_stage", ["silentPool", "stage"], S),
-    idx("idx_isDisqualified_compositeScore", ["isDisqualified", "-compositeScore"], S),
-  ],
-  [C.REVIEWERS]: [idx("uk_username", ["username"], U), idx("idx_status_todayDate", ["status", "todayDate"]), idx("idx_boundUserId", ["boundUserId"], S)],
-  [C.STYLES]: [idx("idx_status", ["status"])],
-  [C.PRODUCTS]: [idx("idx_onSale_saleType_sort", ["isOnSale", "saleType", "sortOrder"]), idx("idx_skuCode", ["skuCode"])],
-  [C.PATTERNS]: [idx("idx_skuCode_status", ["skuCode", "status"]), idx("idx_status", ["status"])],
-  [C.PATTERN_MODULES]: [idx("idx_category_status", ["category", "status"]), idx("idx_status", ["status"])],
-  [C.WEAVER_STOCK]: [
-    idx("idx_skuCode_availableQty", ["skuCode", "-availableQty"]),
-    idx("idx_availableQty_oldestCreatedAt", ["availableQty", "oldestCreatedAt"]),
-    idx("idx_weaverId_reservedQty", ["weaverId", "reservedQty"]),
-    idx("idx_reservedQty", ["reservedQty"]),
-  ],
-  [C.ORDERS]: [
-    idx("idx_buyer_createdAt", ["buyerUserId", "-createdAt"]),
-    idx("idx_channel_status_createdAt", ["channel", "status", "-createdAt"]),
-    idx("idx_status_paidAt_createdAt", ["status", "-paidAt", "-createdAt"]),
-    idx("idx_status_createdAt", ["status", "-createdAt"]),
-  ],
-  [C.ORDER_PACKAGES]: [
-    idx("idx_status_pool_dispatchableAt", ["status", "poolTarget", "dispatchableAt"]),
-    idx("idx_status_dispatchableAt", ["status", "dispatchableAt"]),
-    idx("idx_status_queueSeq", ["status", "queueSeq"]),
-    idx("idx_status_updatedAt", ["status", "-updatedAt"]),
-    idx("idx_status_dueAt", ["status", "dueAt"], S),
-    idx("idx_weaver_status_queueSeq", ["assignedWeaverId", "status", "queueSeq"]),
-    idx("idx_weaver_status_updatedAt", ["assignedWeaverId", "status", "-updatedAt"]),
-    idx("idx_status_settleEligibleAt", ["status", "settleEligibleAt"]),
-    idx("idx_channel_mergeKey_status", ["channel", "mergeKey", "status"]),
-    idx("idx_channel_status_updatedAt", ["channel", "status", "-updatedAt"]),
-    idx("idx_aftersaleState_updatedAt", ["aftersaleState", "-updatedAt"], S),
-    idx("idx_updatedAt", ["-updatedAt"]),
-    idx("idx_orderIds", ["orderIds"]),
-    idx("idx_buyerUserId_createdAt", ["buyerUserId", "-createdAt"], S),
-  ],
-  [C.EXTERNAL_ORDER_INDEX]: [idx("idx_packageId", ["packageId"]), idx("idx_parentExternalOrderId", ["parentExternalOrderId"], S)],
-  [C.DISPATCH_OFFERS]: [idx("idx_status_expireAt", ["status", "expireAt"]), idx("idx_weaverId_status", ["weaverId", "status"]), idx("idx_packageId", ["packageId"])],
-  [C.PHOTO_REVIEWS]: [
-    idx("idx_status_slaDeadlineAt", ["status", "slaDeadlineAt"]),
-    idx("idx_status_scene_createdAt", ["status", "scene", "createdAt"]),
-    idx("idx_imageHashes", ["imageHashes"]),
-    idx("idx_targetId_scene_status", ["targetId", "scene", "status"]),
-  ],
-  [C.REVIEW_DECISIONS]: [idx("idx_reviewId", ["reviewId"]), idx("idx_reviewer_createdAt", ["reviewerId", "-createdAt"])],
-  [C.SHIPMENTS]: [
-    idx("idx_packageId", ["packageId"]), idx("idx_status_fulfillMode", ["status", "fulfillMode"]),
-    idx("idx_trackingNo", ["trackingNo"], S), idx("idx_kuaidi100TaskId", ["kuaidi100TaskId"], S),
-    idx("idx_kuaidi100OrderId", ["kuaidi100OrderId"], S),
-    idx("idx_wxShippingSyncStatus_status", ["wxShippingSyncStatus", "status"], S),
-  ],
-  [C.PAYMENTS]: [idx("uk_wxTransactionId", ["wxTransactionId"], US), idx("uk_outTradeNo", ["outTradeNo"], U), idx("idx_buyer_status", ["buyerUserId", "status"])],
-  [C.REFUNDS]: [
-    idx("idx_status_createdAt", ["status", "-createdAt"]), idx("idx_orderId", ["orderId"]), idx("idx_packageId", ["packageId"]),
-    idx("idx_status_returnStationStatus", ["status", "returnStationStatus"], S),
-    idx("idx_status_courierClaimStatus", ["status", "courierClaimStatus"], S),
-  ],
-  [C.TICKETS]: [
-    idx("idx_status_role_createdAt", ["status", "role", "-createdAt"]),
-    idx("idx_status_createdAt", ["status", "-createdAt"]),
-    idx("idx_status_updatedAt", ["status", "-updatedAt"]),
-    idx("idx_userId_createdAt", ["userId", "-createdAt"]),
-    idx("idx_userId", ["userId"]),
-  ],
-  [C.YARN_CATALOG]: [idx("idx_status_isBase12", ["status", "isBase12"])],
-  [C.YARN_CLAIMS]: [
-    idx("idx_status_weekKey", ["status", "weekKey"]), idx("idx_weaverId_status", ["weaverId", "status"]),
-    idx("idx_weaverId_createdAt", ["weaverId", "-createdAt"]), idx("idx_exportBatchId", ["exportBatchId"], S),
-  ],
-  [C.BAG_STICKERS]: [idx("idx_weaverId_status", ["weaverId", "status"]), idx("idx_status", ["status"])],
-  [C.LEDGER_ACCOUNTS]: [idx("idx_category", ["category"])],
-  [C.LEDGER_ENTRIES]: [
-    idx("idx_createdAt", ["createdAt"]), idx("idx_payeeId_createdAt", ["payeeId", "-createdAt"]),
-    idx("idx_subAccountIds_createdAt", ["subAccountIds", "-createdAt"], S),
-    idx("idx_settlementBatchId", ["settlementBatchId"], S), idx("idx_bizId_eventType", ["bizId", "eventType"]),
-  ],
-  [C.WEAVER_ACCOUNTS]: [idx("idx_payableBalanceFen", ["-payableBalanceFen"])],
-  [C.STYLE_ENROLLMENTS]: [idx("idx_skuCode_status", ["skuCode", "status"]), idx("idx_weaverId_status", ["weaverId", "status"])],
-  [C.SETTLEMENT_BATCHES]: [idx("idx_status_createdAt", ["status", "-createdAt"])],
-  [C.NOTIFICATIONS]: [
-    idx("idx_userId_channel_status", ["userId", "channel", "status"]),
-    idx("idx_channel_skuCode_status", ["channel", "skuCode", "status"], S),
-    idx("idx_channel_scene_status_updatedAt", ["channel", "scene", "status", "-updatedAt"]),
-  ],
-  [C.AUDIT_LOG]: [idx("idx_createdAt", ["-createdAt"]), idx("idx_action_createdAt", ["action", "-createdAt"])],
-  [C.CONFIG]: [idx("idx_kind", ["kind"], S), idx("idx_updatedAt", ["-updatedAt"])],
-};
-
-export function validateIndexSpec() {
+export function validateIndexSpec(specMap = CLOUD_INDEX_SPEC) {
   const expected = new Set(Array.from(ALL_COLLECTION_NAMES, String));
-  const declared = Object.keys(CLOUD_INDEX_SPEC);
-  const missing = [...expected].filter((c) => !(c in CLOUD_INDEX_SPEC));
+  const declared = Object.keys(specMap);
+  const missing = [...expected].filter((c) => !(c in specMap));
   const unknown = declared.filter((c) => !expected.has(c));
   if (missing.length || unknown.length) throw new Error(`Index spec mismatch: missing=[${missing.join(",")}] unknown=[${unknown.join(",")}]`);
 
   let totalIndexes = 0;
-  for (const [col, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
+  for (const [col, indexes] of Object.entries(specMap)) {
     const seen = new Set();
+    const seenTuples = new Map();
     for (const spec of indexes) {
       if (!spec.name || seen.has(spec.name)) throw new Error(`Duplicate or empty index name in ${col}: ${spec.name}`);
       seen.add(spec.name);
@@ -126,6 +22,12 @@ export function validateIndexSpec() {
       for (const k of spec.keys) {
         if (!k.field || (k.direction !== 1 && k.direction !== -1)) throw new Error(`Invalid key in ${col}.${spec.name}: ${JSON.stringify(k)}`);
       }
+      const tupleKey = spec.keys.map((k) => `${k.field}:${k.direction}`).join(",");
+      const prevName = seenTuples.get(tupleKey);
+      if (prevName !== undefined) {
+        throw new Error(`Duplicate index key tuple (${tupleKey}) in ${col}: ${prevName} vs ${spec.name} (IndexOptionsConflict)`);
+      }
+      seenTuples.set(tupleKey, spec.name);
       totalIndexes++;
     }
   }

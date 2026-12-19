@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { DoudianExportReportKind, DoudianExportTriggerResult } from "@wxtz/shared";
+import { DOUDIAN_API_ENDPOINTS, DOUDIAN_PAGE_URLS, type DoudianExportReportKind, type DoudianExportTriggerResult } from "@wxtz/shared";
 import { isRecord, writeFileAtomic0600 } from "../fsUtils.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
 
@@ -52,10 +52,10 @@ export function classifyExportVerifyGate(body: unknown): ExportVerifyGateClassif
 }
 
 export const EXPORT_PAGE_URLS: Readonly<Record<DoudianExportReportKind, string>> = Object.freeze({
-  orders: "https://fxg.jinritemai.com/ffa/morder/order/export",
-  aftersales: "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list",
-  parcels: "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
-  shipping_bills: "https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping",
+  orders: DOUDIAN_PAGE_URLS.orderExport,
+  aftersales: DOUDIAN_PAGE_URLS.aftersaleList,
+  parcels: DOUDIAN_PAGE_URLS.parcelCenter,
+  shipping_bills: DOUDIAN_PAGE_URLS.shippingBill,
 });
 
 export function buildExportTriggerScriptSnippet(params: {
@@ -75,7 +75,7 @@ export function buildExportTriggerScriptSnippet(params: {
   const MAX_POLL_TRIES_OVERRIDE = ${maxPollTries}, POLL_DELAY_MS_OVERRIDE = ${pollDelayMs};
   const COOLDOWN_RE = /冷却|频繁|分钟内只能|间隔请保持|3\\s*分钟|5\\s*分钟|请勿重复|稍后再试|操作过于频繁/i;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch { return ""; } };
+  const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch (err) { console.warn("[exportCenter] read ttwid failed:", err?.message || err); return ""; } };
 
   function checkExportGate(res) {
     if (!res) return { blocked: true, status: "failed", reason: "导出请求无响应" };
@@ -94,13 +94,8 @@ export function buildExportTriggerScriptSnippet(params: {
     if (COOLDOWN_RE.test(msg)) return { blocked: true, status: "cooldown", verifyType: "cooldown", reason: msg || "抖店导出处于冷却期，请稍后再试" };
     if (data?.is_allow === false || body?.is_allow === false) return { blocked: true, status: "needs_human_verify", verifyType: "not_allowed", reason: msg || "抖店暂不允许创建导出任务" };
     if (!res.ok) return { blocked: true, status: "failed", reason: res.reason || msg || "导出接口请求失败" };
-    if (body && typeof body === "object") {
-      for (const rc of [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]) {
-        if (rc === undefined || rc === null) continue;
-        const cs = String(rc).trim();
-        if (cs && cs !== "0") return { blocked: true, status: "failed", reason: msg || ("导出接口返回错误码 " + cs) };
-      }
-    }
+    const badCode = firstNonZeroDoudianBizCode(body);
+    if (badCode) return { blocked: true, status: "failed", reason: msg || ("导出接口返回错误码 " + badCode) };
     return { blocked: false };
   }
   const bytesToBase64 = (bytes) => {
@@ -152,7 +147,7 @@ export function buildExportTriggerScriptSnippet(params: {
       const looksLikeJson = ct.includes("application/json") || trimmedHead.startsWith("{");
       if (looksLikeJson && bytes.length <= 262144) {
         let parsed = null;
-        try { parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)); } catch (parseErr) { parsed = null; void parseErr; }
+        try { parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)); } catch (parseErr) { parsed = null; console.warn("[exportCenter] JSON-like export body parse failed:", parseErr?.message || parseErr); }
         if (parsed && typeof parsed === "object") {
           const br = classifyInPageRisk(resp.status, vh, parsed, false);
           if (br.kind !== "ok") {
@@ -184,7 +179,7 @@ export function buildExportTriggerScriptSnippet(params: {
           recFlight(resp.status, "auth_expired", "auth_expired");
           return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效（下载返回登录页 HTML）" };
         }
-        const isCaptchaHtml = /bdturing|verifycenter|verify_center|secsdk-captcha|安全验证|滑块验证|人机验证/i.test(headText);
+        const isCaptchaHtml = _NET_CAPTCHA_HTML_RE.test(headText);
         if (isCaptchaHtml) {
           recFlight(resp.status, "captcha", "captcha_html_response");
           return { ok: false, status: "needs_human_verify", verifyType: "captcha_html_response", reason: "触发抖店安全验证（下载返回验证页 HTML）" };
@@ -237,9 +232,9 @@ export function buildExportTriggerScriptSnippet(params: {
   if (REPORT_KIND === "orders") {
     let taskId = RESUME_TASK_ID;
     if (!taskId) {
-      const pre = await fetchChecked("/order/torder/checkIsAllowExport?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
+      const pre = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportCheckAllow}?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
       if (pre.blocked) return pre.blocked;
-      const cr = await fetchChecked("/order/torder/export?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
+      const cr = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportCreate}?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
         method: "POST", credentials: "include", headers: { "content-type": "application/json" },
         body: JSON.stringify({ come_from: "pc", aid: 4272, ...(ttwid ? { ttwid } : {}), order_status: "stock_up", create_time_start: START_SEC, create_time_end: END_SEC, report_type: "STANDARD", file_type: "csv" }),
       });
@@ -249,7 +244,7 @@ export function buildExportTriggerScriptSnippet(params: {
     }
     let foundOrderTask = false, missingOrderTries = 0;
     const polled = await pollLoop(12, 2500, async () => {
-      const p = await fetchChecked("/order/torder/queryDownloadStatus?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
+      const p = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportQueryStatus}?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
       if (p.blocked) return { out: p.blocked };
       const rd = p.res.body?.data, tasks = Array.isArray(rd) ? rd : Array.isArray(rd?.task_list) ? rd.task_list : rd && typeof rd === "object" ? [rd] : [];
       const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || null;
@@ -269,7 +264,7 @@ export function buildExportTriggerScriptSnippet(params: {
       if (RESUME_TASK_ID && !foundOrderTask && missingOrderTries >= 2) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
       return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
     }
-    const dlUrl = "/order/torder/exportHistory/downloadfile?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
+    const dlUrl = "${DOUDIAN_API_ENDPOINTS.orderExportDownloadFile}?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
     const dl = await fetchChecked(dlUrl, { credentials: "include" }, { taskId });
     if (dl.blocked) return dl.blocked;
     const fileName = String(dl.res.body?.data?.file_name || ("orders_export_" + taskId + ".csv")).trim();
@@ -357,14 +352,14 @@ export function buildExportTriggerScriptSnippet(params: {
   if (REPORT_KIND === "shipping_bills") {
     let taskId = RESUME_TASK_ID;
     if (!taskId) {
-      const cr = await fetchChecked("/api/sc/onlinedeliver/settlement/ExportSettlementList?exportType=113&bizCodes=ONLINE-DELIVER&settleTimeStart=" + START_SEC + "&settleTimeEnd=" + END_SEC + "&_bid=settlement_fxg", { credentials: "include" });
+      const cr = await fetchChecked("${DOUDIAN_API_ENDPOINTS.settlementExportList}?exportType=113&bizCodes=ONLINE-DELIVER&settleTimeStart=" + START_SEC + "&settleTimeEnd=" + END_SEC + "&_bid=settlement_fxg", { credentials: "include" });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.taskId ?? cr.res.body?.data?.id ?? "").trim();
       if (!taskId) return failOut("failed", "运费账单导出未返回 taskId");
     }
     let foundBillTask = false, missingBillTries = 0, lastBillStatus = 0;
     const polled = await pollLoop(12, 2500, async () => {
-      const l = await fetchChecked("/api/sc/onlinedeliver/settlement/ListExportSettlementTask?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
+      const l = await fetchChecked("${DOUDIAN_API_ENDPOINTS.settlementListExportTask}?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
       if (l.blocked) return { out: l.blocked };
       const list = Array.isArray(l.res.body?.data?.list) ? l.res.body.data.list : (Array.isArray(l.res.body?.data) ? l.res.body.data : []);
       const cur = list.find((t) => String(t?.taskId ?? t?.id ?? "") === taskId) || null;

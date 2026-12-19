@@ -33,22 +33,27 @@ async function withLoopbackWebhookServer<T>(
 ): Promise<T> {
   const hits: CapturedWebhookHit[] = [];
   let responseStatus = 200;
-  const server = http.createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-    const raw = Buffer.concat(chunks).toString("utf8");
-    let body: Record<string, unknown> = {};
-    try {
-      body = JSON.parse(raw) as Record<string, unknown>;
-    } catch {}
-    hits.push({
-      url: req.url ?? "/",
-      method: req.method ?? "POST",
-      headers: req.headers,
-      body,
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(raw) as Record<string, unknown>;
+      } catch {}
+      hits.push({
+        url: req.url ?? "/",
+        method: req.method ?? "POST",
+        headers: req.headers,
+        body,
+      });
+      res.writeHead(responseStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: responseStatus >= 200 && responseStatus < 300 }));
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
     });
-    res.writeHead(responseStatus, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: responseStatus >= 200 && responseStatus < 300 }));
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

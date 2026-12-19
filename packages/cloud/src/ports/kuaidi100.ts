@@ -153,7 +153,13 @@ export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): 
   } else {
     const rawFreight = dataObj?.freight ?? raw.freight ?? dataObj?.totalFreight ?? raw.totalFreight ?? dataObj?.fee ?? raw.fee;
     if (FREIGHT_BEARING_STATES.has(state)) shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true });
-    else { try { shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true }); } catch { shippingCostFen = undefined; } }
+    else {
+      try { shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true }); }
+      catch (err: unknown) {
+        console.warn("[cloud:kuaidi100] ignoring non-freight-bearing fee parse error:", err instanceof Error ? err.message : String(err));
+        shippingCostFen = undefined;
+      }
+    }
   }
   const thirdOrderId = pickNonEmptyString(dataObj?.thirdOrderId, raw.thirdOrderId, dataObj?.orderNum, raw.orderNum);
   const derivedPkgId = thirdOrderId ? thirdOrderId.replace(/_r\d+$/, "") : undefined;

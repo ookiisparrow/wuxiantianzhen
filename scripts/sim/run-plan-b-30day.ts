@@ -11,8 +11,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   DAY_MS, HOUR_MS, MINUTE_MS, computeTaxBrakeSafeStock, evaluatePageCaptureOverflow, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
-  type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
-  type OrdersPullResult, type RegionCode, type ShipmentDoc, type StockSyncTarget, type UserDoc,
+  type CloudActionOutput, type CloudCallArgs, type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
+  type OrdersPullResult, type RegionCode, type SharedCloudActionName, type ShipmentDoc, type StockSyncTarget, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
@@ -143,8 +143,8 @@ async function main(): Promise<void> {
       timeoutMs: 15_000,
     });
     const dbFilePath = server.dbFile, baselineDb = readDbJson(dbFilePath);
-    const seedPackageIds = new Set(baselineDb.collections.orderPackages.map((p) => p._id));
-    const seedOrderIds = new Set(baselineDb.collections.orders.map((o) => o._id));
+    const seedPackageIds = new Set<string>(baselineDb.collections.orderPackages.map((p) => p._id));
+    const seedOrderIds = new Set<string>(baselineDb.collections.orders.map((o) => o._id));
 
     const api = createClockApi();
     await api.ensureAdminSession(dayAt(1, 9, 0));
@@ -340,7 +340,7 @@ async function main(): Promise<void> {
     const simOffersP1 = dbP1.collections.dispatchOffers.filter((o) => !seedPackageIds.has(o.packageId));
     const remoteOffersCount = simOffersP1.filter((o) => remoteIds.has(o.weaverId)).length;
     assert.equal(remoteOffersCount, 0);
-    const pkgByIdP1 = new Map(dbP1.collections.orderPackages.map((p) => [p._id, p]));
+    const pkgByIdP1 = new Map<string, (typeof dbP1.collections.orderPackages)[number]>(dbP1.collections.orderPackages.map((p) => [p._id, p]));
     let jzhOrderOfferTotal = 0, jzhOrderToJzhWeaver = 0;
     for (const off of simOffersP1) {
       const p = pkgByIdP1.get(off.packageId);
@@ -389,14 +389,15 @@ async function main(): Promise<void> {
 
     let maxOrderChunkSeen = 0, maxRefundChunkSeen = 0, commitChunksCount = 0;
     const hotFolderCloudClient: WorkstationCloudClient = {
-      async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+      async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+        const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
         if (action === "admin.commitDouyinCsv") {
           commitChunksCount++;
           const oLen = Array.isArray(payload.orderRows) ? payload.orderRows.length : 0, rLen = Array.isArray(payload.refundRows) ? payload.refundRows.length : 0;
           assert.ok(oLen <= 250 && rLen <= 250);
           maxOrderChunkSeen = Math.max(maxOrderChunkSeen, oLen); maxRefundChunkSeen = Math.max(maxRefundChunkSeen, rLen);
         }
-        return api.admin<T>(action, payload);
+        return api.admin<CloudActionOutput<A>>(action, payload);
       },
     };
 
@@ -524,11 +525,11 @@ async function main(): Promise<void> {
     fs.writeFileSync(path.join(tmpHotFolder, "day13-stage6-hold.xlsx"), buildRefundsXlsx("退款待审Stage6", stage6RejectTargetExtIds.map((extId) => ({ extId, statusText: "待商家审核", reason: "买家误点申请" }))));
     const stage6HoldScan = await engine.scanCsvHotFolder();
     assert.ok(stage6HoldScan.errors.length === 0 && stage6HoldScan.committedRefunds === stage6RejectTargetExtIds.length);
-    const dbFrozen = readDbJson(dbFilePath), idxMapFrozen = new Map(dbFrozen.collections.externalOrderIndex.map((x) => [x._id, x])), pkgMapFrozen = new Map(dbFrozen.collections.orderPackages.map((p) => [p._id, p]));
+    const dbFrozen = readDbJson(dbFilePath), idxMapFrozen = new Map<string, (typeof dbFrozen.collections.externalOrderIndex)[number]>(dbFrozen.collections.externalOrderIndex.map((x) => [x._id, x])), pkgMapFrozen = new Map<string, (typeof dbFrozen.collections.orderPackages)[number]>(dbFrozen.collections.orderPackages.map((p) => [p._id, p]));
     for (const extId of stage6RejectTargetExtIds) assert.equal(pkgMapFrozen.get(idxMapFrozen.get(`douyin_online:${extId}`)!.packageId)?.aftersaleState, "pending_review");
     fs.writeFileSync(path.join(tmpHotFolder, "day13-stage6-rejected.xlsx"), buildRefundsXlsx("退款拒绝解冻Stage6", stage6RejectTargetExtIds.map((extId) => ({ extId, statusText: "商家已拒绝，售后关闭", reason: "定制已排产协商留单" }))));
     assert.equal((await engine.scanCsvHotFolder()).errors.length, 0);
-    const pkgMapUnfrozen = new Map(readDbJson(dbFilePath).collections.orderPackages.map((p) => [p._id, p]));
+    const pkgMapUnfrozen = new Map<string, (typeof dbFrozen.collections.orderPackages)[number]>(readDbJson(dbFilePath).collections.orderPackages.map((p) => [p._id, p]));
     for (const extId of stage6RejectTargetExtIds) assert.equal(pkgMapUnfrozen.get(idxMapFrozen.get(`douyin_online:${extId}`)!.packageId)?.aftersaleState, undefined);
 
     // Shipping bill idempotency & reversals
@@ -582,7 +583,7 @@ async function main(): Promise<void> {
     assert.ok(ledgerCheck.unbalancedEntryIds.length === 0 && ledgerDriftFen === 0 && ledgerCheck.negativeWalletCount === 0 && ledgerCheck.accountDrifts.length === 0);
 
     const { orders, orderPackages, externalOrderIndex, shipments, weaverStock } = readDbJson(dbFilePath).collections;
-    const orderIdSet = new Set(orders.map((o) => o._id)), pkgIdSet = new Set(orderPackages.map((p) => p._id)), extIdxByKey = new Map(externalOrderIndex.map((x) => [x._id, x]));
+    const orderIdSet = new Set<string>(orders.map((o) => o._id)), pkgIdSet = new Set<string>(orderPackages.map((p) => p._id)), extIdxByKey = new Map<string, (typeof externalOrderIndex)[number]>(externalOrderIndex.map((x) => [x._id, x]));
     const douyinExtIds = orders.filter((o) => o.channel === "douyin_online" && o.externalOrderId).map((o) => o.externalOrderId!);
     assert.ok(orderIdSet.size === orders.length && new Set(douyinExtIds).size === douyinExtIds.length && douyinExtIds.length === 8000);
     assert.ok(new Set(shipments.map((s) => s._id)).size === shipments.length && new Set(shipments.map((s) => s.packageId)).size === shipments.length);

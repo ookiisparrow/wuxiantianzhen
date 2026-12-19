@@ -1,4 +1,4 @@
-import { COLLECTIONS, type OrderPackageDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, type OrderPackageDoc, type UserDoc, type UserId } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
 import type { DbAdapter } from "./db.ts";
 
@@ -27,7 +27,7 @@ export async function applyShippedWeaverStatsBatch(
   db: DbAdapter, items: readonly Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>[number][],
 ): Promise<void> {
   if (items.length === 0) return;
-  const byWeaver = new Map<string, Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>>();
+  const byWeaver = new Map<UserId, Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>>();
   for (const item of items) {
     const wid = item.pkg.assignedWeaverId;
     if (!wid || !Number.isFinite(item.shippedAtMs)) continue;
@@ -35,7 +35,8 @@ export async function applyShippedWeaverStatsBatch(
   }
   if (byWeaver.size === 0) return;
   await runBounded([...byWeaver.entries()], 16, async ([weaverId, weaverItems]) => {
-    await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => weaverItems.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+    const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => weaverItems.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+    if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "applyShippedWeaverStatsBatch.userMissing", weaverId }));
   });
 }
 export async function updateWeaverSpeedFactorOnShipped(db: DbAdapter, pkg: OrderPackageDoc, shippedAtMs: number): Promise<number | null> {

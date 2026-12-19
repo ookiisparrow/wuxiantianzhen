@@ -1,3 +1,4 @@
+import { CST_OFFSET_MS, excelSerialToCstUtcMs } from "../cst.ts";
 import {
   AFTERSALE_CLOSED_SUCCESS_RE, classifyDoudianAftersaleStage, extractDoudianOrderTags,
   isCorruptedExcelOrderId, mergeLogisticsIntoMap, normalizeCarrierCodeForCsv, normalizeCstBillTimeText,
@@ -81,7 +82,7 @@ function parseCsvCstDateTimeMs(raw: unknown): number | undefined {
   if (!s || s === "-" || s === "--") return undefined;
   if (/^\d+(?:\.\d+)?$/.test(s)) {
     const serial = Number(s);
-    return Number.isFinite(serial) && serial > 40000 && serial < 60000 ? Math.round((serial - 25569) * 86400_000) - 8 * 3600_000 : Number.NaN;
+    return Number.isFinite(serial) && serial > 40000 && serial < 60000 ? excelSerialToCstUtcMs(serial) : Number.NaN;
   }
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/.exec(s);
   if (!m) return Number.NaN;
@@ -89,7 +90,7 @@ function parseCsvCstDateTimeMs(raw: unknown): number | undefined {
   if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return Number.NaN;
   const utcWall = Date.UTC(y, mo - 1, d, hh, mm, ss), dt = new Date(utcWall);
   if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d || dt.getUTCHours() !== hh || dt.getUTCMinutes() !== mm || dt.getUTCSeconds() !== ss) return Number.NaN;
-  return utcWall - 8 * 3600_000;
+  return utcWall - CST_OFFSET_MS;
 }
 function resolveColumns(header: readonly string[], spec: Record<string, readonly string[]>, requiredKeys: readonly string[]): { idx: Record<string, number>; missing: string[] } {
   const idx: Record<string, number> = {}, missing: string[] = [], norm = header.map(cleanCell);
@@ -546,15 +547,19 @@ function decodeCsvBytes(bytes: Uint8Array): { text: string; hadReplacement: bool
       return { text, hadReplacement: text.includes("\uFFFD") };
     }
   }
+  const decodeErrors: string[] = [];
   for (const enc of ["utf-8", "gb18030"] as const) {
     try {
       return { text: new TextDecoder(enc, { fatal: true }).decode(bytes).replace(/^\uFEFF/, ""), hadReplacement: false };
-    } catch {}
+    } catch (err) {
+      decodeErrors.push(`${enc}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   try {
     const text = new TextDecoder("gb18030").decode(bytes).replace(/^\uFEFF/, "");
     return { text, hadReplacement: text.includes("\uFFFD") };
-  } catch {
+  } catch (err) {
+    console.warn("[csvParsers] gb18030 fallback failed:", err, decodeErrors);
     const text = new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
     return { text, hadReplacement: text.includes("\uFFFD") };
   }

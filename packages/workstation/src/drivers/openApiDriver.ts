@@ -1,14 +1,22 @@
 import crypto from "node:crypto";
 import {
+  DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE,
+  DOUDIAN_OPENAPI_ORIGIN,
+  assertOutboundDoudianOrderId,
+  extractDoudianBizCodeEntries,
   extractDoudianOrderTags,
   extractWeaverShortCode,
   matchesWeaverAddressOption,
+  resolveRefundFulfillmentCard,
+  toCstDate,
   validateDoudianListingDraft,
   validateNewAddressForm,
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
+  type DoudianOutboundOrderId,
   type EnvStage,
+  type OrderFulfillmentCard,
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type SalesChannelPort,
@@ -25,7 +33,7 @@ import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type WorkstationCloudClient } from "./egoCdpDriver.ts";
-import { extractFailedLogisticsImportIds, type DouyinLogisticsImportResponse } from "./dispatchWalReconciler.ts";
+import { extractFailedLogisticsImportIds } from "./dispatchWalReconciler.ts";
 
 export interface DoudianOpenApiConfig { appKey: string; appSecret: string; accessToken: string; shopId?: string; baseUrl?: string; }
 export interface DoudianOpenApiTransport { call<T = Record<string, unknown>>(method: string, paramJson: Record<string, unknown>): Promise<T>; }
@@ -52,26 +60,24 @@ function assertOpenApiResponseOk(res: unknown, method?: string): void {
   if (!res || typeof res !== "object" || Array.isArray(res)) {
     throw new Error(`${prefix} 响应体为空或非对象，按 Fail-Closed 中止`);
   }
-  const obj = res as { err_no?: unknown; errno?: unknown; st?: unknown; status_code?: unknown; code?: unknown; sub_code?: unknown; msg?: unknown; message?: unknown; sub_msg?: unknown };
+  const obj = res as { msg?: unknown; message?: unknown; sub_msg?: unknown };
   const detail = String(obj.sub_msg ?? obj.msg ?? obj.message ?? "调用失败");
-  for (const [label, val] of [["err_no", obj.err_no], ["errno", obj.errno], ["st", obj.st], ["status_code", obj.status_code], ["sub_code", obj.sub_code]] as const) {
-    if (val === undefined || val === null) continue;
-    const s = String(val).trim();
-    if (s !== "" && s !== "0") throw new Error(`${prefix} [${label}=${s}] ${detail}`);
-  }
-  const codeStr = obj.code === undefined || obj.code === null ? "" : String(obj.code).trim();
-  if (codeStr !== "" && codeStr !== "0" && codeStr !== "10000") throw new Error(`${prefix} [${codeStr}] ${detail}`);
+  const entries = extractDoudianBizCodeEntries(res);
+  const nonCodeFail = entries.find((e) => e.field !== "code" && e.value !== "0");
+  if (nonCodeFail) throw new Error(`${prefix} [${nonCodeFail.field}=${nonCodeFail.value}] ${detail}`);
+  const codeFail = entries.find((e) => e.field === "code" && e.value !== "0" && e.value !== "10000");
+  if (codeFail) throw new Error(`${prefix} [${codeFail.value}] ${detail}`);
 }
 
 export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, fetchImpl: typeof fetch = fetch): DoudianOpenApiTransport {
-  const baseUrl = (config.baseUrl ?? "https://openapi-fxg.jinritemai.com").replace(/\/+$/, "");
+  const baseUrl = (config.baseUrl ?? DOUDIAN_OPENAPI_ORIGIN).replace(/\/+$/, "");
   return {
     async call<T = Record<string, unknown>>(method: string, paramObj: Record<string, unknown>): Promise<T> {
       if (!config.appKey.trim() || !config.appSecret.trim() || !config.accessToken.trim()) {
         throw new Error("企业店抖店 OpenAPI 尚未配置 appKey / appSecret / accessToken");
       }
       const paramJson = JSON.stringify(sortCanonicalValue(paramObj));
-      const timestamp = new Date(Date.now() + 8 * 3600_000).toISOString().replace("T", " ").slice(0, 19);
+      const timestamp = toCstDate(Date.now()).toISOString().replace("T", " ").slice(0, 19);
       const sign = signDoudianOpenApiRequest({ appKey: config.appKey, appSecret: config.appSecret, method, paramJson, timestamp });
       const qs = new URLSearchParams({
         app_key: config.appKey, method, timestamp, v: "2", sign, sign_method: "hmac-sha256", access_token: config.accessToken,
@@ -87,7 +93,7 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
           json = JSON.parse(rawText) as { data?: T };
         } catch {
           const snippet = rawText.slice(0, 240);
-          const isCaptcha = /captcha|verify|bdturing|滑动|安全验证|风控/i.test(snippet);
+          const isCaptcha = DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE.test(snippet);
           throw new Error(`${isCaptcha ? "CAPTCHA_REQUIRED" : "AUTH_EXPIRED"}: Doudian OpenAPI ${method} 返回非 JSON 响应（可能触发登录失效或风控验证）`);
         }
       } else {
@@ -126,7 +132,7 @@ export interface DoudianOpenApiDriverOptions {
   config: DoudianOpenApiConfig; transport?: DoudianOpenApiTransport; cloud?: WorkstationCloudClient;
   dispatchFallback?: {
     executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult>;
-    cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+    cancelScheduledPickup?(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
     executeAutoReshipTasks?(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean; lockToken?: BrowserLockToken }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
   };
   fetchImpl?: typeof fetch; getLiveShopId?: () => string | undefined;
@@ -155,7 +161,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   }
 
   get usesBrowserForDispatch(): boolean { return Boolean(this.opts.dispatchFallback); }
-  getBaseUrl(): string { return (this.opts.config.baseUrl ?? "https://openapi-fxg.jinritemai.com").trim() || "https://openapi-fxg.jinritemai.com"; }
+  getBaseUrl(): string { return (this.opts.config.baseUrl ?? DOUDIAN_OPENAPI_ORIGIN).trim() || DOUDIAN_OPENAPI_ORIGIN; }
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 
@@ -206,7 +212,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       if (t.allowAutoIncrease === false && currentStock === undefined) {
         for (const [m, p] of [["sku.list", { product_id: t.productId ?? "", out_sku_id: t.skuCode }], ["product.detail", { product_id: t.productId ?? "", out_product_id: t.skuCode }]] as const) {
           if (currentStock !== undefined) break;
-          try { currentStock = extractCurrentStockFromOpenApiPayload(await this.callChecked(m, p), t.skuCode); } catch {}
+          try { currentStock = extractCurrentStockFromOpenApiPayload(await this.callChecked(m, p), t.skuCode); } catch (err) { console.warn("[openApiDriver] query current stock failed:", m, t.skuCode, err instanceof Error ? err.message : String(err)); }
         }
         if (currentStock === undefined) {
           details.push({ skuCode: t.skuCode, ...(t.productId ? { productId: t.productId } : {}), targetStock: t.targetStock, action: "skipped_not_found", message: "非自动补库白名单款式无法读取当前在架库存，按 Fail-Closed 跳过以防误调增库存" });
@@ -339,6 +345,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       };
     });
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
+    const highRiskMakingRefundCards: Record<string, OrderFulfillmentCard> = {};
     const missingSkuOrders = orderRows.filter((r) => !r.skuCode).map((r) => r.externalOrderId);
     if (missingOrderIdCount > 0 || missingSkuOrders.length > 0) {
       if (this.opts.cloud && (refundRows.length > 0 || (afterMerged.closedOrderIds?.length ?? 0) > 0)) {
@@ -361,9 +368,11 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
         const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, lookupIds, this.shouldAbortFn);
         for (const rr of refundRows) {
-          const directCard = cardMap.get(rr.externalOrderId);
-          const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
-          if (isActiveHighRiskMakingCard(card) && !highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+          const card = resolveRefundFulfillmentCard(cardMap, rr.externalOrderId, rr.parentExternalOrderId);
+          if (isActiveHighRiskMakingCard(card)) {
+            if (!highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+            highRiskMakingRefundCards[rr.externalOrderId] = card!;
+          }
         }
       }
       committedSummary = await commitDouyinBatchToCloud({
@@ -377,6 +386,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     return {
       driver: "doudian_openapi", ordersCount: orderRows.length, aftersalesCount: refundRows.length,
       skippedClosedAftersales: afterMerged.skippedClosedCount, highRiskMakingRefunds,
+      ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
       ...(committedSummary ? { committedSummary } : {}),
     };
   }
@@ -392,9 +402,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     throw new Error("OpenAPI 驱动尚未配置 dispatchFallback 浏览器发件执行器，按 Fail-Closed 中止");
   }
 
-  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }) {
+  async cancelScheduledPickup(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }) {
+    const outboundOrderId = assertOutboundDoudianOrderId(params.externalOrderId);
     if (this.opts.dispatchFallback?.cancelScheduledPickup) {
-      return this.opts.dispatchFallback.cancelScheduledPickup(params);
+      return this.opts.dispatchFallback.cancelScheduledPickup({ ...params, externalOrderId: outboundOrderId });
     }
     return { outcome: "cancel_failed" as const, detail: "OpenAPI 驱动尚未配置浏览器撤件执行器，请人工去抖店取消" };
   }
@@ -466,7 +477,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let sumS = 0, sumSg = 0, sawS = false, sawSg = false;
         for (const chunk of chunkArray(rows, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 物流对账已中止");
-          const r = await this.opts.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
+          const r = await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
           if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
           if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
           if (Array.isArray(r?.notFoundIds)) parcelsNotFound += r.notFoundIds.length;
@@ -480,7 +491,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let sumUpd = 0, sawUpd = false;
         for (const chunk of chunkShippingBillsByTrackingNo(bills, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 运费账单对账已中止");
-          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[]; negativeNetTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
+          const r = await this.opts.cloud.invoke("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
           if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
           if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
           if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;
@@ -607,7 +618,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         : null;
     if (action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
       const shopId = this.getCurrentShopId();
-      const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+      const pre = await this.opts.cloud.invoke("admin.checkWeaverAddressDeletePreflight", {
         ...(action.weaverId ? { userId: action.weaverId } : {}),
         ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
         ...(shopId ? { doudianShopId: shopId } : {}),

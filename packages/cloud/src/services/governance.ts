@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asPackageId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asTicketId, asUserId,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc
@@ -8,7 +8,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgent
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
@@ -80,7 +80,7 @@ export async function replyAndResolveTicket(
 ): Promise<TicketDoc> {
   const now = params.nowUtcMs ?? Date.now(), reply = String(params.reply ?? "").trim();
   if (!reply) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "工单回复内容不能为空");
-  const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, params.ticketId);
+  const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(params.ticketId));
   if (!tkt) throw new AppError(ERROR_CODES.NOT_FOUND, `工单不存在：${params.ticketId}`);
   return mustTransitionDoc(db, COLLECTIONS.TICKETS, tkt, params.nextStatus === "processing" ? "processing" : "resolved", { reply, handlerId: params.handlerId }, now, "工单状态并发冲突");
 }
@@ -100,7 +100,7 @@ export async function setWeaverOrderAcceptance(
     cleanRestDays = [...deduped];
   }
   const upd = await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS, params.weaverId, (u) => u.funnelStage === "approved" && u.exitStatus !== "exiting" && u.exitStatus !== "exited",
+    COLLECTIONS.USERS, asUserId(params.weaverId), (u) => u.funnelStage === "approved" && u.exitStatus !== "exiting" && u.exitStatus !== "exited",
     (u) => {
       const activePenaltyFloor = u.penaltyPauseUntil !== undefined && u.penaltyPauseUntil > now
         ? u.penaltyPauseUntil : (u.consecutiveTimeouts >= 3 && u.pauseUntil !== undefined && u.pauseUntil > now ? u.pauseUntil : undefined);
@@ -129,7 +129,7 @@ export async function setWeaverOrderAcceptance(
           if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
           if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(params.weaverId, item.skuCode));
           if (stockDocIds.size > 0) {
-            const orderSet = new Set(fresh.orderIds);
+            const orderSet = new Set<string>(fresh.orderIds);
             await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, now);
           }
         }
@@ -144,7 +144,7 @@ export async function adminManageWeaverStatus(
   const now = params.now ?? Date.now(), userId = requireString(params.userId, "userId");
   const penaltyPauseUntil = parseNonNegativeTs(params.penaltyPauseUntil, "penaltyPauseUntil");
   const creditScore = optionalBoundedInt(params.creditScore, "creditScore", 0, MAX_CREDIT_SCORE);
-  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, () => true, (u) => ({
+  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(userId), () => true, (u) => ({
     ...u,
     penaltyPauseUntil: params.clearPenaltyPause ? undefined : (penaltyPauseUntil !== undefined ? (penaltyPauseUntil > now ? penaltyPauseUntil : undefined) : u.penaltyPauseUntil),
     pauseUntil: params.clearPenaltyPause ? undefined : u.pauseUntil,
@@ -180,12 +180,15 @@ async function refundLegacyPilotDeposit(
     const allDeps = await db.findWhere<PaymentDoc>(COLLECTIONS.PAYMENTS, { buyerUserId: weaverId }, (p) => p.orderId.startsWith("DEP_") && (p.status === "paid" || p.status === "closed"));
     depPay = allDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0))[0] ?? null;
   }
-  const markFunnelRefunded = (target: DbAdapter) =>
-    funnel ? target.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId, () => true, (f) => ({ ...f, depositStatus: "refunded", version: f.version + 1, updatedAt: now })) : Promise.resolve();
+  const markFunnelRefunded = async (target: DbReadWrite): Promise<void> => {
+    if (!funnel) return;
+    const fUpd = await atomicPatchStateDoc(target, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
+    if (!fUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "refundLegacyPilotDeposit.markFunnelMissed", fId }));
+  };
   let wxRefundId: string | undefined, depRes: { posted: boolean; alreadyExists: boolean };
   if (depPay) {
     if (depPay.status === "paid" && paymentPort) {
-      const rId = `REF_DEP_${depPay._id}`;
+      const rId = asRefundId(`REF_DEP_${depPay._id}`);
       let refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
       if (refDoc?.status === "succeeded") {
         return { refundedFen: ZERO_FEN, wxRefundId: refDoc.wxRefundId, refundId: rId, refundStatus: "succeeded" };
@@ -194,7 +197,7 @@ async function refundLegacyPilotDeposit(
         refDoc = await mustTransitionDoc(db, COLLECTIONS.REFUNDS, refDoc, "refunding", { operatorId: weaverId }, now, "保证金退款单状态并发冲突");
       } else if (!refDoc) {
         const initRef: RefundDoc = {
-          _id: rId, orderId: depPay.orderId, packageId: fId, channel: "mp_wechat",
+          _id: rId, orderId: depPay.orderId, packageId: asPackageId(fId), channel: "mp_wechat",
           trigger: "pilot_deposit", autoApproved: true, amountFen: WEAVER_DEPOSIT_FEN,
           weaverCraftPolicy: "none", status: "refunding", operatorId: weaverId,
           reason: "历史试跑期保证金无违约原路退还", version: 1, createdAt: now,
@@ -236,13 +239,15 @@ async function refundLegacyPilotDeposit(
       wxRefundId = gw.wxRefundId ?? gw.refundId;
       if (gw.status !== "SUCCESS") {
         if (wxRefundId && wxRefundId !== refDoc.wxRefundId) {
-          await db.atomicUpdate<RefundDoc>(COLLECTIONS.REFUNDS, rId, (c) => c.status === "refunding", (c) => ({ ...c, wxRefundId, version: c.version + 1 }));
+          const refUpd = await atomicPatchStateDoc(db, COLLECTIONS.REFUNDS, rId, (c) => c.status === "refunding", (c) => ({ wxRefundId, version: c.version + 1 }));
+          if (!refUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "refundLegacyPilotDeposit.saveWxIdMissed", refundId: rId }));
         }
         return { refundedFen: ZERO_FEN, wxRefundId, refundId: rId, refundStatus: "refunding" };
       }
       depRes = await db.transaction(async (tx) => {
         const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now, `deposit_out:${depPay!._id}`);
-        await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+        const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+        if (!payUpd.updated && payUpd.doc && payUpd.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
         if (res.posted) await markFunnelRefunded(tx);
         const curRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
         if (curRef && curRef.status === "refunding") {
@@ -254,7 +259,8 @@ async function refundLegacyPilotDeposit(
     }
     depRes = await db.transaction(async (tx) => {
       const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now, `deposit_out:${depPay!._id}`);
-      await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+      const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
+      if (!payUpd.updated && payUpd.doc && payUpd.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
       if (res.posted) await markFunnelRefunded(tx);
       return res;
     });
@@ -267,51 +273,56 @@ async function refundLegacyPilotDeposit(
 export async function requestWeaverExit(
   db: DbAdapter, params: { weaverId: string; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
 ): Promise<{ refundedFen: Fen; wxRefundId?: string }> {
-  const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.weaverId);
-  const user = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);
+  const now = params.nowUtcMs ?? Date.now(), weaverId = asUserId(params.weaverId), fId = recruitFunnelId(weaverId);
+  const user = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
   if (!user) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
   let funnel = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
   if (user.exitStatus !== "exited") {
-    await assertExitPreconditions(db, params.weaverId);
+    await assertExitPreconditions(db, weaverId);
     const prevExitStatus = user.exitStatus, prevAcceptingOrders = user.acceptingOrders;
-    const phase1 = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, (u) => u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({ ...u, acceptingOrders: false, exitStatus: "exiting", updatedAt: now }));
+    const phase1 = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, (u) => u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({ ...u, acceptingOrders: false, exitStatus: "exiting", updatedAt: now }));
     if (!phase1.updated) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请正在处理中或状态已并发变更，请刷新后重试");
     }
     try {
-      const verified = await assertExitPreconditions(db, params.weaverId);
+      const verified = await assertExitPreconditions(db, weaverId);
       funnel = verified.funnel;
       await db.transaction(async (tx) => {
         const [liveUser, liveAcc, liveFunnel] = await Promise.all([
-          tx.get<UserDoc>(COLLECTIONS.USERS, params.weaverId),
-          tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId)),
+          tx.get<UserDoc>(COLLECTIONS.USERS, weaverId),
+          tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
           tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId),
         ]);
         if (!liveUser) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
         if (liveUser.exitStatus === "exited") return;
         if (liveAcc && liveAcc.payableBalanceFen > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
         for (const st of verified.availableStocks) {
-          if (!(await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, st._id, (cur) => cur.reservedQty === 0, (cur) => ({ ...cur, availableQty: 0, version: cur.version + 1, updatedAt: now }))).updated) {
+          if (!(await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, st._id, (cur) => cur.reservedQty === 0, (cur) => ({ ...cur, availableQty: 0, items: cur.items.map((it) => (it.clearedAt ? it : { ...it, clearedAt: now })), version: cur.version + 1, updatedAt: now }))).updated) {
             throw new AppError(ERROR_CODES.CAS_CONFLICT, "退出期间有买家刚刚锁定了在售余货，请刷新状态后重试");
           }
         }
-        await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({
+        const userExitUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => ({
           ...u, acceptingOrders: false, funnelStage: "none", exitStatus: "exited", ...(u.pool === "live" ? { doudianAddrSyncState: "retired" as const } : {}), updatedAt: now,
         }));
+        if (!userExitUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
         if (liveFunnel) {
-          await tx.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId, () => true, (f) => ({ ...f, exitedAt: f.exitedAt ?? now, depositStatus: f.depositStatus ?? "abolished", version: f.version + 1, updatedAt: now }));
+          const funnelExitUpd = await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, fId, () => true, (f) => ({ exitedAt: f.exitedAt ?? now, depositStatus: f.depositStatus ?? "abolished", version: f.version + 1, updatedAt: now }));
+          if (!funnelExitUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗退出状态并发变更，请重试");
         }
       });
     } catch (err) {
-      if (phase1.updated) await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, (u) => u.exitStatus === "exiting", (u) => ({ ...u, acceptingOrders: prevAcceptingOrders, exitStatus: prevExitStatus, updatedAt: now }));
+      if (phase1.updated) {
+        const rb = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, (u) => u.exitStatus === "exiting", (u) => ({ ...u, acceptingOrders: prevAcceptingOrders, exitStatus: prevExitStatus, updatedAt: now }));
+        if (!rb.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "requestWeaverExit.rollbackMissed", weaverId }));
+      }
       throw err;
     }
   }
-  return refundLegacyPilotDeposit(db, params.weaverId, fId, funnel, params.paymentPort, now);
+  return refundLegacyPilotDeposit(db, weaverId, fId, funnel, params.paymentPort, now);
 }
 export async function subscribeProductRestockReminder(db: DbAdapter, params: { userId: string; productId: string; nowUtcMs?: number }): Promise<NotificationDoc> {
   const now = params.nowUtcMs ?? Date.now();
-  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, params.productId);
+  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId));
   if (!prod) throw new AppError(ERROR_CODES.NOT_FOUND, `商品不存在：${params.productId}`);
   const id = restockReminderId(params.userId, prod.skuCode);
   const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
@@ -328,12 +339,12 @@ export async function sweepRestockWatchNotifications(
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
   ]);
   const readyStockSkus = new Set(stocks.map((s) => s.skuCode));
-  const eligibleWeaverIds = new Set(activeWeavers.filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0).map((w) => w._id));
+  const eligibleWeaverIds = new Set<string>(activeWeavers.filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0).map((w) => w._id));
   let watches: NotificationDoc[], styleMap: Map<string, StyleDoc>, certifiedBySku: Map<string, Set<string>>;
   if (cleanSku) {
     watches = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "restock_watch", status: "watching", skuCode: cleanSku }, undefined, { orderBy: { field: "updatedAt", direction: "asc" }, limit: maxWatches });
     if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
-    styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [cleanSku]);
+    styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [asSkuCode(cleanSku)]);
     certifiedBySku = styleMap.get(cleanSku)?.requiresEnrollment && eligibleWeaverIds.size > 0
       ? indexCertifiedEnrollments((await db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: cleanSku, status: "certified" })).filter((e) => eligibleWeaverIds.has(e.weaverId))).bySku
       : new Map();
@@ -351,7 +362,7 @@ export async function sweepRestockWatchNotifications(
       .sort((a, b) => (a.updatedAt ?? a.createdAt) - (b.updatedAt ?? b.createdAt) || a.createdAt - b.createdAt || a._id.localeCompare(b._id)).slice(0, maxWatches);
     if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
   }
-  const buyerMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => w.userId));
+  const buyerMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => asUserId(w.userId)));
   const isSkuAvailable = (sku: string | undefined): boolean => {
     if (!sku) return false;
     if (readyStockSkus.has(sku)) return true;
@@ -371,11 +382,15 @@ export async function sweepRestockWatchNotifications(
             app: "mp-buyer", openid: buyer.buyerOpenid, templateId: params.templateId ?? "TPL_RESTOCK_READY", page: "/pages/mall/index",
             data: { thing1: { value: String(watch.payload?.title ?? watch.skuCode ?? "手工挂件").slice(0, 20) }, thing2: { value: "已补货，可前往下单" } },
           })).delivered);
-        } catch { delivered = false; }
+        } catch (err: unknown) {
+          console.warn("[cloud:governance] restock subscribe send failed:", watch._id, err instanceof Error ? err.message : String(err));
+          delivered = false;
+        }
       }
       if (!delivered) {
         failedCount++;
-        await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, watch._id, (cur) => cur.status === "notified" && cur.updatedAt === now, (cur) => ({ ...cur, status: "watching", updatedAt: now }));
+        const revertUpd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, watch._id, (cur) => cur.status === "notified" && cur.updatedAt === now, (cur) => ({ ...cur, status: "watching", updatedAt: now }));
+        if (!revertUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepRestockWatch.revertMissed", watchId: watch._id }));
         return;
       }
     }
@@ -398,14 +413,19 @@ export async function sweepOfferPreExpirySmsReminders(
     if ((opts?.requireExistingPackage && !pkg) || (pkg && (pkg.status !== "offered" || pkg.assignedWeaverId !== off.weaverId))) { skippedCount++; return; }
     const weaver = weaverMap.get(off.weaverId);
     if (!weaver?.phone) { skippedCount++; return; }
-    const claimed = await db.atomicUpdate<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id, (cur) => cur.status === "pending" && !cur.smsReminderSentAt, (cur) => ({ ...cur, smsReminderSentAt: nowUtcMs, version: cur.version + 1 }));
+    const claimed = await atomicPatchStateDoc(db, COLLECTIONS.DISPATCH_OFFERS, off._id, (cur) => cur.status === "pending" && !cur.smsReminderSentAt, (cur) => ({ smsReminderSentAt: nowUtcMs, version: cur.version + 1 }));
     if (!claimed.updated || !claimed.doc) { skippedCount++; return; }
     const minutesLeft = String(Math.max(1, Math.ceil((off.expireAt - nowUtcMs) / MINUTE_MS)));
     let smsRes: { messageId: string; delivered?: boolean; skippedReason?: string } | null = null;
-    try { smsRes = await notifyPort.sendUrgentSms({ phone: weaver.phone, templateCode: "SMS_OFFER_EXPIRING_10M", params: { packageId: off.packageId, minutesLeft } }); } catch { smsRes = null; }
+    try { smsRes = await notifyPort.sendUrgentSms({ phone: weaver.phone, templateCode: "SMS_OFFER_EXPIRING_10M", params: { packageId: off.packageId, minutesLeft } }); }
+    catch (err: unknown) {
+      console.warn("[cloud:governance] sendUrgentSms failed:", off._id, err instanceof Error ? err.message : String(err));
+      smsRes = null;
+    }
     if (!smsRes || smsRes.delivered === false) {
       failedCount++;
-      await db.atomicUpdate<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id, (cur) => cur.version === claimed.doc!.version && cur.smsReminderSentAt === nowUtcMs, (cur) => ({ ...cur, smsReminderSentAt: undefined, version: cur.version + 1 }));
+      const clearUpd = await atomicPatchStateDoc(db, COLLECTIONS.DISPATCH_OFFERS, off._id, (cur) => cur.version === claimed.doc!.version && cur.smsReminderSentAt === nowUtcMs, (cur) => ({ smsReminderSentAt: undefined, version: cur.version + 1 }));
+      if (!clearUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOfferSms.revertMissed", offerId: off._id }));
       return;
     }
     smsSentCount++;
@@ -480,8 +500,8 @@ export async function runWeeklyGovernance(db: DbAdapter, nowUtcMs: number = Date
   const windowStart = nowUtcMs - 28 * DAY_MS;
   const [activeWeavers, inFlightPkgs, recentSettledPkgs, accounts, existingGateCfg] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed"] } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["settled_ready", "settled"] }, updatedAt: { $gte: windowStart } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.GOVERNANCE_IN_FLIGHT } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.SETTLED_OR_READY }, updatedAt: { $gte: windowStart } }),
     db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"),
   ]);

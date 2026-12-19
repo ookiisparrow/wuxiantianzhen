@@ -38,15 +38,20 @@ async function withLoopbackServer<T>(
   handler: (req: http.IncomingMessage, body: Record<string, unknown>, res: http.ServerResponse) => void | Promise<void>,
   fn: (baseUrl: string) => Promise<T>,
 ): Promise<T> {
-  const server = http.createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-    const raw = Buffer.concat(chunks).toString("utf8");
-    let body: Record<string, unknown> = {};
-    try {
-      body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    } catch {}
-    await handler(req, body, res);
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let body: Record<string, unknown> = {};
+      try {
+        body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      } catch {}
+      await handler(req, body, res);
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -579,7 +584,7 @@ test("M6-06: empty persisted strings fall back to process.env.WXTZ_* during conf
         assert.equal(cfg.deviceRefreshToken, "rt_env_001");
         assert.equal(cfg.alertWebhookUrl, "https://open.feishu.cn/open-apis/bot/v2/hook/env-hook");
       } finally {
-        ws.closeTransport();
+        await ws.closeTransport();
       }
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {

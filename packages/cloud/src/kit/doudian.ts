@@ -1,4 +1,4 @@
-import { COLLECTIONS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, PACKAGE_STATUS_GROUPS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
@@ -60,7 +60,7 @@ export async function revertPendingOffersAndAlertDirtyAddress(
         if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
         if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(weaverId, item.skuCode));
         if (stockDocIds.size > 0) {
-          const orderSet = new Set(fresh.orderIds);
+          const orderSet = new Set<string>(fresh.orderIds);
           await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, nowUtcMs);
         }
       }
@@ -70,7 +70,7 @@ export async function revertPendingOffersAndAlertDirtyAddress(
   }
   const inFlightDouyin = await db.findWhere<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
-    { assignedWeaverId: weaverId, channel: "douyin_online", status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] } },
+    { assignedWeaverId: weaverId, channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_ACCEPTED_PRE_SHIP } },
   );
   if (inFlightDouyin.length > 0) {
     const ships = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, inFlightDouyin.map((pkg) => shipmentId(pkg._id)));

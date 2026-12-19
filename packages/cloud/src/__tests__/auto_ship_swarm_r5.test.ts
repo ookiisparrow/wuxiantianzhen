@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, HOUR_MS, asFen,
-  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type YarnCatalogDoc,
+  COLLECTIONS, HOUR_MS, asFen, asLedgerEntryId,
+  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type SystemConfigDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
   confirmPackageSigned,
@@ -12,7 +12,7 @@ import {
   shipmentId,
 } from "../index.ts";
 import {
-  T0, createHarness, mkOrder, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog,
+  T0, createHarness, mkOrder, mkPkg, mkShipment, mkWeaver, patchDoc, putMany, seedCatalog,
 } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
@@ -61,7 +61,7 @@ test("R5-M2 & M5 & M8: holdPackage -> releaseManualHold restores previous status
   await holdPackageByAdmin(h.db, { packageId: pkg._id, reason: "再次挂起", operatorId: "admin_1", nowUtcMs: T0 + 3000 });
   const curHeld = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
   assert.ok(curHeld);
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, { ...curHeld, aftersaleState: "pending_review", version: curHeld.version + 1 });
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, curHeld._id, { aftersaleState: "pending_review", version: curHeld.version + 1 });
   await assert.rejects(
     () => releaseManualHoldPackage(h.db, { packageId: pkg._id, adminUserId: "admin_1", nowUtcMs: T0 + 4000 }),
     /售后|冻结|退单/,
@@ -100,7 +100,7 @@ test("R5-M3 & M4: Douyin waybill shipped accrues yarn immediately once, and subs
     }],
   }, T0 + 5000);
 
-  const yarnEntryAfterShip = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, `accrue_yarn:${pkg._id}`);
+  const yarnEntryAfterShip = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`accrue_yarn:${pkg._id}`));
   assert.ok(yarnEntryAfterShip, "expected accrue_yarn ledger entry immediately on Douyin ship");
   const allYarnAfterShip = (await h.db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, {})).filter((e) => e._id === `accrue_yarn:${pkg._id}`);
   assert.equal(allYarnAfterShip.length, 1);
@@ -153,23 +153,21 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
 
   // M7: workstationHeartbeat resets riskPausedAt on false -> true transition and records/clears criticalHaltSinceAt
   await h.admin("admin.workstationHeartbeat", {
-    deviceId: "dev_r5",
-    hostName: "mac",
+    shopId: "D1",
     riskPaused: true,
-    riskPausedReason: "captcha",
+    riskReason: "captcha",
     criticalHaltReason: "browser_down",
   }, T0 + 65_000);
-  const st1 = await h.db.get<any>(COLLECTIONS.CONFIG, "workstationHeartbeat");
+  const st1 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.ok(typeof st1?.value?.riskPausedSinceAt === "number" && st1.value.riskPausedSinceAt > 0);
   assert.ok(typeof st1?.value?.criticalHaltSinceAt === "number" && st1.value.criticalHaltSinceAt > 0);
 
   await h.admin("admin.workstationHeartbeat", {
-    deviceId: "dev_r5",
-    hostName: "mac",
+    shopId: "D1",
     riskPaused: false,
     criticalHaltReason: "",
   }, T0 + 70_000);
-  const st2 = await h.db.get<any>(COLLECTIONS.CONFIG, "workstationHeartbeat");
+  const st2 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.equal(st2?.value?.riskPaused, false);
   assert.equal(st2?.value?.criticalHaltSinceAt, null);
 

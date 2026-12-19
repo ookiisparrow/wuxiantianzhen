@@ -24,7 +24,9 @@ export async function runBounded<T, R>(items: readonly T[], concurrency: number,
 async function raceWithRemaining<R>(work: () => Promise<R>, remainingMs: number): Promise<R | typeof TIMEOUT_SENTINEL> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const p = Promise.resolve().then(work);
-  p.catch(() => {});
+  p.catch((err: unknown) => {
+    console.warn("[cloud:concurrency] background task rejected after deadline:", err instanceof Error ? err.message : String(err));
+  });
   try {
     return await Promise.race<R | typeof TIMEOUT_SENTINEL>([p, new Promise((r) => { timer = setTimeout(() => r(TIMEOUT_SENTINEL), remainingMs); })]);
   } finally { if (timer !== undefined) clearTimeout(timer); }

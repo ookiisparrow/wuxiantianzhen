@@ -104,22 +104,25 @@ test("node scripts/doctor.mjs --prod validates prod cloudbaserc/AppID and detect
   assert.match(out, /\[prod\] 织女端入口配置.*TPL_WEAVER_OFFER_PLACEHOLDER/);
 });
 
-test("f3b3Views.js and console.js pass node --check and expose mobile alert webhook controls & handlers", () => {
+test("f3b3Views.js, console.js and controllers pass node --check and expose mobile alert webhook controls & handlers", () => {
   const viewsPaths = [
     path.join(REPO_ROOT, "packages/admin/src/f3b3Views.js"),
     ...fs.readdirSync(path.join(REPO_ROOT, "packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(REPO_ROOT, "packages/admin/src/views", f)),
   ];
-  const consolePath = path.join(REPO_ROOT, "packages/admin/src/console.js");
+  const consolePaths = [
+    path.join(REPO_ROOT, "packages/admin/src/console.js"),
+    ...fs.readdirSync(path.join(REPO_ROOT, "packages/admin/src/controllers")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(REPO_ROOT, "packages/admin/src/controllers", f)),
+  ];
   for (const vp of viewsPaths) execFileSync(process.execPath, ["--check", vp], { stdio: "pipe" });
-  execFileSync(process.execPath, ["--check", consolePath], { stdio: "pipe" });
+  for (const cp of consolePaths) execFileSync(process.execPath, ["--check", cp], { stdio: "pipe" });
 
   const viewsSrc = viewsPaths.map((vp) => fs.readFileSync(vp, "utf8")).join("\n");
-  const consoleSrc = fs.readFileSync(consolePath, "utf8");
+  const consoleSrc = consolePaths.map((cp) => fs.readFileSync(cp, "utf8")).join("\n");
   for (const token of ["inpWsAlertWebhook", "btnSaveAlertWebhook", "btnTestAlertWebhook", "btnClearAlertWebhook", "alertWebhookEnabled"]) {
     assert.ok(viewsSrc.includes(token), `admin views should include ${token}`);
   }
   for (const token of ["inpWsAlertWebhook", "btnSaveAlertWebhook", "btnTestAlertWebhook", "btnClearAlertWebhook", "/api/workstation/alert/test"]) {
-    assert.ok(consoleSrc.includes(token), `console.js should include ${token}`);
+    assert.ok(consoleSrc.includes(token), `console.js + controllers should include ${token}`);
   }
 });
 

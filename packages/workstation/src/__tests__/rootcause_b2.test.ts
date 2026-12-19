@@ -9,6 +9,7 @@ import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt 
 import * as workstationPkg from "../index.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
+import { isRecord } from "../fsUtils.ts";
 import { createWorkstationServer } from "../server.ts";
 import { DispatchWalStuckError, saveWorkstationState } from "../stateStore.ts";
 import { WorkstationTaskQueue } from "../taskQueue.ts";
@@ -358,11 +359,11 @@ test("L3-04: alertNotifier outbox retries failed sends with bounded attempts and
       outboxRetryBackoffMs: [],
     } as ConstructorParameters<typeof WorkstationAlertNotifier>[0]);
     const realCloud = {
-      async invoke<T>(action: string, payload: Record<string, unknown>): Promise<T> {
+      async invoke<T>(action: string, payload?: unknown): Promise<T> {
         const res = await dispatchCloudAction(
           { db, ports: createMockExternalPorts(), invocationSource: "http_gateway", adminJwtSecret: secret, adminToken, nowUtcMs: nowMs },
           action,
-          payload,
+          isRecord(payload) ? payload : {},
         );
         if (!res.ok) throw new Error(res.message ?? "cloud error");
         return res.data as T;
@@ -486,11 +487,11 @@ test("L8-10: sendCloudHeartbeat reports pendingHumanConfirmCount & pendingHumanC
   const secret = "test-secret-0123456789abcdef";
   const adminToken = signAdminJwt({ sub: "usr_admin", role: "admin", exp: nowMs + 3600_000 }, secret);
   const realCloud = {
-    async invoke<T>(action: string, payload: Record<string, unknown>): Promise<T> {
+    async invoke<T>(action: string, payload?: unknown): Promise<T> {
       const res = await dispatchCloudAction(
         { db, ports: createMockExternalPorts(), invocationSource: "http_gateway", adminJwtSecret: secret, adminToken, nowUtcMs: nowMs },
         action,
-        payload,
+        isRecord(payload) ? payload : {},
       );
       if (!res.ok) throw new Error(res.message ?? "cloud error");
       return res.data as T;
@@ -690,7 +691,7 @@ test("L2-10 / L7-01: corrupt queue.json raises critical alert and separate dead_
         "corrupt queue.json must trigger a critical webhook alert",
       );
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
 
@@ -812,7 +813,7 @@ test("L3-08 (process crash & restart storm): uncaughtException/unhandledRejectio
           );
         }
       } finally {
-        ws.closeTransport();
+        await ws.closeTransport();
         ws.wsHub.closeAll();
       }
     }

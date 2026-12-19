@@ -1071,7 +1071,7 @@ test("[SHOULD-2b] POST /api/workstation/dispatch-wal/resolve returns 409 when en
             enteredWave();
             await new Promise<void>((r) => { releaseWave = r; });
             const snap = {
-              selectedOrderIds: input.targetOrderIds, matchedAddressOptions: [input.doudianAddressAlias!], duplicateAddressDetected: false,
+              selectedOrderIds: [...input.targetOrderIds], matchedAddressOptions: [input.doudianAddressAlias!], duplicateAddressDetected: false,
               verifiedUniqueAddressCount: 1, selectedAddressText: input.doudianAddressAlias!, selectedCarrierText: "韵达快递",
               estimatedFreightFen: 500, blockingAlerts: [], rowRefundedOrderIds: [],
             };

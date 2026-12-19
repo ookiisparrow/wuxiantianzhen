@@ -1,3 +1,4 @@
+/// <reference path="./cloudSdk.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ALL_COLLECTION_NAMES, resolveEnvStageFromEnv, type EnvStage } from "@wxtz/shared";
 import { InMemoryDb } from "./kit/db.ts";
@@ -17,8 +18,8 @@ export interface TcbSdkLike {
   getCloudbaseContext?(context?: unknown): Record<string, unknown> | undefined;
 }
 export const requestContextStorage = new AsyncLocalStorage<Record<string, unknown> | undefined>();
-async function dynamicImportDefault<T>(specifier: string): Promise<T> {
-  const mod = (await import(specifier)) as Record<string, unknown>;
+async function unwrapDefaultExport<T>(modPromise: Promise<unknown>): Promise<T> {
+  const mod = (await modPromise) as Record<string, unknown>;
   return (mod.default ?? mod) as T;
 }
 export function createTcbCloudAdapter(
@@ -38,7 +39,7 @@ export function createTcbCloudAdapter(
       let wxCtx: Record<string, unknown> = {};
       const reqCtx = getRequestContext();
       if (typeof tcb.getCloudbaseContext === "function") {
-        try { const r = tcb.getCloudbaseContext(reqCtx); if (r && typeof r === "object") wxCtx = r; } catch {}
+        try { const r = tcb.getCloudbaseContext(reqCtx); if (r && typeof r === "object") wxCtx = r; } catch (err) { console.warn("[cloudEntry] getCloudbaseContext failed:", err); }
       }
       const scf = extractScfTimerContext(reqCtx);
       const fromOpenid = pickNonEmptyString(wxCtx.WX_FROM_OPENID, wxCtx.FROM_OPENID);
@@ -73,7 +74,7 @@ function parseScfEnvSource(raw: unknown): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("{")) {
-    try { const parsed = JSON.parse(trimmed); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>; } catch {}
+    try { const parsed = JSON.parse(trimmed); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>; } catch (err) { console.warn("[cloudEntry] parseScfEnvSource JSON parse fallback:", err); }
   }
   const out: Record<string, unknown> = {};
   let found = false;
@@ -151,8 +152,8 @@ function wrapWxSdkWithScfContext(
 export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown>, context?: Record<string, unknown>) => Promise<ApiResponse | CloudBaseHttpResponse> {
   const env = deps?.env ?? process.env, runDoctor = deps?.doctorImpl ?? doctor;
   const envStage = resolveEnvStageFromEnv(env);
-  const loadTcbSdk = deps?.loadTcbSdk ?? (() => dynamicImportDefault<TcbSdkLike>("@cloudbase/node-sdk"));
-  const loadWxSdk = deps?.loadWxSdk ?? (() => dynamicImportDefault<CloudBaseSdkLike>("wx-server-sdk"));
+  const loadTcbSdk = deps?.loadTcbSdk ?? (() => unwrapDefaultExport<TcbSdkLike>(import("@cloudbase/node-sdk")));
+  const loadWxSdk = deps?.loadWxSdk ?? (() => unwrapDefaultExport<CloudBaseSdkLike>(import("wx-server-sdk")));
   let cachedHandlerPromise: Promise<CloudMainHandler> | null = null;
   const getOrInitHandler = () => (cachedHandlerPromise ??= (async () =>
     String(env.WXTZ_CLOUD_SDK || "").trim().toLowerCase() === "tcb"

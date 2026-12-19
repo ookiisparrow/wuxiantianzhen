@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -244,7 +245,8 @@ console.log(`[weaver-ux-guard] Static check scanned ${path.relative(process.cwd(
 
 /* ===== 2. Optional Live Chromium Multi-Width & Touch Target Audit ===== */
 if (runBrowser) {
-  const egoBin = "/Users/sparrow/.local/bin/ego-browser";
+  const defaultEgoBin = path.join(os.homedir(), ".local/bin/ego-browser");
+  const egoBin = process.env.EGO_BROWSER_BIN?.trim() || (fs.existsSync(defaultEgoBin) ? defaultEgoBin : "ego-browser");
   const fileUrl = `file://${absTarget}`;
   const spaceName = `weaver-ux-guard-${Date.now()}`;
   const browserScript = `

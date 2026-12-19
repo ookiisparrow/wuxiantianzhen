@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "import"],
+  "plugins": ["typescript", "import", "unicorn"],
+  "jsPlugins": ["./scripts/lint/wxtz-oxlint-plugin.mjs"],
   "categories": {
     "correctness": "off",
     "suspicious": "off",
@@ -11,10 +12,34 @@
     "nursery": "off"
   },
   "rules": {
-    "typescript/no-floating-promises": "error",
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          {
+            "from": "package",
+            "package": "node:test",
+            "name": ["test", "describe", "it", "suite", "before", "after", "beforeEach", "afterEach"]
+          }
+        ]
+      }
+    ],
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error",
     "typescript/no-for-in-array": "error",
+    "typescript/ban-ts-comment": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/consistent-type-imports": "error",
+    "eqeqeq": "error",
+    "no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
+    "no-constant-condition": "error",
     "no-dupe-keys": "error",
     "no-const-assign": "error",
     "no-self-compare": "error",
@@ -22,10 +47,42 @@
     "no-unreachable": "error",
     "no-unsafe-negation": "error",
     "no-duplicate-case": "error",
-    "import/no-cycle": "error"
+    "import/no-cycle": "error",
+    "wxtz/package-boundary": "error",
+    "wxtz/pure-kernel": "error",
+    "wxtz/no-discarded-cas": "error",
+    "wxtz/no-unapproved-suppression": "error",
+    "wxtz/no-raw-innerhtml": "error",
+    "wxtz/no-jsdoc-any": "error",
+    "wxtz/no-empty-catch": "error",
+    "wxtz/no-route-direct-db": "error",
+    "wxtz/no-route-type-assertion": "error",
+    "unicorn/no-abusive-eslint-disable": "error"
   },
+  "overrides": [
+    {
+      "files": [
+        "packages/shared/src/__tests__/**",
+        "packages/cloud/src/__tests__/**",
+        "packages/admin/src/__tests__/**",
+        "packages/workstation/src/__tests__/**",
+        "packages/mp-weaver/src/__tests__/**",
+        "packages/mp-buyer/src/__tests__/**",
+        "packages/mp-weaver/__tests__/**",
+        "packages/mp-buyer/__tests__/**",
+        "scripts/lint/__tests__/**",
+        "scripts/hooks/__tests__/**",
+        "scripts/audit/__tests__/**"
+      ],
+      "rules": {
+        "no-unused-vars": "off",
+        "typescript/ban-ts-comment": "off",
+        "typescript/no-explicit-any": "off",
+        "wxtz/no-unapproved-suppression": "off"
+      }
+    }
+  ],
   "ignorePatterns": [
-    "**/__tests__/**",
     "packages/workstation/src/ego/sharedRulesSnippet.ts",
     "packages/admin/src/sharedDoudianRules.js"
   ]

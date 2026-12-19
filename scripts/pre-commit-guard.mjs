@@ -6,6 +6,7 @@
  * tree recorded in `.local-dev/verify-receipt.json`.
  */
 import {
+  REQUIRED_VERIFY_STEPS,
   ROOT,
   computeStagedTreeHash,
   computeWorktreeState,
@@ -42,7 +43,7 @@ export function checkPreCommitTree(rootDir = ROOT) {
     return {
       ok: true,
       status: "matched_tree",
-      reason: `暂存区代码树 (${staged.treeHash.slice(0, 7)}) 与 11/11 全绿 verify 回执完全一致`,
+      reason: `暂存区代码树 (${staged.treeHash.slice(0, 7)}) 与 ${REQUIRED_VERIFY_STEPS.length}/${REQUIRED_VERIFY_STEPS.length} 全绿 verify 回执完全一致`,
       stagedTreeHash: staged.treeHash,
       verifiedTreeHash,
     };
@@ -74,7 +75,7 @@ if (isMainModule(import.meta.url)) {
   const result = checkPreCommitTree(repoRoot);
   if (!result.ok) {
     console.error(`\n[pre-commit] 提交已拦截（${result.status}）：${result.reason}`);
-    console.error("请先运行 `npm run verify`，确认全部 11 道门禁通过后再提交。\n");
+    console.error(`请先运行 \`npm run verify\`，确认全部 ${REQUIRED_VERIFY_STEPS.length} 道门禁通过后再提交。\n`);
     process.exit(1);
   }
   console.log(`[pre-commit] OK — ${result.reason}，放行提交。`);

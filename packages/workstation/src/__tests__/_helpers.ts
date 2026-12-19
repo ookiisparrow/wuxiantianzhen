@@ -2,7 +2,16 @@ import fs from "node:fs";
 import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, type DoudianDeltaProbeSnapshot, type DoudianDispatchGroupItem, type DoudianListingDraftSpec } from "@wxtz/shared";
+import {
+  DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  type CloudActionInput,
+  type CloudActionOutput,
+  type CloudCallArgs,
+  type DoudianDeltaProbeSnapshot,
+  type DoudianDispatchGroupItem,
+  type DoudianListingDraftSpec,
+  type SharedCloudActionName,
+} from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt } from "@wxtz/cloud";
 import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 import { WorkstationAutopilotEngine, type WorkstationAutopilotEngineOptions } from "../autopilotEngine.ts";
@@ -15,29 +24,62 @@ import { createWorkstationServer, type WorkstationServerOptions } from "../serve
 export const TEST_SECRET = "wxtz-workstation-test-secret-2026-min32";
 export const TEST_BANK_KEY = "wxtz-workstation-bank-key-2026-min32";
 
+const DEFAULT_TEST_BROWSER_SESSION = new BrowserSession();
+
 export function withTestBrowserLock<T>(
   fn: (lockToken: BrowserLockToken) => Promise<T>,
   opName = "test_browser_write",
 ): Promise<T> {
-  return new BrowserSession().runExclusive(opName, fn);
+  return DEFAULT_TEST_BROWSER_SESSION.runExclusive(opName, fn);
 }
 
 export function makeCloudClient(db: InMemoryDb, now: number, sub = "usr_admin_ws"): WorkstationCloudClient {
   const ports = createMockExternalPorts();
   const adminToken = signAdminJwt({ sub, role: "admin", exp: now + 3_600_000 }, TEST_SECRET);
   return {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
       const res = await dispatchCloudAction({ db, ports, adminJwtSecret: TEST_SECRET, adminToken, bankCryptoSecret: TEST_BANK_KEY, nowUtcMs: now }, action, payload);
       if (!res.ok) throw new Error(`[${res.code}] ${res.message}`);
-      return res.data as T;
+      return res.data as CloudActionOutput<A>;
     },
   };
 }
 
-export async function makeSeededCloud(now = 1_764_200_000_000) {
-  const db = new InMemoryDb();
+export async function makeSeededCloud(now = 1_764_200_000_000, dbOpts?: { enforceWorldInvariants?: boolean }) {
+  const db = new InMemoryDb(dbOpts);
   await seedDevBaseline(db, { nowUtcMs: now, bankCryptoSecret: TEST_BANK_KEY });
   return { db, cloud: makeCloudClient(db, now) };
+}
+
+export type TypedMockCloudHandlers = {
+  readonly [A in SharedCloudActionName]?: (
+    ...args: CloudCallArgs<A>
+  ) => CloudActionOutput<A> | Promise<CloudActionOutput<A>>;
+};
+
+export function createTypedMockCloudClient(
+  handlers: TypedMockCloudHandlers,
+  onCall?: <A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>) => void,
+): {
+  invoke<A extends SharedCloudActionName>(
+    action: A,
+    ...args: CloudCallArgs<A>
+  ): Promise<CloudActionOutput<A>>;
+} {
+  return {
+    async invoke<A extends SharedCloudActionName>(
+      action: A,
+      ...args: CloudCallArgs<A>
+    ): Promise<CloudActionOutput<A>> {
+      onCall?.(action, ...args);
+      const fn = handlers[action];
+      if (!fn) {
+        throw new Error(`[NOT_FOUND] Unhandled mock cloud action: ${action}`);
+      }
+      return await fn(...args);
+    },
+  };
 }
 
 export function makeMockCloud(
@@ -45,10 +87,11 @@ export function makeMockCloud(
   onCall?: (action: string, payload: Record<string, unknown>) => void,
 ): WorkstationCloudClient {
   return {
-    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+    async invoke<A extends SharedCloudActionName>(action: A, ...args: CloudCallArgs<A>): Promise<CloudActionOutput<A>> {
+      const payload: Record<string, unknown> = Object.fromEntries(Object.entries(args[0] ?? {}));
       onCall?.(action, payload);
       const fn = handlers[action];
-      return (fn ? await fn(payload) : {}) as T;
+      return (fn ? await fn(payload) : {}) as CloudActionOutput<A>;
     },
   };
 }
@@ -75,7 +118,7 @@ export const makeParcelJson = (trackNo: string, orderList: unknown[], extra: Rec
   trackNo, express: "yunda", collectTime: 1764210000, orderList, ...extra,
 });
 
-export const makeGoodSnap = (orderIds: string[], weaverNo = "ZJ26108", carrier = "韵达快递", extra: Partial<DispatchPageSnapshot> = {}): DispatchPageSnapshot => {
+export const makeGoodSnap = (orderIds: readonly string[], weaverNo = "ZJ26108", carrier = "韵达快递", extra: Partial<DispatchPageSnapshot> = {}): DispatchPageSnapshot => {
   const addr = `D1-${weaverNo}-林姨 浙江省杭州市`;
   return {
     selectedOrderIds: [...orderIds], matchedAddressOptions: [addr], duplicateAddressDetected: false,
@@ -110,7 +153,7 @@ export const makeDeltaProbe = (overrides: Partial<DoudianDeltaProbeSnapshot> & R
   parcelTotal: 0, parcelAnomalyCount: 0, ...overrides,
 });
 
-export const makeSubmitRes = (orderIds: string[], weaverNo: string, trackingNos: string[], carrier = "韵达快递", extra: Record<string, unknown> = {}) => {
+export const makeSubmitRes = (orderIds: readonly string[], weaverNo: string, trackingNos: string[], carrier = "韵达快递", extra: Record<string, unknown> = {}) => {
   const snap = makeGoodSnap(orderIds, weaverNo, carrier);
   return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: true, capturedTrackingNos: trackingNos, ...extra };
 };
@@ -213,7 +256,7 @@ export async function withWorkstationServer<T>(
   };
   try { return await fn({ ws, port, baseUrl, req }); }
   finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
   }
 }

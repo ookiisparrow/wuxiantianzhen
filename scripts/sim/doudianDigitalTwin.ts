@@ -658,7 +658,8 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     }
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer((req, res) => {
+    void (async () => {
     const method = (req.method || "GET").toUpperCase();
     const { pathname, search: queryStr, searchParams: sp } = new URL(req.url || "/", `http://${host}`);
     let cachedJsonBody: Record<string, unknown> | undefined;
@@ -1210,6 +1211,10 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     if (method === "GET" && pathname.startsWith("/__export/download/")) { const task = exportTasks.get(decodeURIComponent(pathname.slice("/__export/download/".length))); return task ? sendBin(task) : sendJson(res, 404, { code: 404, msg: "导出任务不存在" }); }
 
     return reply({ code: 404, msg: `Digital twin route not found: ${method} ${pathname}` }, "not_found", 404);
+    })().catch((err: unknown) => {
+      if (!res.headersSent) sendJson(res, 500, { code: 500, msg: err instanceof Error ? err.message : String(err) });
+      else res.end();
+    });
   });
 
   server.on("upgrade", (req, socket) => {
@@ -1230,6 +1235,6 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
 if (typeof process !== "undefined" && Array.isArray(process.argv) && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const handle = await startDoudianDigitalTwin({ host: process.env.WXTZ_TWIN_HOST?.trim() || "127.0.0.1", port: parseIntParam(process.env.WXTZ_TWIN_PORT ?? null, 3895) });
   console.log(`[doudian-digital-twin] listening on ${handle.origin}`);
-  const shutdown = async () => { await handle.close(); process.exit(0); };
+  const shutdown = () => { void handle.close().finally(() => process.exit(0)); };
   process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);
 }

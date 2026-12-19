@@ -1,4 +1,4 @@
-import { fetchWeaverDashboard, fenToYuanText } from "../../utils/cloud";
+import { fetchWeaverDashboard, fenToYuanText, readErrorMessage } from "../../utils/cloud";
 import { formatShortYuan, shouldShowLoadError, syncWeaverTabBadges } from "../../utils/format";
 import { createWeaverPage, nextReqSeq } from "../../utils/pageKit";
 
@@ -19,7 +19,7 @@ createWeaverPage({
       if (isStale()) return;
       const user = data.user, acc = data.account;
       const entries: IncomeEntryView[] = (data.incomeEntries || []).map((e) => {
-        const isSigned = e.status === "signed", isSettled = e.status === "settled" || e.status === "settled_paid";
+        const isSigned = e.status === "signed", isSettled = e.status === "settled";
         return {
           packageId: e.packageId, title: e.title || "手工挂件", qty: Number(e.qty || 1),
           craftYuanShort: formatShortYuan(Number(e.craftFeeFen || 0)),
@@ -36,8 +36,8 @@ createWeaverPage({
         realName: user?.realName || "", bankName: user?.bankName || "", cardTail: tailMatch ? tailMatch[1]! : "",
         entries, loadError: "", loading: false,
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法加载收入明细，请稍后重试。" } : {}) });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法加载收入明细，请稍后重试。") } : {}) });
     }
   },
   onOpenPage(e: WxEvent) { const url = String(e?.currentTarget?.dataset?.url || ""); if (url) wx?.navigateTo?.({ url }); },

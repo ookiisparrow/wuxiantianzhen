@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asOrderId, asPackageId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import {
   commitDouyinImport,
   externalOrderIndexId,
@@ -11,12 +11,12 @@ import {
   shipmentId,
   submitFinishedWork,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 2 [M4-03]: recordAutoReshipCancelOnly rejects stale expectedTrackingNo with CAS_CONFLICT without wiping live T2", async () => {
   const h = createHarness();
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cas_1", { channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: "usr_w_1" }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_cas_1", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "T2_LIVE", carrierCode: "zto" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cas_1", { channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: "usr_w_1" }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_cas_1", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "T2_LIVE", carrierCode: "zto" }));
 
   await assert.rejects(
     () =>
@@ -81,20 +81,23 @@ test("Wave 2 [M5-01]: signed_return_pending (7/11 return or arbitration) auto-un
   const extId = "696100000001";
   const pkgId = "pkg_signed_ret_1";
   const ordId = "ord_signed_ret_1";
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder(ordId, { channel: "douyin_online", externalOrderId: extId }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extId), orderId: ordId, packageId: pkgId, createdAt: h.now });
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
-    channel: "douyin_online",
-    status: "signed",
-    orderIds: [ordId],
-    externalOrderIds: [extId],
-    signedAt: h.now - HOUR_MS,
-    aftersaleState: "signed_return_pending",
-    orderAftersaleMap: { [extId]: "confirmed" },
-    aftersaleOrderIds: [extId],
-    confirmedRefundOrderIds: [extId],
-  }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "signed" }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder(ordId, { channel: "douyin_online", externalOrderId: extId })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
+      channel: "douyin_online",
+      status: "signed",
+      orderIds: [ordId],
+      externalOrderIds: [extId],
+      shippedAt: h.now - 2 * HOUR_MS,
+      signedAt: h.now - HOUR_MS,
+      aftersaleState: "signed_return_pending",
+      orderAftersaleMap: { [extId]: "confirmed" },
+      aftersaleOrderIds: [extId],
+      confirmedRefundOrderIds: [extId],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: h.now - 2 * HOUR_MS, updatedAt: h.now - HOUR_MS })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extId), orderId: ordId, packageId: pkgId, createdAt: h.now }],
+  ]);
 
   const res = await commitDouyinImport(h.db, {
     orderRows: [],
@@ -105,7 +108,7 @@ test("Wave 2 [M5-01]: signed_return_pending (7/11 return or arbitration) auto-un
     nowUtcMs: h.now + 10_000,
   });
   assert.equal(res.autoUnfrozenCount, 1, "Closing 7/11 return or arbitration must auto-unfreeze signed_return_pending");
-  const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+  const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
   assert.equal(pkgAfter?.aftersaleState, undefined);
   assert.deepEqual(pkgAfter?.confirmedRefundOrderIds ?? [], []);
 });
@@ -167,17 +170,17 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   const h = createHarness();
   await seedCatalog(h.db, { now: h.now });
   await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_seal", { pool: "live", creditScore: 130, qcTier: "skip", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-W-SEAL" }));
-  await h.db.put(COLLECTIONS.BAG_STICKERS, mkSticker("BAG-NEW-02", "usr_w_seal"));
+  await h.db.insert(COLLECTIONS.BAG_STICKERS, mkSticker("BAG-NEW-02", "usr_w_seal"));
 
   // 1) Resealing a package that already had a cancelled shipment with voided/old tracking numbers must preserve voidedTrackingNos!
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reseal_1", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reseal_1", {
     channel: "douyin_online",
     status: "making",
     assignedWeaverId: "usr_w_seal",
     queueSeq: 1,
     reviewMode: "skip",
   }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_reseal_1", {
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_reseal_1", {
     fulfillMode: "douyin_online",
     status: "cancelled",
     trackingNo: "OLD_VOID_T1",
@@ -198,45 +201,53 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   assert.ok(newShip?.voidedTrackingNos?.includes("EARLIER_VOID_T0"), "Resealing must preserve prior voidedTrackingNos list");
 
   // 2) Post-ship partial return on a 2-order merged package must only mark the refunded order as refunded, not the healthy sibling!
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" }));
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000001"), orderId: "ord_ret_a", packageId: "pkg_post_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000002"), orderId: "ord_keep_b", packageId: "pkg_post_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_post_partial", {
-    channel: "douyin_online",
-    status: "signed",
-    assignedWeaverId: "usr_w_seal",
-    orderIds: ["ord_ret_a", "ord_keep_b"],
-    externalOrderIds: ["696300000001", "696300000002"],
-    aftersaleState: "signed_return_pending",
-    aftersaleOrderIds: ["696300000001"],
-    confirmedRefundOrderIds: ["696300000001"],
-  }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_post_partial", {
+      channel: "douyin_online",
+      status: "signed",
+      assignedWeaverId: "usr_w_seal",
+      orderIds: ["ord_ret_a", "ord_keep_b"],
+      externalOrderIds: ["696300000001", "696300000002"],
+      shippedAt: h.now - 2 * HOUR_MS,
+      signedAt: h.now - HOUR_MS,
+      aftersaleState: "signed_return_pending",
+      aftersaleOrderIds: ["696300000001"],
+      confirmedRefundOrderIds: ["696300000001"],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_post_partial", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: h.now - 2 * HOUR_MS, updatedAt: h.now - HOUR_MS })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000001"), orderId: "ord_ret_a", packageId: "pkg_post_partial", createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000002"), orderId: "ord_keep_b", packageId: "pkg_post_partial", createdAt: h.now }],
+  ]);
   await recordDouyinReturnAtStation(h.db, { packageId: "pkg_post_partial", adminUserId: "usr_admin", nowUtcMs: h.now + 20_000 });
-  const ordA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_ret_a");
-  const ordB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_keep_b");
+  const ordA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_ret_a"));
+  const ordB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_keep_b"));
   assert.equal(ordA?.status, "refunded");
   assert.equal(ordB?.status, "paid", "Healthy sibling order in merged package must NOT be marked refunded");
 
   // Also test resolveInTransitReturn (return_to_weaver_stock) on partial multi-order package.
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_a", { channel: "douyin_online", externalOrderId: "696400000001", status: "paid" }));
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_b", { channel: "douyin_online", externalOrderId: "696400000002", status: "paid" }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000001"), orderId: "ord_int_a", packageId: "pkg_int_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000002"), orderId: "ord_int_b", packageId: "pkg_int_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_int_partial", {
-    channel: "douyin_online",
-    status: "shipped",
-    assignedWeaverId: "usr_w_seal",
-    orderIds: ["ord_int_a", "ord_int_b"],
-    externalOrderIds: ["696400000001", "696400000002"],
-    aftersaleState: "in_transit_intercept",
-    aftersaleOrderIds: ["696400000001"],
-    confirmedRefundOrderIds: ["696400000001"],
-  }));
-  await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_int_partial", { fulfillMode: "douyin_online", status: "in_transit" }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_int_a", { channel: "douyin_online", externalOrderId: "696400000001", status: "paid" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_int_b", { channel: "douyin_online", externalOrderId: "696400000002", status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_int_partial", {
+      channel: "douyin_online",
+      status: "shipped",
+      assignedWeaverId: "usr_w_seal",
+      orderIds: ["ord_int_a", "ord_int_b"],
+      externalOrderIds: ["696400000001", "696400000002"],
+      shippedAt: h.now - HOUR_MS,
+      aftersaleState: "in_transit_intercept",
+      aftersaleOrderIds: ["696400000001"],
+      confirmedRefundOrderIds: ["696400000001"],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_int_partial", { fulfillMode: "douyin_online", status: "in_transit", pickedUpAt: h.now - HOUR_MS, updatedAt: h.now })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000001"), orderId: "ord_int_a", packageId: "pkg_int_partial", createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000002"), orderId: "ord_int_b", packageId: "pkg_int_partial", createdAt: h.now }],
+  ]);
   await resolveInTransitReturn(h.db, { packageId: "pkg_int_partial", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: h.now + 30_000 });
-  const intA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_int_a");
-  const intB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_int_b");
+  const intA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_int_a"));
+  const intB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_int_b"));
   assert.equal(intA?.status, "refunded");
   assert.equal(intB?.status, "paid", "Healthy sibling order must NOT be marked refunded on in-transit intercept");
 });

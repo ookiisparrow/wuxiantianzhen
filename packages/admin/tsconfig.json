@@ -3,15 +3,24 @@
     "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "allowJs": true,
     "checkJs": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
-    "noImplicitAny": false,
-    "strictNullChecks": false,
-    "skipLibCheck": true
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "skipLibCheck": true,
+    "types": []
   },
   "include": [
     "src/**/*.js"
+  ],
+  "exclude": [
+    "src/sharedDoudianRules.js"
   ]
 }

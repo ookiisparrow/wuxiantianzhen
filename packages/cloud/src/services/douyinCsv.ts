@@ -1,28 +1,28 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC,
-  REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen,
+  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS,
+  REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asExternalOrderIndexId, asNonNegativeFen, asPackageId, asSkuCode,
   buildNormalizedPackageAftersalePatch, canTransition, classifyDoudianPreDispatchAction,
   isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
   normalizeDoudianShopId, normalizeProvinceBase, resolveDoudianRefundTargets,
   type DouyinOrderCsvRow, type DouyinRefundCsvRow, type ExternalOrderIndexDoc, type Fen,
-  type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type ParsedClosedRefundEntry,
-  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
+  type OrderDoc, type OrderPackageDoc, type PackageId, type PackageItemSnapshot, type ParsedClosedRefundEntry,
+  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert } from "../kit/alerts.ts";
 import { runBounded } from "../kit/concurrency.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
-  CLEAR_AFTERSALE_PATCH, addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
+  addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
   cancelPendingDispatchOfferTx, casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
   hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersRefundedTx,
-  mustCasPatchDoc, pushToMapList,
+  mustCasPatchDoc, pushToMapList, type CasPatchInput,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import { atomicSpecValidatedTransition, transitionDoc } from "../kit/transition.ts";
 import {
   MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
   isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
@@ -128,8 +128,8 @@ async function validateAndPreloadDouyinImport(
     parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, ...(parentId ? { parentId } : {}), idxKey, skuCode });
   }
   const [styleMap, existingIdxMap] = await Promise.all([
-    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus),
-    getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, allIdxKeys),
+    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))),
+    getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, allIdxKeys.map((k) => asExternalOrderIndexId(k))),
   ]);
   for (const item of parsedRows) {
     if (existingIdxMap.has(item.idxKey)) continue;
@@ -177,7 +177,7 @@ async function validateAndPreloadDouyinImport(
   const confirmingByMergeKey = new Map<string, OrderPackageDoc[]>();
   if (newRowMergeEntries.length > 0) {
     const newRowMergeKeys = newRowMergeEntries.map((e) => e.mergeKey);
-    for (const pkg of await findWhereChunked<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, "mergeKey", newRowMergeKeys, { channel: "douyin_online", status: { $in: ["confirming", "manual_hold"] } })) {
+    for (const pkg of await findWhereChunked<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, "mergeKey", newRowMergeKeys, { channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.MERGEABLE_CONFIRMING } })) {
       if (pkg.mergeKey && (pkg.status === "confirming" || !pkg.assignedWeaverId)) pushToMapList(confirmingByMergeKey, pkg.mergeKey, pkg);
     }
     for (const { mergeKey, hasParent } of newRowMergeEntries) {
@@ -198,25 +198,10 @@ export async function previewDouyinImport(
   db: DbAdapter, params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
 ): Promise<DouyinImportPreview> { return (await validateAndPreloadDouyinImport(db, params)).preview; }
 const mustTransitionOrPatchAftersaleTx = (
-  tx: DbAdapter, pkg: OrderPackageDoc, patch: Partial<Omit<OrderPackageDoc, "_id" | "version" | "updatedAt">>, now: number,
+  tx: DbReadWrite, pkg: OrderPackageDoc, patch: CasPatchInput<typeof COLLECTIONS.ORDER_PACKAGES>, now: number,
 ): Promise<OrderPackageDoc> =>
   mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, `包裹售后状态并发冲突 (${pkg._id})`);
 
-const patchPkgAftersaleTx = (
-  tx: DbAdapter, pkg: OrderPackageDoc, state: NonNullable<OrderPackageDoc["aftersaleState"]>, mergedOrderIds: string[],
-  now: number, extra?: {
-    note?: string; retTrack?: string; guard?: (cur: OrderPackageDoc) => boolean;
-    confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
-    orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
-  },
-): Promise<boolean> =>
-  casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, {
-    aftersaleState: state, aftersaleOrderIds: mergedOrderIds, aftersaleRequestedAt: pkg.aftersaleRequestedAt ?? now,
-    ...(extra?.orderAftersaleMap !== undefined ? { orderAftersaleMap: extra.orderAftersaleMap } : {}),
-    ...(extra?.confirmedRefundOrderIds !== undefined ? { confirmedRefundOrderIds: extra.confirmedRefundOrderIds } : {}),
-    ...(extra?.pendingAftersaleOrderIds !== undefined ? { pendingAftersaleOrderIds: extra.pendingAftersaleOrderIds } : {}),
-    ...(extra?.retTrack ? { aftersaleReturnTrackingNo: extra.retTrack } : {}), ...(extra?.note ? { aftersaleNote: extra.note } : {}),
-  }, now, extra?.guard).then((r) => r.updated);
 export async function commitDouyinImport(
   db: DbAdapter,
   params: {
@@ -331,8 +316,9 @@ export async function commitDouyinImport(
     for (const [pkgId, closedSet] of closedByPkg.entries()) {
       const pkgHasOtherActiveRefund = activeRefundPkgIds.has(pkgId);
       const shipStatus = closedShipMap.get(shipmentId(pkgId))?.status;
-      const upd = await db.atomicUpdate<OrderPackageDoc>(
-        COLLECTIONS.ORDER_PACKAGES, pkgId,
+      const upd = await atomicSpecValidatedTransition(
+        db,
+        COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId),
         (cur) => {
           if (!cur.aftersaleState || !CLOSED_AFTERSALE_UNFREEZE_STATES.has(cur.aftersaleState) || REFUND_TERMINAL_STATUSES.has(cur.status)) return false;
           const allowConfirmedReturnUnfreeze = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
@@ -422,7 +408,7 @@ export async function commitDouyinImport(
     const synthIds = [...ambig.synthExtIds];
     const cleanReason = safeTrimStr(ambig.ref.reason) || undefined;
     const ambigOutcome = await db.transaction(async (tx): Promise<{ held: boolean; pkgStatus?: OrderPackageDoc["status"]; weaverId?: string; cancelPickup?: boolean; needsAdmin?: boolean }> => {
-      const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+      const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
       if (!pkg || REFUND_TERMINAL_STATUSES.has(pkg.status)) return { held: false };
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
       const note = `多SKU合成子单局部退单待核对（真实退单 ${ambig.requestedExtId}，父单 ${ambig.parentId}）${cleanReason ? `：${cleanReason}` : ""}，已冻结防错发与防误杀`;
@@ -456,7 +442,7 @@ export async function commitDouyinImport(
             if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
             if (pkg.isReadyStockReuse && pkg.assignedWeaverId) for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
             if (stockDocIds.size > 0) {
-              const orderSet = new Set(pkg.orderIds);
+              const orderSet = new Set<string>(pkg.orderIds);
               await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === pkg._id || rv.orderId === pkg._id, now);
             }
           }
@@ -499,7 +485,7 @@ export async function commitDouyinImport(
       else if (rev.status === "approved" || rev.status === "archived_skip") approvedQcPkgIds.add(rev.targetId);
     }
     const missingSkus = [...new Set([...targetPkgs.values()].flatMap((p) => p.itemsSnapshot.map((it) => it.skuCode)).filter((sku) => !refundStyleMap.has(sku)))];
-    if (missingSkus.length > 0) for (const [k, v] of (await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, missingSkus)).entries()) refundStyleMap.set(k, v);
+    if (missingSkus.length > 0) for (const [k, v] of (await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, missingSkus.map((s) => asSkuCode(s)))).entries()) refundStyleMap.set(k, v);
   }
   const isRestockableItem = (it: PackageItemSnapshot) => isRestockablePackageItem(it, refundStyleMap.get(it.skuCode));
   for (const { ref, requestedExtId, preIdx, childExtId } of refundTargetEntries) {
@@ -622,8 +608,7 @@ export async function commitDouyinImport(
           await releaseReservationsByDocIdsTx(tx, [pkg.reservedStockDocId], (r) => r.orderId === ord._id, now);
         }
         const splitPendingQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && detachedItems.some(isRestockableItem);
-        const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", now });
-        if (splitPendingQc) await tx.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...splitPkg, pendingStockQcAt: now });
+        const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", ...(splitPendingQc ? { pendingStockQcAt: now } : {}), now });
         await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
         await markPackageOrdersRefundedTx(tx, [ord._id], now);
         if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);
@@ -643,7 +628,7 @@ export async function commitDouyinImport(
             for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
           }
           if (stockDocIds.size > 0) {
-            const orderSet = new Set(pkg.orderIds);
+            const orderSet = new Set<string>(pkg.orderIds);
             await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
           }
         }
@@ -737,7 +722,7 @@ export async function commitDouyinImport(
     }
   }
   const admittedOrderRows = params.orderRows.filter((r) => !skippedOrderRowSet.has(r as object));
-  const existingPkgIdsToCheck = [...new Set(admittedOrderRows.map((r) => existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()))?.packageId).filter((id): id is string => Boolean(id)))];
+  const existingPkgIdsToCheck = [...new Set(admittedOrderRows.map((r) => existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()))?.packageId).filter((id): id is PackageId => Boolean(id)))];
   const [logisticsPkgCache, logisticsShipCache] = existingPkgIdsToCheck.length > 0
     ? await Promise.all([getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, existingPkgIdsToCheck), getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, existingPkgIdsToCheck.map((pid) => shipmentId(pid)))])
     : [new Map<string, OrderPackageDoc>(), new Map<string, ShipmentDoc>()];
@@ -831,7 +816,7 @@ export async function commitDouyinImport(
                       for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(fresh.assignedWeaverId, item.skuCode));
                     }
                     if (stockDocIds.size > 0) {
-                      const orderSet = new Set(fresh.orderIds);
+                      const orderSet = new Set<string>(fresh.orderIds);
                       await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, now);
                     }
                   }
@@ -927,12 +912,13 @@ export async function commitDouyinImport(
             idxDoc, ...(isAlreadyRefunded ? {} : { pkgDoc }), overBudgetHold: !isAlreadyRefunded && overBudgetSingle,
           };
         }
-        if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: idxKey, orderId: ordId, packageId: "", ...parentField, createdAt: now })).inserted) return { outcome: "skipped" };
+        if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: idxKey, orderId: ordId, packageId: mergeCandidateIds[0]!, ...parentField, createdAt: now })).inserted) return { outcome: "skipped" };
         await tx.insert<OrderDoc>(COLLECTIONS.ORDERS, orderDoc);
-        const linkIdx = async (packageId: string) => { const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId, ...parentField, createdAt: now }; await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc); return idxDoc; };
+        const linkIdx = async (packageId: PackageId) => { const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId, ...parentField, createdAt: now }; await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc); return idxDoc; };
         for (const candidateId of mergeCandidateIds) {
           let mergedOverBudget = false, mergedHeldRisk = false;
-          const upd = await tx.atomicUpdate<OrderPackageDoc>(
+          const upd = await atomicSpecValidatedTransition(
+            tx,
             COLLECTIONS.ORDER_PACKAGES, candidateId, (cur) => canMergeIntoConfirming(cur, now, itemMin, maxMin, rowShopId, rowEntityId, sameParent),
             (cur) => {
               const nextTotalMin = cur.totalMin + itemMin;

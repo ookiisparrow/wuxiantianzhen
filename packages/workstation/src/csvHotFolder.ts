@@ -12,6 +12,7 @@ import {
   type ParsedDouyinShippingBillCsvRow,
 } from "@wxtz/shared";
 import { commitDouyinBatchToCloud } from "./domainHelpers.ts";
+import type { WorkstationCloudClient } from "./drivers/cdpDriverTypes.ts";
 import { chunkArray, errMsg } from "./fsUtils.ts";
 import { MAX_PROCESSED_CSV_HASHES, sanitizeProcessedCsvHashes } from "./stateStore.ts";
 
@@ -25,7 +26,7 @@ const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] 
 const SUPPORTED_EXTS = new Set([".csv", ".xlsx", ".zip"]);
 const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|商家编码为空|数量非法|金额非法|时间格式非法|运单号为空/;
 
-export interface CsvHotFolderCloudClient { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T>; }
+export type CsvHotFolderCloudClient = WorkstationCloudClient;
 export interface CsvHotFolderScanOptions {
   hotFolderDir: string; cloud?: CsvHotFolderCloudClient; doudianShopId?: string;
   processedHashes?: Record<string, number>; onProcessedHashesChange?: (next: Record<string, number>) => void;
@@ -134,12 +135,12 @@ export function chunkShippingBillsByTrackingNo(
 
 function listCandidateFiles(dir: string): Array<{ fileName: string; filePath: string; mtimeMs: number }> {
   if (!dir || !fs.existsSync(dir)) return [];
-  try { if (!fs.statSync(dir).isDirectory()) return []; } catch { return []; }
+  try { if (!fs.statSync(dir).isDirectory()) return []; } catch (err) { console.warn("[csvHotFolder] stat dir failed:", errMsg(err)); return []; }
   const out: Array<{ fileName: string; filePath: string; mtimeMs: number }> = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!isSupportedName(entry.name) || entry.isDirectory()) continue;
     const filePath = path.join(dir, entry.name);
-    try { const st = fs.statSync(filePath); if (st.isFile()) out.push({ fileName: entry.name, filePath, mtimeMs: st.mtimeMs }); } catch {}
+    try { const st = fs.statSync(filePath); if (st.isFile()) out.push({ fileName: entry.name, filePath, mtimeMs: st.mtimeMs }); } catch (err) { console.warn("[csvHotFolder] stat file failed:", entry.name, errMsg(err)); }
   }
   return out.sort((a, b) => a.mtimeMs - b.mtimeMs || a.fileName.localeCompare(b.fileName));
 }
@@ -261,7 +262,9 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           rowCount: (bundle.refundRows ?? []).length,
           alreadyProcessedHash: true, skipArchive: true,
         });
-      } catch {}
+      } catch (err) {
+        console.warn("[csvHotFolder] parse processed refund file failed:", c.fileName, errMsg(err));
+      }
     }
   }
 
@@ -379,11 +382,9 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   const commitChunkedFiles = async <T extends ParsedFileBase & { kind: DetectedDouyinCsvKind }, R>(
     files: readonly T[],
     getChunks: (f: T) => readonly (readonly R[])[],
-    action: string,
-    payloadKey: string,
+    sendChunk: (cloud: CsvHotFolderCloudClient, chunk: R[]) => Promise<unknown>,
     failLabel: string,
     checkRes?: (res: unknown) => string | undefined,
-    extraPayload?: Record<string, unknown>,
     shouldQuarantine?: (res: unknown) => boolean,
   ): Promise<number> => {
     let total = 0;
@@ -401,7 +402,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           const chunks = getChunks(f);
           for (const chunk of chunks) {
             if (chunk.length === 0) continue;
-            const res = await opts.cloud.invoke(action, { [payloadKey]: chunk, ...(extraPayload ?? {}) });
+            const res = await sendChunk(opts.cloud, [...chunk]);
             total += chunk.length;
             const resErr = checkRes?.(res);
             if (resErr) {
@@ -429,8 +430,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   committedLogistics = await commitChunkedFiles(
     logisticsFiles,
     (f) => chunkArray(f.rows, chunkSize),
-    "admin.importDouyinLogistics",
-    "rows",
+    (cloud, chunk) => cloud.invoke("admin.importDouyinLogistics", { rows: chunk }),
     "物流回导入库失败",
     (res) => {
       if (!res || typeof res !== "object") return undefined;
@@ -446,8 +446,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   committedBills = await commitChunkedFiles(
     shippingBillFiles,
     (f) => chunkShippingBillsByTrackingNo(f.bills, chunkSize),
-    "admin.reconcileDouyinShippingBills",
-    "bills",
+    (cloud, chunk) => cloud.invoke("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true }),
     "运费账单对账失败",
     (res) => {
       if (!res || typeof res !== "object") return undefined;
@@ -464,7 +463,6 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       if (hasDeferredNotFound) reasons.push(`未命中运单 ${notFound.length} 笔（本批次有待配对订单表暂缓）`);
       return reasons.length > 0 ? `${reasons.join("；")}，${negs.length > 0 && conflicts.length === 0 && skippedRev === 0 && !hasDeferredNotFound ? "已移入 quarantine/ 隔离" : "保留原文件待重试"}` : undefined;
     },
-    { tolerateNegativeNet: true },
     (res) => {
       if (!res || typeof res !== "object") return false;
       const r = res as { casConflictTrackingNos?: unknown; skippedReversalCount?: unknown; negativeNetTrackingNos?: unknown; notFoundTrackingNos?: unknown };

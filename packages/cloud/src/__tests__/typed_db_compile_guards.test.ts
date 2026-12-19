@@ -1,0 +1,318 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  AppError,
+  COLLECTIONS,
+  ERROR_CODES,
+  LEDGER_ACCOUNT_CODES,
+  ORDER_PACKAGE_STATUS_SPEC,
+  PACKAGE_STATUS_GROUPS,
+  ZERO_FEN,
+  asFen,
+  asLedgerEntryId,
+  asTicketId,
+  asUserId,
+  type AuditLogId,
+  type CollectionName,
+  type LedgerEntryDoc,
+  type OrderDoc,
+  type OrderPackageDoc,
+  type RecruitFunnelDoc,
+  type ShipmentDoc,
+  type SystemConfigDoc,
+  type UserDoc,
+  type WeaverAccountDoc,
+} from "@wxtz/shared";
+import {
+  InMemoryDb,
+  WxCloudDbAdapter,
+  casPatchDoc,
+  findFirst,
+  findWhereChunked,
+  weaverAccountId,
+  type AlertTicketDoc,
+  type AuditLogDoc,
+  type CollectionDocMap,
+  type DbAdapter,
+  type TxDbAdapter,
+} from "../index.ts";
+import { T0, makeMockWxDb, mkOrder, mkPkg, mkWeaver } from "./_helpers.ts";
+
+// Exhaustive 30-collection compile-time proof for CollectionDocMap
+type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
+  ? keyof CollectionDocMap extends CollectionName
+    ? true
+    : never
+  : never;
+const _allCollectionsMapped: _AssertAllCollectionsMapped = true;
+void _allCollectionsMapped;
+
+/**
+ * Compile-time negative and positive type proofs verified by `npm run typecheck`.
+ * Not executed at runtime; every `@ts-expect-error` MUST fail tsc if a guard regresses.
+ */
+async function _compileTimeNegativeProofs(
+  db: DbAdapter,
+  tx: TxDbAdapter,
+  user: UserDoc,
+  entry: LedgerEntryDoc,
+  audit: AuditLogDoc,
+  pkg: OrderPackageDoc,
+  ord: OrderDoc,
+  ship: ShipmentDoc,
+  funnel: RecruitFunnelDoc,
+): Promise<void> {
+  // 1. Wrong doc/collection pair must fail
+  // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
+  await db.get<UserDoc>(COLLECTIONS.ORDERS, "ord_1");
+  // @ts-expect-error UserDoc (domain interface) must be rejected on COLLECTIONS.CONFIG
+  await db.get<UserDoc>(COLLECTIONS.CONFIG, "cfg_1");
+  // @ts-expect-error Omitted <T> put rejects domain UserDoc on COLLECTIONS.CONFIG
+  await db.put(COLLECTIONS.CONFIG, user);
+  // @ts-expect-error Omitted <T> insert rejects UserDoc on COLLECTIONS.ORDERS
+  await db.insert(COLLECTIONS.ORDERS, user);
+
+  // 2. Transaction range queries must fail on TxDbAdapter
+  // @ts-expect-error TxDbAdapter omits findWhere
+  await tx.findWhere(COLLECTIONS.USERS, { phone: "13800000000" });
+  // @ts-expect-error TxDbAdapter omits find
+  await tx.find(COLLECTIONS.USERS, () => true);
+
+  // 3. Append-only collections (LEDGER_ENTRIES, AUDIT_LOG) reject put / atomicUpdate / remove
+  // @ts-expect-error LEDGER_ENTRIES is append-only (put forbidden)
+  await db.put(COLLECTIONS.LEDGER_ENTRIES, entry);
+  // @ts-expect-error LEDGER_ENTRIES is append-only (atomicUpdate forbidden)
+  await db.atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, "id", () => true, (d) => d);
+  // @ts-expect-error LEDGER_ENTRIES is append-only (remove forbidden)
+  await db.remove(COLLECTIONS.LEDGER_ENTRIES, "id");
+  // @ts-expect-error AUDIT_LOG is append-only (put forbidden)
+  await db.put(COLLECTIONS.AUDIT_LOG, audit);
+  // @ts-expect-error AUDIT_LOG is append-only (remove forbidden)
+  await db.remove(COLLECTIONS.AUDIT_LOG, "id");
+
+  // 4. Unindexed findWhere / findFirst / findWhereChunked / orderBy fields must fail (B11)
+  // @ts-expect-error bogusUnindexedField is not in IndexedFieldFor<"users">
+  await db.findWhere(COLLECTIONS.USERS, { bogusUnindexedField: "x" });
+  // @ts-expect-error bogusUnindexedField is not in IndexedFieldFor<"users"> even with explicit <UserDoc>
+  await db.findWhere<UserDoc>(COLLECTIONS.USERS, { bogusUnindexedField: "x" });
+  // @ts-expect-error bogusField is not indexed on orders
+  await findFirst(db, COLLECTIONS.ORDERS, { bogusField: "x" });
+  // @ts-expect-error bogusField is not indexed on orders
+  await findWhereChunked(db, COLLECTIONS.ORDERS, "bogusField", ["x"]);
+  // @ts-expect-error unindexedField.nested is not indexed for orderBy on orders
+  await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField.nested", direction: "asc" } });
+  // @ts-expect-error unindexedField is not indexed for orderBy even with explicit <OrderDoc>
+  await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField", direction: "desc" } });
+  // Local variable with extra unindexed key must not bypass ExactTypedDbFilter (#5)
+  const widenedFilter = { status: "paid" as const, unindexedField: 1 };
+  // @ts-expect-error widened local filter with unindexedField must be rejected
+  await db.findWhere(COLLECTIONS.ORDERS, widenedFilter);
+
+  // 5. State-machine collections reject put / remove / atomicUpdate & status/stage casPatchDoc (B10 / #1 / #2)
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (put forbidden)
+  await db.put(COLLECTIONS.ORDER_PACKAGES, pkg);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled even with explicit <OrderPackageDoc>
+  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (remove forbidden)
+  await db.remove(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (atomicUpdate forbidden)
+  await db.atomicUpdate(COLLECTIONS.ORDER_PACKAGES, pkg._id, () => true, (cur) => ({ ...cur, status: "settled", version: cur.version + 1 }));
+  // @ts-expect-error RECRUIT_FUNNEL is state-machine controlled (tx.atomicUpdate forbidden)
+  await tx.atomicUpdate(COLLECTIONS.RECRUIT_FUNNEL, funnel._id, () => true, (cur) => ({ ...cur, stage: "approved", version: cur.version + 1 }));
+  // @ts-expect-error ORDERS is state-machine controlled (put forbidden)
+  await db.put(COLLECTIONS.ORDERS, { ...ord, status: "fulfilled" });
+  // @ts-expect-error ORDERS is state-machine controlled (remove forbidden)
+  await db.remove(COLLECTIONS.ORDERS, ord._id);
+  // @ts-expect-error casPatchDoc forbids status/stage mutation on state-machine collections
+  await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { status: "making" }, T0);
+
+  // 6. Branded entity IDs prevent cross-collection & raw-string confusion (B12 / #6)
+  // @ts-expect-error PackageId must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, pkg._id);
+  // @ts-expect-error UserId | "" must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, pkg.assignedWeaverId ?? "");
+  // @ts-expect-error ShipmentDoc.packageId (PackageId) must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, ship.packageId);
+  const rawFromPkg: string = pkg._id;
+  // @ts-expect-error raw string widened from pkg._id must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, rawFromPkg);
+  // @ts-expect-error string literal must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, "pkg_definitely_not_an_order");
+  // @ts-expect-error PackageId must not be used as OrderDoc._id on COLLECTIONS.ORDERS insert
+  await db.insert(COLLECTIONS.ORDERS, { ...ord, _id: pkg._id });
+  // @ts-expect-error PackageId must not be passed in COLLECTIONS.ORDERS _id filter
+  await db.findWhere(COLLECTIONS.ORDERS, { _id: pkg._id });
+
+  // Positive proofs: valid subtypes, config lock docs, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
+  const _isTx: true = tx.isTransaction;
+  const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_1"));
+  const _cfg: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch");
+  const _lock: { _id: string; activeBatchId?: string } | null = await db.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, "settlementLock");
+  const _typedOrder: OrderDoc | null = await db.get(COLLECTIONS.ORDERS, ord._id);
+  const _ordered = await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "createdAt", direction: "desc" } });
+  await db.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
+  await db.insert(COLLECTIONS.AUDIT_LOG, audit);
+  void [_isTx, _alert, _cfg, _lock, _typedOrder, _ordered];
+}
+void _compileTimeNegativeProofs;
+
+test("PACKAGE_STATUS_GROUPS has frozen non-empty valid status arrays covering all workflow queries", () => {
+  const validStates = new Set<string>(Object.keys(ORDER_PACKAGE_STATUS_SPEC));
+  const entries = Object.entries(PACKAGE_STATUS_GROUPS);
+  assert.ok(entries.length >= 13, `Expected at least 13 status groups, got ${entries.length}`);
+  assert.equal(Object.isFrozen(PACKAGE_STATUS_GROUPS), true);
+  for (const [name, statuses] of entries) {
+    assert.ok(Array.isArray(statuses) && statuses.length > 0, `PACKAGE_STATUS_GROUPS.${name} must be non-empty`);
+    assert.equal(Object.isFrozen(statuses), true, `PACKAGE_STATUS_GROUPS.${name} must be frozen`);
+    const seen = new Set<string>();
+    for (const st of statuses) {
+      assert.ok(validStates.has(st), `Invalid OrderPackageStatus "${st}" in PACKAGE_STATUS_GROUPS.${name}`);
+      assert.equal(seen.has(st), false, `Duplicate status "${st}" in PACKAGE_STATUS_GROUPS.${name}`);
+      seen.add(st);
+    }
+  }
+});
+
+test("Typed DbAdapter infers doc types when <T> is omitted and executes transactions safely", async () => {
+  const db: DbAdapter = new InMemoryDb();
+  const weaver = mkWeaver("usr_typed_1", { phone: "13955550001" });
+  await db.insert(COLLECTIONS.USERS, weaver);
+
+  const fetchedUser = await db.get(COLLECTIONS.USERS, asUserId("usr_typed_1"));
+  assert.equal(fetchedUser?.phone, "13955550001");
+
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_typed_1"));
+  const pkg: OrderPackageDoc = mkPkg("pkg_typed_1", { assignedWeaverId: "usr_typed_1", status: "making" });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+
+  const activePkgs = await db.findWhere(COLLECTIONS.ORDER_PACKAGES, {
+    assignedWeaverId: asUserId("usr_typed_1"),
+    status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE },
+  });
+  assert.equal(activePkgs.length, 1);
+  assert.equal(activePkgs[0]?.assignedWeaverId, "usr_typed_1");
+
+  const entry: LedgerEntryDoc = {
+    _id: asLedgerEntryId("adj:typed_guard_1"),
+    eventType: "adjustment",
+    bizId: "pkg_typed_1",
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(100), creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: "usr_typed_1", debitFen: ZERO_FEN, creditFen: asFen(100) },
+    ],
+    memo: "typed guard test",
+    createdAt: T0,
+  };
+  const account: WeaverAccountDoc = {
+    _id: weaverAccountId(asUserId("usr_typed_1")),
+    userId: asUserId("usr_typed_1"),
+    yarnPoolBalanceFen: ZERO_FEN,
+    payableBalanceFen: asFen(100),
+    depositFen: ZERO_FEN,
+    version: 1,
+    updatedAt: T0,
+  };
+  const txInserted = await db.transaction(async (tx) => {
+    const insideUser = await tx.get(COLLECTIONS.USERS, asUserId("usr_typed_1"));
+    assert.equal(tx.isTransaction, true);
+    assert.equal(insideUser?.phone, "13955550001");
+    await tx.put(COLLECTIONS.WEAVER_ACCOUNTS, account);
+    return tx.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
+  });
+  assert.equal(txInserted.inserted, true);
+  const storedEntry = await db.get(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId("adj:typed_guard_1"));
+  assert.equal(storedEntry?.bizId, "pkg_typed_1");
+});
+
+test("Runtime B10/B11/B13 guards enforce state-table put/remove ban, index-only queries, and append-only immutability on InMemoryDb, tx, and WxCloudDbAdapter", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const pkg = mkPkg("pkg_rt_guard_1", { status: "making" });
+  const ord = mkOrder("ord_pkg_rt_guard_1");
+  await mem.insert(COLLECTIONS.ORDERS, ord);
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  const entry: LedgerEntryDoc = {
+    _id: asLedgerEntryId("adj:rt_guard_1"),
+    eventType: "adjustment",
+    bizId: "pkg_rt_guard_1",
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(100), creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: "usr_rt_1", debitFen: ZERO_FEN, creditFen: asFen(100) },
+    ],
+    memo: "runtime guard test",
+    createdAt: T0,
+  };
+  const audit: AuditLogDoc = { _id: "aud_rt_1" as AuditLogId, action: "test", actorUserId: "usr_admin", summary: "runtime guard test", createdAt: T0 };
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.ORDER_PACKAGES, pkg),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).findWhere(COLLECTIONS.ORDERS, { status: "paid", unindexedField: 1 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => (adapter as any).findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField.nested", direction: "asc" } }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.LEDGER_ENTRIES, entry),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.LEDGER_ENTRIES, entry._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, entry._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.AUDIT_LOG, audit),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.AUDIT_LOG, audit._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).atomicUpdate(COLLECTIONS.AUDIT_LOG, audit._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+
+  await mem.transaction(async (tx) => {
+    await assert.rejects(
+      () => (tx as any).put(COLLECTIONS.ORDER_PACKAGES, pkg),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).remove(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).put(COLLECTIONS.LEDGER_ENTRIES, entry),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, entry._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (casPatchDoc as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { status: "making" }, T0),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  });
+
+  const emptyMem = new InMemoryDb();
+  await assert.rejects(
+    () => (emptyMem as any).findWhere(COLLECTIONS.ORDERS, { status: "paid", unindexedField: 1 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+});

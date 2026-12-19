@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_STAGING_API_URL, type StockSyncTarget } from "@wxtz/shared";
+import { DEFAULT_STAGING_API_URL, toOutboundDoudianOrderId, type StockSyncTarget } from "@wxtz/shared";
 import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction } from "../ego/riskForensics.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
 import {
@@ -365,7 +365,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
     await assert.rejects(
       () => withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
-          weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108", targetOrderIds: ["6948123456789012345"],
+          weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108", targetOrderIds: [toOutboundDoudianOrderId("6948123456789012345")],
           primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
         },
         locators: {} as never,
@@ -374,12 +374,12 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
-      () => withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26108", locators: {} as never, lockToken })),
+      () => withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: toOutboundDoudianOrderId("6948123456789012345"), weaverNo: "ZJ26108", locators: {} as never, lockToken })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     assert.equal(fs.existsSync(spawnLog), false, "blocked staging writes must NEVER spawn ego-browser");
 
-    const allowedCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26901", locators: {} as never, lockToken }));
+    const allowedCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: toOutboundDoudianOrderId("6948123456789012345"), weaverNo: "ZJ26901", locators: {} as never, lockToken }));
     assert.equal(allowedCancel.outcome, "cancelled");
     assert.equal(fs.readFileSync(spawnLog, "utf8").trim(), "spawned");
   });

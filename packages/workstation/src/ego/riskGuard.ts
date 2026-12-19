@@ -1,3 +1,13 @@
+import {
+  DOUDIAN_AUTH_BIZ_CODE_PATTERN_SRC,
+  DOUDIAN_BIZ_CODE_JS_SNIPPET,
+  DOUDIAN_CAPTCHA_BIZ_CODE,
+  DOUDIAN_CAPTCHA_HTML_SNIPPET_RE,
+  DOUDIAN_DECISION_KEYWORD_RE_SRC,
+  DOUDIAN_ORIGIN,
+  DOUDIAN_RATE_LIMIT_BIZ_CODE,
+  DOUDIAN_WEB_AUTH_BIZ_CODES,
+} from "@wxtz/shared";
 import { asPosInt } from "../fsUtils.ts";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
@@ -18,8 +28,12 @@ export interface DoudianApiRiskClassification { kind: DoudianApiRiskKind; reason
 export interface DoudianApiRiskInput { status?: number; verifyHeader?: string | null; body?: unknown; vcIsRender?: boolean; }
 
 export const RISK_CLASSIFIER_JS = `
-const AUTH_CODE_SET = new Set(["10005", "10008", "401", "80200", "80302"]);
-const AUTH_CODE_RE = /^6\\d{4}0901$/;
+${DOUDIAN_BIZ_CODE_JS_SNIPPET}
+const AUTH_CODE_SET = new Set(${JSON.stringify(DOUDIAN_WEB_AUTH_BIZ_CODES)});
+const AUTH_CODE_RE = ${new RegExp(`^${DOUDIAN_AUTH_BIZ_CODE_PATTERN_SRC}$`).toString()};
+const CAPTCHA_BIZ_CODE = ${JSON.stringify(DOUDIAN_CAPTCHA_BIZ_CODE)};
+const RATE_LIMIT_BIZ_CODE = ${JSON.stringify(DOUDIAN_RATE_LIMIT_BIZ_CODE)};
+const DECISION_RISK_RE = ${new RegExp(DOUDIAN_DECISION_KEYWORD_RE_SRC, "i").toString()};
 function parseVerifyHeaderType(rawHeader) {
   const trimmed = String(rawHeader || "").trim();
   if (!trimmed) return "bdturing_header";
@@ -27,7 +41,7 @@ function parseVerifyHeaderType(rawHeader) {
     try {
       const p = JSON.parse(text);
       if (p && typeof p === "object" && !Array.isArray(p)) return String(p.subtype ?? p.verify_type ?? p.type ?? "").trim() || "";
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] parse verify header JSON failed:", err?.message || err); }
     return "";
   };
   const direct = tryJson(trimmed);
@@ -36,7 +50,7 @@ function parseVerifyHeaderType(rawHeader) {
     const dec = typeof Buffer !== "undefined" ? Buffer.from(trimmed, "base64").toString("utf8") : (typeof atob === "function" ? atob(trimmed) : "");
     const fromB64 = dec ? tryJson(dec) : "";
     if (fromB64) return fromB64;
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] decode verify header base64 failed:", err?.message || err); }
   return "bdturing_header";
 }
 function classifyInPageRisk(status, verifyHeader, body, vcActive) {
@@ -49,14 +63,11 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : null;
     if (body.login_code === 1 || String(body.login_code ?? "").trim() === "1") return { kind: "auth_expired", reason: "login_code_1" };
-    const codeCandidates = [body.code, body.err_no, body.errno, body.st, body.status_code, body.sub_code];
-    for (const rc of codeCandidates) {
-      if (rc === undefined || rc === null) continue;
-      const cs = String(rc).trim();
-      if (!cs || cs === "0") continue;
+    for (const cs of extractDoudianBizCodes(body)) {
+      if (cs === "0") continue;
       if (AUTH_CODE_SET.has(cs) || AUTH_CODE_RE.test(cs)) return { kind: "auth_expired", reason: "biz_code_" + cs };
-      if (cs === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
-      if (cs === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
+      if (cs === CAPTCHA_BIZ_CODE) return { kind: "captcha", reason: "biz_code_" + CAPTCHA_BIZ_CODE, verifyType: "verify_center" };
+      if (cs === RATE_LIMIT_BIZ_CODE) return { kind: "captcha", reason: "biz_code_" + RATE_LIMIT_BIZ_CODE, verifyType: "rate_limit" };
     }
     const rawVt = String(data?.verify_type ?? body.verify_type ?? "").trim();
     if (rawVt && rawVt !== "0") return { kind: "captcha", reason: "verify_type_" + rawVt, verifyType: rawVt };
@@ -81,7 +92,7 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
     if (isNonEmptyVerifyPayload(body.verify_center) || isNonEmptyVerifyPayload(data?.verify_center)) return { kind: "captcha", reason: "verify_center", verifyType: "verify_center" };
     if (body.need_verify === true || data?.need_verify === true) return { kind: "captcha", reason: "need_verify", verifyType: "verify_center" };
     const decision = String(data?.decision ?? body.decision ?? "").trim();
-    if (decision && /(?:VERIFY|BLOCK|CAPTCHA|CHALLENGE|DENY|FORBID|SLIDE|SMS)/i.test(decision)) return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
+    if (decision && DECISION_RISK_RE.test(decision)) return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
   }
   return { kind: "ok" };
 }
@@ -132,7 +143,7 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
     : ``;
   const storagePersistStmt = stealthState
     ? ``
-    : `try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(_LEGACY_RATE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}`;
+    : `try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(_LEGACY_RATE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch (err) { console.warn("[riskGuard] persist legacy rate state failed:", err?.message || err); }`;
   const csrfHolderExpr = stealthState ? `_getStealthStore()` : `window`;
   const csrfKeyExpr = stealthState ? `"csrfRefreshInFlight"` : `"__wxtzCsrfRefreshInFlight"`;
 
@@ -142,6 +153,7 @@ const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
 const _NET_AUTH_REDIRECT_URL_RE = ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()};
 const _NET_VERIFY_REDIRECT_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
 const _NET_LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
+const _NET_CAPTCHA_HTML_RE = ${DOUDIAN_CAPTCHA_HTML_SNIPPET_RE.toString()};
 const _NET_RATE_CFG = {
   maxPer10s: ${maxPer10s},
   maxPer60s: ${maxPer60s},
@@ -168,7 +180,7 @@ const _netCallRateDelta = ${deltaInitExpr};
 if (!Array.isArray(_netCallRateDelta.timestamps)) _netCallRateDelta.timestamps = [];
 if (!Array.isArray(_netCallRateDelta.heavyTimestamps)) _netCallRateDelta.heavyTimestamps = [];
 const SENSITIVE_QUERY_KEY_SET = new Set(${JSON.stringify([...SENSITIVE_QUERY_KEYS])});
-const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "https://fxg.jinritemai.com");
+const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : ${JSON.stringify(DOUDIAN_ORIGIN)});
 ${RISK_CLASSIFIER_JS}
 
 const _RT_TOKEN_RE = new RegExp("\\\\b" + "wx" + "tzrt_[A-Za-z0-9_-]{8,}\\\\b", "g");
@@ -202,13 +214,13 @@ function sanitizeFlightUrl(rawUrl) {
 }
 function isHeavyGoodsPathInPage(rawUrl) {
   let p = String(rawUrl || "");
-  try { p = new URL(p, _originBase()).pathname; } catch {}
+  try { p = new URL(p, _originBase()).pathname; } catch (err) { console.warn("[riskGuard] parse path failed:", err?.message || err); }
   return _NET_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
 }
 function _getNetFlightLog() {
   ${flightLogBody}
 }
-function _pushNetFlightRecord(rec) { try { const log = _getNetFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch {} }
+function _pushNetFlightRecord(rec) { try { const log = _getNetFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch (err) { console.warn("[riskGuard] push flight record failed:", err?.message || err); } }
 
 function _getNetRateState() {
   const now = Date.now();
@@ -223,7 +235,7 @@ function _getNetRateState() {
       const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(_LEGACY_RATE_KEY) : null;
       if (raw) { const p = JSON.parse(raw); if (p && typeof p === "object") stored = { timestamps: filt(p.timestamps), heavyTimestamps: filt(p.heavyTimestamps) }; }
       ${storagePurgeStmt}
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] read legacy rate state failed:", err?.message || err); }
     const mergeUnion = (a, b) => [...new Set([...(a || []), ...(b || [])])].sort((x, y) => x - y);
     const baseTs = mergeUnion(stored?.timestamps, seedTs);
     const baseHts = mergeUnion(stored?.heavyTimestamps, seedHts);
@@ -278,11 +290,11 @@ function isCaptchaDomVisible() {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
     }
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] captcha DOM check failed:", err?.message || err); }
   return false;
 }
 function isVerifyCenterActive() { return window.__vc_is_render__ === true || isCaptchaDomVisible(); }
-function getDoudianInitialToken() { try { return String(window.__INITIAL_USER_INFO__?.data?.token || window.__INITIAL_USER_INFO__?.token || "").trim(); } catch { return ""; } }
+function getDoudianInitialToken() { try { return String(window.__INITIAL_USER_INFO__?.data?.token || window.__INITIAL_USER_INFO__?.token || "").trim(); } catch (err) { console.warn("[riskGuard] read initial token failed:", err?.message || err); return ""; } }
 function hasTokenInInit(initObj) {
   try {
     if (!initObj || typeof initObj !== "object") return false;
@@ -292,7 +304,7 @@ function hasTokenInInit(initObj) {
       else if (typeof h === "object") { for (const [k, v] of Object.entries(h)) if (/^(?:x-)?__token$/i.test(k) && String(v || "").trim()) return true; }
     }
     if (typeof initObj.body === "string" && /(?:^|[?&])__token=|["']__token["']\\s*:/.test(initObj.body)) return true;
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] inspect init token failed:", err?.message || err); }
   return false;
 }
 function withDoudianToken(rawUrl, token) {
@@ -320,10 +332,10 @@ function replaceTokenInInit(initObj, token) {
     if (typeof initObj.body === "string") {
       if (/(?:^|&)__token=/.test(initObj.body)) next.body = initObj.body.replace(/((?:^|&)__token=)[^&]*/, "$1" + encodeURIComponent(token));
       else if (/["']__token["']\\s*:/.test(initObj.body)) {
-        try { const p = JSON.parse(initObj.body); if (p && typeof p === "object" && "__token" in p) { p.__token = token; next.body = JSON.stringify(p); } } catch {}
+        try { const p = JSON.parse(initObj.body); if (p && typeof p === "object" && "__token" in p) { p.__token = token; next.body = JSON.stringify(p); } } catch (err) { console.warn("[riskGuard] replace JSON body token failed:", err?.message || err); }
       }
     }
-  } catch {}
+  } catch (err) { console.warn("[riskGuard] replace init token failed:", err?.message || err); }
   return next;
 }
 async function runWithVerifySentinel(timeoutMs, work) {
@@ -335,7 +347,7 @@ async function runWithVerifySentinel(timeoutMs, work) {
     timer = window.setInterval(() => {
       if (settled) { stop(); return; }
       if (isVerifyCenterActive()) { settled = true; stop(); resolve({ _sentinel: "captcha" }); }
-      else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch {} resolve({ _sentinel: "timeout" }); }
+      else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch (err) { console.warn("[riskGuard] abort timed out fetch failed:", err?.message || err); } resolve({ _sentinel: "timeout" }); }
     }, Math.min(100, Math.max(15, Math.floor(timeoutMs / 2) || 15)));
   });
   const runner = (async () => {
@@ -361,13 +373,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     let bizCode = "";
     try {
       if (r.body && typeof r.body === "object" && !Array.isArray(r.body)) {
-        const codes = [r.body.code, r.body.st, r.body.err_no, r.body.errno, r.body.status_code, r.body.sub_code]
-          .filter((v) => v !== undefined && v !== null)
-          .map((v) => String(v).trim())
-          .filter(Boolean);
+        const codes = extractDoudianBizCodes(r.body);
         bizCode = codes.find((c) => c !== "0") ?? codes[0] ?? "";
       }
-    } catch {}
+    } catch (err) { console.warn("[riskGuard] extract bizCode failed:", err?.message || err); }
     _pushNetFlightRecord({
       ts: Date.now(), method: reqMethod, path: safeReqPath, status: Number(r.status || 0),
       durationMs: Math.max(0, Date.now() - reqStartedAt), ...(bizCode ? { bizCode } : {}),
@@ -405,7 +414,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     try { body = JSON.parse(rawText); } catch {
       settle();
       const head = rawText.slice(0, 1500);
-      if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+      if (_NET_CAPTCHA_HTML_RE.test(head)) {
         return fail({ status: resp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" });
       }
       const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
@@ -414,9 +423,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
     if (br.kind === "captcha") { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType }); }
     if (br.kind === "auth_expired") { settle(); return fail({ status: resp.status, body, authRedirected: true, reason: br.reason }); }
-    const csrfCodes = body && typeof body === "object"
-      ? [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code].filter((v) => v !== undefined && v !== null).map((v) => String(v).trim()).filter(Boolean)
-      : [];
+    const csrfCodes = extractDoudianBizCodes(body);
     if (!_csrfRetried && csrfCodes.some((cs) => cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
@@ -445,7 +452,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
               let j = null;
               try { j = JSON.parse(csrfText); } catch {
                 const head = csrfText.slice(0, 1500);
-                if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+                if (_NET_CAPTCHA_HTML_RE.test(head)) {
                   return { token: "", status: csrfResp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" };
                 }
                 const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
@@ -460,7 +467,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") window.__INITIAL_USER_INFO__ = { data: { token: tok } };
                 else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") window.__INITIAL_USER_INFO__.data = { token: tok };
                 else window.__INITIAL_USER_INFO__.data.token = tok;
-              } catch {}
+              } catch (err) { console.warn("[riskGuard] cache refreshed token failed:", err?.message || err); }
               return { token: tok, status: csrfResp.status };
             } catch (err) { return { token: "", error: err }; } finally { _csrfHolder[_csrfKey] = null; }
           })();
@@ -477,7 +484,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
           settle();
           return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), remainingMs, true, _allowLoginPage) };
         }
-      } catch {}
+      } catch (err) { console.warn("[riskGuard] csrf refresh failed:", err?.message || err); }
     }
     settle();
     return { ok: true, status: resp.status, body, captchaDetected: false, authRedirected: false };

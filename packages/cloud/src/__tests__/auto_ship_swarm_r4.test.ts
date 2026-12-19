@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen,
+  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId, asTicketId,
   type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
+  InMemoryDb,
   WxCloudDbAdapter,
   applyTaxBrakeToPlanEntry,
   checkWeaverAddressDeletePreflight,
@@ -17,6 +18,7 @@ import {
   mapCarrierToWeChatExpressCompany,
   normalizeKuaidi100WebhookPayload,
   parsePickupWindow,
+  transitionDoc,
   reconcileDouyinShippingBills,
   resolveCloudAlertWebhookUrl,
   resolveInTransitReturn,
@@ -30,8 +32,7 @@ import {
   weaverStockId,
 } from "../index.ts";
 import {
-  T0, createHarness, makeMockWxDb, mkAddr, mkOffer, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog,
-} from "./_helpers.ts";
+  T0, createHarness, makeMockWxDb, mkAddr, mkOffer, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
   skuCode,
@@ -183,13 +184,15 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   const pkgL5After = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgL5._id))!;
   assert.equal(pkgL5After.status, "shipped");
   assert.equal(pkgL5After.aftersaleState, "in_transit_intercept");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_mp_intercept_${pkgL5._id}`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_mp_intercept_${pkgL5._id}`)))?.alertSeverity, "critical");
 
   // M3-05: 60 older unresolved auto shipments must NOT starve a newer healthy shipment
   for (let i = 0; i < 60; i++) {
     const pid = `pkg_stuck_${i}`;
-    await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
-    await h.db.put(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
+    await h.db.seedBatch(async () => {
+      await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
+      await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
+    });
   }
   const buyerM305 = mkWeaver("usr_buyer_1", { roles: ["buyer"], buyerOpenid: "oid_buyer_m305" });
   const healthyOrd = mkOrder("ord_healthy_m305", { channel: "mp_wechat", buyerUserId: buyerM305._id, externalOrderId: "420000999" });
@@ -220,14 +223,15 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   );
 
   // M5-04: WxCloudDbAdapter transaction enforces Package×Shipment invariant
-  const mockWx = makeMockWxDb(h.db);
+  const backingDb = new InMemoryDb({ enforceWorldInvariants: false });
+  const mockWx = makeMockWxDb(backingDb);
   const wxAdapter = new WxCloudDbAdapter(mockWx);
-  await wxAdapter.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
-  await wxAdapter.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
+  await seedDoc(wxAdapter, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
+  await backingDb.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
   await assert.rejects(
     () => wxAdapter.transaction(async (tx) => {
-      const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_wx_inv"))!;
-      await tx.put(COLLECTIONS.ORDER_PACKAGES, { ...p, status: "shipped", version: p.version + 1 });
+      const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_wx_inv")))!;
+      await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, p, "shipped");
     }),
     /Law5/,
   );
@@ -261,6 +265,7 @@ test("R4-M4-04 & M5-07 & M7-07 & M8-01..05 & M8-09: cancel-only demotion, refund
   });
   await putMany(h.db, [
     [COLLECTIONS.ORDER_PACKAGES, pkgSigned],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgSigned._id, { fulfillMode: "kuaidi100_pickup", status: "signed", carrierCode: "zhongtong", trackingNo: "ZT_R4_SIGNED", pickedUpAt: T0 - DAY_MS })],
     [COLLECTIONS.REFUNDS, { _id: "ref_r4_signed", orderId: "ord_signed_1", packageId: pkgSigned._id, buyerId: "usr_b1", reasonCode: "buyer_return_7d", amountFen: asFen(5800), status: "pending_review", createdAt: T0, updatedAt: T0, version: 1 }],
   ]);
   await resolvePendingRefundByAdmin(h.db, { refundId: "ref_r4_signed", approve: false, adminUserId: "adm_1", nowUtcMs: T0 + 1000 });

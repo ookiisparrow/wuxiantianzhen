@@ -43,7 +43,7 @@ test("Wave 1 property (fc.scheduler): concurrent accruals and yarn debits always
           const idx = ++seq;
           const weaverId = weaverIds[step.weaverIdx - 1]!;
           if (step.op === "accrue") {
-            s.schedule(Promise.resolve().then(async () => {
+            void s.schedule(Promise.resolve().then(async () => {
               await accrueSettledPackage(db, {
                 packageId: `pkg_fc_${idx}`,
                 weaverId,
@@ -54,7 +54,7 @@ test("Wave 1 property (fc.scheduler): concurrent accruals and yarn debits always
               });
             }));
           } else {
-            s.schedule(Promise.resolve().then(async () => {
+            void s.schedule(Promise.resolve().then(async () => {
               try {
                 await debitYarnPoolAtomic(db, {
                   claimId: `claim_fc_${idx}`,

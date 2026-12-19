@@ -1,4 +1,5 @@
-import { fenToYuanText, type WeaverPackageRaw } from "./cloud";
+import { fenToYuanText, readErrorCode, type WeaverPackageRaw } from "./cloud";
+import { DAY_MS, toCstDate } from "./sharedPrimitives";
 
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
@@ -36,7 +37,7 @@ export const PICKUP_OPEN_MINUTE_OF_DAY_CST = 8 * 60 + 30;
 export const STANDARD_PICKUP_CUTOFF_MINUTE_OF_DAY_CST = 15 * 60 + 25;
 
 export function computeLocalDouyinPickupEtaText(nowMs = Date.now()): string {
-  const cst = new Date(nowMs + 8 * 3600_000);
+  const cst = toCstDate(nowMs);
   const m = cst.getUTCHours() * 60 + cst.getUTCMinutes();
   return m < PICKUP_OPEN_MINUTE_OF_DAY_CST
     ? "预计今天上午 9 点后上门取件"
@@ -56,7 +57,7 @@ export const formatShortYuan = (fen: number): string => { const n = Number.isFin
 
 export function formatPauseUntilLabel(pauseUntil?: number, nowMs = Date.now()): string {
   if (!pauseUntil || !Number.isFinite(pauseUntil) || pauseUntil <= nowMs) return "手动恢复前暂停";
-  const t = new Date(pauseUntil + 8 * 3600_000), tm = new Date(nowMs + 32 * 3600_000);
+  const t = toCstDate(pauseUntil), tm = toCstDate(nowMs + DAY_MS);
   return t.getUTCFullYear() === tm.getUTCFullYear() && t.getUTCMonth() === tm.getUTCMonth() && t.getUTCDate() === tm.getUTCDate()
     ? "明早 8 点自动恢复"
     : `${t.getUTCMonth() + 1} 月 ${t.getUTCDate()} 日自动恢复`;
@@ -69,7 +70,7 @@ export function safeDecodeQueryParam(raw: unknown): string {
 }
 
 export function shouldShowLoadError(err: unknown): boolean {
-  const code = String((err as any)?.code || "");
+  const code = readErrorCode(err);
   return code !== "UNAUTHORIZED" && code !== "FORBIDDEN" && code !== "PHONE_REQUIRED";
 }
 
@@ -132,5 +133,7 @@ export function syncWeaverTabBadges(offerCount: number, redeemableSkeins: number
       if (count > 0) wx.setTabBarBadge({ index, text: String(count > 99 ? "99+" : count) });
       else wx.removeTabBarBadge({ index });
     }
-  } catch {}
+  } catch (err) {
+    console.warn("[format] syncWeaverTabBadges failed:", err);
+  }
 }

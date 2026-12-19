@@ -1,14 +1,14 @@
 ---
 name: verify-dispatch-reship-formal
-description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / admin.ts）时，必须读取并运行本技能。"
+description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / adminDispatch.ts）时，必须读取并运行本技能。"
 ---
 
 # 抖店发件 WAL × 售后退单撤件 × 换快递 — 形式化验证技能
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`9fa8199`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`7abe1a469328e380f5191019c6ad357a967186c6a11f97124cfb30012788e3f3`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
+- **SYNC_COMMIT**：`ef4e1fa`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`2ee3623baa1a3a5b83b612050cf2e1f20b2e675b30bbe5a328a18c510116716d`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
 
@@ -16,14 +16,18 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 ## 1. 触发范围与一键命令
 
-覆盖文件、传递子模块及 `AUTO_RESHIP_MAX_COUNT` 一致性由 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs)（`COVERED_FILES`）作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）。凡触发漂移检查或改动发件/WAL/撤件/换发/物流回导/退单冻结逻辑时，运行完整模型检验：
+双层漂移校验（Dual-Tier）与 `AUTO_RESHIP_MAX_COUNT` 一致性由 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）：
+- **Tier-1（10 个根文件 + 5 个突变体 `.cfg` = 15 文件非传递 SHA-256 + 相对 sidecar 白名单 fail-closed 守卫）**：精确覆盖纯内核、状态分类器、云端状态机与 TLA+ 模型/配置（`shippingSchedule.ts`、`bookingOutcome.ts`、`dispatchReship.kernel.ts`、`reshipAndReset.ts`、`logisticsSync.ts`、`dispatchQueue.ts`、`douyinCsv.ts`、`douyinAftersaleOps.ts`、`DispatchReship.tla`、`DispatchReship.cfg` 及 `mutants/*.cfg`）；任何新增未列出的本地相对 import（含 `.js -> .ts` 与动态 `import()`）立即触发漂移阻断。
+- **Tier-2（11 个命令式壳文件 / 37 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：覆盖 `dispatchWalReconciler.ts`、`egoCdpDriver.ts`、`dispatchWriter.ts`、`stateStore.ts`、`fulfillment.ts`、`cdpAutoReshipOps.ts`、`cdpDispatchWaveOps.ts`、`cruiseAndStockOps.ts`、`cdpCatalogAndPullOps.ts`、`cloudHttpClient.ts`、`adminConsoleService.ts`，在不因无关注释或非核心改动产生误报的同时，守住 WAL Fail-Closed（含 `!forceReconcile && !hasSubmittingDispatchCheckpoint` 与换发/撤件/拉单前对账正极性及禁 `saveDispatchCheckpoints(..., [])` 清空）、`!isAmbiguous`、`G_ReshipLiveRefundCheck`（锚定 `matchedActiveRefundCount: matchedRows.length` 与 `unrecognizedAftersaleStatusCount`）、撤件前对账、`[CODE]` 前缀、`BrowserLockToken` 与孤儿待撤合成。
+
+凡触发漂移检查或改动发件/WAL/撤件/换发/物流回导/退单冻结逻辑时，运行完整模型检验：
 
 ```bash
 npm run formal:dispatch-reship
 ```
 
 常用调试参数：
-- `node scripts/formal/check-dispatch-reship.mjs --drift-only`：仅跑源码漂移、传递子模块、模型常量与 `SKILL.md` 对齐检查（无需 Java）。
+- `node scripts/formal/check-dispatch-reship.mjs --drift-only`：仅跑 Tier-1 哈希与 sidecar 守卫、Tier-2 壳不变式、模型常量与 `SKILL.md` 对齐检查（无需 Java）。
 - `node scripts/formal/check-dispatch-reship.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移（默认 fail-closed，任何漂移必退出 1）。
 - `node scripts/formal/check-dispatch-reship.mjs --bootstrap-only`：仅下载并校验锁定工具链（Adoptium Temurin `jdk-21.0.5+11` + `tlaplus` `v1.7.4` `tla2tools.jar`，SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`，缓存于 `.tools/formal/`）。
 - `node scripts/formal/check-dispatch-reship.mjs --main-only --trace` / `--mutant <name> --trace`：打印原始反例轨迹。

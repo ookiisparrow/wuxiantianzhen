@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { patchDoc } from "./_helpers.ts";
 import {
   COLLECTIONS,
   DAY_MS,
   HOUR_MS,
   MINUTE_MS,
   asNonNegativeFen,
+  asPackageId, asOrderId, asUserId,
+  asTicketId,
   formatCstCompactYmd,
   type NotificationDoc,
   type OrderPackageDoc,
@@ -24,17 +27,18 @@ import {
   type CloudRequestContext,
   type DbAdapter,
 } from "../index.ts";
+import { mkShipment, putMany } from "./_helpers.ts";
 
 const TEST_SECRET = "rootcause-a3-test-secret-0123456789";
 
 function withThrowingFindWhere(db: InMemoryDb, shouldThrow: (col: string) => string | null): InMemoryDb {
   const wrapped = Object.create(db) as InMemoryDb;
   const origFindWhere = db.findWhere.bind(db);
-  wrapped.findWhere = (async (col, filter, refine, opts) => {
+  wrapped.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
     const errMsg = shouldThrow(col);
     if (errMsg) throw new Error(errMsg);
     return origFindWhere(col, filter, refine, opts);
-  }) as DbAdapter["findWhere"];
+  }) as unknown as InMemoryDb["findWhere"];
   return wrapped;
 }
 
@@ -128,7 +132,7 @@ test("L3-03: ongoing workstation outage and open critical ticket re-alert every 
     updatedAt: t0,
   });
   await db.insert<TicketDoc & { alertSeverity?: string }>(COLLECTIONS.TICKETS, {
-    _id: "tkt_a3_realert_1",
+    _id: asTicketId("tkt_a3_realert_1"),
     userId: "usr_admin",
     role: "weaver",
     type: "order_issue",
@@ -177,10 +181,10 @@ test("L3-03: ongoing workstation outage and open critical ticket re-alert every 
       autopilotEnabled: true,
       running: true,
     });
-    await db.atomicUpdate<TicketDoc>(
+    await patchDoc(
+      db,
       COLLECTIONS.TICKETS,
       "tkt_a3_realert_1",
-      () => true,
       (cur) => ({ ...cur, status: "resolved", version: cur.version + 1, updatedAt: clearAt }),
     );
 
@@ -209,7 +213,7 @@ test("L3-04: failing cloud webhook records DLQ and surfaces out.errors, and WXTZ
     updatedAt: t0,
   });
   await db.insert<TicketDoc & { alertSeverity?: string }>(COLLECTIONS.TICKETS, {
-    _id: "tkt_a3_l3_04",
+    _id: asTicketId("tkt_a3_l3_04"),
     userId: "usr_admin",
     role: "weaver",
     type: "order_issue",
@@ -270,18 +274,18 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
   await saveCloudAlertWebhookConfig(db, { url: "https://open.feishu.cn/open-apis/bot/v2/hook/a3-l3-06", enabled: true }, now);
 
   const pkg: OrderPackageDoc = {
-    _id: "pkg_settle_fail_a3",
+    _id: asPackageId("pkg_settle_fail_a3"),
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
-    orderIds: ["ord_s1"],
+    orderIds: [asOrderId("ord_s1")],
     externalOrderIds: ["ext_s1"],
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
     itemsSnapshot: [{ skuCode: "S1", skuName: "Test", qty: 1, standardMin: 60, yarnBomSnapshot: [], saleType: "made_to_order", craftFeeFen: asNonNegativeFen(1000), yarnPoolAccrualFen: asNonNegativeFen(200), materialCostFen: asNonNegativeFen(200), weaverShipShareFen: asNonNegativeFen(0) }],
     totalMin: 60,
     status: "signed",
-    assignedWeaverId: "usr_w1",
+    assignedWeaverId: asUserId("usr_w1"),
     isReadyStockReuse: false,
     attemptCount: 1,
     reviewMode: "required",
@@ -292,7 +296,10 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     version: 1,
     updatedAt: now - 8 * DAY_MS,
   };
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, pkg],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkg._id, { fulfillMode: "douyin_online", status: "signed", trackingNo: "ZT_SETTLE_FAIL_A3", pickedUpAt: now - 9 * DAY_MS, updatedAt: now - 8 * DAY_MS })],
+  ]);
 
   const failingTxDb = Object.create(db) as InMemoryDb;
   failingTxDb.transaction = async () => {
@@ -314,7 +321,7 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     assert.equal(data.failedCount, 1);
     assert.ok(webhookBodies.length >= 1, "settle.failedCount > 0 must send webhook alert");
     const ymd = formatCstCompactYmd(now);
-    const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_daily_settle_fail_${ymd}`);
+    const tkt = await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_daily_settle_fail_${ymd}`));
     assert.ok(tkt, "settle.failedCount > 0 must create critical alert ticket");
     const health = await runSystemHealthCheck(db, { nowUtcMs: now, currentMonthSalesFen: 0, envStage: "prod" });
     assert.equal(health.checks.ledgerReconcile.status, "red", "ledgerReconcile must be red when settle.failedCount > 0");

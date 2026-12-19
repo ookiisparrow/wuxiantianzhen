@@ -76,7 +76,32 @@ async function waitForCleanMinuteStart(): Promise<void> {
   }
 }
 
-function ide(tool: string, args: string[] = []): Record<string, any> {
+interface WechatIdeResult {
+  success?: boolean;
+  status?: string;
+  data?: unknown;
+  result?: { result?: unknown };
+  imageWidth?: number;
+  imageHeight?: number;
+  currentPage?: { path?: string };
+  pagePath?: string;
+  path?: string;
+  route?: string;
+  output?: string;
+  logs?: string;
+}
+
+interface WechatIdeResponse {
+  ok?: boolean;
+  status?: string;
+  result?: WechatIdeResult;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function ide(tool: string, args: string[] = []): WechatIdeResult {
   const out = execFileSync("wechatide", ["-c", "antigravity", tool, ...args], {
     cwd: REPO_ROOT,
     encoding: "utf8",
@@ -85,7 +110,7 @@ function ide(tool: string, args: string[] = []): Record<string, any> {
   const s = out.indexOf("{");
   const e = out.lastIndexOf("}");
   if (s < 0 || e < s) throw new Error(`Unexpected wechatide ${tool} output: ${out.slice(0, 400)}`);
-  const parsed = JSON.parse(out.slice(s, e + 1)) as Record<string, any>;
+  const parsed = JSON.parse(out.slice(s, e + 1)) as WechatIdeResponse;
   if (parsed?.status === "pending" || parsed?.result?.status === "pending") {
     throw new Error(`WeChat DevTools requires approval on ${tool}: ${JSON.stringify(parsed)}`);
   }
@@ -150,19 +175,19 @@ function wireWeaver(openid: string, apiBase: string) {
   return evalFn(fn);
 }
 
-async function waitForData<T = any>(
+async function waitForData<T = unknown>(
   dataPath: string,
-  predicate: (v: T) => boolean,
+  predicate: (v: unknown) => boolean,
   opts: { timeoutMs?: number; pollMs?: number; label?: string } = {},
 ): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const pollMs = opts.pollMs ?? 300;
   const deadline = Date.now() + timeoutMs;
-  let last: any;
+  let last: unknown;
   while (Date.now() < deadline) {
     try {
       last = getData(dataPath);
-      if (predicate(last)) return last;
+      if (predicate(last)) return last as T;
     } catch {}
     await sleep(pollMs);
   }
@@ -330,12 +355,12 @@ async function main(): Promise<void> {
     mockWx("showModal", { errMsg: "showModal:ok", confirm: true, cancel: false });
 
     nav("navigateTo", `/pages/offer-detail/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("pkg", (v: any) => Boolean(v && v._id === pkgId), { label: "offer-detail pkg" });
+    await waitForData("pkg", (v) => isRecord(v) && v._id === pkgId, { label: "offer-detail pkg" });
     tap('button.v10-cta[data-decision="accept"]');
     await waitForRoute("pages/work/index", 10_000);
 
     nav("navigateTo", `/pages/pattern/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("currStep", (v: any) => Boolean(v), { label: "pattern loaded" });
+    await waitForData("currStep", (v) => Boolean(v), { label: "pattern loaded" });
     for (let i = 0; i < 20; i++) {
       if (getData("isLastStep") === true) break;
       tap('button.next-round-btn[data-delta="1"]');
@@ -343,19 +368,19 @@ async function main(): Promise<void> {
     }
     tap("button.done-btn");
     await waitForRoute("pages/submit/index", 10_000);
-    await waitForData("step", (v: any) => v === "front", { label: "submit front" });
+    await waitForData("step", (v) => v === "front", { label: "submit front" });
     tap('.upload-area[data-slot="frontOnScaleCard"]');
-    await waitForData("step", (v: any) => v === "side", { timeoutMs: 10_000, label: "submit side" });
+    await waitForData("step", (v) => v === "side", { timeoutMs: 10_000, label: "submit side" });
     tap('.upload-area[data-slot="sidePlumpness"]');
-    await waitForData("sidePlumpness", (v: any) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "side photo uploaded" });
+    await waitForData("sidePlumpness", (v) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "side photo uploaded" });
     tap("button.v10-cta");
-    await waitForData("step", (v: any) => v === "seal", { timeoutMs: 10_000, label: "exempt weaver straight to seal" });
+    await waitForData("step", (v) => v === "seal", { timeoutMs: 10_000, label: "exempt weaver straight to seal" });
     tap('.action-card[data-kind="bag"]');
-    await waitForData("bagStickerCode", (v: any) => v === bagCode, { label: "scanned bagCode" });
+    await waitForData("bagStickerCode", (v) => v === bagCode, { label: "scanned bagCode" });
     tap('.action-card[data-slot="sealedPhotoFileId"]');
-    await waitForData("sealedPhotoFileId", (v: any) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "sealed photo uploaded" });
+    await waitForData("sealedPhotoFileId", (v) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "sealed photo uploaded" });
     tap("button.v10-cta");
-    await waitForData("step", (v: any) => v === "douyin_wait", { timeoutMs: 10_000, label: "douyin_wait" });
+    await waitForData("step", (v) => v === "douyin_wait", { timeoutMs: 10_000, label: "douyin_wait" });
     shotMp("03-mp-weaver-sealed-waiting-auto-ship.jpg");
 
     nav("navigateTo", "/pages/bank-card/index", ["--wait", "1"]);
@@ -366,7 +391,7 @@ async function main(): Promise<void> {
     await sleep(200);
     tap("button.v10-cta");
     await waitForCondition(async () => {
-      const u = (readDbSnapshot(stack.cloudDbFile).collections.users ?? []).find((x: any) => x._id === w1.userId) as { bankCardLast4?: string } | undefined;
+      const u = (readDbSnapshot(stack.cloudDbFile).collections.users ?? []).find((x) => x._id === w1.userId) as { bankCardLast4?: string } | undefined;
       return u?.bankCardLast4 === "7766" ? u : null;
     }, { timeoutMs: 8000, pollMs: 250, label: "w1 bankCardLast4 saved" });
 
@@ -384,9 +409,9 @@ async function main(): Promise<void> {
     mockWx("scanCode", { errMsg: "scanCode:ok", result: bookedTrackingNo, scanType: "BARCODE" });
     wireWeaver(w1.openid, stack.cloudOrigin);
     nav("reLaunch", `/pages/submit/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("boundTrackingNo", (v: any) => v === bookedTrackingNo, { timeoutMs: 10_000, label: "boundTrackingNo on mp-weaver" });
+    await waitForData("boundTrackingNo", (v) => v === bookedTrackingNo, { timeoutMs: 10_000, label: "boundTrackingNo on mp-weaver" });
     tap('button.v10-cta[data-kind="douyin"]');
-    await waitForData("labelVerified", (v: any) => v === true, { timeoutMs: 8000, label: "labelVerified on mp-weaver" });
+    await waitForData("labelVerified", (v) => v === true, { timeoutMs: 8000, label: "labelVerified on mp-weaver" });
     shotMp("05-mp-weaver-auto-waybill-verified.jpg");
 
     await stack.chaosSeed({

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, classifyGatewayError,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asPhotoReviewId, asRefundId, classifyGatewayError,
   type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import {
@@ -35,7 +35,7 @@ test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx
   const { buyerId: cbBuyerId } = await seedBuyerWithAddr(hCb, "oid_b_cb_ref", "13900040199");
   const ordCb = mkOrder("ord_cb_ref", { buyerUserId: cbBuyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkgCb = mkPkg("pkg_cb_ref", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: cbBuyerId, orderIds: [ordCb._id], status: "making", assignedWeaverId: "usr_w_cb" });
-  const refCb: RefundDoc = { _id: "ref_cb_open", orderId: ordCb._id, packageId: pkgCb._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "熔断重试测试", version: 1, createdAt: T0 };
+  const refCb: RefundDoc = { _id: asRefundId("ref_cb_open"), orderId: ordCb._id, packageId: pkgCb._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "熔断重试测试", version: 1, createdAt: T0 };
   await putMany(hCb.db, [[COLLECTIONS.ORDERS, ordCb], [COLLECTIONS.ORDER_PACKAGES, pkgCb], [COLLECTIONS.REFUNDS, refCb]]);
   await assert.rejects(
     () => resolvePendingRefundByAdmin(hCb.db, {
@@ -95,8 +95,8 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   // M5-02 3-way deadlock exit: MP package already shipped + in_transit_intercept + open pending_review refund can settle via resolveInTransitReturn
   const ord2 = mkOrder("ord_w4_m502_2", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg2 = mkPkg("pkg_w4_m502_2", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord2._id], status: "shipped", shippedAt: T0, aftersaleState: "in_transit_intercept" });
-  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: T0 };
-  const ref2: RefundDoc = { _id: "ref_w4_m502_2", orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
+  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
+  const ref2: RefundDoc = { _id: asRefundId("ref_w4_m502_2"), orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.SHIPMENTS, ship2], [COLLECTIONS.REFUNDS, ref2]]);
 
   const resolved = await resolveInTransitReturn(h.db, { packageId: pkg2._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: h.ports.payment, nowUtcMs: T0 + 400 });
@@ -112,7 +112,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   await seedCatalog(h.db, { now: T0 });
   const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_w4_m304", "13900040401");
   const weaver = mkWeaver("usr_w_w4_m304", { pool: "mp", weaverNo: "ZJ26404", shippingMode: "self_dropoff", defaultSendAddrId: "addr_w_m304" });
-  await h.db.put(COLLECTIONS.ADDRESSES, { _id: "addr_w_m304", ownerUserId: weaver._id, type: "weaver_send", contactName: "张织女", contactPhone: "13800040404", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路1号", isDefault: true, createdAt: T0, updatedAt: T0 });
+  await h.db.put(COLLECTIONS.ADDRESSES, { _id: asAddressId("addr_w_m304"), ownerUserId: weaver._id, type: "weaver_send", contactName: "张织女", contactPhone: "13800040404", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路1号", isDefault: true, createdAt: T0, updatedAt: T0 });
 
   // M3-03: weaver_self_ship calls subscribeTracking on seal
   const ordSelf = mkOrder("ord_w4_self", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
@@ -139,7 +139,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   const cst1500 = Date.parse("2026-12-15T15:00:00+08:00");
   const ordOverdue = mkOrder("ord_ov", { buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: 5800 as any });
   const pkgOverdue = mkPkg("pkg_w4_overdue_mp", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ordOverdue._id], status: "ready_to_ship" });
-  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: "addr_w_m304", receiverAddrId: addrId, kuaidi100TaskId: "kd_ov_1", trackingNo: "YD9090", pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
+  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: asAddressId("addr_w_m304"), receiverAddrId: asAddressId(addrId), kuaidi100TaskId: "kd_ov_1", trackingNo: "YD9090", pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ordOverdue], [COLLECTIONS.ORDER_PACKAGES, pkgOverdue], [COLLECTIONS.SHIPMENTS, shipOverdue]]);
   const ovRes = await sweepOverdueMpPickups(h.db, h.ports.logistics, cst1500);
   assert.equal(ovRes.reshippedCount, 1);
@@ -177,7 +177,7 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   const reviewer = await upsertReviewerAccount(h.db, { username: "rev_w4", displayName: "审图员", password: "Password123!", nowUtcMs: T0 });
   const weaver = mkWeaver("usr_w_w4_qc", { pool: "live", weaverNo: "ZJ26405", creditScore: 110, completedOrderCount: 19, qcTier: "required" });
   const pkg = mkPkg("pkg_w4_qc", { assignedWeaverId: weaver._id, status: "making", queueSeq: 1 });
-  const revDup: PhotoReviewDoc = { _id: "rev_w4_dup", scene: "shipment_qc", targetId: "pkg_other", weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
+  const revDup: PhotoReviewDoc = { _id: asPhotoReviewId("rev_w4_dup"), scene: "shipment_qc", targetId: "pkg_other", weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
   await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.PHOTO_REVIEWS, revDup]]);
 
   // Submit work -> pending review
@@ -188,7 +188,7 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   // >2h SLA sweep: alerts operator WITHOUT flipping status to needs_admin!
   const slaRes = await sweepPhotoReviewSla(h.db, T0 + 3 * HOUR_MS);
   assert.equal(slaRes.escalatedToAdmin, 1);
-  const revAfterSla = await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, sub.reviewId!);
+  const revAfterSla = await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(sub.reviewId!));
   assert.equal(revAfterSla?.status, "pending", "D4: normal >2h SLA must stay pending so reviewers stay unblocked");
   const pendingList = await listPendingReviewsForReviewer(h.db, { reviewerId: reviewer._id, nowUtcMs: T0 + 3 * HOUR_MS });
   assert.equal(pendingList.pendingReviews.length, 1, "reviewer must see normal overdue pending review and NEVER needs_admin duplicate review");

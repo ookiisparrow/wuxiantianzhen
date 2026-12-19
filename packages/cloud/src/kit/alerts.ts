@@ -1,28 +1,30 @@
-import { COLLECTIONS, HOUR_MS, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asNotificationId, asTicketId, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
 import type { NotificationPort } from "../ports/index.ts";
-import type { DbAdapter } from "./db.ts";
+import type { DbReadWrite } from "./db.ts";
+import { reopenAlertTicketDoc } from "./transition.ts";
 
 const insertAdminNotice = (
-  db: DbAdapter, _id: string, channel: NotificationDoc["channel"], scene: string,
+  db: DbReadWrite, _id: string, channel: NotificationDoc["channel"], scene: string,
   status: NotificationDoc["status"], payload: Record<string, unknown>, now: number,
-) => db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id, userId: "usr_admin", channel, scene, status, payload, createdAt: now, updatedAt: now });
-export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; scene: string; payload: Record<string, unknown>; nowUtcMs: number }): Promise<string> {
+) => db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId(_id), userId: "usr_admin", channel, scene, status, payload, createdAt: now, updatedAt: now });
+export async function emitAdminSystemAlert(db: DbReadWrite, p: { alertId: string; scene: string; payload: Record<string, unknown>; nowUtcMs: number }): Promise<string> {
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
 export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; lastAlertedAt?: number; pushClaimedAt?: number };
 
 export async function ensureIdempotentAlertTicket(
-  db: DbAdapter,
+  db: DbReadWrite,
   p: {
     _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string;
     nowUtcMs: number; alertSeverity?: "warn" | "critical"; reopenOnlyAfterMs?: number;
   },
 ): Promise<boolean> {
-  const existing = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, p._id);
+  const ticketId = asTicketId(p._id);
+  const existing = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, ticketId);
   if (!existing) {
     return (await db.insert<AlertTicketDoc>(COLLECTIONS.TICKETS, {
-      _id: p._id, userId: p.userId, role: p.role, type: p.type, relatedId: p.relatedId,
+      _id: ticketId, userId: p.userId, role: p.role, type: p.type, relatedId: p.relatedId,
       content: p.content, photoFileIds: [], status: "open",
       ...(p.alertSeverity ? { alertSeverity: p.alertSeverity } : {}),
       version: 1, createdAt: p.nowUtcMs, updatedAt: p.nowUtcMs,
@@ -32,8 +34,8 @@ export async function ensureIdempotentAlertTicket(
     const needsSeverityUpgrade = p.alertSeverity === "critical" && existing.alertSeverity !== "critical";
     const processingCriticalStale = existing.status === "processing" && p.alertSeverity === "critical" && p.nowUtcMs - existing.updatedAt >= 4 * HOUR_MS;
     if (needsSeverityUpgrade || processingCriticalStale) {
-      const res = await db.atomicUpdate<AlertTicketDoc>(
-        COLLECTIONS.TICKETS, p._id,
+      const res = await reopenAlertTicketDoc<AlertTicketDoc>(
+        db, ticketId,
         (cur) => (cur.status === "open" || cur.status === "processing") && (cur.alertSeverity !== "critical" || (cur.status === "processing" && p.nowUtcMs - cur.updatedAt >= 4 * HOUR_MS)),
         (cur) => {
           const next: AlertTicketDoc = { ...cur, status: "open", alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
@@ -49,8 +51,8 @@ export async function ensureIdempotentAlertTicket(
   }
   if (existing.status === "resolved") {
     if (p.reopenOnlyAfterMs !== undefined && p.reopenOnlyAfterMs <= existing.updatedAt) return false;
-    const res = await db.atomicUpdate<AlertTicketDoc>(
-      COLLECTIONS.TICKETS, p._id,
+    const res = await reopenAlertTicketDoc<AlertTicketDoc>(
+      db, ticketId,
       (cur) => cur.status === "resolved" && (p.reopenOnlyAfterMs === undefined || p.reopenOnlyAfterMs > cur.updatedAt),
       (cur) => {
         const next: AlertTicketDoc = {
@@ -71,25 +73,27 @@ export async function ensureIdempotentAlertTicket(
   return false;
 }
 export async function sendDedupAdminUrgentSms(
-  db: DbAdapter,
+  db: DbReadWrite,
   p: {
     dedupId: string; scene: string; payload: Record<string, unknown>; phone: string;
     templateCode: string; smsParams: Record<string, string>; notifyPort: Pick<NotificationPort, "sendUrgentSms">; nowUtcMs: number;
   },
 ): Promise<boolean> {
-  if (!(await insertAdminNotice(db, p.dedupId, "sms", p.scene, "queued", p.payload, p.nowUtcMs)).inserted) return false;
+  const dedupNotifId = asNotificationId(p.dedupId);
+  if (!(await insertAdminNotice(db, dedupNotifId, "sms", p.scene, "queued", p.payload, p.nowUtcMs)).inserted) return false;
   try {
     const res = await p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams });
     if (res.delivered !== false) {
-      await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, p.dedupId, () => true, (n) => ({
+      const upd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dedupNotifId, () => true, (n) => ({
         ...n, status: "sent", payload: { ...(n.payload ?? {}), messageId: res.messageId }, updatedAt: p.nowUtcMs,
       }));
+      if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sendDedupAdminUrgentSms.markSentMissed", dedupId: p.dedupId }));
       return true;
     }
-    await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId);
+    await db.remove(COLLECTIONS.NOTIFICATIONS, dedupNotifId);
   } catch (err: unknown) {
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "sendDedupAdminUrgentSms", dedupId: p.dedupId, scene: p.scene, message: err instanceof Error ? err.message : String(err) }));
-    await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId);
+    await db.remove(COLLECTIONS.NOTIFICATIONS, dedupNotifId);
   }
   return false;
 }

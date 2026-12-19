@@ -31,10 +31,10 @@ createWeaverPage({
 
   onRespond(e: WxEvent) {
     if (!this.data.pkg) return;
-    const decision = String(e?.currentTarget?.dataset?.decision || "accept");
+    const decision: "accept" | "reject" = e?.currentTarget?.dataset?.decision === "reject" ? "reject" : "accept";
     return runBusy(this, async () => {
       if (decision === "accept") await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ status?: string }>("weaver.respondOffer", { packageId: this.data.pkg!._id, decision });
+      const res = await callWeaverCloud("weaver.respondOffer", { packageId: this.data.pkg!._id, decision });
       if (this._unloaded) return;
       if (decision === "accept" && res?.status === "waiting_dispatch") {
         wx?.showToast?.({ title: "这单已被其他姐妹领走啦", icon: "none" });

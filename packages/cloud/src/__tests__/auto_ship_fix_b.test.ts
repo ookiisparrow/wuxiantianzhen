@@ -1,16 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError,
-  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
+  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asPackageId, asSkuCode, asTicketId,
+  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
+  InMemoryDb, atomicPatchStateDoc, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
   runDailyDueAndStockAlerts, shipmentId, sweepOffersAndStalledPackages, weaverReportCourierNoShow,
-  weaverStockId, type DbAdapter,
+  weaverStockId, type DbAdapter, type TxDbAdapter,
 } from "../index.ts";
 import {
-  T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkShipment, mkSnap, mkStock, mkWeaver, putMany, seedCatalog,
+  T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkShipment, mkSnap, mkStock, mkWeaver, putMany, seedCatalog, seedDoc
 } from "./_helpers.ts";
 
 test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packages, keeps waited/near-deadline packages in waiting_dispatch with tkt_dispatch_wait_* alerts, respects dispatchWindow start for overnight packages, and governance scans pre-make statuses", async () => {
@@ -22,34 +22,38 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
   await db.insert(COLLECTIONS.USERS, weaver);
 
   // (a) totalMin = 1200 > live 5-day max budget (200 * 5 = 1000) -> immediate manual_hold + tkt_dispatch_hold_*
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_over_budget", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_over_budget", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     totalMin: 1200, dispatchableAt: T0, updatedAt: T0, externalOrderIds: ["DY_OVER_1"],
   }));
   // (b) waited >= 2h -> stays waiting_dispatch (does NOT release stock) and creates tkt_dispatch_wait_* alert
-  await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(weaver._id, "TZ-SASA-01", {
-    availableQty: 0, reservedQty: 1,
-    reservations: [{ orderId: "ord_pkg_wait_2h", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_wait_2h" }],
-  }));
   await db.insert(COLLECTIONS.STYLES, {
-    ...(await db.get<any>(COLLECTIONS.STYLES, "TZ-SASA-01")),
-    _id: "TZ-ENROLL-HOLD", requiresEnrollment: true,
+    ...(await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-SASA-01")))!,
+    _id: asSkuCode("TZ-ENROLL-HOLD"), requiresEnrollment: true,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
-    channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
-    isReadyStockReuse: true, reservedStockDocId: weaverStockId(weaver._id, "TZ-SASA-01"),
-    dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
-  }));
+  await db.seedBatch(async () => {
+    const stkId = weaverStockId(weaver._id, "TZ-SASA-01");
+    await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_wait_2h", { channel: "douyin_online", status: "paid", reservedStockDocId: stkId }));
+    await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(weaver._id, "TZ-SASA-01", {
+      availableQty: 0, reservedQty: 1,
+      reservations: [{ orderId: "ord_pkg_wait_2h", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_wait_2h" }],
+    }));
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
+      channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
+      itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
+      isReadyStockReuse: true, reservedStockDocId: stkId,
+      dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
+    }));
+  });
   // (c) promisedShipDeadlineAt < 24h away -> stays waiting_dispatch and creates tkt_dispatch_wait_* alert
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
     dispatchableAt: T0 - 10 * MINUTE_MS, promisedShipDeadlineAt: T0 + 23 * HOUR_MS, updatedAt: T0 - 10 * MINUTE_MS,
     externalOrderIds: ["DY_NEAR_DDL"],
   }));
   // Fresh unmatchable package (<2h, no <24h deadline, totalMin <= max budget) -> stays waiting_dispatch without alert
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_keep_waiting", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_keep_waiting", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
     dispatchableAt: T0 - 30 * MINUTE_MS, promisedShipDeadlineAt: T0 + 48 * HOUR_MS, updatedAt: T0 - 30 * MINUTE_MS,
@@ -58,12 +62,12 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
 
   const tick1 = await dispatchPoolTick(db, { nowUtcMs: T0 });
   assert.equal(tick1.movedToManualHold, 1);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_over_budget"))?.status, "manual_hold");
-  const wait2h = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_wait_2h");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_over_budget")))?.status, "manual_hold");
+  const wait2h = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_wait_2h"));
   assert.equal(wait2h?.status, "waiting_dispatch");
   assert.equal(wait2h?.isReadyStockReuse, true);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_near_ddl"))?.status, "waiting_dispatch");
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_keep_waiting"))?.status, "waiting_dispatch");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_near_ddl")))?.status, "waiting_dispatch");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_keep_waiting")))?.status, "waiting_dispatch");
 
   const stk = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(weaver._id, "TZ-SASA-01"));
   assert.equal(stk?.availableQty, 0);
@@ -89,23 +93,23 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
 
   const morningTick = await dispatchPoolTick(dbMorning, { nowUtcMs: morning0800Ms, dispatchWindow: { start: "08:00", end: "21:00" } });
   assert.equal(morningTick.movedToManualHold, 0);
-  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_overnight"))?.status, "waiting_dispatch");
-  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_near24_fresh"))?.status, "waiting_dispatch");
+  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_overnight")))?.status, "waiting_dispatch");
+  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_near24_fresh")))?.status, "waiting_dispatch");
   // At 08:00, pkg_overnight waited 0h inside dispatchWindow (since 08:00) so no wait ticket yet; pkg_near24_fresh (<24h ddl) gets wait ticket
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_overnight")), false);
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_near24_fresh")), true);
+  assert.equal(Boolean(await dbMorning.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_overnight"))), false);
+  assert.equal(Boolean(await dbMorning.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_near24_fresh"))), true);
 
   // At 10:00 CST (2h after window start) still no weaver -> tkt_dispatch_wait_pkg_overnight is emitted, status stays waiting_dispatch
   await dispatchPoolTick(dbMorning, { nowUtcMs: morning0800Ms + 2 * HOUR_MS, dispatchWindow: { start: "08:00", end: "21:00" } });
-  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_overnight"))?.status, "waiting_dispatch");
-  assert.equal(Boolean(await dbMorning.get(COLLECTIONS.TICKETS, "tkt_dispatch_wait_pkg_overnight")), true);
+  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_overnight")))?.status, "waiting_dispatch");
+  assert.equal(Boolean(await dbMorning.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_wait_pkg_overnight"))), true);
 
   // When a weaver comes online at 10:30 CST, both packages are dispatched automatically
   await dbMorning.insert(COLLECTIONS.USERS, mkWeaver("usr_w_morning", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" }));
   const lateTick = await dispatchPoolTick(dbMorning, { nowUtcMs: morning0800Ms + 2.5 * HOUR_MS, dispatchWindow: { start: "08:00", end: "21:00" } });
   assert.equal(lateTick.dispatchedCount, 2);
-  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_overnight"))?.status, "offered");
-  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_near24_fresh"))?.status, "offered");
+  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_overnight")))?.status, "offered");
+  assert.equal((await dbMorning.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_near24_fresh")))?.status, "offered");
 
   // governance.runDailyDueAndStockAlerts scans confirming, waiting_dispatch, offered
   const dbGov = new InMemoryDb();
@@ -153,11 +157,11 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
     put: (c, d) => db.put(c, d),
     remove: (c, id) => db.remove(c, id),
     atomicUpdate: (c, id, g, m) => db.atomicUpdate(c, id, g, m),
-    async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+    async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> {
       if (!injectedFreeze) {
         injectedFreeze = true;
-        await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_frz_race", () => true, (cur) => ({
-          ...cur, aftersaleState: "pending_review", version: cur.version + 1,
+        await atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_frz_race"), () => true, (cur) => ({
+          aftersaleState: "pending_review" as const, version: cur.version + 1,
         }));
       }
       return db.transaction(fn);
@@ -170,12 +174,12 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
 
   // 2) douyinCsv isPreMake refund on offered ready-stock package releases WeaverStockDoc reservation
   const stkId = weaverStockId(w._id, "TZ-SASA-01");
-  await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", {
-    availableQty: 0, reservedQty: 1,
-    reservations: [{ orderId: "ord_dy_rs_1", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_dy_rs_1" }],
-  }));
   await putMany(db, [
-    [COLLECTIONS.ORDERS, mkOrder("ord_dy_rs_1", { channel: "douyin_online", externalOrderId: "DY_RS_REF_1", status: "paid" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_dy_rs_1", { channel: "douyin_online", externalOrderId: "DY_RS_REF_1", status: "paid", reservedStockDocId: stkId })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", {
+      availableQty: 0, reservedQty: 1,
+      reservations: [{ orderId: "ord_dy_rs_1", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_dy_rs_1" }],
+    })],
     [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: "douyin_online:DY_RS_REF_1", orderId: "ord_dy_rs_1", packageId: "pkg_dy_rs_1", createdAt: T0 }],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_rs_1", {
       channel: "douyin_online", poolTarget: "live", orderIds: ["ord_dy_rs_1"], externalOrderIds: ["DY_RS_REF_1"],
@@ -189,7 +193,7 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
     dispatchableAtMs: T0, nowUtcMs: T0 + 2000,
   });
   assert.equal(dyRefRes.cancelledPreMake, 1);
-  const cancelledPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_dy_rs_1");
+  const cancelledPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_dy_rs_1"));
   assert.equal(cancelledPkg?.status, "cancelled_full");
   assert.equal(cancelledPkg?.isReadyStockReuse, false);
   assert.equal(cancelledPkg?.reservedStockDocId, undefined);
@@ -222,9 +226,9 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
   assert.equal(sweepRes1.promptedStalls, 0);
   assert.equal(sweepRes1.awaitingSealAlerts, 1);
   assert.equal((await dbSweep.get<UserDoc>(COLLECTIONS.USERS, wSweep._id))?.consecutiveTimeouts, 1);
-  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_sw_off_frz"))?.status, "waiting_dispatch");
-  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_sw_mk_frz"))?.stallPromptedAt, undefined);
-  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_sw_seal_stall"))?.status, "awaiting_seal");
+  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_sw_off_frz")))?.status, "waiting_dispatch");
+  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_sw_mk_frz")))?.stallPromptedAt, undefined);
+  assert.equal((await dbSweep.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_sw_seal_stall")))?.status, "awaiting_seal");
   const sealTickets = await dbSweep.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_sw_seal_stall");
   assert.equal(sealTickets.length, 1);
   assert.equal((await dbSweep.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_sw_seal_frz")).length, 0);
@@ -256,7 +260,7 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
   await h.db.insert(COLLECTIONS.USERS, w);
 
   // Frozen cooling package must be rejected with INVALID_STATE_TRANSITION
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_frozen", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_frozen", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: h.now + HOUR_MS, aftersaleState: "pending_review",
   }));
@@ -265,19 +269,19 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
 
   // Seed 305 earlier confirming packages (> DEFAULT_MAX_WAITING_PER_TICK=300) so target package would starve without dispatchableAt=0
   for (let i = 0; i < 305; i++) {
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_cool_head_${i}`, {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_cool_head_${i}`, {
       channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
       dispatchableAt: h.now - 10_000 + i, updatedAt: h.now,
     }));
   }
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_target", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_target", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: h.now + HOUR_MS, updatedAt: h.now,
   }));
 
   const relRes = await h.admin("admin.releaseCoolingPackage", { packageId: "pkg_cool_target" });
   assert.equal(relRes.packageId, "pkg_cool_target");
-  const targetPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cool_target");
+  const targetPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_cool_target"));
   assert.equal(targetPkg?.dispatchableAt, 0);
   assert.equal(targetPkg?.status, "offered");
   assert.equal(targetPkg?.assignedWeaverId, w._id);
@@ -285,12 +289,12 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
   // When no weaver is available at release time, dispatchableAt=0 should NOT cause instant 2h manual_hold
   const hBusy = createHarness();
   await seedCatalog(hBusy.db, { now: hBusy.now });
-  await hBusy.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_noweaver", {
+  await seedDoc(hBusy.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_noweaver", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: hBusy.now + HOUR_MS, updatedAt: hBusy.now,
   }));
   await hBusy.admin("admin.releaseCoolingPackage", { packageId: "pkg_cool_noweaver" });
-  const releasedNoWeaver = await hBusy.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cool_noweaver");
+  const releasedNoWeaver = await hBusy.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_cool_noweaver"));
   assert.equal(releasedNoWeaver?.dispatchableAt, 0);
   assert.equal(releasedNoWeaver?.status, "waiting_dispatch");
 });

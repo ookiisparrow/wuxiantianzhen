@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
+  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS, REGION_LABELS, ZERO_FEN, addFen, asAddressId, asNonNegativeFen, asPackageId, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asUserId, asYarnCode,
   canTransition, composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
   validateCrochetPattern, validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
   type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type PatternValidationWarning,
@@ -24,7 +24,7 @@ import {
   requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString
 } from "../kit/parse.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, revokeActiveDispatchOfferTx } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 500, MAX_STICKER_BATCH_SIZE = 1000, STICKER_CONCURRENCY = 16, BAG_REPLENISH_RAPID_DEDUP_MS = 30_000;
@@ -75,7 +75,7 @@ function sanitizePatternSteps(steps: unknown, fieldPrefix: string): PatternStep[
   });
 }
 function sanitizeYarnBom(rawBom: unknown, allowEmpty: boolean): YarnBomEntry[] {
-  if (rawBom == null) { if (allowEmpty) return []; throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空"); }
+  if (rawBom === null || rawBom === undefined) { if (allowEmpty) return []; throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空"); }
   const list = requireArray(rawBom, "yarnBom");
   if (!allowEmpty && list.length === 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空");
   return list.map((raw, idx) => {
@@ -85,7 +85,7 @@ function sanitizeYarnBom(rawBom: unknown, allowEmpty: boolean): YarnBomEntry[] {
 }
 export async function upsertYarnCatalogItem(db: DbAdapter, item: YarnCatalogDoc): Promise<YarnCatalogDoc & { impactedStyleIds: string[] }> {
   requirePlainObject(item, "item");
-  const id = requireString(item._id, "_id"), itemType = requireEnum(item.itemType, "itemType", ["yarn", "accessory_kit", "material_pack"] as const);
+  const id = asYarnCode(requireString(item._id, "_id")), itemType = requireEnum(item.itemType, "itemType", ["yarn", "accessory_kit", "material_pack"] as const);
   const status = requireEnum(item.status ?? "active", "status", ["active", "out_of_stock", "archived"] as const), unitWeightG = requireNonNegativeInt(item.unitWeightG, "unitWeightG");
   if (itemType === "yarn" && unitWeightG <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "毛线单团克重须为正整数克");
   const packItems = item.packItems !== undefined ? requireArray(item.packItems, "packItems").map((pi, idx) => {
@@ -104,7 +104,7 @@ export async function upsertYarnCatalogItem(db: DbAdapter, item: YarnCatalogDoc)
   if (prev && doc.unitCostFen > prev.unitCostFen) {
     const candidateStyles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: { $in: ["active", "draft"] } }, (s) => s.yarnBom.some((b) => b.yarnCode === id));
     if (candidateStyles.length > 0) {
-      const catalog = buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, candidateStyles.flatMap((st) => st.yarnBom.map((b) => b.yarnCode))));
+      const catalog = buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, candidateStyles.flatMap((st) => st.yarnBom.map((b) => asYarnCode(b.yarnCode)))));
       for (const st of candidateStyles) if (st.yarnBom.every((b) => Object.hasOwn(catalog, b.yarnCode)) && computeStyleMaterialCostFen(st.yarnBom, catalog, st.wasteRateBp, st.extraAccessoryCostFen) > st.yarnPoolAccrualFen) impactedStyleIds.push(st._id);
     }
   }
@@ -116,13 +116,13 @@ export async function upsertPatternModule(
   requirePlainObject(mod, "mod");
   const yarnBom = sanitizeYarnBom(mod.yarnBom, true);
   const doc: PatternModuleDoc = {
-    _id: requireString(mod._id, "_id"), name: requireString(mod.name, "name"), category: requireEnum(mod.category, "category", ["body", "head", "outfit", "accessory", "joint"] as const),
+    _id: asPatternModuleId(requireString(mod._id, "_id")), name: requireString(mod.name, "name"), category: requireEnum(mod.category, "category", ["body", "head", "outfit", "accessory", "joint"] as const),
     standardMin: requirePositiveInt(mod.standardMin, "standardMin"), yarnBom, extraAccessoryCostFen: optionalNonNegFen(mod.extraAccessoryCostFen, "extraAccessoryCostFen"),
     steps: sanitizePatternSteps(mod.steps, "图解部件 steps"), authorUserId: optionalString(mod.authorUserId, "authorUserId") ?? "usr_admin",
     status: requireEnum(mod.status ?? "approved", "status", ["draft", "approved", "archived"] as const), updatedAt: nowUtcMs,
   };
   if (yarnBom.length > 0) {
-    const yarnMap = await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnBom.map((b) => b.yarnCode));
+    const yarnMap = await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnBom.map((b) => asYarnCode(b.yarnCode)));
     for (const entry of yarnBom) if (!yarnMap.has(entry.yarnCode)) throw new AppError(ERROR_CODES.NOT_FOUND, `图解部件 BOM 引用的线材编码不存在：${entry.yarnCode}`);
   }
   await db.put(COLLECTIONS.PATTERN_MODULES, doc);
@@ -133,19 +133,19 @@ export async function upsertPattern(
   nowUtcMs: number = Date.now(),
 ): Promise<PatternDoc & { validationWarnings?: PatternValidationWarning[] }> {
   requirePlainObject(pat, "pat");
-  const id = pat._id !== undefined ? requireString(pat._id, "_id") : newPatternId(), skuCode = requireString(pat.skuCode, "skuCode");
+  const id = pat._id !== undefined ? asPatternId(requireString(pat._id, "_id")) : newPatternId(), skuCode = requireString(pat.skuCode, "skuCode");
   const version = requirePositiveInt(pat.version ?? 1, "version"), status = requireEnum(pat.status ?? "approved", "status", ["draft", "approved"] as const);
   if (status === "draft") {
     const activeStyles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }, (s) => s.patternId === id, { limit: 1 });
     if (activeStyles.length > 0) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `图解 ${id} 正被在售款式 (${activeStyles[0]!._id}) 引用，禁止降级为草稿`);
   }
-  let resolvedParts: PatternDoc["parts"] = pat.parts != null ? requireArray(pat.parts, "parts").map((raw, idx) => {
+  let resolvedParts: PatternDoc["parts"] = pat.parts !== null && pat.parts !== undefined ? requireArray(pat.parts, "parts").map((raw, idx) => {
     const obj = requirePlainObject(raw, `parts[${idx}]`), moduleId = optionalString(obj.moduleId, `parts[${idx}].moduleId`);
     return { partName: requireString(obj.partName, `parts[${idx}].partName`), ...(moduleId ? { moduleId } : {}), steps: sanitizePatternSteps(obj.steps, `parts[${idx}].steps`) };
   }) : [];
   const sourceModuleIds = pat.sourceModuleIds !== undefined ? optionalStringArray(pat.sourceModuleIds, "sourceModuleIds") : undefined;
   if (sourceModuleIds?.length) {
-    const modMap = await getManyByIds<PatternModuleDoc>(db, COLLECTIONS.PATTERN_MODULES, sourceModuleIds);
+    const modMap = await getManyByIds<PatternModuleDoc>(db, COLLECTIONS.PATTERN_MODULES, sourceModuleIds.map((mid) => asPatternModuleId(mid)));
     const selections: Array<{ module: PatternModuleDoc; colorSlotOverrides?: Record<string, string> }> = [], neededYarnCodes: string[] = [];
     for (const modId of sourceModuleIds) {
       const mod = modMap.get(modId);
@@ -155,7 +155,7 @@ export async function upsertPattern(
       selections.push({ module: mod, colorSlotOverrides: overrides });
       for (const entry of mod.yarnBom) neededYarnCodes.push((entry.slotKey && overrides?.[entry.slotKey]) || entry.yarnCode);
     }
-    if (resolvedParts.length === 0) resolvedParts = composeModularPatternAndBom(selections, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, neededYarnCodes))).assembledParts;
+    if (resolvedParts.length === 0) resolvedParts = composeModularPatternAndBom(selections, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, neededYarnCodes.map((yc) => asYarnCode(yc))))).assembledParts;
   }
   if (resolvedParts.length === 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "歌词式图解必须包含至少 1 个部位步骤或可拼装模块");
   const copyrightDocId = optionalString(pat.copyrightDocId, "copyrightDocId");
@@ -172,15 +172,15 @@ export interface UpsertStyleInput
 }
 export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput): Promise<StyleDoc> {
   requirePlainObject(input, "input");
-  const skuCode = requireString(input._id ?? input.skuCode, "skuCode"), name = requireString(input.name, "name");
-  const patternId = requireString(input.patternId, "patternId"), standardMin = requirePositiveInt(input.standardMin, "standardMin");
+  const skuCode = asSkuCode(requireString(input._id ?? input.skuCode, "skuCode")), name = requireString(input.name, "name");
+  const patternId = asPatternId(requireString(input.patternId, "patternId")), standardMin = requirePositiveInt(input.standardMin, "standardMin");
   const yarnBom = sanitizeYarnBom(input.yarnBom, false), riskClass = requireEnum(input.riskClass ?? "core", "riskClass", ["core", "trial"] as const);
   const ownerType = requireEnum(input.ownerType ?? "platform", "ownerType", ["platform", "creator"] as const), creatorUserId = optionalString(input.creatorUserId, "creatorUserId");
   if (ownerType === "creator" && !creatorUserId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "创作者归属款式 (ownerType=creator) 须指定 creatorUserId");
   const qcOwner = requireEnum(input.qcOwner ?? "reviewer_or_admin", "qcOwner", ["reviewer_or_admin", "creator_led"] as const);
   const status = requireEnum(input.status ?? "active", "status", ["draft", "active", "archived"] as const);
   const trafficCommissionBp = requireBoundedInt(input.trafficCommissionBp ?? 0, "trafficCommissionBp", 0, 10000);
-  const yarnCodes = yarnBom.map((b) => b.yarnCode);
+  const yarnCodes = yarnBom.map((b) => asYarnCode(b.yarnCode));
   const [patternDoc, yarnMap, existingStyle] = await Promise.all([db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId), getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnCodes), db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode)]);
   if (!patternDoc) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
   if (patternDoc.skuCode !== skuCode) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `关联图解 ${patternId} 绑定款号 (${patternDoc.skuCode}) 与当前款号 (${skuCode}) 不一致`);
@@ -203,14 +203,14 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
   await db.transaction(async (tx) => {
     await tx.put(COLLECTIONS.STYLES, doc);
     if (status === "archived" && !skuCode.endsWith("-CUST")) {
-      const custStyle = await tx.get<StyleDoc>(COLLECTIONS.STYLES, `${skuCode}-CUST`);
+      const custStyle = await tx.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(`${skuCode}-CUST`));
       if (custStyle && custStyle.status !== "archived") await tx.put(COLLECTIONS.STYLES, { ...custStyle, status: "archived" });
     }
   });
   return doc;
 }
 export async function bindStyleDoudianProduct(db: DbAdapter, params: { skuCode: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }): Promise<StyleDoc> {
-  const skuCode = requireString(params.skuCode, "skuCode", 64);
+  const skuCode = asSkuCode(requireString(params.skuCode, "skuCode", 64));
   const nextProductId = params.doudianProductId !== undefined ? optionalString(params.doudianProductId, "doudianProductId", 64) : undefined;
   const hasAutoSync = params.autoSyncDoudianStock !== undefined;
   if (params.doudianProductId === undefined && !hasAutoSync) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "至少需要提供 doudianProductId 或 autoSyncDoudianStock 之一");
@@ -230,13 +230,13 @@ export interface UpsertProductInput
     Partial<Omit<ProductDoc, "skuCode" | "saleType" | "title" | "priceFen" | "buyerShipFeeFen" | "updatedAt">> {
   priceFen: number | Fen; buyerShipFeeFen?: number | Fen;
 }
-const buildProductDoc = (p: { _id: string; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string; coverFileIds: string[]; detailFileIds: string[]; priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: unknown; isOnSale: boolean; updatedAt: number }): ProductDoc => ({
+const buildProductDoc = (p: { _id: ProductDoc["_id"]; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string; coverFileIds: string[]; detailFileIds: string[]; priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: unknown; isOnSale: boolean; updatedAt: number }): ProductDoc => ({
   _id: p._id, skuCode: p.skuCode, saleType: p.saleType, title: p.title, coverFileIds: p.coverFileIds, detailFileIds: p.detailFileIds, priceFen: p.priceFen,
   buyerShipFeeFen: p.buyerShipFeeFen, etaText: p.etaText, sortOrder: typeof p.sortOrder === "number" && Number.isInteger(p.sortOrder) ? p.sortOrder : 10, isOnSale: p.isOnSale, updatedAt: p.updatedAt,
 });
 export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, nowUtcMs: number = Date.now()): Promise<ProductDoc> {
   requirePlainObject(input, "input");
-  const skuCode = requireString(input.skuCode, "skuCode"), title = requireString(input.title, "title");
+  const skuCode = asSkuCode(requireString(input.skuCode, "skuCode")), title = requireString(input.title, "title");
   const saleType = requireEnum(input.saleType ?? "made_to_order", "saleType", ["made_to_order", "ready_stock"] as const);
   const priceFen = requireFen(input.priceFen, "priceFen", "positive"), buyerShipFeeFen = optionalNonNegFen(input.buyerShipFeeFen, "buyerShipFeeFen");
   const style = await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode);
@@ -246,7 +246,7 @@ export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, no
   const minFloorFen = addFen(style.craftFeeFen, style.yarnPoolAccrualFen);
   if (priceFen < minFloorFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `商品售价 (${priceFen} 分) 不得低于单件纯工价与线材池计提之和 (${minFloorFen} 分)，严防错标价亏损`, { priceFen, minFloorFen });
   const doc = buildProductDoc({
-    _id: input._id !== undefined ? requireString(input._id, "_id") : newProductId(), skuCode, saleType, title,
+    _id: input._id !== undefined ? asProductId(requireString(input._id, "_id")) : newProductId(), skuCode, saleType, title,
     coverFileIds: optionalStringArray(input.coverFileIds, "coverFileIds"), detailFileIds: optionalStringArray(input.detailFileIds, "detailFileIds"),
     priceFen, buyerShipFeeFen, etaText: optionalString(input.etaText, "etaText") ?? (saleType === "ready_stock" ? "现货 48 小时内发出" : "下单后 3–5 天内发出"),
     sortOrder: input.sortOrder, isOnSale, updatedAt: nowUtcMs,
@@ -260,7 +260,7 @@ export interface BagStickerBatchResult { batchId: string; weaverId: string; weav
 export async function generateBagStickerBatch(
   db: DbAdapter, params: { weaverId: string; batchId?: string; codes?: readonly string[]; qty?: number; nowUtcMs?: number },
 ): Promise<BagStickerBatchResult> {
-  const weaverId = requireString(params.weaverId, "weaverId"), weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
+  const weaverId = asUserId(requireString(params.weaverId, "weaverId")), weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
   if (!weaver) throw new AppError(ERROR_CODES.NOT_FOUND, `织女不存在：${weaverId}`);
   const weaverNo = weaver.weaverNo ?? weaver._id;
   if (params.codes !== undefined) {
@@ -369,7 +369,7 @@ export async function listWeaverUnusedBagStickers(
   db: DbAdapter,
   params: { weaverId: string; limit?: number },
 ): Promise<{ weaverId: string; weaverNo: string; realName: string; unusedCount: number; items: Array<{ code: string; batchId: string }> }> {
-  const weaverId = requireString(params.weaverId, "weaverId", 80);
+  const weaverId = asUserId(requireString(params.weaverId, "weaverId", 80));
   const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 50)));
   const [user, stickers] = await Promise.all([
     db.get<UserDoc>(COLLECTIONS.USERS, weaverId),
@@ -396,7 +396,7 @@ async function buildBagStickerReplenishReplay(db: DbAdapter, p: { weaverId: stri
 export async function recordBagStickerReplenishment(
   db: DbAdapter, params: { weaverId: string; mode: "solo" | "yarn"; qty?: number; note?: string; batchId?: string; idempotencyKey?: string; operatorId: string; nowUtcMs?: number },
 ): Promise<{ weaverId: string; weaverNo: string; mode: "solo" | "yarn"; qty: number; status: "sent"; batchId: string; createdCount: number; remainingCountAfter: number; codes: string[]; csvContent: string; idempotentReplay?: boolean }> {
-  const now = params.nowUtcMs ?? Date.now(), weaverId = requireString(params.weaverId, "weaverId"), mode = requireEnum(params.mode, "mode", ["solo", "yarn"] as const);
+  const now = params.nowUtcMs ?? Date.now(), weaverId = asUserId(requireString(params.weaverId, "weaverId")), mode = requireEnum(params.mode, "mode", ["solo", "yarn"] as const);
   const qty = optionalBoundedInt(params.qty, "qty", 1, 500) ?? DEFAULT_SETTINGS_VALUES.bagStickers.defaultReplenishQty;
   const customNote = optionalString(params.note, "note", 300), explicitBatchId = optionalString(params.batchId, "batchId", 80), idempotencyKey = optionalString(params.idempotencyKey, "idempotencyKey", 120);
   const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
@@ -429,7 +429,14 @@ export async function recordBagStickerReplenishment(
   let batch: BagStickerBatchResult;
   const remainingBefore = (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, status: "unused" })).length;
   try { batch = await generateBagStickerBatch(db, { weaverId, qty, ...(explicitBatchId ? { batchId: explicitBatchId } : {}), nowUtcMs: now }); }
-  catch (err) { if (idemDocId) await db.remove(COLLECTIONS.CONFIG, idemDocId).catch(() => {}); throw err; }
+  catch (err) {
+    if (idemDocId) {
+      await db.remove(COLLECTIONS.CONFIG, idemDocId).catch((rmErr: unknown) => {
+        console.warn("[cloud:catalogAdmin] cleanup idemDoc failed:", idemDocId, rmErr instanceof Error ? rmErr.message : String(rmErr));
+      });
+    }
+    throw err;
+  }
   const remainingCountAfter = remainingBefore + batch.createdCount;
   const record: BagStickerReplenishRecord = {
     weaverId, weaverNo: batch.weaverNo, mode, qty, batchId: batch.batchId, ...(idempotencyKey ? { idempotencyKey } : {}),
@@ -453,7 +460,7 @@ export async function reassignManualHoldPackage(
   db: DbAdapter, params: { packageId: string; targetWeaverId?: string; logisticsPort?: Pick<LogisticsPort, "cancelPickup">; nowUtcMs?: number },
 ): Promise<{ package: OrderPackageDoc; offer?: DispatchOfferDoc }> {
   const now = params.nowUtcMs ?? Date.now();
-  const [pkg, targetWeaver] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), params.targetWeaverId ? db.get<UserDoc>(COLLECTIONS.USERS, params.targetWeaverId) : Promise.resolve(null)]);
+  const [pkg, targetWeaver] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId)), params.targetWeaverId ? db.get<UserDoc>(COLLECTIONS.USERS, asUserId(params.targetWeaverId)) : Promise.resolve(null)]);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
   if (pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 manual_hold 状态包裹可执行异常改派（当前：${pkg.status}）`);
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
@@ -461,7 +468,7 @@ export async function reassignManualHoldPackage(
     if (!targetWeaver || targetWeaver.funnelStage !== "approved") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "目标织女不存在或尚未通过准入转正");
     assertNotSelfOrder(pkg.buyerUserId, targetWeaver._id);
     const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))];
-    const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus), requiredEnrollmentSkus = uniqueSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
+    const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))), requiredEnrollmentSkus = uniqueSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
     let certifiedStyleCodes: Set<string> | undefined;
     if (requiredEnrollmentSkus.length > 0) {
       const enrollMap = await getManyByIds<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, requiredEnrollmentSkus.map((sku) => styleEnrollmentId(sku, targetWeaver._id)));
@@ -471,12 +478,13 @@ export async function reassignManualHoldPackage(
     if (!detail.eligible) throw new AppError(ERROR_CODES.VALIDATION_ERROR, detail.reason ? INELIGIBLE_REASON_MESSAGES[detail.reason] : "目标织女当前不符合派单条件", { targetWeaverId: targetWeaver._id, reason: detail.reason });
   }
   const uniquePkgSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))];
-  const orderSet = new Set(pkg.orderIds), matchesReservation = (r: WeaverStockDoc["reservations"][number]) => orderSet.has(r.orderId) || r.packageId === pkg._id;
-  const [matchingStockDocs, existingShip, approvedQcReviews, restockStyleMap] = await Promise.all([
+  const orderSet = new Set<string>(pkg.orderIds), matchesReservation = (r: WeaverStockDoc["reservations"][number]) => orderSet.has(r.orderId) || r.packageId === pkg._id;
+  const [matchingStockDocs, existingShip, approvedQcReviews, restockStyleMap, priorActiveOffers] = await Promise.all([
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matchesReservation)),
     pkg.assignedWeaverId ? db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)) : Promise.resolve(null),
     pkg.assignedWeaverId ? db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc", status: { $in: ["approved", "archived_skip"] } }, undefined, { limit: 1 }) : Promise.resolve([] as PhotoReviewDoc[]),
-    uniquePkgSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniquePkgSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+    uniquePkgSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniquePkgSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
+    db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted" || o.status === "pending"),
   ]);
   const stockDocIdsToRelease = [...new Set([...(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []), ...matchingStockDocs.map((d) => d._id)])];
   const hasFinishedPhysicalItem = Boolean(pkg.assignedWeaverId && (pkg.isReadyStockReuse || pkg.bagQrCode || existingShip || approvedQcReviews.length > 0));
@@ -485,6 +493,10 @@ export async function reassignManualHoldPackage(
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || freshPkg.status !== "manual_hold") throw new AppError(ERROR_CODES.CAS_CONFLICT, "订单包状态并发冲突");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
+    for (const prevOff of priorActiveOffers) {
+      const prevOffUpd = await revokeActiveDispatchOfferTx(tx, prevOff._id, "cancelled", now, { allowPending: true });
+      if (!prevOffUpd.updated && (prevOffUpd.doc?.status === "accepted" || prevOffUpd.doc?.status === "pending")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "历史派单邀约取消冲突");
+    }
     const resetPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", {
       ...(!targetWeaver ? { lastManualResetAttempt: freshPkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, preHoldStatus: undefined, pendingRiskHoldReason: undefined, dispatchableAt: now,
     }, now, "订单包状态并发冲突");
@@ -504,7 +516,11 @@ export async function reassignManualHoldPackage(
       offer: offerDoc,
     };
   });
-  if (cancelledPickupTaskId && params.logisticsPort) await params.logisticsPort.cancelPickup(cancelledPickupTaskId, "manual_hold_reassign", cancelledPickupOrderId).catch(() => {});
+  if (cancelledPickupTaskId && params.logisticsPort) {
+    await params.logisticsPort.cancelPickup(cancelledPickupTaskId, "manual_hold_reassign", cancelledPickupOrderId).catch((cancelErr: unknown) => {
+      console.warn("[cloud:catalogAdmin] reassignManualHoldPackage cancelPickup failed:", cancelledPickupTaskId, cancelErr instanceof Error ? cancelErr.message : String(cancelErr));
+    });
+  }
   return txResult;
 }
 export async function releaseManualHoldPackage(
@@ -520,7 +536,7 @@ export async function releaseManualHoldPackage(
   })).map((r) => r._id);
   let compactWeaverId: string | undefined;
   const released = await db.transaction(async (tx) => {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
     if (pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 manual_hold 状态包裹可执行原位放行（当前：${pkg.status}）`);
     if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，请先解除售后冻结后再放行");
@@ -574,12 +590,12 @@ async function assertLock1ZeroInFlightDouyin(db: DbAdapter, userId: string, acti
   if (inFlight.length > 0) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `锁 1 拦截：该织女仍有 ${inFlight.length} 笔在途或挂起抖店包裹，严禁${actionLabel}`, { inFlightPackageIds: inFlight.map((p) => p._id) });
 }
 async function loadApprovedWeaver(db: DbAdapter, userId: string, errMsg: string): Promise<UserDoc> {
-  const user = await db.get<UserDoc>(COLLECTIONS.USERS, userId);
+  const user = await db.get<UserDoc>(COLLECTIONS.USERS, asUserId(userId));
   if (!user || user.funnelStage !== "approved") throw new AppError(ERROR_CODES.VALIDATION_ERROR, errMsg);
   return user;
 }
 async function updateApprovedWeaver(db: DbAdapter, userId: string, guard: (u: UserDoc) => boolean, mutate: (u: UserDoc) => UserDoc, conflictMsg: string): Promise<UserDoc> {
-  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, guard, mutate);
+  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(userId), guard, mutate);
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return upd.doc;
 }
@@ -624,11 +640,11 @@ export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { u
   }), "抖店地址态更新冲突，请重试");
 }
 export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: { userId: string; doudianShopId?: string; allowDirtyAddressReplace?: boolean }) {
-  const userId = requireString(params.userId, "userId");
+  const userId = asUserId(requireString(params.userId, "userId"));
   const [user, inFlight, cancelledPkgs] = await Promise.all([
     db.get<UserDoc>(COLLECTIONS.USERS, userId),
     findLock1InFlightDouyinPackages(db, userId),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: ["cancelled_full", "cancelled_made"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.CANCELLED } }),
   ]);
   const inFlightByStatus: Record<string, number> = {}, shopSet = new Set<string>();
   for (const p of inFlight) { inFlightByStatus[p.status] = (inFlightByStatus[p.status] ?? 0) + 1; shopSet.add(normalizeDoudianShopId(p.doudianShopId)); }
@@ -681,8 +697,8 @@ const deterministicProductId = (skuCode: string, saleType: "made_to_order" | "re
   `prod_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "sku"}_${saleType === "ready_stock" ? "ready" : "mto"}`;
 export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUnifiedCatalogItemInput, nowUtcMs: number = Date.now()): Promise<PublishUnifiedCatalogItemResult> {
   requirePlainObject(input, "input");
-  const skuCode = requireString(input.skuCode, "skuCode", 40), title = requireString(input.title, "title", 120);
-  const name = optionalString(input.name, "name", 80) ?? title.slice(0, 40), patternId = requireString(input.patternId, "patternId", 80);
+  const skuCode = asSkuCode(requireString(input.skuCode, "skuCode", 40)), title = requireString(input.title, "title", 120);
+  const name = optionalString(input.name, "name", 80) ?? title.slice(0, 40), patternId = asPatternId(requireString(input.patternId, "patternId", 80));
   const saleType = requireEnum(input.saleType ?? "made_to_order", "saleType", ["made_to_order", "ready_stock"] as const);
   const riskClass = requireEnum(input.riskClass ?? "core", "riskClass", ["core", "trial"] as const);
   const publishAction = requireEnum(input.publishAction ?? "save_draft", "publishAction", ["save_draft", "pause_before_publish", "submit_publish"] as const);
@@ -698,24 +714,24 @@ export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUni
   const templateProductId = optionalString(input.templateProductId, "templateProductId", 64) ?? DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId;
   const leafCategoryId = optionalString(input.leafCategoryId, "leafCategoryId", 64) ?? DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId;
   const shipMode: DoudianShipMode = input.shipMode ?? (saleType === "ready_stock" ? { kind: "spot", hours: 48 } : { kind: "presale", days: 5 });
-  const custSkuCode = `${skuCode}-CUST`;
+  const custSkuCode = asSkuCode(`${skuCode}-CUST`);
   const [sourcePattern, existingStyle, existingCustStyle] = await Promise.all([db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId), db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode), db.get<StyleDoc>(COLLECTIONS.STYLES, custSkuCode)]);
   if (!sourcePattern) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
   if (sourcePattern.status !== "approved") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `关联图解尚未审核通过，禁止建品：${patternId}`);
   let derivedStandardMin = input.standardMin !== undefined ? requirePositiveInt(input.standardMin, "standardMin") : existingStyle?.standardMin;
   let derivedYarnBom = input.yarnBom !== undefined ? sanitizeYarnBom(input.yarnBom, false) : existingStyle?.yarnBom;
   if ((!derivedStandardMin || !derivedYarnBom?.length) && sourcePattern.sourceModuleIds?.length) {
-    const modMap = await getManyByIds<PatternModuleDoc>(db, COLLECTIONS.PATTERN_MODULES, sourcePattern.sourceModuleIds);
+    const modMap = await getManyByIds<PatternModuleDoc>(db, COLLECTIONS.PATTERN_MODULES, sourcePattern.sourceModuleIds.map((mid) => asPatternModuleId(mid)));
     const selections = sourcePattern.sourceModuleIds.map((mid) => modMap.get(mid)).filter((m): m is PatternModuleDoc => Boolean(m)).map((module) => ({ module }));
     if (selections.length > 0) {
-      const composed = composeModularPatternAndBom(selections, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, selections.flatMap((s) => s.module.yarnBom.map((b) => b.yarnCode)))), wasteRateBp);
+      const composed = composeModularPatternAndBom(selections, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, selections.flatMap((s) => s.module.yarnBom.map((b) => asYarnCode(b.yarnCode))))), wasteRateBp);
       derivedStandardMin ??= composed.standardMin;
       if (!derivedYarnBom?.length) derivedYarnBom = composed.mergedYarnBom;
     }
   }
   if (!derivedStandardMin) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "缺少款式标准工时 standardMin（分钟）");
   if (!derivedYarnBom?.length) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空");
-  const yarnCodes = derivedYarnBom.map((b) => b.yarnCode);
+  const yarnCodes = derivedYarnBom.map((b) => asYarnCode(b.yarnCode));
   const materialCostFen = computeStyleMaterialCostFen(derivedYarnBom, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnCodes), { requiredCodes: yarnCodes, requireActive: true }), wasteRateBp, extraAccessoryCostFen);
   const skus: DoudianListingDraftSpec["skus"] = enableCustom
     ? [{ specLabel: "常规款（7天无理由）", skuCode, priceFen: Number(priceFen), initialSafeStock: 0 }, { specLabel: "纯毛线直绣定制（不可退）", skuCode: custSkuCode, priceFen: Number(addFen(priceFen, customExtraFen)), initialSafeStock: 0 }]
@@ -724,8 +740,8 @@ export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUni
   const validation = validateDoudianListingDraft(doudianDraftSpec, { craftFeeFen: Number(craftFeeFen), materialCostFen: Number(materialCostFen), yarnPoolAccrualFen: Number(yarnPoolAccrualFen), weaverShipShareFen: Number(weaverShipShareFen), platformOverheadFen: Number(platformOverheadFen) });
   if (!validation.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `建品前置硬校验未通过：${validation.errors.join("；")}`, { errors: validation.errors, byteLen: validation.byteLen, forbiddenWords: validation.forbiddenWords });
   if (weaverShipShareFen > craftFeeFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女分摊邮费不得超过单件纯工价");
-  const productId = optionalString(input.productId, "productId", 80) ?? deterministicProductId(skuCode, saleType);
-  const resolvedPatternId = sourcePattern.skuCode === skuCode ? sourcePattern._id : `pat_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_v${sourcePattern.version}`;
+  const productId = asProductId(optionalString(input.productId, "productId", 80) ?? deterministicProductId(skuCode, saleType));
+  const resolvedPatternId = sourcePattern.skuCode === skuCode ? sourcePattern._id : asPatternId(`pat_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_v${sourcePattern.version}`);
   const customCraftBonusFen = input.customCraftBonusFen !== undefined ? asNonNegativeFen(input.customCraftBonusFen) : (existingStyle?.customCraftBonusFen ?? ZERO_FEN);
   const resolvedCreatorId = input.isCreatorCollab === false ? undefined : (optionalString(input.creatorName, "creatorName", 64) ?? existingStyle?.creatorUserId);
   const resolvedDoudianPid = optionalString(input.doudianProductId, "doudianProductId", 64) ?? existingStyle?.doudianProductId;
@@ -751,8 +767,9 @@ export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUni
     await tx.put(COLLECTIONS.STYLES, styleDoc);
     let custStyleDoc: StyleDoc | undefined;
     if (enableCustom) {
-      custStyleDoc = { ...styleDoc, _id: custSkuCode, name: `${name}（纯毛线直绣定制）`, craftFeeFen: addFen(craftFeeFen, customCraftBonusFen), customCraftBonusFen };
-      await tx.put(COLLECTIONS.STYLES, custStyleDoc);
+      const nextCustStyle: StyleDoc = { ...styleDoc, _id: custSkuCode, name: `${name}（纯毛线直绣定制）`, craftFeeFen: addFen(craftFeeFen, customCraftBonusFen), customCraftBonusFen };
+      custStyleDoc = nextCustStyle;
+      await tx.put(COLLECTIONS.STYLES, nextCustStyle);
     } else if (existingCustStyle && existingCustStyle.status !== "archived") await tx.put(COLLECTIONS.STYLES, { ...existingCustStyle, status: "archived" });
     const productDoc = buildProductDoc({
       _id: productId, skuCode, saleType, title, coverFileIds, detailFileIds, priceFen, buyerShipFeeFen,
@@ -773,7 +790,8 @@ export interface UpsertWeaverProfileInput {
 export async function upsertWeaverProfileService(
   db: DbAdapter, input: UpsertWeaverProfileInput, opts: { bankCryptoSecret?: string; now?: number } = {},
 ): Promise<{ user: UserDoc; address: AddressDoc; stockCount: number }> {
-  const now = opts.now ?? Date.now(), userId = optionalString(input.userId, "userId", 80) ?? newUserId();
+  const rawUserId = optionalString(input.userId, "userId", 80);
+  const now = opts.now ?? Date.now(), userId = rawUserId ? asUserId(rawUserId) : newUserId();
   const phone = normalizeChinaMobilePhone(requireString(input.phone, "phone", 32)), realName = requireString(input.realName, "realName", 40);
   const nickname = optionalString(input.nickname, "nickname", 60) ?? realName, weaverNo = requireString(input.weaverNo, "weaverNo", 32).toUpperCase();
   if (!isValidWeaverShortCode(weaverNo)) {
@@ -797,7 +815,7 @@ export async function upsertWeaverProfileService(
   ]);
   if (phoneHits.some((u) => u._id !== userId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `手机号 ${phone} 已被其他账号占用`);
   if (noHits.some((u) => u._id !== userId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被其他账号占用`);
-  const addrId = existing?.defaultSendAddrId ?? `addr_${userId}`;
+  const addrId = asAddressId(existing?.defaultSendAddrId ?? `addr_${userId}`);
   if (existing?.pool === "live") {
     const existingAddr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, addrId);
     const addrMutated = Boolean(existingAddr && (existingAddr.contactName !== contactName || existingAddr.contactPhone !== contactPhone || existingAddr.province !== province || existingAddr.city !== city || existingAddr.district !== district || existingAddr.detail !== detail));
@@ -878,7 +896,7 @@ export async function holdPackageByAdmin(
   })).map((r) => r._id);
   let prevWeaverId: string | undefined;
   const heldPkg = await db.transaction(async (tx) => {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `包裹不存在：${params.packageId}`);
     if (pkg.status === "manual_hold") return pkg;
     if (!canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) {
@@ -902,7 +920,7 @@ export async function holdPackageByAdmin(
           for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
         }
         if (stockDocIds.size > 0) {
-          const orderSet = new Set(pkg.orderIds);
+          const orderSet = new Set<string>(pkg.orderIds);
           await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
         }
       }

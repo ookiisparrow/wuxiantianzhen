@@ -5,16 +5,22 @@ import test from "node:test";
 import zlib from "node:zlib";
 import {
   COLLECTIONS,
+  asFen,
+  asOrderId,
+  asPackageId,
+  asUserId,
   parseDouyinSpreadsheetBuffer,
   type ExternalOrderIndexDoc,
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
+  type UserDoc,
 } from "@wxtz/shared";
 import {
   buildDoudianDispatchQueue,
   commitDouyinImport,
   externalOrderIndexId,
+  mustTransitionDoc,
   reconcileDouyinShippingBills,
   shipmentId,
 } from "@wxtz/cloud";
@@ -165,11 +171,27 @@ test("W2B-01 (S1-1 / S6-1): same-batch new order + refund atomically intercepts 
   });
 });
 
+async function stepPkgToReadyToShip(
+  db: Parameters<typeof mustTransitionDoc>[0],
+  pkg: OrderPackageDoc,
+  now: number,
+  patch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> = {},
+): Promise<OrderPackageDoc> {
+  const path: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
+  const start = path.indexOf(pkg.status);
+  assert.ok(start >= 0, `Unexpected package status ${pkg.status}`);
+  let cur = pkg;
+  for (let i = start + 1; i < path.length; i++) {
+    cur = await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, cur, path[i]!, i === path.length - 1 ? patch : undefined, now);
+  }
+  return cur;
+}
+
 test("W2B-02 (S6-2): closed parent aftersale + active child refund in same pull must NOT auto-unfreeze package", async () => {
   const parentId = "6948000000000002000";
   const childId = "6948000000000002001";
   const { db, cloud } = await makeSeededCloud(NOW);
-  const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
+  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
 
   await commitDouyinImport(db, {
@@ -182,10 +204,10 @@ test("W2B-02 (S6-2): closed parent aftersale + active child refund in same pull 
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", childId));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg, status: "ready_to_ship", assignedWeaverId: weaverId, acceptedAt: NOW - 3600_000 });
-  await db.put<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+  await stepPkgToReadyToShip(db, pkg, NOW - 3600_000, { assignedWeaverId: asUserId(weaverId), acceptedAt: NOW - 3600_000 });
+  assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", carrierCode: "yunda", pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: NOW - 1800_000,
-  });
+  })).inserted, true);
 
   const parsed = parseDoudianAftersaleListJson({
     data: {
@@ -449,10 +471,10 @@ test("W2B-08 (S1-9): order missing skuCode still fetches aftersaleList and commi
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidShip));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg, status: "ready_to_ship" });
-  await db.put<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+  await stepPkgToReadyToShip(db, pkg, NOW);
+  assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", trackingNo: "YD900100001", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: NOW,
-  });
+  })).inserted, true);
 
   let aftersaleCalls = 0;
   const driver = new DoudianEgoCdpDriver({
@@ -709,9 +731,9 @@ test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentE
     });
     const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6948111111111111001"));
     const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
-    const [weaver] = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live", doudianAddrSyncState: "synced" });
+    const [weaver] = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", doudianAddrSyncState: "synced" });
     assert.ok(pkg && weaver);
-    await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg, assignedWeaverId: weaver._id, status: "ready_to_ship", version: pkg.version + 1, updatedAt: NOW });
+    await stepPkgToReadyToShip(db, pkg, NOW, { assignedWeaverId: weaver._id });
 
     const parcelSec = Math.floor(NOW / 1000) + 3600;
     const driver = new DoudianEgoCdpDriver({
@@ -881,11 +903,44 @@ test("W2B-15 (S7-5): fetchCurrentShelfProducts fails closed on HTTP 500, biz err
 test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCount/billsNotFound freeze watermark, hotFolder retries on CAS conflict", async (t) => {
   await t.test("parseDoudianShippingBillJson retains Order_Canceled refund row so net shippingCostFen = 0", async () => {
     const { db } = await makeSeededCloud(NOW);
+    const ordId = asOrderId("ord_cancel_1");
+    const pkgId = asPackageId("pkg_cancel_1");
+    await db.insert(COLLECTIONS.ORDERS, {
+      _id: ordId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      skuCode: "TZ-SASA-01",
+      qty: 1,
+      totalPaidFen: asFen(5800),
+      buyerShipFeeFen: asFen(0),
+      status: "refunded",
+      createdAt: NOW,
+      updatedAt: NOW,
+    } satisfies OrderDoc);
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: pkgId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      poolTarget: "live",
+      orderIds: [ordId],
+      externalOrderIds: [],
+      buyerProvince: "浙江省",
+      buyerCity: "杭州市",
+      itemsSnapshot: [],
+      totalMin: 90,
+      status: "cancelled_full",
+      isReadyStockReuse: false,
+      attemptCount: 1,
+      reviewMode: "skip",
+      dispatchableAt: NOW,
+      version: 1,
+      updatedAt: NOW,
+    } satisfies OrderPackageDoc);
     const ship: ShipmentDoc = {
-      _id: shipmentId("pkg_cancel_1"), packageId: "pkg_cancel_1", fulfillMode: "douyin_online",
+      _id: shipmentId("pkg_cancel_1"), packageId: pkgId, fulfillMode: "douyin_online",
       trackingNo: "YT_CANCEL_001", carrierCode: "yuantong", pickupRetryCount: 0, status: "cancelled", version: 1, updatedAt: NOW,
     };
-    await db.put(COLLECTIONS.SHIPMENTS, ship);
+    assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, ship)).inserted, true);
 
     const parsed = parseDoudianShippingBillJson({
       code: 0,

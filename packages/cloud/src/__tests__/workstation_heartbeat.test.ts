@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { COLLECTIONS, ERROR_CODES, MINUTE_MS, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { COLLECTIONS, ERROR_CODES, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
 import { WORKSTATION_HEARTBEAT_STALE_MS, type SystemHealthReport } from "../index.ts";
 import { createHarness } from "./_helpers.ts";
 
@@ -211,7 +211,7 @@ test("cron.fiveMinuteWatchdog alerts once per stale outage (alert + SMS + loopba
       webhookSent: true,
     });
 
-    const alertDoc1 = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `alert_ws_offline_${hb1At}`);
+    const alertDoc1 = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_ws_offline_${hb1At}`));
     assert.ok(alertDoc1);
     assert.equal(alertDoc1.channel, "system_alert");
     assert.equal(alertDoc1.scene, "workstation_heartbeat_stale");
@@ -257,7 +257,7 @@ test("cron.fiveMinuteWatchdog alerts once per stale outage (alert + SMS + loopba
       smsSent: true,
       webhookSent: true,
     });
-    const alertDoc2 = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, `alert_ws_offline_${hb2At}`);
+    const alertDoc2 = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(`alert_ws_offline_${hb2At}`));
     assert.ok(alertDoc2);
     assert.equal(alertDoc2.payload?.shopId, "D2");
     assert.equal(webhook.requests.length, 2);

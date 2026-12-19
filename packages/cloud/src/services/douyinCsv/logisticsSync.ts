@@ -1,9 +1,9 @@
 import {
-  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, SHIPMENT_STATUS_SPEC, asNonNegativeFen, canTransition,
+  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, SHIPMENT_STATUS_SPEC, asNonNegativeFen, asPackageId, canTransition,
   isCorruptedExcelOrderId, type DouyinLogisticsCsvRow, type OrderPackageDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { runBounded } from "../../kit/concurrency.ts";
-import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
 import { accrueYarnOnShippedTx } from "../../kit/ledger.ts";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../../kit/speed.ts";
 import { reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
-import { mustTransitionDoc } from "../../kit/transition.ts";
+import { mustTransitionDoc, reconcileCancelledShipmentPickupTx } from "../../kit/transition.ts";
 import {
   assertBatchArray, ensureCriticalAlertTicket, isPlainRowObject, mergeAnomalyTypes,
   resolveDouyinExternalOrderIndices, safeTrimStr, sameStringList, validateLogisticsTimestamps,
@@ -55,13 +55,13 @@ function computeShipmentPatch(
 }
 
 async function upsertOrAdvanceShipmentTx(
-  tx: DbAdapter, ship: ShipmentDoc | null, meta: ShipmentMetaInput,
+  tx: DbReadWrite, ship: ShipmentDoc | null, meta: ShipmentMetaInput,
   opts: { targetStatus?: "pickup_scheduled" | "in_transit" | "signed"; createIfMissing?: boolean; onlyFromStatus?: ShipmentDoc["status"]; patchIfAtTarget?: boolean; overwriteTracking?: boolean; pickedUpAt?: number; preservePickedUpAt?: boolean },
 ): Promise<{ ship: ShipmentDoc | null; moved: boolean }> {
   const { commonPatch, changed } = computeShipmentPatch(ship, meta, Boolean(opts.overwriteTracking), opts.targetStatus);
   if (!ship) {
     if (!opts.createIfMissing || !opts.targetStatus) return { ship: null, moved: false };
-    const fresh: ShipmentDoc = { _id: meta.shipId, packageId: meta.packageId, fulfillMode: "douyin_online", ...commonPatch, ...(opts.pickedUpAt !== undefined ? { pickedUpAt: opts.pickedUpAt } : {}), pickupRetryCount: 0, status: opts.targetStatus, version: 1, updatedAt: meta.now };
+    const fresh: ShipmentDoc = { _id: meta.shipId, packageId: asPackageId(meta.packageId), fulfillMode: "douyin_online", ...commonPatch, ...(opts.pickedUpAt !== undefined ? { pickedUpAt: opts.pickedUpAt } : {}), pickupRetryCount: 0, status: opts.targetStatus, version: 1, updatedAt: meta.now };
     const ins = await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, fresh);
     if (!ins.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单创建并发冲突 (${meta.shipId})`);
     return { ship: fresh, moved: true };
@@ -136,7 +136,8 @@ export async function syncDouyinPackageLogistics(
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       res = await db.transaction(async (tx): Promise<SyncTxResult> => {
-        let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+        const typedPkgId = asPackageId(packageId);
+        let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, typedPkgId);
         if (!curPkg) return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: undefined, latestShip: undefined, cancelledLiveTrackAlert: undefined };
         let curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
         if ((curPkg.status === "cancelled_full" || curPkg.status === "cancelled_made") && cleanTracking) {
@@ -151,7 +152,7 @@ export async function syncDouyinPackageLogistics(
           const { commonPatch } = computeShipmentPatch(curShip, meta, true, shipTarget);
           if (!curShip) {
             const freshShip: ShipmentDoc = {
-              _id: sId, packageId, fulfillMode: "douyin_online", ...commonPatch,
+              _id: sId, packageId: typedPkgId, fulfillMode: "douyin_online", ...commonPatch,
               ...(hasRealPickup ? { pickedUpAt: pickedUpAtMs ?? signedAtMs ?? now } : {}),
               pickupRetryCount: 0, status: shipTarget, version: 1, updatedAt: now,
             };
@@ -159,11 +160,31 @@ export async function syncDouyinPackageLogistics(
             if (!ins.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹补建运单并发冲突 (${sId})`);
             curShip = freshShip;
           } else {
-            const shipPatch = {
-              ...commonPatch, status: shipTarget,
+            const pickupMetaPatch = {
+              ...commonPatch,
               ...(hasRealPickup ? { pickedUpAt: curShip.pickedUpAt ?? pickedUpAtMs ?? signedAtMs ?? now } : {}),
             };
-            curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipPatch, now, `取消包裹更新运单并发冲突 (${sId})`);
+            if (curShip.status === shipTarget) {
+              curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, pickupMetaPatch, now, `取消包裹更新运单并发冲突 (${sId})`);
+            } else if (canTransition(SHIPMENT_STATUS_SPEC, curShip.status, shipTarget)) {
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipTarget, pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+            } else if (curShip.status === "pickup_scheduled" && shipTarget === "signed") {
+              const midShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, midShip, "signed", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+            } else {
+              const shipConflict = await reconcileCancelledShipmentPickupTx(
+                tx,
+                curShip._id,
+                (c) => c.version === curShip!.version && c.status === curShip!.status,
+                shipTarget,
+                () => pickupMetaPatch,
+                now,
+              );
+              if (!shipConflict.updated || !shipConflict.doc) {
+                throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹更新运单并发冲突 (${sId})`);
+              }
+              curShip = shipConflict.doc;
+            }
           }
           let phantomStockShortage = 0;
           if (hasRealPickup && curPkg.status === "cancelled_made" && curPkg.assignedWeaverId) {

@@ -13,7 +13,7 @@ import { makeDispatchGroup, makeGoodSnap, makeMockCloud, makeOkCap, makeTranspor
 
 test("Wave 5 [M4-01 D8a]: full_auto isolates colliding packages within weaver group and dispatches clean packages without halting wave", async () => {
   const submittedOrderBatches: string[][] = [];
-  const snapFor = (oids: string[]) => makeGoodSnap(oids, "ZJ26510", "韵达快递");
+  const snapFor = (oids: readonly string[]) => makeGoodSnap(oids, "ZJ26510", "韵达快递");
   const grp = makeDispatchGroup({
     weaverId: "usr_w5_iso",
     weaverNo: "ZJ26510",

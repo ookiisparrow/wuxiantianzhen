@@ -4,6 +4,7 @@ import {
   COLLECTIONS,
   DAY_MS,
   HOUR_MS,
+  asPackageId,
   classifyDoudianAftersaleStage,
   classifyDoudianPreDispatchAction,
   evaluateFourDispatchGates,
@@ -33,7 +34,7 @@ import {
   shipmentId,
   weaverStockId,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkStyle, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkStyle, mkWeaver, patchDoc, putMany, seedCatalog, T0 } from "./_helpers.ts";
 
 test("W1A-1 (S1-1 / S6-1): commitDouyinImport same-batch new order + refund (by child or parent ID) atomically cancels or freezes", async () => {
   const db = new InMemoryDb();
@@ -322,7 +323,7 @@ test("W1A-6 (S6-2): parent closed aftersale + active child refund must NOT auto-
     nowUtcMs: T0 + 1000,
   });
   assert.equal(res.autoUnfrozenCount, 0);
-  const pkgAfter = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s62");
+  const pkgAfter = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s62"));
   assert.equal(pkgAfter?.aftersaleState, "pending_review");
 });
 
@@ -358,8 +359,8 @@ test("W1A-7 (S6-6): logistics sync auto-upgrades cancel_pickup_pending on shippe
     nowUtcMs: T0 + 3000,
   });
 
-  const pkgShip = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s66_ship");
-  const pkgSigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s66_signed");
+  const pkgShip = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s66_ship"));
+  const pkgSigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s66_signed"));
   assert.equal(pkgShip?.status, "shipped");
   assert.equal(pkgShip?.aftersaleState, "in_transit_intercept");
   assert.equal(pkgSigned?.status, "signed");
@@ -399,7 +400,7 @@ test("W1A-8 (S6-10): live trackingNo arriving for already-cancelled package reco
     nowUtcMs: T0 + 1000,
   });
 
-  const pkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s610");
+  const pkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s610"));
   const ship = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_s610"));
   const snap = await getDoudianCopilotStateSnapshot(h.db, { shopId: "D1", nowUtcMs: T0 + 2000 });
   const overview = await h.admin<{ aftersaleCases: Array<{ packageId: string; aftersaleState: string; trackingNo: string }> }>("admin.overview", {});
@@ -438,7 +439,7 @@ test("W1A-9 (S7-1): deduplicateDouyinLogisticsRows preserves parentExternalOrder
   });
   const [pkg] = await h.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online" });
   assert.ok(pkg);
-  await h.db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...pkg, assignedWeaverId: "usr_w1", status: "ready_to_ship", version: pkg.version + 1, updatedAt: T0 });
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg._id, { assignedWeaverId: "usr_w1", status: "ready_to_ship", version: pkg.version + 1, updatedAt: T0 });
 
   const anomRes = await h.admin<{ ticketsCreated: number; logisticsSynced: number }>("admin.reportDoudianAnomalies", {
     items: [{

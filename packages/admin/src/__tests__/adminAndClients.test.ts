@@ -6,12 +6,44 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createAdminApiClient } from "../api.ts";
 import {
-  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, bagStickerId,
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, atomicSpecValidatedTransition, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
-import { COLLECTIONS, ZERO_FEN, asFen } from "@wxtz/shared";
+import { COLLECTIONS, ZERO_FEN, asBagStickerId, asFen, asOrderId, asPackageId, asPaymentId, asProductId, asRecruitFunnelId, asSkuCode, asUserId, asYarnCode, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc } from "@wxtz/shared";
+
+const { STATE, callAdmin, resetSensitiveAdminState } = await import(new URL("../f3b3Core.js", import.meta.url).href);
+const { lexJsTs } = (await import(new URL("../../../../scripts/audit/js-lexer.mjs", import.meta.url).href)) as {
+  lexJsTs: (src: string) => { codeNoComments: string };
+};
+
+function decodeJsEscapesAndFoldConcats(src: string): string {
+  let out = src
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  const pairRe = /(["'`])([^"'`\\\r\n$]*)\1\s*\+\s*(["'`])([^"'`\\\r\n$]*)\3/g;
+  for (let i = 0; i < 8; i += 1) {
+    const next = out.replace(pairRe, (_m, q1: string, a: string, _q2: string, b: string) => `${q1}${a}${b}${q1}`);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function stripMpComments(absPath: string, raw: string): string {
+  const ext = path.extname(absPath).toLowerCase();
+  if (ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".wxs") {
+    return decodeJsEscapesAndFoldConcats(lexJsTs(raw).codeNoComments);
+  }
+  if (ext === ".json") return decodeJsEscapesAndFoldConcats(raw);
+  if (ext === ".wxml") return raw.replace(/<!--[\s\S]*?-->/g, "");
+  if (ext === ".wxss") return raw.replace(/\/\*[\s\S]*?\*\//g, "");
+  return raw;
+}
 
 const ROOT = process.cwd(), SECRET = "wxtz-admin-client-integration-secret-2026", noop = () => {};
 const MP_W = "../../../mp-weaver/pages", MP_B = "../../../mp-buyer/pages";
@@ -23,15 +55,19 @@ async function loginUser(
   db: InMemoryDb, ports: ReturnType<typeof createMockExternalPorts>,
   app: "mp-weaver" | "mp-buyer", openid: string, phone: string, nowUtcMs: number, patch?: Record<string, any>,
 ) {
-  const uid = ((await dispatchCloudAction({ db, ports, app, openid, adminJwtSecret: SECRET, nowUtcMs }, "auth.login", { phone })) as any).data.user._id as string;
+  const uid = asUserId(((await dispatchCloudAction({ db, ports, app, openid, adminJwtSecret: SECRET, nowUtcMs }, "auth.login", { phone })) as any).data.user._id as string);
   if (patch) await db.atomicUpdate(COLLECTIONS.USERS, uid, () => true, (u: any) => ({ ...u, ...patch }));
   return uid;
 }
-const mkPkg = (id: string, now: number, extra: Record<string, any>) => ({
-  _id: id, channel: "douyin_online", status: "awaiting_seal", reviewMode: "required", isReadyStockReuse: false,
-  externalOrderIds: [], itemsSnapshot: [], dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now, ...extra,
+const mkPkg = (id: string, now: number, extra: Partial<OrderPackageDoc> = {}): OrderPackageDoc => ({
+  _id: asPackageId(id), channel: "douyin_online", poolTarget: extra.channel === "mp_wechat" ? "mp" : "live", status: "awaiting_seal", reviewMode: "required", isReadyStockReuse: false,
+  orderIds: [], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [], totalMin: 90,
+  attemptCount: 1, dispatchableAt: now, dueAt: now + 72 * 3600_000, version: 1, updatedAt: now, ...extra,
 });
-const mkItem = (skuCode: string, skuName: string, fen = 2800) => [{ skuCode, skuName, qty: 1, craftFeeFen: asFen(fen), yarnBomSnapshot: [] }];
+const mkItem = (skuCode: string, skuName: string, fen = 2800): PackageItemSnapshot[] => [{
+  skuCode, skuName, qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN,
+  craftFeeFen: asFen(fen), yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order",
+}];
 
 function ensureMpTsHooks() {
   if (mpHooksRegistered) return;
@@ -42,6 +78,11 @@ function ensureMpTsHooks() {
       return ts && fs.existsSync(ts) ? next(pathToFileURL(ts).href, ctx) : next(spec, ctx);
     },
   });
+}
+function importMpModule<T = any>(relFromTest: string): Promise<T> {
+  ensureMpTsHooks();
+  const abs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), relFromTest);
+  return import(pathToFileURL(abs).href) as Promise<T>;
 }
 function createRouterFetch(db: InMemoryDb, ports: ReturnType<typeof createMockExternalPorts>, secret: string, getNow: () => number, onReq?: (init?: RequestInit) => void): typeof fetch {
   return (async (_u: any, init?: RequestInit) => {
@@ -109,42 +150,59 @@ function createMockMpRuntime(opts: MockMpOptions = {}) {
   return rt;
 }
 
-test("Admin API client integrates end-to-end with router JWT, Bearer auth, dual-CSV guard, config/tickets, reviewer CRUD, and non-JSON 502 errors", async () => {
+test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-CSV guard, config/tickets, reviewer CRUD, and non-JSON 502 errors", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = 1_764_000_000_000;
-  let tok: string | undefined, lastAuth = "";
-  const client = createAdminApiClient({
-    endpointUrl: "https://wxtz-cloudbase.example.com/wxtz-api", getToken: () => tok,
-    fetchImpl: createRouterFetch(db, ports, SECRET, () => now, (i) => { lastAuth = String((i?.headers as Record<string, string> | undefined)?.Authorization ?? ""); }),
-  });
-  await assert.rejects(() => client.getOverview(), /FORBIDDEN/);
-  tok = signAdminJwt({ sub: "usr_admin_01", role: "admin", exp: now + 600_000 }, SECRET);
-  assert.deepEqual([(await client.getOverview()).readyToShipCount, lastAuth, (await client.previewDouyinCsv({ orderRows: [] })).valid], [0, `Bearer ${tok}`, false]);
-  await assert.rejects(() => client.commitDouyinCsv({ orderRows: [] }), /VALIDATION_ERROR/);
-  const okPrev = await client.previewDouyinCsv({ orderRows: [], confirmZeroRefundsToday: true });
-  await client.setConfig({ key: "finance", value: { monthlyRevenueTaxAlertFen: 8_000_000 } });
-  assert.deepEqual([okPrev.valid, okPrev.newOrderCount, (await client.getConfig("finance")).value.monthlyRevenueTaxAlertFen, await client.listTickets({ status: "open" })], [true, 0, 8_000_000, []]);
-  await db.insert(COLLECTIONS.USERS, {
-    _id: "usr_w_api_set", roles: ["weaver"], funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26188", realName: "林巧手",
-    regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
-  });
-  const snap0 = await client.getSettingsSnapshot(), upd = await client.updateSettings({ doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
-  assert.deepEqual([snap0.doudian.driver, snap0.bagStickers.lowStockQueue.length, upd.snapshot.doudian.driver, upd.snapshot.dispatch.reviewSlaHours], ["ego_cdp", 1, "doudian_openapi", 3]);
-  const dev = await client.issueDeviceSession({ deviceLabel: "客服伴侣", deviceType: "chrome_ext" }), devList = await client.listDeviceSessions();
-  await client.revokeDeviceSession(dev.deviceId);
-  assert.deepEqual([dev.deviceType, devList.length, devList[0].active, "tokenHash" in devList[0], (await client.listDeviceSessions())[0].active], ["chrome_ext", 1, true, false, false]);
-  const genBag = await client.generateBagStickers({ weaverId: "usr_w_api_set", qty: 5 }), repBag = await client.recordBagStickerReplenish({ weaverId: "usr_w_api_set", mode: "solo", qty: 30 });
-  assert.deepEqual([genBag.createdCount, repBag.status, repBag.remainingCountAfter], [5, "sent", 35]);
-  assert.match(genBag.csvContent, /^code,weaverNo,weaverId,batchId\nZJ26188-/);
-  const createdRev = await client.upsertReviewer({ username: "rev_admin_test", displayName: "测试审照员", password: "password123", status: "active" }), revList = await client.listReviewers();
-  assert.deepEqual([createdRev.username, "passwordHash" in createdRev, revList.length, revList[0].username], ["rev_admin_test", false, 1, "rev_admin_test"]);
-  const htmlErr = createAdminApiClient({
-    endpointUrl: "https://wxtz.example.com/wxtz-api", getToken: () => tok,
-    fetchImpl: (async () => ({ ok: false, status: 502, text: async () => "<html><body>502 Bad Gateway</body></html>" }) as Response) as typeof fetch,
-  });
-  await assert.rejects(() => htmlErr.getOverview(), /\[HTTP_502\].*非 JSON/);
+  const origFetch = globalThis.fetch;
+  let lastAuth = "";
+  try {
+    STATE.endpointUrl = "https://wxtz-cloudbase.example.com/wxtz-api";
+    STATE.adminToken = "";
+    globalThis.fetch = createRouterFetch(db, ports, SECRET, () => now, (i) => {
+      lastAuth = String((i?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+    });
+    await assert.rejects(() => callAdmin("admin.overview"), /FORBIDDEN/);
+    const tok = signAdminJwt({ sub: "usr_admin_01", role: "admin", exp: now + 600_000 }, SECRET);
+    STATE.adminToken = tok;
+    assert.deepEqual(
+      [(await callAdmin("admin.overview")).readyToShipCount, lastAuth, (await callAdmin("admin.previewDouyinCsv", { orderRows: [] })).valid],
+      [0, `Bearer ${tok}`, false],
+    );
+    await assert.rejects(() => callAdmin("admin.commitDouyinCsv", { orderRows: [] }), /VALIDATION_ERROR/);
+    const okPrev = await callAdmin("admin.previewDouyinCsv", { orderRows: [], confirmZeroRefundsToday: true });
+    await callAdmin("admin.setConfig", { key: "finance", value: { monthlyRevenueTaxAlertFen: 8_000_000 } });
+    assert.deepEqual(
+      [okPrev.valid, okPrev.newOrderCount, (await callAdmin("admin.getConfig", { key: "finance" })).value.monthlyRevenueTaxAlertFen, await callAdmin("admin.listTickets", { status: "open" })],
+      [true, 0, 8_000_000, []],
+    );
+    await db.insert(COLLECTIONS.USERS, {
+      _id: asUserId("usr_w_api_set"), phone: "13600000188", roles: ["weaver"], tags: [], funnelStage: "approved", acceptingOrders: true, acceptsTrial: true, restDays: [], stockQuota: {}, weaverNo: "ZJ26188", realName: "林巧手",
+      regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
+    });
+    const snap0 = await callAdmin("admin.getSettingsSnapshot");
+    const upd = await callAdmin("admin.updateSettings", { doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
+    assert.deepEqual([snap0.doudian.driver, snap0.bagStickers.lowStockQueue.length, upd.snapshot.doudian.driver, upd.snapshot.dispatch.reviewSlaHours], ["ego_cdp", 1, "doudian_openapi", 3]);
+    const dev = await callAdmin("admin.issueDeviceSession", { deviceLabel: "客服伴侣", deviceType: "chrome_ext" });
+    const devList = await callAdmin("admin.listDeviceSessions");
+    await callAdmin("admin.revokeDeviceSession", { deviceId: dev.deviceId });
+    assert.deepEqual([dev.deviceType, devList.length, devList[0].active, "tokenHash" in devList[0], (await callAdmin("admin.listDeviceSessions"))[0].active], ["chrome_ext", 1, true, false, false]);
+    const genBag = await callAdmin("admin.generateBagStickers", { weaverId: "usr_w_api_set", qty: 5 });
+    const repBag = await callAdmin("admin.recordBagStickerReplenish", { weaverId: "usr_w_api_set", mode: "solo", qty: 30 });
+    assert.deepEqual([genBag.createdCount, repBag.status, repBag.remainingCountAfter], [5, "sent", 35]);
+    assert.match(genBag.csvContent, /^code,weaverNo,weaverId,batchId\nZJ26188-/);
+    const createdRev = await callAdmin("admin.upsertReviewer", { username: "rev_admin_test", displayName: "测试审照员", password: "password123", status: "active" });
+    const revList = await callAdmin("admin.listReviewers");
+    assert.deepEqual([createdRev.username, "passwordHash" in createdRev, revList.length, revList[0].username], ["rev_admin_test", false, 1, "rev_admin_test"]);
+    globalThis.fetch = (async () => ({ ok: false, status: 502, text: async () => "<html><body>502 Bad Gateway</body></html>" }) as Response) as typeof fetch;
+    await assert.rejects(() => callAdmin("admin.overview"), /\[HTTP_502\].*非 JSON/);
+  } finally {
+    globalThis.fetch = origFetch;
+    STATE.endpointUrl = "";
+    STATE.adminToken = "";
+    resetSensitiveAdminState();
+  }
 });
 
-test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
+test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
   const uxGuardUrl = pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
   const { FORBIDDEN_WEAVER_COPY, findWeaverCopyLeaks, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
     FORBIDDEN_WEAVER_COPY: ReadonlyArray<{ term: string; replace: string }>;
@@ -161,15 +219,78 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assertPages("packages/mp-weaver", wApp.pages); assertPages("packages/mp-buyer", bApp.pages);
   assert.ok(FORBIDDEN_WEAVER_COPY.length >= 50, `Expected >=50 unified FORBIDDEN_WEAVER_COPY entries, found ${FORBIDDEN_WEAVER_COPY.length}`);
   assert.equal(findWeaverCopyLeaks("<button>点这里听一遍</button>").some(({ term }) => term === "听一遍"), true, "findWeaverCopyLeaks must catch voice-button copy 「听一遍」");
-  const wFiles = [
-    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts", "utils/format.ts"].map((f) => p("packages/mp-weaver", f)),
-    ...wApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-weaver", `${pg}${e}`))),
-  ];
-  const FORBIDDEN_GET_LOCATION_RE = /\bwx\.getLocation\s*\(/;
+  const MP_SOURCE_EXTS = new Set([".ts", ".js", ".wxml", ".wxss", ".json"]);
+  const MP_SKIP_DIRS = new Set(["node_modules", "dist", "typings", "__tests__", "__repro__"]);
+  const MP_SKIP_FILES = new Set(["project.config.json", "project.private.config.json", "package.json", "tsconfig.json", "sitemap.json"]);
+  const walkMpSourceFiles = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!MP_SKIP_DIRS.has(ent.name)) out.push(...walkMpSourceFiles(full));
+      } else if (ent.isFile() && MP_SOURCE_EXTS.has(path.extname(ent.name)) && !MP_SKIP_FILES.has(ent.name)) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const stripHoverMediaBlocks = (css: string): string => {
+    let out = "", i = 0;
+    while (i < css.length) {
+      const m = css.slice(i).match(/^@media[^{]*hover:\s*hover[^{]*\{/i);
+      if (m) {
+        let depth = 1;
+        i += m[0].length;
+        while (i < css.length && depth > 0) {
+          if (css[i] === "{") depth++;
+          else if (css[i] === "}") depth--;
+          i++;
+        }
+      } else {
+        out += css[i++];
+      }
+    }
+    return out;
+  };
+  const wFiles = walkMpSourceFiles(p("packages/mp-weaver"));
+  const bFiles = walkMpSourceFiles(p("packages/mp-buyer"));
+  assert.ok(wFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-weaver/utils/pageKit.ts"), "walkMpSourceFiles must cover packages/mp-weaver/utils/pageKit.ts");
+  assert.ok(bFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-buyer/utils/version.ts"), "walkMpSourceFiles must cover packages/mp-buyer/utils/version.ts");
+  const FORBIDDEN_GET_LOCATION_RE = /\bwx\s*\.\s*getLocation\b|\bwx\s*\[\s*["'`]getLocation["'`]\s*\]|["'`]getLocation["'`]/;
+  const FORBIDDEN_EASE_IN_RE = /\bease-in\b(?!-out)/i;
+  const FORBIDDEN_SCALE_ZERO_RE = /scale\(\s*0(?:\.0+)?\s*\)/i;
+  const hasUnguardedHover = (css: string) => /:hover\b/.test(stripHoverMediaBlocks(css));
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test('wx.getLocation({ type: "wgs84" })'), true);
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'wx["get" + "Location"]({})')), true);
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'const fn = "getLocation"; wx[fn]({})')), true);
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test("wx.getFuzzyLocation({})"), false);
+  assert.equal(findWeaverCopyLeaks(stripMpComments("probe.ts", 'const s = "\\u542c\\u4e00\\u904d";')).some(({ term }) => term === "听一遍"), true);
+  assert.equal(findWeaverCopyLeaks(stripMpComments("probe.ts", 'const s = "听" + "一遍";')).some(({ term }) => term === "听一遍"), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const e = "\\u{1F600}";')), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const e = "\\uD83D\\uDE00";')), true);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in;"), true);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in-out;"), false);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: opacity 0.2s ease-out;"), false);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0);"), true);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0.0);"), true);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0.96);"), false);
+  assert.equal(hasUnguardedHover(".btn:hover { opacity: 0.8; }"), true);
+  assert.equal(hasUnguardedHover("@media (hover: hover) { .btn:hover { opacity: 0.8; } }"), false);
+  assert.equal(
+    FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'const u = "https://example.com"; wx.getLocation({ type: "wgs84" });')),
+    true,
+    "stripMpComments must preserve code after https:// URL literal on the same line",
+  );
+  assert.equal(
+    FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", '// wx.getLocation({ type: "wgs84" });\n/* wx.getLocation({ type: "wgs84" }); */')),
+    false,
+    "stripMpComments must still strip real line and block comments",
+  );
+  const cloudProbe = stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const label = "听一遍 😀";');
+  assert.equal(findWeaverCopyLeaks(cloudProbe).some(({ term }) => term === "听一遍"), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(cloudProbe), true);
   for (const abs of wFiles) {
-    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""), rel = path.relative(ROOT, abs);
+    const raw = stripMpComments(abs, fs.readFileSync(abs, "utf8")), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
     assert.equal(FORBIDDEN_GET_LOCATION_RE.test(raw), false, `${rel} must not call wx.getLocation (use wx.chooseAddress or wx.getFuzzyLocation)`);
     for (const { term, replace } of FORBIDDEN_WEAVER_COPY) {
@@ -179,22 +300,27 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
       const metricLeaks = findWeaverMetricUnitLeaks(raw);
       assert.deepEqual(metricLeaks, [], `${rel} leaked English length unit(s): ${metricLeaks.join(", ")} (use 厘米/毫米)`);
     }
+    if (rel.endsWith(".wxss")) {
+      const cssNoComments = raw;
+      assert.equal(FORBIDDEN_EASE_IN_RE.test(cssNoComments), false, `${rel} must not use ease-in timing`);
+      assert.equal(FORBIDDEN_SCALE_ZERO_RE.test(cssNoComments), false, `${rel} must not use scale(0)`);
+      assert.equal(hasUnguardedHover(cssNoComments), false, `${rel} must not use unguarded :hover outside @media (hover: hover)`);
+    }
   }
-  const patTs = read("packages/mp-weaver/pages/pattern/index.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.match(read("packages/mp-weaver/app.wxss"), /prefers-reduced-motion/, "packages/mp-weaver/app.wxss must declare prefers-reduced-motion");
+  const patTs = stripMpComments("packages/mp-weaver/pages/pattern/index.ts", read("packages/mp-weaver/pages/pattern/index.ts"));
   for (const re of [/setKeepScreenOn\(\{\s*keepScreenOn:\s*true\s*\}\)/, /vibrateShort\(\{\s*type:\s*"light"\s*\}\)/, /setVisualEffectOnCapture/]) assert.match(patTs, re);
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
   assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
   assert.doesNotMatch(read("packages/mp-weaver/pages/reviewer/index.ts"), /countdownSec:\s*8|Math\.max\(8000,/);
-  const bFiles = [
-    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts"].map((f) => p("packages/mp-buyer", f)),
-    ...bApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-buyer", `${pg}${e}`))),
-  ].filter((abs) => fs.existsSync(abs));
   const FORBIDDEN_BUYER_COPY_RE = /公益|慈善|零抽佣/;
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("公益手工挂件"), true);
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("慈善义卖"), true);
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("零抽佣直购"), true);
+  assert.equal(FORBIDDEN_BUYER_COPY_RE.test(stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const label = "公益手工";')), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const badge = "🎉";')), true);
   for (const abs of bFiles) {
-    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    const raw = stripMpComments(abs, fs.readFileSync(abs, "utf8"));
     assert.equal(FORBIDDEN_BUYER_COPY_RE.test(raw), false, `${path.relative(ROOT, abs)} must not contain forbidden buyer copy (公益/慈善/零抽佣)`);
   }
   const adminViewSources = [
@@ -211,23 +337,23 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
 test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, integer skein pre-save & partial claim)", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 10, 24, 5, 0, 0);
   await db.insert(COLLECTIONS.YARN_CATALOG, {
-    _id: "YARN-WHITE-01", name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true,
+    _id: asYarnCode("YARN-WHITE-01"), name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true,
     isMaterialPack: false, unitWeightG: 50, unitCostFen: asFen(400), supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "active",
   });
   await db.insert(COLLECTIONS.STYLES, {
-    _id: "TZ-SASA-01", name: "天真宝宝·sasa", riskClass: "core", standardMin: 90, patternId: "pat_1",
+    _id: asSkuCode("TZ-SASA-01"), name: "天真宝宝·sasa", riskClass: "core", standardMin: 90, patternId: "pat_1",
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], wasteRateBp: 1000, extraAccessoryCostFen: ZERO_FEN, materialCostFen: asFen(176),
     yarnPoolAccrualFen: asFen(300), craftFeeFen: asFen(2800), weaverShipShareFen: asFen(300), ownerType: "platform", qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN, trafficCommissionBp: 0, requiresEnrollment: false, status: "active",
   });
   await db.insert(COLLECTIONS.PRODUCTS, {
-    _id: "prod_ready_1", skuCode: "TZ-SASA-01", saleType: "ready_stock", title: "现货·天真宝宝", coverFileIds: ["c1"],
+    _id: asProductId("prod_ready_1"), skuCode: "TZ-SASA-01", saleType: "ready_stock", title: "现货·天真宝宝", coverFileIds: ["c1"],
     detailFileIds: ["d1"], priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "48h发", sortOrder: 1, isOnSale: true, updatedAt: now,
   });
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_r18", "13618181818", now, { weaverNo: "WV-R18", pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300 });
   await db.insert(COLLECTIONS.WEAVER_STOCK, {
     _id: weaverStockId(wId, "TZ-SASA-01"), weaverId: wId, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0,
-    reservations: [], items: [{ sourceType: "cancelled_order", createdAt: now }], oldestCreatedAt: now, version: 1, updatedAt: now,
+    reservations: [], items: [{ sourceType: "cancelled_order", createdAt: now }, { sourceType: "cancelled_order", createdAt: now }], oldestCreatedAt: now, version: 1, updatedAt: now,
   });
   const accrue = (i: number) => accrueSettledPackage(db, {
     packageId: `pkg_r18_skein_${i}`, weaverId: wId, craftFeeFen: asFen(2800),
@@ -248,7 +374,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   assert.ok(ord.data.productId === "prod_ready_1" && ord.data.currentOrderId.startsWith("ord_") && ord.data.orderStatus === "paid_waiting_dispatch");
   const candId = await loginUser(db, ports, "mp-weaver", "oid_w_cand_r18", "13619191919", now);
   await db.insert(COLLECTIONS.RECRUIT_FUNNEL, {
-    _id: `funnel_${candId}`, userId: candId, stage: "pending_contract", regionCheckPassed: true, ageConfirmed: true,
+    _id: asRecruitFunnelId(`funnel_${candId}`), userId: candId, stage: "pending_contract", regionCheckPassed: true, ageConfirmed: true,
     quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, sampleInspectResult: "pass", depositStatus: "abolished", version: 3, updatedAt: now,
   });
   rt.openid = "oid_w_cand_r18";
@@ -282,9 +408,10 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
 });
 
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {
-  const { callWeaverCloud } = await import("../../../mp-weaver/utils/cloud.ts"), { callBuyerCloud, requestBuyerPayment } = await import("../../../mp-buyer/utils/cloud.ts");
+  const { callWeaverCloud } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
+  const { callBuyerCloud, requestBuyerPayment } = await importMpModule("../../../mp-buyer/utils/cloud.ts");
   const rt = createMockMpRuntime({ globalData: { localDev: { enabled: true, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", openid: "oid_local_test" } } });
-  const r1 = await callWeaverCloud("weaver.dashboard", {}), r2 = await callBuyerCloud("buyer.listCatalog", {});
+  const r1 = await callWeaverCloud("weaver.dashboard", {}) as unknown as { echoedAction?: string }, r2 = await callBuyerCloud("buyer.listCatalog", {}) as unknown as { echoedAction?: string };
   let paid = false;
   await requestBuyerPayment({ orderId: "ord_local_test_1", onPaid: () => { paid = true; } });
   assert.deepEqual([r1.echoedAction, rt.httpLog[0]?.url, rt.httpLog[0]?.data.app, rt.httpLog[0]?.data.openid, r2.echoedAction, rt.httpLog[1]?.data.app, paid, rt.httpLog[2]?.url, rt.httpLog[2]?.data.orderId],
@@ -308,7 +435,7 @@ test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty
 });
 
 test("mp-weaver deduplicates subscribe prompts, reuses address/phone/name across pages, and runs v3 onboarding cleanly", async () => {
-  const { accumulateWeaverSubscribeQuota, refreshWeaverSubscribeState } = await import("../../../mp-weaver/utils/cloud.ts");
+  const { accumulateWeaverSubscribeQuota, refreshWeaverSubscribeState } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
   const rt = createMockMpRuntime({
     globalData: { subscribeTemplates: { dispatchOffer: "TPL_OFFER", reviewResult: "TPL_REVIEW", yarnDispatched: "TPL_YARN" } },
     callFunction: async ({ action }) => action === "weaver.dashboard" ? { ok: true, data: {
@@ -382,7 +509,7 @@ test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrde
 });
 
 test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwell & reject-tag guard, and exit modal cleanup", async () => {
-  const { getReviewerSession, callReviewerCloud } = await import("../../../mp-weaver/utils/cloud.ts");
+  const { getReviewerSession, callReviewerCloud } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
   const meta = { _id: "rev_acc_01", username: "rev_01", displayName: "林审核" }, hist: any[] = [];
   let queue = [{
     _id: "rev_w03_1", scene: "shipment_qc", targetId: "pkg_w03_1", skuCode: "TZ-SASA-01", skuName: "天真宝宝·奶油小熊",
@@ -492,11 +619,13 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_eta", "13800001122", now, {
     funnelStage: "approved", weaverNo: "ZJ26999", acceptingOrders: true, activeOrderLimit: 3, shippingMode: "auto_pickup", creditLevel: "normal",
   });
-  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("BAG-ETA-001"), code: "BAG-ETA-001", weaverId: wId, status: "unused", version: 1, createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("BAG-ETA-001"), code: "BAG-ETA-001", weaverId: wId, batchId: "batch_eta", status: "unused", version: 1 });
   const item = mkItem("SKU-ETA", "小橘猫挂件", 2500);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderId: "ord_eta_1", assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_eta_1"), channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_refund_early"), channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderIds: [asOrderId("ord_eta_1")], assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_refund_early", now, {
-    orderId: "ord_refund_early", status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, createdAt: now - 600_000,
+    orderIds: [asOrderId("ord_refund_early")], status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, acceptedAt: now - 600_000, updatedAt: now - 600_000,
   }));
   const rt = createMockMpRuntime({ db, ports, now, openid: "oid_w_eta", wx: { makePhoneCall: (o?: { phoneNumber?: string }) => { if (o?.phoneNumber) dialed.push(o.phoneNumber); } } });
   const sub = await rt.loadW("submit");
@@ -504,27 +633,43 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   assert.ok(sub.data.douyinSealEtaText.length > 0 && sub.data.step === "seal");
   sub.setData({ bagStickerCode: "BAG-ETA-001", sealedPhotoFileId: "cloud://seal-eta-1.jpg" }); await sub.onNextToShip();
   assert.ok(sub.data.inlineError === "" && sub.data.step === "douyin_wait" && /明天上午/.test(sub.data.expectedPickupText));
-  await db.put(COLLECTIONS.SHIPMENTS, {
-    _id: shipmentId("pkg_eta_1"), packageId: "pkg_eta_1", fulfillMode: "douyin_online", carrierCode: "YUNDA", trackingNo: "YD778899112233",
-    courierName: "周师傅", courierPhone: "13800138000", expectedPickupText: "预计明天上午 9 点后快递员上门取件", pickupRetryCount: 0, status: "pickup_scheduled", version: 2, updatedAt: now + 1000,
-  });
+  const shipUpd = await atomicSpecValidatedTransition(
+    db,
+    COLLECTIONS.SHIPMENTS,
+    shipmentId("pkg_eta_1"),
+    () => true,
+    (cur) => ({
+      ...cur,
+      carrierCode: "YUNDA",
+      trackingNo: "YD778899112233",
+      courierName: "周师傅",
+      courierPhone: "13800138000",
+      expectedPickupText: "预计明天上午 9 点后快递员上门取件",
+      status: "pickup_scheduled",
+      version: cur.version + 1,
+      updatedAt: now + 1000,
+    }),
+  );
+  assert.equal(shipUpd.updated, true);
   await sub.hydrateContext({ useCache: false }); sub.onCallCourier(); sub.onReportCourierNoShow(); await tick();
   assert.deepEqual([sub.data.trackingLast4, sub.data.courierName, sub.data.courierPhone, dialed, sub.data.reshipRequested], ["2233", "周师傅", "13800138000", ["13800138000"], true]);
   assert.match(sub.data.expectedPickupText, /已通知客服为您加急处理/); sub.onUnload();
   const wk = await rt.loadW("work"); await wk.loadWork({ useCache: false });
   assert.deepEqual([wk.data.showEarlyRefundSheet, wk.data.earlyRefundPkg?._id], [true, "pkg_refund_early"]);
   await wk.onResolveEarlyRefund(wxEvt({ choice: "release_new" }));
-  assert.deepEqual([wk.data.showEarlyRefundSheet, (await db.get<any>(COLLECTIONS.ORDER_PACKAGES, "pkg_refund_early"))?.status], [false, "cancelled_full"]);
+  assert.deepEqual([wk.data.showEarlyRefundSheet, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_refund_early")))?.status], [false, "cancelled_full"]);
   wk.onUnload();
 });
 
 test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, separate voiceFileId & buyer post-ship guard", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 11, 8, 6, 0, 0);
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_sd", "13688881111", now, { funnelStage: "approved", acceptingOrders: true, shippingMode: "self_dropoff", weaverNo: "ZJ26881" });
-  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: "stk_BAG-SD-001", code: "BAG-SD-001", weaverId: wId, status: "unused", version: 1, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_clean", now, { channel: "mp_wechat", orderIds: ["ord_sd_1"], assignedWeaverId: wId, itemsSnapshot: mkItem("SKU-A", "小丸子") }));
+  await db.insert(COLLECTIONS.BAG_STICKERS, { _id: asBagStickerId("stk_BAG-SD-001"), code: "BAG-SD-001", weaverId: wId, batchId: "batch_sd", status: "unused", version: 1 });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_sd_1"), channel: "mp_wechat", skuCode: "SKU-A", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_sd_2"), channel: "mp_wechat", skuCode: "SKU-B", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_clean", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_sd_1")], assignedWeaverId: wId, itemsSnapshot: mkItem("SKU-A", "小丸子") }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_frozen", now, {
-    channel: "mp_wechat", orderIds: ["ord_sd_2"], assignedWeaverId: wId, aftersaleState: "pending_review", itemsSnapshot: mkItem("SKU-B", "小棉花"),
+    channel: "mp_wechat", orderIds: [asOrderId("ord_sd_2")], assignedWeaverId: wId, aftersaleState: "pending_review", itemsSnapshot: mkItem("SKU-B", "小棉花"),
   }));
   const rtW = createMockMpRuntime({ db, ports, now, openid: "oid_w_sd" });
   const runSub = async (packageId: string, sealedPhotoFileId: string) => {
@@ -542,10 +687,17 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   tp.onUnload();
   const rev = await rtW.loadW("reviewer"); assert.ok(rev); rev.onUnload();
   const bId = await loginUser(db, ports, "mp-buyer", "oid_b_w2", "13966667777", now);
-  const baseOrd = { channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-A", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: 0, createdAt: now, updatedAt: now };
-  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: "ord_b_shipped", status: "paid", paidAt: now });
-  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: "ord_b_closed", status: "closed" });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: ["ord_b_shipped"], status: "shipped", totalMin: 60 }));
+  const baseOrd = { channel: "mp_wechat" as const, buyerUserId: bId, productId: asProductId("prod_1"), skuCode: "SKU-A", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: ZERO_FEN, createdAt: now, updatedAt: now };
+  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_shipped"), status: "paid", paidAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_closed"), status: "closed" });
+  await db.seedBatch(async () => {
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: [asOrderId("ord_b_shipped")], status: "shipped", totalMin: 60 }));
+    await db.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_b_shipped"), packageId: asPackageId("pkg_b_shipped"), fulfillMode: "kuaidi100_pickup",
+      carrierCode: "zhongtong", trackingNo: "ZT_B_SHIPPED_01", pickupRetryCount: 0, pickedUpAt: now,
+      status: "in_transit", version: 1, updatedAt: now,
+    });
+  });
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w2" }).loadB("order"); await bOrd.loadOrderHistory();
   const vShip = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped"), vClosed = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
   assert.deepEqual([vShip.canPostShipAfterSale, vShip.canInTransitAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, true, "已关闭", false]); bOrd.onUnload();
@@ -555,9 +707,11 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.now();
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_w9_cli", "13688889991", now, { funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26991" });
   const item = mkItem("SKU-W9", "小萨萨");
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: ["ord_w9_1"], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
-  await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: "pkg_w9_unsched", fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: ["ord_w9_2"], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_1"), channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_2"), channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_w9_1")], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
+  await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: asPackageId("pkg_w9_unsched"), fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: [asOrderId("ord_w9_2")], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));
   const wk = await createMockMpRuntime({ db, ports, now, openid: "oid_w_w9_cli" }).loadW("work");
   await wk.loadWork({ useCache: false });
   const allWk = [wk.data.headWork, ...(wk.data.otherWork || [])].filter(Boolean);
@@ -568,8 +722,8 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   wk.onUnload();
 
   const bId = await loginUser(db, ports, "mp-buyer", "oid_b_w9_cli", "13966669991", now);
-  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_unpaid", channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-W9", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: 0, paymentId: "pay_ord_w9_unpaid", status: "unpaid", createdAt: now - 60_000, updatedAt: now - 60_000 });
-  await db.insert(COLLECTIONS.PAYMENTS, { _id: "pay_ord_w9_unpaid", orderId: "ord_w9_unpaid", buyerUserId: bId, mchId: "MCH_DEFAULT", outTradeNo: "WXTZ_ord_w9_unpaid", amountFen: asFen(4900), prepayId: "prepay_w9_1", prepayPayParams: { package: "prepay_id=prepay_w9_1" }, prepayCreatedAt: now - 60_000, status: "init" });
+  await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_w9_unpaid"), channel: "mp_wechat", buyerUserId: bId, productId: asProductId("prod_1"), skuCode: "SKU-W9", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: ZERO_FEN, paymentId: asPaymentId("pay_ord_w9_unpaid"), status: "unpaid", createdAt: now - 60_000, updatedAt: now - 60_000 });
+  await db.insert(COLLECTIONS.PAYMENTS, { _id: asPaymentId("pay_ord_w9_unpaid"), orderId: asOrderId("ord_w9_unpaid"), buyerUserId: bId, mchId: "MCH_DEFAULT", outTradeNo: "WXTZ_ord_w9_unpaid", amountFen: asFen(4900), prepayId: "prepay_w9_1", prepayPayParams: { package: "prepay_id=prepay_w9_1" }, prepayCreatedAt: now - 60_000, status: "init" });
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w9_cli" }).loadB("order");
   await bOrd.loadOrderHistory();
   const vUnpaid = bOrd.data.orders.find((o: any) => o.orderId === "ord_w9_unpaid");
@@ -637,4 +791,66 @@ test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI cont
     if (prevLocation === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLocation;
   }
+});
+
+test("Architecture guard: mp-weaver and mp-buyer never redefine clientPrimitives locally outside utils/sharedPrimitives.ts", () => {
+  const SHARED_MP_PRIMITIVES = [
+    "isRecord",
+    "readErrorMessage",
+    "readErrorCode",
+    "isWeChatCancelError",
+    "normalizePhoneDigits",
+    "fenToYuanText",
+  ] as const;
+  const LOCAL_DEF_RE = new RegExp(
+    `\\b(?:function\\s+(${SHARED_MP_PRIMITIVES.join("|")})\\b|(?:const|let|var)\\s+(${SHARED_MP_PRIMITIVES.join("|")})\\s*=)`,
+    "g",
+  );
+  const scanMpPrimitiveDup = (rel: string, rawSrc: string): string[] => {
+    const { codeNoComments } = lexJsTs(rawSrc);
+    const hits: string[] = [];
+    for (const m of codeNoComments.matchAll(LOCAL_DEF_RE)) {
+      const name = m[1] || m[2];
+      hits.push(`${rel}: local ${name} definition — import/re-export from utils/sharedPrimitives.ts (synced from @wxtz/shared clientPrimitives.ts) instead`);
+    }
+    return hits;
+  };
+
+  // Negative mutation self-tests
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-weaver/utils/cloud.ts", `export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;`).length === 1,
+  );
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-buyer/utils/cloud.ts", `export function readErrorMessage(err: unknown) { return String(err || ""); }`).length === 1,
+  );
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-weaver/pages/submit/index.ts", `const fenToYuanText = (n: number) => String(n);`).length === 1,
+  );
+  assert.deepEqual(
+    scanMpPrimitiveDup("packages/mp-weaver/utils/cloud.ts", `import { isRecord, readErrorMessage } from "./sharedPrimitives";\nexport { isRecord, readErrorMessage };`),
+    [],
+  );
+
+  const SKIP_DIRS = new Set(["node_modules", "dist", "typings", "__tests__", "__repro__", "miniprogram_npm"]);
+  const walkMpCodeFiles = (dir: string): string[] => {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (SKIP_DIRS.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkMpCodeFiles(full));
+      else if (ent.isFile() && (ent.name.endsWith(".ts") || ent.name.endsWith(".js")) && !ent.name.endsWith(".d.ts")) out.push(full);
+    }
+    return out;
+  };
+
+  const violations: string[] = [];
+  for (const pkgDir of ["packages/mp-weaver", "packages/mp-buyer"]) {
+    for (const abs of walkMpCodeFiles(path.join(ROOT, pkgDir))) {
+      const rel = path.relative(ROOT, abs).replace(/\\/g, "/");
+      if (rel === `${pkgDir}/utils/sharedPrimitives.ts`) continue;
+      violations.push(...scanMpPrimitiveDup(rel, fs.readFileSync(abs, "utf8")));
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
 });

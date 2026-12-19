@@ -95,6 +95,22 @@ export const UNSETTLED: readonly OrderPackageStatus[] = [
   "manual_hold",
 ] as const;
 
+export const PACKAGE_STATUS_GROUPS = Object.freeze({
+  UNASSIGNED_BACKLOG: Object.freeze(["confirming", "waiting_dispatch"] as const satisfies readonly OrderPackageStatus[]),
+  CAPACITY_ACTIVE_WORKLOAD: Object.freeze(["offered", "making", "photo_review"] as const satisfies readonly OrderPackageStatus[]),
+  PRE_SEAL_CAPACITY_PIPELINE: Object.freeze(["confirming", "waiting_dispatch", "offered", "making", "photo_review"] as const satisfies readonly OrderPackageStatus[]),
+  DISPATCH_WEAVER_IN_HAND: Object.freeze(["offered", "making", "photo_review", "awaiting_seal"] as const satisfies readonly OrderPackageStatus[]),
+  WEAVER_PRE_SHIP_ACTIVE: Object.freeze(["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] as const satisfies readonly OrderPackageStatus[]),
+  WEAVER_ACCEPTED_PRE_SHIP: Object.freeze(["making", "photo_review", "awaiting_seal", "ready_to_ship"] as const satisfies readonly OrderPackageStatus[]),
+  MERGEABLE_CONFIRMING: Object.freeze(["confirming", "manual_hold"] as const satisfies readonly OrderPackageStatus[]),
+  SEALED_VERIFY_CANDIDATES: Object.freeze(["ready_to_ship", "manual_hold", "cancelled_full", "cancelled_made"] as const satisfies readonly OrderPackageStatus[]),
+  CANCELLED: Object.freeze(["cancelled_full", "cancelled_made"] as const satisfies readonly OrderPackageStatus[]),
+  GOVERNANCE_IN_FLIGHT: Object.freeze(["making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed"] as const satisfies readonly OrderPackageStatus[]),
+  SETTLED_OR_READY: Object.freeze(["settled_ready", "settled"] as const satisfies readonly OrderPackageStatus[]),
+  PAYOUT_ELIGIBLE: Object.freeze(["settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),
+  WEAVER_INCOME_HISTORY: Object.freeze(["signed", "settled_ready", "settled", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),
+}) satisfies Readonly<Record<string, readonly OrderPackageStatus[]>>;
+
 export const OPEN_AFTERSALE_STATES: readonly OpenPackageAftersaleState[] = [
   "pending_review",
   "cancel_pickup_pending",

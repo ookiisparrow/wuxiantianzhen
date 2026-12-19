@@ -1,4 +1,4 @@
-import { callWeaverCloud, fetchWeaverDashboard } from "../../utils/cloud";
+import { callWeaverCloud, fetchWeaverDashboard, readErrorMessage } from "../../utils/cloud";
 import { formatPackageForV10, shouldShowLoadError, syncWeaverTabBadges, type FormattedPackage } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
@@ -28,8 +28,8 @@ createWeaverPage({
         acceptingOrders, headWork, otherWork: headWork ? workItems.filter((p) => p._id !== headWork._id) : [],
         earlyRefundPkg, showEarlyRefundSheet: Boolean(earlyRefundPkg), loadError: "", loading: false,
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法加载订单，请稍后重试。" } : {}) });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法加载订单，请稍后重试。") } : {}) });
     }
   },
 
@@ -74,7 +74,7 @@ createWeaverPage({
     const choice = String(e?.currentTarget?.dataset?.choice || "") === "keep_as_stock" ? "keep_as_stock" : "release_new";
     if (!pkg?._id) return;
     return runBusy(this, async () => {
-      const res = await callWeaverCloud<{ stockRegistered?: boolean }>("weaver.resolveEarlyRefundChoice", { packageId: pkg._id, choice });
+      const res = await callWeaverCloud("weaver.resolveEarlyRefundChoice", { packageId: pkg._id, choice });
       if (this._unloaded) return;
       this.setData({ showEarlyRefundSheet: false, earlyRefundPkg: null, loadError: "" });
       const msg = choice === "release_new" ? "已取消这单，可接新单" : res?.stockRegistered ? "已保留，做好后优先寄出" : "已登记留存，做好后在帮助里发照片确认即可";
@@ -103,7 +103,7 @@ createWeaverPage({
       wx?.showToast?.({ title: "已退回这单", icon: "success" });
       this.setData({ showAbandonSheet: false, abandonPackageId: "", loadError: "" });
       await this.loadWork();
-    }, { errKey: "loadError", clearError: false, onError: (err) => this.setData({ showAbandonSheet: false, abandonPackageId: "", loadError: err?.message || "退回失败，请稍后重试。" }) });
+    }, { errKey: "loadError", clearError: false, onError: (err) => this.setData({ showAbandonSheet: false, abandonPackageId: "", loadError: readErrorMessage(err, "退回失败，请稍后重试。") }) });
   },
   onGoOffers() { wx?.switchTab?.({ url: "/pages/workbench/index" }); },
 });

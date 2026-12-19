@@ -1,12 +1,12 @@
+import type { BuyerCloudAction, CloudActionInput, CloudActionOutput, CloudCallPayload } from "../../../shared/src/contracts/cloudContracts.ts";
 import {
   callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev,
-  isWeChatCancelError, normalizePhoneDigits, requestBuyerPayment,
-  type BuyerAddressRaw, type BuyerOrderHistoryItem,
+  isWeChatCancelError, normalizePhoneDigits, readErrorCode, readErrorMessage, requestBuyerPayment,
+  type BuyerAddressRaw,
 } from "../../utils/cloud";
 
 type BuyerRefundTrigger = "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect" | "logistics_loss";
 type PendingPayEntry = { orderId: string; productId: string; receiverAddrId: string; createdAt: number; payParams?: Record<string, unknown> };
-type ListOrdersRes = BuyerOrderHistoryItem[] | { orders?: BuyerOrderHistoryItem[]; defaultAddress?: BuyerAddressRaw | null };
 type OrderView = {
   orderId: string; productId: string; skuCode: string; qty: number; totalYuan: string;
   orderStatus: string; orderStatusLabel: string; packageId: string; packageStatus: string;
@@ -67,7 +67,7 @@ Page({
   onUnload() { this._unloaded = true; },
   onShow() {
     this._unloaded = false;
-    const gd = getAppGlobal(), patch: Record<string, any> = {}, nextLocal = Boolean(gd?.localDev?.enabled);
+    const gd = getAppGlobal(), patch: Record<string, unknown> = {}, nextLocal = Boolean(gd?.localDev?.enabled);
     if (nextLocal !== this.data.isLocalDev) patch.isLocalDev = nextLocal;
     if (gd?.pendingCheckoutProductId) {
       const pid = String(gd.pendingCheckoutProductId);
@@ -79,7 +79,7 @@ Page({
     void this.loadOrderHistory();
   },
 
-  _setActive(view: OrderView, extra: Record<string, any> = {}) {
+  _setActive(view: OrderView, extra: Record<string, unknown> = {}) {
     if (!this._unloaded) this.setData({ ...extra, currentOrderId: view.orderId, orderStatus: view.orderStatus, activeOrder: view });
   },
 
@@ -88,25 +88,25 @@ Page({
     this._busy = true;
     this.setData({ submitting: true, inlineError: "" });
     try { return await fn(); }
-    catch (err: any) {
-      if (!this._unloaded && fallbackErr) this.setData(err?.code === "PHONE_REQUIRED" ? { needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" } : { inlineError: err?.message || fallbackErr });
+    catch (err: unknown) {
+      if (!this._unloaded && fallbackErr) this.setData(readErrorCode(err) === "PHONE_REQUIRED" ? { needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" } : { inlineError: readErrorMessage(err, fallbackErr) });
       return undefined;
     } finally { this._busy = false; if (!this._unloaded) this.setData({ submitting: false }); }
   },
   async loadOrderHistory() {
     const seq = ++this._reqSeq;
     try {
-      const res = await callBuyerCloud<ListOrdersRes>("buyer.listOrders", {}, { silent: true });
+      const res = await callBuyerCloud("buyer.listOrders", {}, { silent: true });
       if (this._unloaded || seq !== this._reqSeq) return;
-      const rawOrders = Array.isArray(res) ? res : Array.isArray(res?.orders) ? res.orders : [];
-      const defaultAddr = !Array.isArray(res) ? res?.defaultAddress || null : null;
+      const rawOrders = Array.isArray(res?.orders) ? res.orders : [];
+      const defaultAddr = res?.defaultAddress || null;
       const nowMs = Date.now();
       for (const item of rawOrders) {
         const o = item.order;
         const p = this._pendingPayByOrder[o._id];
-        if ((o.status !== "unpaid" && o.status !== "pending_pay") || (p && nowMs - p.createdAt >= PENDING_PAY_TTL_MS)) {
+        if (o.status !== "unpaid" || (p && nowMs - p.createdAt >= PENDING_PAY_TTL_MS)) {
           delete this._pendingPayByOrder[o._id];
-        } else if (!p && (o.status === "unpaid" || o.status === "pending_pay") && (item.prepayPayParams || isBuyerLocalDev())) {
+        } else if (!p && o.status === "unpaid" && (item.prepayPayParams || isBuyerLocalDev())) {
           const createdAt = item.prepayCreatedAt ?? o.createdAt ?? nowMs;
           if (nowMs - createdAt < PENDING_PAY_TTL_MS) {
             this._pendingPayByOrder[o._id] = { orderId: o._id, productId: o.productId || "", receiverAddrId: o.receiverAddrId || "", createdAt, payParams: item.prepayPayParams };
@@ -118,13 +118,13 @@ Page({
         orderStatus: o.status || "", packageId, packageStatus, trackingNo, carrierCode, latestRefundStatus: latestRefund?.status,
       }, this._pendingPayByOrder));
       const target = (this.data.currentOrderId ? orders.find((v) => v.orderId === this.data.currentOrderId) : undefined) || orders[0];
-      const patch: Record<string, any> = { orders, needsPhoneAuth: false, loadingOrders: false };
+      const patch: Record<string, unknown> = { orders, needsPhoneAuth: false, loadingOrders: false };
       if (!this.data.receiverAddrId && defaultAddr?._id) Object.assign(patch, { receiverAddrId: defaultAddr._id, addr: defaultAddr });
       if (target) Object.assign(patch, { currentOrderId: target.orderId, orderStatus: target.orderStatus, activeOrder: target });
       if (this.data.pendingRetryOrderId && !this._pendingPayByOrder[this.data.pendingRetryOrderId]) patch.pendingRetryOrderId = "";
       this.setData(patch);
-    } catch (err: any) {
-      if (!this._unloaded && seq === this._reqSeq) this.setData({ loadingOrders: false, ...(err?.code === "PHONE_REQUIRED" ? { needsPhoneAuth: true } : {}) });
+    } catch (err: unknown) {
+      if (!this._unloaded && seq === this._reqSeq) this.setData({ loadingOrders: false, ...(readErrorCode(err) === "PHONE_REQUIRED" ? { needsPhoneAuth: true } : {}) });
     }
   },
 
@@ -133,15 +133,15 @@ Page({
       await ensureBuyerLoggedIn(isBuyerLocalDev() && localPhone ? { phone: localPhone, silent: true } : { silent: true });
       if (!this._unloaded && this.data.needsPhoneAuth) this.setData({ needsPhoneAuth: false, inlineError: "" });
       return true;
-    } catch (err: any) {
-      if (err?.code !== "PHONE_REQUIRED") throw err;
+    } catch (err: unknown) {
+      if (readErrorCode(err) !== "PHONE_REQUIRED") throw err;
       if (!this._unloaded) this.setData({ needsPhoneAuth: true, inlineError: "首次下单请先授权微信手机号" });
       return false;
     }
   },
-  async _saveAddress(addr: BuyerAddressRaw): Promise<string> {
+  async _saveAddress(addr: CloudActionInput<"buyer.saveAddress">): Promise<string> {
     if (!(await this._ensureAuth(addr.contactPhone))) { if (!this._unloaded) this.setData({ addr }); return ""; }
-    const saved = await callBuyerCloud<{ _id: string }>("buyer.saveAddress", { ...addr, isDefault: true });
+    const saved = await callBuyerCloud("buyer.saveAddress", { ...addr, isDefault: true });
     if (!this._unloaded) this.setData({ addr, receiverAddrId: saved._id, needsPhoneAuth: false, inlineError: "" });
     return saved._id;
   },
@@ -201,8 +201,13 @@ Page({
       let addrId = this.data.receiverAddrId;
       if (!addrId || addrId === "addr_buyer_default") {
         const a = this.data.addr as BuyerAddressRaw | null;
-        if (a?.contactName && a.contactPhone && a.province && a.city && a.district && a.detail) addrId = await this._saveAddress(a);
-        else if (wx?.chooseAddress) addrId = await this._pickWechatAddress();
+        if (a?.contactName && a.contactPhone && a.province && a.city && a.district && a.detail) {
+          addrId = await this._saveAddress({
+            ...a,
+            contactName: a.contactName, contactPhone: a.contactPhone,
+            province: a.province, city: a.city, district: a.district, detail: a.detail,
+          });
+        } else if (wx?.chooseAddress) addrId = await this._pickWechatAddress();
         if (!addrId) { if (!this.data.needsPhoneAuth) toast("请先选择真实收货地址再下单"); return; }
       }
       const pending = this._pendingPayByOrder as Record<string, PendingPayEntry>;
@@ -219,7 +224,7 @@ Page({
         this._createOrderIdemScope = idemScope;
         this._createOrderIdemKey = `mp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       }
-      const res = await callBuyerCloud<{ order?: { _id?: string }; prepay?: { payParams?: Record<string, unknown> } }>("buyer.createOrder", {
+      const res = await callBuyerCloud("buyer.createOrder", {
         productId: this.data.productId, receiverAddrId: addrId, qty: 1, referrerCreatorId: gd?.referrerCreatorId || undefined,
         idempotencyKey: this._createOrderIdemKey,
       });
@@ -241,12 +246,12 @@ Page({
     if (this.data.receiverAddrId && entry.receiverAddrId && entry.receiverAddrId !== this.data.receiverAddrId) { clear(); return toast("收货地址已更换，请重新提交订单"); }
     await this._runBusy(() => this._invokePay(entry));
   },
-  async _callOrderAction(opts: {
-    action: string; payload: Record<string, unknown>; orderId: string; fallbackErr: string; awaitReload?: boolean;
-    onSuccess: (res: any) => { patch: Partial<OrderView> & { orderStatus: string }; toast: string; icon: "success" | "none" };
+  async _callOrderAction<A extends BuyerCloudAction>(opts: {
+    action: A; payload: CloudCallPayload<A>; orderId: string; fallbackErr: string; awaitReload?: boolean;
+    onSuccess: (res: CloudActionOutput<A>) => { patch: Partial<OrderView> & { orderStatus: string }; toast: string; icon: "success" | "none" };
   }) {
     await this._runBusy(async () => {
-      const { patch, toast: msg, icon } = opts.onSuccess(await callBuyerCloud<any>(opts.action, opts.payload));
+      const { patch, toast: msg, icon } = opts.onSuccess(await callBuyerCloud(opts.action, opts.payload));
       if (opts.orderId === this.data.currentOrderId) this._setActive(makeOrderView({ ...(this.data.activeOrder || {}), orderId: opts.orderId, ...patch }));
       toast(msg, icon);
       if (opts.awaitReload) await this.loadOrderHistory(); else void this.loadOrderHistory();
@@ -255,9 +260,9 @@ Page({
   onConfirmReceipt(e?: WxEvent) {
     const ds = e?.currentTarget?.dataset;
     const packageId = String(ds?.packageId || this.data.activeOrder?.packageId || ""), orderId = String(ds?.orderId || this.data.currentOrderId || "");
-    if (!packageId && !orderId) return;
+    if (!packageId) return;
     return this._callOrderAction({
-      action: "buyer.confirmReceipt", payload: { ...(packageId ? { packageId } : {}), ...(orderId ? { orderId } : {}) },
+      action: "buyer.confirmReceipt", payload: { packageId, ...(orderId ? { orderId } : {}) },
       orderId, fallbackErr: "确认收货失败，请稍后重试", awaitReload: true,
       onSuccess: () => ({ patch: { orderStatus: "fulfilled", packageId, packageStatus: "signed" }, toast: "已确认收货，感谢结缘", icon: "success" }),
     });
@@ -271,7 +276,7 @@ Page({
     return this._callOrderAction({
       action: "buyer.requestRefund", payload: { orderId, reason: reason || this.data.refundReason, trigger },
       orderId, fallbackErr: "售后申请失败，请稍后重试",
-      onSuccess: (res: { status?: string }) => {
+      onSuccess: (res) => {
         const st = res?.status || (trigger === "buyer_pre_dispatch" ? "succeeded" : "pending_review");
         const instant = st === "succeeded", processing = st === "refunding";
         return {

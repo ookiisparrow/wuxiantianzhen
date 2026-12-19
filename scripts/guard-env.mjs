@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,11 +8,18 @@ import { collectChangedRepoFiles, parseBaseFlag } from "./diff-base.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".zip"]);
 const FORBIDDEN = [
-  { label: "Legacy CloudBase envId", token: "cloudbase-d4gcssqbv06865479" },
-  { label: "Retired staging CloudBase envId", token: "gengduomi-d2gx44r3jda1fb1c4" },
+  { label: "Legacy CloudBase envId — replace with cloud1-d8g0zdtwsc86f0ed8", token: "cloudbase-d4gcssqbv06865479" },
+  { label: "Retired staging CloudBase envId — replace with cloud1-d8g0zdtwsc86f0ed8", token: "gengduomi-d2gx44r3jda1fb1c4" },
   { label: "Legacy MiniProgram appId", token: "wxcbd2fb68b81bcfb1" },
-  { label: "Legacy package scope", token: "@ldrw/" },
+  { label: "Legacy package scope — replace with @wxtz/", token: "@ldrw/" },
 ];
+const TRACKED_SENSITIVE_FILES = [
+  ".env.local",
+  ".env.cloud.local",
+  ".local-dev/cloudbaserc.prod.deploy.json",
+];
+const EXPECTED_PROD_WEAVER_APPID = "wx54503a5b14130683";
+const EXPECTED_PROD_CLOUDBASE_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 
 const SCAN_DIRS = ["packages", "scripts", ".agents", "AGENTS.md", "README.md", "package.json", "cloudbaserc.json", "cloudbaserc.prod.json"];
 const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", "docs", "archive"]);
@@ -99,6 +107,52 @@ function findManifestDiffFields(a, b, prefix = "") {
         token: diffs[0],
       });
     }
+  }
+}
+
+{
+  const weaverCfgPath = path.join(ROOT, "packages/mp-weaver/project.config.json");
+  if (fs.existsSync(weaverCfgPath)) {
+    const weaverCfg = JSON.parse(fs.readFileSync(weaverCfgPath, "utf8"));
+    if (weaverCfg?.appid !== EXPECTED_PROD_WEAVER_APPID) {
+      hits.push({
+        file: "packages/mp-weaver/project.config.json",
+        label: `Expected production weaver appid ${EXPECTED_PROD_WEAVER_APPID}`,
+        token: String(weaverCfg?.appid ?? ""),
+      });
+    }
+  }
+  const prodRcPath = path.join(ROOT, "cloudbaserc.prod.json");
+  if (fs.existsSync(prodRcPath)) {
+    const prodRc = JSON.parse(fs.readFileSync(prodRcPath, "utf8"));
+    if (prodRc?.envId !== EXPECTED_PROD_CLOUDBASE_ENV_ID) {
+      hits.push({
+        file: "cloudbaserc.prod.json",
+        label: `Expected production CloudBase envId ${EXPECTED_PROD_CLOUDBASE_ENV_ID}`,
+        token: String(prodRc?.envId ?? ""),
+      });
+    }
+  }
+}
+
+if (fs.existsSync(path.join(ROOT, ".git"))) {
+  try {
+    const out = execFileSync("git", ["ls-files", "--", ...TRACKED_SENSITIVE_FILES], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    for (const secretPath of out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+      hits.push({
+        file: secretPath,
+        label: `Sensitive local secret file is tracked in Git — run \`git rm --cached ${secretPath}\``,
+        token: secretPath,
+      });
+    }
+  } catch (err) {
+    const detail = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+    console.error(`[guard:env] FAILED — git ls-files tracked-secret check errored (fail-closed): ${detail}`);
+    process.exit(1);
   }
 }
 

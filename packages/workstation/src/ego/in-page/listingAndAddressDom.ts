@@ -1,0 +1,314 @@
+import type { InPageDomHelpersRuntime, InPageLocator } from "./domHelpers.ts";
+import { evalInPage, evalInPageWithPreamble } from "./pageCommon.ts";
+
+declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
+declare const isVis: InPageDomHelpersRuntime["isVis"];
+declare const norm: InPageDomHelpersRuntime["norm"];
+declare const setNative: InPageDomHelpersRuntime["setNative"];
+declare const matchSkuExact: InPageDomHelpersRuntime["matchSkuExact"];
+
+interface CloneSkuInput {
+  priceFen: number;
+  initialSafeStock: number;
+  skuCode: string;
+}
+
+interface AddressPrefillInput {
+  smartFillLine?: string;
+  alias: string;
+  contactPhone: string;
+  detail: string;
+  dryRunCloseModal?: boolean;
+}
+
+export function evalVerifyInputSelector(selectorArgExpr: string): string {
+  const verifySelector: (sel: string) => boolean = (sel) => {
+    try {
+      const el = document.querySelector(sel);
+      const r = el?.getBoundingClientRect();
+      return Boolean(r && r.width > 0 && r.height > 0 && el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA"));
+    } catch (e) {
+      console.warn("[ego] verify selector failed:", sel, e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  };
+  return evalInPage(verifySelector, selectorArgExpr);
+}
+
+export function evalFillPresaleDays(domHelpersJs: string, daysArgExpr: string): string {
+  const fillPresaleDays: (days: number) => boolean = (days) => {
+    const el = [...document.querySelectorAll("input")].find(
+      (i) => /预售|天后发货|发货天数/.test(i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")
+        && /天|请输入/.test((i.getAttribute("placeholder") || "") + (i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")),
+    );
+    return el ? setNative(el, String(days), true) : false;
+  };
+  return evalInPageWithPreamble(domHelpersJs, fillPresaleDays, daysArgExpr);
+}
+
+export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: string): string {
+  const fillAndReadback: (arg: {
+    titleSel: string;
+    stockSel: string;
+    erpSel: string;
+    priceSel: string;
+    skus?: readonly CloneSkuInput[];
+  }) => Promise<{ title: string; skuCodes: string[]; pricesFen: number[]; stocks: number[] }> = async ({
+    titleSel,
+    stockSel,
+    erpSel,
+    priceSel,
+    skus,
+  }) => {
+    const isFieldEl = (el: Element | null | undefined): el is HTMLInputElement | HTMLTextAreaElement =>
+      Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement) || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement)));
+    const asField = (el: Element | null | undefined): HTMLInputElement | HTMLTextAreaElement | null =>
+      isFieldEl(el) ? el : null;
+    const locateRows = () => {
+      const allInputs = [...document.querySelectorAll("input")];
+      const stockEls = [...document.querySelectorAll(stockSel)].map(asField);
+      const erpEls = [...document.querySelectorAll(erpSel)].map(asField);
+      const fbPrices = [...document.querySelectorAll(priceSel)].map(asField);
+      const getRow = (i: number) => {
+        const stockEl = stockEls[i] || null;
+        const erpEl = erpEls[i] || null;
+        const row = stockEl?.closest("tr, [class*='row'], [class*='sku'], [class*='item']") || erpEl?.closest("tr, [class*='row'], [class*='sku'], [class*='item']");
+        const prev = stockEl instanceof HTMLInputElement ? allInputs[allInputs.indexOf(stockEl) - 1] : null;
+        const priceEl = asField(row?.querySelector('input.ecom-g-input-number-input[placeholder="请输入"]'))
+          || (prev?.type === "text" && prev.className.includes("input-number") ? prev : null)
+          || fbPrices[i]
+          || null;
+        return { stockEl, erpEl: asField(row?.querySelector(erpSel)) || erpEl, priceEl };
+      };
+      return { count: Math.max(stockEls.length, erpEls.length), getRow };
+    };
+    if (Array.isArray(skus) && skus.length > 0) {
+      const { getRow } = locateRows();
+      for (let i = 0; i < skus.length; i++) {
+        const { stockEl, erpEl, priceEl } = getRow(i);
+        const sku = skus[i];
+        if (priceEl) setNative(priceEl, (sku.priceFen / 100).toFixed(2).replace(/\.00$/, ""), true);
+        if (stockEl) setNative(stockEl, String(sku.initialSafeStock), true);
+        if (erpEl) setNative(erpEl, sku.skuCode, true);
+      }
+      await sleepIn(800);
+    }
+    const titleEl = asField(document.querySelector(titleSel));
+    const title = titleEl?.value?.trim() || "";
+    const { count, getRow } = locateRows();
+    const skuCodes: string[] = [];
+    const pricesFen: number[] = [];
+    const stocks: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const { stockEl, erpEl, priceEl } = getRow(i);
+      const code = erpEl?.value?.trim() || "";
+      const p = Math.round(Number.parseFloat(String(priceEl?.value || "").replace(/[^\d.]/g, "")) * 100);
+      const st = Number.parseInt(stockEl?.value || "", 10);
+      if (!code && !Number.isFinite(p) && !Number.isFinite(st)) continue;
+      skuCodes.push(code);
+      pricesFen.push(Number.isFinite(p) && p > 0 ? p : 0);
+      stocks.push(Number.isFinite(st) ? st : -1);
+    }
+    return { title, skuCodes, pricesFen, stocks };
+  };
+  return evalInPageWithPreamble(domHelpersJs, fillAndReadback, argExpr);
+}
+
+export function evalFindButtonCoords(domHelpersJs: string, targetArgExpr: string): string {
+  const findCoords: (target: string) => { x: number; y: number } | null = (target) => {
+    const btn = [...document.querySelectorAll("button, [role='button']")].find(
+      (b) => isVis(b) && norm(b, true).includes(target.replace(/\s+/g, "")),
+    );
+    if (!btn) return null;
+    btn.scrollIntoView({ block: "center" });
+    const r = btn.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  };
+  return evalInPageWithPreamble(domHelpersJs, findCoords, targetArgExpr);
+}
+
+export function evalSearchGoodsList(domHelpersJs: string, argExpr: string): string {
+  const searchGoods: (arg: { sel: string; q: string }) => void = ({ sel, q }) => {
+    const inp = document.querySelector(sel);
+    if (!inp || !(inp instanceof HTMLInputElement)) return;
+    setNative(inp, q);
+    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    const btn = [...document.querySelectorAll("button")].find((b) => /^(?:查询|搜索)$/.test(norm(b)));
+    if (btn) btn.click();
+  };
+  return evalInPageWithPreamble(domHelpersJs, searchGoods, argExpr);
+}
+
+export function evalOpenStockDrawer(domHelpersJs: string, argExpr: string): string {
+  const openDrawer: (arg: { sku: string; prodId: string; triggers: readonly string[] }) => {
+    found: boolean;
+    triggerMissing?: boolean;
+    clicked?: boolean;
+  } = ({ sku, prodId, triggers }) => {
+    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
+    const hit = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")].find(
+      (r) => (Boolean(prodId) && textOf(r).includes(prodId)) || (Boolean(sku) && matchSkuExact(textOf(r), sku)),
+    );
+    if (!hit) return { found: false };
+    const btn = [...hit.querySelectorAll("button, a, span")].find((el) => triggers.some((label) => norm(el) === label));
+    if (!(btn instanceof HTMLElement)) return { found: true, triggerMissing: true };
+    btn.click();
+    return { found: true, clicked: true };
+  };
+  return evalInPageWithPreamble(domHelpersJs, openDrawer, argExpr);
+}
+
+export function evalEditAndSaveStockDrawer(domHelpersJs: string, argExpr: string): string {
+  const editAndSave: (arg: {
+    drawerSel: string;
+    inputSel: string;
+    saveRegexStr: string;
+    target: number;
+    sku: string;
+  }) => { ok: boolean; error?: string; previousStock?: number; isMultiSkuDrawer?: boolean } = ({
+    drawerSel,
+    inputSel,
+    saveRegexStr,
+    target,
+    sku,
+  }) => {
+    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
+    const asField = (el: Element | undefined): HTMLInputElement | HTMLTextAreaElement | null =>
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
+    const drawer = document.querySelector(drawerSel);
+    if (!drawer) return { ok: false, error: "库存抽屉未渲染" };
+    const tbodyRows = [...drawer.querySelectorAll("tbody tr")];
+    const matchedRow = sku ? tbodyRows.find((tr) => matchSkuExact(textOf(tr), sku)) : undefined;
+    if (tbodyRows.length > 1 && sku && !matchedRow) {
+      return { ok: false, error: "多规格抽屉未精确定位目标商家编码 " + sku.trim().toUpperCase() + "，拒绝盲改最后一行" };
+    }
+    const scope = matchedRow || tbodyRows[0] || drawer;
+    const scopeNums = [...scope.querySelectorAll("input.optimus_fems-input-number-input, input[type='text'], input[type='number']")];
+    const allNums = [...drawer.querySelectorAll(inputSel)];
+    const input = asField(scopeNums[scopeNums.length - 1]) || (tbodyRows.length <= 1 ? asField(allNums[allNums.length - 1]) : null);
+    if (!input) return { ok: false, error: "库存输入框未找到" };
+    const prev = Number.parseInt(String(input.value || "").replace(/[^\d]/g, ""), 10);
+    setNative(input, String(target), true);
+    if (Number.parseInt(String(input.value || "").replace(/[^\d-]/g, ""), 10) !== target) {
+      return { ok: false, error: "改后库存输入读回不一致（期望 " + target + "，实际 " + String(input.value || "") + "）" };
+    }
+    const saveBtn = [...drawer.querySelectorAll("button")].find((b) => new RegExp(saveRegexStr).test(norm(b)));
+    if (!saveBtn) return { ok: false, error: "未匹配到「保 存」按钮" };
+    saveBtn.click();
+    return { ok: true, previousStock: Number.isFinite(prev) ? prev : undefined, isMultiSkuDrawer: tbodyRows.length > 1 };
+  };
+  return evalInPageWithPreamble(domHelpersJs, editAndSave, argExpr);
+}
+
+export function evalReadStockAfterSave(domHelpersJs: string, argExpr: string): string {
+  const readAfterSave: (arg: { sku: string; prodId: string; drawerSel: string }) => {
+    drawerStillOpen: boolean;
+    errToast?: string;
+    domStock?: number;
+  } = ({ sku, prodId, drawerSel }) => {
+    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
+    const rows = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")];
+    const hit = (sku ? rows.find((r) => matchSkuExact(textOf(r), sku)) : undefined)
+      || (prodId ? rows.find((r) => textOf(r).includes(prodId) && (!sku || !textOf(r) || !/[A-Z]{2,}-[A-Z0-9_-]+/i.test(textOf(r)))) : undefined);
+    const sm = hit ? /(?:可售库存|库存)[：:\s]*(\d+)/.exec(textOf(hit)) : null;
+    return {
+      drawerStillOpen: Boolean(document.querySelector(drawerSel)),
+      errToast: [...document.querySelectorAll("[role='alert'], [class*='-message-error']")].map((e) => norm(e)).find(Boolean) || undefined,
+      domStock: sm?.[1] ? Number.parseInt(sm[1], 10) : undefined,
+    };
+  };
+  return evalInPageWithPreamble(domHelpersJs, readAfterSave, argExpr);
+}
+
+export function evalClickNewAddressButton(domHelpersJs: string, argExpr: string): string {
+  const clickNewAddress: (arg: { btnText?: string }) => void = ({ btnText }) => {
+    const btn = [...document.querySelectorAll("button, a, span")].find(
+      (el) => isVis(el) && new RegExp("^(?:\\+\\s*)?(?:" + (btnText || "新建地址") + "|新增地址|添加地址)$").test(norm(el, true)),
+    );
+    if (btn instanceof HTMLElement) btn.click();
+  };
+  return evalInPageWithPreamble(domHelpersJs, clickNewAddress, argExpr);
+}
+
+export function evalPrefillAddressModal(domHelpersJs: string, argExpr: string): string {
+  const prefillAddress: (arg: { inp: AddressPrefillInput; loc: InPageLocator }) => Promise<{
+    ok: boolean;
+    error?: string;
+    readback: {
+      alias: string;
+      contactPhone: string;
+      detail: string;
+      aftersaleRemark: string;
+      hasSmsCodeInput: boolean;
+      smartFillClicked: boolean;
+    };
+  }> = async ({ inp, loc }) => {
+    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
+    const asField = (el: Element | null): HTMLInputElement | HTMLTextAreaElement | null =>
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
+    const modal = [...document.querySelectorAll(loc.drawerContainer || ".aurora-drawer-section, .auxo-modal-content, .ant-modal-content, [role='dialog']")].find(
+      (m) => isVis(m) && /联系人|详细地址|新建地址|新增地址|发货地址/.test(textOf(m)),
+    ) || null;
+    if (!modal) {
+      return {
+        ok: false,
+        error: "未检测到可见的新建地址弹窗/抽屉，已中止预填",
+        readback: { alias: "", contactPhone: "", detail: "", aftersaleRemark: "", hasSmsCodeInput: false, smartFillClicked: false },
+      };
+    }
+    const smart = loc.smartFillTextarea ? asField(modal.querySelector(loc.smartFillTextarea)) : null;
+    let smartFillClicked = false;
+    if (smart && isVis(smart) && inp.smartFillLine) {
+      setNative(smart, inp.smartFillLine, true);
+      await sleepIn(180);
+      const smartBtn = [...modal.querySelectorAll("button, a, span")].find(
+        (b) => isVis(b) && norm(b, true) === (loc.smartFillActionText || "智能识别"),
+      );
+      if (smartBtn instanceof HTMLElement) {
+        smartBtn.click();
+        smartFillClicked = true;
+        await sleepIn(650);
+      }
+    }
+    const nameEl = loc.contactNameInput ? asField(modal.querySelector(loc.contactNameInput)) : null;
+    const phoneEl = loc.contactPhoneInput ? asField(modal.querySelector(loc.contactPhoneInput)) : null;
+    const detailEl = loc.detailAddressInput ? asField(modal.querySelector(loc.detailAddressInput)) : null;
+    const remarkEl = loc.aftersaleRemarkInput ? asField(modal.querySelector(loc.aftersaleRemarkInput)) : null;
+    const smsEl = asField(modal.querySelector(loc.smsCodeInput || "input[placeholder*='验证码']"));
+    if (nameEl) setNative(nameEl, inp.alias, true);
+    if (phoneEl) setNative(phoneEl, inp.contactPhone, true);
+    if (detailEl) setNative(detailEl, inp.detail, true);
+    if (remarkEl) setNative(remarkEl, "", true);
+    if (smsEl && isVis(smsEl)) smsEl.focus();
+    const regionEl = [...modal.querySelectorAll("[class*='cascader'], [class*='region'], [class*='area'], input[placeholder*='省'], input[placeholder*='地区']")].find(isVis);
+    const regionInputVals = regionEl ? [...regionEl.querySelectorAll("input")].filter(isVis).map((el) => String(el.value || "").trim()).filter(Boolean) : [];
+    const regionField = asField(regionEl || null);
+    const regionText = regionEl ? (String(regionField?.value || "").trim() || regionInputVals.join("/") || norm(regionEl)) : "";
+    const hasRegionValue = !regionEl || (Boolean(regionText) && !/^请选择/.test(regionText));
+    const readback = {
+      alias: String(nameEl?.value || "").trim(),
+      contactPhone: String(phoneEl?.value || "").trim(),
+      detail: String(detailEl?.value || "").trim(),
+      aftersaleRemark: String(remarkEl?.value || "").trim(),
+      hasSmsCodeInput: Boolean(smsEl && isVis(smsEl)),
+      smartFillClicked,
+    };
+    if (inp.dryRunCloseModal) {
+      const closeBtn = modal.querySelector("button[aria-label='Close'], [class*='modal-close'], [class*='drawer-close']")
+        || [...modal.querySelectorAll("button")].find((b) => isVis(b) && /^取\s*消$/.test(norm(b)));
+      if (closeBtn instanceof HTMLElement) closeBtn.click();
+    }
+    const needSmart = Boolean(inp.smartFillLine && smart && isVis(smart));
+    const ok = Boolean(
+      nameEl && phoneEl && detailEl
+        && readback.alias === inp.alias
+        && readback.contactPhone === inp.contactPhone
+        && readback.detail === inp.detail
+        && readback.aftersaleRemark === ""
+        && (!needSmart || smartFillClicked)
+        && hasRegionValue,
+    );
+    return { ok, readback };
+  };
+  return evalInPageWithPreamble(domHelpersJs, prefillAddress, argExpr);
+}

@@ -1,4 +1,4 @@
-import { callWeaverCloud, getCachedWeaverDashboard } from "../../utils/cloud";
+import { callWeaverCloud, getCachedWeaverDashboard, readErrorMessage } from "../../utils/cloud";
 import { safeDecodeQueryParam } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
@@ -55,7 +55,7 @@ createWeaverPage({
   async loadHeadPattern(packageId: string, initialStepIdx = 0) {
     const isStale = nextReqSeq(this);
     try {
-      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; patterns?: Array<{ skuCode?: string; parts?: PatternPartItem[] }>; watermarkText?: string }>("weaver.getHeadPattern", { packageId }, { silent: true });
+      const res = await callWeaverCloud("weaver.getHeadPattern", { packageId }, { silent: true });
       if (isStale()) return;
       const multi = Array.isArray(res?.patterns) && res.patterns.length > 1 ? res.patterns : null;
       const parts: PatternPartItem[] = multi
@@ -74,8 +74,8 @@ createWeaverPage({
         watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "", styleTitle, loadError: "",
         ...(this._buildLyricPatch(0, initStep) || { partIdx: 0, stepIdx: initStep }),
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loadError: err?.message || "暂时无法打开图解，请返回重试。" });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loadError: readErrorMessage(err, "暂时无法打开图解，请返回重试。") });
     }
   },
 
@@ -93,7 +93,7 @@ createWeaverPage({
     this.setData({ showDrawer: false });
     wx?.showModal?.({
       title: "确认退回这一单？", content: "退回后这一单会交回给其他有空的姐妹，确定现在退回吗？", confirmText: "确认退单", cancelText: "再想想",
-      success: (res: any) => {
+      success: (res) => {
         if (!res?.confirm) return;
         void runBusy(this, async () => {
           await callWeaverCloud("weaver.releaseOrder", { packageId: this.data.packageId, reason: "weaver_pattern_release" });

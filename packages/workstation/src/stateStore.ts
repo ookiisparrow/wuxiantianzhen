@@ -436,13 +436,16 @@ export function loadWorkstationStateWithBackup(statePath?: string | null): {
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
     if (isRecord(parsed)) return { state: sanitizeWorkstationState(parsed, false) };
-  } catch {
+  } catch (err) {
     // Fall through to backup corrupt state file before resetting.
+    console.warn("[workstation] parse state file failed:", errMsg(err));
   }
   const corruptBackupPath = `${statePath}.corrupt-${Date.now()}`;
   try {
     fs.copyFileSync(statePath, corruptBackupPath);
-    try { fs.chmodSync(corruptBackupPath, 0o600); } catch {}
+    try { fs.chmodSync(corruptBackupPath, 0o600); } catch (chmodErr) {
+      console.warn("[workstation] chmod corrupt state backup failed:", errMsg(chmodErr));
+    }
   } catch (err) {
     console.warn("[workstation] backup corrupt state file failed:", errMsg(err));
   }
@@ -629,8 +632,12 @@ export function removeDispatchCheckpoint(
       const backupPath = `${walPath}.corrupt-${Date.now()}`;
       try {
         fs.copyFileSync(walPath, backupPath);
-        try { fs.chmodSync(backupPath, 0o600); } catch {}
-      } catch {}
+        try { fs.chmodSync(backupPath, 0o600); } catch (chmodErr) {
+          console.warn("[workstation] chmod corrupt WAL backup failed:", errMsg(chmodErr));
+        }
+      } catch (backupErr) {
+        console.warn("[workstation] backup corrupt WAL file failed:", errMsg(backupErr));
+      }
       saveDispatchCheckpoints(walPath, []);
       return true;
     }
@@ -730,7 +737,8 @@ export function upsertDispatchCheckpoint(
 export function hasSubmittingDispatchCheckpoint(walPath?: string | null): boolean {
   try {
     return loadDispatchCheckpoints(walPath).some((c) => c.status === "submitting" || c.status === "pending_waybill_upload");
-  } catch {
+  } catch (err) {
+    console.warn("[workstation] loadDispatchCheckpoints failed, treating as submitting:", errMsg(err));
     return true;
   }
 }

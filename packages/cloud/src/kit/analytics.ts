@@ -50,7 +50,7 @@ export async function computeAndPersistAnalyticsSnapshot(
 export async function getAnalyticsSummaryFast(db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { forceRefresh?: boolean }) {
   const [cachedDoc, auditLogs] = await Promise.all([
     opts?.forceRefresh ? Promise.resolve(null) : db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, ANALYTICS_SNAPSHOT_DOC_ID),
-    db.findWhere<{ _id: string; actorUserId: string; action: string; targetId?: string; summary: string; createdAt: number }>(
+    db.findWhere(
       COLLECTIONS.AUDIT_LOG, {}, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 30 },
     ),
   ]);

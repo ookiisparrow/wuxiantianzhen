@@ -11,15 +11,16 @@ import {
 } from "./preview-html.mjs";
 import {
   ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_PROD_API_URL, DEFAULT_STAGING_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
-  type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  type CollectionName, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
+  APPEND_ONLY_COLLECTION_LIST, InMemoryDb, STATE_MACHINE_COLLECTION_LIST, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, dispatchCloudAction, formatKuaidi100Ack, formatWxPayV3Ack,
   loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
   loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody,
   requireAdminSession, signAdminJwt,
-  type ApiResponse, type CloudRequestContext, type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
+  type ApiResponse, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type PuttableCollectionName,
+  type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
 } from "@wxtz/cloud";
 import { seedDevBaseline } from "./dev/seed.ts";
 
@@ -322,15 +323,43 @@ async function flushDb(): Promise<Record<string, number>> {
 
 const persistDb = (): Promise<Record<string, number>> => (persistChain = persistChain.then(flushDb, flushDb));
 
+type DiskSnapshot = { collections?: { [K in CollectionName]?: CollectionDocMap[K][] }; timeOffsetMs?: number };
+
+const PUTTABLE_COLLECTION_KEYS: Record<PuttableCollectionName, true> = {
+  users: true, addresses: true, reviewers: true, styles: true, products: true, patterns: true,
+  patternModules: true, weaverStock: true, externalOrderIndex: true, reviewDecisions: true,
+  payments: true, yarnCatalog: true, ledgerAccounts: true, weaverAccounts: true,
+  styleEnrollments: true, settlementBatches: true, notifications: true, config: true,
+};
+const PUTTABLE_COLLECTION_LIST = Object.keys(PUTTABLE_COLLECTION_KEYS) as PuttableCollectionName[];
+const ORDERED_INSERT_COLLECTION_LIST: readonly CollectionName[] = [
+  COLLECTIONS.ORDERS,
+  COLLECTIONS.ORDER_PACKAGES,
+  COLLECTIONS.SHIPMENTS,
+  ...STATE_MACHINE_COLLECTION_LIST.filter(
+    (c) => c !== COLLECTIONS.ORDERS && c !== COLLECTIONS.ORDER_PACKAGES && c !== COLLECTIONS.SHIPMENTS,
+  ),
+  ...APPEND_ONLY_COLLECTION_LIST,
+];
+
 async function hydrateDbFromDisk(): Promise<boolean> {
   if (!fs.existsSync(DB_FILE)) return false;
   try {
-    const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8")) as { collections?: Record<string, Array<{ _id: string }>>; timeOffsetMs?: number };
+    const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8")) as DiskSnapshot;
     if (!raw?.collections || typeof raw.collections !== "object") return false;
+    const cols = raw.collections;
     const nextDb = new InMemoryDb();
-    for (const col of ALL_COLLECTION_NAMES) {
-      for (const doc of raw.collections[col] ?? []) if (doc && typeof doc._id === "string") await nextDb.put(col, doc);
-    }
+    const targetDb: DbAdapter = nextDb;
+    const putCol = async <C extends PuttableCollectionName>(col: C): Promise<void> => {
+      for (const doc of cols[col] ?? []) if (doc && typeof doc._id === "string") await targetDb.put<never, C>(col, doc);
+    };
+    const insertCol = async <C extends CollectionName>(col: C): Promise<void> => {
+      for (const doc of cols[col] ?? []) if (doc && typeof doc._id === "string") await targetDb.insert<never, C>(col, doc);
+    };
+    await nextDb.seedBatch(async () => {
+      for (const col of PUTTABLE_COLLECTION_LIST) await putCol(col);
+      for (const col of ORDERED_INSERT_COLLECTION_LIST) await insertCol(col);
+    });
     db = nextDb;
     timeOffsetMs = Number(raw.timeOffsetMs ?? 0) || 0;
     return true;

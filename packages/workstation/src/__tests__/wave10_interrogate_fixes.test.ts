@@ -87,20 +87,15 @@ test("Wave 10 [F03]: addressAutoSync avoids head-of-line starvation, evicts wait
 
   const state = createAddressAutoSyncState();
   const prepared: string[] = [];
-  const cloud = {
-    async invoke<T = unknown>(action: string): Promise<T> {
-      if (action === "admin.getCopilotStateSnapshot") {
-        return {
-          addressTodos: [makeTodo("usr_w1", "ZJ001"), makeTodo("usr_w2", "ZJ002")],
-          addressDeletionTodos: [
-            { userId: "usr_del_blocked", weaverNo: "ZJ098", doudianAddrSyncState: "cold_evicted" },
-            { userId: "usr_del_ready", weaverNo: "ZJ099", doudianAddrSyncState: "cold_evicted" },
-          ],
-        } as T;
-      }
-      return { ok: true } as T;
-    },
-  };
+  const cloud = makeMockCloud({
+    "admin.getCopilotStateSnapshot": () => ({
+      addressTodos: [makeTodo("usr_w1", "ZJ001"), makeTodo("usr_w2", "ZJ002")],
+      addressDeletionTodos: [
+        { userId: "usr_del_blocked", weaverNo: "ZJ098", doudianAddrSyncState: "cold_evicted" },
+        { userId: "usr_del_ready", weaverNo: "ZJ099", doudianAddrSyncState: "cold_evicted" },
+      ],
+    }),
+  });
   const prepare = async (a: any) => {
     prepared.push(`${a.kind}:${a.weaverId}`);
     if (a.kind === "verify_delete_3locks") {
@@ -120,16 +115,14 @@ test("Wave 10 [F03]: addressAutoSync avoids head-of-line starvation, evicts wait
   const state2 = createAddressAutoSyncState();
   let phase: "initial" | "synced" | "dirty" = "initial";
   const dirtyPrepared: string[] = [];
-  const cloud2 = {
-    async invoke<T = unknown>(action: string): Promise<T> {
-      if (action === "admin.getCopilotStateSnapshot") {
-        if (phase === "initial") return { addressTodos: [makeTodo("usr_w1", "ZJ001", "pending_sync")], addressDeletionTodos: [] } as T;
-        if (phase === "synced") return { addressTodos: [], addressDeletionTodos: [] } as T;
-        return { addressTodos: [makeTodo("usr_w1", "ZJ001", "dirty_addr_changed")], addressDeletionTodos: [] } as T;
-      }
-      return { canDelete: true } as T;
+  const cloud2 = makeMockCloud({
+    "admin.getCopilotStateSnapshot": () => {
+      if (phase === "initial") return { addressTodos: [makeTodo("usr_w1", "ZJ001", "pending_sync")], addressDeletionTodos: [] };
+      if (phase === "synced") return { addressTodos: [], addressDeletionTodos: [] };
+      return { addressTodos: [makeTodo("usr_w1", "ZJ001", "dirty_addr_changed")], addressDeletionTodos: [] };
     },
-  };
+    "admin.checkWeaverAddressDeletePreflight": () => ({ canDelete: true }),
+  });
   await autoSyncPendingWeaverAddresses({ cloud: cloud2, now: 1000, channelDriver: "ego_cdp", state: state2, prepare: async (a: any) => { dirtyPrepared.push(`${phase}:${a.weaverId}`); return { driver: "ego_cdp" as const, readyForSmsInput: true }; }, onAlert: () => {} });
   phase = "synced";
   await autoSyncPendingWeaverAddresses({ cloud: cloud2, now: 400_000, channelDriver: "ego_cdp", state: state2, prepare: async () => ({ driver: "ego_cdp" as const, readyForSmsInput: true }), onAlert: () => {} });
@@ -141,7 +134,9 @@ test("Wave 10 [F03]: addressAutoSync avoids head-of-line starvation, evicts wait
   const state3 = createAddressAutoSyncState();
   await assert.rejects(
     () => maybeAutoSyncPendingWeaverAddresses({
-      cloud: { async invoke<T = unknown>(): Promise<T> { return { addressTodos: [makeTodo("usr_w1", "ZJ001")], addressDeletionTodos: [] } as T; } },
+      cloud: makeMockCloud({
+        "admin.getCopilotStateSnapshot": () => ({ addressTodos: [makeTodo("usr_w1", "ZJ001")], addressDeletionTodos: [] }),
+      }),
       now: 1_000_000, channelDriver: "ego_cdp", state: state3,
       prepare: async () => { throw new Error("AUTH_EXPIRED: 抖店登录已失效"); },
       onAlert: () => {},

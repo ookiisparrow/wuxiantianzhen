@@ -13,10 +13,10 @@ import { generateStockUpdateXlsx } from "../xlsxFallback.ts";
 import { makeMockCloud, makeTransport, withTempDir, withTestBrowserLock, withWorkstationServer } from "./_helpers.ts";
 
 void test("RC5-a: 已取件/已收件/待自提在页面内 PICKED_UP_RE 与 Node 端 evaluateCancelPickupAfterState 判定应一致", () => {
-  const egoDriverPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../egoDriver.ts");
-  const src = fs.readFileSync(egoDriverPath, "utf8");
+  const dispatchDomPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../ego/in-page/dispatchDom.ts");
+  const src = fs.readFileSync(dispatchDomPath, "utf8");
   const m = src.match(/const PICKED_UP_RE\s*=\s*(\/[^/\n]+\/);/);
-  assert.ok(m?.[1], "应能在 egoDriver.ts 中找到页面内 PICKED_UP_RE");
+  assert.ok(m?.[1], "应能在 ego/in-page/dispatchDom.ts 中找到页面内 PICKED_UP_RE");
   const inPagePickedUpRe = new RegExp(m[1].slice(1, -1));
 
   for (const label of ["已取件", "已收件", "待自提"]) {

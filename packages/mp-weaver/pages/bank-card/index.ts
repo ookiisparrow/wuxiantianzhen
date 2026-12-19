@@ -50,11 +50,13 @@ createWeaverPage({
         payableYuan: fenToYuanText(payableFen), existingCardMasked: user?.bankCardMasked || "",
         ready: realName.trim().length >= 2 && BANK_CARD_REGEX.test(this.data.bankCardNo),
       });
-    } catch {}
+    } catch (err) {
+      console.warn("[bank-card] loadBankContext failed:", err);
+    }
   },
 
-  onFieldInput(e: any) {
-    const field = String(e.currentTarget?.dataset?.field || ""), val = String(e.detail?.value || ""), patch: Record<string, any> = {};
+  onFieldInput(e: WxInputEvent<{ field?: string }>) {
+    const field = String(e.currentTarget?.dataset?.field || ""), val = String(e.detail?.value || ""), patch: Record<string, unknown> = {};
     let { realName, bankCardNo } = this.data;
     if (field === "realName") { realName = patch.realName = val; }
     else if (field === "bankCardNo") {

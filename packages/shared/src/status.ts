@@ -62,3 +62,12 @@ export const SHIPMENT_STATUS_SPEC = {
 export type ShipmentStatus = keyof typeof SHIPMENT_STATUS_SPEC;
 export const TICKET_STATUS_SPEC = { open: ["processing", "resolved"], processing: ["processing", "resolved"], resolved: [] } as const;
 export type TicketStatus = keyof typeof TICKET_STATUS_SPEC;
+export const ORDER_STATUS_SPEC = {
+  unpaid: ["paid", "closed"],
+  closed: ["unpaid", "paid"],
+  paid: ["fulfilled", "refunding", "refunded"],
+  fulfilled: ["refunding", "refunded"],
+  refunding: ["refunded", "paid", "fulfilled"],
+  refunded: [],
+} as const;
+export type OrderStatus = keyof typeof ORDER_STATUS_SPEC;

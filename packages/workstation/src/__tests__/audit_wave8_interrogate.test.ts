@@ -4,7 +4,8 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { shipmentId } from "@wxtz/cloud";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -70,7 +71,7 @@ test("[A-F1] crash recovery treats non-ok getPackageList biz code as incomplete,
           parcels: { code: 0, data: { list: [] } },
         }),
         async executeOnlinePostGroup({ input }) {
-          submitCalls.push(input.targetOrderIds);
+          submitCalls.push([...input.targetOrderIds]);
           return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD111", "YD222"]);
         },
       }),
@@ -170,7 +171,7 @@ test("[A-F2] engine.stop() during Phase 1 aborts before Phase 3 submit in pipeli
       assert.equal(waveRes.blockedExceptions, 0);
       assert.equal(loadDispatchCheckpoints(walPath).length, 0, "aborted-before-submit weaver must not leave submitting WAL");
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
 
@@ -214,7 +215,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
           doudianAddressAlias: "D1-ZJ26101-林姨",
-          targetOrderIds: ["6948111111111111111"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948111111111111111")],
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
           maxFreightFen: 600,
@@ -321,7 +322,7 @@ test("[A-F4] resolveEffectiveWriteStage fails closed to local when cloudEndpoint
     await assert.rejects(
       () =>
         withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
-          externalOrderId: "6948123456789012345",
+          externalOrderId: toOutboundDoudianOrderId("6948123456789012345"),
           weaverNo: "ZJ26108",
           locators: loadEffectiveLocators().writers.onlinePost,
           lockToken,
@@ -478,7 +479,7 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
     assert.deepEqual(openApiSyncSkus, ["TZ-SASA-01"]);
   } finally {
     globalThis.fetch = origFetch;
-    wsRef.closeTransport();
+    await wsRef.closeTransport();
     wsRef.wsHub.closeAll();
   }
 });
@@ -716,7 +717,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
           doudianAddressAlias: "D1-ZJ26101-林",
-          targetOrderIds: ["6948111111111111111"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948111111111111111")],
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
           maxFreightFen: 600,
@@ -930,7 +931,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       weaverId: "usr_w1",
       weaverNo: "ZJ26108",
       doudianAddressAlias: "D1-ZJ26108-林姨",
-      targetOrderIds: ["6948123456789012345"],
+      targetOrderIds: [toOutboundDoudianOrderId("6948123456789012345")],
       primaryCarrier: "韵达快递",
       fallbackCarrier: "中通快递",
       maxFreightFen: 600,
@@ -1243,7 +1244,7 @@ fs.writeFileSync(stateFile, JSON.stringify({
       await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "w1", weaverNo: "WV-HN-001", doudianAddressAlias: "WV-HN-001",
-          targetOrderIds: ["6948100000000001001"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948100000000001001")],
           primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
           knownRefundedOrderIds: [], mode: "full_auto", preferDirectRpc: false,
         },
@@ -1673,7 +1674,7 @@ test("[B-B2] engine.stop() persists autopilotEnabled=false across server restart
       assert.equal(stopRes.status, 200);
       assert.equal(ws1.engine.getSnapshot().config.autopilotEnabled, false);
     } finally {
-      ws1.closeTransport();
+      await ws1.closeTransport();
       ws1.wsHub.closeAll();
       await new Promise<void>((r) => ws1.server.close(() => r()));
     }
@@ -1694,7 +1695,7 @@ test("[B-B2] engine.stop() persists autopilotEnabled=false across server restart
         `Persisted disk config still had autopilotEnabled=${String(loadWorkstationState(statePath).config?.autopilotEnabled)}`,
       );
     } finally {
-      ws2.closeTransport();
+      await ws2.closeTransport();
       ws2.wsHub.closeAll();
     }
   });
@@ -2056,7 +2057,7 @@ test("[B-B9] startup backs up corrupted workstation-state.json to .corrupt-<epoc
         snap.recentLogs.some((l) => l.level === "warn" && /损坏|corrupt|状态文件/i.test(l.text));
       assert.equal(hasWarnCardOrLog, true, "expected warn exception card or warn log entry on corrupt state startup");
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
   });
@@ -2152,14 +2153,15 @@ test("[D-1] openApiDriver and parseDoudianOrderSearchListJson emit empty maskedP
   });
   assert.equal(parsed.rows[0]?.maskedPhone, "");
   assert.equal(parsed.rows[1]?.maskedPhone, "");
-  const commit = await cloud.invoke<{ createdPackages: number; mergedOrders: number }>("admin.commitDouyinCsv", {
+  const commit = await cloud.invoke("admin.commitDouyinCsv", {
     orderRows: parsed.rows,
     refundRows: [],
     confirmZeroRefundsToday: true,
   });
-  const pkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    externalOrderIds: { $in: ["6992000000000000001", "6992000000000000002"] },
-  });
+  const pkgs = await db.find<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    (p) => p.externalOrderIds.includes("6992000000000000001") || p.externalOrderIds.includes("6992000000000000002"),
+  );
   assert.equal(commit.createdPackages, 2);
   assert.equal(pkgs.length, 2);
 });
@@ -2211,16 +2213,53 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
   await withTempDir("wxtz-d3-bills-", async (hotDir) => {
     const now = 1_764_200_000_000;
     const { db, cloud } = await makeSeededCloud(now);
-    await db.insert(COLLECTIONS.SHIPMENTS, {
-      _id: "ship_d3_1",
-      packageId: "pkg_d3_1",
-      fulfillMode: "douyin_online",
-      trackingNo: "YT7700112233",
-      pickupRetryCount: 0,
-      status: "in_transit",
-      version: 1,
-      updatedAt: now,
-    } satisfies ShipmentDoc);
+    const ordId = asOrderId("ord_d3_1");
+    const pkgId = asPackageId("pkg_d3_1");
+    const shipId = shipmentId(pkgId);
+    await db.seedBatch(async () => {
+      await db.insert(COLLECTIONS.ORDERS, {
+        _id: ordId,
+        channel: "douyin_online",
+        doudianShopId: "D1",
+        skuCode: "TZ-SASA-01",
+        qty: 1,
+        totalPaidFen: asFen(5800),
+        buyerShipFeeFen: asFen(0),
+        status: "paid",
+        createdAt: now,
+        updatedAt: now,
+      } satisfies OrderDoc);
+      await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+        _id: pkgId,
+        channel: "douyin_online",
+        doudianShopId: "D1",
+        poolTarget: "live",
+        orderIds: [ordId],
+        externalOrderIds: [],
+        buyerProvince: "浙江省",
+        buyerCity: "杭州市",
+        itemsSnapshot: [],
+        totalMin: 90,
+        status: "shipped",
+        isReadyStockReuse: false,
+        attemptCount: 1,
+        reviewMode: "skip",
+        dispatchableAt: now,
+        version: 1,
+        updatedAt: now,
+      } satisfies OrderPackageDoc);
+      await db.insert(COLLECTIONS.SHIPMENTS, {
+        _id: shipId,
+        packageId: pkgId,
+        fulfillMode: "douyin_online",
+        trackingNo: "YT7700112233",
+        pickupRetryCount: 0,
+        status: "in_transit",
+        pickedUpAt: now,
+        version: 1,
+        updatedAt: now,
+      } satisfies ShipmentDoc);
+    });
 
     const lines = ["运单号,结算金额(元),账单编号,费用项,计费时间"];
     lines.push("YT7700112233,-1.20,BILL_ADJ_1,尾差退费,2026-12-09 12:00:00");
@@ -2231,7 +2270,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
     fs.writeFileSync(path.join(hotDir, "bills_chunk_split.csv"), `\uFEFF${lines.join("\r\n")}`, "utf8");
 
     const scanRes = await scanAndIngestCsvHotFolder({ hotFolderDir: hotDir, cloud, archiveProcessed: false });
-    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_d3_1");
+    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipId);
     assert.deepEqual(scanRes.errors, []);
     assert.equal(scanRes.committedBills, 251);
     assert.equal(ship?.shippingCostFen, 380);
@@ -2347,6 +2386,6 @@ test("[D-5] DoudianOpenApiDriver verify_delete_3locks fills inFlightPackageCount
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
     await new Promise<void>((resolve) => oaServer.close(() => resolve()));
     ws.wsHub.closeAll();
-    ws.closeTransport();
+    await ws.closeTransport();
   }
 });

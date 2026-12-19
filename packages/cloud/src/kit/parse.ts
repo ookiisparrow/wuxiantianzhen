@@ -71,16 +71,54 @@ export function optionalStringArray(value: unknown, field: string, maxItems = 50
   if (value.length > maxItems) bad(`参数 ${field} 最多允许 ${maxItems} 项`);
   return value.map((item, idx) => requireString(item, `${field}[${idx}]`, maxItemLen));
 }
-function assertNoForbiddenKeys(value: unknown, field: string, depth: number): void {
-  if (depth > 16 || !value || typeof value !== "object") return;
-  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) assertNoForbiddenKeys(value[i], `${field}[${i}]`, depth + 1); return; }
-  for (const key of Object.keys(value)) {
+const MAX_OBJECT_DEPTH = 16;
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function assertSafeValue(value: unknown, field: string, depth: number): void {
+  if (value === null || value === undefined || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) bad(`参数 ${field} 包含非法非有限数字`);
+    return;
+  }
+  if (typeof value !== "object") bad(`参数 ${field} 包含非法值类型`);
+  if (depth > MAX_OBJECT_DEPTH) bad(`参数 ${field} 嵌套层级不能超过 ${MAX_OBJECT_DEPTH}`);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertSafeValue(value[i], `${field}[${i}]`, depth + 1);
+    return;
+  }
+  if (!isPlainObject(value)) bad(`参数 ${field} 必须为纯对象`);
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_OBJECT_KEYS.has(key)) bad(`参数 ${field} 包含非法保留键名：${key}`);
-    assertNoForbiddenKeys((value as Record<string, unknown>)[key], `${field}.${key}`, depth + 1);
+    assertSafeValue(value[key], `${field}.${key}`, depth + 1);
   }
 }
 export function requirePlainObject(value: unknown, field: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) bad(`参数 ${field} 必须为对象`);
-  assertNoForbiddenKeys(value, field, 0);
-  return value as Record<string, unknown>;
+  if (!isPlainObject(value)) bad(`参数 ${field} 必须为对象`);
+  assertSafeValue(value, field, 0);
+  return value;
+}
+export function requireRecordArray(value: unknown, field: string, maxLen = 5000): Record<string, unknown>[] {
+  const arr = requireArray(value, field, maxLen);
+  return arr.map((item, idx) => requirePlainObject(item, `${field}[${idx}]`));
+}
+export function parseYarnQtyItems(value: unknown, field = "items", maxItems = 100): Array<{ yarnCode: string; qty: number }> {
+  const raw = requireArray(value, field, maxItems);
+  return raw.map((item, idx) => {
+    const obj = requirePlainObject(item, `${field}[${idx}]`);
+    const qty = typeof obj.qty === "number" ? obj.qty : Number.NaN;
+    return { yarnCode: typeof obj.yarnCode === "string" ? obj.yarnCode : "", qty };
+  });
+}
+export function compactObject<T extends object>(obj: T): T {
+  for (const [k, v] of Object.entries(obj)) if (v === undefined) Reflect.deleteProperty(obj, k);
+  return obj;
+}
+export function readPlainRecord(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) if (!FORBIDDEN_OBJECT_KEYS.has(k)) out[k] = v;
+  return out;
 }

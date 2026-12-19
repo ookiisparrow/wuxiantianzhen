@@ -3,11 +3,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isValidWeaverShortCode } from "@wxtz/shared";
+import { CLOUD_INDEX_SPEC, COLLECTIONS, isValidWeaverShortCode, type IndexedFieldFor } from "@wxtz/shared";
+import { CLOUD_INDEX_SPEC as ENSURE_INDEX_SPEC, validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { REQUIRED_SCF_TIMER_TRIGGERS, TIMER_TRIGGER_TO_ACTION } from "../main.ts";
 import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+async function loadJsLexer(): Promise<{ lexJsTs: (src: string) => { codeNoComments: string } }> {
+  const url = pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href;
+  return (await import(url)) as { lexJsTs: (src: string) => { codeNoComments: string } };
+}
 
 function walkFiles(dir: string, exts: ReadonlySet<string>, excludeDirs = new Set(["node_modules", "dist", ".git"])): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -277,6 +283,7 @@ type RatchetCheckResult = {
 };
 
 type RatchetModule = {
+  WATCHED_FILES: readonly string[];
   checkRatchet: (opts?: { rootDir?: string; baseline?: RatchetCheckResult["baseline"]; packages?: readonly string[]; checkR6?: boolean; todayIso?: string }) => RatchetCheckResult;
   buildUpdatedBaseline: (opts?: { rootDir?: string; baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
   loadBaseline: () => RatchetCheckResult["baseline"];
@@ -299,8 +306,10 @@ test("Ratchet guard (shared+cloud): swallowed-error counts stay <= scripts/audit
 });
 
 test("Ratchet guard (shared+cloud): watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
-  const { checkRatchet } = await loadRatchetModule();
+  const { WATCHED_FILES, checkRatchet } = await loadRatchetModule();
+  assert.equal(WATCHED_FILES.length, 0, "WATCHED_FILES must stay empty — all 6 packages enforce defaultMaxFileLines=1200 globally");
   const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  assert.deepEqual(Object.keys(res.baseline.watchedFileLines), [], "ratchet-baseline.json watchedFileLines must stay empty");
   const lineViolations = res.violations.filter(
     (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
   );
@@ -363,25 +372,28 @@ test("Ratchet guard (audit script): --update refuses to raise baseline numbers w
   const os = await import("node:os");
   const { buildUpdatedBaseline, loadBaseline } = await loadRatchetModule();
   const realBase = loadBaseline();
-  const tmpFile = path.join(os.tmpdir(), `wxtz-ratchet-test-${process.pid}-${Date.now()}.json`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ratchet-update-"));
+  const tmpFile = path.join(tmpRoot, "baseline.json");
   try {
+    const sampleFile = path.join(tmpRoot, "packages/cloud/src/syntheticSwallow.ts");
+    fs.mkdirSync(path.dirname(sampleFile), { recursive: true });
+    fs.writeFileSync(sampleFile, "export function f(fn: () => number): number { try { return fn(); } catch { return 0; } }\n", "utf8");
     const stricter = {
       ...realBase,
       swallowedErrors: {
         ...realBase.swallowedErrors,
-        cloud: Math.max(0, (realBase.swallowedErrors.cloud ?? 1) - 1),
+        cloud: 0,
       },
     };
     fs.writeFileSync(tmpFile, JSON.stringify(stricter, null, 2), "utf8");
-    if ((realBase.swallowedErrors.cloud ?? 0) > 0) {
-      const blocked = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: false });
-      assert.equal(blocked.ok, false, "Expected upward baseline update to be refused without allowIncrease");
-      assert.ok(blocked.increases.some((s) => s.includes("swallowedErrors.cloud")));
-      const allowed = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: true });
-      assert.equal(allowed.ok, true, "Expected allowIncrease=true to permit baseline update");
-    }
+    const blocked = buildUpdatedBaseline({ rootDir: tmpRoot, baselinePath: tmpFile, allowIncrease: false });
+    assert.equal(blocked.ok, false, "Expected upward baseline update to be refused without allowIncrease");
+    assert.ok(blocked.increases.some((s) => s.includes("swallowedErrors.cloud")));
+    const allowed = buildUpdatedBaseline({ rootDir: tmpRoot, baselinePath: tmpFile, allowIncrease: true });
+    assert.equal(allowed.ok, true, "Expected allowIncrease=true to permit baseline update");
+    assert.ok(allowed.increases.some((s) => s.includes("swallowedErrors.cloud")));
   } finally {
-    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
@@ -409,16 +421,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
       schemaVersion: 1,
       defaultMaxFileLines: 1200,
       swallowedErrors: { shared: 0, cloud: 0, workstation: 0, admin: 0, "mp-weaver": 0, "mp-buyer": 0 },
-      watchedFileLines: {
-        "packages/workstation/src/egoDriver.ts": 9999,
-        "packages/workstation/src/autopilotEngine.ts": 9999,
-        "packages/workstation/src/drivers/egoCdpDriver.ts": 9999,
-        "packages/workstation/src/server.ts": 9999,
-        "packages/cloud/src/runtime/routes/system.ts": 9999,
-        "packages/cloud/src/services/fulfillment.ts": 9999,
-        "packages/cloud/src/services/buyerMall.ts": 9999,
-        "packages/admin/src/console.js": 9999,
-      },
+      watchedFileLines: {},
       fileLineAllowlist: {},
       r6ClassBans: {
         orderPackageStatusInLiteralOutsideRegistry: 0,
@@ -429,12 +432,20 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
     const res = checkRatchet({ rootDir: tmpRoot, baseline: zeroBaseline, checkR6: true });
     assert.equal(res.ok, false, "Expected spoofed sidecars and oversized admin file to fail ratchet");
     assert.ok(
-      res.violations.some((v) => v.includes("orderPackageStatusInLiteralOutsideRegistry")),
-      `Expected spoofed services/stateWatch.ts to trip orderPackageStatusInLiteralOutsideRegistry; got: ${JSON.stringify(res.violations)}`,
+      res.violations.some((v) =>
+        v.includes("orderPackageStatusInLiteralOutsideRegistry")
+        && v.includes("packages/cloud/src/services/stateWatch.ts")
+        && v.includes("packages/shared/src/stateWatch.ts"),
+      ),
+      `Expected spoofed services/stateWatch.ts to trip orderPackageStatusInLiteralOutsideRegistry with file path & replacement; got: ${JSON.stringify(res.violations)}`,
     );
     assert.ok(
-      res.violations.some((v) => v.includes("directPostAlertWebhookOutsideAlertExit")),
-      `Expected spoofed workstation/kit/alertExit.ts to trip directPostAlertWebhookOutsideAlertExit; got: ${JSON.stringify(res.violations)}`,
+      res.violations.some((v) =>
+        v.includes("directPostAlertWebhookOutsideAlertExit")
+        && v.includes("packages/workstation/src/kit/alertExit.ts")
+        && v.includes("packages/cloud/src/kit/alertExit.ts"),
+      ),
+      `Expected spoofed workstation/kit/alertExit.ts to trip directPostAlertWebhookOutsideAlertExit with file path & replacement; got: ${JSON.stringify(res.violations)}`,
     );
     assert.ok(
       res.violations.some((v) => v.includes('maxFileLines["packages/admin/src/sidecar.js"]')),
@@ -461,9 +472,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
 });
 
 test("Architecture guard: zero static or dynamic import() dependency cycles across all 6 packages", async () => {
-  const { lexJsTs } = (await import(pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href)) as {
-    lexJsTs: (src: string) => { codeNoComments: string };
-  };
+  const { lexJsTs } = await loadJsLexer();
   const scanDirs = [
     path.join(ROOT, "packages/shared/src"),
     path.join(ROOT, "packages/cloud/src"),
@@ -756,6 +765,7 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     SYNC_COVERED_SHA256,
     MUTANT_EXPECTATIONS,
     collectEffectiveCoveredFiles,
+    checkTier1RelativeSidecars,
     computeCoveredFilesHash,
     checkModelConstantParity,
     checkSkillSyncParity,
@@ -768,6 +778,7 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     SYNC_COVERED_SHA256: string;
     MUTANT_EXPECTATIONS: Record<string, string[]>;
     collectEffectiveCoveredFiles: (rootDir?: string, rootFiles?: readonly string[]) => string[];
+    checkTier1RelativeSidecars: (rootDir?: string, rootFiles?: readonly string[]) => string[];
     computeCoveredFilesHash: (rootDir?: string, effectiveCoveredFiles?: readonly string[]) => string;
     checkModelConstantParity: (rootDir?: string) => string[];
     checkSkillSyncParity: (rootDir?: string, syncCommit?: string, opts?: { skipGit?: boolean; syncCoveredSha256?: string }) => string[];
@@ -781,6 +792,9 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
       coveredHashMatched: boolean;
       coveredHashMismatch: string | null;
       effectiveCoveredFiles: string[];
+      sidecarMismatches: string[];
+      tier2CheckedFiles: string[];
+      tier2Failures: string[];
       constantMismatches: string[];
       skillMismatches: string[];
       cfgMismatches: string[];
@@ -788,20 +802,28 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     };
   };
 
-  // 1) Live repo passes drift, transitive coverage (incl. fulfillment/bookingOutcome/csvHotFolder/extractors/model/mutants), constant parity, and SKILL.md parity
+  // 1) Live repo passes Dual-Tier drift (15 non-transitive Tier-1 files + 11 Tier-2 shells), constant parity, and SKILL.md parity
   const live = evaluateFormalDrift();
   assert.equal(live.ok, true, `Unexpected formal drift on clean repo: ${JSON.stringify(live)}`);
-  for (const mustCover of [
+  assert.equal(live.effectiveCoveredFiles.length, 15, `Expected 15 Tier-1 hashed files (10 root + 5 mutants), got ${live.effectiveCoveredFiles.length}`);
+  for (const mustCoverTier1 of [
     "packages/shared/src/shippingSchedule.ts",
-    "packages/shared/src/doudian/extractors.ts",
-    "packages/cloud/src/services/fulfillment.ts",
     "packages/workstation/src/ego/bookingOutcome.ts",
-    "packages/workstation/src/csvHotFolder.ts",
+    "packages/workstation/src/kernel/dispatchReship.kernel.ts",
+    "packages/cloud/src/services/douyinCsv/reshipAndReset.ts",
+    "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
+    "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
+    "packages/cloud/src/services/douyinCsv.ts",
+    "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
     "formal/dispatch-reship/DispatchReship.tla",
     "formal/dispatch-reship/DispatchReship.cfg",
   ]) {
-    assert.ok(live.effectiveCoveredFiles.includes(mustCover), `Missing required formal covered file: ${mustCover}`);
+    assert.ok(live.effectiveCoveredFiles.includes(mustCoverTier1), `Missing required Tier-1 formal covered file: ${mustCoverTier1}`);
   }
+  assert.ok(live.tier2CheckedFiles.includes("packages/cloud/src/services/fulfillment.ts"), "Tier-2 must guard fulfillment.ts");
+  assert.equal(live.tier2CheckedFiles.length, 11, `Expected 11 Tier-2 shells, got ${live.tier2CheckedFiles.length}`);
+  assert.deepEqual(live.sidecarMismatches, [], `Unexpected Tier-1 sidecar mismatches: ${JSON.stringify(live.sidecarMismatches)}`);
+  assert.deepEqual(live.tier2Failures, [], `Unexpected Tier-2 shell failures: ${JSON.stringify(live.tier2Failures)}`);
 
   // 2) RED proofs on real wip/pre-correct-20261216 & interrogate bypass vectors
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-formal-drift-"));
@@ -838,10 +860,11 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/ego/newSidecar.ts"), "export const y = 2;\n", "utf8");
     fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/helpers/dynSidecar.ts"), "export const w = 3;\n", "utf8");
 
-    const covered = collectEffectiveCoveredFiles(tmpRoot, ["packages/workstation/src/drivers/egoCdpDriver.ts"]);
-    assert.ok(covered.includes("packages/workstation/src/drivers/autoReshipCancelOnly.ts"), "Must resolve NodeNext .js -> .ts");
-    assert.ok(covered.includes("packages/workstation/src/ego/newSidecar.ts"), "Must cover transitive sidecar outside legacy 4 prefixes");
-    assert.ok(covered.includes("packages/workstation/src/helpers/dynSidecar.ts"), "Must cover multiline dynamic import sidecar");
+    const sidecarErrs = checkTier1RelativeSidecars(tmpRoot, ["packages/workstation/src/drivers/egoCdpDriver.ts"]);
+    assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/drivers/autoReshipCancelOnly.ts")), `Must resolve NodeNext .js -> .ts and fail closed; got ${JSON.stringify(sidecarErrs)}`);
+    assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/ego/newSidecar.ts")), `Must catch cross-dir unlisted sidecar; got ${JSON.stringify(sidecarErrs)}`);
+    assert.ok(sidecarErrs.some((e) => e.includes("packages/workstation/src/helpers/dynSidecar.ts")), `Must catch multiline dynamic import sidecar; got ${JSON.stringify(sidecarErrs)}`);
+    const covered = collectEffectiveCoveredFiles(tmpRoot, ["packages/workstation/src/ego/newSidecar.ts"]);
 
     const constErrs = checkModelConstantParity(tmpRoot);
     assert.ok(constErrs.some((e) => e.includes("AUTO_RESHIP_MAX_COUNT mismatch")), `Expected AUTO_RESHIP_MAX_COUNT mismatch; got ${JSON.stringify(constErrs)}`);
@@ -873,11 +896,28 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     assert.equal(badAncestor.ok, false);
     assert.ok(badAncestor.gitError);
 
-    // Tampered SYNC_COVERED_SHA256 must fail closed even on clean git state
+    // Tampered or empty SYNC_COVERED_SHA256 must fail closed even on clean git state or skipGit
     const badHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "0".repeat(64) });
     assert.equal(badHash.ok, false);
     assert.equal(badHash.coveredHashMatched, false);
     assert.ok(badHash.coveredHashMismatch);
+
+    const emptyHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "", skipGit: true });
+    assert.equal(emptyHash.ok, false, "empty SYNC_COVERED_SHA256 must fail closed, never fail open");
+    assert.equal(emptyHash.hasDrift, true);
+    assert.equal(emptyHash.coveredHashMatched, false);
+    assert.ok(emptyHash.skillMismatches.length >= 1, "empty SYNC_COVERED_SHA256 must report SKILL parity error");
+
+    fs.writeFileSync(
+      path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md"),
+      `- **SYNC_COMMIT**：\`${SYNC_COMMIT}\`\n`,
+      "utf8",
+    );
+    const missingSkillShaErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
+    assert.ok(
+      missingSkillShaErrs.some((e) => e.includes("SYNC_COVERED_SHA256")),
+      `SKILL.md missing SYNC_COVERED_SHA256 must fail closed even when opts.syncCoveredSha256 is omitted; got ${JSON.stringify(missingSkillShaErrs)}`,
+    );
 
     // 1-byte mutation of a covered file must change computeCoveredFilesHash
     const hashBefore = computeCoveredFilesHash(tmpRoot, covered);
@@ -890,14 +930,14 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   }
 });
 
-test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", () => {
+test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", async () => {
+  const { lexJsTs } = await loadJsLexer();
   const MUTATE_RE = /\b(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc)\s*(?:<[^>]*>)?\s*\(\s*(?:[^,\n)]+,\s*)?(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
   const INSERT_RE = /\binsert\s*(?:<[^>]*>)?\s*\(\s*(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
-  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
-      const clean = stripComments(content);
+      const clean = lexJsTs(content).codeNoComments;
       if (MUTATE_RE.test(clean)) out.push(`${rel}: forbidden mutation/delete on COLLECTIONS.LEDGER_ENTRIES (ledger is strictly append-only)`);
       if (rel !== "packages/cloud/src/kit/ledger.ts" && INSERT_RE.test(clean)) {
         out.push(`${rel}: direct insert into COLLECTIONS.LEDGER_ENTRIES outside packages/cloud/src/kit/ledger.ts`);
@@ -919,15 +959,15 @@ test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CA
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
 });
 
-test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", () => {
-  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {
+  const { lexJsTs } = await loadJsLexer();
   const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;
   const REVIEWER_ACTION_RE = /["']reviewer\.[A-Za-z0-9_]+["']/;
 
   const scanClients = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
-      const clean = stripComments(content);
+      const clean = lexJsTs(content).codeNoComments;
       if (DIRECT_DB_RE.test(clean)) {
         out.push(`${rel}: forbidden direct CloudBase database() access from client (all DB I/O must go through wxtz-api cloud function)`);
       }
@@ -956,7 +996,7 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 
   // Shared CloudBase host invariant: mp-buyer must initialize shared env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })
-  const buyerCloudSrc = stripComments(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8"));
+  const buyerCloudSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8")).codeNoComments;
   const SHARED_CLOUD_INIT_RE = /new\s+wx\s*\.\s*cloud\s*\.\s*Cloud\s*\(\s*\{\s*resourceAppid\b[\s\S]*?\bresourceEnv\b/;
   assert.equal(SHARED_CLOUD_INIT_RE.test("wx.cloud.init({ env: resourceEnv });"), false);
   assert.match(
@@ -964,4 +1004,79 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
     SHARED_CLOUD_INIT_RE,
     "packages/mp-buyer/utils/cloud.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
   );
+});
+
+test("Architecture guard: shared CLOUD_INDEX_SPEC validates all 30 collections (incl. BAG_STICKERS.idx_batchId) and rejects duplicate key-tuples (IndexOptionsConflict)", () => {
+  assert.strictEqual(ENSURE_INDEX_SPEC, CLOUD_INDEX_SPEC, "scripts/ensure-indexes.mjs must re-export @wxtz/shared CLOUD_INDEX_SPEC");
+
+  const summary = validateIndexSpec();
+  assert.equal(summary.ok, true);
+  assert.equal(summary.collectionCount, 30);
+  assert.ok(summary.totalIndexes >= 99, `Expected >=99 indexes across 30 collections, got ${summary.totalIndexes}`);
+
+  const bagBatchIdx = CLOUD_INDEX_SPEC[COLLECTIONS.BAG_STICKERS].find((idx) => idx.name === "idx_batchId");
+  assert.ok(bagBatchIdx, "BAG_STICKERS must declare idx_batchId to cover batchId queries");
+  assert.deepEqual(bagBatchIdx.keys, [{ field: "batchId", direction: 1 }]);
+  assert.equal(bagBatchIdx.sparse, true);
+
+  // Compile-time literal preservation check for IndexedFieldFor<C>
+  const indexedBagField: IndexedFieldFor<typeof COLLECTIONS.BAG_STICKERS> = "batchId";
+  assert.equal(indexedBagField, "batchId");
+
+  // Duplicate key-tuple fixture must throw IndexOptionsConflict naming collection + both index names
+  const dupFixture = {
+    ...CLOUD_INDEX_SPEC,
+    [COLLECTIONS.BAG_STICKERS]: [
+      ...CLOUD_INDEX_SPEC[COLLECTIONS.BAG_STICKERS],
+      { name: "idx_batchId_conflict", keys: [{ field: "batchId", direction: 1 }] as const },
+    ],
+  };
+  assert.throws(
+    () => validateIndexSpec(dupFixture),
+    /Duplicate index key tuple \(batchId:1\) in bagStickers: idx_batchId vs idx_batchId_conflict \(IndexOptionsConflict\)/,
+  );
+});
+
+test("Architecture guard: packages/admin/src/douyinCsvParse.js never hand-rolls /_\\d+$/ synthetic-child suffix checks", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const INLINE_SUFFIX_RE = /\/_\\d\+\$\//;
+  const REGEXP_CTOR_SUFFIX_RE = /\bnew\s+RegExp\s*\([^)]*_\\\\d\+\$/ ;
+  const LOCAL_SUFFIX_DEF_RE = /\b(?:function\s+(?:strip|has)SyntheticChildSuffix|const\s+(?:strip|has)SyntheticChildSuffix\s*=)/;
+  const USES_SUFFIX_HELPER_RE = /\b(?:strip|has)SyntheticChildSuffix\s*\(/;
+  const SHARED_SUFFIX_IMPORT_RE = /import\s*\{[^}]*\b(?:strip|has)SyntheticChildSuffix\b[^}]*\}\s*from\s*["'](?:\.\/sharedDoudianRules\.js|@wxtz\/shared)["']/;
+
+  const scanAdminCsv = (rel: string, rawSrc: string): string[] => {
+    const out: string[] = [];
+    const { codeNoComments } = lexJsTs(rawSrc);
+    if (INLINE_SUFFIX_RE.test(codeNoComments) || REGEXP_CTOR_SUFFIX_RE.test(codeNoComments)) {
+      out.push(`${rel}: inline /_\\d+$/ synthetic-child suffix regex — import from ./sharedDoudianRules.js or @wxtz/shared instead`);
+    }
+    if (LOCAL_SUFFIX_DEF_RE.test(codeNoComments)) {
+      out.push(`${rel}: local synthetic-child suffix helper definition — import from ./sharedDoudianRules.js or @wxtz/shared instead`);
+    }
+    if (USES_SUFFIX_HELPER_RE.test(codeNoComments) && !SHARED_SUFFIX_IMPORT_RE.test(codeNoComments)) {
+      out.push(`${rel}: uses synthetic-child suffix helper without importing from ./sharedDoudianRules.js or @wxtz/shared`);
+    }
+    return out;
+  };
+
+  // RED proofs
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const id = raw.replace(/_\\d+$/, "");`).length === 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const isSyn = /_\\d+$/.test(raw);`).length === 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const stripSyntheticChildSuffix = (s) => s; stripSyntheticChildSuffix(raw);`).length >= 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const cleanId = stripSyntheticChildSuffix(raw);`).length === 1);
+
+  // GREEN proof when imported from ./sharedDoudianRules.js
+  assert.deepEqual(
+    scanAdminCsv(
+      "packages/admin/src/douyinCsvParse.js",
+      `import { stripSyntheticChildSuffix } from "./sharedDoudianRules.js";\nconst cleanId = stripSyntheticChildSuffix(raw);`,
+    ),
+    [],
+  );
+
+  // Live check on packages/admin/src/douyinCsvParse.js
+  const rel = "packages/admin/src/douyinCsvParse.js";
+  const liveSrc = fs.readFileSync(path.join(ROOT, rel), "utf8");
+  assert.deepEqual(scanAdminCsv(rel, liveSrc), []);
 });

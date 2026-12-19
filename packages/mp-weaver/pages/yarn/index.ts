@@ -1,4 +1,4 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, readErrorMessage } from "../../utils/cloud";
 import { resolveYarnSwatch, shouldShowLoadError, syncWeaverTabBadges } from "../../utils/format";
 import { createWeaverPage, formatAddrLine, nextReqSeq, pickWeChatAddress, runBusy, saveDefaultWeaverAddress } from "../../utils/pageKit";
 
@@ -92,8 +92,8 @@ createWeaverPage({
         pendingClaim: confirmed ? { _id: confirmed._id, totalSkeins: sumItems(confirmed.items), itemsText: (confirmed.items || []).map((it) => `${resolveYarnSwatch(String(it.yarnCode || "")).name}×${Number(it.qty || 0)}`).join("、") } : null,
         inTransitClaim: dispatched ? { _id: dispatched._id, totalSkeins: sumItems(dispatched.items) } : null, inlineError: "",
       });
-    } catch (err: any) {
-      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: err?.message || "暂时无法加载毛线额度，请稍后重试。" });
+    } catch (err: unknown) {
+      if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: readErrorMessage(err, "暂时无法加载毛线额度，请稍后重试。") });
     }
   },
 
@@ -168,7 +168,7 @@ createWeaverPage({
       await this.loadYarnState({ preserveDraft: this._dirtyDraft });
     }, { fallbackErr: "取消申领失败，请稍后重试。" });
     if (wx?.showModal) {
-      wx.showModal({ title: "取消本次领线", content: "取消后本次申领的毛线团数会原样退回，你可以重新挑选颜色。", confirmText: "确认取消", cancelText: "保留", success: (r: any) => { if (r?.confirm) void exec(); } });
+      wx.showModal({ title: "取消本次领线", content: "取消后本次申领的毛线团数会原样退回，你可以重新挑选颜色。", confirmText: "确认取消", cancelText: "保留", success: (r) => { if (r?.confirm) void exec(); } });
     } else await exec();
   },
 

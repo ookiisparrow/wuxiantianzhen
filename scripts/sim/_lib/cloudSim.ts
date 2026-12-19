@@ -316,7 +316,7 @@ export function verifyPersistedDoubleEntryLedger(dbFilePath: string): {
     totalDebitFen += debitSum; totalCreditFen += creditSum;
   }
 
-  const accountByUser = new Map(accounts.map((a) => [a.userId, a]));
+  const accountByUser = new Map<string, WeaverAccountDoc>(accounts.map((a) => [a.userId, a]));
   const allUsers = new Set([...accountByUser.keys(), ...computedByUser.keys()]);
   const accountDrifts: Array<{ userId: string; field: string; snapshot: number; computed: number }> = [];
   let negativeWalletCount = 0;

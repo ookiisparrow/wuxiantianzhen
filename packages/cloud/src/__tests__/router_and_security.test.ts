@@ -4,9 +4,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
-import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
   const now = 1_760_000_000_000;
@@ -122,12 +122,12 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   ] as const) {
     assert.equal((await h.callErr(act, pl, src ? { invocationSource: src } : {})).code, ERROR_CODES.FORBIDDEN);
   }
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_bleed", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_bleed", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_kd_bleed", { status: "pickup_scheduled" }));
   const salt = "kd100_test_salt_2026";
   const paramRaw = JSON.stringify({ packageId: "pkg_kd_bleed", state: "in_transit", trackingNo: "ZT_REAL_01" });
   await h.callOk("webhook.kuaidi100", { paramRaw, sign: computeKuaidi100Signature(paramRaw, salt), state: "signed", shippingCostFen: 999999, trackingNo: "ZT_SPOOFED" }, { invocationSource: "http_gateway", webhookSecrets: { kuaidi100Salt: salt } });
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_bleed"))?.status, "shipped");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_kd_bleed")))?.status, "shipped");
   const shipAfter = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_kd_bleed"));
   assert.deepEqual([shipAfter?.trackingNo, shipAfter?.shippingCostFen], ["ZT_REAL_01", undefined]);
   const wxCrypto = createWxPayTestCrypto();
@@ -140,7 +140,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   assert.equal((await h.callErr("webhook.wxpay", { headers: { ...okEvt.headers, "Wechatpay-Signature": Buffer.from("forged-signature").toString("base64") }, rawBody: okEvt.rawBody }, gwCtx)).code, ERROR_CODES.FORBIDDEN);
   const refundEvt = signEvt({ mchid: "1600000001", out_trade_no: "WXTZ_ord_wxv3_1", out_refund_no: "ref_done", refund_id: "5030998877", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } }, "REFUND.SUCCESS");
   assert.equal((await h.callOk("webhook.wxpay", refundEvt, gwCtx)).ignoredEventType, "REFUND.SUCCESS");
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_wxv3_1"))?.status, "unpaid");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_wxv3_1")))?.status, "unpaid");
   const httpHandler = createCloudMainHandler({ wxCloud: makeMockWxCloud(h.db), ports: h.ports, adminJwtSecret: h.secret, wxpayMchId: "1600000001", webhookSecrets });
   const httpRefund = await httpHandler({ httpMethod: "POST", path: "/webhook/wxpay", headers: refundEvt.headers, body: refundEvt.rawBody });
   assert.deepEqual([httpRefund.statusCode, JSON.parse(httpRefund.body).code], [200, "SUCCESS"]);
@@ -153,13 +153,13 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
     assert.equal((await h.callErr("webhook.wxpay", evt, gwCtx)).code, ERROR_CODES.FORBIDDEN);
     assert.equal((await httpHandler({ httpMethod: "POST", path: "/webhook/wxpay", headers: evt.headers, body: evt.rawBody })).statusCode, 403);
   }
-  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_wxv3_1"))?.status, "unpaid");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_wxv3_1")))?.status, "unpaid");
   const pkgId = (await h.callOk("webhook.wxpay", {
     headers: { "wechatpay-timestamp": okEvt.headers["Wechatpay-Timestamp"]!, "wechatpay-nonce": okEvt.headers["Wechatpay-Nonce"]!, "wechatpay-signature": okEvt.headers["Wechatpay-Signature"]! },
     rawBody: okEvt.rawBody,
   }, gwCtx)).packageId as string;
   assert.ok(pkgId.startsWith("pkg_"));
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId, () => true, (p) => ({ ...p, status: "ready_to_ship" }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, (p) => ({ ...p, status: "ready_to_ship" }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { kuaidi100TaskId: "kd_task_pr4", status: "pickup_scheduled" }));
   const kdRaw = JSON.stringify({ taskId: "kd_task_pr4", state: "picked_up", trackingNo: "ZT_PR4_888", shippingCostFen: 550 });
   assert.equal((await h.callErr("webhook.kuaidi100", { paramRaw: kdRaw, sign: "0".repeat(32) }, gwCtx)).code, ERROR_CODES.FORBIDDEN);
@@ -191,7 +191,8 @@ test("Router boundary parsers, server-derived mchId, credential sanitization, da
     ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300,
     realName: "陈织女", idCardHash: "sha256_secret_idcard", bankCardEncrypted: enc.encrypted, bankCardLast4: enc.last4, weaverNo: "ZJ26101",
   }));
-  const ordRes = await h.buyer("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1, mchId: "MCH_ATTACKER_SPOOFED" });
+  assert.equal((await h.buyerErr("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1, mchId: "MCH_ATTACKER_SPOOFED" })).code, ERROR_CODES.VALIDATION_ERROR);
+  const ordRes = await h.buyer("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1 });
   assert.deepEqual([ordRes.payment.mchId, h.ports.logs.prepays[0]?.mchId], ["MCH_SERVER_PROD_888", "MCH_SERVER_PROD_888"]);
   const loginSan = await h.weaver("oid_w_parse", "auth.login");
   assert.deepEqual([loginSan.user.bankCardEncrypted, loginSan.user.idCardHash, loginSan.user.hasBankCard, loginSan.user.bankCardMasked], [undefined, undefined, true, "**** **** **** 0123"]);
@@ -201,19 +202,29 @@ test("Router boundary parsers, server-derived mchId, credential sanitization, da
   const promSan = await h.admin("admin.promoteWeaverPool", { userId: w1._id, pool: "live" });
   assert.deepEqual([promSan.bankCardEncrypted, promSan.idCardHash, promSan.pool], [undefined, undefined, "live"]);
   for (let i = 0; i < 15; i++) {
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_signed_${i}`, {
-      channel: "douyin_online", poolTarget: "live", status: "signed", assignedWeaverId: w1._id, reviewMode: "skip",
-      itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(400), craftFeeFen: asFen(1000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
-      signedAt: h.now - (20 - i) * 1000, updatedAt: h.now - (20 - i) * 1000,
-    }));
+    const pkgId = `pkg_signed_${i}`;
+    await putMany(h.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
+        channel: "douyin_online", poolTarget: "live", status: "signed", assignedWeaverId: w1._id, reviewMode: "skip",
+        itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(400), craftFeeFen: asFen(1000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+        signedAt: h.now - (20 - i) * 1000, updatedAt: h.now - (20 - i) * 1000,
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "signed", trackingNo: `ZT_SIGNED_${i}`, pickedUpAt: h.now - HOUR_MS - (20 - i) * 1000, updatedAt: h.now - (20 - i) * 1000 })],
+    ]);
   }
-  for (let i = 0; i < 5; i++) await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_settled_${i}`, { channel: "douyin_online", poolTarget: "live", status: "settled", assignedWeaverId: w1._id, reviewMode: "skip", updatedAt: h.now + (i + 1) * 1000 }));
+  for (let i = 0; i < 5; i++) {
+    const pkgId = `pkg_settled_${i}`;
+    await putMany(h.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { channel: "douyin_online", poolTarget: "live", status: "settled", assignedWeaverId: w1._id, reviewMode: "skip", updatedAt: h.now + (i + 1) * 1000 })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "signed", trackingNo: `ZT_SETTLED_${i}`, pickedUpAt: h.now - HOUR_MS + (i + 1) * 1000, updatedAt: h.now + (i + 1) * 1000 })],
+    ]);
+  }
   await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(w1._id, { stage: "trial_make", trialAttempts: 1, trialReviewId: "rev_trial_rej_1", sampleAttempts: 0 }));
   await h.db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_trial_rej_1", { scene: "funnel_trial", targetId: `funnel_${w1._id}`, weaverId: w1._id, status: "rejected", verdict: "reject", voteCount: 1, rejectPartTags: ["尺寸超差"], rejectReason: "尺寸超差", version: 2, decidedAt: h.now }));
   const dash = await h.weaver("oid_w_parse", "weaver.dashboard");
   assert.deepEqual([dash.account.pendingConfirmFen, dash.incomeEntries.length, dash.funnel.trialReviewStatus, dash.funnel.trialRejected, dash.funnel.trialRejectReason], [15000, 12, "rejected", true, "尺寸超差"]);
   await h.db.put(COLLECTIONS.PATTERNS, mkPattern("pat_sasa_01", "TZ-SASA-01", { parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "R1", imageFileId: "cloud://env/pat/r1.png" }] }] }));
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_making_head", { assignedWeaverId: w1._id, queueSeq: 1, status: "making", reviewMode: "skip" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_making_head", { assignedWeaverId: w1._id, queueSeq: 1, status: "making", reviewMode: "skip" }));
   const patRes = await h.weaver("oid_w_parse", "weaver.getPatternSignedUrl", { packageId: "pkg_making_head" }, {
     resolveMediaUrls: async (ids) => Object.fromEntries(ids.map((id) => [id, `https://cdn.cloudbase.real/${encodeURIComponent(id)}`])),
   });
@@ -253,9 +264,11 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   const afterNewUseJson = await postApi(main, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: graceRetryJson.data.refreshToken } });
   assert.equal(afterNewUseJson.ok, true);
   assert.equal((await postApi(main, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: loginJson.data.refreshToken } })).ok, false);
-  const pairJson = await postApi(main, { action: "admin.issueDeviceSession", payload: { deviceLabel: "office-chrome" } }, { Authorization: `Bearer ${afterNewUseJson.data.token}` });
+  const webOpJson = await postApi(main, { action: "admin.login", payload: { passcode: "WxtzTestPass2026!", operatorId: "usr_gw_ok", issueRefreshToken: false } });
+  assert.equal(webOpJson.ok, true);
+  const pairJson = await postApi(main, { action: "admin.issueDeviceSession", payload: { deviceLabel: "office-chrome" } }, { Authorization: `Bearer ${webOpJson.data.token}` });
   assert.equal(pairJson.ok, true);
-  assert.equal((await postApi(main, { action: "admin.revokeDeviceSession", payload: { deviceId: pairJson.data.deviceId } }, { Authorization: `Bearer ${afterNewUseJson.data.token}` })).data.revoked, true);
+  assert.equal((await postApi(main, { action: "admin.revokeDeviceSession", payload: { deviceId: pairJson.data.deviceId } }, { Authorization: `Bearer ${webOpJson.data.token}` })).data.revoked, true);
   assert.equal((await postApi(main, { action: "admin.refreshSession", payload: { deviceId: pairJson.data.deviceId, refreshToken: pairJson.data.refreshToken } })).ok, false);
   const rotatedPassMain = createCloudMainHandler({ wxCloud: fakeWxCloud, sdkFlavor: "tcb", ports, adminJwtSecret: TEST_SECRET, adminPasscode: "NewPasscode2027!" });
   const afterPass = await postApi(rotatedPassMain, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: afterNewUseJson.data.refreshToken } });
@@ -397,7 +410,7 @@ test("Privacy boundary guard: weaver.* routes never leak buyer plaintext phone, 
   assert.throws(() => assertNoBuyerPiiLeak({ packages: [{ note: "电话13987654321" }] }, "self-test-phone"));
 
   const wId = (await h.weaver("oid_w_pii", "auth.login", { phone: "13600008881", nickname: "织女隐私测" })).user._id as string;
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wId, () => true, (u) => ({
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(wId), () => true, (u) => ({
     ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, weaverNo: "ZJ26881",
   }));
   await h.weaver("oid_w_pii", "weaver.saveAddress", {

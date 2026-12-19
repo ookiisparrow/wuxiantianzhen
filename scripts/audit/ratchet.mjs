@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
+import { checkSuppressionGuard, isForbiddenApprover } from "./suppression-guard.mjs";
+import {
+  CANONICAL_REPRO_DIR_SET,
+  CANONICAL_TEST_DIR_SET,
+  SRC_SCOPED_PACKAGE_SET,
+} from "./test-hygiene.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
@@ -18,18 +24,9 @@ export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
   { name: "mp-buyer", relDir: "packages/mp-buyer" },
 ]);
 
-export const WATCHED_FILES = Object.freeze([
-  "packages/workstation/src/egoDriver.ts",
-  "packages/workstation/src/autopilotEngine.ts",
-  "packages/workstation/src/drivers/egoCdpDriver.ts",
-  "packages/workstation/src/server.ts",
-  "packages/cloud/src/runtime/routes/system.ts",
-  "packages/cloud/src/services/fulfillment.ts",
-  "packages/cloud/src/services/buyerMall.ts",
-  "packages/admin/src/console.js",
-]);
+export const WATCHED_FILES = Object.freeze([]);
 
-const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
+const EXCLUDE_DIRS = new Set(["node_modules", "dist", ".git"]);
 const WATCHED_FILE_SET = new Set(WATCHED_FILES);
 
 const ALLOW_SWALLOW_MARKER_RE = /@wxtz-allow-swallow\b/g;
@@ -133,21 +130,159 @@ function stripOuterParensAndTsCasts(codeOnly, raw) {
   return cur;
 }
 
-function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
+const BINARY_OP_GROUPS = Object.freeze([
+  new Set(["??", "||", "&&"]),
+  new Set(["|"]),
+  new Set(["^"]),
+  new Set(["&"]),
+  new Set(["===", "!==", "==", "!="]),
+  new Set(["<=", ">=", "<", ">"]),
+  new Set([">>>", ">>", "<<"]),
+  new Set(["+", "-"]),
+  new Set(["*", "/", "%"]),
+  new Set(["**"]),
+]);
+
+const ALL_BINARY_OPS_SORTED = Object.freeze([
+  "===", "!==", ">>>", "&&=", "||=", "??=", "**=", "<<=", ">>=",
+  "==", "!=", "<=", ">=", ">>", "<<", "&&", "||", "??", "**", "=>",
+  "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?.",
+  "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=",
+]);
+
+function isValueEndChar(ch) {
+  return /[A-Za-z0-9_$)\]}'"`/]/.test(ch);
+}
+
+function findTopLevelBinarySplit(c, r, groupOps) {
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  const tokens = [];
+  for (let i = 0; i < c.length; i += 1) {
+    const ch = c[i];
+    if (ch === "(") { dp += 1; continue; }
+    if (ch === ")") { dp -= 1; continue; }
+    if (ch === "{") { db += 1; continue; }
+    if (ch === "}") { db -= 1; continue; }
+    if (ch === "[") { dk += 1; continue; }
+    if (ch === "]") { dk -= 1; continue; }
+    if (dp !== 0 || db !== 0 || dk !== 0) continue;
+    const matched = ALL_BINARY_OPS_SORTED.find((op) => c.startsWith(op, i));
+    if (!matched) continue;
+    if (groupOps.has(matched)) {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(c[prevIdx])) prevIdx -= 1;
+      const isBinaryAddSub = (matched !== "+" && matched !== "-") || (prevIdx >= 0 && isValueEndChar(c[prevIdx]));
+      if (isBinaryAddSub && i > 0 && i + matched.length < c.length) {
+        tokens.push({ start: i, end: i + matched.length });
+      }
+    }
+    i += matched.length - 1;
+  }
+  if (tokens.length === 0) return null;
+  const last = tokens[tokens.length - 1];
+  return {
+    leftCode: c.slice(0, last.start),
+    leftRaw: r.slice(0, last.start),
+    rightCode: c.slice(last.end),
+    rightRaw: r.slice(last.end),
+  };
+}
+
+function findTopLevelTernarySplit(c, r) {
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  let qIdx = -1;
+  let qDepth = 0;
+  for (let i = 0; i < c.length; i += 1) {
+    const ch = c[i];
+    if (ch === "(") { dp += 1; continue; }
+    if (ch === ")") { dp -= 1; continue; }
+    if (ch === "{") { db += 1; continue; }
+    if (ch === "}") { db -= 1; continue; }
+    if (ch === "[") { dk += 1; continue; }
+    if (ch === "]") { dk -= 1; continue; }
+    if (dp !== 0 || db !== 0 || dk !== 0) continue;
+    if (ch === "?") {
+      if (c[i + 1] === "?" || c[i + 1] === ".") { i += 1; continue; }
+      if (qIdx < 0) qIdx = i;
+      qDepth += 1;
+    } else if (ch === ":" && qIdx >= 0) {
+      qDepth -= 1;
+      if (qDepth === 0) {
+        return {
+          condCode: c.slice(0, qIdx),
+          condRaw: r.slice(0, qIdx),
+          consCode: c.slice(qIdx + 1, i),
+          consRaw: r.slice(qIdx + 1, i),
+          altCode: c.slice(i + 1),
+          altRaw: r.slice(i + 1),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function isTrivialTemplateLiteralAligned(c, r, trivialVars = null) {
+  if (!c.startsWith("`") || !c.endsWith("`") || c.length < 2) return false;
+  let i = 1;
+  const end = c.length - 1;
+  while (i < end) {
+    if (c[i] === "$" && c[i + 1] === "{") {
+      const b = extractBalancedAligned(c, r, i + 1, "{", "}");
+      if (!b || b.endIdx >= end) return false;
+      if (!isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, 0, trivialVars)) return false;
+      i = b.endIdx + 1;
+      continue;
+    }
+    if (c[i] !== " " && c[i] !== "\n" && c[i] !== "\r" && c[i] !== "\t") return false;
+    i += 1;
+  }
+  return true;
+}
+
+function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0, trivialVars = null) {
+  if (depth > 16) return false;
   const cur = stripOuterParensAndTsCasts(codeOnlyRaw, rawAligned);
   const c = cur.codeOnly;
   const r = cur.raw;
   if (!c) return true;
   if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|void\s+0|void\s+[A-Za-z_$][\w$]*)$/.test(c)) return true;
+  if (trivialVars && trivialVars.has(c)) return true;
   // Quoted string or no-substitution template literal (codeOnly has quotes with spaces inside)
   if (/^(?:' *'|" *"|` *`)$/.test(c)) return true;
+  if (isTrivialTemplateLiteralAligned(c, r, trivialVars)) return true;
   // Promise.resolve(<trivial>)
   const prMatch = c.match(/^Promise\s*\.\s*resolve\s*\(/);
   if (prMatch) {
     const openIdx = prMatch[0].length - 1;
     const b = extractBalancedAligned(c, r, openIdx, "(", ")");
     if (b && b.endIdx === c.length - 1) {
-      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw);
+      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, depth + 1, trivialVars);
+    }
+  }
+  // Primitive coercion wrappers of trivial values: Number(0), String(""), Boolean(0), Object(null)
+  const wrapMatch = c.match(/^(?:Number|String|Boolean|BigInt|Object|Array|Symbol)\s*\(/);
+  if (wrapMatch) {
+    const openIdx = wrapMatch[0].length - 1;
+    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
+    }
+  }
+  const builtinCallMatch = c.match(/^(?:Math|JSON|Array|Object)\s*\.\s*[A-Za-z_$][\w$]*\s*\(/);
+  if (builtinCallMatch) {
+    const openIdx = builtinCallMatch[0].length - 1;
+    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
     }
   }
   // Array literal of trivial literals: [], [null], [0, ""]
@@ -156,7 +291,7 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
     if (b && b.endIdx === c.length - 1) {
       if (!b.bodyCodeOnly.trim()) return true;
       const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw));
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
     }
   }
   // Object literal (nested allowed) of trivial literals: { ok: false, result: { stage: "skipped" } }
@@ -167,7 +302,6 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
       const props = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
       return props.every((p) => {
         const trimmed = trimAligned(p.codeOnly, p.raw);
-        // Find top-level `:` separating key and value
         let colonIdx = -1;
         let dp = 0;
         let db = 0;
@@ -188,8 +322,41 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
         if (colonIdx < 0) return false;
         const keyCode = trimmed.codeOnly.slice(0, colonIdx).trim();
         if (!/^(?:[A-Za-z_$][\w$]*|' *'|" *")$/.test(keyCode)) return false;
-        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1));
+        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1), depth + 1, trivialVars);
       });
+    }
+  }
+  // Comma sequence expression of trivial expressions: (0, 0)
+  const commaParts = splitTopLevelCommasAligned(c, r);
+  if (commaParts.length > 1) {
+    return commaParts.every((p) => p.codeOnly.trim().length > 0 && isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
+  }
+  // Ternary expression of trivial expressions: true ? 0 : 1
+  const tern = findTopLevelTernarySplit(c, r);
+  if (tern) {
+    return (
+      isTrivialLiteralExprAligned(tern.condCode, tern.condRaw, depth + 1, trivialVars)
+      && isTrivialLiteralExprAligned(tern.consCode, tern.consRaw, depth + 1, trivialVars)
+      && isTrivialLiteralExprAligned(tern.altCode, tern.altRaw, depth + 1, trivialVars)
+    );
+  }
+  // Binary constant expression of trivial expressions: 0 + 0, "" + "", null ?? []
+  for (const groupOps of BINARY_OP_GROUPS) {
+    const bin = findTopLevelBinarySplit(c, r, groupOps);
+    if (bin) {
+      return (
+        isTrivialLiteralExprAligned(bin.leftCode, bin.leftRaw, depth + 1, trivialVars)
+        && isTrivialLiteralExprAligned(bin.rightCode, bin.rightRaw, depth + 1, trivialVars)
+      );
+    }
+  }
+  // Unary prefix expression of trivial expression: !0, ~0, +0, -0, typeof null, void (0 + 0)
+  const unaryM = c.match(/^(?:!|~|\+(?!\+)|-(?!-)|typeof\s+|void\s+)/);
+  if (unaryM) {
+    const restC = c.slice(unaryM[0].length);
+    const restR = r.slice(unaryM[0].length);
+    if (restC.trim().length > 0) {
+      return isTrivialLiteralExprAligned(restC, restR, depth + 1, trivialVars);
     }
   }
   return false;
@@ -220,10 +387,57 @@ function splitTopLevelStatementsAligned(codeOnly, raw) {
   return stmts;
 }
 
-function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
+function isConsequentOnlyThrowOrSilent(codeOnly, raw, catchParamName) {
+  let innerCode = codeOnly;
+  let innerRaw = raw;
+  if (innerCode.startsWith("{") && innerCode.endsWith("}")) {
+    const b = extractBalancedAligned(innerCode, innerRaw, 0, "{", "}");
+    if (!b || b.endIdx !== innerCode.length - 1) return false;
+    innerCode = b.bodyCodeOnly;
+    innerRaw = b.bodyRaw;
+  }
+  const stmts = splitTopLevelStatementsAligned(innerCode, innerRaw);
+  if (stmts.length === 0) return true;
+  return stmts.every(
+    (s) => /^throw\b/.test(s.codeOnly) || isSilentCatchBodyAligned(s.codeOnly, s.raw, catchParamName) !== null,
+  );
+}
+
+function isSingleBranchIfSilent(codeOnly, raw, catchParamName) {
+  const m = codeOnly.match(/^if\s*\(/);
+  if (!m) return false;
+  const condBal = extractBalancedAligned(codeOnly, raw, m[0].length - 1, "(", ")");
+  if (!condBal) return false;
+  const afterCond = trimAligned(codeOnly.slice(condBal.endIdx + 1), raw.slice(condBal.endIdx + 1));
+  if (!afterCond.codeOnly) return false;
+  let consCode;
+  let consRaw;
+  if (afterCond.codeOnly.startsWith("{")) {
+    const bodyBal = extractBalancedAligned(afterCond.codeOnly, afterCond.raw, 0, "{", "}");
+    if (!bodyBal) return false;
+    const tail = afterCond.codeOnly.slice(bodyBal.endIdx + 1).trim();
+    if (tail.length > 0) return false;
+    consCode = afterCond.codeOnly.slice(0, bodyBal.endIdx + 1);
+    consRaw = afterCond.raw.slice(0, bodyBal.endIdx + 1);
+  } else {
+    if (/\belse\b/.test(afterCond.codeOnly)) return false;
+    consCode = afterCond.codeOnly;
+    consRaw = afterCond.raw;
+  }
+  if (!isConsequentOnlyThrowOrSilent(consCode, consRaw, catchParamName)) return false;
+  const cond = stripOuterParensAndTsCasts(condBal.bodyCodeOnly, condBal.bodyRaw).codeOnly;
+  if (/^(?:false|0|null|undefined|NaN|' *'|" *"|` *`|!\s*true|!\s*1)$/.test(cond)) return true;
+  if (!catchParamName) return true;
+  const mentionsParam = new RegExp(`\\b${catchParamName}\\b`).test(cond);
+  if (mentionsParam) return false;
+  return !/error|err\b|fault|abort|cancel|stale|unloaded|seq/i.test(cond);
+}
+
+function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) {
   const stmts = splitTopLevelStatementsAligned(bodyCodeOnly, bodyRaw);
   if (stmts.length === 0) return "empty_catch";
 
+  const trivialVars = new Set();
   let lastKind = null;
   for (const s of stmts) {
     const c = s.codeOnly;
@@ -236,14 +450,40 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
       lastKind = "silent_void";
       continue;
     }
-    if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*[A-Za-z_$][\w$]*$/.test(c)) {
-      lastKind = "silent_void";
+    if (
+      c !== "return" &&
+      c !== "throw" &&
+      c !== "debugger" &&
+      (isTrivialLiteralExprAligned(c, r, 0, trivialVars) || /^[A-Za-z_$][\w$]*$/.test(c))
+    ) {
+      lastKind = "silent_noop_expr";
+      continue;
+    }
+    const declM = c.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*/);
+    if (declM) {
+      const rhsCode = c.slice(declM[0].length);
+      const rhsRaw = r.slice(declM[0].length);
+      const rhsStripped = stripOuterParensAndTsCasts(rhsCode, rhsRaw);
+      if (isTrivialLiteralExprAligned(rhsCode, rhsRaw, 0, trivialVars)) {
+        trivialVars.add(declM[1]);
+        lastKind = "silent_void";
+        continue;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)) {
+        if (trivialVars.has(rhsStripped.codeOnly)) trivialVars.add(declM[1]);
+        lastKind = "silent_void";
+        continue;
+      }
+      return null;
+    }
+    if (isSingleBranchIfSilent(c, r, catchParamName)) {
+      lastKind = "silent_partial_if";
       continue;
     }
     const assignM = c.match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=\s*([\s\S]+)$/);
     if (assignM) {
       const eqIdx = c.indexOf("=");
-      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1))) {
+      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1), 0, trivialVars)) {
         lastKind = "silent_assign_literal";
         continue;
       }
@@ -257,7 +497,11 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
         lastKind = "silent_return_void";
         continue;
       }
-      if (isTrivialLiteralExprAligned(restCode, restRaw)) {
+      const restStripped = stripOuterParensAndTsCasts(restCode, restRaw);
+      if (
+        isTrivialLiteralExprAligned(restCode, restRaw, 0, trivialVars) ||
+        /^[A-Za-z_$][\w$]*$/.test(restStripped.codeOnly)
+      ) {
         lastKind = "silent_return_literal";
         continue;
       }
@@ -268,14 +512,85 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
   return lastKind;
 }
 
-function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
+function findLocalHandlerDefAligned(ident, fileCodeOnly, fileRaw) {
+  if (!fileCodeOnly) return null;
+  // function ident(...) { ... }
+  const fnRe = new RegExp(`\\bfunction\\s+${ident}\\s*\\(`, "g");
+  const fm = fnRe.exec(fileCodeOnly);
+  if (fm) {
+    const pBal = extractBalancedAligned(fileCodeOnly, fileRaw, fm.index + fm[0].length - 1, "(", ")");
+    if (pBal) {
+      const openBrace = fileCodeOnly.indexOf("{", pBal.endIdx + 1);
+      if (openBrace >= 0) {
+        const bBal = extractBalancedAligned(fileCodeOnly, fileRaw, openBrace, "{", "}");
+        if (bBal) {
+          return { kind: "block", codeOnly: bBal.bodyCodeOnly, raw: bBal.bodyRaw };
+        }
+      }
+    }
+  }
+  // const/let/var ident = <expr>;
+  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${ident}\\b[^=;]*=`, "g");
+  const vm = varRe.exec(fileCodeOnly);
+  if (vm) {
+    const start = vm.index + vm[0].length;
+    let dp = 0;
+    let db = 0;
+    let dk = 0;
+    let end = fileCodeOnly.length;
+    for (let i = start; i < fileCodeOnly.length; i += 1) {
+      const ch = fileCodeOnly[i];
+      if (ch === "(") dp += 1;
+      else if (ch === ")") dp -= 1;
+      else if (ch === "{") db += 1;
+      else if (ch === "}") {
+        if (db === 0) {
+          end = i;
+          break;
+        }
+        db -= 1;
+        if (db === 0 && dp === 0 && dk === 0) {
+          end = i + 1;
+          break;
+        }
+      } else if (ch === "[") dk += 1;
+      else if (ch === "]") dk -= 1;
+      else if ((ch === ";" || ch === "\n") && dp === 0 && db === 0 && dk === 0) {
+        const seg = fileCodeOnly.slice(start, i).trim();
+        if (seg.length > 0 && !seg.endsWith("=>")) {
+          end = i;
+          break;
+        }
+      }
+    }
+    return { kind: "expr", codeOnly: fileCodeOnly.slice(start, end), raw: fileRaw.slice(start, end) };
+  }
+  return null;
+}
+
+function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw, fileCodeOnly = "", fileRaw = "", visitedIdents = new Set()) {
   const cur = stripOuterParensAndTsCasts(argCodeOnly, argRaw);
   const c = cur.codeOnly;
   const r = cur.raw;
   if (!c) return null;
 
-  // Bare `noop` identifier
-  if (/^noop$/i.test(c)) return "dot_catch_noop";
+  // Bare identifier callback (e.g. `.catch(noop)`, `.catch(ignoreErr)`, or local silent function alias)
+  if (/^[A-Za-z_$][\w$]*$/.test(c)) {
+    if (/^(?:noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(c)) {
+      return "dot_catch_noop";
+    }
+    if (fileCodeOnly && !visitedIdents.has(c)) {
+      visitedIdents.add(c);
+      const def = findLocalHandlerDefAligned(c, fileCodeOnly, fileRaw);
+      if (def?.kind === "block") {
+        return isSilentCatchBodyAligned(def.codeOnly, def.raw);
+      }
+      if (def?.kind === "expr") {
+        return classifyPromiseRejectionHandlerAligned(def.codeOnly, def.raw, fileCodeOnly, fileRaw, visitedIdents);
+      }
+    }
+    return null;
+  }
 
   // Arrow function: `(async )? ( (...) | ident ) ( : ReturnType )? => body`
   let idx = 0;
@@ -317,8 +632,14 @@ function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
       if (rhs.codeOnly.startsWith("{") && rhs.codeOnly.endsWith("}")) {
         const b = extractBalancedAligned(rhs.codeOnly, rhs.raw, 0, "{", "}");
         if (b && b.endIdx === rhs.codeOnly.length - 1) return isSilentCatchBodyAligned(b.bodyCodeOnly, b.bodyRaw);
-      } else if (isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw)) {
-        return "dot_catch_literal";
+      } else {
+        const rhsStripped = stripOuterParensAndTsCasts(rhs.codeOnly, rhs.raw);
+        if (
+          isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw) ||
+          /^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)
+        ) {
+          return "dot_catch_literal";
+        }
       }
       return null;
     }
@@ -342,7 +663,7 @@ function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
   return null;
 }
 
-function findEnclosingTryLine(codeOnly, catchIdx) {
+function findEnclosingTryInfo(codeOnly, catchIdx) {
   // Walk backwards over whitespace to find the `}` closing the `try { ... }` block
   let i = catchIdx - 1;
   while (i >= 0 && /\s/.test(codeOnly[i])) i -= 1;
@@ -365,7 +686,57 @@ function findEnclosingTryLine(codeOnly, catchIdx) {
   const tryMatch = beforeBrace.match(/\btry\s*$/);
   if (!tryMatch) return null;
   const tryIdx = openBraceIdx - tryMatch[0].length;
-  return lineNumberAt(codeOnly, tryIdx);
+  return {
+    line: lineNumberAt(codeOnly, tryIdx),
+    bodyCodeOnly: codeOnly.slice(openBraceIdx + 1, i).trim(),
+  };
+}
+
+function isPureDecodeUriFallback(tryBodyCodeOnly, catchBodyCodeOnly) {
+  const retIdent = catchBodyCodeOnly.trim().match(/^return\s+([A-Za-z_$][\w$]*)\s*;?$/);
+  if (!retIdent) return false;
+  const ident = retIdent[1];
+  const tryM = tryBodyCodeOnly.match(/^return\s+decodeURIComponent\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*;?$/);
+  return Boolean(tryM && tryM[1] === ident);
+}
+
+function isIdenticalNonTrivialIdentArrow(arg0, arg1) {
+  const c0 = arg0.codeOnly.trim();
+  const c1 = arg1.codeOnly.trim();
+  if (!c0 || c0 !== c1) return false;
+  const m = c0.match(/^\(\s*\)\s*=>\s*([A-Za-z_$][\w$]*)$/);
+  if (!m) return false;
+  return !/^(?:undefined|null|NaN|Infinity|true|false|noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(m[1]);
+}
+
+function resolvePromiseMethodKey(rawKey, codeNoComments, searchBeforeIdx) {
+  const trimmed = rawKey.trim();
+  const litM = trimmed.match(/^(["'`])(catch|then)\1$/);
+  if (litM) return litM[2];
+  if (!/^[A-Za-z_$][\w$]*$/.test(trimmed)) return null;
+  const prefix = codeNoComments.slice(0, searchBeforeIdx);
+  const esc = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(["'\`])(catch|then)\\1`, "g");
+  let lastMethod = null;
+  let vm;
+  while ((vm = varRe.exec(prefix)) !== null) lastMethod = vm[2];
+  if (lastMethod) return lastMethod;
+  const paramLitRe = new RegExp(`\\b${esc}\\s*:\\s*(["'])(catch|then)\\1`, "g");
+  while ((vm = paramLitRe.exec(prefix)) !== null) lastMethod = vm[2];
+  if (lastMethod) return lastMethod;
+  const paramTypeRe = new RegExp(`\\b${esc}\\s*:\\s*([A-Za-z_$][\\w$]*)`, "g");
+  let typeName = null;
+  while ((vm = paramTypeRe.exec(prefix)) !== null) typeName = vm[1];
+  if (typeName) {
+    const tEsc = typeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const genRe = new RegExp(`\\b${tEsc}\\s+extends\\s+(["'])(catch|then)\\1`, "g");
+    while ((vm = genRe.exec(prefix)) !== null) lastMethod = vm[2];
+    if (lastMethod) return lastMethod;
+    const aliasRe = new RegExp(`\\btype\\s+${tEsc}\\s*=\\s*(["'])(catch|then)\\1`, "g");
+    while ((vm = aliasRe.exec(prefix)) !== null) lastMethod = vm[2];
+    if (lastMethod) return lastMethod;
+  }
+  return null;
 }
 
 function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
@@ -388,21 +759,26 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
   while ((m = catchRe.exec(codeOnly)) !== null) {
     const before = codeOnly.slice(Math.max(0, m.index - 2), m.index);
     if (before.endsWith(".")) continue;
-    const tryLineLocal = findEnclosingTryLine(codeOnly, m.index);
-    if (tryLineLocal === null) continue; // skips object/class methods like `{ catch() {} }`
+    const tryInfo = findEnclosingTryInfo(codeOnly, m.index);
+    if (tryInfo === null) continue; // skips object/class methods like `{ catch() {} }`
+    const tryLineLocal = tryInfo.line;
 
     let braceSearchStart = m.index + m[0].length;
     while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
+    let catchParamName = null;
     if (codeOnly[braceSearchStart] === "(") {
       const pBal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "(", ")");
       if (!pBal) continue;
+      const pm = pBal.bodyCodeOnly.trim().match(/^([A-Za-z_$][\w$]*)/);
+      if (pm) catchParamName = pm[1];
       braceSearchStart = pBal.endIdx + 1;
       while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
     }
     if (codeOnly[braceSearchStart] !== "{") continue;
     const bal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "{", "}");
     if (!bal) continue;
-    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (isPureDecodeUriFallback(tryInfo.bodyCodeOnly, bal.bodyCodeOnly)) continue;
+    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw, catchParamName);
     if (kind) {
       const catchLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
       const tryLine = baseLineOffset + tryLineLocal - 1;
@@ -416,7 +792,7 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     }
   }
 
-  // 2. .catch<...>(handler) and .then<...>(onFulfilled, onRejected)
+  // 2. .catch<...>(handler), .then<...>(onFulfilled, onRejected), and computed p[c](...)
   const promiseHandlerRe = /\.\s*(catch|then)\s*(?:<[^>()]*>)?\s*\(/g;
   while ((m = promiseHandlerRe.exec(codeOnly)) !== null) {
     const method = m[1];
@@ -424,9 +800,73 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
     if (!bal) continue;
     const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
+      continue;
+    }
     const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
     if (!handlerArg) continue;
-    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw);
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
+    if (kind) {
+      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      if (!consumeExemption([hitLine, hitLine - 1])) {
+        hits.push({
+          line: hitLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+
+  const computedCallRe = /(?<=[A-Za-z0-9_$)\]])\s*\[\s*([^\]\r\n]+)\s*\]\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = computedCallRe.exec(codeOnly)) !== null) {
+    const rawKey = codeNoComments.slice(m.index + m[0].indexOf("[") + 1, m.index + m[0].lastIndexOf("]"));
+    const method = resolvePromiseMethodKey(rawKey, codeNoComments, m.index);
+    if (!method) continue;
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
+      continue;
+    }
+    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
+    if (!handlerArg) continue;
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
+    if (kind) {
+      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      if (!consumeExemption([hitLine, hitLine - 1])) {
+        hits.push({
+          line: hitLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+
+  const reflectApplyRe = /\bReflect\s*\.\s*apply\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = reflectApplyRe.exec(codeOnly)) !== null) {
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (args.length < 3) continue;
+    const targetStripped = stripOuterParensAndTsCasts(args[0].codeOnly, args[0].raw).codeOnly;
+    const targetMethodM = targetStripped.match(/(?:\.\s*(catch|then)|\[\s*(["'`])(catch|then)\2\s*\])\s*$/);
+    const method = targetMethodM ? (targetMethodM[1] ?? targetMethodM[3]) : null;
+    if (!method) continue;
+    const argList = stripOuterParensAndTsCasts(args[2].codeOnly, args[2].raw);
+    if (!argList.codeOnly.startsWith("[") || !argList.codeOnly.endsWith("]")) continue;
+    const arrBal = extractBalancedAligned(argList.codeOnly, argList.raw, 0, "[", "]");
+    if (!arrBal || arrBal.endIdx !== argList.codeOnly.length - 1) continue;
+    const callArgs = splitTopLevelCommasAligned(arrBal.bodyCodeOnly, arrBal.bodyRaw);
+    if (method === "then" && callArgs.length >= 2 && isIdenticalNonTrivialIdentArrow(callArgs[0], callArgs[1])) {
+      continue;
+    }
+    const handlerArg = method === "catch" ? callArgs[0] : callArgs.length >= 2 ? callArgs[1] : null;
+    if (!handlerArg) continue;
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
     if (kind) {
       const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
       if (!consumeExemption([hitLine, hitLine - 1])) {
@@ -469,6 +909,10 @@ export function scanSwallowedErrors(rawSrc, opts = {}) {
         invalidExemptions.push({ line: c.line, reason: "Empty/whitespace reason or approvedBy in @wxtz-allow-swallow" });
         continue;
       }
+      if (isForbiddenApprover(approvedBy)) {
+        invalidExemptions.push({ line: c.line, reason: `Self-minted/non-human approvedBy="${approvedBy}" is forbidden in @wxtz-allow-swallow` });
+        continue;
+      }
       if (!isValidCalendarIsoDate(expires)) {
         invalidExemptions.push({ line: c.line, reason: `Invalid calendar date in @wxtz-allow-swallow (expires="${expires}")` });
         continue;
@@ -501,15 +945,18 @@ export function scanSwallowedErrors(rawSrc, opts = {}) {
   return { hits, invalidExemptions };
 }
 
-function walkProdSourceFiles(dir) {
+function walkProdSourceFiles(dir, rootDir = ROOT) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...walkProdSourceFiles(full));
-    } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name) && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
+      const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+      if (entry.name === "__tests__" && CANONICAL_TEST_DIR_SET.has(rel)) continue;
+      if (entry.name === "__repro__" && CANONICAL_REPRO_DIR_SET.has(rel)) continue;
+      out.push(...walkProdSourceFiles(full, rootDir));
+    } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name)) {
       out.push(full);
     }
   }
@@ -593,8 +1040,9 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
   }
 
   for (const pkgSpec of ALL_LINE_GUARD_PACKAGES) {
-    const srcRoot = path.join(rootDir, pkgSpec.relDir);
-    for (const abs of walkProdSourceFiles(srcRoot)) {
+    const walkRelDir = SRC_SCOPED_PACKAGE_SET.has(pkgSpec.name) ? `packages/${pkgSpec.name}` : pkgSpec.relDir;
+    const srcRoot = path.join(rootDir, walkRelDir);
+    for (const abs of walkProdSourceFiles(srcRoot, rootDir)) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
       const raw = fs.readFileSync(abs, "utf8");
       const lines = countLines(raw);
@@ -634,9 +1082,13 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
     }
   }
 
+  const suppressionReport = checkSuppressionGuard({ rootDir, todayIso: opts.todayIso });
+
   return {
     swallowedErrors,
     invalidSwallowExemptions,
+    suppressionViolations: suppressionReport.formattedViolations,
+    proseCommentLines: suppressionReport.proseCommentLines,
     watchedFileLines,
     oversizedNonWatchedFiles,
     allFileLines,
@@ -648,6 +1100,8 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
       swallowedByFile,
       statusInLiteralByFile,
       directWebhookByFile,
+      suppressionViolationDetails: suppressionReport.violations,
+      proseCommentLinesByFile: suppressionReport.proseCommentLinesByFile,
     },
   };
 }
@@ -674,6 +1128,36 @@ export function checkRatchet(opts = {}) {
   for (const inv of measured.invalidSwallowExemptions) {
     const pkg = inv.split("/")[1];
     if (pkgSet.has(pkg)) violations.push(`swallowExemption: ${inv}`);
+  }
+
+  for (const sv of measured.details.suppressionViolationDetails ?? []) {
+    if (sv.relPath.startsWith("packages/")) {
+      const pkg = sv.relPath.split("/")[1];
+      if (pkgSet.has(pkg)) {
+        violations.push(`suppressionGuard: ${sv.relPath}:${sv.line}: [${sv.ruleId}] ${sv.message}`);
+      }
+    } else if (!opts.packages) {
+      violations.push(`suppressionGuard: ${sv.relPath}:${sv.line}: [${sv.ruleId}] ${sv.message}`);
+    }
+  }
+
+  if (!opts.packages) {
+    const curProse = measured.proseCommentLines;
+    const baseProse = baseline.maxProseCommentLines;
+    if (typeof baseProse !== "number") {
+      violations.push("Missing maxProseCommentLines in ratchet-baseline.json");
+    } else if (curProse > baseProse) {
+      const topProseFiles = Object.entries(measured.details.proseCommentLinesByFile ?? {})
+        .sort(([, a], [, b]) => b - a)
+        .slice(0, 6)
+        .map(([rel, count]) => `${rel}(${count})`)
+        .join(", ");
+      violations.push(
+        `maxProseCommentLines: ${curProse} > baseline ${baseProse} (+${curProse - baseProse}) — trim redundant prose comments${topProseFiles ? ` (top: ${topProseFiles})` : ""}`,
+      );
+    } else if (curProse < baseProse) {
+      improvements.push(`maxProseCommentLines: ${baseProse} -> ${curProse}`);
+    }
   }
 
   for (const pkg of RATCHET_PACKAGES) {
@@ -725,13 +1209,30 @@ export function checkRatchet(opts = {}) {
   }
 
   if (checkR6) {
+    const r6Guidance = {
+      orderPackageStatusInLiteralOutsideRegistry: {
+        byFileKey: "statusInLiteralByFile",
+        replacement: "packages/shared/src/stateWatch.ts",
+      },
+      directPostAlertWebhookOutsideAlertExit: {
+        byFileKey: "directWebhookByFile",
+        replacement: "packages/cloud/src/kit/alertExit.ts",
+      },
+    };
     for (const key of ["orderPackageStatusInLiteralOutsideRegistry", "directPostAlertWebhookOutsideAlertExit"]) {
       const cur = measured.r6ClassBans[key];
       const base = baseline.r6ClassBans?.[key];
       if (typeof base !== "number") {
         violations.push(`Missing r6ClassBans.${key} in ratchet-baseline.json`);
       } else if (cur > base) {
-        violations.push(`r6ClassBans.${key}: ${cur} > baseline ${base} (+${cur - base})`);
+        const guidance = r6Guidance[key];
+        const offenders = Object.entries(measured.details[guidance.byFileKey] ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([rel, count]) => `${rel}(${count})`)
+          .join(", ");
+        violations.push(
+          `r6ClassBans.${key}: ${cur} > baseline ${base} (+${cur - base}) — use ${guidance.replacement} instead${offenders ? ` (files: ${offenders})` : ""}`,
+        );
       } else if (cur < base) {
         improvements.push(`r6ClassBans.${key}: ${base} -> ${cur}`);
       }
@@ -788,10 +1289,21 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
     nextR6[key] = typeof old === "number" && !allowIncrease ? Math.min(old, cur) : cur;
   }
 
-  if (measured.invalidSwallowExemptions.length > 0) {
+  const curProse = measured.proseCommentLines;
+  const oldProse = prev?.maxProseCommentLines;
+  if (typeof oldProse === "number" && curProse > oldProse) {
+    increases.push(`maxProseCommentLines: ${oldProse} -> ${curProse}`);
+  }
+  const nextMaxProse =
+    typeof oldProse === "number" && !allowIncrease ? Math.min(oldProse, curProse) : curProse;
+
+  if (measured.invalidSwallowExemptions.length > 0 || measured.suppressionViolations.length > 0) {
     return {
       ok: false,
-      increases: measured.invalidSwallowExemptions.map((s) => `swallowExemption: ${s}`),
+      increases: [
+        ...measured.invalidSwallowExemptions.map((s) => `swallowExemption: ${s}`),
+        ...measured.suppressionViolations.map((s) => `suppressionGuard: ${s}`),
+      ],
       nextBaseline: null,
       measured,
     };
@@ -804,6 +1316,7 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
   const nextBaseline = {
     schemaVersion: 3,
     defaultMaxFileLines: maxFileLines,
+    maxProseCommentLines: nextMaxProse,
     swallowedErrors: nextSwallowed,
     watchedFileLines: nextWatched,
     fileLineAllowlist: nextAllow,
@@ -849,6 +1362,8 @@ function main() {
             watchedFileLines: res.measured.watchedFileLines,
             oversizedNonWatchedFiles: res.measured.oversizedNonWatchedFiles,
             r6ClassBans: res.measured.r6ClassBans,
+            proseCommentLines: res.measured.proseCommentLines,
+            suppressionViolations: res.measured.suppressionViolations,
           },
           baseline: res.baseline,
         },

@@ -1,60 +1,62 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
-  formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
-  type BagStickerDoc, type CollectionName, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
-  type SilentPoolTier, type SystemConfigDoc, type UserDoc
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, asPhotoReviewId, asUserId, canTransition, formatDoudianAddressAlias,
+  formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AcceptEntityId, type AddressDoc,
+  type BagStickerDoc, type CollectionIdBrandMap, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
+  type SilentPoolTier, type SystemConfigDoc, type UserDoc, type UserId
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { readConfigValue } from "../kit/config.ts";
-import type { BaseDoc, DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbReadWrite, type PuttableCollectionName } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
-import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
+import { advanceFunnelStageTx, replaceFunnelQuizStateTx } from "../kit/funnelTransition.ts";
 import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
-import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 500;
 const WEAVER_NO_COLLISION_SENTINEL = "WXTZ_WEAVER_NO_COLLISION_RETRY";
-const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): string => {
+const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): PhotoReviewId => {
   const digest = crypto.createHash("sha256").update(`wxtz-blind-rev:${kind}:${userId}:c${cycleNo}:a${attemptNo}`).digest("hex").slice(0, 18);
-  return `rev_${kind}_${digest}`;
+  return asPhotoReviewId(`rev_${kind}_${digest}`);
 };
 const weaverNoReservationId = (code: string): string => `weaverNo_${code}`;
 const weaverSeqConfigId = (provCode: string, yearTwo: number): string => `weaverSeq_${provCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}`;
 const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string => `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
 const weaverSeqExhaustedError = (provCode: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
-async function upsertCasDocTx<T extends BaseDoc>(tx: DbAdapter, col: CollectionName, existing: T | null, guard: (cur: T) => boolean, nextDoc: T, onConflict: () => never): Promise<void> {
-  const ok = existing ? (await tx.atomicUpdate<T>(col, nextDoc._id, guard, () => nextDoc)).updated : (await tx.insert<T>(col, nextDoc)).inserted;
+async function upsertCasDocTx<C extends PuttableCollectionName>(tx: DbReadWrite, col: C, existing: CollectionDocMap[C] | null, guard: (cur: CollectionDocMap[C]) => boolean, nextDoc: CollectionDocMap[C], onConflict: () => never): Promise<void> {
+  const ok = existing
+    ? (await tx.atomicUpdate<never, C>(col, nextDoc._id as AcceptEntityId<CollectionIdBrandMap[C]>, guard, () => nextDoc)).updated
+    : (await tx.insert<never, C>(col, nextDoc as DbDocInput<CollectionDocMap[C]>)).inserted;
   if (!ok) onConflict();
 }
 async function updateFunnelCas(
-  db: DbAdapter, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
-  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "version" | "updatedAt">>, conflictMsg: string, now: number,
+  db: DbReadWrite, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
+  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version" | "updatedAt">> & { readonly stage?: never }, conflictMsg: string, now: number,
 ): Promise<RecruitFunnelDoc> {
-  const upd = await db.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...doc, ...patch, version: doc.version + 1, updatedAt: now }));
+  const upd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...patch, version: doc.version + 1, updatedAt: now }));
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return upd.doc;
 }
 async function mustAdvanceFunnelStageTx(
-  tx: DbAdapter, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
+  tx: DbReadWrite, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
   funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
 ): Promise<RecruitFunnelDoc> {
   const res = await advanceFunnelStageTx(tx, funnel, toStage, now, funnelPatch, userPatch);
   if (!res.updated || !res.funnel) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return res.funnel;
 }
-const buildFunnelPhotoReview = (p: { _id: string; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: string; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
+const buildFunnelPhotoReview = (p: { _id: PhotoReviewId; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: UserId; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
   _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
   photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
 });
-async function assertNoBlockingReviewTx(tx: DbAdapter, reviewId: string | undefined, pendingMsg: string, approvedMsg: string): Promise<void> {
+async function assertNoBlockingReviewTx(tx: DbReadWrite, reviewId: string | undefined, pendingMsg: string, approvedMsg: string): Promise<void> {
   if (!reviewId) return;
-  const prevRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, reviewId);
+  const prevRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(reviewId));
   if (prevRev && (prevRev.status === "pending" || prevRev.status === "needs_admin")) throw new AppError(ERROR_CODES.CAS_CONFLICT, pendingMsg);
   if (prevRev?.status === "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, approvedMsg);
 }
@@ -90,10 +92,10 @@ export async function submitFunnelEntryStep1(
   const province = requireString(params.province, "province"), city = requireString(params.city, "city");
   requireNonNegativeInt(params.quizCorrectCount, "quizCorrectCount");
   if (requireArray(params.portfolioPhotoFileIds, "portfolioPhotoFileIds").length < 3) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请至少上传 3 张历史钩织作品照");
-  const fId = recruitFunnelId(params.userId), region = inferRegionFromProvince(province);
+  const uid = asUserId(params.userId), fId = recruitFunnelId(uid), region = inferRegionFromProvince(province);
   const regionOk = params.activeRecruitRegions.includes(region), silentPool: SilentPoolTier = regionOk ? "priority" : "reserve", quizOk = params.quizCorrectCount >= 7;
   return db.transaction(async (tx) => {
-    const [existing, userDoc] = await Promise.all([tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), tx.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
+    const [existing, userDoc] = await Promise.all([tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), tx.get<UserDoc>(COLLECTIONS.USERS, uid)]);
     if (existing?.stage === "rejected" && existing.cooldownUntil && now < existing.cooldownUntil) throw new AppError(ERROR_CODES.FORBIDDEN, "当前处于 30 天冷却期内，期满后可重新申请");
     const isReapplyingAfterExit = Boolean(existing?.exitedAt) || existing?.depositStatus === "refunded" || userDoc?.exitStatus === "exited";
     if (existing && existing.stage !== "apply_entry" && existing.stage !== "rejected" && !isReapplyingAfterExit) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前漏斗阶段 (${existing.stage}) 不可重复提交报名入口`);
@@ -106,21 +108,34 @@ export async function submitFunnelEntryStep1(
     const nextAttempts = (existing && !isStartingNewCycle ? existing.quizAttempts : 0) + 1;
     const exceeded = !quizOk && nextAttempts > 2;
     const portfolioAttemptNo = quizOk ? (isStartingNewCycle ? 1 : (existing?.portfolioAttempts ?? 0) + 1) : (isStartingNewCycle ? 0 : (existing?.portfolioAttempts ?? 0));
-    const reviewId = quizOk ? formatFunnelReviewId("portfolio", params.userId, nextCycleNo, portfolioAttemptNo) : undefined;
+    const reviewId = quizOk ? formatFunnelReviewId("portfolio", uid, nextCycleNo, portfolioAttemptNo) : undefined;
     const doc: RecruitFunnelDoc = {
-      _id: fId, userId: params.userId, stage: exceeded ? "rejected" : "apply_entry", cycleNo: nextCycleNo, silentPool, regionCheckPassed: regionOk, ageConfirmed: true,
+      _id: fId, userId: uid, stage: exceeded ? "rejected" : "apply_entry", cycleNo: nextCycleNo, silentPool, regionCheckPassed: regionOk, ageConfirmed: true,
       quizAttempts: nextAttempts, portfolioAttempts: portfolioAttemptNo, ...(reviewId ? { portfolioReviewId: reviewId } : {}), portfolioRejected: false, trialAttempts: 0,
       sampleAttempts: 0, depositStatus: "abolished", cooldownUntil: exceeded ? now + 30 * DAY_MS : undefined, version: (existing?.version ?? 0) + 1, updatedAt: now,
     };
     if (quizOk) {
-      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`, ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now }));
+      const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, uid, () => true, (u) => ({ ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`, ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now }));
+      if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
     }
-    await upsertCasDocTx(tx, COLLECTIONS.RECRUIT_FUNNEL, existing, (cur) => cur.version === existing!.version, doc, () => { throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试"); });
+    if (existing) {
+      if (!isStartingNewCycle && !canTransition(RECRUIT_FUNNEL_SPEC, existing.stage, doc.stage)) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal funnel transition: ${existing.stage} -> ${doc.stage}`);
+      }
+      const fUpd = await replaceFunnelQuizStateTx(tx, existing, doc, isStartingNewCycle, isReapplyingAfterExit);
+      if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
+    } else if (!(await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc)).inserted) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
+    }
     if (!quizOk) {
-      if (exceeded) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
+      if (exceeded) {
+        const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, uid, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
+        if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
+      }
       return { passedQuizAndRegion: false, stage: doc.stage, silentPool, reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答" };
     }
-    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }));
+    const reviewIns = await tx.insert(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: uid, photoFileIds: [...params.portfolioPhotoFileIds], now }));
+    if (!reviewIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "历史作品集审核单生成冲突，请重试");
     return { passedQuizAndRegion: true, stage: "apply_entry", silentPool };
   });
 }
@@ -133,7 +148,7 @@ export async function passPortfolioAndUnlockExamSample(
   if (params.requireApprovedPortfolio) {
     const expectedReviewId = cur.portfolioReviewId ?? (cur.portfolioAttempts > 0 ? `rev_portfolio_${params.userId}_${cur.portfolioAttempts}` : undefined);
     const portfolioApproved = expectedReviewId
-      ? await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, expectedReviewId).then((rev) => Boolean(rev && rev.scene === "funnel_portfolio" && rev.targetId === fId && rev.status === "approved"))
+      ? await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(expectedReviewId)).then((rev) => Boolean(rev && rev.scene === "funnel_portfolio" && rev.targetId === fId && rev.status === "approved"))
       : (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { scene: "funnel_portfolio", targetId: fId, status: "approved" }, undefined, { limit: 1 })).length > 0;
     if (!portfolioApproved) throw new AppError(ERROR_CODES.FORBIDDEN, "历史作品集盲审通过后方可解锁考级小样");
   }
@@ -150,7 +165,8 @@ export async function submitFunnelTrialPhotos(
     if (cur.trialAttempts >= 2) throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
     const attemptNo = cur.trialAttempts + 1, reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
     const funnel = await updateFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
-    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: params.userId, photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now }));
+    const reviewIns = await tx.insert(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: asUserId(params.userId), photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now }));
+    if (!reviewIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "试钩照片审核单生成冲突，请重试");
     return { funnel, reviewId };
   });
 }
@@ -159,7 +175,7 @@ export async function scheduleFunnelSampleShipment(
   params: { userId: string; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">; pickupWindow?: string; trackingNo?: string; nowUtcMs?: number },
 ): Promise<{ funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string }> {
   const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
-  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
+  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, asUserId(params.userId))]);
   if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
   const reschedCfgId = samplePickupReschedConfigId(fId, cur.cycleNo ?? 1, cur.sampleAttempts);
   const commitShipmentTx = (conflictMsg: string, funnelPatch: (doc: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch: Partial<Omit<UserDoc, "_id">>, nextReschedCount = 0) =>
@@ -218,7 +234,7 @@ export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: stri
     if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "sample_inspect")) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前阶段不可进入实物寄验");
     const next = await mustAdvanceFunnelStageTx(tx, cur, "sample_inspect", nowUtcMs, "试钩审核状态并发冲突", () => ({ trialPassedAt: nowUtcMs }));
     if (cur.trialReviewId) {
-      const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, cur.trialReviewId);
+      const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(cur.trialReviewId));
       if (trialRev && (trialRev.status === "pending" || trialRev.status === "needs_admin")) {
         await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, trialRev, "approved", { finalDecisionBy: "admin_override", decidedAt: nowUtcMs }, nowUtcMs, "试钩审照状态并发冲突");
       }
@@ -278,7 +294,7 @@ async function probeNextAvailableWeaverNo(db: DbAdapter, userId: string, provCod
   }
   throw weaverSeqExhaustedError(provCode);
 }
-async function reserveWeaverNoTx(tx: DbAdapter, p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number }): Promise<void> {
+async function reserveWeaverNoTx(tx: DbReadWrite, p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number }): Promise<void> {
   const failOccupied = (): never => { if (p.isFixed) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${p.weaverNo} 已被占用`); throw new Error(WEAVER_NO_COLLISION_SENTINEL); };
   const resKey = weaverNoReservationId(p.weaverNo), existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
   if (existingRes) {
@@ -295,7 +311,7 @@ export async function signContractAndApproveWeaver(
   db: DbAdapter, params: { userId: string; weaverNo?: string; contractVersion?: string; dailyCapacityMin?: number; nowUtcMs?: number },
 ): Promise<UserDoc> {
   const now = params.nowUtcMs ?? Date.now(), dailyCapacityMin = optionalBoundedInt(params.dailyCapacityMin, "dailyCapacityMin", 1, 1440), fId = recruitFunnelId(params.userId);
-  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
+  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, asUserId(params.userId))]);
   if (!cur || cur.stage !== "pending_contract") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "需先通过实物验收进入待签署合作协议阶段");
   if (!existingUser) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
   const contractVersion = String(params.contractVersion ?? "v2026.11").trim() || "v2026.11";
@@ -363,8 +379,8 @@ export async function signContractAndApproveWeaver(
     try {
       return await db.transaction(async (tx) => {
         await reserveWeaverNoTx(tx, { userId: params.userId, weaverNo: candidateWeaverNo, isFixed: Boolean(fixedWeaverNo), seqKey, allocatedSeq, now });
-        await updateFunnelCas(tx, cur, (doc) => doc.stage === "pending_contract", { stage: "approved", contractSignedAt: now, contractVersion, starterKitStatus: cur.starterKitStatus ?? "pending_pack", depositStatus: "abolished", exitedAt: undefined }, "签约状态并发冲突，请刷新重试", now);
-        const upd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({
+        await mustAdvanceFunnelStageTx(tx, cur, "approved", now, "签约状态并发冲突，请刷新重试", () => ({ contractSignedAt: now, contractVersion, starterKitStatus: cur.starterKitStatus ?? "pending_pack", depositStatus: "abolished", exitedAt: undefined }));
+        const upd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, existingUser._id, () => true, (u) => ({
           ...u, roles: u.roles.includes("weaver") ? u.roles : [...u.roles, "weaver"], weaverNo: candidateWeaverNo, pool: resolvedPool, shippingMode: resolvedShippingMode,
           doudianShopId: resolvedShopId, doudianAddrSyncState: resolvedSyncState, doudianAddressAlias: resolvedAlias, funnelStage: "approved", exitStatus: "active",
           contractSignedAt: now, contractVersion, acceptingOrders: true, dailyCapacityMin: resolvedCapMin, updatedAt: now,
@@ -374,7 +390,7 @@ export async function signContractAndApproveWeaver(
         const prefix = candidateWeaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR";
         for (let seq = 1; seq <= 50; seq++) {
           const code = `${prefix}-${starterBatchId}-${String(seq).padStart(3, "0")}`;
-          await tx.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: params.userId, batchId: starterBatchId, status: "unused", version: 1 });
+          await tx.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: existingUser._id, batchId: starterBatchId, status: "unused", version: 1 });
         }
         return upd.doc;
       });

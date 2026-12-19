@@ -1,5 +1,5 @@
 import {
-  CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, AppError, ERROR_CODES,
+  CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, AppError, ERROR_CODES, asPackageId,
   type OrderPackageDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { findFirst, type DbAdapter } from "../../kit/db.ts";
@@ -15,7 +15,8 @@ export async function recordAutoReshipOutcome(
   const now = params.nowUtcMs ?? Date.now(), cleanTrack = safeTrimStr(params.newTrackingNo);
   if (cleanTrack.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新运单号格式非法");
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined, nextCarrier = safeTrimStr(params.newCarrierCode) || undefined;
-  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
+  const pkgId = asPackageId(params.packageId);
+  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);
   if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹存在进行中的售后或退单，禁止自动换发新快递");
   if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许自动换发新快递`);
@@ -64,7 +65,8 @@ export async function recordAutoReshipCancelOnly(
   const now = params.nowUtcMs ?? Date.now();
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined;
   const expectedTrackingNo = safeTrimStr(params.expectedTrackingNo) || undefined;
-  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
+  const pkgId = asPackageId(params.packageId);
+  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);
   if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
   if (pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许释放已撤件运单`);
   const { shipment: updatedShip, transitioned, effectiveFailedCarrier } = await db.transaction(async (tx) => {
@@ -113,7 +115,7 @@ export async function resetCancelledDouyinPickup(
   }
   const targetPkgId = reqPkgId || ship?.packageId || "";
   if (!targetPkgId) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到对应运单或包裹（${reqTrack || reqPkgId}）`);
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, targetPkgId);
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(targetPkgId));
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `包裹不存在 (${targetPkgId})`);
   if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件包裹重置已取消运单");
   if (!ship) ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));

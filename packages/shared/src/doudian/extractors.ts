@@ -1,4 +1,6 @@
 import type { ExpectedSenderAddress, FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
+import { toCstDate } from "../cst.ts";
+import { hasSyntheticChildSuffix, stripSyntheticChildSuffix } from "./orderIdentity.ts";
 import { normalizeProvinceBase } from "../regions.ts";
 import {
   AFTERSALE_CLOSED_SUCCESS_RE,
@@ -205,7 +207,7 @@ export function evaluateFourDispatchGates(input: {
   const fen = input.estimatedFreightFen;
   const parentMap = input.parentOrderIdByTarget;
   const physicalParcelKeys = new Set(
-    [...targetSet].map((id) => parentMap?.[id]?.trim() || id.replace(/_\d+$/, "")),
+    [...targetSet].map((id) => parentMap?.[id]?.trim() || stripSyntheticChildSuffix(id)),
   );
   const pkgCount = Math.max(1, physicalParcelKeys.size);
   const effMax = input.preferJdUrgentRelay && carrierCode === "jd" ? Math.max(input.maxFreightFen, 950) : input.maxFreightFen;
@@ -247,7 +249,7 @@ export function evaluateFourDispatchGates(input: {
   }
   const refundedOrderIds = [...new Set([...targetSet, ...selectedSet])].filter((id) => {
     if (refundSet.has(id)) return true;
-    const parentId = parentMap?.[id]?.trim() || (/_\d+$/.test(id) ? id.replace(/_\d+$/, "") : undefined);
+    const parentId = parentMap?.[id]?.trim() || (hasSyntheticChildSuffix(id) ? stripSyntheticChildSuffix(id) : undefined);
     if (parentId && refundSet.has(parentId)) return true;
     const mappedChildren = childrenByParent.get(id);
     return Boolean(mappedChildren?.some((c) => refundSet.has(c)));
@@ -304,8 +306,7 @@ export function validateNewAddressForm(form: {
   return { valid: errors.length === 0, errors };
 }
 
-const cstDate = (ms: number): Date => new Date(ms + 8 * 3_600_000);
 export const formatCstHm = (tsMs: number): string => {
-  const c = cstDate(tsMs);
+  const c = toCstDate(tsMs);
   return `${pad2(c.getUTCHours())}:${pad2(c.getUTCMinutes())}`;
 };

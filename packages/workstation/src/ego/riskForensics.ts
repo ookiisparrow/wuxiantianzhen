@@ -2,13 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  CST_OFFSET_MS,
+  DOUDIAN_API_ENDPOINTS,
+  DOUDIAN_ORIGIN,
+  formatCstYmd,
   inferEnvStageFromUrl,
   loadStagingDoudianAllowlistFromEnv,
   redactSensitiveText as sharedRedactSensitiveText,
   type EnvStage,
   type StagingDoudianAllowlist,
 } from "@wxtz/shared";
-import { asNonNegInt, asPosInt, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
+import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
+import { evalForensicsDrain } from "./in-page/pageCommon.ts";
 
 export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
 
@@ -38,19 +43,7 @@ export function buildForensicsDrainAndScreenshotSnippet(
 const _forensicsSnap = await (async () => {
   let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
   try {
-    const drained = await page.evaluate(() => {
-      ${drainExpr}
-      const log = rawLog.slice(-60);
-      const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
-      const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
-      if (d) { d.timestamps = []; d.heavyTimestamps = []; }
-      const lastRisk = [...log].reverse().find((r) => r && (r.riskKind === "captcha" || r.riskKind === "auth_expired")) || null;
-      return {
-        flightLog: log,
-        rateDelta: { timestamps: deltaTimestamps, heavyTimestamps: deltaHeavyTimestamps },
-        pageUrl: String(location.href || ""), triggerPath: lastRisk?.path ? String(lastRisk.path) : "", verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
-      };
-    });
+    const drained = await ${evalForensicsDrain(drainExpr)};
     if (drained && typeof drained === "object") {
       if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
       if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
@@ -58,15 +51,15 @@ const _forensicsSnap = await (async () => {
       if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
       if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
     }
-  } catch {}
+  } catch (err) { console.warn("[forensics] drain failed:", err instanceof Error ? err.message : String(err)); }
   if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
     try {
       const pathMod = await import("node:path"), tsNow = Date.now();
-      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + 8 * 3600_000).toISOString().slice(0, 10));
+      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + ${CST_OFFSET_MS}).toISOString().slice(0, 10));
       fs.mkdirSync(shotDir, { recursive: true });
       const shotFile = pathMod.join(shotDir, "cap_" + tsNow + ".png");
       if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
-    } catch {}
+    } catch (err) { console.warn("[forensics] screenshot failed:", err instanceof Error ? err.message : String(err)); }
   }
   return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}) };
 })();`;
@@ -75,7 +68,7 @@ const _forensicsSnap = await (async () => {
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,
-  heavyPathPrefixes: ["/product/tproduct/previewOnline", "/stock/manage/edit", "/product/tproduct/updateStock", "/product/tproduct/create"],
+  heavyPathPrefixes: [DOUDIAN_API_ENDPOINTS.productPreviewOnline, DOUDIAN_API_ENDPOINTS.stockManageEdit, DOUDIAN_API_ENDPOINTS.productUpdateStock, DOUDIAN_API_ENDPOINTS.productCreate],
 };
 export interface FlightRecordEntry {
   ts: number; method: string; path: string; status: number; durationMs: number;
@@ -126,7 +119,6 @@ const EXACT_LOOPBACK_HOSTS = new Set([
 const finNum = (v: unknown, fb = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : fb);
 const optNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const decodeSafe = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
-const formatCstDateFolder = (tsMs: number): string => new Date(tsMs + 8 * 3600_000).toISOString().slice(0, 10);
 
 function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
   const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
@@ -140,11 +132,9 @@ function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
 
 export function isLoopbackHttpUrl(url: string): boolean {
   const clean = String(url ?? "").trim();
-  if (!clean) return false;
-  try {
-    const parsed = new URL(clean);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackOrUnspecifiedHostname(parsed.hostname);
-  } catch { return false; }
+  if (!clean || !URL.canParse(clean)) return false;
+  const parsed = new URL(clean);
+  return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackOrUnspecifiedHostname(parsed.hostname);
 }
 
 export interface LiveDoudianWriteTarget {
@@ -155,13 +145,9 @@ export interface LiveDoudianWriteTarget {
 
 function isValidHttpsUrl(rawUrl: string): boolean {
   const clean = String(rawUrl ?? "").trim();
-  if (!clean) return false;
-  try {
-    const parsed = new URL(clean);
-    return parsed.protocol === "https:" && Boolean(parsed.hostname);
-  } catch {
-    return false;
-  }
+  if (!clean || !URL.canParse(clean)) return false;
+  const parsed = new URL(clean);
+  return parsed.protocol === "https:" && Boolean(parsed.hostname);
 }
 
 export function resolveEffectiveWriteStage(input: {
@@ -211,7 +197,7 @@ export function assertLiveDoudianWriteAllowed(input: {
   stagingAllowlist?: StagingDoudianAllowlist;
 }): void {
   if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
-  const origin = String(input.doudianOrigin || "https://fxg.jinritemai.com").trim();
+  const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
 
   const effectiveStage = resolveEffectiveWriteStage({
@@ -314,7 +300,7 @@ export function sanitizeDoudianUrlPath(rawUrl: string): string {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
   try {
-    const parsed = new URL(trimmed, "https://fxg.jinritemai.com");
+    const parsed = new URL(trimmed, DOUDIAN_ORIGIN);
     const cleanPath = parsed.pathname.split("/").map((seg) => (seg ? redactSensitiveText(decodeSafe(seg)) : seg)).join("/");
     const kept = [...parsed.searchParams.entries()]
       .filter(([k]) => !isSensitiveQueryKey(k))
@@ -335,12 +321,12 @@ export function sanitizeDoudianUrlPath(rawUrl: string): string {
 export function sanitizeExportPageUrl(rawUrl: string): string {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
-  try {
+  if (URL.canParse(trimmed)) {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       return `${parsed.origin}${sanitizeDoudianUrlPath(trimmed)}`;
     }
-  } catch {}
+  }
   return sanitizeDoudianUrlPath(trimmed);
 }
 
@@ -351,7 +337,7 @@ export function isHeavyGoodsDoudianPath(
   const clean = String(rawPath ?? "").trim();
   if (!clean) return false;
   let pathname = clean;
-  try { pathname = new URL(clean, "https://fxg.jinritemai.com").pathname; } catch { pathname = clean.split("?", 1)[0] ?? clean; }
+  try { pathname = new URL(clean, DOUDIAN_ORIGIN).pathname; } catch { pathname = clean.split("?", 1)[0] ?? clean; }
   return prefixes.some((prefix) => pathname.startsWith(prefix) || pathname.includes(prefix));
 }
 
@@ -610,7 +596,7 @@ export class RiskForensicsStore {
   getFlightBuffer(): FlightRecordEntry[] { return this.flightBuffer.map((e) => ({ ...e })); }
 
   private incidentPath(triggeredAt: number, incidentId: string): string {
-    return path.join(this.incidentsDir!, formatCstDateFolder(triggeredAt), `${incidentId}.json`);
+    return path.join(this.incidentsDir!, formatCstYmd(triggeredAt), `${incidentId}.json`);
   }
   private readIndexLines(indexPath: string): string[] {
     return fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8").split("\n").filter((l) => l.trim().length > 0) : [];
@@ -645,7 +631,9 @@ export class RiskForensicsStore {
         fs.mkdirSync(this.incidentsDir, { recursive: true });
         fs.appendFileSync(path.join(this.incidentsDir, "index.jsonl"), `${JSON.stringify(toIncidentSummary(record))}\n`, { encoding: "utf8", mode: 0o600 });
         this.pruneDiskFiles();
-      } catch {}
+      } catch (err) {
+        console.warn("[forensics] persist incident failed:", redactSensitiveText(errMsg(err)));
+      }
     }
     return record;
   }
@@ -666,7 +654,9 @@ export class RiskForensicsStore {
       try {
         writeFileAtomic0600(this.incidentPath(rec.triggeredAt, rec.incidentId), JSON.stringify(rec, null, 2));
         this.updateIndexJsonlLine(rec);
-      } catch {}
+      } catch (err) {
+        console.warn("[forensics] persist resolved incident failed:", redactSensitiveText(errMsg(err)));
+      }
     }
     return { ...rec };
   }
@@ -707,7 +697,10 @@ export class RiskForensicsStore {
     try {
       return fs.readdirSync(this.incidentsDir, { withFileTypes: true })
         .filter((e) => e.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(e.name)).map((e) => e.name).sort().reverse();
-    } catch { return []; }
+    } catch (err) {
+      console.warn("[forensics] list date dirs failed:", redactSensitiveText(errMsg(err)));
+      return [];
+    }
   }
 
   private loadIncidentFromDiskById(incidentId: string): RiskIncidentRecord | null {
@@ -723,7 +716,7 @@ export class RiskForensicsStore {
     for (const dirName of this.listDateDirsDesc()) {
       const dirPath = path.join(this.incidentsDir!, dirName);
       let files: string[];
-      try { files = fs.readdirSync(dirPath).filter((f) => f.endsWith(".json")).sort().reverse(); } catch { continue; }
+      try { files = fs.readdirSync(dirPath).filter((f) => f.endsWith(".json")).sort().reverse(); } catch (err) { console.warn("[forensics] read incident dir failed:", redactSensitiveText(errMsg(err))); continue; }
       for (const f of files) {
         const norm = normalizeIncidentRecord(readJsonSafe(path.join(dirPath, f)));
         if (norm) results.push(norm);
@@ -741,12 +734,14 @@ export class RiskForensicsStore {
       const summaryLine = JSON.stringify(toIncidentSummary(rec));
       let replaced = false;
       const updated = this.readIndexLines(indexPath).map((line) => {
-        try { const p = JSON.parse(line) as unknown; if (isRecord(p) && p.incidentId === rec.incidentId) { replaced = true; return summaryLine; } } catch {}
+        try { const p = JSON.parse(line) as unknown; if (isRecord(p) && p.incidentId === rec.incidentId) { replaced = true; return summaryLine; } } catch (err) { console.warn("[forensics] skip corrupt index line:", redactSensitiveText(errMsg(err))); }
         return line;
       });
       if (!replaced) updated.push(summaryLine);
       writeFileAtomic0600(indexPath, `${(updated.length > this.maxFiles ? updated.slice(-this.maxFiles) : updated).join("\n")}\n`);
-    } catch {}
+    } catch (err) {
+      console.warn("[forensics] update index.jsonl failed:", redactSensitiveText(errMsg(err)));
+    }
   }
 
   private pruneDiskFiles(): void {
@@ -758,15 +753,17 @@ export class RiskForensicsStore {
         for (const name of fs.readdirSync(dirPath)) {
           if (!name.endsWith(".json") && !name.endsWith(".png")) continue;
           const filePath = path.join(dirPath, name);
-          try { allFiles.push({ filePath, mtimeMs: fs.statSync(filePath).mtimeMs }); } catch {}
+          try { allFiles.push({ filePath, mtimeMs: fs.statSync(filePath).mtimeMs }); } catch (err) { console.warn("[forensics] stat file during prune failed:", redactSensitiveText(errMsg(err))); }
         }
       }
       if (allFiles.length > this.maxFiles) {
         allFiles.sort((a, b) => a.mtimeMs - b.mtimeMs || a.filePath.localeCompare(b.filePath));
-        for (let i = 0; i < allFiles.length - this.maxFiles; i++) try { fs.rmSync(allFiles[i]!.filePath, { force: true }); } catch {}
+        for (let i = 0; i < allFiles.length - this.maxFiles; i++) try { fs.rmSync(allFiles[i]!.filePath, { force: true }); } catch (err) { console.warn("[forensics] prune remove file failed:", redactSensitiveText(errMsg(err))); }
       }
       const indexPath = path.join(this.incidentsDir, "index.jsonl"), lines = this.readIndexLines(indexPath);
       if (lines.length > this.maxFiles) writeFileAtomic0600(indexPath, `${lines.slice(-this.maxFiles).join("\n")}\n`);
-    } catch {}
+    } catch (err) {
+      console.warn("[forensics] prune disk files failed:", redactSensitiveText(errMsg(err)));
+    }
   }
 }

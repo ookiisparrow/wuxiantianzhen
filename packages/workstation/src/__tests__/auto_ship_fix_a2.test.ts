@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { isAuthExpiredError, type DoudianDeltaProbeSnapshot } from "@wxtz/shared";
+import { isAuthExpiredError, toOutboundDoudianOrderId, type DoudianDeltaProbeSnapshot } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import {
@@ -212,7 +212,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     // Verify Track B phase3 script emits isVcDomActive + login URL check inside the waiting loop
     process.env.A2_DOM_SCENARIO = "cancel_captcha";
     const capCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
-      externalOrderId: "6948000000000000001",
+      externalOrderId: toOutboundDoudianOrderId("6948000000000000001"),
       weaverNo: "ZJ26108",
       locators: loadEffectiveLocators().writers.onlinePost,
       lockToken,
@@ -222,7 +222,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
 
     process.env.A2_DOM_SCENARIO = "cancel_login";
     const authCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
-      externalOrderId: "6948000000000000001",
+      externalOrderId: toOutboundDoudianOrderId("6948000000000000001"),
       weaverNo: "ZJ26108",
       locators: loadEffectiveLocators().writers.onlinePost,
       lockToken,
@@ -299,7 +299,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     const domRes = await withTestBrowserLock((lockToken) => p3Transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948000000000000001"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
+        targetOrderIds: [toOutboundDoudianOrderId("6948000000000000001")], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto", preferDirectRpc: false,
       },
       locators: loadEffectiveLocators().writers.onlinePost,
@@ -948,7 +948,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     const addrRes = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948100000000000001"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
+        targetOrderIds: [toOutboundDoudianOrderId("6948100000000000001")], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "assist_fill", dryRunReset: true,
       },
       locators: loadEffectiveLocators().writers.onlinePost,
@@ -1073,7 +1073,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948000000000000888"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
+        targetOrderIds: [toOutboundDoudianOrderId("6948000000000000888")], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
       },
       locators: loadEffectiveLocators().writers.onlinePost,

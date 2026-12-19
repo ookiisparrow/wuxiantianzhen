@@ -5,7 +5,7 @@ import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver } from "../drivers/openApiDriver.ts";
 import { autoSyncPendingWeaverAddresses } from "../engine/addressAutoSync.ts";
-import { makeMockAdapter, makeTransport } from "./_helpers.ts";
+import { makeMockAdapter, makeMockCloud, makeTransport } from "./_helpers.ts";
 
 test("Wave 6 [M2-02 & M2-01]: OpenAPI prefill_new returns syncedDirectly:true and addressAutoSync closes pending & dirty flows", async () => {
   const oa = new DoudianOpenApiDriver({
@@ -30,24 +30,21 @@ test("Wave 6 [M2-02 & M2-01]: OpenAPI prefill_new returns syncedDirectly:true an
   const alerts: Array<{ title: string; detail: string; weaverId: string }> = [];
   const preparedActions: WeaverAddressSyncAction[] = [];
   const syncRes = await autoSyncPendingWeaverAddresses({
-    cloud: {
-      async invoke(action, payload) {
-        cloudCalls.push({ action, payload });
-        if (action === "admin.getCopilotStateSnapshot") {
-          return {
-            addressTodos: [
-              {
-                userId: "usr_w6_oa", weaverNo: "ZJ26601", doudianShopId: "D1",
-                doudianAddressAlias: "D1-ZJ26601-林姨", doudianAddrSyncState: "pending_sync",
-                address: { contactPhone: "13800138601", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路88号" },
-              },
-            ],
-            addressDeletionTodos: [],
-          } as any;
-        }
-        return {} as any;
+    cloud: makeMockCloud(
+      {
+        "admin.getCopilotStateSnapshot": () => ({
+          addressTodos: [
+            {
+              userId: "usr_w6_oa", weaverNo: "ZJ26601", doudianShopId: "D1",
+              doudianAddressAlias: "D1-ZJ26601-林姨", doudianAddrSyncState: "pending_sync",
+              address: { contactPhone: "13800138601", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路88号" },
+            },
+          ],
+          addressDeletionTodos: [],
+        }),
       },
-    },
+      (action, payload) => { cloudCalls.push({ action, payload }); },
+    ),
     now: Date.now(),
     channelDriver: "doudian_openapi",
     prepare: async (a): Promise<WeaverAddressSyncResult> => {
@@ -80,23 +77,21 @@ test("Wave 6 [M2-03 workstation]: executeAutoReshipTasks handles cancelOnly task
       throw new Error("cancelOnly task must NEVER rebook a new waybill");
     },
   });
-  const cloud = {
-    async invoke(action: string, payload?: Record<string, unknown>) {
-      cloudCalls.push({ action, payload });
-      if (action === "admin.getCopilotStateSnapshot") {
-        return {
-          autoReshipTasks: [{
-            packageId: "pkg_w6_cancel_only", externalOrderIds: ["6941000000000600001"],
-            weaverId: "usr_w6_dirty", weaverNo: "ZJ26601", doudianAddressAlias: "D1-ZJ26601-旧址",
-            trackingNo: "YD_OLD_DIRTY_1", failedCarrierCode: "yunda",
-            excludedCarriers: ["yunda"], blockedCarriers: [], preferJdUrgentRelay: false,
-            cancelOnly: true, reason: "织女改址自动撤旧单",
-          }],
-        } as any;
-      }
-      return { reset: true } as any;
+  const cloud = makeMockCloud(
+    {
+      "admin.getCopilotStateSnapshot": () => ({
+        autoReshipTasks: [{
+          packageId: "pkg_w6_cancel_only", externalOrderIds: ["6941000000000600001"],
+          weaverId: "usr_w6_dirty", weaverNo: "ZJ26601", doudianAddressAlias: "D1-ZJ26601-旧址",
+          trackingNo: "YD_OLD_DIRTY_1", failedCarrierCode: "yunda",
+          excludedCarriers: ["yunda"], blockedCarriers: [], preferJdUrgentRelay: false,
+          cancelOnly: true, reason: "织女改址自动撤旧单",
+        }],
+      }),
+      "admin.resetCancelledDouyinPickup": () => ({ reset: true }),
     },
-  };
+    (action, payload) => { cloudCalls.push({ action, payload }); },
+  );
   const driver = new DoudianEgoCdpDriver({ transport, cloud });
   const res = await driver.executeAutoReshipTasks();
   assert.equal(res.attempted, 1);
@@ -115,7 +110,7 @@ test("Wave 6 [M4-07 / M6-06 D10]: doudian_openapi in full_auto surfaces explicit
   const engine = new WorkstationAutopilotEngine({
     adapter: adapter as never,
     egoDriver: new DoudianEgoCdpDriver({ transport: makeTransport() }),
-    cloud: { async invoke() { return {}; } } as never,
+    cloud: makeMockCloud({}),
     doudianOrigin: "http://127.0.0.1:3905",
     nowFn: () => Date.parse("2026-12-16T10:00:00+08:00"),
     initialConfig: {

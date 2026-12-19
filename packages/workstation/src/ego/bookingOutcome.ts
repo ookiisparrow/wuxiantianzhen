@@ -1,5 +1,5 @@
-import { CANCELLED_DOUDIAN_TRACK_STATUSES, normalizeCarrierCode } from "@wxtz/shared";
-import { isRecord } from "../fsUtils.ts";
+import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode, stripSyntheticChildSuffix } from "@wxtz/shared";
+import { errMsg, isRecord } from "../fsUtils.ts";
 import { failedOutcome, okOutcome, unknownOutcome, type Outcome } from "../outcome.ts";
 import {
   DOUDIAN_AUTH_ERR_RE,
@@ -95,8 +95,8 @@ export function evaluatePackageCombineConfig(body: unknown): { ok: true } | { ok
     if (!trimmed) return { ok: false, alert: "合并寄件配置 getPackageConfig config_value 为空，按 Fail-Closed 严禁自动发件" };
     try {
       parsed = JSON.parse(trimmed);
-    } catch {
-      return { ok: false, alert: "合并寄件配置 getPackageConfig config_value 非合法 JSON，按 Fail-Closed 严禁自动发件" };
+    } catch (parseErr) {
+      return { ok: false, alert: `合并寄件配置 getPackageConfig config_value 非合法 JSON（${errMsg(parseErr)}），按 Fail-Closed 严禁自动发件` };
     }
   } else {
     return { ok: false, alert: "合并寄件配置 getPackageConfig 缺少 config_value，按 Fail-Closed 严禁自动发件" };
@@ -197,7 +197,7 @@ export function processRpcBookingResult(
   const targetsByParent = new Map<string, string[]>();
   const targetsByShopOrder = new Map<string, string[]>();
   for (const tid of cleanTargets) {
-    const p = tid.replace(/_\d+$/, "");
+    const p = stripSyntheticChildSuffix(tid);
     targetsByParent.set(p, [...(targetsByParent.get(p) ?? []), tid]);
   }
   for (const [sid, ids] of Object.entries(shopOrderToTargetIds ?? {})) {
@@ -231,7 +231,7 @@ export function processRpcBookingResult(
         if (targetSet.has(id)) { out.add(id); continue; }
         const byShop = targetsByShopOrder.get(id);
         if (byShop?.length) { for (const tid of byShop) out.add(tid); continue; }
-        const parent = id.replace(/_\d+$/, "");
+        const parent = stripSyntheticChildSuffix(id);
         const byShopParent = targetsByShopOrder.get(parent);
         if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); continue; }
         const byParent = targetsByParent.get(parent);
@@ -250,7 +250,7 @@ export function processRpcBookingResult(
     const byShop = targetsByShopOrder.get(oid);
     if (byShop?.length) { for (const tid of byShop) out.add(tid); matched = true; }
     if (!matched) {
-      const parent = oid.replace(/_\d+$/, "");
+      const parent = stripSyntheticChildSuffix(oid);
       const byShopParent = targetsByShopOrder.get(parent);
       if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); }
       else { const m = targetsByParent.get(parent); if (m?.length) for (const tid of m) out.add(tid); }
@@ -326,9 +326,7 @@ export function processRpcBookingResult(
   };
 
   const body = bookRes.body;
-  const rawCode = [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]
-    .map((v) => (v === undefined || v === null ? "" : String(v).trim()))
-    .find((s) => Boolean(s) && s !== "0");
+  const rawCode = findFirstNonZeroDoudianBizCode(body);
   const data = isRecord(body.data) ? body.data : {};
   const successFetch = Array.isArray(data.success_fetch_tracking_no_list) ? data.success_fetch_tracking_no_list : [];
   const successDeliver = Array.isArray(data.success_deliver_list) ? data.success_deliver_list : [];

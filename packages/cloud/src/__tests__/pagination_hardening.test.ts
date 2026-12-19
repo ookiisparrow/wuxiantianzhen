@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, type NotificationDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, asNotificationId, asPackageId, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -8,7 +8,7 @@ import {
   listTickets,
   sweepRestockWatchNotifications,
 } from "../index.ts";
-import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment beyond 100 newer cancelled packages", async () => {
   const db = new InMemoryDb();
@@ -18,10 +18,11 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
     doudianShopId: "shop_a",
     externalOrderIds: ["DY_OLD_001"],
     status: "cancelled_full",
+    aftersaleState: "cancel_pickup_pending",
     updatedAt: T0,
   });
-  await db.put(COLLECTIONS.ORDER_PACKAGES, oldPkg);
-  await db.put(
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, oldPkg);
+  await db.insert(
     COLLECTIONS.SHIPMENTS,
     mkShipment(oldPkg._id, {
       fulfillMode: "douyin_online",
@@ -37,10 +38,11 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
     doudianShopId: "shop_b",
     externalOrderIds: ["DY_OTHER_001"],
     status: "cancelled_made",
+    aftersaleState: "cancel_pickup_pending",
     updatedAt: T0 + 1,
   });
-  await db.put(COLLECTIONS.ORDER_PACKAGES, otherShopPkg);
-  await db.put(
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, otherShopPkg);
+  await db.insert(
     COLLECTIONS.SHIPMENTS,
     mkShipment(otherShopPkg._id, {
       fulfillMode: "douyin_online",
@@ -51,7 +53,8 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
   );
 
   for (let i = 1; i <= 110; i++) {
-    await db.put(
+    await seedDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       mkPkg(`pkg_newer_cancel_${i}`, {
         channel: "douyin_online",
@@ -74,15 +77,26 @@ test("admin.overview returns oldest inTransitPackages first (updatedAt asc) beyo
   const h = createHarness({ now: T0 + 100_000 });
   for (let i = 0; i < 35; i++) {
     const pkgId = `pkg_ship_${String(i).padStart(2, "0")}`;
-    await h.db.put(
-      COLLECTIONS.ORDER_PACKAGES,
-      mkPkg(pkgId, {
-        status: "shipped",
-        externalOrderIds: [`EXT_${i}`],
-        shippedAt: T0 + i * 1000,
-        updatedAt: T0 + i * 1000,
-      }),
-    );
+    await putMany(h.db, [
+      [
+        COLLECTIONS.ORDER_PACKAGES,
+        mkPkg(pkgId, {
+          status: "shipped",
+          externalOrderIds: [`EXT_${i}`],
+          shippedAt: T0 + i * 1000,
+          updatedAt: T0 + i * 1000,
+        }),
+      ],
+      [
+        COLLECTIONS.SHIPMENTS,
+        mkShipment(pkgId, {
+          status: "in_transit",
+          trackingNo: `ZT_SHIP_${String(i).padStart(2, "0")}`,
+          pickedUpAt: T0 + i * 1000,
+          updatedAt: T0 + i * 1000,
+        }),
+      ],
+    ]);
   }
 
   const ov = await h.admin("admin.overview");
@@ -94,7 +108,7 @@ test("admin.overview returns oldest inTransitPackages first (updatedAt asc) beyo
 test("listTickets without status filter surfaces open/processing tickets ahead of >100 newer resolved tickets", async () => {
   const db = new InMemoryDb();
   const oldOpen: TicketDoc = {
-    _id: "tkt_old_open",
+    _id: asTicketId("tkt_old_open"),
     userId: "usr_b_1",
     role: "buyer",
     type: "order_issue",
@@ -105,11 +119,11 @@ test("listTickets without status filter surfaces open/processing tickets ahead o
     createdAt: T0,
     updatedAt: T0,
   };
-  await db.put(COLLECTIONS.TICKETS, oldOpen);
+  await db.insert(COLLECTIONS.TICKETS, oldOpen);
 
   for (let i = 1; i <= 105; i++) {
     const tkt: TicketDoc = {
-      _id: `tkt_res_${i}`,
+      _id: asTicketId(`tkt_res_${i}`),
       userId: "usr_b_2",
       role: "buyer",
       type: "other",
@@ -122,7 +136,7 @@ test("listTickets without status filter surfaces open/processing tickets ahead o
       createdAt: T0 + i * 1000,
       updatedAt: T0 + i * 1000,
     };
-    await db.put(COLLECTIONS.TICKETS, tkt);
+    await db.insert(COLLECTIONS.TICKETS, tkt);
   }
 
   const rows = await listTickets(db);
@@ -138,7 +152,8 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_match_1", { pool: "mp", dailyCapacityMin: 300 }));
 
   for (let i = 1; i <= 5; i++) {
-    await db.put(
+    await seedDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       mkPkg(`pkg_unmatch_${i}`, {
         status: "waiting_dispatch",
@@ -149,7 +164,8 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
       }),
     );
   }
-  await db.put(
+  await seedDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
     mkPkg("pkg_match_tail", {
       status: "waiting_dispatch",
@@ -162,7 +178,7 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
 
   const res = await dispatchPoolTick(db, { nowUtcMs: T0 + 120_000, maxWaitingPerTick: 3 });
   assert.equal(res.dispatchedCount, 1);
-  const tailPkg = await db.get<any>(COLLECTIONS.ORDER_PACKAGES, "pkg_match_tail");
+  const tailPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_match_tail"));
   assert.equal(tailPkg?.status, "offered");
   assert.equal(tailPkg?.assignedWeaverId, "usr_w_match_1");
 });
@@ -183,7 +199,7 @@ test("sweepRestockWatchNotifications rotates failed delivery behind newer valid 
     await db.put(COLLECTIONS.USERS, goodBuyer);
 
     const wBad: NotificationDoc = {
-      _id: "ntf_restock_bad",
+      _id: asNotificationId("ntf_restock_bad"),
       userId: badBuyer._id,
       channel: "restock_watch",
       scene: "restock_reminder",
@@ -194,7 +210,7 @@ test("sweepRestockWatchNotifications rotates failed delivery behind newer valid 
       updatedAt: T0,
     };
     const wGood: NotificationDoc = {
-      _id: "ntf_restock_good",
+      _id: asNotificationId("ntf_restock_good"),
       userId: goodBuyer._id,
       channel: "restock_watch",
       scene: "restock_reminder",

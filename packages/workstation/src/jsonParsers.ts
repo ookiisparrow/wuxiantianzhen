@@ -12,6 +12,7 @@ import {
   normalizeCarrierCode,
   normalizeCstBillTimeText,
   normalizeProvinceName,
+  parseDoudianExternalOrderId,
   parseYuanTextToFen,
   type DouyinLogisticsCsvRow,
   type DouyinOrderCsvRow,
@@ -560,15 +561,21 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
 
     if (classified.kind === "closed") {
       skippedClosedCount++;
-      for (const id of targetIds) closedEntries.push({ id, ...(parentShopOrderId && parentShopOrderId !== id ? { parentId: parentShopOrderId } : {}) });
+      for (const id of targetIds) {
+        const parsedId = parseDoudianExternalOrderId(id, parentShopOrderId);
+        const effectiveParent = parentShopOrderId || (parsedId.kind === "synthetic_slot" ? parsedId.parentId : "");
+        closedEntries.push({ id, ...(effectiveParent && effectiveParent !== id ? { parentId: effectiveParent } : {}) });
+      }
       continue;
     }
     if (classified.kind === "unknown") { unrecognizedStatusCount++; continue; }
 
     for (const externalOrderId of targetIds) {
+      const parsedId = parseDoudianExternalOrderId(externalOrderId, parentShopOrderId);
+      const effectiveParent = parentShopOrderId || (parsedId.kind === "synthetic_slot" ? parsedId.parentId : "");
       const candidate: ParsedAftersaleRow = {
         externalOrderId,
-        ...(parentShopOrderId && parentShopOrderId !== externalOrderId ? { parentExternalOrderId: parentShopOrderId } : {}),
+        ...(effectiveParent && effectiveParent !== externalOrderId ? { parentExternalOrderId: effectiveParent } : {}),
         refundStatus: classified.refundStatus,
         stage: classified.stage,
         ...(returnTrackingNo ? { returnTrackingNo } : {}),

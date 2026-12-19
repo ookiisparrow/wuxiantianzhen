@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asPackageId, asTicketId,
   classifyDoudianPreDispatchAction, computeDoudianPickupSchedule, evaluateFourDispatchGates,
   inferEnvStageFromUrl, parseDouyinSpreadsheetBuffer,
   type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
@@ -19,7 +19,7 @@ import {
 } from "../index.ts";
 import {
   T0, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPkg, mkReview, mkShipment,
-  mkSticker, mkStock, mkWeaver, putMany, seedCatalog,
+  mkSticker, mkStock, mkWeaver, patchDoc, putMany, seedCatalog,
 } from "./_helpers.ts";
 
 function buildStoredZip(entries: Array<{ name: string; content: Buffer }>): Uint8Array {
@@ -105,7 +105,7 @@ test("R3-M1-03 & M1-04 & M1-06 & M1-07 & M1-11: child refund isolation, syntheti
   const synthPkg1 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, synthIdx1!.packageId);
   assert.equal(synthPkg1?.status, "manual_hold");
   assert.equal(synthPkg1?.aftersaleState, "pending_review");
-  const synthTicket1 = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_dy_ambig_synth_ref_${synthPkg1!._id}`);
+  const synthTicket1 = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dy_ambig_synth_ref_${synthPkg1!._id}`));
   assert.equal(synthTicket1?.alertSeverity, "critical");
 
   const parentSynthFull = "6950000000000020201";
@@ -195,7 +195,7 @@ test("R3-M2-01 & M2-03 & M2-04 & M2-05: multi-item stock restock, shop-scoped di
   ]);
   const t1 = await dispatchPoolTick(db, { nowUtcMs: T0 });
   assert.equal(t1.movedToManualHold, 0);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m203_d1"))?.status, "waiting_dispatch");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_m203_d1")))?.status, "waiting_dispatch");
   // Unpause D1 Beijing weaver -> must dispatch immediately without D2 Zhejiang weaver enforcing 2h region lock
   await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wD1Paused._id, () => true, (u) => ({ ...u, acceptingOrders: true }));
   const t2 = await dispatchPoolTick(db, { nowUtcMs: T0 + 1000 });
@@ -245,7 +245,7 @@ test("R3-M3-01..M3-10: review CAS rollback, ambiguous pickup retry cap + critica
               pkgGets += 1;
               if (!bumped && pkgGets >= 2) {
                 bumped = true;
-                await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m301", () => true, (p) => ({ ...p, version: p.version + 1 }));
+                await patchDoc(baseDb, COLLECTIONS.ORDER_PACKAGES, "pkg_m301", (p) => ({ ...p, version: p.version + 1 }));
               }
               return d.get();
             },
@@ -283,8 +283,8 @@ test("R3-M3-01..M3-10: review CAS rollback, ambiguous pickup retry cap + critica
     if (r.movedToManualHold) escalated = true;
   }
   assert.equal(escalated, true);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m302"))?.status, "manual_hold");
-  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_mp_pickup_hold_pkg_m302"))?.alertSeverity, "critical");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_m302")))?.status, "manual_hold");
+  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_mp_pickup_hold_pkg_m302")))?.alertSeverity, "critical");
 
   // M3-04 & M3-06: auto carrier overwritten by zhongtong, zhongtong not clobbered by auto, fee revisit 600->800->600->800 stays exact
   await putMany(db, [
@@ -308,7 +308,7 @@ test("R3-M3-01..M3-10: review CAS rollback, ambiguous pickup retry cap + critica
     [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m305", { status: "in_transit", carrierCode: "auto", trackingNo: "TRK305", wxShippingSyncStatus: "pending", pickedUpAt: T0 - 3 * HOUR_MS, updatedAt: T0 - 3 * HOUR_MS })],
   ]);
   await sweepPendingWeChatShippingUploads(db, ports.shipping, T0);
-  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_wx_ship_unresolved_pkg_m305"))?.alertSeverity, "critical");
+  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_ship_unresolved_pkg_m305")))?.alertSeverity, "critical");
 
   // M3-07: self_dropoff without trackingNo is rejected at sealAndSubmitShipment
   const wSelf = mkWeaver("usr_w_m307", { pool: "mp", shippingMode: "self_dropoff" });
@@ -331,13 +331,13 @@ test("R3-M3-01..M3-10: review CAS rollback, ambiguous pickup retry cap + critica
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m310_seal", { status: "awaiting_seal", assignedWeaverId: w._id, lastProgressAt: T0 - 30 * HOUR_MS })],
   ]);
   await weaverReportCourierNoShow(db, { packageId: "pkg_m308_mp", weaverId: w._id, logisticsPort: ports.logistics, nowUtcMs: T0 });
-  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_reship_noshow_pkg_m308_mp_0"))?.alertSeverity, "critical");
+  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_reship_noshow_pkg_m308_mp_0")))?.alertSeverity, "critical");
   assert.ok(ports.logs.pickups.some((c) => "cancel" in c && c.cancel === "TASK_M308"));
   const revMatch = await weaverVerifyWaybillByTrackingNo(db, { weaverId: w._id, trackingNo: "YT222222222", nowUtcMs: T0 });
   assert.equal(revMatch.packageId, "pkg_m309_bag2");
   assert.equal(revMatch.bagQrCode, "BAG-802");
   await sweepOffersAndStalledPackages(db, T0);
-  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_awaiting_seal_stall_pkg_m310_seal"))?.alertSeverity, "critical");
+  assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_awaiting_seal_stall_pkg_m310_seal")))?.alertSeverity, "critical");
 });
 
 test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight, aftersale splits/races, cloud webhook sync, firewall & Douyin bill ledger + holdPackage", async () => {
@@ -366,30 +366,48 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   assert.equal(inferEnvStageFromUrl("http://192.168.1.50:3880/wxtz-api"), "local");
   assert.equal(inferEnvStageFromUrl("https://prod-env.tcloudbaseapp.com/wxtz-api"), "prod");
 
-  // M5-01 & M5-02 & M5-06 & M5-08
+  // M5-01: legacy dirty-data orphan (cancelled_made + pickup_scheduled with stale aftersaleState="resolved")
+  {
+    const hLegacy = createHarness({ db: new InMemoryDb({ enforceWorldInvariants: false }) });
+    await seedCatalog(hLegacy.db, { now: T0 });
+    const wLegacy = mkWeaver("usr_w_m5", { pool: "live", doudianAddrSyncState: "synced", doudianShopId: "D1" });
+    await hLegacy.db.insert(COLLECTIONS.USERS, wLegacy);
+    await putMany(hLegacy.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m501_orphan", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: wLegacy._id, externalOrderIds: ["6951000000000000501"], aftersaleState: "resolved" })],
+      [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m501_orphan", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD501001" })],
+    ]);
+    const ov = await hLegacy.admin("admin.overview", {}, T0);
+    assert.ok(ov.aftersaleCases.some((c: any) => c.packageId === "pkg_m501_orphan" && c.aftersaleState === "cancel_pickup_pending" && c.doudianShopId === "D1"));
+    const hbD1Legacy = await hLegacy.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true, running: true }, T0);
+    assert.equal(hbD1Legacy.pendingCancelPickupCount, 1);
+  }
+
+  // M5-02 & M5-06 & M5-08 (plus M5-07, M7-01, M7-06, M8-01, M8-02, M8-05): default enforceWorldInvariants: true
   const h = createHarness();
   await seedCatalog(h.db, { now: T0 });
   const w = mkWeaver("usr_w_m5", { pool: "live", doudianAddrSyncState: "synced", doudianShopId: "D1" });
   await h.db.insert(COLLECTIONS.USERS, w);
-  // M5-01: cancelled_made with active pickup_scheduled surfaced in admin.overview + heartbeat D1 (not D2)
+  // M5-08: D2 cancel_pickup_pending is excluded from D1 heartbeat and counted on D2 heartbeat
   await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m501_orphan", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: w._id, externalOrderIds: ["6951000000000000501"], aftersaleState: "resolved" })],
-    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m501_orphan", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD501001" })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m508_d2", { channel: "douyin_online", doudianShopId: "D2", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", externalOrderIds: ["6951000000000000508"] })],
   ]);
-  const ov = await h.admin("admin.overview", {}, T0);
-  assert.ok(ov.aftersaleCases.some((c: any) => c.packageId === "pkg_m501_orphan" && c.aftersaleState === "cancel_pickup_pending" && c.doudianShopId === "D1"));
   const hbD1 = await h.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true, running: true }, T0);
-  assert.equal(hbD1.pendingCancelPickupCount, 1);
+  assert.equal(hbD1.pendingCancelPickupCount, 0);
+  const hbD2 = await h.admin("admin.workstationHeartbeat", { shopId: "D2", autopilotEnabled: true, running: true }, T0);
+  assert.equal(hbD2.pendingCancelPickupCount, 1);
 
   // M5-06: cancelled_made + already_picked_up reverses phantom stock and allows resolveInTransitReturn
-  await registerCancelledPackageToWeaverStock(h.db, (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m501_orphan"))!, T0);
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m506", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: w._id, externalOrderIds: ["6951000000000000506"], aftersaleState: "cancel_pickup_pending" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m506", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD506001" })],
+  ]);
+  await registerCancelledPackageToWeaverStock(h.db, (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_m506")))!, T0);
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
-  await confirmDouyinPickupCancelled(h.db, { packageId: "pkg_m501_orphan", outcome: "already_picked_up", adminUserId: "usr_admin", nowUtcMs: T0 + 1000 });
+  await confirmDouyinPickupCancelled(h.db, { packageId: "pkg_m506", outcome: "already_picked_up", adminUserId: "usr_admin", nowUtcMs: T0 + 1000 });
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 0);
-  const resolved = await resolveInTransitReturn(h.db, { packageId: "pkg_m501_orphan", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: T0 + 2000 });
+  const resolved = await resolveInTransitReturn(h.db, { packageId: "pkg_m506", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: T0 + 2000 });
   assert.equal(resolved.outcome, "return_to_weaver_stock");
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m501_orphan"))?.aftersaleState, "resolved");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_m506")))?.aftersaleState, "resolved");
 
   // M5-02: Combined package with EXT_A pending_review + EXT_B confirmed -> cancel_pickup only refunds EXT_B and keeps EXT_A pending_review
   const extA = "6952000000000000501", extB = "6952000000000000502";
@@ -399,7 +417,7 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   });
   const combPkgId = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extA)))!.packageId;
   assert.deepEqual((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, combPkgId))?.externalOrderIds, [extA, extB]);
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, combPkgId, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, combPkgId, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(combPkgId, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD520001" }));
   await commitDouyinImport(h.db, { orderRows: [], refundRows: [{ externalOrderId: extA, refundStatus: "refunding", stage: "pending_review" }], dispatchableAtMs: T0, nowUtcMs: T0 + 1000 });
   await commitDouyinImport(h.db, { orderRows: [], refundRows: [{ externalOrderId: extB, refundStatus: "refunded", stage: "confirmed" }], dispatchableAtMs: T0, nowUtcMs: T0 + 2000 });

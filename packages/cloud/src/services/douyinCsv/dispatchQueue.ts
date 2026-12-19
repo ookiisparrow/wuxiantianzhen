@@ -1,13 +1,13 @@
 import {
   ACTIVE_PRE_SHIP, AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
-  AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES,
-  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, normalizeDoudianShopId,
+  AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES, asPackageId,
+  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, isSyntheticChildOfParent, normalizeDoudianShopId,
   type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type ExternalOrderIndexDoc,
-  type OrderPackageDoc, type PhotoReviewDoc, type ShipmentDoc, type UserDoc,
+  type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type ShipmentDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { runBounded } from "../../kit/concurrency.ts";
-import { findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
 import { externalOrderIndexId, shipmentId } from "../../kit/ids.ts";
 import { addToMapSet, casPatchDoc, hasActiveAftersaleFreeze, pushToMapList } from "../../kit/orderLifecycle.ts";
 import {
@@ -21,7 +21,7 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
   const filtered = (await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: "ready_to_ship" }))
     .filter((p) => !hasActiveAftersaleFreeze(p) && !p.pendingRiskHoldReason && (!targetShopId || normalizeDoudianShopId(p.doudianShopId) === targetShopId));
   if (filtered.length === 0) return [];
-  const weaverIds = [...new Set(filtered.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+  const weaverIds = [...new Set(filtered.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))];
   const allExtIdxKeys = [...new Set(filtered.flatMap((p) => p.externalOrderIds).map((id) => externalOrderIndexId("douyin_online", id)))];
   const [weaverMap, shipMap, extIdxMap, weaverSendAddrs] = await Promise.all([
     getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds),
@@ -104,8 +104,8 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const shipMap = new Map<string, ShipmentDoc>(pickupScheduledShips.map((s) => [s._id, s]));
   const shipByPkgId = new Map<string, ShipmentDoc>();
   for (const s of pickupScheduledShips) if (s.packageId) shipByPkgId.set(s.packageId, s);
-  const activePkgIdSet = new Set(activePkgs.map((p) => p._id));
-  const scheduledOtherPkgIds = [...new Set(pickupScheduledShips.map((s) => s.packageId).filter((id): id is string => Boolean(id) && !activePkgIdSet.has(id)))];
+  const activePkgIdSet = new Set<string>(activePkgs.map((p) => p._id));
+  const scheduledOtherPkgIds = [...new Set(pickupScheduledShips.map((s) => s.packageId).filter((id): id is PackageId => Boolean(id) && !activePkgIdSet.has(id)))];
   const scheduledOtherPkgMap = scheduledOtherPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds) : new Map<string, OrderPackageDoc>();
   const scopedCancelled = [...scheduledOtherPkgMap.values()].filter(
     (p) => p.channel === "douyin_online" && (p.status === "cancelled_full" || p.status === "cancelled_made") && matchShop(p),
@@ -113,7 +113,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const scopedManualHoldScheduled = [...scheduledOtherPkgMap.values()].filter(
     (p) => p.channel === "douyin_online" && p.status === "manual_hold" && matchShop(p),
   );
-  const weaverIds = [...new Set([...scopedActive, ...scopedManualHoldScheduled].map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+  const weaverIds = [...new Set([...scopedActive, ...scopedManualHoldScheduled].map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))];
   const weaverMap = weaverIds.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : new Map<string, UserDoc>();
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
@@ -224,7 +224,7 @@ export async function recordSyncedDoudianFlags(db: DbAdapter, params: { items: R
   const now = params.nowUtcMs ?? Date.now();
   let updatedCount = 0;
   for (const it of params.items) {
-    const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, it.packageId);
+    const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(it.packageId));
     if (pkg && pkg.syncedDoudianFlagColor !== it.flagColor && (await casPatchDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, { syncedDoudianFlagColor: it.flagColor }, now)).updated) updatedCount++;
   }
   return { updatedCount };
@@ -233,10 +233,29 @@ export async function recordSyncedDoudianFlags(db: DbAdapter, params: { items: R
 export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: { externalOrderId: string }) {
   const extId = safeTrimStr(params.externalOrderId);
   if (!extId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "externalOrderId 不能为空");
-  const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId))
-    ?? await findFirst<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { parentExternalOrderId: extId });
+  const directIdx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId));
+  let idx: ExternalOrderIndexDoc | null = directIdx;
+  let matchedBy: "direct" | "parent" = "direct";
+  if (!idx) {
+    const byParent = await db.findWhere<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { parentExternalOrderId: extId });
+    if (byParent.length > 0) {
+      matchedBy = "parent";
+      const synthDocs = byParent.filter((d) => isSyntheticChildOfParent(d._id.replace(/^douyin_online:/, ""), extId));
+      const pool = synthDocs.length > 0 ? synthDocs : byParent;
+      if (pool.length === 1) {
+        idx = pool[0]!;
+      } else {
+        const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, pool.map((d) => d.packageId));
+        idx = pool.find((d) => {
+          const p = pkgMap.get(d.packageId);
+          return Boolean(p && !["confirming", "waiting_dispatch", "offered", "cancelled_full", "refunded", "quality_refunded", "returned"].includes(p.status));
+        }) ?? pool[0]!;
+      }
+    }
+  }
   const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
-  if (!pkg) return { found: false as const, externalOrderId: extId };
+  if (!pkg || !idx) return { found: false as const, externalOrderId: extId };
+  const matchedExternalOrderId = idx._id.replace(/^douyin_online:/, "");
   const [ship, weaver, reviews] = await Promise.all([
     db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
     pkg.assignedWeaverId ? db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId) : Promise.resolve(null),
@@ -244,7 +263,7 @@ export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: {
   ]);
   reviews.sort((a, b) => b.createdAt - a.createdAt);
   return {
-    found: true as const, externalOrderId: extId, packageId: pkg._id, packageStatus: pkg.status, weaverNo: weaver?.weaverNo,
+    found: true as const, externalOrderId: extId, matchedExternalOrderId, matchedBy, packageId: pkg._id, packageStatus: pkg.status, weaverNo: weaver?.weaverNo,
     startedMakingAt: pkg.acceptedAt, isMakingOrPast: !["confirming", "waiting_dispatch", "offered", "cancelled_full"].includes(pkg.status),
     skuSummary: pkg.itemsSnapshot.map((i) => `${i.skuName || i.skuCode} ×${i.qty}`).join(" / "),
     bagQrCode: pkg.bagQrCode, trackingNo: ship?.trackingNo, carrierCode: ship?.carrierCode, shipmentStatus: ship?.status,

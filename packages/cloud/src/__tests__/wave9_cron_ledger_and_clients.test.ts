@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, formatCstCompactYmd, formatCstYmd,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPhotoReviewId, asSettlementBatchId, asUserId, formatCstCompactYmd, formatCstYmd,
   type DispatchOfferDoc, type LedgerEntryDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
-  type ProductDoc, type SystemConfigDoc, type WeaverStockDoc,
+  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb, accrueSettledPackage, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
@@ -13,7 +13,7 @@ import {
   paymentId, recordPackageLogisticsLoss, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
   upsertReviewerAccount, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
-import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0, seedDoc } from "./_helpers.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 
@@ -70,8 +70,8 @@ test("Wave 9 [M2-08 & M2-09]: dispatchTickLock TTL >= 180s with lockContended fl
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", skuName: "萨萨", qty: 1, craftFeeFen: asFen(2000), saleType: "ready_stock" })],
     dispatchableAt: now - MINUTE_MS, updatedAt: now - MINUTE_MS,
   });
-  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
-  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
   await putMany(db, [
     [COLLECTIONS.USERS, wMto],
     [COLLECTIONS.USERS, wStockRest],
@@ -195,7 +195,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
   const ordLoss = mkOrder("ord_w9_loss", { channel: "mp_wechat", status: "paid", totalPaidFen: asFen(5800) });
   const pkgLoss = mkPkg("pkg_w9_loss", { assignedWeaverId: w._id, channel: "mp_wechat", status: "shipped", orderIds: [ordLoss._id] });
   const shipLoss = mkShipment(pkgLoss._id, { status: "in_transit", trackingNo: "ZT_LOSS_W9" });
-  const payLoss: PaymentDoc = { _id: paymentId(ordLoss._id), orderId: ordLoss._id, buyerUserId: ordLoss.buyerUserId ?? "usr_buyer_1", mchId: "MCH_DEFAULT", outTradeNo: `WXTZ_${ordLoss._id}`, wxTransactionId: "WX_TX_LOSS_W9", amountFen: asFen(5800), status: "paid", paidAt: T0 - DAY_MS };
+  const payLoss: PaymentDoc = { _id: paymentId(ordLoss._id), orderId: ordLoss._id, buyerUserId: ordLoss.buyerUserId ?? asUserId("usr_buyer_1"), mchId: "MCH_DEFAULT", outTradeNo: `WXTZ_${ordLoss._id}`, wxTransactionId: "WX_TX_LOSS_W9", amountFen: asFen(5800), status: "paid", paidAt: T0 - DAY_MS };
   await putMany(db, [
     [COLLECTIONS.USERS, w],
     [COLLECTIONS.ORDERS, ordLoss],
@@ -217,18 +217,20 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
   const pkgUnaccrued = mkPkg("pkg_w9_unaccrued", { assignedWeaverId: w._id, status: "settled_ready" });
   await putMany(db, [
     [COLLECTIONS.ORDER_PACKAGES, pkgAccrued],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgAccrued._id, { status: "signed", pickedUpAt: T0 - DAY_MS })],
     [COLLECTIONS.ORDER_PACKAGES, pkgUnaccrued],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgUnaccrued._id, { status: "signed", pickedUpAt: T0 - DAY_MS })],
   ]);
   await accrueSettledPackage(db, { packageId: pkgAccrued._id, weaverId: w._id, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(400), nowUtcMs: T0 + 100 });
   const batchRes = await createSettlementBatchAndExportBankCsv(db, T0 + 200, bankKey);
-  const batchDoc = await db.get<any>(COLLECTIONS.SETTLEMENT_BATCHES, batchRes.batchId);
+  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(batchRes.batchId));
   const includedIds: string[] = batchDoc?.items?.[0]?.packageIds ?? [];
   assert.ok(includedIds.includes(pkgAccrued._id), "accrued package must be included in settlement batch");
   assert.ok(!includedIds.includes(pkgUnaccrued._id), "unaccrued settled_ready package must be blocked from settlement batch");
 
   // P0-4 #2: reviewMode=skip with empty imageHashes downgrades to photo_review (pending) instead of archived_skip
   const pkgSkipEmpty = mkPkg("pkg_w9_skip_empty", { assignedWeaverId: w._id, status: "making", queueSeq: 1, reviewMode: "skip" });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, pkgSkipEmpty);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, pkgSkipEmpty);
   const subEmpty = await submitFinishedWork(db, {
     packageId: pkgSkipEmpty._id, weaverId: w._id,
     photoSlots: { frontOnScaleCard: "f_empty_1", sidePlumpness: "s_empty_1" },
@@ -236,7 +238,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
     nowUtcMs: T0 + 300,
   });
   assert.equal(subEmpty.nextStatus, "photo_review", "empty imageHashes must NOT auto-archive skip review");
-  const revEmpty = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, subEmpty.reviewId!);
+  const revEmpty = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(subEmpty.reviewId!));
   assert.equal(revEmpty?.status, "pending");
 });
 

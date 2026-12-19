@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, type ProductDoc } from "@wxtz/shared";
+import {
+  AppError, CLOUD_ACTION_META, ERROR_CODES, type CloudActionAuthLevel, type CloudActionInput, type CloudActionOutput, type ProductDoc, type SharedCloudActionName,
+} from "@wxtz/shared";
+import { parseAdminJwtExtraClaims } from "../kit/routeAuth.ts";
+import { validateCloudActionPayload } from "./payloadValidator.ts";
+import { assertCronCaller, assertNotMiniProgramClient, requireAdminSession, requireReviewerSession } from "./routes/guards.ts";
 import type { ApiResponse, CloudRequestContext, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig } from "./routes/types.ts";
 
 export type { ApiResponse, CloudRequestContext, ProductDoc, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig };
@@ -10,14 +15,21 @@ function memoizeChunk(importer: () => Promise<{ routes: RouteMap }>): ChunkLoade
   return () => (cached ??= importer().then((m) => m.routes).catch((err: unknown) => { cached = null; throw err; }));
 }
 type MissingChunkActions<Expected extends string, Actual extends readonly string[]> = Exclude<Expected, Actual[number]>;
+export type TypedActionRouteMap<A extends SharedCloudActionName = SharedCloudActionName> = {
+  readonly [K in A]: (rc: RouteContext, payload: Readonly<CloudActionInput<K>>) => Promise<CloudActionOutput<K>>;
+};
 function defineActionChunk<
   M extends { readonly routes: RouteMap },
-  const A extends readonly (keyof M["routes"] & string)[],
+  const A extends readonly (keyof M["routes"] & SharedCloudActionName)[],
 >(
   importer: () => Promise<M>,
   actions: A,
-  ..._missing: [MissingChunkActions<keyof M["routes"] & string, A>] extends [never]
-    ? []
+  ..._missing: [
+    MissingChunkActions<keyof M["routes"] & string, A>,
+  ] extends [never]
+    ? M["routes"] extends TypedActionRouteMap<A[number]>
+      ? []
+      : [contractMismatch: M["routes"]]
     : [missingActions: readonly ["MISSING_ACTION_IN_ROUTER_CHUNK_TABLE:", MissingChunkActions<keyof M["routes"] & string, A>]]
 ): readonly [ChunkLoader, A] {
   return [memoizeChunk(importer), actions] as const;
@@ -66,11 +78,61 @@ const CHUNK_ACTION_GROUPS = [
   ]),
 ] as const;
 export type CloudActionName = (typeof CHUNK_ACTION_GROUPS)[number][1][number];
+type _EnsureContractParity = Exclude<CloudActionName, SharedCloudActionName> | Exclude<SharedCloudActionName, CloudActionName>;
+type _AssertNever<T extends never> = T;
+export type _CloudContractParityCheck = _AssertNever<_EnsureContractParity>;
 const ACTION_CHUNK_LOADERS: Readonly<Record<string, ChunkLoader>> = Object.freeze(
   Object.fromEntries(CHUNK_ACTION_GROUPS.flatMap(([loader, actions]) => actions.map((a) => [a, loader] as const))),
 );
 export const REGISTERED_CLOUD_ACTIONS: readonly CloudActionName[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS) as CloudActionName[]);
-export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, any> = {}): Promise<ApiResponse> {
+async function assertRouterAuthLevel(
+  action: CloudActionName,
+  ctx: CloudRequestContext,
+  payload: Record<string, unknown>,
+  now: number,
+): Promise<void> {
+  const authLevel: CloudActionAuthLevel = CLOUD_ACTION_META[action].authLevel;
+  switch (authLevel) {
+    case "public":
+      return;
+    case "buyer":
+      if (!ctx.openid || ctx.app !== "mp-buyer") {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "当前端无权调用买家接口，请在买家小程序内打开");
+      }
+      return;
+    case "weaver":
+      if (!ctx.openid || ctx.app !== "mp-weaver") {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "当前端无权调用织女接口，请在织女小程序内打开");
+      }
+      return;
+    case "reviewer":
+      await requireReviewerSession(ctx, payload, now);
+      return;
+    case "admin_or_workstation":
+      await requireAdminSession(ctx, now);
+      return;
+    case "admin_only":
+      await requireAdminSession(ctx, now);
+      if (parseAdminJwtExtraClaims(ctx.adminToken).deviceId) {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "设备工作站凭证无权调用仅限人工运营的管理接口");
+      }
+      return;
+    case "webhook":
+      assertNotMiniProgramClient(ctx);
+      if (ctx.invocationSource !== "http_gateway" && ctx.invocationSource !== "internal") {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "外部回调仅允许经 HTTP 网关或内部通道调用");
+      }
+      return;
+    case "cron":
+      await assertCronCaller(ctx, now);
+      return;
+    default: {
+      const exhaustive: never = authLevel;
+      throw new AppError(ERROR_CODES.FORBIDDEN, `Unknown authLevel: ${String(exhaustive)}`);
+    }
+  }
+}
+export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, unknown> = {}): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
   const requestId = `req_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
   const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY;
@@ -80,10 +142,14 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     if (payload !== undefined && payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请求载荷 payload 必须为对象");
     }
+    const normalizedPayload = (payload ?? {}) as Record<string, unknown>;
+    const typedAction = action as CloudActionName;
+    await assertRouterAuthLevel(typedAction, ctx, normalizedPayload, now);
+    validateCloudActionPayload(typedAction, normalizedPayload);
     const routes = await loader();
     const handler = Object.hasOwn(routes, action) ? routes[action] : undefined;
     if (!handler) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, (payload ?? {}) as Record<string, unknown>) };
+    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, normalizedPayload) };
   } catch (err: unknown) {
     if (err instanceof AppError) {
       if (ctx.invocationSource === "timer") {
@@ -94,4 +160,11 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
     return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId };
   }
+}
+export async function dispatchTypedCloudAction<A extends CloudActionName>(
+  ctx: CloudRequestContext,
+  action: A,
+  payload: CloudActionInput<A>,
+): Promise<ApiResponse<CloudActionOutput<A>>> {
+  return (await dispatchCloudAction(ctx, action, payload as Record<string, unknown>)) as ApiResponse<CloudActionOutput<A>>;
 }

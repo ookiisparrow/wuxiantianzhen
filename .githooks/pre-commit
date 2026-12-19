@@ -4,13 +4,26 @@
 set -eu
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-PI_NODE="/Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node"
+if [ -x "$REPO_ROOT/scripts/with-node.sh" ]; then
+  exec "$REPO_ROOT/scripts/with-node.sh" node "$REPO_ROOT/scripts/pre-commit-guard.mjs" "$@"
+fi
 
-if [ -x "$PI_NODE" ]; then
-  NODE_BIN="$PI_NODE"
-elif command -v node >/dev/null 2>&1; then
+NODE_BIN=""
+if [ -n "${WXTZ_NODE_BIN:-}" ] && [ -x "${WXTZ_NODE_BIN}" ] && [ ! -d "${WXTZ_NODE_BIN}" ]; then
+  NODE_BIN="${WXTZ_NODE_BIN}"
+elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.local/share/pi-node" ]; then
+  for candidate in "${HOME}"/.local/share/pi-node/*/bin/node; do
+    if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+      NODE_BIN="$candidate"
+    fi
+  done
+fi
+
+if [ -z "$NODE_BIN" ] && command -v node >/dev/null 2>&1; then
   NODE_BIN="$(command -v node)"
-else
+fi
+
+if [ -z "$NODE_BIN" ]; then
   echo "[pre-commit] FAILED — 找不到 Node.js 运行时，无法校验 verify 回执，已拦截提交。" >&2
   exit 1
 fi

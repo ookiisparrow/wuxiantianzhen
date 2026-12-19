@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -x /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ]; then exec /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ../scripts/hooks/pre-commit-verify-guard.mjs; else exec node ../scripts/hooks/pre-commit-verify-guard.mjs; fi",
+            "command": "exec ../scripts/with-node.sh node ../scripts/hooks/pre-commit-verify-guard.mjs",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "if [ -x /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ]; then exec /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ../scripts/hooks/turn-snapshot-guard.mjs; else exec node ../scripts/hooks/turn-snapshot-guard.mjs; fi",
+        "command": "exec ../scripts/with-node.sh node ../scripts/hooks/turn-snapshot-guard.mjs",
         "timeout": 10
       }
     ]
@@ -26,7 +26,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "if [ -x /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ]; then exec /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node ../scripts/hooks/stop-complex-diff-guard.mjs; else exec node ../scripts/hooks/stop-complex-diff-guard.mjs; fi",
+        "command": "exec ../scripts/with-node.sh node ../scripts/hooks/stop-complex-diff-guard.mjs",
         "timeout": 15
       }
     ]

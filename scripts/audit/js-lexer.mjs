@@ -47,7 +47,7 @@ function blankPreservingNewlines(text) {
  * - `comments`: array of `{ line, text, kind: "line" | "block" }`
  * - `templateBodies`: array of `{ startLine, raw }` for raw template-literal text chunks (useful for scanning in-page JS)
  */
-export function lexJsTs(src) {
+function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) {
   const n = src.length;
   let i = 0;
   let line = 1;
@@ -55,14 +55,33 @@ export function lexJsTs(src) {
   let codeOnly = "";
   const comments = [];
   const templateBodies = [];
+  let compact = "";
+  let sawWs = false;
+  let sawNewline = false;
 
-  // Track whether `/` at current position starts a regex literal (vs division operator)
+  if (buildCompact && src.startsWith("#!")) {
+    const nl = src.indexOf("\n");
+    const end = nl === -1 ? n : nl + 1;
+    compact += src.slice(0, end);
+    if (collectMetadata) {
+      codeNoComments += compact;
+      codeOnly += compact;
+    }
+    i = end;
+    if (nl !== -1) line += 1;
+  }
+
   let regexAllowed = true;
-  // Stack of `{ braceDepth }` for `${ ... }` expressions inside template literals
   const templateExprStack = [];
   let braceDepth = 0;
 
-  // Helper to update `regexAllowed` after punctuation
+  const flushCompactWs = () => {
+    if (!buildCompact || (!sawWs && !sawNewline)) return;
+    if (compact.length > 0) compact += sawNewline ? "\n" : " ";
+    sawWs = false;
+    sawNewline = false;
+  };
+
   const setRegexAfterPunct = (ch, twoChar) => {
     if (twoChar === "++" || twoChar === "--") {
       regexAllowed = false;
@@ -77,13 +96,60 @@ export function lexJsTs(src) {
       return;
     }
     if (ch === "}") {
-      // After `}` regex is usually allowed (end of block/statement); division after object literal is rare
       regexAllowed = true;
       return;
     }
-    // Operators and delimiters that precede an expression allow a regex literal
     if ("([{:;,=!?&|+-*%^~<>".includes(ch)) {
       regexAllowed = true;
+    }
+  };
+
+  const scanTemplateRest = () => {
+    const tplStart = i;
+    const tplStartLine = line;
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\" && i + 1 < n) {
+        const esc = src.slice(i, i + 2);
+        if (collectMetadata) {
+          codeNoComments += esc;
+          codeOnly += esc[1] === "\n" ? " \n" : "  ";
+        }
+        if (buildCompact) compact += esc;
+        if (esc[1] === "\n") line += 1;
+        i += 2;
+        continue;
+      }
+      if (c === "$" && src[i + 1] === "{") {
+        if (collectMetadata) {
+          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
+          codeNoComments += "${";
+          codeOnly += "${";
+        }
+        if (buildCompact) compact += "${";
+        i += 2;
+        templateExprStack.push(braceDepth);
+        regexAllowed = true;
+        return;
+      }
+      if (c === "`") {
+        if (collectMetadata) {
+          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
+          codeNoComments += "`";
+          codeOnly += "`";
+        }
+        if (buildCompact) compact += "`";
+        i += 1;
+        regexAllowed = false;
+        return;
+      }
+      if (collectMetadata) {
+        codeNoComments += c;
+        codeOnly += c === "\n" ? "\n" : " ";
+      }
+      if (buildCompact) compact += c;
+      if (c === "\n") line += 1;
+      i += 1;
     }
   };
 
@@ -91,65 +157,35 @@ export function lexJsTs(src) {
     const ch = src[i];
     const next = src[i + 1];
 
-    // Resume template literal after closing `}` of `${...}`
     if (ch === "}" && templateExprStack.length > 0 && templateExprStack[templateExprStack.length - 1] === braceDepth) {
       templateExprStack.pop();
-      codeNoComments += "}";
-      codeOnly += "}";
-      i += 1;
-      // Continue scanning the rest of the template literal
-      const tplStart = i;
-      const tplStartLine = line;
-      while (i < n) {
-        const c = src[i];
-        if (c === "\\" && i + 1 < n) {
-          const esc = src.slice(i, i + 2);
-          codeNoComments += esc;
-          codeOnly += esc[1] === "\n" ? " \n" : "  ";
-          if (esc[1] === "\n") line += 1;
-          i += 2;
-          continue;
-        }
-        if (c === "$" && src[i + 1] === "{") {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "${";
-          codeOnly += "${";
-          i += 2;
-          templateExprStack.push(braceDepth);
-          regexAllowed = true;
-          break;
-        }
-        if (c === "`") {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "`";
-          codeOnly += "`";
-          i += 1;
-          regexAllowed = false;
-          break;
-        }
-        codeNoComments += c;
-        codeOnly += c === "\n" ? "\n" : " ";
-        if (c === "\n") line += 1;
-        i += 1;
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += "}";
+        codeOnly += "}";
       }
+      if (buildCompact) compact += "}";
+      i += 1;
+      scanTemplateRest();
       continue;
     }
 
-    // Line comment
     if (ch === "/" && next === "/") {
       const start = i;
       const startLine = line;
       i += 2;
       while (i < n && src[i] !== "\n") i += 1;
       const text = src.slice(start, i);
-      comments.push({ line: startLine, text, kind: "line" });
-      const blank = blankPreservingNewlines(text);
-      codeNoComments += blank;
-      codeOnly += blank;
+      if (collectMetadata) {
+        comments.push({ line: startLine, text, kind: "line" });
+        const blank = blankPreservingNewlines(text);
+        codeNoComments += blank;
+        codeOnly += blank;
+      }
+      sawWs = true;
       continue;
     }
 
-    // Block comment
     if (ch === "/" && next === "*") {
       const start = i;
       const startLine = line;
@@ -160,14 +196,17 @@ export function lexJsTs(src) {
       }
       if (i < n) i += 2;
       const text = src.slice(start, i);
-      comments.push({ line: startLine, text, kind: "block" });
-      const blank = blankPreservingNewlines(text);
-      codeNoComments += blank;
-      codeOnly += blank;
+      if (collectMetadata) {
+        comments.push({ line: startLine, text, kind: "block" });
+        const blank = blankPreservingNewlines(text);
+        codeNoComments += blank;
+        codeOnly += blank;
+      }
+      sawWs = true;
+      if (text.includes("\n")) sawNewline = true;
       continue;
     }
 
-    // Regex literal (when `/` starts a regex rather than division)
     if (ch === "/" && regexAllowed) {
       const start = i;
       let j = i + 1;
@@ -192,139 +231,149 @@ export function lexJsTs(src) {
       }
       if (valid) {
         const rawRe = src.slice(start, j);
-        codeNoComments += rawRe;
-        codeOnly += `/${" ".repeat(Math.max(0, rawRe.length - 2))}/`;
+        flushCompactWs();
+        if (collectMetadata) {
+          codeNoComments += rawRe;
+          codeOnly += `/${" ".repeat(Math.max(0, rawRe.length - 2))}/`;
+        }
+        if (buildCompact) compact += rawRe;
         i = j;
         regexAllowed = false;
         continue;
       }
     }
 
-    // Single or double-quoted string
     if (ch === "'" || ch === '"') {
       const q = ch;
-      codeNoComments += q;
-      codeOnly += q;
+      const strStart = i;
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += q;
+        codeOnly += q;
+      }
       i += 1;
       while (i < n) {
         const c = src[i];
         if (c === "\\" && i + 1 < n) {
           const esc = src.slice(i, i + 2);
-          codeNoComments += esc;
-          codeOnly += esc[1] === "\n" ? " \n" : "  ";
+          if (collectMetadata) {
+            codeNoComments += esc;
+            codeOnly += esc[1] === "\n" ? " \n" : "  ";
+          }
           if (esc[1] === "\n") line += 1;
           i += 2;
           continue;
         }
-        codeNoComments += c;
+        if (collectMetadata) codeNoComments += c;
         if (c === q) {
-          codeOnly += q;
+          if (collectMetadata) codeOnly += q;
           i += 1;
           break;
         }
-        codeOnly += c === "\n" ? "\n" : " ";
+        if (collectMetadata) codeOnly += c === "\n" ? "\n" : " ";
         if (c === "\n") line += 1;
         i += 1;
       }
+      if (buildCompact) compact += src.slice(strStart, i);
       regexAllowed = false;
       continue;
     }
 
-    // Template literal
     if (ch === "`") {
-      codeNoComments += "`";
-      codeOnly += "`";
-      i += 1;
-      const tplStart = i;
-      const tplStartLine = line;
-      while (i < n) {
-        const c = src[i];
-        if (c === "\\" && i + 1 < n) {
-          const esc = src.slice(i, i + 2);
-          codeNoComments += esc;
-          codeOnly += esc[1] === "\n" ? " \n" : "  ";
-          if (esc[1] === "\n") line += 1;
-          i += 2;
-          continue;
-        }
-        if (c === "$" && src[i + 1] === "{") {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "${";
-          codeOnly += "${";
-          i += 2;
-          templateExprStack.push(braceDepth);
-          regexAllowed = true;
-          break;
-        }
-        if (c === "`") {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "`";
-          codeOnly += "`";
-          i += 1;
-          regexAllowed = false;
-          break;
-        }
-        codeNoComments += c;
-        codeOnly += c === "\n" ? "\n" : " ";
-        if (c === "\n") line += 1;
-        i += 1;
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += "`";
+        codeOnly += "`";
       }
+      if (buildCompact) compact += "`";
+      i += 1;
+      scanTemplateRest();
       continue;
     }
 
-    // Whitespace
     if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      if (ch === "\n") line += 1;
-      codeNoComments += ch;
-      codeOnly += ch;
+      if (ch === "\n") {
+        line += 1;
+        sawNewline = true;
+      }
+      sawWs = true;
+      if (collectMetadata) {
+        codeNoComments += ch;
+        codeOnly += ch;
+      }
       i += 1;
       continue;
     }
 
-    // Identifier / keyword
     if (isIdentStart(ch)) {
       const start = i;
       i += 1;
       while (i < n && isIdentPart(src[i])) i += 1;
       const word = src.slice(start, i);
-      codeNoComments += word;
-      codeOnly += word;
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += word;
+        codeOnly += word;
+      }
+      if (buildCompact) compact += word;
       regexAllowed = REGEX_PREV_KEYWORDS.has(word);
       continue;
     }
 
-    // Number literal
     if (isDigit(ch)) {
       const start = i;
       i += 1;
       while (i < n && /[0-9a-fA-FxXoObBn_.]/.test(src[i])) i += 1;
       const num = src.slice(start, i);
-      codeNoComments += num;
-      codeOnly += num;
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += num;
+        codeOnly += num;
+      }
+      if (buildCompact) compact += num;
       regexAllowed = false;
       continue;
     }
 
-    // Braces & punctuation
+    flushCompactWs();
     if (ch === "{") braceDepth += 1;
     else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
 
     const twoChar = src.slice(i, i + 2);
     if (twoChar === "=>" || twoChar === "++" || twoChar === "--") {
-      codeNoComments += twoChar;
-      codeOnly += twoChar;
+      if (collectMetadata) {
+        codeNoComments += twoChar;
+        codeOnly += twoChar;
+      }
+      if (buildCompact) compact += twoChar;
       setRegexAfterPunct(ch, twoChar);
       i += 2;
       continue;
     }
 
-    codeNoComments += ch;
-    codeOnly += ch;
+    if (collectMetadata) {
+      codeNoComments += ch;
+      codeOnly += ch;
+    }
+    if (buildCompact) compact += ch;
     setRegexAfterPunct(ch, "");
     i += 1;
   }
 
+  return { codeNoComments, codeOnly, comments, templateBodies, compact };
+}
+
+export function lexJsTs(src) {
+  const { codeNoComments, codeOnly, comments, templateBodies } = runJsLexer(src, {
+    collectMetadata: true,
+    buildCompact: false,
+  });
   return { codeNoComments, codeOnly, comments, templateBodies };
+}
+
+export function compactJsWhitespace(src) {
+  const { compact } = runJsLexer(src, { collectMetadata: false, buildCompact: true });
+  return compact ? `${compact}\n` : "";
 }
 
 /**

@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { isWithinDispatchWindowCst, weaverAccountId } from "../index.ts";
-import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkStock, mkWeaver, onboardWeaver, seedBuyerWithAddr, seedCatalog } from "./_helpers.ts";
+import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkShipment, mkStock, mkWeaver, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Settings snapshot defaults, atomic updateSettings validation, protected config keys, and RBAC isolation", async () => {
   const h = createHarness();
@@ -120,7 +120,7 @@ test("Device session deduplication, replaceExisting opt-out, bulk revokeAll, and
   assert.deepEqual(activeAfterBulk.map((d: any) => d.deviceId), [dupKept.deviceId]);
   assert.equal((await h.callErr("admin.overview", {}, { adminToken: otherLabel.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
   assert.equal((await h.callErr("admin.overview", {}, { adminToken: loginDev1.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
-  assert.ok(await h.callOk("admin.listDeviceSessions", {}, { adminToken: dupKept.token, nowUtcMs: h.now + 5200 }));
+  assert.ok(await h.callOk("admin.overview", {}, { adminToken: dupKept.token, nowUtcMs: h.now + 5200 }));
 });
 
 test("Bag stickers: auto-generation with prefix & CSV, same-day collision safety, low-stock <10 queue, solo/yarn replenish, and re-trigger on consumption", async () => {
@@ -147,7 +147,10 @@ test("Bag stickers: auto-generation with prefix & CSV, same-day collision safety
   const qLow2 = snap2.bagStickers.lowStockQueue.find((q: any) => q.weaverId === "usr_w_low2");
   assert.deepEqual([qLow1.status, qLow1.replenishMode, qLow2.status, qLow2.replenishMode], ["sent", "solo", "sent", "yarn"]);
   const low1Stickers = await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: "usr_w_low1", status: "unused" });
-  for (let i = 0; i < 28; i++) await h.db.put(COLLECTIONS.BAG_STICKERS, { ...low1Stickers[i]!, status: "bound", boundPackageId: `pkg_sim_${i}`, boundAt: h.now + 2 * HOUR_MS });
+  for (let i = 0; i < 28; i++) {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_sim_${i}`, { assignedWeaverId: "usr_w_low1", status: "ready_to_ship" }));
+    await patchDoc(h.db, COLLECTIONS.BAG_STICKERS, low1Stickers[i]!._id, { status: "bound", boundPackageId: `pkg_sim_${i}`, boundAt: h.now + 2 * HOUR_MS });
+  }
   const qLow1After = (await h.admin("admin.getSettingsSnapshot", {}, h.now + 3 * HOUR_MS)).bagStickers.lowStockQueue.find((q: any) => q.weaverId === "usr_w_low1");
   assert.deepEqual([qLow1After.remainingCount, qLow1After.status], [5, "pending"]);
 });
@@ -170,12 +173,12 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   assert.deepEqual([snapCfg.entity.activeMchId, snapCfg.entity.legalEntityId], ["MCH_LTD_99", "ltd"]);
   assert.deepEqual((await h.admin("admin.overview")).taxPolicy, { monthlyRevenueTaxAlertFen: 100_000, taxBrakeFen: 200_000, solePropMonthlyCeilingFen: 500_000 });
   const wLegId = (await h.weaver("oid_w_leg", "auth.login", { phone: "13800110001", nickname: "协议测试织女" })).user._id as string;
-  await h.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wLegId, { stage: "pending_contract", sampleShippingMode: "self_dropoff" }));
+  await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wLegId, { stage: "pending_contract", sampleShippingMode: "self_dropoff" }));
   assert.equal((await h.weaver("oid_w_leg", "weaver.signContract", {})).contractVersion, "v2026.99");
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wLegId, () => true, (u) => ({ ...u, acceptingOrders: false }));
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(wLegId), () => true, (u) => ({ ...u, acceptingOrders: false }));
   assert.equal((await h.weaver("oid_w_leg_new_company_mp", "auth.login", { phone: "13800110001" })).user._id, wLegId);
   const wSampleId = (await h.weaver("oid_w_sample", "auth.login", { phone: "13800110002", nickname: "寄样测试" })).user._id as string;
-  await h.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wSampleId, { stage: "sample_inspect" }));
+  await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wSampleId, { stage: "sample_inspect" }));
   await h.weaver("oid_w_sample", "weaver.scheduleSampleShipment", { mode: "auto_pickup", contactName: "张织女", contactPhone: "13800110002", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路 1 号" });
   const lastPickup = h.ports.logs.pickups.at(-1);
   assert.ok(lastPickup && "receiver" in lastPickup && lastPickup.receiver.detail === "浙江省杭州市余杭区良渚中心 9 号仓");
@@ -220,21 +223,24 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   const submitAt = tNextMorning + 5000;
   const subRes = await h.weaver(openidFor(pkgOffer2.assignedWeaverId!), "weaver.submitFinishedWork", { packageId: pkgOffer2._id, photoSlots: { frontOnScaleCard: "cloud://front_sla.jpg", sidePlumpness: "cloud://side_sla.jpg" }, imageHashes: ["sla_h1", "sla_h2"] }, submitAt);
   assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, subRes.reviewId))?.slaDeadlineAt, submitAt + 5 * HOUR_MS);
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_cfg", { status: "making", assignedWeaverId: w1Id, queueSeq: 1, acceptedAt: tNextMorning, lastProgressAt: tNextMorning }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_cfg", { status: "making", assignedWeaverId: w1Id, queueSeq: 1, acceptedAt: tNextMorning, lastProgressAt: tNextMorning }));
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 8 * HOUR_MS + 1000)).offers.promptedStalls, 1);
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 10 * HOUR_MS + 2000)).offers.reclaimedStalls, 1);
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_stall_cfg"))?.status, "waiting_dispatch");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_stall_cfg")))?.status, "waiting_dispatch");
   await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w1Id, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: tNextMorning - 4 * DAY_MS }));
   assert.equal((await h.cron("cron.dailyDueAndStockAlert", {}, tNextMorning)).staleStockDocIds.length, 1);
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_zj_1", w1Id, "weaver_send", { province: "浙江省", city: "杭州市" }));
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_gd_1", w2Id, "weaver_send", { province: "广东省", city: "深圳市" }));
-  for (const wid of [w1Id, w2Id]) await h.db.put<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wid), userId: wid, depositFen: asFen(0), payableBalanceFen: asFen(0), yarnPoolBalanceFen: asFen(5000), version: 1, updatedAt: h.now });
+  for (const wid of [w1Id, w2Id]) await seedDoc(h.db, COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wid), userId: wid, depositFen: asFen(0), payableBalanceFen: asFen(0), yarnPoolBalanceFen: asFen(5000), version: 1, updatedAt: h.now });
   assert.equal((await h.weaver("oid_w_rt1", "weaver.submitYarnClaim", { sendAddrId: "addr_zj_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 300);
   assert.equal((await h.weaver("oid_w_rt2", "weaver.submitYarnClaim", { sendAddrId: "addr_gd_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 700);
-  await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_ret_cfg", { fulfillMode: "douyin_online", status: "signed", trackingNo: "ZT_DY_RET_CFG", pickedUpAt: h.now - 2 * DAY_MS, updatedAt: h.now - DAY_MS })],
+  ]);
   const retRes = await h.admin("admin.recordDouyinReturnAtStation", { packageId: "pkg_dy_ret_cfg" });
   assert.deepEqual([retRes.advanceFen, retRes.remainingBalanceFen], [1400, 600]);
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_tax_ltd_1", { legalEntityId: "ltd", status: "paid", totalPaidFen: asFen(210_000), paidAt: h.now, createdAt: h.now }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_tax_ltd_1", { legalEntityId: "ltd", status: "paid", totalPaidFen: asFen(210_000), paidAt: h.now, createdAt: h.now }));
   const pubRes = await h.admin("admin.publishUnifiedCatalogItem", { skuCode: "TZ-SASA-01", title: "手工钩织原创小兔挂件礼盒装", patternId: "pat_sasa_01", standardMin: 120, yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], craftFeeFen: 2000, yarnPoolAccrualFen: 300, priceFen: 5800 });
   assert.deepEqual([pubRes.taxBrake.brakeLevel, pubRes.taxBrake.craftCapQty], ["hard_stop", 0]);
   const { addrId: bAddrId } = await seedBuyerWithAddr(h, "oid_b_mch", "13900110099");
@@ -253,8 +259,8 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   await h.admin("admin.toggleStyleEnrollment", { weaverId: wId, skuCode: "TZ-PAPA-01", certified: false });
   assert.deepEqual((await h.admin("admin.listWeavers", {})).weavers[0].certifiedStyles, []);
   const waitUid = (await h.weaver("oid_f3b3_wait", "auth.login", { phone: "13800990002", nickname: "候补织女" })).user._id as string;
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, waitUid, () => true, (u) => ({ ...u, regionCode: "jzh" }));
-  await h.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(waitUid, { stage: "wait_capacity" }));
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(waitUid), () => true, (u) => ({ ...u, regionCode: "jzh" }));
+  await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(waitUid, { stage: "wait_capacity" }));
   const recruitState = await h.admin("admin.getRecruitAdminState", {});
   assert.deepEqual([recruitState.passPercentile, recruitState.waitingByRegion.jzh], [30, [waitUid]]);
   await h.admin("admin.commitDouyinCsv", { confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 3_600_000, orderRows: [mkDyRow("DY_F3B3_COOL_1", { qty: 2, paidFen: 11600, maskedName: "王*", maskedPhone: "138****8888" })] });
@@ -265,7 +271,7 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   await h.admin("admin.upsertYarn", { _id: "YARN-WHITE-01", name: "奶白", brand: "江南线厂", itemType: "yarn", isBase12: true, isMaterialPack: false, unitWeightG: 50, unitCostFen: 400, supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "out_of_stock" });
   assert.ok((await h.admin("admin.listCatalogStudioAssets", {})).yarns.some((y: { _id: string; status: string }) => y._id === "YARN-WHITE-01" && y.status === "out_of_stock"));
   assert.equal((await h.admin("admin.upsertPattern", { _id: "pat_vid_test", skuCode: "TZ-SASA-01", version: 1, status: "approved", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起6X", stitchCount: 6, videoId: "vid_magic_ring" }] }] })).parts[0].steps[0].videoId, "vid_magic_ring");
-  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, { _id: "batch_paid_reg_01", batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
+  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, { _id: asSettlementBatchId("batch_paid_reg_01"), batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
   assert.ok((await h.admin("admin.overview", {})).settledBatches.some((b: { _id: string; status: string }) => b._id === "batch_paid_reg_01" && b.status === "paid"));
   const upserted = await h.admin("admin.upsertWeaverProfile", {
     userId: "usr_e2e_unit_01", phone: "13900099001", realName: "单测织女甲", weaverNo: "ZJ26991", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",

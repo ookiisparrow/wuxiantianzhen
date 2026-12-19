@@ -1,3 +1,10 @@
+import type {
+  AddressId, BagStickerId, DispatchOfferId, ExternalOrderIndexId, LedgerAccountId, LedgerEntryId,
+  NotificationId, OrderId, PackageId, PatternId, PatternModuleId, PaymentId, PhotoReviewId,
+  ProductId, RecruitFunnelId, RefundId, ReviewDecisionId, ReviewerAccountId, SettlementBatchId,
+  ShipmentId, SkuCode, StyleEnrollmentId, TicketId, UserId, WeaverAccountId, WeaverStockId,
+  YarnClaimId, YarnCode,
+} from "./ids.ts";
 import type { Fen, YarnBomEntry } from "./money.ts";
 import type {
   BagStickerStatus, DispatchOfferStatus, OrderPackageStatus, PhotoReviewStatus,
@@ -15,7 +22,7 @@ export type ReviewVerdict = "exquisite" | "pass" | "reject";
 export const REVIEW_REJECT_PART_TAGS = ["尺寸超差", "五官歪斜", "瘪塌露棉", "收口线头", "脏污杂色", "直绣字母有误"] as const;
 export type ReviewRejectPartTag = (typeof REVIEW_REJECT_PART_TAGS)[number];
 export interface UserDoc {
-  _id: string;
+  _id: UserId;
   buyerOpenid?: string; weaverOpenid?: string; unionid?: string;
   legacyBuyerOpenids?: string[]; legacyWeaverOpenids?: string[]; legacyUnionids?: string[];
   phone: string; nickname?: string; avatarFileId?: string;
@@ -33,18 +40,18 @@ export interface UserDoc {
   exitStatus?: "active" | "exiting" | "exited";
   doudianShopId?: string; doudianAddressAlias?: string; fallbackCarrierTag?: string;
   blockedCarriers?: string[]; carrierNoShowCounts?: Record<string, number>;
-  doudianAddrSyncState?: DoudianAddrSyncState; doudianAddressDeletedAt?: number; defaultSendAddrId?: string;
+  doudianAddrSyncState?: DoudianAddrSyncState; doudianAddressDeletedAt?: number; defaultSendAddrId?: AddressId;
   orgId?: string; creatorLevel?: number;
   createdAt: number; updatedAt: number;
 }
 export interface AddressDoc {
-  _id: string; ownerUserId: string; type: "buyer_recv" | "weaver_send";
+  _id: AddressId; ownerUserId: UserId; type: "buyer_recv" | "weaver_send";
   contactName: string; contactPhone: string;
   province: string; city: string; district: string; detail: string;
   isDefault: boolean; createdAt: number; updatedAt: number;
 }
 export interface RecruitFunnelDoc {
-  _id: string; userId: string; stage: RecruitFunnelStage; silentPool?: SilentPoolTier;
+  _id: RecruitFunnelId; userId: UserId; stage: RecruitFunnelStage; silentPool?: SilentPoolTier;
   regionCheckPassed: boolean; ageConfirmed?: boolean;
   quizAttempts: number; portfolioAttempts: number; portfolioReviewId?: string;
   portfolioRejected?: boolean; portfolioRejectReason?: string; examSampleCode?: string;
@@ -62,14 +69,14 @@ export interface RecruitFunnelDoc {
   version: number; updatedAt: number;
 }
 export interface ReviewerAccountDoc {
-  _id: string; username: string; displayName: string; passwordHash: string;
+  _id: ReviewerAccountId; username: string; displayName: string; passwordHash: string;
   status: "active" | "disabled"; tokenVersion?: number; boundUserId?: string;
   todayCount: number; todayDate: string; totalCount: number;
   exquisiteCount: number; passCount: number; rejectCount: number;
   createdAt: number; updatedAt: number;
 }
 export interface StyleDoc {
-  _id: string; name: string; riskClass: "core" | "trial"; standardMin: number; patternId: string;
+  _id: SkuCode; name: string; riskClass: "core" | "trial"; standardMin: number; patternId: string;
   yarnBom: YarnBomEntry[]; wasteRateBp: number; extraAccessoryCostFen: Fen; materialCostFen: Fen;
   yarnPoolAccrualFen: Fen; craftFeeFen: Fen; weaverShipShareFen: Fen;
   ownerType: "platform" | "creator"; creatorUserId?: string; tutorialVideoUrl?: string;
@@ -81,7 +88,7 @@ export interface StyleDoc {
   status: "draft" | "active" | "archived";
 }
 export interface ProductDoc {
-  _id: string; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string;
+  _id: ProductId; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string;
   coverFileIds: string[]; detailFileIds: string[];
   priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: number; isOnSale: boolean; updatedAt: number;
 }
@@ -89,17 +96,17 @@ export interface PatternStep {
   rowNo: number; text: string; stitchCount?: number; note?: string; imageFileId?: string; videoId?: string;
 }
 export interface PatternModuleDoc {
-  _id: string; name: string; category: "body" | "head" | "outfit" | "accessory" | "joint";
+  _id: PatternModuleId; name: string; category: "body" | "head" | "outfit" | "accessory" | "joint";
   standardMin: number; yarnBom: YarnBomEntry[]; extraAccessoryCostFen: Fen; steps: PatternStep[];
   authorUserId: string; status: "draft" | "approved" | "archived"; updatedAt: number;
 }
 export interface PatternDoc {
-  _id: string; skuCode: string; version: number; sourceModuleIds?: string[];
+  _id: PatternId; skuCode: string; version: number; sourceModuleIds?: string[];
   parts: Array<{ partName: string; moduleId?: string; steps: PatternStep[] }>;
   authorUserId: string; copyrightDocId?: string; status: "draft" | "approved"; updatedAt: number;
 }
 export interface WeaverStockDoc {
-  _id: string; weaverId: string; skuCode: string; availableQty: number; reservedQty: number;
+  _id: WeaverStockId; weaverId: UserId; skuCode: string; availableQty: number; reservedQty: number;
   reservations: Array<{ orderId: string; qty: number; expireAt: number; paid?: boolean; packageId?: string }>;
   items: Array<{ sourceType: "cancelled_order" | "premade_quota"; sourcePkgId?: string; reviewId?: string; createdAt: number; clearedAt?: number }>;
   creditedByPkg?: Record<string, number>;
@@ -108,10 +115,10 @@ export interface WeaverStockDoc {
   oldestCreatedAt: number; version: number; updatedAt: number;
 }
 export interface OrderDoc {
-  _id: string; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; externalOrderId?: string;
-  buyerUserId?: string; referrerCreatorId?: string; receiverAddrId?: string; productId?: string;
+  _id: OrderId; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; externalOrderId?: string;
+  buyerUserId?: UserId; referrerCreatorId?: string; receiverAddrId?: AddressId; productId?: ProductId;
   skuCode: string; qty: number; totalPaidFen: Fen; buyerShipFeeFen: Fen;
-  paymentId?: string; reservedStockDocId?: string;
+  paymentId?: PaymentId; reservedStockDocId?: WeaverStockId;
   status: "unpaid" | "paid" | "fulfilled" | "refunding" | "refunded" | "closed";
   paidAt?: number; createdAt: number; updatedAt: number;
 }
@@ -124,12 +131,12 @@ export interface PackageItemSnapshot {
 }
 export type PackageAftersaleState = "pending_review" | "cancel_pickup_pending" | "in_transit_intercept" | "signed_return_pending" | "resolved";
 export interface OrderPackageDoc {
-  _id: string; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; poolTarget: WeaverPool;
-  orderIds: string[]; externalOrderIds: string[]; buyerUserId?: string;
+  _id: PackageId; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; poolTarget: WeaverPool;
+  orderIds: OrderId[]; externalOrderIds: string[]; buyerUserId?: UserId;
   buyerProvince: string; buyerCity: string; mergeKey?: string;
   itemsSnapshot: PackageItemSnapshot[]; totalMin: number; status: OrderPackageStatus;
   preHoldStatus?: OrderPackageStatus; pendingRiskHoldReason?: string;
-  assignedWeaverId?: string; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: string;
+  assignedWeaverId?: UserId; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: WeaverStockId;
   attemptCount: number; lastManualResetAttempt?: number; reviewMode: "required" | "sampled" | "skip";
   bagQrCode?: string; dispatchableAt: number; promisedShipDeadlineAt?: number;
   doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number; pendingStockQcAt?: number;
@@ -139,21 +146,21 @@ export interface OrderPackageDoc {
   aftersaleReturnTrackingNo?: string; aftersaleInterceptFeeFen?: Fen; aftersaleNote?: string;
   syncedDoudianFlagColor?: "none" | "yellow" | "red" | "green";
   acceptedAt?: number; lastProgressAt?: number; stallPromptedAt?: number; dueAt?: number;
-  shippedAt?: number; signedAt?: number; settleEligibleAt?: number; settledBatchId?: string;
+  shippedAt?: number; signedAt?: number; settleEligibleAt?: number; settledBatchId?: SettlementBatchId;
   version: number; updatedAt: number;
 }
 export interface ExternalOrderIndexDoc {
-  _id: string; orderId: string; packageId: string; parentExternalOrderId?: string; createdAt: number;
+  _id: ExternalOrderIndexId; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string; createdAt: number;
 }
 export interface DispatchOfferDoc {
-  _id: string; packageId: string; attemptNo: number; weaverId: string;
+  _id: DispatchOfferId; packageId: PackageId; attemptNo: number; weaverId: UserId;
   matchTier: "stock" | "repeat" | "same_province" | "same_region" | "national";
   status: DispatchOfferStatus; offeredAt: number; smsReminderSentAt?: number; expireAt: number;
   respondedAt?: number; yarnAvailabilityConfirmed: boolean; version: number;
 }
 export interface PhotoReviewDoc {
-  _id: string; scene: "shipment_qc" | "funnel_portfolio" | "funnel_trial";
-  targetId: string; weaverId: string; skuCode?: string; customEmbroideryText?: string;
+  _id: PhotoReviewId; scene: "shipment_qc" | "funnel_portfolio" | "funnel_trial";
+  targetId: string; weaverId: UserId; skuCode?: string; customEmbroideryText?: string;
   photoSlots?: { frontOnScaleCard: string; sidePlumpness: string };
   photoFileIds: string[]; imageHashes: string[]; duplicateFlag: boolean; exifMeta?: Record<string, unknown>;
   isCalibrationSample: boolean; isPublicStandard?: boolean; requiredVotes: number;
@@ -163,14 +170,14 @@ export interface PhotoReviewDoc {
   version: number; createdAt: number; decidedAt?: number;
 }
 export interface ReviewDecisionDoc {
-  _id: string; reviewId: string; reviewerId: string; reviewerName: string; skuCode?: string;
+  _id: ReviewDecisionId; reviewId: string; reviewerId: string; reviewerName: string; skuCode?: string;
   verdict: ReviewVerdict; partTags: string[]; dwellMs: number; createdAt: number;
 }
 export interface ShipmentDoc {
-  _id: string; packageId: string;
+  _id: ShipmentId; packageId: PackageId;
   fulfillMode: "douyin_online" | "douyin_erp" | "kuaidi100_pickup" | "weaver_self_ship";
   hubId?: string; pickupWindow?: string; sealedPhotoFileId?: string; doudianAddressAlias?: string;
-  senderAddrId?: string; receiverAddrId?: string;
+  senderAddrId?: AddressId; receiverAddrId?: AddressId;
   kuaidi100TaskId?: string; kuaidi100OrderId?: string; pickupCode?: string;
   carrierCode?: string; trackingNo?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
   expectedPickupText?: string; dispatchEligibleAt?: number; preferJdUrgentRelay?: boolean;
@@ -185,13 +192,13 @@ export interface ShipmentDoc {
   status: ShipmentStatus; version: number; updatedAt: number;
 }
 export interface PaymentDoc {
-  _id: string; orderId: string; buyerUserId: string; legalEntityId?: string;
+  _id: PaymentId; orderId: OrderId; buyerUserId: UserId; legalEntityId?: string;
   mchId: string; outTradeNo: string; wxTransactionId?: string; amountFen: Fen; wxFeeFen?: Fen;
   prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
   status: "init" | "paid" | "closed"; paidAt?: number; rawNotifyAt?: number;
 }
 export interface RefundDoc {
-  _id: string; orderId: string; packageId: string; channel: OrderChannel;
+  _id: RefundId; orderId: OrderId; packageId: PackageId; channel: OrderChannel;
   trigger: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" | "logistics_loss" | "pilot_deposit";
   autoApproved: boolean; amountFen: Fen; wxRefundId?: string;
   weaverCraftPolicy: "none" | "keep_as_stock" | "keep_paid" | "forfeit_craft_only";
@@ -203,7 +210,7 @@ export interface RefundDoc {
   version: number; createdAt: number; completedAt?: number;
 }
 export interface TicketDoc {
-  _id: string; userId: string; role: "buyer" | "weaver";
+  _id: TicketId; userId: string; role: "buyer" | "weaver";
   type: "order_issue" | "after_sale" | "yarn_issue" | "pattern_bug" | "other";
   relatedId?: string; content: string; photoFileIds: string[]; voiceFileId?: string;
   status: TicketStatus; reply?: string; handlerId?: string;
@@ -211,21 +218,21 @@ export interface TicketDoc {
   version: number; createdAt: number; updatedAt: number;
 }
 export interface YarnCatalogDoc {
-  _id: string; name: string; brand: string; itemType: "yarn" | "accessory_kit" | "material_pack";
+  _id: YarnCode; name: string; brand: string; itemType: "yarn" | "accessory_kit" | "material_pack";
   isBase12: boolean; isMaterialPack: boolean; packItems?: Array<{ yarnCode: string; qty: number }>;
   unitWeightG: number; unitCostFen: Fen; supplierId: string; supplierSkuCode: string;
   status: "active" | "out_of_stock" | "archived";
 }
 export interface YarnClaimDoc {
-  _id: string; weaverId: string; weekKey: string; sendAddrId: string;
+  _id: YarnClaimId; weaverId: UserId; weekKey: string; sendAddrId: AddressId;
   items: Array<{ yarnCode: string; supplierSkuCode: string; qty: number; unitWeightG: number; unitCostFen: Fen }>;
   totalQty: number; materialsCostFen: Fen; shippingFeeFen: Fen; poolDebitFen?: Fen;
   status: YarnClaimStatus; exportBatchId?: string; receivedConfirmedAt?: number; confirmPhotoFileId?: string;
   version: number; createdAt: number;
 }
 export interface BagStickerDoc {
-  _id: string; code: string; weaverId: string; batchId: string; status: BagStickerStatus;
-  boundPackageId?: string; boundAt?: number; version: number;
+  _id: BagStickerId; code: string; weaverId: UserId; batchId: string; status: BagStickerStatus;
+  boundPackageId?: PackageId; boundAt?: number; version: number;
 }
 export const LEDGER_ACCOUNT_CODES = {
   ASSET_WXPAY_CASH: "ASSET_WXPAY_CASH", ASSET_DOUYIN_AR: "ASSET_DOUYIN_AR",
@@ -238,22 +245,22 @@ export const LEDGER_ACCOUNT_CODES = {
 } as const;
 export type LedgerAccountCode = (typeof LEDGER_ACCOUNT_CODES)[keyof typeof LEDGER_ACCOUNT_CODES];
 export interface LedgerAccountDoc {
-  _id: LedgerAccountCode; name: string;
+  _id: LedgerAccountCode & LedgerAccountId; name: string;
   category: "asset" | "liability" | "equity" | "revenue" | "expense"; normalSide: "debit" | "credit";
 }
 export interface LedgerLine { accountCode: LedgerAccountCode; subAccountId?: string; debitFen: Fen; creditFen: Fen }
 export interface LedgerEntryDoc {
-  _id: string;
+  _id: LedgerEntryId;
   eventType: "mp_pay" | "pay_fee" | "pkg_accrue" | "yarn_accrue_ship" | "yarn_out" | "yarn_refund" | "deposit_in" | "deposit_out" | "quality_refund" | "loss_comp" | "return_advance" | "return_resale_balance" | "courier_claim" | "payout" | "ship_fee" | "adjustment";
   bizId: string; legalEntityId?: string; payeeId?: string; subAccountIds?: string[]; settlementBatchId?: string;
   lines: LedgerLine[]; memo: string; createdAt: number;
 }
 export interface WeaverAccountDoc {
-  _id: string; userId: string; yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen;
+  _id: WeaverAccountId; userId: UserId; yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen;
   version: number; updatedAt: number;
 }
 export interface StyleEnrollmentDoc {
-  _id: string; skuCode: string; weaverId: string; creatorUserId: string;
+  _id: StyleEnrollmentId; skuCode: string; weaverId: string; creatorUserId: string;
   status: "applied" | "materials_ready" | "certified" | "revoked";
   certifiedBy?: string; certifiedAt?: number; createdAt: number;
 }
@@ -264,13 +271,13 @@ export interface SettlementBatchItem {
   soleEntity?: string;
 }
 export interface SettlementBatchDoc {
-  _id: string; batchDate: string; legalEntityId?: string; payeeCount: number; totalAmountFen: Fen;
+  _id: SettlementBatchId; batchDate: string; legalEntityId?: string; payeeCount: number; totalAmountFen: Fen;
   items: SettlementBatchItem[]; status: "exported" | "confirming" | "paid" | "voided";
   createdAt: number; confirmingAt?: number; confirmLeaseOwner?: string; confirmLeaseExpiresAt?: number;
   paidAt?: number; voidedAt?: number; voidReason?: string;
 }
 export interface NotificationDoc {
-  _id: string; userId: string; channel: "subscribe" | "sms" | "restock_watch" | "system_alert";
+  _id: NotificationId; userId: string; channel: "subscribe" | "sms" | "restock_watch" | "system_alert";
   scene: string; skuCode?: string; status: "queued" | "sent" | "watching" | "notified";
   payload?: Record<string, unknown>; createdAt: number; updatedAt: number;
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, asFen, type PhotoReviewDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asFen, asPackageId, asPhotoReviewId, asShipmentId, asTicketId, type PhotoReviewDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -11,7 +11,7 @@ import {
   sweepPhotoReviewSla,
   upsertReviewerAccount,
 } from "../index.ts";
-import { mkPkg, mkWeaver } from "./_helpers.ts";
+import { mkPkg, mkWeaver, seedDoc } from "./_helpers.ts";
 
 test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship at 21:30/09:30 CST and triggers after 6 pickup business hours at 12:30 CST next day", async () => {
   const db = new InMemoryDb();
@@ -31,7 +31,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     createdAt: booked1530,
     updatedAt: booked1530,
   }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1530", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1530", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -43,9 +43,9 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     promisedShipDeadlineAt: booked1530 + 48 * HOUR_MS,
     updatedAt: booked1530,
   }));
-  await db.put(COLLECTIONS.SHIPMENTS, {
-    _id: "shp_pkg_1530",
-    packageId: "pkg_1530",
+  await db.insert(COLLECTIONS.SHIPMENTS, {
+    _id: asShipmentId("shp_pkg_1530"),
+    packageId: asPackageId("pkg_1530"),
     fulfillMode: "douyin_online",
     trackingNo: "758000111222",
     carrierCode: "zhongtong",
@@ -66,7 +66,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
   assert.equal(overdueSnap.autoReshipTasks[0]!.failedCarrierCode, "zhongtong");
 
   const booked1030 = Date.parse("2026-12-14T10:30:00+08:00");
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1030", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1030", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -78,9 +78,9 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     promisedShipDeadlineAt: booked1030 + 48 * HOUR_MS,
     updatedAt: booked1030,
   }));
-  await db.put(COLLECTIONS.SHIPMENTS, {
-    _id: "shp_pkg_1030",
-    packageId: "pkg_1030",
+  await db.insert(COLLECTIONS.SHIPMENTS, {
+    _id: asShipmentId("shp_pkg_1030"),
+    packageId: asPackageId("pkg_1030"),
     fulfillMode: "douyin_online",
     trackingNo: "758000111333",
     carrierCode: "yunda",
@@ -118,7 +118,7 @@ test("L5-05 (window): 21:00 CST dispatch window endpoint is inclusive and dispat
     createdAt: t2100 - HOUR_MS,
     updatedAt: t2100 - HOUR_MS,
   }));
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2100", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2100", {
     channel: "mp_wechat",
     poolTarget: "mp",
     status: "waiting_dispatch",
@@ -132,7 +132,7 @@ test("L5-05 (window): 21:00 CST dispatch window endpoint is inclusive and dispat
   assert.equal(tick2100.outsideDispatchWindow, undefined);
   assert.equal(tick2100.dispatchedCount, 1);
 
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2101", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2101", {
     channel: "mp_wechat",
     poolTarget: "mp",
     status: "waiting_dispatch",
@@ -154,7 +154,7 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
   const t0830 = Date.parse("2026-12-15T08:30:00+08:00");
 
   const rev = await upsertReviewerAccount(db, { username: "rev_l507", displayName: "审图小王", password: "password123", nowUtcMs: t2230 });
-  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l507_night", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l507_night", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -178,12 +178,12 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
     nowUtcMs: t2230,
   });
   assert.equal(sub.nextStatus, "photo_review");
-  const reviewDoc = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, sub.reviewId!);
+  const reviewDoc = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(sub.reviewId!));
   assert.equal(reviewDoc?.slaDeadlineAt, t0830);
 
   const sweepOvernight = await sweepPhotoReviewSla(db, t0030);
   assert.equal(sweepOvernight.escalatedToAdmin, 0);
-  assert.equal(await db.get(COLLECTIONS.TICKETS, `tkt_qc_sla_${sub.reviewId}`), null);
+  assert.equal(await db.get(COLLECTIONS.TICKETS, asTicketId(`tkt_qc_sla_${sub.reviewId}`)), null);
 
   const listAt0800 = await listPendingReviewsForReviewer(db, { reviewerId: rev._id, nowUtcMs: t0800 });
   assert.equal(listAt0800.pendingReviews.length, 1);

@@ -1,10 +1,11 @@
-import { classifyWorkstationFault, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import { classifyWorkstationFault, doesAftersaleRowMatchTargetOrder, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, stripSyntheticChildSuffix, type DoudianDispatchGroupItem } from "@wxtz/shared";
 import type { BrowserLockToken } from "./browserSession.ts";
 import { buildParentOrderIdByTarget, parseGroupOrderIds } from "./domainHelpers.ts";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import { errMsg } from "./fsUtils.ts";
 import type { ParsedDoudianAddressBook } from "./jsonParsers.ts";
+import { formatDoudianRiskError } from "./rules/doudianRiskRules.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 
 export type SelfCheckMode = "light" | "full";
@@ -47,11 +48,19 @@ function findAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGr
   );
 }
 
-function isOrderHitByRefundSet(orderId: string, refundSet: ReadonlySet<string>, parentMap?: Record<string, string>): boolean {
+function isOrderHitByRefundSet(
+  orderId: string,
+  refundSet: ReadonlySet<string>,
+  parentMap?: Record<string, string>,
+  refundRows?: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string }>,
+): boolean {
   const clean = String(orderId || "").trim();
   if (!clean) return false;
+  if (refundRows) {
+    return refundRows.some((r) => doesAftersaleRowMatchTargetOrder({ externalOrderId: clean, parentExternalOrderId: parentMap?.[clean] }, r));
+  }
   if (refundSet.has(clean)) return true;
-  const stripped = clean.replace(/_\d+$/, "");
+  const stripped = stripSyntheticChildSuffix(clean);
   if (stripped !== clean && refundSet.has(stripped)) return true;
   const mappedParent = String(parentMap?.[clean] ?? "").trim();
   if (mappedParent && refundSet.has(mappedParent)) return true;
@@ -105,20 +114,17 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   await runCheck("cloud_health", "L1", "云端账本与死信探针", async () => {
     if (!cloudReachable || !input.cloud) return { status: "skipped", summary: "云端未连通，已跳过探针" };
     try {
-      await input.sendCloudHeartbeat?.().catch(() => false);
-      const health = await input.cloud.invoke<{
-        status?: "green" | "yellow" | "red";
-        checks?: Record<string, { status?: "green" | "yellow" | "red"; summary?: string; metrics?: Record<string, unknown> } | undefined>;
-      }>("admin.systemHealthCheck", {});
+      await input.sendCloudHeartbeat?.().catch((err) => { console.warn(`[selfCheck] sendCloudHeartbeat failed: ${errMsg(err)}`); return false; });
+      const health = await input.cloud.invoke("admin.systemHealthCheck", {});
       const st = health?.status ?? "green";
       const checks = health?.checks ?? {};
       const openDlq = Number(checks.deadLetters?.metrics?.openCount ?? 0);
       const redSummaries = Object.values(checks)
-        .filter((c): c is { status: "red"; summary: string } => c?.status === "red" && typeof c.summary === "string" && c.summary.trim().length > 0)
-        .map((c) => c.summary.trim());
+        .filter((c) => c?.status === "red" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c!.summary.trim());
       const yellowSummaries = Object.values(checks)
-        .filter((c): c is { status: "yellow"; summary: string } => c?.status === "yellow" && typeof c.summary === "string" && c.summary.trim().length > 0)
-        .map((c) => c.summary.trim());
+        .filter((c) => c?.status === "yellow" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c!.summary.trim());
       const detail = [...new Set([
         ...redSummaries,
         ...yellowSummaries,
@@ -164,7 +170,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
 
   const activeShopId = input.getDoudianShopId?.()?.trim() || input.doudianShopId?.trim() || undefined;
   const loadOverviewGroups = async () => {
-    const ov = await input.cloud!.invoke<{ doudianDispatchGroups?: DoudianDispatchGroupItem[] }>("admin.overview", {});
+    const ov = await input.cloud!.invoke("admin.overview", {});
     return (ov?.doudianDispatchGroups ?? []).filter(
       (g) => (!activeShopId || !g.doudianShopId || g.doudianShopId === activeShopId) && (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0,
     );
@@ -174,7 +180,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     let qRes: { groups?: DoudianDispatchGroupItem[] } | undefined;
     let qErr: unknown;
     try {
-      qRes = await input.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+      qRes = await input.cloud.invoke("admin.listDoudianDispatchQueue", {
         ...(activeShopId ? { doudianShopId: activeShopId } : {}), onlyEligibleNow: false,
       });
     } catch (err) {
@@ -195,6 +201,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   let doudianSessionOk = false;
   let addressBook: ParsedDoudianAddressBook | null = null;
   let liveRefundedOrderIds: string[] = [];
+  let liveRefundRows: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string }> | undefined;
   const runBrowserChecks = effectiveDriver === "ego_cdp" || input.usesBrowserForDispatch !== false;
 
   if (!runBrowserChecks) {
@@ -323,12 +330,13 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           return { status: "fail", summary: af.authRedirected ? "售后页登录已失效" : "售后页弹出安全验证", hint: "请在 ego lite 处理登录或滑块后再试。" };
         }
         liveRefundedOrderIds = af.activeRefundOrderIds;
+        liveRefundRows = af.activeRefundRows;
         const refSet = new Set(liveRefundedOrderIds);
         const hits: string[] = [];
         for (const g of overviewGroups) {
           const parentMap = buildParentOrderIdByTarget(g);
           for (const id of parseGroupOrderIds(g)) {
-            if (isOrderHitByRefundSet(id, refSet, parentMap)) hits.push(id);
+            if (isOrderHitByRefundSet(id, refSet, parentMap, liveRefundRows)) hits.push(id);
           }
         }
         const uniqueHits = [...new Set(hits)];
@@ -342,7 +350,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           fault.code === "DOUDIAN_AUTH_EXPIRED" ||
           fault.code === "DOUDIAN_RISK_CHALLENGE" ||
           fault.code === "DOUDIAN_RATE_LIMITED" ||
-          /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+          Boolean(formatDoudianRiskError(msg));
         const isUnrecognizedStatus = /未识别售后状态|未识别状态/i.test(msg);
         const isFailClosed = isUnrecognizedStatus || /Fail-Closed/i.test(msg);
         if (isRisk) doudianSessionOk = false;
@@ -406,7 +414,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         .filter((g) => !g.blockedReason)
         .flatMap((g) => {
           const parentMap = buildParentOrderIdByTarget(g);
-          return parseGroupOrderIds(g).filter((id) => !isOrderHitByRefundSet(id, refundSet, parentMap)).map((orderId) => ({ group: g, orderId }));
+          return parseGroupOrderIds(g).filter((id) => !isOrderHitByRefundSet(id, refundSet, parentMap, liveRefundRows)).map((orderId) => ({ group: g, orderId }));
         });
       const candidate = eligible.find((x) => /^\d{15,22}$/.test(x.orderId));
       if (!domOk) return { status: "skipped", summary: "在线寄件页控件未通过校验，已跳过真单演练" };

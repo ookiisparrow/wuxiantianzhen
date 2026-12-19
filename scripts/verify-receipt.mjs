@@ -32,6 +32,7 @@ export const REQUIRED_VERIFY_STEPS = Object.freeze([
   "check:indexes",
   "check:html-preview",
   "test",
+  "audit:bypass-range",
 ]);
 
 export function isMainModule(metaUrl) {
@@ -403,7 +404,7 @@ export function evaluateVerifyReceipt(rootDir = ROOT, opts = {}) {
       okForStatus: true,
       okForPush: true,
       status: "valid_clean",
-      reason: `提交 ${targetCommit.slice(0, 7)} 代码树已全绿（11/11 门禁通过）`,
+      reason: `提交 ${targetCommit.slice(0, 7)} 代码树已全绿（${REQUIRED_VERIFY_STEPS.length}/${REQUIRED_VERIFY_STEPS.length} 门禁通过）`,
       receipt,
       currentState,
     };

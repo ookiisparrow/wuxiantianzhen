@@ -198,7 +198,7 @@ test("R4-M5-05 & M6 & M7 & M8-06/07: taskQueue fatal/abort, channelRouter rethro
       try {
         assert.equal(ws.workstationToken, "persisted_r4_token_xyz");
       } finally {
-        ws.closeTransport();
+        await ws.closeTransport();
         ws.wsHub.closeAll();
       }
     } finally {

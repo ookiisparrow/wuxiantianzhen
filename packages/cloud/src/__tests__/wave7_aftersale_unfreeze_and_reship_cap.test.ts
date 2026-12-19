@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, HOUR_MS,
+  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, HOUR_MS, asAddressId, asOrderId, asUserId,
   type AddressDoc, type ExternalOrderIndexDoc, type OrderPackageDoc,
 } from "@wxtz/shared";
 import { commitDouyinImport, getDoudianCopilotStateSnapshot } from "../services/douyinCsv.ts";
@@ -19,7 +19,7 @@ test("Wave 7 [M5-06]: closed aftersale unfreezing making package resets lastProg
     acceptedAt: T0 - 48 * HOUR_MS, lastProgressAt: T0 - 48 * HOUR_MS, stallPromptedAt: T0 - 10 * HOUR_MS,
     aftersaleState: "pending_review", aftersaleOrderIds: ["DY_W7_506"], orderAftersaleMap: { DY_W7_506: "pending_review" },
   });
-  const idx: ExternalOrderIndexDoc = { _id: externalOrderIndexId("douyin_online", "DY_W7_506"), orderId: "ord_w7_506", packageId: pkg._id, createdAt: T0 - 48 * HOUR_MS };
+  const idx: ExternalOrderIndexDoc = { _id: externalOrderIndexId("douyin_online", "DY_W7_506"), orderId: asOrderId("ord_w7_506"), packageId: pkg._id, createdAt: T0 - 48 * HOUR_MS };
   await putMany(h.db, [[COLLECTIONS.USERS, w], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.EXTERNAL_ORDER_INDEX, idx]]);
 
   const imp = await commitDouyinImport(h.db, {
@@ -43,7 +43,7 @@ test("Wave 7 [M4-06 & M5-07 cloud]: autoReshipTasks includes expectedSenderAddre
   const h = createHarness();
   await seedCatalog(h.db, { now: T0 });
   const addr: AddressDoc = {
-    _id: "addr_w7_send", ownerUserId: "usr_w7_reship", type: "weaver_send",
+    _id: asAddressId("addr_w7_send"), ownerUserId: asUserId("usr_w7_reship"), type: "weaver_send",
     contactName: "林姨", contactPhone: "13800137701", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路7号",
     isDefault: true, createdAt: T0, updatedAt: T0,
   };
@@ -85,6 +85,6 @@ test("Wave 7 [M4-06 & M5-07 cloud]: autoReshipTasks includes expectedSenderAddre
   assert.deepEqual(t2?.expectedSenderAddress, { province: "浙江省", city: "杭州市", contactPhoneLast4: "7701" });
   assert.equal(snap.autoReshipTasks.find((t) => t.packageId === pkgCapped._id), undefined, "autoReshipCount=2 must NOT qualify");
 
-  const hb = await h.admin("admin.workstationHeartbeat", { doudianShopId: "D1", autopilotEnabled: true });
+  const hb = await h.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true });
   assert.ok(Array.isArray(hb.pendingCancelPickupPackageIds) && hb.pendingCancelPickupPackageIds.includes(pkgCancel._id));
 });

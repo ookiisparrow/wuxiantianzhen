@@ -23,7 +23,6 @@ interface ParsedCrochetFormula {
 function parseSingleToken(tok: string): { consumed: number; produced: number } | null {
   const clean = tok.trim().toUpperCase();
   if (!clean) return null;
-  // Support leading repeat count e.g. 6X, 2X, 6V, 6A, 6W, 6M, 3T, 2F, FV, FA, TV, TA
   const m = clean.match(/^(\d+)?(FV|FA|TV|TA|X|V|A|W|M|T|F|E|SL|CH)$/);
   if (!m) return null;
   const n = m[1] ? Number(m[1]) : 1;
@@ -72,29 +71,21 @@ function parseSequence(expr: string): { consumed: number; produced: number } | n
   return { consumed, produced };
 }
 
-/**
- * Parses clean standard crochet notation (e.g. "环起 6X", "6V", "6(X,V)", "(2X,A)*6", "24X").
- * Returns null for free-form Chinese prose so non-standard descriptions never produce false positives.
- */
 export function parseStandardCrochetFormula(rawText: string): ParsedCrochetFormula | null {
   let text = String(rawText ?? "").trim();
   if (!text || ASSEMBLY_STEP_EXEMPT_RE.test(text)) return null;
   const isStartRound = MAGIC_RING_RE.test(text);
   text = text.replace(MAGIC_RING_RE, "").trim();
-  // Strip optional trailing Chinese stitch hints like "加针" / "减针" / "不加不减短针" only if pure formula remains
   text = text.replace(/^(?:不加不减\s*)?/, "").replace(/\s*(?:短针|加针|减针|针)$/, "").trim();
   if (!text) return null;
 
-  // Normalize fullwidth brackets/multipliers
   const norm = text
     .replace(/（/g, "(")
     .replace(/）/g, ")")
     .replace(/[×xX]\s*(\d+)/g, "*$1");
 
-  // Reject anything containing non-ASCII characters (free-form Chinese prose)
   if (/[^\x20-\x7E]/.test(norm)) return null;
 
-  // Pattern A: N(inner) or (inner)*N
   const groupMatch = norm.match(/^(\d+)\s*\(([^()]+)\)$/) ?? norm.match(/^\(([^()]+)\)\s*\*\s*(\d+)$/);
   if (groupMatch) {
     const isPrefix = /^\d/.test(norm);
@@ -106,7 +97,6 @@ export function parseStandardCrochetFormula(rawText: string): ParsedCrochetFormu
     return { consumedPrev: seq.consumed * repeat, produced: seq.produced * repeat, isStartRound };
   }
 
-  // Reject unbalanced/nested parentheses
   if (/[()*]/.test(norm)) return null;
 
   const seq = parseSequence(norm);
@@ -114,11 +104,6 @@ export function parseStandardCrochetFormula(rawText: string): ParsedCrochetFormu
   return { consumedPrev: seq.consumed, produced: seq.produced, isStartRound };
 }
 
-/**
- * Clean-room non-blocking crochet pattern validator.
- * Checks row monotonicity and arithmetic consistency for standard notation rounds,
- * while explicitly exempting Chinese assembly/sewing/finishing steps.
- */
 export function validateCrochetPattern(parts: PatternDoc["parts"]): PatternValidationWarning[] {
   const warnings: PatternValidationWarning[] = [];
   if (!Array.isArray(parts)) return warnings;

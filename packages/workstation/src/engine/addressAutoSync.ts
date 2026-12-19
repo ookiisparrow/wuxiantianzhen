@@ -1,4 +1,5 @@
 import type { WeaverAddressSyncAction, WeaverAddressSyncResult } from "@wxtz/shared";
+import type { WorkstationCloudClient } from "../drivers/cdpDriverTypes.ts";
 import { formatDoudianRiskError, isCloudAuthExpiredError } from "../rules/doudianRiskRules.ts";
 
 export interface AddressSyncTodoItem {
@@ -40,7 +41,7 @@ function addressTodoSignature(todo: AddressSyncTodoItem): string {
 }
 
 export async function autoSyncPendingWeaverAddresses(opts: {
-  cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
+  cloud: WorkstationCloudClient;
   now: number;
   channelDriver: string;
   shopId?: string;
@@ -52,10 +53,7 @@ export async function autoSyncPendingWeaverAddresses(opts: {
   const waitingSignatures = opts.state
     ? (opts.state.waitingSignatures ?? (opts.state.waitingSignatures = new Map<string, string>()))
     : new Map<string, string>();
-  const snap = await opts.cloud.invoke<{
-    addressTodos?: AddressSyncTodoItem[];
-    addressDeletionTodos?: AddressSyncTodoItem[];
-  }>("admin.getCopilotStateSnapshot", opts.shopId ? { doudianShopId: opts.shopId } : {});
+  const snap = await opts.cloud.invoke("admin.getCopilotStateSnapshot", opts.shopId ? { doudianShopId: opts.shopId } : {});
   const todos = (snap?.addressTodos ?? []).filter((t) => t.doudianAddrSyncState !== "synced" && Boolean(t.address));
   const deletionTodos = snap?.addressDeletionTodos ?? [];
 
@@ -109,7 +107,7 @@ export async function autoSyncPendingWeaverAddresses(opts: {
     if (waitingForSms.has(todo.userId)) continue;
     const isDirty = (todo.doudianAddrSyncState ?? "pending_sync") === "dirty_addr_changed";
     if (isDirty) {
-      const preflight = await opts.cloud.invoke<{ canDelete?: boolean }>("admin.checkWeaverAddressDeletePreflight", {
+      const preflight = await opts.cloud.invoke("admin.checkWeaverAddressDeletePreflight", {
         userId: todo.userId,
         ...(todo.doudianShopId ? { doudianShopId: todo.doudianShopId } : {}),
         allowDirtyAddressReplace: true,
@@ -157,7 +155,7 @@ export async function autoSyncPendingWeaverAddresses(opts: {
 }
 
 export async function maybeAutoSyncPendingWeaverAddresses(opts: {
-  cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
+  cloud: WorkstationCloudClient;
   now: number;
   channelDriver: string;
   shopId?: string;

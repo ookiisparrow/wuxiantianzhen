@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { classifyWorkstationFault } from "@wxtz/shared";
+import { classifyWorkstationFault, toOutboundDoudianOrderId } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { scanAndIngestCsvHotFolder } from "../csvHotFolder.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
@@ -442,7 +442,7 @@ test("[Batch1-4] Track B DOM queryLiveBackend adapts to capped pageSize without 
             weaverId: "usr_w1",
             weaverNo: "ZJ26108",
             doudianAddressAlias: "D1-ZJ26108-林姨",
-            targetOrderIds: [o1, o2, o3],
+            targetOrderIds: [o1, o2, o3].map((id) => toOutboundDoudianOrderId(id)),
             primaryCarrier: "韵达快递",
             fallbackCarrier: "中通快递",
             maxFreightFen: 600,
@@ -484,7 +484,7 @@ test("[Batch1-4] Track B DOM queryLiveBackend adapts to capped pageSize without 
             weaverId: "usr_w1",
             weaverNo: "ZJ26108",
             doudianAddressAlias: "D1-ZJ26108-林姨",
-            targetOrderIds: [o1, o2],
+            targetOrderIds: [o1, o2].map((id) => toOutboundDoudianOrderId(id)),
             primaryCarrier: "韵达快递",
             fallbackCarrier: "中通快递",
             maxFreightFen: 600,

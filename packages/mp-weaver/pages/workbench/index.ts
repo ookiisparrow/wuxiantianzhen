@@ -1,20 +1,21 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, getGd, getWeaverLocalOpenid, isWeaverLocalDev, switchWeaverLocalOpenid } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, getGd, getWeaverLocalOpenid, isWeaverLocalDev, readErrorMessage, switchWeaverLocalOpenid } from "../../utils/cloud";
 import { formatPackageForV10, formatPauseUntilLabel, shouldShowLoadError, syncWeaverTabBadges, type FormattedPackage } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
+import { toCstDate } from "../../utils/sharedPrimitives";
 
 const BLOCKING_STATUSES = new Set(["making", "photo_review", "awaiting_seal"]);
 const MAX_KEEP_KEY = "wxtz_weaver_max_keep_orders";
 
 function computePauseUntilCst(days: number, nowMs = Date.now()): number | undefined {
   if (days <= 0) return undefined;
-  const cst = new Date(nowMs + 8 * 3600_000), [y, m, d] = [cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()];
+  const cst = toCstDate(nowMs), [y, m, d] = [cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()];
   if (days === 1) return Date.UTC(y, m, d + 1, 0, 0, 0);
   const dow = cst.getUTCDay();
   return Date.UTC(y, m, d + (dow === 0 ? 1 : 8 - dow), 0, 0, 0);
 }
 
 function readMaxKeep(): number {
-  try { const n = Number(wx?.getStorageSync?.(MAX_KEEP_KEY)); if (n === 2 || n === 3 || n === 4) return n; } catch {}
+  try { const n = Number(wx?.getStorageSync?.(MAX_KEEP_KEY)); if (n === 2 || n === 3 || n === 4) return n; } catch (err) { console.warn("[workbench] readMaxKeep failed:", err); }
   return 3;
 }
 
@@ -77,15 +78,15 @@ createWeaverPage({
         starterKitStatus: data.starterKit?.status || "", starterKitTrackingNo: data.starterKit?.trackingNo || "",
         primaryOffer: offers[0] || null, otherOffers: offers.slice(1, 3), workCount, loadError: "", loading: false,
       });
-    } catch (err: any) {
-      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法刷新订单，请稍后重试。" } : {}) });
+    } catch (err: unknown) {
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法刷新订单，请稍后重试。") } : {}) });
     }
   },
 
   onToggleKeepPicker() { this.setData({ showKeepPicker: !this.data.showKeepPicker, showPausePicker: false }); },
   onPickKeepMax(e: WxEvent) {
     const raw = Number(e?.currentTarget?.dataset?.count || 3), count = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
-    try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch {}
+    try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch (err) { console.warn("[workbench] saveMaxKeep failed:", err); }
     this.setData({ maxKeepOrders: count, atKeepLimit: this.data.workCount >= count, showKeepPicker: false });
     wx?.showToast?.({ title: `手里最多留 ${count} 单`, icon: "none" });
   },
@@ -122,11 +123,12 @@ createWeaverPage({
   },
 
   onRespondOffer(e: WxEvent) {
-    const ds = e?.currentTarget?.dataset, id = String(ds?.id || ""), decision = String(ds?.decision || "");
-    if (!id || !decision) return;
+    const ds = e?.currentTarget?.dataset, id = String(ds?.id || ""), rawDecision = String(ds?.decision || "");
+    if (!id || !rawDecision) return;
+    const decision: "accept" | "reject" = rawDecision === "accept" ? "accept" : "reject";
     return runBusy(this, async () => {
       if (decision === "accept") await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ status?: string }>("weaver.respondOffer", { packageId: id, decision });
+      const res = await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
       if (this._unloaded) return;
       if (decision === "accept" && res?.status === "waiting_dispatch") {
         wx?.showToast?.({ title: "这单已被其他姐妹领走啦", icon: "none" });

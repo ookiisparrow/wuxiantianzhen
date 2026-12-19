@@ -1,4 +1,5 @@
-import type { FrontierPushEvent } from "@wxtz/shared";
+import { DOUDIAN_ORIGIN, DOUDIAN_PAGE_URLS, type FrontierPushEvent } from "@wxtz/shared";
+import { evalLocationHref, evalSnippetResult } from "./in-page/pageCommon.ts";
 import { isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "./riskGuard.ts";
 
 const FRONTIER_EVENT_PRIORITY: Readonly<Record<FrontierPushEvent["kind"], number>> = {
@@ -34,7 +35,7 @@ const FRONTIER_CLASSIFIER_JS = `
     if (isPlainObj(raw)) return raw;
     const t = decodeText(raw);
     if (!t || !t.startsWith("{")) return null;
-    try { const p = JSON.parse(t); return isPlainObj(p) ? p : null; } catch { return null; }
+    try { const p = JSON.parse(t); return isPlainObj(p) ? p : null; } catch (err) { console.warn("[frontier] JSON parse failed:", err?.message || err); return null; }
   };
   const isKnownObj = (o) =>
     Boolean(o && (typeof o.event_type === "string" || Array.isArray(o["230001"]) || isPlainObj(o.todo_reminder) ||
@@ -204,7 +205,7 @@ ${FRONTIER_CLASSIFIER_JS}
         if (_holder[_qKey].length > MAX_QUEUE) {
           _holder[_qKey].splice(0, _holder[_qKey].length - MAX_QUEUE);
         }
-      } catch {}
+      } catch (err) { console.warn("[frontier] onMessage handler failed:", err?.message || err); }
     };
     hook = {
       hookedFws: null,
@@ -217,7 +218,7 @@ ${FRONTIER_CLASSIFIER_JS}
             fws.addEventListener("message", this.onMessage);
             this.hookedFws = fws;
           }
-        } catch {}
+        } catch (err) { console.warn("[frontier] ensureAttached failed:", err?.message || err); }
       },
     };
     hook.timerId = window.setInterval(() => hook.ensureAttached(), 10000);
@@ -234,20 +235,20 @@ ${FRONTIER_CLASSIFIER_JS}
 export function buildFrontierDrainPageBody(loginUrlRegexLiteral: string): string {
   return `
 let curHref = "";
-try { curHref = await page.evaluate(() => location.href); } catch (err) { console.warn("[frontier] read href failed:", err?.message || err); }
+try { curHref = await ${evalLocationHref()}; } catch (err) { console.warn("[frontier] read href failed:", err?.message || err); }
 if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
-if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/")) {
+if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)})) {
   try {
-    await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 15000 });
+    await page.goto(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}, { timeout: 15000 });
     await sleep(600);
-    curHref = await page.evaluate(() => location.href);
+    curHref = await ${evalLocationHref()};
   } catch (err) {
     console.warn("[frontier] recover doudian page failed:", err?.message || err);
   }
   if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
 }
 const out = { installed: false, wsReadyState: null, events: [] };
-if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/")) return out;
-try { return await page.evaluate(() => ${buildFrontierInstallAndDrainSnippet()}); }
+if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)})) return out;
+try { return await ${evalSnippetResult(buildFrontierInstallAndDrainSnippet())}; }
 catch (err) { console.warn("[frontier] drain failed:", err?.message || err); return out; }`;
 }

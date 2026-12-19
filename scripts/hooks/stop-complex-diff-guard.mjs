@@ -133,6 +133,9 @@ export function classifyWorktreeComplexity(rootDir, opts = {}) {
   };
 }
 
+const TRANSCRIPT_CHUNK_BYTES = 4096;
+const TRANSCRIPT_MAX_FIRST_LINE_BYTES = 512 * 1024;
+
 export function isSubagentTranscript(transcriptPath) {
   if (typeof transcriptPath !== "string" || transcriptPath.trim().length === 0) {
     return false;
@@ -140,12 +143,29 @@ export function isSubagentTranscript(transcriptPath) {
   let fd;
   try {
     fd = fs.openSync(transcriptPath, "r");
-    const buf = Buffer.alloc(4096);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (bytesRead <= 0) return false;
-    const chunk = buf.subarray(0, bytesRead).toString("utf8");
-    const firstNewline = chunk.indexOf("\n");
-    const firstLine = (firstNewline >= 0 ? chunk.slice(0, firstNewline) : chunk).trim();
+    const buf = Buffer.alloc(TRANSCRIPT_CHUNK_BYTES);
+    const chunks = [];
+    let offset = 0;
+    let foundNewline = false;
+
+    while (offset < TRANSCRIPT_MAX_FIRST_LINE_BYTES) {
+      const toRead = Math.min(TRANSCRIPT_CHUNK_BYTES, TRANSCRIPT_MAX_FIRST_LINE_BYTES - offset);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      const newlineIdx = slice.indexOf(0x0a);
+      if (newlineIdx >= 0) {
+        chunks.push(Buffer.from(slice.subarray(0, newlineIdx)));
+        foundNewline = true;
+        break;
+      }
+      chunks.push(Buffer.from(slice));
+      offset += bytesRead;
+    }
+
+    if (chunks.length === 0) return false;
+    if (!foundNewline && offset >= TRANSCRIPT_MAX_FIRST_LINE_BYTES) return false;
+    const firstLine = Buffer.concat(chunks).toString("utf8").trim();
     if (!firstLine) return false;
     const parsed = JSON.parse(firstLine);
     return parsed?.source === "SYSTEM" && parsed?.type === "SYSTEM_MESSAGE";
