@@ -7,7 +7,7 @@ import {
   type ShipmentDoc, type TicketDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, commitDouyinImport, computeLiveSafeStockSnapshot, dispatchOfferId, dispatchPoolTick,
+  InMemoryDb, atomicPatchStateDoc, commitDouyinImport, computeLiveSafeStockSnapshot, dispatchOfferId, dispatchPoolTick,
   getDoudianCopilotStateSnapshot, getHeadPatternForWeaver, listPendingReviewsForReviewer,
   reassignManualHoldPackage, releaseMakingOrderVoluntarily, respondDispatchOffer,
   sealAndSubmitShipment, shipmentId, submitFinishedWork, submitReviewerDecision,
@@ -197,7 +197,7 @@ test("S2-4 [BLOCKS]: concurrent dispatchPoolTick calls serialize via config/disp
   const pA = dispatchPoolTick(dbForTickA, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
   await tickAReadReady;
 
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_4_b"), () => true, (cur) => ({ ...cur, dispatchableAt: 0 }));
+  await atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_4_b"), () => true, () => ({ dispatchableAt: 0 }));
   const resB = await dispatchPoolTick(db, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
   releaseTickA();
   const resA = await pA;
@@ -411,8 +411,8 @@ test("S2-8 [BLOCKS]: reassignManualHoldPackage blocks aftersale-frozen packages 
     transaction: async (fn) => {
       if (!raced) {
         raced = true;
-        await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_8_mh_race"), () => true, (cur) => ({
-          ...cur, aftersaleState: "pending_review", version: cur.version + 1,
+        await atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_8_mh_race"), () => true, (cur) => ({
+          aftersaleState: "pending_review" as const, version: cur.version + 1,
         }));
       }
       return db.transaction(fn);

@@ -82,6 +82,7 @@ const _collectionIdBrandMapComplete: _AssertCollectionIdBrandMapComplete = true;
 void _collectionIdBrandMapComplete;
 
 const UNSAFE_ENTITY_ID_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
+const FORBIDDEN_ENTITY_IDS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
 const MAX_ENTITY_ID_LEN = 256;
 
 export function parseEntityId<Tag extends string>(raw: string, label = "id"): EntityId<Tag> {
@@ -89,7 +90,7 @@ export function parseEntityId<Tag extends string>(raw: string, label = "id"): En
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid ${label}: expected string`);
   }
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_ENTITY_ID_LEN || UNSAFE_ENTITY_ID_RE.test(trimmed)) {
+  if (trimmed.length === 0 || trimmed.length > MAX_ENTITY_ID_LEN || FORBIDDEN_ENTITY_IDS.has(trimmed) || UNSAFE_ENTITY_ID_RE.test(trimmed)) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
       `Invalid ${label}: empty, overlength, or contains forbidden path/query/control characters`,
@@ -98,33 +99,33 @@ export function parseEntityId<Tag extends string>(raw: string, label = "id"): En
   return trimmed as EntityId<Tag>;
 }
 
-export const asUserId = (raw: string, label = "userId"): UserId => parseEntityId<"UserId">(raw, label);
-export const asAddressId = (raw: string, label = "addressId"): AddressId => parseEntityId<"AddressId">(raw, label);
-export const asRecruitFunnelId = (raw: string, label = "recruitFunnelId"): RecruitFunnelId => parseEntityId<"RecruitFunnelId">(raw, label);
-export const asReviewerAccountId = (raw: string, label = "reviewerAccountId"): ReviewerAccountId => parseEntityId<"ReviewerAccountId">(raw, label);
-export const asSkuCode = (raw: string, label = "skuCode"): SkuCode => parseEntityId<"SkuCode">(raw, label);
-export const asProductId = (raw: string, label = "productId"): ProductId => parseEntityId<"ProductId">(raw, label);
-export const asPatternId = (raw: string, label = "patternId"): PatternId => parseEntityId<"PatternId">(raw, label);
-export const asPatternModuleId = (raw: string, label = "patternModuleId"): PatternModuleId => parseEntityId<"PatternModuleId">(raw, label);
-export const asWeaverStockId = (raw: string, label = "weaverStockId"): WeaverStockId => parseEntityId<"WeaverStockId">(raw, label);
-export const asOrderId = (raw: string, label = "orderId"): OrderId => parseEntityId<"OrderId">(raw, label);
-export const asPackageId = (raw: string, label = "packageId"): PackageId => parseEntityId<"PackageId">(raw, label);
-export const asExternalOrderIndexId = (raw: string, label = "externalOrderIndexId"): ExternalOrderIndexId => parseEntityId<"ExternalOrderIndexId">(raw, label);
-export const asDispatchOfferId = (raw: string, label = "dispatchOfferId"): DispatchOfferId => parseEntityId<"DispatchOfferId">(raw, label);
-export const asPhotoReviewId = (raw: string, label = "photoReviewId"): PhotoReviewId => parseEntityId<"PhotoReviewId">(raw, label);
-export const asReviewDecisionId = (raw: string, label = "reviewDecisionId"): ReviewDecisionId => parseEntityId<"ReviewDecisionId">(raw, label);
-export const asShipmentId = (raw: string, label = "shipmentId"): ShipmentId => parseEntityId<"ShipmentId">(raw, label);
-export const asPaymentId = (raw: string, label = "paymentId"): PaymentId => parseEntityId<"PaymentId">(raw, label);
-export const asRefundId = (raw: string, label = "refundId"): RefundId => parseEntityId<"RefundId">(raw, label);
-export const asTicketId = (raw: string, label = "ticketId"): TicketId => parseEntityId<"TicketId">(raw, label);
-export const asYarnCode = (raw: string, label = "yarnCode"): YarnCode => parseEntityId<"YarnCode">(raw, label);
-export const asYarnClaimId = (raw: string, label = "yarnClaimId"): YarnClaimId => parseEntityId<"YarnClaimId">(raw, label);
-export const asBagStickerId = (raw: string, label = "bagStickerId"): BagStickerId => parseEntityId<"BagStickerId">(raw, label);
-export const asLedgerAccountId = (raw: string, label = "ledgerAccountId"): LedgerAccountId => parseEntityId<"LedgerAccountId">(raw, label);
-export const asLedgerEntryId = (raw: string, label = "ledgerEntryId"): LedgerEntryId => parseEntityId<"LedgerEntryId">(raw, label);
-export const asWeaverAccountId = (raw: string, label = "weaverAccountId"): WeaverAccountId => parseEntityId<"WeaverAccountId">(raw, label);
-export const asStyleEnrollmentId = (raw: string, label = "styleEnrollmentId"): StyleEnrollmentId => parseEntityId<"StyleEnrollmentId">(raw, label);
-export const asSettlementBatchId = (raw: string, label = "settlementBatchId"): SettlementBatchId => parseEntityId<"SettlementBatchId">(raw, label);
-export const asNotificationId = (raw: string, label = "notificationId"): NotificationId => parseEntityId<"NotificationId">(raw, label);
-export const asAuditLogId = (raw: string, label = "auditLogId"): AuditLogId => parseEntityId<"AuditLogId">(raw, label);
-export const asTrackingNo = (raw: string, label = "trackingNo"): TrackingNo => parseEntityId<"TrackingNo">(raw, label);
+export const asUserId = (raw: EntityIdBuilderInput<"UserId">, label = "userId"): UserId => parseEntityId<"UserId">(raw, label);
+export const asAddressId = (raw: EntityIdBuilderInput<"AddressId">, label = "addressId"): AddressId => parseEntityId<"AddressId">(raw, label);
+export const asRecruitFunnelId = (raw: EntityIdBuilderInput<"RecruitFunnelId">, label = "recruitFunnelId"): RecruitFunnelId => parseEntityId<"RecruitFunnelId">(raw, label);
+export const asReviewerAccountId = (raw: EntityIdBuilderInput<"ReviewerAccountId">, label = "reviewerAccountId"): ReviewerAccountId => parseEntityId<"ReviewerAccountId">(raw, label);
+export const asSkuCode = (raw: EntityIdBuilderInput<"SkuCode">, label = "skuCode"): SkuCode => parseEntityId<"SkuCode">(raw, label);
+export const asProductId = (raw: EntityIdBuilderInput<"ProductId">, label = "productId"): ProductId => parseEntityId<"ProductId">(raw, label);
+export const asPatternId = (raw: EntityIdBuilderInput<"PatternId">, label = "patternId"): PatternId => parseEntityId<"PatternId">(raw, label);
+export const asPatternModuleId = (raw: EntityIdBuilderInput<"PatternModuleId">, label = "patternModuleId"): PatternModuleId => parseEntityId<"PatternModuleId">(raw, label);
+export const asWeaverStockId = (raw: EntityIdBuilderInput<"WeaverStockId">, label = "weaverStockId"): WeaverStockId => parseEntityId<"WeaverStockId">(raw, label);
+export const asOrderId = (raw: EntityIdBuilderInput<"OrderId">, label = "orderId"): OrderId => parseEntityId<"OrderId">(raw, label);
+export const asPackageId = (raw: EntityIdBuilderInput<"PackageId">, label = "packageId"): PackageId => parseEntityId<"PackageId">(raw, label);
+export const asExternalOrderIndexId = (raw: EntityIdBuilderInput<"ExternalOrderIndexId">, label = "externalOrderIndexId"): ExternalOrderIndexId => parseEntityId<"ExternalOrderIndexId">(raw, label);
+export const asDispatchOfferId = (raw: EntityIdBuilderInput<"DispatchOfferId">, label = "dispatchOfferId"): DispatchOfferId => parseEntityId<"DispatchOfferId">(raw, label);
+export const asPhotoReviewId = (raw: EntityIdBuilderInput<"PhotoReviewId">, label = "photoReviewId"): PhotoReviewId => parseEntityId<"PhotoReviewId">(raw, label);
+export const asReviewDecisionId = (raw: EntityIdBuilderInput<"ReviewDecisionId">, label = "reviewDecisionId"): ReviewDecisionId => parseEntityId<"ReviewDecisionId">(raw, label);
+export const asShipmentId = (raw: EntityIdBuilderInput<"ShipmentId">, label = "shipmentId"): ShipmentId => parseEntityId<"ShipmentId">(raw, label);
+export const asPaymentId = (raw: EntityIdBuilderInput<"PaymentId">, label = "paymentId"): PaymentId => parseEntityId<"PaymentId">(raw, label);
+export const asRefundId = (raw: EntityIdBuilderInput<"RefundId">, label = "refundId"): RefundId => parseEntityId<"RefundId">(raw, label);
+export const asTicketId = (raw: EntityIdBuilderInput<"TicketId">, label = "ticketId"): TicketId => parseEntityId<"TicketId">(raw, label);
+export const asYarnCode = (raw: EntityIdBuilderInput<"YarnCode">, label = "yarnCode"): YarnCode => parseEntityId<"YarnCode">(raw, label);
+export const asYarnClaimId = (raw: EntityIdBuilderInput<"YarnClaimId">, label = "yarnClaimId"): YarnClaimId => parseEntityId<"YarnClaimId">(raw, label);
+export const asBagStickerId = (raw: EntityIdBuilderInput<"BagStickerId">, label = "bagStickerId"): BagStickerId => parseEntityId<"BagStickerId">(raw, label);
+export const asLedgerAccountId = (raw: EntityIdBuilderInput<"LedgerAccountId">, label = "ledgerAccountId"): LedgerAccountId => parseEntityId<"LedgerAccountId">(raw, label);
+export const asLedgerEntryId = (raw: EntityIdBuilderInput<"LedgerEntryId">, label = "ledgerEntryId"): LedgerEntryId => parseEntityId<"LedgerEntryId">(raw, label);
+export const asWeaverAccountId = (raw: EntityIdBuilderInput<"WeaverAccountId">, label = "weaverAccountId"): WeaverAccountId => parseEntityId<"WeaverAccountId">(raw, label);
+export const asStyleEnrollmentId = (raw: EntityIdBuilderInput<"StyleEnrollmentId">, label = "styleEnrollmentId"): StyleEnrollmentId => parseEntityId<"StyleEnrollmentId">(raw, label);
+export const asSettlementBatchId = (raw: EntityIdBuilderInput<"SettlementBatchId">, label = "settlementBatchId"): SettlementBatchId => parseEntityId<"SettlementBatchId">(raw, label);
+export const asNotificationId = (raw: EntityIdBuilderInput<"NotificationId">, label = "notificationId"): NotificationId => parseEntityId<"NotificationId">(raw, label);
+export const asAuditLogId = (raw: EntityIdBuilderInput<"AuditLogId">, label = "auditLogId"): AuditLogId => parseEntityId<"AuditLogId">(raw, label);
+export const asTrackingNo = (raw: EntityIdBuilderInput<"TrackingNo">, label = "trackingNo"): TrackingNo => parseEntityId<"TrackingNo">(raw, label);

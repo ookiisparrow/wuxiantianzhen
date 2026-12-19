@@ -102,14 +102,24 @@ function checkLaw1LedgerAndSettlements(
     }
   }
 
+  const seenAccountUsers = new Set<string>();
   for (const acc of weaverAccounts) {
+    if (seenAccountUsers.has(acc.userId)) {
+      violations.push(`Law1: duplicate WeaverAccountDoc for userId ${acc.userId} (${acc._id})`);
+    } else {
+      seenAccountUsers.add(acc.userId);
+    }
+    const yarn = acc.yarnPoolBalanceFen as number;
     const payable = acc.payableBalanceFen as number;
     const deposit = acc.depositFen as number;
+    if (!Number.isSafeInteger(yarn)) {
+      violations.push(`Law1: weaver account ${acc._id} (${acc.userId}) has invalid yarnPoolBalanceFen=${String(acc.yarnPoolBalanceFen)}`);
+    }
     if (!Number.isSafeInteger(payable) || payable < 0) {
-      violations.push(`Law1: weaver account ${acc.userId} has invalid payableBalanceFen=${String(acc.payableBalanceFen)}`);
+      violations.push(`Law1: weaver account ${acc._id} (${acc.userId}) has invalid payableBalanceFen=${String(acc.payableBalanceFen)}`);
     }
     if (!Number.isSafeInteger(deposit) || deposit < 0) {
-      violations.push(`Law1: weaver account ${acc.userId} has invalid depositFen=${String(acc.depositFen)}`);
+      violations.push(`Law1: weaver account ${acc._id} (${acc.userId}) has invalid depositFen=${String(acc.depositFen)}`);
     }
   }
 
@@ -204,17 +214,31 @@ function checkLaw3OrderPartition(
       violations.push(`Law3: externalOrderIndex ${idx._id} references missing package ${idx.packageId}`);
     }
   }
+  const activePkgsByOrderId = new Map<string, string[]>();
   for (const pkg of packages) {
     if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) {
       violations.push(`Law3: orderPackage ${pkg._id} has empty orderIds`);
     }
+    const isActive = !INACTIVE_STICKER_PACKAGE_STATUSES.has(pkg.status);
+    const seenInPkg = new Set<string>();
     for (const oid of pkg.orderIds ?? []) {
       if (!orderById.has(oid)) {
         violations.push(`Law3: orderPackage ${pkg._id} references missing order ${oid}`);
       }
+      if (isActive && !seenInPkg.has(oid)) {
+        seenInPkg.add(oid);
+        const list = activePkgsByOrderId.get(oid) ?? [];
+        list.push(pkg._id);
+        activePkgsByOrderId.set(oid, list);
+      }
     }
     for (const v of checkOrderPackageDisjointAftersaleSets(pkg)) {
       violations.push(`Law3: ${v}`);
+    }
+  }
+  for (const [oid, pkgIds] of activePkgsByOrderId.entries()) {
+    if (pkgIds.length > 1) {
+      violations.push(`Law3: order ${oid} appears in multiple active packages (${pkgIds.join(", ")})`);
     }
   }
 }
@@ -357,11 +381,14 @@ function checkLaw5OffersAndBagStickers(
   }
 
   const boundStickersByCode = new Map<string, Set<string>>();
+  for (const [code, set] of activePkgsByStickerCode.entries()) {
+    boundStickersByCode.set(code, new Set<string>(set));
+  }
   for (const sticker of stickers) {
     if (sticker.status !== "bound") continue;
     let set = boundStickersByCode.get(sticker.code);
     if (!set) {
-      set = new Set<string>(activePkgsByStickerCode.get(sticker.code) ?? []);
+      set = new Set<string>();
       boundStickersByCode.set(sticker.code, set);
     }
     if (sticker.boundPackageId) {

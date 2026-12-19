@@ -1,5 +1,7 @@
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
-import { atomicTransitionStateDoc, type DbReadWrite } from "./db.ts";
+import { atomicTransitionStateDoc, claimTransitionCapability, type DbReadWrite } from "./db.ts";
+
+const FUNNEL_TRANSITION_CAP = claimTransitionCapability("funnelTransition");
 
 export interface FunnelReviewOutcome { approved: boolean; rejectReason?: string; now: number }
 export interface FunnelTransitionResult { updated: boolean; nextStage?: RecruitFunnelDoc["stage"]; funnel?: RecruitFunnelDoc }
@@ -10,6 +12,7 @@ export async function advanceFunnelStageTx(
 ): Promise<FunnelTransitionResult> {
   if (!canTransition(RECRUIT_FUNNEL_SPEC, funnel.stage, toStage)) return { updated: false };
   const upd = await atomicTransitionStateDoc(
+    FUNNEL_TRANSITION_CAP,
     tx,
     COLLECTIONS.RECRUIT_FUNNEL, funnel._id,
     (cur) => cur.version === funnel.version && cur.stage === funnel.stage,
@@ -36,4 +39,29 @@ export async function applyFunnelReviewOutcomeTx(
   if (outcome.approved) return advanceFunnelStageTx(tx, funnel, "sample_inspect", outcome.now, () => ({ trialPassedAt: outcome.now }));
   if (funnel.trialAttempts >= 2) return advanceFunnelStageTx(tx, funnel, "rejected", outcome.now, () => ({ cooldownUntil: outcome.now + 30 * DAY_MS }));
   return advanceFunnelStageTx(tx, funnel, "trial_make", outcome.now);
+}
+export async function replaceFunnelQuizStateTx(
+  tx: DbReadWrite,
+  existing: Pick<RecruitFunnelDoc, "_id" | "stage" | "version" | "exitedAt" | "depositStatus">,
+  nextDoc: RecruitFunnelDoc,
+  isStartingNewCycle: boolean,
+  isReapplyingAfterExit: boolean,
+): Promise<{ updated: boolean; doc: RecruitFunnelDoc | null }> {
+  if (!isStartingNewCycle && !canTransition(RECRUIT_FUNNEL_SPEC, existing.stage, nextDoc.stage)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal funnel transition: ${existing.stage} -> ${nextDoc.stage}`);
+  }
+  if (isStartingNewCycle && existing.stage !== "rejected" && !isReapplyingAfterExit) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Cannot start new funnel cycle from stage: ${existing.stage}`);
+  }
+  if (nextDoc._id !== existing._id || nextDoc.version !== existing.version + 1) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid funnel quiz state update for ${existing._id}`);
+  }
+  return atomicTransitionStateDoc(
+    FUNNEL_TRANSITION_CAP,
+    tx,
+    COLLECTIONS.RECRUIT_FUNNEL,
+    existing._id,
+    (cur) => cur.version === existing.version && cur.stage === existing.stage,
+    () => nextDoc,
+  );
 }

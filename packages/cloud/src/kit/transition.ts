@@ -5,7 +5,9 @@ import {
   type CollectionIdBrandMap, type DispatchOfferDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
-import { atomicTransitionStateDoc, type BaseDoc, type CollectionDocMap, type DbReadWrite } from "./db.ts";
+import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type CollectionDocMap, type DbReadWrite } from "./db.ts";
+
+const TRANSITION_CAP = claimTransitionCapability("transition");
 
 export interface VersionedStatusDoc<S extends string> extends BaseDoc { status: S; version: number; updatedAt?: number }
 export interface StatusCollectionDocMap {
@@ -31,7 +33,7 @@ export async function transitionStatus<C extends StatusCollectionName>(
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
   if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${from} -> ${to}`, { col, id, from, to });
   const res = await atomicTransitionStateDoc(
-    db, col, id, (cur) => (cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion,
+    TRANSITION_CAP, db, col, id, (cur) => (cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion,
     (cur) => {
       const typed = cur as StatusCollectionDocMap[C];
       return { ...typed, ...(patch ? patch(typed) : {}), status: to, version: typed.version + 1, updatedAt: nowUtcMs } as CollectionDocMap[C];
@@ -48,6 +50,7 @@ export async function transitionOrderStatus(
   nowUtcMs: number = Date.now(),
 ): Promise<{ updated: boolean; doc: OrderDoc | null }> {
   return atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.ORDERS,
     id,
@@ -69,6 +72,7 @@ export async function revokeActiveDispatchOfferTx(
   opts?: { allowPending?: boolean; expectedWeaverId?: string },
 ): Promise<{ updated: boolean; doc: DispatchOfferDoc | null }> {
   return atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.DISPATCH_OFFERS,
     id,
@@ -84,6 +88,7 @@ export async function replaceShipmentOnResealTx(
   targetShipDoc: ShipmentDoc,
 ): Promise<{ updated: boolean; doc: ShipmentDoc | null }> {
   return atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.SHIPMENTS,
     targetShipDoc._id,
@@ -98,6 +103,7 @@ export async function reopenAlertTicketDoc<T extends TicketDoc = TicketDoc>(
   mutate: (cur: T) => T,
 ): Promise<{ updated: boolean; doc: T | null }> {
   const res = await atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.TICKETS,
     id,
@@ -114,7 +120,7 @@ export async function atomicSpecValidatedTransition<C extends StatusCollectionNa
   mutate: (cur: StatusCollectionDocMap[C]) => StatusCollectionDocMap[C],
 ): Promise<{ updated: boolean; doc: StatusCollectionDocMap[C] | null }> {
   const spec = SPEC_BY_COLLECTION[col] as StateSpec<StatusCollectionDocMap[C]["status"]>;
-  return atomicTransitionStateDoc(db, col, id, (cur) => guard(cur as StatusCollectionDocMap[C]), (cur) => {
+  return atomicTransitionStateDoc(TRANSITION_CAP, db, col, id, (cur) => guard(cur as StatusCollectionDocMap[C]), (cur) => {
     const typed = cur as StatusCollectionDocMap[C];
     const next = mutate(typed);
     if (next.status !== typed.status && !canTransition(spec, typed.status, next.status)) {
@@ -132,6 +138,7 @@ export async function reconcileCancelledShipmentPickupTx(
   nowUtcMs: number,
 ): Promise<{ updated: boolean; doc: ShipmentDoc | null }> {
   return atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.SHIPMENTS,
     id,
@@ -146,6 +153,7 @@ export async function reopenCancelledYarnClaimTx(
   nextDoc: YarnClaimDoc,
 ): Promise<{ updated: boolean; doc: YarnClaimDoc | null }> {
   return atomicTransitionStateDoc(
+    TRANSITION_CAP,
     db,
     COLLECTIONS.YARN_CLAIMS,
     id,

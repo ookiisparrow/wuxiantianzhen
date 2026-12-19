@@ -287,17 +287,18 @@ export async function getManyByIds<T extends BaseDoc = never, C extends Collecti
 export async function findWhereChunked<
   T extends BaseDoc = never,
   C extends CollectionName = CollectionName,
+  K extends IndexedFieldFor<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = IndexedFieldFor<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   F extends TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
 >(
   db: DbAdapter,
   collection: [T] extends [never] ? C : CollectionForDoc<T>,
-  field: IndexedFieldFor<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
-  values: readonly unknown[],
+  field: K,
+  values: readonly (K extends "_id" ? AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>]> : DbPrimitive)[],
   extraFilter?: ExactTypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, F>,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
-  const uniqueValues = [...new Set(values.filter((v): v is DbPrimitive => typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))))];
+  const uniqueValues = [...new Set((values as readonly unknown[]).filter((v): v is DbPrimitive => typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))))];
   if (uniqueValues.length === 0) return [];
   const batches = await runBounded(chunkArray(uniqueValues, chunkSize), CHUNK_CONCURRENCY, (chunk) => (db as unknown as { findWhere(c: CollectionName, f: DbFilter): Promise<Doc[]> }).findWhere(collection, { ...(extraFilter ?? {}), [field]: { $in: chunk } }));
   const seen = new Set<string>(), deduped: Doc[] = [];
@@ -321,10 +322,16 @@ export const isRetryableTxConflictError = (err: unknown): boolean => {
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
   return /TRANSACTION_CONFLICT|DATABASE_TRANSACTION_CONFLICT|\b40001\b|\b40P01\b|serialization_failure|deadlock detected/i.test(`${code} ${msg}`);
 };
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+}
 function cloneAndStripUndefined<T extends BaseDoc>(doc: T): T {
   const copy = structuredClone(doc) as Record<string, unknown>;
   for (const k of Object.keys(copy)) if (copy[k] === undefined) delete copy[k];
-  return copy as T;
+  return deepFreeze(copy) as T;
 }
 function getOrCreateMap<K, V>(outer: Map<CollectionName, Map<K, V>>, col: CollectionName): Map<K, V> {
   let inner = outer.get(col);
@@ -374,13 +381,37 @@ export function atomicPatchStateDoc<C extends StateMachineCollectionName>(
     },
   );
 }
+export type TransitionCapabilityHolder = "transition" | "funnelTransition";
+const TRANSITION_CAP_BRAND: unique symbol = Symbol("wxtz.transitionCap");
+export interface TransitionCapability {
+  readonly [TRANSITION_CAP_BRAND]: TransitionCapabilityHolder;
+}
+const issuedTransitionCapabilities = new Map<TransitionCapability, TransitionCapabilityHolder>();
+const claimedTransitionHolders = new Set<TransitionCapabilityHolder>();
+export function claimTransitionCapability(holder: TransitionCapabilityHolder): TransitionCapability {
+  if (holder !== "transition" && holder !== "funnelTransition") {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "Invalid transition capability holder");
+  }
+  if (claimedTransitionHolders.has(holder)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, `Transition capability "${holder}" already claimed`);
+  }
+  claimedTransitionHolders.add(holder);
+  const cap = Object.freeze({ [TRANSITION_CAP_BRAND]: holder }) as TransitionCapability;
+  issuedTransitionCapabilities.set(cap, holder);
+  return cap;
+}
 export function atomicTransitionStateDoc<C extends StateMachineCollectionName>(
+  cap: TransitionCapability,
   db: DbReadWrite,
   col: C,
   id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
   guard: (current: CollectionDocMap[C]) => boolean,
   mutate: (current: CollectionDocMap[C]) => CollectionDocMap[C],
 ): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
+  const holder = issuedTransitionCapabilities.get(cap);
+  if (!holder || (holder === "funnelTransition" && col !== COLLECTIONS.RECRUIT_FUNNEL)) {
+    return Promise.reject(new AppError(ERROR_CODES.FORBIDDEN, `Unauthorized atomicTransitionStateDoc call on "${col}"`, { col, id }));
+  }
   return authorizedStateTransitionCol.run(col, () =>
     (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<CollectionDocMap[C]>(col, id, guard, mutate),
   );
@@ -406,6 +437,23 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
     if (!Number.isSafeInteger(stock.reservedQty) || stock.reservedQty < 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} has invalid reservedQty: ${String(stock.reservedQty)}`);
     }
+    if (!Array.isArray(stock.reservations)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} has invalid reservations`);
+    }
+    let reservedSum = 0;
+    for (const r of stock.reservations) {
+      if (!Number.isSafeInteger(r.qty) || r.qty <= 0) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} reservation for order ${r.orderId} has invalid qty: ${String(r.qty)}`);
+      }
+      reservedSum += r.qty;
+    }
+    if (stock.reservedQty !== reservedSum) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} reservedQty=${stock.reservedQty} != sum(reservations.qty)=${reservedSum}`);
+    }
+    const activeItems = Array.isArray(stock.items) ? stock.items.filter((it) => !it.clearedAt).length : 0;
+    if (stock.availableQty + stock.reservedQty !== activeItems) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} availableQty(${stock.availableQty}) + reservedQty(${stock.reservedQty}) != active items(${activeItems})`);
+    }
     return;
   }
   if (col === COLLECTIONS.LEDGER_ENTRIES) {
@@ -421,6 +469,9 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
       if (!Number.isSafeInteger(d) || d < 0 || !Number.isSafeInteger(c) || c < 0) {
         throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} contains non-integer or negative Fen on ${String(line.accountCode)}`);
       }
+      if ((d > 0 && c > 0) || (d === 0 && c === 0)) {
+        throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} line ${String(line.accountCode)} must have exactly one positive side (debit=${d}, credit=${c})`);
+      }
       totalDebit += d;
       totalCredit += c;
     }
@@ -433,27 +484,27 @@ interface SingleDocOps { read(col: CollectionName, id: string): BaseDoc | null; 
 class MemoryDocBase {
   protected readonly ops: SingleDocOps;
   constructor(ops: SingleDocOps) { this.ops = ops; }
-  async get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
+  protected async getDoc<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
     const doc = this.ops.read(col, id);
     return doc ? structuredClone(doc as T) : null;
   }
-  async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
+  protected async insertDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
     if (!doc._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
     if (this.ops.read(col, doc._id) !== null) return { inserted: false };
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
     return { inserted: true };
   }
-  async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
+  protected async putDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     if (!doc._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
   }
-  async atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
+  protected async atomicUpdateDoc<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     const existing = this.ops.read(col, id) as T | null;
     if (!existing) return { updated: false, doc: null };
-    if (!guard(existing)) return { updated: false, doc: structuredClone(existing) };
+    if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };
     const next = mutate(structuredClone(existing));
     if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot change _id during atomicUpdate (${id} -> ${next._id})`);
     assertStateMachineAtomicUpdateAllowed(col, existing, next);
@@ -461,7 +512,7 @@ class MemoryDocBase {
     this.ops.write(col, id, stored);
     return { updated: true, doc: structuredClone(stored) };
   }
-  async remove(col: CollectionName, id: string): Promise<boolean> {
+  protected async removeDoc(col: CollectionName, id: string): Promise<boolean> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
     return this.ops.del(col, id);
@@ -566,6 +617,38 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
     const rv = getOrCreateMap(this.readVersions, col);
     if (!rv.has(id)) rv.set(id, this.getVersion(col, id));
     return this.parentStore.get(col)?.get(id) ?? null;
+  }
+  get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>]>,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
+    return this.getDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id);
+  }
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+  ): Promise<{ inserted: boolean }> {
+    return this.insertDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
+  }
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+  ): Promise<void> {
+    return this.putDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
+  }
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+    mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
+  ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }> {
+    return this.atomicUpdateDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id, guard, mutate);
+  }
+  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+    col: C,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+  ): Promise<boolean> {
+    return this.removeDoc(col, id);
   }
   async find<T extends BaseDoc>(): Promise<T[]> { throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG); }
   async findWhere<T extends BaseDoc>(): Promise<T[]> { throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG); }
@@ -681,31 +764,79 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
     }
   }
   private bumpDocVersion(col: CollectionName, id: string): void { getOrCreateMap(this.versions, col).set(id, ++this.writeSeq); }
-  async find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
+  get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>]>,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
+    return this.getDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id);
+  }
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+  ): Promise<{ inserted: boolean }> {
+    return this.insertDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
+  }
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+  ): Promise<void> {
+    return this.putDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
+  }
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+    mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
+  ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }> {
+    return this.atomicUpdateDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id, guard, mutate);
+  }
+  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+    col: C,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+  ): Promise<boolean> {
+    return this.removeDoc(col, id);
+  }
+  async find<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    predicate: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
+    type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
     const b = this.store.get(col);
     if (!b || b.size === 0) return [];
-    const out: T[] = [];
-    for (const doc of b.values()) if (predicate(doc as T)) out.push(structuredClone(doc as T));
+    const out: Doc[] = [];
+    for (const doc of b.values()) if (predicate(deepFreeze(structuredClone(doc as Doc)))) out.push(structuredClone(doc as Doc));
     return out;
   }
-  async findWhere<T extends BaseDoc>(col: CollectionName, filter: DbFilter, refine?: (doc: T) => boolean, options?: DbFindWhereOptions): Promise<T[]> {
-    assertIndexedFindWhere(col, filter, options);
+  async findWhere<
+    T extends BaseDoc = never,
+    C extends CollectionName = CollectionName,
+    F extends TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+  >(
+    col: [T] extends [never] ? C : CollectionForDoc<T>,
+    filter: ExactTypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, F>,
+    refine?: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
+    options?: DbFindWhereOptions<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+  ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
+    type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
+    const rawFilter = filter as DbFilter;
+    assertIndexedFindWhere(col, rawFilter, options);
     const b = this.store.get(col);
     if (!b || b.size === 0) return [];
     const limit = options?.limit !== undefined && Number.isFinite(options.limit) ? Math.max(0, Math.floor(options.limit)) : undefined;
     if (limit === 0) return [];
-    const compiled = compileDbFilter(filter);
+    const compiled = compileDbFilter(rawFilter);
     if (compiled.impossible) return [];
-    const idCond = filter._id;
+    const idCond = rawFilter._id;
     let candidates: Iterable<BaseDoc>;
     if (typeof idCond === "string") { const d = b.get(idCond); candidates = d ? [d] : []; }
     else if (idCond && typeof idCond === "object" && "$in" in idCond && Array.isArray(idCond.$in)) {
       candidates = [...new Set(idCond.$in.filter((x): x is string => typeof x === "string"))].map((id) => b.get(id)).filter((d): d is BaseDoc => Boolean(d));
     } else candidates = b.values();
-    const orderBy = options?.orderBy, canShortCircuit = limit !== undefined && !orderBy, matched: T[] = [];
+    const orderBy = options?.orderBy, canShortCircuit = limit !== undefined && !orderBy, matched: Doc[] = [];
     for (const doc of candidates) {
-      if (!matchesCompiledFilter(doc as unknown as Record<string, unknown>, compiled) || (refine && !refine(doc as T))) continue;
-      matched.push(doc as T);
+      if (!matchesCompiledFilter(doc as unknown as Record<string, unknown>, compiled)) continue;
+      if (refine && !refine(deepFreeze(structuredClone(doc as Doc)))) continue;
+      matched.push(doc as Doc);
       if (canShortCircuit && matched.length >= limit!) break;
     }
     if (orderBy && matched.length > 1) matched.sort((x, y) => compareByOrderField(x as unknown as Record<string, unknown>, y as unknown as Record<string, unknown>, orderBy));

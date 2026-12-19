@@ -5,7 +5,7 @@ import {
   type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
+  InMemoryDb, atomicPatchStateDoc, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
   runDailyDueAndStockAlerts, shipmentId, sweepOffersAndStalledPackages, weaverReportCourierNoShow,
   weaverStockId, type DbAdapter, type TxDbAdapter,
 } from "../index.ts";
@@ -156,8 +156,8 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
     async transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> {
       if (!injectedFreeze) {
         injectedFreeze = true;
-        await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_frz_race"), () => true, (cur) => ({
-          ...cur, aftersaleState: "pending_review", version: cur.version + 1,
+        await atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_frz_race"), () => true, (cur) => ({
+          aftersaleState: "pending_review" as const, version: cur.version + 1,
         }));
       }
       return db.transaction(fn);

@@ -8,9 +8,9 @@ import {
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { readConfigValue } from "../kit/config.ts";
-import { atomicPatchStateDoc, atomicTransitionStateDoc, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbReadWrite, type PuttableCollectionName } from "../kit/db.ts";
+import { atomicPatchStateDoc, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbReadWrite, type PuttableCollectionName } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
-import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
+import { advanceFunnelStageTx, replaceFunnelQuizStateTx } from "../kit/funnelTransition.ts";
 import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
@@ -122,7 +122,7 @@ export async function submitFunnelEntryStep1(
       if (!isStartingNewCycle && !canTransition(RECRUIT_FUNNEL_SPEC, existing.stage, doc.stage)) {
         throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal funnel transition: ${existing.stage} -> ${doc.stage}`);
       }
-      const fUpd = await atomicTransitionStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, doc._id, (cur) => cur.version === existing.version, () => doc);
+      const fUpd = await replaceFunnelQuizStateTx(tx, existing, doc, isStartingNewCycle, isReapplyingAfterExit);
       if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
     } else if (!(await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc)).inserted) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
