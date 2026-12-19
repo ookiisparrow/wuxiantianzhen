@@ -22,7 +22,9 @@ export const MIN_SUPPRESSION_APPROVER_LEN = 2;
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", "miniprogram_npm", ".git"]);
 const EXCLUDE_BASENAMES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedPrimitives.ts"]);
 const JS_TS_EXT_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/;
-const TEST_OR_DECL_RE = /(?:\.d\.[cm]?ts|\.test\.(?:[cm]?[tj]s|[tj]sx))$/i;
+const MISPLACED_TEST_FILE_RE = /\.test\.(?:[cm]?[tj]s|[tj]sx)$/i;
+const FORBIDDEN_APPROVER_RE =
+  /^(?:ai|bot|agent|llm|gpt|chatgpt|openai|claude|anthropic|gemini|codex|copilot|cursor|antigravity|assistant|auto|automated|self|machine|model|system|robot|script|ci|none|n\/a|na|tbd|todo|unknown)(?:$|[-_./:\s0-9].*)/i;
 
 const LINT_DISABLE_DIRECTIVE_RE = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/g;
 const LINT_DISABLE_TEST_RE = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/;
@@ -284,6 +286,11 @@ function inspectLintDisableComment(commentText) {
   return { ok: true };
 }
 
+export function isForbiddenApprover(approver) {
+  const trimmed = typeof approver === "string" ? approver.trim() : "";
+  return FORBIDDEN_APPROVER_RE.test(trimmed);
+}
+
 function inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso) {
   const problems = [];
 
@@ -299,6 +306,8 @@ function inspectSuppressionMetadata(commentText, todayIso, maxExpiresIso) {
     problems.push('missing approvedBy="..."');
   } else if (approvedByMatch[1].trim().length < MIN_SUPPRESSION_APPROVER_LEN) {
     problems.push(`approvedBy must be at least ${MIN_SUPPRESSION_APPROVER_LEN} non-whitespace chars`);
+  } else if (isForbiddenApprover(approvedByMatch[1])) {
+    problems.push(`self-minted/non-human approvedBy="${approvedByMatch[1].trim()}" is forbidden`);
   }
 
   const expiresMatch = commentText.match(EXPIRES_ATTR_RE);
@@ -361,6 +370,14 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
           message: `Invalid suppression metadata (${metaProblems.join("; ")})`,
         });
       }
+      if (!isProd) {
+        violations.push({
+          relPath,
+          line: comment.line,
+          ruleId: "RT17_scripts_suppression",
+          message: "Lint/TypeScript suppressions are unconditionally forbidden in scripts/",
+        });
+      }
     }
 
     if (isProd) {
@@ -392,7 +409,6 @@ export function walkGuardSourceFiles(absDir) {
     } else if (
       entry.isFile()
       && JS_TS_EXT_RE.test(entry.name)
-      && !TEST_OR_DECL_RE.test(entry.name)
       && !EXCLUDE_BASENAMES.has(entry.name)
     ) {
       out.push(full);
@@ -421,6 +437,14 @@ export function checkSuppressionGuard(opts = {}) {
       const rawSrc = fs.readFileSync(absFile, "utf8");
       const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "prod" });
       scannedProdFiles += 1;
+      if (MISPLACED_TEST_FILE_RE.test(path.basename(relPath))) {
+        violations.push({
+          relPath,
+          line: 1,
+          ruleId: "RT04_misplaced_test",
+          message: "Test file outside __tests__/ is forbidden; move to __tests__/ or __repro__/",
+        });
+      }
       violations.push(...scan.violations);
       proseCommentLines += scan.proseCommentLines;
       if (scan.proseCommentLines > 0) {
@@ -435,6 +459,14 @@ export function checkSuppressionGuard(opts = {}) {
     const rawSrc = fs.readFileSync(absFile, "utf8");
     const scan = scanSourceSuppressions(rawSrc, relPath, { todayIso, scope: "scripts" });
     scannedScriptFiles += 1;
+    if (MISPLACED_TEST_FILE_RE.test(path.basename(relPath))) {
+      violations.push({
+        relPath,
+        line: 1,
+        ruleId: "RT04_misplaced_test",
+        message: "Test file outside __tests__/ is forbidden; move to __tests__/ or __repro__/",
+      });
+    }
     violations.push(...scan.violations);
   }
 

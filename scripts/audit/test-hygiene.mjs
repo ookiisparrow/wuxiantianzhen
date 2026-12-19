@@ -50,7 +50,7 @@ export function walkTestFiles(rootDir = ROOT) {
       const full = path.join(absDir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
-      } else if (entry.isFile() && /\.test\.(?:ts|js|mjs)$/.test(entry.name)) {
+      } else if (entry.isFile() && /\.test\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name)) {
         out.push(full);
       }
     }
@@ -138,9 +138,23 @@ function extractCallbackInfo(argCodeOnly, argRaw) {
     const bodyStart = offset + idx + bareArrowM[0].length;
     if (argCodeOnly[bodyStart] === "{") {
       const bBal = extractBalancedAligned(argCodeOnly, argRaw, bodyStart, "{", "}");
-      if (bBal) return { paramsCodeOnly: bareArrowM[1], bodyCodeOnly: bBal.bodyCodeOnly, isBlock: true };
+      if (bBal) {
+        return {
+          paramsCodeOnly: bareArrowM[1],
+          bodyCodeOnly: bBal.bodyCodeOnly,
+          bodyRaw: bBal.bodyRaw,
+          bodyStartOffset: bodyStart + 1,
+          isBlock: true,
+        };
+      }
     }
-    return { paramsCodeOnly: bareArrowM[1], bodyCodeOnly: argCodeOnly.slice(bodyStart), isBlock: false };
+    return {
+      paramsCodeOnly: bareArrowM[1],
+      bodyCodeOnly: argCodeOnly.slice(bodyStart),
+      bodyRaw: argRaw.slice(bodyStart),
+      bodyStartOffset: bodyStart,
+      isBlock: false,
+    };
   }
 
   if (trimmed[idx] !== "(") return null;
@@ -153,9 +167,253 @@ function extractCallbackInfo(argCodeOnly, argRaw) {
   const bodyStart = pBal.endIdx + 1 + (arrowOrFn ? arrowOrFn[0].length : 0);
   if (argCodeOnly[bodyStart] === "{") {
     const bBal = extractBalancedAligned(argCodeOnly, argRaw, bodyStart, "{", "}");
-    if (bBal) return { paramsCodeOnly: pBal.bodyCodeOnly.trim(), bodyCodeOnly: bBal.bodyCodeOnly, isBlock: true };
+    if (bBal) {
+      return {
+        paramsCodeOnly: pBal.bodyCodeOnly.trim(),
+        bodyCodeOnly: bBal.bodyCodeOnly,
+        bodyRaw: bBal.bodyRaw,
+        bodyStartOffset: bodyStart + 1,
+        isBlock: true,
+      };
+    }
   }
-  return { paramsCodeOnly: pBal.bodyCodeOnly.trim(), bodyCodeOnly: argCodeOnly.slice(bodyStart), isBlock: false };
+  return {
+    paramsCodeOnly: pBal.bodyCodeOnly.trim(),
+    bodyCodeOnly: argCodeOnly.slice(bodyStart),
+    bodyRaw: argRaw.slice(bodyStart),
+    bodyStartOffset: bodyStart,
+    isBlock: false,
+  };
+}
+
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "with", "return", "throw", "new", "typeof", "void", "delete", "await", "yield", "case", "else", "do"]);
+
+function isIdentChar(ch) {
+  return Boolean(ch && /[A-Za-z0-9_$]/.test(ch));
+}
+
+function skipReturnTypeToBrace(code, startIdx) {
+  let i = startIdx;
+  while (i < code.length && /\s/.test(code[i])) i += 1;
+  if (code[i] === "{") return i;
+  if (code[i] !== ":") return -1;
+  i += 1;
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  let da = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "(") dp += 1;
+    else if (ch === ")") dp = Math.max(0, dp - 1);
+    else if (ch === "[") dk += 1;
+    else if (ch === "]") dk = Math.max(0, dk - 1);
+    else if (ch === "<") da += 1;
+    else if (ch === ">" && code[i - 1] !== "=") da = Math.max(0, da - 1);
+    else if (ch === "{") {
+      if (dp === 0 && dk === 0 && da === 0) return i;
+      db += 1;
+    } else if (ch === "}") {
+      if (db === 0) return -1;
+      db -= 1;
+    } else if (ch === "=" && code[i + 1] === ">" && dp === 0 && db === 0 && dk === 0 && da === 0) {
+      i += 1;
+      continue;
+    } else if ((ch === ";" || ch === "," || ch === "=") && dp === 0 && db === 0 && dk === 0 && da === 0) {
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function skipGenericParamsIfMethod(code, openAngleIdx, prevWord) {
+  if (!prevWord || CONTROL_PAREN_KEYWORDS.has(prevWord) || code[openAngleIdx] !== "<") return -1;
+  let depth = 0;
+  for (let i = openAngleIdx; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === "<") depth += 1;
+    else if (ch === ">" && code[i - 1] !== "=") {
+      depth -= 1;
+      if (depth === 0) {
+        let j = i + 1;
+        while (j < code.length && /\s/.test(code[j])) j += 1;
+        return code[j] === "(" ? i : -1;
+      }
+    } else if (ch === ";" || ch === "{" || ch === "}") {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function findOwnScopeEarlyReturnOffset(bodyCodeOnly) {
+  const braceStack = [];
+  let funcBraceDepth = 0;
+  const parenStack = [];
+  let nextBraceIsFunc = false;
+  let prevWord = "";
+  let prevNonWs = "";
+  let pendingFnParenDepth = -1;
+
+  for (let i = 0; i < bodyCodeOnly.length; i += 1) {
+    const ch = bodyCodeOnly[i];
+    if (/\s/.test(ch)) continue;
+
+    if (ch === "=" && bodyCodeOnly[i + 1] === ">") {
+      let j = i + 2;
+      while (j < bodyCodeOnly.length && /\s/.test(bodyCodeOnly[j])) j += 1;
+      if (bodyCodeOnly[j] === "{") nextBraceIsFunc = true;
+      prevWord = "";
+      prevNonWs = ">";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "<") {
+      const closeAngle = skipGenericParamsIfMethod(bodyCodeOnly, i, prevWord);
+      if (closeAngle >= 0) {
+        i = closeAngle;
+        prevNonWs = ">";
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < bodyCodeOnly.length && isIdentChar(bodyCodeOnly[i])) i += 1;
+      const word = bodyCodeOnly.slice(start, i);
+      i -= 1;
+      if (word === "return" && prevNonWs !== "." && funcBraceDepth === 0) {
+        return start;
+      }
+      if (word === "function" && prevNonWs !== ".") {
+        pendingFnParenDepth = parenStack.length;
+      }
+      prevWord = word;
+      prevNonWs = word[word.length - 1];
+      continue;
+    }
+
+    if (ch === "(") {
+      const isFnHeader = pendingFnParenDepth === parenStack.length;
+      const isMethodCandidate = Boolean(prevWord) && !CONTROL_PAREN_KEYWORDS.has(prevWord);
+      parenStack.push({ isFnHeader, isMethodCandidate });
+      if (isFnHeader) pendingFnParenDepth = -1;
+      prevWord = "";
+      prevNonWs = "(";
+      continue;
+    }
+
+    if (ch === ")") {
+      const meta = parenStack.pop();
+      if (meta && (meta.isFnHeader || meta.isMethodCandidate)) {
+        const braceIdx = skipReturnTypeToBrace(bodyCodeOnly, i + 1);
+        if (braceIdx >= 0) nextBraceIsFunc = true;
+      }
+      prevWord = "";
+      prevNonWs = ")";
+      continue;
+    }
+
+    if (ch === "{") {
+      braceStack.push(nextBraceIsFunc);
+      if (nextBraceIsFunc) funcBraceDepth += 1;
+      nextBraceIsFunc = false;
+      prevWord = "";
+      prevNonWs = "{";
+      continue;
+    }
+
+    if (ch === "}") {
+      const popped = braceStack.pop();
+      if (popped) funcBraceDepth = Math.max(0, funcBraceDepth - 1);
+      prevWord = "";
+      prevNonWs = "}";
+      continue;
+    }
+
+    if (ch === ";" || ch === ",") {
+      if (pendingFnParenDepth === parenStack.length) pendingFnParenDepth = -1;
+      nextBraceIsFunc = false;
+    }
+    prevWord = "";
+    prevNonWs = ch;
+  }
+  return -1;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractStatementOrBlockEnd(codeOnly, startIdx) {
+  let i = startIdx;
+  while (i < codeOnly.length && /\s/.test(codeOnly[i])) i += 1;
+  if (i >= codeOnly.length) return -1;
+  if (codeOnly[i] === "{") {
+    const b = extractBalancedAligned(codeOnly, codeOnly, i, "{", "}");
+    return b ? b.endIdx + 1 : codeOnly.length;
+  }
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === "(") dp += 1;
+    else if (ch === ")") dp = Math.max(0, dp - 1);
+    else if (ch === "{") db += 1;
+    else if (ch === "}") {
+      if (db === 0) return i;
+      db -= 1;
+    } else if (ch === "[") dk += 1;
+    else if (ch === "]") dk = Math.max(0, dk - 1);
+    else if ((ch === ";" || ch === "\n") && dp === 0 && db === 0 && dk === 0) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return codeOnly.length;
+}
+
+function findConditionalTestGating(codeOnly, testCallRe, baseLine, relPath, violations) {
+  const ifRe = /\bif\s*\(/g;
+  let m;
+  while ((m = ifRe.exec(codeOnly)) !== null) {
+    const condBal = extractBalancedAligned(codeOnly, codeOnly, m.index + m[0].length - 1, "(", ")");
+    if (!condBal) continue;
+    const consStart = condBal.endIdx + 1;
+    const consEnd = extractStatementOrBlockEnd(codeOnly, consStart);
+    if (consEnd < 0) continue;
+    const consSlice = codeOnly.slice(consStart, consEnd);
+    testCallRe.lastIndex = 0;
+    const hit = testCallRe.exec(consSlice);
+    if (hit) {
+      const line = baseLine + lineNumberAt(codeOnly, consStart + hit.index) - 1;
+      violations.push(
+        `${relPath}:${line}: forbidden conditional test registration inside if (...) — tests in __tests__/ must run unconditionally`,
+      );
+    }
+    let afterCons = consEnd;
+    while (afterCons < codeOnly.length && /\s/.test(codeOnly[afterCons])) afterCons += 1;
+    const elseM = codeOnly.slice(afterCons).match(/^else\b(?!\s+if\b)/);
+    if (elseM) {
+      const elseStart = afterCons + elseM[0].length;
+      const elseEnd = extractStatementOrBlockEnd(codeOnly, elseStart);
+      if (elseEnd >= 0) {
+        const elseSlice = codeOnly.slice(elseStart, elseEnd);
+        testCallRe.lastIndex = 0;
+        const elseHit = testCallRe.exec(elseSlice);
+        if (elseHit) {
+          const line = baseLine + lineNumberAt(codeOnly, elseStart + elseHit.index) - 1;
+          violations.push(
+            `${relPath}:${line}: forbidden conditional test registration inside else branch — tests in __tests__/ must run unconditionally`,
+          );
+        }
+      }
+    }
+  }
 }
 
 export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
@@ -199,21 +457,31 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
     }
   }
 
-  // 3. Inspect every `test(...)`, `it(...)`, `describe(...)`, `suite(...)` call:
+  // 3. Inspect every `test(...)`, `it(...)`, `describe(...)`, `suite(...)`, `<ns>.test(...)`, and nested `<ctx>.test(...)` call:
   //    - options object / options var `{ skip/todo/only }` (allowing explicit `false`)
   //    - runtime context `param.skip()` / `param.todo()` OR destructured `({ skip }) => skip()`
-  //    - per-test zero-assertion check on `test(...)` / `it(...)` callbacks
-  const callRe = new RegExp(`(?<!\\.)\\b(${fnNamesPattern})\\s*\\(`, "g");
-  const isSelfTestFile = relPath === EXACT_SELF_TEST_FILE;
-  while ((m = callRe.exec(codeOnly)) !== null) {
-    const callee = m[1];
-    const openParen = m.index + m[0].length - 1;
-    const callBal = extractBalancedAligned(codeOnly, codeNoComments, openParen, "(", ")");
-    if (!callBal) continue;
-    const args = splitTopLevelCommasAligned(callBal.bodyCodeOnly, callBal.bodyRaw);
-    const callLine = lineNumberAt(codeOnly, m.index);
+  //    - per-test zero-assertion check on `test(...)` / `it(...)` / `<ctx>.test(...)` callbacks (NO RegExp `.test()` credit)
+  //    - early own-scope `return` inside test/suite callback bodies
+  //    - conditional `if (...) test(...)` / `else test(...)` / short-circuit test registration
+  const visitedCallOffsets = new Set();
+  const nsAlt = namespaceIds.size > 0 ? [...namespaceIds].map(escapeRegExp).join("|") : "";
+  const topCondParts = [`(?<!\\.)\\b(?:${fnNamesPattern})\\s*\\(`];
+  if (nsAlt) topCondParts.push(`\\b(?:${nsAlt})\\s*\\.\\s*(?:test|it|describe|suite)\\s*\\(`);
+  const topCondTestCallRe = new RegExp(topCondParts.join("|"), "g");
+  findConditionalTestGating(codeOnly, topCondTestCallRe, 1, relPath, violations);
 
-    // Check any argument that is an options object literal or a known truthy-skip options variable
+  const shortCircuitRe = new RegExp(`(?:&&|\\|\\||\\?\\?|\\?)\\s*(?:await\\s+)?(?:(?<!\\.)\\b(?:${fnNamesPattern})${nsAlt ? `|\\b(?:${nsAlt})\\s*\\.\\s*(?:test|it|describe|suite)` : ""})\\s*\\(`, "g");
+  while ((m = shortCircuitRe.exec(codeOnly)) !== null) {
+    const line = lineNumberAt(codeOnly, m.index);
+    violations.push(
+      `${relPath}:${line}: forbidden short-circuit/ternary conditional test registration — tests in __tests__/ must run unconditionally`,
+    );
+  }
+
+  const inspectTestCall = (callee, isSuite, args, callLine, absOpenParen, baseCodeOnly) => {
+    if (visitedCallOffsets.has(absOpenParen)) return;
+    visitedCallOffsets.add(absOpenParen);
+
     for (let ai = 0; ai < Math.min(args.length, 2); ai += 1) {
       const argC = args[ai].codeOnly.trim();
       if (argC.startsWith("{") && argC.endsWith("}")) {
@@ -231,52 +499,124 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
       }
     }
 
-    // Inspect callback argument (usually last argument)
     const lastArg = args[args.length - 1];
-    if (lastArg) {
-      const cb = extractCallbackInfo(lastArg.codeOnly, lastArg.raw);
-      if (cb) {
-        // Check destructured `({ skip, todo })` or renamed `({ skip: s })`
-        if (cb.paramsCodeOnly.startsWith("{")) {
-          const destructuredBindings = [];
-          for (const dm of cb.paramsCodeOnly.matchAll(/\b(?:skip|todo)(?:\s*:\s*([A-Za-z_$][\w$]*))?\b/g)) {
-            destructuredBindings.push(dm[1] ?? dm[0].trim());
-          }
-          if (destructuredBindings.length > 0) {
-            const dPat = destructuredBindings.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-            if (new RegExp(`(?<!\\.)\\b(?:${dPat})\\s*\\(`).test(cb.bodyCodeOnly)) {
-              violations.push(
-                `${relPath}:${callLine}: forbidden destructured context skip()/todo() inside ${callee}()`,
-              );
-            }
-          }
-        } else {
-          // Check ANY first parameter name `(tc) => { tc.skip(); }` or `tc => tc.skip()`
-          const firstParamM = cb.paramsCodeOnly.match(/^([A-Za-z_$][\w$]*)/);
-          if (firstParamM && firstParamM[1]) {
-            const pName = firstParamM[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            if (new RegExp(`\\b${pName}\\s*\\.\\s*(?:skip|todo)\\s*\\(`).test(cb.bodyCodeOnly)) {
-              violations.push(
-                `${relPath}:${callLine}: forbidden runtime ${firstParamM[1]}.skip()/todo() inside ${callee}() — do not skip/todo tests in __tests__/`,
-              );
-            }
-          }
-        }
+    if (!lastArg) return;
+    const cb = extractCallbackInfo(lastArg.codeOnly, lastArg.raw);
+    if (!cb) return;
 
-        // Per-test assertion check for leaf `test()`/`it()` (not `describe`/`suite` wrappers)
-        const isSuite = suiteFns.has(callee);
-        if (!isSuite) {
-          const hasAssertionOrHelper =
-            /\b(?:assert|expect)\s*[.(]/.test(cb.bodyCodeOnly)
-            || /\b(?:assert[A-Z]\w*|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*|run[A-Z]\w*Test\w*|test[A-Z]\w*)\s*\(/.test(cb.bodyCodeOnly)
-            || /\.\s*test\s*\(/.test(cb.bodyCodeOnly);
-          if (!hasAssertionOrHelper) {
-            violations.push(
-              `${relPath}:${callLine}: zero-assertion ${callee}() body — every test in __tests__/ must assert observable behavior`,
-            );
-          }
+    const cbCtxNames = [];
+    const cbDirectSubtestNames = [];
+    if (cb.paramsCodeOnly.startsWith("{")) {
+      const destructuredBindings = [];
+      for (const dm of cb.paramsCodeOnly.matchAll(/\b(?:skip|todo)(?:\s*:\s*([A-Za-z_$][\w$]*))?\b/g)) {
+        destructuredBindings.push(dm[1] ?? dm[0].trim());
+      }
+      if (destructuredBindings.length > 0) {
+        const dPat = destructuredBindings.map(escapeRegExp).join("|");
+        if (new RegExp(`(?<!\\.)\\b(?:${dPat})\\s*\\(`).test(cb.bodyCodeOnly)) {
+          violations.push(
+            `${relPath}:${callLine}: forbidden destructured context skip()/todo() inside ${callee}()`,
+          );
         }
       }
+      for (const dm of cb.paramsCodeOnly.matchAll(/\btest(?:\s*:\s*([A-Za-z_$][\w$]*))?\b/g)) {
+        cbDirectSubtestNames.push(dm[1] ?? dm[0].trim());
+      }
+    } else {
+      const firstParamM = cb.paramsCodeOnly.match(/^([A-Za-z_$][\w$]*)/);
+      if (firstParamM && firstParamM[1]) {
+        const pRaw = firstParamM[1];
+        const pName = escapeRegExp(pRaw);
+        cbCtxNames.push(pRaw);
+        if (new RegExp(`\\b${pName}\\s*\\.\\s*(?:skip|todo)\\s*\\(`).test(cb.bodyCodeOnly)) {
+          violations.push(
+            `${relPath}:${callLine}: forbidden runtime ${pRaw}.skip()/todo() inside ${callee}() — do not skip/todo tests in __tests__/`,
+          );
+        }
+      }
+    }
+
+    const argOffsetInBase = baseCodeOnly.indexOf(lastArg.codeOnly);
+    const bodyOffsetInBase = (argOffsetInBase >= 0 ? argOffsetInBase : 0) + cb.bodyStartOffset;
+    const bodyStartLine = lineNumberAt(baseCodeOnly, bodyOffsetInBase);
+    const absBodyOffset = baseCodeOnly === codeOnly ? bodyOffsetInBase : absOpenParen + bodyOffsetInBase;
+
+    if (!isSuite) {
+      const hasAssertionOrHelper =
+        /\b(?:assert|expect)\s*[.(]/.test(cb.bodyCodeOnly)
+        || /\b(?:assert[A-Z]\w*|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*|run[A-Z]\w*Test\w*|test[A-Z]\w*)\s*\(/.test(cb.bodyCodeOnly);
+      if (!hasAssertionOrHelper) {
+        violations.push(
+          `${relPath}:${callLine}: zero-assertion ${callee}() body — every test in __tests__/ must assert observable behavior`,
+        );
+      }
+      if (cb.isBlock) {
+        const earlyRetOffset = findOwnScopeEarlyReturnOffset(cb.bodyCodeOnly);
+        if (earlyRetOffset >= 0) {
+          const retLine = bodyStartLine + lineNumberAt(cb.bodyCodeOnly, earlyRetOffset) - 1;
+          violations.push(
+            `${relPath}:${retLine}: forbidden early return inside ${callee}() body — tests in __tests__/ must not bail out before asserting`,
+          );
+        }
+      }
+    }
+
+    const subPatterns = [];
+    if (cbCtxNames.length > 0) {
+      const cPat = cbCtxNames.map(escapeRegExp).join("|");
+      subPatterns.push(`\\b((?:${cPat})\\s*\\.\\s*(?:test|it|describe|suite))\\s*\\(`);
+    }
+    if (cbDirectSubtestNames.length > 0) {
+      const dSubPat = cbDirectSubtestNames.map(escapeRegExp).join("|");
+      subPatterns.push(`(?<!\\.)\\b(${dSubPat})\\s*\\(`);
+    }
+    if (subPatterns.length > 0) {
+      const subCallRe = new RegExp(subPatterns.join("|"), "g");
+      findConditionalTestGating(cb.bodyCodeOnly, new RegExp(subPatterns.join("|"), "g"), bodyStartLine, relPath, violations);
+      let sm;
+      while ((sm = subCallRe.exec(cb.bodyCodeOnly)) !== null) {
+        const subCalleeRaw = (sm[1] ?? sm[2] ?? "").replace(/\s+/g, "");
+        const subOpenRel = sm.index + sm[0].length - 1;
+        const subBal = extractBalancedAligned(cb.bodyCodeOnly, cb.bodyRaw, subOpenRel, "(", ")");
+        if (!subBal) continue;
+        const subArgs = splitTopLevelCommasAligned(subBal.bodyCodeOnly, subBal.bodyRaw);
+        const subLine = bodyStartLine + lineNumberAt(cb.bodyCodeOnly, sm.index) - 1;
+        const subIsSuite = /\.(?:describe|suite)$/.test(subCalleeRaw);
+        inspectTestCall(
+          subCalleeRaw,
+          subIsSuite,
+          subArgs,
+          subLine,
+          absBodyOffset + subOpenRel,
+          cb.bodyCodeOnly,
+        );
+      }
+    }
+  };
+
+  const callRe = new RegExp(`(?<!\\.)\\b(${fnNamesPattern})\\s*\\(`, "g");
+  const isSelfTestFile = relPath === EXACT_SELF_TEST_FILE;
+  while ((m = callRe.exec(codeOnly)) !== null) {
+    const callee = m[1];
+    const openParen = m.index + m[0].length - 1;
+    const callBal = extractBalancedAligned(codeOnly, codeNoComments, openParen, "(", ")");
+    if (!callBal) continue;
+    const args = splitTopLevelCommasAligned(callBal.bodyCodeOnly, callBal.bodyRaw);
+    const callLine = lineNumberAt(codeOnly, m.index);
+    inspectTestCall(callee, suiteFns.has(callee), args, callLine, openParen, codeOnly);
+  }
+
+  if (nsAlt) {
+    const nsCallRe = new RegExp(`\\b((?:${nsAlt})\\s*\\.\\s*(test|it|describe|suite))\\s*\\(`, "g");
+    while ((m = nsCallRe.exec(codeOnly)) !== null) {
+      const callee = m[1].replace(/\s+/g, "");
+      const member = m[2];
+      const openParen = m.index + m[0].length - 1;
+      const callBal = extractBalancedAligned(codeOnly, codeNoComments, openParen, "(", ")");
+      if (!callBal) continue;
+      const args = splitTopLevelCommasAligned(callBal.bodyCodeOnly, callBal.bodyRaw);
+      const callLine = lineNumberAt(codeOnly, m.index);
+      inspectTestCall(callee, member === "describe" || member === "suite", args, callLine, openParen, codeOnly);
     }
   }
 

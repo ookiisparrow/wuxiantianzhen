@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
-import { checkSuppressionGuard } from "./suppression-guard.mjs";
+import { checkSuppressionGuard, isForbiddenApprover } from "./suppression-guard.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
@@ -125,7 +125,122 @@ function stripOuterParensAndTsCasts(codeOnly, raw) {
   return cur;
 }
 
-function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
+const BINARY_OP_GROUPS = Object.freeze([
+  new Set(["??", "||", "&&"]),
+  new Set(["|"]),
+  new Set(["^"]),
+  new Set(["&"]),
+  new Set(["===", "!==", "==", "!="]),
+  new Set(["<=", ">=", "<", ">"]),
+  new Set([">>>", ">>", "<<"]),
+  new Set(["+", "-"]),
+  new Set(["*", "/", "%"]),
+  new Set(["**"]),
+]);
+
+const ALL_BINARY_OPS_SORTED = Object.freeze([
+  "===", "!==", ">>>", "&&=", "||=", "??=", "**=", "<<=", ">>=",
+  "==", "!=", "<=", ">=", ">>", "<<", "&&", "||", "??", "**", "=>",
+  "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?.",
+  "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=",
+]);
+
+function isValueEndChar(ch) {
+  return /[A-Za-z0-9_$)\]}'"`/]/.test(ch);
+}
+
+function findTopLevelBinarySplit(c, r, groupOps) {
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  const tokens = [];
+  for (let i = 0; i < c.length; i += 1) {
+    const ch = c[i];
+    if (ch === "(") { dp += 1; continue; }
+    if (ch === ")") { dp -= 1; continue; }
+    if (ch === "{") { db += 1; continue; }
+    if (ch === "}") { db -= 1; continue; }
+    if (ch === "[") { dk += 1; continue; }
+    if (ch === "]") { dk -= 1; continue; }
+    if (dp !== 0 || db !== 0 || dk !== 0) continue;
+    const matched = ALL_BINARY_OPS_SORTED.find((op) => c.startsWith(op, i));
+    if (!matched) continue;
+    if (groupOps.has(matched)) {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(c[prevIdx])) prevIdx -= 1;
+      const isBinaryAddSub = (matched !== "+" && matched !== "-") || (prevIdx >= 0 && isValueEndChar(c[prevIdx]));
+      if (isBinaryAddSub && i > 0 && i + matched.length < c.length) {
+        tokens.push({ start: i, end: i + matched.length });
+      }
+    }
+    i += matched.length - 1;
+  }
+  if (tokens.length === 0) return null;
+  const last = tokens[tokens.length - 1];
+  return {
+    leftCode: c.slice(0, last.start),
+    leftRaw: r.slice(0, last.start),
+    rightCode: c.slice(last.end),
+    rightRaw: r.slice(last.end),
+  };
+}
+
+function findTopLevelTernarySplit(c, r) {
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  let qIdx = -1;
+  let qDepth = 0;
+  for (let i = 0; i < c.length; i += 1) {
+    const ch = c[i];
+    if (ch === "(") { dp += 1; continue; }
+    if (ch === ")") { dp -= 1; continue; }
+    if (ch === "{") { db += 1; continue; }
+    if (ch === "}") { db -= 1; continue; }
+    if (ch === "[") { dk += 1; continue; }
+    if (ch === "]") { dk -= 1; continue; }
+    if (dp !== 0 || db !== 0 || dk !== 0) continue;
+    if (ch === "?") {
+      if (c[i + 1] === "?" || c[i + 1] === ".") { i += 1; continue; }
+      if (qIdx < 0) qIdx = i;
+      qDepth += 1;
+    } else if (ch === ":" && qIdx >= 0) {
+      qDepth -= 1;
+      if (qDepth === 0) {
+        return {
+          condCode: c.slice(0, qIdx),
+          condRaw: r.slice(0, qIdx),
+          consCode: c.slice(qIdx + 1, i),
+          consRaw: r.slice(qIdx + 1, i),
+          altCode: c.slice(i + 1),
+          altRaw: r.slice(i + 1),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function isTrivialTemplateLiteralAligned(c, r) {
+  if (!c.startsWith("`") || !c.endsWith("`") || c.length < 2) return false;
+  let i = 1;
+  const end = c.length - 1;
+  while (i < end) {
+    if (c[i] === "$" && c[i + 1] === "{") {
+      const b = extractBalancedAligned(c, r, i + 1, "{", "}");
+      if (!b || b.endIdx >= end) return false;
+      if (!isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw)) return false;
+      i = b.endIdx + 1;
+      continue;
+    }
+    if (c[i] !== " " && c[i] !== "\n" && c[i] !== "\r" && c[i] !== "\t") return false;
+    i += 1;
+  }
+  return true;
+}
+
+function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0) {
+  if (depth > 16) return false;
   const cur = stripOuterParensAndTsCasts(codeOnlyRaw, rawAligned);
   const c = cur.codeOnly;
   const r = cur.raw;
@@ -133,13 +248,14 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
   if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|void\s+0|void\s+[A-Za-z_$][\w$]*)$/.test(c)) return true;
   // Quoted string or no-substitution template literal (codeOnly has quotes with spaces inside)
   if (/^(?:' *'|" *"|` *`)$/.test(c)) return true;
+  if (isTrivialTemplateLiteralAligned(c, r)) return true;
   // Promise.resolve(<trivial>)
   const prMatch = c.match(/^Promise\s*\.\s*resolve\s*\(/);
   if (prMatch) {
     const openIdx = prMatch[0].length - 1;
     const b = extractBalancedAligned(c, r, openIdx, "(", ")");
     if (b && b.endIdx === c.length - 1) {
-      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw);
+      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, depth + 1);
     }
   }
   // Array literal of trivial literals: [], [null], [0, ""]
@@ -148,7 +264,7 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
     if (b && b.endIdx === c.length - 1) {
       if (!b.bodyCodeOnly.trim()) return true;
       const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw));
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1));
     }
   }
   // Object literal (nested allowed) of trivial literals: { ok: false, result: { stage: "skipped" } }
@@ -159,7 +275,6 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
       const props = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
       return props.every((p) => {
         const trimmed = trimAligned(p.codeOnly, p.raw);
-        // Find top-level `:` separating key and value
         let colonIdx = -1;
         let dp = 0;
         let db = 0;
@@ -180,8 +295,41 @@ function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
         if (colonIdx < 0) return false;
         const keyCode = trimmed.codeOnly.slice(0, colonIdx).trim();
         if (!/^(?:[A-Za-z_$][\w$]*|' *'|" *")$/.test(keyCode)) return false;
-        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1));
+        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1), depth + 1);
       });
+    }
+  }
+  // Comma sequence expression of trivial expressions: (0, 0)
+  const commaParts = splitTopLevelCommasAligned(c, r);
+  if (commaParts.length > 1) {
+    return commaParts.every((p) => p.codeOnly.trim().length > 0 && isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1));
+  }
+  // Ternary expression of trivial expressions: true ? 0 : 1
+  const tern = findTopLevelTernarySplit(c, r);
+  if (tern) {
+    return (
+      isTrivialLiteralExprAligned(tern.condCode, tern.condRaw, depth + 1)
+      && isTrivialLiteralExprAligned(tern.consCode, tern.consRaw, depth + 1)
+      && isTrivialLiteralExprAligned(tern.altCode, tern.altRaw, depth + 1)
+    );
+  }
+  // Binary constant expression of trivial expressions: 0 + 0, "" + "", null ?? []
+  for (const groupOps of BINARY_OP_GROUPS) {
+    const bin = findTopLevelBinarySplit(c, r, groupOps);
+    if (bin) {
+      return (
+        isTrivialLiteralExprAligned(bin.leftCode, bin.leftRaw, depth + 1)
+        && isTrivialLiteralExprAligned(bin.rightCode, bin.rightRaw, depth + 1)
+      );
+    }
+  }
+  // Unary prefix expression of trivial expression: !0, ~0, +0, -0, typeof null, void (0 + 0)
+  const unaryM = c.match(/^(?:!|~|\+(?!\+)|-(?!-)|typeof\s+|void\s+)/);
+  if (unaryM) {
+    const restC = c.slice(unaryM[0].length);
+    const restR = r.slice(unaryM[0].length);
+    if (restC.trim().length > 0) {
+      return isTrivialLiteralExprAligned(restC, restR, depth + 1);
     }
   }
   return false;
@@ -511,6 +659,15 @@ function isPureDecodeUriFallback(tryBodyCodeOnly, catchBodyCodeOnly) {
   return Boolean(tryM && tryM[1] === ident);
 }
 
+function isIdenticalNonTrivialIdentArrow(arg0, arg1) {
+  const c0 = arg0.codeOnly.trim();
+  const c1 = arg1.codeOnly.trim();
+  if (!c0 || c0 !== c1) return false;
+  const m = c0.match(/^\(\s*\)\s*=>\s*([A-Za-z_$][\w$]*)$/);
+  if (!m) return false;
+  return !/^(?:undefined|null|NaN|Infinity|true|false|noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(m[1]);
+}
+
 function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
   const { codeOnly, codeNoComments } = lex;
 
@@ -572,7 +729,7 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
     if (!bal) continue;
     const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
-    if (method === "then" && args.length >= 2 && args[0].codeOnly.trim() === args[1].codeOnly.trim()) {
+    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
       continue;
     }
     const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
@@ -620,6 +777,10 @@ export function scanSwallowedErrors(rawSrc, opts = {}) {
         invalidExemptions.push({ line: c.line, reason: "Empty/whitespace reason or approvedBy in @wxtz-allow-swallow" });
         continue;
       }
+      if (isForbiddenApprover(approvedBy)) {
+        invalidExemptions.push({ line: c.line, reason: `Self-minted/non-human approvedBy="${approvedBy}" is forbidden in @wxtz-allow-swallow` });
+        continue;
+      }
       if (!isValidCalendarIsoDate(expires)) {
         invalidExemptions.push({ line: c.line, reason: `Invalid calendar date in @wxtz-allow-swallow (expires="${expires}")` });
         continue;
@@ -660,7 +821,7 @@ function walkProdSourceFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...walkProdSourceFiles(full));
-    } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name) && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
+    } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name)) {
       out.push(full);
     }
   }
