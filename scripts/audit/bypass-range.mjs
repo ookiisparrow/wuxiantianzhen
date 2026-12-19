@@ -41,6 +41,10 @@ import {
   parseRuntimeBatchOutput,
 } from "./bypass-range-rt.mjs";
 import {
+  P0_RUNTIME_KEYS,
+  buildP0Cases,
+} from "./bypass-range-p0.mjs";
+import {
   B31_ARCH_GUARD_SPECS,
   W4_RUNTIME_KEYS,
   buildW4Cases,
@@ -49,7 +53,7 @@ import {
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-const ALL_WAVES = ["W1A", "W1B", "W2A", "W2B", "W2C", "W3A", "W3B", "W4"];
+const ALL_WAVES = ["W1A", "W1B", "W2A", "W2B", "W2C", "W3A", "W3B", "W4", "P0"];
 
 function parseArgs(argv) {
   let caseFilter = null;
@@ -184,7 +188,7 @@ function createSandbox(rootDir) {
 }
 
 function buildAllCases(waveFilter = null) {
-  return [...buildLegacyCases(waveFilter), ...buildRtCases(), ...buildW4Cases()];
+  return [...buildLegacyCases(waveFilter), ...buildRtCases(), ...buildW4Cases(), ...buildP0Cases()];
 }
 
 function normalizeRel(filePath) {
@@ -621,6 +625,7 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     "B26::rt10_split_owner_rogue_token",
     "B28::b41_router_authLevel_precheck",
     ...W4_RUNTIME_KEYS,
+    ...P0_RUNTIME_KEYS,
   ];
   for (const key of expectedRuntimeKeys) {
     const [caseId, subId] = key.split("::");
@@ -748,7 +753,7 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const casePhaseMap = {
     B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1", B32: "P1", B33: "P1",
     B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2", B30: "P2",
-    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3",
+    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3", B35: "P3",
     B18: "P4", B19: "P4", B21: "P4", B34: "P4",
   };
   const results = allCases.map((c) => {
