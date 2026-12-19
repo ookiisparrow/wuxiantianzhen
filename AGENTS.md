@@ -44,4 +44,6 @@
 | 复杂改动停止前复核 | [stop-complex-diff-guard.mjs](scripts/hooks/stop-complex-diff-guard.mjs) |
 | 发件 WAL × 撤件 × 自动换快递模型同步 | `npm run check:formal-drift`、`npm run formal:dispatch-reship`（[check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs)、[verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md)） |
 | 毒丸隔离 × 合包拆单 × 现货库存模型同步 | `npm run check:formal-drift`、`npm run formal:order-split-stock`（[check-order-split-stock.mjs](scripts/formal/check-order-split-stock.mjs)、[verify-order-split-stock-formal](.agents/skills/verify-order-split-stock-formal/SKILL.md)） |
+| 14 天网银结款 × 5 分钟核销租约 × 退票复式账本模型同步 | `npm run check:formal-drift`、`npm run formal:payout-settlement`（[check-payout-settlement.mjs](scripts/formal/check-payout-settlement.mjs)、[verify-payout-settlement-formal](.agents/skills/verify-payout-settlement-formal/SKILL.md)） |
+| 派单定时任务租约 × 5 分钟巡检补跑竞态模型同步 | `npm run check:formal-drift`、`npm run formal:cron-lease-watchdog`（[check-cron-lease-watchdog.mjs](scripts/formal/check-cron-lease-watchdog.mjs)、[verify-cron-lease-watchdog-formal](.agents/skills/verify-cron-lease-watchdog-formal/SKILL.md)） |
 | 织女端禁用词、`cm/mm`、`ease-in`、`scale(0)`、裸 `:hover`、禁 `wx.getLocation` | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs)、[adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
