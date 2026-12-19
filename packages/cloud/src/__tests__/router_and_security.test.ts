@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
+import { CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
@@ -345,7 +345,8 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
   const triggers = new Set((apiFn?.triggers ?? []).filter((t) => t.type === "timer").map((t) => t.name));
   for (const name of ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"]) assert.ok(triggers.has(name), `Missing trigger ${name}`);
   const h = createHarness();
-  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 132);
+  assert.ok(REGISTERED_CLOUD_ACTIONS.length >= 100);
+  assert.deepEqual([...REGISTERED_CLOUD_ACTIONS].sort(), Object.keys(CLOUD_ACTION_META).sort());
   for (const action of REGISTERED_CLOUD_ACTIONS) {
     const res = await h.call(action, {}, { invocationSource: "http_gateway" });
     if (!res.ok) assert.equal(res.code === ERROR_CODES.NOT_FOUND && /Unknown cloud action/i.test(res.message), false, `Action ${action} fell through`);

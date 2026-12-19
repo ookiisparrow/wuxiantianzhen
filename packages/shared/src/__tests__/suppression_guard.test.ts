@@ -18,6 +18,7 @@ interface SuppressionGuardModule {
   addDaysIso: (iso: string, days: number) => string;
   isValidCalendarIsoDate: (iso: string) => boolean;
   isPureJsDocTypeBlock: (relPath: string, commentText: string) => boolean;
+  countProseCommentLines: (relPath: string, commentText: string) => number;
   scanSourceSuppressions: (
     rawSrc: string,
     relPath?: string,
@@ -239,8 +240,8 @@ void test("B01 & B02: accepts valid metadata within 90 days, ignores string/rege
   assert.ok(scriptBadMeta.violations.some((v) => v.ruleId === "B02_metadata"));
 });
 
-void test("proseCommentLines: excludes #! shebangs and pure .js JSDoc type blocks, but counts .ts JSDoc and .js prose", async () => {
-  const { scanSourceSuppressions, isPureJsDocTypeBlock } = await loadSuppressionGuard();
+void test("proseCommentLines: excludes #! shebangs and pure .js JSDoc type tags, but counts .ts JSDoc and .js prose lines", async () => {
+  const { scanSourceSuppressions, isPureJsDocTypeBlock, countProseCommentLines } = await loadSuppressionGuard();
 
   assert.equal(isPureJsDocTypeBlock("packages/admin/src/a.js", "/** @type {string | null} */"), true);
   assert.equal(isPureJsDocTypeBlock("packages/admin/src/a.js", "/** @param {number} a @param {number} b */"), true);
@@ -257,6 +258,29 @@ void test("proseCommentLines: excludes #! shebangs and pure .js JSDoc type block
   );
   assert.equal(isPureJsDocTypeBlock("packages/admin/src/a.js", "/** @param {string} s extra prose */"), false);
   assert.equal(isPureJsDocTypeBlock("packages/shared/src/a.ts", "/** @type {string} */"), false);
+
+  assert.equal(
+    countProseCommentLines(
+      "packages/admin/src/a.js",
+      "/**\n * Helper prose\n * @param {string} s\n * @returns {string}\n */",
+    ),
+    1,
+  );
+  assert.equal(
+    countProseCommentLines("packages/admin/src/a.js", "/** @param {string} s extra prose */"),
+    1,
+  );
+  assert.equal(
+    countProseCommentLines("packages/admin/src/a.js", "/**\n * Pure prose block\n * No tags here\n */"),
+    4,
+  );
+  assert.equal(
+    countProseCommentLines(
+      "packages/admin/src/a.js",
+      "/**\n * Summary line\n * @typedef {{\n *   id: string\n * }} Item\n */",
+    ),
+    1,
+  );
 
   const jsSrc = [
     "#!/usr/bin/env node",
@@ -278,7 +302,7 @@ void test("proseCommentLines: excludes #! shebangs and pure .js JSDoc type block
   ].join("\n");
   const jsRes = scanSourceSuppressions(jsSrc, "packages/admin/src/view.js", { todayIso: FIXED_TODAY });
   assert.deepEqual(jsRes.violations, []);
-  assert.equal(jsRes.proseCommentLines, 6);
+  assert.equal(jsRes.proseCommentLines, 2);
 
   const tsSrc = [
     "/** @type {string} */",

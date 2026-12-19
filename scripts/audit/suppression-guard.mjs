@@ -106,16 +106,7 @@ function skipWs(str, idx) {
   return i;
 }
 
-export function isPureJsDocTypeBlock(relPath, commentText) {
-  if (!relPath.endsWith(".js") || !commentText.startsWith("/**")) return false;
-  const rawBody = commentText.slice(3, commentText.endsWith("*/") ? -2 : undefined);
-  const cleanedLines = rawBody
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^\s*\*\s?/, "").trim())
-    .filter((line) => line.length > 0);
-  if (cleanedLines.length === 0) return false;
-
-  const inner = cleanedLines.join("\n");
+function isPureJsDocTypeSegment(inner) {
   let i = 0;
   let tagCount = 0;
   while (i < inner.length) {
@@ -201,6 +192,59 @@ export function isPureJsDocTypeBlock(relPath, commentText) {
     }
   }
   return tagCount > 0;
+}
+
+function cleanJsDocContentLines(commentText) {
+  const rawBody = commentText.slice(3, commentText.endsWith("*/") ? -2 : undefined);
+  return rawBody
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*\*\s?/, "").trim())
+    .filter((line) => line.length > 0);
+}
+
+export function isPureJsDocTypeBlock(relPath, commentText) {
+  if (!relPath.endsWith(".js") || !commentText.startsWith("/**")) return false;
+  const cleanedLines = cleanJsDocContentLines(commentText);
+  if (cleanedLines.length === 0) return false;
+  return isPureJsDocTypeSegment(cleanedLines.join("\n"));
+}
+
+export function countProseCommentLines(relPath, commentText) {
+  if (!relPath.endsWith(".js") || !commentText.startsWith("/**")) {
+    return countCommentNonBlankLines(commentText);
+  }
+  const cleanedLines = cleanJsDocContentLines(commentText);
+  if (cleanedLines.length === 0) return countCommentNonBlankLines(commentText);
+  if (isPureJsDocTypeSegment(cleanedLines.join("\n"))) return 0;
+
+  let pureTypeTagCount = 0;
+  let proseLines = 0;
+  let idx = 0;
+  while (idx < cleanedLines.length) {
+    const line = cleanedLines[idx];
+    if (!JSDOC_TAG_RE.test(line)) {
+      proseLines += 1;
+      idx += 1;
+      continue;
+    }
+    let end = idx + 1;
+    let candidate = line;
+    while (end < cleanedLines.length && !JSDOC_TAG_RE.test(cleanedLines[end]) && !isPureJsDocTypeSegment(candidate)) {
+      candidate = `${candidate}\n${cleanedLines[end]}`;
+      end += 1;
+    }
+    if (isPureJsDocTypeSegment(candidate)) {
+      pureTypeTagCount += 1;
+      idx = end;
+    } else {
+      proseLines += 1;
+      idx += 1;
+    }
+  }
+  if (pureTypeTagCount === 0) {
+    return countCommentNonBlankLines(commentText);
+  }
+  return proseLines;
 }
 
 export function countCommentNonBlankLines(commentText) {
@@ -394,9 +438,7 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
           message: "Unresolved todo/fixme/hack/xxx/workaround comment is forbidden in production packages",
         });
       }
-      if (!isPureJsDocTypeBlock(relPath, comment.text)) {
-        proseCommentLines += countCommentNonBlankLines(comment.text);
-      }
+      proseCommentLines += countProseCommentLines(relPath, comment.text);
     }
   }
 

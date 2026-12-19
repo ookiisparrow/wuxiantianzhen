@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Single entrypoint for `npm run verify`.
- * Runs all 11 repository gates in strict order and writes an anti-forgery local
+ * Runs all 12 repository gates in strict order and writes an anti-forgery local
  * receipt to `.local-dev/verify-receipt.json` ONLY when every gate passes and
  * the worktree did not mutate mid-run.
  */

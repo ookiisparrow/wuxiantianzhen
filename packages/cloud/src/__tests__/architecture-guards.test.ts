@@ -1080,3 +1080,22 @@ test("Architecture guard: packages/admin/src/douyinCsvParse.js never hand-rolls 
   const liveSrc = fs.readFileSync(path.join(ROOT, rel), "utf8");
   assert.deepEqual(scanAdminCsv(rel, liveSrc), []);
 });
+
+test("Architecture guard: .github/workflows/verify.yml keeps stable Ruleset job names without hardcoded gate counts", () => {
+  const workflowPath = path.join(ROOT, ".github/workflows/verify.yml");
+  const raw = fs.readFileSync(workflowPath, "utf8");
+  const jobNames = [...raw.matchAll(/^ {4}name:\s*(.+?)\s*$/gm)].map((m) => m[1] ?? "");
+  const expectedStableNames = [
+    "全仓门禁、严格单测与压测仿真",
+    "云函数构建与 Node 20.19 产物冒烟",
+    "抖店发件/撤件/换快递 TLA+ 形式化校验",
+  ];
+  assert.deepEqual(
+    jobNames,
+    expectedStableNames,
+    "CI job names in .github/workflows/verify.yml are bound to GitHub Ruleset main-pr-ci-guard; keep them stable and free of mutable gate counts",
+  );
+  for (const name of jobNames) {
+    assert.equal(/\d+\s*道门禁/.test(name), false, `Job name "${name}" must not hardcode a mutable gate count`);
+  }
+});

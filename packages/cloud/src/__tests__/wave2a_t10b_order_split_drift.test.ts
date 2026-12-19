@@ -150,3 +150,41 @@ test("T10b.2: RT-08 mutating packages/shared/src/status.ts or packages/cloud/src
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("T10b.3: editing unrelated RPC contract files does not trigger false OrderSplitStock drift while stockLock.ts still fails closed", async () => {
+  const mod = await loadOrderSplitModule();
+  const tmpRoot = createTempOrderSplitRepo();
+  try {
+    const covered = mod.collectEffectiveOrderSplitCoveredFiles(tmpRoot);
+    assert.equal(covered.some((rel) => rel.startsWith("packages/shared/src/contracts/")), false);
+
+    const baseHash = mod.computeCoveredFilesHash(tmpRoot);
+    for (const unrelatedRel of [
+      "packages/shared/src/contracts/adminContracts.ts",
+      "packages/shared/src/contracts/metaContracts.ts",
+    ] as const) {
+      const abs = path.join(tmpRoot, unrelatedRel);
+      const orig = fs.readFileSync(abs, "utf8");
+      try {
+        fs.writeFileSync(abs, `${orig}\nexport type __UnrelatedAdminContractProbe = { ok: boolean };\n`, "utf8");
+        assert.equal(mod.computeCoveredFilesHash(tmpRoot), baseHash);
+        const drift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(drift.ok, true, `Editing ${unrelatedRel} must not trigger false OrderSplitStock drift`);
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const stockLockAbs = path.join(tmpRoot, "packages/cloud/src/kit/stockLock.ts");
+    const stockLockOrig = fs.readFileSync(stockLockAbs, "utf8");
+    try {
+      fs.writeFileSync(stockLockAbs, `${stockLockOrig}\nexport const __stockLockDriftProbe = 1;\n`, "utf8");
+      const drift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+      assert.equal(drift.ok, false, "Editing stockLock.ts must still fail closed on OrderSplitStock drift");
+    } finally {
+      fs.writeFileSync(stockLockAbs, stockLockOrig, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
