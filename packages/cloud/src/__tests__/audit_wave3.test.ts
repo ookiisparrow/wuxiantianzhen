@@ -125,9 +125,15 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   const dbS = new InMemoryDb(), card = encryptBankCard("6214830012349988", TEST_BANK_KEY);
   await dbS.put(COLLECTIONS.USERS, mkWeaver("usr_s_w1", { realName: "林一", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
   await dbS.put(COLLECTIONS.USERS, mkWeaver("usr_s_w2", { realName: "陈二", bankName: "工行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sp_ret", { channel: "douyin_online", legalEntityId: "sole_prop", assignedWeaverId: "usr_s_w1", status: "signed", itemsSnapshot: [mkSnap({ standardMin: 120, craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300) })] }));
+  await dbS.seedBatch(async () => {
+    await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sp_ret", { channel: "douyin_online", legalEntityId: "sole_prop", assignedWeaverId: "usr_s_w1", status: "signed", itemsSnapshot: [mkSnap({ standardMin: 120, craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300) })] }));
+    await dbS.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_sp_ret", { fulfillMode: "douyin_online", status: "signed", carrierCode: "yuantong", trackingNo: "YT_SP_RET_01", pickedUpAt: T0 - DAY_MS }));
+  });
   await recordDouyinReturnAtStation(dbS, { packageId: "pkg_sp_ret", adminUserId: "usr_admin", advanceFen: asFen(1000), nowUtcMs: T0 });
-  await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ltd_1", { legalEntityId: "ltd", assignedWeaverId: "usr_s_w2", status: "settled_ready" }));
+  await dbS.seedBatch(async () => {
+    await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ltd_1", { legalEntityId: "ltd", assignedWeaverId: "usr_s_w2", status: "settled_ready" }));
+    await dbS.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ltd_1", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_LTD_1", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(dbS, { packageId: "pkg_ltd_1", weaverId: "usr_s_w2", legalEntityId: "ltd", craftFeeFen: asFen(2400), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 100 });
   const ltdBatch = await createSettlementBatchAndExportBankCsv(dbS, T0 + 200, TEST_BANK_KEY, "ltd");
   assert.equal(ltdBatch.payeeCount, 1); assert.equal(ltdBatch.totalAmountFen, asFen(2400));
@@ -136,7 +142,10 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   const spBatch = await createSettlementBatchAndExportBankCsv(dbS, T0 + 10 * MINUTE_MS, TEST_BANK_KEY, "sole_prop");
   assert.equal(spBatch.payeeCount, 1); assert.equal(spBatch.totalAmountFen, asFen(1000));
   assert.equal((await confirmSettlementBatchPaid(dbS, spBatch.batchId, T0 + 11 * MINUTE_MS)).paidPayees, 1);
-  await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ltd_w1", { legalEntityId: "ltd", assignedWeaverId: "usr_s_w1", status: "settled_ready" }));
+  await dbS.seedBatch(async () => {
+    await seedDoc(dbS, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ltd_w1", { legalEntityId: "ltd", assignedWeaverId: "usr_s_w1", status: "settled_ready" }));
+    await dbS.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ltd_w1", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_LTD_W1", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(dbS, { packageId: "pkg_ltd_w1", weaverId: "usr_s_w1", legalEntityId: "ltd", craftFeeFen: asFen(1500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 12 * MINUTE_MS });
   const ltdBatch2 = await createSettlementBatchAndExportBankCsv(dbS, T0 + 13 * MINUTE_MS, TEST_BANK_KEY, "ltd");
   assert.equal(ltdBatch2.payeeCount, 2);
@@ -219,7 +228,10 @@ test("F-08: Sellability weaver filter (resting/inactive/low-credit) and upsertWe
   const created = await upsertWeaverProfileService(h.db, { ...baseProf, phone: "+86 138-0099-8877", stockBySku: { "TZ-SASA-01": 2 } }, { now: h.now });
   assert.equal(created.user.phone, "13800998877"); assert.equal(created.address.contactPhone, "13800998877");
   const sid = weaverStockId("usr_prof_f08", "TZ-SASA-01");
-  await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (c) => ({ ...c, availableQty: 1, reservedQty: 1, reservations: [{ orderId: "ord_res_keep", qty: 1, expireAt: h.now + 15 * MINUTE_MS, paid: true }] }));
+  await h.db.seedBatch(async () => {
+    await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_res_keep", { status: "paid", reservedStockDocId: sid }));
+    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (c) => ({ ...c, availableQty: 1, reservedQty: 1, reservations: [{ orderId: "ord_res_keep", qty: 1, expireAt: h.now + 15 * MINUTE_MS, paid: true }] }));
+  });
   await upsertWeaverProfileService(h.db, { ...baseProf, phone: "13800998877", stockBySku: { "TZ-SASA-01": 3 } }, { now: h.now + 100 });
   const stkAfter = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid);
   assert.equal(stkAfter?.availableQty, 3); assert.equal(stkAfter?.reservedQty, 1); assert.equal(stkAfter?.reservations.length, 1); assert.equal(stkAfter?.items.length, 4);
@@ -272,8 +284,15 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   for (let i = 0; i < 65; i++) await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_pr_${i}`, { status: "making", aftersaleState: "pending_review", updatedAt: h.now + i }));
   assert.ok((await h.admin("admin.overview")).aftersaleCases.some((c: { packageId: string }) => c.packageId === "pkg_urgent_cancel"));
   const { userId: wEarnId } = await onboardWeaver(h, { openid: "oid_w_earn", phone: "13800009901", weaverNo: "ZJ26901" });
-  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cur_month", { assignedWeaverId: wEarnId, status: "settled", signedAt: h.now - DAY_MS, updatedAt: h.now - DAY_MS }));
-  for (let i = 0; i < 110; i++) await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_prev_month_${i}`, { assignedWeaverId: wEarnId, status: "settled", signedAt: h.now - 40 * DAY_MS, updatedAt: h.now + 1000 + i }));
+  await h.db.seedBatch(async () => {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cur_month", { assignedWeaverId: wEarnId, status: "settled", signedAt: h.now - DAY_MS, updatedAt: h.now - DAY_MS }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_cur_month", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_CUR_MONTH", pickedUpAt: h.now - 2 * DAY_MS }));
+    for (let i = 0; i < 110; i++) {
+      const pid = `pkg_prev_month_${i}`;
+      await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wEarnId, status: "settled", signedAt: h.now - 40 * DAY_MS, updatedAt: h.now + 1000 + i }));
+      await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { status: "signed", carrierCode: "yuantong", trackingNo: `YT_PREV_MONTH_${i}`, pickedUpAt: h.now - 41 * DAY_MS }));
+    }
+  });
   assert.equal((await h.weaver("oid_w_earn", "weaver.dashboard")).account.monthEarnedFen, asFen(2800));
   const catH = createHarness();
   await seedCatalog(catH.db, { now: catH.now, products: false });
@@ -296,7 +315,7 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   assert.equal((await mainQ6({ httpMethod: "POST", path: "/wxtz-api", body: JSON.stringify({ action: "admin.overview", payload: {} }) })).statusCode, 200);
   const directJwt = signAdminJwt({ sub: "usr_admin", role: "admin", exp: Date.now() + HOUR_MS }, TEST_SECRET);
   const seedRef = async (tag: string, paid: number, refAmt: number) => {
-    await putMany(dbQ6, [[COLLECTIONS.ORDERS, mkOrder(`ord_${tag}`, { status: "paid", totalPaidFen: asFen(paid) })], [COLLECTIONS.PAYMENTS, mkPayment(`ord_${tag}`, { mchId: "1600000001", amountFen: asFen(paid), status: "paid" })], [COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_${tag}`, { orderIds: [`ord_${tag}`], status: "signed" })], [COLLECTIONS.REFUNDS, mkRefund(`ref_${tag}`, `ord_${tag}`, `pkg_${tag}`, { trigger: "quality_defect", amountFen: asFen(refAmt), status: "pending_review" })]]);
+    await putMany(dbQ6, [[COLLECTIONS.ORDERS, mkOrder(`ord_${tag}`, { status: "paid", totalPaidFen: asFen(paid) })], [COLLECTIONS.PAYMENTS, mkPayment(`ord_${tag}`, { mchId: "1600000001", amountFen: asFen(paid), status: "paid" })], [COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_${tag}`, { orderIds: [`ord_${tag}`], status: "signed" })], [COLLECTIONS.SHIPMENTS, mkShipment(`pkg_${tag}`, { status: "signed", carrierCode: "yuantong", trackingNo: `YT_${tag}`, pickedUpAt: T0 - DAY_MS })], [COLLECTIONS.REFUNDS, mkRefund(`ref_${tag}`, `ord_${tag}`, `pkg_${tag}`, { trigger: "quality_defect", amountFen: asFen(refAmt), status: "pending_review" })]]);
     return JSON.parse((await mainQ6({ httpMethod: "POST", path: "/wxtz-api", headers: { Authorization: `Bearer ${directJwt}` }, body: JSON.stringify({ action: "admin.resolveRefund", payload: { refundId: `ref_${tag}`, approve: true } }) })).body);
   };
   for (let i = 0; i < 6; i++) { const p = await seedRef(`q6_bad_${i}`, 1000, 9999); assert.equal(p.ok, false); assert.equal(p.code, ERROR_CODES.VALIDATION_ERROR); }
@@ -323,7 +342,10 @@ test("Wave1 P1-3/P1-4/P1-5: HMAC passcodeFp, revoked device blocked on cron/heal
   assert.equal(cronAfter.ok, false); assert.equal(cronAfter.code, ERROR_CODES.FORBIDDEN);
   const card = encryptBankCard("6214830012349901", "wave1-bank-key-32-chars-minimum-x");
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_lease", { realName: "陈织", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease_1", { assignedWeaverId: "usr_w_lease", status: "settled_ready" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease_1", { assignedWeaverId: "usr_w_lease", status: "settled_ready" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_lease_1", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_LEASE_1", pickedUpAt: now - DAY_MS }));
+  });
   await accrueSettledPackage(db, { packageId: "pkg_lease_1", weaverId: "usr_w_lease", craftFeeFen: asFen(2800), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: now });
   const batch = await createSettlementBatchAndExportBankCsv(db, now + 100, "wave1-bank-key-32-chars-minimum-x");
   await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(batch.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: now + 200, confirmLeaseOwner: "lease_inflight", confirmLeaseExpiresAt: now + 7 * MINUTE_MS }));
@@ -387,7 +409,10 @@ test("Wave2 P0-6 & P1-12..P1-19: freeze guards, wxpay refund verification, ledge
   });
   assert.equal(impFrozen.createdPackages, 2); assert.equal(impFrozen.mergedOrders, 0);
   await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_w2_sgn", { buyerUserId: buyerId, status: "fulfilled", paidAt: h.now - 3 * DAY_MS }));
-  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w2_sgn", { buyerUserId: buyerId, assignedWeaverId: wId, orderIds: ["ord_w2_sgn"], status: "signed", signedAt: h.now - 2 * DAY_MS, settleEligibleAt: h.now + 5 * DAY_MS }));
+  await h.db.seedBatch(async () => {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w2_sgn", { buyerUserId: buyerId, assignedWeaverId: wId, orderIds: ["ord_w2_sgn"], status: "signed", signedAt: h.now - 2 * DAY_MS, settleEligibleAt: h.now + 5 * DAY_MS }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_w2_sgn", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_W2_SGN", pickedUpAt: h.now - 3 * DAY_MS }));
+  });
   await requestMpBuyerRefund(h.db, { orderId: "ord_w2_sgn", buyerUserId: buyerId, trigger: "buyer_return_7d", reason: "尺码偏小退货", nowUtcMs: h.now + 50 });
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_w2_sgn")))?.aftersaleState, "signed_return_pending");
   const settleBlocked = await sweepSettleEligiblePackages(h.db, h.now + 10 * DAY_MS);

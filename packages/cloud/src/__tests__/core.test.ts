@@ -4,7 +4,7 @@ import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDE
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionDoc, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
-import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkOrder, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn, seedDoc } from "./_helpers.ts";
 
 test("CAS state transition succeeds once, rejects stale version, and throws on illegal edge", async () => {
   const db = new InMemoryDb();
@@ -88,6 +88,8 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   const db = new InMemoryDb();
   const stockId = weaverStockId("usr_w1", "TZ-SASA-01");
   await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w1", "TZ-SASA-01", { oldestCreatedAt: 1000, updatedAt: 1000 }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b1", { status: "unpaid" }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b2", { status: "unpaid" }));
   const [b1, b2] = await Promise.all([
     reserveReadyStock(db, { weaverId: "usr_w1", skuCode: "TZ-SASA-01", orderId: "ord_b1", qty: 1, nowUtcMs: 10000 }),
     reserveReadyStock(db, { weaverId: "usr_w1", skuCode: "TZ-SASA-01", orderId: "ord_b2", qty: 1, nowUtcMs: 10000 }),
@@ -101,6 +103,7 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   await registerCancelledPackageToWeaverStock(db, pkgCancel, T0 + 100);
   const stk1 = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId("usr_w_stk", "SKU_STK"));
   assert.deepEqual([stk1?.availableQty, stk1?.items.length], [2, 2]);
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_r1", { status: "unpaid", skuCode: "SKU_STK" }));
   assert.equal((await reserveReadyStock(db, { weaverId: "usr_w_stk", skuCode: "SKU_STK", orderId: "ord_r1", qty: 1, nowUtcMs: T0 })).reserved, true);
   assert.equal(await commitPaidStockReservation(db, { orderId: "ord_nonexistent_res", packageId: "pkg_x", stockDocId: stk1!._id, nowUtcMs: T0 }), undefined);
   assert.equal((await consumeReadyStockForAcceptedOffer(db, { weaverId: "usr_w_stk", skuCode: "SKU_STK", qty: 2, orderIds: ["ord_r1"], packageId: "pkg_use_2", nowUtcMs: T0 + 1000 })).consumed, true);
@@ -111,6 +114,8 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stk1!._id))?.oldestCreatedAt, tenDaysLater);
   const lazyDb = new InMemoryDb();
   await lazyDb.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_lazy", "TZ-SASA-01"));
+  await lazyDb.insert(COLLECTIONS.ORDERS, mkOrder("ord_a", { status: "unpaid" }));
+  await lazyDb.insert(COLLECTIONS.ORDERS, mkOrder("ord_b", { status: "unpaid" }));
   assert.equal((await reserveReadyStock(lazyDb, { weaverId: "usr_w_lazy", skuCode: "TZ-SASA-01", orderId: "ord_a", qty: 1, nowUtcMs: T0 })).reserved, true);
   assert.equal((await reserveReadyStock(lazyDb, { weaverId: "usr_w_lazy", skuCode: "TZ-SASA-01", orderId: "ord_b", qty: 1, nowUtcMs: T0 + 5 * MINUTE_MS })).reserved, false);
   const rLazy = await reserveReadyStock(lazyDb, { weaverId: "usr_w_lazy", skuCode: "TZ-SASA-01", orderId: "ord_b", qty: 1, nowUtcMs: T0 + 16 * MINUTE_MS });

@@ -690,7 +690,14 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   const baseOrd = { channel: "mp_wechat" as const, buyerUserId: bId, productId: asProductId("prod_1"), skuCode: "SKU-A", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: ZERO_FEN, createdAt: now, updatedAt: now };
   await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_shipped"), status: "paid", paidAt: now });
   await db.insert(COLLECTIONS.ORDERS, { ...baseOrd, _id: asOrderId("ord_b_closed"), status: "closed" });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: [asOrderId("ord_b_shipped")], status: "shipped", totalMin: 60 }));
+  await db.seedBatch(async () => {
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: [asOrderId("ord_b_shipped")], status: "shipped", totalMin: 60 }));
+    await db.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_b_shipped"), packageId: asPackageId("pkg_b_shipped"), fulfillMode: "kuaidi100_pickup",
+      carrierCode: "zhongtong", trackingNo: "ZT_B_SHIPPED_01", pickupRetryCount: 0, pickedUpAt: now,
+      status: "in_transit", version: 1, updatedAt: now,
+    });
+  });
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w2" }).loadB("order"); await bOrd.loadOrderHistory();
   const vShip = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped"), vClosed = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
   assert.deepEqual([vShip.canPostShipAfterSale, vShip.canInTransitAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, true, "已关闭", false]); bOrd.onUnload();

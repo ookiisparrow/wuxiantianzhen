@@ -21,8 +21,12 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   const db = new InMemoryDb();
   const card = encryptBankCard("6214830012349901", TEST_BANK_KEY);
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_ent", { realName: "林婉", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_ltd", { assignedWeaverId: "usr_w_ent", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ent_sp", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_ENT_SP", pickedUpAt: T0 - DAY_MS }));
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_ltd", { assignedWeaverId: "usr_w_ent", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ent_ltd", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_ENT_LTD", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(db, { packageId: "pkg_ent_sp", weaverId: "usr_w_ent", legalEntityId: "sole_prop", craftFeeFen: asFen(2000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   await accrueSettledPackage(db, { packageId: "pkg_ent_ltd", weaverId: "usr_w_ent", legalEntityId: "ltd", craftFeeFen: asFen(3000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 10 });
 
@@ -40,14 +44,20 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   );
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp2", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ent_sp2", { assignedWeaverId: "usr_w_ent", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ent_sp2", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_ENT_SP2", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(db, { packageId: "pkg_ent_sp2", weaverId: "usr_w_ent", legalEntityId: "sole_prop", craftFeeFen: asFen(1500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 300 });
   const expSp = await createSettlementBatchAndExportBankCsv(db, T0 + 400, TEST_BANK_KEY, "sole_prop");
   assert.equal(expSp.totalAmountFen, asFen(1500));
 
   const dbLease = new InMemoryDb();
   await dbLease.put(COLLECTIONS.USERS, mkWeaver("usr_w_lease2", { realName: "周晴", bankName: "工行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await seedDoc(dbLease, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease2", { assignedWeaverId: "usr_w_lease2", status: "settled_ready", reviewMode: "skip" }));
+  await dbLease.seedBatch(async () => {
+    await seedDoc(dbLease, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_lease2", { assignedWeaverId: "usr_w_lease2", status: "settled_ready", reviewMode: "skip" }));
+    await dbLease.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_lease2", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_LEASE2", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(dbLease, { packageId: "pkg_lease2", weaverId: "usr_w_lease2", craftFeeFen: asFen(2500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   const expLease = await createSettlementBatchAndExportBankCsv(dbLease, T0 + 100, TEST_BANK_KEY);
   const origTx = dbLease.transaction.bind(dbLease);
@@ -130,11 +140,13 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   await db.put(COLLECTIONS.STYLES, mkStyle("TZ-SASA-01", { craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) }));
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_ret", { weaverNo: "ZJ26777" }));
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_1", { totalPaidFen: asFen(5800) }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
-    channel: "douyin_online", orderIds: ["ord_ret_1"], assignedWeaverId: "usr_w_ret", status: "shipped",
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
-  }));
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_1", { status: "in_transit" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
+      channel: "douyin_online", orderIds: ["ord_ret_1"], assignedWeaverId: "usr_w_ret", status: "shipped",
+      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
+    }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_1", { status: "in_transit" }));
+  });
 
   await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_ret_1", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), nowUtcMs: T0,
@@ -159,11 +171,13 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_2", { totalPaidFen: asFen(5800) }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
-    channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
-  }));
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
+      channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
+      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
+    }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
+  });
   await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_ret", value: { weaverId: "usr_w_ret", balanceFen: 510 }, updatedAt: T0 + 9 * DAY_MS });
   const secondReuseShip = await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_ret_2", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 9 * DAY_MS + 100,
@@ -184,8 +198,12 @@ test("[L-F3 crash-recovery] Split-entity payout entries block voidSettlementBatc
   const db = new InMemoryDb();
   const card = encryptBankCard("6214830012349902", TEST_BANK_KEY);
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_split_crash", { realName: "沈清", bankName: "招行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_sp", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_ltd", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+  await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_sp", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "sole_prop", status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_sc_sp", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_SC_SP", pickedUpAt: T0 - DAY_MS }));
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sc_ltd", { assignedWeaverId: "usr_w_split_crash", legalEntityId: "ltd", status: "settled_ready", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_sc_ltd", { status: "signed", carrierCode: "yuantong", trackingNo: "YT_SC_LTD", pickedUpAt: T0 - DAY_MS }));
+  });
   await accrueSettledPackage(db, { packageId: "pkg_sc_sp", weaverId: "usr_w_split_crash", legalEntityId: "sole_prop", craftFeeFen: asFen(2000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   await accrueSettledPackage(db, { packageId: "pkg_sc_ltd", weaverId: "usr_w_split_crash", legalEntityId: "ltd", craftFeeFen: asFen(3000), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 10 });
 

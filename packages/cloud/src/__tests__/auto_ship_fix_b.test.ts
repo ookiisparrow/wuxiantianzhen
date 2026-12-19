@@ -27,20 +27,24 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
     totalMin: 1200, dispatchableAt: T0, updatedAt: T0, externalOrderIds: ["DY_OVER_1"],
   }));
   // (b) waited >= 2h -> stays waiting_dispatch (does NOT release stock) and creates tkt_dispatch_wait_* alert
-  await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(weaver._id, "TZ-SASA-01", {
-    availableQty: 0, reservedQty: 1,
-    reservations: [{ orderId: "ord_pkg_wait_2h", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_wait_2h" }],
-  }));
   await db.insert(COLLECTIONS.STYLES, {
     ...(await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-SASA-01")))!,
     _id: asSkuCode("TZ-ENROLL-HOLD"), requiresEnrollment: true,
   });
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
-    channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
-    isReadyStockReuse: true, reservedStockDocId: weaverStockId(weaver._id, "TZ-SASA-01"),
-    dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
-  }));
+  await db.seedBatch(async () => {
+    const stkId = weaverStockId(weaver._id, "TZ-SASA-01");
+    await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_wait_2h", { channel: "douyin_online", status: "paid", reservedStockDocId: stkId }));
+    await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(weaver._id, "TZ-SASA-01", {
+      availableQty: 0, reservedQty: 1,
+      reservations: [{ orderId: "ord_pkg_wait_2h", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_wait_2h" }],
+    }));
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
+      channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
+      itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
+      isReadyStockReuse: true, reservedStockDocId: stkId,
+      dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
+    }));
+  });
   // (c) promisedShipDeadlineAt < 24h away -> stays waiting_dispatch and creates tkt_dispatch_wait_* alert
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
@@ -170,12 +174,12 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
 
   // 2) douyinCsv isPreMake refund on offered ready-stock package releases WeaverStockDoc reservation
   const stkId = weaverStockId(w._id, "TZ-SASA-01");
-  await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", {
-    availableQty: 0, reservedQty: 1,
-    reservations: [{ orderId: "ord_dy_rs_1", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_dy_rs_1" }],
-  }));
   await putMany(db, [
-    [COLLECTIONS.ORDERS, mkOrder("ord_dy_rs_1", { channel: "douyin_online", externalOrderId: "DY_RS_REF_1", status: "paid" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_dy_rs_1", { channel: "douyin_online", externalOrderId: "DY_RS_REF_1", status: "paid", reservedStockDocId: stkId })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", {
+      availableQty: 0, reservedQty: 1,
+      reservations: [{ orderId: "ord_dy_rs_1", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_dy_rs_1" }],
+    })],
     [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: "douyin_online:DY_RS_REF_1", orderId: "ord_dy_rs_1", packageId: "pkg_dy_rs_1", createdAt: T0 }],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_rs_1", {
       channel: "douyin_online", poolTarget: "live", orderIds: ["ord_dy_rs_1"], externalOrderIds: ["DY_RS_REF_1"],

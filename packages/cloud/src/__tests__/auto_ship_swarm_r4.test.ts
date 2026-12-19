@@ -189,8 +189,10 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   // M3-05: 60 older unresolved auto shipments must NOT starve a newer healthy shipment
   for (let i = 0; i < 60; i++) {
     const pid = `pkg_stuck_${i}`;
-    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
-    await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
+    await h.db.seedBatch(async () => {
+      await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
+      await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
+    });
   }
   const buyerM305 = mkWeaver("usr_buyer_1", { roles: ["buyer"], buyerOpenid: "oid_buyer_m305" });
   const healthyOrd = mkOrder("ord_healthy_m305", { channel: "mp_wechat", buyerUserId: buyerM305._id, externalOrderId: "420000999" });
@@ -263,6 +265,7 @@ test("R4-M4-04 & M5-07 & M7-07 & M8-01..05 & M8-09: cancel-only demotion, refund
   });
   await putMany(h.db, [
     [COLLECTIONS.ORDER_PACKAGES, pkgSigned],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgSigned._id, { fulfillMode: "kuaidi100_pickup", status: "signed", carrierCode: "zhongtong", trackingNo: "ZT_R4_SIGNED", pickedUpAt: T0 - DAY_MS })],
     [COLLECTIONS.REFUNDS, { _id: "ref_r4_signed", orderId: "ord_signed_1", packageId: pkgSigned._id, buyerId: "usr_b1", reasonCode: "buyer_return_7d", amountFen: asFen(5800), status: "pending_review", createdAt: T0, updatedAt: T0, version: 1 }],
   ]);
   await resolvePendingRefundByAdmin(h.db, { refundId: "ref_r4_signed", approve: false, adminUserId: "adm_1", nowUtcMs: T0 + 1000 });
