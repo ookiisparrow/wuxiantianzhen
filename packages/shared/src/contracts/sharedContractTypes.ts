@@ -197,7 +197,7 @@ export type AdminUpdateSettingsInput = {
     miniappHorizonDays?: number; douyinHorizonDays?: number; cancelFreeHours?: number;
     stallPingHours?: number; stallReclaimHours?: number; stockClearDays?: number;
   };
-  yarn?: { skeinRedeemUnitFen?: number; shippingFeeFen?: number; shippingFeeInProvFen?: number; shippingFeeCrossProvFen?: number };
+  yarn?: { skeinRedeemUnitFen?: number; minShipSkeins?: number; shippingFeeFen?: number; shippingFeeInProvFen?: number; shippingFeeCrossProvFen?: number };
   settlementPolicy?: { douyinReturnAdvanceBp?: number };
   finance?: { legalEntityId?: string; monthlyRevenueTaxAlertFen?: number; taxBrakeFen?: number; solePropMonthlyCeilingFen?: number };
   payment?: { mchId?: string; oldMchId?: string; newMchId?: string; selfShipReimbFen?: number };

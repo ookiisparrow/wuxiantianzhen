@@ -577,7 +577,7 @@ test("5-stage Aftersale & Return Closed Loop: pending_review freeze/unfreeze, pi
     [COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_af_${tag}`, { channel: "douyin_online", poolTarget: "live", orderIds: [`ord_af_${tag}`], externalOrderIds: [ext], assignedWeaverId: "usr_w_af1", status, itemsSnapshot: afSnap, ...extraPkg })],
     [COLLECTIONS.SHIPMENTS, mkShipment(`pkg_af_${tag}`, { status: shipStatus, trackingNo: `ZT_AF_${tag.toUpperCase()}`, ...extraShip })],
   ]);
-  const imp1 = await h.admin<{ createdPackages: number; pendingReviewHeld: number }>("admin.commitDouyinCsv", { orderRows: [mkDyRow("DY_AF_PEND_01", { skuCode: "SKU-AF-01", maskedName: "陈*", maskedPhone: "138****7001" })], refundRows: [{ externalOrderId: "DY_AF_PEND_01", stage: "pending_review", reason: "买家申请退款待审" }], dispatchableAtMs: T0 - 1000 });
+  const imp1 = await h.admin<{ createdPackages: number; pendingReviewHeld: number }>("admin.commitDouyinCsv", { orderRows: [mkDyRow("DY_AF_PEND_01", { skuCode: "SKU-AF-01", maskedName: "陈*", maskedPhone: "138****7001" })], refundRows: [{ externalOrderId: "DY_AF_PEND_01", refundStatus: "refunding", stage: "pending_review", reason: "买家申请退款待审" }], dispatchableAtMs: T0 - 1000 });
   assert.equal(imp1.createdPackages, 1); assert.equal(imp1.pendingReviewHeld, 1);
   const pendPkg = (await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_AF_PEND_01")))[0]!;
   assert.equal(pendPkg.aftersaleState, "pending_review");
@@ -586,7 +586,7 @@ test("5-stage Aftersale & Return Closed Loop: pending_review freeze/unfreeze, pi
   assert.equal((await h.admin<{ autoUnfrozenCount: number }>("admin.commitDouyinCsv", { orderRows: [], refundRows: [], closedRefundExternalIds: ["DY_AF_PEND_01"], confirmZeroRefundsToday: true })).autoUnfrozenCount, 1);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pendPkg._id))?.aftersaleState, undefined);
   await seedAfPkg("pk1", "DY_AF_PK_01", "ready_to_ship", "pickup_scheduled", {}, { trackingNo: "ZT_AF_PK_01", courierName: "张师傅", courierPhone: "13800001111" });
-  assert.deepEqual((await h.admin<{ cancelPickupPendingPackageIds: string[] }>("admin.commitDouyinCsv", { orderRows: [], refundRows: [{ externalOrderId: "DY_AF_PK_01", stage: "confirmed", reason: "已同意退款" }] })).cancelPickupPendingPackageIds, ["pkg_af_pk1"]);
+  assert.deepEqual((await h.admin<{ cancelPickupPendingPackageIds: string[] }>("admin.commitDouyinCsv", { orderRows: [], refundRows: [{ externalOrderId: "DY_AF_PK_01", refundStatus: "refunded", stage: "confirmed", reason: "已同意退款" }] })).cancelPickupPendingPackageIds, ["pkg_af_pk1"]);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_pk1"))?.aftersaleState, "cancel_pickup_pending");
   const pkCase = (await h.admin<{ aftersaleCases: Array<{ packageId: string; aftersaleState: string; trackingNo?: string; courierPhone?: string }> }>("admin.overview", {})).aftersaleCases.find((c) => c.packageId === "pkg_af_pk1");
   assert.equal(pkCase?.aftersaleState, "cancel_pickup_pending"); assert.equal(pkCase?.trackingNo, "ZT_AF_PK_01"); assert.equal(pkCase?.courierPhone, "13800001111");
