@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
-import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
-import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc , patchDoc } from "./_helpers.ts";
+import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
+import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
 
 async function seedAdminModularCatalog(h: TestHarness): Promise<{ productId: string }> {
   await h.admin("admin.upsertYarn", { _id: "YARN-WHITE-01", name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true, isMaterialPack: false, unitWeightG: 50, unitCostFen: 500, supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "active" });
@@ -128,14 +128,33 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   await handleWxPaySuccessWebhook(db2, { orderId: o1.order._id, wxTransactionId: "WX_1", nowUtcMs: t0 + 100 });
   const ref1 = await requestMpBuyerRefund(db2, { orderId: o1.order._id, buyerUserId: buyer._id, reason: "拍错", nowUtcMs: t0 + 200 });
   assert.equal(ref1.autoApproved, true); assert.equal(ref1.status, "succeeded");
+  const advancePkgPostPickup = async (pkgId: string, toStatus: "shipped" | "signed", shipStatus: "in_transit" | "signed", ts: number) => {
+    const bid = asPackageId(pkgId);
+    await db2.transaction(async (tx) => {
+      const steps: OrderPackageDoc["status"][] = toStatus === "shipped"
+        ? ["awaiting_seal", "ready_to_ship", "shipped"]
+        : ["awaiting_seal", "ready_to_ship", "shipped", "signed"];
+      for (const nextSt of steps) {
+        await atomicSpecValidatedTransition(tx, COLLECTIONS.ORDER_PACKAGES, bid, () => true, (cur) => ({
+          ...cur,
+          status: nextSt,
+          ...(nextSt === "shipped" ? { shippedAt: ts } : {}),
+          ...(nextSt === "signed" ? { signedAt: ts } : {}),
+          version: cur.version + 1,
+          updatedAt: ts,
+        }));
+      }
+      await tx.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { status: shipStatus, pickedUpAt: ts - 500, updatedAt: ts }));
+    });
+  };
   const o2 = await createAcceptMp("WX_2", t0 + 1000);
-  await patchDoc(db2, COLLECTIONS.ORDER_PACKAGES, o2.pkgId, (p) => ({ ...p, status: "shipped" }));
+  await advancePkgPostPickup(o2.pkgId, "shipped", "in_transit", t0 + 1500);
   const ref2 = await requestMpBuyerRefund(db2, { orderId: o2.orderId, buyerUserId: buyer._id, reason: "丢件", trigger: "logistics_loss", nowUtcMs: t0 + 2000 });
   await resolvePendingRefundByAdmin(db2, { refundId: ref2._id, adminUserId: "usr_admin", approve: true, nowUtcMs: t0 + 2100 });
   assert.equal((await reconcileWeaverAccount(db2, wMp._id)).computed.payableBalanceFen, 2800);
   assert.equal((await reconcileWeaverAccount(db2, wMp._id)).computed.yarnPoolBalanceFen, 400);
   const o3 = await createAcceptMp("WX_3", t0 + 3000);
-  await patchDoc(db2, COLLECTIONS.ORDER_PACKAGES, o3.pkgId, (p) => ({ ...p, status: "signed", signedAt: t0 + 4000 }));
+  await advancePkgPostPickup(o3.pkgId, "signed", "signed", t0 + 4000);
   const ref3 = await requestMpBuyerRefund(db2, { orderId: o3.orderId, buyerUserId: buyer._id, reason: "眼睛歪", trigger: "quality_defect", nowUtcMs: t0 + 4100 });
   await resolvePendingRefundByAdmin(db2, { refundId: ref3._id, adminUserId: "usr_admin", approve: true, nowUtcMs: t0 + 4200 });
   assert.equal((await reconcileWeaverAccount(db2, wMp._id)).computed.payableBalanceFen, 2800);
@@ -265,7 +284,15 @@ test("Complete backend: MP Kuaidi100 pickup/3x fail/reassign, Douyin logistics s
   assert.equal((await hCr.cron("cron.fiveMinuteWatchdog", {}, hCr.now + MINUTE_MS)).smsReminders.smsSentCount, 0);
   assert.equal((await hCr.db.find<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, (n) => n.scene === "offer_10m_reminder")).length, 1);
   await seedDoc(hCr.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_due_1", { assignedWeaverId: wCr, queueSeq: 1, dispatchableAt: hCr.now - DAY_MS, dueAt: hCr.now + 20 * HOUR_MS, updatedAt: hCr.now, totalMin: 180, itemsSnapshot: [mkSnap({ qty: 2, materialCostFen: asFen(320), yarnPoolAccrualFen: asFen(400) })] }));
-  for (let i = 0; i < 20; i++) await seedDoc(hCr.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_done_${i}`, { assignedWeaverId: wCr, status: "settled", reviewMode: "skip", itemsSnapshot: [], dispatchableAt: hCr.now - 10 * DAY_MS, shippedAt: hCr.now - 5 * DAY_MS, updatedAt: hCr.now - 5 * DAY_MS }));
+  const doneItems = [];
+  for (let i = 0; i < 20; i++) {
+    const pid = `pkg_done_${i}`;
+    doneItems.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wCr, status: "settled", reviewMode: "skip", itemsSnapshot: [], dispatchableAt: hCr.now - 10 * DAY_MS, shippedAt: hCr.now - 5 * DAY_MS, updatedAt: hCr.now - 5 * DAY_MS })] as const,
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { status: "signed", pickedUpAt: hCr.now - 5 * DAY_MS, updatedAt: hCr.now - 5 * DAY_MS })] as const,
+    );
+  }
+  await putMany(hCr.db, doneItems);
   await hCr.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(wCr, "TZ-SASA-01", { items: [{ sourceType: "cancelled_order", createdAt: hCr.now - 8 * DAY_MS }], oldestCreatedAt: hCr.now - 8 * DAY_MS }));
   await hCr.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_big_1", { channel: "douyin_online", qty: 100, totalPaidFen: asFen(8_200_000), paidAt: hCr.now - DAY_MS, createdAt: hCr.now - DAY_MS, updatedAt: hCr.now - DAY_MS }));
   await hCr.buyerErr("oid_x", "cron.dailyDueAndStockAlert", {}, { invocationSource: "mp_client" });
@@ -305,7 +332,10 @@ test("Phase 1A closers: bank card AES-GCM bind/CSV, 2-stage return station payou
   await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(w2), () => true, (u) => ({ ...u, weaverNo: "WV-RET-01", pool: "live", funnelStage: "approved" }));
   await h.admin("admin.setConfig", { key: "settlementPolicy", value: { douyinReturnAdvanceBp: 4000 } });
   const snap600 = [mkSnap({ materialCostFen: asFen(500), yarnPoolAccrualFen: asFen(600) })];
-  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_01", { channel: "douyin_online", poolTarget: "live", externalOrderIds: ["DY_RET_01"], assignedWeaverId: w2, status: "signed", reviewMode: "skip", itemsSnapshot: snap600, signedAt: h.now - DAY_MS, settleEligibleAt: h.now + 6 * DAY_MS, version: 5 }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_01", { channel: "douyin_online", poolTarget: "live", externalOrderIds: ["DY_RET_01"], assignedWeaverId: w2, status: "signed", reviewMode: "skip", itemsSnapshot: snap600, shippedAt: h.now - 2 * DAY_MS, signedAt: h.now - DAY_MS, settleEligibleAt: h.now + 6 * DAY_MS, version: 5 })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_ret_01", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: h.now - 2 * DAY_MS, updatedAt: h.now - DAY_MS })],
+  ]);
   const stg1 = await h.admin("admin.recordDouyinReturnAtStation", { packageId: "pkg_dy_ret_01", reason: "退回杭州退货站" });
   assert.equal(stg1.advanceFen, 1120); assert.equal(stg1.remainingBalanceFen, 1680); assert.equal(stg1.yarnAccrualFen, 600);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_dy_ret_01")))?.status, "returned");
@@ -320,7 +350,15 @@ test("Phase 1A closers: bank card AES-GCM bind/CSV, 2-stage return station payou
   assert.equal((await reconcileWeaverAccount(h.db, w2)).ok, true);
   const w3 = (await h.weaver("oid_w_loss", "auth.login", { phoneCode: "wx_phone_13688883333" }, { invocationSource: "mp_client" })).user._id as string;
   await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(w3), () => true, (u) => ({ ...u, weaverNo: "WV-LOSS-01", pool: "live", funnelStage: "approved" }));
-  for (const idx of [1, 2]) await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_dy_loss_0${idx}`, { channel: "douyin_online", poolTarget: "live", externalOrderIds: [`DY_LOSS_0${idx}`], assignedWeaverId: w3, status: "shipped", reviewMode: "skip", itemsSnapshot: snap600 }));
+  const lossItems = [];
+  for (const idx of [1, 2]) {
+    const pid = `pkg_dy_loss_0${idx}`;
+    lossItems.push(
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "douyin_online", poolTarget: "live", externalOrderIds: [`DY_LOSS_0${idx}`], assignedWeaverId: w3, status: "shipped", reviewMode: "skip", itemsSnapshot: snap600, shippedAt: h.now - DAY_MS })] as const,
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "douyin_online", status: "in_transit", pickedUpAt: h.now - DAY_MS, updatedAt: h.now - DAY_MS })] as const,
+    );
+  }
+  await putMany(h.db, lossItems);
   const ref1 = await h.admin<RefundDoc>("admin.recordPackageLogisticsLoss", { packageId: "pkg_dy_loss_01", buyerRefundFen: 5800 });
   assert.equal(ref1.courierClaimStatus, "pending");
   assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(w3)))?.payableBalanceFen, 2800);
@@ -456,7 +494,10 @@ test("buyer.createOrder converts exhausted DATABASE_TRANSACTION_CONFLICT into fr
   const { addrId } = await seedBuyerWithAddr(h, "oid_b_flash", "13900009944");
   const stockId = weaverStockId("usr_w_flash_01", "TZ-SASA-01"), origTx = h.db.transaction.bind(h.db);
   h.db.transaction = (async () => {
-    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, () => true, (c) => ({ ...c, availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_flash_winner", qty: 1, expireAt: h.now + 60_000 }] }));
+    await h.db.seedBatch(async () => {
+      await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_flash_winner", { skuCode: "TZ-SASA-01", qty: 1, status: "unpaid", reservedStockDocId: stockId, createdAt: h.now, updatedAt: h.now }));
+      await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, () => true, (c) => ({ ...c, availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_flash_winner", qty: 1, expireAt: h.now + 60_000 }] }));
+    });
     throw Object.assign(new Error("DATABASE_TRANSACTION_CONFLICT"), { code: "DATABASE_TRANSACTION_CONFLICT" });
   }) as typeof h.db.transaction;
   try { assert.equal((await h.buyerErr("oid_b_flash", "buyer.createOrder", { productId: "prod_sasa_flash", receiverAddrId: addrId, qty: 1, idempotencyKey: "flash_conflict_01" }, h.now + 100)).code, ERROR_CODES.INSUFFICIENT_STOCK); }

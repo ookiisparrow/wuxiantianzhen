@@ -4,7 +4,8 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { shipmentId } from "@wxtz/cloud";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -2214,48 +2215,51 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
     const { db, cloud } = await makeSeededCloud(now);
     const ordId = asOrderId("ord_d3_1");
     const pkgId = asPackageId("pkg_d3_1");
-    await db.insert(COLLECTIONS.ORDERS, {
-      _id: ordId,
-      channel: "douyin_online",
-      doudianShopId: "D1",
-      skuCode: "TZ-SASA-01",
-      qty: 1,
-      totalPaidFen: asFen(5800),
-      buyerShipFeeFen: asFen(0),
-      status: "paid",
-      createdAt: now,
-      updatedAt: now,
-    } satisfies OrderDoc);
-    await db.insert(COLLECTIONS.ORDER_PACKAGES, {
-      _id: pkgId,
-      channel: "douyin_online",
-      doudianShopId: "D1",
-      poolTarget: "live",
-      orderIds: [ordId],
-      externalOrderIds: [],
-      buyerProvince: "浙江省",
-      buyerCity: "杭州市",
-      itemsSnapshot: [],
-      totalMin: 90,
-      status: "shipped",
-      isReadyStockReuse: false,
-      attemptCount: 1,
-      reviewMode: "skip",
-      dispatchableAt: now,
-      version: 1,
-      updatedAt: now,
-    } satisfies OrderPackageDoc);
-    await db.insert(COLLECTIONS.SHIPMENTS, {
-      _id: asShipmentId("ship_d3_1"),
-      packageId: pkgId,
-      fulfillMode: "douyin_online",
-      trackingNo: "YT7700112233",
-      pickupRetryCount: 0,
-      status: "in_transit",
-      pickedUpAt: now,
-      version: 1,
-      updatedAt: now,
-    } satisfies ShipmentDoc);
+    const shipId = shipmentId(pkgId);
+    await db.seedBatch(async () => {
+      await db.insert(COLLECTIONS.ORDERS, {
+        _id: ordId,
+        channel: "douyin_online",
+        doudianShopId: "D1",
+        skuCode: "TZ-SASA-01",
+        qty: 1,
+        totalPaidFen: asFen(5800),
+        buyerShipFeeFen: asFen(0),
+        status: "paid",
+        createdAt: now,
+        updatedAt: now,
+      } satisfies OrderDoc);
+      await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+        _id: pkgId,
+        channel: "douyin_online",
+        doudianShopId: "D1",
+        poolTarget: "live",
+        orderIds: [ordId],
+        externalOrderIds: [],
+        buyerProvince: "浙江省",
+        buyerCity: "杭州市",
+        itemsSnapshot: [],
+        totalMin: 90,
+        status: "shipped",
+        isReadyStockReuse: false,
+        attemptCount: 1,
+        reviewMode: "skip",
+        dispatchableAt: now,
+        version: 1,
+        updatedAt: now,
+      } satisfies OrderPackageDoc);
+      await db.insert(COLLECTIONS.SHIPMENTS, {
+        _id: shipId,
+        packageId: pkgId,
+        fulfillMode: "douyin_online",
+        trackingNo: "YT7700112233",
+        pickupRetryCount: 0,
+        status: "in_transit",
+        pickedUpAt: now,
+        version: 1,
+        updatedAt: now,
+      } satisfies ShipmentDoc);
+    });
 
     const lines = ["运单号,结算金额(元),账单编号,费用项,计费时间"];
     lines.push("YT7700112233,-1.20,BILL_ADJ_1,尾差退费,2026-12-09 12:00:00");
@@ -2266,7 +2270,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
     fs.writeFileSync(path.join(hotDir, "bills_chunk_split.csv"), `\uFEFF${lines.join("\r\n")}`, "utf8");
 
     const scanRes = await scanAndIngestCsvHotFolder({ hotFolderDir: hotDir, cloud, archiveProcessed: false });
-    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId("ship_d3_1"));
+    const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipId);
     assert.deepEqual(scanRes.errors, []);
     assert.equal(scanRes.committedBills, 251);
     assert.equal(ship?.shippingCostFen, 380);

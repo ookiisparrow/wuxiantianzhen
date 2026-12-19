@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
-import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkWeaver, mkYarn, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
   return {
@@ -55,7 +55,10 @@ test("#7: resolvePendingRefundByAdmin validates package-status branch BEFORE cal
   const ports = createMockExternalPorts();
   const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_r7", phone: "13930000005", nowUtcMs: T0 })).user;
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_r7", { buyerUserId: buyer._id }));
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r7", { orderIds: ["ord_r7"], buyerUserId: buyer._id, itemsSnapshot: [], status: "shipped" }));
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r7", { orderIds: ["ord_r7"], buyerUserId: buyer._id, itemsSnapshot: [], status: "shipped", shippedAt: T0 })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_r7", { status: "in_transit", pickedUpAt: T0 })],
+  ]);
   await db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_r7_invalid", "ord_r7", "pkg_r7", { trigger: "buyer_return_7d", weaverCraftPolicy: "forfeit_craft_only", reason: "未签收申请7天退货" }));
   await assert.rejects(() => resolvePendingRefundByAdmin(db, { refundId: "ref_r7_invalid", adminUserId: "usr_admin", approve: true, paymentPort: ports.payment, nowUtcMs: T0 + 1000 }), (err: any) => err?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   assert.deepEqual([ports.logs.refunds.length, (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_r7_invalid")))!.status], [0, "pending_review"]);
@@ -90,7 +93,10 @@ test("#9 & #10: Concurrent yarn claim debits once and transactional ledger rolls
 test("#11: sweepSettleEligiblePackages rolls back settled_ready to signed if ledger accrual fails", async () => {
   const db = new InMemoryDb();
   const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_r11", phone: "13930000008", nowUtcMs: T0 })).user;
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r11_tx", { orderIds: ["ord_r11"], assignedWeaverId: weaver._id, status: "signed", dispatchableAt: T0 - 10 * DAY_MS, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS }));
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r11_tx", { orderIds: ["ord_r11"], assignedWeaverId: weaver._id, status: "signed", dispatchableAt: T0 - 10 * DAY_MS, shippedAt: T0 - 9 * DAY_MS, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_r11_tx", { status: "signed", pickedUpAt: T0 - 9 * DAY_MS })],
+  ]);
   const failSweep = await sweepSettleEligiblePackages(wrapTxLedgerInsertFail(db, "Transient ledger write error"), T0);
   assert.deepEqual([failSweep.settledReadyCount, failSweep.failedCount, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_r11_tx")))?.status], [0, 1, "signed"]);
   assert.match(failSweep.failedPackages[0]!.error, /Transient ledger write error/);
@@ -203,7 +209,10 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   const card = encryptBankCard("6214830012348821", TEST_BANK_KEY);
   const seedPayee = async (db: InMemoryDb, wid: string, pid: string, name: string, bank: string, amt: number) => {
     await db.put(COLLECTIONS.USERS, mkWeaver(wid, { realName: name, bankName: bank, bankCardEncrypted: card.encrypted, bankCardLast4: card.last4 }));
-    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip" }));
+    await putMany(db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { assignedWeaverId: wid, status: "settled_ready", reviewMode: "skip", shippedAt: T0 - 9 * DAY_MS, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pid, { status: "signed", pickedUpAt: T0 - 9 * DAY_MS })],
+    ]);
     await accrueSettledPackage(db, { packageId: pid, weaverId: wid, craftFeeFen: asFen(amt), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 });
   };
   const db1 = new InMemoryDb();

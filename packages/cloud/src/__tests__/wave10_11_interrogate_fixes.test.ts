@@ -14,7 +14,7 @@ import {
   weaverAccountId, weaverReportCourierNoShow, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
 import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
-import { seedDoc , patchDoc } from "./_helpers.ts";
+import { mkOrder, mkShipment, patchDoc, putMany, seedDoc } from "./_helpers.ts";
 
 const T0 = Date.UTC(2026, 6, 1, 2, 0, 0);
 
@@ -44,19 +44,27 @@ test("Wave 10 [F06, F09, F11, F12]: kept-stock SLA escalation, ready_stock hold,
   assert.equal((await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(sub.reviewId!)))?.status, "pending");
 
   // F09: rejected ready_stock-only package escalates to manual_hold
-  await db.insert(COLLECTIONS.WEAVER_STOCK, {
-    _id: weaverStockId("usr_w1", "SKU_CAT"), weaverId: asUserId("usr_w1"), skuCode: "SKU_CAT", availableQty: 0, reservedQty: 1,
-    reservations: [{ orderId: "ord_rs_f09", packageId: "pkg_rs_f09", qty: 1, paid: true, expireAt: T0 + DAY_MS }],
-    items: [{ sourceType: "premade_quota", createdAt: T0 }],
-    oldestCreatedAt: T0, version: 1, updatedAt: T0,
-  });
-  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_rs_f09", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_rs_f09"], externalOrderIds: [], buyerUserId: "usr_b1",
-    buyerProvince: "浙江省", buyerCity: "杭州市",
-    itemsSnapshot: [{ skuCode: "SKU_CAT", skuName: "小猫挂件", qty: 1, saleType: "ready_stock", standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(500) }],
-    totalMin: 60, status: "waiting_dispatch", isReadyStockReuse: true, reservedStockDocId: weaverStockId("usr_w1", "SKU_CAT"),
-    attemptCount: 0, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
-  });
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_rs_f09", {
+      channel: "mp_wechat", buyerUserId: "usr_b1", skuCode: "SKU_CAT", qty: 1,
+      totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0),
+      reservedStockDocId: weaverStockId("usr_w1", "SKU_CAT"),
+      status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0,
+    })],
+    [COLLECTIONS.WEAVER_STOCK, {
+      _id: weaverStockId("usr_w1", "SKU_CAT"), weaverId: asUserId("usr_w1"), skuCode: "SKU_CAT", availableQty: 0, reservedQty: 1,
+      reservations: [{ orderId: "ord_rs_f09", packageId: "pkg_rs_f09", qty: 1, paid: true, expireAt: T0 + DAY_MS }],
+      items: [{ sourceType: "premade_quota", createdAt: T0 }],
+      oldestCreatedAt: T0, version: 1, updatedAt: T0,
+    }],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      _id: "pkg_rs_f09", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_rs_f09"], externalOrderIds: [], buyerUserId: "usr_b1",
+      buyerProvince: "浙江省", buyerCity: "杭州市",
+      itemsSnapshot: [{ skuCode: "SKU_CAT", skuName: "小猫挂件", qty: 1, saleType: "ready_stock", standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(500) }],
+      totalMin: 60, status: "waiting_dispatch", isReadyStockReuse: true, reservedStockDocId: weaverStockId("usr_w1", "SKU_CAT"),
+      attemptCount: 0, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
+    }],
+  ]);
   await dispatchPoolTick(db, { nowUtcMs: T0 + 1000 });
   await respondDispatchOffer(db, { packageId: "pkg_rs_f09", weaverId: "usr_w1", action: "reject", nowUtcMs: T0 + 2000 });
   const tick2 = await dispatchPoolTick(db, { nowUtcMs: T0 + 3000 });
@@ -116,17 +124,20 @@ test("Wave 10-11 [F08, F10, F13, F14, F17, F18, F19, F21, F23]: Lock-1 evict, pa
   await db14.insert(COLLECTIONS.USERS, { _id: asUserId("usr_w14"), phone: "13799990014", roles: ["weaver"], tags: [], verifyLevel: "none", funnelStage: "approved", pool: "live", acceptingOrders: true, acceptsTrial: false, restDays: [], dailyCapacityMin: 240, speedFactor: 1.0, creditScore: 100, stockQuota: {}, consecutiveTimeouts: 0, weaverNo: "ZJ26101", createdAt: T0, updatedAt: T0 });
   await db14.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_14a"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "DY_14A", skuCode: "SKU_A", qty: 1, totalPaidFen: asFen(10000), buyerShipFeeFen: asFen(0), status: "fulfilled", paidAt: T0, createdAt: T0, updatedAt: T0 });
   await db14.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_14b"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "DY_14B", skuCode: "SKU_B", qty: 1, totalPaidFen: asFen(10000), buyerShipFeeFen: asFen(0), status: "fulfilled", paidAt: T0, createdAt: T0, updatedAt: T0 });
-  await seedDoc(db14, COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_14m", channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", orderIds: ["ord_14a", "ord_14b"], externalOrderIds: ["DY_14A", "DY_14B"],
-    buyerProvince: "浙江省", buyerCity: "杭州市",
-    itemsSnapshot: [
-      { skuCode: "SKU_A", skuName: "小猫", qty: 1, saleType: "made_to_order", standardMin: 60, yarnBomSnapshot: [], craftFeeFen: asFen(3000), weaverShipShareFen: asFen(0), materialCostFen: asFen(500), yarnPoolAccrualFen: asFen(500) },
-      { skuCode: "SKU_B", skuName: "小狗", qty: 1, saleType: "made_to_order", standardMin: 60, yarnBomSnapshot: [], craftFeeFen: asFen(3000), weaverShipShareFen: asFen(0), materialCostFen: asFen(500), yarnPoolAccrualFen: asFen(500) },
-    ],
-    totalMin: 120, status: "signed", assignedWeaverId: "usr_w14", signedAt: T0, settleEligibleAt: T0 + 7 * DAY_MS,
-    aftersaleState: "signed_return_pending", aftersaleOrderIds: ["DY_14A"], confirmedRefundOrderIds: ["DY_14A"], orderAftersaleMap: { DY_14A: "confirmed" },
-    isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
-  });
+  await putMany(db14, [
+    [COLLECTIONS.ORDER_PACKAGES, {
+      _id: "pkg_14m", channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", orderIds: ["ord_14a", "ord_14b"], externalOrderIds: ["DY_14A", "DY_14B"],
+      buyerProvince: "浙江省", buyerCity: "杭州市",
+      itemsSnapshot: [
+        { skuCode: "SKU_A", skuName: "小猫", qty: 1, saleType: "made_to_order", standardMin: 60, yarnBomSnapshot: [], craftFeeFen: asFen(3000), weaverShipShareFen: asFen(0), materialCostFen: asFen(500), yarnPoolAccrualFen: asFen(500) },
+        { skuCode: "SKU_B", skuName: "小狗", qty: 1, saleType: "made_to_order", standardMin: 60, yarnBomSnapshot: [], craftFeeFen: asFen(3000), weaverShipShareFen: asFen(0), materialCostFen: asFen(500), yarnPoolAccrualFen: asFen(500) },
+      ],
+      totalMin: 120, status: "signed", assignedWeaverId: "usr_w14", shippedAt: T0 - DAY_MS, signedAt: T0, settleEligibleAt: T0 + 7 * DAY_MS,
+      aftersaleState: "signed_return_pending", aftersaleOrderIds: ["DY_14A"], confirmedRefundOrderIds: ["DY_14A"], orderAftersaleMap: { DY_14A: "confirmed" },
+      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
+    }],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_14m", { fulfillMode: "douyin_online", status: "signed", pickedUpAt: T0 - DAY_MS, updatedAt: T0 })],
+  ]);
   const ret14 = await recordDouyinReturnAtStation(db14, { packageId: "pkg_14m", adminUserId: "admin_1", advanceRatioBp: 5000, nowUtcMs: T0 + DAY_MS });
   assert.equal(ret14.refund.amountFen, 10000);
   assert.equal(ret14.advanceFen, 1500);
@@ -204,8 +215,11 @@ test("Wave 10-11 [F08, F10, F13, F14, F17, F18, F19, F21, F23]: Lock-1 evict, pa
 
   // F08: resolveInTransitReturn without paymentPort keeps MP refund in refunding (never succeeded without WxPay)
   const db08 = new InMemoryDb();
-  await seedDoc(db08, COLLECTIONS.ORDER_PACKAGES, { _id: "pkg_08", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_08"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "SKU_B", skuName: "测试", qty: 1, saleType: "made_to_order", standardMin: 30, yarnBomSnapshot: [], materialCostFen: asFen(300), craftFeeFen: asFen(1500), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(300) }], totalMin: 30, status: "shipped", assignedWeaverId: wBuy._id, shippedAt: T0, aftersaleState: "in_transit_intercept", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + DAY_MS, version: 1, updatedAt: T0 });
-  await db08.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_08"), channel: "mp_wechat", buyerUserId: bBuy._id, skuCode: "SKU_B", qty: 1, totalPaidFen: asFen(3900), buyerShipFeeFen: asFen(0), status: "paid", createdAt: T0, updatedAt: T0 });
+  await putMany(db08, [
+    [COLLECTIONS.ORDERS, { _id: asOrderId("ord_08"), channel: "mp_wechat", buyerUserId: bBuy._id, skuCode: "SKU_B", qty: 1, totalPaidFen: asFen(3900), buyerShipFeeFen: asFen(0), status: "paid", createdAt: T0, updatedAt: T0 }],
+    [COLLECTIONS.ORDER_PACKAGES, { _id: "pkg_08", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_08"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "SKU_B", skuName: "测试", qty: 1, saleType: "made_to_order", standardMin: 30, yarnBomSnapshot: [], materialCostFen: asFen(300), craftFeeFen: asFen(1500), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(300) }], totalMin: 30, status: "shipped", assignedWeaverId: wBuy._id, shippedAt: T0, aftersaleState: "in_transit_intercept", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + DAY_MS, version: 1, updatedAt: T0 }],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_08", { fulfillMode: "kuaidi100_pickup", status: "in_transit", pickedUpAt: T0, updatedAt: T0 })],
+  ]);
   const r08 = await resolveInTransitReturn(db08, { packageId: "pkg_08", outcome: "return_to_weaver_stock", adminUserId: "adm", nowUtcMs: T0 + 1000 });
   assert.equal(r08.refund?.status, "refunding");
 });

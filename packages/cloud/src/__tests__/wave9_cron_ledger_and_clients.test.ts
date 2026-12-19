@@ -217,7 +217,9 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
   const pkgUnaccrued = mkPkg("pkg_w9_unaccrued", { assignedWeaverId: w._id, status: "settled_ready" });
   await putMany(db, [
     [COLLECTIONS.ORDER_PACKAGES, pkgAccrued],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgAccrued._id, { status: "signed", pickedUpAt: T0 - DAY_MS })],
     [COLLECTIONS.ORDER_PACKAGES, pkgUnaccrued],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgUnaccrued._id, { status: "signed", pickedUpAt: T0 - DAY_MS })],
   ]);
   await accrueSettledPackage(db, { packageId: pkgAccrued._id, weaverId: w._id, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(400), nowUtcMs: T0 + 100 });
   const batchRes = await createSettlementBatchAndExportBankCsv(db, T0 + 200, bankKey);
