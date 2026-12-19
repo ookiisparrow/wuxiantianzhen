@@ -1,4 +1,4 @@
-const SAFE_HTML_TAG = Symbol.for("wxtz.safeHtml");
+const SAFE_HTML_TAG = Symbol("wxtz.safeHtml");
 /** @type {Record<string, string>} */
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -51,6 +51,15 @@ function stringifyInterpolant(value) {
  * @returns {import("./safeHtml.d.ts").SafeHtml}
  */
 export function html(strings, ...values) {
+  if (
+    !Array.isArray(strings) ||
+    !Object.isFrozen(strings) ||
+    !Array.isArray(strings.raw) ||
+    !Object.isFrozen(strings.raw) ||
+    strings.length !== strings.raw.length
+  ) {
+    throw new TypeError("html must be invoked as a tagged template literal: html`...`");
+  }
   let out = strings[0] ?? "";
   for (let i = 0; i < values.length; i++) {
     out += stringifyInterpolant(values[i]) + (strings[i + 1] ?? "");

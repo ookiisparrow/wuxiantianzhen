@@ -212,7 +212,53 @@ function splitTopLevelStatementsAligned(codeOnly, raw) {
   return stmts;
 }
 
-function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
+function isConsequentOnlyThrowOrSilent(codeOnly, raw, catchParamName) {
+  let innerCode = codeOnly;
+  let innerRaw = raw;
+  if (innerCode.startsWith("{") && innerCode.endsWith("}")) {
+    const b = extractBalancedAligned(innerCode, innerRaw, 0, "{", "}");
+    if (!b || b.endIdx !== innerCode.length - 1) return false;
+    innerCode = b.bodyCodeOnly;
+    innerRaw = b.bodyRaw;
+  }
+  const stmts = splitTopLevelStatementsAligned(innerCode, innerRaw);
+  if (stmts.length === 0) return true;
+  return stmts.every(
+    (s) => /^throw\b/.test(s.codeOnly) || isSilentCatchBodyAligned(s.codeOnly, s.raw, catchParamName) !== null,
+  );
+}
+
+function isSingleBranchIfSilent(codeOnly, raw, catchParamName) {
+  const m = codeOnly.match(/^if\s*\(/);
+  if (!m) return false;
+  const condBal = extractBalancedAligned(codeOnly, raw, m[0].length - 1, "(", ")");
+  if (!condBal) return false;
+  const afterCond = trimAligned(codeOnly.slice(condBal.endIdx + 1), raw.slice(condBal.endIdx + 1));
+  if (!afterCond.codeOnly) return false;
+  let consCode;
+  let consRaw;
+  if (afterCond.codeOnly.startsWith("{")) {
+    const bodyBal = extractBalancedAligned(afterCond.codeOnly, afterCond.raw, 0, "{", "}");
+    if (!bodyBal) return false;
+    const tail = afterCond.codeOnly.slice(bodyBal.endIdx + 1).trim();
+    if (tail.length > 0) return false;
+    consCode = afterCond.codeOnly.slice(0, bodyBal.endIdx + 1);
+    consRaw = afterCond.raw.slice(0, bodyBal.endIdx + 1);
+  } else {
+    if (/\belse\b/.test(afterCond.codeOnly)) return false;
+    consCode = afterCond.codeOnly;
+    consRaw = afterCond.raw;
+  }
+  if (!isConsequentOnlyThrowOrSilent(consCode, consRaw, catchParamName)) return false;
+  const cond = stripOuterParensAndTsCasts(condBal.bodyCodeOnly, condBal.bodyRaw).codeOnly;
+  if (/^(?:false|0|null|undefined|NaN|' *'|" *"|` *`|!\s*true|!\s*1)$/.test(cond)) return true;
+  if (!catchParamName) return true;
+  const mentionsParam = new RegExp(`\\b${catchParamName}\\b`).test(cond);
+  if (mentionsParam) return false;
+  return !/error|err\b|fault|abort|cancel|stale|unloaded|seq/i.test(cond);
+}
+
+function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) {
   const stmts = splitTopLevelStatementsAligned(bodyCodeOnly, bodyRaw);
   if (stmts.length === 0) return "empty_catch";
 
@@ -228,8 +274,21 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
       lastKind = "silent_void";
       continue;
     }
+    if (
+      c !== "return" &&
+      c !== "throw" &&
+      c !== "debugger" &&
+      (isTrivialLiteralExprAligned(c, r) || /^[A-Za-z_$][\w$]*$/.test(c))
+    ) {
+      lastKind = "silent_noop_expr";
+      continue;
+    }
     if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*[A-Za-z_$][\w$]*$/.test(c)) {
       lastKind = "silent_void";
+      continue;
+    }
+    if (isSingleBranchIfSilent(c, r, catchParamName)) {
+      lastKind = "silent_partial_if";
       continue;
     }
     const assignM = c.match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=\s*([\s\S]+)$/);
@@ -249,7 +308,11 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
         lastKind = "silent_return_void";
         continue;
       }
-      if (isTrivialLiteralExprAligned(restCode, restRaw)) {
+      const restStripped = stripOuterParensAndTsCasts(restCode, restRaw);
+      if (
+        isTrivialLiteralExprAligned(restCode, restRaw) ||
+        /^[A-Za-z_$][\w$]*$/.test(restStripped.codeOnly)
+      ) {
         lastKind = "silent_return_literal";
         continue;
       }
@@ -260,14 +323,85 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
   return lastKind;
 }
 
-function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
+function findLocalHandlerDefAligned(ident, fileCodeOnly, fileRaw) {
+  if (!fileCodeOnly) return null;
+  // function ident(...) { ... }
+  const fnRe = new RegExp(`\\bfunction\\s+${ident}\\s*\\(`, "g");
+  const fm = fnRe.exec(fileCodeOnly);
+  if (fm) {
+    const pBal = extractBalancedAligned(fileCodeOnly, fileRaw, fm.index + fm[0].length - 1, "(", ")");
+    if (pBal) {
+      const openBrace = fileCodeOnly.indexOf("{", pBal.endIdx + 1);
+      if (openBrace >= 0) {
+        const bBal = extractBalancedAligned(fileCodeOnly, fileRaw, openBrace, "{", "}");
+        if (bBal) {
+          return { kind: "block", codeOnly: bBal.bodyCodeOnly, raw: bBal.bodyRaw };
+        }
+      }
+    }
+  }
+  // const/let/var ident = <expr>;
+  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${ident}\\b[^=;]*=`, "g");
+  const vm = varRe.exec(fileCodeOnly);
+  if (vm) {
+    const start = vm.index + vm[0].length;
+    let dp = 0;
+    let db = 0;
+    let dk = 0;
+    let end = fileCodeOnly.length;
+    for (let i = start; i < fileCodeOnly.length; i += 1) {
+      const ch = fileCodeOnly[i];
+      if (ch === "(") dp += 1;
+      else if (ch === ")") dp -= 1;
+      else if (ch === "{") db += 1;
+      else if (ch === "}") {
+        if (db === 0) {
+          end = i;
+          break;
+        }
+        db -= 1;
+        if (db === 0 && dp === 0 && dk === 0) {
+          end = i + 1;
+          break;
+        }
+      } else if (ch === "[") dk += 1;
+      else if (ch === "]") dk -= 1;
+      else if ((ch === ";" || ch === "\n") && dp === 0 && db === 0 && dk === 0) {
+        const seg = fileCodeOnly.slice(start, i).trim();
+        if (seg.length > 0 && !seg.endsWith("=>")) {
+          end = i;
+          break;
+        }
+      }
+    }
+    return { kind: "expr", codeOnly: fileCodeOnly.slice(start, end), raw: fileRaw.slice(start, end) };
+  }
+  return null;
+}
+
+function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw, fileCodeOnly = "", fileRaw = "", visitedIdents = new Set()) {
   const cur = stripOuterParensAndTsCasts(argCodeOnly, argRaw);
   const c = cur.codeOnly;
   const r = cur.raw;
   if (!c) return null;
 
-  // Bare `noop` identifier
-  if (/^noop$/i.test(c)) return "dot_catch_noop";
+  // Bare identifier callback (e.g. `.catch(noop)`, `.catch(ignoreErr)`, or local silent function alias)
+  if (/^[A-Za-z_$][\w$]*$/.test(c)) {
+    if (/^(?:noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(c)) {
+      return "dot_catch_noop";
+    }
+    if (fileCodeOnly && !visitedIdents.has(c)) {
+      visitedIdents.add(c);
+      const def = findLocalHandlerDefAligned(c, fileCodeOnly, fileRaw);
+      if (def?.kind === "block") {
+        return isSilentCatchBodyAligned(def.codeOnly, def.raw);
+      }
+      if (def?.kind === "expr") {
+        return classifyPromiseRejectionHandlerAligned(def.codeOnly, def.raw, fileCodeOnly, fileRaw, visitedIdents);
+      }
+    }
+    return null;
+  }
 
   // Arrow function: `(async )? ( (...) | ident ) ( : ReturnType )? => body`
   let idx = 0;
@@ -309,8 +443,14 @@ function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
       if (rhs.codeOnly.startsWith("{") && rhs.codeOnly.endsWith("}")) {
         const b = extractBalancedAligned(rhs.codeOnly, rhs.raw, 0, "{", "}");
         if (b && b.endIdx === rhs.codeOnly.length - 1) return isSilentCatchBodyAligned(b.bodyCodeOnly, b.bodyRaw);
-      } else if (isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw)) {
-        return "dot_catch_literal";
+      } else {
+        const rhsStripped = stripOuterParensAndTsCasts(rhs.codeOnly, rhs.raw);
+        if (
+          isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw) ||
+          /^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)
+        ) {
+          return "dot_catch_literal";
+        }
       }
       return null;
     }
@@ -334,7 +474,7 @@ function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
   return null;
 }
 
-function findEnclosingTryLine(codeOnly, catchIdx) {
+function findEnclosingTryInfo(codeOnly, catchIdx) {
   // Walk backwards over whitespace to find the `}` closing the `try { ... }` block
   let i = catchIdx - 1;
   while (i >= 0 && /\s/.test(codeOnly[i])) i -= 1;
@@ -357,7 +497,18 @@ function findEnclosingTryLine(codeOnly, catchIdx) {
   const tryMatch = beforeBrace.match(/\btry\s*$/);
   if (!tryMatch) return null;
   const tryIdx = openBraceIdx - tryMatch[0].length;
-  return lineNumberAt(codeOnly, tryIdx);
+  return {
+    line: lineNumberAt(codeOnly, tryIdx),
+    bodyCodeOnly: codeOnly.slice(openBraceIdx + 1, i).trim(),
+  };
+}
+
+function isPureDecodeUriFallback(tryBodyCodeOnly, catchBodyCodeOnly) {
+  const retIdent = catchBodyCodeOnly.trim().match(/^return\s+([A-Za-z_$][\w$]*)\s*;?$/);
+  if (!retIdent) return false;
+  const ident = retIdent[1];
+  const tryM = tryBodyCodeOnly.match(/^return\s+decodeURIComponent\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*;?$/);
+  return Boolean(tryM && tryM[1] === ident);
 }
 
 function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
@@ -380,21 +531,26 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
   while ((m = catchRe.exec(codeOnly)) !== null) {
     const before = codeOnly.slice(Math.max(0, m.index - 2), m.index);
     if (before.endsWith(".")) continue;
-    const tryLineLocal = findEnclosingTryLine(codeOnly, m.index);
-    if (tryLineLocal === null) continue; // skips object/class methods like `{ catch() {} }`
+    const tryInfo = findEnclosingTryInfo(codeOnly, m.index);
+    if (tryInfo === null) continue; // skips object/class methods like `{ catch() {} }`
+    const tryLineLocal = tryInfo.line;
 
     let braceSearchStart = m.index + m[0].length;
     while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
+    let catchParamName = null;
     if (codeOnly[braceSearchStart] === "(") {
       const pBal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "(", ")");
       if (!pBal) continue;
+      const pm = pBal.bodyCodeOnly.trim().match(/^([A-Za-z_$][\w$]*)/);
+      if (pm) catchParamName = pm[1];
       braceSearchStart = pBal.endIdx + 1;
       while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
     }
     if (codeOnly[braceSearchStart] !== "{") continue;
     const bal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "{", "}");
     if (!bal) continue;
-    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (isPureDecodeUriFallback(tryInfo.bodyCodeOnly, bal.bodyCodeOnly)) continue;
+    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw, catchParamName);
     if (kind) {
       const catchLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
       const tryLine = baseLineOffset + tryLineLocal - 1;
@@ -416,9 +572,12 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
     if (!bal) continue;
     const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (method === "then" && args.length >= 2 && args[0].codeOnly.trim() === args[1].codeOnly.trim()) {
+      continue;
+    }
     const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
     if (!handlerArg) continue;
-    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw);
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
     if (kind) {
       const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
       if (!consumeExemption([hitLine, hitLine - 1])) {

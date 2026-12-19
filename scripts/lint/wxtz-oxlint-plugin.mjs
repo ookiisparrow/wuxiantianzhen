@@ -24,12 +24,43 @@ const IN_PAGE_FORBIDDEN_HOST_MODULES = new Set([
   "egocdpdriver",
 ]);
 
-const KERNEL_FORBIDDEN_NODE_BUILTINS = new Set(["fs", "http", "https", "child_process"]);
+const KERNEL_FORBIDDEN_NODE_BUILTINS = new Set([
+  "fs",
+  "path",
+  "os",
+  "net",
+  "crypto",
+  "dns",
+  "dgram",
+  "http",
+  "https",
+  "http2",
+  "tls",
+  "worker_threads",
+  "cluster",
+  "child_process",
+  "process",
+  "vm",
+  "inspector",
+  "v8",
+  "module",
+  "readline",
+  "stream",
+  "zlib",
+  "timers",
+  "perf_hooks",
+  "url",
+  "async_hooks",
+  "diagnostics_channel",
+  "wasi",
+  "tty",
+  "repl",
+]);
 const KERNEL_FORBIDDEN_HOST_MODULES = new Set(["browsersession", "egodriver", "egocdpdriver"]);
 
 const PURE_KERNEL_FORBIDDEN_GLOBALS = new Set(["setTimeout", "setInterval", "fetch"]);
 const GLOBAL_SCOPE_NAMES = new Set(["globalThis", "window", "self"]);
-const CAS_FN_NAMES = new Set(["transitionDoc", "transitionStatus", "casPatchDoc", "atomicUpdate"]);
+const CAS_FN_NAMES = new Set(["transitionDoc", "transitionStatus", "transitionOrderStatus", "casPatchDoc", "atomicUpdate", "atomicPatchStateDoc", "atomicTransitionStateDoc"]);
 const CAS_EXCLUDED_BASENAMES = new Set(["db.ts", "wxCloudAdapter.ts", "transition.ts", "orderLifecycle.ts"]);
 const CAS_RESULT_FIELDS = new Set(["moved", "updated", "doc"]);
 const PROMISE_AGGREGATOR_METHODS = new Set(["all", "allSettled", "race", "any"]);
@@ -161,7 +192,8 @@ function isForbiddenKernelSpecifier(spec) {
   const builtinRoot = extractNodeBuiltinRoot(spec);
   const leafName = getSpecifierLeafName(spec).toLowerCase();
   const isForbiddenKernelBuiltin =
-    builtinRoot !== null && KERNEL_FORBIDDEN_NODE_BUILTINS.has(builtinRoot);
+    spec.startsWith("node:") ||
+    (builtinRoot !== null && KERNEL_FORBIDDEN_NODE_BUILTINS.has(builtinRoot));
   return isForbiddenKernelBuiltin || KERNEL_FORBIDDEN_HOST_MODULES.has(leafName);
 }
 
@@ -448,6 +480,7 @@ const packageBoundaryRule = {
       relPath !== null && relPath.startsWith("packages/workstation/src/ego/in-page/");
     const repoRoot = findRepoRootFromFilename(normFilename, relPath);
     const createRequireAliases = new Set();
+    const getBuiltinModuleAliases = new Set();
 
     function checkSpecifier(sourceNode) {
       if (!sourceNode || sourceNode.type !== "Literal" || typeof sourceNode.value !== "string") {
@@ -562,10 +595,18 @@ const packageBoundaryRule = {
       ImportDeclaration(node) {
         if (
           isProdPackage &&
+          !isTypeOnlyImportDeclaration(node) &&
           node.source?.type === "Literal" &&
           (node.source.value === "node:module" || node.source.value === "module")
         ) {
           for (const spec of node.specifiers ?? []) {
+            if (spec.type === "ImportNamespaceSpecifier" || spec.type === "ImportDefaultSpecifier") {
+              context.report({
+                node: spec,
+                message: `Package boundary violation: namespace/default import from "${node.source.value}" is forbidden in production packages.`,
+              });
+              continue;
+            }
             if (getImportedName(spec) === "createRequire") {
               if (spec.local?.type === "Identifier") {
                 createRequireAliases.add(spec.local.name);
@@ -580,6 +621,34 @@ const packageBoundaryRule = {
         checkSpecifier(node.source);
         if (isKernelFile && !isTypeOnlyImportDeclaration(node)) {
           checkKernelTransitiveImports(node.source);
+        }
+      },
+      VariableDeclarator(node) {
+        if (!isProdPackage) return;
+        if (node.id?.type === "ObjectPattern") {
+          for (const prop of node.id.properties ?? []) {
+            if (prop.type !== "Property") continue;
+            const keyName = getPropertyKeyName(prop);
+            const localName =
+              prop.value?.type === "Identifier"
+                ? prop.value.name
+                : prop.value?.type === "AssignmentPattern" && prop.value.left?.type === "Identifier"
+                  ? prop.value.left.name
+                  : null;
+            if (!localName) continue;
+            if (keyName === "createRequire") {
+              createRequireAliases.add(localName);
+            } else if (keyName === "getBuiltinModule") {
+              getBuiltinModuleAliases.add(localName);
+            }
+          }
+        } else if (node.id?.type === "Identifier" && node.init) {
+          const initParts = unwrapGlobalMemberChain(node.init);
+          if (initParts && initParts[initParts.length - 1] === "createRequire") {
+            createRequireAliases.add(node.id.name);
+          } else if (initParts && initParts[initParts.length - 1] === "getBuiltinModule") {
+            getBuiltinModuleAliases.add(node.id.name);
+          }
         }
       },
       ExportNamedDeclaration(node) {
@@ -604,6 +673,17 @@ const packageBoundaryRule = {
         }
       },
       ExportAllDeclaration(node) {
+        if (
+          isProdPackage &&
+          node.exportKind !== "type" &&
+          node.source?.type === "Literal" &&
+          (node.source.value === "node:module" || node.source.value === "module")
+        ) {
+          context.report({
+            node,
+            message: `Package boundary violation: re-exporting from "${node.source.value}" is forbidden in production packages.`,
+          });
+        }
         checkSpecifier(node.source);
         if (isKernelFile && node.exportKind !== "type") {
           checkKernelTransitiveImports(node.source);
@@ -653,6 +733,16 @@ const packageBoundaryRule = {
             node,
             message: "Package boundary violation: calling createRequire() is forbidden in production packages.",
           });
+          return;
+        }
+        const isGetBuiltinModuleCall =
+          (callee.type === "Identifier" && (callee.name === "getBuiltinModule" || getBuiltinModuleAliases.has(callee.name))) ||
+          (callee.type === "MemberExpression" && getMemberPropertyName(callee) === "getBuiltinModule");
+        if (isGetBuiltinModuleCall) {
+          context.report({
+            node,
+            message: "Package boundary violation: calling process.getBuiltinModule() is forbidden in production packages.",
+          });
         }
       },
     };
@@ -700,11 +790,90 @@ const pureKernelRule = {
           });
           return;
         }
+        if (parts.length === 2 && parts[0] === "performance" && parts[1] === "now") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: performance.now() is forbidden in *.kernel.ts. Pass nowUtcMs as an explicit parameter.",
+          });
+          return;
+        }
+        if (
+          parts.length === 2 &&
+          parts[0] === "crypto" &&
+          (parts[1] === "randomUUID" || parts[1] === "getRandomValues")
+        ) {
+          context.report({
+            node,
+            message: `Pure kernel violation: crypto.${parts[1]}() is forbidden in *.kernel.ts. Pass deterministic inputs or a seed as explicit parameters.`,
+          });
+          return;
+        }
+        if (parts.length === 2 && parts[0] === "Reflect" && parts[1] === "construct") {
+          const targetParts = unwrapGlobalMemberChain(node.arguments?.[0]);
+          if (targetParts && targetParts.length === 1 && targetParts[0] === "Date") {
+            context.report({
+              node,
+              message:
+                "Pure kernel violation: Reflect.construct(Date, ...) is forbidden in *.kernel.ts. Pass an explicit timestamp parameter instead.",
+            });
+            return;
+          }
+        }
         if (parts.length === 1 && PURE_KERNEL_FORBIDDEN_GLOBALS.has(parts[0])) {
           context.report({
             node,
             message: `Pure kernel violation: ${parts[0]}() is forbidden in *.kernel.ts. Keep timers and network I/O outside the kernel.`,
           });
+        }
+      },
+      MemberExpression(node) {
+        if (node.parent?.type === "CallExpression" && node.parent.callee === node) return;
+        const parts = unwrapGlobalMemberChain(node);
+        if (!parts || parts.length !== 2) return;
+        if (parts[0] === "Date" && parts[1] === "now") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: referencing Date.now is forbidden in *.kernel.ts. Pass nowUtcMs as an explicit parameter.",
+          });
+        } else if (parts[0] === "Math" && parts[1] === "random") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: referencing Math.random is forbidden in *.kernel.ts. Pass deterministic inputs or a seed as explicit parameters.",
+          });
+        } else if (parts[0] === "performance" && parts[1] === "now") {
+          context.report({
+            node,
+            message:
+              "Pure kernel violation: referencing performance.now is forbidden in *.kernel.ts. Pass nowUtcMs as an explicit parameter.",
+          });
+        } else if (parts[0] === "crypto" && (parts[1] === "randomUUID" || parts[1] === "getRandomValues")) {
+          context.report({
+            node,
+            message: `Pure kernel violation: referencing crypto.${parts[1]} is forbidden in *.kernel.ts. Pass deterministic inputs or a seed as explicit parameters.`,
+          });
+        }
+      },
+      VariableDeclarator(node) {
+        if (node.id?.type !== "ObjectPattern" || !node.init) return;
+        const initParts = unwrapGlobalMemberChain(node.init);
+        if (!initParts || initParts.length !== 1) return;
+        for (const prop of node.id.properties ?? []) {
+          if (prop.type !== "Property") continue;
+          const keyName = getPropertyKeyName(prop);
+          if (
+            (initParts[0] === "Date" && keyName === "now") ||
+            (initParts[0] === "Math" && keyName === "random") ||
+            (initParts[0] === "performance" && keyName === "now") ||
+            (initParts[0] === "crypto" && (keyName === "randomUUID" || keyName === "getRandomValues"))
+          ) {
+            context.report({
+              node: prop,
+              message: `Pure kernel violation: destructuring ${initParts[0]}.${keyName} is forbidden in *.kernel.ts.`,
+            });
+          }
         }
       },
       NewExpression(node) {
@@ -757,13 +926,54 @@ function getObjectPatternKeyForVar(pattern, targetName) {
   return null;
 }
 
+function resolveContainerExpr(context, expr, visitedVars = new Set()) {
+  const cur = unwrapCalleeDown(expr);
+  if (!cur) return null;
+  if (cur.type === "ArrayExpression" || cur.type === "ObjectExpression") return cur;
+  if (cur.type !== "Identifier") return null;
+  const variable = resolveIdentifierVariable(context, cur);
+  if (!variable || visitedVars.has(variable)) return null;
+  visitedVars.add(variable);
+  for (const def of variable.defs ?? []) {
+    if (def.type === "Variable" && def.node?.type === "VariableDeclarator" && def.node.id?.type === "Identifier" && def.node.init) {
+      const resolved = resolveContainerExpr(context, def.node.init, visitedVars);
+      if (resolved) return resolved;
+    }
+  }
+  return null;
+}
+
 function isCasReference(context, expr, visitedVars = new Set()) {
   const cur = unwrapCalleeDown(expr);
   if (!cur) return false;
 
   if (cur.type === "MemberExpression") {
     const prop = getMemberPropertyName(cur);
-    return prop !== null && CAS_FN_NAMES.has(prop);
+    if (prop !== null && CAS_FN_NAMES.has(prop)) return true;
+    const container = resolveContainerExpr(context, cur.object, new Set(visitedVars));
+    if (container?.type === "ArrayExpression") {
+      if (cur.computed && cur.property?.type === "Literal" && typeof cur.property.value === "number") {
+        const elem = container.elements?.[cur.property.value];
+        return Boolean(elem && isCasReference(context, elem, visitedVars));
+      }
+      if (cur.computed) {
+        return (container.elements ?? []).some((elem) => elem && isCasReference(context, elem, visitedVars));
+      }
+    }
+    if (container?.type === "ObjectExpression") {
+      if (prop !== null) {
+        for (const p of container.properties ?? []) {
+          if (p.type === "Property" && getPropertyKeyName(p) === prop) {
+            if (isCasReference(context, p.value, visitedVars)) return true;
+          }
+        }
+      } else if (cur.computed) {
+        return (container.properties ?? []).some(
+          (p) => p.type === "Property" && isCasReference(context, p.value, visitedVars),
+        );
+      }
+    }
+    return false;
   }
 
   if (
@@ -802,6 +1012,24 @@ function isCasReference(context, expr, visitedVars = new Set()) {
       } else if (def.node.id?.type === "ObjectPattern") {
         const keyName = getObjectPatternKeyForVar(def.node.id, variable.name);
         if (keyName && CAS_FN_NAMES.has(keyName)) return true;
+        if (keyName && def.node.init) {
+          const container = resolveContainerExpr(context, def.node.init, new Set(visitedVars));
+          if (container?.type === "ObjectExpression") {
+            for (const p of container.properties ?? []) {
+              if (p.type === "Property" && getPropertyKeyName(p) === keyName && isCasReference(context, p.value, visitedVars)) {
+                return true;
+              }
+            }
+          }
+        }
+      } else if (def.node.id?.type === "ArrayPattern" && def.node.init) {
+        const container = resolveContainerExpr(context, def.node.init, new Set(visitedVars));
+        if (container?.type === "ArrayExpression") {
+          const idx = (def.node.id.elements ?? []).findIndex((el) => el?.type === "Identifier" && el.name === variable.name);
+          if (idx >= 0 && container.elements?.[idx] && isCasReference(context, container.elements[idx], visitedVars)) {
+            return true;
+          }
+        }
       }
     }
   }
@@ -1284,7 +1512,7 @@ function isCasExprConsumed(context, expr, mode = "cas", visitedVars = new Set())
           }
           return true;
         }
-        return true;
+        return isSimpleValueConsumed(context, chainCall, visitedVars);
       }
       if (prop === "catch" || prop === "finally") {
         return isCasExprConsumed(context, chainCall, mode, visitedVars);
@@ -1321,6 +1549,28 @@ function isCasExprConsumed(context, expr, mode = "cas", visitedVars = new Set())
   }
 
   if (parent.type === "CallExpression" && parent.arguments.includes(cur)) {
+    const parentCalleeParts = unwrapGlobalMemberChain(parent.callee);
+    if (parentCalleeParts) {
+      if (parentCalleeParts.length === 2 && parentCalleeParts[0] === "Promise" && parentCalleeParts[1] === "resolve") {
+        return isCasExprConsumed(context, parent, mode, visitedVars);
+      }
+      if (
+        (parentCalleeParts.length === 1 &&
+          (parentCalleeParts[0] === "Boolean" ||
+            parentCalleeParts[0] === "String" ||
+            parentCalleeParts[0] === "Number" ||
+            parentCalleeParts[0] === "Object")) ||
+        (parentCalleeParts.length === 2 &&
+          ((parentCalleeParts[0] === "JSON" && parentCalleeParts[1] === "stringify") ||
+            (parentCalleeParts[0] === "Object" &&
+              (parentCalleeParts[1] === "freeze" ||
+                parentCalleeParts[1] === "keys" ||
+                parentCalleeParts[1] === "values" ||
+                parentCalleeParts[1] === "entries"))))
+      ) {
+        return isSimpleValueConsumed(context, parent, visitedVars);
+      }
+    }
     return true;
   }
 
@@ -1512,11 +1762,21 @@ const noRawInnerHtmlRule = {
           checkWritePattern(node.left, node, "assignment");
         }
       },
+      NewExpression(node) {
+        const parts = unwrapGlobalMemberChain(node.callee);
+        if (parts && parts.length === 1 && parts[0] === "DOMParser") {
+          context.report({
+            node,
+            message:
+              "DOMParser is forbidden in packages/admin/src to prevent raw HTML parsing sinks. Use setHtml(el, html`...`) from packages/admin/src/safeHtml.js instead.",
+          });
+        }
+      },
       CallExpression(node) {
         const callee = unwrapCalleeDown(node.callee);
         if (!callee || callee.type !== "MemberExpression") return;
         const prop = getMemberPropertyName(callee);
-        if (prop === "insertAdjacentHTML" || prop === "createContextualFragment") {
+        if (prop === "insertAdjacentHTML" || prop === "createContextualFragment" || prop === "parseFromString") {
           context.report({
             node,
             message: `Raw .${prop}() call is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
@@ -1546,6 +1806,40 @@ const noRawInnerHtmlRule = {
             node,
             message: `Object.${prop}() call is forbidden in packages/admin/src to prevent dynamic DOM sink bypasses. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
           });
+          return;
+        }
+        if (
+          prop === "getOwnPropertyDescriptor" &&
+          (isNamedGlobalReceiver(callee.object, "Object") || isNamedGlobalReceiver(callee.object, "Reflect"))
+        ) {
+          const propArg = node.arguments?.[1];
+          const isStaticSafeProp =
+            propArg?.type === "Literal" &&
+            typeof propArg.value === "string" &&
+            !RAW_HTML_WRITE_PROPS.has(propArg.value);
+          if (!isStaticSafeProp) {
+            context.report({
+              node,
+              message: `${prop}() on raw HTML sink or dynamic property is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+            });
+          }
+          return;
+        }
+        if (prop === "assign" && isNamedGlobalReceiver(callee.object, "Object")) {
+          for (const arg of node.arguments?.slice(1) ?? []) {
+            if (arg?.type !== "ObjectExpression") continue;
+            for (const p of arg.properties ?? []) {
+              if (p.type !== "Property") continue;
+              const keyName = getPropertyKeyName(p);
+              if ((keyName && RAW_HTML_WRITE_PROPS.has(keyName)) || (p.computed && keyName === null)) {
+                context.report({
+                  node,
+                  message: `Object.assign() with ${keyName ? `.${keyName}` : "computed property"} is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+                });
+                return;
+              }
+            }
+          }
         }
       },
     };
@@ -1625,11 +1919,14 @@ const noJsdocAnyRule = {
             if (text[idx] !== "{") continue;
             const bal = readBalancedBraces(text, idx);
             if (!bal) continue;
-            if (/\bany\b/.test(bal.body)) {
+            const typeText = bal.body
+              .replace(/\r?\n[ \t]*\*(?=[ \t]|$)/g, " ")
+              .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "");
+            if (/\bany\b/.test(typeText) || /\*/.test(typeText)) {
               const atOffset = text.indexOf("@", m.index);
               context.report({
                 loc: offsetToBlockCommentLoc(comment, atOffset >= 0 ? atOffset : m.index),
-                message: `JSDoc @${tag} type must not use \`any\`. Replace with a concrete type or \`unknown\`.`,
+                message: `JSDoc @${tag} type must not use \`any\` or wildcard \`*\`. Replace with a concrete type or \`unknown\`.`,
               });
             }
           }
@@ -1688,6 +1985,9 @@ const FORBIDDEN_ROUTE_DB_HELPERS = new Set([
   "mustCasPatchDoc",
   "transitionDoc",
   "transitionStatus",
+  "transitionOrderStatus",
+  "atomicPatchStateDoc",
+  "atomicTransitionStateDoc",
   "mergeSystemConfig",
 ]);
 
@@ -1710,10 +2010,32 @@ function unwrapTransparentNode(node) {
   return cur;
 }
 
-function isDbReceiver(expr) {
+function isDbReceiver(context, expr, visitedVars = new Set()) {
   const target = unwrapTransparentNode(expr);
   if (!target) return false;
-  if (target.type === "Identifier") return target.name === "db";
+  if (target.type === "Identifier") {
+    if (target.name === "db") return true;
+    const variable = resolveIdentifierVariable(context, target);
+    if (!variable || visitedVars.has(variable)) return false;
+    visitedVars.add(variable);
+    for (const def of variable.defs ?? []) {
+      if (def.type === "Variable" && def.node?.type === "VariableDeclarator") {
+        if (def.node.id?.type === "Identifier" && def.node.init) {
+          if (isDbReceiver(context, def.node.init, visitedVars)) return true;
+        } else if (def.node.id?.type === "ObjectPattern") {
+          if (getObjectPatternKeyForVar(def.node.id, variable.name) === "db") return true;
+        }
+      }
+    }
+    for (const ref of variable.references ?? []) {
+      if (!ref.isWrite?.()) continue;
+      const parent = ref.identifier?.parent;
+      if (parent?.type === "AssignmentExpression" && parent.left === ref.identifier) {
+        if (isDbReceiver(context, parent.right, visitedVars)) return true;
+      }
+    }
+    return false;
+  }
   if (target.type === "MemberExpression") return getMemberPropertyName(target) === "db";
   return false;
 }
@@ -1740,10 +2062,19 @@ const noRouteDirectDbRule = {
   create(context) {
     const normFilename = normalizeFilename(context.filename);
     if (!ROUTE_FILE_RE.test(normFilename) || isTestOrReproPath(normFilename)) return {};
+    const dbKitNamespaces = new Set();
 
     return {
       ImportDeclaration(node) {
+        const isKitDbSource =
+          node.source?.type === "Literal" &&
+          typeof node.source.value === "string" &&
+          /(?:^|\/)kit\/db(?:\.[cm]?[jt]s)?$/.test(node.source.value);
         for (const spec of node.specifiers ?? []) {
+          if (isKitDbSource && spec.type === "ImportNamespaceSpecifier" && spec.local?.type === "Identifier") {
+            dbKitNamespaces.add(spec.local.name);
+            continue;
+          }
           const imported = getImportedName(spec);
           if (imported && FORBIDDEN_ROUTE_DB_HELPERS.has(imported)) {
             context.report({
@@ -1753,12 +2084,40 @@ const noRouteDirectDbRule = {
           }
         }
       },
+      VariableDeclarator(node) {
+        if (node.id?.type !== "ObjectPattern" || !node.init) return;
+        const initTarget = unwrapTransparentNode(node.init);
+        if (initTarget?.type !== "Identifier" || !dbKitNamespaces.has(initTarget.name)) return;
+        for (const prop of node.id.properties ?? []) {
+          if (prop.type !== "Property") continue;
+          const keyName = getPropertyKeyName(prop);
+          if (keyName && FORBIDDEN_ROUTE_DB_HELPERS.has(keyName)) {
+            context.report({
+              node: prop,
+              message: `Route handler must not destructure DB helper "${keyName}" from kit/db namespace. Move database queries into services/* or kit/*.`,
+            });
+          }
+        }
+      },
       CallExpression(node) {
         const callee = unwrapTransparentNode(node.callee);
         if (!callee || callee.type !== "MemberExpression") return;
         const propName = getMemberPropertyName(callee);
-        if (!propName || !FORBIDDEN_ROUTE_DB_METHODS.has(propName)) return;
-        if (!isDbReceiver(callee.object)) return;
+        if (!propName) return;
+        const objTarget = unwrapTransparentNode(callee.object);
+        if (
+          objTarget?.type === "Identifier" &&
+          dbKitNamespaces.has(objTarget.name) &&
+          FORBIDDEN_ROUTE_DB_HELPERS.has(propName)
+        ) {
+          context.report({
+            node,
+            message: `Route handler must not call DB helper "${objTarget.name}.${propName}()". Move database queries into services/* or kit/*.`,
+          });
+          return;
+        }
+        if (!FORBIDDEN_ROUTE_DB_METHODS.has(propName)) return;
+        if (!isDbReceiver(context, callee.object)) return;
         context.report({
           node,
           message: `Route handler must not call direct DB method ".${propName}()". Pass db into a service helper instead.`,

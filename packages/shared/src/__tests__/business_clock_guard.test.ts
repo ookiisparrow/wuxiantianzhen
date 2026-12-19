@@ -10,9 +10,40 @@ import {
 } from "../businessClock.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-const CST_CLOCK_LITERAL_RE = /["'`](0\d|1\d|2[0-3]):[0-5]\d["'`]/g;
+const CST_CLOCK_LITERAL_RE = /["'`](?:[01]?\d|2[0-3]):[0-5]\d["'`]/g;
 const CST_OFFSET_MATH_RE =
-  /\b28_?800(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))\b|\b28\.8e6\b|\b8\s*\*\s*(?:3_?600(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))|60\s*\*\s*60\s*\*\s*(?:1_?000|1e3)|HOUR_MS)\b|\b(?:3_?600(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))|60\s*\*\s*60\s*\*\s*(?:1_?000|1e3)|HOUR_MS)\s*\*\s*8\b/g;
+  /\b28_?800(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))\b|\b28\.8e6\b|\b8\s*\*\s*(?:3_?600(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))|60\s*\*\s*60\s*\*\s*(?:1_?000|1e3)|HOUR_MS)\b|\b(?:3_?600(?:_?000|e3|\s*\*\s*(?:1_?000|1e3))|60\s*\*\s*60\s*\*\s*(?:1_?000|1e3)|HOUR_MS)\s*\*\s*8\b|\b(?:1_?000|1e3)\s*\*\s*(?:60\s*\*\s*60|3_?600)\s*\*\s*8\b|\b(?:480\s*\*\s*60|60\s*\*\s*480)\s*\*\s*(?:1_?000|1e3)\b|\b(?:1_?000|1e3)\s*\*\s*(?:480\s*\*\s*60|60\s*\*\s*480)\b|\b(?:480\s*\*\s*(?:60_?000|60e3|MINUTE_MS)|(?:60_?000|60e3|MINUTE_MS)\s*\*\s*480)\b/g;
+const NUMERIC_PRODUCT_RE = /\b\d[\d_]*(?:\.\d+)?(?:e[+-]?\d+)?(?:\s*\*\s*\d[\d_]*(?:\.\d+)?(?:e[+-]?\d+)?)+\b/gi;
+const CST_OFFSET_MS_VALUE = 28_800_000;
+
+function foldSimpleStringConcats(src: string): string {
+  let prev = src;
+  const pairRe = /(["'`])([^"'`\\\r\n$]*)\1\s*\+\s*(["'`])([^"'`\\\r\n$]*)\3/g;
+  for (let i = 0; i < 8; i += 1) {
+    const next = prev.replace(pairRe, (_m, q1: string, a: string, _q2: string, b: string) => `${q1}${a}${b}${q1}`);
+    if (next === prev) break;
+    prev = next;
+  }
+  return prev;
+}
+
+function findCstOffsetMatches(src: string): string[] {
+  const matches = [...src.matchAll(CST_OFFSET_MATH_RE)].map((m) => m[0]);
+  const seen = new Set(matches);
+  for (const m of src.matchAll(NUMERIC_PRODUCT_RE)) {
+    const expr = m[0];
+    if (seen.has(expr)) continue;
+    const factors = expr.split("*").map((part) => Number(part.trim().replace(/_/g, "")));
+    if (factors.every((n) => Number.isFinite(n))) {
+      const product = factors.reduce((acc, n) => acc * n, 1);
+      if (product === CST_OFFSET_MS_VALUE) {
+        matches.push(expr);
+        seen.add(expr);
+      }
+    }
+  }
+  return matches;
+}
 
 const SCAN_DIRS = [
   "packages/shared/src",
@@ -97,7 +128,7 @@ function ensureMpTsHooks(): void {
 }
 
 async function collectRatchetViolations(opts: {
-  pattern: RegExp;
+  findMatches: (src: string) => string[];
   exemptFiles: ReadonlySet<string>;
   allowlist: Readonly<Record<string, number>>;
   maxTotal: number;
@@ -113,7 +144,7 @@ async function collectRatchetViolations(opts: {
       const rel = path.relative(ROOT, filePath).split(path.sep).join("/");
       if (opts.exemptFiles.has(rel)) continue;
       const src = lexJsTs(fs.readFileSync(filePath, "utf8")).codeNoComments;
-      const matches = [...src.matchAll(opts.pattern)].map((m) => m[0]);
+      const matches = opts.findMatches(src);
       if (matches.length === 0) continue;
       totalCount += matches.length;
       const allowed = opts.allowlist[rel] ?? 0;
@@ -134,14 +165,18 @@ async function collectRatchetViolations(opts: {
 
 test("Business clock guard: no new CST HH:MM literals across all 6 packages outside businessClock.ts, config.ts defaults, and shipDefaults.ts", async () => {
   const { lexJsTs } = await loadJsLexer();
+  const findClockLiterals = (src: string): string[] =>
+    [...foldSimpleStringConcats(src).matchAll(CST_CLOCK_LITERAL_RE)].map((m) => m[0]);
 
   assert.deepEqual(
-    [...lexJsTs('const a = "09:00"; const b = \'09:00\'; const c = `09:00`; // "10:30"\n/* \'11:30\' */').codeNoComments.matchAll(CST_CLOCK_LITERAL_RE)].map((m) => m[0]),
-    ['"09:00"', "'09:00'", "`09:00`"],
+    findClockLiterals(
+      lexJsTs('const a = "09:00"; const b = \'9:00\'; const c = `09:00`; const d = "09" + ":00"; // "10:30"\n/* \'11:30\' */').codeNoComments,
+    ),
+    ['"09:00"', "'9:00'", "`09:00`", '"09:00"'],
   );
 
   const violations = await collectRatchetViolations({
-    pattern: CST_CLOCK_LITERAL_RE,
+    findMatches: findClockLiterals,
     exemptFiles: EXEMPT_FILES,
     allowlist: RATCHET_ALLOWLIST,
     maxTotal: MAX_TOTAL_RATCHET_COUNT,
@@ -162,17 +197,21 @@ test("Business clock guard: no new hardcoded +8h CST millisecond offsets across 
     "const t = (n: number): number => n + 8 * HOUR_MS;",
     "const t = (n: number): number => n + HOUR_MS * 8;",
     "const t = (n: number): number => n + 3600 * 1000 * 8;",
+    "const t = (n: number): number => n + 1000 * 60 * 60 * 8;",
+    "const t = (n: number): number => n + 1000 * 3600 * 8;",
+    "const t = (n: number): number => n + 480 * 60 * 1000;",
+    "const t = (n: number): number => n + 60 * 480 * 1000;",
   ]) {
     const stripped = lexJsTs(sample).codeNoComments;
-    assert.ok([...stripped.matchAll(CST_OFFSET_MATH_RE)].length >= 1, `CST_OFFSET_MATH_RE must match ${sample}`);
+    assert.ok(findCstOffsetMatches(stripped).length >= 1, `findCstOffsetMatches must match ${sample}`);
   }
   assert.deepEqual(
-    [...lexJsTs("// n + 8 * 3600 * 1000\n/* n + 28800000 */").codeNoComments.matchAll(CST_OFFSET_MATH_RE)].map((m) => m[0]),
+    findCstOffsetMatches(lexJsTs("// n + 8 * 3600 * 1000\n/* n + 28800000 */").codeNoComments),
     [],
   );
 
   const violations = await collectRatchetViolations({
-    pattern: CST_OFFSET_MATH_RE,
+    findMatches: findCstOffsetMatches,
     exemptFiles: OFFSET_EXEMPT_FILES,
     allowlist: OFFSET_RATCHET_ALLOWLIST,
     maxTotal: MAX_OFFSET_RATCHET_COUNT,

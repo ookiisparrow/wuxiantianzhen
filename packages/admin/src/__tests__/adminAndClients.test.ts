@@ -17,11 +17,29 @@ const { lexJsTs } = (await import(new URL("../../../../scripts/audit/js-lexer.mj
   lexJsTs: (src: string) => { codeNoComments: string };
 };
 
+function decodeJsEscapesAndFoldConcats(src: string): string {
+  let out = src
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  const pairRe = /(["'`])([^"'`\\\r\n$]*)\1\s*\+\s*(["'`])([^"'`\\\r\n$]*)\3/g;
+  for (let i = 0; i < 8; i += 1) {
+    const next = out.replace(pairRe, (_m, q1: string, a: string, _q2: string, b: string) => `${q1}${a}${b}${q1}`);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 function stripMpComments(absPath: string, raw: string): string {
   const ext = path.extname(absPath).toLowerCase();
   if (ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".wxs") {
-    return lexJsTs(raw).codeNoComments;
+    return decodeJsEscapesAndFoldConcats(lexJsTs(raw).codeNoComments);
   }
+  if (ext === ".json") return decodeJsEscapesAndFoldConcats(raw);
   if (ext === ".wxml") return raw.replace(/<!--[\s\S]*?-->/g, "");
   if (ext === ".wxss") return raw.replace(/\/\*[\s\S]*?\*\//g, "");
   return raw;
@@ -234,12 +252,18 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
   const bFiles = walkMpSourceFiles(p("packages/mp-buyer"));
   assert.ok(wFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-weaver/utils/pageKit.ts"), "walkMpSourceFiles must cover packages/mp-weaver/utils/pageKit.ts");
   assert.ok(bFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-buyer/utils/version.ts"), "walkMpSourceFiles must cover packages/mp-buyer/utils/version.ts");
-  const FORBIDDEN_GET_LOCATION_RE = /\bwx\.getLocation\s*\(/;
+  const FORBIDDEN_GET_LOCATION_RE = /\bwx\s*\.\s*getLocation\b|\bwx\s*\[\s*["'`]getLocation["'`]\s*\]|["'`]getLocation["'`]/;
   const FORBIDDEN_EASE_IN_RE = /\bease-in\b(?!-out)/i;
   const FORBIDDEN_SCALE_ZERO_RE = /scale\(\s*0(?:\.0+)?\s*\)/i;
   const hasUnguardedHover = (css: string) => /:hover\b/.test(stripHoverMediaBlocks(css));
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test('wx.getLocation({ type: "wgs84" })'), true);
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'wx["get" + "Location"]({})')), true);
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test(stripMpComments("probe.ts", 'const fn = "getLocation"; wx[fn]({})')), true);
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test("wx.getFuzzyLocation({})"), false);
+  assert.equal(findWeaverCopyLeaks(stripMpComments("probe.ts", 'const s = "\\u542c\\u4e00\\u904d";')).some(({ term }) => term === "听一遍"), true);
+  assert.equal(findWeaverCopyLeaks(stripMpComments("probe.ts", 'const s = "听" + "一遍";')).some(({ term }) => term === "听一遍"), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const e = "\\u{1F600}";')), true);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(stripMpComments("probe.ts", 'const e = "\\uD83D\\uDE00";')), true);
   assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in;"), true);
   assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in-out;"), false);
   assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: opacity 0.2s ease-out;"), false);
