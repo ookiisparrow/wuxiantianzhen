@@ -163,7 +163,7 @@ export async function commitCsvStep12() {
         }),
         ...closedEntryChunks.map(closedPayloadOf),
       ];
-  let firstRes = /** @type {Record<string, unknown> | null} */ (null);
+  let firstRes = /** @type {import("@wxtz/shared").CloudActionOutput<"admin.commitDouyinCsv"> | null} */ (null);
   for (const pl of commitPayloads) {
     const res = await callAdmin("admin.commitDouyinCsv", pl);
     if (!firstRes && res) {

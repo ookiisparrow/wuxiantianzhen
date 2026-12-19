@@ -57,7 +57,8 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
   await assert.rejects(() => submitWeeklyYarnClaim(h.db, { weaverId: wId, sendAddrId: "addr_w_r07", items: [{ yarnCode: "YARN-WHITE-01", qty: 20 }], shippingFeeFen: asFen(250), nowUtcMs: h.now + 300 }), /Insufficient yarn pool balance/);
   for (const code of ["BAG_R04_A", "BAG_R04_B"]) await h.db.insert(COLLECTIONS.BAG_STICKERS, mkSticker(code, wId));
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r04_seal", { assignedWeaverId: wId, queueSeq: 1, status: "awaiting_seal", itemsSnapshot: [mkSnap({ materialCostFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN })] }));
-  await h.weaver("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1", standardSelfShipReimbFen: 9_999_900 }, h.now + 400);
+  assert.equal((await h.weaverErr("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1", standardSelfShipReimbFen: 9_999_900 }, h.now + 399)).code, ERROR_CODES.VALIDATION_ERROR);
+  await h.weaver("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1" }, h.now + 400);
   assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_r04_seal")))?.selfShipReimbFen, 500);
   await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, "pkg_r04_seal", (p) => ({ ...p, status: "signed", signedAt: h.now + 500, settleEligibleAt: h.now + 500 + 7 * DAY_MS }));
   await sweepSettleEligiblePackages(h.db, h.now + 8 * DAY_MS);
@@ -160,7 +161,8 @@ test("R15-R17: Douyin partial-merge refund, funnel region spoof/self-unlock bloc
   const kept = await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_MERGE_KEEP") && p.status !== "cancelled_full");
   assert.equal(kept.length, 1); assert.equal(kept[0]!.itemsSnapshot[0]!.qty, 1);
   const scUserId = (await h.weaver("oid_sc", "auth.login", { phone: "13500001601" })).user._id as string;
-  await h.weaver("oid_sc", "weaver.funnelStep1", { province: "四川省", city: "成都市", activeRecruitRegions: ["sw_ygc"], quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] });
+  assert.equal((await h.weaverErr("oid_sc", "weaver.funnelStep1", { province: "四川省", city: "成都市", activeRecruitRegions: ["sw_ygc"], quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] })).code, ERROR_CODES.VALIDATION_ERROR);
+  await h.weaver("oid_sc", "weaver.funnelStep1", { province: "四川省", city: "成都市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] });
   await h.weaverErr("oid_sc", "weaver.unlockExamSample", {}, h.now + 10);
   const hzId = (await h.weaver("oid_hz", "auth.login", { phone: "13500001602" })).user._id as string;
   await h.weaver("oid_hz", "weaver.funnelStep1", { province: "浙江省", city: "杭州市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] });

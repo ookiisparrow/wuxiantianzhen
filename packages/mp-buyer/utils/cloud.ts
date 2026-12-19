@@ -1,5 +1,5 @@
 /// <reference path="../typings/wx.d.ts" />
-import type { BuyerCloudAction, CloudActionInput, CloudActionOutput } from "../../shared/src/contracts/cloudContracts.ts";
+import type { BuyerCloudAction, CloudActionOutput, CloudCallWithOptsArgs } from "../../shared/src/contracts/cloudContracts.ts";
 import {
   fenToYuanText,
   isRecord,
@@ -71,9 +71,9 @@ async function getBuyerCloudClient(): Promise<WxCloudInstance> {
 
 export async function callBuyerCloud<A extends BuyerCloudAction>(
   action: A,
-  payload?: CloudActionInput<A>,
-  opts: { silent?: boolean } = {},
+  ...args: CloudCallWithOptsArgs<A, { silent?: boolean }>
 ): Promise<CloudActionOutput<A>> {
+  const [payload, opts = {}] = args;
   const localDev = getAppGlobal()?.localDev;
   const fail = (msg: string, code?: string): never => {
     if (!opts.silent) wx?.showToast?.({ title: msg, icon: "none", duration: 2600 });

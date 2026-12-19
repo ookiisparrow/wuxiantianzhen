@@ -1,5 +1,7 @@
 import type { EnvStage } from "../envStage.ts";
 import type {
+  ChannelDriverKind,
+  DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
   DoudianListingDraftSpec,
   DoudianPublishAction,
   DoudianShipMode,
@@ -13,6 +15,7 @@ import type {
   DouyinOrderCsvRow,
   DouyinRefundCsvRow,
   DouyinShippingBillInputRow,
+  ExpectedSenderAddress,
   OrderFulfillmentCard,
 } from "../doudian/types.ts";
 import type { Fen, YarnBomEntry } from "../money.ts";
@@ -41,6 +44,7 @@ import type {
   SilentPoolTier,
   StyleDoc,
   StyleEnrollmentDoc,
+  SystemConfigDoc,
   TicketDoc,
   UserDoc,
   VerifyLevel,
@@ -48,6 +52,7 @@ import type {
   YarnCatalogDoc,
   YarnClaimDoc,
 } from "../schemas.ts";
+import type { DoudianInternalFlagColor } from "../shippingSchedule.ts";
 import type {
   OrderPackageStatus,
   PhotoReviewStatus,
@@ -428,11 +433,11 @@ export type PublishUnifiedCatalogItemContractInput = {
 };
 
 export interface AdminSettingsSnapshotView {
-  doudian: { driver: string; shipPolicy: string; presaleCoolMin: number; spotCoolMin: number };
-  dispatch: Record<string, unknown> & {
-    dispatchStart?: string; dispatchEnd?: string; reviewSlaHours?: number;
-    miniappHorizonDays?: number; douyinHorizonDays?: number; cancelFreeHours?: number;
-    stallPingHours?: number; stallReclaimHours?: number; stockClearDays?: number; offerWindowMin?: number;
+  doudian: { driver: ChannelDriverKind; shipPolicy: "dual" | "single" | "manual"; presaleCoolMin: number; spotCoolMin: number };
+  dispatch: {
+    dispatchStart: string; dispatchEnd: string; reviewSlaHours: number;
+    miniappHorizonDays: number; douyinHorizonDays: number; cancelFreeHours: number;
+    stallPingHours: number; stallReclaimHours: number; stockClearDays: number; offerWindowMin: number;
   };
   yarn: { skeinRedeemUnitFen: number; minShipSkeins: number; shippingFeeFen: number; shippingFeeInProvFen: number; shippingFeeCrossProvFen: number };
   settlementPolicy: { douyinReturnAdvanceBp: number };
@@ -443,7 +448,7 @@ export interface AdminSettingsSnapshotView {
     solePropMonthlyCeilingFen: number; d1SlotsUsed: number; d2SlotsUsed: number; doudianSlotLimit: number;
   };
   warehouse: { contactName: string; contactPhone: string; province: string; city: string; district: string; detail: string; returnAddr: string };
-  legal: Record<string, unknown> & { contractVersion?: string; contractTitle?: string; contractSummary?: string; contractBody?: string };
+  legal: { contractVersion: string; contractTitle: string; contractSummary: string; contractBody: string };
   alertWebhook: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" };
   devices: Array<{
     deviceId: string; name: string; deviceType: "win11_helper" | "chrome_ext"; sub: string; tokenPreview: string;
@@ -458,6 +463,167 @@ export interface AdminSettingsSnapshotView {
       replenishedAt?: number; note: string;
     }>;
   };
+}
+
+export type AdminUpdateSettingsInput = {
+  doudian?: { driver?: ChannelDriverKind; shipPolicy?: "dual" | "single" | "manual"; presaleCoolMin?: number; spotCoolMin?: number };
+  dispatch?: {
+    dispatchStart?: string; dispatchEnd?: string; reviewSlaHours?: number;
+    miniappHorizonDays?: number; douyinHorizonDays?: number; cancelFreeHours?: number;
+    stallPingHours?: number; stallReclaimHours?: number; stockClearDays?: number;
+  };
+  yarn?: { skeinRedeemUnitFen?: number; shippingFeeFen?: number; shippingFeeInProvFen?: number; shippingFeeCrossProvFen?: number };
+  settlementPolicy?: { douyinReturnAdvanceBp?: number };
+  finance?: { legalEntityId?: string; monthlyRevenueTaxAlertFen?: number; taxBrakeFen?: number; solePropMonthlyCeilingFen?: number };
+  payment?: { mchId?: string; oldMchId?: string; newMchId?: string; selfShipReimbFen?: number };
+  authMigration?: { allowOpenidRebind?: boolean; allowUnionidRebind?: boolean };
+  warehouse?: { contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string; fullAddress?: string; returnAddr?: string };
+  legal?: { contractVersion?: string; contractTitle?: string; contractSummary?: string; contractBody?: string };
+}
+
+export interface AdminOverviewAftersaleCaseView {
+  packageId: string;
+  channel: OrderPackageDoc["channel"];
+  doudianShopId?: string;
+  aftersaleState: NonNullable<OrderPackageDoc["aftersaleState"]>;
+  stage: NonNullable<OrderPackageDoc["aftersaleState"]>;
+  status: OrderPackageStatus;
+  pkgStatus: OrderPackageStatus;
+  craftFeeFen: number;
+  orderIds: string[];
+  externalOrderIds: string[];
+  aftersaleOrderIds: string[];
+  parentExternalOrderIds: string[];
+  parentOrderIdByExtId: Record<string, string>;
+  confirmedRefundOrderIds: string[];
+  pendingAftersaleOrderIds: string[];
+  primaryOrderId: string;
+  skuSummary: string;
+  weaverId: string;
+  weaverNo: string;
+  weaverName: string;
+  trackingNo: string;
+  carrierCode: string;
+  shipmentStatus: string;
+  courierName: string;
+  courierPhone: string;
+  stationPhone: string;
+  aftersaleReturnTrackingNo: string;
+  aftersaleNote: string;
+  aftersaleRequestedAt: number;
+  safeProofText: string;
+}
+
+export interface AdminOverviewCoolingOrderView {
+  packageId: string;
+  channel: OrderPackageDoc["channel"];
+  orderIds: string[];
+  externalOrderIds: string[];
+  skuSummary: string;
+  dispatchableAt: number;
+  remainMin: number;
+}
+
+export interface AdminOverviewInTransitPackageView {
+  packageId: string;
+  orderId: string;
+  weaverId: string;
+  trackingNo: string;
+  pickedUpAt: number;
+  status: OrderPackageStatus;
+}
+
+export interface AdminOverviewResponse {
+  envStage: EnvStage;
+  envId?: string;
+  readyToShipCount: number;
+  readyPackages: OrderPackageDoc[];
+  doudianDispatchGroups: DoudianDispatchGroupItem[];
+  doudianAddressTodos: DoudianAddressTodoItem[];
+  aftersaleCases: AdminOverviewAftersaleCaseView[];
+  manualHoldPackages: OrderPackageDoc[];
+  escalatedReviews: PhotoReviewDoc[];
+  funnelCandidates: RecruitFunnelDoc[];
+  pendingStarterKits: Array<RecruitFunnelDoc & { weaverNo: string; realName: string; smartAddr: string }>;
+  pendingRefunds: RefundDoc[];
+  returnStationItems: RefundDoc[];
+  pendingCourierClaims: RefundDoc[];
+  openTicketsCount: number;
+  openTickets: TicketDoc[];
+  currentMonthSalesFen: number;
+  taxPolicy: {
+    monthlyRevenueTaxAlertFen: number;
+    taxBrakeFen: number;
+    solePropMonthlyCeilingFen: number;
+  };
+  d1SlotsUsed: number;
+  d2SlotsUsed: number;
+  coolingOrders: AdminOverviewCoolingOrderView[];
+  inTransitPackages: AdminOverviewInTransitPackageView[];
+  openSettlementBatches: SettlementBatchDoc[];
+  settledBatches: SettlementBatchDoc[];
+  latestReconcileStatus: Record<string, unknown> | null;
+}
+
+export interface CopilotAutoReshipTaskView {
+  packageId: string;
+  externalOrderIds: string[];
+  parentExternalOrderIds?: string[];
+  weaverId: string;
+  weaverNo: string;
+  doudianAddressAlias: string;
+  expectedSenderAddress?: ExpectedSenderAddress;
+  trackingNo: string;
+  failedCarrierCode?: string;
+  excludedCarriers: string[];
+  blockedCarriers: string[];
+  preferJdUrgentRelay: boolean;
+  cancelOnly?: boolean;
+  reason: string;
+}
+
+export interface CopilotUrgentCancelShipmentView {
+  packageId: string;
+  externalOrderIds: string[];
+  trackingNo: string;
+  reason: string;
+}
+
+export interface CopilotFlagSyncTaskView {
+  packageId: string;
+  externalOrderIds: string[];
+  flagColor: DoudianInternalFlagColor;
+}
+
+export interface AdminCopilotStateSnapshotResponse {
+  knownActiveExternalOrderIds: string[];
+  readyDispatchGroups: DoudianDispatchGroupItem[];
+  deferredDispatchCount: number;
+  autoReshipTasks: CopilotAutoReshipTaskView[];
+  urgentCancelShipments: CopilotUrgentCancelShipmentView[];
+  flagSyncTasks: CopilotFlagSyncTaskView[];
+  pickupTrackingOrderIds: string[];
+  addressTodos: DoudianAddressTodoItem[];
+  addressDeletionTodos: Array<Omit<DoudianAddressTodoItem, "smartFillLine">>;
+  doudianSettings: {
+    driver: ChannelDriverKind;
+    shipPolicy: "dual" | "single" | "manual";
+    presaleCoolMin: number;
+    spotCoolMin: number;
+  };
+}
+
+export interface DailySettleAndReconcileResponse {
+  settledReadyCount: number;
+  failedCount: number;
+  failedPackages: Array<{ packageId: string; error: string }>;
+  skippedOpenRefundCount: number;
+  reconciledWeavers: number;
+  mismatches: string[];
+  analyticsError?: string;
+  alertNotificationId?: string;
+  alertSmsSent?: boolean;
+  alertWebhookSent?: boolean;
 }
 
 export interface PublishUnifiedCatalogItemContractResult {
@@ -517,7 +683,7 @@ export interface WeeklyGovernanceResponse {
   recommendOpenRecruitment: boolean; accruedPayableFen: Fen; unaccruedInFlightCraftFen: Fen; projected14dCashOutflowFen: Fen;
 }
 
-export interface CloudContractMap extends Record<SharedCloudActionName, { req: Record<string, unknown>; res: unknown }> {
+export interface CloudContractMap extends Record<SharedCloudActionName, { req: object; res: unknown }> {
   "auth.login": {
     req: { phoneCode?: string; phone?: string; nickname?: string };
     res: { user: ClientSafeUserView; created: boolean; mergedByPhone: boolean };
@@ -527,7 +693,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     req: { province: string; city: string; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[] };
     res: { passedQuizAndRegion: boolean; stage: RecruitFunnelStage; silentPool?: SilentPoolTier; reason?: string };
   };
-  "weaver.unlockExamSample": { req: Record<string, unknown>; res: RecruitFunnelDoc };
+  "weaver.unlockExamSample": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
   "weaver.submitTrialPhotos": {
     req: { frontPhotoFileId: string; sidePhotoFileId: string };
     res: { funnel: RecruitFunnelDoc; reviewId: string };
@@ -540,13 +706,13 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     res: { funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string; addressId?: string };
   };
   "weaver.signContract": { req: { contractVersion?: string; dailyCapacityMin?: number }; res: ClientSafeUserView };
-  "weaver.confirmStarterKitReceived": { req: Record<string, unknown>; res: RecruitFunnelDoc };
-  "weaver.dashboard": { req: Record<string, unknown>; res: WeaverDashboardResponse };
+  "weaver.confirmStarterKitReceived": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
+  "weaver.dashboard": { req: CloudEmptyPayload; res: WeaverDashboardResponse };
   "weaver.saveBankCard": {
     req: { realName: string; bankName: string; bankCardNo: string };
     res: { weaverId: string; realName: string; bankName: string; bankCardLast4: string; bankCardMasked: string; verifyLevel: VerifyLevel };
   };
-  "weaver.saveAddress": { req: CloudAddressInput & Record<string, unknown>; res: AddressDoc };
+  "weaver.saveAddress": { req: CloudAddressInput; res: AddressDoc };
   "weaver.reportTrackingNo": {
     req: { packageId: string; trackingNo: string; carrierCode?: string };
     res: { shipment: ShipmentDoc; labelVerifiedAt: number };
@@ -605,8 +771,8 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     req: { acceptingOrders: boolean; pauseUntil?: number; restDays?: string[] };
     res: ClientSafeUserView;
   };
-  "weaver.requestExit": { req: Record<string, unknown>; res: { refundedFen: Fen; wxRefundId?: string } };
-  "weaver.submitTicket": { req: CloudTicketSubmitInput & Record<string, unknown>; res: TicketDoc };
+  "weaver.requestExit": { req: CloudEmptyPayload; res: { refundedFen: Fen; wxRefundId?: string } };
+  "weaver.submitTicket": { req: CloudTicketSubmitInput; res: TicketDoc };
   "weaver.myTickets": { req: { limit?: number }; res: TicketDoc[] };
 
   "reviewer.login": {
@@ -637,7 +803,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
       sellabilityByProductId?: Record<string, { sellable: boolean; availableReadyUnits: number; reason?: string }>;
     };
   };
-  "buyer.saveAddress": { req: CloudAddressInput & Record<string, unknown>; res: AddressDoc };
+  "buyer.saveAddress": { req: CloudAddressInput; res: AddressDoc };
   "buyer.checkSellability": {
     req: { productId: string; qty?: number };
     res: { sellable: boolean; availableReadyUnits: number; reason?: "temporarily_sold_out" | "off_sale" };
@@ -659,7 +825,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     res: RefundDoc;
   };
   "buyer.subscribeRestock": { req: { productId: string }; res: NotificationDoc };
-  "buyer.submitTicket": { req: CloudTicketSubmitInput & Record<string, unknown>; res: TicketDoc };
+  "buyer.submitTicket": { req: CloudTicketSubmitInput; res: TicketDoc };
   "buyer.myTickets": { req: { limit?: number }; res: TicketDoc[] };
 
   "admin.login": {
@@ -686,7 +852,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     };
   };
   "admin.listDeviceSessions": {
-    req: Record<string, unknown>;
+    req: CloudEmptyPayload;
     res: Array<{ deviceId: string; name: string; deviceType: "win11_helper" | "chrome_ext"; active: boolean; revoked: boolean; issuedAt: number; expiresAt: number; lastSeenAt: number }>;
   };
   "admin.revokeDeviceSession": {
@@ -694,8 +860,8 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
     res: { revoked: boolean; deviceId?: string; revokedCount?: number; revokedDeviceIds?: string[]; keptDeviceId?: string };
   };
   "admin.overview": {
-    req: Record<string, unknown>;
-    res: { envStage?: EnvStage; currentMonthSalesFen?: number; doudianDispatchGroups?: DoudianDispatchGroupItem[]; [key: string]: unknown };
+    req: CloudEmptyPayload;
+    res: AdminOverviewResponse;
   };
   "admin.shipStarterKit": { req: { userId: string; trackingNo: string; carrier?: string; costFen?: number }; res: RecruitFunnelDoc };
   "admin.funnelPassPortfolio": { req: { userId: string; examSampleCode?: string }; res: { approvedCount: number } };
@@ -722,14 +888,14 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   "admin.releaseManualHold": { req: { packageId: string; reason?: string }; res: { package: OrderPackageDoc } };
   "admin.listTickets": { req: { status?: TicketStatus; userId?: string; role?: "buyer" | "weaver"; limit?: number }; res: TicketDoc[] };
   "admin.resolveTicket": { req: { ticketId: string; reply: string; nextStatus?: "processing" | "resolved" }; res: TicketDoc };
-  "admin.setConfig": { req: { key: string; value: Record<string, unknown> }; res: Record<string, unknown> };
-  "admin.getConfig": { req: { key: string }; res: Record<string, unknown> | null };
+  "admin.setConfig": { req: { key: string; value: Record<string, unknown> }; res: SystemConfigDoc };
+  "admin.getConfig": { req: { key: string }; res: SystemConfigDoc | null };
   "admin.getSettingsSnapshot": {
-    req: Record<string, unknown>;
+    req: CloudEmptyPayload;
     res: AdminSettingsSnapshotView;
   };
   "admin.updateSettings": {
-    req: Record<string, unknown>;
+    req: AdminUpdateSettingsInput;
     res: { updatedSections: string[]; snapshot: AdminSettingsSnapshotView };
   };
   "admin.generateBagStickers": { req: { weaverId: string; batchId?: string; codes?: string[]; qty?: number }; res: BagStickerBatchResultView };
@@ -768,10 +934,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
       closedRefundExternalIds?: string[]; closedRefundEntries?: Array<{ externalOrderId: string; parentExternalOrderId?: string }>;
       maxSingleCustomerMin?: number; doudianShopId?: string; enableEarlyMakeRefundChoice?: boolean;
     };
-    res: {
-      createdPackages: number; mergedOrders: number; cancelledPreMake: number;
-      autoDispatchedCount?: number; cancelPickupPendingPackageIds?: string[]; [key: string]: unknown;
-    };
+    res: DouyinCommitResultView & { autoDispatchedCount?: number };
   };
   "admin.holdPackage": { req: { packageId: string; reason?: string }; res: { package: OrderPackageDoc } };
   "admin.setAlertWebhook": { req: { url?: string; enabled?: boolean }; res: { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" } };
@@ -787,7 +950,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   };
   "admin.getCopilotStateSnapshot": {
     req: { doudianShopId?: string };
-    res: { addressTodos: DoudianAddressTodoItem[]; addressDeletionTodos: Array<Omit<DoudianAddressTodoItem, "smartFillLine"> & { smartFillLine?: string }>; doudianSettings: { driver?: string; [key: string]: unknown }; [key: string]: unknown };
+    res: AdminCopilotStateSnapshotResponse;
   };
   "admin.recordAutoReship": {
     req: { packageId: string; failedCarrierCode?: string; newTrackingNo: string; newCarrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string };
@@ -820,11 +983,15 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   };
   "admin.resetCancelledDouyinPickup": {
     req: { packageId?: string; trackingNo?: string; reason?: string };
-    res: { packageId: string; alreadyReset: boolean; voidedTrackingNo?: string; [key: string]: unknown };
+    res: { reset: boolean; alreadyReset: boolean; packageId: string; voidedTrackingNo?: string; shipment: ShipmentDoc };
   };
   "admin.checkWeaverAddressDeletePreflight": {
     req: { userId?: string; weaverNo?: string; doudianShopId?: string; allowDirtyAddressReplace?: boolean };
-    res: { userId: string; weaverNo?: string; userExists: boolean; canDelete: boolean; reason?: string; inFlightPackageIds: string[]; [key: string]: unknown };
+    res: {
+      userId: string; weaverNo?: string; userExists: boolean; canDelete: boolean; reason?: string;
+      doudianAddrSyncState?: DoudianAddrSyncState; inFlightPackageIds: string[];
+      inFlightByStatus: Record<string, number>; blockingShopIds: string[];
+    };
   };
   "admin.exportSupplierYarnCsv": {
     req: { weekKey: string };
@@ -891,17 +1058,20 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   "admin.bindStyleDoudianProduct": { req: { skuCode: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }; res: StyleDoc };
   "admin.upsertProduct": { req: UpsertProductContractInput; res: ProductDoc };
   "admin.listCatalogStudioAssets": {
-    req: Record<string, unknown>;
-    res: { yarns: YarnCatalogDoc[]; patternModules: PatternModuleDoc[]; patterns: PatternDoc[]; styles: StyleDoc[]; products: ProductDoc[]; goldenTemplate?: { defaultCategoryId?: string; [key: string]: unknown } };
+    req: CloudEmptyPayload;
+    res: {
+      yarns: YarnCatalogDoc[]; patternModules: PatternModuleDoc[]; patterns: PatternDoc[];
+      styles: StyleDoc[]; products: ProductDoc[]; goldenTemplate: typeof DEFAULT_DOUDIAN_GOLDEN_TEMPLATE;
+    };
   };
   "admin.publishUnifiedCatalogItem": { req: PublishUnifiedCatalogItemContractInput; res: PublishUnifiedCatalogItemContractResult };
   "admin.listWeavers": {
-    req: Record<string, unknown>;
+    req: CloudEmptyPayload;
     res: { weavers: AdminWeaverListItemView[]; d1SlotsUsed: number; d2SlotsUsed: number; doudianSlotLimit: number };
   };
   "admin.toggleStyleEnrollment": { req: { weaverId: string; skuCode: string; certified: boolean }; res: StyleEnrollmentDoc };
   "admin.getRecruitAdminState": {
-    req: Record<string, unknown>;
+    req: CloudEmptyPayload;
     res: {
       passPercentile: number;
       regionGates: Array<{ key: string; name: string; open: boolean }>;
@@ -922,12 +1092,12 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
       auditLogs: Array<{ _id: string; actorUserId: string; action: string; targetId?: string; summary: string; createdAt: number }>;
     };
   };
-  "admin.systemHealthCheck": { req: Record<string, unknown>; res: AdminHealthCheckResponse };
+  "admin.systemHealthCheck": { req: CloudEmptyPayload; res: AdminHealthCheckResponse };
   "admin.workstationHeartbeat": {
     req: {
       shopId?: string; phase?: string; autopilotEnabled?: boolean; running?: boolean; riskPaused?: boolean;
-      riskReason?: string; criticalHaltReason?: string; hasAlertWebhook?: boolean;
-      pendingHumanConfirmCount?: number; pendingHumanConfirmOldestAt?: number;
+      riskPausedAt?: number; riskReason?: string; criticalHaltReason?: string; criticalHaltSinceAt?: number;
+      hasAlertWebhook?: boolean; pendingHumanConfirmCount?: number; pendingHumanConfirmOldestAt?: number;
       alertDeliveryFailed?: boolean; alertDeliveryError?: string;
     };
     res: {
@@ -940,7 +1110,7 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
   "admin.resolveDeadLetter": { req: { id: string; note?: string }; res: DeadLetterItemView };
 
   "system.health": {
-    req: Record<string, unknown>;
+    req: CloudEmptyPayload;
     res: { ok: true; service: "wxtz-api"; envStage: EnvStage; envId?: string; collections: number };
   };
   "webhook.wxpay": {
@@ -962,15 +1132,24 @@ export interface CloudContractMap extends Record<SharedCloudActionName, { req: R
       retries?: number; movedToManualHold?: boolean; wxShippingSyncStatus?: ShipmentDoc["wxShippingSyncStatus"];
     };
   };
-  "cron.dispatchTick": { req: { maxWaitingPerTick?: number }; res: Record<string, unknown> };
-  "cron.fiveMinuteWatchdog": { req: Record<string, unknown>; res: FiveMinuteWatchdogResponse };
-  "cron.dailySettleAndReconcile": { req: { forceFullScan?: boolean }; res: Record<string, unknown> };
-  "cron.dailyDueAndStockAlert": { req: Record<string, unknown>; res: DailyDueAndStockAlertResponse };
-  "cron.weeklyGovernance": { req: Record<string, unknown>; res: WeeklyGovernanceResponse };
+  "cron.dispatchTick": { req: { maxWaitingPerTick?: number }; res: DispatchPoolTickResultView };
+  "cron.fiveMinuteWatchdog": { req: CloudEmptyPayload; res: FiveMinuteWatchdogResponse };
+  "cron.dailySettleAndReconcile": { req: { forceFullScan?: boolean }; res: DailySettleAndReconcileResponse };
+  "cron.dailyDueAndStockAlert": { req: CloudEmptyPayload; res: DailyDueAndStockAlertResponse };
+  "cron.weeklyGovernance": { req: CloudEmptyPayload; res: WeeklyGovernanceResponse };
 }
 
 export type CloudActionInput<A extends SharedCloudActionName> = CloudContractMap[A]["req"];
 export type CloudActionOutput<A extends SharedCloudActionName> = CloudContractMap[A]["res"];
+export type HasRequiredKeys<T> = Record<never, never> extends T ? false : true;
+export type CloudCallArgs<A extends SharedCloudActionName> =
+  HasRequiredKeys<CloudActionInput<A>> extends true
+    ? [payload: CloudActionInput<A>]
+    : [payload?: CloudActionInput<A>];
+export type CloudCallWithOptsArgs<A extends SharedCloudActionName, Opts> =
+  HasRequiredKeys<CloudActionInput<A>> extends true
+    ? [payload: CloudActionInput<A>, opts?: Opts]
+    : [payload?: CloudActionInput<A>, opts?: Opts];
 
 export function formatFenToYuanText(fen: number | undefined | null): string {
   return (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);

@@ -1,7 +1,7 @@
 import type {
   AdminCloudAction,
-  CloudActionInput,
   CloudActionOutput,
+  CloudCallWithOptsArgs,
 } from "@wxtz/shared";
 import type {
   DouyinClosedRefundEntry,
@@ -168,7 +168,6 @@ export interface AdminCoolingOrder {
   skuSummary?: string;
   channel?: string;
   remainMin: number;
-  [key: string]: unknown;
 }
 
 export interface AdminSettlementItem {
@@ -185,7 +184,6 @@ export interface AdminSettlementBatch {
   totalAmountFen?: number;
   payeeCount?: number;
   items?: AdminSettlementItem[];
-  [key: string]: unknown;
 }
 
 export interface AdminReturnStationItem {
@@ -195,13 +193,11 @@ export interface AdminReturnStationItem {
   returnAdvanceFen?: number;
   returnBalanceFen?: number;
   returnStationStatus?: string;
-  [key: string]: unknown;
 }
 
 export interface AdminCourierClaim {
   _id: string;
   packageId?: string;
-  [key: string]: unknown;
 }
 
 export interface AdminPendingRefund {
@@ -211,7 +207,6 @@ export interface AdminPendingRefund {
   trigger?: string;
   amountFen?: number;
   reason?: string;
-  [key: string]: unknown;
 }
 
 export interface AdminReconcileStatus {
@@ -250,8 +245,7 @@ export interface AdminOverview {
   openSettlementBatches?: AdminSettlementBatch[];
   settledBatches?: AdminSettlementBatch[];
   openTickets?: AdminTicket[];
-  latestReconcileStatus?: AdminReconcileStatus;
-  [key: string]: unknown;
+  latestReconcileStatus?: AdminReconcileStatus | null;
 }
 
 export interface AdminAlertWebhookStatus {
@@ -980,7 +974,6 @@ export interface CallAdminOptions {
 export interface CallAdminFn {
   <A extends AdminCloudAction>(
     action: A,
-    payload?: CloudActionInput<A>,
-    opts?: CallAdminOptions,
+    ...args: CloudCallWithOptsArgs<A, CallAdminOptions>
   ): Promise<CloudActionOutput<A>>;
 }

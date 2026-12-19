@@ -191,7 +191,8 @@ test("Router boundary parsers, server-derived mchId, credential sanitization, da
     ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300,
     realName: "陈织女", idCardHash: "sha256_secret_idcard", bankCardEncrypted: enc.encrypted, bankCardLast4: enc.last4, weaverNo: "ZJ26101",
   }));
-  const ordRes = await h.buyer("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1, mchId: "MCH_ATTACKER_SPOOFED" });
+  assert.equal((await h.buyerErr("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1, mchId: "MCH_ATTACKER_SPOOFED" })).code, ERROR_CODES.VALIDATION_ERROR);
+  const ordRes = await h.buyer("oid_b_parse", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: realAddr._id, qty: 1 });
   assert.deepEqual([ordRes.payment.mchId, h.ports.logs.prepays[0]?.mchId], ["MCH_SERVER_PROD_888", "MCH_SERVER_PROD_888"]);
   const loginSan = await h.weaver("oid_w_parse", "auth.login");
   assert.deepEqual([loginSan.user.bankCardEncrypted, loginSan.user.idCardHash, loginSan.user.hasBankCard, loginSan.user.bankCardMasked], [undefined, undefined, true, "**** **** **** 0123"]);

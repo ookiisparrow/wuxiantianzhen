@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   AppError, ERROR_CODES, type CloudActionInput, type CloudActionOutput, type ProductDoc, type SharedCloudActionName,
 } from "@wxtz/shared";
+import { validateCloudActionPayload } from "./payloadValidator.ts";
 import type { ApiResponse, CloudRequestContext, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig } from "./routes/types.ts";
 
 export type { ApiResponse, CloudRequestContext, ProductDoc, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig };
@@ -92,10 +93,12 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     if (payload !== undefined && payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请求载荷 payload 必须为对象");
     }
+    const normalizedPayload = (payload ?? {}) as Record<string, unknown>;
+    validateCloudActionPayload(action as CloudActionName, normalizedPayload);
     const routes = await loader();
     const handler = Object.hasOwn(routes, action) ? routes[action] : undefined;
     if (!handler) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, (payload ?? {}) as Record<string, unknown>) };
+    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, normalizedPayload) };
   } catch (err: unknown) {
     if (err instanceof AppError) {
       if (ctx.invocationSource === "timer") {

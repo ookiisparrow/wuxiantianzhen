@@ -1,7 +1,7 @@
 /// <reference path="../typings/wx.d.ts" />
 import type {
-  CloudActionInput,
   CloudActionOutput,
+  CloudCallWithOptsArgs,
   ReviewerCloudAction,
   WeaverCloudAction,
   WeaverDashboardPackageView,
@@ -126,9 +126,9 @@ export async function fetchWeaverDashboard(opts: { useCache?: boolean; maxAgeMs?
 
 export async function callWeaverCloud<A extends WeaverCloudAction>(
   action: A,
-  payload?: CloudActionInput<A>,
-  opts: { silent?: boolean } = {},
+  ...args: CloudCallWithOptsArgs<A, { silent?: boolean }>
 ): Promise<CloudActionOutput<A>> {
+  const [payload, opts = {}] = args;
   const data = await dispatchApi<CloudActionOutput<A>>(action, isRecord(payload) ? payload : {}, opts);
   if (!READ_ONLY_ACTIONS.has(action)) invalidateWeaverDashboardCache();
   return data;
@@ -165,9 +165,9 @@ export function clearReviewerSession(): void {
 
 export function callReviewerCloud<A extends ReviewerCloudAction>(
   action: A,
-  payload?: CloudActionInput<A>,
-  opts: { silent?: boolean } = {},
+  ...args: CloudCallWithOptsArgs<A, { silent?: boolean }>
 ): Promise<CloudActionOutput<A>> {
+  const [payload, opts = {}] = args;
   const rawPayload: Record<string, unknown> = isRecord(payload) ? payload : {};
   const explicit = typeof rawPayload.reviewerToken === "string" ? rawPayload.reviewerToken.trim() : "";
   const reviewerToken = action !== "reviewer.login" ? explicit || getReviewerSession()?.token || "" : "";
