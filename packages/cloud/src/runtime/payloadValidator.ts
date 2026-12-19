@@ -79,6 +79,7 @@ function validateMapBySpec(
       );
     }
     const val = obj[key];
+    if (val === undefined) continue;
     if (!matchesFieldKind(val, expected)) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,

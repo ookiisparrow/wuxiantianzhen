@@ -4,6 +4,7 @@ import {
   CLOUD_INDEX_SPEC,
   COLLECTIONS,
   ERROR_CODES,
+  LEDGER_ACCOUNT_CODES,
   assertPackageShipmentInvariant,
   assertSafeDocId,
   checkOrderPackageDisjointAftersaleSets,
@@ -420,6 +421,16 @@ export function atomicTransitionStateDoc<C extends StateMachineCollectionName>(
 export function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc): void {
   if (col === COLLECTIONS.ORDER_PACKAGES) {
     const pkg = doc as OrderPackageDoc;
+    if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `OrderPackageDoc ${pkg._id} requires non-empty orderIds`, { packageId: pkg._id });
+    }
+    const seenOrderIds = new Set<string>();
+    for (const oid of pkg.orderIds) {
+      if (typeof oid !== "string" || oid.length === 0 || seenOrderIds.has(oid)) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `OrderPackageDoc ${pkg._id} has invalid or duplicate orderId: ${String(oid)}`, { packageId: pkg._id });
+      }
+      seenOrderIds.add(oid);
+    }
     const violations = checkOrderPackageDisjointAftersaleSets(pkg);
     if (violations.length > 0) {
       throw new AppError(
@@ -427,6 +438,22 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
         `包裹售后集合不变量违背 (${pkg._id})：${violations.join("；")}`,
         { packageId: pkg._id, violations },
       );
+    }
+    return;
+  }
+  if (col === COLLECTIONS.WEAVER_ACCOUNTS) {
+    const acc = doc as WeaverAccountDoc;
+    const yarn = acc.yarnPoolBalanceFen as number;
+    const payable = acc.payableBalanceFen as number;
+    const deposit = acc.depositFen as number;
+    if (!Number.isSafeInteger(yarn)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverAccountDoc ${acc._id} has invalid yarnPoolBalanceFen: ${String(acc.yarnPoolBalanceFen)}`);
+    }
+    if (!Number.isSafeInteger(payable) || payable < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverAccountDoc ${acc._id} has invalid payableBalanceFen: ${String(acc.payableBalanceFen)}`);
+    }
+    if (!Number.isSafeInteger(deposit) || deposit < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverAccountDoc ${acc._id} has invalid depositFen: ${String(acc.depositFen)}`);
     }
     return;
   }
@@ -472,6 +499,13 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
       }
       if ((d > 0 && c > 0) || (d === 0 && c === 0)) {
         throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} line ${String(line.accountCode)} must have exactly one positive side (debit=${d}, credit=${c})`);
+      }
+      const isWeaverLiab =
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT;
+      if (isWeaverLiab && (typeof line.subAccountId !== "string" || line.subAccountId.trim().length === 0)) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `LedgerEntryDoc ${entry._id} line ${String(line.accountCode)} requires non-empty subAccountId`);
       }
       totalDebit += d;
       totalCredit += c;
@@ -664,7 +698,7 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
       }
     }
     for (const [col, sb] of this.staged) {
-      if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES && col !== COLLECTIONS.ORDER_PACKAGES) continue;
+      if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES && col !== COLLECTIONS.ORDER_PACKAGES && col !== COLLECTIONS.WEAVER_ACCOUNTS) continue;
       for (const [, val] of sb) {
         if (val !== null) assertUniversalSingleDocInvariant(col, val);
       }

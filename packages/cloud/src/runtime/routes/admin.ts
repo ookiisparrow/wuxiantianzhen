@@ -49,9 +49,9 @@ const auditedAdmin = <R, Pay = P>(action: string, handler: (rc: RC, p: Pay, adm:
   };
 const auditedCall = <R, Pay = P>(action: string, run: (rc: RC, p: Pay, adm: AdminTokenPayload) => Promise<R>, summary: (res: R, p: Pay) => string, targetId?: (res: R, p: Pay) => string | undefined) =>
   auditedAdmin<R, Pay>(action, async (rc, p, adm) => { const res = await run(rc, p, adm); return { data: res, ...(targetId ? { targetId: targetId(res, p) } : {}), summary: summary(res, p) }; });
-const catalogUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
-  auditedCall<D, Pay>(action, ({ ctx, now }, p) => run(ctx.db, parse(requirePlainObject(p, "payload")), now), describe, (r) => r._id);
-const pubUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
+const catalogUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: Pay) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
+  auditedCall<D, Pay>(action, ({ ctx, now }, p) => { requirePlainObject(p, "payload"); return run(ctx.db, parse(p), now); }, describe, (r) => r._id);
+const pubUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: Pay) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
   catalogUpsert<D, TP, Pay>(action, parse, async (db, b, now) => { const doc = await run(db, b, now); invalidateBuyerCatalogCache(db); return doc; }, describe);
 const optPasscodeFp = (ctx: CloudRequestContext) => {
   const exp = adminSession.resolveExpectedAdminPasscode(ctx.adminPasscode);

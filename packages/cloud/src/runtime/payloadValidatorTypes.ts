@@ -69,6 +69,36 @@ type RequiredClause<T extends object> = [RequiredKeys<T>] extends [never]
   ? { readonly required?: readonly never[] }
   : { readonly required: RequiredPermutations<RequiredKeys<T>> };
 
+type IsRecordMapValue<V> = [NonNullishField<V>] extends [never]
+  ? false
+  : NonNullishField<V> extends readonly unknown[]
+    ? false
+    : NonNullishField<V> extends object
+      ? string extends keyof NonNullishField<V>
+        ? unknown extends NonNullishField<V>[string]
+          ? false
+          : true
+        : false
+      : false;
+
+export type MapValueKeys<T extends object> = {
+  [K in ExplicitReqKeys<T>]: IsRecordMapValue<T[K]> extends true ? K : never;
+}[ExplicitReqKeys<T>];
+
+type MapValuesClause<T extends object> = [MapValueKeys<T>] extends [never]
+  ? {
+      readonly mapValues?: {
+        readonly [K in ExplicitReqKeys<T>]?: MapValueSpec;
+      };
+    }
+  : {
+      readonly mapValues: {
+        readonly [K in MapValueKeys<T>]: MapValueSpec;
+      } & {
+        readonly [K in Exclude<ExplicitReqKeys<T>, MapValueKeys<T>>]?: MapValueSpec;
+      };
+    };
+
 export type ActionPayloadSpec<T extends object = object> = {
   readonly fields: PayloadFieldsSpec<T>;
   readonly nullable?: readonly NullableKeys<T>[];
@@ -81,10 +111,7 @@ export type ActionPayloadSpec<T extends object = object> = {
   readonly arrayItems?: {
     readonly [K in ExplicitReqKeys<T>]?: NestedArrayItemSpec;
   };
-  readonly mapValues?: {
-    readonly [K in ExplicitReqKeys<T>]?: MapValueSpec;
-  };
-} & RequiredClause<T>;
+} & RequiredClause<T> & MapValuesClause<T>;
 
 export type ActionPayloadRegistry = {
   readonly [A in SharedCloudActionName]: ActionPayloadSpec<CloudActionInput<A>>;

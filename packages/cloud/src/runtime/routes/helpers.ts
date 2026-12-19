@@ -1,5 +1,5 @@
 import { AppError, ERROR_CODES, asFen } from "@wxtz/shared";
-import type { AddressDoc, Fen, TicketDoc, UserDoc, YarnCatalogDoc } from "@wxtz/shared";
+import type { AddressDoc, CloudTicketSubmitInput, Fen, TicketDoc, UserDoc, YarnCatalogDoc } from "@wxtz/shared";
 import { saveUserAddressNormalized } from "../../kit/address.ts";
 import type { SaveUserAddressResult } from "../../kit/address.ts";
 import { getTypedConfig } from "../../kit/config.ts";
@@ -87,7 +87,7 @@ function resolveTicketType(raw: string | undefined, fallback: TK): TK {
   if (raw === "order_issue" || raw === "after_sale" || raw === "yarn_issue" || raw === "pattern_bug" || raw === "other") return raw;
   return "other";
 }
-export async function handleTicketSubmit({ ctx, now }: RC, payload: P, role: "weaver" | "buyer", defaultType: TK) {
+export async function handleTicketSubmit({ ctx, now }: RC, payload: Readonly<CloudTicketSubmitInput>, role: "weaver" | "buyer", defaultType: TK) {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
   const photoFileIds = optionalStringArray(payload.photoFileIds, "photoFileIds", MAX_UGC_IMAGES_PER_REQUEST), voiceFileId = optionalString(payload.voiceFileId, "voiceFileId");
   const content = requireString(payload.content, "content", 2000), type = resolveTicketType(optionalString(payload.type, "type", 40), defaultType);
@@ -96,7 +96,7 @@ export async function handleTicketSubmit({ ctx, now }: RC, payload: P, role: "we
   if (!(await ctx.ports.contentSec.checkTextSafe({ app: ctx.app, openid: ctx.openid ?? "", content })).pass) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "反馈内容包含违规敏感信息");
   return submitTicket(ctx.db, { userId: u._id, role, type, relatedId: optionalString(payload.relatedId, "relatedId", 80), content, photoFileIds, voiceFileId, nowUtcMs: now });
 }
-export async function handleTicketList({ ctx }: RC, payload: P, role: "weaver" | "buyer") {
+export async function handleTicketList({ ctx }: RC, payload: Readonly<{ limit?: number }>, role: "weaver" | "buyer") {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
   return listTickets(ctx.db, { userId: u._id, role, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 });
 }

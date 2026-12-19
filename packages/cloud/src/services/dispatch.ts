@@ -507,8 +507,16 @@ async function dispatchPoolTickLocked(
           ) {
             return false;
           }
+          if (singleItem) {
+            const staleStockDocIds = (paidReservedStocksBySku.get(singleItem.skuCode) ?? [])
+              .filter((s) => s.weaverId !== chosen.weaver._id && s._id !== chosen.stockDocId && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)))
+              .map((s) => s._id);
+            if (staleStockDocIds.length > 0) {
+              await releaseReservationsByDocIdsTx(tx, staleStockDocIds, (r) => pkgOrderSet.has(r.orderId) || r.packageId === pkg._id, now);
+            }
+          }
           if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
-            if ((await commitPaidStockReservationStrict(tx, { orderId: pkg.orderIds[0] ?? pkg._id, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") return false;
+            if ((await commitPaidStockReservationStrict(tx, { orderId: pkg.orderIds[0] ?? pkg._id, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();
           }
           const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {
             assignedWeaverId: chosen.weaver._id, attemptCount: nextAttempt, isReadyStockReuse: chosen.isStockReuse,
@@ -531,9 +539,6 @@ async function dispatchPoolTickLocked(
           smsParams: { packageId: pkg._id, skuName: skuTitle.slice(0, 20) },
           nowUtcMs: now,
         });
-      }
-      if (singleItem && paidReservedStocksBySku.get(singleItem.skuCode)?.some((s) => s.weaverId !== chosen.weaver._id && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)))) {
-        await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, ...(chosen.stockDocId ? { excludeStockDocIds: [chosen.stockDocId] } : {}), nowUtcMs: now });
       }
     }
   });
@@ -801,19 +806,44 @@ export async function sweepOffersAndStalledPackages(
       const patch = pkg.earlyRefundPendingAt
         ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }
         : { ...RECLAIM_MAKING_PATCH, ...(pkg.attemptCount < 1 ? { attemptCount: effectiveAttempt } : {}) };
-      if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, pkg.earlyRefundPendingAt ? "cancelled_full" : "waiting_dispatch", patch, nowUtcMs)).moved) {
+      const activeOfferIds = weaverId
+        ? (await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted" || o.status === "pending")).map((o) => o._id)
+        : [];
+      let moved = false;
+      try {
+        moved = await db.transaction(async (tx) => {
+          const pTr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, pkg.earlyRefundPendingAt ? "cancelled_full" : "waiting_dispatch", patch, nowUtcMs);
+          if (!pTr.moved) return false;
+          if (weaverId) {
+            if (pkg.earlyRefundPendingAt) {
+              const offerIds = new Set<string>(activeOfferIds);
+              if (pkg.attemptCount >= 1) offerIds.add(dispatchOfferId(pkg._id, pkg.attemptCount));
+              for (const offId of offerIds) {
+                await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(offId), "cancelled", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
+              }
+            } else {
+              const offId = dispatchOfferId(pkg._id, effectiveAttempt);
+              const upd = await revokeActiveDispatchOfferTx(tx, offId, "timeout", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
+              if (!upd.updated && !upd.doc) {
+                await tx.insert<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
+                  _id: offId, packageId: pkg._id, attemptNo: effectiveAttempt, weaverId, matchTier: "national",
+                  status: "timeout", offeredAt: pkg.acceptedAt ?? nowUtcMs, expireAt: nowUtcMs, respondedAt: nowUtcMs,
+                  yarnAvailabilityConfirmed: false, version: 1,
+                });
+              }
+              for (const extraOffId of activeOfferIds) {
+                if (extraOffId === offId) continue;
+                await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(extraOffId), "timeout", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
+              }
+            }
+          }
+          return true;
+        });
+      } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
+      if (moved) {
         reclaimedStalls++;
         if (weaverId) {
           if (!pkg.earlyRefundPendingAt) {
-            const offId = dispatchOfferId(pkg._id, effectiveAttempt);
-            const upd = await revokeActiveDispatchOfferTx(db, offId, "timeout", nowUtcMs, { expectedWeaverId: weaverId });
-            if (!upd.updated && !upd.doc) {
-              await db.insert<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
-                _id: offId, packageId: pkg._id, attemptNo: effectiveAttempt, weaverId, matchTier: "national",
-                status: "timeout", offeredAt: pkg.acceptedAt ?? nowUtcMs, expireAt: nowUtcMs, respondedAt: nowUtcMs,
-                yarnAvailabilityConfirmed: false, version: 1,
-              });
-            }
             await emitAdminSystemAlert(db, {
               alertId: `alert_stall_reclaim_${pkg._id}_${effectiveAttempt}`,
               scene: "making_stall_reclaimed",

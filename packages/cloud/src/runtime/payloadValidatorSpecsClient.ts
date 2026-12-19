@@ -127,7 +127,10 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   "buyer.submitTicket": TICKET_SPEC,
   "buyer.myTickets": { fields: { limit: "number" } },
   "system.health": EMPTY_SPEC,
-  "webhook.wxpay": { fields: { headers: "object", rawBody: "string", orderId: "string", wxTransactionId: "string" } },
+  "webhook.wxpay": {
+    fields: { headers: "object", rawBody: "string", orderId: "string", wxTransactionId: "string" },
+    mapValues: { headers: "string" },
+  },
   "webhook.kuaidi100": {
     fields: { paramRaw: "string", param: "string", sign: "string", packageId: "string", thirdOrderId: "string", taskId: "string", orderId: "string", state: "string", trackingNo: "string", carrierCode: "string", courierName: "string", courierPhone: "string", pickupCode: "string", shippingCostFen: "number" },
   },

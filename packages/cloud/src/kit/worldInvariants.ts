@@ -174,7 +174,15 @@ function checkLaw2ReadyStock(
   violations: string[],
 ): void {
   const reservedOrderIdsByStock = new Map<string, Set<string>>();
+  const seenStockKeys = new Set<string>();
+  const activeResStockByOrder = new Map<string, string>();
   for (const stock of stocks) {
+    const stockKey = `${stock.weaverId}\0${stock.skuCode}`;
+    if (seenStockKeys.has(stockKey)) {
+      violations.push(`Law2: duplicate WeaverStockDoc for (${stock.weaverId}, ${stock.skuCode}) (${stock._id})`);
+    } else {
+      seenStockKeys.add(stockKey);
+    }
     if (!Number.isSafeInteger(stock.availableQty) || stock.availableQty < 0) {
       violations.push(`Law2: stock ${stock._id} has invalid availableQty=${String(stock.availableQty)}`);
     }
@@ -188,7 +196,11 @@ function checkLaw2ReadyStock(
       reservedOrderIdsByStock.set(stock._id, resOrderSet);
     }
     for (const r of stock.reservations) {
-      resOrderSet.add(r.orderId);
+      if (resOrderSet.has(r.orderId)) {
+        violations.push(`Law2: stock ${stock._id} holds duplicate reservation for order ${r.orderId}`);
+      } else {
+        resOrderSet.add(r.orderId);
+      }
       if (!Number.isSafeInteger(r.qty) || r.qty <= 0) {
         violations.push(`Law2: stock ${stock._id} reservation for order ${r.orderId} has invalid qty=${String(r.qty)}`);
       } else {
@@ -197,8 +209,18 @@ function checkLaw2ReadyStock(
       const ord = orderById.get(r.orderId);
       if (!ord) {
         violations.push(`Law2: stock ${stock._id} holds reservation for missing order ${r.orderId}`);
-      } else if (ord.status === "closed" || ord.status === "refunded") {
+      } else if (ord.status === "closed" || ord.status === "refunded" || ord.status === "fulfilled") {
         violations.push(`Law2: stock ${stock._id} holds leaked reservation for ${ord.status} order ${r.orderId}`);
+      } else if (Number.isSafeInteger(r.qty) && r.qty > 0 && r.qty > ord.qty) {
+        violations.push(`Law2: stock ${stock._id} reservation for order ${r.orderId} qty=${r.qty} exceeds order qty=${ord.qty}`);
+      }
+      if (r.paid === true || Boolean(r.packageId) || ord?.reservedStockDocId === stock._id) {
+        const prevStock = activeResStockByOrder.get(r.orderId);
+        if (prevStock !== undefined && prevStock !== stock._id) {
+          violations.push(`Law2: order ${r.orderId} has simultaneous active reservations across stocks (${prevStock} and ${stock._id})`);
+        } else {
+          activeResStockByOrder.set(r.orderId, stock._id);
+        }
       }
     }
     if (stock.reservedQty !== reservedSum) {
@@ -372,14 +394,27 @@ function checkLaw5OffersAndBagStickers(
   const pendingByPkg = new Map<string, string[]>();
   const acceptedByPkg = new Map<string, string[]>();
   for (const offer of offers) {
-    if (!pkgById.has(offer.packageId)) {
+    const pkg = pkgById.get(offer.packageId);
+    if (!pkg) {
       violations.push(`Law5: dispatch offer ${offer._id} references missing package ${offer.packageId}`);
     }
     if (offer.status === "pending") {
+      if (pkg && pkg.status !== "offered") {
+        violations.push(`Law5: pending dispatch offer ${offer._id} requires package ${offer.packageId} in status "offered", got "${pkg.status}"`);
+      }
       const list = pendingByPkg.get(offer.packageId) ?? [];
       list.push(offer._id);
       pendingByPkg.set(offer.packageId, list);
     } else if (offer.status === "accepted") {
+      if (
+        pkg &&
+        (pkg.status === "confirming" ||
+          pkg.status === "waiting_dispatch" ||
+          pkg.status === "offered" ||
+          pkg.status === "cancelled_full")
+      ) {
+        violations.push(`Law5: accepted dispatch offer ${offer._id} is illegal for package ${offer.packageId} in status "${pkg.status}"`);
+      }
       const list = acceptedByPkg.get(offer.packageId) ?? [];
       list.push(offer._id);
       acceptedByPkg.set(offer.packageId, list);
@@ -422,9 +457,13 @@ function checkLaw5OffersAndBagStickers(
       set = new Set<string>();
       boundStickersByCode.set(sticker.code, set);
     }
-    if (sticker.boundPackageId) {
+    if (!sticker.boundPackageId) {
+      violations.push(`Law5: bound bag sticker ${sticker.code} is missing boundPackageId`);
+    } else {
       const boundPkg = pkgById.get(sticker.boundPackageId);
-      if (!boundPkg || !INACTIVE_STICKER_PACKAGE_STATUSES.has(boundPkg.status)) {
+      if (!boundPkg) {
+        violations.push(`Law5: bound bag sticker ${sticker.code} references missing package ${sticker.boundPackageId}`);
+      } else if (!INACTIVE_STICKER_PACKAGE_STATUSES.has(boundPkg.status)) {
         set.add(sticker.boundPackageId);
       }
     }

@@ -1,5 +1,5 @@
 import { AppError, ERROR_CODES } from "@wxtz/shared";
-import type { UserDoc } from "@wxtz/shared";
+import type { CloudActionInput, UserDoc } from "@wxtz/shared";
 import { sanitizeUserForClient } from "../../kit/crypto.ts";
 import { optionalBoolean, optionalInt, optionalPositiveInt, optionalString, optionalStringArray, parseYarnQtyItems, requireBoolean, requireBoundedInt, requireEnum, requirePlainObject, requireString } from "../../kit/parse.ts";
 import * as dispatch from "../../services/dispatch.ts";
@@ -20,7 +20,7 @@ type P = Record<string, unknown>;
 const withWeaver = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-weaver"));
 const withApproved = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireApprovedWeaver(rc.ctx));
 const assertNotExiting = (u: UserDoc, label: string) => { if (u.exitStatus === "exiting" || u.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, `当前账号处于退出中或已退出状态，无法${label}`); };
-async function loadHeadPattern({ ctx, now }: RC, p: P) {
+async function loadHeadPattern({ ctx, now }: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>) {
   const u = await requireApprovedWeaver(ctx);
   return dispatch.getHeadPatternForWeaver(ctx.db, { packageId: requireString(p.packageId, "packageId", 80), weaverId: u._id, skuCode: optionalString(p.skuCode, "skuCode", 64), nowUtcMs: now });
 }

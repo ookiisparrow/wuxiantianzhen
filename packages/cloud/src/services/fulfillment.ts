@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import {
   AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, ZERO_FEN, addAwakeHoursCst,
-  asPackageId, asSkuCode, asUserId, classifyGatewayError, computeDoudianPickupSchedule, inferCarrierCodeFromTrackingNo,
-  type BagStickerDoc, type Fen, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId,
+  asDispatchOfferId, asPackageId, asSkuCode, asUserId, classifyGatewayError, computeDoudianPickupSchedule, inferCarrierCodeFromTrackingNo,
+  type BagStickerDoc, type DispatchOfferDoc, type Fen, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
-import { bagStickerId, newReviewId, shipmentId } from "../kit/ids.ts";
+import { bagStickerId, dispatchOfferId, newReviewId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import {
   advanceShipmentToSignedTx, casPatchDoc, escalateAftersaleOnLogisticsAdvance, hasActiveAftersaleFreeze,
@@ -18,7 +18,7 @@ import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, replaceShipmentOnResealTx, transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, replaceShipmentOnResealTx, revokeActiveDispatchOfferTx, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
 import { submitKeptStockQcWork } from "./fulfillment/keptStock.ts";
 import { handleKuaidi100Webhook } from "./fulfillment/kuaidi100Webhook.ts";
@@ -536,7 +536,10 @@ export async function weaverResolveEarlyRefundChoice(
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹");
   if (pkg.status !== "making" || !pkg.earlyRefundPendingAt) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前无需确认退单去向");
   const targetStatus: "cancelled_full" | "cancelled_made" = params.choice === "release_new" ? "cancelled_full" : "cancelled_made";
-  let approvedQcReviews: PhotoReviewDoc[] = [], styleMap = new Map<string, StyleDoc>();
+  let approvedQcReviews: PhotoReviewDoc[] = [], styleMap = new Map<string, StyleDoc>(), activeOffers: DispatchOfferDoc[] = [];
+  if (targetStatus === "cancelled_full") {
+    activeOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted" || o.status === "pending");
+  }
   if (targetStatus === "cancelled_made") {
     const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
     [approvedQcReviews, styleMap] = await Promise.all([
@@ -549,6 +552,13 @@ export async function weaverResolveEarlyRefundChoice(
   await db.transaction(async (tx) => {
     const keptQcPatch = targetStatus === "cancelled_made" && approvedQcReviews.length === 0 && hasRestockable ? { pendingStockQcAt: now } : {};
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const, ...keptQcPatch }, now, "订单状态已变更，请刷新");
+    if (targetStatus === "cancelled_full") {
+      const offerIds = new Set<string>(activeOffers.map((o) => o._id));
+      if (pkg.attemptCount >= 1) offerIds.add(dispatchOfferId(pkg._id, pkg.attemptCount));
+      for (const offId of offerIds) {
+        await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(offId), "cancelled", now, { allowPending: true });
+      }
+    }
     if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
   });
   await compactWeaverQueue(db, params.weaverId, now);

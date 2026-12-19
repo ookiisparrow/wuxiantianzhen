@@ -1,5 +1,5 @@
-import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type AcceptEntityId } from "@wxtz/shared";
-import { shipmentId } from "../kit/ids.ts";
+import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type WeaverStockDoc, type AcceptEntityId } from "@wxtz/shared";
+import { shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
   APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertIndexedFindWhere,
   assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, compareByOrderField,
@@ -59,6 +59,21 @@ function extractSingleDoc<T extends BaseDoc>(res: { data?: unknown } | null | un
   if (!res || res.data === undefined || res.data === null) return null;
   const first = Array.isArray(res.data) ? res.data[0] : res.data;
   return first && typeof first === "object" ? ({ ...decodeTcbDoc(first as Record<string, unknown>), _id: id } as T) : null;
+}
+function assertCanonicalWeaverStockDoc(col: CollectionName, doc: BaseDoc): void {
+  if (col !== COLLECTIONS.WEAVER_STOCK) return;
+  const stock = doc as WeaverStockDoc;
+  if (typeof stock.weaverId !== "string" || stock.weaverId.length === 0 || typeof stock.skuCode !== "string" || stock.skuCode.length === 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} requires non-empty weaverId and skuCode`, { stockId: stock._id });
+  }
+  const expectedId = weaverStockId(stock.weaverId, stock.skuCode);
+  if (stock._id !== expectedId) {
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      `Non-canonical WeaverStockId "${stock._id}" for (${stock.weaverId}, ${stock.skuCode}) (expected "${expectedId}")`,
+      { stockId: stock._id, weaverId: stock.weaverId, skuCode: stock.skuCode, expectedId },
+    );
+  }
 }
 export class WxCloudDbAdapter implements DbAdapter {
   readonly isTransaction: boolean;
@@ -342,6 +357,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   private async insertRaw(col: CollectionName, doc: BaseDoc): Promise<{ inserted: boolean }> {
     assertSafeDocId(doc._id, col);
+    assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
     if (!this.isTransaction) {
       if (col === COLLECTIONS.ORDER_PACKAGES) {
@@ -372,6 +388,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(doc._id, col);
+    assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
       await this.writeDoc(this.db, col, stripId(doc), doc._id);
@@ -396,6 +413,7 @@ export class WxCloudDbAdapter implements DbAdapter {
       const next = mutate(structuredClone(current));
       if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
       assertStateMachineAtomicUpdateAllowed(col, frozenCurrent, next);
+      assertCanonicalWeaverStockDoc(col, next);
       assertUniversalSingleDocInvariant(col, next);
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {

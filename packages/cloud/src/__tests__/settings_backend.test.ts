@@ -147,7 +147,10 @@ test("Bag stickers: auto-generation with prefix & CSV, same-day collision safety
   const qLow2 = snap2.bagStickers.lowStockQueue.find((q: any) => q.weaverId === "usr_w_low2");
   assert.deepEqual([qLow1.status, qLow1.replenishMode, qLow2.status, qLow2.replenishMode], ["sent", "solo", "sent", "yarn"]);
   const low1Stickers = await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: "usr_w_low1", status: "unused" });
-  for (let i = 0; i < 28; i++) await patchDoc(h.db, COLLECTIONS.BAG_STICKERS, low1Stickers[i]!._id, { status: "bound", boundPackageId: `pkg_sim_${i}`, boundAt: h.now + 2 * HOUR_MS });
+  for (let i = 0; i < 28; i++) {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_sim_${i}`, { assignedWeaverId: "usr_w_low1", status: "ready_to_ship" }));
+    await patchDoc(h.db, COLLECTIONS.BAG_STICKERS, low1Stickers[i]!._id, { status: "bound", boundPackageId: `pkg_sim_${i}`, boundAt: h.now + 2 * HOUR_MS });
+  }
   const qLow1After = (await h.admin("admin.getSettingsSnapshot", {}, h.now + 3 * HOUR_MS)).bagStickers.lowStockQueue.find((q: any) => q.weaverId === "usr_w_low1");
   assert.deepEqual([qLow1After.remainingCount, qLow1After.status], [5, "pending"]);
 });

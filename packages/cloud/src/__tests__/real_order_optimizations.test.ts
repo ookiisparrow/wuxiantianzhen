@@ -132,7 +132,8 @@ test("P1-3: admin.listWeaverUnusedBagStickers returns sorted unused codes with l
   // Mark 001 as used
   const allStickers = await h.db.find<any>(COLLECTIONS.BAG_STICKERS, (d: any) => d.code === "ZJ26101-B261214-001");
   assert.equal(allStickers.length, 1);
-  await patchDoc(h.db, COLLECTIONS.BAG_STICKERS, allStickers[0]._id, { status: "bound", boundAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bag_used_001", { assignedWeaverId: "usr_w_bag", status: "ready_to_ship" }));
+  await patchDoc(h.db, COLLECTIONS.BAG_STICKERS, allStickers[0]._id, { status: "bound", boundPackageId: "pkg_bag_used_001", boundAt: h.now });
 
   const list = await h.admin("admin.listWeaverUnusedBagStickers", { weaverId: "usr_w_bag", limit: 1 });
   assert.equal(list.weaverNo, "ZJ26101");

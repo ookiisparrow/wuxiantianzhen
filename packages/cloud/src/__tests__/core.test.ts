@@ -254,7 +254,8 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   cmdInSizes.length = 0;
   assert.equal((await wxAdapter.findWhere(COLLECTIONS.CONFIG, { _id: { $in: [...Array.from({ length: 260 }, (_, i) => `cfg_${i}`), ...Array.from({ length: 190 }, (_, i) => `cfg_${i % 50}`)] } })).length, 230);
   assert.deepEqual(cmdInSizes, [200, 60]);
-  const tcbAdapter = new WxCloudDbAdapter(makeTcbDatabaseFromMemory(new InMemoryDb(), { simulateCodeBug: true, throwNotFound: true }), false, "tcb");
+  const tcbMem = new InMemoryDb();
+  const tcbAdapter = new WxCloudDbAdapter(makeTcbDatabaseFromMemory(tcbMem, { simulateCodeBug: true, throwNotFound: true }), false, "tcb");
   assert.equal((await tcbAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_1", value: { a: 1 }, updatedBy: "test", updatedAt: 1 })).inserted, true);
   assert.equal((await tcbAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_1", value: { a: 2 }, updatedBy: "test", updatedAt: 2 })).inserted, false);
   assert.equal((await tcbAdapter.get<{ _id: string; value: { a: number } }>(COLLECTIONS.CONFIG, "cfg_1"))?.value.a, 1);
@@ -262,12 +263,13 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   assert.deepEqual([upd.updated, upd.doc?.value.a], [true, 9]);
   assert.deepEqual([await tcbAdapter.remove(COLLECTIONS.CONFIG, "cfg_1"), await tcbAdapter.get(COLLECTIONS.CONFIG, "cfg_1")], [true, null]);
   assert.deepEqual(await tcbAdapter.atomicUpdate<{ _id: string }>(COLLECTIONS.CONFIG, "cfg_missing", () => true, (c) => c), { updated: false, doc: null });
+  await seedDoc(tcbMem, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_tcb_bag_01", { assignedWeaverId: "usr_w1", status: "ready_to_ship" }));
   await tcbAdapter.insert(COLLECTIONS.BAG_STICKERS, { _id: asBagStickerId("stk_BAG-TCB-01"), code: "BAG-TCB-01", weaverId: asUserId("usr_w1"), batchId: "B1", status: "unused", version: 1 });
   assert.equal((await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId("stk_BAG-TCB-01")))?.code, "BAG-TCB-01");
   const stkWhere = await tcbAdapter.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { code: "BAG-TCB-01" });
   assert.deepEqual([stkWhere.length, stkWhere[0]?.code], [1, "BAG-TCB-01"]);
   const stkDoc = (await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId("stk_BAG-TCB-01")))!;
-  const stkUpd = await transitionDoc(tcbAdapter, COLLECTIONS.BAG_STICKERS, stkDoc, "bound");
+  const stkUpd = await transitionDoc(tcbAdapter, COLLECTIONS.BAG_STICKERS, stkDoc, "bound", { boundPackageId: asPackageId("pkg_tcb_bag_01") });
   assert.deepEqual([stkUpd.moved, stkUpd.doc?.code, stkUpd.doc?.status], [true, "BAG-TCB-01", "bound"]);
 });
 

@@ -40,10 +40,10 @@ async function clearOrderReservedStockRefsTx(tx: DbReadWrite, stockDocId: Weaver
       tx,
       COLLECTIONS.ORDERS,
       asOrderId(rawOrderId),
-      (o) => (o.status === "unpaid" || o.status === "paid") && o.reservedStockDocId === stockDocId,
+      (o) => (o.status === "unpaid" || o.status === "paid" || o.status === "refunding") && o.reservedStockDocId === stockDocId,
       () => ({ reservedStockDocId: undefined }),
     );
-    if (!patchRes.updated && patchRes.doc && (patchRes.doc.status === "unpaid" || patchRes.doc.status === "paid") && patchRes.doc.reservedStockDocId === stockDocId) {
+    if (!patchRes.updated && patchRes.doc && (patchRes.doc.status === "unpaid" || patchRes.doc.status === "paid" || patchRes.doc.status === "refunding") && patchRes.doc.reservedStockDocId === stockDocId) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, `订单库存引用清理并发冲突 (${rawOrderId})`);
     }
   }

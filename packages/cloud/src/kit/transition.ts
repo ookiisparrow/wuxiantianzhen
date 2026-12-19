@@ -151,7 +151,18 @@ export async function reopenAlertTicketDoc<T extends TicketDoc = TicketDoc>(
     COLLECTIONS.TICKETS,
     id,
     (cur) => guard(cur as T),
-    (cur) => mutate(cur as T),
+    (cur) => {
+      const typed = cur as T;
+      const next = mutate(typed);
+      if (next.status !== "open" || next.version !== typed.version + 1) {
+        throw new AppError(
+          ERROR_CODES.INVALID_STATE_TRANSITION,
+          `reopenAlertTicketDoc requires status="open" and version=${typed.version + 1} on tickets/${id}, got status="${String(next.status)}" version=${String(next.version)}`,
+          { col: COLLECTIONS.TICKETS, id, from: typed.status, to: next.status, fromVersion: typed.version, toVersion: next.version },
+        );
+      }
+      return next;
+    },
   );
   return { updated: res.updated, doc: res.doc as T | null };
 }
@@ -211,6 +222,13 @@ export async function reopenCancelledYarnClaimTx(
   expectedVersion: number,
   nextDoc: YarnClaimDoc,
 ): Promise<{ updated: boolean; doc: YarnClaimDoc | null }> {
+  if (nextDoc.status !== "confirmed" || nextDoc.version !== expectedVersion + 1) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      `reopenCancelledYarnClaimTx requires status="confirmed" and version=${expectedVersion + 1} on yarnClaims/${id}, got status="${String(nextDoc.status)}" version=${String(nextDoc.version)}`,
+      { col: COLLECTIONS.YARN_CLAIMS, id, to: nextDoc.status, expectedVersion, toVersion: nextDoc.version },
+    );
+  }
   return atomicTransitionStateDoc(
     TRANSITION_CAP,
     db,
