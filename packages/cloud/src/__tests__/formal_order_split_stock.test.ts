@@ -202,7 +202,7 @@ test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, 
   const rootDrift = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT });
   assert.equal(rootDrift.ok, true, `Expected clean drift check on ROOT, errors: ${[rootDrift.coveredHashMismatch, rootDrift.gitError, ...rootDrift.cfgValidation.errors, ...rootDrift.sany.errors].filter(Boolean).join("; ")}`);
 
-  const cleanTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  const cleanTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
   try {
     const cleanRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, toolchainRootDir: ROOT });
     assert.equal(cleanRes.ok, true);
@@ -212,7 +212,7 @@ test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, 
     fs.rmSync(cleanTmp, { recursive: true, force: true });
   }
 
-  const stockDriftTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  const stockDriftTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
   try {
     fs.appendFileSync(path.join(stockDriftTmp, "packages/cloud/src/kit/stockLock.ts"), "\nexport const __driftTest = 1;\n");
     const stockRes = mod.evaluateOrderSplitStockDrift({ rootDir: stockDriftTmp, skipGit: true, toolchainRootDir: ROOT });
@@ -222,7 +222,21 @@ test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, 
     fs.rmSync(stockDriftTmp, { recursive: true, force: true });
   }
 
-  const trailingTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  const sidecarDriftTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
+  try {
+    assert.ok(
+      rootDrift.effectiveCoveredFiles.includes("packages/cloud/src/services/douyinCsv/mergeBudget.ts"),
+      "Transitive walker must cover douyinCsv/mergeBudget.ts",
+    );
+    fs.appendFileSync(path.join(sidecarDriftTmp, "packages/cloud/src/services/douyinCsv/mergeBudget.ts"), "\n// drift probe\n");
+    const sidecarRes = mod.evaluateOrderSplitStockDrift({ rootDir: sidecarDriftTmp, skipGit: true, toolchainRootDir: ROOT });
+    assert.equal(sidecarRes.ok, false);
+    assert.equal(sidecarRes.coveredHashMatched, false);
+  } finally {
+    fs.rmSync(sidecarDriftTmp, { recursive: true, force: true });
+  }
+
+  const trailingTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
   try {
     fs.appendFileSync(path.join(trailingTmp, "formal/order-split-stock/OrderSplitStock.tla"), "\n@@@\n");
     const trailingRes = mod.evaluateOrderSplitStockDrift({ rootDir: trailingTmp, skipGit: true, toolchainRootDir: ROOT });
@@ -232,7 +246,7 @@ test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, 
     fs.rmSync(trailingTmp, { recursive: true, force: true });
   }
 
-  const innerSyntaxTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  const innerSyntaxTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
   try {
     const tlaPath = path.join(innerSyntaxTmp, "formal/order-split-stock/OrderSplitStock.tla");
     const raw = fs.readFileSync(tlaPath, "utf8").replace("====", "@@@\n====");

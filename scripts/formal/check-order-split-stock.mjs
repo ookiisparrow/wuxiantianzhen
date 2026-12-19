@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { lexJsTs } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/order-split-stock";
@@ -22,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "142532a452cf2df50786c699475da33fac8c2ef57d790f5d66b9a2237558563a";
+export const SYNC_COVERED_SHA256 = "205e45ad0674d26fbfecd8642905a5b5106eace68875edc00ead354f5be355bb";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
@@ -298,13 +299,108 @@ function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label) {
   }
 }
 
+const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
+  "packages/cloud/src/",
+  "packages/shared/src/",
+]);
+
+const UNRELATED_HUB_IMPORTS = new Set([
+  "packages/cloud/src/services/adminConsoleService.ts",
+  "packages/cloud/src/services/governance.ts",
+  "packages/cloud/src/services/dispatch.ts",
+  "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
+  "packages/cloud/src/services/fulfillment/keptStock.ts",
+  "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+  "packages/cloud/src/ports/wxpay.ts",
+  "packages/cloud/src/ports/kuaidi100.ts",
+  "packages/cloud/src/ports/wechat.ts",
+  "packages/cloud/src/ports/http.ts",
+  "packages/cloud/src/ports/index.ts",
+  "packages/cloud/src/ports/webhooks.ts",
+  "packages/cloud/src/runtime/adminJwt.ts",
+  "packages/cloud/src/runtime/routes/guards.ts",
+  "packages/cloud/src/runtime/routes/types.ts",
+  "packages/cloud/src/kit/auth.ts",
+  "packages/cloud/src/kit/crypto.ts",
+  "packages/cloud/src/kit/routeAuth.ts",
+  "packages/cloud/src/kit/config.ts",
+  "packages/cloud/src/kit/address.ts",
+  "packages/cloud/src/kit/parse.ts",
+  "packages/cloud/src/kit/ids.ts",
+  "packages/cloud/src/kit/ledger.ts",
+  "packages/cloud/src/kit/capacity.ts",
+  "packages/cloud/src/kit/speed.ts",
+  "packages/cloud/src/kit/funnelTransition.ts",
+  "packages/cloud/src/kit/eligibility.ts",
+  "packages/shared/src/regions.ts",
+  "packages/shared/src/money.ts",
+  "packages/shared/src/errors.ts",
+  "packages/shared/src/ids.ts",
+  "packages/shared/src/cst.ts",
+  "packages/shared/src/businessClock.ts",
+  "packages/shared/src/collections.ts",
+  "packages/shared/src/clientPrimitives.ts",
+]);
+
+function resolveLocalModule(fromAbs, spec) {
+  const base = path.resolve(path.dirname(fromAbs), spec);
+  const candidates = [base];
+  if (/\.[cm]?js$/.test(base)) {
+    candidates.push(
+      base.replace(/\.js$/, ".ts"),
+      base.replace(/\.js$/, ".tsx"),
+      base.replace(/\.mjs$/, ".mts"),
+      base.replace(/\.cjs$/, ".cts"),
+    );
+  }
+  candidates.push(
+    `${base}.ts`,
+    `${base}.mts`,
+    `${base}.cts`,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    path.join(base, "index.ts"),
+    path.join(base, "index.mts"),
+    path.join(base, "index.js"),
+  );
+  return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
+}
+
 export function collectEffectiveOrderSplitCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
+  const queue = [...rootFiles];
   const mutantsDir = path.join(rootDir, MODEL_REL_DIR, "mutants");
   if (fs.existsSync(mutantsDir)) {
     for (const f of fs.readdirSync(mutantsDir).sort()) {
       if (f.endsWith(".cfg")) {
         seen.add(`${MODEL_REL_DIR}/mutants/${f}`);
+      }
+    }
+  }
+
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
+
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
+    const abs = path.join(rootDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    importRe.lastIndex = 0;
+    let m;
+    while ((m = importRe.exec(codeNoComments)) !== null) {
+      const spec = m[1] ?? m[2];
+      if (!spec) continue;
+      const resolved = resolveLocalModule(abs, spec);
+      if (!resolved) continue;
+      const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
+      if (seen.has(targetRel)) continue;
+      if (targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
+      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
+      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
+        seen.add(targetRel);
+        queue.push(targetRel);
       }
     }
   }

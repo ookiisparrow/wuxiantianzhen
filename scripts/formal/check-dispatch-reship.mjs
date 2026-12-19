@@ -29,7 +29,7 @@ const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "827fcdfdeaabe674dd10b37de4ecfe1e97f6e751e51cad45d8ceba4c4fa90b36";
+export const SYNC_COVERED_SHA256 = "ad26f9cc0d698c7464f4aa9a2ecbb5f24472067dc92fc00d2afa2b3a52449ac6";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",
@@ -64,21 +64,69 @@ const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
 // dispatch/governance or product/stock writers, while ANY newly created sidecar
 // imported by a covered file is still captured automatically (fail-closed).
 const UNRELATED_HUB_IMPORTS = new Set([
+  // Cloud unrelated services / QC / express100 / admin console / generic ports & auth middleware
+  "packages/cloud/src/services/adminConsoleService.ts",
   "packages/cloud/src/services/governance.ts",
   "packages/cloud/src/services/dispatch.ts",
+  "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
+  "packages/cloud/src/services/fulfillment/keptStock.ts",
+  "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
   "packages/cloud/src/ports/wxpay.ts",
   "packages/cloud/src/ports/kuaidi100.ts",
   "packages/cloud/src/ports/wechat.ts",
+  "packages/cloud/src/ports/http.ts",
+  "packages/cloud/src/ports/index.ts",
+  "packages/cloud/src/ports/webhooks.ts",
+  "packages/cloud/src/runtime/adminJwt.ts",
+  "packages/cloud/src/runtime/routes/guards.ts",
+  "packages/cloud/src/runtime/routes/types.ts",
+  "packages/cloud/src/kit/auth.ts",
+  "packages/cloud/src/kit/crypto.ts",
+  "packages/cloud/src/kit/routeAuth.ts",
+  "packages/cloud/src/kit/config.ts",
+  "packages/cloud/src/kit/address.ts",
+  "packages/cloud/src/kit/parse.ts",
+  "packages/cloud/src/kit/ids.ts",
   "packages/cloud/src/kit/ledger.ts",
   "packages/cloud/src/kit/capacity.ts",
   "packages/cloud/src/kit/speed.ts",
   "packages/cloud/src/kit/funnelTransition.ts",
   "packages/cloud/src/kit/eligibility.ts",
   "packages/cloud/src/kit/stockLock.ts",
+  // Shared generic utility modules (non-dispatch-reship state machine)
+  "packages/shared/src/regions.ts",
+  "packages/shared/src/money.ts",
+  "packages/shared/src/errors.ts",
+  "packages/shared/src/ids.ts",
+  "packages/shared/src/cst.ts",
+  "packages/shared/src/businessClock.ts",
+  "packages/shared/src/collections.ts",
+  "packages/shared/src/clientPrimitives.ts",
+  // Workstation unrelated catalog/listing/stock/address/http-server/selfCheck/passive-capture hubs
+  "packages/workstation/src/drivers/cdpCatalogAndPullOps.ts",
+  "packages/workstation/src/drivers/openApiDriver.ts",
   "packages/workstation/src/writers/productCloneWriter.ts",
   "packages/workstation/src/writers/stockDrawerWriter.ts",
   "packages/workstation/src/writers/addressPrefillWriter.ts",
   "packages/workstation/src/ego/exportCenterDriver.ts",
+  "packages/workstation/src/ego/listingAndAddressTransport.ts",
+  "packages/workstation/src/ego/passiveCaptureTransport.ts",
+  "packages/workstation/src/ego/frontierListener.ts",
+  "packages/workstation/src/ego/responseGuard.ts",
+  "packages/workstation/src/server/httpRouteHandlers.ts",
+  "packages/workstation/src/server/cloudHttpClient.ts",
+  "packages/workstation/src/server/stateMigrationAndLock.ts",
+  "packages/workstation/src/engine/addressAutoSync.ts",
+  "packages/workstation/src/engine/cruiseAndStockOps.ts",
+  "packages/workstation/src/engine/livenessGuard.ts",
+  "packages/workstation/src/engine/poisonOrderAlerts.ts",
+  "packages/workstation/src/engine/processGuards.ts",
+  "packages/workstation/src/engine/riskAndHeartbeatOps.ts",
+  "packages/workstation/src/selfCheck.ts",
+  "packages/workstation/src/ariaHealer.ts",
+  "packages/workstation/src/xlsxFallback.ts",
+  "packages/workstation/src/alertNotifier.ts",
+  "packages/workstation/src/jsonParsers.ts",
   "packages/workstation/src/wsServer.ts",
 ]);
 
