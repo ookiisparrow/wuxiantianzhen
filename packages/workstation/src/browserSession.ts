@@ -7,6 +7,7 @@ export interface BrowserLockToken {
 }
 
 const ACTIVE_LOCK_OWNERS = new WeakMap<BrowserLockToken, BrowserSession>();
+const ACTIVE_LOCKED_SESSIONS = new Set<BrowserSession>();
 
 export function isActiveBrowserLockToken(token: unknown): token is BrowserLockToken {
   return Boolean(token && typeof token === "object" && ACTIVE_LOCK_OWNERS.has(token as BrowserLockToken));
@@ -28,6 +29,12 @@ export function createBrowserLockOwnerGuard(
       throw new Error(`BROWSER_LOCK_REQUIRED: ${opLabel} 必须在 BrowserSession.runExclusive 持锁上下文内调用`);
     }
     if (!boundSession) {
+      const firstActive = ACTIVE_LOCKED_SESSIONS.values().next().value;
+      if (firstActive && firstActive !== owner) {
+        throw new Error(
+          `BROWSER_SESSION_SPLIT_OWNER: ${opLabel} 拒绝未绑定传输层在已有持锁会话「${firstActive.getCurrentOp() ?? "unknown"}」期间被其他 BrowserSession 抢占`,
+        );
+      }
       boundSession = owner;
       return;
     }
@@ -81,10 +88,12 @@ export class BrowserSession {
       acquiredAt: this.nowFn(),
     }) as BrowserLockToken;
     ACTIVE_LOCK_OWNERS.set(token, this);
+    ACTIVE_LOCKED_SESSIONS.add(this);
     try {
       return await fn(token);
     } finally {
       ACTIVE_LOCK_OWNERS.delete(token);
+      ACTIVE_LOCKED_SESSIONS.delete(this);
       this.locked = false;
       this.currentOp = undefined;
     }

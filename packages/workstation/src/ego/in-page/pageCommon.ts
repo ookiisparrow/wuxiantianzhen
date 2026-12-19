@@ -48,7 +48,192 @@ function findFunctionBodyOpen(fnSrc: string): number {
   return -1;
 }
 
-function serializePageFn<T extends (...args: never[]) => unknown>(fn: T): string {
+const SAFE_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+const SAFE_IDENT_START_RE = /^[A-Za-z_$]/;
+const SAFE_IDENT_PART_RE = /^[\w$]/;
+
+function skipJsonWs(src: string, idx: number): number {
+  let i = idx;
+  while (i < src.length && (src[i] === " " || src[i] === "\t" || src[i] === "\n" || src[i] === "\r")) i++;
+  return i;
+}
+
+function readJsonStringEnd(src: string, idx: number): number {
+  if (src[idx] !== "\"") return -1;
+  let i = idx + 1;
+  while (i < src.length) {
+    const code = src.charCodeAt(i);
+    if (code < 0x20) return -1;
+    const ch = src[i];
+    if (ch === "\"") return i + 1;
+    if (ch === "\\") {
+      const next = src[i + 1];
+      if (!next) return -1;
+      if (next === "u") {
+        if (!/^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) return -1;
+        i += 6;
+        continue;
+      }
+      if (!"\"\\/bfnrt".includes(next)) return -1;
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function readJsonNumberEnd(src: string, idx: number): number {
+  let i = idx;
+  if (src[i] === "-") i++;
+  const ch0 = src[i];
+  if (ch0 === "0") i++;
+  else if (ch0 !== undefined && ch0 >= "1" && ch0 <= "9") {
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === undefined || ch < "0" || ch > "9") break;
+      i++;
+    }
+  } else return -1;
+  if (src[i] === ".") {
+    i++;
+    const start = i;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === undefined || ch < "0" || ch > "9") break;
+      i++;
+    }
+    if (i === start) return -1;
+  }
+  if (src[i] === "e" || src[i] === "E") {
+    i++;
+    if (src[i] === "+" || src[i] === "-") i++;
+    const start = i;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === undefined || ch < "0" || ch > "9") break;
+      i++;
+    }
+    if (i === start) return -1;
+  }
+  return i;
+}
+
+function readJsonValueEnd(src: string, idx: number): number {
+  const i = skipJsonWs(src, idx);
+  const ch = src[i];
+  if (ch === "\"") return readJsonStringEnd(src, i);
+  if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) return readJsonNumberEnd(src, i);
+  if (src.startsWith("true", i)) return i + 4;
+  if (src.startsWith("false", i)) return i + 5;
+  if (src.startsWith("null", i)) return i + 4;
+  if (ch === "[") {
+    let cur = skipJsonWs(src, i + 1);
+    if (src[cur] === "]") return cur + 1;
+    while (cur < src.length) {
+      cur = readJsonValueEnd(src, cur);
+      if (cur < 0) return -1;
+      cur = skipJsonWs(src, cur);
+      if (src[cur] === "]") return cur + 1;
+      if (src[cur] !== ",") return -1;
+      cur++;
+    }
+    return -1;
+  }
+  if (ch === "{") {
+    let cur = skipJsonWs(src, i + 1);
+    if (src[cur] === "}") return cur + 1;
+    while (cur < src.length) {
+      cur = readJsonStringEnd(src, skipJsonWs(src, cur));
+      if (cur < 0) return -1;
+      cur = skipJsonWs(src, cur);
+      if (src[cur] !== ":") return -1;
+      cur = readJsonValueEnd(src, cur + 1);
+      if (cur < 0) return -1;
+      cur = skipJsonWs(src, cur);
+      if (src[cur] === "}") return cur + 1;
+      if (src[cur] !== ",") return -1;
+      cur++;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function isValidJsonText(src: string): boolean {
+  const end = readJsonValueEnd(src, 0);
+  return end >= 0 && skipJsonWs(src, end) === src.length;
+}
+
+function readIdentPathEnd(src: string, idx: number): number {
+  let i = idx;
+  if (!SAFE_IDENT_START_RE.test(src.slice(i, i + 1))) return -1;
+  i++;
+  while (i < src.length && SAFE_IDENT_PART_RE.test(src.slice(i, i + 1))) i++;
+  while (src[i] === ".") {
+    const nextStart = i + 1;
+    if (!SAFE_IDENT_START_RE.test(src.slice(nextStart, nextStart + 1))) return -1;
+    i = nextStart + 1;
+    while (i < src.length && SAFE_IDENT_PART_RE.test(src.slice(i, i + 1))) i++;
+  }
+  return i;
+}
+
+function readIdentKeyEnd(src: string, idx: number): number {
+  let i = idx;
+  if (!SAFE_IDENT_START_RE.test(src.slice(i, i + 1))) return -1;
+  i++;
+  while (i < src.length && SAFE_IDENT_PART_RE.test(src.slice(i, i + 1))) i++;
+  return i;
+}
+
+function readSafeObjLiteralEnd(src: string, idx: number): number {
+  let cur = skipJsonWs(src, idx);
+  if (src[cur] !== "{") return -1;
+  cur = skipJsonWs(src, cur + 1);
+  if (src[cur] === "}") return cur + 1;
+  while (cur < src.length) {
+    cur = skipJsonWs(src, cur);
+    const keyEnd = src[cur] === "\"" ? readJsonStringEnd(src, cur) : readIdentKeyEnd(src, cur);
+    if (keyEnd < 0) return -1;
+    cur = skipJsonWs(src, keyEnd);
+    if (src[cur] !== ":") return -1;
+    cur = skipJsonWs(src, cur + 1);
+    let valEnd = -1;
+    const valCh = src[cur];
+    if (valCh === "{") valEnd = readSafeObjLiteralEnd(src, cur);
+    else if (valCh === "\"") valEnd = readJsonStringEnd(src, cur);
+    else if (valCh === "-" || (valCh !== undefined && valCh >= "0" && valCh <= "9")) {
+      valEnd = readJsonNumberEnd(src, cur);
+    } else if (src.startsWith("true", cur)) valEnd = cur + 4;
+    else if (src.startsWith("false", cur)) valEnd = cur + 5;
+    else if (src.startsWith("null", cur)) valEnd = cur + 4;
+    else valEnd = readIdentPathEnd(src, cur);
+    if (valEnd < 0) return -1;
+    cur = skipJsonWs(src, valEnd);
+    if (src[cur] === "}") return cur + 1;
+    if (src[cur] !== ",") return -1;
+    cur++;
+  }
+  return -1;
+}
+
+function assertSafeEvalArgExpr(argExpr: string): string {
+  if (typeof argExpr !== "string") {
+    throw new TypeError(`evalInPage argExpr must be a string, received ${typeof argExpr}`);
+  }
+  const trimmed = argExpr.trim();
+  if (!trimmed) {
+    throw new TypeError("evalInPage argExpr must not be empty");
+  }
+  if (SAFE_IDENT_PATH_RE.test(trimmed)) return trimmed;
+  if (isValidJsonText(trimmed)) return trimmed;
+  const objEnd = readSafeObjLiteralEnd(trimmed, 0);
+  if (objEnd >= 0 && skipJsonWs(trimmed, objEnd) === trimmed.length) return trimmed;
+  throw new TypeError(`evalInPage rejected unsafe argExpr: ${trimmed.slice(0, 80)}`);
+}
+
+export function serializePageFn<T extends (...args: never[]) => unknown>(fn: T): string {
   if (typeof fn !== "function") {
     throw new TypeError(`evalInPage requires a function callback, received ${typeof fn}`);
   }
@@ -57,7 +242,11 @@ function serializePageFn<T extends (...args: never[]) => unknown>(fn: T): string
 
 export function evalInPage<T extends (...args: never[]) => unknown>(fn: T, argExpr?: string): string {
   const fnSrc = serializePageFn(fn);
-  return argExpr !== undefined ? `page.evaluate(${fnSrc}, ${argExpr})` : `page.evaluate(${fnSrc})`;
+  if (argExpr !== undefined) {
+    const safeArg = assertSafeEvalArgExpr(argExpr);
+    return `page.evaluate(${fnSrc}, ${safeArg})`;
+  }
+  return `page.evaluate(${fnSrc})`;
 }
 
 export function evalInPageWithPreamble<T extends (...args: never[]) => unknown>(
@@ -71,7 +260,17 @@ export function evalInPageWithPreamble<T extends (...args: never[]) => unknown>(
     throw new TypeError("evalInPageWithPreamble requires a block-bodied arrow function");
   }
   const injected = `${fnSrc.slice(0, bodyOpen + 1)}\n${preambleJs}\n${fnSrc.slice(bodyOpen + 1)}`;
-  return argExpr !== undefined ? `page.evaluate(${injected}, ${argExpr})` : `page.evaluate(${injected})`;
+  if (argExpr !== undefined) {
+    if (typeof argExpr !== "string") {
+      throw new TypeError(`evalInPageWithPreamble argExpr must be a string, received ${typeof argExpr}`);
+    }
+    const trimmed = argExpr.trim();
+    if (!trimmed || (!isValidJsonText(trimmed) && /[;\r\n]/.test(trimmed))) {
+      throw new TypeError(`evalInPageWithPreamble rejected unsafe argExpr: ${trimmed.slice(0, 80)}`);
+    }
+    return `page.evaluate(${injected}, ${trimmed})`;
+  }
+  return `page.evaluate(${injected})`;
 }
 
 export function evalPing(): string {
