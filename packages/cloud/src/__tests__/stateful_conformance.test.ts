@@ -10,7 +10,9 @@ import {
   ZERO_FEN,
   asFen,
   asLedgerEntryId,
+  asPackageId,
   asSettlementBatchId,
+  asUserId,
   type DispatchOfferDoc,
   type LedgerEntryDoc,
   type OrderDoc,
@@ -119,7 +121,7 @@ async function verifyDispatchReshipConformance(m: DispatchReshipModel, r: Dispat
   });
 
   const [pkg, ship] = await Promise.all([
-    r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, r.pkgId),
+    r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(r.pkgId)),
     r.h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(r.pkgId)),
   ]);
   assert.ok(pkg, "Package must exist");
@@ -325,7 +327,7 @@ class CmdReportOverdue implements fc.AsyncCommand<DispatchReshipModel, DispatchR
   async run(m: DispatchReshipModel, r: DispatchReshipReal): Promise<void> {
     const now = tickNow(m);
     const [pkg, ship] = await Promise.all([
-      r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, r.pkgId),
+      r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(r.pkgId)),
       r.h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(r.pkgId)),
     ]);
     const hasFreeze = Boolean(pkg?.aftersaleState && pkg.aftersaleState !== "resolved");
@@ -446,7 +448,7 @@ class CmdWorkstationAutoCancel implements fc.AsyncCommand<DispatchReshipModel, D
   async run(m: DispatchReshipModel, r: DispatchReshipReal): Promise<void> {
     const now = tickNow(m);
     const [pkg, ship] = await Promise.all([
-      r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, r.pkgId),
+      r.h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(r.pkgId)),
       r.h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(r.pkgId)),
     ]);
     const inAutoCancel = Boolean(
@@ -893,7 +895,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
   };
   const driftedAccount: WeaverAccountDoc = {
     _id: weaverAccountId("usr_w_m1"),
-    userId: "usr_w_m1",
+    userId: asUserId("usr_w_m1"),
     yarnPoolBalanceFen: ZERO_FEN,
     payableBalanceFen: asFen(1500),
     depositFen: ZERO_FEN,

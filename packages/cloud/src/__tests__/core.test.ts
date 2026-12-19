@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPackageId, asPatternModuleId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type OrderPackageDoc, type RefundDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionDoc, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
 import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn, seedDoc } from "./_helpers.ts";
@@ -9,17 +9,17 @@ import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mk
 test("CAS state transition succeeds once, rejects stale version, and throws on illegal edge", async () => {
   const db = new InMemoryDb();
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_001", { status: "offered", totalMin: 120, itemsSnapshot: [], dispatchableAt: 1000, updatedAt: 1000 }));
-  const r1 = await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, "pkg_001", ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1);
+  const r1 = await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1);
   assert.deepEqual([r1.moved, r1.doc?.status, r1.doc?.version], [true, "making", 2]);
-  assert.equal((await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, "pkg_001", ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1)).moved, false);
-  await assert.rejects(() => transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, "pkg_001", ORDER_PACKAGE_STATUS_SPEC, "making", "settled", 2), /Illegal state transition/);
+  assert.equal((await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1)).moved, false);
+  await assert.rejects(() => transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "making", "settled", 2), /Illegal state transition/);
 });
 
 test("Double-entry ledger separates pure craft fee from material cost, blocks overdraft, and reconciles 100%", async () => {
   const db = new InMemoryDb();
   const weaverId = "usr_weaver_01";
   await assert.rejects(() => postLedgerEntry(db, {
-    _id: "bad_entry", eventType: "adjustment", bizId: "test", memo: "unbalanced", createdAt: 1000,
+    _id: asLedgerEntryId("bad_entry"), eventType: "adjustment", bizId: "test", memo: "unbalanced", createdAt: 1000,
     lines: [{ accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: asFen(90) }],
   }), /Ledger unbalanced/);
   assert.equal((await recordWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, 1000)).posted, true);
@@ -260,8 +260,9 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   assert.equal((await tcbAdapter.get<{ _id: string; code: string }>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01"))?.code, "BAG-TCB-01");
   const stkWhere = await tcbAdapter.findWhere<{ _id: string; code: string }>(COLLECTIONS.BAG_STICKERS, { code: "BAG-TCB-01" });
   assert.deepEqual([stkWhere.length, stkWhere[0]?.code], [1, "BAG-TCB-01"]);
-  const stkUpd = await tcbAdapter.atomicUpdate<{ _id: string; code: string; status: string; version: number }>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01", (c) => c.status === "unused", (c) => ({ ...c, status: "bound", version: c.version + 1 }));
-  assert.deepEqual([stkUpd.updated, stkUpd.doc?.code, stkUpd.doc?.status], [true, "BAG-TCB-01", "bound"]);
+  const stkDoc = (await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01"))!;
+  const stkUpd = await transitionDoc(tcbAdapter, COLLECTIONS.BAG_STICKERS, stkDoc, "bound");
+  assert.deepEqual([stkUpd.moved, stkUpd.doc?.code, stkUpd.doc?.status], [true, "BAG-TCB-01", "bound"]);
 });
 
 test("InMemoryDb OCC guard, batch helpers, single-pass reconcileAllWeaverAccounts, index spec, and cloud bundle cold-start", async () => {
@@ -270,7 +271,7 @@ test("InMemoryDb OCC guard, batch helpers, single-pass reconcileAllWeaverAccount
   const bundle = buildCloudArtifact();
   assert.ok(bundle.ok && bundle.collections === 30 && bundle.totalBytes < 1.5 * 1024 * 1024 && bundle.coldStartMs < 150);
   const h = createHarness({ db: new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } }) });
-  await h.db.insert<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId("usr_occ_1"), userId: "usr_occ_1", yarnPoolBalanceFen: asFen(1000), payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: h.now });
+  await h.db.insert<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId("usr_occ_1"), userId: asUserId("usr_occ_1"), yarnPoolBalanceFen: asFen(1000), payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: h.now });
   let resume!: () => void;
   const txP = h.db.transaction(async (tx) => {
     const acc = await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_occ_1"));

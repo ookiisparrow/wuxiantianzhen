@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AppError,
   CLOUD_INDEX_SPEC,
@@ -89,6 +90,7 @@ export interface CollectionDocMap {
 export const APPEND_ONLY_COLLECTION_LIST = [COLLECTIONS.LEDGER_ENTRIES, COLLECTIONS.AUDIT_LOG] as const;
 export const APPEND_ONLY_COLLECTIONS: ReadonlySet<CollectionName> = new Set(APPEND_ONLY_COLLECTION_LIST);
 export const STATE_MACHINE_COLLECTION_LIST = [
+  COLLECTIONS.ORDERS,
   COLLECTIONS.ORDER_PACKAGES,
   COLLECTIONS.DISPATCH_OFFERS,
   COLLECTIONS.PHOTO_REVIEWS,
@@ -117,6 +119,8 @@ export type TypedDbFilter<C extends CollectionName> = {
 } & {
   readonly _id?: DbIdFilterCondition<C>;
 };
+export type ExactTypedDbFilter<C extends CollectionName, F> =
+  F & Record<Exclude<keyof F, IndexedFieldFor<C>>, never>;
 type IsAny<T> = 0 extends (1 & T) ? true : false;
 type DomainCollectionName = Exclude<CollectionName, "config">;
 type DomainCollectionDoc = CollectionDocMap[DomainCollectionName];
@@ -222,9 +226,13 @@ export interface DbAdapter {
     col: [T] extends [never] ? C : CollectionForDoc<T>,
     predicate: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
-  findWhere<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  findWhere<
+    T extends BaseDoc = never,
+    C extends CollectionName = CollectionName,
+    F extends TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+  >(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    filter: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+    filter: ExactTypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, F>,
     refine?: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     options?: DbFindWhereOptions<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
@@ -236,9 +244,9 @@ export interface DbAdapter {
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
     doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
   ): Promise<void>;
-  atomicUpdate<T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
-    col: [T] extends [never] ? C : WritableCollectionForDoc<T>,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : WritableCollectionForDoc<T>>]>,
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+    col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
+    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
     guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }>;
@@ -265,7 +273,7 @@ export async function getManyByIds<T extends BaseDoc = never, C extends Collecti
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<Map<string, [T] extends [never] ? CollectionDocMap[C] : T>> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
-  const uniqueIds = [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const uniqueIds = [...new Set((ids as readonly string[]).filter((id): id is string => typeof id === "string" && id.length > 0))];
   const result = new Map<string, Doc>();
   if (uniqueIds.length === 0) return result;
   if (db.isTransaction || uniqueIds.length <= 4 || !("findWhere" in db)) {
@@ -276,12 +284,16 @@ export async function getManyByIds<T extends BaseDoc = never, C extends Collecti
   for (const docs of batches) for (const doc of docs) result.set(doc._id, doc);
   return result;
 }
-export async function findWhereChunked<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+export async function findWhereChunked<
+  T extends BaseDoc = never,
+  C extends CollectionName = CollectionName,
+  F extends TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+>(
   db: DbAdapter,
   collection: [T] extends [never] ? C : CollectionForDoc<T>,
   field: IndexedFieldFor<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   values: readonly unknown[],
-  extraFilter?: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+  extraFilter?: ExactTypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, F>,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
@@ -292,10 +304,14 @@ export async function findWhereChunked<T extends BaseDoc = never, C extends Coll
   for (const docs of batches) for (const d of docs) if (!seen.has(d._id)) { seen.add(d._id); deduped.push(d); }
   return deduped;
 }
-export async function findFirst<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+export async function findFirst<
+  T extends BaseDoc = never,
+  C extends CollectionName = CollectionName,
+  F extends TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>> = TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+>(
   db: DbAdapter,
   col: [T] extends [never] ? C : CollectionForDoc<T>,
-  filter: TypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
+  filter: ExactTypedDbFilter<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, F>,
 ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
   type Doc = [T] extends [never] ? CollectionDocMap[C] : T;
   return (await (db as unknown as { findWhere(c: CollectionName, f: DbFilter, r?: undefined, o?: DbFindWhereOptions): Promise<Doc[]> }).findWhere(col, filter as DbFilter, undefined, { limit: 1 }))[0] ?? null;
@@ -315,7 +331,61 @@ function getOrCreateMap<K, V>(outer: Map<CollectionName, Map<K, V>>, col: Collec
   if (!inner) outer.set(col, (inner = new Map<K, V>()));
   return inner;
 }
-function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc): void {
+const authorizedStateTransitionCol = new AsyncLocalStorage<CollectionName>();
+export function assertStateMachineAtomicUpdateAllowed(col: CollectionName, current: BaseDoc, next: BaseDoc): void {
+  if (!STATE_MACHINE_COLLECTIONS.has(col)) return;
+  const curRec = current as unknown as { status?: unknown; stage?: unknown };
+  const nextRec = next as unknown as { status?: unknown; stage?: unknown };
+  if (curRec.status === nextRec.status && curRec.stage === nextRec.stage) return;
+  if (authorizedStateTransitionCol.getStore() === col) return;
+  throw new AppError(
+    ERROR_CODES.FORBIDDEN,
+    `State-machine collection "${col}" forbids changing status/stage via atomicUpdate`,
+    { col, id: current._id, fromStatus: curRec.status, toStatus: nextRec.status, fromStage: curRec.stage, toStage: nextRec.stage },
+  );
+}
+type RawAtomicUpdateAdapter = {
+  atomicUpdate<T extends BaseDoc>(
+    col: CollectionName,
+    id: string,
+    guard: (current: T) => boolean,
+    mutate: (current: T) => T,
+  ): Promise<{ updated: boolean; doc: T | null }>;
+};
+export type StateDocNonStatusPatch<C extends StateMachineCollectionName> =
+  Partial<Omit<CollectionDocMap[C], "_id" | "status" | "stage">> & { readonly status?: never; readonly stage?: never };
+export function atomicPatchStateDoc<C extends StateMachineCollectionName>(
+  db: DbReadWrite,
+  col: C,
+  id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+  guard: (current: CollectionDocMap[NoInfer<C>]) => boolean,
+  patch: (current: CollectionDocMap[NoInfer<C>]) => StateDocNonStatusPatch<NoInfer<C>>,
+): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
+  return (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<CollectionDocMap[C]>(
+    col,
+    id,
+    guard,
+    (cur) => {
+      const p = patch(cur);
+      if ("status" in p || "stage" in p) {
+        throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids changing status/stage via atomicPatchStateDoc`, { col, id });
+      }
+      return { ...cur, ...p };
+    },
+  );
+}
+export function atomicTransitionStateDoc<C extends StateMachineCollectionName>(
+  db: DbReadWrite,
+  col: C,
+  id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+  guard: (current: CollectionDocMap[C]) => boolean,
+  mutate: (current: CollectionDocMap[C]) => CollectionDocMap[C],
+): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
+  return authorizedStateTransitionCol.run(col, () =>
+    (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<CollectionDocMap[C]>(col, id, guard, mutate),
+  );
+}
+export function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc): void {
   if (col === COLLECTIONS.ORDER_PACKAGES) {
     const pkg = doc as OrderPackageDoc;
     const violations = checkOrderPackageDisjointAftersaleSets(pkg);
@@ -386,6 +456,7 @@ class MemoryDocBase {
     if (!guard(existing)) return { updated: false, doc: structuredClone(existing) };
     const next = mutate(structuredClone(existing));
     if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot change _id during atomicUpdate (${id} -> ${next._id})`);
+    assertStateMachineAtomicUpdateAllowed(col, existing, next);
     const stored = cloneAndStripUndefined(next);
     this.ops.write(col, id, stored);
     return { updated: true, doc: structuredClone(stored) };

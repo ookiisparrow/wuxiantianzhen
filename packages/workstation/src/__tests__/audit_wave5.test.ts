@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, asShipmentId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, asPackageId, asShipmentId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type ShipmentDoc } from "@wxtz/shared";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import {
@@ -368,8 +368,8 @@ test("F-01: Multi-SKU clone listing rejects missing -CUST SKU in readback and st
 
 test("F-04: Day 1 + Day 2 shipping bill reconciliation against cloud produces exact 380 fen (never 680 double-count)", async () => {
   const now = 1_764_200_000_000;
-  const { db, cloud } = await makeSeededCloud(now);
-  assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_f04_1"), packageId: "pkg_f04_1", fulfillMode: "douyin_online", trackingNo: "ZT758000999", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: now } satisfies ShipmentDoc)).inserted, true);
+  const { db, cloud } = await makeSeededCloud(now, { enforceWorldInvariants: false });
+  assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_f04_1"), packageId: asPackageId("pkg_f04_1"), fulfillMode: "douyin_online", trackingNo: "ZT758000999", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: now } satisfies ShipmentDoc)).inserted, true);
 
   const day1 = parseDoudianShippingBillJson({ data: { list: [{ id: "B1", logisticsNo: "ZT758000999", feeCategoryId: 601, settlementAmount: 300, settlementAmountYuan: "3" }] } });
   assert.equal(day1.bills.length, 1);
@@ -537,7 +537,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
     await db.put(COLLECTIONS.USERS, { _id: w0Id, roles: ["weaver"], funnelStage: "approved", pool: "live", region: "jzh", weaverNo: "ZJ26888", name: "林测试", phone: "13800008888", acceptingOrders: true, doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26888-林测试", creditScore: 100, consecutiveTimeouts: 0, speedFactor: 1, capacityMinPerDay: 240, createdAt: now, updatedAt: now });
     await db.put(COLLECTIONS.ADDRESSES, { _id: "addr_w_wal_w1", ownerUserId: w0Id, type: "weaver_send", isDefault: true, contactName: "林测试", contactPhone: "13800008888", province: "浙江省", city: "杭州市", district: "西湖区", detail: "西溪路88号", updatedAt: now });
     for (const [idx, prov, city] of [["1", "浙江省", "杭州市"], ["2", "江苏省", "苏州市"]] as const) {
-      await db.put(COLLECTIONS.ORDERS, { _id: `ord_wal_m${idx}`, channel: "douyin_online", externalOrderId: `DY_WAL_M${idx}`, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 0, buyerShipFeeFen: 0, status: "paid", createdAt: now, updatedAt: now });
+      await db.insert(COLLECTIONS.ORDERS, { _id: `ord_wal_m${idx}`, channel: "douyin_online", externalOrderId: `DY_WAL_M${idx}`, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 0, buyerShipFeeFen: 0, status: "paid", createdAt: now, updatedAt: now });
       assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
         _id: `pkg_wal_m${idx}`, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w0Id,
         orderIds: [`ord_wal_m${idx}`], externalOrderIds: [`DY_WAL_M${idx}`], totalMin: 60, attemptCount: 1, buyerProvince: prov, buyerCity: city,
@@ -551,7 +551,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
     assert.equal(loadDispatchCheckpoints(walPath).length, 1);
 
     const { db: dbTax, cloud: taxCloud } = await makeSeededCloud(now);
-    await dbTax.put(COLLECTIONS.ORDERS, { _id: "ord_tax_warn", buyerUserId: "usr_b_tax", channel: "mp_wechat", legalEntityId: "sole_prop", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 8_750_000, status: "paid", createdAt: now, updatedAt: now, version: 1 });
+    await dbTax.insert(COLLECTIONS.ORDERS, { _id: "ord_tax_warn", buyerUserId: "usr_b_tax", channel: "mp_wechat", legalEntityId: "sole_prop", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 8_750_000, status: "paid", createdAt: now, updatedAt: now, version: 1 });
     const directPlan = await taxCloud.invoke<Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number }>>("admin.liveSafeStockPlan", { horizonDays: 5 });
     const syncedTargets: Array<{ skuCode: string; targetStock: number }> = [];
     await withEngine({
@@ -640,8 +640,8 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
   const adjRow = billParsed.bills.find((b) => b.totalCostFen === -120)!;
 
   const billNow = 1_760_000_000_000;
-  const { db: dbBill, cloud: billCloud } = await makeSeededCloud(billNow);
-  await dbBill.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_w3_neg_1"), packageId: "pkg_w3_neg_1", fulfillMode: "douyin_online", trackingNo: "YT999", status: "in_transit", pickupRetryCount: 0, version: 1, updatedAt: billNow } satisfies ShipmentDoc);
+  const { db: dbBill, cloud: billCloud } = await makeSeededCloud(billNow, { enforceWorldInvariants: false });
+  await dbBill.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_w3_neg_1"), packageId: asPackageId("pkg_w3_neg_1"), fulfillMode: "douyin_online", trackingNo: "YT999", status: "in_transit", pickupRetryCount: 0, version: 1, updatedAt: billNow } satisfies ShipmentDoc);
   await billCloud.invoke("admin.reconcileDouyinShippingBills", { bills: [{ trackingNo: "YT999", totalCostFen: 500, billKey: "YT999|id:d1" }] });
   await billCloud.invoke("admin.reconcileDouyinShippingBills", { bills: [adjRow] });
   assert.equal((await dbBill.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_w3_neg_1"))?.shippingCostFen, 380);

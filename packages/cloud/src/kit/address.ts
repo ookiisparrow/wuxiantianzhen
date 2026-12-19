@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, type AcceptEntityId, type AddressDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, asAddressId, asUserId, type AcceptEntityId, type AddressDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import { newAddressId } from "./ids.ts";
 import { requireString } from "./parse.ts";
@@ -32,7 +32,7 @@ export async function resolveDefaultWeaverSendAddress(
     return (user.defaultSendAddrId ? owned.find((a) => a._id === user.defaultSendAddrId) : undefined) ?? pickDefaultAddress(owned);
   }
   if (user.defaultSendAddrId) {
-    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, user.defaultSendAddrId);
+    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(user.defaultSendAddrId));
     if (direct && direct.ownerUserId === user._id && direct.type === "weaver_send") return direct;
   }
   return pickDefaultAddress(await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: user._id, type: "weaver_send" }));
@@ -61,7 +61,7 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
   const requestedId = typeof params.addressId === "string" && params.addressId.trim() ? params.addressId.trim() : undefined;
   let existing: AddressDoc | null = null;
   if (requestedId) {
-    existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, requestedId);
+    existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(requestedId));
     if (!existing) throw new AppError(ERROR_CODES.NOT_FOUND, "地址不存在，无法更新");
     if (existing.ownerUserId !== params.ownerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权修改他人地址");
     if (existing.type !== params.type) throw new AppError(ERROR_CODES.FORBIDDEN, "无权跨类型覆盖地址");
@@ -71,7 +71,7 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
   const siblings = await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: params.ownerUserId, type: params.type });
   const prevDefault = (params.prevDefaultAddrId ? siblings.find((s) => s._id === params.prevDefaultAddrId) : undefined) ?? sortAddressesForDefault(siblings).find((s) => s.isDefault);
   const nextDoc: AddressDoc = {
-    _id: addrId, ownerUserId: params.ownerUserId, type: params.type,
+    _id: addrId, ownerUserId: asUserId(params.ownerUserId), type: params.type,
     contactName, contactPhone, province, city, district, detail, isDefault,
     createdAt: existing?.createdAt ?? now, updatedAt: now,
   };

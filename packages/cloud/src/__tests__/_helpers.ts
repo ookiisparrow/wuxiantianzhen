@@ -1,22 +1,31 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asUserId, asWeaverStockId, asYarnCode, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
-import { APPEND_ONLY_COLLECTIONS, InMemoryDb, STATE_MACHINE_COLLECTIONS, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asUserId, asWeaverStockId, asYarnCode, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
+import { APPEND_ONLY_COLLECTIONS, InMemoryDb, STATE_MACHINE_COLLECTIONS, atomicTransitionStateDoc, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
 const toExtra = (x?: ExtraCtx): Partial<CloudRequestContext> => (typeof x === "number" ? { nowUtcMs: x } : (x ?? {}));
+export type LooseIds<T> = {
+  [K in keyof T]: [Exclude<T[K], undefined>] extends [EntityId<string>]
+    ? string | (undefined extends T[K] ? undefined : never)
+    : [Exclude<T[K], undefined>] extends [readonly EntityId<string>[]]
+      ? readonly string[] | (undefined extends T[K] ? undefined : never)
+      : T[K];
+};
 export const patchDoc = <T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
   db: DbAdapter,
   col: C,
   id: string,
-  patch: Partial<[T] extends [never] ? CollectionDocMap[C] : T> | ((cur: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] : T),
+  patch: Partial<LooseIds<[T] extends [never] ? CollectionDocMap[C] : T>> | ((cur: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] | LooseIds<CollectionDocMap[C]> : T | LooseIds<T>),
 ) =>
-  db.atomicUpdate<never, C>(col, id as never, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as CollectionDocMap[C]);
+  STATE_MACHINE_COLLECTIONS.has(col)
+    ? atomicTransitionStateDoc(db, col as StateMachineCollectionName, id as never, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as any)
+    : db.atomicUpdate<never, PuttableCollectionName>(col as PuttableCollectionName, id as never, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as any);
 export const seedDoc = async <C extends WritableCollectionName>(
   db: DbAdapter,
   col: C,
-  doc: DbDocInput<CollectionDocMap[C]>,
+  doc: LooseIds<CollectionDocMap[C]>,
 ): Promise<void> => {
   const runSeed = async () => {
     const enforceParents = !(db instanceof InMemoryDb && !db.isEnforcingWorldInvariants());
@@ -28,7 +37,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
         const oid = ids[i]!;
         if (!(await db.get(COLLECTIONS.ORDERS, oid))) {
           const extId = pkg.externalOrderIds?.[i];
-          await db.put(COLLECTIONS.ORDERS, mkOrder(oid, {
+          await db.insert(COLLECTIONS.ORDERS, mkOrder(oid, {
             channel: pkg.channel,
             totalPaidFen: asFen(5800),
             status: ordStatus,
@@ -42,14 +51,14 @@ export const seedDoc = async <C extends WritableCollectionName>(
       }
     } else if (enforceParents && col === COLLECTIONS.EXTERNAL_ORDER_INDEX) {
       const idx = doc as unknown as { orderId: string; packageId: string; externalOrderId?: string };
-      if (!(await db.get(COLLECTIONS.ORDERS, idx.orderId))) {
-        await db.put(COLLECTIONS.ORDERS, mkOrder(idx.orderId, {
+      if (!(await db.get(COLLECTIONS.ORDERS, asOrderId(idx.orderId)))) {
+        await db.insert(COLLECTIONS.ORDERS, mkOrder(idx.orderId, {
           channel: "douyin_online",
           totalPaidFen: ZERO_FEN,
           ...(idx.externalOrderId ? { externalOrderId: idx.externalOrderId } : {}),
         }));
       }
-      if (!(await db.get(COLLECTIONS.ORDER_PACKAGES, idx.packageId))) {
+      if (!(await db.get(COLLECTIONS.ORDER_PACKAGES, asPackageId(idx.packageId)))) {
         await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(idx.packageId, {
           channel: "douyin_online",
           poolTarget: "live",
@@ -103,7 +112,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
     }
     if (STATE_MACHINE_COLLECTIONS.has(col)) {
       const res = await db.insert<any>(col, doc);
-      if (!res.inserted) await db.atomicUpdate<any>(col, doc._id as never, () => true, () => doc);
+      if (!res.inserted) await atomicTransitionStateDoc(db, col as StateMachineCollectionName, doc._id as never, () => true, () => doc as any);
       return;
     }
     await db.put<any>(col as PuttableCollectionName, doc);
@@ -177,7 +186,7 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
       return {
         doc: (id: string) => ({
           async get() {
-            const doc = await db.get<any>(col, id);
+            const doc = await db.get<any>(col, id as never);
             if (!doc) {
               if (isTcb && hooks?.throwNotFound) throw Object.assign(new Error("Document not found"), { code: "DOCUMENT_NOT_FOUND" });
               return isTcb ? { data: [] } : {};
@@ -192,7 +201,7 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
             const fullDoc = { ...structuredClone(doc), _id: id };
             if (STATE_MACHINE_COLLECTIONS.has(col)) {
               const res = await db.insert<any>(col, fullDoc);
-              if (!res.inserted) await db.atomicUpdate<any>(col as WritableCollectionName, id as never, () => true, () => fullDoc);
+              if (!res.inserted) await atomicTransitionStateDoc(db, col as StateMachineCollectionName, id as never, () => true, () => fullDoc as any);
             } else {
               await db.put<any>(col as PuttableCollectionName, fullDoc);
             }
@@ -214,7 +223,7 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
             if (isTcb && hooks?.onWhereGet) await hooks.onWhereGet(name, query);
             const matched = isTcb && Object.prototype.hasOwnProperty.call(query, "__wxtz_code")
               ? await db.find<any, CollectionName>(col, (r) => matchesDbFilter(r as unknown as Record<string, unknown>, query as DbFilter))
-              : await db.findWhere(col, query as DbFilter);
+              : await db.findWhere(col, query as never);
             return { data: matched.slice(offset, offset + n).map((r) => structuredClone(r)) };
           };
           return { skip: (offset: number) => ({ limit: (n: number) => ({ get: () => run(offset, n) }) }), limit: (n: number) => ({ get: () => run(0, n) }) };
@@ -241,33 +250,33 @@ export const mkStyle = (id = "TZ-SASA-01", o: Partial<StyleDoc> = {}): StyleDoc 
   materialCostFen: asFen(176), yarnPoolAccrualFen: asFen(510), craftFeeFen: asFen(2800), weaverShipShareFen: asFen(300), ownerType: "platform", qcOwner: "reviewer_or_admin", royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN, trafficCommissionBp: 0, requiresEnrollment: false, status: "active", ...o,
 });
 export const mkProduct = (id = "prod_mto_01", o: Partial<ProductDoc> = {}): ProductDoc => ({ _id: asProductId(id), skuCode: "TZ-SASA-01", saleType: "made_to_order", title: "天真宝宝·小萨萨", coverFileIds: ["c1"], detailFileIds: ["d1"], priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "3-5天", sortOrder: 1, isOnSale: true, updatedAt: T0, ...o });
-export const mkWeaver = (id: string, o: Partial<UserDoc> = {}): UserDoc => ({
+export const mkWeaver = (id: string, o: Partial<LooseIds<UserDoc>> = {}): UserDoc => ({
   _id: asUserId(id), roles: ["weaver"], weaverOpenid: `oid_${id}`, phone: `1380000${id.slice(-4).padStart(4, "0").replace(/\D/g, "1")}`, nickname: `织女_${id}`, realName: "林芳", regionCode: "jzh", cityQuotaKey: "浙江省-杭州市", pool: "mp",
-  funnelStage: "approved", verifyLevel: "payee", tags: [], acceptingOrders: true, acceptsTrial: false, restDays: [], dailyCapacityMin: 240, speedFactor: 1.0, creditScore: 100, stockQuota: {}, consecutiveTimeouts: 0, shippingMode: "auto_pickup", exitStatus: "active", createdAt: T0, updatedAt: T0, ...o,
+  funnelStage: "approved", verifyLevel: "payee", tags: [], acceptingOrders: true, acceptsTrial: false, restDays: [], dailyCapacityMin: 240, speedFactor: 1.0, creditScore: 100, stockQuota: {}, consecutiveTimeouts: 0, shippingMode: "auto_pickup", exitStatus: "active", createdAt: T0, updatedAt: T0, ...(o as Partial<UserDoc>),
 });
-export const mkAddr = (id: string, ownerUserId: string, type: AddressDoc["type"] = "buyer_recv", o: Partial<AddressDoc> = {}): AddressDoc => ({ _id: asAddressId(id), ownerUserId, type, contactName: type === "weaver_send" ? "林织女" : "陈买家", contactPhone: type === "weaver_send" ? "13600001111" : "13900002222", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路 88 号", isDefault: true, createdAt: T0, updatedAt: T0, ...o });
+export const mkAddr = (id: string, ownerUserId: string, type: AddressDoc["type"] = "buyer_recv", o: Partial<LooseIds<AddressDoc>> = {}): AddressDoc => ({ _id: asAddressId(id), ownerUserId: asUserId(ownerUserId), type, contactName: type === "weaver_send" ? "林织女" : "陈买家", contactPhone: type === "weaver_send" ? "13600001111" : "13900002222", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路 88 号", isDefault: true, createdAt: T0, updatedAt: T0, ...(o as Partial<AddressDoc>) });
 export const mkSnap = (o: Partial<PackageItemSnapshot> = {}): PackageItemSnapshot => ({ skuCode: "TZ-SASA-01", skuName: "天真宝宝·小萨萨", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: asFen(176), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510), weaverShipShareFen: asFen(300), saleType: "made_to_order", ...o });
-export const mkOrder = (id: string, o: Partial<OrderDoc> = {}): OrderDoc => ({ _id: asOrderId(id), channel: "mp_wechat", buyerUserId: "usr_buyer_1", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: T0, updatedAt: T0, ...o });
-export const mkPkg = (id: string, o: Partial<OrderPackageDoc> = {}): OrderPackageDoc => ({ _id: asPackageId(id), channel: "mp_wechat", poolTarget: "mp", orderIds: [`ord_${id}`], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [mkSnap()], totalMin: 90, status: "making", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, version: 1, updatedAt: T0, ...o });
-export const mkOffer = (id: string, packageId: string, weaverId: string, o: Partial<DispatchOfferDoc> = {}): DispatchOfferDoc => ({ _id: asDispatchOfferId(id), packageId, attemptNo: 1, weaverId, matchTier: "same_province", status: "pending", offeredAt: T0, expireAt: T0 + HOUR_MS, yarnAvailabilityConfirmed: true, version: 1, ...o });
-export const mkReview = (id: string, o: Partial<PhotoReviewDoc> = {}): PhotoReviewDoc => ({ _id: asPhotoReviewId(id), scene: "shipment_qc", targetId: `pkg_${id}`, weaverId: "usr_w_1", photoFileIds: ["f1", "f2"], imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0 + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: T0, ...o });
-export const mkShipment = (pkgId: string, o: Partial<ShipmentDoc> = {}): ShipmentDoc => {
+export const mkOrder = (id: string, o: Partial<LooseIds<OrderDoc>> = {}): OrderDoc => ({ _id: asOrderId(id), channel: "mp_wechat", buyerUserId: asUserId("usr_buyer_1"), skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: T0, updatedAt: T0, ...(o as Partial<OrderDoc>) });
+export const mkPkg = (id: string, o: Partial<LooseIds<OrderPackageDoc>> = {}): OrderPackageDoc => ({ _id: asPackageId(id), channel: "mp_wechat", poolTarget: "mp", orderIds: [asOrderId(`ord_${id}`)], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [mkSnap()], totalMin: 90, status: "making", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, version: 1, updatedAt: T0, ...(o as Partial<OrderPackageDoc>) });
+export const mkOffer = (id: string, packageId: string, weaverId: string, o: Partial<LooseIds<DispatchOfferDoc>> = {}): DispatchOfferDoc => ({ _id: asDispatchOfferId(id), packageId: asPackageId(packageId), attemptNo: 1, weaverId: asUserId(weaverId), matchTier: "same_province", status: "pending", offeredAt: T0, expireAt: T0 + HOUR_MS, yarnAvailabilityConfirmed: true, version: 1, ...(o as Partial<DispatchOfferDoc>) });
+export const mkReview = (id: string, o: Partial<LooseIds<PhotoReviewDoc>> = {}): PhotoReviewDoc => ({ _id: asPhotoReviewId(id), scene: "shipment_qc", targetId: `pkg_${id}`, weaverId: asUserId("usr_w_1"), photoFileIds: ["f1", "f2"], imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0 + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: T0, ...(o as Partial<PhotoReviewDoc>) });
+export const mkShipment = (pkgId: string, o: Partial<LooseIds<ShipmentDoc>> = {}): ShipmentDoc => {
   const status = o.status ?? "pickup_scheduled";
   return {
-    _id: shipmentId(asPackageId(pkgId)), packageId: pkgId, fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status,
+    _id: shipmentId(asPackageId(pkgId)), packageId: asPackageId(pkgId), fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status,
     ...((status === "in_transit" || status === "signed") && !("pickedUpAt" in o) ? { pickedUpAt: T0 } : {}),
-    version: 1, updatedAt: T0, ...o,
+    version: 1, updatedAt: T0, ...(o as Partial<ShipmentDoc>),
   };
 };
-export const mkPayment = (orderId: string, o: Partial<PaymentDoc> = {}): PaymentDoc => ({ _id: paymentId(asOrderId(orderId)), orderId, buyerUserId: "usr_buyer_1", mchId: "MCH_01", outTradeNo: `WXTZ_${orderId}`, amountFen: asFen(5800), status: "init", ...o });
-export const mkRefund = (id: string, orderId: string, packageId: string, o: Partial<RefundDoc> = {}): RefundDoc => ({ _id: asRefundId(id), orderId, packageId, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5800), weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "买家取消", version: 1, createdAt: T0, ...o });
-export const mkSticker = (code: string, weaverId: string, o: Partial<BagStickerDoc> = {}): BagStickerDoc => ({ _id: bagStickerId(code), code, weaverId, batchId: "B1", status: "unused", version: 1, ...o });
-export const mkStock = (weaverId: string, skuCode = "TZ-SASA-01", o: Partial<WeaverStockDoc> = {}): WeaverStockDoc => {
+export const mkPayment = (orderId: string, o: Partial<LooseIds<PaymentDoc>> = {}): PaymentDoc => ({ _id: paymentId(asOrderId(orderId)), orderId: asOrderId(orderId), buyerUserId: asUserId("usr_buyer_1"), mchId: "MCH_01", outTradeNo: `WXTZ_${orderId}`, amountFen: asFen(5800), status: "init", ...(o as Partial<PaymentDoc>) });
+export const mkRefund = (id: string, orderId: string, packageId: string, o: Partial<LooseIds<RefundDoc>> = {}): RefundDoc => ({ _id: asRefundId(id), orderId: asOrderId(orderId), packageId: asPackageId(packageId), channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5800), weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "买家取消", version: 1, createdAt: T0, ...(o as Partial<RefundDoc>) });
+export const mkSticker = (code: string, weaverId: string, o: Partial<LooseIds<BagStickerDoc>> = {}): BagStickerDoc => ({ _id: bagStickerId(code), code, weaverId: asUserId(weaverId), batchId: "B1", status: "unused", version: 1, ...(o as Partial<BagStickerDoc>) });
+export const mkStock = (weaverId: string, skuCode = "TZ-SASA-01", o: Partial<LooseIds<WeaverStockDoc>> = {}): WeaverStockDoc => {
   const totalActive = (o.availableQty ?? 1) + (o.reservedQty ?? 0);
   const defaultItems = o.items ?? Array.from({ length: totalActive }, () => ({ sourceType: "cancelled_order" as const, createdAt: T0 }));
-  return { _id: weaverStockId(weaverId, skuCode), weaverId, skuCode, availableQty: 1, reservedQty: 0, reservations: [], items: defaultItems, oldestCreatedAt: T0, version: 1, updatedAt: T0, ...o };
+  return { _id: weaverStockId(weaverId, skuCode), weaverId: asUserId(weaverId), skuCode, availableQty: 1, reservedQty: 0, reservations: [], items: defaultItems, oldestCreatedAt: T0, version: 1, updatedAt: T0, ...(o as Partial<WeaverStockDoc>) };
 };
-export const mkFunnel = (userId: string, o: Partial<RecruitFunnelDoc> = {}): RecruitFunnelDoc => ({ _id: recruitFunnelId(userId), userId, stage: "pending_contract", silentPool: "priority", regionCheckPassed: true, ageConfirmed: true, quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, version: 3, updatedAt: T0, ...o });
+export const mkFunnel = (userId: string, o: Partial<LooseIds<RecruitFunnelDoc>> = {}): RecruitFunnelDoc => ({ _id: recruitFunnelId(userId), userId: asUserId(userId), stage: "pending_contract", silentPool: "priority", regionCheckPassed: true, ageConfirmed: true, quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, version: 3, updatedAt: T0, ...(o as Partial<RecruitFunnelDoc>) });
 export const mkDyRow = (externalOrderId: string, o: Partial<DouyinOrderCsvRow> = {}): DouyinOrderCsvRow => ({ externalOrderId, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "王*丽", maskedPhone: "138****8888", ...o });
 export const mkRefundRow = (externalOrderId: string, o: Partial<DouyinRefundCsvRow> = {}): DouyinRefundCsvRow => ({ externalOrderId, refundStatus: "refunding", stage: "confirmed", ...o });
 export async function seedCatalog(db: DbAdapter, opts?: { now?: number; products?: boolean; withAccKit?: boolean; skuCode?: string; styleOverrides?: Partial<StyleDoc>; yarnCostFen?: number }): Promise<{ mtoProductId: string; readyStockProductId: string }> {

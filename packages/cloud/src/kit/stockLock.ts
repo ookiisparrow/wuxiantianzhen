@@ -1,4 +1,4 @@
-import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, asWeaverStockId, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbReadWrite } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
@@ -259,7 +259,7 @@ export async function commitPaidStockReservationStrict(
   const expired = isExpiredUnpaidAt(now, params.orderId);
   let outcome: "committed" | "reclaimed" | "exhausted" = "exhausted";
   const res = await db.atomicUpdate<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK, targetId,
+    COLLECTIONS.WEAVER_STOCK, asWeaverStockId(targetId),
     (cur) => {
       if (cur.reservations.some((r) => r.orderId === params.orderId)) return true;
       if (fallbackQty === undefined) return false;
@@ -286,7 +286,7 @@ export async function releaseReservationsByDocIdsTx(db: DbReadWrite, docIds: rea
   let releasedUnits = 0, touchedDocs = 0;
   for (const id of docIds) {
     let freed = 0;
-    const res = await db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id, (cur) => cur.reservations.some(matches), (cur) => {
+    const res = await db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, asWeaverStockId(id), (cur) => cur.reservations.some(matches), (cur) => {
       const { keep, matchedQty } = partitionReservations(cur.reservations, matches);
       freed = matchedQty;
       const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, matchedQty);

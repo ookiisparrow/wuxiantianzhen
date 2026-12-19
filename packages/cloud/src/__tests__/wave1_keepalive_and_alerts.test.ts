@@ -156,7 +156,7 @@ test("Wave 1 [M7-03]: drainAlertOutbox filters due items past 100 future-backoff
   // Verify reconcileStuckRefundingDocs returns processedIds and honors excludeIds for multi-page progress.
   const orderId = "ord_refund_page_1";
   const pkgId = "pkg_refund_page_1";
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder(orderId));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder(orderId));
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [orderId], status: "waiting_dispatch" }));
   for (const rid of ["ref_page_a", "ref_page_b"]) {
     await h.db.insert(COLLECTIONS.REFUNDS, mkRefund(rid, orderId, pkgId, {

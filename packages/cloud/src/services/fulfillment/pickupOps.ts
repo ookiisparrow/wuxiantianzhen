@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, AppError, ERROR_CODES, classifyGatewayError,
+  COLLECTIONS, AppError, ERROR_CODES, asPackageId, classifyGatewayError,
   type AddressDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
@@ -99,7 +99,7 @@ export async function scheduleMpPickupForShipment(
   db: DbAdapter, packageId: string, logisticsPort: LogisticsPort, nowUtcMs: number = Date.now(), hints?: { pkg?: OrderPackageDoc; ship?: ShipmentDoc; skipRetryIncrementOnError?: boolean },
 ): Promise<{ scheduled: boolean; taskId?: string; orderId?: string; pickupCode?: string; carrierCode?: string; trackingNo?: string; retries?: number; movedToManualHold?: boolean }> {
   const [pkg, ship] = await Promise.all([
-    hints?.pkg ? Promise.resolve(hints.pkg) : db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId),
+    hints?.pkg ? Promise.resolve(hints.pkg) : db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId)),
     hints?.ship ? Promise.resolve(hints.ship) : db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(packageId)),
   ]);
   if (!pkg || !ship || pkg.status !== "ready_to_ship" || ship.fulfillMode !== "kuaidi100_pickup" || ship.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) return { scheduled: false };

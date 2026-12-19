@@ -461,7 +461,7 @@ test("L4-06: buyer.createOrder caches prepayId on PaymentDoc, reuses without clo
     [COLLECTIONS.STYLES, mkStyle()],
     [COLLECTIONS.PRODUCTS, mkProduct("prod_rs_01", { saleType: "ready_stock" })],
     [COLLECTIONS.ADDRESSES, mkAddr("addr_b1", "usr_b1", "buyer_recv")],
-    [COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: "usr_w1", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [], oldestCreatedAt: T0, version: 1, updatedAt: T0 }],
+    [COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: "usr_w1", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 1, updatedAt: T0 }],
   ]);
 
   let prepayCalls = 0;
@@ -484,7 +484,7 @@ test("L4-06: buyer.createOrder caches prepayId on PaymentDoc, reuses without clo
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, wsId))?.reservedQty, 1);
 
   // Fresh order hitting ambiguous prepay timeout MUST NOT close order or release stock
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: "usr_w1", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
+  await h.db.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: "usr_w1", skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
   await h.buyerErr("oid_b1", "buyer.createOrder", { idempotencyKey: "idem_a1_ambig", receiverAddrId: "addr_b1", productId: "prod_rs_01", qty: 1 }, T0 + 3000);
   const ambigOrds = (await h.db.find<OrderDoc>(COLLECTIONS.ORDERS, (o) => o._id !== first.order._id));
   assert.equal(ambigOrds[0]?.status, "unpaid");

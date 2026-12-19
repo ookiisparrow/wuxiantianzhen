@@ -59,7 +59,7 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r04_seal", { assignedWeaverId: wId, queueSeq: 1, status: "awaiting_seal", itemsSnapshot: [mkSnap({ materialCostFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN })] }));
   await h.weaver("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1", standardSelfShipReimbFen: 9_999_900 }, h.now + 400);
   assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_r04_seal")))?.selfShipReimbFen, 500);
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_r04_seal", () => true, (p) => ({ ...p, status: "signed", signedAt: h.now + 500, settleEligibleAt: h.now + 500 + 7 * DAY_MS }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, "pkg_r04_seal", (p) => ({ ...p, status: "signed", signedAt: h.now + 500, settleEligibleAt: h.now + 500 + 7 * DAY_MS }));
   await sweepSettleEligiblePackages(h.db, h.now + 8 * DAY_MS);
   const accrue = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, "accrue:pkg_r04_seal");
   assert.equal(accrue?.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST)?.debitFen, 2800);
@@ -97,7 +97,7 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
   const whLoss = await handleWxPaySuccessWebhook(h.db, { orderId: ordLoss.order._id, wxTransactionId: "WX_LOSS_3", nowUtcMs: h.now + 3 * HOUR_MS + 100 });
   await dispatchPoolTick(h.db, { nowUtcMs: h.now + 3 * HOUR_MS + 200 });
   await respondDispatchOffer(h.db, { packageId: whLoss.packageId, weaverId: w._id, action: "accept", nowUtcMs: h.now + 3 * HOUR_MS + 300 });
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, whLoss.packageId, () => true, (p) => ({ ...p, status: "shipped" }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, whLoss.packageId, (p) => ({ ...p, status: "shipped" }));
   const lossReq = await requestMpBuyerRefund(h.db, { orderId: ordLoss.order._id, buyerUserId: b2._id, reason: "快递丢件", trigger: "logistics_loss", paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 400 });
   await resolvePendingRefundByAdmin(h.db, { refundId: lossReq._id, adminUserId: "usr_admin", approve: true, paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 500 });
   const recLoss = await reconcileWeaverAccount(h.db, w._id);
@@ -257,7 +257,7 @@ test("F04-F06: Pickup retry escalation to manual_hold, pool-reset attempt budget
   const { addrId } = await seedBuyerWithAddr(h6, "oid_b_f06", "13910000008");
   const ord6 = await h6.buyer("oid_b_f06", "buyer.createOrder", { productId: readyStockProductId, receiverAddrId: addrId, qty: 1 }, h6.now + 100);
   const pay6 = await h6.internal("webhook.wxpay", { orderId: ord6.order._id, wxTransactionId: "WX_F06" }, h6.now + 200);
-  await h6.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pay6.packageId, () => true, (p) => ({ ...p, status: "manual_hold", attemptCount: 5, version: p.version + 1 }));
+  await patchDoc(h6.db, COLLECTIONS.ORDER_PACKAGES, pay6.packageId, (p) => ({ ...p, status: "manual_hold", attemptCount: 5, version: p.version + 1 }));
   await h6.admin("admin.reassignManualHold", { packageId: pay6.packageId, targetWeaverId: w6b }, h6.now + 300);
   assert.equal((await h6.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w6a, "TZ-SASA-01")))?.reservedQty, 0);
   await h6.weaver("oid_w1_f06", "weaver.requestExit", {}, h6.now + 400);

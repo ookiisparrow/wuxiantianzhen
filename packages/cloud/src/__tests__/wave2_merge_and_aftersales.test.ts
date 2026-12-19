@@ -81,7 +81,7 @@ test("Wave 2 [M5-01]: signed_return_pending (7/11 return or arbitration) auto-un
   const extId = "696100000001";
   const pkgId = "pkg_signed_ret_1";
   const ordId = "ord_signed_ret_1";
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder(ordId, { channel: "douyin_online", externalOrderId: extId }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder(ordId, { channel: "douyin_online", externalOrderId: extId }));
   await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extId), orderId: ordId, packageId: pkgId, createdAt: h.now });
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
     channel: "douyin_online",
@@ -198,8 +198,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   assert.ok(newShip?.voidedTrackingNos?.includes("EARLIER_VOID_T0"), "Resealing must preserve prior voidedTrackingNos list");
 
   // 2) Post-ship partial return on a 2-order merged package must only mark the refunded order as refunded, not the healthy sibling!
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" }));
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" }));
   await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000001"), orderId: "ord_ret_a", packageId: "pkg_post_partial", createdAt: h.now });
   await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000002"), orderId: "ord_keep_b", packageId: "pkg_post_partial", createdAt: h.now });
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_post_partial", {
@@ -219,8 +219,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   assert.equal(ordB?.status, "paid", "Healthy sibling order in merged package must NOT be marked refunded");
 
   // Also test resolveInTransitReturn (return_to_weaver_stock) on partial multi-order package.
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_a", { channel: "douyin_online", externalOrderId: "696400000001", status: "paid" }));
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_b", { channel: "douyin_online", externalOrderId: "696400000002", status: "paid" }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_int_a", { channel: "douyin_online", externalOrderId: "696400000001", status: "paid" }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_int_b", { channel: "douyin_online", externalOrderId: "696400000002", status: "paid" }));
   await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000001"), orderId: "ord_int_a", packageId: "pkg_int_partial", createdAt: h.now });
   await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000002"), orderId: "ord_int_b", packageId: "pkg_int_partial", createdAt: h.now });
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_int_partial", {

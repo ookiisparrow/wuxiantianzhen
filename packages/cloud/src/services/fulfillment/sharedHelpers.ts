@@ -4,7 +4,7 @@ import {
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
-import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { atomicPatchStateDoc, getManyByIds, type DbAdapter } from "../../kit/db.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
 import type { WeChatShippingPort } from "../../ports/index.ts";
@@ -48,8 +48,8 @@ export async function syncWeChatShippingInfoBestEffort(
   { pkg, ship, shippingPort, nowUtcMs }: { pkg: OrderPackageDoc; ship: ShipmentDoc; shippingPort?: WeChatShippingPort; nowUtcMs: number },
 ): Promise<"uploaded" | "skipped" | "failed"> {
   if (!shippingPort || pkg.channel !== "mp_wechat" || ship.wxShippingSyncStatus === "uploaded" || (ship.wxShippingRetryCount ?? 0) >= MAX_WX_SHIPPING_RETRIES) return "skipped";
-  const patchSync = async (patch: Partial<ShipmentDoc>, allowOverwrite = false): Promise<void> => {
-    const upd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => allowOverwrite || cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, ...patch, updatedAt: nowUtcMs }));
+  const patchSync = async (patch: Partial<Omit<ShipmentDoc, "_id" | "status">>, allowOverwrite = false): Promise<void> => {
+    const upd = await atomicPatchStateDoc(db, COLLECTIONS.SHIPMENTS, ship._id, (cur) => allowOverwrite || cur.wxShippingSyncStatus !== "uploaded", () => ({ ...patch, updatedAt: nowUtcMs }));
     if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "syncWeChatShippingInfo.patchSkipped", shipmentId: ship._id }));
   };
   const trackingNo = ship.trackingNo?.trim() ?? "";
@@ -98,7 +98,7 @@ export async function syncWeChatShippingInfoBestEffort(
       if (!uploadRes.uploaded && !uploadRes.alreadyUploaded) { deferredReason = uploadRes.deferredReason ?? "deferred"; break; }
     }
     if (deferredReason === "unresolved_carrier_auto") {
-      const pendUpd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, wxShippingSyncStatus: "pending", wxShippingRetryCount: (cur.wxShippingRetryCount ?? 0) + 1, wxShippingLastError: deferredReason, updatedAt: nowUtcMs }));
+      const pendUpd = await atomicPatchStateDoc(db, COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ wxShippingSyncStatus: "pending" as const, wxShippingRetryCount: (cur.wxShippingRetryCount ?? 0) + 1, wxShippingLastError: deferredReason, updatedAt: nowUtcMs }));
       if (!pendUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "syncWeChatShippingInfo.pendingSkipped", shipmentId: ship._id }));
       return "skipped";
     }
@@ -108,9 +108,9 @@ export async function syncWeChatShippingInfoBestEffort(
   } catch (err: unknown) {
     const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
     let capped = false;
-    const failUpd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => {
+    const failUpd = await atomicPatchStateDoc(db, COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => {
       const nextRetries = (cur.wxShippingRetryCount ?? 0) + 1; capped = nextRetries >= MAX_WX_SHIPPING_RETRIES;
-      return { ...cur, wxShippingSyncStatus: capped ? "skipped" : "failed", wxShippingRetryCount: nextRetries, wxShippingLastError: msg, updatedAt: nowUtcMs };
+      return { wxShippingSyncStatus: capped ? ("skipped" as const) : ("failed" as const), wxShippingRetryCount: nextRetries, wxShippingLastError: msg, updatedAt: nowUtcMs };
     });
     if (failUpd.updated && capped) {
       await ensureIdempotentAlertTicket(db, { _id: `tkt_wx_ship_fail_${pkg._id}`, userId: pkg.buyerUserId ?? "admin", role: "buyer", type: "order_issue", relatedId: pkg._id, nowUtcMs, alertSeverity: "critical", content: `小程序包裹 ${pkg._id}（运单 ${trackingNo}）微信发货信息回传连续失败 ${MAX_WX_SHIPPING_RETRIES} 次（${msg}），存在资金冻结风险，请立即人工补录` });

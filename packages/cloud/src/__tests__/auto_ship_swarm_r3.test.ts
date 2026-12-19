@@ -19,7 +19,7 @@ import {
 } from "../index.ts";
 import {
   T0, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPkg, mkReview, mkShipment,
-  mkSticker, mkStock, mkWeaver, putMany, seedCatalog,
+  mkSticker, mkStock, mkWeaver, patchDoc, putMany, seedCatalog,
 } from "./_helpers.ts";
 
 function buildStoredZip(entries: Array<{ name: string; content: Buffer }>): Uint8Array {
@@ -245,7 +245,7 @@ test("R3-M3-01..M3-10: review CAS rollback, ambiguous pickup retry cap + critica
               pkgGets += 1;
               if (!bumped && pkgGets >= 2) {
                 bumped = true;
-                await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m301", () => true, (p) => ({ ...p, version: p.version + 1 }));
+                await patchDoc(baseDb, COLLECTIONS.ORDER_PACKAGES, "pkg_m301", (p) => ({ ...p, version: p.version + 1 }));
               }
               return d.get();
             },
@@ -399,7 +399,7 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   });
   const combPkgId = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extA)))!.packageId;
   assert.deepEqual((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, combPkgId))?.externalOrderIds, [extA, extB]);
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, combPkgId, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, combPkgId, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(combPkgId, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD520001" }));
   await commitDouyinImport(h.db, { orderRows: [], refundRows: [{ externalOrderId: extA, refundStatus: "refunding", stage: "pending_review" }], dispatchableAtMs: T0, nowUtcMs: T0 + 1000 });
   await commitDouyinImport(h.db, { orderRows: [], refundRows: [{ externalOrderId: extB, refundStatus: "refunded", stage: "confirmed" }], dispatchableAtMs: T0, nowUtcMs: T0 + 2000 });

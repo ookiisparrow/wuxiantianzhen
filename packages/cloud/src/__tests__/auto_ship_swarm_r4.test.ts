@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen,
+  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId,
   type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
@@ -18,6 +18,7 @@ import {
   mapCarrierToWeChatExpressCompany,
   normalizeKuaidi100WebhookPayload,
   parsePickupWindow,
+  transitionDoc,
   reconcileDouyinShippingBills,
   resolveCloudAlertWebhookUrl,
   resolveInTransitReturn,
@@ -226,8 +227,8 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   await wxAdapter.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
   await assert.rejects(
     () => wxAdapter.transaction(async (tx) => {
-      const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_wx_inv"))!;
-      await tx.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p._id, () => true, (cur) => ({ ...cur, status: "shipped", version: cur.version + 1 }));
+      const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_wx_inv")))!;
+      await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, p, "shipped");
     }),
     /Law5/,
   );

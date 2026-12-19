@@ -15,7 +15,7 @@ import { accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import { resolveInTransitReturn } from "../services/buyerMall.ts";
 import { submitFunnelTrialPhotos } from "../services/funnel.ts";
 import { computeCurrentMonthSalesFen, runDailyDueAndStockAlerts } from "../services/governance.ts";
-import { T0, TEST_BANK_KEY, mkAddr, mkFunnel, mkOrder, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, mkYarn, patchDoc, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, mkAddr, mkFunnel, mkOrder, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, mkYarn, patchDoc, putMany, seedDoc } from "./_helpers.ts";
 
 test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped batches split payout entries per legalEntityId", async () => {
   const db = new InMemoryDb();
@@ -91,7 +91,10 @@ test("[L-F2 & L-F7] computeTaxBrakeSafeStock fails closed on invalid inputs, cap
 
 test("[L-F4 & L-F5] reconcileDouyinShippingBills flags partial overlap conflict unconditionally and rejects mixed positive+negative net<0 batch", async () => {
   const db = new InMemoryDb();
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ov1", { trackingNo: "JT_OV_1", fulfillMode: "douyin_online", status: "in_transit" }));
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_ov1")], [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ov1", { orderIds: ["ord_ov1"], status: "shipped", assignedWeaverId: "usr_w1" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ov1", { trackingNo: "JT_OV_1", fulfillMode: "douyin_online", status: "in_transit" })],
+  ]);
   await reconcileDouyinShippingBills(db, {
     bills: [{ trackingNo: "JT_OV_1", billKey: "kA;kB", totalCostFen: asFen(500) }],
     nowUtcMs: T0,
@@ -105,7 +108,10 @@ test("[L-F4 & L-F5] reconcileDouyinShippingBills flags partial overlap conflict 
   });
   assert.deepEqual(ovRes.casConflictTrackingNos, ["JT_OV_1"]);
 
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_neg1", { trackingNo: "JT_NEG_1", fulfillMode: "douyin_online", status: "in_transit" }));
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_neg1")], [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_neg1", { orderIds: ["ord_neg1"], status: "shipped", assignedWeaverId: "usr_w1" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_neg1", { trackingNo: "JT_NEG_1", fulfillMode: "douyin_online", status: "in_transit" })],
+  ]);
   await assert.rejects(
     () =>
       reconcileDouyinShippingBills(db, {
@@ -123,7 +129,7 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.STYLES, mkStyle("TZ-SASA-01", { craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) }));
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_ret", { weaverNo: "ZJ26777" }));
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_1", { totalPaidFen: asFen(5800) }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_1", { totalPaidFen: asFen(5800) }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
     channel: "douyin_online", orderIds: ["ord_ret_1"], assignedWeaverId: "usr_w_ret", status: "shipped",
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
@@ -152,7 +158,7 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   assert.equal(acc?.payableBalanceFen, asFen(2800));
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_2", { totalPaidFen: asFen(5800) }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_2", { totalPaidFen: asFen(5800) }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
     channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
@@ -213,7 +219,7 @@ test("[L-F8 & L-F9] Cross-month paid order is counted in monthly sales and ltd t
   const nov15 = Date.parse("2026-11-15T12:00:00+08:00");
   const oct20 = Date.parse("2026-10-20T12:00:00+08:00");
   const nov02 = Date.parse("2026-11-02T12:00:00+08:00");
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_cross_month", {
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_cross_month", {
     status: "paid", legalEntityId: "ltd", totalPaidFen: asFen(9_000_000), createdAt: oct20, paidAt: nov02,
   }));
   const sales = await computeCurrentMonthSalesFen(db, nov15, "ltd");

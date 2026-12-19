@@ -10,11 +10,15 @@ import {
   ZERO_FEN,
   asFen,
   asLedgerEntryId,
+  asTicketId,
+  asUserId,
   type AuditLogId,
   type CollectionName,
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
+  type RecruitFunnelDoc,
+  type ShipmentDoc,
   type SystemConfigDoc,
   type UserDoc,
 } from "@wxtz/shared";
@@ -53,6 +57,8 @@ async function _compileTimeNegativeProofs(
   audit: AuditLogDoc,
   pkg: OrderPackageDoc,
   ord: OrderDoc,
+  ship: ShipmentDoc,
+  funnel: RecruitFunnelDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -95,20 +101,41 @@ async function _compileTimeNegativeProofs(
   await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField.nested", direction: "asc" } });
   // @ts-expect-error unindexedField is not indexed for orderBy even with explicit <OrderDoc>
   await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "unindexedField", direction: "desc" } });
+  // Local variable with extra unindexed key must not bypass ExactTypedDbFilter (#5)
+  const widenedFilter = { status: "paid" as const, unindexedField: 1 };
+  // @ts-expect-error widened local filter with unindexedField must be rejected
+  await db.findWhere(COLLECTIONS.ORDERS, widenedFilter);
 
-  // 5. State-machine collections reject put / remove & status/stage casPatchDoc (B10)
+  // 5. State-machine collections reject put / remove / atomicUpdate & status/stage casPatchDoc (B10 / #1 / #2)
   // @ts-expect-error ORDER_PACKAGES is state-machine controlled (put forbidden)
   await db.put(COLLECTIONS.ORDER_PACKAGES, pkg);
   // @ts-expect-error ORDER_PACKAGES is state-machine controlled even with explicit <OrderPackageDoc>
   await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg);
   // @ts-expect-error ORDER_PACKAGES is state-machine controlled (remove forbidden)
   await db.remove(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+  // @ts-expect-error ORDER_PACKAGES is state-machine controlled (atomicUpdate forbidden)
+  await db.atomicUpdate(COLLECTIONS.ORDER_PACKAGES, pkg._id, () => true, (cur) => ({ ...cur, status: "settled", version: cur.version + 1 }));
+  // @ts-expect-error RECRUIT_FUNNEL is state-machine controlled (tx.atomicUpdate forbidden)
+  await tx.atomicUpdate(COLLECTIONS.RECRUIT_FUNNEL, funnel._id, () => true, (cur) => ({ ...cur, stage: "approved", version: cur.version + 1 }));
+  // @ts-expect-error ORDERS is state-machine controlled (put forbidden)
+  await db.put(COLLECTIONS.ORDERS, { ...ord, status: "fulfilled" });
+  // @ts-expect-error ORDERS is state-machine controlled (remove forbidden)
+  await db.remove(COLLECTIONS.ORDERS, ord._id);
   // @ts-expect-error casPatchDoc forbids status/stage mutation on state-machine collections
   await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { status: "making" }, T0);
 
-  // 6. Branded entity IDs prevent cross-collection confusion (B12)
+  // 6. Branded entity IDs prevent cross-collection & raw-string confusion (B12 / #6)
   // @ts-expect-error PackageId must not be passed to COLLECTIONS.ORDERS db.get
   await db.get(COLLECTIONS.ORDERS, pkg._id);
+  // @ts-expect-error UserId | "" must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, pkg.assignedWeaverId ?? "");
+  // @ts-expect-error ShipmentDoc.packageId (PackageId) must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, ship.packageId);
+  const rawFromPkg: string = pkg._id;
+  // @ts-expect-error raw string widened from pkg._id must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, rawFromPkg);
+  // @ts-expect-error string literal must not be passed to COLLECTIONS.ORDERS db.get
+  await db.get(COLLECTIONS.ORDERS, "pkg_definitely_not_an_order");
   // @ts-expect-error PackageId must not be used as OrderDoc._id on COLLECTIONS.ORDERS insert
   await db.insert(COLLECTIONS.ORDERS, { ...ord, _id: pkg._id });
   // @ts-expect-error PackageId must not be passed in COLLECTIONS.ORDERS _id filter
@@ -116,7 +143,7 @@ async function _compileTimeNegativeProofs(
 
   // Positive proofs: valid subtypes, config lock docs, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _isTx: true = tx.isTransaction;
-  const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, "tkt_1");
+  const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_1"));
   const _cfg: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch");
   const _lock: { _id: string; activeBatchId?: string } | null = await db.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, "settlementLock");
   const _typedOrder: OrderDoc | null = await db.get(COLLECTIONS.ORDERS, ord._id);
@@ -149,7 +176,7 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
   const weaver = mkWeaver("usr_typed_1", { phone: "13955550001" });
   await db.insert(COLLECTIONS.USERS, weaver);
 
-  const fetchedUser = await db.get(COLLECTIONS.USERS, "usr_typed_1");
+  const fetchedUser = await db.get(COLLECTIONS.USERS, asUserId("usr_typed_1"));
   assert.equal(fetchedUser?.phone, "13955550001");
 
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_typed_1"));
@@ -157,7 +184,7 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
   await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
 
   const activePkgs = await db.findWhere(COLLECTIONS.ORDER_PACKAGES, {
-    assignedWeaverId: "usr_typed_1",
+    assignedWeaverId: asUserId("usr_typed_1"),
     status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_PRE_SHIP_ACTIVE },
   });
   assert.equal(activePkgs.length, 1);
@@ -175,13 +202,13 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
     createdAt: T0,
   };
   const txInserted = await db.transaction(async (tx) => {
-    const insideUser = await tx.get(COLLECTIONS.USERS, "usr_typed_1");
+    const insideUser = await tx.get(COLLECTIONS.USERS, asUserId("usr_typed_1"));
     assert.equal(tx.isTransaction, true);
     assert.equal(insideUser?.phone, "13955550001");
     return tx.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
   });
   assert.equal(txInserted.inserted, true);
-  const storedEntry = await db.get(COLLECTIONS.LEDGER_ENTRIES, "adj:typed_guard_1");
+  const storedEntry = await db.get(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId("adj:typed_guard_1"));
   assert.equal(storedEntry?.bizId, "pkg_typed_1");
 });
 

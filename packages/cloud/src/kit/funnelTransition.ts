@@ -1,5 +1,5 @@
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, RECRUIT_FUNNEL_SPEC, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
-import type { DbReadWrite } from "./db.ts";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
+import { atomicTransitionStateDoc, type DbReadWrite } from "./db.ts";
 
 export interface FunnelReviewOutcome { approved: boolean; rejectReason?: string; now: number }
 export interface FunnelTransitionResult { updated: boolean; nextStage?: RecruitFunnelDoc["stage"]; funnel?: RecruitFunnelDoc }
@@ -9,7 +9,8 @@ export async function advanceFunnelStageTx(
   userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
 ): Promise<FunnelTransitionResult> {
   if (!canTransition(RECRUIT_FUNNEL_SPEC, funnel.stage, toStage)) return { updated: false };
-  const upd = await tx.atomicUpdate<RecruitFunnelDoc>(
+  const upd = await atomicTransitionStateDoc(
+    tx,
     COLLECTIONS.RECRUIT_FUNNEL, funnel._id,
     (cur) => cur.version === funnel.version && cur.stage === funnel.stage,
     (cur) => ({ ...cur, ...(funnelPatch ? funnelPatch(cur) : {}), stage: toStage, version: cur.version + 1, updatedAt: now }),
@@ -24,7 +25,7 @@ export async function applyFunnelReviewOutcomeTx(
   tx: DbReadWrite, review: Pick<PhotoReviewDoc, "_id" | "scene" | "targetId" | "weaverId">, outcome: FunnelReviewOutcome,
 ): Promise<FunnelTransitionResult> {
   if (review.scene !== "funnel_portfolio" && review.scene !== "funnel_trial") return { updated: false };
-  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, review.targetId);
+  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(review.targetId));
   if (!funnel) return { updated: false };
   if (review.scene === "funnel_portfolio") {
     if (funnel.stage !== "apply_entry" || (funnel.portfolioReviewId && funnel.portfolioReviewId !== review._id)) return { updated: false };

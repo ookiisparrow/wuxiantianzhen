@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import {
   AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, ZERO_FEN, addAwakeHoursCst,
-  classifyGatewayError, computeDoudianPickupSchedule, inferCarrierCodeFromTrackingNo,
-  type BagStickerDoc, type Fen, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
+  asPackageId, asSkuCode, asUserId, classifyGatewayError, computeDoudianPickupSchedule, inferCarrierCodeFromTrackingNo,
+  type BagStickerDoc, type Fen, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
@@ -18,7 +18,7 @@ import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, replaceShipmentOnResealTx, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
 import { submitKeptStockQcWork } from "./fulfillment/keptStock.ts";
 import { handleKuaidi100Webhook } from "./fulfillment/kuaidi100Webhook.ts";
@@ -53,7 +53,7 @@ const isSampledForFullQc = (pkgId: string): boolean => {
 const normalizeTrackCmp = (t?: string): string => String(t ?? "").trim().toUpperCase();
 
 async function prepareReadyShipmentDoc(
-  db: DbAdapter, pkg: OrderPackageDoc, weaverId: string, sealedPhotoFileId: string, pickupWindow: string | undefined, nowUtcMs: number, selfDropoffTrackingNo?: string, standardSelfShipReimbFen?: Fen, selfDropoffCarrierCode?: string,
+  db: DbAdapter, pkg: OrderPackageDoc, weaverId: UserId, sealedPhotoFileId: string, pickupWindow: string | undefined, nowUtcMs: number, selfDropoffTrackingNo?: string, standardSelfShipReimbFen?: Fen, selfDropoffCarrierCode?: string,
 ): Promise<{ shipDoc: ShipmentDoc; isSelfShipped: boolean }> {
   const [weaver, primaryOrder] = await Promise.all([
     db.get<UserDoc>(COLLECTIONS.USERS, weaverId),
@@ -86,7 +86,7 @@ async function prepareReadyShipmentDoc(
 
 async function finalizeSealAndDispatchShipment(
   db: DbAdapter,
-  p: { pkg: OrderPackageDoc; weaverId: string; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string; selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string; standardSelfShipReimbFen?: Fen; logisticsPort?: LogisticsPort; shippingPort?: WeChatShippingPort; extraPkgPatch?: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">>; conflictMsg: string; archivedReview?: PhotoReviewDoc; now: number },
+  p: { pkg: OrderPackageDoc; weaverId: UserId; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string; selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string; standardSelfShipReimbFen?: Fen; logisticsPort?: LogisticsPort; shippingPort?: WeChatShippingPort; extraPkgPatch?: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">>; conflictMsg: string; archivedReview?: PhotoReviewDoc; now: number },
 ): Promise<{ status: OrderPackageDoc["status"]; expectedPickupText?: string; dispatchEligibleAt?: number }> {
   if (hasActiveAftersaleFreeze(p.pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
   const { shipDoc, isSelfShipped } = await prepareReadyShipmentDoc(db, p.pkg, p.weaverId, p.sealedPhotoFileId, p.pickupWindow, p.now, p.selfDropoffTrackingNo, p.standardSelfShipReimbFen, p.selfDropoffCarrierCode);
@@ -113,7 +113,7 @@ async function finalizeSealAndDispatchShipment(
     const finalShipDoc: ShipmentDoc = mergedVoided.length > 0 ? { ...shipDoc, voidedTrackingNos: mergedVoided } : shipDoc;
     const targetShipDoc: ShipmentDoc = freshPkg.pendingRiskHoldReason && isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
     const shipOk = prevShip
-      ? await tx.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, targetShipDoc._id, (c) => c.version === prevShip.version, () => ({ ...targetShipDoc, version: prevShip.version + 1 }))
+      ? await replaceShipmentOnResealTx(tx, prevShip.version, targetShipDoc)
       : (await tx.insert(COLLECTIONS.SHIPMENTS, targetShipDoc)).inserted ? { updated: true, doc: targetShipDoc } : { updated: false, doc: null };
     if (!shipOk.updated || !shipOk.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, p.conflictMsg);
     if (freshPkg.pendingRiskHoldReason) return { status: "manual_hold", heldRiskReason: freshPkg.pendingRiskHoldReason, latestPkg: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, p.now, p.conflictMsg), latestShip: shipOk.doc };
@@ -152,22 +152,22 @@ export async function submitFinishedWork(
   db: DbAdapter,
   params: { packageId: string; weaverId: string; photoSlots: { frontOnScaleCard: string; sidePlumpness: string }; imageHashes: string[]; bagStickerCode?: string; sealedPhotoFileId?: string; pickupWindow?: string; selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string; standardSelfShipReimbFen?: Fen; reviewSlaHours?: number; logisticsPort?: LogisticsPort; shippingPort?: WeChatShippingPort; nowUtcMs?: number },
 ): Promise<{ nextStatus: OrderPackageDoc["status"]; reviewId?: string; duplicateFlagged?: boolean; expectedPickupText?: string; dispatchEligibleAt?: number }> {
-  const now = params.nowUtcMs ?? Date.now();
-  let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-  const isKeptStockQc = Boolean(pkg && pkg.assignedWeaverId === params.weaverId && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
-  if (!pkg || pkg.assignedWeaverId !== params.weaverId || (!isKeptStockQc && pkg.status !== "making")) throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
+  const now = params.nowUtcMs ?? Date.now(), pkgId = asPackageId(params.packageId), weaverId = asUserId(params.weaverId);
+  let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+  const isKeptStockQc = Boolean(pkg && pkg.assignedWeaverId === weaverId && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
+  if (!pkg || pkg.assignedWeaverId !== weaverId || (!isKeptStockQc && pkg.status !== "making")) throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
   if (!isKeptStockQc && hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, pkg.earlyRefundPendingAt ? "该订单已收到买家退单，请先确认退单去向，暂不可提交成品" : "该订单当前处于买家退款售后审核冻结中，暂不可提交成品");
   if (!isKeptStockQc && pkg.queueSeq !== 1) {
-    await compactWeaverQueue(db, params.weaverId, now);
-    pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-    if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making" || pkg.queueSeq !== 1) throw new AppError(ERROR_CODES.FORBIDDEN, "请先完成队首（第 1 单）制作并提交成品，再推进后续订单");
+    await compactWeaverQueue(db, weaverId, now);
+    pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+    if (!pkg || pkg.assignedWeaverId !== weaverId || pkg.status !== "making" || pkg.queueSeq !== 1) throw new AppError(ERROR_CODES.FORBIDDEN, "请先完成队首（第 1 单）制作并提交成品，再推进后续订单");
   }
   if (!params.photoSlots?.frontOnScaleCard || !params.photoSlots?.sidePlumpness) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "必须上传齐 2 张标准机位照（正面压刻度比对卡 / 侧面饱满度）");
   const cleanHashes = (Array.isArray(params.imageHashes) ? params.imageHashes : []).map((h) => String(h ?? "").trim()).filter(Boolean);
   const duplicateFlag = cleanHashes.length > 0 && (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { imageHashes: { $in: cleanHashes } }, (r) => r.targetId !== pkg!._id)).length > 0;
   const customEmbroideryText = pkg.itemsSnapshot.map((i) => i.customSpec?.text?.trim()).filter(Boolean).join(" / ") || undefined;
   const baseReview = {
-    scene: "shipment_qc" as const, targetId: pkg._id, weaverId: params.weaverId, skuCode: pkg.itemsSnapshot[0]?.skuCode,
+    scene: "shipment_qc" as const, targetId: pkg._id, weaverId, skuCode: pkg.itemsSnapshot[0]?.skuCode,
     ...(customEmbroideryText ? { customEmbroideryText } : {}),
     photoSlots: { frontOnScaleCard: params.photoSlots.frontOnScaleCard, sidePlumpness: params.photoSlots.sidePlumpness },
     photoFileIds: [params.photoSlots.frontOnScaleCard, params.photoSlots.sidePlumpness], imageHashes: cleanHashes, isCalibrationSample: false, voteCount: 0, version: 1, createdAt: now,
@@ -181,7 +181,7 @@ export async function submitFinishedWork(
     const archivedReview: PhotoReviewDoc = { ...baseReview, _id: archivedReviewId, duplicateFlag: false, requiredVotes: 0, slaDeadlineAt: now, status: "archived_skip", finalDecisionBy: "system_skip_archive", decidedAt: now };
     if (hasSticker && hasSealPhoto) {
       const res = await finalizeSealAndDispatchShipment(db, {
-        pkg, weaverId: params.weaverId, bagStickerCode: params.bagStickerCode!, sealedPhotoFileId: params.sealedPhotoFileId!, pickupWindow: params.pickupWindow,
+        pkg, weaverId, bagStickerCode: params.bagStickerCode!, sealedPhotoFileId: params.sealedPhotoFileId!, pickupWindow: params.pickupWindow,
         selfDropoffTrackingNo: params.selfDropoffTrackingNo, selfDropoffCarrierCode: params.selfDropoffCarrierCode, standardSelfShipReimbFen: params.standardSelfShipReimbFen, logisticsPort: params.logisticsPort, shippingPort: params.shippingPort,
         extraPkgPatch: { stallPromptedAt: undefined, lastProgressAt: now }, conflictMsg: "包裹状态已变更，无法重复提交成品", archivedReview, now,
       });
@@ -216,11 +216,11 @@ export async function submitFinishedWork(
 export async function sealAndSubmitShipment(
   db: DbAdapter, params: { packageId: string; weaverId: string; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string; selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string; standardSelfShipReimbFen?: Fen; logisticsPort?: LogisticsPort; shippingPort?: WeChatShippingPort; nowUtcMs?: number },
 ): Promise<{ status: OrderPackageDoc["status"]; expectedPickupText?: string; dispatchEligibleAt?: number }> {
-  const now = params.nowUtcMs ?? Date.now(), pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-  if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "awaiting_seal") throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not awaiting seal for this weaver");
+  const now = params.nowUtcMs ?? Date.now(), pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId)), weaverId = asUserId(params.weaverId);
+  if (!pkg || pkg.assignedWeaverId !== weaverId || pkg.status !== "awaiting_seal") throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not awaiting seal for this weaver");
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
   const res = await finalizeSealAndDispatchShipment(db, {
-    pkg, weaverId: params.weaverId, bagStickerCode: params.bagStickerCode, sealedPhotoFileId: params.sealedPhotoFileId, pickupWindow: params.pickupWindow,
+    pkg, weaverId, bagStickerCode: params.bagStickerCode, sealedPhotoFileId: params.sealedPhotoFileId, pickupWindow: params.pickupWindow,
     selfDropoffTrackingNo: params.selfDropoffTrackingNo, selfDropoffCarrierCode: params.selfDropoffCarrierCode, standardSelfShipReimbFen: params.standardSelfShipReimbFen, logisticsPort: params.logisticsPort, shippingPort: params.shippingPort, conflictMsg: "包裹状态已变更，无法重复封袋提交", now,
   });
   return { status: res.status, ...(res.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}), ...(res.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: res.dispatchEligibleAt } : {}) };
@@ -319,7 +319,7 @@ export async function confirmPackageSigned(db: DbAdapter, params: { packageId: s
   if (!Number.isSafeInteger(signedAt) || signedAt <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "签收时间戳 signedAtMs 非法");
   const settleEligibleAt = signedAt + 7 * DAY_MS;
   return db.transaction(async (tx) => {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
     if (pkg.status !== "shipped") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅在途包裹 (shipped) 可确认签收，当前状态为 ${pkg.status}`);
     const esc = escalateAftersaleOnLogisticsAdvance(pkg, "signed", "确认签收自动升级售后状态");
@@ -373,7 +373,7 @@ export async function weaverReportTrackingNo(db: DbAdapter, params: { packageId:
   const now = params.nowUtcMs ?? Date.now(), cleanTrack = String(params.trackingNo ?? "").trim(), cleanCarrier = params.carrierCode?.trim() || undefined;
   if (cleanTrack.length < 6 || cleanTrack.length > 40) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递单号格式非法（长度须为 6-40 位）");
   return db.transaction(async (tx) => {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
     if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹运单号");
     if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可上报面单号");
     if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
@@ -429,7 +429,7 @@ export async function weaverReportCourierNoShow(
   params: { packageId: string; weaverId: string; reason?: string; logisticsPort?: LogisticsPort; nowUtcMs?: number },
 ): Promise<{ mode: "auto_reship_queued" | "escalated_to_admin"; expectedPickupText: string }> {
   const now = params.nowUtcMs ?? Date.now();
-  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
+  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId)), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹");
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可自动换快递");
   if (pkg.status !== "ready_to_ship" || !ship || ship.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前包裹不在待上门取件状态，无法自动换快递");
@@ -532,7 +532,7 @@ export async function weaverReportCourierNoShow(
 export async function weaverResolveEarlyRefundChoice(
   db: DbAdapter, params: { packageId: string; weaverId: string; choice: "release_new" | "keep_as_stock"; nowUtcMs?: number },
 ): Promise<{ status: "cancelled_full" | "cancelled_made"; stockRegistered: boolean; pendingQcForStock?: boolean }> {
-  const now = params.nowUtcMs ?? Date.now(), pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  const now = params.nowUtcMs ?? Date.now(), pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹");
   if (pkg.status !== "making" || !pkg.earlyRefundPendingAt) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前无需确认退单去向");
   const targetStatus: "cancelled_full" | "cancelled_made" = params.choice === "release_new" ? "cancelled_full" : "cancelled_made";
@@ -541,7 +541,7 @@ export async function weaverResolveEarlyRefundChoice(
     const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
     [approvedQcReviews, styleMap] = await Promise.all([
       db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { scene: "shipment_qc", targetId: pkg._id, status: "approved" }, undefined, { limit: 1 }),
-      uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+      uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
     ]);
   }
   const hasRestockable = targetStatus === "cancelled_made" && pkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));

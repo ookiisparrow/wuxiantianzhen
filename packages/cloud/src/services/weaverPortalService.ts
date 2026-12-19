@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asAddressId, asFen, asPackageId, asPhotoReviewId, asYarnClaimId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
 import type { AddressDoc, Fen, OrderPackageDoc, PhotoReviewDoc, RegionCode, ShippingMode, UserDoc, WeaverDashboardPackageView, WeaverDashboardResponse, WeaverSafePackageBaseView, WeaverSafeYarnView, YarnCatalogDoc } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
@@ -29,7 +29,7 @@ const saveWeaverAddr = (db: Db, u: UserDoc, p: P, nowUtcMs: number, phoneFallbac
   detail: requireString(p.detail, "detail", 256), isDefault: phoneFallback ? true : (optionalBoolean(p.isDefault, "isDefault") ?? true),
 });
 export async function assertWeaverPackageReadyForSubmit(db: Db, u: UserDoc, packageId: string, expectedStatus: "making" | "awaiting_seal", errMsg: string, hasTrackingNo: boolean, sealingNow: boolean) {
-  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, packageId);
+  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId));
   const isKeptStockQc = expectedStatus === "making" && Boolean(pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
   if (!pkg || pkg.assignedWeaverId !== u._id || (!isKeptStockQc && pkg.status !== expectedStatus)) throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
   if (!isKeptStockQc && hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
@@ -96,8 +96,8 @@ export async function loadWeaverDashboardData(
     getManyByIds(db, COLLECTIONS.SHIPMENTS, readyShipIds),
     getManyByIds(db, COLLECTIONS.DISPATCH_OFFERS, offerIds),
     findWhereChunked(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", makingPkgIds, { scene: "shipment_qc", status: "rejected" }),
-    funnel && (funnel.portfolioReviewId || (funnel.stage === "apply_entry" && funnel.portfolioAttempts > 0)) ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`) : undefined,
-    funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.trialReviewId) : undefined,
+    funnel && (funnel.portfolioReviewId || (funnel.stage === "apply_entry" && funnel.portfolioAttempts > 0)) ? db.get(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`)) : undefined,
+    funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(funnel.trialReviewId)) : undefined,
     funnel ? getDefaultSampleWarehouseAddress(db).catch((err: unknown) => {
       console.warn("[cloud:weaverPortalService] sampleWarehouse unavailable:", err instanceof Error ? err.message : String(err));
       return null;
@@ -165,7 +165,7 @@ export async function submitWeaverYarnClaimPortal<TRes extends object>(
   const baseShipFen = typeof yarnCfg.shippingFeeFen === "number" && Number.isSafeInteger(yarnCfg.shippingFeeFen) && yarnCfg.shippingFeeFen >= 0 ? yarnCfg.shippingFeeFen : DEFAULT_YARN_SHIP_FEE_FEN;
   let shippingFeeFen: Fen = asFen(baseShipFen);
   if (yarnCfg.shippingFeeInProvFen !== undefined || yarnCfg.shippingFeeCrossProvFen !== undefined) {
-    const [sendAddr, whCfg] = await Promise.all([db.get(COLLECTIONS.ADDRESSES, sendAddrId), getTypedConfig(db, "warehouse")]);
+    const [sendAddr, whCfg] = await Promise.all([db.get(COLLECTIONS.ADDRESSES, asAddressId(sendAddrId)), getTypedConfig(db, "warehouse")]);
     const whProv = normalizeProvinceBase(typeof whCfg.province === "string" && whCfg.province.trim() ? whCfg.province : "浙江"), addrProv = normalizeProvinceBase(sendAddr?.province ?? "");
     shippingFeeFen = asFen(Boolean(addrProv && whProv && addrProv === whProv) ? (yarnCfg.shippingFeeInProvFen ?? baseShipFen) : (yarnCfg.shippingFeeCrossProvFen ?? baseShipFen));
   }
@@ -174,6 +174,6 @@ export async function submitWeaverYarnClaimPortal<TRes extends object>(
   return { ...res, redeemableSkeins: computeSkeins(accAfter?.yarnPoolBalanceFen ?? 0, skeinRedeemUnitFen) };
 }
 export async function assertYarnClaimReadyForConfirm(db: Db, weaverId: string, claimId: string) {
-  const claim = await db.get(COLLECTIONS.YARN_CLAIMS, claimId);
+  const claim = await db.get(COLLECTIONS.YARN_CLAIMS, asYarnClaimId(claimId));
   if (!claim || claim.weaverId !== weaverId || claim.status !== "dispatched") throw new AppError(ERROR_CODES.FORBIDDEN, "该申领单当前不可确认收货");
 }

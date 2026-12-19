@@ -12,7 +12,7 @@ import {
   runDailyDueAndStockAlerts, runSystemHealthCheck, sealAndSubmitShipment, shipmentId, submitFinishedWork,
   weaverAccountId,
 } from "../index.ts";
-import { seedDoc } from "./_helpers.ts";
+import { seedDoc, type LooseIds } from "./_helpers.ts";
 
 const T0 = Date.UTC(2026, 11, 14, 10, 0, 0);
 
@@ -67,12 +67,12 @@ const mkWeaver = (id = "usr_w1", o: Partial<UserDoc> = {}): UserDoc => ({
   ...o,
 });
 
-const mkPkg = (id: string, o: Partial<OrderPackageDoc> = {}): OrderPackageDoc => ({
+const mkPkg = (id: string, o: Partial<LooseIds<OrderPackageDoc>> = {}): OrderPackageDoc => ({
   _id: asPackageId(id),
   channel: "douyin_online",
   doudianShopId: "D1",
   poolTarget: "live",
-  orderIds: [`ord_${id}`],
+  orderIds: [asOrderId(`ord_${id}`)],
   externalOrderIds: [`EXT_${id}`],
   buyerProvince: "浙江省",
   buyerCity: "杭州市",
@@ -91,7 +91,7 @@ const mkPkg = (id: string, o: Partial<OrderPackageDoc> = {}): OrderPackageDoc =>
   ],
   totalMin: 60,
   status: "making",
-  assignedWeaverId: "usr_w1",
+  assignedWeaverId: asUserId("usr_w1"),
   acceptedAt: T0 - 2 * HOUR_MS,
   queueSeq: 1,
   isReadyStockReuse: false,
@@ -101,7 +101,7 @@ const mkPkg = (id: string, o: Partial<OrderPackageDoc> = {}): OrderPackageDoc =>
   dueAt: T0 + 48 * HOUR_MS,
   version: 1,
   updatedAt: T0,
-  ...o,
+  ...(o as Partial<OrderPackageDoc>),
 });
 
 async function runFiveMinuteWatchdog(db: InMemoryDb, nowUtcMs: number) {
@@ -171,7 +171,7 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
     skuCode: "SKU-001", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid",
     paidAt: T0 - DAY_MS, createdAt: T0 - DAY_MS, updatedAt: T0 - DAY_MS,
   };
-  await db.put(COLLECTIONS.ORDERS, ord1);
+  await db.insert(COLLECTIONS.ORDERS, ord1);
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p1", {
     orderIds: ["ord_p1"], externalOrderIds: ["EXT_P1"], status: "confirming", dueAt: T0 + 10 * DAY_MS,
   }));
@@ -204,7 +204,7 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
 
   // Pending-only pickup cancel -> buyer withdraws -> auto-restores awaiting_seal (not stranded in manual_hold)
   const ord2: OrderDoc = { ...ord1, _id: asOrderId("ord_p2"), externalOrderId: "EXT_P2" };
-  await db.put(COLLECTIONS.ORDERS, ord2);
+  await db.insert(COLLECTIONS.ORDERS, ord2);
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", "EXT_P2"), orderId: "ord_p2", packageId: "pkg_p2", createdAt: T0 - DAY_MS,
   } as ExternalOrderIndexDoc);
@@ -299,8 +299,8 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   // Path 1: partial refund on sealed ready_to_ship in douyinCsv.ts
   const ord1: OrderDoc = { _id: asOrderId("ord_s1"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "EXT_S1", skuCode: "SKU-001", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0 };
   const ord2: OrderDoc = { ...ord1, _id: asOrderId("ord_s2"), externalOrderId: "EXT_S2" };
-  await db.put(COLLECTIONS.ORDERS, ord1);
-  await db.put(COLLECTIONS.ORDERS, ord2);
+  await db.insert(COLLECTIONS.ORDERS, ord1);
+  await db.insert(COLLECTIONS.ORDERS, ord2);
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S1"), orderId: "ord_s1", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S2"), orderId: "ord_s2", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split", {
@@ -338,8 +338,8 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   // Path 3: confirmDouyinPickupCancelled partial split surviving package in buyerMall.ts
   const ord3: OrderDoc = { ...ord1, _id: asOrderId("ord_s3"), externalOrderId: "EXT_S3" };
   const ord4: OrderDoc = { ...ord1, _id: asOrderId("ord_s4"), externalOrderId: "EXT_S4" };
-  await db.put(COLLECTIONS.ORDERS, ord3);
-  await db.put(COLLECTIONS.ORDERS, ord4);
+  await db.insert(COLLECTIONS.ORDERS, ord3);
+  await db.insert(COLLECTIONS.ORDERS, ord4);
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S3"), orderId: "ord_s3", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S4"), orderId: "ord_s4", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split_pickup", {

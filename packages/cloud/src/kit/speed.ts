@@ -1,4 +1,4 @@
-import { COLLECTIONS, type OrderPackageDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, type OrderPackageDoc, type UserDoc, type UserId } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
 import type { DbAdapter } from "./db.ts";
 
@@ -27,7 +27,7 @@ export async function applyShippedWeaverStatsBatch(
   db: DbAdapter, items: readonly Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>[number][],
 ): Promise<void> {
   if (items.length === 0) return;
-  const byWeaver = new Map<string, Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>>();
+  const byWeaver = new Map<UserId, Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>>();
   for (const item of items) {
     const wid = item.pkg.assignedWeaverId;
     if (!wid || !Number.isFinite(item.shippedAtMs)) continue;

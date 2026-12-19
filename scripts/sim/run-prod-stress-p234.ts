@@ -518,7 +518,7 @@ function buildProductDoc(style: StyleDoc, idx: number, saleType: ProductDoc["sal
 
 function buildWeaverAndAddr(idPrefix: string, idx: number, opts: { doudianAddrSyncState?: UserDoc["doudianAddrSyncState"]; now?: number } = {}) {
   const now = opts.now ?? BASE_NOW_MS, loc = PROVINCES[idx % PROVINCES.length]!;
-  const uid = `usr_${idPrefix}_${String(idx + 1).padStart(4, "0")}`, addrId = `addr_send_${uid}`, weaverNo = `W${String(idx + 1).padStart(4, "0")}`;
+  const uid = asUserId(`usr_${idPrefix}_${String(idx + 1).padStart(4, "0")}`), addrId = asAddressId(`addr_send_${uid}`), weaverNo = `W${String(idx + 1).padStart(4, "0")}`;
   const phone = `138${String(10000000 + idx).slice(0, 8)}`;
   const user: UserDoc = {
     _id: asUserId(uid), weaverOpenid: `wx_w_${uid}`, phone, nickname: `织女${weaverNo}`, realName: `织女${weaverNo}`,
@@ -791,7 +791,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     const extId = `6941202630${String(i + ordOffset).padStart(8, "0")}7`;
     return {
       _id: asPackageId(pkgId), channel: "douyin_online", legalEntityId: "sole_prop", doudianShopId: "D1", poolTarget: "live",
-      orderIds: [`ord_p3_${String(i + ordOffset).padStart(6, "0")}`], externalOrderIds: [extId],
+      orderIds: [asOrderId(`ord_p3_${String(i + ordOffset).padStart(6, "0")}`)], externalOrderIds: [extId],
       buyerProvince: loc.province, buyerCity: loc.city,
       itemsSnapshot: [{
         skuCode: st._id, skuName: st.name, qty: 1, standardMin: st.standardMin,
@@ -809,8 +809,8 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     }));
   }
   for (let i = 0; i < 200; i++) {
-    const pkgId = `pkg_p3_rts_${String(i + 1).padStart(4, "0")}`;
-    seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7501, i, { status: "ready_to_ship", assignedWeaverId: weaverIds[i % 270]!, bagQrCode: `BAG_RTS_${i + 1}`, acceptedAt: now - 36 * HOUR_MS }));
+    const pkgId = asPackageId(`pkg_p3_rts_${String(i + 1).padStart(4, "0")}`);
+    seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7501, i, { status: "ready_to_ship", assignedWeaverId: asUserId(weaverIds[i % 270]!), bagQrCode: `BAG_RTS_${i + 1}`, acceptedAt: now - 36 * HOUR_MS }));
     seedDoc(simDb, COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "douyin_online", carrierCode: "yunda",
       trackingNo: i < 100 ? `YD_RTS_${String(i + 1).padStart(6, "0")}` : undefined, pickupRetryCount: 0,
@@ -818,8 +818,8 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     } satisfies ShipmentDoc);
   }
   for (let i = 0; i < 100; i++) {
-    const pkgId = `pkg_p3_shp_${String(i + 1).padStart(4, "0")}`;
-    seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7701, i, { status: "shipped", assignedWeaverId: weaverIds[i % 270]!, dispatchableAt: now - 4 * DAY_MS, acceptedAt: now - 3 * DAY_MS, shippedAt: now - 12 * HOUR_MS, dueAt: now + DAY_MS, version: 5, updatedAt: now - 6 * HOUR_MS - i * 1000 }));
+    const pkgId = asPackageId(`pkg_p3_shp_${String(i + 1).padStart(4, "0")}`);
+    seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7701, i, { status: "shipped", assignedWeaverId: asUserId(weaverIds[i % 270]!), dispatchableAt: now - 4 * DAY_MS, acceptedAt: now - 3 * DAY_MS, shippedAt: now - 12 * HOUR_MS, dueAt: now + DAY_MS, version: 5, updatedAt: now - 6 * HOUR_MS - i * 1000 }));
     seedDoc(simDb, COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "douyin_online", carrierCode: "zhongtong",
       trackingNo: `ZT_SHP_${String(i + 1).padStart(6, "0")}`, shippingCostFen: asFen(550),
@@ -834,10 +834,10 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     ...Array.from({ length: 10 }, () => ({ state: "signed_return_pending" as const, pkgStatus: "signed" as const, shipStatus: "signed" as const })),
   ];
   aftersaleSpecs.forEach((spec, i) => {
-    const pkgId = `pkg_p3_as_${String(i + 1).padStart(4, "0")}`;
+    const pkgId = asPackageId(`pkg_p3_as_${String(i + 1).padStart(4, "0")}`);
     const extId = `6941202630${String(i + 7801).padStart(8, "0")}7`;
     seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7801, i, {
-      status: spec.pkgStatus, assignedWeaverId: weaverIds[i % 270]!, aftersaleState: spec.state, aftersaleOrderIds: [extId],
+      status: spec.pkgStatus, assignedWeaverId: asUserId(weaverIds[i % 270]!), aftersaleState: spec.state, aftersaleOrderIds: [extId],
       aftersaleRequestedAt: now - 2 * HOUR_MS, aftersaleNote: `压测售后状态 ${spec.state}`,
       dispatchableAt: now - 3 * DAY_MS, acceptedAt: now - 2 * DAY_MS, dueAt: now + 2 * DAY_MS, updatedAt: now - MINUTE_MS * (i + 1),
     }));
@@ -859,7 +859,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
   for (const wid of weaverIds) {
     const bal = weaverBalances.get(wid)!;
     seedDoc(simDb, COLLECTIONS.WEAVER_ACCOUNTS, {
-      _id: weaverAccountId(wid), userId: wid, yarnPoolBalanceFen: asFen(bal.yarn), payableBalanceFen: asFen(bal.payable),
+      _id: weaverAccountId(wid), userId: asUserId(wid), yarnPoolBalanceFen: asFen(bal.yarn), payableBalanceFen: asFen(bal.payable),
       depositFen: ZERO_FEN, version: 2, updatedAt: now - HOUR_MS,
     } satisfies WeaverAccountDoc);
   }
@@ -1012,7 +1012,7 @@ async function runP4SingleWave(opts: { baseRttMs: number; jitterMs: number; rttS
       stockQuota: {}, creditScore: 100, consecutiveTimeouts: 0, createdAt: now - 10 * DAY_MS, updatedAt: now - DAY_MS,
     } satisfies UserDoc);
     seedDoc(simDb, COLLECTIONS.ADDRESSES, {
-      _id: asAddressId(addrId), ownerUserId: userId, type: "buyer_recv", contactName: `抢购买家${i + 1}`, contactPhone: phone,
+      _id: asAddressId(addrId), ownerUserId: asUserId(userId), type: "buyer_recv", contactName: `抢购买家${i + 1}`, contactPhone: phone,
       province: loc.province, city: loc.city, district: loc.district, detail: `测试路 ${i + 1} 号`, isDefault: true, createdAt: now - 10 * DAY_MS, updatedAt: now - DAY_MS,
     } satisfies AddressDoc);
     return { userId, openid, addrId, idemKey: `flash_key_b${String(i + 1).padStart(3, "0")}` };

@@ -1,14 +1,15 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
-  addFen, asOrderId, buildNormalizedPackageAftersalePatch, formatCstYmd, mulFen,
+  addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asSkuCode, asUserId, asWeaverStockId,
+  buildNormalizedPackageAftersalePatch, formatCstYmd, mulFen,
   LEDGER_ACCOUNT_CODES,
-  type AddressDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
-  type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc,
+  type AddressDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
+  type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc, type WeaverStockId,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
-import { findFirst, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, findFirst, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
 import { postLedgerPair } from "../kit/ledger.ts";
@@ -21,7 +22,7 @@ import {
   STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation,
   releaseStockReservationForOrderOrPackage, reserveReadyStock,
 } from "../kit/stockLock.ts";
-import { mustTransitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, transitionOrderStatus } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, callWxInitiateRefund, cancelScheduledMpPickupForRefund,
@@ -56,7 +57,7 @@ async function evaluateProductSellability(
   const rawStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: prod.skuCode, availableQty: { $gt: 0 } }, (s) => s.weaverId !== params.buyerUserId);
   const stockWeaverMap = rawStocks.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId)) : new Map<string, UserDoc>();
   const stocks = rawStocks.filter((s) => isMpSellableStockWeaver(stockWeaverMap.get(s.weaverId), params.nowUtcMs, params.buyerUserId));
-  const style = prod.saleType === "ready_stock" ? null : await db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode);
+  const style = prod.saleType === "ready_stock" ? null : await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(prod.skuCode));
   const needsCap = prod.saleType !== "ready_stock" && Boolean(style && style.status === "active" && Number.isSafeInteger(style.standardMin * params.qty) && style.standardMin * params.qty > 0);
   const [rawWeavers, inFlightPkgs, enrollments] = needsCap
     ? await Promise.all([
@@ -77,7 +78,7 @@ async function evaluateProductSellability(
   })[prod._id]!;
 }
 
-async function findExistingMpPackageOrThrow(db: DbAdapter, orderId: string, deterministicPkgId: string): Promise<{ packageId: string; alreadyProcessed: true }> {
+async function findExistingMpPackageOrThrow(db: DbAdapter, orderId: string, deterministicPkgId: PackageId): Promise<{ packageId: string; alreadyProcessed: true }> {
   const existing = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId)) ?? (await findFirst<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, { orderIds: orderId }));
   if (existing) return { packageId: existing._id, alreadyProcessed: true };
   throw new AppError(ERROR_CODES.CAS_CONFLICT, `订单 ${orderId} 已非待支付状态，无法重复入账建包`);
@@ -88,7 +89,7 @@ export async function checkProductSellability(
 ): Promise<{ sellable: boolean; availableReadyUnits: number; reason?: "temporarily_sold_out" | "off_sale" }> {
   const qty = params.qty ?? 1;
   if (!Number.isInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
-  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, params.productId);
+  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId));
   if (!prod || !prod.isOnSale) return { sellable: false, availableReadyUnits: 0, reason: "off_sale" };
   const res = await evaluateProductSellability(db, prod, { buyerUserId: params.buyerUserId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: params.nowUtcMs ?? Date.now() });
   return { sellable: res.sellable, availableReadyUnits: res.availableReadyUnits, ...(res.reason ? { reason: res.reason } : {}) };
@@ -118,13 +119,14 @@ export async function createMpBuyerOrder(
       }
     }
   }
-  const [prod, addr] = await Promise.all([db.get<ProductDoc>(COLLECTIONS.PRODUCTS, params.productId), db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.receiverAddrId)]);
+  const buyerId = asUserId(params.buyerUserId);
+  const [prod, addr] = await Promise.all([db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId)), db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.receiverAddrId))]);
   if (!prod || !prod.isOnSale) throw new AppError(ERROR_CODES.NOT_FOUND, "商品不存在或已下架");
-  if (!addr || addr.ownerUserId !== params.buyerUserId || addr.type !== "buyer_recv") throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
-  const check = await evaluateProductSellability(db, prod, { buyerUserId: params.buyerUserId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
+  if (!addr || addr.ownerUserId !== buyerId || addr.type !== "buyer_recv") throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
+  const check = await evaluateProductSellability(db, prod, { buyerUserId: buyerId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
   if (!check.sellable) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "当前产能已满，暂时售罄，可预约到货提醒");
   const totalPaid = addFen(prod.buyerShipFeeFen, mulFen(prod.priceFen, qty)), payId = paymentId(ordId), timeExpireIso = new Date(now + STOCK_RESERVE_TTL_MS).toISOString();
-  const paymentDoc: PaymentDoc = { _id: payId, orderId: ordId, buyerUserId: params.buyerUserId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), mchId: params.mchId, outTradeNo: `WXTZ_${ordId}`, amountFen: totalPaid, status: "init" };
+  const paymentDoc: PaymentDoc = { _id: payId, orderId: ordId, buyerUserId: buyerId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), mchId: params.mchId, outTradeNo: `WXTZ_${ordId}`, amountFen: totalPaid, status: "init" };
   const needsReadyStockLock = prod.saleType === "ready_stock" || check.requiresReadyStockReserve;
   const stockCandidates = needsReadyStockLock ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt) : [];
   const { orderDoc, reservedStockWeaverId, reservedStockDocId, reused } = await db.transaction(async (tx) => {
@@ -137,12 +139,13 @@ export async function createMpBuyerOrder(
       if (!chosenWeaverId) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
     }
     const nextOrderDoc: OrderDoc = {
-      _id: ordId, channel: "mp_wechat", ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), buyerUserId: params.buyerUserId,
+      _id: ordId, channel: "mp_wechat", ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), buyerUserId: buyerId,
       referrerCreatorId: params.referrerCreatorId, receiverAddrId: addr._id, productId: prod._id, skuCode: prod.skuCode, qty, totalPaidFen: totalPaid,
-      buyerShipFeeFen: prod.buyerShipFeeFen, paymentId: payId, ...(chosenStockDocId ? { reservedStockDocId: chosenStockDocId } : {}), status: "unpaid", createdAt: now, updatedAt: now,
+      buyerShipFeeFen: prod.buyerShipFeeFen, paymentId: payId, ...(chosenStockDocId ? { reservedStockDocId: asWeaverStockId(chosenStockDocId) } : {}), status: "unpaid", createdAt: now, updatedAt: now,
     };
     if (reopeningClosedOrder) {
-      const reopened = await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, ordId, (cur) => cur.status === "closed" && cur.buyerUserId === params.buyerUserId, () => nextOrderDoc);
+      const { _id: _omitId, status: _omitStatus, ...reopenFields } = nextOrderDoc;
+      const reopened = await transitionOrderStatus(tx, ordId, "unpaid", (cur) => cur.status === "closed" && cur.buyerUserId === params.buyerUserId, () => reopenFields, now);
       if (!reopened.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "原超时关闭订单状态已变化，请重试");
       await tx.put(COLLECTIONS.PAYMENTS, paymentDoc);
     } else {
@@ -168,17 +171,17 @@ export async function createMpBuyerOrder(
 export async function handleWxPaySuccessWebhook(
   db: DbAdapter, params: { orderId: string; wxTransactionId: string; nowUtcMs?: number },
 ): Promise<{ packageId: string; alreadyProcessed: boolean; manualHoldReason?: "ready_stock_expired_after_pay" | "late_pay_after_close" }> {
-  const now = params.nowUtcMs ?? Date.now(), deterministicPkgId = `pkg_mp_${params.orderId}`;
-  const preOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
+  const now = params.nowUtcMs ?? Date.now(), ordId = asOrderId(params.orderId), deterministicPkgId = asPackageId(`pkg_mp_${ordId}`);
+  const preOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
   if (!preOrd) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
-  if (preOrd.status !== "unpaid" && preOrd.status !== "closed") return findExistingMpPackageOrThrow(db, params.orderId, deterministicPkgId);
+  if (preOrd.status !== "unpaid" && preOrd.status !== "closed") return findExistingMpPackageOrThrow(db, ordId, deterministicPkgId);
   const preProd = preOrd.productId ? await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, preOrd.productId) : null;
-  const preStockDocId = preOrd.reservedStockDocId ?? (preProd?.saleType === "ready_stock" ? await findStockDocIdForOrderReservation(db, params.orderId) : undefined);
+  const preStockDocId = preOrd.reservedStockDocId ?? (preProd?.saleType === "ready_stock" ? await findStockDocIdForOrderReservation(db, ordId) : undefined);
   const txResult = await db.transaction(async (tx) => {
-    const ord = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
+    const ord = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
     if (!ord) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
     const isLateClosedRecovery = ord.status === "closed";
-    if (!(await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, ord._id, (cur) => cur.status === "unpaid" || cur.status === "closed", (cur) => ({ ...cur, status: "paid", paidAt: now, updatedAt: now }))).updated) {
+    if (!(await transitionOrderStatus(tx, ord._id, "paid", (cur) => cur.status === "unpaid" || cur.status === "closed", () => ({ paidAt: now }), now)).updated) {
       const existingByDet = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
       return existingByDet ? { packageId: existingByDet._id, alreadyProcessed: true } : null;
     }
@@ -188,18 +191,18 @@ export async function handleWxPaySuccessWebhook(
     }
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
     const [style, prod, addr] = await Promise.all([
-      tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),
+      tx.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(ord.skuCode)),
       ord.productId ? tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, ord.productId) : Promise.resolve(null),
       ord.receiverAddrId ? tx.get<AddressDoc>(COLLECTIONS.ADDRESSES, ord.receiverAddrId) : Promise.resolve(null),
     ]);
     if (!style) throw new AppError(ERROR_CODES.NOT_FOUND, `款式主数据不存在：${ord.skuCode}`);
-    let pkgStatus: OrderPackageDoc["status"] = "waiting_dispatch", isReadyStockReuse = false, boundStockDocId: string | undefined;
+    let pkgStatus: OrderPackageDoc["status"] = "waiting_dispatch", isReadyStockReuse = false, boundStockDocId: WeaverStockId | undefined;
     let manualHoldReason: "ready_stock_expired_after_pay" | "late_pay_after_close" | undefined;
-    if (isLateClosedRecovery) { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId; manualHoldReason = "late_pay_after_close"; }
+    if (isLateClosedRecovery) { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "late_pay_after_close"; }
     else if (prod?.saleType === "ready_stock" || Boolean(ord.reservedStockDocId)) {
       const commitRes = await commitPaidStockReservationStrict(tx, { orderId: ord._id, packageId: deterministicPkgId, stockDocId: preStockDocId, qty: ord.qty, nowUtcMs: now });
-      if (commitRes.status === "committed" || commitRes.status === "reclaimed") { isReadyStockReuse = true; boundStockDocId = commitRes.stockDocId; }
-      else { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId; manualHoldReason = "ready_stock_expired_after_pay"; }
+      if (commitRes.status === "committed" || commitRes.status === "reclaimed") { isReadyStockReuse = true; boundStockDocId = commitRes.stockDocId ? asWeaverStockId(commitRes.stockDocId) : undefined; }
+      else { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "ready_stock_expired_after_pay"; }
     }
     if (!(await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId))) {
       await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
@@ -211,7 +214,7 @@ export async function handleWxPaySuccessWebhook(
       });
     }
     if (manualHoldReason) {
-      const alertId = manualHoldReason === "late_pay_after_close" ? `ntf_late_pay_${deterministicPkgId}` : `ntf_stock_expired_${deterministicPkgId}`;
+      const alertId = asNotificationId(manualHoldReason === "late_pay_after_close" ? `ntf_late_pay_${deterministicPkgId}` : `ntf_stock_expired_${deterministicPkgId}`);
       if (!(await tx.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertId))) {
         await tx.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: alertId, userId: "admin", channel: "system_alert", scene: manualHoldReason, skuCode: ord.skuCode, status: "queued", payload: { orderId: ord._id, packageId: deterministicPkgId, reservedStockDocId: preStockDocId }, createdAt: now, updatedAt: now });
       }
@@ -239,7 +242,7 @@ export async function requestMpBuyerRefund(
   db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: RefundDoc["trigger"]; paymentPort?: Pick<PaymentPort, "initiateRefund">; logisticsPort?: Pick<LogisticsPort, "cancelPickup">; nowUtcMs?: number },
 ): Promise<RefundDoc> {
   const now = params.nowUtcMs ?? Date.now();
-  const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
+  const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(params.orderId));
   if (!ord || ord.buyerUserId !== params.buyerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "订单不存在或无权操作");
   if (ord.status === "refunded") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成退款，请勿重复申请");
   if (ord.status !== "paid" && ord.status !== "fulfilled") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "当前订单未支付，不可发起退款");
@@ -270,7 +273,7 @@ export async function requestMpBuyerRefund(
     if (gwRes.status !== "SUCCESS") return saveRefundingWxIdIfPresent(db, claimedRef, gwRes.wxRefundId);
     return db.transaction(async (tx) => {
       await markPackageOrdersRefundedTx(tx, [ord._id], now);
-      await postLedgerPair(tx, { _id: `pre_ref:${rId}`, eventType: "quality_refund", bizId: rId, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: ord.totalPaidFen, memo: `派单前顾客自动秒退 ${ord._id}`, createdAt: now });
+      await postLedgerPair(tx, { _id: asLedgerEntryId(`pre_ref:${rId}`), eventType: "quality_refund", bizId: rId, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: ord.totalPaidFen, memo: `派单前顾客自动秒退 ${ord._id}`, createdAt: now });
       return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, claimedRef, "succeeded", { wxRefundId: gwRes.wxRefundId, completedAt: now }, now, "退款单状态竞争冲突");
     });
   }
@@ -302,7 +305,7 @@ export async function requestMpBuyerRefund(
       const nextAftersaleState: NonNullable<OrderPackageDoc["aftersaleState"]> =
         freshPkg.status === "signed" ? "signed_return_pending" : freshPkg.status === "shipped" ? "in_transit_intercept" : "pending_review";
       const note = params.reason?.trim() || (freshPkg.status === "signed" ? "小程序买家签收后发起退货/售后申请，7 天自动结算已冻结" : freshPkg.status === "shipped" ? "小程序买家在途发起退款申请，已升级在途拦截" : "小程序买家发起退款申请，已冻结封袋与揽收待审核");
-      const upd = await tx.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, freshPkg._id, (cur) => cur.version === freshPkg.version && cur.status === freshPkg.status, (cur) => {
+      const upd = await atomicPatchStateDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg._id, (cur) => cur.version === freshPkg.version && cur.status === freshPkg.status, (cur) => {
         const afterPatch = buildNormalizedPackageAftersalePatch({
           pkg: cur,
           mutateMap: (m) => { m[ord._id] = "pending_review"; },
@@ -310,7 +313,7 @@ export async function requestMpBuyerRefund(
           now,
           note,
         });
-        return { ...cur, ...afterPatch, version: cur.version + 1, updatedAt: now };
+        return { ...afterPatch, version: cur.version + 1, updatedAt: now };
       });
       if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态并发变更，请重试提交退款");
     }

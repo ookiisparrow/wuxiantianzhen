@@ -1,17 +1,17 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asPhotoReviewId,
   classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv,
   type AddressDoc, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow, type DouyinRefundCsvRow,
   type DouyinShippingBillInputRow, type EnvStage, type ExternalOrderIndexDoc, type Fen,
-  type OrderPackageDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc,
+  type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type PhotoReviewId, type ProductDoc, type RecruitFunnelDoc,
   type RefundDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
-  type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc,
+  type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { formatSmartAddress, indexDefaultAddressesByOwner } from "../kit/address.ts";
 import { applyTaxBrakeToPlanEntry, computeLiveSafeStockSnapshot } from "../kit/capacity.ts";
 import { DEFAULT_SETTINGS_VALUES, getTypedConfig, resolveDispatchWindow, resolveDoudianSettings, type KnownSystemConfigMap } from "../kit/config.ts";
 import { sanitizeReviewerForClient, sanitizeUserForClient } from "../kit/crypto.ts";
-import { findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { buildDoudianAddressDeletionTodos, buildDoudianAddressTodosDetailed, countOccupiedSlotsFromWeavers } from "../kit/doudian.ts";
 import { externalOrderIndexId, recruitFunnelId } from "../kit/ids.ts";
 import { hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
@@ -105,7 +105,7 @@ export async function getAdminOverviewData<TDG>(
     db.findWhere<ShipmentDoc>(C.SHIPMENTS, { status: "pickup_scheduled" }),
   ]);
   const asMap = new Map<string, OrderPackageDoc>([...cancelPendingPkgs, ...otherAftersalePkgs].map((p) => [p._id, p]));
-  const orphanIds = [...new Set(pickupShips.map((s) => s.packageId).filter((pid): pid is string => Boolean(pid) && !asMap.has(pid)))];
+  const orphanIds = [...new Set(pickupShips.map((s) => s.packageId).filter((pid): pid is PackageId => Boolean(pid) && !asMap.has(pid)))];
   if (orphanIds.length > 0) {
     for (const p of (await getManyByIds<OrderPackageDoc>(db, C.ORDER_PACKAGES, orphanIds)).values()) {
       if (p.channel === "douyin_online" && (p.status === "cancelled_full" || p.status === "cancelled_made" || Boolean(p.earlyRefundPendingAt))) {
@@ -113,14 +113,14 @@ export async function getAdminOverviewData<TDG>(
       }
     }
   }
-  const activeAs = [...asMap.values()], portRevIds: string[] = [], applyNoRev: string[] = [];
+  const activeAs = [...asMap.values()], portRevIds: PhotoReviewId[] = [], applyNoRev: string[] = [];
   for (const f of rawFunnel) {
     if (f.stage !== "apply_entry") continue;
     const revId = f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? `rev_portfolio_${f.userId}_${f.portfolioAttempts}` : undefined);
-    if (revId) portRevIds.push(revId); else applyNoRev.push(f._id);
+    if (revId) portRevIds.push(asPhotoReviewId(revId)); else applyNoRev.push(f._id);
   }
   const shipPkgIds = [...new Set([...inTransitPkgs.map((p) => p._id), ...activeAs.map((p) => p._id)])];
-  const asWeaverIds = [...new Set(activeAs.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+  const asWeaverIds = [...new Set(activeAs.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))];
   const kitUids = pendingKits.map((k) => k.userId), asExtIds = [...new Set(activeAs.flatMap((p) => p.externalOrderIds ?? []).filter(Boolean))];
   const [portRevMap, fbApproved, relShips, asWeaverMap, doudianAddressTodos, kitUsers, kitAddrs, extIdxMap, resolvedEscalatedReviews] = await Promise.all([
     portRevIds.length > 0 ? getManyByIds<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, portRevIds) : Promise.resolve(new Map<string, PhotoReviewDoc>()),
@@ -185,13 +185,14 @@ export async function listReviewerAccounts(db: DbAdapter, limit = 100) {
   return (await db.findWhere<ReviewerAccountDoc>(C.REVIEWERS, { status: { $in: ["active", "disabled"] } }, undefined, { orderBy: { field: "createdAt", direction: "asc" }, limit })).map(sanitizeReviewerForClient);
 }
 export async function releaseCoolingPackageForDispatch<TTick>(db: DbAdapter, opts: { packageId: string; now: number; runDispatchTick: (c: Partial<KnownSystemConfigMap["dispatch"]>) => Promise<TTick> }): Promise<TTick> {
-  const existing = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId);
+  const pkgId = asPackageId(opts.packageId);
+  const existing = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
   if (!existing) throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
   if (hasActiveAftersaleFreeze(existing)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${opts.packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
   if (existing.status !== "confirming" && existing.status !== "waiting_dispatch") throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
-  const upd = await db.atomicUpdate<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId, (c) => (c.status === "confirming" || c.status === "waiting_dispatch") && !hasActiveAftersaleFreeze(c), (c) => ({ ...c, dispatchableAt: 0, updatedAt: opts.now }));
+  const upd = await atomicPatchStateDoc(db, C.ORDER_PACKAGES, pkgId, (c) => (c.status === "confirming" || c.status === "waiting_dispatch") && !hasActiveAftersaleFreeze(c), () => ({ dispatchableAt: 0, updatedAt: opts.now }));
   if (!upd.updated || !upd.doc) {
-    const latest = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId);
+    const latest = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
     if (latest && hasActiveAftersaleFreeze(latest)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${opts.packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
     throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
   }
@@ -228,7 +229,8 @@ export async function reportDoudianAnomaliesWorkflow(db: DbAdapter, opts: { rawI
 }
 export async function findWeaverUserIdByNo(db: DbAdapter, weaverNo: string): Promise<string | undefined> { return (await findFirst<UserDoc>(db, C.USERS, { weaverNo }))?._id; }
 export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter, opts: { packageId: string; confirmedExternalOrderIds?: string[]; resolvedRealRefundIds: string[]; reason?: string; now: number; commitRefunds: (ids: string[], r: string) => Promise<TRes> }): Promise<TRes> {
-  const pkg = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId);
+  const pkgId = asPackageId(opts.packageId);
+  const pkg = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
   if (!pkg) throw nfErr(`订单包不存在：${opts.packageId}`);
   if (pkg.channel !== "douyin_online") throw vErr("该操作仅适用于抖店渠道包裹，小程序退款请走 admin.resolveRefund");
   const noteRealIds = typeof pkg.aftersaleNote === "string" ? [...pkg.aftersaleNote.matchAll(/真实退单\s*([A-Za-z0-9_-]+)/g)].map((m) => m[1]!).filter(Boolean) : [];
@@ -258,14 +260,14 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
       }
     }
     if (isAmbigSynth) {
-      const surv = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId);
+      const surv = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
       if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0) {
-        const cleared = await db.atomicUpdate<OrderPackageDoc>(C.ORDER_PACKAGES, opts.packageId, (c) => c.aftersaleState === "pending_review", (c) => ({
-          ...c, aftersaleState: undefined, orderAftersaleMap: undefined, aftersaleOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: undefined,
-          ...(c.status === "manual_hold" && !c.assignedWeaverId && !c.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: c.buyerNote, doudianRiskTags: c.doudianRiskTags }) !== "hold_for_review" ? { status: "confirming" as const } : {}),
-          version: c.version + 1, updatedAt: opts.now,
-        }));
-        if (!cleared.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "解冻合成子单健康兄弟包发生并发冲突，请重试");
+        const clearPatch = { aftersaleState: undefined, orderAftersaleMap: undefined, aftersaleOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: undefined };
+        const shouldReleaseHold = surv.status === "manual_hold" && !surv.assignedWeaverId && !surv.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: surv.buyerNote, doudianRiskTags: surv.doudianRiskTags }) !== "hold_for_review";
+        const ok = shouldReleaseHold
+          ? (await transitionDoc(db, C.ORDER_PACKAGES, surv, "waiting_dispatch", clearPatch, opts.now)).moved
+          : (await atomicPatchStateDoc(db, C.ORDER_PACKAGES, pkgId, (c) => c.aftersaleState === "pending_review", (c) => ({ ...clearPatch, version: c.version + 1, updatedAt: opts.now }))).updated;
+        if (!ok) throw new AppError(ERROR_CODES.CAS_CONFLICT, "解冻合成子单健康兄弟包发生并发冲突，请重试");
       }
     }
   }

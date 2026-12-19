@@ -4,7 +4,8 @@ import { AppError, ERROR_CODES } from "./errors.ts";
 declare const ENTITY_ID_BRAND: unique symbol;
 
 export type EntityId<Tag extends string> = string & { readonly [ENTITY_ID_BRAND]: Tag };
-export type AcceptEntityId<Tag extends string> = [Tag] extends [never] ? string : (string & { readonly [ENTITY_ID_BRAND]?: Tag });
+export type AcceptEntityId<Tag extends string> = [Tag] extends [never] ? string : EntityId<Tag>;
+export type EntityIdBuilderInput<Tag extends string> = [Tag] extends [never] ? string : (string & { readonly [ENTITY_ID_BRAND]?: Tag });
 export type ExtractEntityBrand<T> = T extends { readonly [ENTITY_ID_BRAND]: infer Tag extends string } ? Tag : never;
 
 export type UserId = EntityId<"UserId">;

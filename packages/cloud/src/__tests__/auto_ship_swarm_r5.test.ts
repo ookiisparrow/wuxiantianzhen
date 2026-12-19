@@ -153,10 +153,9 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
 
   // M7: workstationHeartbeat resets riskPausedAt on false -> true transition and records/clears criticalHaltSinceAt
   await h.admin("admin.workstationHeartbeat", {
-    deviceId: "dev_r5",
-    hostName: "mac",
+    shopId: "D1",
     riskPaused: true,
-    riskPausedReason: "captcha",
+    riskReason: "captcha",
     criticalHaltReason: "browser_down",
   }, T0 + 65_000);
   const st1 = await h.db.get<any>(COLLECTIONS.CONFIG, "workstationHeartbeat");
@@ -164,8 +163,7 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
   assert.ok(typeof st1?.value?.criticalHaltSinceAt === "number" && st1.value.criticalHaltSinceAt > 0);
 
   await h.admin("admin.workstationHeartbeat", {
-    deviceId: "dev_r5",
-    hostName: "mac",
+    shopId: "D1",
     riskPaused: false,
     criticalHaltReason: "",
   }, T0 + 70_000);

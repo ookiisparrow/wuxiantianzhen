@@ -56,6 +56,7 @@ void _allCollectionsBranded;
 
 function _compileTimeBrandChecks(pkgId: PackageId, ordId: OrderId, userId: UserId, raw: string) {
   const acceptOrder: AcceptEntityId<"OrderId"> = ordId;
+  // @ts-expect-error raw string must not satisfy AcceptEntityId<"OrderId"> without boundary parser
   const acceptRawOrder: AcceptEntityId<"OrderId"> = raw;
   const acceptConfig: AcceptEntityId<CollectionIdBrandMap["config"]> = pkgId;
   const extracted: ExtractEntityBrand<UserId> = "UserId";

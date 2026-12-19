@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, MINUTE_MS, PACKAGE_STATUS_GROUPS, formatCstCompactYmd, formatCstWeekKey, formatDoudianAddressAlias, formatYuan, AppError, ERROR_CODES, ZERO_FEN, addFen, asFen,
-  asLedgerEntryId, asNonNegativeFen, asPositiveFen, asSettlementBatchId, mulFen, subFen, LEDGER_ACCOUNT_CODES, type Fen, type AddressDoc, type LedgerEntryDoc, type LedgerLine,
+  COLLECTIONS, MINUTE_MS, PACKAGE_STATUS_GROUPS, formatCstCompactYmd, formatCstWeekKey, formatDoudianAddressAlias, formatYuan, AppError, ERROR_CODES, ZERO_FEN, addFen, asAddressId, asFen,
+  asLedgerEntryId, asNonNegativeFen, asPackageId, asPositiveFen, asSettlementBatchId, asUserId, asYarnClaimId, asYarnCode, mulFen, subFen, LEDGER_ACCOUNT_CODES, type Fen, type AddressDoc, type LedgerEntryDoc, type LedgerLine,
   type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type SettlementBatchItem, type SystemConfigDoc, type UserDoc,
   type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc
 } from "@wxtz/shared";
@@ -15,7 +15,7 @@ import { ledgerKeyAccrue, ledgerKeyLossComp, ledgerKeyPayout, ledgerKeyYarnRefun
 import { debitYarnPoolAtomic, postLedgerEntry, postLedgerPair } from "../kit/ledger.ts";
 import { escapeCsvCell, pushToMapList } from "../kit/orderLifecycle.ts";
 import { requireString } from "../kit/parse.ts";
-import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, reopenCancelledYarnClaimTx, transitionDoc } from "../kit/transition.ts";
 
 export type { SettlementBatchDoc, SettlementBatchItem } from "@wxtz/shared";
 const MAX_YARN_ITEMS = 200;
@@ -125,7 +125,7 @@ function assertWeaverCanClaimYarn(
 }
 const isOpenSettlementStatus = (s: SettlementBatchDoc["status"]): boolean => s === "exported" || s === "confirming";
 async function loadSettlementBatch(db: DbReadWrite, batchId: string, rejectVoidedMsg?: string): Promise<SettlementBatchDoc> {
-  const batch = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId);
+  const batch = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(batchId));
   if (!batch) throw new AppError(ERROR_CODES.NOT_FOUND, `结款批次不存在：${batchId}`);
   if (rejectVoidedMsg && batch.status === "voided") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `${rejectVoidedMsg}：${batchId}`);
   return batch;
@@ -141,7 +141,7 @@ export async function saveWeaverYarnDraft(
   const { order, qtyByCode } = mergeYarnRequestItems(params.items, { allowZero: true, label: "预选明细" });
   const [acc, catMap] = await Promise.all([
     db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId)),
-    getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, order.filter(Boolean)),
+    getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, order.filter(Boolean).map((c) => asYarnCode(c))),
   ]);
   const redeemableSkeins = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, unitFen);
   const nextDraft: Record<string, number> = {};
@@ -153,7 +153,7 @@ export async function saveWeaverYarnDraft(
     nextDraft[code] = qty; totalDraftQty += qty;
   }
   if (totalDraftQty > redeemableSkeins) throw new AppError(ERROR_CODES.INSUFFICIENT_YARN_POOL, `当前最多可领 ${redeemableSkeins} 团免费毛线，无法预选 ${totalDraftQty} 团`);
-  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, savedYarnDraft: nextDraft, updatedAt: now }));
+  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(params.weaverId), () => true, (u) => ({ ...u, savedYarnDraft: nextDraft, updatedAt: now }));
   if (!upd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${params.weaverId}`);
   return { redeemableSkeins, savedYarnDraft: nextDraft };
 }
@@ -162,11 +162,11 @@ export async function submitWeeklyYarnClaim(
   params: { weaverId: string; sendAddrId?: string; items: YarnQtyInput; shippingFeeFen: Fen; skeinRedeemUnitFen?: Fen; requireApprovedFunnel?: boolean; nowUtcMs?: number },
 ): Promise<YarnClaimDoc> {
   const { order: mergedOrder, qtyByCode } = mergeYarnRequestItems(params.items, { allowZero: false, requireNonEmpty: true, rejectEmptyCode: true, label: "申领明细" });
-  const now = params.nowUtcMs ?? Date.now(), weekKey = formatCstWeekKey(now), claimId = yarnClaimId(params.weaverId, weekKey);
+  const now = params.nowUtcMs ?? Date.now(), weaverId = asUserId(params.weaverId), weekKey = formatCstWeekKey(now), claimId = yarnClaimId(weaverId, weekKey);
   const [userDoc, explicitAddr, catMap, yarnCfg] = await Promise.all([
-    db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId),
-    params.sendAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.sendAddrId) : Promise.resolve(null),
-    getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, mergedOrder),
+    db.get<UserDoc>(COLLECTIONS.USERS, weaverId),
+    params.sendAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.sendAddrId)) : Promise.resolve(null),
+    getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, mergedOrder.map((c) => asYarnCode(c))),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "yarn"),
   ]);
   assertWeaverCanClaimYarn(userDoc, { preCheck: true, requireApproved: params.requireApprovedFunnel === true });
@@ -191,10 +191,10 @@ export async function submitWeeklyYarnClaim(
   }
   return db.transaction(async (tx) => {
     const [liveUser, liveFunnel, existing, acc] = await Promise.all([
-      tx.get<UserDoc>(COLLECTIONS.USERS, params.weaverId),
-      tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.weaverId)),
+      tx.get<UserDoc>(COLLECTIONS.USERS, weaverId),
+      tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(weaverId)),
       tx.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, claimId),
-      tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId)),
+      tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId)),
     ]);
     assertWeaverCanClaimYarn(liveUser, { requireApproved: params.requireApprovedFunnel === true, exitedFunnel: Boolean(liveFunnel?.exitedAt), zeroPool: (acc?.yarnPoolBalanceFen ?? 0) <= 0 });
     if (existing && existing.status !== "cancelled") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 已提交过线材申领`);
@@ -212,35 +212,30 @@ export async function submitWeeklyYarnClaim(
     } else poolDebitFen = asPositiveFen(addFen(materialsCost, actualShippingFen));
     const nextAttemptVersion = (existing?.version ?? 0) + 1;
     const debitRes = await debitYarnPoolAtomic(tx, {
-      claimId, weaverId: params.weaverId, totalQty, hasMaterialPack: hasMaterialPack || hasNonYarn,
+      claimId, weaverId, totalQty, hasMaterialPack: hasMaterialPack || hasNonYarn,
       materialsCostFen: materialsCost, shippingFeeFen: actualShippingFen, poolDebitFen, attemptNo: nextAttemptVersion, minQty: minShipSkeins, nowUtcMs: now,
     });
     if (!debitRes.posted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 线材申领重复提交`);
     const doc: YarnClaimDoc = {
-      _id: claimId, weaverId: params.weaverId, weekKey, sendAddrId: addr._id, items: resolvedItems,
+      _id: claimId, weaverId, weekKey, sendAddrId: addr._id, items: resolvedItems,
       totalQty, materialsCostFen: materialsCost, shippingFeeFen: actualShippingFen, poolDebitFen, status: "confirmed", version: nextAttemptVersion, createdAt: now,
     };
     if (!existing) {
       const claimIns = await tx.insert(COLLECTIONS.YARN_CLAIMS, doc);
       if (!claimIns.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `本周 (${weekKey}) 线材申领创建并发冲突`);
     } else {
-      const claimUpd = await tx.atomicUpdate<YarnClaimDoc>(
-        COLLECTIONS.YARN_CLAIMS,
-        claimId,
-        (cur) => cur.status === "cancelled" && cur.version === existing.version,
-        () => doc,
-      );
+      const claimUpd = await reopenCancelledYarnClaimTx(tx, claimId, existing.version, doc);
       if (!claimUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, `本周 (${weekKey}) 线材申领状态并发冲突`);
     }
-    const draftUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }));
-    if (!draftUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${params.weaverId}`);
+    const draftUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }));
+    if (!draftUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${weaverId}`);
     return doc;
   });
 }
 export async function cancelWeeklyYarnClaim(db: DbAdapter, params: { claimId: string; weaverId: string; nowUtcMs?: number }): Promise<YarnClaimDoc> {
   const now = params.nowUtcMs ?? Date.now();
   return db.transaction(async (tx) => {
-    const claim = await tx.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, params.claimId);
+    const claim = await tx.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, asYarnClaimId(params.claimId));
     if (!claim || claim.weaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "线材申领单不存在或无权操作");
     if (claim.status !== "confirmed" && claim.status !== "reserved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "已导出直发的申领单不可取消");
     const nextClaim = await mustTransitionDoc(tx, COLLECTIONS.YARN_CLAIMS, claim, "cancelled", undefined, now, "线材申领单状态已变更，请刷新后重试");
@@ -299,7 +294,7 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
   let orderedClaims: YarnClaimDoc[];
   if (Array.isArray(manifestClaimIds) && manifestClaimIds.length > 0) {
     const idList = manifestClaimIds.filter((id): id is string => typeof id === "string" && id.length > 0);
-    const claimMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, idList);
+    const claimMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, idList.map((id) => asYarnClaimId(id)));
     orderedClaims = idList.map((id) => claimMap.get(id)).filter((c): c is YarnClaimDoc => Boolean(c));
   } else {
     orderedClaims = (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: resolvedBatchId })).sort((a, b) => a._id.localeCompare(b._id));
@@ -312,7 +307,7 @@ export async function confirmYarnClaimReceived(
   db: DbAdapter, params: { claimId: string; weaverId: string; confirmPhotoFileId?: string; nowUtcMs?: number },
 ): Promise<YarnClaimDoc> {
   const now = params.nowUtcMs ?? Date.now();
-  const claim = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, params.claimId);
+  const claim = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, asYarnClaimId(params.claimId));
   if (!claim || claim.weaverId !== params.weaverId || claim.status !== "dispatched") throw new AppError(ERROR_CODES.FORBIDDEN, "该申领单当前不可确认收货");
   return mustTransitionDoc(db, COLLECTIONS.YARN_CLAIMS, claim, "received", { receivedConfirmedAt: now, confirmPhotoFileId: params.confirmPhotoFileId }, now, "申领单状态已变更");
 }
@@ -331,7 +326,7 @@ export async function bindWeaverBankCard(
   if (bankName.length < 2 || bankName.length > 40 || /[\r\n\t]/.test(bankName)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "开户行名称须为 2-40 个有效字符");
   const { encrypted, last4 } = encryptBankCard(params.bankCardNo, params.bankCryptoSecret);
   let trippedDirty = false;
-  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => {
+  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(params.weaverId), () => true, (u) => {
     const isApprovedLive = u.funnelStage === "approved" && u.pool === "live";
     const nextAlias = isApprovedLive && u.weaverNo ? formatDoudianAddressAlias({ shopId: u.doudianShopId ?? "D1", weaverNo: u.weaverNo, realName, fallbackCarrierTag: u.fallbackCarrierTag }) : u.doudianAddressAlias;
     const shouldTripDirty = isApprovedLive && u.doudianAddrSyncState === "synced" && (Boolean(u.realName && u.realName !== realName) || Boolean(u.doudianAddressAlias && nextAlias && u.doudianAddressAlias !== nextAlias));
@@ -365,12 +360,12 @@ export async function createSettlementBatchAndExportBankCsv(
     scopeEntity ? db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "returned" }) : Promise.resolve([] as OrderPackageDoc[]),
   ]);
   if (openBatches.length > 0) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(openBatches[0]!._id));
-  const batchId = await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
-    const existing = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, candidate);
+  const batchId = asSettlementBatchId(await allocateSameDayBatchId(`batch_${ymd}`, async (candidate) => {
+    const existing = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(candidate));
     if (!existing) return true;
     if (isOpenSettlementStatus(existing.status)) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(existing._id));
     return false;
-  });
+  }));
   const weaverIds = accounts.map((a) => a.userId);
   const [userMap, ledgerMap, payeeLedgers, subLedgers] = await Promise.all([
     getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds),
@@ -464,7 +459,7 @@ export async function createSettlementBatchAndExportBankCsv(
     if (await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `结款批次并发冲突：${batchId}`);
     const lock = await tx.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, SETTLEMENT_LOCK_ID);
     if (lock?.activeBatchId) {
-      const activeBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, lock.activeBatchId);
+      const activeBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(lock.activeBatchId));
       if (activeBatch && isOpenSettlementStatus(activeBatch.status)) throw new AppError(ERROR_CODES.CAS_CONFLICT, openBatchConflictMsg(activeBatch._id));
     }
     const isEmpty = items.length === 0;
@@ -481,7 +476,7 @@ export async function redownloadBankPayoutCsv(
   db: DbAdapter, params: { batchId: string; bankCryptoSecret?: string; excelSafeBankCard?: boolean },
 ): Promise<BankPayoutCsvBase & { status: SettlementBatchDoc["status"] }> {
   const batch = await loadSettlementBatch(db, requireString(params.batchId, "batchId"), "结款批次已作废，不可重新下载");
-  const userMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batch.items.map((i) => i.weaverId));
+  const userMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batch.items.map((i) => asUserId(i.weaverId)));
   const csvRows: BankPayoutCsvRow[] = [], decryptFailedWeavers: DecryptFailure[] = [];
   let includedTotalFen = ZERO_FEN;
   for (const item of batch.items) {
@@ -497,7 +492,7 @@ async function hasPayoutLedgerEntryTx(tx: DbReadWrite, batchId: string, item: Se
   const baseKey = ledgerKeyPayout(batchId, item.weaverId);
   if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, baseKey)) return true;
   for (const [ent, amt] of Object.entries(item.entityAmounts ?? {})) {
-    if ((amt as number) > 0 && (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, `${baseKey}:${ent}`))) return true;
+    if ((amt as number) > 0 && (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`${baseKey}:${ent}`)))) return true;
   }
   return false;
 }
@@ -567,7 +562,7 @@ export async function confirmSettlementBatchPaid(
     await runBounded(batch.items, BATCH_CONCURRENCY, async (item, idx) => {
       if (item.status === "failed") { failedPayees++; updatedItems[idx] = item; return; }
       const itemRes = await db.transaction(async (tx) => {
-        const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId);
+        const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(cleanBatchId));
         if (!curBatch || curBatch.status !== "confirming" || curBatch.confirmLeaseOwner !== leaseOwner) {
           throw new AppError(ERROR_CODES.CAS_CONFLICT, "结款批次核销租约已变更或已作废，请刷新核对");
         }
@@ -586,7 +581,7 @@ export async function confirmSettlementBatchPaid(
             let anyPosted = false;
             for (const [ent, amtFen] of splitEntries) {
               const postRes = await postLedgerPair(tx, {
-                _id: `${ledgerKeyPayout(cleanBatchId, curItem.weaverId)}:${ent}`,
+                _id: asLedgerEntryId(`${ledgerKeyPayout(cleanBatchId, curItem.weaverId)}:${ent}`),
                 eventType: "payout", bizId: cleanBatchId, legalEntityId: ent, payeeId: curItem.weaverId,
                 settlementBatchId: cleanBatchId, debitAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitSubAccountId: curItem.weaverId,
                 creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: asPositiveFen(amtFen),
@@ -609,9 +604,9 @@ export async function confirmSettlementBatchPaid(
         }
         let settledDelta = 0;
         for (const pkgId of curItem.packageIds) {
-          const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+          const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
           if (freshPkg && (freshPkg.status === "settled_ready" || freshPkg.status === "lost_compensated")) {
-            if ((await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled", { settledBatchId: cleanBatchId }, nowUtcMs)).moved) settledDelta++;
+            if ((await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled", { settledBatchId: asSettlementBatchId(cleanBatchId) }, nowUtcMs)).moved) settledDelta++;
           }
         }
         return {
@@ -627,7 +622,7 @@ export async function confirmSettlementBatchPaid(
       updatedItems[idx] = itemRes.nextItem;
     });
     await db.transaction(async (tx) => {
-      const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId);
+      const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(cleanBatchId));
       if (!curBatch || curBatch.status !== "confirming" || curBatch.confirmLeaseOwner !== leaseOwner) throw new AppError(ERROR_CODES.CAS_CONFLICT, "结款批次核销租约已变更或已作废，请刷新核对");
       const allTerminal = updatedItems.every((it) => it.status === "paid" || it.status === "failed");
       await tx.put<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { ...curBatch, items: updatedItems, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined, ...(allTerminal ? { status: "paid" as const, paidAt: nowUtcMs } : {}) });
@@ -638,7 +633,7 @@ export async function confirmSettlementBatchPaid(
     let rel: { updated: boolean; doc: SettlementBatchDoc | null } = { updated: false, doc: null };
     let releaseErr: string | undefined;
     try {
-      rel = await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }));
+      rel = await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(cleanBatchId), (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }));
     } catch (relErr: unknown) {
       releaseErr = relErr instanceof Error ? relErr.message : String(relErr);
     }

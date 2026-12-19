@@ -12,7 +12,7 @@ import {
 } from "../../kit/orderLifecycle.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../../kit/speed.ts";
 import { reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
-import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
+import { mustTransitionDoc, reconcileCancelledShipmentPickupTx, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../../ports/index.ts";
 import { cancelShipmentAndEscalateManualHold, scheduleMpPickupForShipment } from "./pickupOps.ts";
 import {
@@ -170,21 +170,19 @@ export async function handleKuaidi100Webhook(
           });
           if (wasCancelledShip) {
             const targetShipStatus: ShipmentDoc["status"] = isSigned ? "signed" : "in_transit";
-            const reconciled = await tx.atomicUpdate<ShipmentDoc>(
-              COLLECTIONS.SHIPMENTS,
+            const reconciled = await reconcileCancelledShipmentPickupTx(
+              tx,
               curShip._id,
               (c) => c.version === curShip.version && c.status === "cancelled",
+              targetShipStatus,
               (c) => ({
-                ...c,
                 ...metaPatch(c),
                 ...computeWxPatch(curPkg, c),
-                status: targetShipStatus,
                 pickedUpAt: c.pickedUpAt ?? now,
                 pickupSchedulingLockAt: undefined,
                 anomalyTypes: [...new Set([...(c.anomalyTypes ?? []), "picked_up_after_cancelled"])],
-                version: c.version + 1,
-                updatedAt: now,
               }),
+              now,
             );
             if (!reconciled.updated || !reconciled.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "已取消运单实测揽收/签收对账并发冲突");
             curShip = reconciled.doc;

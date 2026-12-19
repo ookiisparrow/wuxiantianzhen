@@ -4,7 +4,7 @@
  */
 import {
   COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asFen, asOrderId, asPackageId, asPatternId,
-  asPhotoReviewId, asProductId, asSkuCode, asTicketId, asUserId, asYarnCode, formatCstYmd,
+  asPhotoReviewId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asUserId, asYarnCode, formatCstYmd,
   type AddressDoc, type BagStickerDoc, type DispatchOfferDoc,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc,
@@ -12,9 +12,9 @@ import {
   type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
-  accrueSettledPackage, assertWorldInvariants, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
+  accrueSettledPackage, assertWorldInvariants, atomicTransitionStateDoc, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
   hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
-  type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type WritableCollectionName,
+  type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type StateMachineCollectionName,
 } from "@wxtz/cloud";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./catalog.mjs";
 
@@ -24,11 +24,11 @@ export interface SeedOptions {
 }
 
 export const SEED = {
-  weaverLive: { userId: "usr_w_live_01", openid: "oid_w_live_01", weaverNo: "WV-JZH-001", bags: ["BAG-DEV-001", "BAG-DEV-002", "BAG-DEV-003"] },
-  weaverMp: { userId: "usr_w_mp_02", openid: "oid_w_mp_02", weaverNo: "WV-JZH-002", bags: ["BAG-DEV-004"] },
-  candidate: { userId: "usr_hz_candidate_01", openid: "oid_w_cand_01", weaverNo: "ZJ26108" },
-  buyer: { userId: "usr_b_demo_01", openid: "oid_b_demo_01", phone: "13955556666" },
-  reviewer: { _id: "revacc_rev_01", username: "rev_01", password: "123456", displayName: "审照员 01" },
+  weaverLive: { userId: asUserId("usr_w_live_01"), openid: "oid_w_live_01", weaverNo: "WV-JZH-001", bags: ["BAG-DEV-001", "BAG-DEV-002", "BAG-DEV-003"] },
+  weaverMp: { userId: asUserId("usr_w_mp_02"), openid: "oid_w_mp_02", weaverNo: "WV-JZH-002", bags: ["BAG-DEV-004"] },
+  candidate: { userId: asUserId("usr_hz_candidate_01"), openid: "oid_w_cand_01", weaverNo: "ZJ26108" },
+  buyer: { userId: asUserId("usr_b_demo_01"), openid: "oid_b_demo_01", phone: "13955556666" },
+  reviewer: { _id: asReviewerAccountId("revacc_rev_01"), username: "rev_01", password: "123456", displayName: "审照员 01" },
   packages: {
     making: "pkg_making_demo_01",
     readyToShip: "pkg_ready_seed_01",
@@ -73,13 +73,13 @@ type UserRequired = Pick<
   "_id" | "phone" | "roles" | "verifyLevel" | "funnelStage" | "acceptingOrders" | "dailyCapacityMin" | "creditScore" | "createdAt"
 >;
 
-async function upsertSeedStateDoc<C extends WritableCollectionName>(
+async function upsertSeedStateDoc<C extends StateMachineCollectionName>(
   db: DbAdapter,
   col: C,
   doc: CollectionDocMap[C],
 ): Promise<void> {
   if ((await db.insert<never, C>(col, doc)).inserted) return;
-  const upd = await db.atomicUpdate<never, C>(col, doc._id, () => true, () => doc);
+  const upd = await atomicTransitionStateDoc(db, col, doc._id as never, () => true, () => doc);
   if (!upd.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
 }
 
@@ -88,7 +88,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   const putAll = async <C extends PuttableCollectionName>(col: C, docs: readonly CollectionDocMap[C][]) => {
     for (const d of docs) await db.put<never, C>(col, d);
   };
-  const upsertStateAll = async <C extends WritableCollectionName>(col: C, docs: readonly CollectionDocMap[C][]) => {
+  const upsertStateAll = async <C extends StateMachineCollectionName>(col: C, docs: readonly CollectionDocMap[C][]) => {
     for (const d of docs) await upsertSeedStateDoc(db, col, d);
   };
 
@@ -197,7 +197,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       pool: "live", weaverNo: SEED.weaverLive.weaverNo, funnelStage: "approved", regionCode: "jzh", cityQuotaKey: "浙江省-嘉兴市",
       acceptingOrders: true, dailyCapacityMin: 360, creditScore: 120, shippingMode: "auto_pickup",
       doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-WV-JZH-001-林织巧",
-      defaultSendAddrId: "addr_w_live_01", savedYarnDraft: { "YARN-WHITE-01": 1 }, createdAt: now - 30 * DAY_MS,
+      defaultSendAddrId: asAddressId("addr_w_live_01"), savedYarnDraft: { "YARN-WHITE-01": 1 }, createdAt: now - 30 * DAY_MS,
     }),
     mkUser({
       _id: "usr_e2e_weaver_zj01", phone: "13900026901", weaverOpenid: "oid_e2e_weaver_zj01", nickname: "测试织女甲（杭州主测）",
@@ -206,7 +206,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       pool: "live", weaverNo: "ZJ26901", funnelStage: "approved", regionCode: "jzh", cityQuotaKey: "浙江省-杭州市",
       acceptingOrders: true, dailyCapacityMin: 360, creditScore: 120, shippingMode: "auto_pickup",
       doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26901-测试织女甲",
-      defaultSendAddrId: "addr_e2e_zj01", tags: ["e2e_exp", "d1_live_primary"], createdAt: now - 15 * DAY_MS,
+      defaultSendAddrId: asAddressId("addr_e2e_zj01"), tags: ["e2e_exp", "d1_live_primary"], createdAt: now - 15 * DAY_MS,
     }),
     mkUser({
       _id: SEED.weaverMp.userId, phone: "13800002222", weaverOpenid: SEED.weaverMp.openid, nickname: "沈巧手（演示织女2）",
@@ -214,7 +214,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       bankCardLast4: mpCard.last4, bankCardEncrypted: mpCard.encrypted,
       pool: "mp", weaverNo: SEED.weaverMp.weaverNo, funnelStage: "approved", regionCode: "jzh", cityQuotaKey: "江苏省-苏州市",
       acceptingOrders: true, dailyCapacityMin: 300, creditScore: 105, shippingMode: "auto_pickup",
-      doudianAddressAlias: "织女002-苏州吴中", defaultSendAddrId: "addr_w_mp_02", createdAt: now - 20 * DAY_MS,
+      doudianAddressAlias: "织女002-苏州吴中", defaultSendAddrId: asAddressId("addr_w_mp_02"), createdAt: now - 20 * DAY_MS,
     }),
     mkUser({
       _id: SEED.buyer.userId, phone: SEED.buyer.phone, buyerOpenid: SEED.buyer.openid, nickname: "陈买家（演示买家）",
@@ -251,7 +251,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     ["addr_w_cand_01", SEED.candidate.userId, "weaver_send", "周新织女", "13900008888", "浙江省", "杭州市", "拱墅区", "湖墅南路 120 号"],
     ["addr_b_demo_01", SEED.buyer.userId, "buyer_recv", "陈买家", SEED.buyer.phone, "浙江省", "杭州市", "西湖区", "文三路 99 号"],
   ] as const).map(([_id, ownerUserId, type, contactName, contactPhone, province, city, district, detail]): AddressDoc => ({
-    _id: asAddressId(_id), ownerUserId, type, contactName, contactPhone, province, city, district, detail,
+    _id: asAddressId(_id), ownerUserId: asUserId(ownerUserId), type, contactName, contactPhone, province, city, district, detail,
     isDefault: true, createdAt: now, updatedAt: now,
   })));
 
@@ -269,7 +269,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     [SEED.weaverLive.userId, "TZ-PAPA-01", [1]],
     ["usr_e2e_weaver_zj01", "TZ-TEST-01", [2, 1]],
   ] as const).map(([weaverId, skuCode, ages]): WeaverStockDoc => ({
-    _id: weaverStockId(weaverId, skuCode), weaverId, skuCode,
+    _id: weaverStockId(weaverId, skuCode), weaverId: asUserId(weaverId), skuCode,
     availableQty: ages.length, reservedQty: 0, reservations: [],
     items: ages.map((d) => ({ sourceType: "cancelled_order", createdAt: now - d * DAY_MS })),
     oldestCreatedAt: now - Math.max(...ages) * DAY_MS, version: 1, updatedAt: now,
@@ -284,7 +284,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       batchId: "BATCH_E2E_ZJ26901",
     })),
   ].map(({ code, weaverId, batchId }): BagStickerDoc => ({
-    _id: bagStickerId(code), code, weaverId, batchId, status: "unused", version: 1,
+    _id: bagStickerId(code), code, weaverId: asUserId(weaverId), batchId, status: "unused", version: 1,
   })));
 
   // 3) Operational packages, external order index, dispatch offers, photo reviews, tickets
@@ -297,7 +297,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   ): OrderPackageDoc => {
     const { orderId, snap = "sasa", ...rest } = spec;
     return {
-      _id: asPackageId(_id), channel: "mp_wechat", poolTarget: "mp", orderIds: [orderId], externalOrderIds: [],
+      _id: asPackageId(_id), channel: "mp_wechat", poolTarget: "mp", orderIds: [asOrderId(orderId)], externalOrderIds: [],
       itemsSnapshot: snap === "papa" ? PAPA_SNAP : SASA_SNAP, totalMin: snap === "papa" ? 110 : 90,
       isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", updatedAt: now, ...rest,
     };
@@ -314,7 +314,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     mkPkg(SEED.packages.reviewerPending, { orderId: "ord_rev_demo_01", buyerProvince: "广东省", buyerCity: "广州市", status: "photo_review", assignedWeaverId: SEED.weaverMp.userId, dispatchableAt: now - DAY_MS, version: 2 }),
     mkPkg(SEED.packages.settledReady, { poolTarget: "live", orderId: "ord_seed_settled_01", buyerProvince: "浙江省", buyerCity: "宁波市", status: "settled_ready", assignedWeaverId: SEED.weaverLive.userId, dispatchableAt: now - 10 * DAY_MS, signedAt: now - 8 * DAY_MS, settleEligibleAt: now - DAY_MS, version: 5, updatedAt: now - DAY_MS }),
     mkPkg("pkg_signed_seed_01", { poolTarget: "live", orderId: "ord_seed_signed_01", buyerProvince: "江苏省", buyerCity: "无锡市", snap: "papa", status: "signed", assignedWeaverId: SEED.weaverLive.userId, dispatchableAt: now - 5 * DAY_MS, signedAt: now - 2 * DAY_MS, settleEligibleAt: now + 5 * DAY_MS, version: 4, updatedAt: now - 2 * DAY_MS }),
-    mkPkg("pkg_paid_seed_01", { channel: "douyin_online", poolTarget: "live", orderId: "ord_seed_paid_01", externalOrderIds: ["DY_SEED_PAID_01"], buyerProvince: "浙江省", buyerCity: "温州市", status: "settled", assignedWeaverId: SEED.weaverLive.userId, dispatchableAt: now - 22 * DAY_MS, signedAt: now - 19 * DAY_MS, settleEligibleAt: now - 12 * DAY_MS, settledBatchId: "BATCH_PAYOUT_SEED_01", version: 6, updatedAt: now - 10 * DAY_MS }),
+    mkPkg("pkg_paid_seed_01", { channel: "douyin_online", poolTarget: "live", orderId: "ord_seed_paid_01", externalOrderIds: ["DY_SEED_PAID_01"], buyerProvince: "浙江省", buyerCity: "温州市", status: "settled", assignedWeaverId: SEED.weaverLive.userId, dispatchableAt: now - 22 * DAY_MS, signedAt: now - 19 * DAY_MS, settleEligibleAt: now - 12 * DAY_MS, settledBatchId: asSettlementBatchId("BATCH_PAYOUT_SEED_01"), version: 6, updatedAt: now - 10 * DAY_MS }),
     mkPkg("pkg_rev_demo_02", { orderId: "ord_rev_demo_02", buyerProvince: "浙江省", buyerCity: "杭州市", snap: "papa", status: "photo_review", assignedWeaverId: SEED.weaverMp.userId, dispatchableAt: now - DAY_MS, version: 2 }),
     mkPkg("pkg_rev_demo_03", { orderId: "ord_rev_demo_03", buyerProvince: "北京市", buyerCity: "北京市", status: "photo_review", assignedWeaverId: SEED.weaverMp.userId, dispatchableAt: now - DAY_MS, version: 2 }),
   ];
@@ -342,7 +342,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       });
     }
   }
-  await putAll(COLLECTIONS.ORDERS, seedOrders);
+  await upsertStateAll(COLLECTIONS.ORDERS, seedOrders);
   await upsertStateAll(COLLECTIONS.ORDER_PACKAGES, packages);
   for (const p of packages) {
     for (let i = 0; i < p.externalOrderIds.length; i++) {
@@ -350,7 +350,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       if (!extId) continue;
       await db.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
         _id: externalOrderIndexId(p.channel, extId),
-        orderId: p.orderIds[i] ?? p.orderIds[0] ?? `ord_${p._id}`,
+        orderId: p.orderIds[i] ?? p.orderIds[0] ?? asOrderId(`ord_${p._id}`),
         packageId: p._id, createdAt: p.dispatchableAt,
       });
     }
@@ -360,7 +360,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     ["pkg_offer_demo_01", "same_province", 18, 42],
     ["pkg_offer_demo_02", "stock", 5, 55],
   ] as const).map(([packageId, matchTier, offeredAgo, expireIn]): DispatchOfferDoc => ({
-    _id: dispatchOfferId(packageId, 1), packageId, attemptNo: 1, weaverId: SEED.weaverLive.userId,
+    _id: dispatchOfferId(packageId, 1), packageId: asPackageId(packageId), attemptNo: 1, weaverId: SEED.weaverLive.userId,
     matchTier, status: "pending", offeredAt: now - offeredAgo * MIN_MS, expireAt: now + expireIn * MIN_MS,
     yarnAvailabilityConfirmed: false, version: 1,
   })));

@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, asReviewerAccountId } from "@wxtz/shared";
 import type { ReviewerAccountDoc, UserDoc } from "@wxtz/shared";
 import type { MiniProgramApp } from "./auth.ts";
 import type { DbAdapter } from "./db.ts";
@@ -31,13 +31,18 @@ export function parseAdminJwtExtraClaims(token?: string): { deviceId?: string; p
   }
 }
 export async function findMiniProgramUser(db: Db, app: MiniProgramApp, openid: string): Promise<UserDoc> {
-  const found = await db.findWhere(COLLECTIONS.USERS, { [app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid"]: openid }, undefined, { limit: 1 });
+  const found = await db.findWhere(
+    COLLECTIONS.USERS,
+    app === "mp-buyer" ? { buyerOpenid: openid } : { weaverOpenid: openid },
+    undefined,
+    { limit: 1 },
+  );
   if (!found[0]) throw new AppError(ERROR_CODES.PHONE_REQUIRED, "请先完成手机号绑定登录");
   return found[0];
 }
 export async function loadActiveReviewerForSession(db: Db, reviewerId: string, tv: number | undefined, openid?: string): Promise<{ reviewer: ReviewerAccountDoc; callerWeaverUserId?: string }> {
   const [reviewer, callerUsers] = await Promise.all([
-    db.get(COLLECTIONS.REVIEWERS, reviewerId),
+    db.get(COLLECTIONS.REVIEWERS, asReviewerAccountId(reviewerId)),
     openid ? db.findWhere(COLLECTIONS.USERS, { weaverOpenid: openid }, undefined, { limit: 1 }) : undefined,
   ]);
   if (!reviewer || reviewer.status !== "active") throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号无效或已停用");

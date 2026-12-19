@@ -8,12 +8,13 @@ import {
   asFen,
   asOrderId,
   asPackageId,
+  asUserId,
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
   type StyleDoc,
 } from "@wxtz/shared";
-import { commitDouyinImport, externalOrderIndexId, shipmentId } from "@wxtz/cloud";
+import { atomicTransitionStateDoc, commitDouyinImport, externalOrderIndexId, shipmentId } from "@wxtz/cloud";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import type { SalesChannelAdapter } from "../channelRouter.ts";
@@ -54,7 +55,7 @@ async function setupSeededPkg(opts: {
   const weaverId = weavers[0]!._id;
   const allOrders = [{ orderId: opts.orderId, extOrderId: opts.extOrderId }, ...(opts.extraOrders ?? [])];
   for (const o of allOrders) {
-    await db.put<OrderDoc>(COLLECTIONS.ORDERS, {
+    await db.insert<OrderDoc>(COLLECTIONS.ORDERS, {
       _id: asOrderId(o.orderId),
       channel: "douyin_online",
       doudianShopId: "D1",
@@ -87,14 +88,14 @@ async function setupSeededPkg(opts: {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
-    orderIds: allOrders.map((o) => o.orderId),
+    orderIds: allOrders.map((o) => asOrderId(o.orderId)),
     externalOrderIds: allOrders.map((o) => o.extOrderId),
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
     itemsSnapshot,
     totalMin: style.standardMin * allOrders.length,
     status: opts.status ?? "ready_to_ship",
-    assignedWeaverId: weaverId,
+    assignedWeaverId: asUserId(weaverId),
     acceptedAt: NOW - 2 * 3600_000,
     isReadyStockReuse: false,
     attemptCount: 1,
@@ -109,15 +110,15 @@ async function setupSeededPkg(opts: {
   for (const o of allOrders) {
     await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
       _id: externalOrderIndexId("douyin_online", o.extOrderId),
-      orderId: o.orderId,
-      packageId: opts.pkgId,
+      orderId: asOrderId(o.orderId),
+      packageId: asPackageId(opts.pkgId),
       createdAt: NOW - 3600_000,
     });
   }
   if (opts.shipStatus) {
     assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(opts.pkgId),
-      packageId: opts.pkgId,
+      packageId: asPackageId(opts.pkgId),
       fulfillMode: "douyin_online",
       ...(opts.trackingNo ? { trackingNo: opts.trackingNo } : {}),
       carrierCode: "yunda",
@@ -734,11 +735,12 @@ test("W2C-10 (S1-3/S1-10): CSV hot-folder post-ingest helper alerts making refun
   });
   const idx = await db.get<{ _id: string; packageId: string }>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidMaking));
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx!.packageId);
-  const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+  const pkgUpd = await atomicTransitionStateDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
     pkg!._id,
     () => true,
-    (cur) => ({ ...cur, status: "making", assignedWeaverId: "usr_w1", acceptedAt: NOW - 3_600_000, version: cur.version + 1 }),
+    (cur) => ({ ...cur, status: "making", assignedWeaverId: asUserId("usr_w1"), acceptedAt: NOW - 3_600_000, version: cur.version + 1 }),
   );
   assert.equal(pkgUpd.updated, true);
 
@@ -839,7 +841,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
   });
   const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
-  await db.put<OrderDoc>(COLLECTIONS.ORDERS, {
+  await db.insert<OrderDoc>(COLLECTIONS.ORDERS, {
     _id: asOrderId("ord_good"),
     channel: "douyin_online",
     doudianShopId: "D1",
@@ -858,14 +860,14 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
-    orderIds: ["ord_good"],
+    orderIds: [asOrderId("ord_good")],
     externalOrderIds: ["6948000000000005002"],
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
     itemsSnapshot: [(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_poison"))!.itemsSnapshot[0]!],
     totalMin: 90,
     status: "ready_to_ship",
-    assignedWeaverId: weaverId,
+    assignedWeaverId: asUserId(weaverId),
     acceptedAt: NOW - 2 * 3600_000,
     isReadyStockReuse: false,
     attemptCount: 1,
@@ -879,13 +881,13 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
   })).inserted, true);
   await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", "6948000000000005002"),
-    orderId: "ord_good",
-    packageId: "pkg_good",
+    orderId: asOrderId("ord_good"),
+    packageId: asPackageId("pkg_good"),
     createdAt: NOW - 3600_000,
   });
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_good"),
-    packageId: "pkg_good",
+    packageId: asPackageId("pkg_good"),
     fulfillMode: "douyin_online",
     trackingNo: "YD5002",
     carrierCode: "yunda",
@@ -894,9 +896,10 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     version: 1,
     updatedAt: NOW - 1000_000,
   })).inserted, true);
-  const poisonUpd = await db.atomicUpdate<OrderPackageDoc>(
+  const poisonUpd = await atomicTransitionStateDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
-    "pkg_poison",
+    asPackageId("pkg_poison"),
     () => true,
     (cur) => ({
       ...cur,

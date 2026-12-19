@@ -17,7 +17,7 @@ import {
 import { compactWeaverQueue } from "../kit/queue.ts";
 import {
   T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPattern, mkPkg, mkProduct, mkReview,
-  mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+  mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number };
 
@@ -289,7 +289,7 @@ test("S2-6 [BLOCKS]: weaverReportTrackingNo rejects unbooked douyin_online shipm
   const afterSnap = await getDoudianCopilotStateSnapshot(db, { shopId: "D1", nowUtcMs: Date.parse("2026-12-11T10:30:00+08:00") });
   assert.equal(afterSnap.readyDispatchGroups.length, 1);
 
-  await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_s2_6"), () => true, (s) => ({
+  await patchDoc(db, COLLECTIONS.SHIPMENTS, shipmentId("pkg_s2_6"), (s) => ({
     ...s, status: "pickup_scheduled", trackingNo: "YT9998887776", version: s.version + 1,
   }));
   const okRes = await weaverReportTrackingNo(db, {

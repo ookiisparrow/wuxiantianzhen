@@ -29,7 +29,7 @@ import {
   resolvePendingRefundByAdmin,
   shipmentId,
 } from "../index.ts";
-import { T0, mkDyRow, mkOrder, mkPkg, mkRefund, mkShipment, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
+import { T0, mkDyRow, mkOrder, mkPkg, mkRefund, mkShipment, mkWeaver, putMany, seedCatalog , patchDoc } from "./_helpers.ts";
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -265,7 +265,7 @@ test("Stateful property-based fuzzing: 60 seeded multi-topology sequences x 25 i
           if (idxA && !mergedScheduled) {
             const p = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idxA.packageId);
             if (p && p.status === "confirming" && !hasActiveFreeze(p)) {
-              await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p._id, (c) => c.version === p.version, (c) => ({ ...c, status: "ready_to_ship", assignedWeaverId: `usr_w_d1_${seq}`, version: c.version + 1, updatedAt: now }));
+              await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, p._id, (c) => ({ ...c, status: "ready_to_ship", assignedWeaverId: `usr_w_d1_${seq}`, version: c.version + 1, updatedAt: now }));
               await importDouyinLogisticsCsv(db, {
                 rows: [{ externalOrderId: mergedA, trackingNo: mergedTrack, carrierCode: "yunda" }],
                 nowUtcMs: now,

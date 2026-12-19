@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
-import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
   const now = 1_760_000_000_000;
@@ -159,7 +159,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
     rawBody: okEvt.rawBody,
   }, gwCtx)).packageId as string;
   assert.ok(pkgId.startsWith("pkg_"));
-  await h.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId, () => true, (p) => ({ ...p, status: "ready_to_ship" }));
+  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, (p) => ({ ...p, status: "ready_to_ship" }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { kuaidi100TaskId: "kd_task_pr4", status: "pickup_scheduled" }));
   const kdRaw = JSON.stringify({ taskId: "kd_task_pr4", state: "picked_up", trackingNo: "ZT_PR4_888", shippingCostFen: 550 });
   assert.equal((await h.callErr("webhook.kuaidi100", { paramRaw: kdRaw, sign: "0".repeat(32) }, gwCtx)).code, ERROR_CODES.FORBIDDEN);

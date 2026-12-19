@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, asFen, type DispatchOfferDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { COLLECTIONS, asFen, asLedgerEntryId, type DispatchOfferDoc, type SystemConfigDoc } from "@wxtz/shared";
 import { computeLedgerCheckpointDigest, postLedgerPair, reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { compareDispatchRankTuples, computeDispatchCandidateRankTuple } from "../services/dispatch.ts";
 import { createHarness } from "./_helpers.ts";
@@ -75,7 +75,7 @@ test("Wave 2-B: dispatch integer rank tuple is 100% order-equivalent to legacy f
 test("Wave 2-B: ledger checkpoint stores SHA-256 snapshotDigest, dual-reads legacy checkpoints, and falls back to full_scan on tamper", async () => {
   const h = createHarness({ now: Date.UTC(2026, 11, 14, 8, 0, 0) });
   await postLedgerPair(h.db, {
-    _id: "led_w2_cp_1",
+    _id: asLedgerEntryId("led_w2_cp_1"),
     eventType: "pkg_accrue",
     bizId: "pkg_w2_1",
     payeeId: "usr_w_cp1",

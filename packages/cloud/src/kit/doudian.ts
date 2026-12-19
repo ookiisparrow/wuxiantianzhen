@@ -60,7 +60,7 @@ export async function revertPendingOffersAndAlertDirtyAddress(
         if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
         if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(weaverId, item.skuCode));
         if (stockDocIds.size > 0) {
-          const orderSet = new Set(fresh.orderIds);
+          const orderSet = new Set<string>(fresh.orderIds);
           await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, nowUtcMs);
         }
       }

@@ -10,7 +10,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN,
-  asAddressId, asFen, asPackageId, asProductId, asShipmentId, asUserId,
+  asAddressId, asFen, asLedgerAccountId, asOrderId, asPackageId, asProductId, asShipmentId, asUserId,
   computeDoudianPickupSchedule, computeTaxBrakeSafeStock,
   type AddressDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
@@ -48,7 +48,7 @@ function makeWeaverDoc(id: string, idx: number, overrides: Partial<UserDoc> = {}
 
 function makePkg(id: string, overrides: Partial<OrderPackageDoc> = {}): OrderPackageDoc {
   return {
-    _id: asPackageId(id), orderIds: [`ord_${id}`], externalOrderIds: [`DY_${id}`], channel: "douyin_online",
+    _id: asPackageId(id), orderIds: [asOrderId(`ord_${id}`)], externalOrderIds: [`DY_${id}`], channel: "douyin_online",
     poolTarget: "live", status: "waiting_dispatch", totalMin: 60, attemptCount: 1,
     buyerProvince: "浙江省", buyerCity: "杭州市", isReadyStockReuse: false, reviewMode: "required",
     itemsSnapshot: [{
@@ -108,10 +108,10 @@ async function scenarioS1() {
   for (let i = 1; i <= 10; i++) await db.insert(COLLECTIONS.USERS, makeWeaverDoc(`usr_w_${i}`, i, { pool: i <= 5 ? "mp" : "live" }));
   const stockId = weaverStockId("usr_w_1", "SKU-HOT-01");
   await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    _id: stockId, weaverId: "usr_w_1", skuCode: "SKU-HOT-01", availableQty: 5, reservedQty: 0, reservations: [],
+    _id: stockId, weaverId: asUserId("usr_w_1"), skuCode: "SKU-HOT-01", availableQty: 5, reservedQty: 0, reservations: [],
     items: Array.from({ length: 5 }, (_, idx) => ({ sourceType: "cancelled_order" as const, sourcePkgId: `pkg_seed_${idx}`, createdAt: T0 - DAY_MS })),
     oldestCreatedAt: T0 - DAY_MS, version: 1, updatedAt: T0,
-  } as WeaverStockDoc);
+  });
   await db.insert<ProductDoc>(COLLECTIONS.PRODUCTS, {
     _id: asProductId("prod_hot_ready"), skuCode: "SKU-HOT-01", saleType: "ready_stock", title: "现货爆款天真挂件",
     priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "48小时发", isOnSale: true, sortOrder: 1, coverFileIds: [], detailFileIds: [], updatedAt: T0,
@@ -139,7 +139,7 @@ async function scenarioS1() {
   const revLogin = await callMp("mp-weaver", "oid_rev_caller", "reviewer.login", { username: "rev_race", password: "RevPassword123!" });
   assert(revLogin.ok);
   const revToken = (revLogin.data as { token: string }).token;
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_race_qc", { assignedWeaverId: "usr_w_6", status: "photo_review" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_race_qc", { assignedWeaverId: asUserId("usr_w_6"), status: "photo_review" }));
   await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { _id: "rev_race_01", packageId: "pkg_race_qc", weaverId: "usr_w_6", skuCode: "SKU-HOT-01", attemptNo: 1, photoSlots: { frontOnScaleCard: "f.jpg", sidePlumpness: "s.jpg" }, imageHashes: ["h1", "h2"], status: "pending", slaDeadlineAt: T0 + 12 * HOUR_MS, version: 1, createdAt: T0, updatedAt: T0 } as unknown as PhotoReviewDoc);
   const qcWins = (await Promise.all(Array.from({ length: 20 }, () => callMp("mp-weaver", "oid_rev_caller", "reviewer.decide", { reviewId: "rev_race_01", verdict: "pass", dwellMs: 3200 }, T0 + 5000, { reviewerToken: revToken })))).filter((r) => r.ok).length;
   assert.equal(qcWins, 1);
@@ -187,8 +187,8 @@ async function scenarioS3() {
   const { db, ports, seedCatalog, callAdmin } = createHarness();
   await seedCatalog();
   await db.insert(COLLECTIONS.USERS, makeWeaverDoc("usr_w_s3", 301));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s3_oo", { assignedWeaverId: "usr_w_s3", channel: "mp_wechat", poolTarget: "mp", status: "ready_to_ship" }));
-  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_pkg_s3_oo"), packageId: "pkg_s3_oo", fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_task_s3", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s3_oo", { assignedWeaverId: asUserId("usr_w_s3"), channel: "mp_wechat", poolTarget: "mp", status: "ready_to_ship" }));
+  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: asShipmentId("ship_pkg_s3_oo"), packageId: asPackageId("pkg_s3_oo"), fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_task_s3", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 });
 
   const sendKd = (paramObj: Record<string, unknown>, signOverride?: string) => {
     const paramRaw = JSON.stringify(paramObj);
@@ -202,15 +202,15 @@ async function scenarioS3() {
     { taskId: "kd_task_s3", packageId: "pkg_s3_oo", kuaidinum: "ZT1234567890", kuaidicom: "zhongtong", status: "15", freight: "3.50" },
     { taskId: "kd_task_s3", packageId: "pkg_s3_oo", kuaidinum: "ZT1234567890", kuaidicom: "zhongtong", status: "15", freight: "3.50" },
   ]) assert.equal((await sendKd(p)).ok, true);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s3_oo"))?.status, "signed");
-  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_pkg_s3_oo"))?.shippingCostFen, 350);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s3_oo")))?.status, "signed");
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId("ship_pkg_s3_oo")))?.shippingCostFen, 350);
 
   const pre = new Date("2025-12-10T16:30:00+08:00").getTime(), post = new Date("2025-12-10T16:50:00+08:00").getTime();
   assert(computeDoudianPickupSchedule({ nowUtcMs: post, promisedShipDeadlineAt: post + 48 * HOUR_MS }).isDeferredToTomorrow);
   assert(computeDoudianPickupSchedule({ nowUtcMs: post, promisedShipDeadlineAt: post + 6 * HOUR_MS }).preferJdUrgentRelay);
   assert(!computeDoudianPickupSchedule({ nowUtcMs: pre, promisedShipDeadlineAt: pre + 48 * HOUR_MS }).isDeferredToTomorrow);
 
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s3_loss", { assignedWeaverId: "usr_w_s3", status: "shipped" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s3_loss", { assignedWeaverId: asUserId("usr_w_s3"), status: "shipped" }));
   await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s3_loss", packageId: "pkg_s3_loss", fulfillMode: "douyin_online", trackingNo: "ZT_LOST_999", status: "in_transit", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
   const loss = await callAdmin("admin.recordPackageLogisticsLoss", { packageId: "pkg_s3_loss", reason: "中转仓丢件" }, T0 + DAY_MS);
   assert(loss.ok && (await callAdmin("admin.recordCourierClaimRecovery", { refundId: (loss.data as { _id: string })._id, claimedFen: 1800, claimRefNo: "CLM-S3-01" }, T0 + 2 * DAY_MS)).ok);
@@ -237,7 +237,7 @@ async function scenarioS4() {
 
   assert.equal((await callMp("mp-weaver", "oid_w_s4", "weaver.submitFinishedWork", { packageId: "pkg_s4_active", photoSlots: { frontOnScaleCard: "f1.jpg", sidePlumpness: "s1.jpg" }, imageHashes: ["h_a", "h_b"], bagStickerCode: "BAG-S4-001" })).ok, false);
   assert.equal((await callMp("mp-weaver", "oid_w_s4", "weaver.requestExit", { reason: "家里有事" })).ok, false);
-  let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s4_active");
+  let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s4_active"));
   assert(pkg);
   for (const nextStatus of ["ready_to_ship", "shipped", "signed", "settled_ready", "settled"] as const) {
     pkg = await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, nextStatus, undefined, T0 + 1000);
@@ -278,7 +278,7 @@ async function scenarioS6() {
   for (let i = 1; i <= 10; i++) {
     const wid = `usr_w_s6_${i}`; weaverIds.push(wid);
     await db.insert(COLLECTIONS.USERS, makeWeaverDoc(wid, 600 + i, { bankCardEncrypted: encryptBankCard(`62220212020060000${String(i).padStart(2, "0")}`, BANK_KEY).encrypted }));
-    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s6_${i}`, { assignedWeaverId: wid, status: "settled_ready", updatedAt: T0 - 15 * DAY_MS }));
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s6_${i}`, { assignedWeaverId: asUserId(wid), status: "settled_ready", updatedAt: T0 - 15 * DAY_MS }));
     await accrueSettledPackage(db, { packageId: `pkg_s6_${i}`, weaverId: wid, craftFeeFen: asFen(3000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), nowUtcMs: T0 - 15 * DAY_MS });
   }
   const exp1 = await callAdmin("admin.exportBankPayoutCsv", {});
@@ -312,7 +312,7 @@ async function scenarioS7() {
   await seedCatalog();
   await db.insert(COLLECTIONS.USERS, makeWeaverDoc("usr_w_s7", 701));
   await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: "addr_s7_w", ownerUserId: "usr_w_s7", type: "weaver_send", contactName: "林织701", contactPhone: "13810000701", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路701号", isDefault: true, updatedAt: T0 } as AddressDoc);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s7_1", { assignedWeaverId: "usr_w_s7", status: "ready_to_ship", externalOrderIds: ["DY_S7_CLEAN"] }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s7_1", { assignedWeaverId: asUserId("usr_w_s7"), status: "ready_to_ship", externalOrderIds: ["DY_S7_CLEAN"] }));
   await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s7_1", packageId: "pkg_s7_1", fulfillMode: "douyin_online", doudianAddressAlias: "D1-ZJ261701-林织701", dispatchEligibleAt: T0 - 1000, status: "ready_to_ship", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
 
   let dispatchAttempts = 0;
@@ -414,11 +414,11 @@ async function scenarioS9() {
   for (let i = 1; i <= HIST_PKGS; i++) {
     const wid = `usr_10k_${((i - 1) % WEAVERS) + 1}`, ts = T0 - Math.floor(((HIST_PKGS - i) / HIST_PKGS) * 180 * DAY_MS);
     completedCount.set(wid, (completedCount.get(wid) ?? 0) + 1);
-    await inner.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_10k_${i}`, { assignedWeaverId: wid, status: "settled", updatedAt: ts }));
+    await inner.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_10k_${i}`, { assignedWeaverId: asUserId(wid), status: "settled", updatedAt: ts }));
     await accrueSettledPackage(inner, { packageId: `pkg_10k_${i}`, weaverId: wid, craftFeeFen: asFen(2200), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), nowUtcMs: ts });
   }
-  for (const [wid, cnt] of completedCount) { const u = await inner.get<UserDoc>(COLLECTIONS.USERS, wid); if (u) await inner.put(COLLECTIONS.USERS, { ...u, completedOrderCount: cnt }); }
-  for (let i = 1; i <= ACTIVE_PKGS; i++) await inner.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_10k_act_${i}`, { assignedWeaverId: `usr_10k_${i}`, status: "making" }));
+  for (const [wid, cnt] of completedCount) { const u = await inner.get<UserDoc>(COLLECTIONS.USERS, asUserId(wid)); if (u) await inner.put(COLLECTIONS.USERS, { ...u, completedOrderCount: cnt }); }
+  for (let i = 1; i <= ACTIVE_PKGS; i++) await inner.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_10k_act_${i}`, { assignedWeaverId: asUserId(`usr_10k_${i}`), status: "making" }));
 
   const tFull = performance.now(), rFull = await reconcileAllWeaverAccounts(db, undefined, { incremental: true, nowUtcMs: T0 + 1000 }), fullMs = Number((performance.now() - tFull).toFixed(2));
   assert(rFull.ok && rFull.entriesScanned === HIST_PKGS);
@@ -447,7 +447,7 @@ async function scenarioS9() {
 async function scenarioS10() {
   const { db, seedCatalog, callAdmin, callCron } = createHarness();
   await seedCatalog();
-  await db.insert(COLLECTIONS.LEDGER_ACCOUNTS, { _id: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, name: "对公银行户", category: "asset", normalSide: "debit" });
+  await db.insert(COLLECTIONS.LEDGER_ACCOUNTS, { _id: asLedgerAccountId(LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH) as never, name: "对公银行户", category: "asset", normalSide: "debit" });
   const weaverIds = Array.from({ length: 10 }, (_, i) => `usr_w_s10_${i + 1}`);
   for (let i = 0; i < weaverIds.length; i++) await db.insert(COLLECTIONS.USERS, makeWeaverDoc(weaverIds[i]!, 3001 + i, { dailyCapacityMin: 480 }));
 
@@ -466,19 +466,19 @@ async function scenarioS10() {
   assert.equal(totalUnfrozen, 10);
 
   await db.insert(COLLECTIONS.ORDERS, makeOrderDoc("ord_s10_pk", "DY_S10_PK_RACE"));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_pk_race", { orderIds: ["ord_s10_pk"], externalOrderIds: ["DY_S10_PK_RACE"], assignedWeaverId: "usr_w_s10_1", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_pk_race", { orderIds: [asOrderId("ord_s10_pk")], externalOrderIds: ["DY_S10_PK_RACE"], assignedWeaverId: asUserId("usr_w_s10_1"), status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
   await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s10_pk_race", packageId: "pkg_s10_pk_race", fulfillMode: "douyin_online", trackingNo: "ZT_S10_PK_RACE", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
   const pkWins = (await Promise.all([
     ...Array.from({ length: 10 }, () => callAdmin("admin.confirmDouyinPickupCancelled", { packageId: "pkg_s10_pk_race", outcome: "cancelled" }, T0 + 3000)),
     ...Array.from({ length: 10 }, () => callAdmin("admin.confirmDouyinPickupCancelled", { packageId: "pkg_s10_pk_race", outcome: "already_picked_up" }, T0 + 3000)),
   ])).filter((r) => r.ok).length;
   assert.equal(pkWins, 1);
-  if ((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s10_pk_race"))?.status === "cancelled_made") {
+  if ((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s10_pk_race")))?.status === "cancelled_made") {
     assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId("usr_w_s10_1", "SKU-HOT-01")))?.availableQty, 1);
   }
 
   await db.insert(COLLECTIONS.ORDERS, makeOrderDoc("ord_s10_tr", "DY_S10_TR_RACE"));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_tr_race", { orderIds: ["ord_s10_tr"], externalOrderIds: ["DY_S10_TR_RACE"], assignedWeaverId: "usr_w_s10_2", status: "shipped", aftersaleState: "in_transit_intercept" }));
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_tr_race", { orderIds: [asOrderId("ord_s10_tr")], externalOrderIds: ["DY_S10_TR_RACE"], assignedWeaverId: asUserId("usr_w_s10_2"), status: "shipped", aftersaleState: "in_transit_intercept" }));
   await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s10_tr_race", packageId: "pkg_s10_tr_race", fulfillMode: "douyin_online", trackingNo: "ZT_S10_TR_RACE", status: "in_transit", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
   const trWins = (await Promise.all([
     ...Array.from({ length: 6 }, () => callAdmin("admin.resolveInTransitReturn", { packageId: "pkg_s10_tr_race", outcome: "return_to_weaver_stock", interceptFeeFen: 800 }, T0 + 4000)),
@@ -490,7 +490,7 @@ async function scenarioS10() {
   for (let i = 1; i <= 50; i++) {
     await db.insert(COLLECTIONS.ORDERS, makeOrderDoc(`ord_s10_sg_${i}`, `DY_S10_SG_${i}`, T0 - 10 * DAY_MS));
     await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s10_sg_${i}`, {
-      orderIds: [`ord_s10_sg_${i}`], externalOrderIds: [`DY_S10_SG_${i}`], assignedWeaverId: `usr_w_s10_${((i - 1) % 10) + 1}`,
+      orderIds: [asOrderId(`ord_s10_sg_${i}`)], externalOrderIds: [`DY_S10_SG_${i}`], assignedWeaverId: asUserId(`usr_w_s10_${((i - 1) % 10) + 1}`),
       status: "signed", signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS, ...(i <= 25 ? { aftersaleState: "signed_return_pending" as const } : {}),
     }));
   }
@@ -526,7 +526,7 @@ async function scenarioS11() {
   for (let i = 1; i <= 10; i++) {
     const extId = `DY_S11_CN_${String(i).padStart(2, "0")}`;
     await db.insert(COLLECTIONS.ORDERS, makeOrderDoc(`ord_s11_${i}`, extId));
-    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s11_${i}`, { orderIds: [`ord_s11_${i}`], externalOrderIds: [extId], assignedWeaverId: "usr_w_s11", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s11_${i}`, { orderIds: [asOrderId(`ord_s11_${i}`)], externalOrderIds: [extId], assignedWeaverId: asUserId("usr_w_s11"), status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
     await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: `ship_pkg_s11_${i}`, packageId: `pkg_s11_${i}`, fulfillMode: "douyin_online", trackingNo: `ZT_S11_${i}`, status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
   }
 

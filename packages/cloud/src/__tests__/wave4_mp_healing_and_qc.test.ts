@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asPhotoReviewId, asRefundId, classifyGatewayError,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asPhotoReviewId, asRefundId, classifyGatewayError,
   type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import {
@@ -139,7 +139,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   const cst1500 = Date.parse("2026-12-15T15:00:00+08:00");
   const ordOverdue = mkOrder("ord_ov", { buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: 5800 as any });
   const pkgOverdue = mkPkg("pkg_w4_overdue_mp", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ordOverdue._id], status: "ready_to_ship" });
-  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: "addr_w_m304", receiverAddrId: addrId, kuaidi100TaskId: "kd_ov_1", trackingNo: "YD9090", pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
+  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: asAddressId("addr_w_m304"), receiverAddrId: asAddressId(addrId), kuaidi100TaskId: "kd_ov_1", trackingNo: "YD9090", pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ordOverdue], [COLLECTIONS.ORDER_PACKAGES, pkgOverdue], [COLLECTIONS.SHIPMENTS, shipOverdue]]);
   const ovRes = await sweepOverdueMpPickups(h.db, h.ports.logistics, cst1500);
   assert.equal(ovRes.reshippedCount, 1);

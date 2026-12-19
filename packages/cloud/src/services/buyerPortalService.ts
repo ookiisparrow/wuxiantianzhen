@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, classifyGatewayError } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, asSkuCode, classifyGatewayError } from "@wxtz/shared";
 import type { Fen, ProductDoc, UserDoc } from "@wxtz/shared";
 import { pickDefaultAddress } from "../kit/address.ts";
 import type { MiniProgramApp } from "../kit/auth.ts";
@@ -8,6 +8,7 @@ import { findWhereChunked, getManyByIds } from "../kit/db.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
+import { transitionOrderStatus } from "../kit/transition.ts";
 import type { PaymentPort } from "../ports/index.ts";
 
 type Db = DbAdapter;
@@ -41,7 +42,7 @@ export async function listBuyerCatalog(
   for (const s of stocks) readyStockBySku[s.skuCode] = (readyStockBySku[s.skuCode] ?? 0) + s.availableQty;
   if (!includeSellability) return { products, readyStockBySku };
   const [buyer, styleMap, rawWeavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
-    findOptionalMpBuyer(db, app, openid), getManyByIds(db, COLLECTIONS.STYLES, skuCodes),
+    findOptionalMpBuyer(db, app, openid), getManyByIds(db, COLLECTIONS.STYLES, skuCodes.map((s) => asSkuCode(s))),
     db.findWhere(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
     db.findWhere(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
     readMiniappHorizon(db),
@@ -83,7 +84,7 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
   }
   try {
     const prepay = await paymentPort.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: params.buyerOpenid, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
-    const cachedPay = await db.atomicUpdate(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
+    const cachedPay = await db.atomicUpdate(COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
     return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
   } catch (prepayErr) {
     const prepayErrClass = classifyGatewayError(prepayErr);
@@ -91,8 +92,8 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
       const orderRec = res.order as { _id: string; reservedStockDocId?: string };
       const stockDocIds = orderRec.reservedStockDocId ? [orderRec.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, res.order._id);
       const { payClosed } = await db.transaction(async (tx) => {
-        const closedOrder = await tx.atomicUpdate(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now }));
-        const payRes = await tx.atomicUpdate(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
+        const closedOrder = await transitionOrderStatus(tx, asOrderId(res.order._id), "closed", (c) => c.status === "unpaid", undefined, now);
+        const payRes = await tx.atomicUpdate(COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
         if (closedOrder.updated && stockDocIds.length > 0) {
           await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === res.order._id, now);
         }
@@ -112,7 +113,7 @@ export async function listBuyerOrdersWithAddress<TOrder>(
 export async function confirmBuyerPackageReceipt<TRes>(
   db: Db, buyerUserId: string, packageId: string, confirmSigned: () => Promise<TRes>,
 ): Promise<TRes> {
-  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, packageId);
+  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId));
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
   let owns = pkg.buyerUserId === buyerUserId;
   if (!owns && pkg.orderIds.length > 0) owns = [...(await getManyByIds(db, COLLECTIONS.ORDERS, pkg.orderIds)).values()].some((o) => o.buyerUserId === buyerUserId);

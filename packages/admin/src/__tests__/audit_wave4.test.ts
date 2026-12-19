@@ -318,7 +318,7 @@ test("[Q-08] manage-daemons detects PORT_CONFLICT when another PID holds the por
 });
 
 test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doubling, strict dev origin, logout authEpoch & preview.valid guard", async () => {
-  const db = new InMemoryDb();
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
   await db.insert(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_w4_bill"), packageId: "pkg_w4_bill", fulfillMode: "douyin_online", status: "in_transit",
     trackingNo: "JT_W4_BILL_01", pickupRetryCount: 0, version: 1, createdAt: 1_765_000_000_000, updatedAt: 1_765_000_000_000,

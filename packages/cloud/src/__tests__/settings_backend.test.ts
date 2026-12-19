@@ -234,7 +234,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] }));
   const retRes = await h.admin("admin.recordDouyinReturnAtStation", { packageId: "pkg_dy_ret_cfg" });
   assert.deepEqual([retRes.advanceFen, retRes.remainingBalanceFen], [1400, 600]);
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_tax_ltd_1", { legalEntityId: "ltd", status: "paid", totalPaidFen: asFen(210_000), paidAt: h.now, createdAt: h.now }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_tax_ltd_1", { legalEntityId: "ltd", status: "paid", totalPaidFen: asFen(210_000), paidAt: h.now, createdAt: h.now }));
   const pubRes = await h.admin("admin.publishUnifiedCatalogItem", { skuCode: "TZ-SASA-01", title: "手工钩织原创小兔挂件礼盒装", patternId: "pat_sasa_01", standardMin: 120, yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], craftFeeFen: 2000, yarnPoolAccrualFen: 300, priceFen: 5800 });
   assert.deepEqual([pubRes.taxBrake.brakeLevel, pubRes.taxBrake.craftCapQty], ["hard_stop", 0]);
   const { addrId: bAddrId } = await seedBuyerWithAddr(h, "oid_b_mch", "13900110099");

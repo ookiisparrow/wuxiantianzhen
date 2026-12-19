@@ -14,7 +14,7 @@ import {
   weaverAccountId, weaverReportCourierNoShow, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
 import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
-import { seedDoc } from "./_helpers.ts";
+import { seedDoc , patchDoc } from "./_helpers.ts";
 
 const T0 = Date.UTC(2026, 6, 1, 2, 0, 0);
 
@@ -47,6 +47,7 @@ test("Wave 10 [F06, F09, F11, F12]: kept-stock SLA escalation, ready_stock hold,
   await db.insert(COLLECTIONS.WEAVER_STOCK, {
     _id: weaverStockId("usr_w1", "SKU_CAT"), weaverId: "usr_w1", skuCode: "SKU_CAT", availableQty: 0, reservedQty: 1,
     reservations: [{ orderId: "ord_rs_f09", packageId: "pkg_rs_f09", qty: 1, paid: true, expiresAt: T0 + DAY_MS, createdAt: T0 }],
+    items: [{ sourceType: "premade_quota", createdAt: T0 }],
     oldestCreatedAt: T0, version: 1, updatedAt: T0,
   });
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, {
@@ -149,7 +150,7 @@ test("Wave 10-11 [F08, F10, F13, F14, F17, F18, F19, F21, F23]: Lock-1 evict, pa
   const ports = createMockExternalPorts();
   await dbSys.put(COLLECTIONS.CONFIG, { _id: "alertWebhook", value: { enabled: true, url: "http://127.0.0.1:1/hook" }, updatedAt: 1 });
   await ensureIdempotentAlertTicket(dbSys, { _id: "tkt_f21", userId: "admin", role: "weaver", type: "order_issue", relatedId: "pkg_1", content: "warn", nowUtcMs: T0, alertSeverity: "warn" });
-  await dbSys.atomicUpdate<TicketDoc>(COLLECTIONS.TICKETS, "tkt_f21", () => true, (t) => ({ ...t, status: "processing", updatedAt: T0 }));
+  await patchDoc(dbSys, COLLECTIONS.TICKETS, "tkt_f21", (t) => ({ ...t, status: "processing", updatedAt: T0 }));
   await ensureIdempotentAlertTicket(dbSys, { _id: "tkt_f21", userId: "admin", role: "weaver", type: "order_issue", relatedId: "pkg_1", content: "crit", nowUtcMs: T0 + HOUR_MS, alertSeverity: "critical" });
   assert.equal((await dbSys.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_f21"))?.status, "open");
 
@@ -187,7 +188,7 @@ test("Wave 10-11 [F08, F10, F13, F14, F17, F18, F19, F21, F23]: Lock-1 evict, pa
   await dbBuy.insert(COLLECTIONS.PRODUCTS, { _id: "prod_rs", skuCode: "SKU_B", title: "现货", priceFen: asFen(3900), buyerShipFeeFen: asFen(0), saleType: "ready_stock", isOnSale: true, sortOrder: 2, version: 1, updatedAt: T0 } as any);
   const wBuy = (await loginOrMergeUser(dbBuy, { app: "mp-weaver", openid: "oid_wb", phone: "13900001111", nowUtcMs: T0 })).user;
   await dbBuy.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wBuy._id, () => true, (u) => ({ ...u, funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 240, creditScore: 100 }));
-  await dbBuy.insert(COLLECTIONS.WEAVER_STOCK, { _id: weaverStockId(wBuy._id, "SKU_B"), weaverId: wBuy._id, skuCode: "SKU_B", availableQty: 1, reservedQty: 0, reservations: [], oldestCreatedAt: T0, version: 1, updatedAt: T0 });
+  await dbBuy.insert(COLLECTIONS.WEAVER_STOCK, { _id: weaverStockId(wBuy._id, "SKU_B"), weaverId: wBuy._id, skuCode: "SKU_B", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 1, updatedAt: T0 });
   const bBuy = (await loginOrMergeUser(dbBuy, { app: "mp-buyer", openid: "oid_bb", phone: "13900002222", nowUtcMs: T0 })).user;
   await dbBuy.insert(COLLECTIONS.ADDRESSES, { _id: "addr_bb", ownerUserId: bBuy._id, type: "buyer_recv", contactName: "买", contactPhone: "13900002222", province: "浙江省", city: "杭州市", district: "西湖区", detail: "1号", isDefault: true, updatedAt: T0 });
   await dispatchCloudAction({ db: dbBuy, ports: pBuy, app: "mp-buyer", openid: "oid_bb", adminJwtSecret: "s", nowUtcMs: T0 }, "buyer.createOrder", { productId: "prod_b", receiverAddrId: "addr_bb", qty: 1, idempotencyKey: "k_f19" });

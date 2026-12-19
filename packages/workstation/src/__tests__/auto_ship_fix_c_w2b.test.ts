@@ -5,6 +5,8 @@ import test from "node:test";
 import zlib from "node:zlib";
 import {
   COLLECTIONS,
+  asPackageId,
+  asUserId,
   parseDouyinSpreadsheetBuffer,
   type ExternalOrderIndexDoc,
   type OrderDoc,
@@ -12,6 +14,7 @@ import {
   type ShipmentDoc,
 } from "@wxtz/shared";
 import {
+  atomicTransitionStateDoc,
   buildDoudianDispatchQueue,
   commitDouyinImport,
   externalOrderIndexId,
@@ -182,11 +185,12 @@ test("W2B-02 (S6-2): closed parent aftersale + active child refund in same pull 
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", childId));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+  const pkgUpd = await atomicTransitionStateDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
     () => true,
-    (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: weaverId, acceptedAt: NOW - 3600_000, version: cur.version + 1 }),
+    (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: asUserId(weaverId), acceptedAt: NOW - 3600_000, version: cur.version + 1 }),
   );
   assert.equal(pkgUpd.updated, true);
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
@@ -455,7 +459,8 @@ test("W2B-08 (S1-9): order missing skuCode still fetches aftersaleList and commi
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidShip));
   assert.ok(idx);
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
-  const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+  const pkgUpd = await atomicTransitionStateDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
     () => true,
@@ -723,11 +728,12 @@ test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentE
     const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
     const [weaver] = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live", doudianAddrSyncState: "synced" });
     assert.ok(pkg && weaver);
-    const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+    const pkgUpd = await atomicTransitionStateDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       pkg._id,
       () => true,
-      (cur) => ({ ...cur, assignedWeaverId: weaver._id, status: "ready_to_ship", version: cur.version + 1, updatedAt: NOW }),
+      (cur) => ({ ...cur, assignedWeaverId: asUserId(weaver._id), status: "ready_to_ship", version: cur.version + 1, updatedAt: NOW }),
     );
     assert.equal(pkgUpd.updated, true);
 
@@ -898,9 +904,9 @@ test("W2B-15 (S7-5): fetchCurrentShelfProducts fails closed on HTTP 500, biz err
 
 test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCount/billsNotFound freeze watermark, hotFolder retries on CAS conflict", async (t) => {
   await t.test("parseDoudianShippingBillJson retains Order_Canceled refund row so net shippingCostFen = 0", async () => {
-    const { db } = await makeSeededCloud(NOW);
+    const { db } = await makeSeededCloud(NOW, { enforceWorldInvariants: false });
     const ship: ShipmentDoc = {
-      _id: shipmentId("pkg_cancel_1"), packageId: "pkg_cancel_1", fulfillMode: "douyin_online",
+      _id: shipmentId("pkg_cancel_1"), packageId: asPackageId("pkg_cancel_1"), fulfillMode: "douyin_online",
       trackingNo: "YT_CANCEL_001", carrierCode: "yuantong", pickupRetryCount: 0, status: "cancelled", version: 1, updatedAt: NOW,
     };
     assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, ship)).inserted, true);

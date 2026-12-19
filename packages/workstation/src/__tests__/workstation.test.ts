@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, asShipmentId, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, asShipmentId, asUserId, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { atomicTransitionStateDoc } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
@@ -433,11 +434,12 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
     assert.equal(stockRes.details.find((d) => d.skuCode === "SKU-LEG-01")?.action, "skipped_aligned");
 
     const targetPkg = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001")))[0]!;
-    const pkgUpd = await db.atomicUpdate<OrderPackageDoc>(
+    const pkgUpd = await atomicTransitionStateDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       targetPkg._id,
       () => true,
-      (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: "usr_w_live_01", version: cur.version + 1, updatedAt: now + 1000 }),
+      (cur) => ({ ...cur, status: "ready_to_ship", assignedWeaverId: asUserId("usr_w_live_01"), version: cur.version + 1, updatedAt: now + 1000 }),
     );
     assert.equal(pkgUpd.updated, true);
     const shipIns = await db.insert(COLLECTIONS.SHIPMENTS, { _id: asShipmentId(`ship_${targetPkg._id}`), packageId: targetPkg._id, fulfillMode: "douyin_online", doudianAddressAlias: "D1-WV-JZH-001-林织巧", dispatchEligibleAt: now - 1000, pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: now + 1000 } satisfies ShipmentDoc);

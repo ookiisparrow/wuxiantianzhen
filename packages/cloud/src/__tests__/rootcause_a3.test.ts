@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { patchDoc } from "./_helpers.ts";
 import {
   COLLECTIONS,
   DAY_MS,
   HOUR_MS,
   MINUTE_MS,
   asNonNegativeFen,
-  asPackageId,
+  asPackageId, asOrderId, asUserId,
   asTicketId,
   formatCstCompactYmd,
   type NotificationDoc,
@@ -180,10 +181,10 @@ test("L3-03: ongoing workstation outage and open critical ticket re-alert every 
       autopilotEnabled: true,
       running: true,
     });
-    await db.atomicUpdate<TicketDoc>(
+    await patchDoc(
+      db,
       COLLECTIONS.TICKETS,
       "tkt_a3_realert_1",
-      () => true,
       (cur) => ({ ...cur, status: "resolved", version: cur.version + 1, updatedAt: clearAt }),
     );
 
@@ -277,14 +278,14 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
-    orderIds: ["ord_s1"],
+    orderIds: [asOrderId("ord_s1")],
     externalOrderIds: ["ext_s1"],
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
     itemsSnapshot: [{ skuCode: "S1", skuName: "Test", qty: 1, standardMin: 60, yarnBomSnapshot: [], saleType: "made_to_order", craftFeeFen: asNonNegativeFen(1000), yarnPoolAccrualFen: asNonNegativeFen(200), materialCostFen: asNonNegativeFen(200), weaverShipShareFen: asNonNegativeFen(0) }],
     totalMin: 60,
     status: "signed",
-    assignedWeaverId: "usr_w1",
+    assignedWeaverId: asUserId("usr_w1"),
     isReadyStockReuse: false,
     attemptCount: 1,
     reviewMode: "required",

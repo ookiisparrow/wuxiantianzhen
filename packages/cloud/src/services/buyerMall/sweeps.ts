@@ -5,6 +5,7 @@ import type { DbAdapter } from "../../kit/db.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
 import { STOCK_RESERVE_TTL_MS, findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../../kit/stockLock.ts";
+import { transitionOrderStatus } from "../../kit/transition.ts";
 import type { PaymentPort } from "../../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
@@ -99,11 +100,13 @@ export async function sweepExpiredUnpaidOrdersCore(
       }
       const stockDocIds = ord.reservedStockDocId ? [ord.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, ord._id);
       const outcome = await db.transaction(async (tx) => {
-        const closed = await tx.atomicUpdate<OrderDoc>(
-          COLLECTIONS.ORDERS,
+        const closed = await transitionOrderStatus(
+          tx,
           ord._id,
+          "closed",
           (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff,
-          (cur) => ({ ...cur, status: "closed", updatedAt: nowUtcMs }),
+          undefined,
+          nowUtcMs,
         );
         if (!closed.updated) return { closed: false, releasedUnits: 0 };
         const payClosed = await tx.atomicUpdate<PaymentDoc>(

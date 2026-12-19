@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, bagStickerId,
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, atomicTransitionStateDoc, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
 import { COLLECTIONS, ZERO_FEN, asFen, type ShipmentDoc } from "@wxtz/shared";
@@ -629,7 +629,8 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   assert.ok(sub.data.douyinSealEtaText.length > 0 && sub.data.step === "seal");
   sub.setData({ bagStickerCode: "BAG-ETA-001", sealedPhotoFileId: "cloud://seal-eta-1.jpg" }); await sub.onNextToShip();
   assert.ok(sub.data.inlineError === "" && sub.data.step === "douyin_wait" && /明天上午/.test(sub.data.expectedPickupText));
-  const shipUpd = await db.atomicUpdate<ShipmentDoc>(
+  const shipUpd = await atomicTransitionStateDoc(
+    db,
     COLLECTIONS.SHIPMENTS,
     shipmentId("pkg_eta_1"),
     () => true,

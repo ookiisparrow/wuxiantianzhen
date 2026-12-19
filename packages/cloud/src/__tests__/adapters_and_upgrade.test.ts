@@ -86,7 +86,7 @@ test("Kuaidi100 bOrder (privacyNumber/needDesensitization/thirdOrderId), cOrder,
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.ADDRESSES, sender);
   await db.put(COLLECTIONS.ADDRESSES, receiver);
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_fail_01", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_fail_01", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_fail_01", { orderIds: ["ord_fail_01"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_fail_01", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
   const secretVal = "SUPER_SECRET_DO_NOT_LEAK_999";
@@ -104,7 +104,7 @@ test("Kuaidi100 E2E HTTP form-urlencoded webhook, out-of-order status=13, and st
   const receiver = mkAddr("addr_r_e2e", "usr_b_kd1", "buyer_recv");
   await db.put(COLLECTIONS.ADDRESSES, sender);
   await db.put(COLLECTIONS.ADDRESSES, receiver);
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_e2e_kd", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_e2e_kd", { buyerUserId: "usr_b_kd1", receiverAddrId: receiver._id }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_e2e_kd", { orderIds: ["ord_e2e_kd"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_e2e_kd", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
   let outbound = 0;
@@ -134,7 +134,7 @@ test("Kuaidi100 E2E HTTP form-urlencoded webhook, out-of-order status=13, and st
   const pkgSigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_e2e_kd");
   assert.deepEqual([pkgSigned?.status, pkgSigned?.settleEligibleAt, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_e2e_kd"))?.status, (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "pkg_e2e_kd" && e._id === ledgerKeyShipFee("pkg_e2e_kd"))).length], ["signed", pkgSigned!.signedAt! + 7 * DAY_MS, "fulfilled", 1]);
   for (const [ordId, pkgId, tid, oid] of [["ord_ooo_kd", "pkg_ooo_kd", "TASK_OOO_1", "ORD_OOO_1"], ["ord_s15_kd", "pkg_s15_kd", "TASK_S15_1", "ORD_S15_1"]] as const) {
-    await db.put(COLLECTIONS.ORDERS, mkOrder(ordId));
+    await db.insert(COLLECTIONS.ORDERS, mkOrder(ordId));
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [ordId], status: "ready_to_ship", reviewMode: "skip" }));
     await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { kuaidi100TaskId: tid, kuaidi100OrderId: oid }));
   }
@@ -183,7 +183,7 @@ test("WxPay v3 config, JSAPI prepay/paySign/refund signing, HTTP /webhook/wxpay 
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_b_http", { roles: ["buyer"], buyerOpenid: "oid_b_http" }));
   await db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_b_http", "usr_b_http", "buyer_recv"));
   await db.put(COLLECTIONS.STYLES, mkStyle("TZ-SASA-01"));
-  await db.put(COLLECTIONS.ORDERS, mkOrder("ord_http_wxpay_1", { buyerUserId: "usr_b_http", receiverAddrId: "addr_b_http", status: "unpaid" }));
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_http_wxpay_1", { buyerUserId: "usr_b_http", receiverAddrId: "addr_b_http", status: "unpaid" }));
   await db.put(COLLECTIONS.PAYMENTS, mkPayment("ord_http_wxpay_1", { buyerUserId: "usr_b_http", mchId: "1600000001" }));
   const env = {
     WXTZ_ADMIN_JWT_SECRET: "wxtz-test-admin-jwt-secret-min32chars", WXTZ_WX_BUYER_APP_ID: "wxbuyer0001", WXTZ_WX_BUYER_APP_SECRET: "sec_buyer",

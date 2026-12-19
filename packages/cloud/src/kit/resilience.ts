@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES,
+  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES, asNotificationId,
   checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
   type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SettlementBatchDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
@@ -95,7 +95,7 @@ export async function recordDeadLetter(db: DbReadWrite, p: {
   id?: string; service: string; operation: string; targetId?: string; errorMessage: string; payload?: Record<string, unknown>; nowUtcMs?: number;
 }): Promise<{ id: string; retryCount: number; created: boolean }> {
   const now = p.nowUtcMs ?? Date.now();
-  const id = p.id?.trim() || (p.targetId ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}` : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`);
+  const id = asNotificationId(p.id?.trim() || (p.targetId ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}` : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`));
   const writeEntry = async (store: DbReadWrite) => {
     const existing = await store.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
     const basePayload = { service: p.service, operation: p.operation, ...(p.targetId ? { targetId: p.targetId } : {}), errorMessage: p.errorMessage.slice(0, 500), ...(p.payload ? { meta: p.payload } : {}) };
@@ -125,7 +125,7 @@ export async function listOpenDeadLetters(db: DbAdapter, limit = 50): Promise<De
   return docs.map(toDeadLetterRecord);
 }
 export async function resolveDeadLetter(db: DbAdapter, p: { id: string; resolvedBy: string; note?: string; nowUtcMs?: number }): Promise<DeadLetterRecord> {
-  const now = p.nowUtcMs ?? Date.now(), doc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, p.id);
+  const now = p.nowUtcMs ?? Date.now(), doc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(p.id));
   if (!doc || doc.scene !== DLQ_SCENE) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
   const updated: NotificationDoc = { ...doc, status: "sent", payload: { ...(doc.payload ?? {}), resolvedBy: p.resolvedBy, resolvedAt: now, ...(p.note ? { resolutionNote: p.note } : {}) }, updatedAt: now };
   await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, updated);

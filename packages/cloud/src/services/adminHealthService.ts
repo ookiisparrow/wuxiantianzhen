@@ -38,7 +38,7 @@ export async function recordAdminWorkstationHeartbeat(db: Db, p: P, now: number)
     db.get(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
   ]);
   const matchedCancelIds = new Set<string>(pendingCancelPkgs.filter((pkg) => pkg.channel === "douyin_online" && normalizeDoudianShopId(pkg.doudianShopId) === normalizedShop).map((pkg) => pkg._id));
-  const extraShipPkgIds = [...new Set(scheduledShips.map((s) => s.packageId).filter((pid): pid is string => Boolean(pid) && !matchedCancelIds.has(pid)))];
+  const extraShipPkgIds = [...new Set(scheduledShips.map((s) => s.packageId).filter((pid) => Boolean(pid) && !matchedCancelIds.has(pid)))];
   if (extraShipPkgIds.length > 0) {
     for (const pkg of (await getManyByIds(db, COLLECTIONS.ORDER_PACKAGES, extraShipPkgIds)).values()) {
       if (pkg.channel === "douyin_online" && normalizeDoudianShopId(pkg.doudianShopId) === normalizedShop && (pkg.status === "cancelled_full" || pkg.status === "cancelled_made" || Boolean(pkg.earlyRefundPendingAt))) matchedCancelIds.add(pkg._id);

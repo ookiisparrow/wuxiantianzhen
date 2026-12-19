@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asPackageId, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -2211,10 +2211,10 @@ test("[D-2] scheduled_csv exports both aftersales and orders before running one 
 test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo never spans two chunks", async () => {
   await withTempDir("wxtz-d3-bills-", async (hotDir) => {
     const now = 1_764_200_000_000;
-    const { db, cloud } = await makeSeededCloud(now);
+    const { db, cloud } = await makeSeededCloud(now, { enforceWorldInvariants: false });
     await db.insert(COLLECTIONS.SHIPMENTS, {
       _id: asShipmentId("ship_d3_1"),
-      packageId: "pkg_d3_1",
+      packageId: asPackageId("pkg_d3_1"),
       fulfillMode: "douyin_online",
       trackingNo: "YT7700112233",
       pickupRetryCount: 0,

@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, formatCstYmd,
+  COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, asPackageId, asPhotoReviewId, asReviewerAccountId, asSkuCode, formatCstYmd,
   type OrderPackageDoc, type PhotoReviewDoc, type ReviewDecisionDoc, type ReviewerAccountDoc,
   type ReviewVerdict, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
@@ -39,7 +39,7 @@ const isSelfReview = (reviewer: ReviewerAccountDoc, targetWeaverId: string | und
 async function assertReviewerActiveAndNoSelfReview(
   db: DbAdapter, reviewerId: string, targetWeaverId?: string, callerWeaverUserId?: string, tokenVersion?: number,
 ): Promise<ReviewerAccountDoc> {
-  const reviewer = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewerId);
+  const reviewer = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, asReviewerAccountId(reviewerId));
   if (!reviewer || reviewer.status !== "active") throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号无效或已停用");
   if (tokenVersion !== undefined && reviewer.tokenVersion !== undefined && reviewer.tokenVersion !== tokenVersion) throw new AppError(ERROR_CODES.FORBIDDEN, "登录状态已失效，请重新登录");
   if (isSelfReview(reviewer, targetWeaverId, callerWeaverUserId)) throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
@@ -51,7 +51,7 @@ async function loadPendingReviewForReviewer(
 ) {
   const [reviewer, rev] = await Promise.all([
     assertReviewerActiveAndNoSelfReview(db, p.reviewerId, undefined, undefined, p.tokenVersion),
-    db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, p.reviewId),
+    db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(p.reviewId)),
   ]);
   if (p.distinguishNotFound) {
     if (!rev) throw new AppError(ERROR_CODES.NOT_FOUND, "Review not found");
@@ -115,7 +115,7 @@ export async function listPendingReviewsForReviewer(
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" }),
   ]);
   const eligible = allPending.filter((rev) => !isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)).sort((a, b) => a.createdAt - b.createdAt);
-  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.map((r) => r.skuCode).filter((c): c is string => Boolean(c)));
+  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.map((r) => r.skuCode).filter((c): c is string => Boolean(c)).map((s) => asSkuCode(s)));
   const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => ({
     _id: rev._id, scene: rev.scene, skuCode: rev.skuCode, skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
     customEmbroideryText: rev.customEmbroideryText, photoSlots: rev.photoSlots, photoFileIds: rev.photoFileIds, createdAt: rev.createdAt, slaDeadlineAt: rev.slaDeadlineAt,
@@ -127,7 +127,7 @@ export async function getBlindReviewCardForReviewer(
   db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number },
 ) {
   const { rev } = await loadPendingReviewForReviewer(db, { ...params, distinguishNotFound: true });
-  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : null;
+  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(rev.skuCode)) : null;
   const { weaverId: _w, finalDecisionBy: _d, exifMeta: _e, ...safeCard } = rev;
   return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? "funnel_redacted" : rev.targetId, skuName: style?.name };
 }
@@ -136,7 +136,7 @@ async function dispatchReviewOutcomeTx(
   tx: DbReadWrite, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number,
 ): Promise<string | undefined> {
   if (rev.scene === "shipment_qc") {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rev.targetId);
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(rev.targetId));
     if (pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt) {
       if (approved) await finalizeKeptStockQcApprovalTx(tx, pkg, now);
       return undefined;
@@ -234,7 +234,7 @@ export async function sweepPhotoReviewSla(
   const overdue = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending", slaDeadlineAt: { $lte: nowUtcMs } });
   if (overdue.length === 0) return { autoApproved: 0, escalatedToAdmin: 0, autoClosedCancelled: 0 };
   const shipmentPkgIds = overdue.filter((r) => r.scene === "shipment_qc").map((r) => r.targetId);
-  const pkgMap = shipmentPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, shipmentPkgIds) : new Map<string, OrderPackageDoc>();
+  const pkgMap = shipmentPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, shipmentPkgIds.map((id) => asPackageId(id))) : new Map<string, OrderPackageDoc>();
   let escalatedToAdmin = 0, autoClosedCancelled = 0;
   await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
     const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;
@@ -258,7 +258,7 @@ export async function sweepPhotoReviewSla(
 export async function adminArbitratePhotoReview(
   db: DbAdapter, params: { reviewId: string; adminUserId: string; approve: boolean; rejectPartTags?: string[]; rejectReason?: string; notifyPort?: NotificationPort; nowUtcMs?: number },
 ): Promise<{ reviewStatus: PhotoReviewDoc["status"] }> {
-  const now = params.nowUtcMs ?? Date.now(), rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId);
+  const now = params.nowUtcMs ?? Date.now(), rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(params.reviewId));
   if (!rev || (rev.status !== "needs_admin" && rev.status !== "pending")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单不在待审/待仲裁状态");
   const nextStatus: PhotoReviewDoc["status"] = params.approve ? "approved" : "rejected";
   const cleanRejectTags = !params.approve && Array.isArray(params.rejectPartTags) ? [...new Set(params.rejectPartTags.map((t) => String(t ?? "").trim()).filter(Boolean))] : undefined;

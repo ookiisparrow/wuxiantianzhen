@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asNotificationId, formatCstYmd, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asNotificationId, formatCstYmd, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminManageWeaverStatus, bagStickerId, commitDouyinImport, confirmSettlementBatchPaid, createCloudMainHandler, createMockExternalPorts, createSettlementBatchAndExportBankCsv, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, getDefaultSampleWarehouseAddress, handleWxPaySuccessWebhook, ledgerKeyPay, paymentId, postLedgerPair, reassignManualHoldPackage, reconcileAllWeaverAccounts, recordDouyinReturnAtStation, recordPackageLogisticsLoss, releaseAftersaleHold, requestContextStorage, requestMpBuyerRefund, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId, signAdminJwt, submitFinishedWork, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepRestockWatchNotifications, sweepSettleEligiblePackages, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverReportTrackingNo, weaverStockId, type CloudBaseSdkLike, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkDyRow, mkOrder, mkPayment, mkPkg, mkProduct, mkRefund, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -73,7 +73,7 @@ test("F-01, F-02 & F-03: -CUST StyleDoc sync, liveSafeStockPlan weaver filter + 
   }
   const planNormal = await h.admin("admin.liveSafeStockPlan", { horizonDays: 5, doudianShopId: "D1" });
   assert.equal(planNormal["TZ-SASA-01"].readyStock, 2); assert.ok(planNormal["TZ-SASA-01"].craftCapacity > 0); assert.equal(planNormal["TZ-SASA-01"].taxBrake.brakeLevel, "normal");
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_tax_brake_95k", { legalEntityId: "sole_prop", status: "paid", totalPaidFen: asFen(9_600_000), paidAt: h.now, createdAt: h.now }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_tax_brake_95k", { legalEntityId: "sole_prop", status: "paid", totalPaidFen: asFen(9_600_000), paidAt: h.now, createdAt: h.now }));
   const planHardStop = await h.admin("admin.liveSafeStockPlan", { horizonDays: 5, doudianShopId: "D1" });
   assert.equal(planHardStop["TZ-SASA-01"].readyStock, 2); assert.equal(planHardStop["TZ-SASA-01"].craftCapacity, 0);
   assert.equal(planHardStop["TZ-SASA-01"].totalSafeQty, 2); assert.equal(planHardStop["TZ-SASA-01"].taxBrake.brakeLevel, "hard_stop");
@@ -110,7 +110,7 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   const whAbn = await h.callOk("webhook.wxpay", abnEnv, { invocationSource: "http_gateway", webhookSecrets: whSecrets, nowUtcMs: h.now + 3000 });
   assert.equal(whAbn.refundHandled?.refundStatus, "failed"); assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_abn_1"))?.status, "failed");
   const ordLate = mkOrder("ord_late_grace", { buyerUserId: buyerId, receiverAddrId: addrId, productId: "prod_mto_01", status: "unpaid", createdAt: h.now, updatedAt: h.now });
-  await h.db.put(COLLECTIONS.ORDERS, ordLate); await h.db.put(COLLECTIONS.PAYMENTS, mkPayment(ordLate._id, { buyerUserId: buyerId, status: "init" }));
+  await h.db.insert(COLLECTIONS.ORDERS, ordLate); await h.db.put(COLLECTIONS.PAYMENTS, mkPayment(ordLate._id, { buyerUserId: buyerId, status: "init" }));
   assert.equal((await sweepExpiredUnpaidOrders(h.db, h.now + 18 * MINUTE_MS)).closedOrders, 0);
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, ordLate._id))?.status, "unpaid");
   assert.equal((await sweepExpiredUnpaidOrders(h.db, h.now + 26 * MINUTE_MS)).closedOrders, 1);
@@ -343,7 +343,7 @@ test("Wave2 P0-6 & P1-12..P1-19: freeze guards, wxpay refund verification, ledge
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w2_rts_frz", { channel: "douyin_online", assignedWeaverId: wId, status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
   await assert.rejects(() => weaverReportTrackingNo(h.db, { packageId: "pkg_w2_rts_frz", weaverId: wId, trackingNo: "YD1234567890", nowUtcMs: h.now + 100 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   const { privateKey: platformPrivPem, publicKey: platformPubPem } = createWxPayTestCrypto(), apiV3Key = "fedcba9876543210fedcba9876543210";
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
   await h.db.put(COLLECTIONS.PAYMENTS, mkPayment("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
   await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_w2_bad_amt", "ord_w2_ref", "pkg_w2_rts_frz", { status: "refunding" }));
   const badAmtEnv = makeSignedWxPayEvent({ platformPrivateKeyPem: platformPrivPem, apiV3Key, eventType: "REFUND.SUCCESS", nowUtcMs: h.now + 500, payload: { out_refund_no: "ref_w2_bad_amt", out_trade_no: "WXTZ_ord_w2_ref", refund_id: "wx_bad_1", refund_status: "SUCCESS", amount: { total: 5800, refund: 1 } } });
@@ -354,14 +354,14 @@ test("Wave2 P0-6 & P1-12..P1-19: freeze guards, wxpay refund verification, ledge
   await dbL.put(COLLECTIONS.USERS, mkWeaver(wA, { weaverNo: "ZJ26912" })); await dbL.put(COLLECTIONS.USERS, mkWeaver(wB, { weaverNo: "ZJ26913" }));
   for (let i = 0; i < 505; i++) {
     const uid = i % 2 === 0 ? wA : wB;
-    await postLedgerPair(dbL, { _id: `ld_sat_${i}`, eventType: "pkg_accrue", bizId: `biz_${i}`, payeeId: uid, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: uid, amountFen: asFen(100), memo: "batch", createdAt: tSat });
+    await postLedgerPair(dbL, { _id: asLedgerEntryId(`ld_sat_${i}`), eventType: "pkg_accrue", bizId: `biz_${i}`, payeeId: uid, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: uid, amountFen: asFen(100), memo: "batch", createdAt: tSat });
   }
   assert.equal((await reconcileAllWeaverAccounts(dbL, [wA], { incremental: true, nowUtcMs: tSat + 10 })).ok, true);
   assert.equal(await dbL.get(COLLECTIONS.CONFIG, "ledgerReconcileCheckpoint"), null);
   assert.equal((await reconcileAllWeaverAccounts(dbL, undefined, { incremental: true, nowUtcMs: tSat + 20 })).ok, true);
   const cpVal = (await dbL.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "ledgerReconcileCheckpoint"))?.value as any;
   assert.equal(cpVal.upToCreatedAt, tSat); assert.equal(cpVal.boundaryEntryIds.length, 0); assert.equal(cpVal.balancesByUser[wA], undefined);
-  await postLedgerPair(dbL, { _id: "ld_after_sat", eventType: "pkg_accrue", bizId: "biz_after", payeeId: wA, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: wA, amountFen: asFen(200), memo: "after", createdAt: tSat + 50 });
+  await postLedgerPair(dbL, { _id: asLedgerEntryId("ld_after_sat"), eventType: "pkg_accrue", bizId: "biz_after", payeeId: wA, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: wA, amountFen: asFen(200), memo: "after", createdAt: tSat + 50 });
   const incRec2 = await reconcileAllWeaverAccounts(dbL, undefined, { incremental: true, nowUtcMs: tSat + 60 });
   assert.equal(incRec2.ok, true); assert.equal(incRec2.mismatches.length, 0);
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rel_term", { status: "cancelled_made", aftersaleState: "resolved" }));
@@ -384,7 +384,7 @@ test("Wave2 P0-6 & P1-12..P1-19: freeze guards, wxpay refund verification, ledge
     dispatchableAtMs: h.now + 4 * HOUR_MS, nowUtcMs: h.now + 100,
   });
   assert.equal(impFrozen.createdPackages, 2); assert.equal(impFrozen.mergedOrders, 0);
-  await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_w2_sgn", { buyerUserId: buyerId, status: "fulfilled", paidAt: h.now - 3 * DAY_MS }));
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_w2_sgn", { buyerUserId: buyerId, status: "fulfilled", paidAt: h.now - 3 * DAY_MS }));
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w2_sgn", { buyerUserId: buyerId, assignedWeaverId: wId, orderIds: ["ord_w2_sgn"], status: "signed", signedAt: h.now - 2 * DAY_MS, settleEligibleAt: h.now + 5 * DAY_MS }));
   await requestMpBuyerRefund(h.db, { orderId: "ord_w2_sgn", buyerUserId: buyerId, trigger: "buyer_return_7d", reason: "尺码偏小退货", nowUtcMs: h.now + 50 });
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_w2_sgn"))?.aftersaleState, "signed_return_pending");

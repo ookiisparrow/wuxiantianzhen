@@ -1,13 +1,13 @@
 import {
-  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen, asPositiveFen, asRefundId,
+  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asLedgerEntryId, asNonNegativeFen, asOrderId, asPackageId, asPositiveFen, asRefundId, asSkuCode,
   buildNormalizedPackageAftersalePatch, mulFen, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition,
-  type ExternalOrderIndexDoc, type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc,
+  type ExternalOrderIndexDoc, type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderId,
   type OrderPackageDoc, type PackageItemSnapshot, type RefundDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { readConfigValue } from "../../kit/config.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
 import {
   externalOrderIndexId, ledgerKeyAccrueYarn, ledgerKeyCourierClaim, ledgerKeyLossComp,
   ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, shipmentId,
@@ -98,14 +98,14 @@ export async function completeReturnStationResale(
 ): Promise<{ refund: RefundDoc; paidBalanceFen: Fen }> {
   const now = params.nowUtcMs ?? Date.now(), resaleOrderId = params.resaleOrderId.trim();
   if (!resaleOrderId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "重售补付尾款须提供新订单号 resaleOrderId");
-  const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, params.refundId);
+  const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(params.refundId));
   if (!ref) throw new AppError(ERROR_CODES.NOT_FOUND, `退货记录不存在：${params.refundId}`);
   if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`);
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg || !pkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
   const resalePriceFen = params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined, balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
   const updatedRef = await db.transaction(async (tx) => {
-    const upd = await tx.atomicUpdate<RefundDoc>(COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station", (cur) => ({ ...cur, returnStationStatus: "resold", resaleOrderId, resalePriceFen, resoldAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
+    const upd = await atomicPatchStateDoc(tx, COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station", (cur) => ({ returnStationStatus: "resold" as const, resaleOrderId, resalePriceFen, resoldAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点状态竞争冲突，请刷新重试");
     if (balanceFen > 0) {
       await postLedgerPair(tx, { _id: ledgerKeyReturnResaleBalance(pkg._id), eventType: "return_resale_balance", bizId: pkg._id, legalEntityId: pkg.legalEntityId, payeeId: pkg.assignedWeaverId!, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: pkg.assignedWeaverId!, amountFen: balanceFen, memo: `退货站点二次售出 (${resaleOrderId}) 补付织女剩余工价尾款`, createdAt: now });
@@ -143,7 +143,7 @@ export async function releaseAftersaleHold(
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       return await db.transaction(async (tx) => {
-        const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+        const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
         if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
         if (!cancelledTaskId && pkg.version !== prePkg.version) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突，请刷新重试");
         if (TERMINAL_PACKAGE_STATUSES.has(pkg.status)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹已进入终态 (${pkg.status})，不可解除售后冻结`);
@@ -271,7 +271,7 @@ export async function confirmDouyinPickupCancelled(
   const [orderMap, extIdxMap, styleMap] = await Promise.all([
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
     pkg.externalOrderIds.length > 0 ? getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, pkg.externalOrderIds.map((id) => externalOrderIndexId("douyin_online", id))) : Promise.resolve(new Map<string, ExternalOrderIndexDoc>()),
-    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
   ]);
   const isRestockableItem = (it: PackageItemSnapshot) => isRestockablePackageItem(it, styleMap.get(it.skuCode));
   let splitManualHoldPkgId: string | undefined;
@@ -302,7 +302,7 @@ export async function confirmDouyinPickupCancelled(
     }
     const targetRefundIds = fresh.confirmedRefundOrderIds?.length ? fresh.confirmedRefundOrderIds : (fresh.aftersaleOrderIds ?? []);
     const aftersaleExtSet = new Set(targetRefundIds.map((s) => s.trim()).filter(Boolean));
-    const refundedOrderIds: string[] = [], survivingOrderIds: string[] = [];
+    const refundedOrderIds: OrderId[] = [], survivingOrderIds: OrderId[] = [];
     for (const oid of fresh.orderIds) {
       const extId = orderMap.get(oid)?.externalOrderId?.trim(), idx = extId ? extIdxMap.get(externalOrderIndexId("douyin_online", extId)) : undefined;
       (aftersaleExtSet.size === 0 || (Boolean(extId) && (aftersaleExtSet.has(extId!) || Boolean(idx?.parentExternalOrderId && aftersaleExtSet.has(idx.parentExternalOrderId)))) ? refundedOrderIds : survivingOrderIds).push(oid);
@@ -417,7 +417,7 @@ export async function resolveInTransitReturn(
   const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
   const [{ primaryOrderId, orderMap, orderPaidTotalFen, rId }, styleMap, openMpRefsPre] = await Promise.all([
     loadPkgRefundContext(db, pkg),
-    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
     pkg.channel === "mp_wechat" ? db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: pkg._id }, (r) => r.status === "pending_review" || r.status === "failed") : Promise.resolve([] as RefundDoc[]),
   ]);
   const openMpRefId = openMpRefsPre[0]?._id;
@@ -478,7 +478,7 @@ export async function resolveInTransitReturn(
         mpRefundDocForExecution = refDoc;
       }
     } else if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
-    if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: `intercept_fee:${pkg._id}`, eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
+    if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: asLedgerEntryId(`intercept_fee:${pkg._id}`), eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
   });
   let finalRefund: RefundDoc = mpRefundDocForExecution ?? refDoc;
   if (isMpChannel && mpRefundDocForExecution && params.paymentPort) {
@@ -519,13 +519,13 @@ export async function recordPackageLogisticsLoss(
   const plannedRefDocs: RefundDoc[] = [];
   if (shouldCallWxGateway) {
     let remaining = buyerRefundFen as number;
-    const targets = pkg.orderIds.length > 0 ? pkg.orderIds : [primaryOrderId];
+    const targets: readonly OrderId[] = pkg.orderIds.length > 0 ? pkg.orderIds : [asOrderId(primaryOrderId)];
     for (let idx = 0; idx < targets.length && remaining > 0; idx++) {
       const oid = targets[idx]!, ord = orderMap.get(oid), sliceFen = asPositiveFen(Math.min(remaining, ord ? (ord.totalPaidFen as number) : remaining));
       plannedRefDocs.push({ ...baseLossRef, _id: idx === 0 ? rId : asRefundId(`${rId}_${idx}`), orderId: oid, amountFen: sliceFen, status: "refunding" });
       remaining -= sliceFen as number;
     }
-  } else plannedRefDocs.push({ ...baseLossRef, _id: rId, orderId: primaryOrderId, amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, status: "succeeded", completedAt: now });
+  } else plannedRefDocs.push({ ...baseLossRef, _id: rId, orderId: asOrderId(primaryOrderId), amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, status: "succeeded", completedAt: now });
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
@@ -555,7 +555,7 @@ export async function recordPackageLogisticsLoss(
       if (!curRef) throw new AppError(ERROR_CODES.NOT_FOUND, `丢件理赔单不存在：${refDoc._id}`);
       finalizedDoc = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef, "succeeded", { ...(gwRes.wxRefundId ? { wxRefundId: gwRes.wxRefundId } : {}), completedAt: now }, now, "丢件理赔单状态竞争冲突");
       if (orderMap.has(refDoc.orderId)) await markPackageOrdersRefundedTx(tx, [refDoc.orderId], now);
-      await postLedgerPair(tx, { _id: idx === 0 ? ledgerKeyLossComp(pkg._id) : `${ledgerKeyLossComp(pkg._id)}:${refDoc._id}`, eventType: "loss_comp", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: refDoc.amountFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now });
+      await postLedgerPair(tx, { _id: idx === 0 ? ledgerKeyLossComp(pkg._id) : asLedgerEntryId(`${ledgerKeyLossComp(pkg._id)}:${refDoc._id}`), eventType: "loss_comp", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: refDoc.amountFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now });
     });
     finalizedDocs.push(finalizedDoc);
   }
@@ -565,7 +565,7 @@ export async function recordPackageLogisticsLoss(
 export async function recordCourierClaimRecovery(
   db: DbAdapter, params: { refundId: string; adminUserId: string; claimedFen?: number; claimRefNo?: string; writeOff?: boolean; nowUtcMs?: number },
 ): Promise<RefundDoc> {
-  const now = params.nowUtcMs ?? Date.now(), ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, params.refundId);
+  const now = params.nowUtcMs ?? Date.now(), ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(params.refundId));
   if (!ref) throw new AppError(ERROR_CODES.NOT_FOUND, `理赔关联退款单不存在：${params.refundId}`);
   if (ref.trigger !== "logistics_loss" || ref.status !== "succeeded") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已生效的快递丢件单支持登记快递理赔");
   if (ref.courierClaimStatus === "claimed" || ref.courierClaimStatus === "written_off") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该丢件单已完成快递理赔结案 (${ref.courierClaimStatus})`);
@@ -574,7 +574,7 @@ export async function recordCourierClaimRecovery(
   if (!isWriteOff && !claimRefNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "登记快递理赔到账须填写理赔单号 claimRefNo");
   return db.transaction(async (tx) => {
     const pkg = isWriteOff ? null : await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
-    const upd = await tx.atomicUpdate<RefundDoc>(COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.courierClaimStatus !== "claimed" && cur.courierClaimStatus !== "written_off", (cur) => ({ ...cur, courierClaimStatus: isWriteOff ? "written_off" : "claimed", courierClaimedFen: claimedFen, courierClaimRefNo: claimRefNo, courierClaimUpdatedAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
+    const upd = await atomicPatchStateDoc(tx, COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.courierClaimStatus !== "claimed" && cur.courierClaimStatus !== "written_off", (cur) => ({ courierClaimStatus: isWriteOff ? ("written_off" as const) : ("claimed" as const), courierClaimedFen: claimedFen, courierClaimRefNo: claimRefNo, courierClaimUpdatedAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递理赔状态冲突");
     if (!isWriteOff) {
       await postLedgerPair(tx, { _id: ledgerKeyCourierClaim(ref._id), eventType: "courier_claim", bizId: ref._id, legalEntityId: pkg?.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, creditAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, amountFen: claimedFen, memo: `快递公司丢件理赔到账 (${claimRefNo}) 冲减平台丢件垫付`, createdAt: now });

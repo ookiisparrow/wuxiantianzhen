@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, formatCstCompactYmd, toCstDate,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, asPaymentId, asRefundId, formatCstCompactYmd, toCstDate,
   type AlertWebhookPayloadInput, type NotificationDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../kit/alerts.ts";
@@ -10,7 +10,7 @@ import {
   DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, extractConfigPayload, getTypedConfig,
   isWithinDispatchWindowCst, mergeSystemConfig, readConfigValue, resolveDispatchWindow, type KnownSystemConfigMap,
 } from "../kit/config.ts";
-import type { DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, type DbAdapter } from "../kit/db.ts";
 import { paymentId } from "../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { readPlainRecord, requirePlainObject, requireString } from "../kit/parse.ts";
@@ -235,14 +235,14 @@ export async function handleWxPayWebhookRoute<TSuccess>(
     if (keys.length === 0) throw fErr("微信支付回调验签密钥未配置，拒绝未验签请求");
     const { eventType, decrypted: dec } = verifyAndDecryptWxPayV3EnvelopeWithKeys({ headers: readOptStrMap(payload.headers), rawBody: typeof payload.rawBody === "string" ? payload.rawBody : "", keys, nowUtcMs: now });
     if (eventType?.startsWith("REFUND.")) {
-      const outRefundNo = tStr(dec.out_refund_no), refundStatus = tStr(dec.refund_status), refDoc = outRefundNo ? await db.get<RefundDoc>(C.REFUNDS, outRefundNo) : null;
+      const outRefundNo = tStr(dec.out_refund_no), refundStatus = tStr(dec.refund_status), refDoc = outRefundNo ? await db.get<RefundDoc>(C.REFUNDS, asRefundId(outRefundNo)) : null;
       let handled: { refundId: string; refundStatus: RefundDoc["status"] } | undefined;
       if (refDoc && (refDoc.status === "refunding" || refDoc.status === "failed")) {
         if (eventType === "REFUND.SUCCESS" || refundStatus === "SUCCESS") {
           const refundFen = nonNegInt(readObj(dec.amount)?.refund);
           if (refundFen !== refDoc.amountFen) throw fErr(`微信退款回调金额不匹配 (回调 ${refundFen ?? "missing"} 分 != 退款单 ${refDoc.amountFen} 分)`);
           const decOutTradeNo = tStr(dec.out_trade_no), depId = refDoc._id.startsWith("REF_DEP_") ? refDoc._id.slice(8) : "";
-          const payDoc = (depId ? await db.get<PaymentDoc>(C.PAYMENTS, depId) : null) ?? (await db.get<PaymentDoc>(C.PAYMENTS, paymentId(refDoc.orderId)));
+          const payDoc = (depId ? await db.get<PaymentDoc>(C.PAYMENTS, asPaymentId(depId)) : null) ?? (await db.get<PaymentDoc>(C.PAYMENTS, paymentId(refDoc.orderId)));
           if (decOutTradeNo && !((payDoc?.outTradeNo && decOutTradeNo === payDoc.outTradeNo) || decOutTradeNo.replace(/^WXTZ_/, "") === refDoc.orderId)) throw fErr(`微信退款回调原商户订单号不匹配 (${decOutTradeNo} != ${refDoc.orderId})`);
           assertWxPayMchMatch("微信退款回调商户号与支付单不匹配", tStr(dec.mchid), payDoc);
           try { const upd = await opts.resolvePendingRefund({ refundId: refDoc._id, wxRefundIdHint: tStr(dec.refund_id) || undefined }); handled = { refundId: upd._id, refundStatus: upd.status }; }
@@ -431,8 +431,8 @@ async function ackOrReleaseTickets(db: DbAdapter, tickets: readonly AlertTicketD
   let pushed = 0;
   await runBounded(tickets, 6, async (tkt) => {
     if (sent) {
-      if ((await db.atomicUpdate<AlertTicketDoc>(C.TICKETS, tkt._id, (c) => c.status === "open", (c) => ({ ...c, pushedAt: c.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }))).updated) pushed++;
-    } else if (!(await db.atomicUpdate<AlertTicketDoc>(C.TICKETS, tkt._id, (c) => c.pushClaimedAt === now, (c) => ({ ...c, pushClaimedAt: undefined, updatedAt: now }))).updated) {
+      if ((await atomicPatchStateDoc(db, C.TICKETS, tkt._id, (c) => c.status === "open", (c) => ({ pushedAt: c.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now } as Record<string, unknown>))).updated) pushed++;
+    } else if (!(await atomicPatchStateDoc(db, C.TICKETS, tkt._id, (c) => c.pushClaimedAt === now, () => ({ pushClaimedAt: undefined, updatedAt: now }))).updated) {
       warnLog("criticalTicketAlerts.releaseClaimMissed", { ticketId: tkt._id });
     }
   });
@@ -445,7 +445,7 @@ async function runCriticalTicketAlertsWatchdog(db: DbAdapter, now: number, alert
   if (openCrit.length === 0) return { scanned: 0, pushed: 0, failed: 0 };
   if (!(await resolveAlertWebhookChannels(db)).hasActiveChannel) return { scanned: openCrit.length, pushed: 0, failed: 0, skippedNoWebhook: true as const };
   const claimed: AlertTicketDoc[] = [];
-  await runBounded(openCrit, 6, async (t) => { const r = await db.atomicUpdate<AlertTicketDoc>(C.TICKETS, t._id, (c) => c.status === "open" && shouldPush(c), (c) => ({ ...c, pushClaimedAt: now, updatedAt: now })); if (r.updated && r.doc) claimed.push(r.doc); });
+  await runBounded(openCrit, 6, async (t) => { const r = await atomicPatchStateDoc(db, C.TICKETS, t._id, (c) => c.status === "open" && shouldPush(c as AlertTicketDoc), () => ({ pushClaimedAt: now, updatedAt: now })); if (r.updated && r.doc) claimed.push(r.doc as AlertTicketDoc); });
   let pushed = 0, failed = 0;
   const errs: string[] = [];
   if (claimed.length > 5) {

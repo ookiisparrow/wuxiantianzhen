@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, formatCstCompactYmd, formatCstYmd,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asUserId, formatCstCompactYmd, formatCstYmd,
   type DispatchOfferDoc, type LedgerEntryDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
   type ProductDoc, type SystemConfigDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
@@ -70,8 +70,8 @@ test("Wave 9 [M2-08 & M2-09]: dispatchTickLock TTL >= 180s with lockContended fl
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", skuName: "萨萨", qty: 1, craftFeeFen: asFen(2000), saleType: "ready_stock" })],
     dispatchableAt: now - MINUTE_MS, updatedAt: now - MINUTE_MS,
   });
-  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
-  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
   await putMany(db, [
     [COLLECTIONS.USERS, wMto],
     [COLLECTIONS.USERS, wStockRest],
@@ -195,7 +195,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
   const ordLoss = mkOrder("ord_w9_loss", { channel: "mp_wechat", status: "paid", totalPaidFen: asFen(5800) });
   const pkgLoss = mkPkg("pkg_w9_loss", { assignedWeaverId: w._id, channel: "mp_wechat", status: "shipped", orderIds: [ordLoss._id] });
   const shipLoss = mkShipment(pkgLoss._id, { status: "in_transit", trackingNo: "ZT_LOSS_W9" });
-  const payLoss: PaymentDoc = { _id: paymentId(ordLoss._id), orderId: ordLoss._id, buyerUserId: ordLoss.buyerUserId ?? "usr_buyer_1", mchId: "MCH_DEFAULT", outTradeNo: `WXTZ_${ordLoss._id}`, wxTransactionId: "WX_TX_LOSS_W9", amountFen: asFen(5800), status: "paid", paidAt: T0 - DAY_MS };
+  const payLoss: PaymentDoc = { _id: paymentId(ordLoss._id), orderId: ordLoss._id, buyerUserId: ordLoss.buyerUserId ?? asUserId("usr_buyer_1"), mchId: "MCH_DEFAULT", outTradeNo: `WXTZ_${ordLoss._id}`, wxTransactionId: "WX_TX_LOSS_W9", amountFen: asFen(5800), status: "paid", paidAt: T0 - DAY_MS };
   await putMany(db, [
     [COLLECTIONS.USERS, w],
     [COLLECTIONS.ORDERS, ordLoss],

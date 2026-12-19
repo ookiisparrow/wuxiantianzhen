@@ -1,11 +1,11 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
-  type DispatchOfferDoc, type Fen, type OrderDoc, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
+  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
+  type DispatchOfferDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc
 } from "@wxtz/shared";
-import { STATE_MACHINE_COLLECTIONS, type CollectionDocMap, type DbReadWrite, type StateMachineCollectionName, type WritableCollectionName } from "./db.ts";
+import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type WritableCollectionName } from "./db.ts";
 import { bagStickerId, dispatchOfferId, newPackageId, shipmentId } from "./ids.ts";
-import { transitionDoc } from "./transition.ts";
+import { transitionDoc, transitionOrderStatus } from "./transition.ts";
 
 export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "settled", "cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated",
@@ -127,7 +127,7 @@ export async function cancelPackageShipmentAndStickerTx(tx: DbReadWrite, pkg: Pi
 export async function closeOpenQcReviewsTx(tx: DbReadWrite, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number }): Promise<number> {
   let closed = 0;
   for (const revId of reviewIds) {
-    const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, revId);
+    const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(revId));
     if (!curRev || (curRev.status !== "pending" && curRev.status !== "needs_admin")) continue;
     if ((await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, curRev, "rejected", { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs }, params.nowUtcMs)).moved) closed++;
   }
@@ -138,7 +138,7 @@ export async function markOrdersStatusTx(
 ): Promise<number> {
   let updatedCount = 0;
   for (const orderId of new Set(orderIds.filter(Boolean))) {
-    if ((await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, orderId, guard, (cur) => ({ ...cur, status: nextStatus, updatedAt: nowUtcMs }))).updated) updatedCount++;
+    if ((await transitionOrderStatus(tx, asOrderId(orderId), nextStatus, guard, undefined, nowUtcMs)).updated) updatedCount++;
   }
   return updatedCount;
 }
@@ -175,13 +175,24 @@ export async function casPatchDoc<C extends VersionedCollectionName>(
   db: DbReadWrite, col: C, cur: CollectionDocMap[C], patch: CasPatchInput<C>, now: number,
   extraGuard?: (doc: CollectionDocMap[C]) => boolean,
 ): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
-  if (STATE_MACHINE_COLLECTIONS.has(col) && ("status" in patch || "stage" in patch)) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, `禁止通过 casPatchDoc 修改状态机集合 ${col} 的 status/stage`);
+  if (STATE_MACHINE_COLLECTIONS.has(col)) {
+    if ("status" in patch || "stage" in patch) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, `禁止通过 casPatchDoc 修改状态机集合 ${col} 的 status/stage`);
+    }
+    const smCol = col as unknown as StateMachineCollectionName;
+    const res = await atomicPatchStateDoc(
+      db,
+      smCol,
+      cur._id as never,
+      (d) => (d as CollectionDocMap[C]).version === cur.version && (!extraGuard || extraGuard(d as CollectionDocMap[C])),
+      (d) => ({ ...patch, version: (d as CollectionDocMap[C]).version + 1, updatedAt: now } as never),
+    );
+    return { updated: res.updated, doc: res.doc as CollectionDocMap[C] | null };
   }
-  return db.atomicUpdate<never, C>(
-    col, cur._id, (d) => d.version === cur.version && (!extraGuard || extraGuard(d)),
-    (d) => ({ ...d, ...patch, version: d.version + 1, updatedAt: now }),
-  );
+  return db.atomicUpdate<never, PuttableCollectionName>(
+    col as PuttableCollectionName, cur._id as never, (d) => (d as CollectionDocMap[C]).version === cur.version && (!extraGuard || extraGuard(d as CollectionDocMap[C])),
+    (d) => ({ ...d, ...patch, version: (d as CollectionDocMap[C]).version + 1, updatedAt: now }) as never,
+  ) as Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }>;
 }
 export async function mustCasPatchDoc<C extends VersionedCollectionName>(
   db: DbReadWrite, col: C, cur: CollectionDocMap[C], patch: CasPatchInput<C>, now: number,
@@ -195,7 +206,7 @@ export async function insertSplitCancelledPackageTx(
   tx: DbReadWrite,
   basePkg: OrderPackageDoc,
   p: {
-    orderIds: string[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
+    orderIds: OrderId[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
     totalMin: number; status: "cancelled_full" | "cancelled_made" | "returned"; pendingStockQcAt?: number; aftersaleNote?: string; now: number;
   },
 ): Promise<OrderPackageDoc> {

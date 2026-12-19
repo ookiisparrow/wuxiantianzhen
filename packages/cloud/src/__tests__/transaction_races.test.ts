@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkWeaver, mkYarn, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -81,7 +81,7 @@ test("#9 & #10: Concurrent yarn claim debits once and transactional ledger rolls
   const results = await Promise.all(Array.from({ length: 4 }, () => debitYarnPoolAtomic(db, { claimId: "claim_r9_dup", weaverId: weaver._id, totalQty: 3, hasMaterialPack: false, materialsCostFen: asFen(1200), shippingFeeFen: asFen(250), nowUtcMs: T0 + 100 })));
   assert.deepEqual([results.filter((r) => r.posted).length, results.filter((r) => r.alreadyExists).length, (await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))?.yarnPoolBalanceFen, (await reconcileWeaverAccount(db, weaver._id)).ok], [1, 3, asFen(3550), true]);
   await assert.rejects(() => postLedgerEntry(wrapTxLedgerInsertFail(db, "Simulated CloudBase timeout on ledger insert"), {
-    _id: "yarn_out:claim_crash_rollback", eventType: "yarn_out", bizId: "claim_crash_rollback", payeeId: weaver._id, memo: "crash test", createdAt: T0 + 200,
+    _id: asLedgerEntryId("yarn_out:claim_crash_rollback"), eventType: "yarn_out", bizId: "claim_crash_rollback", payeeId: weaver._id, memo: "crash test", createdAt: T0 + 200,
     lines: [{ accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, subAccountId: weaver._id, debitFen: asFen(1000), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE, debitFen: ZERO_FEN, creditFen: asFen(1000) }],
   }), /Simulated CloudBase timeout/);
   assert.deepEqual([(await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))?.yarnPoolBalanceFen, (await reconcileWeaverAccount(db, weaver._id)).ok], [asFen(3550), true]);

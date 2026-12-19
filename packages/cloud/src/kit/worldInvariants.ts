@@ -102,6 +102,17 @@ function checkLaw1LedgerAndSettlements(
     }
   }
 
+  for (const acc of weaverAccounts) {
+    const payable = acc.payableBalanceFen as number;
+    const deposit = acc.depositFen as number;
+    if (!Number.isSafeInteger(payable) || payable < 0) {
+      violations.push(`Law1: weaver account ${acc.userId} has invalid payableBalanceFen=${String(acc.payableBalanceFen)}`);
+    }
+    if (!Number.isSafeInteger(deposit) || deposit < 0) {
+      violations.push(`Law1: weaver account ${acc.userId} has invalid depositFen=${String(acc.depositFen)}`);
+    }
+  }
+
   if (!skipLedgerReplay) {
     const accountByUser = new Map<string, WeaverAccountDoc>();
     for (const acc of weaverAccounts) {
@@ -167,8 +178,8 @@ function checkLaw2ReadyStock(
     if (stock.reservedQty !== reservedSum) {
       violations.push(`Law2: stock ${stock._id} reservedQty=${stock.reservedQty} != sum(reservations.qty)=${reservedSum}`);
     }
-    if (strictStockItems && Array.isArray(stock.items) && stock.items.length > 0) {
-      const activeItems = stock.items.filter((it) => !it.clearedAt).length;
+    if (strictStockItems) {
+      const activeItems = Array.isArray(stock.items) ? stock.items.filter((it) => !it.clearedAt).length : 0;
       if (stock.availableQty + stock.reservedQty !== activeItems) {
         violations.push(
           `Law2: stock ${stock._id} availableQty(${stock.availableQty}) + reservedQty(${stock.reservedQty}) != active items(${activeItems})`,
@@ -194,6 +205,9 @@ function checkLaw3OrderPartition(
     }
   }
   for (const pkg of packages) {
+    if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) {
+      violations.push(`Law3: orderPackage ${pkg._id} has empty orderIds`);
+    }
     for (const oid of pkg.orderIds ?? []) {
       if (!orderById.has(oid)) {
         violations.push(`Law3: orderPackage ${pkg._id} references missing order ${oid}`);
@@ -214,6 +228,7 @@ function isTrackCoveredByOpenTicket(track: string, openTickets: readonly TicketD
 
 function checkLaw4PackageShipmentAndTracks(
   packages: readonly OrderPackageDoc[],
+  pkgById: ReadonlyMap<string, OrderPackageDoc>,
   shipments: readonly ShipmentDoc[],
   openTickets: readonly TicketDoc[],
   opts: WorldInvariantOptions | undefined,
@@ -223,6 +238,9 @@ function checkLaw4PackageShipmentAndTracks(
   const shipById = new Map<string, ShipmentDoc>();
   for (const ship of shipments) {
     shipById.set(ship._id, ship);
+    if (!pkgById.has(ship.packageId)) {
+      violations.push(`Law4: shipment ${ship._id} references missing package ${ship.packageId}`);
+    }
     const prev = shipByPkgId.get(ship.packageId);
     if (prev) {
       violations.push(`Law4: package ${ship.packageId} has duplicate shipments (${prev._id}, ${ship._id})`);
@@ -303,6 +321,9 @@ function checkLaw5OffersAndBagStickers(
   const pendingByPkg = new Map<string, string[]>();
   const acceptedByPkg = new Map<string, string[]>();
   for (const offer of offers) {
+    if (!pkgById.has(offer.packageId)) {
+      violations.push(`Law5: dispatch offer ${offer._id} references missing package ${offer.packageId}`);
+    }
     if (offer.status === "pending") {
       const list = pendingByPkg.get(offer.packageId) ?? [];
       list.push(offer._id);
@@ -383,7 +404,7 @@ export function checkWorldInvariantsSync(
   checkLaw1LedgerAndSettlements(snap.ledgerEntries, snap.weaverAccounts, snap.settlementBatches, opts?.skipLedgerReplay === true, violations);
   checkLaw2ReadyStock(snap.stocks, orderById, opts?.strictStockItems !== false, violations);
   checkLaw3OrderPartition(snap.externalIndices, orderById, pkgById, snap.packages, violations);
-  checkLaw4PackageShipmentAndTracks(snap.packages, snap.shipments, snap.openTickets, opts, violations);
+  checkLaw4PackageShipmentAndTracks(snap.packages, pkgById, snap.shipments, snap.openTickets, opts, violations);
   checkLaw5OffersAndBagStickers(snap.offers, snap.stickers, snap.packages, pkgById, violations);
 
   return violations;

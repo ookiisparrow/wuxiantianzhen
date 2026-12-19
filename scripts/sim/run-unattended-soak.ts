@@ -362,7 +362,7 @@ async function runSoak(): Promise<{
       stockQuota: {},
       consecutiveTimeouts: 0,
       shippingMode: "auto_pickup",
-      defaultSendAddrId: "addr_w_soak_1",
+      defaultSendAddrId: asAddressId("addr_w_soak_1"),
       exitStatus: "active",
       createdAt: T0,
       updatedAt: T0,
@@ -399,7 +399,7 @@ async function runSoak(): Promise<{
     };
     const weaverAddr: AddressDoc = {
       _id: asAddressId("addr_w_soak_1"),
-      ownerUserId: "usr_w_soak_1",
+      ownerUserId: asUserId("usr_w_soak_1"),
       type: "weaver_send",
       contactName: "林芳",
       contactPhone: "13800001001",
@@ -413,7 +413,7 @@ async function runSoak(): Promise<{
     };
     const buyerAddr: AddressDoc = {
       _id: asAddressId("addr_b_soak_1"),
-      ownerUserId: "usr_soak_buyer",
+      ownerUserId: asUserId("usr_soak_buyer"),
       type: "buyer_recv",
       contactName: "陈买家",
       contactPhone: "13900001001",
@@ -427,7 +427,7 @@ async function runSoak(): Promise<{
     };
     const mismatchAccount: WeaverAccountDoc = {
       _id: weaverAccountId("usr_w_mismatch"),
-      userId: "usr_w_mismatch",
+      userId: asUserId("usr_w_mismatch"),
       yarnPoolBalanceFen: asFen(0),
       payableBalanceFen: asFen(500),
       depositFen: asFen(0),
@@ -439,8 +439,8 @@ async function runSoak(): Promise<{
     const kdOrder: OrderDoc = {
       _id: asOrderId("ord_soak_kd"),
       channel: "mp_wechat",
-      buyerUserId: "usr_soak_buyer",
-      receiverAddrId: "addr_b_soak_1",
+      buyerUserId: asUserId("usr_soak_buyer"),
+      receiverAddrId: asAddressId("addr_b_soak_1"),
       skuCode: "TZ-SOAK-01",
       qty: 1,
       totalPaidFen: asFen(5800),
@@ -454,15 +454,15 @@ async function runSoak(): Promise<{
       _id: asPackageId("pkg_soak_kd"),
       channel: "mp_wechat",
       poolTarget: "mp",
-      orderIds: ["ord_soak_kd"],
+      orderIds: [asOrderId("ord_soak_kd")],
       externalOrderIds: ["ord_soak_kd"],
-      buyerUserId: "usr_soak_buyer",
+      buyerUserId: asUserId("usr_soak_buyer"),
       buyerProvince: "浙江省",
       buyerCity: "杭州市",
       itemsSnapshot: [makeItemSnapshot()],
       totalMin: 90,
       status: "ready_to_ship",
-      assignedWeaverId: "usr_w_soak_1",
+      assignedWeaverId: asUserId("usr_w_soak_1"),
       isReadyStockReuse: false,
       attemptCount: 1,
       reviewMode: "required",
@@ -472,10 +472,10 @@ async function runSoak(): Promise<{
     };
     const kdShip: ShipmentDoc = {
       _id: shipmentId("pkg_soak_kd"),
-      packageId: "pkg_soak_kd",
+      packageId: asPackageId("pkg_soak_kd"),
       fulfillMode: "kuaidi100_pickup",
-      senderAddrId: "addr_w_soak_1",
-      receiverAddrId: "addr_b_soak_1",
+      senderAddrId: asAddressId("addr_w_soak_1"),
+      receiverAddrId: asAddressId("addr_b_soak_1"),
       pickupRetryCount: 0,
       status: "ready_to_ship",
       version: 1,
@@ -486,8 +486,8 @@ async function runSoak(): Promise<{
     const refOrder: OrderDoc = {
       _id: asOrderId("ord_soak_refund"),
       channel: "mp_wechat",
-      buyerUserId: "usr_soak_buyer",
-      receiverAddrId: "addr_b_soak_1",
+      buyerUserId: asUserId("usr_soak_buyer"),
+      receiverAddrId: asAddressId("addr_b_soak_1"),
       skuCode: "TZ-SOAK-01",
       qty: 1,
       totalPaidFen: asFen(5800),
@@ -499,8 +499,8 @@ async function runSoak(): Promise<{
     };
     const refPayment: PaymentDoc = {
       _id: paymentId("ord_soak_refund"),
-      orderId: "ord_soak_refund",
-      buyerUserId: "usr_soak_buyer",
+      orderId: asOrderId("ord_soak_refund"),
+      buyerUserId: asUserId("usr_soak_buyer"),
       mchId: "MCH_01",
       outTradeNo: "WXTZ_ord_soak_refund",
       wxTransactionId: "wx_tx_soak_refund_1",
@@ -512,9 +512,9 @@ async function runSoak(): Promise<{
       _id: asPackageId("pkg_soak_refund"),
       channel: "mp_wechat",
       poolTarget: "mp",
-      orderIds: ["ord_soak_refund"],
+      orderIds: [asOrderId("ord_soak_refund")],
       externalOrderIds: ["ord_soak_refund"],
-      buyerUserId: "usr_soak_buyer",
+      buyerUserId: asUserId("usr_soak_buyer"),
       buyerProvince: "浙江省",
       buyerCity: "杭州市",
       itemsSnapshot: [makeItemSnapshot()],
@@ -533,7 +533,7 @@ async function runSoak(): Promise<{
       _id: asOrderId("ord_aged_mh"),
       channel: "douyin_online",
       externalOrderId: "6948000000000001001",
-      buyerUserId: "usr_soak_buyer",
+      buyerUserId: asUserId("usr_soak_buyer"),
       skuCode: "TZ-SOAK-01",
       qty: 1,
       totalPaidFen: asFen(5800),
@@ -548,7 +548,7 @@ async function runSoak(): Promise<{
       channel: "douyin_online",
       poolTarget: "live",
       doudianShopId: "D1",
-      orderIds: ["ord_aged_mh"],
+      orderIds: [asOrderId("ord_aged_mh")],
       externalOrderIds: ["6948000000000001001"],
       buyerProvince: "浙江省",
       buyerCity: "杭州市",
@@ -566,8 +566,8 @@ async function runSoak(): Promise<{
     const agedShippedOrder: OrderDoc = {
       _id: asOrderId("ord_aged_shipped"),
       channel: "mp_wechat",
-      buyerUserId: "usr_soak_buyer",
-      receiverAddrId: "addr_b_soak_1",
+      buyerUserId: asUserId("usr_soak_buyer"),
+      receiverAddrId: asAddressId("addr_b_soak_1"),
       skuCode: "TZ-SOAK-01",
       qty: 1,
       totalPaidFen: asFen(5800),
@@ -581,15 +581,15 @@ async function runSoak(): Promise<{
       _id: asPackageId("pkg_aged_shipped"),
       channel: "mp_wechat",
       poolTarget: "mp",
-      orderIds: ["ord_aged_shipped"],
+      orderIds: [asOrderId("ord_aged_shipped")],
       externalOrderIds: ["ord_aged_shipped"],
-      buyerUserId: "usr_soak_buyer",
+      buyerUserId: asUserId("usr_soak_buyer"),
       buyerProvince: "浙江省",
       buyerCity: "杭州市",
       itemsSnapshot: [makeItemSnapshot()],
       totalMin: 90,
       status: "shipped",
-      assignedWeaverId: "usr_w_soak_1",
+      assignedWeaverId: asUserId("usr_w_soak_1"),
       isReadyStockReuse: false,
       attemptCount: 1,
       reviewMode: "required",
@@ -600,7 +600,7 @@ async function runSoak(): Promise<{
     };
     const agedShippedShip: ShipmentDoc = {
       _id: shipmentId("pkg_aged_shipped"),
-      packageId: "pkg_aged_shipped",
+      packageId: asPackageId("pkg_aged_shipped"),
       fulfillMode: "weaver_self_ship",
       carrierCode: "yunda",
       trackingNo: "YD777000111222",
@@ -614,7 +614,7 @@ async function runSoak(): Promise<{
       _id: asOrderId("ord_aged_pr"),
       channel: "douyin_online",
       externalOrderId: "6948000000000001002",
-      buyerUserId: "usr_soak_buyer",
+      buyerUserId: asUserId("usr_soak_buyer"),
       skuCode: "TZ-SOAK-01",
       qty: 1,
       totalPaidFen: asFen(5800),
@@ -629,7 +629,7 @@ async function runSoak(): Promise<{
       channel: "douyin_online",
       poolTarget: "live",
       doudianShopId: "D1",
-      orderIds: ["ord_aged_pr"],
+      orderIds: [asOrderId("ord_aged_pr")],
       externalOrderIds: ["6948000000000001002"],
       buyerProvince: "浙江省",
       buyerCity: "杭州市",
@@ -656,18 +656,18 @@ async function runSoak(): Promise<{
     await db.put(COLLECTIONS.ADDRESSES, weaverAddr);
     await db.put(COLLECTIONS.ADDRESSES, buyerAddr);
     await db.put(COLLECTIONS.WEAVER_ACCOUNTS, mismatchAccount);
-    await db.put(COLLECTIONS.ORDERS, kdOrder);
+    if (!(await db.insert(COLLECTIONS.ORDERS, kdOrder)).inserted) throw new Error(`Failed to insert ${kdOrder._id}`);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, kdPkg)).inserted) throw new Error(`Failed to insert ${kdPkg._id}`);
     if (!(await db.insert(COLLECTIONS.SHIPMENTS, kdShip)).inserted) throw new Error(`Failed to insert ${kdShip._id}`);
-    await db.put(COLLECTIONS.ORDERS, refOrder);
+    if (!(await db.insert(COLLECTIONS.ORDERS, refOrder)).inserted) throw new Error(`Failed to insert ${refOrder._id}`);
     await db.put(COLLECTIONS.PAYMENTS, refPayment);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
-    await db.put(COLLECTIONS.ORDERS, agedManualHoldOrder);
+    if (!(await db.insert(COLLECTIONS.ORDERS, agedManualHoldOrder)).inserted) throw new Error(`Failed to insert ${agedManualHoldOrder._id}`);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);
-    await db.put(COLLECTIONS.ORDERS, agedShippedOrder);
+    if (!(await db.insert(COLLECTIONS.ORDERS, agedShippedOrder)).inserted) throw new Error(`Failed to insert ${agedShippedOrder._id}`);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedShippedPkg)).inserted) throw new Error(`Failed to insert ${agedShippedPkg._id}`);
     if (!(await db.insert(COLLECTIONS.SHIPMENTS, agedShippedShip)).inserted) throw new Error(`Failed to insert ${agedShippedShip._id}`);
-    await db.put(COLLECTIONS.ORDERS, agedPendingReviewOrder);
+    if (!(await db.insert(COLLECTIONS.ORDERS, agedPendingReviewOrder)).inserted) throw new Error(`Failed to insert ${agedPendingReviewOrder._id}`);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedPendingReviewPkg)).inserted) throw new Error(`Failed to insert ${agedPendingReviewPkg._id}`);
 
     // Fault 1 setup: initial workstation device login at T0

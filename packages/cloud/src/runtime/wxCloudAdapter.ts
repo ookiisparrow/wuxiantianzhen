@@ -2,8 +2,9 @@ import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, typ
 import { shipmentId } from "../kit/ids.ts";
 import {
   APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertIndexedFindWhere,
-  compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter,
-  type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition, type TxDbAdapter
+  assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, compareByOrderField,
+  isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter, type DbFilter,
+  type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition, type TxDbAdapter
 } from "../kit/db.ts";
 
 export interface WxCloudCommandExpr { and?(other: WxCloudCommandExpr): WxCloudCommandExpr }
@@ -242,6 +243,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
     assertSafeDocId(col, doc._id);
+    assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
       try {
         await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>);
@@ -255,6 +257,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(col, doc._id);
+    assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
       await this.writeDoc(this.db, col, stripId(doc), doc._id);
       this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
@@ -270,6 +273,8 @@ export class WxCloudDbAdapter implements DbAdapter {
       if (!guard(current)) return { updated: false, doc: current };
       const next = mutate(structuredClone(current));
       if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
+      assertStateMachineAtomicUpdateAllowed(col, current, next);
+      assertUniversalSingleDocInvariant(col, next);
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {
           let ship: ShipmentDoc | null = null;

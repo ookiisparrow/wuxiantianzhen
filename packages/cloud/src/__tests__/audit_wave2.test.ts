@@ -22,7 +22,7 @@ test("S-01 & C-01: parentExternalOrderId index fallback (refund/unfreeze/logisti
   assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.aftersaleState, "pending_review");
   assert.equal((await commitDouyinImport(db, { orderRows: [], refundRows: [], closedRefundExternalIds: [parentId], dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 + 2000 })).autoUnfrozenCount, 1);
   assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.aftersaleState, undefined);
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId, () => true, (p) => ({ ...p, status: "ready_to_ship", version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, sharedPkgId, (p) => ({ ...p, status: "ready_to_ship", version: p.version + 1 }));
   const logRes = await importDouyinLogisticsCsv(db, { rows: [{ externalOrderId: parentId, trackingNo: "JT888000111222", carrierCode: "JITU", pickedUpAtMs: T0 + 5000 }], nowUtcMs: T0 + 6000 });
   assert.equal(logRes.shippedUpdated, 1); assert.equal(logRes.notFoundIds.length, 0);
   assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.status, "shipped");
@@ -100,7 +100,7 @@ test("S-06: earlyRefundPendingAt guards across fulfillment/dispatch/queue and me
   assert.deepEqual(surviving?.externalOrderIds, ["6941000000000000612"]); assert.equal(surviving?.aftersaleState, undefined); assert.equal(surviving?.aftersaleOrderIds, undefined);
   assert.equal((await commitDouyinImport(db, { orderRows: [mkDyRow("6941000000000000621", { parentExternalOrderId: "6941000000000000620", maskedName: "赵*", maskedPhone: "138****6622" }), mkDyRow("6941000000000000622", { parentExternalOrderId: "6941000000000000620", maskedName: "赵*", maskedPhone: "138****6622" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 3000 })).mergedOrders, 1);
   const mergedPkg2Id = (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6941000000000000621")))!.packageId;
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedPkg2Id, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, mergedPkg2Id, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(mergedPkg2Id, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD621000111" }));
   const cpRes = await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "6941000000000000621", refundStatus: "refunded" }], dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 4000 });
   assert.deepEqual(cpRes.cancelPickupPendingPackageIds, [mergedPkg2Id]);
@@ -115,7 +115,7 @@ test("S-11: importDouyinLogisticsCsv replacing trackingNo clears reshipRequested
   const extId = "6941000000000001101";
   await commitDouyinImport(db, { orderRows: [mkDyRow(extId, { maskedName: "孙*", maskedPhone: "138****1101" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0, nowUtcMs: T0 });
   const pkgId = (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId)))!.packageId;
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pkgId, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "OLD_TRACK_01", carrierCode: "YUNDA", reshipRequestedAt: T0 + 1000, reshipReason: "快递员未上门", autoReshipCount: 0 }));
   await importDouyinLogisticsCsv(db, { rows: [{ externalOrderId: extId, trackingNo: "OLD_TRACK_01", carrierCode: "YUNDA" }], nowUtcMs: T0 + 2000 });
   const sameShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId));
@@ -169,8 +169,12 @@ test("S-13: Kuaidi100 ambiguous timeout preserves thirdOrderId retry key and web
 
 test("F-04: 2-day Douyin bill dedup (per-line & composite) and Kuaidi100 ledger fee delta after early signoff & repricing", async () => {
   const db = new InMemoryDb();
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_b1", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_B1" }));
-  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_b2", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_B2" }));
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_b1")], [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b1", { orderIds: ["ord_b1"], status: "shipped", assignedWeaverId: "usr_w1" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_b1", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_B1" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_b2")], [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b2", { orderIds: ["ord_b2"], status: "shipped", assignedWeaverId: "usr_w1" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_b2", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_B2" })],
+  ]);
   await reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_B1", totalCostFen: 350, billKey: "TRK_B1|id:L1" }], nowUtcMs: T0 });
   await reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_B1", totalCostFen: 350, billKey: "TRK_B1|id:L1" }, { trackingNo: "TRK_B1", totalCostFen: 43, billKey: "TRK_B1|id:L2" }], nowUtcMs: T0 + DAY_MS });
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_b1")))?.shippingCostFen, 393);
@@ -202,13 +206,13 @@ test("F-07: weaverStock QC + core-style gate, unfreezing shipped/signed withdraw
   await db.insert(COLLECTIONS.USERS, w);
   const exts = ["6941000000000000701", "6941000000000000702", "6941000000000000703", "6941000000000000704", "6941000000000000705"] as const;
   await commitDouyinImport(db, { orderRows: exts.map((id, i) => mkDyRow(id, { skuCode: i === 1 ? "TZ-TRIAL-01" : "TZ-SASA-01", maskedName: `${"甲乙丙丁戊"[i]}*`, maskedPhone: `138****070${i + 1}` })), confirmZeroRefundsToday: true, dispatchableAtMs: T0, nowUtcMs: T0 });
-  const [pMaking, pTrialRts, pCoreHoldQc, pSigned, pCancelPu] = await Promise.all(exts.map(async (id) => (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", id)))!.packageId)) as [string, string, string, string, string];
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pMaking, () => true, (p) => ({ ...p, status: "making", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pTrialRts, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pCoreHoldQc, () => true, (p) => ({ ...p, status: "manual_hold", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
+  const [pMaking, pTrialRts, pCoreHoldQc, pSigned, pCancelPu] = (await Promise.all(exts.map(async (id) => (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", id)))!.packageId))) as unknown as [string, string, string, string, string];
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pMaking, (p) => ({ ...p, status: "making", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pTrialRts, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pCoreHoldQc, (p) => ({ ...p, status: "manual_hold", assignedWeaverId: w._id, acceptedAt: T0 - HOUR_MS, version: p.version + 1 }));
   await db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_f07_ok", { targetId: pCoreHoldQc, weaverId: w._id, status: "approved" }));
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pSigned, () => true, (p) => ({ ...p, status: "signed", assignedWeaverId: w._id, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS, aftersaleState: "signed_return_pending", aftersaleOrderIds: [exts[3]], version: p.version + 1 }));
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pCancelPu, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, aftersaleState: "cancel_pickup_pending", aftersaleOrderIds: [exts[4]], version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pSigned, (p) => ({ ...p, status: "signed", assignedWeaverId: w._id, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS, aftersaleState: "signed_return_pending", aftersaleOrderIds: [exts[3]], version: p.version + 1 }));
+  await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pCancelPu, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, aftersaleState: "cancel_pickup_pending", aftersaleOrderIds: [exts[4]], version: p.version + 1 }));
   await commitDouyinImport(db, {
     orderRows: [],
     refundRows: [
@@ -274,9 +278,9 @@ test("C-09: compactWeaverQueue retries up to 8x on CAS conflict; getHeadPatternF
   assert.equal((await baseDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a"))?.queueSeq, 1);
   assert.equal((await baseDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_b"))?.queueSeq, 2);
   await assert.rejects(() => getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 3000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
-  await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", () => true, (p) => ({ ...p, status: "photo_review", queueSeq: undefined, version: p.version + 1 }));
+  await patchDoc(baseDb, COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", (p) => ({ ...p, status: "photo_review", queueSeq: undefined, version: p.version + 1 }));
   await assert.rejects(() => getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 3500 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
-  await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", () => true, (p) => ({ ...p, status: "ready_to_ship", queueSeq: undefined, version: p.version + 1 }));
+  await patchDoc(baseDb, COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", (p) => ({ ...p, status: "ready_to_ship", queueSeq: undefined, version: p.version + 1 }));
   assert.equal((await getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 4000 })).pattern.skuCode, "TZ-SASA-01");
   assert.equal((await baseDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_b"))?.queueSeq, 1);
   const w2 = mkWeaver("usr_w_c09b");

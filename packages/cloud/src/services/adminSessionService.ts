@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asYarnCode } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asYarnCode } from "@wxtz/shared";
 import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, PatternDoc, RegionCode, StyleEnrollmentDoc, SystemConfigDoc, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
 import type { WarehouseAddressValue } from "../kit/config.ts";
@@ -294,7 +294,7 @@ export function prepareSetConfigInput(p: Obj) {
   return compact({ key, value, syncedRecruitRegions });
 }
 export async function toggleStyleEnrollmentRecord(db: DbAdapter, opts: { weaverId: string; skuCode: string; certified: boolean; adminSub: string; now: number }): Promise<StyleEnrollmentDoc> {
-  const docId = styleEnrollmentId(opts.skuCode, opts.weaverId), legacyId = `enr_${opts.weaverId}_${opts.skuCode}`;
+  const docId = styleEnrollmentId(opts.skuCode, opts.weaverId), legacyId = asStyleEnrollmentId(`enr_${opts.weaverId}_${opts.skuCode}`);
   return db.transaction(async (tx) => {
     const [existing, legacy] = await Promise.all([tx.get<StyleEnrollmentDoc>(C.STYLE_ENROLLMENTS, docId), tx.get<StyleEnrollmentDoc>(C.STYLE_ENROLLMENTS, legacyId)]);
     const doc: StyleEnrollmentDoc = { _id: docId, skuCode: opts.skuCode, weaverId: opts.weaverId, creatorUserId: existing?.creatorUserId ?? legacy?.creatorUserId ?? opts.adminSub, status: opts.certified ? "certified" : "revoked", certifiedBy: opts.adminSub, certifiedAt: opts.now, createdAt: existing?.createdAt ?? legacy?.createdAt ?? opts.now };

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asFen, asLedgerEntryId, asNonNegativeFen, asPositiveFen, subFen, LEDGER_ACCOUNT_CODES,
+  COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asFen, asLedgerEntryId, asNonNegativeFen, asPositiveFen, asUserId, subFen, LEDGER_ACCOUNT_CODES,
   type AcceptEntityId, type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
 } from "@wxtz/shared";
 import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbDocInput, type DbReadWrite } from "./db.ts";
@@ -58,7 +58,7 @@ export function assertBalancedLines(lines: readonly LedgerLine[]): Fen {
 export async function ensureWeaverAccount(db: DbReadWrite, userId: string, nowUtcMs: number = Date.now()): Promise<WeaverAccountDoc> {
   const id = weaverAccountId(userId), existing = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
   if (existing) return existing;
-  const fresh: WeaverAccountDoc = { _id: id, userId, yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
+  const fresh: WeaverAccountDoc = { _id: id, userId: asUserId(userId), yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
   if ((await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh)).inserted) return fresh;
   const after = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
   if (!after) throw new AppError(ERROR_CODES.CAS_CONFLICT, `Concurrent creation conflict on weaver account ${userId}`);
@@ -346,7 +346,7 @@ export async function refundWeaverDeposit(db: DbReadWrite, userId: string, cashA
     entryId = ledgerKeyDepositOut(userId, await nextDepositCycle(db as DbAdapter, userId));
   }
   return postLedgerPair(db, {
-    _id: entryId, eventType: "deposit_out", bizId: userId, legalEntityId, payeeId: userId,
+    _id: asLedgerEntryId(entryId), eventType: "deposit_out", bizId: userId, legalEntityId, payeeId: userId,
     debitAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT, debitSubAccountId: userId, creditAccount: cashAccount,
     amountFen: WEAVER_DEPOSIT_FEN, memo: `织女 ${userId} 无违约退出原路全额退还 200 元合作履约保证金`, createdAt: nowUtcMs,
   });
@@ -396,7 +396,7 @@ export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: read
     newEntriesApplied++;
     if (e.createdAt > maxCreatedAt) maxCreatedAt = e.createdAt;
   }
-  const accountMap = new Map(allAccounts.map((a) => [a.userId, a]));
+  const accountMap = new Map<string, WeaverAccountDoc>(allAccounts.map((a) => [a.userId, a]));
   const targetSet = new Set(weaverIds ?? [...allAccounts.map((a) => a.userId), ...computedMap.keys()]);
   const initialMismatches: string[] = [], details: Record<string, WeaverReconciliationResult> = {};
   for (const uid of targetSet) {

@@ -4,6 +4,7 @@ import {
   DAY_MS,
   HOUR_MS,
   MINUTE_MS,
+  asNotificationId,
   formatAlertWebhookRequest,
   isAllowedExternalEndpointUrl,
   isLocalhostEndpointUrl,
@@ -12,6 +13,7 @@ import {
   toCstDate,
   type AlertWebhookPayloadInput,
   type NotificationDoc,
+  type NotificationId,
   type SystemConfigDoc,
 } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
@@ -42,12 +44,12 @@ function sanitizeKey(raw: string): string {
   return clean.length <= 48 ? clean : `${clean.slice(0, 39)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
 }
 
-export function alertClaimDocId(dedupKey: string): string {
-  return `alert_claim_${sanitizeKey(dedupKey)}`;
+export function alertClaimDocId(dedupKey: string): NotificationId {
+  return asNotificationId(`alert_claim_${sanitizeKey(dedupKey)}`);
 }
 
-export function alertOutboxDocId(dedupKey: string): string {
-  return `alert_outbox_${sanitizeKey(dedupKey)}`;
+export function alertOutboxDocId(dedupKey: string): NotificationId {
+  return asNotificationId(`alert_outbox_${sanitizeKey(dedupKey)}`);
 }
 
 export function isAlertWebhookActive(rawUrl: string): boolean {
@@ -203,7 +205,7 @@ async function dispatchToChannels(
 }
 
 async function resolveDlqIfOpen(db: DbAdapter, dlqId: string, nowUtcMs: number, note: string): Promise<void> {
-  const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlqId);
+  const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(dlqId));
   if (!existing || existing.status !== "queued") return;
   await resolveDeadLetter(db, { id: dlqId, resolvedBy: "system_cron", note, nowUtcMs });
 }
