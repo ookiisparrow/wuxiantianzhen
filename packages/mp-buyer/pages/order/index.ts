@@ -1,4 +1,4 @@
-import type { BuyerCloudAction, CloudActionInput, CloudActionOutput } from "../../../shared/src/contracts/cloudContracts.ts";
+import type { BuyerCloudAction, CloudActionInput, CloudActionOutput, CloudCallPayload } from "../../../shared/src/contracts/cloudContracts.ts";
 import {
   callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev,
   isWeChatCancelError, normalizePhoneDigits, readErrorCode, readErrorMessage, requestBuyerPayment,
@@ -247,7 +247,7 @@ Page({
     await this._runBusy(() => this._invokePay(entry));
   },
   async _callOrderAction<A extends BuyerCloudAction>(opts: {
-    action: A; payload: CloudActionInput<A>; orderId: string; fallbackErr: string; awaitReload?: boolean;
+    action: A; payload: CloudCallPayload<A>; orderId: string; fallbackErr: string; awaitReload?: boolean;
     onSuccess: (res: CloudActionOutput<A>) => { patch: Partial<OrderView> & { orderStatus: string }; toast: string; icon: "success" | "none" };
   }) {
     await this._runBusy(async () => {

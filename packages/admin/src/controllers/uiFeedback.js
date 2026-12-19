@@ -221,7 +221,7 @@ export async function runAction(fn, label = "") {
 /** @template R @param {string | ((res: R) => string) | false | undefined} m @param {R} res */
 const evalMsg = (m, res) => (typeof m === "function" ? m(res) : m);
 
-/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
 export async function runAdminAction(label, action, payload, msg, opts = {}) {
   await runAction(async () => {
     const res = await callAdmin(action, payload);
@@ -328,7 +328,7 @@ export async function downloadWorkstationXlsx(route, body, filename, errLabel, t
   if (toastMsg) showToast(toastMsg);
 }
 
-/** @template {CsvAdminAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {(res: import("@wxtz/shared").CloudActionOutput<A>) => string} fileFn @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
+/** @template {CsvAdminAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {(res: import("@wxtz/shared").CloudActionOutput<A>) => string} fileFn @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
 export const downloadCsvAdmin = (label, action, payload, fileFn, msg, opts = {}) =>
   runAdminAction(label, action, payload, msg, {
     ...opts,

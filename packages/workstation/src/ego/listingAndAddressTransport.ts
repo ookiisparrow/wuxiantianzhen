@@ -232,7 +232,8 @@ await page.goto(LOC.goodsListUrl, { timeout: 35000 }); await sleep(2200);
 const riskAfterGoto = await checkDrawerRisk("打开商品列表页");
 if (riskAfterGoto) return riskAfterGoto;
 if ((PROD_ID || SKU) && LOC.searchInput) {
-  await ${evalSearchGoodsList(DOM_HELPERS_JS, "{ sel: LOC.searchInput, q: PROD_ID || SKU }")};
+  const searchArg = { sel: LOC.searchInput, q: PROD_ID || SKU };
+  await ${evalSearchGoodsList(DOM_HELPERS_JS, "searchArg")};
   await sleep(1400);
 }
 const opened = await ${evalOpenStockDrawer(DOM_HELPERS_JS, "{ sku: SKU, prodId: PROD_ID, triggers: LOC.openTriggerTexts }")};

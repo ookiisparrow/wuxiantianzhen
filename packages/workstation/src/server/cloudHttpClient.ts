@@ -1,9 +1,9 @@
 import {
   isCloudAuthRejection,
   isTrustedWorkstationOrigin,
-  type CloudActionInput,
   type CloudActionOutput,
   type CloudCallArgs,
+  type CloudCallPayload,
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import type { WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
@@ -121,9 +121,9 @@ export function createSharedRefreshRunner(): RunSharedRefreshSessionFn {
 function invokeWithPayload<A extends SharedCloudActionName>(
   client: WorkstationCloudClient,
   action: A,
-  payload: CloudActionInput<A>,
+  payload: CloudCallPayload<A>,
 ): Promise<CloudActionOutput<A>> {
-  const fn: (a: A, p: CloudActionInput<A>) => Promise<CloudActionOutput<A>> = client.invoke;
+  const fn: (a: A, p: CloudCallPayload<A>) => Promise<CloudActionOutput<A>> = client.invoke;
   return fn.call(client, action, payload);
 }
 
@@ -131,7 +131,7 @@ export async function probeSwitchCloud<A extends SharedCloudActionName>(params: 
   endpoint: string;
   token: string;
   action: A;
-  payload: CloudActionInput<A>;
+  payload: CloudCallPayload<A>;
   cloudClientOverride?: WorkstationCloudClient;
 }): Promise<{ ok: true; data: CloudActionOutput<A> } | { ok: false; isAuthRejection: boolean; message: string }> {
   if (params.cloudClientOverride) {

@@ -1,4 +1,4 @@
-import type { CloudActionInput, CloudActionOutput, ReviewerCloudAction } from "../../../shared/src/contracts/cloudContracts.ts";
+import type { CloudActionOutput, CloudCallPayload, ReviewerCloudAction } from "../../../shared/src/contracts/cloudContracts.ts";
 import { callReviewerCloud, clearReviewerSession, getReviewerSession, readErrorCode, readErrorMessage } from "../../utils/cloud";
 import { clearTimer, createWeaverPage, runBusy, startTimer, type TimerHandle } from "../../utils/pageKit";
 
@@ -143,7 +143,7 @@ createWeaverPage({
 
   async _fetchList<A extends ReviewerCloudAction>(
     action: A,
-    payload: CloudActionInput<A>,
+    payload: CloudCallPayload<A>,
     errMsg: string,
     onData: (res: CloudActionOutput<A>) => Promise<void> | void,
     silentLoading = false,

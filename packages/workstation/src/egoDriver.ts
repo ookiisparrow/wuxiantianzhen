@@ -5,7 +5,12 @@ import {
   assertOutboundDoudianOrderId,
   assertOutboundDoudianOrderIds,
 } from "@wxtz/shared";
-import { assertBrowserLockToken, createBrowserLockOwnerGuard } from "./browserSession.ts";
+import {
+  BIND_BROWSER_SESSION_SYM,
+  assertBrowserLockToken,
+  attachBrowserSessionBinder,
+  createBrowserLockOwnerGuard,
+} from "./browserSession.ts";
 import {
   evaluateCancelPickupAfterState,
   evaluatePackageCombineConfig,
@@ -131,7 +136,7 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
     fetchProductSkuPreview: passive.fetchProductSkuPreview,
   });
 
-  return {
+  const transport: EgoBrowserTransport = {
     supportsPipelinedSubmitHook: true,
     recoverBrowserNetwork,
 
@@ -222,7 +227,7 @@ steps.push(...(prepRows.steps || []));
 const prepDrawer = await ${evalPrepOnlinePostDrawer(DOM_HELPERS_JS, "{ inp: INPUT, loc: LOC, canFillDrawer: prepRows.drawerOpened }")};
 steps.push(...(prepDrawer.steps || []));
 
-const readSnapshot = () => ${evalReadOnlinePostSnapshot(DOM_HELPERS_JS, "{ loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [], parentOrderIdByTarget: INPUT.parentOrderIdByTarget || {}, knownRefundIds: INPUT.knownRefundedOrderIds || [] }")};
+const readSnapshot = () => { const snapArg = { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [], parentOrderIdByTarget: INPUT.parentOrderIdByTarget || {}, knownRefundIds: INPUT.knownRefundedOrderIds || [] }; return ${evalReadOnlinePostSnapshot(DOM_HELPERS_JS, "snapArg")}; };
 
 ${buildNodePacedFetchSnippet()}
 ${ONLINE_POST_ORDER_PARSER_JS}
@@ -478,4 +483,8 @@ return { ...res, ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}) };`,
       return { ...out, writeOutcome: toCancelPickupOutcome(out) };
     },
   };
+  attachBrowserSessionBinder(transport, (session) => {
+    assertTransportLock[BIND_BROWSER_SESSION_SYM]?.(session);
+  });
+  return transport;
 }

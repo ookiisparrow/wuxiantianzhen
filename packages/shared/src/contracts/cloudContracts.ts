@@ -23,11 +23,15 @@ export type HasRequiredKeys<T> =
   true extends (T extends unknown ? (Record<never, never> extends T ? false : true) : never)
     ? true
     : false;
+type UnionToIntersection<U> =
+  (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;
+export type CloudCallPayload<A extends SharedCloudActionName> =
+  UnionToIntersection<CloudActionInput<A>>;
 export type CloudCallArgs<A extends SharedCloudActionName> =
   HasRequiredKeys<CloudActionInput<A>> extends true
-    ? [payload: CloudActionInput<A>]
-    : [payload?: CloudActionInput<A>];
+    ? [payload: CloudCallPayload<A>]
+    : [payload?: CloudCallPayload<A>];
 export type CloudCallWithOptsArgs<A extends SharedCloudActionName, Opts> =
   HasRequiredKeys<CloudActionInput<A>> extends true
-    ? [payload: CloudActionInput<A>, opts?: Opts]
-    : [payload?: CloudActionInput<A>, opts?: Opts];
+    ? [payload: CloudCallPayload<A>, opts?: Opts]
+    : [payload?: CloudCallPayload<A>, opts?: Opts];

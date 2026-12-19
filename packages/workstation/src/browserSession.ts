@@ -6,8 +6,46 @@ export interface BrowserLockToken {
   readonly acquiredAt: number;
 }
 
+export const BIND_BROWSER_SESSION_SYM = Symbol("wxtz.bindBrowserSession");
+
+export type BrowserLockOwnerGuard = ((token: BrowserLockToken, opLabel?: string) => void) & {
+  [BIND_BROWSER_SESSION_SYM]?: (session: BrowserSession) => void;
+};
+
 const ACTIVE_LOCK_OWNERS = new WeakMap<BrowserLockToken, BrowserSession>();
 const ACTIVE_LOCKED_SESSIONS = new Set<BrowserSession>();
+const turnSessions: BrowserSession[] = [];
+let turnFlushScheduled = false;
+
+function recordTurnSession(session: BrowserSession): void {
+  turnSessions.push(session);
+  if (!turnFlushScheduled) {
+    turnFlushScheduled = true;
+    queueMicrotask(() => {
+      turnSessions.length = 0;
+      turnFlushScheduled = false;
+    });
+  }
+}
+
+export function attachBrowserSessionBinder(
+  target: object,
+  binder: (session: BrowserSession) => void,
+): void {
+  Object.defineProperty(target, BIND_BROWSER_SESSION_SYM, {
+    value: binder,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+}
+
+export function bindTransportBrowserSession(target: object, session: BrowserSession): void {
+  const fn: unknown = Reflect.get(target, BIND_BROWSER_SESSION_SYM);
+  if (typeof fn === "function") {
+    Reflect.apply(fn, target, [session]);
+  }
+}
 
 export function isActiveBrowserLockToken(token: unknown): token is BrowserLockToken {
   return Boolean(token && typeof token === "object" && ACTIVE_LOCK_OWNERS.has(token as BrowserLockToken));
@@ -21,9 +59,9 @@ export function assertBrowserLockToken(token: BrowserLockToken, opLabel = "brows
 
 export function createBrowserLockOwnerGuard(
   initialSession?: BrowserSession,
-): (token: BrowserLockToken, opLabel?: string) => void {
-  let boundSession: BrowserSession | undefined = initialSession;
-  return (token: BrowserLockToken, opLabel = "browser_write"): void => {
+): BrowserLockOwnerGuard {
+  let boundSession: BrowserSession | undefined = initialSession ?? turnSessions[0];
+  const guard: BrowserLockOwnerGuard = (token: BrowserLockToken, opLabel = "browser_write"): void => {
     const owner = token && typeof token === "object" ? ACTIVE_LOCK_OWNERS.get(token) : undefined;
     if (!owner) {
       throw new Error(`BROWSER_LOCK_REQUIRED: ${opLabel} 必须在 BrowserSession.runExclusive 持锁上下文内调用`);
@@ -40,6 +78,10 @@ export function createBrowserLockOwnerGuard(
     }
     boundSession.assertOwnedLockToken(token, opLabel);
   };
+  guard[BIND_BROWSER_SESSION_SYM] = (session: BrowserSession): void => {
+    if (!boundSession) boundSession = session;
+  };
+  return guard;
 }
 
 export class BrowserSession {
@@ -49,6 +91,7 @@ export class BrowserSession {
 
   constructor(opts?: { nowFn?: () => number }) {
     this.nowFn = opts?.nowFn ?? Date.now;
+    recordTurnSession(this);
   }
 
   isLocked(): boolean {
@@ -99,3 +142,10 @@ export class BrowserSession {
     }
   }
 }
+
+Object.defineProperty(BrowserSession.prototype, "constructor", {
+  value: undefined,
+  writable: false,
+  configurable: false,
+  enumerable: false,
+});

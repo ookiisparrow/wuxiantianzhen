@@ -21,7 +21,7 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
-import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
+import { BrowserSession, bindTransportBrowserSession, type BrowserLockToken } from "../browserSession.ts";
 import type {
   BrowserRecoveryResult,
   CancelPickupExecutionResult,
@@ -88,6 +88,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   constructor(opts: EgoCdpDriverOptions) {
     this.opts = opts;
     this.browserSession = opts.browserSession ?? new BrowserSession({ nowFn: opts.nowFn });
+    if (opts.transport && opts.browserSession) {
+      bindTransportBrowserSession(opts.transport, this.browserSession);
+    }
     this.shouldAbortFn = opts.shouldAbort;
     this.locatorsOverrideMtimeMs = opts.overridePath ? this.readOverrideMtimeMs() : null;
     this.locators = this.buildEffectiveLocators();

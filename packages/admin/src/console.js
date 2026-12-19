@@ -137,12 +137,12 @@ const CLICK_BY_ID = /** @type {Record<string, (btn?: HTMLElement) => unknown>} *
   btnViewUnusedBagStickers: handleViewUnusedBagStickers, btnGenBagStickers: handleGenBagStickers, btnSaveLegalCfg: handleSaveLegalCfg,
 });
 
-/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} attr @param {string} label @param {A} action @param {(packageId: string) => import("@wxtz/shared").CloudActionInput<A>} makePayload @param {string} toastPre @param {string} logPre @returns {[string, (id: string) => Promise<void>]} */
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} attr @param {string} label @param {A} action @param {(packageId: string) => import("@wxtz/shared").CloudCallPayload<A>} makePayload @param {string} toastPre @param {string} logPre @returns {[string, (id: string) => Promise<void>]} */
 const pkgDirect = (attr, label, action, makePayload, toastPre, logPre) => [
   attr, (id) => runAdminAction(label, action, makePayload(id), `${attr === "data-confirm-signed" ? `包裹 ${id} ` : ""}${toastPre}${attr === "data-confirm-signed" ? "" : ` ${id}`}`, { log: `${logPre}：${id}` }),
 ];
 const PKG_DIRECT_ATTRS = Object.fromEntries([
-  pkgDirect("data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", (packageId) => ({ packageId, outcome: "return_to_station" }), "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"),
+  pkgDirect("data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", (packageId) => ({ packageId, outcome: /** @type {"return_to_station"} */ ("return_to_station") }), "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"),
   pkgDirect("data-as-release", "解除售后冻结", "admin.releaseAftersaleHold", (packageId) => ({ packageId }), "已解除售后冻结", "解除售后冻结"),
   pkgDirect("data-as-confirm-refund", "确认待审退单", "admin.confirmPendingAftersaleRefund", (packageId) => ({ packageId }), "已确认退单并止损", "确认待审退单"),
   pkgDirect("data-as-return-station", "登记退货到站", "admin.recordDouyinReturnAtStation", (packageId) => ({ packageId }), "已登记到站并预付 50% 工价", "登记退货到站"),

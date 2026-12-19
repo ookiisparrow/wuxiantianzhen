@@ -563,7 +563,8 @@ const _runSinglePageFetch = async (url, init, timeoutMs = 10000, allowLoginPage 
   if (slot?.abortedByCaptcha) {
     return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", preflightAborted: true, captchaDetected: true, authRedirected: false, body: null };
   }
-  return await ${evalSafeFetchJson(inPageRisk, "{ u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) }")};
+  const safeFetchArg = { u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) };
+  return await ${evalSafeFetchJson(inPageRisk, "safeFetchArg")};
 };
 const safeFetchJson = (url, init, timeoutMs = 10000, allowLoginPage = false) => {
   const next = _pacedFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs, allowLoginPage));

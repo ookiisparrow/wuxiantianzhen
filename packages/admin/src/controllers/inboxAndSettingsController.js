@@ -40,13 +40,13 @@ async function finishInboxTask(task, doneText, logMsg, toastMsg, syncSel = true)
   renderAll();
 }
 
-/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] */
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] */
 const runInbox = async (task, action, payload, done, log, toast, syncSel = true) => {
   await callAdmin(action, payload);
   return finishInboxTask(task, done, log, toast, syncSel);
 };
 
-/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] @returns {() => Promise<void>} */
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] @returns {() => Promise<void>} */
 const inboxStep = (task, action, payload, done, log, toast, syncSel = true) => () => runInbox(task, action, payload, done, log, toast, syncSel);
 
 /** @param {AdminInboxTask} task */
@@ -275,7 +275,7 @@ export const confirmVoidBatch = (batchId) => openConfirmDialog({
   onConfirm: () => runAdminAction("作废批次", "admin.voidSettlementBatch", { batchId, reason: "运营后台作废未汇出批次" }, `批次 ${batchId} 已作废`, { close: "settlementModal", log: `已作废工资批次：${batchId}` }),
 });
 
-/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} log @param {string} toast @param {boolean} [alsoOv] @param {(() => unknown) | undefined} [extraAfter] */
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {string} log @param {string} toast @param {boolean} [alsoOv] @param {(() => unknown) | undefined} [extraAfter] */
 const runWeaverAct = (label, action, payload, log, toast, alsoOv = false, extraAfter = undefined) => runAdminAction(label, action, payload, toast, {
   log,
   reload: alsoOv ? () => Promise.all([loadWeaversAndReviewers(), refreshOverview()]) : loadWeaversAndReviewers,

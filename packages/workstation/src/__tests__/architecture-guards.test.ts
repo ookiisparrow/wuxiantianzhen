@@ -195,6 +195,11 @@ const ALLOWED_SESSION_CTORS = new Set([
   "server.ts",
 ]);
 
+const ALLOWED_SESSION_PROTO_ACCESS = new Set([
+  "browserSession.ts",
+  "server.ts",
+]);
+
 function skipAngleBalanced(src: string, openIdx: number): number | null {
   if (src[openIdx] !== "<") return null;
   let angleDepth = 1;
@@ -909,6 +914,29 @@ function isReflectConstructExpr(
   return Boolean(member?.[1] && reflectAliases.has(member[1]));
 }
 
+function isGetPrototypeOfExpr(
+  rawExpr: string,
+  objectAliases: Set<string>,
+  reflectAliases: Set<string>,
+): boolean {
+  const cleaned = unwrapExprIdentifierOrMember(rawExpr);
+  const member = cleaned.match(/^([A-Za-z_$][\w$]*)\s*(?:\.\s*getPrototypeOf|\[\s*["']getPrototypeOf["']\s*\])$/);
+  return Boolean(member?.[1] && (objectAliases.has(member[1]) || reflectAliases.has(member[1])));
+}
+
+function isBrowserSessionInstanceExpr(
+  rawExpr: string,
+  sessionInstanceIds: Set<string>,
+  sessionAliases: Set<string>,
+  namespaceAliases: Set<string>,
+  containerKeys: Map<string, Set<string>>,
+): boolean {
+  const cleaned = unwrapExprIdentifierOrMember(rawExpr);
+  if (sessionInstanceIds.has(cleaned)) return true;
+  if (/\.getBrowserSession\s*\(\s*\)$/.test(cleaned)) return true;
+  return isBrowserSessionExpr(cleaned, sessionAliases, namespaceAliases, containerKeys);
+}
+
 function scanFileBrowserSessionCtors(
   rel: string,
   codeOnly: string,
@@ -917,10 +945,28 @@ function scanFileBrowserSessionCtors(
   splitTopLevelCommasAligned: LexerModule["splitTopLevelCommasAligned"],
 ): string[] {
   const sessionAliases = new Set<string>(["BrowserSession"]);
+  const sessionTypeAliases = new Set<string>(["BrowserSession"]);
+  const sessionInstanceIds = new Set<string>();
   const namespaceAliases = new Set<string>();
   const containerKeys = new Map<string, Set<string>>();
+  const objectAliases = new Set<string>(["Object"]);
   const reflectAliases = new Set<string>(["Reflect"]);
   const reflectConstructAliases = new Set<string>();
+  const getProtoAliases = new Set<string>();
+
+  const importTypeNamedRe = /\bimport\s+(?:type\s+)?\{([^}]+)\}\s*from\s*["']([^"']+)["']/g;
+  for (const m of codeOnly.matchAll(importTypeNamedRe)) {
+    const rawMatch = codeNoComments.slice(m.index, m.index + m[0].length);
+    const rawHit = rawMatch.match(/\bimport\s+(?:type\s+)?\{([^}]+)\}\s*from\s*["']([^"']+)["']/);
+    const specList = rawHit?.[1] ?? "";
+    const modPath = (rawHit?.[2] ?? "").replace(/\\/g, "/");
+    if (!isBrowserSessionModulePath(modPath)) continue;
+    for (const part of specList.split(",")) {
+      const clean = part.trim().replace(/^type\s+/, "");
+      const hit = clean.match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+      if (hit?.[1] === "BrowserSession") sessionTypeAliases.add(hit[2] ?? hit[1]);
+    }
+  }
 
   const importNamedRe = /\bimport\s*(?!type\b)\{([^}]+)\}\s*from\s*["']([^"']+)["']/g;
   for (const m of codeOnly.matchAll(importNamedRe)) {
@@ -943,6 +989,21 @@ function scanFileBrowserSessionCtors(
     const ns = rawHit?.[1];
     const modPath = (rawHit?.[2] ?? "").replace(/\\/g, "/");
     if (ns && isBrowserSessionModulePath(modPath)) namespaceAliases.add(ns);
+  }
+
+  const typedIdRe = /\b([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?:readonly\s+)?([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)?)\b/g;
+  for (const m of codeOnly.matchAll(typedIdRe)) {
+    const idName = m[1];
+    const typeExpr = (m[2] ?? "").replace(/\s+/g, "");
+    if (!idName || !typeExpr) continue;
+    if (sessionTypeAliases.has(typeExpr)) {
+      sessionInstanceIds.add(idName);
+      continue;
+    }
+    const dotParts = typeExpr.split(".");
+    if (dotParts.length === 2 && dotParts[0] && dotParts[1] === "BrowserSession" && namespaceAliases.has(dotParts[0])) {
+      sessionInstanceIds.add(idName);
+    }
   }
 
   const varAssigns: Array<{ name: string; rhs: string }> = [];
@@ -995,12 +1056,27 @@ function scanFileBrowserSessionCtors(
           }
         }
       }
+      if (objectAliases.has(rhs) && !objectAliases.has(a.name)) {
+        objectAliases.add(a.name);
+        changed = true;
+      }
       if (reflectAliases.has(rhs) && !reflectAliases.has(a.name)) {
         reflectAliases.add(a.name);
         changed = true;
       }
       if (isReflectConstructExpr(rhs, reflectAliases) && !reflectConstructAliases.has(a.name)) {
         reflectConstructAliases.add(a.name);
+        changed = true;
+      }
+      if (isGetPrototypeOfExpr(rhs, objectAliases, reflectAliases) && !getProtoAliases.has(a.name)) {
+        getProtoAliases.add(a.name);
+        changed = true;
+      }
+      if (
+        (sessionInstanceIds.has(rhs) || /\.getBrowserSession\s*\(\s*\)$/.test(rhs))
+        && !sessionInstanceIds.has(a.name)
+      ) {
+        sessionInstanceIds.add(a.name);
         changed = true;
       }
     }
@@ -1017,6 +1093,10 @@ function scanFileBrowserSessionCtors(
         }
         if (reflectAliases.has(rhs) && hit[1] === "construct" && !reflectConstructAliases.has(local)) {
           reflectConstructAliases.add(local);
+          changed = true;
+        }
+        if ((objectAliases.has(rhs) || reflectAliases.has(rhs)) && hit[1] === "getPrototypeOf" && !getProtoAliases.has(local)) {
+          getProtoAliases.add(local);
           changed = true;
         }
       }
@@ -1066,14 +1146,38 @@ function scanFileBrowserSessionCtors(
   }
 
   let reflectCount = 0;
+  let protoAccessCount = 0;
   const identRe = /\b([A-Za-z_$][\w$]*)\b/g;
   let im: RegExpExecArray | null;
   while ((im = identRe.exec(codeOnly)) !== null) {
     const token = im[1];
     if (!token) continue;
+    const tailRaw = codeNoComments.slice(im.index + token.length);
+    if (sessionInstanceIds.has(token) || sessionAliases.has(token)) {
+      if (/^\s*(?:\?\.)?\s*(?:\.\s*constructor\b|\[\s*["']constructor["']\s*\])/.test(tailRaw)) {
+        protoAccessCount++;
+      }
+    }
+    let protoOpenIdx = -1;
+    if (objectAliases.has(token) || reflectAliases.has(token)) {
+      const protoAccess = tailRaw.match(/^\s*(?:\.\s*getPrototypeOf|\[\s*["']getPrototypeOf["']\s*\])\s*\(/);
+      if (protoAccess) protoOpenIdx = im.index + token.length + protoAccess[0].length - 1;
+    } else if (getProtoAliases.has(token)) {
+      const protoCall = codeOnly.slice(im.index + token.length).match(/^\s*\(/);
+      if (protoCall) protoOpenIdx = im.index + token.length + protoCall[0].length - 1;
+    }
+    if (protoOpenIdx >= 0) {
+      const bal = extractBalancedAligned(codeOnly, codeNoComments, protoOpenIdx, "(", ")");
+      if (bal) {
+        const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+        const firstArg = args[0]?.raw ?? "";
+        if (isBrowserSessionInstanceExpr(firstArg, sessionInstanceIds, sessionAliases, namespaceAliases, containerKeys)) {
+          protoAccessCount++;
+        }
+      }
+    }
     let openParenIdx = -1;
     if (reflectAliases.has(token)) {
-      const tailRaw = codeNoComments.slice(im.index + token.length);
       const access = tailRaw.match(/^\s*(?:\.\s*construct|\[\s*["']construct["']\s*\])\s*\(/);
       if (access) openParenIdx = im.index + token.length + access[0].length - 1;
     } else if (reflectConstructAliases.has(token)) {
@@ -1088,10 +1192,17 @@ function scanFileBrowserSessionCtors(
     const firstArg = args[0]?.raw ?? "";
     if (isBrowserSessionExpr(firstArg, sessionAliases, namespaceAliases, containerKeys)) reflectCount++;
   }
+  const getterCtorMatches = codeNoComments.match(
+    /\.getBrowserSession\s*\(\s*\)\s*(?:\?\.)?\s*(?:\.\s*constructor\b|\[\s*["']constructor["']\s*\])/g,
+  );
+  if (getterCtorMatches) protoAccessCount += getterCtorMatches.length;
 
   const out: string[] = [];
   if (reflectCount > 0) {
     out.push(`${rel}: forbidden Reflect.construct(BrowserSession, ...) (${reflectCount})`);
+  }
+  if (protoAccessCount > 0 && !ALLOWED_SESSION_PROTO_ACCESS.has(rel)) {
+    out.push(`${rel}: forbidden BrowserSession .constructor/getPrototypeOf access (${protoAccessCount})`);
   }
   if (newCount > 0 && !ALLOWED_SESSION_CTORS.has(rel)) {
     out.push(`${rel}: forbidden BrowserSession construction outside composition root (${newCount})`);
