@@ -14,7 +14,42 @@ import path from "node:path";
 import { isMainModule, resolveGitToplevel } from "../verify-receipt.mjs";
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_WRAPPERS = new Set(["env", "command", "builtin", "nohup", "time", "sudo"]);
+const SHELL_WRAPPERS = new Set(["env", "command", "builtin", "nohup", "time", "sudo", "exec"]);
+const CONFIG_READ_FLAGS = new Set([
+  "--get",
+  "--get-all",
+  "--get-regexp",
+  "--list",
+  "-l",
+  "--show-origin",
+  "--show-scope",
+]);
+const CONFIG_WRITE_FLAGS = new Set([
+  "--unset",
+  "--unset-all",
+  "--replace-all",
+  "--add",
+  "--edit",
+  "-e",
+  "--rename-section",
+  "--remove-section",
+]);
+const CONFIG_VALUE_FLAGS = new Set(["-f", "--file", "--blob", "--type", "--default"]);
+const PUSH_VALUE_FLAGS = new Set(["--repo", "--receive-pack", "--exec", "--upload-pack", "-o", "--push-option"]);
+const TCB_VALUE_FLAGS = new Set([
+  "-e",
+  "--envId",
+  "--env-id",
+  "--config-file",
+  "--mode",
+  "--region",
+  "--proxy",
+  "--secretId",
+  "--secretKey",
+  "--token",
+]);
+const TCB_DEPLOY_GROUPS = new Set(["fn", "hosting", "framework"]);
+const NPX_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call"]);
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C",
   "-c",
@@ -203,14 +238,50 @@ function isRedirectionToken(tok) {
   return /^(?:\d*>>?|\d*<&|\d*>&|\d*<)/.test(tok);
 }
 
-function parseGitSegment(tokens) {
+function isProtectedBranchRef(rawRef) {
+  const ref = rawRef.replace(/^\+/, "").replace(/^refs\/heads\//, "");
+  return ref === "main" || ref === "master";
+}
+
+function isDangerousGitConfigCount(rawValue) {
+  const trimmed = String(rawValue ?? "").trim();
+  if (trimmed === "" || trimmed === "0") return false;
+  if (!/^\d+$/.test(trimmed)) return true;
+  return Number(trimmed) > 0;
+}
+
+function inspectEnvOverrides(envMap) {
+  let overridesHooksPath = false;
+  let hasDangerousConfigCount = false;
+  let hasGlobalOrSystemConfigRedirect = false;
+
+  for (const [key, value] of envMap.entries()) {
+    const upper = key.toUpperCase();
+    if (upper === "GIT_CONFIG_PARAMETERS") {
+      if (/core\.hookspath/i.test(value)) overridesHooksPath = true;
+    } else if (/^GIT_CONFIG_KEY_/i.test(key)) {
+      if (/^core\.hookspath$/i.test(value.trim())) overridesHooksPath = true;
+    } else if (upper === "GIT_CONFIG_COUNT") {
+      if (isDangerousGitConfigCount(value)) hasDangerousConfigCount = true;
+    } else if (upper === "GIT_CONFIG_GLOBAL" || upper === "GIT_CONFIG_SYSTEM") {
+      hasGlobalOrSystemConfigRedirect = true;
+    }
+  }
+
+  return { overridesHooksPath, hasDangerousConfigCount, hasGlobalOrSystemConfigRedirect };
+}
+
+function consumeWrapperPrefix(tokens) {
   const envMap = new Map();
+  const unsetKeys = new Set();
   let idx = 0;
   while (idx < tokens.length) {
     const tok = tokens[idx];
     if (ENV_ASSIGN_RE.test(tok)) {
       const eq = tok.indexOf("=");
-      envMap.set(tok.slice(0, eq), tok.slice(eq + 1));
+      const key = tok.slice(0, eq);
+      envMap.set(key, tok.slice(eq + 1));
+      unsetKeys.delete(key);
       idx += 1;
       continue;
     }
@@ -221,12 +292,49 @@ function parseGitSegment(tokens) {
     const base = path.basename(tok).toLowerCase();
     if (SHELL_WRAPPERS.has(base)) {
       idx += 1;
-      while (idx < tokens.length && tokens[idx].startsWith("-")) idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const flag = tokens[idx];
+        if (base === "exec" && flag === "-a" && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (base === "env" && (flag === "-u" || flag === "--unset") && idx + 1 < tokens.length) {
+          unsetKeys.add(tokens[idx + 1]);
+          envMap.delete(tokens[idx + 1]);
+          idx += 2;
+          continue;
+        }
+        if (base === "env" && flag.startsWith("--unset=")) {
+          const unsetKey = flag.slice("--unset=".length);
+          unsetKeys.add(unsetKey);
+          envMap.delete(unsetKey);
+          idx += 1;
+          continue;
+        }
+        if (base === "env" && flag === "-C" && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (flag === "--") {
+          idx += 1;
+          break;
+        }
+        idx += 1;
+      }
       continue;
     }
     break;
   }
+  return { envMap, unsetKeys, idx };
+}
 
+function parseGitSegment(tokens, inheritedEnv = new Map()) {
+  const { envMap: localEnv, unsetKeys, idx: startIdx } = consumeWrapperPrefix(tokens);
+  const envMap = new Map(inheritedEnv);
+  for (const key of unsetKeys) envMap.delete(key);
+  for (const [key, value] of localEnv.entries()) envMap.set(key, value);
+
+  let idx = startIdx;
   if (idx >= tokens.length) return null;
   if (path.basename(tokens[idx]).toLowerCase() !== "git") {
     return null;
@@ -236,7 +344,8 @@ function parseGitSegment(tokens) {
   const gitCArgs = [];
   let gitDirArg = envMap.get("GIT_DIR") ?? null;
   let workTreeArg = envMap.get("GIT_WORK_TREE") ?? null;
-  let overridesHooksPath = false;
+  const envFlags = inspectEnvOverrides(envMap);
+  let overridesHooksPath = envFlags.overridesHooksPath;
   const aliases = new Map();
 
   while (idx < tokens.length) {
@@ -265,6 +374,16 @@ function parseGitSegment(tokens) {
       if (/^core\.hookspath=/i.test(kv)) overridesHooksPath = true;
       const aliasMatch = kv.match(/^alias\.([^=]+)=(.+)$/i);
       if (aliasMatch) aliases.set(aliasMatch[1].toLowerCase(), aliasMatch[2].trim().split(/\s+/)[0].toLowerCase());
+      idx += 1;
+      continue;
+    }
+    if (tok === "--config-env" && idx + 1 < tokens.length) {
+      if (/^core\.hookspath=/i.test(tokens[idx + 1])) overridesHooksPath = true;
+      idx += 2;
+      continue;
+    }
+    if (tok.startsWith("--config-env=")) {
+      if (/^core\.hookspath=/i.test(tok.slice("--config-env=".length))) overridesHooksPath = true;
       idx += 1;
       continue;
     }
@@ -301,6 +420,13 @@ function parseGitSegment(tokens) {
 
   let hasNoVerify = false;
   let isReadOnlyCommit = false;
+  let isHardReset = false;
+  let hasForcePush = false;
+  let hasForceWithLease = false;
+  let forceWithLeaseTarget = null;
+  let hasPlusRefspec = false;
+  let hasAllOrMirrorPush = false;
+  let pushRefspecs = [];
   if (subcommand === "commit") {
     for (let i = 0; i < subArgs.length; i += 1) {
       const arg = subArgs[i];
@@ -331,13 +457,134 @@ function parseGitSegment(tokens) {
       }
     }
   } else if (subcommand === "push") {
+    const positionals = [];
+    let afterDoubleDash = false;
+    for (let i = 0; i < subArgs.length; i += 1) {
+      const arg = subArgs[i];
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (afterDoubleDash) {
+        positionals.push(arg);
+        continue;
+      }
+      if (arg === "--no-verify") {
+        hasNoVerify = true;
+        continue;
+      }
+      if (arg === "--force") {
+        hasForcePush = true;
+        continue;
+      }
+      if (arg === "--force-with-lease") {
+        hasForceWithLease = true;
+        continue;
+      }
+      if (arg.startsWith("--force-with-lease=")) {
+        hasForceWithLease = true;
+        const spec = arg.slice("--force-with-lease=".length);
+        const colonIdx = spec.indexOf(":");
+        forceWithLeaseTarget = colonIdx >= 0 ? spec.slice(0, colonIdx) : spec;
+        continue;
+      }
+      if (arg === "--all" || arg === "--mirror") {
+        hasAllOrMirrorPush = true;
+        continue;
+      }
+      if (PUSH_VALUE_FLAGS.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (
+        arg.startsWith("--repo=") ||
+        arg.startsWith("--receive-pack=") ||
+        arg.startsWith("--exec=") ||
+        arg.startsWith("--upload-pack=") ||
+        arg.startsWith("--push-option=")
+      ) {
+        continue;
+      }
+      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+        const flags = arg.slice(1);
+        for (let j = 0; j < flags.length; j += 1) {
+          const ch = flags[j];
+          if (ch === "f") hasForcePush = true;
+          if (ch === "o") {
+            if (j === flags.length - 1) i += 1;
+            break;
+          }
+        }
+        continue;
+      }
+      if (!arg.startsWith("-")) {
+        positionals.push(arg);
+      }
+    }
+    pushRefspecs = positionals.slice(1);
+    hasPlusRefspec = pushRefspecs.some((spec) => spec.startsWith("+"));
+  } else if (subcommand === "reset") {
     for (const arg of subArgs) {
       if (arg === "--") break;
-      if (arg === "--no-verify") hasNoVerify = true;
+      if (arg === "--hard") {
+        isHardReset = true;
+        break;
+      }
     }
   } else if (subcommand === "config") {
-    for (const arg of subArgs) {
-      if (/^core\.hookspath$/i.test(arg)) overridesHooksPath = true;
+    let hasReadFlag = false;
+    let hasWriteFlag = false;
+    let afterDoubleDash = false;
+    const positionals = [];
+    for (let i = 0; i < subArgs.length; i += 1) {
+      const arg = subArgs[i];
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash) {
+        if (CONFIG_WRITE_FLAGS.has(arg)) {
+          hasWriteFlag = true;
+          continue;
+        }
+        if (CONFIG_READ_FLAGS.has(arg)) {
+          hasReadFlag = true;
+          continue;
+        }
+        if (CONFIG_VALUE_FLAGS.has(arg)) {
+          i += 1;
+          continue;
+        }
+        if (
+          arg.startsWith("--file=") ||
+          arg.startsWith("--blob=") ||
+          arg.startsWith("--type=") ||
+          arg.startsWith("--default=")
+        ) {
+          continue;
+        }
+        if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+          const flags = arg.slice(1);
+          for (let j = 0; j < flags.length; j += 1) {
+            const ch = flags[j];
+            if (ch === "e") hasWriteFlag = true;
+            if (ch === "l") hasReadFlag = true;
+            if (ch === "f") {
+              if (j === flags.length - 1) i += 1;
+              break;
+            }
+          }
+          continue;
+        }
+      }
+      positionals.push(arg);
+    }
+    const hooksIdx = positionals.findIndex((p) => /^core\.hookspath$/i.test(p));
+    if (hooksIdx >= 0) {
+      const hasValueAfterHooksPath = hooksIdx < positionals.length - 1;
+      if (hasWriteFlag || !hasReadFlag || hasValueAfterHooksPath) {
+        overridesHooksPath = true;
+      }
     }
   }
 
@@ -347,9 +594,106 @@ function parseGitSegment(tokens) {
     gitDirArg,
     workTreeArg,
     overridesHooksPath,
+    hasDangerousConfigCount: envFlags.hasDangerousConfigCount,
+    hasGlobalOrSystemConfigRedirect: envFlags.hasGlobalOrSystemConfigRedirect,
     hasNoVerify,
     isReadOnlyCommit,
+    isHardReset,
+    hasForcePush,
+    hasForceWithLease,
+    forceWithLeaseTarget,
+    hasPlusRefspec,
+    hasAllOrMirrorPush,
+    pushRefspecs,
   };
+}
+
+function parseBareTcbDeploySegment(tokens) {
+  let { idx } = consumeWrapperPrefix(tokens);
+  if (idx >= tokens.length) return null;
+
+  let cmdTok = tokens[idx];
+  let cmdBase = path.basename(cmdTok).toLowerCase();
+  if (cmdBase === "npx") {
+    idx += 1;
+    while (idx < tokens.length && tokens[idx].startsWith("-")) {
+      const flag = tokens[idx];
+      if (flag === "--") {
+        idx += 1;
+        break;
+      }
+      if (NPX_VALUE_FLAGS.has(flag) && idx + 1 < tokens.length) {
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+    }
+    if (idx >= tokens.length) return null;
+    cmdTok = tokens[idx];
+    cmdBase = path.basename(cmdTok).toLowerCase();
+  }
+
+  const lowerRaw = cmdTok.toLowerCase();
+  const isTcbCli =
+    cmdBase === "tcb" ||
+    cmdBase === "cloudbase" ||
+    lowerRaw === "@cloudbase/cli" ||
+    lowerRaw.startsWith("@cloudbase/cli@");
+  if (!isTcbCli) return null;
+
+  const positionals = [];
+  for (let i = idx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === "--") {
+      positionals.push(...tokens.slice(i + 1));
+      break;
+    }
+    if (TCB_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    positionals.push(tok.toLowerCase());
+  }
+
+  if (positionals.length >= 2 && TCB_DEPLOY_GROUPS.has(positionals[0]) && positionals[1] === "deploy") {
+    return `${positionals[0]} deploy`;
+  }
+  return null;
+}
+
+function getCurrentBranchName(repoRoot) {
+  try {
+    return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function leasePushTargetsProtectedBranch(parsed, repoRoot) {
+  if (parsed.hasAllOrMirrorPush) return true;
+  if (parsed.forceWithLeaseTarget && isProtectedBranchRef(parsed.forceWithLeaseTarget)) return true;
+
+  if (parsed.pushRefspecs.length === 0) {
+    const cur = getCurrentBranchName(repoRoot);
+    return !cur || cur === "HEAD" || isProtectedBranchRef(cur);
+  }
+
+  for (const spec of parsed.pushRefspecs) {
+    const colonIdx = spec.indexOf(":");
+    const dst = colonIdx >= 0 ? spec.slice(colonIdx + 1) : spec;
+    if (!dst || dst === "HEAD") {
+      const cur = getCurrentBranchName(repoRoot);
+      if (!cur || cur === "HEAD" || isProtectedBranchRef(cur)) return true;
+      continue;
+    }
+    if (isProtectedBranchRef(dst)) return true;
+  }
+  return false;
 }
 
 function getConfiguredHooksPath(repoRoot) {
@@ -385,14 +729,58 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
 
   const segments = expandNestedShellSegments(splitCommandSegments(commandLine));
   let trackedCwd = path.resolve(fallbackCwd);
+  const trackedEnv = new Map();
+  const shellVars = new Map();
 
   for (const seg of segments) {
     if (seg[0] === "cd" && seg[1] && !seg[1].startsWith("-")) {
       trackedCwd = path.resolve(trackedCwd, seg[1]);
       continue;
     }
+    if (seg[0] === "export") {
+      for (const tok of seg.slice(1)) {
+        if (tok.startsWith("-")) continue;
+        if (ENV_ASSIGN_RE.test(tok)) {
+          const eq = tok.indexOf("=");
+          const key = tok.slice(0, eq);
+          const val = tok.slice(eq + 1);
+          trackedEnv.set(key, val);
+          shellVars.set(key, val);
+        } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok)) {
+          trackedEnv.set(tok, shellVars.get(tok) ?? "");
+        }
+      }
+      continue;
+    }
+    if (seg[0] === "unset") {
+      for (const tok of seg.slice(1)) {
+        if (tok.startsWith("-")) continue;
+        trackedEnv.delete(tok);
+        shellVars.delete(tok);
+      }
+      continue;
+    }
+    if (seg.every((tok) => ENV_ASSIGN_RE.test(tok))) {
+      for (const tok of seg) {
+        const eq = tok.indexOf("=");
+        shellVars.set(tok.slice(0, eq), tok.slice(eq + 1));
+      }
+      continue;
+    }
 
-    const parsed = parseGitSegment(seg);
+    const tcbDeploy = parseBareTcbDeploySegment(seg);
+    if (tcbDeploy) {
+      const cwdRepo = resolveGitToplevel(trackedCwd);
+      if (cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs"))) {
+        return {
+          decision: "deny",
+          reason: `禁止直接执行裸 \`tcb ${tcbDeploy}\`，请统一通过 \`npm run release:deploy\` 联锁流程执行部署。`,
+        };
+      }
+      continue;
+    }
+
+    const parsed = parseGitSegment(seg, trackedEnv);
     if (!parsed) continue;
 
     const repoRoot = resolveTargetRepo(parsed, trackedCwd);
@@ -407,12 +795,45 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
       };
     }
 
+    if (parsed.isHardReset) {
+      return {
+        decision: "deny",
+        reason: "禁止在受保护仓库中执行 `git reset --hard`，请先确认或使用非破坏性恢复方式。",
+      };
+    }
+
     if ((parsed.subcommand === "commit" && !parsed.isReadOnlyCommit) || parsed.subcommand === "push") {
+      if (parsed.hasDangerousConfigCount) {
+        return {
+          decision: "deny",
+          reason: `禁止在 \`git ${parsed.subcommand}\` 中通过 \`GIT_CONFIG_COUNT\` 注入或篡改 Git 配置。`,
+        };
+      }
+      if (parsed.hasGlobalOrSystemConfigRedirect) {
+        return {
+          decision: "deny",
+          reason: `禁止在 \`git ${parsed.subcommand}\` 中通过 \`GIT_CONFIG_GLOBAL\` / \`GIT_CONFIG_SYSTEM\` 重定向 Git 配置。`,
+        };
+      }
       if (parsed.hasNoVerify) {
         return {
           decision: "deny",
           reason: `禁止使用 \`--no-verify\` / \`-n\` 跳过 \`git ${parsed.subcommand}\` 门禁，请先运行 \`npm run verify\`。`,
         };
+      }
+      if (parsed.subcommand === "push") {
+        if (parsed.hasForcePush || parsed.hasPlusRefspec) {
+          return {
+            decision: "deny",
+            reason: "禁止执行 `git push --force` / `-f` / `+refspec` 强推（非受保护分支请使用 `--force-with-lease`）。",
+          };
+        }
+        if (parsed.hasForceWithLease && leasePushTargetsProtectedBranch(parsed, repoRoot)) {
+          return {
+            decision: "deny",
+            reason: "禁止对 `main` / `master`（或目标分支不明确的推送）执行 `--force-with-lease` 强推。",
+          };
+        }
       }
       const hooksPath = getConfiguredHooksPath(repoRoot);
       if (hooksPath !== ".githooks") {
@@ -459,19 +880,23 @@ function readStdinSync() {
 }
 
 function main() {
-  const raw = readStdinSync().trim();
   let decision = { decision: "allow" };
-  if (raw.length > 0) {
-    try {
+  try {
+    const raw = readStdinSync().trim();
+    if (raw.length > 0) {
       const payload = JSON.parse(raw);
       const result = handleHookPayload(payload);
       decision =
         result.decision === "deny"
           ? { decision: "deny", reason: String(result.reason ?? "Blocked by pre-commit-verify-guard") }
           : { decision: "allow" };
-    } catch {
-      decision = { decision: "allow" };
     }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    decision = {
+      decision: "deny",
+      reason: `pre-commit-verify-guard 解析或执行异常（fail-closed）: ${detail}`,
+    };
   }
   process.stdout.write(`${JSON.stringify(decision)}\n`);
   process.exit(0);

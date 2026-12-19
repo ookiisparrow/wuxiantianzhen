@@ -20,6 +20,24 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW_REL_PATH = ".github/workflows/verify.yml";
+const BYPASS_AUDIT_REL_PATH = ".local-dev/ci-bypass-audit.jsonl";
+
+export function appendCiBypassAudit(rootDir, result, cwd = process.cwd()) {
+  const auditPath = path.join(rootDir, BYPASS_AUDIT_REL_PATH);
+  fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+  const entry = {
+    timestamp: new Date().toISOString(),
+    commitSha: result.commitSha,
+    reason: result.allowReason,
+    missingCount: Array.isArray(result.missing) ? result.missing.length : 0,
+    pendingCount: Array.isArray(result.pending) ? result.pending.length : 0,
+    failedCount: Array.isArray(result.failed) ? result.failed.length : 0,
+    pushedToOrigin: Boolean(result.pushedToOrigin),
+    cwd,
+  };
+  fs.appendFileSync(auditPath, `${JSON.stringify(entry)}\n`, "utf8");
+  return auditPath;
+}
 
 export function parseWorkflowJobNames(yamlText) {
   const lines = String(yamlText ?? "").split(/\r?\n/);
@@ -223,6 +241,17 @@ export function checkRemoteCi(rootDir = ROOT, opts = {}) {
   const targetRef = opts.commitRef || "HEAD";
   const allowReason = opts.allowReason ?? null;
   const requiredChecks = opts.requiredChecks ?? loadRequiredCiChecks(rootDir);
+  const finalize = (res) => {
+    if (res.bypassed === true) {
+      const auditPath = appendCiBypassAudit(rootDir, res, opts.cwd ?? process.cwd());
+      return {
+        ...res,
+        auditPath,
+        summary: `${res.summary}（审计日志：${auditPath}）`,
+      };
+    }
+    return res;
+  };
 
   const shaRes = tryExec("git", ["rev-parse", "--verify", `${targetRef}^{commit}`], rootDir);
   if (!shaRes.ok) {
@@ -259,17 +288,19 @@ export function checkRemoteCi(rootDir = ROOT, opts = {}) {
   if (!apiRes.ok) {
     const isNotFound = /404|No commit found|Not Found/i.test(apiRes.error);
     if (isNotFound) {
-      return evaluateRemoteCheckRuns({
-        requiredChecks,
-        checkRuns: [],
-        commitSha,
-        pushedToOrigin: false,
-        allowReason,
-      });
+      return finalize(
+        evaluateRemoteCheckRuns({
+          requiredChecks,
+          checkRuns: [],
+          commitSha,
+          pushedToOrigin: false,
+          allowReason,
+        }),
+      );
     }
     const normalizedAllow = typeof allowReason === "string" ? allowReason.trim() : "";
     if (normalizedAllow) {
-      return {
+      return finalize({
         ok: true,
         bypassed: true,
         allowReason: normalizedAllow,
@@ -281,7 +312,7 @@ export function checkRemoteCi(rootDir = ROOT, opts = {}) {
         failed: [],
         missing: [],
         summary: `已通过显式应急参数放行（原因：${normalizedAllow}）；远端查询异常：${apiRes.error}`,
-      };
+      });
     }
     return {
       ok: false,
@@ -321,7 +352,7 @@ export function checkRemoteCi(rootDir = ROOT, opts = {}) {
     pushedToOrigin: true,
     allowReason,
   });
-  return { ...evalRes, ownerRepo };
+  return finalize({ ...evalRes, ownerRepo });
 }
 
 export function parseCliArgs(argv) {

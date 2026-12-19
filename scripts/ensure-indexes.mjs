@@ -81,12 +81,36 @@ export function applyIndexesToCloudBase(opts) {
   return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, degradedSparseUniqueIndexes };
 }
 
+export function buildIndexPlan(specMap = CLOUD_INDEX_SPEC, opts = {}) {
+  const includeSparseUnique = opts.includeSparseUnique !== false;
+  const summary = validateIndexSpec(specMap);
+  const tables = Object.entries(specMap).map(([tableName, indexes]) => ({
+    tableName,
+    indexes: indexes.map((spec) => ({
+      name: spec.name,
+      unique: Boolean(spec.unique && (!spec.sparse || includeSparseUnique)),
+      sparse: Boolean(spec.sparse),
+      keys: spec.keys.map((k) => ({ field: k.field, direction: k.direction })),
+    })),
+  }));
+  return {
+    ok: true,
+    dryRun: true,
+    collectionCount: summary.collectionCount,
+    totalIndexes: summary.totalIndexes,
+    includeSparseUnique,
+    tables,
+  };
+}
+
 const isCli = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
 if (isCli || process.argv.includes("--check")) {
-  if (process.argv.includes("--apply")) {
+  const includeSparseUnique = !process.argv.includes("--no-sparse-unique");
+  if (process.argv.includes("--dry-run")) {
+    console.log(JSON.stringify(buildIndexPlan(CLOUD_INDEX_SPEC, { includeSparseUnique }), null, 2));
+  } else if (process.argv.includes("--apply")) {
     const i = process.argv.indexOf("--env-id");
     const envId = (i >= 0 ? process.argv[i + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
-    const includeSparseUnique = !process.argv.includes("--no-sparse-unique");
     console.log(JSON.stringify(applyIndexesToCloudBase({ envId, includeSparseUnique }), null, 2));
   } else {
     const summary = validateIndexSpec();
