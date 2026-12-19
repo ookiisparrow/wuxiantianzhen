@@ -85,18 +85,27 @@ const UNSAFE_ENTITY_ID_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
 const FORBIDDEN_ENTITY_IDS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
 const MAX_ENTITY_ID_LEN = 256;
 
-export function parseEntityId<Tag extends string>(raw: string, label = "id"): EntityId<Tag> {
-  if (typeof raw !== "string") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid ${label}: expected string`);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_ENTITY_ID_LEN || FORBIDDEN_ENTITY_IDS.has(trimmed) || UNSAFE_ENTITY_ID_RE.test(trimmed)) {
+export function assertSafeDocId(raw: string, label = "id"): string {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > MAX_ENTITY_ID_LEN ||
+    FORBIDDEN_ENTITY_IDS.has(raw) ||
+    UNSAFE_ENTITY_ID_RE.test(raw)
+  ) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
       `Invalid ${label}: empty, overlength, or contains forbidden path/query/control characters`,
     );
   }
-  return trimmed as EntityId<Tag>;
+  return raw;
+}
+
+export function parseEntityId<Tag extends string>(raw: EntityIdBuilderInput<Tag>, label = "id"): EntityId<Tag> {
+  if (typeof raw !== "string") {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid ${label}: expected string`);
+  }
+  return assertSafeDocId(raw.trim(), label) as EntityId<Tag>;
 }
 
 export const asUserId = (raw: EntityIdBuilderInput<"UserId">, label = "userId"): UserId => parseEntityId<"UserId">(raw, label);

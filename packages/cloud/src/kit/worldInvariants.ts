@@ -85,7 +85,13 @@ function checkLaw1LedgerAndSettlements(
       }
       totalDebit += d;
       totalCredit += c;
-      if (line.subAccountId) {
+      const isWeaverLiab =
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT;
+      if (isWeaverLiab && (typeof line.subAccountId !== "string" || line.subAccountId.trim().length === 0)) {
+        violations.push(`Law1: ledger entry ${entry._id} line ${String(line.accountCode)} requires non-empty subAccountId`);
+      } else if (line.subAccountId) {
         let rec = replayed.get(line.subAccountId);
         if (!rec) {
           rec = { yarn: 0, payable: 0, deposit: 0 };
@@ -162,10 +168,12 @@ function checkLaw1LedgerAndSettlements(
 
 function checkLaw2ReadyStock(
   stocks: readonly WeaverStockDoc[],
+  orders: readonly OrderDoc[],
   orderById: ReadonlyMap<string, OrderDoc>,
   strictStockItems: boolean,
   violations: string[],
 ): void {
+  const reservedOrderIdsByStock = new Map<string, Set<string>>();
   for (const stock of stocks) {
     if (!Number.isSafeInteger(stock.availableQty) || stock.availableQty < 0) {
       violations.push(`Law2: stock ${stock._id} has invalid availableQty=${String(stock.availableQty)}`);
@@ -174,14 +182,22 @@ function checkLaw2ReadyStock(
       violations.push(`Law2: stock ${stock._id} has invalid reservedQty=${String(stock.reservedQty)}`);
     }
     let reservedSum = 0;
+    let resOrderSet = reservedOrderIdsByStock.get(stock._id);
+    if (!resOrderSet) {
+      resOrderSet = new Set<string>();
+      reservedOrderIdsByStock.set(stock._id, resOrderSet);
+    }
     for (const r of stock.reservations) {
+      resOrderSet.add(r.orderId);
       if (!Number.isSafeInteger(r.qty) || r.qty <= 0) {
         violations.push(`Law2: stock ${stock._id} reservation for order ${r.orderId} has invalid qty=${String(r.qty)}`);
       } else {
         reservedSum += r.qty;
       }
       const ord = orderById.get(r.orderId);
-      if (ord && (ord.status === "closed" || ord.status === "refunded")) {
+      if (!ord) {
+        violations.push(`Law2: stock ${stock._id} holds reservation for missing order ${r.orderId}`);
+      } else if (ord.status === "closed" || ord.status === "refunded") {
         violations.push(`Law2: stock ${stock._id} holds leaked reservation for ${ord.status} order ${r.orderId}`);
       }
     }
@@ -195,6 +211,13 @@ function checkLaw2ReadyStock(
           `Law2: stock ${stock._id} availableQty(${stock.availableQty}) + reservedQty(${stock.reservedQty}) != active items(${activeItems})`,
         );
       }
+    }
+  }
+  for (const ord of orders) {
+    if (!ord.reservedStockDocId || ord.status === "closed" || ord.status === "refunded" || ord.status === "fulfilled") continue;
+    const resOrderSet = reservedOrderIdsByStock.get(ord.reservedStockDocId);
+    if (!resOrderSet?.has(ord._id)) {
+      violations.push(`Law2: active order ${ord._id} (${ord.status}) references reservedStockDocId ${ord.reservedStockDocId} with no backing reservation`);
     }
   }
 }
@@ -222,11 +245,15 @@ function checkLaw3OrderPartition(
     const isActive = !INACTIVE_STICKER_PACKAGE_STATUSES.has(pkg.status);
     const seenInPkg = new Set<string>();
     for (const oid of pkg.orderIds ?? []) {
+      if (seenInPkg.has(oid)) {
+        violations.push(`Law3: orderPackage ${pkg._id} contains duplicate orderId ${oid}`);
+        continue;
+      }
+      seenInPkg.add(oid);
       if (!orderById.has(oid)) {
         violations.push(`Law3: orderPackage ${pkg._id} references missing order ${oid}`);
       }
-      if (isActive && !seenInPkg.has(oid)) {
-        seenInPkg.add(oid);
+      if (isActive) {
         const list = activePkgsByOrderId.get(oid) ?? [];
         list.push(pkg._id);
         activePkgsByOrderId.set(oid, list);
@@ -358,14 +385,18 @@ function checkLaw5OffersAndBagStickers(
       acceptedByPkg.set(offer.packageId, list);
     }
   }
-  for (const [pkgId, ids] of pendingByPkg.entries()) {
-    if (ids.length > 1) {
-      violations.push(`Law5: package ${pkgId} has ${ids.length} pending dispatch offers (${ids.join(", ")})`);
+  const allOfferPkgIds = new Set<string>([...pendingByPkg.keys(), ...acceptedByPkg.keys()]);
+  for (const pkgId of allOfferPkgIds) {
+    const pending = pendingByPkg.get(pkgId) ?? [];
+    const accepted = acceptedByPkg.get(pkgId) ?? [];
+    if (pending.length > 1) {
+      violations.push(`Law5: package ${pkgId} has ${pending.length} pending dispatch offers (${pending.join(", ")})`);
     }
-  }
-  for (const [pkgId, ids] of acceptedByPkg.entries()) {
-    if (ids.length > 1) {
-      violations.push(`Law5: package ${pkgId} has ${ids.length} accepted dispatch offers (${ids.join(", ")})`);
+    if (accepted.length > 1) {
+      violations.push(`Law5: package ${pkgId} has ${accepted.length} accepted dispatch offers (${accepted.join(", ")})`);
+    }
+    if (pending.length > 0 && accepted.length > 0) {
+      violations.push(`Law5: package ${pkgId} has simultaneous pending and accepted dispatch offers (${[...pending, ...accepted].join(", ")})`);
     }
   }
 
@@ -429,7 +460,7 @@ export function checkWorldInvariantsSync(
   const violations: string[] = [];
 
   checkLaw1LedgerAndSettlements(snap.ledgerEntries, snap.weaverAccounts, snap.settlementBatches, opts?.skipLedgerReplay === true, violations);
-  checkLaw2ReadyStock(snap.stocks, orderById, opts?.strictStockItems !== false, violations);
+  checkLaw2ReadyStock(snap.stocks, snap.orders, orderById, opts?.strictStockItems !== false, violations);
   checkLaw3OrderPartition(snap.externalIndices, orderById, pkgById, snap.packages, violations);
   checkLaw4PackageShipmentAndTracks(snap.packages, pkgById, snap.shipments, snap.openTickets, opts, violations);
   checkLaw5OffersAndBagStickers(snap.offers, snap.stickers, snap.packages, pkgById, violations);

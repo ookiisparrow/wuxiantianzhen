@@ -82,17 +82,60 @@ export async function revokeActiveDispatchOfferTx(
     (cur) => ({ ...cur, status: toStatus, respondedAt: nowUtcMs, version: cur.version + 1 }),
   );
 }
+const RESEAL_SOURCE_STATUSES: ReadonlySet<ShipmentDoc["status"]> = new Set([
+  "awaiting_seal",
+  "ready_to_ship",
+  "pickup_scheduled",
+  "cancelled",
+]);
+const RESEAL_TARGET_STATUSES: ReadonlySet<ShipmentDoc["status"]> = new Set([
+  "ready_to_ship",
+  "in_transit",
+]);
+const RECONCILE_CANCELLED_TARGET_STATUSES: ReadonlySet<ShipmentDoc["status"]> = new Set([
+  "pickup_scheduled",
+  "in_transit",
+  "signed",
+]);
 export async function replaceShipmentOnResealTx(
   db: DbReadWrite,
   expectedVersion: number,
   targetShipDoc: ShipmentDoc,
 ): Promise<{ updated: boolean; doc: ShipmentDoc | null }> {
+  if (!RESEAL_TARGET_STATUSES.has(targetShipDoc.status)) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      `Illegal reseal target status on shipments/${targetShipDoc._id}: ${targetShipDoc.status}`,
+      { col: COLLECTIONS.SHIPMENTS, id: targetShipDoc._id, to: targetShipDoc.status },
+    );
+  }
   return atomicTransitionStateDoc(
     TRANSITION_CAP,
     db,
     COLLECTIONS.SHIPMENTS,
     targetShipDoc._id,
-    (cur) => cur.version === expectedVersion,
+    (cur) => {
+      if (cur.version !== expectedVersion) return false;
+      if (!RESEAL_SOURCE_STATUSES.has(cur.status)) {
+        throw new AppError(
+          ERROR_CODES.INVALID_STATE_TRANSITION,
+          `Illegal reseal source status on shipments/${targetShipDoc._id}: ${cur.status} -> ${targetShipDoc.status}`,
+          { col: COLLECTIONS.SHIPMENTS, id: targetShipDoc._id, from: cur.status, to: targetShipDoc.status },
+        );
+      }
+      if (
+        cur.status !== targetShipDoc.status &&
+        cur.status !== "cancelled" &&
+        !canTransition(SHIPMENT_STATUS_SPEC, cur.status, targetShipDoc.status)
+      ) {
+        throw new AppError(
+          ERROR_CODES.INVALID_STATE_TRANSITION,
+          `Illegal reseal transition on shipments/${targetShipDoc._id}: ${cur.status} -> ${targetShipDoc.status}`,
+          { col: COLLECTIONS.SHIPMENTS, id: targetShipDoc._id, from: cur.status, to: targetShipDoc.status },
+        );
+      }
+      return true;
+    },
     () => ({ ...targetShipDoc, version: expectedVersion + 1 }),
   );
 }
@@ -137,12 +180,28 @@ export async function reconcileCancelledShipmentPickupTx(
   patch: (cur: ShipmentDoc) => Partial<Omit<ShipmentDoc, "_id" | "status" | "version">>,
   nowUtcMs: number,
 ): Promise<{ updated: boolean; doc: ShipmentDoc | null }> {
+  if (!RECONCILE_CANCELLED_TARGET_STATUSES.has(toStatus)) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      `Illegal reconcile target status on shipments/${id}: ${String(toStatus)}`,
+      { col: COLLECTIONS.SHIPMENTS, id, to: toStatus },
+    );
+  }
   return atomicTransitionStateDoc(
     TRANSITION_CAP,
     db,
     COLLECTIONS.SHIPMENTS,
     id,
-    guard,
+    (cur) => {
+      if (cur.status !== "cancelled") {
+        throw new AppError(
+          ERROR_CODES.INVALID_STATE_TRANSITION,
+          `reconcileCancelledShipmentPickupTx requires source status "cancelled" on shipments/${id}, got "${cur.status}"`,
+          { col: COLLECTIONS.SHIPMENTS, id, from: cur.status, to: toStatus },
+        );
+      }
+      return guard(cur);
+    },
     (cur) => ({ ...cur, ...patch(cur), status: toStatus, version: cur.version + 1, updatedAt: nowUtcMs }),
   );
 }

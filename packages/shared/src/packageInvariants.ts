@@ -92,12 +92,18 @@ export function checkPackageShipmentInvariant(
     }
   }
 
-  if (POST_PICKUP_PACKAGE_STATUSES.has(pkg.status) && ship && PRE_PICKUP_OR_CANCELLED_SHIPMENT_STATUSES.has(ship.status)) {
-    violations.push(
-      `Law3: post-pickup package ${pkg._id} ("${pkg.status}") cannot pair with pre-pickup/cancelled shipment status "${ship.status}"`,
-    );
+  if (POST_PICKUP_PACKAGE_STATUSES.has(pkg.status)) {
+    if (!ship) {
+      violations.push(
+        `Law3: post-pickup package ${pkg._id} ("${pkg.status}") requires a ShipmentDoc`,
+      );
+    } else if (PRE_PICKUP_OR_CANCELLED_SHIPMENT_STATUSES.has(ship.status)) {
+      violations.push(
+        `Law3: post-pickup package ${pkg._id} ("${pkg.status}") cannot pair with pre-pickup/cancelled shipment status "${ship.status}"`,
+      );
+    }
   }
-  if (((pkg.status === "shipped" && Boolean(ship)) || ship?.status === "in_transit") && typeof ship?.pickedUpAt !== "number") {
+  if ((pkg.status === "shipped" || ship?.status === "in_transit") && typeof ship?.pickedUpAt !== "number") {
     violations.push(
       `Law3: package ${pkg._id} ("${pkg.status}") with shipment "${ship?.status}" must record numeric pickedUpAt`,
     );

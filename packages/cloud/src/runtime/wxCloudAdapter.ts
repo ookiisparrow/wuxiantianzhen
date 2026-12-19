@@ -1,9 +1,9 @@
-import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type AcceptEntityId } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type AcceptEntityId } from "@wxtz/shared";
 import { shipmentId } from "../kit/ids.ts";
 import {
   APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertIndexedFindWhere,
   assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, compareByOrderField,
-  isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
+  deepFreeze, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
   type DbAdapter, type DbDocInput, type DbFilter, type DbFindWhereOptions, type DbPrimitive,
   type DbRangeCondition, type ExactTypedDbFilter, type PuttableCollectionForDoc, type PuttableCollectionName,
   type TxDbAdapter, type TypedDbFilter
@@ -27,14 +27,8 @@ export type WxCloudDatabase = CloudDatabaseBase<WxCloudCollection>;
 export type TcbCloudDatabase = CloudDatabaseBase<TcbCloudCollection>;
 export type CloudDatabaseLike = WxCloudDatabase | TcbCloudDatabase;
 const FORBIDDEN_WRITE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const UNSAFE_DOC_ID_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
 const TCB_ESCAPED_CODE_KEY = "__wxtz_code";
 const CLOUD_IN_CHUNK_LIMIT = 200;
-function assertSafeDocId(col: CollectionName, id: string): void {
-  if (typeof id !== "string" || id.length === 0 || id.length > 256 || UNSAFE_DOC_ID_RE.test(id)) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid document _id for ${col}: empty, overlength, or contains forbidden path/query/control characters`);
-  }
-}
 function sanitizeForCloudWrite(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(sanitizeForCloudWrite);
@@ -113,18 +107,53 @@ export class WxCloudDbAdapter implements DbAdapter {
       }
     }
   }
+  private async verifyShipmentWriteStandalone(targetDb: CloudDatabaseLike, rawDoc: BaseDoc): Promise<void> {
+    const ship = rawDoc as ShipmentDoc;
+    if (typeof ship.packageId !== "string" || ship.packageId.length === 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Shipment ${ship._id} missing packageId`, { shipmentId: ship._id });
+    }
+    assertSafeDocId(ship.packageId, COLLECTIONS.ORDER_PACKAGES);
+    const expectedShipId = shipmentId(ship.packageId);
+    if (ship._id !== expectedShipId) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `Non-canonical ShipmentId "${ship._id}" for package "${ship.packageId}" (expected "${expectedShipId}")`,
+        { shipmentId: ship._id, packageId: ship.packageId, expectedId: expectedShipId },
+      );
+    }
+    let pkg: OrderPackageDoc | null = null;
+    try { pkg = extractSingleDoc<OrderPackageDoc>(await targetDb.collection(COLLECTIONS.ORDER_PACKAGES).doc(ship.packageId).get(), ship.packageId); }
+    catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
+    if (!pkg) {
+      throw new AppError(
+        ERROR_CODES.INVALID_STATE_TRANSITION,
+        `Orphan shipment "${ship._id}" references missing package "${ship.packageId}"`,
+        { shipmentId: ship._id, packageId: ship.packageId },
+      );
+    }
+    assertPackageShipmentInvariant(pkg, ship);
+  }
   private async verifyTxProductInvariants(): Promise<void> {
     if (!this.isTransaction) return;
     for (const [shipId, ship] of this.txWrittenShipsById) {
       if (typeof ship.packageId !== "string" || ship.packageId.length === 0) {
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Shipment ${shipId} missing packageId`, { shipmentId: shipId });
       }
+      assertSafeDocId(ship.packageId, COLLECTIONS.ORDER_PACKAGES);
       const expectedId = shipmentId(ship.packageId);
       if (shipId !== expectedId) {
         throw new AppError(
           ERROR_CODES.VALIDATION_ERROR,
           `Non-canonical ShipmentId "${shipId}" for package "${ship.packageId}" (expected "${expectedId}")`,
           { shipmentId: shipId, packageId: ship.packageId, expectedId },
+        );
+      }
+      const pkg = this.txDeletedPkgs.has(ship.packageId) ? null : (this.txWrittenPkgs.get(ship.packageId) ?? await this.getRaw<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ship.packageId));
+      if (!pkg) {
+        throw new AppError(
+          ERROR_CODES.INVALID_STATE_TRANSITION,
+          `Orphan shipment "${shipId}" references missing package "${ship.packageId}"`,
+          { shipmentId: shipId, packageId: ship.packageId },
         );
       }
     }
@@ -190,7 +219,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     return id !== undefined ? c.doc(id).set({ data: clean }) : c.add({ data: clean });
   }
   private async getRaw<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
-    assertSafeDocId(col, id);
+    assertSafeDocId(id, col);
     return this.serializeIfTx(async () => {
       try { return extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id); }
       catch (err: unknown) { if (isDocNotFoundError(err)) return null; throw err; }
@@ -312,7 +341,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     return this.findWhereRaw<[T] extends [never] ? CollectionDocMap[C] : T>(col, filter as DbFilter, refine, options);
   }
   private async insertRaw(col: CollectionName, doc: BaseDoc): Promise<{ inserted: boolean }> {
-    assertSafeDocId(col, doc._id);
+    assertSafeDocId(doc._id, col);
     assertUniversalSingleDocInvariant(col, doc);
     if (!this.isTransaction) {
       if (col === COLLECTIONS.ORDER_PACKAGES) {
@@ -321,14 +350,7 @@ export class WxCloudDbAdapter implements DbAdapter {
         catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
         assertPackageShipmentInvariant(doc as OrderPackageDoc, ship);
       } else if (col === COLLECTIONS.SHIPMENTS) {
-        const nextShip = doc as ShipmentDoc;
-        const pid = nextShip.packageId || (doc._id.startsWith("ship_") ? doc._id.slice(5) : "");
-        if (pid) {
-          let pkg: OrderPackageDoc | null = null;
-          try { pkg = extractSingleDoc<OrderPackageDoc>(await this.db.collection(COLLECTIONS.ORDER_PACKAGES).doc(pid).get(), pid); }
-          catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
-          if (pkg) assertPackageShipmentInvariant(pkg, nextShip);
-        }
+        await this.verifyShipmentWriteStandalone(this.db, doc);
       }
     }
     return this.serializeIfTx(async () => {
@@ -349,7 +371,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   private async putRaw<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
-    assertSafeDocId(col, doc._id);
+    assertSafeDocId(doc._id, col);
     assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
       await this.writeDoc(this.db, col, stripId(doc), doc._id);
@@ -364,15 +386,16 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   private async atomicUpdateRaw<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
-    assertSafeDocId(col, id);
+    assertSafeDocId(id, col);
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
       try { current = extractSingleDoc<T>(await txDb.collection(col).doc(id).get(), id); } catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
       if (!current) return { updated: false, doc: null };
-      if (!guard(current)) return { updated: false, doc: current };
+      const frozenCurrent = deepFreeze(structuredClone(current));
+      if (!guard(frozenCurrent)) return { updated: false, doc: structuredClone(current) };
       const next = mutate(structuredClone(current));
       if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
-      assertStateMachineAtomicUpdateAllowed(col, current, next);
+      assertStateMachineAtomicUpdateAllowed(col, frozenCurrent, next);
       assertUniversalSingleDocInvariant(col, next);
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {
@@ -381,14 +404,7 @@ export class WxCloudDbAdapter implements DbAdapter {
           catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
           assertPackageShipmentInvariant(next as unknown as OrderPackageDoc, ship);
         } else if (col === COLLECTIONS.SHIPMENTS) {
-          const nextShip = next as unknown as ShipmentDoc;
-          const pid = nextShip.packageId || (id.startsWith("ship_") ? id.slice(5) : "");
-          if (pid) {
-            let pkg: OrderPackageDoc | null = null;
-            try { pkg = extractSingleDoc<OrderPackageDoc>(await txDb.collection(COLLECTIONS.ORDER_PACKAGES).doc(pid).get(), pid); }
-            catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
-            if (pkg) assertPackageShipmentInvariant(pkg, nextShip);
-          }
+          await this.verifyShipmentWriteStandalone(txDb, next);
         }
       }
       await this.writeDoc(txDb, col, stripId(next), id);
@@ -408,7 +424,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   private async removeRaw(col: CollectionName, id: string): Promise<boolean> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
-    assertSafeDocId(col, id);
+    assertSafeDocId(id, col);
     return this.serializeIfTx(async () => {
       try {
         const res = await this.db.collection(col).doc(id).remove();

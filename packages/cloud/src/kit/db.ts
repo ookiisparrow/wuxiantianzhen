@@ -5,6 +5,7 @@ import {
   COLLECTIONS,
   ERROR_CODES,
   assertPackageShipmentInvariant,
+  assertSafeDocId,
   checkOrderPackageDisjointAftersaleSets,
   type AcceptEntityId,
   type AddressDoc,
@@ -322,7 +323,7 @@ export const isRetryableTxConflictError = (err: unknown): boolean => {
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
   return /TRANSACTION_CONFLICT|DATABASE_TRANSACTION_CONFLICT|\b40001\b|\b40P01\b|serialization_failure|deadlock detected/i.test(`${code} ${msg}`);
 };
-function deepFreeze<T>(value: T): T {
+export function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
   Object.freeze(value);
   for (const child of Object.values(value)) deepFreeze(child);
@@ -485,11 +486,12 @@ class MemoryDocBase {
   protected readonly ops: SingleDocOps;
   constructor(ops: SingleDocOps) { this.ops = ops; }
   protected async getDoc<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
+    assertSafeDocId(id, col);
     const doc = this.ops.read(col, id);
     return doc ? structuredClone(doc as T) : null;
   }
   protected async insertDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
-    if (!doc._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
+    assertSafeDocId(doc._id, col);
     if (this.ops.read(col, doc._id) !== null) return { inserted: false };
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
     return { inserted: true };
@@ -497,11 +499,12 @@ class MemoryDocBase {
   protected async putDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
-    if (!doc._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
+    assertSafeDocId(doc._id, col);
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
   }
   protected async atomicUpdateDoc<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
+    assertSafeDocId(id, col);
     const existing = this.ops.read(col, id) as T | null;
     if (!existing) return { updated: false, doc: null };
     if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };
@@ -515,6 +518,7 @@ class MemoryDocBase {
   protected async removeDoc(col: CollectionName, id: string): Promise<boolean> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
+    assertSafeDocId(id, col);
     return this.ops.del(col, id);
   }
 }
