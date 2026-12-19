@@ -657,19 +657,21 @@ async function runSoak(): Promise<{
     await db.put(COLLECTIONS.ADDRESSES, weaverAddr);
     await db.put(COLLECTIONS.ADDRESSES, buyerAddr);
     await db.put(COLLECTIONS.WEAVER_ACCOUNTS, mismatchAccount);
-    if (!(await db.insert(COLLECTIONS.ORDERS, kdOrder)).inserted) throw new Error(`Failed to insert ${kdOrder._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, kdPkg)).inserted) throw new Error(`Failed to insert ${kdPkg._id}`);
-    if (!(await db.insert(COLLECTIONS.SHIPMENTS, kdShip)).inserted) throw new Error(`Failed to insert ${kdShip._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDERS, refOrder)).inserted) throw new Error(`Failed to insert ${refOrder._id}`);
-    await db.put(COLLECTIONS.PAYMENTS, refPayment);
-    if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDERS, agedManualHoldOrder)).inserted) throw new Error(`Failed to insert ${agedManualHoldOrder._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDERS, agedShippedOrder)).inserted) throw new Error(`Failed to insert ${agedShippedOrder._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedShippedPkg)).inserted) throw new Error(`Failed to insert ${agedShippedPkg._id}`);
-    if (!(await db.insert(COLLECTIONS.SHIPMENTS, agedShippedShip)).inserted) throw new Error(`Failed to insert ${agedShippedShip._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDERS, agedPendingReviewOrder)).inserted) throw new Error(`Failed to insert ${agedPendingReviewOrder._id}`);
-    if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedPendingReviewPkg)).inserted) throw new Error(`Failed to insert ${agedPendingReviewPkg._id}`);
+    await db.transaction(async (tx) => {
+      if (!(await tx.insert(COLLECTIONS.ORDERS, kdOrder)).inserted) throw new Error(`Failed to insert ${kdOrder._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, kdPkg)).inserted) throw new Error(`Failed to insert ${kdPkg._id}`);
+      if (!(await tx.insert(COLLECTIONS.SHIPMENTS, kdShip)).inserted) throw new Error(`Failed to insert ${kdShip._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDERS, refOrder)).inserted) throw new Error(`Failed to insert ${refOrder._id}`);
+      await tx.put(COLLECTIONS.PAYMENTS, refPayment);
+      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDERS, agedManualHoldOrder)).inserted) throw new Error(`Failed to insert ${agedManualHoldOrder._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDERS, agedShippedOrder)).inserted) throw new Error(`Failed to insert ${agedShippedOrder._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedShippedPkg)).inserted) throw new Error(`Failed to insert ${agedShippedPkg._id}`);
+      if (!(await tx.insert(COLLECTIONS.SHIPMENTS, agedShippedShip)).inserted) throw new Error(`Failed to insert ${agedShippedShip._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDERS, agedPendingReviewOrder)).inserted) throw new Error(`Failed to insert ${agedPendingReviewOrder._id}`);
+      if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedPendingReviewPkg)).inserted) throw new Error(`Failed to insert ${agedPendingReviewPkg._id}`);
+    });
 
     // Fault 1 setup: initial workstation device login at T0
     const loginRes = await call(

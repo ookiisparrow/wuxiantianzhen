@@ -1,5 +1,5 @@
-import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, asWeaverStockId, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbReadWrite } from "./db.ts";
+import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
+import { TX_QUERY_FORBIDDEN_MSG, atomicPatchStateDoc, type DbAdapter, type DbReadWrite } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
 export const STOCK_RESERVE_TTL_MS = 15 * MINUTE_MS;
@@ -18,11 +18,35 @@ export function isRestockablePackageItem(
 type Reservation = WeaverStockDoc["reservations"][number];
 const computeOldestCreatedAt = (items: readonly WeaverStockDoc["items"][number][], fallbackMs: number): number =>
   items.reduce((m, it) => (it.createdAt < m ? it.createdAt : m), items[0]?.createdAt ?? fallbackMs);
-function partitionReservations(reservations: readonly Reservation[], pred: (r: Reservation) => boolean): { keep: Reservation[]; matchedQty: number } {
+function partitionReservations(reservations: readonly Reservation[], pred: (r: Reservation) => boolean): { keep: Reservation[]; matchedQty: number; removedOrderIds: string[] } {
   const keep: Reservation[] = [];
+  const removedOrderIds: string[] = [];
   let matchedQty = 0;
-  for (const r of reservations) { if (pred(r)) matchedQty += r.qty; else keep.push(r); }
-  return { keep, matchedQty };
+  for (const r of reservations) {
+    if (pred(r)) { matchedQty += r.qty; removedOrderIds.push(r.orderId); }
+    else keep.push(r);
+  }
+  return { keep, matchedQty, removedOrderIds };
+}
+function runInTxIfTopLevel<T>(db: DbReadWrite, fn: (tx: DbReadWrite) => Promise<T>): Promise<T> {
+  return db.isTransaction ? fn(db) : db.transaction((tx) => fn(tx));
+}
+async function clearOrderReservedStockRefsTx(tx: DbReadWrite, stockDocId: WeaverStockId, removedOrderIds: readonly string[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const rawOrderId of removedOrderIds) {
+    if (!rawOrderId.startsWith("ord_") || seen.has(rawOrderId)) continue;
+    seen.add(rawOrderId);
+    const patchRes = await atomicPatchStateDoc(
+      tx,
+      COLLECTIONS.ORDERS,
+      asOrderId(rawOrderId),
+      (o) => (o.status === "unpaid" || o.status === "paid") && o.reservedStockDocId === stockDocId,
+      () => ({ reservedStockDocId: undefined }),
+    );
+    if (!patchRes.updated && patchRes.doc && (patchRes.doc.status === "unpaid" || patchRes.doc.status === "paid") && patchRes.doc.reservedStockDocId === stockDocId) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `订单库存引用清理并发冲突 (${rawOrderId})`);
+    }
+  }
 }
 const isExpiredUnpaidAt = (now: number, excludeOrderId?: string) => (r: Reservation) => !r.paid && r.expireAt <= now && r.orderId !== excludeOrderId;
 function totalClawbackDebt(cur: WeaverStockDoc): number {
@@ -61,17 +85,20 @@ function absorbFreedIntoClawbackDebt(
     absorbedQty,
   };
 }
-function applyReclaimAndReserve(cur: WeaverStockDoc, expired: (r: Reservation) => boolean, newRes: Reservation, now: number): WeaverStockDoc {
-  const { keep, matchedQty: freed } = partitionReservations(cur.reservations, expired);
+function applyReclaimAndReserve(cur: WeaverStockDoc, expired: (r: Reservation) => boolean, newRes: Reservation, now: number): { next: WeaverStockDoc; removedOrderIds: string[] } {
+  const { keep, matchedQty: freed, removedOrderIds } = partitionReservations(cur.reservations, expired);
   const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, freed);
   return {
-    ...cur,
-    availableQty: cur.availableQty + netAvailableGain - newRes.qty,
-    reservedQty: Math.max(0, cur.reservedQty - freed) + newRes.qty,
-    reservations: [...keep, newRes],
-    ...(nextClawedBackByPkg ? { clawedBackByPkg: nextClawedBackByPkg } : { clawedBackByPkg: undefined }),
-    ...(nextClawbackDebtByPkg ? { clawbackDebtByPkg: nextClawbackDebtByPkg } : { clawbackDebtByPkg: undefined }),
-    version: cur.version + 1, updatedAt: now,
+    next: {
+      ...cur,
+      availableQty: cur.availableQty + netAvailableGain - newRes.qty,
+      reservedQty: Math.max(0, cur.reservedQty - freed) + newRes.qty,
+      reservations: [...keep, newRes],
+      ...(nextClawedBackByPkg ? { clawedBackByPkg: nextClawedBackByPkg } : { clawedBackByPkg: undefined }),
+      ...(nextClawbackDebtByPkg ? { clawbackDebtByPkg: nextClawbackDebtByPkg } : { clawbackDebtByPkg: undefined }),
+      version: cur.version + 1, updatedAt: now,
+    },
+    removedOrderIds,
   };
 }
 export async function registerCancelledPackageToWeaverStock(db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number): Promise<void> {
@@ -229,16 +256,25 @@ export async function restockFilteredItemsTx(
 export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: string; skuCode: string; orderId: string; qty: number; nowUtcMs?: number }): Promise<{ reserved: boolean; doc: WeaverStockDoc | null }> {
   if (!Number.isInteger(params.qty) || params.qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid reserve qty: ${params.qty}`);
   const now = params.nowUtcMs ?? Date.now(), expired = isExpiredUnpaidAt(now);
-  const res = await db.atomicUpdate<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK, weaverStockId(params.weaverId, params.skuCode),
-    (cur) => {
-      const freed = partitionReservations(cur.reservations, expired).matchedQty;
-      const netGain = Math.max(0, freed - totalClawbackDebt(cur));
-      return !cur.reservations.some((r) => r.orderId === params.orderId) && cur.availableQty + netGain >= params.qty;
-    },
-    (cur) => applyReclaimAndReserve(cur, expired, { orderId: params.orderId, qty: params.qty, expireAt: now + STOCK_RESERVE_TTL_MS }, now),
-  );
-  return { reserved: res.updated, doc: res.doc };
+  const stockId = weaverStockId(params.weaverId, params.skuCode);
+  return runInTxIfTopLevel(db, async (tx) => {
+    let reclaimedOrderIds: string[] = [];
+    const res = await tx.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, stockId,
+      (cur) => {
+        const freed = partitionReservations(cur.reservations, expired).matchedQty;
+        const netGain = Math.max(0, freed - totalClawbackDebt(cur));
+        return !cur.reservations.some((r) => r.orderId === params.orderId) && cur.availableQty + netGain >= params.qty;
+      },
+      (cur) => {
+        const out = applyReclaimAndReserve(cur, expired, { orderId: params.orderId, qty: params.qty, expireAt: now + STOCK_RESERVE_TTL_MS }, now);
+        reclaimedOrderIds = out.removedOrderIds;
+        return out.next;
+      },
+    );
+    if (res.updated && reclaimedOrderIds.length > 0) await clearOrderReservedStockRefsTx(tx, stockId, reclaimedOrderIds);
+    return { reserved: res.updated, doc: res.doc };
+  });
 }
 export const findStockDocIdForOrderReservation = async (db: DbAdapter, orderId: string): Promise<string | undefined> =>
   (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId)))[0]?._id;
@@ -250,59 +286,83 @@ export async function commitPaidStockReservationStrict(
 ): Promise<CommitPaidStockReservationStrictResult> {
   let targetId = params.stockDocId;
   if (!targetId) {
-    if (!("findWhere" in db)) throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+    if (db.isTransaction || !("findWhere" in db)) {
+      if ("stockDocId" in params && params.stockDocId === undefined) return { status: "exhausted" };
+      throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+    }
     targetId = await findStockDocIdForOrderReservation(db as DbAdapter, params.orderId);
   }
   const now = params.nowUtcMs ?? Date.now();
   if (!targetId) return { status: "exhausted" };
+  const targetStockId = asWeaverStockId(targetId);
   const fallbackQty = params.qty !== undefined && Number.isInteger(params.qty) && params.qty > 0 ? params.qty : undefined;
   const expired = isExpiredUnpaidAt(now, params.orderId);
-  let outcome: "committed" | "reclaimed" | "exhausted" = "exhausted";
-  const res = await db.atomicUpdate<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK, asWeaverStockId(targetId),
-    (cur) => {
-      if (cur.reservations.some((r) => r.orderId === params.orderId)) return true;
-      if (fallbackQty === undefined) return false;
-      const freed = partitionReservations(cur.reservations, expired).matchedQty;
-      const netGain = Math.max(0, freed - totalClawbackDebt(cur));
-      return cur.availableQty + netGain >= fallbackQty;
-    },
-    (cur) => {
-      if (cur.reservations.some((r) => r.orderId === params.orderId)) {
-        outcome = "committed";
-        return { ...cur, reservations: cur.reservations.map((r) => (r.orderId === params.orderId ? { ...r, paid: true, packageId: params.packageId } : r)), version: cur.version + 1, updatedAt: now };
-      }
-      outcome = "reclaimed";
-      return applyReclaimAndReserve(cur, expired, { orderId: params.orderId, qty: fallbackQty!, expireAt: now + STOCK_RESERVE_TTL_MS, paid: true, packageId: params.packageId }, now);
-    },
-  );
-  return !res.updated || !res.doc ? { status: "exhausted", stockDocId: targetId } : { status: outcome, stockDocId: targetId, weaverId: res.doc.weaverId };
+  return runInTxIfTopLevel(db, async (tx) => {
+    const state: { outcome: "committed" | "reclaimed" | "exhausted"; reclaimedOrderIds: string[] } = { outcome: "exhausted", reclaimedOrderIds: [] };
+    const res = await tx.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, targetStockId,
+      (cur) => {
+        if (cur.reservations.some((r) => r.orderId === params.orderId)) return true;
+        if (fallbackQty === undefined) return false;
+        const freed = partitionReservations(cur.reservations, expired).matchedQty;
+        const netGain = Math.max(0, freed - totalClawbackDebt(cur));
+        return cur.availableQty + netGain >= fallbackQty;
+      },
+      (cur) => {
+        if (cur.reservations.some((r) => r.orderId === params.orderId)) {
+          state.outcome = "committed";
+          state.reclaimedOrderIds = [];
+          return { ...cur, reservations: cur.reservations.map((r) => (r.orderId === params.orderId ? { ...r, paid: true, packageId: params.packageId } : r)), version: cur.version + 1, updatedAt: now };
+        }
+        state.outcome = "reclaimed";
+        const out = applyReclaimAndReserve(cur, expired, { orderId: params.orderId, qty: fallbackQty!, expireAt: now + STOCK_RESERVE_TTL_MS, paid: true, packageId: params.packageId }, now);
+        state.reclaimedOrderIds = out.removedOrderIds;
+        return out.next;
+      },
+    );
+    if (res.updated && state.outcome === "reclaimed" && state.reclaimedOrderIds.length > 0) {
+      await clearOrderReservedStockRefsTx(tx, targetStockId, state.reclaimedOrderIds);
+    }
+    if (!res.updated && !res.doc?.reservations.some((r) => r.orderId === params.orderId)) {
+      await clearOrderReservedStockRefsTx(tx, targetStockId, [params.orderId]);
+    }
+    return !res.updated || !res.doc ? { status: "exhausted", stockDocId: targetId } : { status: state.outcome, stockDocId: targetId, weaverId: res.doc.weaverId };
+  });
 }
 export async function commitPaidStockReservation(db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number }): Promise<string | undefined> {
   const s = await commitPaidStockReservationStrict(db, params);
   return s.status === "committed" || s.status === "reclaimed" ? s.weaverId : undefined;
 }
 export async function releaseReservationsByDocIdsTx(db: DbReadWrite, docIds: readonly string[], matches: (r: Reservation) => boolean, nowUtcMs: number): Promise<{ releasedUnits: number; touchedDocs: number }> {
-  let releasedUnits = 0, touchedDocs = 0;
-  for (const id of docIds) {
-    let freed = 0;
-    const res = await db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, asWeaverStockId(id), (cur) => cur.reservations.some(matches), (cur) => {
-      const { keep, matchedQty } = partitionReservations(cur.reservations, matches);
-      freed = matchedQty;
-      const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, matchedQty);
-      return {
-        ...cur,
-        availableQty: cur.availableQty + netAvailableGain,
-        reservedQty: Math.max(0, cur.reservedQty - matchedQty),
-        reservations: keep,
-        clawedBackByPkg: nextClawedBackByPkg,
-        clawbackDebtByPkg: nextClawbackDebtByPkg,
-        version: cur.version + 1, updatedAt: nowUtcMs,
-      };
-    });
-    if (res.updated && freed > 0) { releasedUnits += freed; touchedDocs++; }
-  }
-  return { releasedUnits, touchedDocs };
+  if (docIds.length === 0) return { releasedUnits: 0, touchedDocs: 0 };
+  return runInTxIfTopLevel(db, async (tx) => {
+    let releasedUnits = 0, touchedDocs = 0;
+    for (const id of docIds) {
+      const stockId = asWeaverStockId(id);
+      let freed = 0;
+      let removedOrderIds: string[] = [];
+      const res = await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, (cur) => cur.reservations.some(matches), (cur) => {
+        const { keep, matchedQty, removedOrderIds: removed } = partitionReservations(cur.reservations, matches);
+        freed = matchedQty;
+        removedOrderIds = removed;
+        const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, matchedQty);
+        return {
+          ...cur,
+          availableQty: cur.availableQty + netAvailableGain,
+          reservedQty: Math.max(0, cur.reservedQty - matchedQty),
+          reservations: keep,
+          clawedBackByPkg: nextClawedBackByPkg,
+          clawbackDebtByPkg: nextClawbackDebtByPkg,
+          version: cur.version + 1, updatedAt: nowUtcMs,
+        };
+      });
+      if (res.updated) {
+        if (freed > 0) { releasedUnits += freed; touchedDocs++; }
+        if (removedOrderIds.length > 0) await clearOrderReservedStockRefsTx(tx, stockId, removedOrderIds);
+      }
+    }
+    return { releasedUnits, touchedDocs };
+  });
 }
 async function releaseReservationsMatching(db: DbAdapter, matches: (r: Reservation) => boolean, nowUtcMs: number, excludeStockDocIds?: readonly string[]) {
   const excluded = excludeStockDocIds?.length ? new Set(excludeStockDocIds) : undefined;
@@ -319,19 +379,26 @@ export async function consumeReadyStockForAcceptedOffer(
 ): Promise<{ consumed: boolean }> {
   if (!Number.isInteger(params.qty) || params.qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid consume qty: ${params.qty}`);
   const now = params.nowUtcMs ?? Date.now(), orderSet = new Set(params.orderIds);
+  const stockId = weaverStockId(params.weaverId, params.skuCode);
   const isOurs = (r: Reservation) => orderSet.has(r.orderId) || r.packageId === params.packageId || r.orderId === params.packageId;
-  const res = await db.atomicUpdate<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK, weaverStockId(params.weaverId, params.skuCode),
-    (cur) => partitionReservations(cur.reservations, isOurs).matchedQty + cur.availableQty >= params.qty,
-    (cur) => {
-      const { keep, matchedQty: reservedForUs } = partitionReservations(cur.reservations, isOurs), remainingItems = cur.items.slice(params.qty), fromReserved = Math.min(reservedForUs, params.qty);
-      return {
-        ...cur, reservedQty: reservedForUs > 0 ? Math.max(0, cur.reservedQty - reservedForUs) : cur.reservedQty,
-        availableQty: cur.availableQty + (reservedForUs - fromReserved) - (params.qty - fromReserved),
-        reservations: reservedForUs > 0 ? keep : cur.reservations, items: remainingItems,
-        oldestCreatedAt: computeOldestCreatedAt(remainingItems, now), version: cur.version + 1, updatedAt: now,
-      };
-    },
-  );
-  return { consumed: res.updated };
+  return runInTxIfTopLevel(db, async (tx) => {
+    let removedOrderIds: string[] = [];
+    const res = await tx.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, stockId,
+      (cur) => partitionReservations(cur.reservations, isOurs).matchedQty + cur.availableQty >= params.qty,
+      (cur) => {
+        const { keep, matchedQty: reservedForUs, removedOrderIds: removed } = partitionReservations(cur.reservations, isOurs);
+        removedOrderIds = removed;
+        const remainingItems = cur.items.slice(params.qty), fromReserved = Math.min(reservedForUs, params.qty);
+        return {
+          ...cur, reservedQty: reservedForUs > 0 ? Math.max(0, cur.reservedQty - reservedForUs) : cur.reservedQty,
+          availableQty: cur.availableQty + (reservedForUs - fromReserved) - (params.qty - fromReserved),
+          reservations: reservedForUs > 0 ? keep : cur.reservations, items: remainingItems,
+          oldestCreatedAt: computeOldestCreatedAt(remainingItems, now), version: cur.version + 1, updatedAt: now,
+        };
+      },
+    );
+    if (res.updated) await clearOrderReservedStockRefsTx(tx, stockId, [...removedOrderIds, ...params.orderIds]);
+    return { consumed: res.updated };
+  });
 }

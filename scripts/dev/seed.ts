@@ -8,15 +8,15 @@ import {
   type AcceptEntityId, type AddressDoc, type BagStickerDoc, type CollectionIdBrandMap, type DispatchOfferDoc,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc,
-  type ReviewDecisionDoc, type ReviewerAccountDoc, type StyleDoc, type SystemConfigDoc,
+  type ReviewDecisionDoc, type ReviewerAccountDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
   type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
   accrueSettledPackage, advanceFunnelStageTx, assertWorldInvariants, atomicPatchStateDoc,
   atomicSpecValidatedTransition, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
-  hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim,
+  hashReviewerPassword, recruitFunnelId, reviewDecisionId, shipmentId, submitWeeklyYarnClaim,
   transitionOrderStatus, weaverStockId,
-  type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type StateDocNonStatusPatch,
+  type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateDocNonStatusPatch,
   type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName,
 } from "@wxtz/cloud";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./catalog.mjs";
@@ -77,7 +77,7 @@ type UserRequired = Pick<
 >;
 
 async function upsertSeedStateDoc<C extends StateMachineCollectionName>(
-  db: DbAdapter,
+  db: DbReadWrite,
   col: C,
   doc: CollectionDocMap[C],
 ): Promise<void> {
@@ -152,7 +152,7 @@ async function upsertSeedStateDoc<C extends StateMachineCollectionName>(
 }
 
 async function upsertSeedStatusDoc<C extends StatusCollectionName>(
-  db: DbAdapter,
+  db: DbReadWrite,
   col: C,
   target: StatusCollectionDocMap[C],
   id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
@@ -440,8 +440,28 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       });
     }
   }
+  const seedShipments: ShipmentDoc[] = packages
+    .filter((p) => p.status === "signed" || p.status === "settled_ready" || p.status === "settled")
+    .map((p): ShipmentDoc => {
+      const pickedUpAt = p.shippedAt ?? Math.max(p.dispatchableAt, (p.signedAt ?? p.updatedAt) - DAY_MS);
+      return {
+        _id: shipmentId(p._id),
+        packageId: p._id,
+        fulfillMode: p.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup",
+        carrierCode: "sf",
+        trackingNo: `SF_SEED_${p._id}`,
+        pickupRetryCount: 0,
+        status: "signed",
+        pickedUpAt,
+        version: 3,
+        updatedAt: p.signedAt ?? p.updatedAt,
+      };
+    });
   await upsertStateAll(COLLECTIONS.ORDERS, seedOrders);
-  await upsertStateAll(COLLECTIONS.ORDER_PACKAGES, packages);
+  await db.transaction(async (tx) => {
+    for (const p of packages) await upsertSeedStateDoc(tx, COLLECTIONS.ORDER_PACKAGES, p);
+    for (const s of seedShipments) await upsertSeedStateDoc(tx, COLLECTIONS.SHIPMENTS, s);
+  });
   for (const p of packages) {
     for (let i = 0; i < p.externalOrderIds.length; i++) {
       const extId = p.externalOrderIds[i];
