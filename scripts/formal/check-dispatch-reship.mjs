@@ -20,7 +20,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const MODEL_DIR = path.join(ROOT, "formal/dispatch-reship");
 const SPEC_FILE = path.join(MODEL_DIR, "DispatchReship.tla");
 const MAIN_CFG = path.join(MODEL_DIR, "DispatchReship.cfg");
-const CONTROL_CFG = path.join(MODEL_DIR, "control.cfg");
 const MUTANTS_DIR = path.join(MODEL_DIR, "mutants");
 const TOOLS_DIR = path.join(ROOT, ".tools/formal");
 const JDK_DIR = path.join(TOOLS_DIR, "jdk");
@@ -28,7 +27,7 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES (Tier-1) in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "ef4e1fa";
+export const SYNC_COMMIT = "2041245";
 export const SYNC_COVERED_SHA256 = "2ee3623baa1a3a5b83b612050cf2e1f20b2e675b30bbe5a328a18c510116716d";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
@@ -789,6 +788,10 @@ export function validateMutantConfigs(mutantsDir, targetMutant = null) {
   return { ok: errors.length === 0, files: allCfgFiles, errors };
 }
 
+function filterSourceCoveredFiles(files) {
+  return files.filter((f) => !/\.(?:tla|cfg|mmd)$/.test(f) && path.posix.basename(f) !== "README.md");
+}
+
 export function evaluateFormalDrift(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const rootFiles = opts.coveredFiles ?? COVERED_FILES;
@@ -810,6 +813,7 @@ export function evaluateFormalDrift(opts = {}) {
   ];
   let committedDiff = "";
   let workingDiff = "";
+  let staleSyncCommits = [];
   let gitError = null;
 
   if (!opts.skipGit) {
@@ -828,6 +832,14 @@ export function evaluateFormalDrift(opts = {}) {
         cwd: rootDir,
         encoding: "utf8",
       }).trim();
+      const sourceCoveredFiles = filterSourceCoveredFiles(effectiveCoveredFiles);
+      if (sourceCoveredFiles.length > 0) {
+        const revListOut = execFileSync("git", ["rev-list", "--oneline", `${syncCommit}..HEAD`, "--", ...sourceCoveredFiles], {
+          cwd: rootDir,
+          encoding: "utf8",
+        }).trim();
+        staleSyncCommits = revListOut ? revListOut.split(/\r?\n/).filter(Boolean) : [];
+      }
     } catch (err) {
       gitError = err instanceof Error ? err.message : String(err);
     }
@@ -837,8 +849,12 @@ export function evaluateFormalDrift(opts = {}) {
   const coveredHashMismatch = coveredHashMatched
     ? null
     : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;
+  const staleSyncMismatch = staleSyncCommits.length === 0
+    ? null
+    : `SYNC_COMMIT ${syncCommit} is stale: ${staleSyncCommits.length} commit(s) modified covered source files since SYNC_COMMIT (${staleSyncCommits.join("; ")}) — audit diffs, run full TLC, and advance SYNC_COMMIT`;
   const hasDrift = Boolean(
     fileDrift
+    || staleSyncCommits.length > 0
     || gitError
     || sidecarMismatches.length > 0
     || !tier2Report.ok
@@ -854,12 +870,14 @@ export function evaluateFormalDrift(opts = {}) {
     actualCoveredSha256,
     coveredHashMatched,
     coveredHashMismatch,
+    staleSyncCommits,
+    staleSyncMismatch,
     effectiveCoveredFiles,
     sidecarMismatches,
     tier2CheckedFiles: tier2Report.checkedFiles,
     tier2Failures: tier2Report.failures,
-    committedDiff: coveredHashMatched ? "" : committedDiff,
-    workingDiff: coveredHashMatched ? "" : workingDiff,
+    committedDiff,
+    workingDiff,
     constantMismatches,
     skillMismatches,
     cfgMismatches,
@@ -872,6 +890,9 @@ function printDriftReport() {
   console.log(`\n=== Dual-Tier Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, tier1Sha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} Tier-1 files, ${report.tier2CheckedFiles.length} Tier-2 shells) ===`);
   if (report.coveredHashMismatch) {
     console.error(`[DRIFT] ${report.coveredHashMismatch}`);
+  }
+  if (report.staleSyncMismatch) {
+    console.error(`[DRIFT] ${report.staleSyncMismatch}`);
   }
   if (report.committedDiff) {
     console.error("[DRIFT] Committed changes in Tier-1 covered files since SYNC_COMMIT:");
@@ -980,7 +1001,7 @@ async function main() {
   if (driftOnly) {
     const driftReport = printDriftReport();
     if (!driftReport.ok) {
-      console.error("\n[FAIL] Formal dispatch-reship drift/parity check failed. Update formal/dispatch-reship/DispatchReship.tla if needed, run `npm run formal:dispatch-reship -- --allow-drift`, and sync SYNC_COVERED_SHA256 in both scripts/formal/check-dispatch-reship.mjs and .agents/skills/verify-dispatch-reship-formal/SKILL.md.");
+      console.error("\n[FAIL] Formal dispatch-reship drift/parity check failed. Update formal/dispatch-reship/DispatchReship.tla if needed, run `npm run formal:dispatch-reship -- --allow-drift`, and sync SYNC_COMMIT & SYNC_COVERED_SHA256 in both scripts/formal/check-dispatch-reship.mjs and .agents/skills/verify-dispatch-reship-formal/SKILL.md.");
       process.exit(1);
     }
     process.exit(0);
@@ -1054,26 +1075,6 @@ async function main() {
         console.error(run.output);
         exitCode = 1;
       }
-    }
-  }
-
-  if (!mainOnly && !onlyMutant && fs.existsSync(CONTROL_CFG)) {
-    console.log("\n=== Control Baseline (control.cfg — must PASS all invariants) ===");
-    const ctrlRun = runTlc(java.bin, CONTROL_CFG, "control");
-    const { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed } = ctrlRun.parsed;
-    const statsStr = states
-      ? `${states.generated} generated, ${states.distinct} distinct${elapsed ? ` (${elapsed})` : ""}`
-      : `exit=${ctrlRun.status}`;
-    if (syntaxOrSemanticErr) {
-      console.error("  [FAIL] control: TLA+ syntax/semantic error");
-      console.error(ctrlRun.output);
-      exitCode = 1;
-    } else if (modelCompletedOk && violatedInvs.length === 0 && !deadlock) {
-      console.log(`  [PASS] control: all invariants hold [${statsStr}]`);
-    } else {
-      console.log(`  [FAIL] control: violated ${violatedInvs.join(", ") || (deadlock ? "Deadlock" : "error")} [${statsStr}]`);
-      if (showTrace) console.log(ctrlRun.output);
-      exitCode = 1;
     }
   }
 

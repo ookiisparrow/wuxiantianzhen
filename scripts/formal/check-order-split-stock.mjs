@@ -22,8 +22,9 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "b5f3f1e9f81f2a14df7afaf2e834389ff6ea6153ee3487e7d28744959cbc8850";
+// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-order-split-stock-formal/SKILL.md
+export const SYNC_COMMIT = "2041245";
+export const SYNC_COVERED_SHA256 = "4835388fe3942b755cbda950bff72c56e42b87754923b04b17f02a8a1a84a818";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
@@ -55,6 +56,7 @@ export const MUTANT_EXPECTATIONS = Object.freeze({
   no_sibling_poison_isolation: ["NoPoisonedSiblingDispatched"],
   no_partial_refund_split_freeze: ["NoStaleWaybillShippedAfterSplit"],
   no_circuit_open_stock_rollback: ["StockReservationConservation"],
+  no_sku_qty_conservation: ["SkuQuantityConservation"],
 });
 
 function stripTlaComments(src) {
@@ -225,6 +227,13 @@ export function validateOrderSplitStockConfigs(rootDir = ROOT) {
         errors.push(`Missing required mutant config '${expectedName}.cfg' in ${path.relative(rootDir, mutantsDir)}`);
         continue;
       }
+      const mutantTla = path.join(mutantsDir, `${expectedName}.tla`);
+      if (fs.existsSync(mutantTla)) {
+        const rawTla = fs.readFileSync(mutantTla, "utf8");
+        if (!/^={4,}[ \t]*$/m.test(rawTla)) {
+          errors.push(`Mutant spec '${expectedName}.tla' missing closing ==== module delimiter`);
+        }
+      }
       const mutantInvs = readInvariantsFromCfg(path.join(mutantsDir, `${expectedName}.cfg`));
       for (const inv of expectedInvs) {
         if (!mutantInvs.includes(inv)) {
@@ -266,13 +275,18 @@ function parseTlcOutput(output) {
   return { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed };
 }
 
-function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label) {
+function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label, mutantTlaPath = null) {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `wxtz-tlc-${label}-`));
   try {
     const tmpSpec = path.join(workDir, SPEC_FILENAME);
     const tmpCfg = path.join(workDir, "run.cfg");
     const metaDir = path.join(workDir, "meta");
     fs.copyFileSync(specPath, tmpSpec);
+    let runSpecName = SPEC_FILENAME;
+    if (mutantTlaPath && fs.existsSync(mutantTlaPath)) {
+      runSpecName = path.basename(mutantTlaPath);
+      fs.copyFileSync(mutantTlaPath, path.join(workDir, runSpecName));
+    }
     fs.copyFileSync(cfgPath, tmpCfg);
     fs.mkdirSync(metaDir, { recursive: true });
 
@@ -288,7 +302,7 @@ function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label) {
       metaDir,
       "-config",
       "run.cfg",
-      SPEC_FILENAME,
+      runSpecName,
     ];
     const res = spawnSync(javaBin, tlcArgs, {
       cwd: workDir,
@@ -388,7 +402,7 @@ export function collectEffectiveOrderSplitCoveredFiles(rootDir = ROOT, rootFiles
   const mutantsDir = path.join(rootDir, MODEL_REL_DIR, "mutants");
   if (fs.existsSync(mutantsDir)) {
     for (const f of fs.readdirSync(mutantsDir).sort()) {
-      if (f.endsWith(".cfg")) {
+      if (f.endsWith(".cfg") || f.endsWith(".tla")) {
         seen.add(`${MODEL_REL_DIR}/mutants/${f}`);
       }
     }
@@ -502,20 +516,92 @@ export function runSanySyntaxCheck(rootDir = ROOT, opts = {}) {
   }
 }
 
+function filterSourceCoveredFiles(files) {
+  return files.filter((f) => !/\.(?:tla|cfg|mmd)$/.test(f) && path.posix.basename(f) !== "README.md");
+}
+
+export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, opts = {}) {
+  const skillRel = ".agents/skills/verify-order-split-stock-formal/SKILL.md";
+  const skillPath = path.join(rootDir, skillRel);
+  if (!fs.existsSync(skillPath)) return [`Missing ${skillRel}`];
+  const src = fs.readFileSync(skillPath, "utf8");
+  const errors = [];
+  const m = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COMMIT\*\*[:：]\s*`([0-9a-f]{7,40})`/m);
+  if (!m) {
+    errors.push(`Could not parse anchored \`- **SYNC_COMMIT**：\\\`<hash>\\\`\` from ${skillRel}`);
+  } else {
+    const skillHash = m[1];
+    if (opts.skipGit) {
+      if (skillHash !== syncCommit) {
+        errors.push(`SYNC_COMMIT mismatch: check-order-split-stock.mjs="${syncCommit}" vs SKILL.md="${skillHash}" — keep both synchronized`);
+      }
+    } else {
+      try {
+        const resolvedScript = execFileSync("git", ["rev-parse", "--verify", `${syncCommit}^{commit}`], {
+          cwd: rootDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        const resolvedSkill = execFileSync("git", ["rev-parse", "--verify", `${skillHash}^{commit}`], {
+          cwd: rootDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        if (resolvedScript !== resolvedSkill) {
+          errors.push(
+            `SYNC_COMMIT mismatch: check-order-split-stock.mjs="${syncCommit}" (${resolvedScript.slice(0, 12)}) vs SKILL.md="${skillHash}" (${resolvedSkill.slice(0, 12)}) — keep both synchronized`,
+          );
+        }
+      } catch (err) {
+        errors.push(
+          `SYNC_COMMIT git resolution failed (script="${syncCommit}", SKILL.md="${skillHash}"): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+  const syncCoveredSha256 = opts.syncCoveredSha256 !== undefined ? opts.syncCoveredSha256 : SYNC_COVERED_SHA256;
+  if (typeof syncCoveredSha256 !== "string" || !/^[0-9a-f]{64}$/.test(syncCoveredSha256)) {
+    errors.push(`SYNC_COVERED_SHA256 is missing or invalid ("${String(syncCoveredSha256 ?? "")}") — refusing fail-open`);
+  } else {
+    const hm = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`([0-9a-f]{64})`/m);
+    if (!hm) {
+      errors.push(`Could not parse anchored \`- **SYNC_COVERED_SHA256**：\\\`<sha256>\\\`\` from ${skillRel}`);
+    } else if (hm[1] !== syncCoveredSha256) {
+      errors.push(
+        `SYNC_COVERED_SHA256 mismatch: check-order-split-stock.mjs="${syncCoveredSha256.slice(0, 12)}" vs SKILL.md="${hm[1].slice(0, 12)}" — keep both synchronized`,
+      );
+    }
+  }
+  const coveredFiles = opts.coveredFiles ?? COVERED_FILES;
+  for (const rel of coveredFiles) {
+    if (!src.includes(`\`${rel}\``)) {
+      errors.push(`COVERED_FILES entry missing from ${skillRel}: \`${rel}\``);
+    }
+  }
+  return errors;
+}
+
 export function evaluateOrderSplitStockDrift(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const syncCommit = opts.syncCommit ?? SYNC_COMMIT;
   const syncCoveredSha256 = opts.syncCoveredSha256 !== undefined ? opts.syncCoveredSha256 : SYNC_COVERED_SHA256;
-  const effectiveCoveredFiles = collectEffectiveOrderSplitCoveredFiles(rootDir, opts.coveredFiles ?? COVERED_FILES);
+  const rootFiles = opts.coveredFiles ?? COVERED_FILES;
+  const effectiveCoveredFiles = collectEffectiveOrderSplitCoveredFiles(rootDir, rootFiles);
   const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
   const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
   const cfgValidation = validateOrderSplitStockConfigs(rootDir);
+  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, {
+    skipGit: opts.skipGit,
+    syncCoveredSha256,
+    coveredFiles: rootFiles,
+  });
   const sany = opts.skipSany
     ? { ok: true, skipped: true, errors: [], output: "" }
     : runSanySyntaxCheck(rootDir, { specPath: cfgValidation.specPath, toolchainRootDir: opts.toolchainRootDir });
 
   let committedDiff = "";
   let workingDiff = "";
+  let staleSyncCommits = [];
   let gitError = null;
   if (!opts.skipGit) {
     try {
@@ -532,6 +618,14 @@ export function evaluateOrderSplitStockDrift(opts = {}) {
         cwd: rootDir,
         encoding: "utf8",
       }).trim();
+      const sourceCoveredFiles = filterSourceCoveredFiles(effectiveCoveredFiles);
+      if (sourceCoveredFiles.length > 0) {
+        const revListOut = execFileSync("git", ["rev-list", "--oneline", `${syncCommit}..HEAD`, "--", ...sourceCoveredFiles], {
+          cwd: rootDir,
+          encoding: "utf8",
+        }).trim();
+        staleSyncCommits = revListOut ? revListOut.split(/\r?\n/).filter(Boolean) : [];
+      }
     } catch (err) {
       gitError = err instanceof Error ? err.message : String(err);
     }
@@ -540,7 +634,17 @@ export function evaluateOrderSplitStockDrift(opts = {}) {
   const coveredHashMismatch = coveredHashMatched
     ? null
     : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;
-  const ok = Boolean(coveredHashMatched && !gitError && cfgValidation.ok && sany.ok);
+  const staleSyncMismatch = staleSyncCommits.length === 0
+    ? null
+    : `SYNC_COMMIT ${syncCommit} is stale: ${staleSyncCommits.length} commit(s) modified covered source files since SYNC_COMMIT (${staleSyncCommits.join("; ")}) — audit diffs, run full TLC, and advance SYNC_COMMIT`;
+  const ok = Boolean(
+    coveredHashMatched
+    && staleSyncCommits.length === 0
+    && !gitError
+    && cfgValidation.ok
+    && skillMismatches.length === 0
+    && sany.ok,
+  );
   return {
     ok,
     hasDrift: !ok,
@@ -549,10 +653,13 @@ export function evaluateOrderSplitStockDrift(opts = {}) {
     actualCoveredSha256,
     coveredHashMatched,
     coveredHashMismatch,
+    staleSyncCommits,
+    staleSyncMismatch,
     effectiveCoveredFiles,
-    committedDiff: coveredHashMatched ? "" : committedDiff,
-    workingDiff: coveredHashMatched ? "" : workingDiff,
+    committedDiff,
+    workingDiff,
     cfgValidation,
+    skillMismatches,
     sany,
     gitError,
   };
@@ -561,7 +668,9 @@ export function evaluateOrderSplitStockDrift(opts = {}) {
 function collectDriftErrors(drift) {
   const errs = [];
   if (drift.coveredHashMismatch) errs.push(drift.coveredHashMismatch);
+  if (drift.staleSyncMismatch) errs.push(drift.staleSyncMismatch);
   if (drift.gitError) errs.push(`git ancestry/diff check failed: ${drift.gitError}`);
+  errs.push(...drift.skillMismatches);
   errs.push(...drift.cfgValidation.errors);
   errs.push(...drift.sany.errors);
   return errs;
@@ -573,6 +682,7 @@ function printOrderSplitDriftReport(opts = {}) {
     `\n=== OrderSplitStock Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`,
   );
   if (report.coveredHashMismatch) console.error(`[DRIFT] ${report.coveredHashMismatch}`);
+  if (report.staleSyncMismatch) console.error(`[DRIFT] ${report.staleSyncMismatch}`);
   if (report.committedDiff) {
     console.error("[DRIFT] Committed changes in covered files since SYNC_COMMIT:");
     console.error(report.committedDiff);
@@ -581,6 +691,7 @@ function printOrderSplitDriftReport(opts = {}) {
     console.error("[DRIFT] Uncommitted working-tree changes in covered files:");
     console.error(report.workingDiff);
   }
+  for (const e of report.skillMismatches) console.error(`[PARITY] ${e}`);
   for (const e of report.cfgValidation.errors) console.error(`[CONFIG] ${e}`);
   for (const e of report.sany.errors) console.error(`[SANY] ${e}`);
   if (!report.sany.ok && report.sany.output) console.error(report.sany.output);
@@ -588,7 +699,7 @@ function printOrderSplitDriftReport(opts = {}) {
     console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
   }
   if (report.ok) {
-    console.log("Clean: zero drift in covered files, config parity ok, and SANY syntax check passed.");
+    console.log("Clean: zero drift in covered files, config/SKILL parity ok, and SANY syntax check passed.");
   }
   return report;
 }
@@ -614,7 +725,7 @@ export function runOrderSplitStockCheck(opts = {}) {
     const driftErrors = collectDriftErrors(drift);
     if (!drift.ok) {
       logErr(
-        "\n[FAIL] Formal order-split-stock drift/syntax check failed. Update formal/order-split-stock/OrderSplitStock.tla if needed, run `npm run formal:order-split-stock -- --allow-drift`, and sync SYNC_COVERED_SHA256 in scripts/formal/check-order-split-stock.mjs.",
+        "\n[FAIL] Formal order-split-stock drift/syntax check failed. Update formal/order-split-stock/OrderSplitStock.tla if needed, run `npm run formal:order-split-stock -- --allow-drift`, and sync SYNC_COMMIT & SYNC_COVERED_SHA256 in both scripts/formal/check-order-split-stock.mjs and .agents/skills/verify-order-split-stock-formal/SKILL.md.",
       );
     }
     return {
@@ -707,7 +818,7 @@ export function runOrderSplitStockCheck(opts = {}) {
       logErr("[WARN] --allow-drift active; proceeding with TLC for iterative modeling ONLY (NOT valid for gate pass).");
     } else {
       logErr(
-        "[FAIL] Covered source/model drift detected — refusing to exit 0 until OrderSplitStock.tla & SYNC_COVERED_SHA256 are reconciled (pass --allow-drift only while editing the model).",
+        "[FAIL] Covered source/model drift detected — refusing to exit 0 until OrderSplitStock.tla, SYNC_COMMIT & SYNC_COVERED_SHA256 are reconciled (pass --allow-drift only while editing the model).",
       );
       errors.push(...collectDriftErrors(drift));
     }
@@ -764,8 +875,16 @@ export function runOrderSplitStockCheck(opts = {}) {
     for (const file of targetFiles) {
       const name = file.replace(/\.cfg$/, "");
       const cfgPath = path.join(validation.mutantsDir, file);
+      const mutantTlaPath = path.join(validation.mutantsDir, `${name}.tla`);
       const expected = MUTANT_EXPECTATIONS[name] ?? [];
-      const run = runTlcIsolated(toolchain.javaBin, toolchain.tlaJar, validation.specPath, cfgPath, `mutant-${name}`);
+      const run = runTlcIsolated(
+        toolchain.javaBin,
+        toolchain.tlaJar,
+        validation.specPath,
+        cfgPath,
+        `mutant-${name}`,
+        fs.existsSync(mutantTlaPath) ? mutantTlaPath : null,
+      );
       const { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed } = run.parsed;
       const statsStr = states ? `${states.distinct} distinct${elapsed ? `, ${elapsed}` : ""}` : `exit=${run.status}`;
 

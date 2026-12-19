@@ -7,8 +7,8 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`ef4e1fa`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`2ee3623baa1a3a5b83b612050cf2e1f20b2e675b30bbe5a328a18c510116716d`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
+- **SYNC_COMMIT**：`2041245`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`2ee3623baa1a3a5b83b612050cf2e1f20b2e675b30bbe5a328a18c510116716d`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COMMIT` 与 `SYNC_COVERED_SHA256`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
 
@@ -27,7 +27,7 @@ npm run formal:dispatch-reship
 ```
 
 常用调试参数：
-- `node scripts/formal/check-dispatch-reship.mjs --drift-only`：仅跑 Tier-1 哈希与 sidecar 守卫、Tier-2 壳不变式、模型常量与 `SKILL.md` 对齐检查（无需 Java）。
+- `node scripts/formal/check-dispatch-reship.mjs --drift-only`：仅跑 Tier-1 哈希与 sidecar 守卫、Tier-2 壳不变式、模型常量、`SYNC_COMMIT` 新鲜度（`git rev-list` 过滤 `.tla`/`.cfg`/`.mmd`/`README.md`）与 `SKILL.md` 对齐检查（无需 Java）。
 - `node scripts/formal/check-dispatch-reship.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移（默认 fail-closed，任何漂移必退出 1）。
 - `node scripts/formal/check-dispatch-reship.mjs --bootstrap-only`：仅下载并校验锁定工具链（Adoptium Temurin `jdk-21.0.5+11` + `tlaplus` `v1.7.4` `tla2tools.jar`，SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`，缓存于 `.tools/formal/`）。
 - `node scripts/formal/check-dispatch-reship.mjs --main-only --trace` / `--mutant <name> --trace`：打印原始反例轨迹。

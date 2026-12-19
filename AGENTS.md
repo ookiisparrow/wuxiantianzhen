@@ -23,5 +23,5 @@
 - **`design/*` 默认草稿**：未点名「精修 / 定稿」走 [ux-draft](.agents/skills/ux-draft/SKILL.md)（织女端叠读 [design-copy-rules.md](.agents/rules/design-copy-rules.md)）。
 - **精修定稿与生产前端**（点名「精修 / 定稿」或改 `packages/mp-*`、`packages/admin`）：走 [weaver-ux-guard](.agents/skills/weaver-ux-guard/SKILL.md) + [design-copy-rules.md](.agents/rules/design-copy-rules.md)，按需串联触控/动效/无障碍专项技能。
 - **规范冲突优先级**：项目规则 > 触控/无障碍专项（Emil / WCAG） > 通用审美（`impeccable` / `frontend-design`）。
-- **发件 WAL / 撤件 / 自动换快递**：改 [check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs) 覆盖源码时，读 [verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md) 并跑 `npm run formal:dispatch-reship`。
+- **形式化模型（发件 WAL / 撤件 / 自动换快递、合包拆单与现货库存）**：改 [check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs) 覆盖源码时，读 [verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md) 并跑 `npm run formal:dispatch-reship`；改 [check-order-split-stock.mjs](scripts/formal/check-order-split-stock.mjs) 覆盖源码时，读 [verify-order-split-stock-formal](.agents/skills/verify-order-split-stock-formal/SKILL.md) 并跑 `npm run formal:order-split-stock`。
 - **日常协作**：非平凡任务 `/poteto-mode`，跨包/外部适配器先 `/architect`，合入前 `/interrogate`，改底层公共函数先 `/blast-radius`。

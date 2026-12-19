@@ -59,7 +59,12 @@ async function loadLexerModule(): Promise<JsLexerModule> {
 
 function createTempOrderSplitRepo(): string {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-t10b-order-split-"));
-  for (const relDir of ["packages/cloud/src", "packages/shared/src", "formal/order-split-stock"]) {
+  for (const relDir of [
+    "packages/cloud/src",
+    "packages/shared/src",
+    "formal/order-split-stock",
+    ".agents/skills/verify-order-split-stock-formal",
+  ]) {
     fs.cpSync(path.join(ROOT, relDir), path.join(tmpRoot, relDir), {
       recursive: true,
       filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
