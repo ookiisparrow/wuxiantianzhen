@@ -8,7 +8,7 @@ import {
   listTickets,
   sweepRestockWatchNotifications,
 } from "../index.ts";
-import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment beyond 100 newer cancelled packages", async () => {
   const db = new InMemoryDb();
@@ -77,16 +77,26 @@ test("admin.overview returns oldest inTransitPackages first (updatedAt asc) beyo
   const h = createHarness({ now: T0 + 100_000 });
   for (let i = 0; i < 35; i++) {
     const pkgId = `pkg_ship_${String(i).padStart(2, "0")}`;
-    await seedDoc(
-      h.db,
-      COLLECTIONS.ORDER_PACKAGES,
-      mkPkg(pkgId, {
-        status: "shipped",
-        externalOrderIds: [`EXT_${i}`],
-        shippedAt: T0 + i * 1000,
-        updatedAt: T0 + i * 1000,
-      }),
-    );
+    await putMany(h.db, [
+      [
+        COLLECTIONS.ORDER_PACKAGES,
+        mkPkg(pkgId, {
+          status: "shipped",
+          externalOrderIds: [`EXT_${i}`],
+          shippedAt: T0 + i * 1000,
+          updatedAt: T0 + i * 1000,
+        }),
+      ],
+      [
+        COLLECTIONS.SHIPMENTS,
+        mkShipment(pkgId, {
+          status: "in_transit",
+          trackingNo: `ZT_SHIP_${String(i).padStart(2, "0")}`,
+          pickedUpAt: T0 + i * 1000,
+          updatedAt: T0 + i * 1000,
+        }),
+      ],
+    ]);
   }
 
   const ov = await h.admin("admin.overview");

@@ -60,7 +60,10 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
   assert.equal((await h.weaverErr("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1", standardSelfShipReimbFen: 9_999_900 }, h.now + 399)).code, ERROR_CODES.VALIDATION_ERROR);
   await h.weaver("oid_w_r04", "weaver.sealAndSubmit", { packageId: "pkg_r04_seal", bagStickerCode: "BAG_R04_A", sealedPhotoFileId: "cloud://seal.jpg", selfDropoffTrackingNo: "ZT_SELF_1" }, h.now + 400);
   assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_r04_seal")))?.selfShipReimbFen, 500);
-  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, "pkg_r04_seal", (p) => ({ ...p, status: "signed", signedAt: h.now + 500, settleEligibleAt: h.now + 500 + 7 * DAY_MS }));
+  await h.db.seedBatch(async () => {
+    await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, "pkg_r04_seal", (p) => ({ ...p, status: "signed", signedAt: h.now + 500, settleEligibleAt: h.now + 500 + 7 * DAY_MS }));
+    await patchDoc(h.db, COLLECTIONS.SHIPMENTS, shipmentId("pkg_r04_seal"), (s) => ({ ...s, status: "signed", pickedUpAt: s.pickedUpAt ?? h.now + 400, updatedAt: h.now + 500 }));
+  });
   await sweepSettleEligiblePackages(h.db, h.now + 8 * DAY_MS);
   const accrue = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId("accrue:pkg_r04_seal"));
   assert.equal(accrue?.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST)?.debitFen, 2800);
@@ -98,7 +101,10 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
   const whLoss = await handleWxPaySuccessWebhook(h.db, { orderId: ordLoss.order._id, wxTransactionId: "WX_LOSS_3", nowUtcMs: h.now + 3 * HOUR_MS + 100 });
   await dispatchPoolTick(h.db, { nowUtcMs: h.now + 3 * HOUR_MS + 200 });
   await respondDispatchOffer(h.db, { packageId: whLoss.packageId, weaverId: w._id, action: "accept", nowUtcMs: h.now + 3 * HOUR_MS + 300 });
-  await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, whLoss.packageId, (p) => ({ ...p, status: "shipped" }));
+  await h.db.seedBatch(async () => {
+    await patchDoc(h.db, COLLECTIONS.ORDER_PACKAGES, whLoss.packageId, (p) => ({ ...p, status: "shipped", shippedAt: h.now + 3 * HOUR_MS + 350 }));
+    await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(whLoss.packageId, { status: "in_transit", trackingNo: "ZT_LOSS_R08", pickedUpAt: h.now + 3 * HOUR_MS + 350, updatedAt: h.now + 3 * HOUR_MS + 350 }));
+  });
   const lossReq = await requestMpBuyerRefund(h.db, { orderId: ordLoss.order._id, buyerUserId: b2._id, reason: "快递丢件", trigger: "logistics_loss", paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 400 });
   await resolvePendingRefundByAdmin(h.db, { refundId: lossReq._id, adminUserId: "usr_admin", approve: true, paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 500 });
   const recLoss = await reconcileWeaverAccount(h.db, w._id);
@@ -321,8 +327,11 @@ test("PR-5A: 7d return never creates weaverStock, blind reviewer self-review via
   const h = createHarness();
   const wP01 = (await loginOrMergeUser(h.db, { app: "mp-weaver", openid: "oid_w_p01", phone: "13900000001", nowUtcMs: h.now })).user;
   const bP01 = (await loginOrMergeUser(h.db, { app: "mp-buyer", openid: "oid_b_p01", phone: "13900000002", nowUtcMs: h.now })).user;
-  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_p01", { buyerUserId: bP01._id, status: "fulfilled" }));
-  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p01", { orderIds: ["ord_p01"], buyerUserId: bP01._id, assignedWeaverId: wP01._id, status: "signed", signedAt: h.now - DAY_MS, settleEligibleAt: h.now + 6 * DAY_MS }));
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_p01", { buyerUserId: bP01._id, status: "fulfilled" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p01", { orderIds: ["ord_p01"], buyerUserId: bP01._id, assignedWeaverId: wP01._id, status: "signed", signedAt: h.now - DAY_MS, settleEligibleAt: h.now + 6 * DAY_MS })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_p01", { status: "signed", trackingNo: "ZT_P01", pickedUpAt: h.now - 2 * DAY_MS, updatedAt: h.now - DAY_MS })],
+  ]);
   const refP01 = await requestMpBuyerRefund(h.db, { orderId: "ord_p01", buyerUserId: bP01._id, trigger: "buyer_return_7d", reason: "7天无理由退货", nowUtcMs: h.now });
   assert.equal((await resolvePendingRefundByAdmin(h.db, { refundId: refP01._id, adminUserId: "usr_admin", approve: true, paymentPort: h.ports.payment, nowUtcMs: h.now + 1000 })).status, "succeeded");
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_p01")))?.status, "returned");
@@ -372,7 +381,12 @@ test("PR-5A: 7d return never creates weaverStock, blind reviewer self-review via
   assert.equal((await releaseWaitCapacityToContract(h.db, { userId: hzU._id, nowUtcMs: h.now + 400 })).stage, "pending_contract");
   const wCs = (await loginOrMergeUser(h.db, { app: "mp-weaver", openid: "oid_w_cs", phone: "13900000040", nowUtcMs: h.now })).user;
   assert.equal(wCs.creditScore, 100);
-  for (const id of ["pkg_clean", "pkg_reworked"]) await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(id, { assignedWeaverId: wCs._id, status: "signed", dispatchableAt: h.now - 10 * DAY_MS, signedAt: h.now - 8 * DAY_MS, settleEligibleAt: h.now - DAY_MS }));
+  for (const id of ["pkg_clean", "pkg_reworked"]) {
+    await putMany(h.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(id, { assignedWeaverId: wCs._id, status: "signed", dispatchableAt: h.now - 10 * DAY_MS, signedAt: h.now - 8 * DAY_MS, settleEligibleAt: h.now - DAY_MS })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(id, { status: "signed", trackingNo: `ZT_${id.toUpperCase()}`, pickedUpAt: h.now - 9 * DAY_MS, updatedAt: h.now - 8 * DAY_MS })],
+    ]);
+  }
   await h.db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_reworked_1", { targetId: "pkg_reworked", weaverId: wCs._id, status: "rejected", voteCount: 1, version: 2 }));
   assert.equal((await sweepSettleEligiblePackages(h.db, h.now)).settledReadyCount, 2);
   assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, wCs._id))?.creditScore, 101);
@@ -544,7 +558,11 @@ test("Wave-1 P0 regression: logistics-loss 2-phase CAS prevents double wxpay ref
 test("Wave-2 P1 regression: upsertWeaverProfileService preserves live stock reservations & openid, Product Studio 6 fields persist, and buyer catalog caches cleanly", async () => {
   const h = createHarness();
   await h.db.insert(COLLECTIONS.USERS, mkWeaver("usr_w_keep", { weaverOpenid: "oid_live_keep_01", weaverNo: "ZJ26999", realName: "林原名", completedOrderCount: 17, speedFactor: 1.15, consecutiveTimeouts: 1, verifyLevel: "none", pool: "live", createdAt: T0 - 50_000, updatedAt: T0 - 10_000 }));
-  await h.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_keep", "TZ-SASA-01", { availableQty: 1, reservedQty: 2, reservations: [{ orderId: "ord_live_res_1", qty: 2, expireAt: T0 + 600_000 }], items: [{ sourceType: "cancelled_order", createdAt: T0 - 20_000 }, { sourceType: "cancelled_order", createdAt: T0 - 15_000 }, { sourceType: "cancelled_order", createdAt: T0 - 10_000 }], oldestCreatedAt: T0 - 20_000, version: 3, updatedAt: T0 - 10_000 }));
+  const keepStock = mkStock("usr_w_keep", "TZ-SASA-01", { availableQty: 1, reservedQty: 2, reservations: [{ orderId: "ord_live_res_1", qty: 2, expireAt: T0 + 600_000 }], items: [{ sourceType: "cancelled_order", createdAt: T0 - 20_000 }, { sourceType: "cancelled_order", createdAt: T0 - 15_000 }, { sourceType: "cancelled_order", createdAt: T0 - 10_000 }], oldestCreatedAt: T0 - 20_000, version: 3, updatedAt: T0 - 10_000 });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_live_res_1", { skuCode: "TZ-SASA-01", qty: 2, totalPaidFen: asFen(11600), status: "unpaid", reservedStockDocId: keepStock._id, createdAt: T0 - 20_000, updatedAt: T0 - 10_000 })],
+    [COLLECTIONS.WEAVER_STOCK, keepStock],
+  ]);
   await h.admin("admin.upsertWeaverProfile", { userId: "usr_w_keep", phone: "13800138999", realName: "林更新名", weaverNo: "ZJ26999", regionCode: "jzh", pool: "live", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路 1 号" }, stockBySku: { "TZ-SASA-01": 3 } });
   const afterUser = await h.db.get<UserDoc>(COLLECTIONS.USERS, asUserId("usr_w_keep"));
   assert.equal(afterUser?.realName, "林更新名"); assert.equal(afterUser?.weaverOpenid, "oid_live_keep_01"); assert.equal(afterUser?.completedOrderCount, 17);

@@ -30,6 +30,7 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  atomicPatchStateDoc,
   createKuaidi100LogisticsPort,
   createMockExternalPorts,
   createWxPayV3PaymentPort,
@@ -245,6 +246,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
     [COLLECTIONS.ORDERS, mkOrder("ord_l604", { buyerUserId: "usr_b1", status: "paid", totalPaidFen: asFen(5000) })],
     [COLLECTIONS.PAYMENTS, mkPayment("ord_l604", { buyerUserId: "usr_b1", mchId: "1900000001", status: "paid", amountFen: asFen(5000) })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l604", { orderIds: ["ord_l604"], status: "signed" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_l604", { status: "signed", trackingNo: "ZT_L604", pickedUpAt: T0 - 2 * MINUTE_MS, updatedAt: T0 })],
     [COLLECTIONS.REFUNDS, mkRefund("ref_l604", "ord_l604", "pkg_l604", { trigger: "buyer_return_7d", status: "pending_review", amountFen: asFen(5000) })],
   ]);
   const resUndefStatus = await resolvePendingRefundByAdmin(h.db, {
@@ -501,7 +503,10 @@ test("L4-06: buyer.createOrder caches prepayId on PaymentDoc, reuses without clo
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, wsId))?.reservedQty, 1);
 
   // Fresh order hitting ambiguous prepay timeout MUST NOT close order or release stock
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: asUserId("usr_w1"), skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
+  await h.db.transaction(async (tx) => {
+    await atomicPatchStateDoc(tx, COLLECTIONS.ORDERS, first.order._id, () => true, () => ({ reservedStockDocId: undefined }));
+    await tx.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: asUserId("usr_w1"), skuCode: "TZ-SASA-01", availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
+  });
   await h.buyerErr("oid_b1", "buyer.createOrder", { idempotencyKey: "idem_a1_ambig", receiverAddrId: "addr_b1", productId: "prod_rs_01", qty: 1 }, T0 + 3000);
   const ambigOrds = (await h.db.find<OrderDoc>(COLLECTIONS.ORDERS, (o) => o._id !== first.order._id));
   assert.equal(ambigOrds[0]?.status, "unpaid");
