@@ -1,15 +1,15 @@
 # AGENTS.md
 
-仅保留自动门禁（12 道 `npm run verify`、[pre-commit](.githooks/pre-commit)、[pre-push](.githooks/pre-push)）未覆盖的边界、本机路径与技能路由；所有架构/类型/状态机/形式化约束均由门禁自动执行，此处不复述。
+仅保留自动门禁未覆盖的边界、本机路径、技能路由与规则映射表；可机械校验的约束均由下方门禁强制执行。
 
 ## 1. 权威边界与范围
 
-- **事实源**：Schema、状态机、账本科目、路由与门禁以源码为准；业务底线与跨系统约束见 [01-项目意图.md](docs/01-项目意图.md)、[02-调研记录.md](docs/02-调研记录.md)、[07-技术架构与全量Schema终稿.md](docs/07-技术架构与全量Schema终稿.md)。
-- **端形态与只读区**：仅做微信小程序、运营 Web 总控台与本机工作站，不做原生 iOS/Android 客户端；`archive/` 历史目录只读禁止引用或修改。
+- **事实源**：Schema、状态机、账本科目、路由与门禁以源码为准；业务底线见 [01-项目意图.md](docs/01-项目意图.md)、[02-调研记录.md](docs/02-调研记录.md)、[07-技术架构与全量Schema终稿.md](docs/07-技术架构与全量Schema终稿.md)。
+- **端形态**：仅做微信小程序、运营 Web 总控台与本机工作站，不做原生 iOS/Android 客户端。
 
-## 2. 提交前验证
+## 2. 验证与取证
 
-- **代码门禁**：提交/推送前跑通 `npm run verify`（12/12 门禁回执）；合入 `main` 走 PR 过 CI（[verify.yml](.github/workflows/verify.yml)），发版前跑 `npm run check:remote-ci`。
+- **合入与发版**：合入 `main` 走 PR 过 CI（[verify.yml](.github/workflows/verify.yml)）；发版前跑 `npm run check:remote-ci`。
 - **E2E 取证**：改 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，按 [verify-wxtz](.agents/skills/verify-wxtz/SKILL.md) 实操取证；接口或选择器变动同步更新 `.agents/skills/verify-wxtz/features/`。
 
 ## 3. 本机环境与 HTML 预览
@@ -23,5 +23,25 @@
 - **`design/*` 默认草稿**：未点名「精修 / 定稿」走 [ux-draft](.agents/skills/ux-draft/SKILL.md)（织女端叠读 [design-copy-rules.md](.agents/rules/design-copy-rules.md)）。
 - **精修定稿与生产前端**（点名「精修 / 定稿」或改 `packages/mp-*`、`packages/admin`）：走 [weaver-ux-guard](.agents/skills/weaver-ux-guard/SKILL.md) + [design-copy-rules.md](.agents/rules/design-copy-rules.md)，按需串联触控/动效/无障碍专项技能。
 - **规范冲突优先级**：项目规则 > 触控/无障碍专项（Emil / WCAG） > 通用审美（`impeccable` / `frontend-design`）。
-- **形式化模型（发件 WAL / 撤件 / 自动换快递、合包拆单与现货库存）**：改 [check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs) 覆盖源码时，读 [verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md) 并跑 `npm run formal:dispatch-reship`；改 [check-order-split-stock.mjs](scripts/formal/check-order-split-stock.mjs) 覆盖源码时，读 [verify-order-split-stock-formal](.agents/skills/verify-order-split-stock-formal/SKILL.md) 并跑 `npm run formal:order-split-stock`。
+- **形式化变更**：触及下表形式化覆盖源码时，同步阅读对应技能并跑 `npm run formal:*`。
 - **日常协作**：非平凡任务 `/poteto-mode`，跨包/外部适配器先 `/architect`，合入前 `/interrogate`，改底层公共函数先 `/blast-radius`。
+
+## 5. 规则 → 门禁映射表
+
+| 核心约束 | 强制执行入口 |
+|---|---|
+| `archive/` 只读禁改/禁引用；禁用旧环境 ID；敏感文件禁入库 | `npm run guard:env`（[guard-env.mjs](scripts/guard-env.mjs)） |
+| 跨端版本号与 `CHANGELOG.md` 同步 | `npm run check:version`（[bump-version.mjs](scripts/bump-version.mjs)） |
+| 抖店规则与 CSV 解析三端同源 | `npm run check:shared-browser`（[sync-shared-browser.mjs](scripts/sync-shared-browser.mjs)） |
+| 吞错计数、单文件 `<= 1200` 行、叙事注释 `<= 39` 行、R6 禁用类 | `npm run audit:ratchet`（[ratchet.mjs](scripts/audit/ratchet.mjs)） |
+| 禁跳过/弱化/现状固化测试 | `npm run check:test-hygiene`（[test-hygiene.mjs](scripts/audit/test-hygiene.mjs)） |
+| 禁 `as any`/循环依赖/丢弃 CAS/路由直连 DB/账本非仅追加/客户端直连 DB/坏链接/高危依赖/未注册云端 action | `npm run lint`（[.oxlintrc.json](.oxlintrc.json)）、`npm run test`（[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)） |
+| 云库集合索引与防冲突 | `npm run check:indexes`（[ensure-indexes.mjs](scripts/ensure-indexes.mjs)） |
+| HTML 预览视口 / 触控 / 手机去壳 / `design/*weaver*.html` 静态检查 | `npm run check:html-preview`（[check-html-preview.mjs](scripts/check-html-preview.mjs)） |
+| 门禁防绕过负向回归 | `npm run audit:bypass-range`（[bypass-range.mjs](scripts/audit/bypass-range.mjs)） |
+| 12 道门禁全绿回执、禁 `--no-verify` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 正式部署联锁与禁裸 `tcb deploy` | `npm run release:deploy`（[release-deploy.mjs](scripts/release-deploy.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 复杂改动停止前复核 | [stop-complex-diff-guard.mjs](scripts/hooks/stop-complex-diff-guard.mjs) |
+| 发件 WAL × 撤件 × 自动换快递模型同步 | `npm run check:formal-drift`、`npm run formal:dispatch-reship`（[check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs)、[verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md)） |
+| 毒丸隔离 × 合包拆单 × 现货库存模型同步 | `npm run check:formal-drift`、`npm run formal:order-split-stock`（[check-order-split-stock.mjs](scripts/formal/check-order-split-stock.mjs)、[verify-order-split-stock-formal](.agents/skills/verify-order-split-stock-formal/SKILL.md)） |
+| 织女端禁用词、`cm/mm`、`ease-in`、`scale(0)`、裸 `:hover`、禁 `wx.getLocation` | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs)、[adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
