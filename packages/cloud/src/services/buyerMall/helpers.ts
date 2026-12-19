@@ -140,7 +140,7 @@ export const sumOrdersPaidFen = (orderIds: readonly string[], orderMap: Readonly
   orderIds.reduce<Fen>((t, oid) => { const ord = orderMap.get(oid); return ord ? addFen(t, ord.totalPaidFen) : t; }, ZERO_FEN);
 
 export async function loadPkgRefundContext(db: DbAdapter, pkg: OrderPackageDoc) {
-  const primaryOrderId = asOrderId(pkg.orderIds[0] ?? pkg._id);
+  const primaryOrderId: OrderId = pkg.orderIds[0] ?? asOrderId(String(pkg._id));
   const [priorRefs, orderMap] = await Promise.all([
     db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
@@ -210,7 +210,7 @@ export async function resolvePendingRefundByAdmin(
         const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
         if (!payUpd.updated && payUpd.doc?.status === "paid") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
         if (res.posted && ref.packageId) {
-          const fUpd = await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(ref.packageId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
+          const fUpd = await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(String(ref.packageId)), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
           if (!fUpd.updated && fUpd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更");
         }
       }

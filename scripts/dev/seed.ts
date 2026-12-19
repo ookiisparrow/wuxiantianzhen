@@ -5,16 +5,19 @@
 import {
   COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asFen, asOrderId, asPackageId, asPatternId,
   asPhotoReviewId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asUserId, asYarnCode, formatCstYmd,
-  type AddressDoc, type BagStickerDoc, type DispatchOfferDoc,
+  type AcceptEntityId, type AddressDoc, type BagStickerDoc, type CollectionIdBrandMap, type DispatchOfferDoc,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type StyleDoc, type SystemConfigDoc,
   type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
-  accrueSettledPackage, assertWorldInvariants, atomicTransitionStateDoc, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
-  hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
-  type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type StateMachineCollectionName,
+  accrueSettledPackage, advanceFunnelStageTx, assertWorldInvariants, atomicPatchStateDoc,
+  atomicSpecValidatedTransition, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
+  hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim,
+  transitionOrderStatus, weaverStockId,
+  type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type StateDocNonStatusPatch,
+  type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName,
 } from "@wxtz/cloud";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./catalog.mjs";
 
@@ -79,8 +82,103 @@ async function upsertSeedStateDoc<C extends StateMachineCollectionName>(
   doc: CollectionDocMap[C],
 ): Promise<void> {
   if ((await db.insert<never, C>(col, doc)).inserted) return;
-  const upd = await atomicTransitionStateDoc(db, col, doc._id as never, () => true, () => doc);
-  if (!upd.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
+  switch (col) {
+    case COLLECTIONS.RECRUIT_FUNNEL: {
+      const target = doc as CollectionDocMap["recruitFunnel"];
+      const cur = await db.get<never, "recruitFunnel">(COLLECTIONS.RECRUIT_FUNNEL, target._id);
+      if (!cur) throw new Error(`Seed upsert missing existing doc on ${col}/${doc._id}`);
+      if (cur.stage !== target.stage) {
+        const { _id: _omitId, stage: _omitStage, version: _omitVer, ...rest } = target;
+        const moved = await advanceFunnelStageTx(db, cur, target.stage, target.updatedAt, () => rest);
+        if (!moved.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
+        return;
+      }
+      const { _id: _omitId, stage: _omitStage, ...rest } = target;
+      const upd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur._id, () => true, () => ({ ...rest, version: cur.version + 1 }));
+      if (!upd.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
+      return;
+    }
+    case COLLECTIONS.ORDERS: {
+      const target = doc as CollectionDocMap["orders"];
+      const cur = await db.get<never, "orders">(COLLECTIONS.ORDERS, target._id);
+      if (!cur) throw new Error(`Seed upsert missing existing doc on ${col}/${doc._id}`);
+      if (cur.status !== target.status) {
+        const { _id: _omitId, status: _omitStatus, ...rest } = target;
+        const moved = await transitionOrderStatus(db, cur._id, target.status, () => true, () => rest, target.updatedAt);
+        if (!moved.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
+        return;
+      }
+      const { _id: _omitId, status: _omitStatus, ...rest } = target;
+      const upd = await atomicPatchStateDoc(db, COLLECTIONS.ORDERS, cur._id, () => true, () => rest);
+      if (!upd.updated) throw new Error(`Seed upsert failed on ${col}/${doc._id}`);
+      return;
+    }
+    case COLLECTIONS.ORDER_PACKAGES: {
+      const target = doc as CollectionDocMap["orderPackages"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.DISPATCH_OFFERS: {
+      const target = doc as CollectionDocMap["dispatchOffers"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.PHOTO_REVIEWS: {
+      const target = doc as CollectionDocMap["photoReviews"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.SHIPMENTS: {
+      const target = doc as CollectionDocMap["shipments"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.REFUNDS: {
+      const target = doc as CollectionDocMap["refunds"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.TICKETS: {
+      const target = doc as CollectionDocMap["tickets"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.YARN_CLAIMS: {
+      const target = doc as CollectionDocMap["yarnClaims"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    case COLLECTIONS.BAG_STICKERS: {
+      const target = doc as CollectionDocMap["bagStickers"];
+      return upsertSeedStatusDoc(db, col, target, target._id);
+    }
+    default: {
+      throw new Error(`Unsupported seed state collection: ${String(col)}`);
+    }
+  }
+}
+
+async function upsertSeedStatusDoc<C extends StatusCollectionName>(
+  db: DbAdapter,
+  col: C,
+  target: StatusCollectionDocMap[C],
+  id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+): Promise<void> {
+  const cur = await db.get<never, C>(col, id);
+  if (!cur) throw new Error(`Seed upsert missing existing doc on ${col}/${target._id}`);
+  if (cur.status !== target.status) {
+    const moved = await atomicSpecValidatedTransition(
+      db,
+      col,
+      id,
+      () => true,
+      (existing) => ({ ...target, version: existing.version + 1 }),
+    );
+    if (!moved.updated) throw new Error(`Seed upsert failed on ${col}/${target._id}`);
+    return;
+  }
+  const { _id: _omitId, status: _omitStatus, ...rest } = target;
+  const upd = await atomicPatchStateDoc(
+    db,
+    col,
+    id,
+    () => true,
+    (existing) => ({ ...rest, version: existing.version + 1 }) as StateDocNonStatusPatch<C>,
+  );
+  if (!upd.updated) throw new Error(`Seed upsert failed on ${col}/${target._id}`);
 }
 
 export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise<void> {

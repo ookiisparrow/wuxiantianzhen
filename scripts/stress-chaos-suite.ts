@@ -394,9 +394,21 @@ async function scenarioS9() {
   const inner = new InMemoryDb();
   const reads: Record<string, number> = {};
   const db: DbAdapter = {
-    async get<T extends { _id: string }>(c: Parameters<DbAdapter["get"]>[0], id: string): Promise<T | null> { const r = await inner.get<T>(c, id); reads[c] = (reads[c] ?? 0) + (r ? 1 : 0); return r; },
-    async find<T extends { _id: string }>(c: Parameters<DbAdapter["find"]>[0], p: (doc: T) => boolean): Promise<T[]> { const r = await inner.find<T>(c, p); reads[c] = (reads[c] ?? 0) + r.length; return r; },
-    findWhere: (async <T extends { _id: string }>(c: Parameters<DbAdapter["findWhere"]>[0], f: Parameters<DbAdapter["findWhere"]>[1], fb?: (doc: T) => boolean, o?: Parameters<DbAdapter["findWhere"]>[3]): Promise<T[]> => { const r = await inner.findWhere<T>(c, f, fb, o); reads[c] = (reads[c] ?? 0) + r.length; return r; }) as DbAdapter["findWhere"],
+    get: (async (c, id) => {
+      const r = await inner.get(c, id);
+      reads[c] = (reads[c] ?? 0) + (r ? 1 : 0);
+      return r;
+    }) as DbAdapter["get"],
+    find: (async (c, p) => {
+      const r = await inner.find(c, p);
+      reads[c] = (reads[c] ?? 0) + r.length;
+      return r;
+    }) as DbAdapter["find"],
+    findWhere: (async (c, f, fb, o) => {
+      const r = await inner.findWhere(c, f, fb, o);
+      reads[c] = (reads[c] ?? 0) + r.length;
+      return r;
+    }) as DbAdapter["findWhere"],
     insert: (c, d) => inner.insert(c, d), put: (c, d) => inner.put(c, d), atomicUpdate: (c, id, g, m) => inner.atomicUpdate(c, id, g, m),
     remove: (c, id) => inner.remove(c, id), transaction: (fn) => inner.transaction(fn),
   };

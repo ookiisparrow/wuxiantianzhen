@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "205e45ad0674d26fbfecd8642905a5b5106eace68875edc00ead354f5be355bb";
+export const SYNC_COVERED_SHA256 = "0dd3117bd98bd14cf9780895cf64cf9bef85285aa1a7620649173ae97c8f1f08";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",

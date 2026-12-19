@@ -499,7 +499,7 @@ export async function recordPackageLogisticsLoss(
 ): Promise<RefundDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const pkg = await loadPackageChecked(db, params.packageId, { statuses: ["shipped"], statusErr: (s) => `仅在途包裹 (shipped) 可登记快递丢件，当前为 ${s}`, requireWeaver: true });
-  const { craftTotal } = sumPackageCraftAndYarn(pkg), primaryOrderId = pkg.orderIds[0] ?? pkg._id;
+  const { craftTotal } = sumPackageCraftAndYarn(pkg), primaryOrderId: OrderId = pkg.orderIds[0] ?? asOrderId(String(pkg._id));
   const [shipDoc, orderMap] = await Promise.all([
     db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
@@ -519,13 +519,13 @@ export async function recordPackageLogisticsLoss(
   const plannedRefDocs: RefundDoc[] = [];
   if (shouldCallWxGateway) {
     let remaining = buyerRefundFen as number;
-    const targets: readonly OrderId[] = pkg.orderIds.length > 0 ? pkg.orderIds : [asOrderId(primaryOrderId)];
+    const targets: readonly OrderId[] = pkg.orderIds.length > 0 ? pkg.orderIds : [primaryOrderId];
     for (let idx = 0; idx < targets.length && remaining > 0; idx++) {
       const oid = targets[idx]!, ord = orderMap.get(oid), sliceFen = asPositiveFen(Math.min(remaining, ord ? (ord.totalPaidFen as number) : remaining));
       plannedRefDocs.push({ ...baseLossRef, _id: idx === 0 ? rId : asRefundId(`${rId}_${idx}`), orderId: oid, amountFen: sliceFen, status: "refunding" });
       remaining -= sliceFen as number;
     }
-  } else plannedRefDocs.push({ ...baseLossRef, _id: rId, orderId: asOrderId(primaryOrderId), amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, status: "succeeded", completedAt: now });
+  } else plannedRefDocs.push({ ...baseLossRef, _id: rId, orderId: primaryOrderId, amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, status: "succeeded", completedAt: now });
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);

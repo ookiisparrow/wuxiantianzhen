@@ -12,6 +12,7 @@ import {
   asPackageId,
   asPatternId,
   asProductId,
+  asRefundId,
   asSkuCode,
   asTicketId,
   asUserId,
@@ -830,7 +831,7 @@ async function runSoak(): Promise<{
       { pkgId: "pkg_aged_pending_review", kind: "pending_review>24h", slaHours: 24, stillStale: (p) => p.aftersaleState === "pending_review" },
     ];
     for (const target of agedTargets) {
-      const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, target.pkgId);
+      const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(target.pkgId));
       if (!pkg) continue;
       const refTime =
         target.kind === "pending_review>24h"
@@ -876,8 +877,8 @@ async function runSoak(): Promise<{
     // Invariant 3: no_dropped_succeeded_refund
     const droppedRefunds: Array<{ refundId: string; refundStatus: string | null; orderStatus: string | null }> = [];
     for (const [refundId, gw] of gatewaySucceededRefunds.entries()) {
-      const refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, refundId);
-      const ordDoc = await db.get<OrderDoc>(COLLECTIONS.ORDERS, gw.orderId);
+      const refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(refundId));
+      const ordDoc = await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(gw.orderId));
       if (!refDoc || refDoc.status === "failed" || refDoc.status !== "succeeded") {
         droppedRefunds.push({
           refundId,
