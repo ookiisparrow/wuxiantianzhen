@@ -14,6 +14,80 @@ export interface DomHelpersSnippetParams {
   domCaptchaTextReSource: string;
 }
 
+export interface SharedAppRulesV1 {
+  AFTERSALE_CLOSED_TEXT_STRIP_RE: RegExp;
+  stripSyntheticOrderSlot: (id: string) => string;
+}
+
+export type GlobalWithSharedAppRules = typeof globalThis & Record<symbol, SharedAppRulesV1>;
+
+export interface InPageDomRisk {
+  finalUrl: string;
+  authRedirected: boolean;
+  captchaDetected: boolean;
+}
+
+export interface InPageCarrierCandidate {
+  el: HTMLElement;
+  code: string;
+  text: string;
+  priceFen: number;
+  priceInfos?: ReadonlyArray<{ logistics_cost?: unknown; insured_cost?: unknown }>;
+}
+
+export interface InPageDispatchInput {
+  targetOrderIds?: readonly string[];
+  parentOrderIdByTarget?: Record<string, string | undefined>;
+  knownRefundedOrderIds?: readonly string[];
+  weaverNo?: string;
+  blockedCarriers?: readonly string[];
+  excludedCarriers?: readonly string[];
+  preferJdUrgentRelay?: boolean;
+  primaryCarrier?: string;
+  fallbackCarrier?: string;
+  maxFreightFen?: number;
+}
+
+export interface InPageLocator {
+  orderIdInput?: string;
+  orderSearchTextarea?: string;
+  drawerContainer?: string;
+  aftersaleStatusInput?: string;
+  searchButtonText?: string;
+  openDrawerButtonText?: string;
+  senderAddressTrigger?: string;
+  carrierCardSelector?: string;
+  shippedTabText?: string;
+  submitButtonRegex?: string;
+  smartFillTextarea?: string;
+  smartFillActionText?: string;
+  contactNameInput?: string;
+  contactPhoneInput?: string;
+  detailAddressInput?: string;
+  aftersaleRemarkInput?: string;
+  smsCodeInput?: string;
+}
+
+export interface InPageDomHelpersRuntime {
+  sleepIn: (ms: number) => Promise<void>;
+  waitUntil: <T>(pred: () => T, timeoutMs?: number, pollMs?: number) => Promise<T>;
+  isVis: (el: Element | null | undefined) => boolean;
+  norm: (el: Element | null | undefined, compact?: boolean) => string;
+  isDisabled: (el: Element | null | undefined) => boolean;
+  setNative: (el: HTMLInputElement | HTMLTextAreaElement | Element | null | undefined, val: string, blur?: boolean) => boolean;
+  findBtn: (patterns: readonly RegExp[], scope?: ParentNode) => HTMLElement | null;
+  findDrawer: (sel?: string) => Element | null;
+  findOrderInput: (loc?: OrderInputLocator) => HTMLInputElement | HTMLTextAreaElement | null;
+  findTab: (re: RegExp) => HTMLElement | null;
+  ensurePendingTab: (clickIfInactive?: boolean) => boolean;
+  extractIds: (txt: string | null | undefined) => string[];
+  matchSkuExact: (txt: string | null | undefined, code: string | null | undefined) => boolean;
+  normCarrier: (raw: string | null | undefined, fallbackRaw?: boolean) => string;
+  pickBestCarrier: <T extends InPageCarrierCandidate>(items: readonly T[], inp: InPageDispatchInput, fallbackRaw?: boolean) => T | null;
+  isVcDomActive: () => boolean;
+  checkPageRiskDom: () => InPageDomRisk;
+}
+
 const DEFAULT_DRAWER_SELECTOR =
   ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']";
 const VC_DOM_SELECTOR =
