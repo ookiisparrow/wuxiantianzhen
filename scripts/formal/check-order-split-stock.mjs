@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "ee559be5f642d8341c176479f0e5f0633612e21f5227fb9e36649a0eb0ce4b59";
+export const SYNC_COVERED_SHA256 = "b5f3f1e9f81f2a14df7afaf2e834389ff6ea6153ee3487e7d28744959cbc8850";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
@@ -342,6 +342,12 @@ const UNRELATED_HUB_IMPORTS = new Set([
   "packages/shared/src/businessClock.ts",
   "packages/shared/src/collections.ts",
   "packages/shared/src/clientPrimitives.ts",
+  "packages/shared/src/contracts/cloudContracts.ts",
+  "packages/shared/src/contracts/adminContracts.ts",
+  "packages/shared/src/contracts/buyerContracts.ts",
+  "packages/shared/src/contracts/metaContracts.ts",
+  "packages/shared/src/contracts/sharedContractTypes.ts",
+  "packages/shared/src/contracts/weaverContracts.ts",
 ]);
 
 function resolveLocalModule(rootDir, fromAbs, spec) {

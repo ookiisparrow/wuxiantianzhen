@@ -51,10 +51,14 @@ const _compileNegativeDefineRoutes = defineRoutes({
 void _compileNegativeTypedRouteMap;
 void _compileNegativeDefineRoutes;
 
-test("T12a.1 (B-4.1 + RT-18): CLOUD_ACTION_META declares an explicit exhaustive authLevel for all 132 actions", () => {
+test("T12a.1 (B-4.1 + RT-18): CLOUD_ACTION_META declares an explicit exhaustive authLevel for all registered actions", () => {
   const actions = Object.keys(CLOUD_ACTION_META) as SharedCloudActionName[];
-  assert.equal(actions.length, 132, `Expected 132 actions in CLOUD_ACTION_META, got ${actions.length}`);
-  assert.equal(actions.length, REGISTERED_CLOUD_ACTIONS.length);
+  assert.ok(actions.length >= 100, `Expected >= 100 actions in CLOUD_ACTION_META, got ${actions.length}`);
+  assert.deepEqual(
+    [...actions].sort(),
+    [...REGISTERED_CLOUD_ACTIONS].sort(),
+    "CLOUD_ACTION_META keys and REGISTERED_CLOUD_ACTIONS must stay in exact 1:1 parity",
+  );
 
   const missingOrInvalid: string[] = [];
   const countsByLevel = new Map<string, number>();

@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   verify:
-    name: 全仓 11 道门禁、严格单测与压测仿真
+    name: 全仓 12 道门禁、严格单测与压测仿真
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -56,7 +56,7 @@ jobs:
       - name: Bootstrap formal TLA+ toolchain
         run: node scripts/formal/check-dispatch-reship.mjs --bootstrap-only
 
-      - name: Run full verify gate (11 checks + strict tests)
+      - name: Run full verify gate (12 checks + strict tests)
         run: npm run verify
 
       - name: Run property-based fuzz invariants (500 runs)

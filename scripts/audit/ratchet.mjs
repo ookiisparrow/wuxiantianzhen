@@ -1147,13 +1147,15 @@ export function checkRatchet(opts = {}) {
     if (typeof baseProse !== "number") {
       violations.push("Missing maxProseCommentLines in ratchet-baseline.json");
     } else if (curProse > baseProse) {
-      const topProseFiles = Object.entries(measured.details.proseCommentLinesByFile ?? {})
-        .sort(([, a], [, b]) => b - a)
-        .slice(0, 6)
+      const proseEntries = Object.entries(measured.details.proseCommentLinesByFile ?? {})
+        .sort(([relA, a], [relB, b]) => b - a || relA.localeCompare(relB));
+      const shownFiles = proseEntries
+        .slice(0, 12)
         .map(([rel, count]) => `${rel}(${count})`)
         .join(", ");
+      const extraCount = proseEntries.length > 12 ? `, +${proseEntries.length - 12} more` : "";
       violations.push(
-        `maxProseCommentLines: ${curProse} > baseline ${baseProse} (+${curProse - baseProse}) — trim redundant prose comments${topProseFiles ? ` (top: ${topProseFiles})` : ""}`,
+        `maxProseCommentLines: ${curProse} > baseline ${baseProse} (+${curProse - baseProse}) — remove narrative comments (in .js files, pure JSDoc type tags like @param/@returns/@type without prose count as 0)${shownFiles ? ` [files: ${shownFiles}${extraCount}]` : ""}`,
       );
     } else if (curProse < baseProse) {
       improvements.push(`maxProseCommentLines: ${baseProse} -> ${curProse}`);
