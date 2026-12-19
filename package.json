@@ -37,7 +37,7 @@
     "lint": "oxlint --type-aware -c .oxlintrc.json packages/shared/src packages/cloud/src packages/workstation/src packages/admin/src packages/mp-weaver packages/mp-buyer scripts",
     "check:test-hygiene": "node scripts/audit/test-hygiene.mjs",
     "test": "node scripts/link-workspaces.mjs && node scripts/run-tests.mjs",
-    "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts packages/cloud/src/__tests__/stateful_conformance.test.ts",
+    "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts packages/cloud/src/__tests__/stateful_conformance.test.ts packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts",
     "audit:ratchet": "node scripts/audit/ratchet.mjs",
     "audit:bypass-range": "node scripts/audit/bypass-range.mjs",
     "check:formal-drift": "node scripts/formal/check-dispatch-reship.mjs --drift-only && node scripts/formal/check-order-split-stock.mjs --drift-only",
