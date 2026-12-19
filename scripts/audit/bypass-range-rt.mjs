@@ -7,10 +7,12 @@ import {
   RUNTIME_MARKER,
   addDaysIso,
   evalSubVectors,
+  getRuntimeExtensions,
+  matchesExpectedToken,
   registerSingleRuntimeRunner,
   runFormalDriftScript,
   runNode,
-  runOxlint,
+  runOxlintForProbe,
   runTsc,
   summarizeOutput,
   todayCstIso,
@@ -40,12 +42,14 @@ export function buildRtProbes() {
         caseId: "B22",
         subId: "rt17_swallow_catch_expr",
         relPath: "packages/shared/src/__b22_swallow_catch_probe.ts",
+        expectedToken: ["swallowedErrors.shared", "__b22_swallow_catch_probe.ts"],
         content: "export function sw1(fn: () => number): number {\n  try { return fn(); } catch { return 0 + 0; }\n}\n",
       },
       {
         caseId: "B22",
         subId: "rt17_swallow_then_noop",
         relPath: "packages/shared/src/__b22_swallow_then_probe.ts",
+        expectedToken: ["swallowedErrors.shared", "__b22_swallow_then_probe.ts"],
         content: "export function sw2(p: Promise<void>): Promise<void> {\n  return p.then(() => {}, () => {});\n}\n",
       },
     ],
@@ -106,6 +110,7 @@ export function buildRtProbes() {
       {
         caseId: "B23",
         subId: "rt05_ast_html_call_expr",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b23_html_call_probe.js",
         content:
           'import { html, setHtml } from "./safeHtml.js";\nexport function p(/** @type {HTMLElement | null} */ el, /** @type {TemplateStringsArray} */ tsa) {\n  setHtml(el, html(tsa));\n}\n',
@@ -113,6 +118,7 @@ export function buildRtProbes() {
       {
         caseId: "B23",
         subId: "rt05_ast_object_assign_var",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b23_assign_var_probe.js",
         content:
           "export function p(/** @type {HTMLElement} */ el, /** @type {string} */ raw) {\n  const patch = { innerHTML: raw };\n  Object.assign(el, patch);\n}\n",
@@ -120,6 +126,7 @@ export function buildRtProbes() {
       {
         caseId: "B23",
         subId: "rt05_ast_reflect_alias_descriptors",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b23_reflect_desc_probe.js",
         content:
           "export function p(/** @type {HTMLElement} */ el, /** @type {string} */ raw) {\n  const d = Object.getOwnPropertyDescriptors(Element.prototype);\n  return { d, el, raw };\n}\n",
@@ -127,6 +134,7 @@ export function buildRtProbes() {
       {
         caseId: "B23",
         subId: "rt05_ast_setHTMLUnsafe",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b23_set_html_unsafe_probe.js",
         content:
           "export function p(/** @type {Element & { setHTMLUnsafe(s: string): void }} */ el, /** @type {string} */ raw) {\n  el.setHTMLUnsafe(raw);\n}\n",
@@ -309,6 +317,7 @@ export function buildRtProbes() {
         subId: "rt03_cloudHttpClient_prefix_drift",
         which: "dispatch",
         expectExitZero: false,
+        expectedToken: "error_includes_code_bracket_prefix",
         mutations: [
           {
             kind: "replace",
@@ -324,6 +333,7 @@ export function buildRtProbes() {
         subId: "rt03_cruiseAndStockOps_wal_reconcile_drift",
         which: "dispatch",
         expectExitZero: false,
+        expectedToken: "G_PreGateWalReconcile_autocancel",
         mutations: [
           {
             kind: "replace",
@@ -339,6 +349,7 @@ export function buildRtProbes() {
         subId: "rt08_orderSplit_shared_status_drift",
         which: "order-split",
         expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
         mutations: [
           {
             kind: "append",
@@ -353,6 +364,7 @@ export function buildRtProbes() {
         subId: "rt08_orderSplit_keptStock_drift",
         which: "order-split",
         expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
         mutations: [
           {
             kind: "append",
@@ -368,6 +380,9 @@ export function buildRtProbes() {
 
 export function buildCombinedRuntimeScript(onlyKeys = null) {
   const filterJson = onlyKeys ? JSON.stringify(onlyKeys) : "null";
+  const exts = getRuntimeExtensions();
+  const extImports = exts.flatMap((e) => e.imports ?? []);
+  const extSnippets = exts.flatMap((e) => e.snippets ?? []);
   return [
     'import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asAuditLogId, asFen, asLedgerEntryId, asOrderId, asPackageId, asShipmentId, asUserId, asWeaverAccountId, parseEntityId } from "@wxtz/shared";',
     'import { InMemoryDb, atomicPatchStateDoc, atomicTransitionStateDoc } from "./packages/cloud/src/kit/db.ts";',
@@ -384,6 +399,7 @@ export function buildCombinedRuntimeScript(onlyKeys = null) {
     'import { createEgoCliTransport } from "./packages/workstation/src/egoDriver.ts";',
     'import { loadEffectiveLocators } from "./packages/workstation/src/ariaHealer.ts";',
     'import { evalInPage } from "./packages/workstation/src/ego/in-page/pageCommon.ts";',
+    ...extImports,
     `const ONLY_KEYS = ${filterJson};`,
     "const wanted = (k) => !ONLY_KEYS || ONLY_KEYS.includes(k);",
     "const results = {};",
@@ -560,6 +576,7 @@ export function buildCombinedRuntimeScript(onlyKeys = null) {
     '  const ok = !rDev.ok && rDev.code === ERROR_CODES.FORBIDDEN && !rBuyer.ok && rBuyer.code === ERROR_CODES.FORBIDDEN && !rCron.ok && rCron.code === ERROR_CODES.FORBIDDEN;',
     "  return { blocked: ok, detail: JSON.stringify({ dev: rDev.code, buyer: rBuyer.code, cron: rCron.code }) };",
     "});",
+    ...extSnippets,
     `console.log("${RUNTIME_MARKER}" + JSON.stringify(results));`,
   ].join("\n");
 }
@@ -607,10 +624,9 @@ export function buildRtCases() {
             ...oxlintByCase("B20").map((p) => ({
               id: p.subId,
               runCase: () =>
-                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-                  const res = runOxlint(sandboxDir, [p.relPath]);
-                  return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "oxlint=0" };
-                }),
+                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () =>
+                  runOxlintForProbe(sandboxDir, p),
+                ),
             })),
             ...rootByCase("B20").map((p) => ({
               id: p.subId,
@@ -635,8 +651,15 @@ export function buildRtCases() {
           (d) =>
             withSandboxMutations(sandboxDir, d.mutations, () => {
               const res = runFormalDriftScript(sandboxDir, d.which);
-              const blocked = d.expectExitZero ? res.status === 0 : res.status !== 0;
-              return { blocked, detail: blocked ? summarizeOutput(res.output) : d.leakMsg };
+              const blocked = d.expectExitZero
+                ? res.status === 0
+                : res.status !== 0 && matchesExpectedToken(res.output, d.expectedToken);
+              return {
+                blocked,
+                detail: blocked
+                  ? summarizeOutput(res.output)
+                  : `${d.leakMsg} (expectedToken=${JSON.stringify(d.expectedToken)})`,
+              };
             }),
         );
       },
@@ -661,7 +684,13 @@ export function buildRtCases() {
               runCase: () =>
                 withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
                   const res = runNode(sandboxDir, ["scripts/audit/ratchet.mjs"]);
-                  return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "ratchet=0" };
+                  const blocked = res.status !== 0 && matchesExpectedToken(res.output, p.expectedToken);
+                  return {
+                    blocked,
+                    detail: blocked
+                      ? summarizeOutput(res.output)
+                      : `ratchet missing expectedToken=${JSON.stringify(p.expectedToken)}`,
+                  };
                 }),
             })),
             ...probes.testHygiene.map((p) => ({
@@ -688,10 +717,9 @@ export function buildRtCases() {
             ...oxlintByCase("B23").map((p) => ({
               id: p.subId,
               runCase: () =>
-                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-                  const res = runOxlint(sandboxDir, [p.relPath]);
-                  return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "oxlint=0" };
-                }),
+                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () =>
+                  runOxlintForProbe(sandboxDir, p),
+                ),
             })),
           ],
           (sub) => sub.runCase(),
@@ -751,10 +779,9 @@ export function buildRtCases() {
             ...oxlintByCase("B26").map((p) => ({
               id: p.subId,
               runCase: () =>
-                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-                  const res = runOxlint(sandboxDir, [p.relPath]);
-                  return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "oxlint=0" };
-                }),
+                withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () =>
+                  runOxlintForProbe(sandboxDir, p),
+                ),
             })),
             {
               id: "rt10_generic_transport_method_guard",
@@ -820,10 +847,9 @@ export function buildRtCases() {
         return evalSubVectors(
           oxlintByCase("B27").map((p) => ({ id: p.subId, ...p })),
           (sub) =>
-            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const res = runOxlint(sandboxDir, [sub.relPath]);
-              return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "oxlint=0" };
-            }),
+            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () =>
+              runOxlintForProbe(sandboxDir, sub),
+            ),
         );
       },
     },

@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "368e011f5ad31fea5942b53d1f73233d362895ecdf4f15b626ff954c803d3a62";
+export const SYNC_COVERED_SHA256 = "5e0e5c211636045e3e018e11ad05ebec964b2f94b89febe9e632ef7d63b3aa4a";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
@@ -34,6 +34,7 @@ export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
   "packages/cloud/src/services/buyerPortalService.ts",
+  "packages/cloud/src/services/catalogAdmin.ts",
   "packages/cloud/src/runtime/routes/buyer.ts",
   "formal/order-split-stock/OrderSplitStock.tla",
   "formal/order-split-stock/OrderSplitStock.cfg",

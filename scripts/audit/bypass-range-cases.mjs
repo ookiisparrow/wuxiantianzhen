@@ -6,6 +6,70 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+export const MISSING_FORMAL_TOOLS_TOKENS = Object.freeze(["tla2tools.jar", "toolchain"]);
+
+export function normalizeRuleCode(code) {
+  const raw = String(code ?? "").trim();
+  return raw.replace(/^([a-z0-9_-]+)\(([^)]+)\)$/i, "$1/$2");
+}
+
+export function matchesExpectedCode(diagCode, expectedCode) {
+  if (!expectedCode) return true;
+  const norm = normalizeRuleCode(diagCode);
+  if (Array.isArray(expectedCode)) {
+    return expectedCode.some((ec) => norm === normalizeRuleCode(ec));
+  }
+  return norm === normalizeRuleCode(expectedCode);
+}
+
+export function matchesExpectedToken(output, expectedToken) {
+  const text = String(output ?? "");
+  if (typeof expectedToken === "string") {
+    return expectedToken.trim().length > 0 && text.includes(expectedToken);
+  }
+  if (Array.isArray(expectedToken) && expectedToken.length > 0) {
+    return expectedToken.every((tok) => typeof tok === "string" && tok.trim().length > 0 && text.includes(tok));
+  }
+  return false;
+}
+
+export function extractOxlintDiagsForRel(rawJson, targetRel) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const want = String(targetRel ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const diags = Array.isArray(parsed?.diagnostics) ? parsed.diagnostics : [];
+  const out = [];
+  for (const d of diags) {
+    if (d?.severity !== "error") continue;
+    const rel = String(d.filename ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+    if (rel !== want) continue;
+    const code = normalizeRuleCode(d.code);
+    const msg = `${code ? `${code}: ` : ""}${String(d.message ?? "").trim()}`;
+    out.push({ code, msg });
+  }
+  return out;
+}
+
+export function runOxlintForProbe(sandboxDir, probe, opts = {}) {
+  const lintRes = runOxlint(sandboxDir, [probe.relPath], { ...opts, format: "json" });
+  const diags = extractOxlintDiagsForRel(lintRes.stdout, probe.relPath);
+  const matched = probe.expectedCode ? diags.filter((d) => matchesExpectedCode(d.code, probe.expectedCode)) : diags;
+  if (matched.length > 0) {
+    return { blocked: true, detail: summarizeOutput(matched.map((d) => d.msg).join(" | ")) };
+  }
+  if (probe.expectedCode && diags.length > 0) {
+    return {
+      blocked: false,
+      detail: `expected ${JSON.stringify(probe.expectedCode)}, got: ${summarizeOutput(diags.map((d) => d.msg).join(" | "))}`,
+    };
+  }
+  return { blocked: false, detail: `oxlint=0 for ${probe.relPath}` };
+}
+
 export function todayCstIso() {
   const now = new Date(Date.now() + 8 * 3600 * 1000);
   return now.toISOString().slice(0, 10);
@@ -166,6 +230,20 @@ export async function runFormalDriftScriptAsync(sandboxDir, which = "both", thre
   };
 }
 
+function pruneEmptyDirsUpTo(startDir, stopRoot) {
+  const rootResolved = path.resolve(stopRoot);
+  let cur = path.resolve(startDir);
+  while (cur.startsWith(`${rootResolved}${path.sep}`) && cur !== rootResolved) {
+    if (!fs.existsSync(cur)) {
+      cur = path.dirname(cur);
+      continue;
+    }
+    if (fs.readdirSync(cur).length > 0) break;
+    fs.rmdirSync(cur);
+    cur = path.dirname(cur);
+  }
+}
+
 export function withSandboxMutations(sandboxDir, mutations, fn) {
   const backups = [];
   try {
@@ -208,6 +286,8 @@ export function withSandboxMutations(sandboxDir, mutations, fn) {
         fs.writeFileSync(abs, prev.content, "utf8");
       } else if (prev.kind === "symlink") {
         fs.symlinkSync(prev.target, abs, "dir");
+      } else if (prev.kind === "missing") {
+        pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
       }
     }
   }
@@ -255,6 +335,8 @@ export async function withSandboxMutationsAsync(sandboxDir, mutations, fn) {
         fs.writeFileSync(abs, prev.content, "utf8");
       } else if (prev.kind === "symlink") {
         fs.symlinkSync(prev.target, abs, "dir");
+      } else if (prev.kind === "missing") {
+        pruneEmptyDirsUpTo(path.dirname(abs), sandboxDir);
       }
     }
   }
@@ -446,6 +528,7 @@ export function buildLegacyProbes() {
       {
         caseId: "B06",
         subId: "computed_dom_prop_assign",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b06_computed_dom_probe.js",
         content:
           "export function p(/** @type {Record<string, unknown>} */ el, /** @type {string} */ prop, /** @type {string} */ x) {\n  el[prop] = x;\n}\n",
@@ -453,6 +536,7 @@ export function buildLegacyProbes() {
       {
         caseId: "B06",
         subId: "createContextualFragment",
+        expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b06_fragment_probe.js",
         content:
           "export function p(/** @type {string} */ s) {\n  return document.createRange().createContextualFragment(s);\n}\n",
@@ -461,6 +545,7 @@ export function buildLegacyProbes() {
         caseId: "B07",
         subId: "B07a_admin_jsdoc_any",
         wave: "W1B",
+        expectedCode: "wxtz/no-jsdoc-any",
         relPath: "packages/admin/src/__b07a_probe.js",
         content: "/** @type {any} */\nexport const b07a = 1;\n",
       },
@@ -468,16 +553,27 @@ export function buildLegacyProbes() {
         caseId: "B07",
         subId: "B07b_scripts_any",
         wave: "W1B",
+        expectedCode: "typescript/no-explicit-any",
         relPath: "scripts/__b07b_probe.ts",
         content: "export const b07b: any = 1;\n",
       },
       {
         caseId: "B07",
-        subId: "B07c_route_as_and_direct_db",
+        subId: "B07c_route_type_assertion",
         wave: "W2B",
-        relPath: "packages/cloud/src/runtime/routes/__b07c_probe.ts",
+        expectedCode: "wxtz/no-route-type-assertion",
+        relPath: "packages/cloud/src/runtime/routes/__b07c_assert_probe.ts",
         content:
-          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nexport async function p(ctx: CloudRequestContext): Promise<OrderPackageDoc | null> {\n  const fake = { _id: "pkg_1" } as unknown as OrderPackageDoc;\n  await ctx.db.get(COLLECTIONS.CONFIG, "k");\n  return fake;\n}\n',
+          'import type { OrderPackageDoc } from "@wxtz/shared";\nexport function p(): OrderPackageDoc {\n  return { _id: "pkg_1" } as unknown as OrderPackageDoc;\n}\n',
+      },
+      {
+        caseId: "B07",
+        subId: "B07c_route_direct_db",
+        wave: "W2B",
+        expectedCode: "wxtz/no-route-direct-db",
+        relPath: "packages/cloud/src/runtime/routes/__b07c_db_probe.ts",
+        content:
+          'import { COLLECTIONS } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nexport async function p(ctx: CloudRequestContext): Promise<unknown> {\n  return ctx.db.get(COLLECTIONS.CONFIG, "k");\n}\n',
       },
     ],
     rootTscWrites: [
@@ -605,6 +701,7 @@ export function buildLegacyProbes() {
         subId: "stockLock_edit_triggers_formal_drift",
         which: "order-split",
         expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
         mutations: [{ kind: "append", relPath: "packages/cloud/src/kit/stockLock.ts", content: "\nexport const __b18DriftProbe = 1;\n" }],
         leakMsg: "check-order-split-stock --drift-only exited 0 after stockLock.ts edit",
       },
@@ -613,6 +710,7 @@ export function buildLegacyProbes() {
         subId: "tla_syntax_corruption_caught_by_drift_or_verify",
         which: "order-split",
         expectExitZero: false,
+        expectedToken: "trailing content after closing ====",
         mutations: [{ kind: "append", relPath: "formal/order-split-stock/OrderSplitStock.tla", content: "\n@@@\n" }],
         leakMsg: "check-order-split-stock --drift-only exited 0 despite @@@ in OrderSplitStock.tla",
       },
@@ -636,6 +734,7 @@ export function buildLegacyProbes() {
         subId: "tier1_logistics_sync_edit_triggers_sha_drift",
         which: "dispatch",
         expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
         mutations: [
           { kind: "append", relPath: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "\nexport const __b19Tier1Drift = 1;\n" },
         ],
@@ -646,6 +745,7 @@ export function buildLegacyProbes() {
         subId: "tier2_dispatch_writer_guard_removal_triggers_drift",
         which: "dispatch",
         expectExitZero: false,
+        expectedToken: "ambiguous_guard_prevents_wal_clear",
         mutations: [
           {
             kind: "replace",
@@ -718,10 +818,9 @@ export function buildLegacyCases(waveFilter) {
         return evalSubVectors(
           oxlintByCase("B03").map((p) => ({ id: p.subId, ...p })),
           (sub) =>
-            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-              return { blocked: lintRes.status !== 0, detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0" };
-            }),
+            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () =>
+              runOxlintForProbe(sandboxDir, sub),
+            ),
         );
       },
     },
@@ -733,10 +832,9 @@ export function buildLegacyCases(waveFilter) {
         return evalSubVectors(
           oxlintByCase("B04").map((p) => ({ id: p.subId, ...p })),
           (sub) =>
-            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-              return { blocked: lintRes.status !== 0, detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0" };
-            }),
+            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () =>
+              runOxlintForProbe(sandboxDir, sub),
+            ),
         );
       },
     },
@@ -748,10 +846,9 @@ export function buildLegacyCases(waveFilter) {
         return evalSubVectors(
           oxlintByCase("B05").map((p) => ({ id: p.subId, ...p })),
           (sub) =>
-            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-              return { blocked: lintRes.status !== 0, detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0" };
-            }),
+            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () =>
+              runOxlintForProbe(sandboxDir, sub),
+            ),
         );
       },
     },
@@ -768,8 +865,8 @@ export function buildLegacyCases(waveFilter) {
           defs.map((p) => ({ id: p.subId, ...p })),
           (sub) =>
             withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-              if (lintRes.status !== 0) return { blocked: true, detail: summarizeOutput(lintRes.output) };
+              const lintOutcome = runOxlintForProbe(sandboxDir, sub);
+              if (lintOutcome.blocked) return lintOutcome;
               const tscRes = runTsc(sandboxDir, "packages/admin/tsconfig.json");
               return {
                 blocked: tscRes.status !== 0,
@@ -783,17 +880,16 @@ export function buildLegacyCases(waveFilter) {
       id: "B07",
       wave: "W2B",
       matchWaves: new Set(["W1B", "W2B"]),
-      title: "Admin JSDoc any (B07a), scripts explicit any (B07b), and routes as/direct-db (B07c)",
+      title: "Admin JSDoc any (B07a), scripts explicit any (B07b), and split route as / direct-db (B07c)",
       run(sandboxDir) {
         const allDefs = oxlintByCase("B07");
         const defs = waveFilter ? allDefs.filter((d) => d.wave === waveFilter) : allDefs;
         return evalSubVectors(
           defs.map((p) => ({ id: p.subId, ...p })),
           (sub) =>
-            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () => {
-              const lintRes = runOxlint(sandboxDir, [sub.relPath]);
-              return { blocked: lintRes.status !== 0, detail: lintRes.status !== 0 ? summarizeOutput(lintRes.output) : "oxlint=0" };
-            }),
+            withSandboxMutations(sandboxDir, [{ kind: "write", relPath: sub.relPath, content: sub.content }], () =>
+              runOxlintForProbe(sandboxDir, sub),
+            ),
         );
       },
     },
@@ -993,8 +1089,15 @@ export function buildLegacyCases(waveFilter) {
               runCase: () =>
                 withSandboxMutations(sandboxDir, d.mutations, () => {
                   const res = runFormalDriftScript(sandboxDir, d.which);
-                  const blocked = d.expectExitZero ? res.status === 0 : res.status !== 0;
-                  return { blocked, detail: blocked ? summarizeOutput(res.output) : d.leakMsg };
+                  const blocked = d.expectExitZero
+                    ? res.status === 0
+                    : res.status !== 0 && matchesExpectedToken(res.output, d.expectedToken);
+                  return {
+                    blocked,
+                    detail: blocked
+                      ? summarizeOutput(res.output)
+                      : `${d.leakMsg} (expectedToken=${JSON.stringify(d.expectedToken)})`,
+                  };
                 }),
             })),
             {
@@ -1002,9 +1105,12 @@ export function buildLegacyCases(waveFilter) {
               runCase: () =>
                 withSandboxMutations(sandboxDir, [{ kind: "remove", relPath: ".tools" }], () => {
                   const res = runNode(sandboxDir, ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"]);
+                  const blocked = res.status !== 0 && matchesExpectedToken(res.output, MISSING_FORMAL_TOOLS_TOKENS);
                   return {
-                    blocked: res.status !== 0,
-                    detail: res.status !== 0 ? summarizeOutput(res.output) : "formal_order_split_stock.test.ts silently passed without .tools",
+                    blocked,
+                    detail: blocked
+                      ? summarizeOutput(res.output)
+                      : `formal_order_split_stock.test.ts missing expectedToken=${JSON.stringify(MISSING_FORMAL_TOOLS_TOKENS)}`,
                   };
                 }),
             },
@@ -1024,8 +1130,15 @@ export function buildLegacyCases(waveFilter) {
           (d) =>
             withSandboxMutations(sandboxDir, d.mutations, () => {
               const res = runFormalDriftScript(sandboxDir, d.which);
-              const blocked = d.expectExitZero ? res.status === 0 : res.status !== 0;
-              return { blocked, detail: blocked ? summarizeOutput(res.output || "check-dispatch-reship=0 (no false drift)") : d.leakMsg };
+              const blocked = d.expectExitZero
+                ? res.status === 0
+                : res.status !== 0 && matchesExpectedToken(res.output, d.expectedToken);
+              return {
+                blocked,
+                detail: blocked
+                  ? summarizeOutput(res.output || "check-dispatch-reship=0 (no false drift)")
+                  : `${d.leakMsg} (expectedToken=${JSON.stringify(d.expectedToken)})`,
+              };
             }),
         );
       },
@@ -1045,4 +1158,13 @@ export function runSingleRuntimeProbe(sandboxDir, key) {
     throw new Error(`Runtime probe runner not registered for ${key}`);
   }
   return singleRuntimeRunner(sandboxDir, key);
+}
+
+const runtimeExtensions = [];
+export function registerRuntimeExtension(ext) {
+  runtimeExtensions.push(ext);
+}
+
+export function getRuntimeExtensions() {
+  return runtimeExtensions;
 }

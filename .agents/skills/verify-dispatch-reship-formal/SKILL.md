@@ -18,7 +18,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 双层漂移校验（Dual-Tier）与 `AUTO_RESHIP_MAX_COUNT` 一致性由 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）：
 - **Tier-1（10 个根文件 + 5 个突变体 `.cfg` = 15 文件非传递 SHA-256 + 相对 sidecar 白名单 fail-closed 守卫）**：精确覆盖纯内核、状态分类器、云端状态机与 TLA+ 模型/配置（`shippingSchedule.ts`、`bookingOutcome.ts`、`dispatchReship.kernel.ts`、`reshipAndReset.ts`、`logisticsSync.ts`、`dispatchQueue.ts`、`douyinCsv.ts`、`douyinAftersaleOps.ts`、`DispatchReship.tla`、`DispatchReship.cfg` 及 `mutants/*.cfg`）；任何新增未列出的本地相对 import（含 `.js -> .ts` 与动态 `import()`）立即触发漂移阻断。
-- **Tier-2（11 个命令式壳文件 / 34 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：覆盖 `dispatchWalReconciler.ts`、`egoCdpDriver.ts`、`dispatchWriter.ts`、`stateStore.ts`、`fulfillment.ts`、`cdpAutoReshipOps.ts`、`cdpDispatchWaveOps.ts`、`cruiseAndStockOps.ts`、`cdpCatalogAndPullOps.ts`、`cloudHttpClient.ts`、`adminConsoleService.ts`，在不因无关注释或非核心改动产生误报的同时，守住 WAL Fail-Closed、`!isAmbiguous`、撤件前对账、`[CODE]` 前缀、`BrowserLockToken` 与孤儿待撤合成。
+- **Tier-2（11 个命令式壳文件 / 37 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：覆盖 `dispatchWalReconciler.ts`、`egoCdpDriver.ts`、`dispatchWriter.ts`、`stateStore.ts`、`fulfillment.ts`、`cdpAutoReshipOps.ts`、`cdpDispatchWaveOps.ts`、`cruiseAndStockOps.ts`、`cdpCatalogAndPullOps.ts`、`cloudHttpClient.ts`、`adminConsoleService.ts`，在不因无关注释或非核心改动产生误报的同时，守住 WAL Fail-Closed（含 `!forceReconcile && !hasSubmittingDispatchCheckpoint` 极性与禁 `saveDispatchCheckpoints(..., [])` 清空）、`!isAmbiguous`、`G_ReshipLiveRefundCheck`、撤件前对账、`[CODE]` 前缀、`BrowserLockToken` 与孤儿待撤合成。
 
 凡触发漂移检查或改动发件/WAL/撤件/换发/物流回导/退单冻结逻辑时，运行完整模型检验：
 

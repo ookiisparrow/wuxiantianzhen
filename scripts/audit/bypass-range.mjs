@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Negative acceptance test range for repository guard bypasses (B01-B28, including RT-01..RT-18).
+ * Negative acceptance test range for repository guard bypasses (B01-B34, including RT-01..RT-18 and Wave 4 F/FB regressions).
  * Full runs use the Option C2-D 4-phase thread-capped parallel batching architecture with strict
- * per-file diagnostic attribution and automatic isolated single-file fallback before marking RED.
+ * per-file & per-rule diagnostic attribution and automatic isolated single-file fallback before marking RED.
  *
  * Usage:
  *   node scripts/audit/bypass-range.mjs [--case B01,B02] [--wave W1A] [--json] [--expect-all-red]
@@ -13,9 +13,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainModule } from "../verify-receipt.mjs";
+import { evaluateFormalDrift } from "../formal/check-dispatch-reship.mjs";
+import { evaluateOrderSplitStockDrift } from "../formal/check-order-split-stock.mjs";
+import { checkRatchet } from "./ratchet.mjs";
 import {
+  MISSING_FORMAL_TOOLS_TOKENS,
   buildLegacyCases,
   buildLegacyProbes,
+  matchesExpectedCode,
+  matchesExpectedToken,
+  normalizeRuleCode,
   runFormalDriftScriptAsync,
   runNode,
   runNodeAsync,
@@ -33,10 +40,16 @@ import {
   buildRtProbes,
   parseRuntimeBatchOutput,
 } from "./bypass-range-rt.mjs";
+import {
+  B31_ARCH_GUARD_SPECS,
+  W4_RUNTIME_KEYS,
+  buildW4Cases,
+  buildW4Probes,
+} from "./bypass-range-w4.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-const ALL_WAVES = ["W1A", "W1B", "W2A", "W2B", "W2C", "W3A", "W3B"];
+const ALL_WAVES = ["W1A", "W1B", "W2A", "W2B", "W2C", "W3A", "W3B", "W4"];
 
 function parseArgs(argv) {
   let caseFilter = null;
@@ -171,7 +184,7 @@ function createSandbox(rootDir) {
 }
 
 function buildAllCases(waveFilter = null) {
-  return [...buildLegacyCases(waveFilter), ...buildRtCases()];
+  return [...buildLegacyCases(waveFilter), ...buildRtCases(), ...buildW4Cases()];
 }
 
 function normalizeRel(filePath) {
@@ -191,11 +204,17 @@ function extractOxlintErrorsByFile(rawJson) {
     if (d?.severity !== "error") continue;
     const rel = normalizeRel(d.filename);
     if (!rel) continue;
-    const msg = `${d.code ? `${d.code}: ` : ""}${String(d.message ?? "").trim()}`;
+    const code = normalizeRuleCode(d.code);
+    const msg = `${code ? `${code}: ` : ""}${String(d.message ?? "").trim()}`;
     if (!byFile.has(rel)) byFile.set(rel, []);
-    byFile.get(rel).push(msg);
+    byFile.get(rel).push({ code, msg });
   }
   return byFile;
+}
+
+function filterOxlintDiagsForProbe(diags, expectedCode) {
+  if (!Array.isArray(diags)) return [];
+  return expectedCode ? diags.filter((d) => matchesExpectedCode(d.code, expectedCode)) : diags;
 }
 
 function extractTscErrorsByToken(output) {
@@ -208,12 +227,12 @@ function recordResult(bucket, caseId, subId, blocked, detail, wave = null) {
   bucket.get(caseId).set(subId, { id: subId, wave, status: blocked ? "PASS" : "RED", detail });
 }
 
-async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
-  const ratchetBatch = [...legacyProbes.ratchet, ...rtProbes.ratchet];
-  const oxlintBatch = [...legacyProbes.oxlint, ...rtProbes.oxlint];
-  const hygieneBatch = rtProbes.testHygiene;
+async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
+  const ratchetBatch = [...legacyProbes.ratchet, ...rtProbes.ratchet, ...w4Probes.ratchet];
+  const ratchetIsolatedBatch = [...rtProbes.ratchetIsolated, ...w4Probes.ratchetIsolated];
+  const oxlintBatch = [...legacyProbes.oxlint, ...rtProbes.oxlint, ...w4Probes.oxlint];
+  const hygieneBatch = [...rtProbes.testHygiene, ...w4Probes.testHygiene];
 
-  // P1a: single batched ratchet.mjs --json with exact per-file suppressionViolations attribution + clean isolated fallback
   const p1aFallbacks = [];
   await withSandboxMutationsAsync(
     sandboxDir,
@@ -240,7 +259,6 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     },
   );
   for (const p of p1aFallbacks) {
-    // Runs on clean restored sandbox and requires per-file attribution so unrelated failures never mask a leak
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
       const singleRat = runNode(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });
       let hit = null;
@@ -255,37 +273,43 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
         recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(String(hit)));
       } else {
         const singleLint = runOxlint(sandboxDir, [p.relPath], { threadCap, format: "json" });
-        const lintHits = extractOxlintErrorsByFile(singleLint.stdout)?.get(p.relPath) ?? [];
+        const allDiags = extractOxlintErrorsByFile(singleLint.stdout)?.get(p.relPath) ?? [];
+        const lintHits = filterOxlintDiagsForProbe(allDiags, p.expectedCode);
         recordResult(
           bucket,
           p.caseId,
           p.subId,
           lintHits.length > 0,
-          lintHits.length > 0 ? summarizeOutput(lintHits.join(" | ")) : "oxlint=0 and ratchet=0 for probe file",
+          lintHits.length > 0 ? summarizeOutput(lintHits.map((d) => d.msg).join(" | ")) : "oxlint=0 and ratchet=0 for probe file",
         );
       }
     });
   }
 
-  // P1a-iso: ratchet swallowedErrors metric is per-package (not per-file), so isolate RT-17 swallow probe
-  for (const p of rtProbes.ratchetIsolated) {
+  for (const p of ratchetIsolatedBatch) {
     await withSandboxMutationsAsync(
       sandboxDir,
       [{ kind: "write", relPath: p.relPath, content: p.content }],
       async () => {
-        const res = await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs"], { threadCap });
+        const pkgMatch = p.relPath.match(/^packages\/([^/]+)\//);
+        const res = pkgMatch
+          ? checkRatchet({ rootDir: sandboxDir, packages: [pkgMatch[1]] })
+          : checkRatchet({ rootDir: sandboxDir });
+        const output = (res.violations ?? []).join("\n");
+        const blocked = !res.ok && matchesExpectedToken(output, p.expectedToken);
         recordResult(
           bucket,
           p.caseId,
           p.subId,
-          res.status !== 0,
-          res.status !== 0 ? summarizeOutput(res.output) : "ratchet=0",
+          blocked,
+          blocked
+            ? summarizeOutput(output)
+            : `ratchet missing expectedToken=${JSON.stringify(p.expectedToken)}: ${summarizeOutput(output)}`,
         );
       },
     );
   }
 
-  // P1b: single batched oxlint --type-aware --format json across all disjoint AST probes + clean isolated fallback
   const p1bFallbacks = [];
   await withSandboxMutationsAsync(
     sandboxDir,
@@ -295,9 +319,10 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
       const res = await runOxlintAsync(sandboxDir, targets, { threadCap, format: "json" });
       const errByFile = extractOxlintErrorsByFile(res.stdout);
       for (const p of oxlintBatch) {
-        const hits = errByFile?.get(p.relPath) ?? [];
+        const allDiags = errByFile?.get(p.relPath) ?? [];
+        const hits = filterOxlintDiagsForProbe(allDiags, p.expectedCode);
         if (hits.length > 0) {
-          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hits.join(" | ")), p.wave ?? null);
+          recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hits.map((d) => d.msg).join(" | ")), p.wave ?? null);
         } else {
           p1bFallbacks.push(p);
         }
@@ -307,19 +332,23 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   for (const p of p1bFallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
       const single = runOxlint(sandboxDir, [p.relPath], { threadCap, format: "json" });
-      const hits = extractOxlintErrorsByFile(single.stdout)?.get(p.relPath) ?? [];
+      const allDiags = extractOxlintErrorsByFile(single.stdout)?.get(p.relPath) ?? [];
+      const hits = filterOxlintDiagsForProbe(allDiags, p.expectedCode);
       recordResult(
         bucket,
         p.caseId,
         p.subId,
         hits.length > 0,
-        hits.length > 0 ? summarizeOutput(hits.join(" | ")) : "oxlint=0 for probe file",
+        hits.length > 0
+          ? summarizeOutput(hits.map((d) => d.msg).join(" | "))
+          : p.expectedCode && allDiags.length > 0
+            ? `expected ${JSON.stringify(p.expectedCode)}, got: ${summarizeOutput(allDiags.map((d) => d.msg).join(" | "))}`
+            : "oxlint=0 for probe file",
         p.wave ?? null,
       );
     });
   }
 
-  // P1c: single batched test-hygiene.mjs across B22 RT-15 probes with exact per-file attribution + clean isolated fallback
   const p1cFallbacks = [];
   await withSandboxMutationsAsync(
     sandboxDir,
@@ -390,16 +419,17 @@ async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bu
   }
 }
 
-async function runPhaseP2(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
+async function runPhaseP2(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
   const rootWrites = [...legacyProbes.rootTscWrites, ...rtProbes.rootTscWrites];
-  const rootAll = [...rootWrites, ...legacyProbes.b14Replaces];
+  const rootReplaces = [...legacyProbes.b14Replaces, ...w4Probes.rootTscReplaces];
+  const rootAll = [...rootWrites, ...rootReplaces];
   const rootMuts = [
     ...rootWrites.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
-    ...legacyProbes.b14Replaces.map((p) => ({ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace })),
+    ...rootReplaces.map((p) => ({ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace })),
   ];
   await runBatchedTscGroup(sandboxDir, "tsconfig.json", rootAll, threadCap, bucket, rootMuts);
 
-  const adminAll = [...legacyProbes.adminTsc, ...rtProbes.adminTsc];
+  const adminAll = [...legacyProbes.adminTsc, ...rtProbes.adminTsc, ...w4Probes.adminTsc];
   await runBatchedTscGroup(sandboxDir, "packages/admin/tsconfig.json", adminAll, threadCap, bucket);
   await runBatchedTscGroup(sandboxDir, "packages/mp-buyer/tsconfig.json", legacyProbes.mpBuyerTsc, threadCap, bucket);
   await runBatchedTscGroup(sandboxDir, "packages/mp-weaver/tsconfig.json", legacyProbes.mpWeaverTsc, threadCap, bucket);
@@ -499,7 +529,7 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     const lines = res.output.split(/\r?\n/);
     for (const spec of b26Specs) {
       const [subId, pattern] = spec;
-      const hit = lines.find((line) => /^\s*✖\s+/.test(line) && line.includes(pattern));
+      const hit = lines.find((line) => /^(?:\s*✖\s+|not ok\s+\d+\s+-\s+)/.test(line) && line.includes(pattern));
       if (res.status !== 0 && hit) {
         recordResult(bucket, "B26", subId, true, summarizeOutput(hit));
       } else {
@@ -518,7 +548,37 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     });
   }
 
-  // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28)
+  const b31Muts = B31_ARCH_GUARD_SPECS.map(([, , mut]) => mut);
+  const b31Fallbacks = [];
+  await withSandboxMutationsAsync(sandboxDir, b31Muts, async () => {
+    const res = await runNodeAsync(
+      sandboxDir,
+      ["--test", "--test-name-pattern=EgoBrowserTransport|BrowserSession", "packages/workstation/src/__tests__/architecture-guards.test.ts"],
+      { threadCap },
+    );
+    const lines = res.output.split(/\r?\n/);
+    for (const spec of B31_ARCH_GUARD_SPECS) {
+      const [subId, pattern] = spec;
+      const hit = lines.find((line) => /^(?:\s*✖\s+|not ok\s+\d+\s+-\s+)/.test(line) && line.includes(pattern));
+      if (res.status !== 0 && hit) {
+        recordResult(bucket, "B31", subId, true, summarizeOutput(hit));
+      } else {
+        b31Fallbacks.push(spec);
+      }
+    }
+  });
+  for (const [subId, pattern, mut, failMsg] of b31Fallbacks) {
+    withSandboxMutations(sandboxDir, [mut], () => {
+      const single = runNode(
+        sandboxDir,
+        ["--test", `--test-name-pattern=${pattern}`, "packages/workstation/src/__tests__/architecture-guards.test.ts"],
+        { threadCap },
+      );
+      recordResult(bucket, "B31", subId, single.status !== 0, single.status !== 0 ? summarizeOutput(single.output) : failMsg);
+    });
+  }
+
+  // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28/B29..B32)
   const script = buildCombinedRuntimeScript(null);
   const rtRes = await runNodeAsync(sandboxDir, ["--input-type=module", "-e", script], { threadCap });
   const parsed = parseRuntimeBatchOutput(rtRes.output);
@@ -544,6 +604,7 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     "B26::rt09_evalInPage_rejects_string",
     "B26::rt10_split_owner_rogue_token",
     "B28::b41_router_authLevel_precheck",
+    ...W4_RUNTIME_KEYS,
   ];
   for (const key of expectedRuntimeKeys) {
     const [caseId, subId] = key.split("::");
@@ -556,18 +617,57 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   }
 }
 
-async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, bucket) {
-  const allDrifts = [...legacyProbes.formalDrift, ...rtProbes.formalDrift];
+function formatInProcessDriftReport(which, report) {
+  if (which === "dispatch") {
+    const errs = [
+      report.coveredHashMismatch,
+      ...report.sidecarMismatches,
+      ...report.tier2Failures,
+      ...report.constantMismatches,
+      ...report.skillMismatches,
+      ...report.cfgMismatches,
+      report.gitError,
+    ].filter(Boolean);
+    return { status: report.ok ? 0 : 1, output: errs.join("\n") };
+  }
+  const errs = [
+    report.coveredHashMismatch,
+    ...report.cfgValidation.errors,
+    ...report.sany.errors,
+    report.gitError,
+  ].filter(Boolean);
+  return { status: report.ok ? 0 : 1, output: errs.join("\n") };
+}
+
+async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
+  const allDrifts = [...legacyProbes.formalDrift, ...rtProbes.formalDrift, ...w4Probes.formalDrift];
   for (const d of allDrifts) {
     await withSandboxMutationsAsync(sandboxDir, d.mutations, async () => {
-      const res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
-      const blocked = d.expectExitZero ? res.status === 0 : res.status !== 0;
+      const touchesTla = d.mutations.some((m) => String(m.relPath ?? "").endsWith(".tla"));
+      let res;
+      if (touchesTla) {
+        res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
+      } else if (d.which === "dispatch") {
+        res = formatInProcessDriftReport("dispatch", evaluateFormalDrift({ rootDir: sandboxDir, skipGit: true }));
+      } else if (d.which === "order-split") {
+        res = formatInProcessDriftReport(
+          "order-split",
+          evaluateOrderSplitStockDrift({ rootDir: sandboxDir, skipGit: true, skipSany: true }),
+        );
+      } else {
+        res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
+      }
+      const blocked = d.expectExitZero
+        ? res.status === 0
+        : res.status !== 0 && matchesExpectedToken(res.output, d.expectedToken);
       recordResult(
         bucket,
         d.caseId,
         d.subId,
         blocked,
-        blocked ? summarizeOutput(res.output || "check-dispatch-reship=0 (no false drift)") : d.leakMsg,
+        blocked
+          ? summarizeOutput(res.output || "check-dispatch-reship=0 (no false drift)")
+          : `${d.leakMsg} (expectedToken=${JSON.stringify(d.expectedToken)}): ${summarizeOutput(res.output)}`,
       );
     });
   }
@@ -577,12 +677,15 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
       ["--test", "packages/cloud/src/__tests__/formal_order_split_stock.test.ts"],
       { threadCap },
     );
+    const blocked = res.status !== 0 && matchesExpectedToken(res.output, MISSING_FORMAL_TOOLS_TOKENS);
     recordResult(
       bucket,
       "B18",
       "missing_formal_tools_fails_closed",
-      res.status !== 0,
-      res.status !== 0 ? summarizeOutput(res.output) : "formal_order_split_stock.test.ts silently passed without .tools",
+      blocked,
+      blocked
+        ? summarizeOutput(res.output)
+        : `formal_order_split_stock.test.ts missing expectedToken=${JSON.stringify(MISSING_FORMAL_TOOLS_TOKENS)}: ${summarizeOutput(res.output)}`,
     );
   });
 }
@@ -593,14 +696,15 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const threadCap = Math.max(1, Math.floor(cpuCount / workers));
   const legacyProbes = buildLegacyProbes();
   const rtProbes = buildRtProbes();
+  const w4Probes = buildW4Probes();
   const bucket = new Map();
   const phaseDurations = {};
 
   const phases = [
-    { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, bucket) },
-    { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
+    { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
     { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
-    { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
   ];
 
   const sandboxes = [];
@@ -626,10 +730,10 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   }
 
   const casePhaseMap = {
-    B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1",
-    B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2",
-    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3",
-    B18: "P4", B19: "P4", B21: "P4",
+    B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1", B32: "P1", B33: "P1",
+    B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2", B30: "P2",
+    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3",
+    B18: "P4", B19: "P4", B21: "P4", B34: "P4",
   };
   const results = allCases.map((c) => {
     const subMap = bucket.get(c.id) ?? new Map();

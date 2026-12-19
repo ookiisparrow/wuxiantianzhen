@@ -105,6 +105,22 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         check: (c) => /if\s*\(\s*cap\.truncated\s*\)\s*\{\s*throw\s+new\s+Error\s*\(/.test(c),
       },
       {
+        id: "G_PreGateWalReconcile_polarity",
+        description: "WAL reconcile early-return requires !forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)",
+        check: (c) => /if\s*\(\s*!forceReconcile\s*&&\s*!hasSubmittingDispatchCheckpoint\s*\(\s*walPath\s*\)\s*\)\s*return\s*;/.test(c),
+      },
+      {
+        id: "G_WalStuckFailClosed_persist_remaining_no_wipe",
+        description: "WAL reconcile persists postDecision.remainingCheckpoints and never wipes WAL with [] before DispatchWalStuckError",
+        check: (c) =>
+          /if\s*\(\s*walPath\s*\)\s*\{\s*saveDispatchCheckpoints\s*\(\s*walPath\s*,\s*postDecision\.remainingCheckpoints\s*\)\s*;\s*\}/.test(c)
+          && !/saveDispatchCheckpoints\s*\(\s*[^,]+,\s*\[\s*\]/.test(c)
+          && inOrder(c, [
+            "saveDispatchCheckpoints(walPath, postDecision.remainingCheckpoints)",
+            "throw new DispatchWalStuckError(postDecision.stuckEntries)",
+          ]),
+      },
+      {
         id: "G_WalStuckFailClosed_throw",
         description: "Unresolved WAL checkpoints throw DispatchWalStuckError (Fail-Closed)",
         check: (c) => /if\s*\(\s*postDecision\.kind\s*===\s*["']stuck["']\s*\)\s*\{\s*throw\s+new\s+DispatchWalStuckError\s*\(\s*postDecision\.stuckEntries\s*\)/.test(c),
@@ -203,6 +219,17 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         id: "G_PreGateWalReconcile_reship",
         description: "Auto-reship reconciles pending WAL before fetching copilot snapshot",
         check: (c) => inOrder(c, ["hasSubmittingDispatchCheckpoint(deps.walPath)", "await deps.reconcilePendingDispatchWal(false)", '"admin.getCopilotStateSnapshot"']),
+      },
+      {
+        id: "G_ReshipLiveRefundCheck",
+        description: "Auto-reship checks aftersaleGate.kind === \"block_before_cancel\" and continues before cancelling old pickup",
+        check: (c) =>
+          /if\s*\(\s*aftersaleGate\.kind\s*===\s*["']block_before_cancel["']\s*\)\s*\{[\s\S]{0,600}\bcontinue\s*;/.test(c)
+          && inOrder(c, [
+            "const aftersaleGate = decideAutoReshipPreCancelGate(",
+            /aftersaleGate\.kind\s*===\s*["']block_before_cancel["']/,
+            "await deps.cancelScheduledPickup(",
+          ]),
       },
       {
         id: "G_ReshipCancelBeforeBook_ordering",
