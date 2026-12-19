@@ -12,7 +12,7 @@ import type { RouteContext } from "./types.ts";
 
 type RC = RouteContext;
 type P = Record<string, unknown>;
-const withBuyer = <R>(fn: (rc: RC, p: P, u: UserDoc) => Promise<R>) => async (rc: RC, p: P) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-buyer"));
+const withBuyer = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-buyer"));
 export { invalidateBuyerCatalogCache };
 export const routes = defineRoutes({
   "buyer.listCatalog": ({ ctx, now }, p) => listBuyerCatalog(ctx.db, { includeSellability: optionalBoolean(p.includeSellability, "includeSellability") ?? false, app: ctx.app, openid: ctx.openid, nowUtcMs: now, isSellableWeaver: mall.isMpSellableStockWeaver }),

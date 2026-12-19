@@ -43,6 +43,8 @@ export const DEFAULT_SETTINGS_VALUES = Object.freeze({
 const VALID_REGION_CODES: ReadonlySet<string> = new Set(Object.keys(REGION_LABELS));
 const RESERVED_META_KEYS = new Set(["_id", "value", "updatedBy", "updatedAt"]);
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const FORBIDDEN_CONFIG_KEYS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
+const UNSAFE_CONFIG_KEY_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
 const PHONE_RE = /^1\d{10}$/;
 const HHMM_RE = HHMM_CST_RE;
 const WAREHOUSE_FIELDS = ["contactName", "contactPhone", "province", "city", "district", "detail"] as const;
@@ -94,7 +96,7 @@ function getDefaultSettingsForKey(key: string): Record<string, unknown> {
   if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS_VALUES, key)) return {};
   const raw = (DEFAULT_SETTINGS_VALUES as Record<string, unknown>)[key];
   if (!isPlainRecord(raw)) return {};
-  const excluded = AUTO_BACKFILL_EXCLUDED_KEYS[key];
+  const excluded = Object.hasOwn(AUTO_BACKFILL_EXCLUDED_KEYS, key) ? AUTO_BACKFILL_EXCLUDED_KEYS[key] : undefined;
   return excluded ? Object.fromEntries(Object.entries(raw).filter(([k]) => !excluded.has(k))) : { ...raw };
 }
 export async function getTypedConfig<K extends keyof KnownSystemConfigMap>(db: DbAdapter, key: K): Promise<Partial<KnownSystemConfigMap[K]>>;
@@ -102,6 +104,7 @@ export async function getTypedConfig<T extends Record<string, unknown> = Record<
 export async function getTypedConfig(db: DbAdapter, key: string): Promise<Record<string, unknown>> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) return {};
+  if (FORBIDDEN_CONFIG_KEYS.has(cleanKey) || UNSAFE_CONFIG_KEY_RE.test(cleanKey)) badCfg(`配置项 key 非法：${cleanKey}`);
   return { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey)) };
 }
 function badCfg(msg: string): never { throw new AppError(ERROR_CODES.VALIDATION_ERROR, msg); }
@@ -175,7 +178,10 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
     if (m.contractBody !== undefined) assertStr(m.contractBody, "legal.contractBody", 20000, true);
   },
 };
-export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => { CRITICAL_VALIDATORS[key]?.(merged); };
+export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => {
+  if (FORBIDDEN_CONFIG_KEYS.has(key) || UNSAFE_CONFIG_KEY_RE.test(key)) badCfg(`配置项 key 非法：${key}`);
+  if (Object.hasOwn(CRITICAL_VALIDATORS, key)) CRITICAL_VALIDATORS[key]!(merged);
+};
 const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
 const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
@@ -255,6 +261,7 @@ export async function mergeSystemConfig(
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) badCfg("配置项 key 与对象 patch 不能为空");
+  if (FORBIDDEN_CONFIG_KEYS.has(cleanKey) || UNSAFE_CONFIG_KEY_RE.test(cleanKey)) badCfg(`配置项 key 非法：${cleanKey}`);
   if (
     isHardProtectedConfigKey(cleanKey) ||
     (cleanKey === "dailyReconcile" && updatedBy !== "system_cron") ||
@@ -275,7 +282,7 @@ export async function mergeSystemConfig(
   }
   const buildMergedDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
     const merged: Record<string, unknown> = { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(prevDoc), ...cleanPatch };
-    CRITICAL_VALIDATORS[cleanKey]?.(merged);
+    validateConfigPayload(cleanKey, merged);
     validator?.(merged);
     const actor = updatedBy ?? prevDoc?.updatedBy;
     return { ...merged, _id: cleanKey, value: merged, ...(actor ? { updatedBy: actor } : {}), updatedAt: nowUtcMs };

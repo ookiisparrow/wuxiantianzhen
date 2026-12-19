@@ -12,8 +12,8 @@ import type { RouteContext } from "./types.ts";
 type RC = RouteContext;
 type P = Record<string, unknown>;
 type VS = VerifiedReviewerSession;
-const withReviewer = <R>(fn: (rc: RC, p: P, s: VS) => Promise<R>) =>
-  async (rc: RC, p: P) => fn(rc, p, await requireReviewerSession(rc.ctx, p, rc.now));
+const withReviewer = <R, Pay extends { readonly reviewerToken?: unknown } = P>(fn: (rc: RC, p: Pay, s: VS) => Promise<R>) =>
+  async (rc: RC, p: Pay) => fn(rc, p, await requireReviewerSession(rc.ctx, p, rc.now));
 export const routes = defineRoutes({
   "reviewer.login": async ({ ctx, now }, payload) => {
     assertReviewerChannel(ctx);

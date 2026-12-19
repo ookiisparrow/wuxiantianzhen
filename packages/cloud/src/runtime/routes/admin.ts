@@ -32,27 +32,27 @@ import { defineRoutes } from "./types.ts";
 type RC = RouteContext;
 type P = Record<string, unknown>;
 type DB = CloudRequestContext["db"];
-const reqS = (p: P, k: string, max = 80) => requireString(p[k], k, max);
-const optS = (p: P, k: string, max = 64) => optionalString(p[k], k, max);
-const optB = (p: P, k: string) => optionalBoolean(p[k], k);
-const optI = (p: P, k: string) => optionalInt(p[k], k);
-const optPI = (p: P, k: string) => optionalPositiveInt(p[k], k);
-const optBI = (p: P, k: string, min: number, max: number) => optionalBoundedInt(p[k], k, min, max);
-const optE = <T extends string>(p: P, k: string, vals: readonly T[]) => optionalEnum(p[k], k, vals);
-const adminRead = <R>(fn: (rc: RC, p: P) => Promise<R>) =>
-  async (rc: RC, p: P): Promise<R> => { await requireAdminSession(rc.ctx, rc.now); return fn(rc, p); };
-const auditedAdmin = <R>(action: string, handler: (rc: RC, p: P, adm: AdminTokenPayload) => Promise<AuditedAdminResult<R>>) =>
-  async (rc: RC, p: P): Promise<R> => {
+const reqS = <T extends object, K extends keyof T & string>(p: T, k: K, max = 80) => requireString(p[k], k, max);
+const optS = <T extends object, K extends keyof T & string>(p: T, k: K, max = 64) => optionalString(p[k], k, max);
+const optB = <T extends object, K extends keyof T & string>(p: T, k: K) => optionalBoolean(p[k], k);
+const optI = <T extends object, K extends keyof T & string>(p: T, k: K) => optionalInt(p[k], k);
+const optPI = <T extends object, K extends keyof T & string>(p: T, k: K) => optionalPositiveInt(p[k], k);
+const optBI = <T extends object, K extends keyof T & string>(p: T, k: K, min: number, max: number) => optionalBoundedInt(p[k], k, min, max);
+const optE = <T extends object, K extends keyof T & string, E extends string>(p: T, k: K, vals: readonly E[]) => optionalEnum(p[k], k, vals);
+const adminRead = <R, Pay = P>(fn: (rc: RC, p: Pay) => Promise<R>) =>
+  async (rc: RC, p: Pay): Promise<R> => { await requireAdminSession(rc.ctx, rc.now); return fn(rc, p); };
+const auditedAdmin = <R, Pay = P>(action: string, handler: (rc: RC, p: Pay, adm: AdminTokenPayload) => Promise<AuditedAdminResult<R>>) =>
+  async (rc: RC, p: Pay): Promise<R> => {
     const adm = await requireAdminSession(rc.ctx, rc.now), { data, targetId, summary } = await handler(rc, p, adm);
     await recordAdminAudit(rc.ctx.db, { actorUserId: adm.sub, action, ...(targetId !== undefined ? { targetId } : {}), summary, nowUtcMs: rc.now });
     return data;
   };
-const auditedCall = <R>(action: string, run: (rc: RC, p: P, adm: AdminTokenPayload) => Promise<R>, summary: (res: R, p: P) => string, targetId?: (res: R, p: P) => string | undefined) =>
-  auditedAdmin(action, async (rc, p, adm) => { const res = await run(rc, p, adm); return { data: res, ...(targetId ? { targetId: targetId(res, p) } : {}), summary: summary(res, p) }; });
-const catalogUpsert = <D extends { _id: string }, TP>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
-  auditedCall(action, ({ ctx, now }, p) => run(ctx.db, parse(requirePlainObject(p, "payload")), now), describe, (r) => r._id);
-const pubUpsert = <D extends { _id: string }, TP>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
-  catalogUpsert(action, parse, async (db, b, now) => { const doc = await run(db, b, now); invalidateBuyerCatalogCache(db); return doc; }, describe);
+const auditedCall = <R, Pay = P>(action: string, run: (rc: RC, p: Pay, adm: AdminTokenPayload) => Promise<R>, summary: (res: R, p: Pay) => string, targetId?: (res: R, p: Pay) => string | undefined) =>
+  auditedAdmin<R, Pay>(action, async (rc, p, adm) => { const res = await run(rc, p, adm); return { data: res, ...(targetId ? { targetId: targetId(res, p) } : {}), summary: summary(res, p) }; });
+const catalogUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
+  auditedCall<D, Pay>(action, ({ ctx, now }, p) => run(ctx.db, parse(requirePlainObject(p, "payload")), now), describe, (r) => r._id);
+const pubUpsert = <D extends { _id: string }, TP, Pay = P>(action: string, parse: (raw: P) => TP, run: (db: DB, body: TP, now: number) => Promise<D>, describe: (doc: D) => string) =>
+  catalogUpsert<D, TP, Pay>(action, parse, async (db, b, now) => { const doc = await run(db, b, now); invalidateBuyerCatalogCache(db); return doc; }, describe);
 const optPasscodeFp = (ctx: CloudRequestContext) => {
   const exp = adminSession.resolveExpectedAdminPasscode(ctx.adminPasscode);
   return { expected: exp, passcodeFp: exp.length >= 8 ? computePasscodeFingerprint(exp, ctx.adminJwtSecret) : undefined };

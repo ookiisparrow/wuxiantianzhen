@@ -163,12 +163,13 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     enums: { regionCode: ["jzh", "north", "sw_ygc", "nw", "south_central"], pool: E_POOL, doudianAddrSyncState: E_ADDR_SYNC, shippingMode: E_SHIP_MODE },
     nestedObjects: { sendAddress: SEND_ADDR_SPEC },
     arrayItems: { tags: STR_ITEM },
+    mapValues: { stockBySku: "number" },
   },
   "admin.manageWeaverStatus": {
     fields: { userId: "string", clearPenaltyPause: "boolean", penaltyPauseUntil: "number", creditScore: "number", acceptingOrders: "boolean" },
     required: ["userId"],
   },
-  "admin.liveSafeStockPlan": { fields: { horizonDays: "number", doudianShopId: "string", shareWeights: "object" } },
+  "admin.liveSafeStockPlan": { fields: { horizonDays: "number", doudianShopId: "string", shareWeights: "object" }, mapValues: { shareWeights: "number" } },
   "admin.previewDouyinCsv": {
     fields: { orderRows: "array", refundRows: "array", confirmZeroRefundsToday: "boolean" },
     required: ["orderRows"],
@@ -241,6 +242,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     fields: { batchId: "string", failedWeaverIds: "array", failReasons: "object" },
     required: ["batchId"],
     arrayItems: { failedWeaverIds: STR_ITEM },
+    mapValues: { failReasons: "string" },
   },
   "admin.resolveRefund": { fields: { refundId: "string", approve: "boolean" }, required: ["refundId", "approve"] },
   "admin.recordDouyinReturnAtStation": { fields: { packageId: "string", advanceRatioBp: "number", advanceFen: "number", reason: "string" }, required: ["packageId"] },
@@ -284,6 +286,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
       sourceModuleIds: STR_ITEM,
       parts: { kind: "object", objectSpec: { fields: { partName: "string", moduleId: "string", steps: "array" }, required: ["partName", "steps"], arrayItems: { steps: PATTERN_STEP_ITEM } } },
     },
+    mapValues: { colorSlotOverridesByModule: { kind: "map", valueSpec: "string" } },
   },
   "admin.upsertStyle": {
     fields: { _id: "string", skuCode: "string", name: "string", riskClass: "string", standardMin: "number", patternId: "string", yarnBom: "array", wasteRateBp: "number", extraAccessoryCostFen: "number", yarnPoolAccrualFen: "number", craftFeeFen: "number", weaverShipShareFen: "number", ownerType: "string", creatorUserId: "string", tutorialVideoUrl: "string", qcOwner: "string", royaltyFen: "number", creatorQcFeeFen: "number", trafficCommissionBp: "number", requiresEnrollment: "boolean", enrollmentQuota: "number", enrollmentMinOrderCount: "number", licenseDocId: "string", doudianProductId: "string", autoSyncDoudianStock: "boolean", isZeroProfitSku: "boolean", customCraftBonusFen: "number", status: "string" },

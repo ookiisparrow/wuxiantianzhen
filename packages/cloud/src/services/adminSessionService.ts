@@ -390,7 +390,10 @@ export function parseUpsertWeaverProfilePayload(raw: Obj) {
   let stockBySku: Record<string, number> | undefined;
   if (raw.stockBySku !== undefined && raw.stockBySku !== null && typeof raw.stockBySku === "object" && !Array.isArray(raw.stockBySku)) {
     const ps: Record<string, number> = {};
-    for (const [k, v] of Object.entries(raw.stockBySku)) { const q = Number(v); if (k.trim() && Number.isInteger(q) && q >= 0 && q <= 500) ps[k] = q; }
+    for (const [k, v] of Object.entries(raw.stockBySku)) {
+      if (typeof v !== "number" || !Number.isFinite(v)) throw vErr(`参数 stockBySku.${k} 必须为有效数字`);
+      if (k.trim() && Number.isInteger(v) && v >= 0 && v <= 500) ps[k] = v;
+    }
     stockBySku = ps;
   }
   return compact({

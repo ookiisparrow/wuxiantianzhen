@@ -11,8 +11,8 @@ import { deliverWorkstationIncidentAlert, deliverWorkstationPulseAttention, runS
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 import { defineRoutes } from "./types.ts";
 
-const cronRoute = <R>(fn: (rc: RouteContext, p: Record<string, unknown>) => Promise<R>) =>
-  async (rc: RouteContext, p: Record<string, unknown>): Promise<R> => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
+const cronRoute = <R, Pay = Record<string, unknown>>(fn: (rc: RouteContext, p: Pay) => Promise<R>) =>
+  async (rc: RouteContext, p: Pay): Promise<R> => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
 const runDailySettle = (ctx: CloudRequestContext, now: number, forceFullScan: boolean) =>
   systemOps.executeDailySettleAndReconcile(ctx.db, { now, notifyPort: ctx.ports.notify, forceFullScan, sweepSettle: () => fulfillment.sweepSettleEligiblePackages(ctx.db, now) });
 const runDailyDue = (ctx: CloudRequestContext, now: number) =>

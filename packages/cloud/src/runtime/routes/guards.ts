@@ -76,7 +76,13 @@ export function assertNotMiniProgramClient(ctx: Ctx) {
 export async function assertCronCaller(ctx: Ctx, now: number) {
   assertNotMiniProgramClient(ctx);
   if (ctx.invocationSource === "timer" || ctx.invocationSource === "internal") return;
-  if (ctx.invocationSource === "http_gateway" || process.env.NODE_ENV === "production") await requireAdminSession(ctx, now);
+  if (ctx.invocationSource !== "http_gateway") {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "定时任务仅允许经定时器、内部通道或人工运营 HTTP 网关调用");
+  }
+  await requireAdminSession(ctx, now);
+  if (parseAdminJwtExtraClaims(ctx.adminToken).deviceId) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "设备工作站凭证无权手动触发定时任务");
+  }
 }
 export async function requireMiniProgramUser(ctx: Ctx, expectedApp?: MiniProgramApp): Promise<UserDoc> {
   if (!ctx.openid || !ctx.app) throw new AppError(ERROR_CODES.FORBIDDEN, "请在微信小程序内打开");
@@ -97,7 +103,7 @@ export function assertReviewerChannel(ctx: Ctx) {
   if ((ctx.invocationSource === "mp_client" || process.env.NODE_ENV === "production") && !ctx.openid) throw new AppError(ERROR_CODES.FORBIDDEN, "审核工作台须在微信小程序登录态下访问");
 }
 export interface VerifiedReviewerSession { reviewerId: string; claims: ReviewerTokenPayload; reviewer: ReviewerAccountDoc; callerWeaverUserId?: string }
-export async function requireReviewerSession(ctx: Ctx, payload: P, now: number): Promise<VerifiedReviewerSession> {
+export async function requireReviewerSession(ctx: Ctx, payload: { readonly reviewerToken?: unknown }, now: number): Promise<VerifiedReviewerSession> {
   assertReviewerChannel(ctx);
   const claims = verifyReviewerJwt(ctx.reviewerToken ?? optionalString(payload.reviewerToken, "reviewerToken"), ctx.adminJwtSecret, now);
   const { reviewer, callerWeaverUserId } = await loadActiveReviewerForSession(ctx.db, claims.sub, claims.tv, ctx.openid);
@@ -123,8 +129,8 @@ export async function requireAdminSession(ctx: Ctx, now: number): Promise<AdminT
 }
 export interface AuditedAdminResult<T = unknown> { data: T; targetId?: string; summary: string }
 type Adm = AdminTokenPayload;
-export function auditedAdmin<R>(action: string, handler: (rc: RC, payload: P, admin: Adm) => Promise<AuditedAdminResult<R>>) {
-  return async (rc: RC, payload: P): Promise<R> => {
+export function auditedAdmin<R, Pay = P>(action: string, handler: (rc: RC, payload: Pay, admin: Adm) => Promise<AuditedAdminResult<R>>) {
+  return async (rc: RC, payload: Pay): Promise<R> => {
     const admin = await requireAdminSession(rc.ctx, rc.now);
     const { data, targetId, summary } = await handler(rc, payload, admin);
     await recordAdminAudit(rc.ctx.db, { actorUserId: admin.sub, action, ...(targetId !== undefined ? { targetId } : {}), summary, nowUtcMs: rc.now });

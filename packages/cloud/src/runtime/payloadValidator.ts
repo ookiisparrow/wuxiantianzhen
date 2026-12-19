@@ -5,6 +5,7 @@ import { CLIENT_ACTION_PAYLOAD_SPECS } from "./payloadValidatorSpecsClient.ts";
 import type {
   ActionPayloadRegistry,
   ActionPayloadSpec,
+  MapValueSpec,
   NestedArrayItemSpec,
   NestedObjectPayloadSpec,
   PayloadFieldKind,
@@ -59,6 +60,33 @@ function validateArrayItems(
       validateArrayItems(action, itemPath, item as unknown[], itemSpec.itemSpec);
     } else if (itemSpec.enumValues && (typeof item !== "string" || !itemSpec.enumValues.includes(item))) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `接口 ${action} 参数 ${itemPath} 取值非法`);
+    }
+  }
+}
+
+function validateMapBySpec(
+  action: SharedCloudActionName,
+  fieldPath: string,
+  obj: Record<string, unknown>,
+  valueSpec: MapValueSpec,
+): void {
+  const expected = typeof valueSpec === "string" ? valueSpec : "object";
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `接口 ${action} 禁止传入非法字段：${fieldPath}.${key}`,
+      );
+    }
+    const val = obj[key];
+    if (!matchesFieldKind(val, expected)) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `接口 ${action} 参数 ${fieldPath}.${key} 类型错误，期望 ${expected}`,
+      );
+    }
+    if (typeof valueSpec !== "string") {
+      validateMapBySpec(action, `${fieldPath}.${key}`, val as Record<string, unknown>, valueSpec.valueSpec);
     }
   }
 }
@@ -118,6 +146,10 @@ function validateObjectBySpec(
     const nestedObjSpec = spec.nestedObjects && Object.hasOwn(spec.nestedObjects, key) ? spec.nestedObjects[key] : undefined;
     if (nestedObjSpec && expected === "object") {
       validateObjectBySpec(action, `${prefix}${key}.`, val as Record<string, unknown>, nestedObjSpec);
+    }
+    const mapValueSpec = spec.mapValues && Object.hasOwn(spec.mapValues, key) ? spec.mapValues[key] : undefined;
+    if (mapValueSpec && expected === "object") {
+      validateMapBySpec(action, `${prefix}${key}`, val as Record<string, unknown>, mapValueSpec);
     }
     const arrItemSpec = spec.arrayItems && Object.hasOwn(spec.arrayItems, key) ? spec.arrayItems[key] : undefined;
     if (arrItemSpec && expected === "array") {

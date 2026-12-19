@@ -38,6 +38,10 @@ export type PayloadFieldsSpec<T extends object> = {
   readonly [K in ExplicitReqKeys<T>]: ExpectedFieldKind<T[K]>;
 };
 
+export type MapValueSpec =
+  | PayloadFieldKind
+  | { readonly kind: "map"; readonly valueSpec: MapValueSpec };
+
 export interface NestedObjectPayloadSpec {
   readonly fields: Readonly<Record<string, PayloadFieldKind>>;
   readonly required?: readonly string[];
@@ -45,6 +49,7 @@ export interface NestedObjectPayloadSpec {
   readonly enums?: Readonly<Record<string, readonly string[]>>;
   readonly nestedObjects?: Readonly<Record<string, NestedObjectPayloadSpec>>;
   readonly arrayItems?: Readonly<Record<string, NestedArrayItemSpec>>;
+  readonly mapValues?: Readonly<Record<string, MapValueSpec>>;
 }
 
 export type NestedArrayItemSpec =
@@ -52,9 +57,17 @@ export type NestedArrayItemSpec =
   | { readonly kind: "object"; readonly objectSpec: NestedObjectPayloadSpec }
   | { readonly kind: "array"; readonly itemSpec: NestedArrayItemSpec };
 
+type RequiredPermutations<U extends string, D extends readonly 0[] = [], K extends string = U> = [U] extends [never]
+  ? readonly []
+  : D["length"] extends 6
+    ? readonly [U, ...U[]]
+    : K extends U
+      ? readonly [K, ...RequiredPermutations<Exclude<U, K>, readonly [0, ...D]>]
+      : never;
+
 type RequiredClause<T extends object> = [RequiredKeys<T>] extends [never]
   ? { readonly required?: readonly never[] }
-  : { readonly required: readonly [RequiredKeys<T>, ...RequiredKeys<T>[]] };
+  : { readonly required: RequiredPermutations<RequiredKeys<T>> };
 
 export type ActionPayloadSpec<T extends object = object> = {
   readonly fields: PayloadFieldsSpec<T>;
@@ -67,6 +80,9 @@ export type ActionPayloadSpec<T extends object = object> = {
   };
   readonly arrayItems?: {
     readonly [K in ExplicitReqKeys<T>]?: NestedArrayItemSpec;
+  };
+  readonly mapValues?: {
+    readonly [K in ExplicitReqKeys<T>]?: MapValueSpec;
   };
 } & RequiredClause<T>;
 

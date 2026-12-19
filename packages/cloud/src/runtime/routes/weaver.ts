@@ -17,8 +17,8 @@ import type { CloudRequestContext, RouteContext } from "./types.ts";
 type RC = RouteContext;
 type Ctx = CloudRequestContext;
 type P = Record<string, unknown>;
-const withWeaver = <R>(fn: (rc: RC, p: P, u: UserDoc) => Promise<R>) => async (rc: RC, p: P) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-weaver"));
-const withApproved = <R>(fn: (rc: RC, p: P, u: UserDoc) => Promise<R>) => async (rc: RC, p: P) => fn(rc, p, await requireApprovedWeaver(rc.ctx));
+const withWeaver = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-weaver"));
+const withApproved = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireApprovedWeaver(rc.ctx));
 const assertNotExiting = (u: UserDoc, label: string) => { if (u.exitStatus === "exiting" || u.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, `当前账号处于退出中或已退出状态，无法${label}`); };
 async function loadHeadPattern({ ctx, now }: RC, p: P) {
   const u = await requireApprovedWeaver(ctx);
