@@ -18,6 +18,8 @@ const TRACKED_SENSITIVE_FILES = [
   ".env.cloud.local",
   ".local-dev/cloudbaserc.prod.deploy.json",
 ];
+const EXPECTED_PROD_WEAVER_APPID = "wx54503a5b14130683";
+const EXPECTED_PROD_CLOUDBASE_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 
 const SCAN_DIRS = ["packages", "scripts", ".agents", "AGENTS.md", "README.md", "package.json", "cloudbaserc.json", "cloudbaserc.prod.json"];
 const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", "docs", "archive"]);
@@ -108,6 +110,31 @@ function findManifestDiffFields(a, b, prefix = "") {
   }
 }
 
+{
+  const weaverCfgPath = path.join(ROOT, "packages/mp-weaver/project.config.json");
+  if (fs.existsSync(weaverCfgPath)) {
+    const weaverCfg = JSON.parse(fs.readFileSync(weaverCfgPath, "utf8"));
+    if (weaverCfg?.appid !== EXPECTED_PROD_WEAVER_APPID) {
+      hits.push({
+        file: "packages/mp-weaver/project.config.json",
+        label: `Expected production weaver appid ${EXPECTED_PROD_WEAVER_APPID}`,
+        token: String(weaverCfg?.appid ?? ""),
+      });
+    }
+  }
+  const prodRcPath = path.join(ROOT, "cloudbaserc.prod.json");
+  if (fs.existsSync(prodRcPath)) {
+    const prodRc = JSON.parse(fs.readFileSync(prodRcPath, "utf8"));
+    if (prodRc?.envId !== EXPECTED_PROD_CLOUDBASE_ENV_ID) {
+      hits.push({
+        file: "cloudbaserc.prod.json",
+        label: `Expected production CloudBase envId ${EXPECTED_PROD_CLOUDBASE_ENV_ID}`,
+        token: String(prodRc?.envId ?? ""),
+      });
+    }
+  }
+}
+
 if (fs.existsSync(path.join(ROOT, ".git"))) {
   try {
     const out = execFileSync("git", ["ls-files", "--", ...TRACKED_SENSITIVE_FILES], {
@@ -124,7 +151,8 @@ if (fs.existsSync(path.join(ROOT, ".git"))) {
     }
   } catch (err) {
     const detail = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
-    console.warn(`[guard:env] WARN: skipped git ls-files tracked-secret check (${detail})`);
+    console.error(`[guard:env] FAILED — git ls-files tracked-secret check errored (fail-closed): ${detail}`);
+    process.exit(1);
   }
 }
 

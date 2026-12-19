@@ -61,16 +61,16 @@ const EXEMPT_FILES = new Set([
 ]);
 
 // Ratchet allowlist for pre-existing CST HH:MM literals across all 6 packages outside businessClock.ts, config.ts defaults, and shipDefaults.ts.
-// Exact baseline total: 24 (kuaidi100.ts: 4, autopilotEngine.ts: 10, server.ts: 2, settingsViews.js: 3, viewHelpers.js: 5).
+// Exact baseline total: 17 (kuaidi100.ts: 4, autopilotEngine.ts: 3, server.ts: 2, settingsViews.js: 3, viewHelpers.js: 5).
 // Decrements are welcome as call sites migrate; any increase or new unlisted file fails this guard.
 const RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {
   "packages/cloud/src/ports/kuaidi100.ts": 4,
-  "packages/workstation/src/autopilotEngine.ts": 10,
+  "packages/workstation/src/autopilotEngine.ts": 3,
   "packages/workstation/src/server.ts": 2,
   "packages/admin/src/views/settingsViews.js": 3,
   "packages/admin/src/views/viewHelpers.js": 5,
 };
-const MAX_TOTAL_RATCHET_COUNT = 24;
+const MAX_TOTAL_RATCHET_COUNT = 17;
 
 const OFFSET_EXEMPT_FILES = new Set([
   "packages/shared/src/clientPrimitives.ts",

@@ -14,12 +14,12 @@
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW_REL_PATH = ".github/workflows/verify.yml";
-const FALLBACK_GH_PATH = "/Users/sparrow/.local/node/bin/gh";
 
 export function parseWorkflowJobNames(yamlText) {
   const lines = String(yamlText ?? "").split(/\r?\n/);
@@ -97,7 +97,9 @@ export function parseGithubOwnerRepo(remoteUrl) {
 export function resolveGhBinary(env = process.env) {
   const fromEnv = typeof env?.WXTZ_GH_BIN === "string" ? env.WXTZ_GH_BIN.trim() : "";
   if (fromEnv) return fromEnv;
-  if (fs.existsSync(FALLBACK_GH_PATH)) return FALLBACK_GH_PATH;
+  const homeDir = typeof env?.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : os.homedir();
+  const fallbackGhPath = homeDir ? path.join(homeDir, ".local/node/bin/gh") : "";
+  if (fallbackGhPath && fs.existsSync(fallbackGhPath)) return fallbackGhPath;
   return "gh";
 }
 

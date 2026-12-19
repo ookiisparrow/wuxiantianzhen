@@ -6,6 +6,10 @@ export const DOUDIAN_API_ENDPOINTS = Object.freeze({
   orderSearchList: "/api/order/searchlist",
   orderTabCount: "/api/order/tabcnt",
   orderExport: "/api/order/export",
+  orderExportCheckAllow: "/order/torder/checkIsAllowExport",
+  orderExportCreate: "/order/torder/export",
+  orderExportQueryStatus: "/order/torder/queryDownloadStatus",
+  orderExportDownloadFile: "/order/torder/exportHistory/downloadfile",
   orderPackageConfig: "/api/order/getPackageConfig",
   onlineSendExpressInfo: "/api/order/get_online_send_express_info",
   onlineSendCheck: "/api/order/sendcheck",
@@ -21,6 +25,10 @@ export const DOUDIAN_API_ENDPOINTS = Object.freeze({
   addressAfterSaleList: "/shopuser/tshopuser/getAfterSaleList",
   addressPreCheck: "/shopuser/tshopuser/shopAddressPreCheck",
   settlementQueryList: "/api/sc/onlinedeliver/settlement/QuerySettlementList",
+  settlementExportList: "/api/sc/onlinedeliver/settlement/ExportSettlementList",
+  settlementListExportTask: "/api/sc/onlinedeliver/settlement/ListExportSettlementTask",
+  stockManageEdit: "/stock/manage/edit",
+  productUpdateStock: "/product/tproduct/updateStock",
 } as const);
 
 export type DoudianApiEndpointKey = keyof typeof DOUDIAN_API_ENDPOINTS;

@@ -68,7 +68,7 @@ const _forensicsSnap = await (async () => {
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,
-  heavyPathPrefixes: [DOUDIAN_API_ENDPOINTS.productPreviewOnline, "/stock/manage/edit", "/product/tproduct/updateStock", DOUDIAN_API_ENDPOINTS.productCreate],
+  heavyPathPrefixes: [DOUDIAN_API_ENDPOINTS.productPreviewOnline, DOUDIAN_API_ENDPOINTS.stockManageEdit, DOUDIAN_API_ENDPOINTS.productUpdateStock, DOUDIAN_API_ENDPOINTS.productCreate],
 };
 export interface FlightRecordEntry {
   ts: number; method: string; path: string; status: number; durationMs: number;

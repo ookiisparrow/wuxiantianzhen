@@ -60,14 +60,14 @@ export function createListingAndAddressMethods(
         appid: 1,
       };
       const raw = await runEgoPage<{ error?: string }>({
-        timeoutMs: 95_000, ratePath: "/stock/manage/edit", forensicsSource: "executeDirectStockUpdate",
+        timeoutMs: 95_000, ratePath: DOUDIAN_API_ENDPOINTS.stockManageEdit, forensicsSource: "executeDirectStockUpdate",
         captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
 ${ensureOriginSnippet(DOUDIAN_PAGE_URLS.goodsList)}
 ${buildNodePacedFetchSnippet()}
 const payload = ${JSON.stringify(payload)}, reqToken = ${JSON.stringify(cleanTok)};
-const updRes = await safeFetchJson("/stock/manage/edit", { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json, text/plain, */*" }, body: JSON.stringify(payload) });
+const updRes = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.stockManageEdit}", { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json, text/plain, */*" }, body: JSON.stringify(payload) });
 if (updRes.captchaDetected || updRes.authRedirected) {
   const tag = updRes.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED";
   const detail = [updRes.verifyType, updRes.reason].filter(Boolean).join(" / ");
@@ -209,7 +209,7 @@ return {
         ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
       });
       const drawerRes = await runEgoPage<StockDrawerExecutionResult>({
-        timeoutMs: 75_000, ratePath: "/stock/manage/edit", forensicsSource: "executeStockDrawerUpdate",
+        timeoutMs: 75_000, ratePath: DOUDIAN_API_ENDPOINTS.stockManageEdit, forensicsSource: "executeStockDrawerUpdate",
         captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
         riskFlags: (r) => ({
           captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)),

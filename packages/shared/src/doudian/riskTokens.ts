@@ -46,6 +46,10 @@ export const DOUDIAN_CAPTCHA_HTML_SNIPPET_RE = new RegExp(
   "i",
 );
 
+export const DOUDIAN_LOGIN_URL_RE = /login|登录|passport|sso\.|account\.jinritemai/i;
+
+export const DOUDIAN_AUTH_REDIRECT_URL_RE = /\/login|passport|sso\.|account\.jinritemai|verifycenter/i;
+
 export const DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE = new RegExp(
   `${DOUDIAN_VERIFY_CENTER_RE_SRC}|bdturing|captcha|verify|滑动|滑块|安全验证|人机验证|风控`,
   "i",

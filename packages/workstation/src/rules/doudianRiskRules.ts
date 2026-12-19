@@ -1,6 +1,8 @@
 import {
+  DOUDIAN_AUTH_REDIRECT_URL_RE,
   DOUDIAN_CAPTCHA_BIZ_CODE,
   DOUDIAN_DECISION_REASON_RE_SRC,
+  DOUDIAN_LOGIN_URL_RE,
   DOUDIAN_RATE_LIMIT_BIZ_CODE,
   DOUDIAN_RISK_BIZ_CODE_ALT_SRC,
   DOUDIAN_VERIFY_CENTER_RE_SRC,
@@ -12,9 +14,7 @@ export const DOUDIAN_PICKED_UP_ROW_RE = /已揽收|已取件|已收件|运输中
 
 export const DOUDIAN_WAYBILL_CANCELLED_ROW_RE = /已取消寄件|取消寄件成功|运单已取消|运单已作废|商家取消/;
 
-export const DOUDIAN_LOGIN_URL_RE = /login|登录|passport|sso\.|account\.jinritemai/i;
-
-export const DOUDIAN_AUTH_REDIRECT_URL_RE = /\/login|passport|sso\.|account\.jinritemai|verifycenter/i;
+export { DOUDIAN_AUTH_REDIRECT_URL_RE, DOUDIAN_LOGIN_URL_RE };
 
 export const DOUDIAN_VERIFY_REDIRECT_URL_RE = new RegExp(`${DOUDIAN_VERIFY_CENTER_RE_SRC}|bdturing`, "i");
 

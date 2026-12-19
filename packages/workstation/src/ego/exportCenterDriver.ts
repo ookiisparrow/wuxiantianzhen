@@ -1,5 +1,5 @@
 import path from "node:path";
-import { DOUDIAN_PAGE_URLS, type DoudianExportReportKind, type DoudianExportTriggerResult } from "@wxtz/shared";
+import { DOUDIAN_API_ENDPOINTS, DOUDIAN_PAGE_URLS, type DoudianExportReportKind, type DoudianExportTriggerResult } from "@wxtz/shared";
 import { isRecord, writeFileAtomic0600 } from "../fsUtils.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
 
@@ -232,9 +232,9 @@ export function buildExportTriggerScriptSnippet(params: {
   if (REPORT_KIND === "orders") {
     let taskId = RESUME_TASK_ID;
     if (!taskId) {
-      const pre = await fetchChecked("/order/torder/checkIsAllowExport?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
+      const pre = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportCheckAllow}?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
       if (pre.blocked) return pre.blocked;
-      const cr = await fetchChecked("/order/torder/export?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
+      const cr = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportCreate}?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
         method: "POST", credentials: "include", headers: { "content-type": "application/json" },
         body: JSON.stringify({ come_from: "pc", aid: 4272, ...(ttwid ? { ttwid } : {}), order_status: "stock_up", create_time_start: START_SEC, create_time_end: END_SEC, report_type: "STANDARD", file_type: "csv" }),
       });
@@ -244,7 +244,7 @@ export function buildExportTriggerScriptSnippet(params: {
     }
     let foundOrderTask = false, missingOrderTries = 0;
     const polled = await pollLoop(12, 2500, async () => {
-      const p = await fetchChecked("/order/torder/queryDownloadStatus?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
+      const p = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportQueryStatus}?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
       if (p.blocked) return { out: p.blocked };
       const rd = p.res.body?.data, tasks = Array.isArray(rd) ? rd : Array.isArray(rd?.task_list) ? rd.task_list : rd && typeof rd === "object" ? [rd] : [];
       const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || null;
@@ -264,7 +264,7 @@ export function buildExportTriggerScriptSnippet(params: {
       if (RESUME_TASK_ID && !foundOrderTask && missingOrderTries >= 2) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
       return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
     }
-    const dlUrl = "/order/torder/exportHistory/downloadfile?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
+    const dlUrl = "${DOUDIAN_API_ENDPOINTS.orderExportDownloadFile}?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
     const dl = await fetchChecked(dlUrl, { credentials: "include" }, { taskId });
     if (dl.blocked) return dl.blocked;
     const fileName = String(dl.res.body?.data?.file_name || ("orders_export_" + taskId + ".csv")).trim();
@@ -352,14 +352,14 @@ export function buildExportTriggerScriptSnippet(params: {
   if (REPORT_KIND === "shipping_bills") {
     let taskId = RESUME_TASK_ID;
     if (!taskId) {
-      const cr = await fetchChecked("/api/sc/onlinedeliver/settlement/ExportSettlementList?exportType=113&bizCodes=ONLINE-DELIVER&settleTimeStart=" + START_SEC + "&settleTimeEnd=" + END_SEC + "&_bid=settlement_fxg", { credentials: "include" });
+      const cr = await fetchChecked("${DOUDIAN_API_ENDPOINTS.settlementExportList}?exportType=113&bizCodes=ONLINE-DELIVER&settleTimeStart=" + START_SEC + "&settleTimeEnd=" + END_SEC + "&_bid=settlement_fxg", { credentials: "include" });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.taskId ?? cr.res.body?.data?.id ?? "").trim();
       if (!taskId) return failOut("failed", "运费账单导出未返回 taskId");
     }
     let foundBillTask = false, missingBillTries = 0, lastBillStatus = 0;
     const polled = await pollLoop(12, 2500, async () => {
-      const l = await fetchChecked("/api/sc/onlinedeliver/settlement/ListExportSettlementTask?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
+      const l = await fetchChecked("${DOUDIAN_API_ENDPOINTS.settlementListExportTask}?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
       if (l.blocked) return { out: l.blocked };
       const list = Array.isArray(l.res.body?.data?.list) ? l.res.body.data.list : (Array.isArray(l.res.body?.data) ? l.res.body.data : []);
       const cur = list.find((t) => String(t?.taskId ?? t?.id ?? "") === taskId) || null;
