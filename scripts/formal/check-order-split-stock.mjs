@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "ef4e1fa";
-export const SYNC_COVERED_SHA256 = "4475260c9f2d43b2a4d4d2e248db26acf9bb2824fe8e7d83cef2cb06cc9a4c52";
+export const SYNC_COVERED_SHA256 = "b2c334ede69c28d685d28f2a82af2c6fd1ec15739a641003b6df096090eef32b";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
@@ -309,7 +309,6 @@ const UNRELATED_HUB_IMPORTS = new Set([
   "packages/cloud/src/services/governance.ts",
   "packages/cloud/src/services/dispatch.ts",
   "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
-  "packages/cloud/src/services/fulfillment/keptStock.ts",
   "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
   "packages/cloud/src/ports/wxpay.ts",
   "packages/cloud/src/ports/kuaidi100.ts",
@@ -342,8 +341,15 @@ const UNRELATED_HUB_IMPORTS = new Set([
   "packages/shared/src/clientPrimitives.ts",
 ]);
 
-function resolveLocalModule(fromAbs, spec) {
-  const base = path.resolve(path.dirname(fromAbs), spec);
+function resolveLocalModule(rootDir, fromAbs, spec) {
+  let base;
+  if (spec === "@wxtz/shared") {
+    base = path.join(rootDir, "packages/shared/src/index.ts");
+  } else if (spec.startsWith("@wxtz/shared/")) {
+    base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
+  } else {
+    base = path.resolve(path.dirname(fromAbs), spec);
+  }
   const candidates = [base];
   if (/\.[cm]?js$/.test(base)) {
     candidates.push(
@@ -379,7 +385,8 @@ export function collectEffectiveOrderSplitCoveredFiles(rootDir = ROOT, rootFiles
     }
   }
 
-  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
+  const importRe =
+    /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](@wxtz\/shared(?:\/[^"']+)?|\.\.?\/[^"']+)["']|`(@wxtz\/shared(?:\/[^`$]+)?|\.\.?\/[^`$]+)`)/g;
 
   while (queue.length > 0) {
     const rel = queue.shift();
@@ -392,7 +399,7 @@ export function collectEffectiveOrderSplitCoveredFiles(rootDir = ROOT, rootFiles
     while ((m = importRe.exec(codeNoComments)) !== null) {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
-      const resolved = resolveLocalModule(abs, spec);
+      const resolved = resolveLocalModule(rootDir, abs, spec);
       if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
       if (seen.has(targetRel)) continue;
