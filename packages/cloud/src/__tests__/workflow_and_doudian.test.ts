@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
 import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
 
@@ -47,14 +47,14 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV -> dispatch 
   assert.equal((await respondDispatchOffer(db, { packageId: pkg1._id, weaverId: weaver._id, action: "accept", nowUtcMs: dispatchAt + 1000 })).queueSeq, 1);
   assert.equal((await respondDispatchOffer(db, { packageId: pkg2._id, weaverId: weaver._id, action: "accept", nowUtcMs: dispatchAt + 2000 })).queueSeq, 2);
   assert.match((await getHeadPatternForWeaver(db, { packageId: pkg1._id, weaverId: weaver._id, nowUtcMs: dispatchAt + 3000 })).watermarkText, /ZJ26101/);
-  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + 3000 }), /head-of-queue/);
+  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + 3000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   const sub = await submitFinishedWork(db, { packageId: pkg1._id, weaverId: weaver._id, photoSlots: { frontOnScaleCard: "f_front", sidePlumpness: "f_side" }, imageHashes: ["h_a", "h_c"], nowUtcMs: dispatchAt + HOUR_MS });
   assert.equal(sub.nextStatus, "photo_review");
-  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + HOUR_MS + 1000 }), /head-of-queue/);
+  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + HOUR_MS + 1000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   const rev = await upsertReviewerAccount(db, { username: "rev_wf_01", displayName: "流程审照员", password: "password123", nowUtcMs: dispatchAt });
   const card = await getBlindReviewCardForReviewer(db, { reviewId: sub.reviewId!, reviewerId: rev._id });
   assert.equal("weaverId" in card, false); assert.equal(card.skuName, "天真宝宝·sasa挂件");
-  await assert.rejects(() => submitReviewerDecision(db, { reviewId: sub.reviewId!, reviewerId: rev._id, verdict: "exquisite", dwellMs: 1200 }), /2 秒/);
+  await assert.rejects(() => submitReviewerDecision(db, { reviewId: sub.reviewId!, reviewerId: rev._id, verdict: "exquisite", dwellMs: 1200 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
   assert.equal((await submitReviewerDecision(db, { reviewId: sub.reviewId!, reviewerId: rev._id, verdict: "exquisite", dwellMs: 2500, nowUtcMs: dispatchAt + HOUR_MS + 10_000 })).reviewStatus, "approved");
   const hist = await listReviewerHistory(db, { reviewerId: rev._id, nowUtcMs: dispatchAt + HOUR_MS + 11_000 });
   assert.equal(hist.decisions.length, 1); assert.equal(hist.stats.exquisiteCount, 1);
@@ -159,9 +159,9 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   await resolvePendingRefundByAdmin(db2, { refundId: ref3._id, adminUserId: "usr_admin", approve: true, nowUtcMs: t0 + 4200 });
   assert.equal((await reconcileWeaverAccount(db2, wMp._id)).computed.payableBalanceFen, 2800);
   const qp1 = (await createAcceptMp("WX_QP_0", t0 + 5000)).pkgId, qp2 = (await createAcceptMp("WX_QP_1", t0 + 6000)).pkgId;
-  await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 8000 }), /head-of-queue/);
+  await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 8000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   const subQ = await submitFinishedWork(db2, { packageId: qp1, weaverId: wMp._id, photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f2" }, imageHashes: ["hq1", "hq2"], nowUtcMs: t0 + 9000 });
-  await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 9500 }), /head-of-queue/);
+  await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 9500 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   await sweepPhotoReviewSla(db2, t0 + 3 * HOUR_MS);
   await adminArbitratePhotoReview(db2, { reviewId: subQ.reviewId!, adminUserId: "usr_admin", approve: false, nowUtcMs: t0 + 3 * HOUR_MS + 1000 });
   assert.equal((await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(qp1)))?.queueSeq, 1);
@@ -538,5 +538,5 @@ test("A-P1-3: reconcileDouyinShippingBills handles newest-first [-350, +350] net
   assert.equal(shipOrphan?.shippingCostFen, undefined); assert.equal(shipOrphan?.reconciledBillKeys, undefined);
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_valid")))?.shippingCostFen, 350);
   await reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: 350, billKey: "TRK_CORRUPT|id:pre" }], nowUtcMs: now + 1000 });
-  await assert.rejects(() => reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: -500, billKey: "TRK_CORRUPT|id:bad_neg" }], nowUtcMs: now + 2000 }), /净运费为负/);
+  await assert.rejects(() => reconcileDouyinShippingBills(db, { bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: -500, billKey: "TRK_CORRUPT|id:bad_neg" }], nowUtcMs: now + 2000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
 });

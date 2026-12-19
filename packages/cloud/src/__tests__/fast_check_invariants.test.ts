@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { asFen } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asFen } from "@wxtz/shared";
 import {
   InMemoryDb,
   accrueSettledPackage,
@@ -66,8 +66,11 @@ test("Wave 1 property (fc.scheduler): concurrent accruals and yarn debits always
                   nowUtcMs: 1_700_000_000_000 + idx * 1000,
                 });
               } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                assert.match(msg, /Insufficient yarn pool balance|CAS/i);
+                assert.ok(
+                  err instanceof AppError &&
+                    (err.code === ERROR_CODES.INSUFFICIENT_YARN_POOL || err.code === ERROR_CODES.CAS_CONFLICT),
+                  `Unexpected error: ${err instanceof Error ? err.message : String(err)}`,
+                );
               }
             }));
           }

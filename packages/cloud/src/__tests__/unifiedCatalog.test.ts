@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asFen, asSkuCode, type ProductDoc, type StyleDoc } from "@wxtz/shared";
+import { COLLECTIONS, ERROR_CODES, asFen, asSkuCode, type ProductDoc, type StyleDoc } from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt } from "../index.ts";
 import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 
@@ -14,9 +14,9 @@ test("admin.publishUnifiedCatalogItem atomically creates style + mp-buyer produc
   const assets = await dispatchCloudAction(ctx, "admin.listCatalogStudioAssets", {});
   assert.ok(assets.ok && (assets.data as { patterns: unknown[] }).patterns.length >= 2 && (assets.data as { yarns: unknown[] }).yarns.length >= 12);
   const badYarn = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线momo小花挂件包包挂饰", patternId: "pat_sasa_01", standardMin: 90, yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }, { yarnCode: "YARN-PINK-02", netWeightG: 10 }], craftFeeFen: 2800, yarnPoolAccrualFen: 100, priceFen: 5800 });
-  assert.ok(!badYarn.ok && /线材池亏空/.test(badYarn.message ?? "") && await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-MOMO-01")) === null);
+  assert.ok(!badYarn.ok && badYarn.code === ERROR_CODES.VALIDATION_ERROR && await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-MOMO-01")) === null);
   const badTitle = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { skuCode: "TZ-MOMO-01", title: "公益手工钩织毛线momo挂件包包挂饰", patternId: "pat_sasa_01", standardMin: 90, yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], craftFeeFen: 2800, yarnPoolAccrualFen: 400, priceFen: 5800 });
-  assert.ok(!badTitle.ok && /公益/.test(badTitle.message ?? "") && await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-MOMO-01")) === null);
+  assert.ok(!badTitle.ok && badTitle.code === ERROR_CODES.VALIDATION_ERROR && await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-MOMO-01")) === null);
   const okRes = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", {
     skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线momo小花挂件包包挂饰", patternId: "pat_sasa_01", standardMin: 90,
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }, { yarnCode: "YARN-PINK-02", netWeightG: 10 }],
