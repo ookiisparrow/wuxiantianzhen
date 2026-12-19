@@ -708,7 +708,7 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
 
 async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const cpuCount = os.cpus().length;
-  const workers = Math.min(4, Math.max(1, Math.floor(cpuCount / 2)));
+  const workers = Math.min(4, Math.max(1, cpuCount));
   const threadCap = Math.max(1, Math.floor(cpuCount / workers));
   const legacyProbes = buildLegacyProbes();
   const rtProbes = buildRtProbes();
@@ -717,9 +717,9 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const phaseDurations = {};
 
   const phases = [
+    { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
     { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
     { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
-    { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
     { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
   ];
 

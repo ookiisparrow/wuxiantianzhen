@@ -69,7 +69,7 @@ function collectDefaultTestFiles() {
 }
 
 const SERIAL_IN_TREE_PROBE_TEST_RE =
-  /(?:^|[\\/])(?:wave2b_t11b_inpage_dom_types|wave2b_t12c_admin_contract_types)\.test\.ts$/;
+  /(?:^|[\\/])(?:wave2b_t11b_inpage_dom_types|wave2b_t12c_admin_contract_types|wave2c_t13_bypass_range_gate12|wave4b_formal_and_bypass_fidelity)\.test\.ts$/;
 
 function runSingleBatch(batchFiles, opts = {}, extraNodeArgs = []) {
   const cwd = opts.cwd ?? ROOT;
