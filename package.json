@@ -48,6 +48,8 @@
     "branches:clean": "node scripts/clean-merged-branches.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
     "verify": "node scripts/run-verify.mjs",
+    "verify:mp": "node scripts/verify-mp-devtools.mjs",
+    "verify:e2e": "node scripts/link-workspaces.mjs && node scripts/verify-four-end-e2e.ts",
     "review:ai": "node scripts/ai-review.mjs"
   },
   "engines": {
