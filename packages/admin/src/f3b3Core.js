@@ -351,7 +351,23 @@ export function syncAdminUserFromToken() { STATE.adminUser = isAdminAuthed() ? (
 
 export function resetSensitiveAdminState() {
   lastSyncedCredentialKey = ""; pendingVisibilitySync = false;
-  Object.assign(STATE, initialAuthedState());
+  const next = initialAuthedState();
+  STATE.adminToken = next.adminToken; STATE.adminUser = next.adminUser; STATE.serverEnvStage = next.serverEnvStage;
+  STATE.overview = next.overview; STATE.settings = next.settings; STATE.health = next.health; STATE.deadLetters = next.deadLetters;
+  STATE.studioAssets = next.studioAssets; STATE.weavers = next.weavers; STATE.d1SlotsUsed = next.d1SlotsUsed;
+  STATE.d2SlotsUsed = next.d2SlotsUsed; STATE.reviewers = next.reviewers; STATE.recruitState = next.recruitState;
+  STATE.analytics = next.analytics; STATE.tickets = next.tickets; STATE.tasks = next.tasks; STATE.resolvedToday = next.resolvedToday;
+  STATE.selectedId = next.selectedId; STATE.kitTrackingById = next.kitTrackingById; STATE.kitTrackErrorById = next.kitTrackErrorById;
+  STATE.csSelectedId = next.csSelectedId; STATE.csDraft = next.csDraft; STATE.csLookupQuery = next.csLookupQuery;
+  STATE.csLookupCard = next.csLookupCard; STATE.activeSettleBatchId = next.activeSettleBatchId; STATE.csvOrderRows = next.csvOrderRows;
+  STATE.csvRefundRows = next.csvRefundRows; STATE.csvClosedRefundExternalIds = next.csvClosedRefundExternalIds;
+  STATE.csvClosedRefundEntries = next.csvClosedRefundEntries; STATE.csvOrderFileName = next.csvOrderFileName;
+  STATE.csvRefundFileName = next.csvRefundFileName; STATE.csvStep12Summary = next.csvStep12Summary;
+  STATE.csvLogRows = next.csvLogRows; STATE.csvLogFileName = next.csvLogFileName; STATE.csvStep3Summary = next.csvStep3Summary;
+  STATE.csvBills = next.csvBills; STATE.csvBillFileName = next.csvBillFileName; STATE.csvStep4Summary = next.csvStep4Summary;
+  STATE.issuedDeviceBanner = next.issuedDeviceBanner; STATE.lastDeletePreflight = next.lastDeletePreflight;
+  STATE.bagStickerModal = next.bagStickerModal; STATE.wsRiskIncidents = next.wsRiskIncidents;
+  STATE.wsRiskIncidentsLoading = next.wsRiskIncidentsLoading; STATE.logs = next.logs;
   STATE.rejectChips.clear(); STATE.pickupChoices.clear(); STATE.settleFailedMap.clear();
   STATE.safeStock.plan = null; STATE.safeStock.pushedSummary = "";
 }

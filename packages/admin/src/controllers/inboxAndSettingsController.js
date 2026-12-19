@@ -300,7 +300,12 @@ export const updateDoudianCool = (field, mins, label) =>
 const runRecruitCfg = (label, patch, log, toast) => runAdminAction(label, "admin.setConfig", {
   key: "recruitPolicy",
   value: { passPercentile: STATE.recruitState.passPercentile, regionGates: STATE.recruitState.regionGates, quizBank: STATE.recruitState.quizBank, ...patch },
-}, toast, { refresh: false, log, after: () => { Object.assign(STATE.recruitState, patch); } });
+}, toast, { refresh: false, log, after: () => {
+  if (patch.passPercentile !== undefined) STATE.recruitState.passPercentile = patch.passPercentile;
+  if (patch.quizBank !== undefined) STATE.recruitState.quizBank = patch.quizBank;
+  if (patch.waitingByRegion !== undefined) STATE.recruitState.waitingByRegion = patch.waitingByRegion;
+  if (patch.regionGates !== undefined) STATE.recruitState.regionGates = patch.regionGates;
+} });
 
 export async function handlePruneOtherDevices() {
   const keepDeviceId = STATE.wsOnline ? String(STATE.wsSnapshot?.config?.deviceId || "").trim() : "";

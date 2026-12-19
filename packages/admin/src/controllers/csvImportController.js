@@ -108,9 +108,14 @@ export async function commitCsvStep12() {
     await previewCsvChunk({ orderRows: [], refundRows: refundChunks[j], confirmZeroRefundsToday: true }, `第 ${j + 1} 批退单 CSV 预检未通过，请核对文件后重试`);
   }
   const byExtId = indexRefundsByOrderKeys(orderedRefunds);
-  const KEYS = /** @type {const} */ (["createdPackages", "mergedOrders", "cancelledPreMake", "cancelledInMake", "autoUnfrozenCount", "autoDispatchedCount"]);
-  /** @type {Record<string, number>} */
-  const committed = Object.fromEntries(KEYS.map((k) => [k, 0]));
+  /** @type {import("@wxtz/shared").CloudActionOutput<"admin.commitDouyinCsv">} */
+  let committed = {
+    createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0, cancelledInMake: 0,
+    earlyRefundChoiceQueued: 0, heldForRiskReview: 0, pendingReviewHeld: 0, autoUnfrozenCount: 0,
+    autoDispatchedCount: 0,
+    cancelPickupPendingPackageIds: [], inTransitInterceptPackageIds: [], signedReturnPendingPackageIds: [],
+    pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, needsAdminRefundExternalIds: [],
+  };
   const isMultiChunk = orderChunks.length > 1 || refundChunks.length > 1;
   const closedPayloadOf = (/** @type {import("../douyinCsvParse.d.ts").DouyinClosedRefundEntry[]} */ c) => {
     const matched = [];
@@ -168,10 +173,22 @@ export async function commitCsvStep12() {
     const res = await callAdmin("admin.commitDouyinCsv", pl);
     if (!firstRes && res) {
       firstRes = res;
-      Object.assign(committed, res);
-      for (const k of KEYS) setDictEntry(committed, k, Number(res[k] ?? 0));
+      committed = {
+        ...res,
+        createdPackages: Number(res.createdPackages ?? 0),
+        mergedOrders: Number(res.mergedOrders ?? 0),
+        cancelledPreMake: Number(res.cancelledPreMake ?? 0),
+        cancelledInMake: Number(res.cancelledInMake ?? 0),
+        autoUnfrozenCount: Number(res.autoUnfrozenCount ?? 0),
+        autoDispatchedCount: Number(res.autoDispatchedCount ?? 0),
+      };
     } else if (res) {
-      for (const k of KEYS) setDictEntry(committed, k, committed[k] + Number(res[k] ?? 0));
+      committed.createdPackages += Number(res.createdPackages ?? 0);
+      committed.mergedOrders += Number(res.mergedOrders ?? 0);
+      committed.cancelledPreMake += Number(res.cancelledPreMake ?? 0);
+      committed.cancelledInMake += Number(res.cancelledInMake ?? 0);
+      committed.autoUnfrozenCount += Number(res.autoUnfrozenCount ?? 0);
+      committed.autoDispatchedCount = (committed.autoDispatchedCount ?? 0) + Number(res.autoDispatchedCount ?? 0);
     }
   }
   const extra = `${committed.autoUnfrozenCount ? ` · 解冻撤回 ${committed.autoUnfrozenCount} 笔` : ""}${committed.autoDispatchedCount ? ` · 即时派单 ${committed.autoDispatchedCount} 包` : ""}`;
