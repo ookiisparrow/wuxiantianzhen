@@ -5,6 +5,8 @@ import test from "node:test";
 import zlib from "node:zlib";
 import {
   COLLECTIONS,
+  asFen,
+  asOrderId,
   asPackageId,
   asUserId,
   parseDouyinSpreadsheetBuffer,
@@ -904,9 +906,42 @@ test("W2B-15 (S7-5): fetchCurrentShelfProducts fails closed on HTTP 500, biz err
 
 test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCount/billsNotFound freeze watermark, hotFolder retries on CAS conflict", async (t) => {
   await t.test("parseDoudianShippingBillJson retains Order_Canceled refund row so net shippingCostFen = 0", async () => {
-    const { db } = await makeSeededCloud(NOW, { enforceWorldInvariants: false });
+    const { db } = await makeSeededCloud(NOW);
+    const ordId = asOrderId("ord_cancel_1");
+    const pkgId = asPackageId("pkg_cancel_1");
+    await db.insert(COLLECTIONS.ORDERS, {
+      _id: ordId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      skuCode: "TZ-SASA-01",
+      qty: 1,
+      totalPaidFen: asFen(5800),
+      buyerShipFeeFen: asFen(0),
+      status: "refunded",
+      createdAt: NOW,
+      updatedAt: NOW,
+    } satisfies OrderDoc);
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: pkgId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      poolTarget: "live",
+      orderIds: [ordId],
+      externalOrderIds: [],
+      buyerProvince: "浙江省",
+      buyerCity: "杭州市",
+      itemsSnapshot: [],
+      totalMin: 90,
+      status: "cancelled_full",
+      isReadyStockReuse: false,
+      attemptCount: 1,
+      reviewMode: "skip",
+      dispatchableAt: NOW,
+      version: 1,
+      updatedAt: NOW,
+    } satisfies OrderPackageDoc);
     const ship: ShipmentDoc = {
-      _id: shipmentId("pkg_cancel_1"), packageId: asPackageId("pkg_cancel_1"), fulfillMode: "douyin_online",
+      _id: shipmentId("pkg_cancel_1"), packageId: pkgId, fulfillMode: "douyin_online",
       trackingNo: "YT_CANCEL_001", carrierCode: "yuantong", pickupRetryCount: 0, status: "cancelled", version: 1, updatedAt: NOW,
     };
     assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, ship)).inserted, true);

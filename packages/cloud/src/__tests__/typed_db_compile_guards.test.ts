@@ -21,6 +21,7 @@ import {
   type ShipmentDoc,
   type SystemConfigDoc,
   type UserDoc,
+  type WeaverAccountDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -28,6 +29,7 @@ import {
   casPatchDoc,
   findFirst,
   findWhereChunked,
+  weaverAccountId,
   type AlertTicketDoc,
   type AuditLogDoc,
   type CollectionDocMap,
@@ -172,7 +174,7 @@ test("PACKAGE_STATUS_GROUPS has frozen non-empty valid status arrays covering al
 });
 
 test("Typed DbAdapter infers doc types when <T> is omitted and executes transactions safely", async () => {
-  const db: DbAdapter = new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } });
+  const db: DbAdapter = new InMemoryDb();
   const weaver = mkWeaver("usr_typed_1", { phone: "13955550001" });
   await db.insert(COLLECTIONS.USERS, weaver);
 
@@ -201,10 +203,20 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
     memo: "typed guard test",
     createdAt: T0,
   };
+  const account: WeaverAccountDoc = {
+    _id: weaverAccountId(asUserId("usr_typed_1")),
+    userId: asUserId("usr_typed_1"),
+    yarnPoolBalanceFen: ZERO_FEN,
+    payableBalanceFen: asFen(100),
+    depositFen: ZERO_FEN,
+    version: 1,
+    updatedAt: T0,
+  };
   const txInserted = await db.transaction(async (tx) => {
     const insideUser = await tx.get(COLLECTIONS.USERS, asUserId("usr_typed_1"));
     assert.equal(tx.isTransaction, true);
     assert.equal(insideUser?.phone, "13955550001");
+    await tx.put(COLLECTIONS.WEAVER_ACCOUNTS, account);
     return tx.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
   });
   assert.equal(txInserted.inserted, true);
@@ -213,7 +225,7 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
 });
 
 test("Runtime B10/B11/B13 guards enforce state-table put/remove ban, index-only queries, and append-only immutability on InMemoryDb, tx, and WxCloudDbAdapter", async () => {
-  const mem = new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } });
+  const mem = new InMemoryDb();
   const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
   const pkg = mkPkg("pkg_rt_guard_1", { status: "making" });
   const ord = mkOrder("ord_pkg_rt_guard_1");

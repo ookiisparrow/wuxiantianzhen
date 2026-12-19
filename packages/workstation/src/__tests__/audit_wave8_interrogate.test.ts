@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asPackageId, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -2211,14 +2211,48 @@ test("[D-2] scheduled_csv exports both aftersales and orders before running one 
 test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo never spans two chunks", async () => {
   await withTempDir("wxtz-d3-bills-", async (hotDir) => {
     const now = 1_764_200_000_000;
-    const { db, cloud } = await makeSeededCloud(now, { enforceWorldInvariants: false });
+    const { db, cloud } = await makeSeededCloud(now);
+    const ordId = asOrderId("ord_d3_1");
+    const pkgId = asPackageId("pkg_d3_1");
+    await db.insert(COLLECTIONS.ORDERS, {
+      _id: ordId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      skuCode: "TZ-SASA-01",
+      qty: 1,
+      totalPaidFen: asFen(5800),
+      buyerShipFeeFen: asFen(0),
+      status: "paid",
+      createdAt: now,
+      updatedAt: now,
+    } satisfies OrderDoc);
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: pkgId,
+      channel: "douyin_online",
+      doudianShopId: "D1",
+      poolTarget: "live",
+      orderIds: [ordId],
+      externalOrderIds: [],
+      buyerProvince: "浙江省",
+      buyerCity: "杭州市",
+      itemsSnapshot: [],
+      totalMin: 90,
+      status: "shipped",
+      isReadyStockReuse: false,
+      attemptCount: 1,
+      reviewMode: "skip",
+      dispatchableAt: now,
+      version: 1,
+      updatedAt: now,
+    } satisfies OrderPackageDoc);
     await db.insert(COLLECTIONS.SHIPMENTS, {
       _id: asShipmentId("ship_d3_1"),
-      packageId: asPackageId("pkg_d3_1"),
+      packageId: pkgId,
       fulfillMode: "douyin_online",
       trackingNo: "YT7700112233",
       pickupRetryCount: 0,
       status: "in_transit",
+      pickedUpAt: now,
       version: 1,
       updatedAt: now,
     } satisfies ShipmentDoc);

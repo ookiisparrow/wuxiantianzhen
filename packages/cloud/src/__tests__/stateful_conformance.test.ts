@@ -1044,9 +1044,9 @@ test("Suite 3 Mutant 6 (Law 3): detects orphan orderPackage references and InMem
   const oracleDb = new InMemoryDb({ enforceWorldInvariants: false });
   const orphanPkg = mkPkg("pkg_m6_orphan", { orderIds: ["ord_m6_missing"], status: "confirming" });
   await oracleDb.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg);
-  const violations = await checkWorldInvariants(oracleDb, { skipLedgerReplay: true });
+  const violations = await checkWorldInvariants(oracleDb);
   assert.ok(violations.some((v) => v.includes("Law3") && v.includes("pkg_m6_orphan") && v.includes("ord_m6_missing")));
-  await assert.rejects(() => assertWorldInvariants(oracleDb, { skipLedgerReplay: true }), /Law3/);
+  await assert.rejects(() => assertWorldInvariants(oracleDb), /Law3/);
 
   const strictDb = new InMemoryDb();
   await assert.rejects(() => strictDb.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg), /Law3.*ord_m6_missing/);

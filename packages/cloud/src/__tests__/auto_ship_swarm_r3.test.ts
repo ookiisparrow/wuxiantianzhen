@@ -366,30 +366,48 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   assert.equal(inferEnvStageFromUrl("http://192.168.1.50:3880/wxtz-api"), "local");
   assert.equal(inferEnvStageFromUrl("https://prod-env.tcloudbaseapp.com/wxtz-api"), "prod");
 
-  // M5-01 & M5-02 & M5-06 & M5-08
-  const h = createHarness({ db: new InMemoryDb({ enforceWorldInvariants: false }) });
+  // M5-01: legacy dirty-data orphan (cancelled_made + pickup_scheduled with stale aftersaleState="resolved")
+  {
+    const hLegacy = createHarness({ db: new InMemoryDb({ enforceWorldInvariants: false }) });
+    await seedCatalog(hLegacy.db, { now: T0 });
+    const wLegacy = mkWeaver("usr_w_m5", { pool: "live", doudianAddrSyncState: "synced", doudianShopId: "D1" });
+    await hLegacy.db.insert(COLLECTIONS.USERS, wLegacy);
+    await putMany(hLegacy.db, [
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m501_orphan", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: wLegacy._id, externalOrderIds: ["6951000000000000501"], aftersaleState: "resolved" })],
+      [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m501_orphan", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD501001" })],
+    ]);
+    const ov = await hLegacy.admin("admin.overview", {}, T0);
+    assert.ok(ov.aftersaleCases.some((c: any) => c.packageId === "pkg_m501_orphan" && c.aftersaleState === "cancel_pickup_pending" && c.doudianShopId === "D1"));
+    const hbD1Legacy = await hLegacy.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true, running: true }, T0);
+    assert.equal(hbD1Legacy.pendingCancelPickupCount, 1);
+  }
+
+  // M5-02 & M5-06 & M5-08 (plus M5-07, M7-01, M7-06, M8-01, M8-02, M8-05): default enforceWorldInvariants: true
+  const h = createHarness();
   await seedCatalog(h.db, { now: T0 });
   const w = mkWeaver("usr_w_m5", { pool: "live", doudianAddrSyncState: "synced", doudianShopId: "D1" });
   await h.db.insert(COLLECTIONS.USERS, w);
-  // M5-01: cancelled_made with active pickup_scheduled surfaced in admin.overview + heartbeat D1 (not D2)
+  // M5-08: D2 cancel_pickup_pending is excluded from D1 heartbeat and counted on D2 heartbeat
   await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m501_orphan", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: w._id, externalOrderIds: ["6951000000000000501"], aftersaleState: "resolved" })],
-    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m501_orphan", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD501001" })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m508_d2", { channel: "douyin_online", doudianShopId: "D2", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", externalOrderIds: ["6951000000000000508"] })],
   ]);
-  const ov = await h.admin("admin.overview", {}, T0);
-  assert.ok(ov.aftersaleCases.some((c: any) => c.packageId === "pkg_m501_orphan" && c.aftersaleState === "cancel_pickup_pending" && c.doudianShopId === "D1"));
   const hbD1 = await h.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true, running: true }, T0);
-  assert.equal(hbD1.pendingCancelPickupCount, 1);
+  assert.equal(hbD1.pendingCancelPickupCount, 0);
+  const hbD2 = await h.admin("admin.workstationHeartbeat", { shopId: "D2", autopilotEnabled: true, running: true }, T0);
+  assert.equal(hbD2.pendingCancelPickupCount, 1);
 
   // M5-06: cancelled_made + already_picked_up reverses phantom stock and allows resolveInTransitReturn
-  await registerCancelledPackageToWeaverStock(h.db, (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m501_orphan"))!, T0);
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m506", { channel: "douyin_online", doudianShopId: "D1", status: "cancelled_made", assignedWeaverId: w._id, externalOrderIds: ["6951000000000000506"], aftersaleState: "cancel_pickup_pending" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m506", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD506001" })],
+  ]);
+  await registerCancelledPackageToWeaverStock(h.db, (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m506"))!, T0);
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 1);
-  await confirmDouyinPickupCancelled(h.db, { packageId: "pkg_m501_orphan", outcome: "already_picked_up", adminUserId: "usr_admin", nowUtcMs: T0 + 1000 });
+  await confirmDouyinPickupCancelled(h.db, { packageId: "pkg_m506", outcome: "already_picked_up", adminUserId: "usr_admin", nowUtcMs: T0 + 1000 });
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01")))?.availableQty, 0);
-  const resolved = await resolveInTransitReturn(h.db, { packageId: "pkg_m501_orphan", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: T0 + 2000 });
+  const resolved = await resolveInTransitReturn(h.db, { packageId: "pkg_m506", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: T0 + 2000 });
   assert.equal(resolved.outcome, "return_to_weaver_stock");
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m501_orphan"))?.aftersaleState, "resolved");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_m506"))?.aftersaleState, "resolved");
 
   // M5-02: Combined package with EXT_A pending_review + EXT_B confirmed -> cancel_pickup only refunds EXT_B and keeps EXT_A pending_review
   const extA = "6952000000000000501", extB = "6952000000000000502";
