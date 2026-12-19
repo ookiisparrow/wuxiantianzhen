@@ -61,6 +61,99 @@ export function resolveDevSecrets(env: NodeJS.ProcessEnv = process.env): { jwtSe
   };
 }
 
+function warnIfNotEnoent(err: unknown, context: string): void {
+  if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+    console.warn(`[wxtz-dev] ${context}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
+}
+
+export function acquireDevDataDirLock(
+  dataDir: string,
+  pid = process.pid,
+  nowFn: () => number = Date.now,
+): { acquired: true; lockPath: string; release: () => void } | { acquired: false; lockPath: string; holderPid: number } {
+  const lockPath = path.join(dataDir, "db.json.lock");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const tempPath = `${lockPath}.tmp.${pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.writeFileSync(tempPath, `${pid}\n`, { encoding: "utf8", mode: 0o600 });
+    const myStat = fs.statSync(tempPath);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.linkSync(tempPath, lockPath);
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          try {
+            const curStat = fs.lstatSync(lockPath);
+            if (curStat.dev === myStat.dev && curStat.ino === myStat.ino) {
+              const cur = fs.readFileSync(lockPath, "utf8").trim();
+              if (cur === String(pid)) fs.unlinkSync(lockPath);
+            }
+          } catch (err) {
+            warnIfNotEnoent(err, `release lock ${lockPath} failed`);
+          }
+        };
+        return { acquired: true, lockPath, release };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw err;
+        let rawPid = "";
+        let staleStat: fs.Stats | null = null;
+        try {
+          const st = fs.lstatSync(lockPath);
+          staleStat = st;
+          if (st.isSymbolicLink()) {
+            try {
+              const check = fs.lstatSync(lockPath);
+              if (check.dev === st.dev && check.ino === st.ino) fs.unlinkSync(lockPath);
+            } catch (unlinkErr) {
+              warnIfNotEnoent(unlinkErr, `remove symlink lock ${lockPath} failed`);
+            }
+            continue;
+          }
+          if (st.isFile()) rawPid = fs.readFileSync(lockPath, "utf8").trim();
+        } catch (statErr) {
+          warnIfNotEnoent(statErr, `inspect lock ${lockPath} failed`);
+          continue;
+        }
+        const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
+        if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
+          return { acquired: false, lockPath, holderPid: existingPid };
+        }
+        if (!rawPid && staleStat && staleStat.mtimeMs > 0 && nowFn() - staleStat.mtimeMs < 2_000) {
+          return { acquired: false, lockPath, holderPid: 0 };
+        }
+        try {
+          if (staleStat) {
+            const cur = fs.lstatSync(lockPath);
+            if (cur.dev === staleStat.dev && cur.ino === staleStat.ino) fs.unlinkSync(lockPath);
+          }
+        } catch (staleErr) {
+          warnIfNotEnoent(staleErr, `remove stale lock ${lockPath} failed`);
+        }
+      }
+    }
+    return { acquired: false, lockPath, holderPid: 0 };
+  } finally {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch (err) {
+      warnIfNotEnoent(err, `remove temp lock ${tempPath} failed`);
+    }
+  }
+}
+
 export function isPrivilegedDevAction(action: string): boolean {
   return /^(admin|cron|webhook)\./.test(String(action || "").trim());
 }
@@ -732,6 +825,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 }
 
 async function main(): Promise<void> {
+  const lock = acquireDevDataDirLock(ARGS.dataDir);
+  if (!lock.acquired) {
+    const holder = lock.holderPid > 0 ? `PID ${lock.holderPid}` : "另一进程";
+    console.error(`[wxtz-dev] 数据目录已被占用（${holder}），拒绝启动以防损坏 db.json。--data-dir=${ARGS.dataDir} lock=${lock.lockPath}`);
+    process.exit(1);
+  }
+  process.on("exit", lock.release);
   const hydrated = !ARGS.reset && (await hydrateDbFromDisk());
   if (!hydrated) await resetToSeed(); else await persistDb();
   signCurrentAdminToken();
@@ -760,6 +860,7 @@ async function main(): Promise<void> {
   });
 
   server.on("error", (err: NodeJS.ErrnoException) => {
+    lock.release();
     console.error(err.code === "EADDRINUSE" ? `[wxtz-dev] 端口 ${ARGS.port} 已被占用。查看占用进程：lsof -nP -iTCP:${ARGS.port} -sTCP:LISTEN` : `[wxtz-dev] 启动失败：${err.message}`);
     process.exit(1);
   });
@@ -792,7 +893,12 @@ async function main(): Promise<void> {
     }, 60_000);
   }
 
-  const shutdown = () => { if (cronTimer) clearInterval(cronTimer); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 500).unref(); };
+  const shutdown = () => {
+    if (cronTimer) clearInterval(cronTimer);
+    const finish = () => { lock.release(); process.exit(0); };
+    server.close(finish);
+    setTimeout(finish, 500).unref();
+  };
   process.on("SIGTERM", shutdown); process.on("SIGINT", shutdown);
 }
 
