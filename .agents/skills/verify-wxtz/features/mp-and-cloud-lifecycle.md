@@ -1,23 +1,24 @@
 # Mini-Program to cloud full lifecycle
 
-Verifies end-to-end cross-role transitions via `POST /wxtz-api`: `mp-buyer` order & ready-stock lock, `webhook.wxpay`, `cron.dispatchTick`, `mp-weaver` offer acceptance (`offered -> awaiting_seal` without double yarn deduction) & bag QR sealing, `webhook.kuaidi100`, tickets, and daily/weekly crons.
+Verifies end-to-end cross-role transitions via `POST /wxtz-api`: `mp-buyer` catalog/order/refund/restock/ticket flows, `webhook.wxpay`, `cron.dispatchTick`, `mp-weaver` dashboard/accept/pattern/yarn/seal/exit/ticket flows, `webhook.kuaidi100`, `system.health`, and all 5 cron triggers.
 
 ## Sub-features
 
-- `mp-buyer` flow: `auth.login` (server-verified `phoneCode`; plaintext `phone` rejected with `FORBIDDEN`), `buyer.saveAddress`, `buyer.createOrder` (`ready_stock` CAS lock), and `webhook.wxpay`.
-- Dispatch & weaver flow: `cron.dispatchTick`, `weaver.dashboard`, `weaver.respondOffer`, `weaver.sealAndSubmit` (creates `shipments` with `kuaidi100TaskId` & `kuaidi100OrderId`), `webhook.kuaidi100` (`picked_up -> signed`), and `weaver.submitTicket` / `admin.resolveTicket`.
-- Boundary & governance: `mp-buyer` / `mp-weaver` calls to `cron.*` or `webhook.*` return `FORBIDDEN`; `cron.dailyDueAndStockAlert`, `cron.weeklyGovernance`, and `cron.dailySettleAndReconcile` (`mismatches: []`).
+- **Auth & `mp-buyer` flow (10 `buyer.*` actions)**: `auth.login` (server-verified `phoneCode`; plaintext `phone` rejected under `--strict-auth`), `buyer.listCatalog`, `buyer.saveAddress`, `buyer.checkSellability`, `buyer.createOrder` (`ready_stock` CAS lock), `buyer.listOrders`, `buyer.confirmReceipt`, `buyer.requestRefund`, `buyer.subscribeRestock`, `buyer.submitTicket`, and `buyer.myTickets`.
+- **`mp-weaver` fulfillment, yarn & account flow (20 actions; 7 onboarding/QC actions live in `photo-qc-and-reviewer.md`)**: `weaver.dashboard`, `weaver.saveBankCard`, `weaver.saveAddress`, `weaver.respondOffer`, `weaver.getHeadPattern`, `weaver.getPatternSignedUrl`, `weaver.releaseOrder`, `weaver.sealAndSubmit`, `weaver.reportTrackingNo`, `weaver.verifyWaybillByTrackingNo`, `weaver.reportCourierNoShow`, `weaver.resolveEarlyRefundChoice`, `weaver.saveYarnDraft`, `weaver.submitYarnClaim`, `weaver.cancelYarnClaim`, `weaver.confirmYarnReceived`, `weaver.setAcceptingOrders`, `weaver.requestExit`, `weaver.submitTicket`, and `weaver.myTickets`.
+- **Webhooks, health & all 5 cron triggers**: `system.health`, `webhook.wxpay`, `webhook.kuaidi100`, `cron.dispatchTick`, `cron.fiveMinuteWatchdog`, `cron.dailySettleAndReconcile`, `cron.dailyDueAndStockAlert`, and `cron.weeklyGovernance` (`mp-buyer` / `mp-weaver` calls to `cron.*` or `webhook.*` return `FORBIDDEN`).
 
 ## How to get to it (user POV)
 
-- Buyer orders in `mp-buyer`, WeChat Pay & timer dispatch to `mp-weaver`, weaver seals & ships, and operator inspects the parcel on `button[data-tab="inbox"]`.
+- Buyer browses & orders in `mp-buyer`, WeChat Pay & cron dispatch to `mp-weaver`, weaver seals & ships, and operator inspects the parcel on `button[data-tab="inbox"]` (or run `npm run verify:mp` / `npm run verify:e2e`).
 
 ## Driving it with ego-browser and control-wxtz
 
-1. Call `auth.login` (`--role mp-buyer --openid oid_b_e2e`, payload `{"phoneCode":"wx_phone_13955556666"}`) and `buyer.saveAddress`; verify plaintext `phone` and `--action cron.dispatchTick --allow-error true` both fail with `FORBIDDEN`.
-2. Call `buyer.createOrder` (`productId: "prod_sasa_ready"`, `qty: 1`), then `--role internal --action webhook.wxpay` and `--action cron.dispatchTick`.
-3. Inspect `orderPackages` for `assignedWeaverId`, call `weaver.respondOffer` (`decision: "accept"`) and `weaver.sealAndSubmit` (`bagStickerCode` + `sealedPhotoFileId`) as that weaver's openid.
-4. Advance `webhook.kuaidi100` (legacy `state: "picked_up"` or official Kuaidi100 push `status: 10` then `status: 13`), then run `cron.weeklyGovernance` and `cron.dailySettleAndReconcile` (`mismatches: []`).
+1. Call `system.health`, `buyer.listCatalog`, `buyer.checkSellability`, `auth.login` (`--role mp-buyer --openid oid_b_e2e`, payload `{"phoneCode":"wx_phone_13977778888"}`), and `buyer.saveAddress`; verify plaintext `phone` and `--action cron.dispatchTick --allow-error true` both fail with `FORBIDDEN`.
+2. Call `buyer.createOrder` (`productId: "prod_sasa_ready"`, `qty: 1`), verify `buyer.listOrders`, then `--role internal --action webhook.wxpay` and `--action cron.dispatchTick`.
+3. Inspect `orderPackages` for `assignedWeaverId`, call `weaver.dashboard`, `weaver.respondOffer` (`decision: "accept"`), `weaver.getHeadPattern` / `weaver.getPatternSignedUrl`, and `weaver.sealAndSubmit` (`bagStickerCode` + `sealedPhotoFileId`) as that weaver's openid.
+4. Advance `webhook.kuaidi100` (`state: "picked_up"` then `state: "signed"`), or test `buyer.confirmReceipt` / `buyer.requestRefund` / `buyer.subscribeRestock` and `weaver.saveYarnDraft` / `weaver.submitYarnClaim` / `weaver.cancelYarnClaim` / `weaver.confirmYarnReceived`.
+5. Run `cron.fiveMinuteWatchdog`, `cron.dailyDueAndStockAlert`, `cron.weeklyGovernance`, and `cron.dailySettleAndReconcile` (`mismatches: []`).
 
 ## Gotchas
 
