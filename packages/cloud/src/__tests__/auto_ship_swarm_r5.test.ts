@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, HOUR_MS, asFen,
-  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type YarnCatalogDoc,
+  COLLECTIONS, HOUR_MS, asFen, asLedgerEntryId,
+  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type SystemConfigDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
   confirmPackageSigned,
@@ -100,7 +100,7 @@ test("R5-M3 & M4: Douyin waybill shipped accrues yarn immediately once, and subs
     }],
   }, T0 + 5000);
 
-  const yarnEntryAfterShip = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, `accrue_yarn:${pkg._id}`);
+  const yarnEntryAfterShip = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`accrue_yarn:${pkg._id}`));
   assert.ok(yarnEntryAfterShip, "expected accrue_yarn ledger entry immediately on Douyin ship");
   const allYarnAfterShip = (await h.db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, {})).filter((e) => e._id === `accrue_yarn:${pkg._id}`);
   assert.equal(allYarnAfterShip.length, 1);
@@ -158,7 +158,7 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
     riskReason: "captcha",
     criticalHaltReason: "browser_down",
   }, T0 + 65_000);
-  const st1 = await h.db.get<any>(COLLECTIONS.CONFIG, "workstationHeartbeat");
+  const st1 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.ok(typeof st1?.value?.riskPausedSinceAt === "number" && st1.value.riskPausedSinceAt > 0);
   assert.ok(typeof st1?.value?.criticalHaltSinceAt === "number" && st1.value.criticalHaltSinceAt > 0);
 
@@ -167,7 +167,7 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
     riskPaused: false,
     criticalHaltReason: "",
   }, T0 + 70_000);
-  const st2 = await h.db.get<any>(COLLECTIONS.CONFIG, "workstationHeartbeat");
+  const st2 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.equal(st2?.value?.riskPaused, false);
   assert.equal(st2?.value?.criticalHaltSinceAt, null);
 

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId,
+  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId, asTicketId,
   type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
@@ -184,7 +184,7 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   const pkgL5After = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgL5._id))!;
   assert.equal(pkgL5After.status, "shipped");
   assert.equal(pkgL5After.aftersaleState, "in_transit_intercept");
-  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_mp_intercept_${pkgL5._id}`))?.alertSeverity, "critical");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_mp_intercept_${pkgL5._id}`)))?.alertSeverity, "critical");
 
   // M3-05: 60 older unresolved auto shipments must NOT starve a newer healthy shipment
   for (let i = 0; i < 60; i++) {
@@ -221,10 +221,11 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   );
 
   // M5-04: WxCloudDbAdapter transaction enforces Package×Shipment invariant
-  const mockWx = makeMockWxDb(new InMemoryDb({ enforceWorldInvariants: false }));
+  const backingDb = new InMemoryDb({ enforceWorldInvariants: false });
+  const mockWx = makeMockWxDb(backingDb);
   const wxAdapter = new WxCloudDbAdapter(mockWx);
   await seedDoc(wxAdapter, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
-  await wxAdapter.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
+  await backingDb.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
   await assert.rejects(
     () => wxAdapter.transaction(async (tx) => {
       const p = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_wx_inv")))!;

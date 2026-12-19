@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asBagStickerId, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionDoc, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
@@ -118,7 +118,7 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_b", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 200 }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_a", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 100 }));
   await compactWeaverQueue(db, "usr_w_q", T0 + 500);
-  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q_a"))?.queueSeq, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q_b"))?.queueSeq], [1, 2]);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_q_a")))?.queueSeq, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_q_b")))?.queueSeq], [1, 2]);
 });
 
 test("Crypto (GCM tag, V2 key rotation, prod plaintext guard, scrypt <=128 char), provinces, and shared math guards", async () => {
@@ -221,7 +221,8 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   const wxAdapter = new WxCloudDbAdapter(mkMockDb(new Map(), { onWhere: (_n, q) => { whereCalls.push(q); }, onWrite: (d) => written.push(d), getAddErr: () => addErr, throwNotFound: true, onCmdIn: (n) => cmdInSizes.push(n) }), false, "wx");
   for (const unsafeId of ["../etc", "a#tx", "a?x=1", "a/b"]) {
     const isVal = (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR;
-    for (const op of [() => wxAdapter.get(COLLECTIONS.USERS, unsafeId), () => wxAdapter.insert(COLLECTIONS.USERS, { _id: unsafeId } as any), () => wxAdapter.put(COLLECTIONS.USERS, { _id: unsafeId } as any), () => wxAdapter.atomicUpdate(COLLECTIONS.USERS, unsafeId, () => true, (c) => c), () => wxAdapter.remove(COLLECTIONS.USERS, unsafeId)]) {
+    const rawUnsafeId = unsafeId as UserId;
+    for (const op of [() => wxAdapter.get(COLLECTIONS.USERS, rawUnsafeId), () => wxAdapter.insert(COLLECTIONS.USERS, { _id: rawUnsafeId } as any), () => wxAdapter.put(COLLECTIONS.USERS, { _id: rawUnsafeId } as any), () => wxAdapter.atomicUpdate(COLLECTIONS.USERS, rawUnsafeId, () => true, (c) => c), () => wxAdapter.remove(COLLECTIONS.USERS, rawUnsafeId)]) {
       await assert.rejects(op, isVal);
     }
   }
@@ -256,11 +257,11 @@ test("WxCloudDbAdapter indexed scans (<10 of 5000), >200 $in chunking/dedup, und
   assert.deepEqual([upd.updated, upd.doc?.value.a], [true, 9]);
   assert.deepEqual([await tcbAdapter.remove(COLLECTIONS.CONFIG, "cfg_1"), await tcbAdapter.get(COLLECTIONS.CONFIG, "cfg_1")], [true, null]);
   assert.deepEqual(await tcbAdapter.atomicUpdate<{ _id: string }>(COLLECTIONS.CONFIG, "cfg_missing", () => true, (c) => c), { updated: false, doc: null });
-  await tcbAdapter.insert(COLLECTIONS.BAG_STICKERS, { _id: "stk_BAG-TCB-01", code: "BAG-TCB-01", weaverId: "usr_w1", batchId: "B1", status: "unused", version: 1 });
-  assert.equal((await tcbAdapter.get<{ _id: string; code: string }>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01"))?.code, "BAG-TCB-01");
-  const stkWhere = await tcbAdapter.findWhere<{ _id: string; code: string }>(COLLECTIONS.BAG_STICKERS, { code: "BAG-TCB-01" });
+  await tcbAdapter.insert(COLLECTIONS.BAG_STICKERS, { _id: asBagStickerId("stk_BAG-TCB-01"), code: "BAG-TCB-01", weaverId: asUserId("usr_w1"), batchId: "B1", status: "unused", version: 1 });
+  assert.equal((await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId("stk_BAG-TCB-01")))?.code, "BAG-TCB-01");
+  const stkWhere = await tcbAdapter.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { code: "BAG-TCB-01" });
   assert.deepEqual([stkWhere.length, stkWhere[0]?.code], [1, "BAG-TCB-01"]);
-  const stkDoc = (await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01"))!;
+  const stkDoc = (await tcbAdapter.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId("stk_BAG-TCB-01")))!;
   const stkUpd = await transitionDoc(tcbAdapter, COLLECTIONS.BAG_STICKERS, stkDoc, "bound");
   assert.deepEqual([stkUpd.moved, stkUpd.doc?.code, stkUpd.doc?.status], [true, "BAG-TCB-01", "bound"]);
 });

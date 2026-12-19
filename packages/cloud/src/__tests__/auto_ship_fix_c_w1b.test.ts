@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, ERROR_CODES, AppError, REVIEW_REJECT_PART_TAGS, asFen,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, ERROR_CODES, AppError, REVIEW_REJECT_PART_TAGS, asFen, asPackageId, asTicketId,
   parseAlertWebhookResponse,
   type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type ShipmentDoc, type TicketDoc, type WeaverStockDoc,
@@ -39,20 +39,20 @@ test("S2-1 [BLOCKS]: pool with <5 eligible weavers all rejecting/timing-out esca
   ]);
 
   await dispatchPoolTick(db, { nowUtcMs: T0 });
-  const after1 = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_deadlock");
+  const after1 = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_deadlock"));
   assert.equal(after1?.status, "offered");
   await respondDispatchOffer(db, { packageId: "pkg_s2_deadlock", weaverId: after1!.assignedWeaverId!, action: "reject", nowUtcMs: T0 + 1000 });
 
   await dispatchPoolTick(db, { nowUtcMs: T0 + 2000 });
-  const after2 = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_deadlock");
+  const after2 = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_deadlock"));
   assert.equal(after2?.status, "offered");
   await respondDispatchOffer(db, { packageId: "pkg_s2_deadlock", weaverId: after2!.assignedWeaverId!, action: "reject", nowUtcMs: T0 + 3000 });
 
   await dispatchPoolTick(db, { nowUtcMs: T0 + HOUR_MS });
-  const held = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_deadlock");
+  const held = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_deadlock"));
   assert.equal(held?.status, "manual_hold");
 
-  const tkt = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, "tkt_dispatch_hold_pkg_s2_deadlock");
+  const tkt = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dispatch_hold_pkg_s2_deadlock"));
   assert.ok(tkt);
   assert.equal(tkt.alertSeverity, "critical");
   const notices = await db.find<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, (n) => n.scene === "dispatch_manual_hold");
@@ -124,8 +124,8 @@ test("S2-3 [BLOCKS]: aftersale-frozen head package yields queueSeq=1 to healthy 
 
   const patRes = await getHeadPatternForWeaver(db, { packageId: "pkg_s2_3_next", weaverId: w1._id, nowUtcMs: T0 + HOUR_MS });
   assert.ok(patRes.pattern);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_3_next"))?.queueSeq, 1);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_3_head"))?.queueSeq, 2);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_3_next")))?.queueSeq, 1);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_3_head")))?.queueSeq, 2);
 
   await assert.rejects(
     () => releaseMakingOrderVoluntarily(db, { packageId: "pkg_s2_3_head", weaverId: w1._id, nowUtcMs: T0 + HOUR_MS }),
@@ -144,12 +144,12 @@ test("S2-3 [BLOCKS]: aftersale-frozen head package yields queueSeq=1 to healthy 
   await submitReviewerDecision(db, {
     reviewId: "rev_s2_3_frz", reviewerId: reviewer._id, verdict: "reject", partTags: [REVIEW_REJECT_PART_TAGS[0]], dwellMs: 3000, nowUtcMs: T0 + 2 * HOUR_MS,
   });
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_3_next"))?.queueSeq, 1);
-  const rejFrzPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_3_rej_frz");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_3_next")))?.queueSeq, 1);
+  const rejFrzPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_3_rej_frz"));
   assert.ok((rejFrzPkg?.queueSeq ?? 0) > 1);
 
   await compactWeaverQueue(db, w1._id, T0 + 3 * HOUR_MS);
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_3_next"))?.queueSeq, 1);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_3_next")))?.queueSeq, 1);
 });
 
 test("S2-4 [BLOCKS]: concurrent dispatchPoolTick calls serialize via config/dispatchTickLock and preserve capacity and maxOffers", async () => {
@@ -197,7 +197,7 @@ test("S2-4 [BLOCKS]: concurrent dispatchPoolTick calls serialize via config/disp
   const pA = dispatchPoolTick(dbForTickA, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
   await tickAReadReady;
 
-  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_4_b", () => true, (cur) => ({ ...cur, dispatchableAt: 0 }));
+  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_4_b"), () => true, (cur) => ({ ...cur, dispatchableAt: 0 }));
   const resB = await dispatchPoolTick(db, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
   releaseTickA();
   const resA = await pA;
@@ -233,7 +233,7 @@ test("S2-5a [BLOCKS]: exceedsPoolMax protects paid ready-stock packages and excl
   ]);
 
   await dispatchPoolTick(db, { nowUtcMs: T0 });
-  const afterPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_rs_big");
+  const afterPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_rs_big"));
   const afterStk = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stkId);
   assert.equal(afterPkg?.status, "waiting_dispatch");
   assert.equal(afterStk?.reservedQty, 1);
@@ -253,7 +253,7 @@ test("S2-5a [BLOCKS]: exceedsPoolMax protects paid ready-stock packages and excl
   ]);
   const restTick = await dispatchPoolTick(dbRest, { nowUtcMs: T0 });
   assert.equal(restTick.movedToManualHold, 0);
-  assert.equal((await dbRest.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_rest_wait"))?.status, "waiting_dispatch");
+  assert.equal((await dbRest.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_rest_wait")))?.status, "waiting_dispatch");
 });
 
 test("S2-6 [BLOCKS]: weaverReportTrackingNo rejects unbooked douyin_online shipments and allows verification only after pickup_scheduled with trackingNo", async () => {
@@ -411,7 +411,7 @@ test("S2-8 [BLOCKS]: reassignManualHoldPackage blocks aftersale-frozen packages 
     transaction: async (fn) => {
       if (!raced) {
         raced = true;
-        await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_8_mh_race", () => true, (cur) => ({
+        await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_8_mh_race"), () => true, (cur) => ({
           ...cur, aftersaleState: "pending_review", version: cur.version + 1,
         }));
       }
@@ -451,8 +451,8 @@ test("S2-9 [DEGRADES]: low-credit (<60) weaver does not pollute liveProvSet/live
   ]);
 
   await dispatchPoolTick(db, { nowUtcMs: T0 });
-  const zjPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_9_zj");
-  const hugePkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_9_huge");
+  const zjPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_9_zj"));
+  const hugePkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_9_huge"));
   assert.equal(zjPkg?.status, "offered");
   assert.equal(zjPkg?.assignedWeaverId, wOkGd._id);
   assert.equal(hugePkg?.status, "manual_hold");
@@ -477,7 +477,7 @@ test("S2-10 [DEGRADES]: stall reclaim clears acceptedAt/lastProgressAt, excludes
 
   await sweepOffersAndStalledPackages(db, T0 + 25 * HOUR_MS);
   await sweepOffersAndStalledPackages(db, T0 + 40 * HOUR_MS);
-  const reclaimed = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_10_stall");
+  const reclaimed = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_10_stall"));
   assert.equal(reclaimed?.status, "waiting_dispatch");
   assert.equal(reclaimed?.acceptedAt, undefined);
   assert.equal(reclaimed?.lastProgressAt, undefined);
@@ -487,7 +487,7 @@ test("S2-10 [DEGRADES]: stall reclaim clears acceptedAt/lastProgressAt, excludes
   assert.equal(notices.length, 1);
 
   await dispatchPoolTick(db, { nowUtcMs: T0 + 41 * HOUR_MS });
-  const redispatched = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s2_10_stall");
+  const redispatched = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s2_10_stall"));
   assert.equal(redispatched?.status, "offered");
   assert.equal(redispatched?.assignedWeaverId, w2._id);
   assert.equal(redispatched?.reservedStockDocId, undefined);
@@ -680,6 +680,6 @@ test("S7-7 (dispatch): freightAvgByWeaverProv excludes cancelled shipments when 
   ]);
 
   await dispatchPoolTick(db, { nowUtcMs: T0 });
-  const assigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s7_7_target");
+  const assigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_s7_7_target"));
   assert.equal(assigned?.assignedWeaverId, wCheap._id);
 });

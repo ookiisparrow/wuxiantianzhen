@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asUserId, asWeaverStockId, asYarnCode, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
-import { APPEND_ONLY_COLLECTIONS, InMemoryDb, STATE_MACHINE_COLLECTIONS, atomicTransitionStateDoc, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asShipmentId, asSkuCode, asTicketId, asUserId, asWeaverStockId, asYarnClaimId, asYarnCode, canTransition, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StateSpec, type StyleDoc, type TicketDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, type YarnClaimDoc } from "@wxtz/shared";
+import { APPEND_ONLY_COLLECTIONS, InMemoryDb, SPEC_BY_COLLECTION, STATE_MACHINE_COLLECTIONS, advanceFunnelStageTx, atomicPatchStateDoc, atomicSpecValidatedTransition, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, transitionOrderStatus, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
@@ -13,6 +13,167 @@ export type LooseIds<T> = {
       ? readonly string[] | (undefined extends T[K] ? undefined : never)
       : T[K];
 };
+function findStatusPath(spec: StateSpec<string>, from: string, to: string): string[] | null {
+  if (from === to) return [];
+  const visited = new Set<string>([from]);
+  const queue: string[][] = [[from]];
+  while (queue.length > 0) {
+    const curPath = queue.shift()!;
+    const last = curPath[curPath.length - 1]!;
+    const nexts = spec[last];
+    if (!Array.isArray(nexts)) continue;
+    for (const nxt of nexts) {
+      if (visited.has(nxt)) continue;
+      const candidate = [...curPath, nxt];
+      if (nxt === to) return candidate.slice(1);
+      visited.add(nxt);
+      queue.push(candidate);
+    }
+  }
+  return null;
+}
+function stripStatusFields(doc: object): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...doc };
+  delete copy._id;
+  delete copy.status;
+  delete copy.stage;
+  return copy;
+}
+type StateUpdateResult<D> = Promise<{ updated: boolean; doc: D | null }>;
+async function runStatusTransition<D extends StatusCollectionDocMap[StatusCollectionName]>(
+  spec: StateSpec<string>,
+  current: D,
+  target: D,
+  patchSame: (fields: Record<string, unknown>) => StateUpdateResult<D>,
+  moveTo: (mutate: (cur: D) => D) => StateUpdateResult<D>,
+): StateUpdateResult<D> {
+  if (target.status === current.status) return patchSame(stripStatusFields(target));
+  if (canTransition(spec, current.status, target.status)) return moveTo(() => target);
+  const path = findStatusPath(spec, current.status, target.status);
+  if (!path) throw new Error(`No test transition path for ${current._id}: ${current.status} -> ${target.status}`);
+  let last: { updated: boolean; doc: D | null } = { updated: false, doc: current };
+  for (let i = 0; i < path.length; i++) {
+    const nextSt = path[i]!;
+    const isLast = i === path.length - 1;
+    last = await moveTo((cur) => (isLast ? target : { ...cur, status: nextSt, version: cur.version + 1 }));
+  }
+  return last;
+}
+async function applyStateDocUpdateForTest(
+  db: DbAdapter,
+  col: StateMachineCollectionName,
+  id: string,
+  computeNext: (cur: CollectionDocMap[StateMachineCollectionName]) => object,
+): StateUpdateResult<CollectionDocMap[StateMachineCollectionName]> {
+  switch (col) {
+    case COLLECTIONS.ORDERS: {
+      const oid = asOrderId(id);
+      const current = await db.get<OrderDoc>(COLLECTIONS.ORDERS, oid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as OrderDoc;
+      if (target.status === current.status) {
+        return atomicPatchStateDoc(db, COLLECTIONS.ORDERS, oid, () => true, () => stripStatusFields(target) as Partial<Omit<OrderDoc, "_id" | "status" | "stage">>);
+      }
+      const path = findStatusPath(ORDER_STATUS_SPEC as StateSpec<string>, current.status, target.status);
+      if (!path) throw new Error(`No test transition path for orders ${id}: ${current.status} -> ${target.status}`);
+      let last: { updated: boolean; doc: OrderDoc | null } = { updated: false, doc: current };
+      for (let i = 0; i < path.length; i++) {
+        const nextSt = path[i]! as OrderDoc["status"];
+        const isLast = i === path.length - 1;
+        last = await transitionOrderStatus(db, oid, nextSt, () => true, isLast ? () => stripStatusFields(target) as Partial<Omit<OrderDoc, "_id" | "status">> : undefined, target.updatedAt ?? T0);
+      }
+      return last;
+    }
+    case COLLECTIONS.RECRUIT_FUNNEL: {
+      const fid = asRecruitFunnelId(id);
+      const fCur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fid);
+      if (!fCur) return { updated: false, doc: null };
+      const fTarget = computeNext(structuredClone(fCur)) as RecruitFunnelDoc;
+      const path = fCur.stage === fTarget.stage ? [fTarget.stage] : findStatusPath(RECRUIT_FUNNEL_SPEC as StateSpec<string>, fCur.stage, fTarget.stage);
+      if (!path) throw new Error(`No test transition path for recruitFunnel ${id}: ${fCur.stage} -> ${fTarget.stage}`);
+      let cur = fCur;
+      for (let i = 0; i < path.length; i++) {
+        const nextSt = path[i]! as RecruitFunnelDoc["stage"];
+        const isLast = i === path.length - 1;
+        const res = await advanceFunnelStageTx(db, cur, nextSt, fTarget.updatedAt ?? T0, isLast ? () => stripStatusFields(fTarget) as Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">> : undefined);
+        if (res.funnel) cur = res.funnel;
+      }
+      return { updated: true, doc: cur };
+    }
+    case COLLECTIONS.ORDER_PACKAGES: {
+      const bid = asPackageId(id);
+      const current = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as OrderPackageDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.orderPackages as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, bid, () => true, () => f as Partial<Omit<OrderPackageDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.ORDER_PACKAGES, bid, () => true, m));
+    }
+    case COLLECTIONS.DISPATCH_OFFERS: {
+      const bid = asDispatchOfferId(id);
+      const current = await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as DispatchOfferDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.dispatchOffers as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.DISPATCH_OFFERS, bid, () => true, () => f as Partial<Omit<DispatchOfferDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.DISPATCH_OFFERS, bid, () => true, m));
+    }
+    case COLLECTIONS.PHOTO_REVIEWS: {
+      const bid = asPhotoReviewId(id);
+      const current = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as PhotoReviewDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.photoReviews as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.PHOTO_REVIEWS, bid, () => true, () => f as Partial<Omit<PhotoReviewDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.PHOTO_REVIEWS, bid, () => true, m));
+    }
+    case COLLECTIONS.SHIPMENTS: {
+      const bid = asShipmentId(id);
+      const current = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as ShipmentDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.shipments as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.SHIPMENTS, bid, () => true, () => f as Partial<Omit<ShipmentDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.SHIPMENTS, bid, () => true, m));
+    }
+    case COLLECTIONS.REFUNDS: {
+      const bid = asRefundId(id);
+      const current = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as RefundDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.refunds as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.REFUNDS, bid, () => true, () => f as Partial<Omit<RefundDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.REFUNDS, bid, () => true, m));
+    }
+    case COLLECTIONS.TICKETS: {
+      const bid = asTicketId(id);
+      const current = await db.get<TicketDoc>(COLLECTIONS.TICKETS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as TicketDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.tickets as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.TICKETS, bid, () => true, () => f as Partial<Omit<TicketDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.TICKETS, bid, () => true, m));
+    }
+    case COLLECTIONS.YARN_CLAIMS: {
+      const bid = asYarnClaimId(id);
+      const current = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as YarnClaimDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.yarnClaims as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.YARN_CLAIMS, bid, () => true, () => f as Partial<Omit<YarnClaimDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.YARN_CLAIMS, bid, () => true, m));
+    }
+    case COLLECTIONS.BAG_STICKERS: {
+      const bid = asBagStickerId(id);
+      const current = await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as BagStickerDoc;
+      return runStatusTransition(SPEC_BY_COLLECTION.bagStickers as StateSpec<string>, current, target,
+        (f) => atomicPatchStateDoc(db, COLLECTIONS.BAG_STICKERS, bid, () => true, () => f as Partial<Omit<BagStickerDoc, "_id" | "status" | "stage">>),
+        (m) => atomicSpecValidatedTransition(db, COLLECTIONS.BAG_STICKERS, bid, () => true, m));
+    }
+  }
+}
 export const patchDoc = <T extends BaseDoc = never, C extends WritableCollectionName = WritableCollectionName>(
   db: DbAdapter,
   col: C,
@@ -20,7 +181,7 @@ export const patchDoc = <T extends BaseDoc = never, C extends WritableCollection
   patch: Partial<LooseIds<[T] extends [never] ? CollectionDocMap[C] : T>> | ((cur: [T] extends [never] ? CollectionDocMap[C] : T) => [T] extends [never] ? CollectionDocMap[C] | LooseIds<CollectionDocMap[C]> : T | LooseIds<T>),
 ) =>
   STATE_MACHINE_COLLECTIONS.has(col)
-    ? atomicTransitionStateDoc(db, col as StateMachineCollectionName, id as never, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as any)
+    ? applyStateDocUpdateForTest(db, col as StateMachineCollectionName, id, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as any)
     : db.atomicUpdate<never, PuttableCollectionName>(col as PuttableCollectionName, id as never, () => true, (cur) => (typeof patch === "function" ? patch(cur as any) : ({ ...cur, ...patch })) as any);
 export const seedDoc = async <C extends WritableCollectionName>(
   db: DbAdapter,
@@ -112,7 +273,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
     }
     if (STATE_MACHINE_COLLECTIONS.has(col)) {
       const res = await db.insert<any>(col, doc);
-      if (!res.inserted) await atomicTransitionStateDoc(db, col as StateMachineCollectionName, doc._id as never, () => true, () => doc as any);
+      if (!res.inserted) await applyStateDocUpdateForTest(db, col as StateMachineCollectionName, String(doc._id), () => doc);
       return;
     }
     await db.put<any>(col as PuttableCollectionName, doc);
@@ -201,7 +362,7 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
             const fullDoc = { ...structuredClone(doc), _id: id };
             if (STATE_MACHINE_COLLECTIONS.has(col)) {
               const res = await db.insert<any>(col, fullDoc);
-              if (!res.inserted) await atomicTransitionStateDoc(db, col as StateMachineCollectionName, id as never, () => true, () => fullDoc as any);
+              if (!res.inserted) await applyStateDocUpdateForTest(db, col as StateMachineCollectionName, id, () => fullDoc);
             } else {
               await db.put<any>(col as PuttableCollectionName, fullDoc);
             }
