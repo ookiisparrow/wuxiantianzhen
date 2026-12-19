@@ -233,263 +233,38 @@ function assertSafeEvalArgExpr(argExpr: string): string {
   throw new TypeError(`evalInPage rejected unsafe argExpr: ${trimmed.slice(0, 80)}`);
 }
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "typeof",
-  "void",
-  "delete",
-  "in",
-  "instanceof",
-  "new",
-  "of",
-  "await",
-  "yield",
-  "else",
-  "do",
-]);
+const ASYNC_FN_CTOR: FunctionConstructor = (async function () {}).constructor as FunctionConstructor;
 
-function isJsIdentStart(ch: string): boolean {
-  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+function assertValidJsPreambleV8(preambleJs: string): string {
+  if (typeof preambleJs !== "string") {
+    throw new TypeError(`evalInPage preambleJs must be a string, received ${typeof preambleJs}`);
+  }
+  try {
+    ASYNC_FN_CTOR(preambleJs);
+    ASYNC_FN_CTOR(`{\n${preambleJs}\n}`);
+    ASYNC_FN_CTOR(`if (true) {\n${preambleJs}\n}`);
+    ASYNC_FN_CTOR(`while (false) {\n${preambleJs}\n}`);
+  } catch (err) {
+    throw new TypeError("evalInPage rejected unsafe preambleJs", { cause: err });
+  }
+  return preambleJs;
 }
 
-function isJsIdentPart(ch: string): boolean {
-  return isJsIdentStart(ch) || (ch >= "0" && ch <= "9");
-}
-
-function assertBalancedJsFragment(
-  src: string,
-  opts?: { forbidTopLevelSemicolon?: boolean },
-): string {
-  if (typeof src !== "string") {
-    throw new TypeError(`evalInPage JS fragment must be a string, received ${typeof src}`);
+function assertSingleJsAssignmentExprV8(expr: string, label: string): string {
+  if (typeof expr !== "string") {
+    throw new TypeError(`evalInPage ${label} must be a string, received ${typeof expr}`);
   }
-  const forbidTopSemi = opts?.forbidTopLevelSemicolon === true;
-  const stack: Array<"(" | "[" | "{" | "${"> = [];
-  let inTemplate = false;
-  let expectRegex = true;
-  let prevWasDot = false;
-  let i = 0;
-
-  while (i < src.length) {
-    if (inTemplate) {
-      const ch = src[i];
-      if (ch === "\\") {
-        i += i + 1 < src.length ? 2 : 1;
-        continue;
-      }
-      if (ch === "`") {
-        inTemplate = false;
-        expectRegex = false;
-        prevWasDot = false;
-        i++;
-        continue;
-      }
-      if (ch === "$" && src[i + 1] === "{") {
-        stack.push("${");
-        inTemplate = false;
-        expectRegex = true;
-        prevWasDot = false;
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-
-    const ch = src.charAt(i);
-    const next = src[i + 1];
-
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      const end = src.indexOf("*/", i + 2);
-      if (end === -1) {
-        throw new TypeError("evalInPage rejected unterminated block comment");
-      }
-      i = end + 2;
-      continue;
-    }
-    if (ch === "'" || ch === "\"") {
-      const quote = ch;
-      i++;
-      let closed = false;
-      while (i < src.length) {
-        const c = src[i];
-        if (c === "\\") {
-          if (src[i + 1] === "\r" && src[i + 2] === "\n") i += 3;
-          else i += 2;
-          continue;
-        }
-        if (c === quote) {
-          closed = true;
-          i++;
-          break;
-        }
-        if (c === "\n" || c === "\r") {
-          throw new TypeError("evalInPage rejected unterminated string literal");
-        }
-        i++;
-      }
-      if (!closed) {
-        throw new TypeError("evalInPage rejected unterminated string literal");
-      }
-      expectRegex = false;
-      prevWasDot = false;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === "/" && expectRegex) {
-      i++;
-      let inClass = false;
-      let closed = false;
-      while (i < src.length) {
-        const c = src[i];
-        if (c === "\\") {
-          if (src[i + 1] === "\n" || src[i + 1] === "\r" || i + 1 >= src.length) {
-            throw new TypeError("evalInPage rejected unterminated regex literal");
-          }
-          i += 2;
-          continue;
-        }
-        if (c === "\n" || c === "\r") {
-          throw new TypeError("evalInPage rejected unterminated regex literal");
-        }
-        if (c === "[") {
-          inClass = true;
-        } else if (c === "]") {
-          inClass = false;
-        } else if (c === "/" && !inClass) {
-          closed = true;
-          i++;
-          break;
-        }
-        i++;
-      }
-      if (!closed) {
-        throw new TypeError("evalInPage rejected unterminated regex literal");
-      }
-      while (i < src.length && isJsIdentPart(src.charAt(i))) i++;
-      expectRegex = false;
-      prevWasDot = false;
-      continue;
-    }
-    if (ch === "(") {
-      stack.push("(");
-      expectRegex = true;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === "[") {
-      stack.push("[");
-      expectRegex = true;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === "{") {
-      stack.push("{");
-      expectRegex = true;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === ")") {
-      if (stack.pop() !== "(") {
-        throw new TypeError("evalInPage rejected unbalanced ')'");
-      }
-      expectRegex = false;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === "]") {
-      if (stack.pop() !== "[") {
-        throw new TypeError("evalInPage rejected unbalanced ']'");
-      }
-      expectRegex = false;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      const top = stack.pop();
-      if (top === "${") {
-        inTemplate = true;
-        prevWasDot = false;
-        i++;
-        continue;
-      }
-      if (top !== "{") {
-        throw new TypeError("evalInPage rejected unbalanced '}'");
-      }
-      expectRegex = false;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (ch === ";") {
-      if (forbidTopSemi && stack.length === 0) {
-        throw new TypeError("evalInPage rejected top-level ';' in snippetExpr");
-      }
-      expectRegex = true;
-      prevWasDot = false;
-      i++;
-      continue;
-    }
-    if (isJsIdentStart(ch)) {
-      const start = i;
-      i++;
-      while (i < src.length && isJsIdentPart(src.charAt(i))) i++;
-      const word = src.slice(start, i);
-      expectRegex = !prevWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
-      prevWasDot = false;
-      continue;
-    }
-    if (ch >= "0" && ch <= "9") {
-      i++;
-      while (i < src.length && (isJsIdentPart(src.charAt(i)) || src[i] === ".")) i++;
-      expectRegex = false;
-      prevWasDot = false;
-      continue;
-    }
-    if (ch === ".") {
-      expectRegex = false;
-      prevWasDot = next !== ".";
-      i++;
-      continue;
-    }
-    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
-      i += 2;
-      prevWasDot = false;
-      continue;
-    }
-    expectRegex = ",:?=!&|^~+-*%<>/".includes(ch);
-    prevWasDot = false;
-    i++;
+  if (!expr.trim()) {
+    throw new TypeError(`evalInPage ${label} must not be empty`);
   }
-
-  if (inTemplate) {
-    throw new TypeError("evalInPage rejected unterminated template literal");
+  try {
+    ASYNC_FN_CTOR(`return (\n${expr}\n);`);
+    ASYNC_FN_CTOR(`return [\n${expr}\n];`);
+    ASYNC_FN_CTOR(`class __ExprCheck { __x =\n${expr}\n; }`);
+  } catch (err) {
+    throw new TypeError(`evalInPage rejected unsafe ${label}`, { cause: err });
   }
-  if (stack.length > 0) {
-    throw new TypeError(`evalInPage rejected unbalanced delimiter '${stack[stack.length - 1]}'`);
-  }
-  return src;
+  return expr;
 }
 
 export function serializePageFn<T extends (...args: never[]) => unknown>(fn: T): string {
@@ -513,13 +288,14 @@ export function evalInPageWithPreamble<T extends (...args: never[]) => unknown>(
   fn: T,
   argExpr?: string,
 ): string {
-  assertBalancedJsFragment(preambleJs);
+  assertValidJsPreambleV8(preambleJs);
   const fnSrc = serializePageFn(fn);
   const bodyOpen = findFunctionBodyOpen(fnSrc);
   if (bodyOpen === -1) {
     throw new TypeError("evalInPageWithPreamble requires a block-bodied arrow function");
   }
   const injected = `${fnSrc.slice(0, bodyOpen + 1)}\n${preambleJs}\n${fnSrc.slice(bodyOpen + 1)}`;
+  assertSingleJsAssignmentExprV8(injected, "injected function");
   if (argExpr !== undefined) {
     const safeArg = assertSafeEvalArgExpr(argExpr);
     return `page.evaluate(${injected}, ${safeArg})`;
@@ -638,7 +414,7 @@ export function evalForensicsDrain(drainExpr: string): string {
 }
 
 export function evalSnippetResult(snippetExpr: string): string {
-  assertBalancedJsFragment(snippetExpr, { forbidTopLevelSemicolon: true });
+  assertSingleJsAssignmentExprV8(snippetExpr, "snippetExpr");
   const runSnippet: () => unknown = () => {
     return __snippetResult;
   };

@@ -88,7 +88,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   constructor(opts: EgoCdpDriverOptions) {
     this.opts = opts;
     this.browserSession = opts.browserSession ?? new BrowserSession({ nowFn: opts.nowFn });
-    if (opts.transport && opts.browserSession) {
+    if (opts.transport) {
       bindTransportBrowserSession(opts.transport, this.browserSession);
     }
     this.shouldAbortFn = opts.shouldAbort;
