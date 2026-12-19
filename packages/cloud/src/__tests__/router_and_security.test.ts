@@ -254,9 +254,11 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   const afterNewUseJson = await postApi(main, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: graceRetryJson.data.refreshToken } });
   assert.equal(afterNewUseJson.ok, true);
   assert.equal((await postApi(main, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: loginJson.data.refreshToken } })).ok, false);
-  const pairJson = await postApi(main, { action: "admin.issueDeviceSession", payload: { deviceLabel: "office-chrome" } }, { Authorization: `Bearer ${afterNewUseJson.data.token}` });
+  const webOpJson = await postApi(main, { action: "admin.login", payload: { passcode: "WxtzTestPass2026!", operatorId: "usr_gw_ok", issueRefreshToken: false } });
+  assert.equal(webOpJson.ok, true);
+  const pairJson = await postApi(main, { action: "admin.issueDeviceSession", payload: { deviceLabel: "office-chrome" } }, { Authorization: `Bearer ${webOpJson.data.token}` });
   assert.equal(pairJson.ok, true);
-  assert.equal((await postApi(main, { action: "admin.revokeDeviceSession", payload: { deviceId: pairJson.data.deviceId } }, { Authorization: `Bearer ${afterNewUseJson.data.token}` })).data.revoked, true);
+  assert.equal((await postApi(main, { action: "admin.revokeDeviceSession", payload: { deviceId: pairJson.data.deviceId } }, { Authorization: `Bearer ${webOpJson.data.token}` })).data.revoked, true);
   assert.equal((await postApi(main, { action: "admin.refreshSession", payload: { deviceId: pairJson.data.deviceId, refreshToken: pairJson.data.refreshToken } })).ok, false);
   const rotatedPassMain = createCloudMainHandler({ wxCloud: fakeWxCloud, sdkFlavor: "tcb", ports, adminJwtSecret: TEST_SECRET, adminPasscode: "NewPasscode2027!" });
   const afterPass = await postApi(rotatedPassMain, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: afterNewUseJson.data.refreshToken } });

@@ -143,7 +143,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
     payload: { out_refund_no: refsA[0]!._id, refund_id: "wx_ref_ok_a", out_trade_no: "WXTZ_ord_a1_to", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 120_000,
   });
-  const whA = await h.callOk("webhook.wxpay", { headers: evSuccessA.headers, rawBody: evSuccessA.rawBody }, T0 + 120_000);
+  const whA = await h.callOk("webhook.wxpay", { headers: evSuccessA.headers, rawBody: evSuccessA.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 120_000 });
   assert.equal(whA.refundHandled?.refundStatus, "succeeded");
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_a1_to")))?.status, "refunded");
 
@@ -189,7 +189,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
     payload: { out_refund_no: defRefs[0]!._id, refund_id: "wx_ref_late_ok", out_trade_no: "WXTZ_ord_a1_def", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 250_000,
   });
-  const whFailed = await h.callOk("webhook.wxpay", { headers: evSuccessFailed.headers, rawBody: evSuccessFailed.rawBody }, T0 + 250_000);
+  const whFailed = await h.callOk("webhook.wxpay", { headers: evSuccessFailed.headers, rawBody: evSuccessFailed.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 250_000 });
   assert.equal(whFailed.refundHandled?.refundStatus, "succeeded");
   assert.equal(calledInitAgain, false);
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_a1_def")))?.status, "refunded");
@@ -221,7 +221,7 @@ test("L4-02 & L2-03 & L3-06: ambiguous refund errors stay refunding, REFUND.SUCC
     payload: { out_refund_no: "ref_a1_missing_pkg", refund_id: "wx_broken", out_trade_no: "WXTZ_ord_missing", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 400_000,
   });
-  const whBroken = await h.call("webhook.wxpay", { headers: evBroken.headers, rawBody: evBroken.rawBody }, { nowUtcMs: T0 + 400_000 });
+  const whBroken = await h.call("webhook.wxpay", { headers: evBroken.headers, rawBody: evBroken.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 400_000 });
   assert.equal(whBroken.ok, false);
   assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_a1_missing_pkg")))?.alertSeverity, "critical");
 });
@@ -261,7 +261,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
     payload: { out_refund_no: "ref_l604", refund_status: "ABNORMAL" },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 1000,
   });
-  const whAbn = await h.callOk("webhook.wxpay", { headers: evAbn.headers, rawBody: evAbn.rawBody }, T0 + 1000);
+  const whAbn = await h.callOk("webhook.wxpay", { headers: evAbn.headers, rawBody: evAbn.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 1000 });
   assert.equal(whAbn.refundHandled?.refundStatus, "failed");
   assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_l604")))?.alertSeverity, "critical");
 
@@ -271,7 +271,7 @@ test("L6-04: wxpay.initiateRefund fails closed on unparseable status, callers fi
     payload: { out_refund_no: "ref_l604_closed", refund_status: "CLOSED" },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 2000,
   });
-  const whClosed = await h.callOk("webhook.wxpay", { headers: evClosed.headers, rawBody: evClosed.rawBody }, T0 + 2000);
+  const whClosed = await h.callOk("webhook.wxpay", { headers: evClosed.headers, rawBody: evClosed.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 2000 });
   assert.equal(whClosed.refundHandled?.refundStatus, "failed");
   assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_wx_refund_failed_ref_l604_closed")))?.alertSeverity, "critical");
 });
@@ -556,7 +556,7 @@ test("L4-09: refundLegacyPilotDeposit persists RefundDoc and defers ledger on PR
     payload: { out_refund_no: "REF_DEP_pay_dep_1", refund_id: "wx_ref_dep_proc", out_trade_no: "DEP_usr_w_dep", refund_status: "SUCCESS", amount: { total: WEAVER_DEPOSIT_FEN, refund: WEAVER_DEPOSIT_FEN } },
     platformPrivateKeyPem: cryptoCfg.privateKey, apiV3Key: cryptoCfg.apiV3Key, nowUtcMs: T0 + 5000,
   });
-  const whRes = await h.callOk("webhook.wxpay", { headers: ev.headers, rawBody: ev.rawBody }, T0 + 5000);
+  const whRes = await h.callOk("webhook.wxpay", { headers: ev.headers, rawBody: ev.rawBody }, { invocationSource: "http_gateway", nowUtcMs: T0 + 5000 });
   assert.equal(whRes.refundHandled?.refundStatus, "succeeded");
   assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, asPaymentId("pay_dep_1")))?.status, "closed");
   assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_dep")))?.depositFen, 0);

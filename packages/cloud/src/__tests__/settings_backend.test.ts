@@ -120,7 +120,7 @@ test("Device session deduplication, replaceExisting opt-out, bulk revokeAll, and
   assert.deepEqual(activeAfterBulk.map((d: any) => d.deviceId), [dupKept.deviceId]);
   assert.equal((await h.callErr("admin.overview", {}, { adminToken: otherLabel.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
   assert.equal((await h.callErr("admin.overview", {}, { adminToken: loginDev1.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
-  assert.ok(await h.callOk("admin.listDeviceSessions", {}, { adminToken: dupKept.token, nowUtcMs: h.now + 5200 }));
+  assert.ok(await h.callOk("admin.overview", {}, { adminToken: dupKept.token, nowUtcMs: h.now + 5200 }));
 });
 
 test("Bag stickers: auto-generation with prefix & CSV, same-day collision safety, low-stock <10 queue, solo/yarn replenish, and re-trigger on consumption", async () => {

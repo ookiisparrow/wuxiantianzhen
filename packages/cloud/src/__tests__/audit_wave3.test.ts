@@ -35,7 +35,7 @@ test("A-04 & A-05: Global login rate-limit, locked bucket preservation, web-logi
   assert.deepEqual(await h.callOk("admin.listDeviceSessions", {}, { adminToken: statelessLogin.token, nowUtcMs: baseNow + 300 }), []);
   const paired = await h.callOk("admin.login", { passcode: "PasscodeWave3#2026", issueRefreshToken: true, deviceType: "chrome_ext", deviceName: "主控插件" }, { nowUtcMs: baseNow + 400 });
   assert.ok(String(paired.deviceId).startsWith("dev_")); assert.ok(String(paired.refreshToken).startsWith("wxtzrt_"));
-  assert.equal((await h.callOk("admin.listDeviceSessions", {}, { adminToken: paired.token, nowUtcMs: baseNow + 500 })).length, 1);
+  assert.equal((await h.callOk("admin.listDeviceSessions", {}, { adminToken: webLogin.token, nowUtcMs: baseNow + 500 })).length, 1);
   await h.callOk("admin.revokeDeviceSession", { deviceId: paired.deviceId }, { adminToken: webLogin.token, nowUtcMs: baseNow + 600 });
   for (const act of ["admin.overview", "admin.systemHealthCheck"]) assert.equal((await h.callErr(act, {}, { adminToken: paired.token, nowUtcMs: baseNow + 700 })).code, ERROR_CODES.FORBIDDEN);
   assert.equal((await h.callErr("admin.overview", {}, { adminToken: webLogin.token, adminPasscode: "RotatedPass#2027", nowUtcMs: baseNow + 800 })).code, ERROR_CODES.FORBIDDEN);
@@ -316,7 +316,9 @@ test("Wave1 P1-3/P1-4/P1-5: HMAC passcodeFp, revoked device blocked on cron/heal
   assert.notEqual(payload.passcodeFp, crypto.createHash("sha256").update(passcode, "utf8").digest("hex"));
   const readSess = await dispatchCloudAction(ctx({ adminToken: token, nowUtcMs: now + 10 }), "admin.getConfig", { key: `admin_device_session:${deviceId}` });
   assert.equal(readSess.ok, false); assert.equal(readSess.code, ERROR_CODES.FORBIDDEN);
-  await dispatchCloudAction(ctx({ adminToken: token, nowUtcMs: now + 20 }), "admin.revokeDeviceSession", { deviceId });
+  const opLogin = (await dispatchCloudAction(ctx({ nowUtcMs: now + 15 }), "admin.login", { passcode, issueRefreshToken: false })) as any;
+  assert.equal(opLogin.ok, true);
+  await dispatchCloudAction(ctx({ adminToken: opLogin.data.token, nowUtcMs: now + 20 }), "admin.revokeDeviceSession", { deviceId });
   const cronAfter = await dispatchCloudAction(ctx({ adminToken: token, nowUtcMs: now + 30 }), "cron.dailySettleAndReconcile", {});
   assert.equal(cronAfter.ok, false); assert.equal(cronAfter.code, ERROR_CODES.FORBIDDEN);
   const card = encryptBankCard("6214830012349901", "wave1-bank-key-32-chars-minimum-x");
