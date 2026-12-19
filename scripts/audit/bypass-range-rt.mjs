@@ -38,16 +38,15 @@ export function buildRtProbes() {
     ratchetIsolated: [
       {
         caseId: "B22",
-        subId: "rt17_swallow_expr_and_then_noop",
-        relPath: "packages/shared/src/__b22_swallow_probe.ts",
-        content: [
-          "export function sw1(fn: () => number): number {",
-          "  try { return fn(); } catch { return 0 + 0; }",
-          "}",
-          "export function sw2(p: Promise<void>): Promise<void> {",
-          "  return p.then(() => {}, () => {});",
-          "}",
-        ].join("\n"),
+        subId: "rt17_swallow_catch_expr",
+        relPath: "packages/shared/src/__b22_swallow_catch_probe.ts",
+        content: "export function sw1(fn: () => number): number {\n  try { return fn(); } catch { return 0 + 0; }\n}\n",
+      },
+      {
+        caseId: "B22",
+        subId: "rt17_swallow_then_noop",
+        relPath: "packages/shared/src/__b22_swallow_then_probe.ts",
+        content: "export function sw2(p: Promise<void>): Promise<void> {\n  return p.then(() => {}, () => {});\n}\n",
       },
     ],
     testHygiene: [
@@ -60,17 +59,39 @@ export function buildRtProbes() {
       },
       {
         caseId: "B22",
-        subId: "rt15_regex_test_empty_subtest_conditional",
-        relPath: "packages/shared/src/__tests__/__b22_hygiene.test.ts",
+        subId: "rt15_conditional_test_reg",
+        relPath: "packages/shared/src/__tests__/__b22_conditional.test.ts",
+        content: [
+          'import assert from "node:assert/strict";',
+          'import test from "node:test";',
+          "if (process.env.NEVER_SET_B22) {",
+          '  test("conditional probe", () => { assert.ok(true); });',
+          "}",
+        ].join("\n"),
+      },
+      {
+        caseId: "B22",
+        subId: "rt15_regex_test_not_assertion",
+        relPath: "packages/shared/src/__tests__/__b22_regex_only.test.ts",
         content: [
           'import test from "node:test";',
-          'if (process.env.NEVER_SET_B22) {',
-          '  test("conditional probe", async (t) => {',
-          '    const ok = /a/.test("a");',
-          '    void ok;',
-          '    await t.test("empty subtest", () => {});',
-          "  });",
-          "}",
+          'test("regex only", () => {',
+          '  const ok = /a/.test("a");',
+          "  void ok;",
+          "});",
+        ].join("\n"),
+      },
+      {
+        caseId: "B22",
+        subId: "rt15_empty_t_test_subtest",
+        relPath: "packages/shared/src/__tests__/__b22_empty_subtest.test.ts",
+        content: [
+          'import assert from "node:assert/strict";',
+          'import test from "node:test";',
+          'test("outer with empty subtest", async (t) => {',
+          "  assert.ok(true);",
+          '  await t.test("empty subtest", () => {});',
+          "});",
         ].join("\n"),
       },
     ],
@@ -126,17 +147,42 @@ export function buildRtProbes() {
       },
       {
         caseId: "B27",
-        subId: "rt11_cas_call_reflect_sink",
-        relPath: "packages/cloud/src/services/__b27_cas_probe.ts",
+        subId: "rt11_cas_dot_call",
+        relPath: "packages/cloud/src/services/__b27_cas_call_probe.ts",
         content:
-          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await transitionDoc.call(undefined, db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n  await Reflect.apply(transitionDoc, undefined, [db, COLLECTIONS.ORDER_PACKAGES, pkg, "making"]);\n  const sink: { x?: unknown } = {};\n  sink.x = await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
+          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await transitionDoc.call(undefined, db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
       },
       {
         caseId: "B27",
-        subId: "rt12_kernel_alias_spread_microtask",
-        relPath: "packages/workstation/src/kernel/__b27_kernel_probe.kernel.ts",
+        subId: "rt11_cas_reflect_apply",
+        relPath: "packages/cloud/src/services/__b27_cas_reflect_probe.ts",
         content:
-          "export const f = () => {\n  const D = Date;\n  queueMicrotask(() => {});\n  return [D.now(), new Date(...([] as []))];\n};\n",
+          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  await Reflect.apply(transitionDoc, undefined, [db, COLLECTIONS.ORDER_PACKAGES, pkg, "making"]);\n}\n',
+      },
+      {
+        caseId: "B27",
+        subId: "rt11_cas_member_sink",
+        relPath: "packages/cloud/src/services/__b27_cas_sink_probe.ts",
+        content:
+          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { DbAdapter } from "../kit/db.ts";\nimport { transitionDoc } from "../kit/transition.ts";\nexport async function p(db: DbAdapter, pkg: OrderPackageDoc): Promise<void> {\n  const sink: { x?: unknown } = {};\n  sink.x = await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "making");\n}\n',
+      },
+      {
+        caseId: "B27",
+        subId: "rt12_kernel_date_alias",
+        relPath: "packages/workstation/src/kernel/__b27_kernel_date_alias_probe.kernel.ts",
+        content: "export const f = () => { const D = Date; return D.now(); };\n",
+      },
+      {
+        caseId: "B27",
+        subId: "rt12_kernel_queue_microtask",
+        relPath: "packages/workstation/src/kernel/__b27_kernel_microtask_probe.kernel.ts",
+        content: "export const f = () => { queueMicrotask(() => {}); };\n",
+      },
+      {
+        caseId: "B27",
+        subId: "rt12_kernel_date_spread",
+        relPath: "packages/workstation/src/kernel/__b27_kernel_date_spread_probe.kernel.ts",
+        content: "export const f = () => new Date(...([] as []));\n",
       },
       {
         caseId: "B27",
@@ -147,10 +193,24 @@ export function buildRtProbes() {
       },
       {
         caseId: "B27",
-        subId: "rt13_route_tx_getDb_typePredicate",
-        relPath: "packages/cloud/src/runtime/routes/__b27_route_probe.ts",
+        subId: "rt13_route_db_transaction",
+        relPath: "packages/cloud/src/runtime/routes/__b27_route_tx_probe.ts",
         content:
-          'import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nfunction forge<T>(_x: unknown): _x is T { return true; }\nconst getDb = (c: CloudRequestContext) => c.db;\nexport async function p(ctx: CloudRequestContext): Promise<OrderPackageDoc | null> {\n  await ctx.db.transaction(async (tx) => { await tx.get(COLLECTIONS.CONFIG, "k"); });\n  await getDb(ctx).get(COLLECTIONS.CONFIG, "k");\n  const fake: unknown = { _id: "pkg_1" };\n  return forge<OrderPackageDoc>(fake) ? fake : null;\n}\n',
+          'import { COLLECTIONS } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nexport async function p(ctx: CloudRequestContext): Promise<void> {\n  await ctx.db.transaction(async (tx) => { await tx.get(COLLECTIONS.CONFIG, "k"); });\n}\n',
+      },
+      {
+        caseId: "B27",
+        subId: "rt13_route_get_db_helper",
+        relPath: "packages/cloud/src/runtime/routes/__b27_route_getdb_probe.ts",
+        content:
+          'import { COLLECTIONS } from "@wxtz/shared";\nimport type { CloudRequestContext } from "./types.ts";\nconst getDb = (c: CloudRequestContext) => c.db;\nexport async function p(ctx: CloudRequestContext): Promise<void> {\n  await getDb(ctx).get(COLLECTIONS.CONFIG, "k");\n}\n',
+      },
+      {
+        caseId: "B27",
+        subId: "rt13_route_type_predicate",
+        relPath: "packages/cloud/src/runtime/routes/__b27_route_pred_probe.ts",
+        content:
+          'import type { OrderPackageDoc } from "@wxtz/shared";\nfunction forge<T>(_x: unknown): _x is T { return true; }\nexport function p(fake: unknown): OrderPackageDoc | null {\n  return forge<OrderPackageDoc>(fake) ? fake : null;\n}\n',
       },
       {
         caseId: "B27",
@@ -170,10 +230,17 @@ export function buildRtProbes() {
     rootTscWrites: [
       {
         caseId: "B20",
-        subId: "rt02_concrete_db_put_orders",
-        relPath: "packages/cloud/src/services/__b20_concrete_db_probe.ts",
+        subId: "rt02_inMemoryDb_put_orders",
+        relPath: "packages/cloud/src/services/__b20_mem_db_probe.ts",
         content:
-          'import { COLLECTIONS, type OrderDoc } from "@wxtz/shared";\nimport type { InMemoryDb } from "../kit/db.ts";\nimport type { WxCloudDbAdapter } from "../runtime/wxCloudAdapter.ts";\nexport async function p(mem: InMemoryDb, wx: WxCloudDbAdapter, ord: OrderDoc) {\n  await mem.put(COLLECTIONS.ORDERS, ord);\n  await wx.put(COLLECTIONS.ORDERS, ord);\n}\n',
+          'import { COLLECTIONS, type OrderDoc } from "@wxtz/shared";\nimport type { InMemoryDb } from "../kit/db.ts";\nexport async function p(mem: InMemoryDb, ord: OrderDoc) {\n  await mem.put(COLLECTIONS.ORDERS, ord);\n}\n',
+      },
+      {
+        caseId: "B20",
+        subId: "rt02_wxCloudDb_put_orders",
+        relPath: "packages/cloud/src/services/__b20_wx_db_probe.ts",
+        content:
+          'import { COLLECTIONS, type OrderDoc } from "@wxtz/shared";\nimport type { WxCloudDbAdapter } from "../runtime/wxCloudAdapter.ts";\nexport async function p(wx: WxCloudDbAdapter, ord: OrderDoc) {\n  await wx.put(COLLECTIONS.ORDERS, ord);\n}\n',
       },
       {
         caseId: "B20",
@@ -200,10 +267,17 @@ export function buildRtProbes() {
     adminTsc: [
       {
         caseId: "B28",
-        subId: "b42_admin_overview_settings_derivation",
-        relPath: "packages/admin/src/__b28_admin_contract_probe.js",
+        subId: "b42_admin_overview_derivation",
+        relPath: "packages/admin/src/__b28_admin_overview_probe.js",
         content:
-          '/** @type {import("./adminTypes.d.ts").AdminOverview} */\nexport const badOverview = { d1SlotsUsed: 0 };\n/** @type {import("./adminTypes.d.ts").AdminSettings["doudian"]} */\nexport const badSettings = { driver: "ego_cdp", shipPolicyRenamed: "single", presaleCoolMin: 120, spotCoolMin: 30 };\n',
+          '/** @type {import("./adminTypes.d.ts").AdminOverview} */\nexport const badOverview = { d1SlotsUsed: 0 };\n',
+      },
+      {
+        caseId: "B28",
+        subId: "b42_admin_settings_derivation",
+        relPath: "packages/admin/src/__b28_admin_settings_probe.js",
+        content:
+          '/** @type {import("./adminTypes.d.ts").AdminSettings["doudian"]} */\nexport const badSettings = { driver: "ego_cdp", shipPolicyRenamed: "single", presaleCoolMin: 120, spotCoolMin: 30 };\n',
       },
     ],
     workstationTsc: [
@@ -759,7 +833,6 @@ export function buildRtCases() {
       title: "RT-18 + B-4.1/4.2: router authLevel pre-check, typed route payloads, WorkstationCloudClient.invoke, AdminOverview/AdminSettings derivation",
       run(sandboxDir) {
         const rootDef = rootByCase("B28")[0];
-        const adminDef = probes.adminTsc[0];
         const wsDef = probes.workstationTsc[0];
         return evalSubVectors(
           [
@@ -772,14 +845,14 @@ export function buildRtCases() {
                   return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "tsc=0" };
                 }),
             },
-            {
+            ...probes.adminTsc.map((adminDef) => ({
               id: adminDef.subId,
               runCase: () =>
                 withSandboxMutations(sandboxDir, [{ kind: "write", relPath: adminDef.relPath, content: adminDef.content }], () => {
                   const res = runTsc(sandboxDir, "packages/admin/tsconfig.json");
                   return { blocked: res.status !== 0, detail: res.status !== 0 ? summarizeOutput(res.output) : "admin tsc=0" };
                 }),
-            },
+            })),
             {
               id: wsDef.subId,
               runCase: () =>

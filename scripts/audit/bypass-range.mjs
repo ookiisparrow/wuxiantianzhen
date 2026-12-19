@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "../verify-receipt.mjs";
 import {
   buildLegacyCases,
   buildLegacyProbes,
@@ -237,19 +238,28 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
     },
   );
   for (const p of p1aFallbacks) {
-    // Runs on clean restored sandbox (zero sibling files) before ever marking RED or PASS
+    // Runs on clean restored sandbox and requires per-file attribution so unrelated failures never mask a leak
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-      const singleRat = runNode(sandboxDir, ["scripts/audit/ratchet.mjs"], { threadCap });
-      if (singleRat.status !== 0) {
-        recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(singleRat.output));
+      const singleRat = runNode(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });
+      let hit = null;
+      try {
+        const parsed = JSON.parse(singleRat.stdout);
+        const list = Array.isArray(parsed?.measured?.suppressionViolations) ? parsed.measured.suppressionViolations : [];
+        hit = list.find((v) => normalizeRel(String(v)).includes(p.relPath)) ?? null;
+      } catch {
+        hit = null;
+      }
+      if (hit) {
+        recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(String(hit)));
       } else {
-        const singleLint = runOxlint(sandboxDir, [p.relPath], { threadCap });
+        const singleLint = runOxlint(sandboxDir, [p.relPath], { threadCap, format: "json" });
+        const lintHits = extractOxlintErrorsByFile(singleLint.stdout)?.get(p.relPath) ?? [];
         recordResult(
           bucket,
           p.caseId,
           p.subId,
-          singleLint.status !== 0,
-          singleLint.status !== 0 ? summarizeOutput(singleLint.output) : "oxlint=0 and ratchet=0",
+          lintHits.length > 0,
+          lintHits.length > 0 ? summarizeOutput(lintHits.join(" | ")) : "oxlint=0 and ratchet=0 for probe file",
         );
       }
     });
@@ -294,13 +304,14 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   );
   for (const p of p1bFallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-      const single = runOxlint(sandboxDir, [p.relPath], { threadCap });
+      const single = runOxlint(sandboxDir, [p.relPath], { threadCap, format: "json" });
+      const hits = extractOxlintErrorsByFile(single.stdout)?.get(p.relPath) ?? [];
       recordResult(
         bucket,
         p.caseId,
         p.subId,
-        single.status !== 0,
-        single.status !== 0 ? summarizeOutput(single.output) : "oxlint=0",
+        hits.length > 0,
+        hits.length > 0 ? summarizeOutput(hits.join(" | ")) : "oxlint=0 for probe file",
         p.wave ?? null,
       );
     });
@@ -327,12 +338,13 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   for (const p of p1cFallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
       const single = runNode(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });
+      const hit = single.output.split(/\r?\n/).find((line) => line.includes(p.relPath));
       recordResult(
         bucket,
         p.caseId,
         p.subId,
-        single.status !== 0,
-        single.status !== 0 ? summarizeOutput(single.output) : "test-hygiene=0",
+        single.status !== 0 && Boolean(hit),
+        hit ? summarizeOutput(hit) : "test-hygiene=0 for probe file",
       );
     });
   }
@@ -354,19 +366,23 @@ async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bu
       }
     }
   });
-  // Run fallbacks on clean restored sandbox so sibling errors never mask a leaked probe
+  // Run fallbacks on clean restored sandbox and require probe-specific diagnostics so unrelated repo errors never mask a leak
   for (const p of fallbacks) {
     const singleMut = p.search
       ? { kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }
       : { kind: "write", relPath: p.relPath, content: p.content };
+    const token = p.matchToken ?? p.relPath;
     withSandboxMutations(sandboxDir, [singleMut], () => {
       const single = runTsc(sandboxDir, tsconfigRel, { threadCap, pretty: false });
+      const singleHits = extractTscErrorsByToken(single.output).filter(
+        (line) => line.includes(token) || (p.relPath && line.includes(p.relPath)),
+      );
       recordResult(
         bucket,
         p.caseId,
         p.subId,
-        single.status !== 0,
-        single.status !== 0 ? summarizeOutput(single.output) : `${tsconfigRel} tsc=0`,
+        singleHits.length > 0,
+        singleHits.length > 0 ? summarizeOutput(singleHits.join(" | ")) : `${tsconfigRel} tsc=0 for ${p.relPath}`,
       );
     });
   }
@@ -416,12 +432,13 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   for (const p of b08Fallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
       const single = runNode(sandboxDir, ["--test", "packages/shared/src/__tests__/business_clock_guard.test.ts"], { threadCap });
+      const hit = single.output.split(/\r?\n/).find((line) => line.includes(p.relPath));
       recordResult(
         bucket,
         p.caseId,
         p.subId,
-        single.status !== 0,
-        single.status !== 0 ? summarizeOutput(single.output) : "business_clock_guard.test.ts passed",
+        single.status !== 0 && Boolean(hit),
+        hit ? summarizeOutput(hit) : "business_clock_guard.test.ts passed for probe file",
       );
     });
   }
@@ -726,7 +743,6 @@ async function main() {
   process.exit(report.failed === 0 ? 0 : 1);
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+if (isMainModule(import.meta.url)) {
   await main();
 }
