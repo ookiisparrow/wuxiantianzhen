@@ -1,0 +1,97 @@
+---
+title: "抖店发件日志、退单撤件与自动换快递状态图"
+---
+stateDiagram-v2
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（所有运单、包裹、售后、日志和工作站步骤字段不会出现非法值）" as inv_0
+    state "2. 空闲时不漏管任何有效预约单（工作站空闲时，抖店上每一张待揽收预约单必须被云端跟踪、留在发件日志里，或已提醒人工）" as inv_1
+    state "3. 空闲时同包最多一张有效预约单（工作站空闲时，同一个包裹在抖店上最多只能有一张待揽收预约单）" as inv_2
+  }
+  state "待命与外部事件" as grp_idle {
+    state "空闲等待任务" as s_idle
+    state "外部退单与物流变化" as s_env
+    state "后台物流表格暂存区" as s_csv
+  }
+  state "发件流程" as grp_disp {
+    state "发件前核查退单" as s_disp_pre_refund
+    state "发件前写入提交日志" as s_disp_wal_sub
+    state "向抖店预约快递" as s_disp_book
+    state "写入待回传运单日志" as s_disp_wal_pend
+    state "把发件运单回传云端" as s_disp_import
+  }
+  state "退单自动撤件" as grp_canc {
+    state "去抖店取消上门取件" as s_canc_dd
+    state "回传撤件结果到云端" as s_canc_confirm
+  }
+  state "超时自动换快递" as grp_reship {
+    state "换快递前核查退单" as s_reship_live_refund
+    state "换快递前先撤旧运单" as s_reship_cancel_old
+    state "旧单已处理准备重约" as s_reship_after_cancel
+    state "向抖店预约新快递" as s_reship_book
+    state "写入换快递待回传日志" as s_reship_wal_pend
+    state "把新运单写入云端" as s_reship_record
+    state "回滚取消新预约的快递" as s_reship_rollback
+  }
+  state "崩溃恢复与人工核查" as grp_recover {
+    state "待补传发件或换快递日志" as s_wal_pending
+    state "日志卡住待人工核查" as s_wal_stuck
+    state "异常：空闲时存在无人跟踪的预约单" as s_bug_silent_live
+    state "异常：空闲时出现多张待揽收预约单" as s_bug_multi_live
+  }
+  [*] --> s_idle
+  s_idle --> s_idle: 空闲时保持当前状态不变
+  s_idle --> s_env: 买家发起退单申请
+  s_env --> s_env: 商家确认退单
+  s_env --> s_env: 快递员上门揽收包裹
+  s_env --> s_env: 上门取件超时未揽收
+  s_env --> s_idle: 云端收到退单并冻结包裹
+  s_idle --> s_csv: 后台暂存一份抖店物流表格
+  s_csv --> s_idle: 后台导入暂存的物流表格
+  s_csv --> s_wal_stuck: [报警] 已退单包裹扫到新运单并立刻报警待撤
+  s_csv --> s_bug_silent_live: [关闭守卫] 已退单包裹扫到表格但忽略或跳过
+  s_idle --> s_disp_pre_refund: 开始发件并确认无未结日志
+  s_disp_pre_refund --> s_disp_wal_sub: 发件前核查无退单继续发件
+  s_disp_pre_refund --> s_idle: [止损] 发件前查出退单立刻停发并冻结
+  s_disp_wal_sub --> s_disp_book: 点预约前先写发件提交日志
+  s_disp_book --> s_disp_wal_pend: 向抖店提交预约并拿到运单号
+  s_disp_book --> s_idle: [未提交] 预约未提交成功清掉提交日志
+  s_disp_wal_pend --> s_disp_import: 拿到运单号后写待回传日志
+  s_disp_import --> s_idle: 把发件运单回传云端并清日志
+  s_idle --> s_canc_dd: 开始退单撤件并确认无未结日志
+  s_canc_dd --> s_canc_confirm: 去抖店尝试取消上门取件
+  s_canc_confirm --> s_idle: 把撤件结果写回云端
+  s_idle --> s_reship_live_refund: 超时未揽收开始换快递并确认无未结日志
+  s_reship_live_refund --> s_reship_cancel_old: 换快递前核查无退单继续换
+  s_reship_live_refund --> s_idle: [止损] 换快递前查出退单停止重约并冻结
+  s_reship_cancel_old --> s_reship_after_cancel: 先取消旧预约单成功
+  s_reship_cancel_old --> s_idle: [已取走] 取消旧单时发现已被揽收改为在途
+  s_reship_cancel_old --> s_idle: [失败拦截] 取消旧单失败立即放弃重约
+  s_reship_cancel_old --> s_reship_after_cancel: [关闭守卫] 取消旧单失败但仍继续预约新快递
+  s_reship_after_cancel --> s_idle: [仅撤旧单] 仅撤掉旧单未重约并回写待发件
+  s_reship_after_cancel --> s_reship_book: 重约前先写换快递提交日志
+  s_reship_book --> s_reship_wal_pend: 向抖店预约新快递拿到新运单号
+  s_reship_book --> s_idle: [未提交] 新单未提交成功清日志并退回待发件
+  s_reship_wal_pend --> s_reship_record: 拿到新运单号后写待回传日志
+  s_reship_record --> s_idle: 云端确认记录换快递新运单
+  s_reship_record --> s_reship_rollback: [被拒] 云端拒收新运单转入回滚取消
+  s_reship_rollback --> s_idle: [回滚成功] 回滚取消新单成功并提醒人工
+  s_reship_rollback --> s_wal_stuck: [回滚失败] 回滚取消新单失败保留日志并提醒人工
+  s_disp_book --> s_wal_pending: [崩溃] 工作站突然崩溃重启
+  s_disp_import --> s_wal_pending: [崩溃] 工作站突然崩溃重启
+  s_reship_book --> s_wal_pending: [崩溃] 工作站突然崩溃重启
+  s_reship_record --> s_wal_pending: [崩溃] 工作站突然崩溃重启
+  s_wal_pending --> s_idle: 重启后补传发件待回传运单
+  s_wal_pending --> s_idle: 重启后查到抖店已约发件单并补录
+  s_wal_pending --> s_wal_stuck: [失败保留] 发件日志查无结果保留记录并提醒人工
+  s_wal_pending --> s_idle: 重启后补录换快递新运单
+  s_wal_pending --> s_wal_stuck: [失败保留] 换快递日志卡住保留记录并提醒人工
+  s_wal_pending --> s_idle: 重启后查到换快递新单并补录
+  s_wal_pending --> s_bug_silent_live: [关闭守卫] 发件日志查无结果但误删日志且未提醒
+  s_wal_pending --> s_bug_silent_live: [关闭守卫] 换快递日志卡住但误删日志且未提醒
+  s_reship_book --> s_bug_multi_live: [关闭守卫] 未清旧单又约新单导致多张待揽收
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef mayBreak fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class s_bug_silent_live,s_bug_multi_live breaks
+  class s_wal_stuck,s_wal_pending mayBreak
+  class s_idle safe

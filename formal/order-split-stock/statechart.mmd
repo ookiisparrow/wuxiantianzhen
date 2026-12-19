@@ -1,0 +1,70 @@
+---
+title: "合包拆单、毒SKU隔离与现货库存状态图"
+---
+stateDiagram-v2
+  direction LR
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（所有订单、包裹、运单和库存字段不会出现非法值）" as inv_0
+    state "2. 拆单前后件数守恒（保留子单与拆出退单件数之和恒为 2，不会多算或漏算）" as inv_1
+    state "3. 含坏货号父单不放行任一子单（只要有一个子单缺少货号映射，整张父单都隔离，不发任何子单）" as inv_2
+    state "4. 拆单后不再按旧运单标已发（部分退单拆出子单后，留存子单不能被旧运单 T1 误标为已发货）" as inv_3
+    state "5. 现货库存守恒且关单不漏退（可售、预占和已售之和恒等于总库存，订单关闭时预占必须归零）" as inv_4
+  }
+  state "三个独立子流程（同时存在）" as all_regions {
+    state "父单导入与坏货号隔离" as r_import {
+      state "等待导入父单" as imp_pending
+      state "正常父单整单可发件" as imp_clean
+      state "含坏货号整单已隔离" as imp_quarantined
+      state "异常：坏货号父单放行了子单" as imp_bug_poison
+      [*] --> imp_pending
+      imp_pending --> imp_clean: 导入正常父单
+      imp_pending --> imp_quarantined: 导入含坏货号父单并整单隔离
+      imp_pending --> imp_bug_poison: [关闭隔离守卫] 导入含坏货号父单但误放行好子单
+    }
+    --
+    state "合包部分退单拆单与迟到表格" as r_split {
+      state "合包待揽收" as split_scheduled
+      state "合包待揽收并暂存旧表格T1" as split_t1_buffered
+      state "合包已发货" as split_shipped_t1
+      state "已拆单冻结等人工处理" as split_held_cancelled
+      state "已拆单但旧运单T1未撤" as split_bug_unvoided
+      state "异常：拆单后按旧运单T1标已发" as split_bug_stale_ship
+      state "已改约新运单T2待揽收" as split_rebooked_t2
+      state "已用新运单T2发货" as split_shipped_t2
+      [*] --> split_scheduled
+      split_scheduled --> split_t1_buffered: 暂存旧运单T1的揽收表格
+      split_t1_buffered --> split_shipped_t1: 旧运单T1揽收表格正常标为已发
+      split_scheduled --> split_held_cancelled: 部分退单拆出子单2并作废旧运单T1
+      split_t1_buffered --> split_held_cancelled: 部分退单拆出子单2并作废旧运单T1
+      split_t1_buffered --> split_held_cancelled: [迟到拦截] 丢弃已作废旧运单T1的迟到表格
+      split_scheduled --> split_bug_unvoided: [关闭拆单作废守卫] 部分退单拆出子单2但漏撤旧运单T1
+      split_t1_buffered --> split_bug_unvoided: [关闭拆单作废守卫] 部分退单拆出子单2但漏撤旧运单T1
+      split_bug_unvoided --> split_bug_stale_ship: [异常] 旧运单T1迟到表格误把留存单标为已发
+      split_held_cancelled --> split_rebooked_t2: 人工核验放行并改约新运单T2
+      split_rebooked_t2 --> split_shipped_t2: 快递员揽收新运单T2并标已发
+    }
+    --
+    state "现货库存预占与支付结果" as r_stock {
+      state "尚未下单" as stk_none
+      state "已预占待支付" as stk_unpaid
+      state "已支付扣库存" as stk_paid
+      state "已关单归还库存" as stk_closed
+      state "异常：关单漏退预占库存" as stk_bug_leak
+      [*] --> stk_none
+      stk_none --> stk_unpaid: 买家下单预占现货库存
+      stk_unpaid --> stk_paid: 支付成功将预占转为已售
+      stk_unpaid --> stk_closed: [失败] 支付失败还回预占并关单
+      stk_unpaid --> stk_closed: [熔断] 支付通道熔断还回预占并关单
+      stk_unpaid --> stk_bug_leak: [关闭熔断回滚守卫] 支付通道熔断关单但漏退预占库存
+      stk_paid --> stk_none: 买家继续下新订单
+      stk_closed --> stk_none: 买家继续下新订单
+      stk_paid --> stk_paid: 全部停在安全终态
+      stk_closed --> stk_closed: 全部停在安全终态
+    }
+  }
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef mayBreak fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class imp_bug_poison,split_bug_stale_ship,stk_bug_leak breaks
+  class split_bug_unvoided mayBreak
+  class imp_clean,imp_quarantined,split_shipped_t2,stk_paid,stk_closed safe
