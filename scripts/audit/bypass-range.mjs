@@ -218,8 +218,15 @@ function filterOxlintDiagsForProbe(diags, expectedCode) {
 }
 
 function extractTscErrorsByToken(output) {
-  const lines = String(output ?? "").split(/\r?\n/);
-  return lines.filter((line) => /\berror TS\d+:/.test(line));
+  const blocks = [];
+  for (const line of String(output ?? "").split(/\r?\n/)) {
+    if (/\berror TS\d+:/.test(line)) {
+      blocks.push(line);
+    } else if (blocks.length > 0 && /^\s+/.test(line)) {
+      blocks[blocks.length - 1] += ` ${line.trim()}`;
+    }
+  }
+  return blocks;
 }
 
 function recordResult(bucket, caseId, subId, blocked, detail, wave = null) {
@@ -383,13 +390,18 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
 
 async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bucket, mutsOverride = null) {
   const muts = mutsOverride ?? probes.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content }));
+  const matchesTscProbe = (line, p) => {
+    if (p.matchToken) {
+      return p.relPath ? line.includes(p.relPath) && line.includes(p.matchToken) : line.includes(p.matchToken);
+    }
+    return Boolean(p.relPath && line.includes(p.relPath));
+  };
   const fallbacks = [];
   await withSandboxMutationsAsync(sandboxDir, muts, async () => {
     const res = await runTscAsync(sandboxDir, tsconfigRel, { threadCap, pretty: false });
     const errLines = extractTscErrorsByToken(res.output);
     for (const p of probes) {
-      const token = p.matchToken ?? p.relPath;
-      const hits = errLines.filter((line) => line.includes(token) || (p.relPath && line.includes(p.relPath)));
+      const hits = errLines.filter((line) => matchesTscProbe(line, p));
       if (hits.length > 0) {
         recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hits.join(" | ")));
       } else {
@@ -402,12 +414,9 @@ async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bu
     const singleMut = p.search
       ? { kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }
       : { kind: "write", relPath: p.relPath, content: p.content };
-    const token = p.matchToken ?? p.relPath;
     withSandboxMutations(sandboxDir, [singleMut], () => {
       const single = runTsc(sandboxDir, tsconfigRel, { threadCap, pretty: false });
-      const singleHits = extractTscErrorsByToken(single.output).filter(
-        (line) => line.includes(token) || (p.relPath && line.includes(p.relPath)),
-      );
+      const singleHits = extractTscErrorsByToken(single.output).filter((line) => matchesTscProbe(line, p));
       recordResult(
         bucket,
         p.caseId,
@@ -421,7 +430,14 @@ async function runBatchedTscGroup(sandboxDir, tsconfigRel, probes, threadCap, bu
 
 async function runPhaseP2(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
   const rootWrites = [...legacyProbes.rootTscWrites, ...rtProbes.rootTscWrites];
-  const rootReplaces = [...legacyProbes.b14Replaces, ...w4Probes.rootTscReplaces];
+  // tsc ellipsizes wide object literals (`... 7 more ...`), so B14::rename_weaver_dashboard_field
+  // reports `Property 'user' is missing` in the indented TS2322 continuation instead of `__brokenUserField`.
+  const b14Probes = legacyProbes.b14Replaces.map((p) =>
+    p.caseId === "B14" && p.subId === "rename_weaver_dashboard_field" && p.matchToken === "__brokenUserField"
+      ? { ...p, matchToken: "Property 'user' is missing" }
+      : p,
+  );
+  const rootReplaces = [...b14Probes, ...w4Probes.rootTscReplaces];
   const rootAll = [...rootWrites, ...rootReplaces];
   const rootMuts = [
     ...rootWrites.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),

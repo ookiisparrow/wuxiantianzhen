@@ -217,16 +217,20 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
     invariants: Object.freeze([
       {
         id: "G_PreGateWalReconcile_reship",
-        description: "Auto-reship reconciles pending WAL before fetching copilot snapshot",
-        check: (c) => inOrder(c, ["hasSubmittingDispatchCheckpoint(deps.walPath)", "await deps.reconcilePendingDispatchWal(false)", '"admin.getCopilotStateSnapshot"']),
+        description: "Auto-reship reconciles pending WAL with positive checkpoint polarity before fetching copilot snapshot",
+        check: (c) =>
+          inOrder(c, [
+            /if\s*\(\s*deps\.hasPendingDispatchCheckpoint\s*\(\s*\)\s*\|\|\s*hasSubmittingDispatchCheckpoint\s*\(\s*deps\.walPath\s*\)\s*\)\s*(?:\{\s*)?await\s+deps\.reconcilePendingDispatchWal\s*\(\s*false\s*\)\s*;/,
+            '"admin.getCopilotStateSnapshot"',
+          ]),
       },
       {
         id: "G_ReshipLiveRefundCheck",
-        description: "Auto-reship checks aftersaleGate.kind === \"block_before_cancel\" and continues before cancelling old pickup",
+        description: "Auto-reship passes matchedRows.length and unrecognizedAftersaleStatusCount to decideAutoReshipPreCancelGate and stops on block_before_cancel before cancelling old pickup",
         check: (c) =>
           /if\s*\(\s*aftersaleGate\.kind\s*===\s*["']block_before_cancel["']\s*\)\s*\{[\s\S]{0,600}\bcontinue\s*;/.test(c)
           && inOrder(c, [
-            "const aftersaleGate = decideAutoReshipPreCancelGate(",
+            /const\s+aftersaleGate\s*=\s*decideAutoReshipPreCancelGate\s*\(\s*\{(?=[^}]*\bunrecognizedAftersaleStatusCount\s*(?:,|\}|:\s*unrecognizedAftersaleStatusCount\s*[,}]))(?=[^}]*\bmatchedActiveRefundCount\s*:\s*matchedRows\.length\s*[,}])[^}]*\}\s*\)/,
             /aftersaleGate\.kind\s*===\s*["']block_before_cancel["']/,
             "await deps.cancelScheduledPickup(",
           ]),
@@ -283,8 +287,12 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
     invariants: Object.freeze([
       {
         id: "G_PreGateWalReconcile_autocancel",
-        description: "processPendingAutoCancelsOp reconciles pending WAL before reading admin.overview",
-        check: (c) => inOrder(c, ["deps.opts.egoDriver.hasPendingDispatchCheckpoint()", "await deps.opts.egoDriver.reconcilePendingDispatchWal(false)", '"admin.overview"']),
+        description: "processPendingAutoCancelsOp reconciles pending WAL with positive checkpoint polarity before reading admin.overview",
+        check: (c) =>
+          inOrder(c, [
+            /if\s*\(\s*st\.config\.channelDriver\s*===\s*["']ego_cdp["']\s*&&\s*deps\.opts\.egoDriver\.hasPendingDispatchCheckpoint\s*\(\s*\)\s*\)\s*(?:\{\s*)?await\s+deps\.opts\.egoDriver\.reconcilePendingDispatchWal\s*\(\s*false\s*\)\s*;/,
+            '"admin.overview"',
+          ]),
       },
       {
         id: "autocancel_confirms_cloud_and_alerts_failures",
@@ -303,8 +311,12 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
     invariants: Object.freeze([
       {
         id: "G_PreGateWalReconcile_pull",
-        description: "pullOrdersAndAftersalesOp reconciles pending WAL before delta probe / order pull",
-        check: (c) => inOrder(c, ["!opts?.skipPrePullWalReconcile && deps.hasPendingDispatchCheckpoint()", "await deps.reconcilePendingDispatchWal(false)", "deps.transport.runDeltaProbe"]),
+        description: "pullOrdersAndAftersalesOp reconciles pending WAL with positive checkpoint polarity before delta probe / order pull",
+        check: (c) =>
+          inOrder(c, [
+            /if\s*\(\s*!opts\?\.\s*skipPrePullWalReconcile\s*&&\s*deps\.hasPendingDispatchCheckpoint\s*\(\s*\)\s*\)\s*(?:\{\s*)?await\s+deps\.reconcilePendingDispatchWal\s*\(\s*false\s*\)\s*;/,
+            "deps.transport.runDeltaProbe",
+          ]),
       },
       {
         id: "post_parcel_import_wal_reconcile",

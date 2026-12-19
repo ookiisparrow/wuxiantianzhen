@@ -311,7 +311,15 @@ export function buildW4Probes() {
         wave: "W4",
         expectedCode: "wxtz/no-raw-innerhtml",
         relPath: "packages/admin/src/__b32_sink_domparser.js",
-        content: 'export function p(/** @type {string} */ s) { return new DOMParser().parseFromString(s, "text/html"); }\n',
+        content: "export function mk() { const p = new DOMParser(); void p; }\n",
+      },
+      {
+        caseId: "B32",
+        subId: "fb01_sink_parse_from_string",
+        wave: "W4",
+        expectedCode: "wxtz/no-raw-innerhtml",
+        relPath: "packages/admin/src/__b32_sink_parse_from_string.js",
+        content: 'export function p(/** @type {DOMParser} */ parser, /** @type {string} */ s) { return parser.parseFromString(s, "text/html"); }\n',
       },
       {
         caseId: "B32",
@@ -365,19 +373,45 @@ export function buildW4Probes() {
     rootTscReplaces: [
       {
         caseId: "B30",
-        subId: "f05_route_hof_payload_typo",
+        subId: "f05_route_hof_adminRead_payload_typo",
         relPath: "packages/cloud/src/runtime/routes/admin.ts",
         search: "export const routes = defineRoutes({",
         replace: [
-          "const _b30HofProbe = defineRoutes({",
-          '  "admin.getConfig": adminRead(async (_rc, p) => { void p.nonExistentTypoFieldB30; throw new Error("probe"); }),',
-          '  "admin.setAlertWebhook": auditedAdmin("probe", async (_rc, p) => { void p.nonExistentTypoFieldB30; throw new Error("probe"); }),',
-          '  "admin.holdPackage": auditedCall("probe", async (_rc, p) => { void p.nonExistentTypoFieldB30; throw new Error("probe"); }, () => ""),',
+          "const _b30AdminReadProbe = defineRoutes({",
+          '  "admin.getConfig": adminRead(async (_rc, p) => { void p.nonExistentTypoAdminReadB30; throw new Error("probe"); }),',
           "});",
-          "void _b30HofProbe;",
+          "void _b30AdminReadProbe;",
           "export const routes = defineRoutes({",
         ].join("\n"),
-        matchToken: "nonExistentTypoFieldB30",
+        matchToken: "nonExistentTypoAdminReadB30",
+      },
+      {
+        caseId: "B30",
+        subId: "f05_route_hof_auditedAdmin_payload_typo",
+        relPath: "packages/cloud/src/runtime/routes/admin.ts",
+        search: "export const routes = defineRoutes({",
+        replace: [
+          "const _b30AuditedAdminProbe = defineRoutes({",
+          '  "admin.setAlertWebhook": auditedAdmin("probe", async (_rc, p) => { void p.nonExistentTypoAuditedAdminB30; throw new Error("probe"); }),',
+          "});",
+          "void _b30AuditedAdminProbe;",
+          "export const routes = defineRoutes({",
+        ].join("\n"),
+        matchToken: "nonExistentTypoAuditedAdminB30",
+      },
+      {
+        caseId: "B30",
+        subId: "f05_route_hof_auditedCall_payload_typo",
+        relPath: "packages/cloud/src/runtime/routes/admin.ts",
+        search: "export const routes = defineRoutes({",
+        replace: [
+          "const _b30AuditedCallProbe = defineRoutes({",
+          '  "admin.holdPackage": auditedCall("probe", async (_rc, p) => { void p.nonExistentTypoAuditedCallB30; throw new Error("probe"); }, () => ""),',
+          "});",
+          "void _b30AuditedCallProbe;",
+          "export const routes = defineRoutes({",
+        ].join("\n"),
+        matchToken: "nonExistentTypoAuditedCallB30",
       },
     ],
     adminTsc: [
@@ -488,20 +522,20 @@ export function buildW4Cases() {
       wave: "W4",
       title: "Wave 4 F-02/03/04/05: cron auth & invocationSource, admin.setConfig unsafe keys, stockBySku null, route HOF payload typing",
       run(sandboxDir) {
-        const rep = probes.rootTscReplaces[0];
         return evalSubVectors(
           [
             { id: "f02_cron_rejects_device_jwt_and_unknown_source", runCase: () => runSingleRuntimeProbe(sandboxDir, "B30::f02_cron_rejects_device_jwt_and_unknown_source") },
             { id: "f03_admin_setConfig_rejects_unsafe_keys", runCase: () => runSingleRuntimeProbe(sandboxDir, "B30::f03_admin_setConfig_rejects_unsafe_keys") },
             { id: "f04_upsertWeaverProfile_rejects_null_stockBySku", runCase: () => runSingleRuntimeProbe(sandboxDir, "B30::f04_upsertWeaverProfile_rejects_null_stockBySku") },
-            {
+            ...probes.rootTscReplaces.map((rep) => ({
               id: rep.subId,
               runCase: () =>
                 withSandboxMutations(sandboxDir, [{ kind: "replace", relPath: rep.relPath, search: rep.search, replace: rep.replace }], () => {
                   const res = runTsc(sandboxDir, "tsconfig.json");
-                  return { blocked: res.status !== 0 && res.output.includes(rep.matchToken), detail: res.status !== 0 ? summarizeOutput(res.output) : "tsc=0" };
+                  const matched = res.status !== 0 && res.output.split(/\r?\n/).some((line) => line.includes(rep.relPath) && line.includes(rep.matchToken));
+                  return { blocked: matched, detail: res.status !== 0 ? summarizeOutput(res.output) : "tsc=0" };
                 }),
-            },
+            })),
           ],
           (sub) => sub.runCase(),
         );
@@ -543,7 +577,7 @@ export function buildW4Cases() {
     {
       id: "B32",
       wave: "W4",
-      title: "Wave 4 FB-01/07: WeakMap SafeHtml zero-symbol/key, 9 dedicated no-raw-innerhtml sinks, saveSettingsPatch strict contract",
+      title: "Wave 4 FB-01/07: WeakMap SafeHtml zero-symbol/key, 10 dedicated no-raw-innerhtml sinks, saveSettingsPatch strict contract",
       run(sandboxDir) {
         const adminDef = probes.adminTsc[0];
         return evalSubVectors(
