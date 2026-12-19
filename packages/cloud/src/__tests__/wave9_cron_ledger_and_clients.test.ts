@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asUserId, formatCstCompactYmd, formatCstYmd,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPhotoReviewId, asSettlementBatchId, asUserId, formatCstCompactYmd, formatCstYmd,
   type DispatchOfferDoc, type LedgerEntryDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
-  type ProductDoc, type SystemConfigDoc, type WeaverStockDoc,
+  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb, accrueSettledPackage, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
@@ -221,7 +221,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
   ]);
   await accrueSettledPackage(db, { packageId: pkgAccrued._id, weaverId: w._id, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(400), nowUtcMs: T0 + 100 });
   const batchRes = await createSettlementBatchAndExportBankCsv(db, T0 + 200, bankKey);
-  const batchDoc = await db.get<any>(COLLECTIONS.SETTLEMENT_BATCHES, batchRes.batchId);
+  const batchDoc = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(batchRes.batchId));
   const includedIds: string[] = batchDoc?.items?.[0]?.packageIds ?? [];
   assert.ok(includedIds.includes(pkgAccrued._id), "accrued package must be included in settlement batch");
   assert.ok(!includedIds.includes(pkgUnaccrued._id), "unaccrued settled_ready package must be blocked from settlement batch");
@@ -236,7 +236,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
     nowUtcMs: T0 + 300,
   });
   assert.equal(subEmpty.nextStatus, "photo_review", "empty imageHashes must NOT auto-archive skip review");
-  const revEmpty = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, subEmpty.reviewId!);
+  const revEmpty = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(subEmpty.reviewId!));
   assert.equal(revEmpty?.status, "pending");
 });
 

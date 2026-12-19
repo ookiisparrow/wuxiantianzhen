@@ -81,7 +81,7 @@ test("Wave 8 [M7-06]: stateWatch covers ready_to_ship, settled_ready & signed-wi
     content: "高危告警仍未闭环", nowUtcMs: T0, alertSeverity: "critical",
   });
   assert.equal(reopened, true, "processing critical ticket aged >4h must reopen for re-alert");
-  const tktAfter = await h.db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, "tkt_w8_proc_reopen");
+  const tktAfter = await h.db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_w8_proc_reopen"));
   assert.equal(tktAfter?.status, "open");
   assert.equal(tktAfter?.lastAlertedAt, undefined);
 });

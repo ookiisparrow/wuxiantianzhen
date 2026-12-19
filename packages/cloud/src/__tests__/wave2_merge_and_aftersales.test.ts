@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asOrderId, asPackageId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import {
   commitDouyinImport,
   externalOrderIndexId,
@@ -105,7 +105,7 @@ test("Wave 2 [M5-01]: signed_return_pending (7/11 return or arbitration) auto-un
     nowUtcMs: h.now + 10_000,
   });
   assert.equal(res.autoUnfrozenCount, 1, "Closing 7/11 return or arbitration must auto-unfreeze signed_return_pending");
-  const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+  const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
   assert.equal(pkgAfter?.aftersaleState, undefined);
   assert.deepEqual(pkgAfter?.confirmedRefundOrderIds ?? [], []);
 });
@@ -213,8 +213,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
     confirmedRefundOrderIds: ["696300000001"],
   }));
   await recordDouyinReturnAtStation(h.db, { packageId: "pkg_post_partial", adminUserId: "usr_admin", nowUtcMs: h.now + 20_000 });
-  const ordA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_ret_a");
-  const ordB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_keep_b");
+  const ordA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_ret_a"));
+  const ordB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_keep_b"));
   assert.equal(ordA?.status, "refunded");
   assert.equal(ordB?.status, "paid", "Healthy sibling order in merged package must NOT be marked refunded");
 
@@ -235,8 +235,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_int_partial", { fulfillMode: "douyin_online", status: "in_transit" }));
   await resolveInTransitReturn(h.db, { packageId: "pkg_int_partial", outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: h.now + 30_000 });
-  const intA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_int_a");
-  const intB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_int_b");
+  const intA = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_int_a"));
+  const intB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_int_b"));
   assert.equal(intA?.status, "refunded");
   assert.equal(intB?.status, "paid", "Healthy sibling order must NOT be marked refunded on in-transit intercept");
 });

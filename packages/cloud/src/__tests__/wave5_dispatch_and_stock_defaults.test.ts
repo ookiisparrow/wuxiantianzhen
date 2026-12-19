@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, type ShipmentDoc, type StyleDoc } from "@wxtz/shared";
+import { COLLECTIONS, asPatternId, asSkuCode, type ShipmentDoc, type StyleDoc } from "@wxtz/shared";
 import {
   bindStyleDoudianProduct, buildDoudianDispatchQueue, publishUnifiedCatalogItem, shipmentId, upsertStyleWithBom,
 } from "../index.ts";
@@ -42,13 +42,13 @@ test("Wave 5 [M8-06 D6]: newly published/bound styles default autoSyncDoudianSto
   await seedCatalog(h.db, { now: T0, skuCode: "TZ-SASA-01" });
 
   // 1) Unbound legacy style via upsertStyleWithBom stays undefined (protected)
-  await h.db.put(COLLECTIONS.PATTERNS, { _id: "pat_leg_w5", skuCode: "SKU-LEG-W5", version: 1, status: "approved", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }], createdAt: T0, updatedAt: T0 });
+  await h.db.put(COLLECTIONS.PATTERNS, { _id: asPatternId("pat_leg_w5"), skuCode: "SKU-LEG-W5", version: 1, status: "approved", authorUserId: "usr_admin", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }], updatedAt: T0 });
   await upsertStyleWithBom(h.db, {
     _id: "SKU-LEG-W5", name: "旧款测试", riskClass: "core", standardMin: 40, patternId: "pat_leg_w5",
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }], wasteRateBp: 1000, extraAccessoryCostFen: 0,
     yarnPoolAccrualFen: 300, craftFeeFen: 1200, weaverShipShareFen: 300, status: "active",
   });
-  const leg = await h.db.get<StyleDoc>(COLLECTIONS.STYLES, "SKU-LEG-W5");
+  const leg = await h.db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("SKU-LEG-W5"));
   assert.equal(leg?.autoSyncDoudianStock, undefined, "unbound legacy style must NOT silently auto-enable stock increase");
 
   // 2) Binding a doudianProductId on a style with undefined autoSyncDoudianStock defaults to true

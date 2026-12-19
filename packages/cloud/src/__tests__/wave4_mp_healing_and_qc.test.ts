@@ -112,7 +112,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   await seedCatalog(h.db, { now: T0 });
   const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_w4_m304", "13900040401");
   const weaver = mkWeaver("usr_w_w4_m304", { pool: "mp", weaverNo: "ZJ26404", shippingMode: "self_dropoff", defaultSendAddrId: "addr_w_m304" });
-  await h.db.put(COLLECTIONS.ADDRESSES, { _id: "addr_w_m304", ownerUserId: weaver._id, type: "weaver_send", contactName: "张织女", contactPhone: "13800040404", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路1号", isDefault: true, createdAt: T0, updatedAt: T0 });
+  await h.db.put(COLLECTIONS.ADDRESSES, { _id: asAddressId("addr_w_m304"), ownerUserId: weaver._id, type: "weaver_send", contactName: "张织女", contactPhone: "13800040404", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路1号", isDefault: true, createdAt: T0, updatedAt: T0 });
 
   // M3-03: weaver_self_ship calls subscribeTracking on seal
   const ordSelf = mkOrder("ord_w4_self", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
@@ -188,7 +188,7 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   // >2h SLA sweep: alerts operator WITHOUT flipping status to needs_admin!
   const slaRes = await sweepPhotoReviewSla(h.db, T0 + 3 * HOUR_MS);
   assert.equal(slaRes.escalatedToAdmin, 1);
-  const revAfterSla = await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, sub.reviewId!);
+  const revAfterSla = await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(sub.reviewId!));
   assert.equal(revAfterSla?.status, "pending", "D4: normal >2h SLA must stay pending so reviewers stay unblocked");
   const pendingList = await listPendingReviewsForReviewer(h.db, { reviewerId: reviewer._id, nowUtcMs: T0 + 3 * HOUR_MS });
   assert.equal(pendingList.pendingReviews.length, 1, "reviewer must see normal overdue pending review and NEVER needs_admin duplicate review");

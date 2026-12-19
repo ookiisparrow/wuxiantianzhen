@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkWeaver, mkYarn, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -45,7 +45,7 @@ test("#6: Pre-making instant refund racing against weaver accept cannot refund A
     respondDispatchOffer(db, { packageId: "pkg_r6", weaverId: weaver._id, action: "accept", nowUtcMs: T0 + 50 }),
     requestMpBuyerRefund(db, { orderId: "ord_r6", buyerUserId: buyer._id, reason: "手滑取消", paymentPort: ports.payment, nowUtcMs: T0 + 50 }),
   ]);
-  const pkgFinal = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_r6"))!;
+  const pkgFinal = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_r6")))!;
   if (pkgFinal.status === "making") assert.deepEqual([acceptSettled.status, ports.logs.refunds.length, refundSettled.status], ["fulfilled", 0, "rejected"]);
   else assert.deepEqual([pkgFinal.status, ports.logs.refunds.length], ["cancelled_full", 1]);
 });
@@ -58,7 +58,7 @@ test("#7: resolvePendingRefundByAdmin validates package-status branch BEFORE cal
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r7", { orderIds: ["ord_r7"], buyerUserId: buyer._id, itemsSnapshot: [], status: "shipped" }));
   await db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_r7_invalid", "ord_r7", "pkg_r7", { trigger: "buyer_return_7d", weaverCraftPolicy: "forfeit_craft_only", reason: "未签收申请7天退货" }));
   await assert.rejects(() => resolvePendingRefundByAdmin(db, { refundId: "ref_r7_invalid", adminUserId: "usr_admin", approve: true, paymentPort: ports.payment, nowUtcMs: T0 + 1000 }), (err: any) => err?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
-  assert.deepEqual([ports.logs.refunds.length, (await db.get<any>(COLLECTIONS.REFUNDS, "ref_r7_invalid")).status], [0, "pending_review"]);
+  assert.deepEqual([ports.logs.refunds.length, (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_r7_invalid")))!.status], [0, "pending_review"]);
 });
 
 test("#8: Bank payout export blocks next-day duplicate batch while an exported batch is unpaid", async () => {
@@ -92,10 +92,10 @@ test("#11: sweepSettleEligiblePackages rolls back settled_ready to signed if led
   const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_r11", phone: "13930000008", nowUtcMs: T0 })).user;
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r11_tx", { orderIds: ["ord_r11"], assignedWeaverId: weaver._id, status: "signed", dispatchableAt: T0 - 10 * DAY_MS, signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS }));
   const failSweep = await sweepSettleEligiblePackages(wrapTxLedgerInsertFail(db, "Transient ledger write error"), T0);
-  assert.deepEqual([failSweep.settledReadyCount, failSweep.failedCount, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_r11_tx"))?.status], [0, 1, "signed"]);
+  assert.deepEqual([failSweep.settledReadyCount, failSweep.failedCount, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_r11_tx")))?.status], [0, 1, "signed"]);
   assert.match(failSweep.failedPackages[0]!.error, /Transient ledger write error/);
   const okSweep = await sweepSettleEligiblePackages(db, T0 + 1000);
-  assert.deepEqual([okSweep.settledReadyCount, okSweep.failedCount, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_r11_tx"))?.status, (await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))?.payableBalanceFen], [1, 0, "settled_ready", asFen(2800)]);
+  assert.deepEqual([okSweep.settledReadyCount, okSweep.failedCount, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_r11_tx")))?.status, (await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))?.payableBalanceFen], [1, 0, "settled_ready", asFen(2800)]);
 });
 
 test("#12: Concurrent Douyin CSV commits claim externalOrderIndex first and NEVER create duplicate packages", async () => {
@@ -144,9 +144,9 @@ test("Interrogate A1/A3/A4/B5: InMemoryDb forbids find/findWhere in tx, isolates
   await db.put(COLLECTIONS.CONFIG, { _id: "unrelated_doc", value: { ok: true }, updatedAt: T0 });
   resumeTx();
   await assert.rejects(() => txPromise, /FORCE_ROLLBACK/);
-  assert.ok(!sawDirtyRead && Boolean(await db.get(COLLECTIONS.CONFIG, "unrelated_doc")));
+  assert.ok(!sawDirtyRead && Boolean(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "unrelated_doc")));
   const emptyBatch = await createSettlementBatchAndExportBankCsv(db, T0);
-  assert.deepEqual([emptyBatch.payeeCount, (await db.get<any>(COLLECTIONS.SETTLEMENT_BATCHES, emptyBatch.batchId)).status], [0, "paid"]);
+  assert.deepEqual([emptyBatch.payeeCount, (await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(emptyBatch.batchId)))!.status], [0, "paid"]);
   await db.insert(COLLECTIONS.USERS, mkWeaver("usr_iso_1", { phone: "13940000001", verifyLevel: "full", realName: "陈不锁", bankCardEncrypted: "6222020000000001" }));
   const day2 = await createSettlementBatchAndExportBankCsv(db, T0 + DAY_MS);
   assert.deepEqual([day2.payeeCount, day2.totalAmountFen], [1, asFen(2000)]);
@@ -177,9 +177,9 @@ test("Interrogate B1/B2/B3/B6: Refund gateway failure -> retryable failed, makin
   const flakyPort = { async initiateRefund() { if (failOnce) { failOnce = false; throw new Error("WX_PAY_502"); } return { wxRefundId: "WX_REF_RETRY_OK", status: "SUCCESS" as const }; } };
   await assert.rejects(() => requestMpBuyerRefund(db, { orderId: "ord_b1", buyerUserId: buyer._id, reason: "拍错了", paymentPort: flakyPort, nowUtcMs: T0 + 100 }), /WX_PAY_502/);
   const refs = await db.find<any>(COLLECTIONS.REFUNDS, (r) => r.orderId === "ord_b1");
-  assert.deepEqual([(await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_b1"))?.status, refs.length, refs[0]!.status], ["paid", 1, "refunding"]);
+  assert.deepEqual([(await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_b1")))?.status, refs.length, refs[0]!.status], ["paid", 1, "refunding"]);
   const retried = await resolvePendingRefundByAdmin(db, { refundId: refs[0]!._id, adminUserId: "usr_admin", approve: true, paymentPort: flakyPort, nowUtcMs: T0 + 200 });
-  assert.deepEqual([retried.status, retried.wxRefundId, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_b1"))?.status], ["succeeded", "WX_REF_RETRY_OK", "refunded"]);
+  assert.deepEqual([retried.status, retried.wxRefundId, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_b1")))?.status], ["succeeded", "WX_REF_RETRY_OK", "refunded"]);
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b3", { buyerUserId: buyer._id }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b3", { orderIds: ["ord_b3"], buyerUserId: buyer._id, assignedWeaverId: weaver._id, itemsSnapshot: [], status: "making" }));
   await assert.rejects(() => requestMpBuyerRefund(db, { orderId: "ord_b3", buyerUserId: buyer._id, trigger: "logistics_loss", reason: "伪造丢件", nowUtcMs: T0 + 300 }), (err: any) => err?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
@@ -210,7 +210,7 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   await seedPayee(db1, "usr_race_w1", "pkg_race_1", "林芳", "招行", 2800);
   const exp1 = await createSettlementBatchAndExportBankCsv(db1, T0, TEST_BANK_KEY);
   const [cRes, vRes] = await Promise.allSettled([confirmSettlementBatchPaid(db1, exp1.batchId, T0 + 10), voidSettlementBatch(db1, { batchId: exp1.batchId, reason: "同时点作废", now: T0 + 11 })]);
-  assert.deepEqual([cRes.status, vRes.status, (vRes as PromiseRejectedResult).reason?.code, (await db1.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, exp1.batchId))?.status, (await reconcileAllWeaverAccounts(db1)).ok], ["fulfilled", "rejected", ERROR_CODES.INVALID_STATE_TRANSITION, "paid", true]);
+  assert.deepEqual([cRes.status, vRes.status, (vRes as PromiseRejectedResult).reason?.code, (await db1.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp1.batchId)))?.status, (await reconcileAllWeaverAccounts(db1)).ok], ["fulfilled", "rejected", ERROR_CODES.INVALID_STATE_TRANSITION, "paid", true]);
   const db2 = new InMemoryDb();
   await seedPayee(db2, "usr_race_w2", "pkg_race_2", "沈巧", "工行", 3200);
   const exp2 = await createSettlementBatchAndExportBankCsv(db2, T0, TEST_BANK_KEY);
@@ -221,11 +221,11 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   await seedPayee(h.db, "usr_rec_1", "pkg_rec_1", "赵一", "招行", 2800);
   await seedPayee(h.db, "usr_rec_2", "pkg_rec_2", "钱二", "工行", 3200);
   const exp3 = await createSettlementBatchAndExportBankCsv(h.db, T0, h.bankKey);
-  await h.db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, exp3.batchId, () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 100, items: b.items.map((it) => (it.weaverId === "usr_rec_2" ? { ...it, status: "failed", failReason: "退票" } : it)) }));
+  await h.db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp3.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 100, items: b.items.map((it) => (it.weaverId === "usr_rec_2" ? { ...it, status: "failed", failReason: "退票" } : it)) }));
   assert.ok((await h.admin("admin.overview")).openSettlementBatches.some((b: SettlementBatchDoc) => b._id === exp3.batchId && b.status === "confirming"));
   await assert.rejects(() => voidSettlementBatch(h.db, { batchId: exp3.batchId, reason: "尝试作废confirming", now: T0 + 200 }), (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   await assert.rejects(() => createSettlementBatchAndExportBankCsv(h.db, T0 + 300, h.bankKey), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
   await assert.rejects(() => confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 400, { failedWeaverIds: ["usr_rec_1"] }), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
   assert.deepEqual(await confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 500), { paidPayees: 1, failedPayees: 1, settledPackages: 1 });
-  assert.deepEqual([(await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, exp3.batchId))?.status, (await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_rec_2")))?.payableBalanceFen, (await reconcileAllWeaverAccounts(h.db)).ok], ["paid", asFen(3200), true]);
+  assert.deepEqual([(await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp3.batchId)))?.status, (await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_rec_2")))?.payableBalanceFen, (await reconcileAllWeaverAccounts(h.db)).ok], ["paid", asFen(3200), true]);
 });

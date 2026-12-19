@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { isWithinDispatchWindowCst, weaverAccountId } from "../index.ts";
 import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkStock, mkWeaver, onboardWeaver, patchDoc, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -172,7 +172,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   const wLegId = (await h.weaver("oid_w_leg", "auth.login", { phone: "13800110001", nickname: "协议测试织女" })).user._id as string;
   await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wLegId, { stage: "pending_contract", sampleShippingMode: "self_dropoff" }));
   assert.equal((await h.weaver("oid_w_leg", "weaver.signContract", {})).contractVersion, "v2026.99");
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wLegId, () => true, (u) => ({ ...u, acceptingOrders: false }));
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(wLegId), () => true, (u) => ({ ...u, acceptingOrders: false }));
   assert.equal((await h.weaver("oid_w_leg_new_company_mp", "auth.login", { phone: "13800110001" })).user._id, wLegId);
   const wSampleId = (await h.weaver("oid_w_sample", "auth.login", { phone: "13800110002", nickname: "寄样测试" })).user._id as string;
   await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(wSampleId, { stage: "sample_inspect" }));
@@ -223,7 +223,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_cfg", { status: "making", assignedWeaverId: w1Id, queueSeq: 1, acceptedAt: tNextMorning, lastProgressAt: tNextMorning }));
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 8 * HOUR_MS + 1000)).offers.promptedStalls, 1);
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 10 * HOUR_MS + 2000)).offers.reclaimedStalls, 1);
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_stall_cfg"))?.status, "waiting_dispatch");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_stall_cfg")))?.status, "waiting_dispatch");
   await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w1Id, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: tNextMorning - 4 * DAY_MS }));
   assert.equal((await h.cron("cron.dailyDueAndStockAlert", {}, tNextMorning)).staleStockDocIds.length, 1);
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_zj_1", w1Id, "weaver_send", { province: "浙江省", city: "杭州市" }));
@@ -253,7 +253,7 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   await h.admin("admin.toggleStyleEnrollment", { weaverId: wId, skuCode: "TZ-PAPA-01", certified: false });
   assert.deepEqual((await h.admin("admin.listWeavers", {})).weavers[0].certifiedStyles, []);
   const waitUid = (await h.weaver("oid_f3b3_wait", "auth.login", { phone: "13800990002", nickname: "候补织女" })).user._id as string;
-  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, waitUid, () => true, (u) => ({ ...u, regionCode: "jzh" }));
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(waitUid), () => true, (u) => ({ ...u, regionCode: "jzh" }));
   await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(waitUid, { stage: "wait_capacity" }));
   const recruitState = await h.admin("admin.getRecruitAdminState", {});
   assert.deepEqual([recruitState.passPercentile, recruitState.waitingByRegion.jzh], [30, [waitUid]]);
@@ -265,7 +265,7 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   await h.admin("admin.upsertYarn", { _id: "YARN-WHITE-01", name: "奶白", brand: "江南线厂", itemType: "yarn", isBase12: true, isMaterialPack: false, unitWeightG: 50, unitCostFen: 400, supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "out_of_stock" });
   assert.ok((await h.admin("admin.listCatalogStudioAssets", {})).yarns.some((y: { _id: string; status: string }) => y._id === "YARN-WHITE-01" && y.status === "out_of_stock"));
   assert.equal((await h.admin("admin.upsertPattern", { _id: "pat_vid_test", skuCode: "TZ-SASA-01", version: 1, status: "approved", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起6X", stitchCount: 6, videoId: "vid_magic_ring" }] }] })).parts[0].steps[0].videoId, "vid_magic_ring");
-  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, { _id: "batch_paid_reg_01", batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
+  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, { _id: asSettlementBatchId("batch_paid_reg_01"), batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
   assert.ok((await h.admin("admin.overview", {})).settledBatches.some((b: { _id: string; status: string }) => b._id === "batch_paid_reg_01" && b.status === "paid"));
   const upserted = await h.admin("admin.upsertWeaverProfile", {
     userId: "usr_e2e_unit_01", phone: "13900099001", realName: "单测织女甲", weaverNo: "ZJ26991", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",
