@@ -51,18 +51,46 @@ function stringifyInterpolant(value) {
  * @returns {import("./safeHtml.d.ts").SafeHtml}
  */
 export function html(strings, ...values) {
-  if (
-    !Array.isArray(strings) ||
-    !Object.isFrozen(strings) ||
-    !Array.isArray(strings.raw) ||
-    !Object.isFrozen(strings.raw) ||
-    strings.length !== strings.raw.length
-  ) {
-    throw new TypeError("html must be invoked as a tagged template literal: html`...`");
+  const errMsg = "html must be invoked as a tagged template literal: html`...`";
+  if (!Array.isArray(strings) || !Object.isFrozen(strings)) {
+    throw new TypeError(errMsg);
   }
-  let out = strings[0] ?? "";
-  for (let i = 0; i < values.length; i++) {
-    out += stringifyInterpolant(values[i]) + (strings[i + 1] ?? "");
+  const rawDesc = Object.getOwnPropertyDescriptor(strings, "raw");
+  if (
+    !rawDesc ||
+    rawDesc.enumerable !== false ||
+    rawDesc.writable !== false ||
+    rawDesc.configurable !== false ||
+    !Object.hasOwn(rawDesc, "value")
+  ) {
+    throw new TypeError(errMsg);
+  }
+  const raw = rawDesc.value;
+  if (
+    raw === strings ||
+    !Array.isArray(raw) ||
+    !Object.isFrozen(raw) ||
+    strings.length < 1 ||
+    strings.length !== raw.length ||
+    strings.length !== values.length + 1
+  ) {
+    throw new TypeError(errMsg);
+  }
+  let out = "";
+  for (let i = 0; i < strings.length; i++) {
+    const sDesc = Object.getOwnPropertyDescriptor(strings, i);
+    const rDesc = Object.getOwnPropertyDescriptor(raw, i);
+    if (
+      !sDesc ||
+      !Object.hasOwn(sDesc, "value") ||
+      typeof sDesc.value !== "string" ||
+      !rDesc ||
+      !Object.hasOwn(rDesc, "value") ||
+      typeof rDesc.value !== "string"
+    ) {
+      throw new TypeError(errMsg);
+    }
+    out += i === 0 ? sDesc.value : stringifyInterpolant(values[i - 1]) + sDesc.value;
   }
   return makeSafeHtml(out);
 }
