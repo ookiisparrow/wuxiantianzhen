@@ -7,6 +7,7 @@ import type {
   WeaverDashboardPackageView,
 } from "../../shared/src/contracts/cloudContracts.ts";
 import {
+  READ_ONLY_WEAVER_ACTIONS,
   fenToYuanText,
   isRecord,
   isWeChatCancelError,
@@ -41,7 +42,7 @@ type SubscribeState = WxSubscribeState;
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(["weaver.dashboard", "weaver.getHeadPattern", "weaver.getPatternSignedUrl", "weaver.myTickets"]);
+const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(READ_ONLY_WEAVER_ACTIONS);
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});

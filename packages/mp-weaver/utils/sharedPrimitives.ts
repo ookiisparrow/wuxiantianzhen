@@ -1,4 +1,4 @@
-// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts — DO NOT EDIT.
+// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/contracts/cloudContracts.ts — DO NOT EDIT.
 // Run: node scripts/sync-shared-browser.mjs
 
 export const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -36,3 +36,10 @@ export const normalizePhoneDigits = (raw: string): string => {
 
 export const fenToYuanText = (fen: number | undefined | null): string =>
   (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
+
+export const READ_ONLY_WEAVER_ACTIONS = Object.freeze([
+  "weaver.dashboard",
+  "weaver.getHeadPattern",
+  "weaver.getPatternSignedUrl",
+  "weaver.myTickets",
+] as const);

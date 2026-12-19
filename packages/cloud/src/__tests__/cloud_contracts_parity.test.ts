@@ -2,15 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AppError,
   CLOUD_ACTION_META,
   ERROR_CODES,
   READ_ONLY_WEAVER_ACTIONS,
-  formatFenToYuanText,
-  isWeChatUserCancelError,
-  normalizeCnPhoneDigits,
+  fenToYuanText,
+  isWeChatCancelError,
+  normalizePhoneDigits,
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import { requireRecordArray } from "../kit/parse.ts";
@@ -137,16 +137,24 @@ test("dispatchTypedCloudAction executes system.health and admin.overview and rej
   if (!unknownRes.ok) assert.equal(unknownRes.code, ERROR_CODES.NOT_FOUND);
 });
 
-test("mp-weaver READ_ONLY_ACTIONS stays in exact sync with READ_ONLY_WEAVER_ACTIONS and shared helpers behave identically", () => {
+test("mp-weaver READ_ONLY_ACTIONS stays in exact sync with READ_ONLY_WEAVER_ACTIONS and shared helpers behave identically", async () => {
   const mpWeaverCloudSrc = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/utils/cloud.ts"), "utf8");
-  const match = mpWeaverCloudSrc.match(/const READ_ONLY_ACTIONS\s*=\s*new Set(?:<[^>]+>)?\(\[([\s\S]*?)\]\)/);
-  assert.ok(match?.[1], "Could not find READ_ONLY_ACTIONS in packages/mp-weaver/utils/cloud.ts");
-
-  const mpWeaverReadOnly = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1] ?? "").filter(Boolean);
+  assert.match(
+    mpWeaverCloudSrc,
+    /\bimport\s*\{[^}]*\bREAD_ONLY_WEAVER_ACTIONS\b[^}]*\}\s*from\s*["']\.\/sharedPrimitives["'];/,
+    "packages/mp-weaver/utils/cloud.ts must import READ_ONLY_WEAVER_ACTIONS from ./sharedPrimitives",
+  );
+  assert.match(
+    mpWeaverCloudSrc,
+    /const READ_ONLY_ACTIONS\s*=\s*new Set<WeaverCloudAction>\(READ_ONLY_WEAVER_ACTIONS\);/,
+    "packages/mp-weaver/utils/cloud.ts must derive READ_ONLY_ACTIONS from READ_ONLY_WEAVER_ACTIONS",
+  );
+  const mpPrimUrl = pathToFileURL(path.join(ROOT, "packages/mp-weaver/utils/sharedPrimitives.ts")).href;
+  const mpPrimMod = (await import(mpPrimUrl)) as { READ_ONLY_WEAVER_ACTIONS: readonly string[] };
   assert.deepEqual(
-    [...mpWeaverReadOnly].sort(),
+    [...mpPrimMod.READ_ONLY_WEAVER_ACTIONS].sort(),
     [...READ_ONLY_WEAVER_ACTIONS].sort(),
-    "packages/mp-weaver/utils/cloud.ts READ_ONLY_ACTIONS drifted from READ_ONLY_WEAVER_ACTIONS",
+    "packages/mp-weaver/utils/sharedPrimitives.ts READ_ONLY_WEAVER_ACTIONS drifted from READ_ONLY_WEAVER_ACTIONS",
   );
   assert.deepEqual([...READ_ONLY_WEAVER_ACTIONS], [
     "weaver.dashboard",
@@ -170,13 +178,13 @@ test("mp-weaver READ_ONLY_ACTIONS stays in exact sync with READ_ONLY_WEAVER_ACTI
     );
   }
 
-  // Verify pure shared helper functions.
-  assert.equal(formatFenToYuanText(12345), "123.45");
-  assert.equal(formatFenToYuanText(undefined), "0.00");
-  assert.equal(formatFenToYuanText(Number.NaN), "0.00");
-  assert.equal(normalizeCnPhoneDigits("+86 138-0013-8000"), "13800138000");
-  assert.equal(normalizeCnPhoneDigits("13800138000999"), "13800138000");
-  assert.equal(isWeChatUserCancelError({ errMsg: "requestPayment:fail cancel" }), true);
-  assert.equal(isWeChatUserCancelError({ message: "network timeout" }), false);
-  assert.equal(isWeChatUserCancelError(null), false);
+  // Verify canonical shared primitive helper functions.
+  assert.equal(fenToYuanText(12345), "123.45");
+  assert.equal(fenToYuanText(undefined), "0.00");
+  assert.equal(fenToYuanText(Number.NaN), "0.00");
+  assert.equal(normalizePhoneDigits("+86 138-0013-8000"), "13800138000");
+  assert.equal(normalizePhoneDigits("13800138000999"), "13800138000");
+  assert.equal(isWeChatCancelError({ errMsg: "requestPayment:fail cancel" }), true);
+  assert.equal(isWeChatCancelError({ message: "network timeout" }), false);
+  assert.equal(isWeChatCancelError(null), false);
 });
