@@ -132,9 +132,10 @@ test("PR-05 #36: parcel center CSV parser skips cancelled/voided waybill rows vi
     "运单号,订单编号,物流商,运单状态",
     "T1_WVOID,6965000000000002003,韵达快递,作废",
     "T2_WOK,6965000000000002003,中通快递,运输中",
+    "T3_CANCEL_FAIL,6965000000000002004,中通快递,取消寄件失败",
   ].join("\r\n")));
   assert.deepEqual(waybillStatusMapped.errors, []);
-  assert.deepEqual(waybillStatusMapped.rows.map((r) => r.trackingNo), ["T2_WOK"]);
+  assert.deepEqual(waybillStatusMapped.rows.map((r) => r.trackingNo), ["T2_WOK", "T3_CANCEL_FAIL"]);
 });
 
 test("PR-05 #7: order CSV parser retains empty skuCode rows instead of rejecting whole CSV or silently dropping child row", () => {

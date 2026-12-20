@@ -185,6 +185,49 @@ test("PR-05 #36: logisticsSync second-line guard blocks voided T1 from overwriti
   assert.equal(afterPkg?.status, "shipped", "voided T1 must never advance active T2 shipment to signed");
   assert.equal(afterShip?.trackingNo, "T2_ACTIVE_36", "voided T1 must never overwrite active T2 trackingNo");
   assert.deepEqual(afterShip?.voidedTrackingNos, ["T1_VOIDED_36"]);
+
+  // Also test ready_to_ship + pickup_scheduled: voided T1 without pickedUpAtMs (even with signedAtMs) is skipped,
+  // while genuine pickedUpAtMs on T1 adopts T1 cleanly without split-brain (trackingNo stays consistent with status).
+  const extReady = "6965000000000030002";
+  const pkgReady = mkPkg("pkg_36_ready_t2", {
+    channel: "douyin_online",
+    status: "ready_to_ship",
+    assignedWeaverId: "usr_w_36",
+    externalOrderIds: [extReady],
+  });
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, pkgReady],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extReady), orderId: "ord_36_2", packageId: pkgReady._id, createdAt: T0 }],
+    [
+      COLLECTIONS.SHIPMENTS,
+      mkShipment(pkgReady._id, {
+        fulfillMode: "douyin_online",
+        status: "pickup_scheduled",
+        trackingNo: "T2_SCHED_36",
+        carrierCode: "zhongtong",
+        voidedTrackingNos: ["T1_SCHED_VOID"],
+      }),
+    ],
+  ]);
+  await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extReady, trackingNo: "T1_SCHED_VOID", carrierCode: "yunda", signedAtMs: T0 - 1000 }],
+    nowUtcMs: T0,
+  });
+  const afterNoPickPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgReady._id);
+  const afterNoPickShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgReady._id));
+  assert.equal(afterNoPickPkg?.status, "ready_to_ship");
+  assert.equal(afterNoPickShip?.trackingNo, "T2_SCHED_36");
+
+  const realPickRes = await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extReady, trackingNo: "T1_SCHED_VOID", carrierCode: "yunda", pickedUpAtMs: T0 - 500 }],
+    nowUtcMs: T0,
+  });
+  assert.equal(realPickRes.shippedUpdated, 1);
+  const afterRealPickShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgReady._id));
+  assert.equal(afterRealPickShip?.status, "in_transit");
+  assert.equal(afterRealPickShip?.trackingNo, "T1_SCHED_VOID", "real pickup on T1 before T2 pickup adopts T1 cleanly without split-brain");
+  assert.equal(afterRealPickShip?.carrierCode, "yunda");
+  assert.ok(afterRealPickShip?.voidedTrackingNos?.includes("T2_SCHED_36"));
 });
 
 test("PR-05 #7: multi-parent order CSV with 1 empty-skuCode child commits healthy parents and isolates poisoned parent (cloud + hot folder)", async () => {

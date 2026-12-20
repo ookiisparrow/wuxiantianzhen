@@ -44,10 +44,8 @@ function computeShipmentPatch(
   meta: Pick<ShipmentMetaInput, "trackingNo" | "carrierCode" | "courierName" | "courierPhone" | "stationPhone" | "anomalyTypes" | "shippingCostFen"> & { now?: number },
   overwriteTracking: boolean, targetStatus?: "pickup_scheduled" | "in_transit" | "signed",
 ) {
-  const incomingIsVoided = Boolean(ship && meta.trackingNo && meta.trackingNo !== ship.trackingNo && ship.voidedTrackingNos?.includes(meta.trackingNo));
-  const allowOverwrite = overwriteTracking && !incomingIsVoided;
-  const trackingNo = allowOverwrite ? meta.trackingNo ?? ship?.trackingNo : ship?.trackingNo ?? meta.trackingNo;
-  const carrierCode = allowOverwrite ? meta.carrierCode ?? ship?.carrierCode : ship?.carrierCode ?? meta.carrierCode;
+  const trackingNo = overwriteTracking ? meta.trackingNo ?? ship?.trackingNo : ship?.trackingNo ?? meta.trackingNo;
+  const carrierCode = overwriteTracking ? meta.carrierCode ?? ship?.carrierCode : ship?.carrierCode ?? meta.carrierCode;
   const courierName = meta.courierName || ship?.courierName, courierPhone = meta.courierPhone || ship?.courierPhone, stationPhone = meta.stationPhone || ship?.stationPhone;
   const trackingChanged = Boolean(ship && trackingNo && trackingNo !== ship.trackingNo);
   const isReplaced = Boolean(ship && ship.reshipRequestedAt !== undefined && trackingChanged);

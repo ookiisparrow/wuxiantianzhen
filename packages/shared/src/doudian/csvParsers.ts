@@ -64,7 +64,7 @@ const SHIPPING_BILL_COLUMNS: Record<string, readonly string[]> = {
   feeType: ["费用项", "费用名称", "费用类型", "收费项目"],
   billTime: ["计费时间", "结算时间", "动账时间", "入账时间", "账单时间"],
 };
-const CANCELLED_PARCEL_STATUS_RE = /已取消|取消寄件|已作废|作废|已关闭|商家取消/;
+const CANCELLED_PARCEL_STATUS_RE = /已取消|取消寄件(?!失败)|已作废|作废|已关闭|商家取消/;
 const VALID_CANONICAL_BILL_TIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 const EXPLICIT_AFTERSALE_ID_ALIASES = ["售后单号", "售后单编号", "售后服务单号", "售后编号"] as const;
 const SUMMARY_ROW_LABEL_RE = /^(?:合计|总计|小计|汇总)[:：]?$/;
