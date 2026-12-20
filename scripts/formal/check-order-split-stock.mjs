@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-order-split-stock-formal/SKILL.md
-export const SYNC_COMMIT = "08f0e91";
+export const SYNC_COMMIT = "73d32d9";
 export const SYNC_COVERED_SHA256 = "04fefc943cd4fce21bc45ffab107750f8bf81d7ed395a27f4ead806944ae8c84";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
