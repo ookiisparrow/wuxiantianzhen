@@ -137,3 +137,9 @@ jobs:
 
       - name: Run CronLeaseWatchdog TLA+ main model and 5 mutants
         run: npm run formal:cron-lease-watchdog
+
+      - name: Run WebhookOutOfOrder TLA+ main model and 6 mutants
+        run: npm run formal:webhook-out-of-order
+
+      - name: Run BlindQcSla TLA+ main model and 4 mutants
+        run: npm run formal:blind-qc-sla
