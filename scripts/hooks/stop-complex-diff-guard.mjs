@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import tty from "node:tty";
 import { evaluateAiReviewReceipt } from "../ai-review.mjs";
 import { evaluateVerifyReceipt, isMainModule, resolveCommitSha, resolveGitToplevel } from "../verify-receipt.mjs";
 import { getTurnSnapshotPath, resolveFallbackCwd } from "./turn-snapshot-guard.mjs";
@@ -344,35 +345,39 @@ export function handleStopHookPayload(payload, opts = {}) {
   return evaluateStopGuard(repoRoot, { ...opts, turnSnapshot });
 }
 
-function readStdinSync() {
-  if (process.stdin.isTTY) return "";
-  return fs.readFileSync(0, "utf8");
+async function readStdinText() {
+  if (tty.isatty(0)) return "";
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-function main() {
-  const raw = readStdinSync().trim();
+async function main() {
   let decision = { decision: "allow" };
-  if (raw.length > 0) {
-    try {
+  try {
+    const raw = (await readStdinText()).trim();
+    if (raw.length > 0) {
       const payload = JSON.parse(raw);
       const result = handleStopHookPayload(payload);
       decision =
         result.decision === "continue"
           ? { decision: "continue", reason: String(result.reason ?? "Blocked by stop-complex-diff-guard") }
           : { decision: "allow" };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      console.error(`[stop-complex-diff-guard] fail-closed error: ${detail}`);
-      decision = {
-        decision: "continue",
-        reason: `stop-complex-diff-guard 解析或执行异常（fail-closed）: ${detail}`,
-      };
     }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(`[stop-complex-diff-guard] fail-closed error: ${detail}`);
+    decision = {
+      decision: "continue",
+      reason: `stop-complex-diff-guard 解析或执行异常（fail-closed）: ${detail}`,
+    };
   }
   process.stdout.write(`${JSON.stringify(decision)}\n`);
   process.exit(0);
 }
 
 if (isMainModule(import.meta.url)) {
-  main();
+  void main();
 }

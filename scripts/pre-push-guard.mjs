@@ -5,7 +5,7 @@
  * and blocks pushing any commit that lacks a valid, clean-worktree verify receipt
  * produced by `npm run verify`.
  */
-import fs from "node:fs";
+import tty from "node:tty";
 import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -89,12 +89,16 @@ export function checkPrePushRefs(rootDir, refs, opts = {}) {
   return { ok: failures.length === 0, checked, failures };
 }
 
-function readStdinSync() {
-  if (process.stdin.isTTY) return "";
-  return fs.readFileSync(0, "utf8");
+async function readStdinText() {
+  if (tty.isatty(0)) return "";
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-if (isMainModule(import.meta.url)) {
+async function main() {
   const checkHeadMode = process.argv.includes("--check-head");
   let refs;
   if (checkHeadMode) {
@@ -105,7 +109,7 @@ if (isMainModule(import.meta.url)) {
     }
     refs = [{ localRef: "HEAD", localSha: head, remoteRef: "refs/heads/main", remoteSha: ZERO_SHA }];
   } else {
-    refs = parsePrePushLines(readStdinSync());
+    refs = parsePrePushLines(await readStdinText());
   }
 
   const result = checkPrePushRefs(ROOT, refs, { allowProtectedBranch: checkHeadMode });
@@ -127,4 +131,8 @@ if (isMainModule(import.meta.url)) {
     console.log(`[pre-push] OK — 提交 ${first.commit.slice(0, 7)} 已具备有效全绿 verify 回执，放行推送。`);
   }
   process.exit(0);
+}
+
+if (isMainModule(import.meta.url)) {
+  void main();
 }
