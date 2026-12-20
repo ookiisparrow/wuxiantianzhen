@@ -49,6 +49,7 @@ const CHUNK_ACTION_GROUPS = [
   defineActionChunk(() => import("./routes/buyer.ts"), [
     "buyer.listCatalog", "buyer.saveAddress", "buyer.checkSellability", "buyer.createOrder", "buyer.listOrders",
     "buyer.confirmReceipt", "buyer.requestRefund", "buyer.subscribeRestock", "buyer.submitTicket", "buyer.myTickets",
+    "buyer.claimPassport",
   ]),
   defineActionChunk(() => import("./routes/admin.ts"), [
     "admin.login", "admin.refreshSession", "admin.issueDeviceSession", "admin.listDeviceSessions", "admin.revokeDeviceSession",

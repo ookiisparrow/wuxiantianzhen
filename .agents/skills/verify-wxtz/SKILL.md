@@ -3,7 +3,7 @@ name: verify-wxtz
 description: >-
   Drive and verify the wuxiantianzhen Admin Web Console (packages/admin, 3 primary tabs +
   5 settings sections + 15 dialogs) and unified wxtz-api cloud router (@wxtz/cloud,
-  132 actions). Use when proving UI, API, dispatch, CSV, CS/after-sales, DLQ, funnel,
+  133 actions). Use when proving UI, API, dispatch, CSV, CS/after-sales, DLQ, funnel,
   reviewer QC, or ledger behavior.
 ---
 

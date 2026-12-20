@@ -42,6 +42,7 @@ const _incompleteBuyerCreateOrderSpec: ActionPayloadSpec<CloudActionInput<"buyer
     receiverAddrId: "string",
     qty: "number",
     referrerCreatorId: "string",
+    preferredWeaverShortCode: "string",
     idempotencyKey: "string",
   },
   // @ts-expect-error F-04: omitting required key "receiverAddrId" from buyer.createOrder spec must fail tsc

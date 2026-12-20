@@ -10,7 +10,7 @@ import * as supply from "../../services/supplyAndPayout.ts";
 import * as weaverPortal from "../../services/weaverPortalService.ts";
 import { recordAdminAudit } from "../adminJwt.ts";
 import { assertApprovedWeaver, requireApprovedWeaver, requireMiniProgramUser } from "./guards.ts";
-import { MAX_UGC_IMAGES_PER_REQUEST, getConfigInt, handleTicketList, handleTicketSubmit, parseSaveAddressPayload, resolveMediaUrlBatch, sanitizeWeaverUserForDashboard, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
+import { MAX_UGC_IMAGES_PER_REQUEST, getConfigInt, handleTicketList, handleTicketSubmit, parseSaveAddressPayload, sanitizeWeaverUserForDashboard, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
 import { defineRoutes } from "./types.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
@@ -22,7 +22,11 @@ const withApproved = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>
 const assertNotExiting = (u: UserDoc, label: string) => { if (u.exitStatus === "exiting" || u.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, `当前账号处于退出中或已退出状态，无法${label}`); };
 async function loadHeadPattern({ ctx, now }: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>) {
   const u = await requireApprovedWeaver(ctx), rawSku = optionalString(p.skuCode, "skuCode", 64);
-  return dispatch.getHeadPatternForWeaver(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, skuCode: rawSku ? asSkuCode(rawSku) : undefined, nowUtcMs: now });
+  return dispatch.getHeadPatternForWeaver(ctx.db, {
+    packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id,
+    skuCode: rawSku ? asSkuCode(rawSku) : undefined,
+    resolveMediaUrls: ctx.resolveMediaUrls, resolveMediaUrl: ctx.resolveMediaUrl, nowUtcMs: now,
+  });
 }
 async function prepareShipmentSubmit(ctx: Ctx, u: UserDoc, packageId: PackageId, expectedStatus: "making" | "awaiting_seal", errMsg: string, mediaIds: readonly string[], rawTrackingNo?: string, sealingNow = expectedStatus === "awaiting_seal") {
   const trackingNo = rawTrackingNo ? validateTrackingNo(rawTrackingNo, "selfDropoffTrackingNo") : undefined;
@@ -75,10 +79,13 @@ export const routes = defineRoutes({
   "weaver.resolveEarlyRefundChoice": withApproved(({ ctx, now }, p, u) => fulfillment.weaverResolveEarlyRefundChoice(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, choice: requireEnum(p.choice, "choice", ["release_new", "keep_as_stock"] as const), nowUtcMs: now })),
   "weaver.respondOffer": withWeaver(({ ctx, now }, p, u) => { const packageId = asPackageId(requireString(p.packageId, "packageId", 80)), action = requireEnum(p.decision, "decision", ["accept", "reject"] as const); assertApprovedWeaver(u); return dispatch.respondDispatchOffer(ctx.db, { packageId, weaverId: u._id, action, nowUtcMs: now }); }),
   "weaver.getHeadPattern": loadHeadPattern,
-  "weaver.getPatternSignedUrl": async (rc, p) => {
-    const head = await loadHeadPattern(rc, p), imageIds = head.patterns.flatMap((pat) => pat.parts.flatMap((part) => part.steps.flatMap((s) => (s.imageFileId ? [s.imageFileId] : []))));
-    const resolved = rc.ctx.resolveMediaUrls || rc.ctx.resolveMediaUrl ? await resolveMediaUrlBatch(rc.ctx, imageIds) : null;
-    return { ...head, signedUrls: Object.fromEntries(imageIds.map((fid) => [fid, resolved ? (resolved[fid] ?? fid) : `https://tcb-ephemeral.wxtz.local/${encodeURIComponent(fid)}?exp=${head.urlExpiresAt}&wm=${encodeURIComponent(head.watermarkText)}`])) };
+  "weaver.getPatternSignedUrl": async ({ ctx, now }, p) => {
+    const u = await requireApprovedWeaver(ctx), rawSku = optionalString(p.skuCode, "skuCode", 64);
+    return dispatch.getHeadPatternWithSignedUrlsForWeaver(ctx.db, {
+      packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id,
+      skuCode: rawSku ? asSkuCode(rawSku) : undefined,
+      resolveMediaUrls: ctx.resolveMediaUrls, resolveMediaUrl: ctx.resolveMediaUrl, nowUtcMs: now,
+    });
   },
   "weaver.releaseOrder": withApproved(async ({ ctx, now }, p, u) => dispatch.releaseMakingOrderVoluntarily(ctx.db, { packageId: asPackageId(requireString(p.packageId, "packageId", 80)), weaverId: u._id, cancelFreeHours: await getConfigInt(ctx.db, "dispatch", "cancelFreeHours", 12, 1, 48), nowUtcMs: now })),
   "weaver.submitFinishedWork": withWeaver(async ({ ctx, now }, p, u) => {

@@ -323,7 +323,7 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
   const patTs = stripMpComments("packages/mp-weaver/pages/pattern/index.ts", read("packages/mp-weaver/pages/pattern/index.ts"));
   for (const re of [/setKeepScreenOn\(\{\s*keepScreenOn:\s*true\s*\}\)/, /vibrateShort\(\{\s*type:\s*"light"\s*\}\)/, /setVisualEffectOnCapture/]) assert.match(patTs, re);
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
-  assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
+  assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [3, 2, false, false]);
   assert.doesNotMatch(read("packages/mp-weaver/pages/reviewer/index.ts"), /countdownSec:\s*8|Math\.max\(8000,/);
   const FORBIDDEN_BUYER_COPY_RE = /公益|慈善|零抽佣/;
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("公益手工挂件"), true);

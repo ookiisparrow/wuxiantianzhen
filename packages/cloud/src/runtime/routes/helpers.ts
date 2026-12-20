@@ -9,6 +9,7 @@ import type { ClientSafeUserDoc } from "../../kit/crypto.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireString } from "../../kit/parse.ts";
 import { listTickets, submitTicket } from "../../services/governance.ts";
+import type { MediaTempUrlOptions } from "../../ports/index.ts";
 import { requireMiniProgramUser } from "./guards.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
@@ -41,11 +42,11 @@ export function validateUserMediaId(raw: string, field = "fileId") {
   if (process.env.NODE_ENV === "production") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `生产环境参数 ${field} 必须为云存储文件标识（cloud://）`);
   return clean;
 }
-export async function resolveMediaUrlBatch(ctx: Ctx, fileIds: readonly string[]): Promise<Record<string, string>> {
+export async function resolveMediaUrlBatch(ctx: Ctx, fileIds: readonly string[], opts?: MediaTempUrlOptions): Promise<Record<string, string>> {
   const uniqueIds = [...new Set(fileIds.filter(Boolean))];
   if (uniqueIds.length === 0) return {};
-  if (ctx.resolveMediaUrls) return ctx.resolveMediaUrls(uniqueIds);
-  if (ctx.resolveMediaUrl) return Object.fromEntries(await Promise.all(uniqueIds.map(async (fid) => [fid, fid.startsWith("cloud://") ? await ctx.resolveMediaUrl!(fid) : fid] as const)));
+  if (ctx.resolveMediaUrls) return ctx.resolveMediaUrls(uniqueIds, opts);
+  if (ctx.resolveMediaUrl) return Object.fromEntries(await Promise.all(uniqueIds.map(async (fid) => [fid, fid.startsWith("cloud://") ? await ctx.resolveMediaUrl!(fid, opts) : fid] as const)));
   return Object.fromEntries(uniqueIds.map((fid) => [fid, fid]));
 }
 export async function submitImageChecksBatch(ctx: Ctx, fileIds: readonly string[], scene: 1 | 2 | 3 | 4 = 2, maxCount = MAX_UGC_IMAGES_PER_REQUEST, mediaType: 1 | 2 = 2) {

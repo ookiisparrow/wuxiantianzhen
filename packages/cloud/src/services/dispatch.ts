@@ -18,7 +18,7 @@ import { compactWeaverQueue } from "../kit/queue.ts";
 import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
 import { mustTransitionDoc, revokeActiveDispatchOfferTx, transitionDoc } from "../kit/transition.ts";
-import type { NotificationPort } from "../ports/index.ts";
+import { PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC, type MediaUrlBatchResolver, type MediaUrlResolver, type NotificationPort } from "../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
 const DEFAULT_MAX_WAITING_PER_TICK = 300;
@@ -35,7 +35,7 @@ interface PreparedWeaver {
 }
 export type DispatchCandidateRankTuple = readonly [
   priorAccepted: 0 | 1,
-  baseTier: 0 | 1 | 2 | 4,
+  baseTier: -1 | 0 | 1 | 2 | 4,
   livePoolPenalty: 0 | 1,
   affinityRank: 0 | 1 | 2,
   freightTieBreak: number,
@@ -51,12 +51,13 @@ export function computeDispatchCandidateRankTuple(input: {
   freightTieBreak: number;
   creditScore: number;
 }): DispatchCandidateRankTuple {
-  const baseTier: 0 | 1 | 2 | 4 =
-    input.tier === "stock" ? 0
+  const baseTier: -1 | 0 | 1 | 2 | 4 =
+    input.tier === "repeat" ? -1
+    : input.tier === "stock" ? 0
     : input.tier === "same_province" ? 1
     : input.tier === "same_region" ? 2
     : 4;
-  const livePoolPenalty: 0 | 1 = !input.holdsReadyStock && input.isMpLivePool ? 1 : 0;
+  const livePoolPenalty: 0 | 1 = !input.holdsReadyStock && input.tier !== "repeat" && input.isMpLivePool ? 1 : 0;
   const affinityRank: 0 | 1 | 2 = input.holdsReadyStock
     ? 2
     : input.sameBuyer ? 0
@@ -427,7 +428,8 @@ async function dispatchPoolTickLocked(
       if ((pendingOfferCountByWeaver.get(w._id) ?? 0) >= maxOffersPerWeaver) continue;
       if (!holdsReadyStock && (pkg.totalMin <= 0 || Math.max(0, (isMp ? cand.grossBudgetMp : cand.grossBudgetLive) - (backlogByWeaver.get(w._id) ?? 0)) < pkg.totalMin)) continue;
       let tier: DispatchOfferDoc["matchTier"] = "national";
-      if (holdsReadyStock) tier = "stock";
+      if (pkg.preferredWeaverId && w._id === pkg.preferredWeaverId) tier = "repeat";
+      else if (holdsReadyStock) tier = "stock";
       else if (cand.provinceNorm && buyerProvNorm && buyerProvNorm === cand.provinceNorm) tier = "same_province";
       else if (buyerRegion !== undefined && w.regionCode === buyerRegion) tier = "same_region";
       if (inRegionProtectWindow && tier === "national") continue;
@@ -692,9 +694,10 @@ export async function respondDispatchOffer(
   }
   return result;
 }
-export async function getHeadPatternForWeaver(
-  db: DbAdapter, params: { packageId: string; weaverId: string; skuCode?: string; nowUtcMs?: number },
-): Promise<{ pattern: PatternDoc; patterns: PatternDoc[]; watermarkText: string; urlExpiresAt: number }> {
+async function resolveHeadPatternCore(
+  db: DbAdapter,
+  params: { packageId: string; weaverId: string; skuCode?: string; resolveMediaUrls?: MediaUrlBatchResolver; resolveMediaUrl?: MediaUrlResolver; nowUtcMs?: number },
+): Promise<{ pattern: PatternDoc; patterns: PatternDoc[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number }> {
   const now = params.nowUtcMs ?? Date.now(), pkgId = asPackageId(params.packageId), weaverId = asUserId(params.weaverId);
   let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
   if (!pkg || pkg.assignedWeaverId !== weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "Package does not belong to this weaver");
@@ -715,14 +718,51 @@ export async function getHeadPatternForWeaver(
   const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode))];
   const [styleMap, weaver] = await Promise.all([getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus), db.get<UserDoc>(COLLECTIONS.USERS, weaverId)]);
   const patternMap = await getManyByIds<PatternDoc>(db, COLLECTIONS.PATTERNS, uniqueSkus.flatMap((sku) => { const pid = styleMap.get(sku)?.patternId; return pid ? [pid] : []; }));
-  const patterns = uniqueSkus.map((sku) => { const st = styleMap.get(sku); return st ? patternMap.get(st.patternId) : undefined; }).filter((p): p is PatternDoc => Boolean(p));
-  const primary = (params.skuCode ? patterns.find((p) => p.skuCode === params.skuCode) : undefined) ?? patterns[0];
-  if (!primary) throw new AppError(ERROR_CODES.NOT_FOUND, "Pattern not found for style");
+  const rawPatterns = uniqueSkus.map((sku) => { const st = styleMap.get(sku); return st ? patternMap.get(st.patternId) : undefined; }).filter((p): p is PatternDoc => Boolean(p));
+  const rawPrimary = (params.skuCode ? rawPatterns.find((p) => p.skuCode === params.skuCode) : undefined) ?? rawPatterns[0];
+  if (!rawPrimary) throw new AppError(ERROR_CODES.NOT_FOUND, "Pattern not found for style");
   const progUpd = await atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && cur.assignedWeaverId === params.weaverId && cur.queueSeq === 1, (cur) => ({
     lastProgressAt: now, stallPromptedAt: undefined, version: cur.version + 1, updatedAt: now,
   }));
   if (!progUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态或排队顺序已变更，请刷新后重试");
-  return { pattern: primary, patterns, watermarkText: `${weaver?.weaverNo ?? params.weaverId} · 无限天真严禁外传`, urlExpiresAt: now + 5 * 60 * 1000 };
+  const watermarkText = `${weaver?.weaverNo ?? params.weaverId} · 无限天真严禁外传`;
+  const urlExpiresAt = now + PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC * 1000;
+  const imageIds = [...new Set(rawPatterns.flatMap((pat) => pat.parts.flatMap((part) => part.steps.flatMap((s) => (s.imageFileId ? [s.imageFileId] : [])))))];
+  const cloudIds = imageIds.filter((fid) => fid.startsWith("cloud://"));
+  const resolvedMap: Record<string, string> = cloudIds.length === 0 ? {}
+    : params.resolveMediaUrls ? await params.resolveMediaUrls(cloudIds, { maxAge: PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC })
+    : params.resolveMediaUrl ? Object.fromEntries(await Promise.all(cloudIds.map(async (fid) => [fid, await params.resolveMediaUrl!(fid, { maxAge: PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC })] as const)))
+    : {};
+  const toSafeTempUrl = (fid: string): string => {
+    if (!fid.startsWith("cloud://")) return fid;
+    const candidate = resolvedMap[fid]?.trim();
+    if (candidate && !candidate.startsWith("cloud://")) return candidate;
+    return `https://tcb-ephemeral.wxtz.local/${encodeURIComponent(fid.replace(/^cloud:\/\//, ""))}?exp=${urlExpiresAt}&maxAge=${PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC}&wm=${encodeURIComponent(watermarkText)}`;
+  };
+  const signedUrls = Object.fromEntries(imageIds.map((fid) => [fid, toSafeTempUrl(fid)]));
+  const sanitizePattern = (pat: PatternDoc): PatternDoc => ({
+    ...pat,
+    parts: pat.parts.map((part) => ({
+      ...part,
+      steps: part.steps.map(({ imageFileId, ...rest }) => (imageFileId ? { ...rest, imageUrl: signedUrls[imageFileId] ?? toSafeTempUrl(imageFileId) } : rest)),
+    })),
+  });
+  const patterns = rawPatterns.map(sanitizePattern);
+  const primary = patterns.find((p) => p._id === rawPrimary._id) ?? patterns[0]!;
+  return { pattern: primary, patterns, signedUrls, watermarkText, urlExpiresAt };
+}
+export async function getHeadPatternForWeaver(
+  db: DbAdapter,
+  params: { packageId: string; weaverId: string; skuCode?: string; resolveMediaUrls?: MediaUrlBatchResolver; resolveMediaUrl?: MediaUrlResolver; nowUtcMs?: number },
+): Promise<{ pattern: PatternDoc; patterns: PatternDoc[]; watermarkText: string; urlExpiresAt: number }> {
+  const { pattern, patterns, watermarkText, urlExpiresAt } = await resolveHeadPatternCore(db, params);
+  return { pattern, patterns, watermarkText, urlExpiresAt };
+}
+export async function getHeadPatternWithSignedUrlsForWeaver(
+  db: DbAdapter,
+  params: { packageId: string; weaverId: string; skuCode?: string; resolveMediaUrls?: MediaUrlBatchResolver; resolveMediaUrl?: MediaUrlResolver; nowUtcMs?: number },
+): Promise<{ pattern: PatternDoc; patterns: PatternDoc[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number }> {
+  return resolveHeadPatternCore(db, params);
 }
 export async function releaseMakingOrderVoluntarily(
   db: DbAdapter, params: { packageId: string; weaverId: string; cancelFreeHours?: number; nowUtcMs?: number },

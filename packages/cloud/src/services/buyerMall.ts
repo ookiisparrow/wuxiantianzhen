@@ -2,17 +2,17 @@ import crypto from "node:crypto";
 import {
   COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
   addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asUserId, asWeaverStockId,
-  buildNormalizedPackageAftersalePatch, formatCstYmd, mulFen,
+  buildNormalizedPackageAftersalePatch, formatCstYmd, isValidWeaverShortCode, mulFen,
   LEDGER_ACCOUNT_CODES,
-  type AddressDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
-  type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc, type WeaverStockId,
+  type AddressDoc, type BagStickerDoc, type BuyerPassportClaimView, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
+  type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { buildBuyerAntiSelfTokens, buildWeaverAntiSelfTokens, hasAntiSelfTokenOverlap } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
 import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
-import { ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
+import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
 import { postLedgerPair } from "../kit/ledger.ts";
 import {
   buildPackageItemSnapshot, cancelPendingDispatchOfferTx, markPackageOrdersRefundedTx,
@@ -27,7 +27,7 @@ import { mustTransitionDoc, transitionOrderStatus } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, callWxInitiateRefund, cancelScheduledMpPickupForRefund,
-  executeWxRefundWithRevert, listBuyerOrders, raiseRefundFailedAlert, resolvePendingRefundByAdmin,
+  executeWxRefundWithRevert, listBuyerOrders, projectDoubleBlindWeaverIdentity, raiseRefundFailedAlert, resolvePendingRefundByAdmin,
   saveRefundingWxIdIfPresent, type BuyerOrderHistoryItem,
 } from "./buyerMall/helpers.ts";
 import {
@@ -98,7 +98,7 @@ export async function checkProductSellability(
 
 export async function createMpBuyerOrder(
   db: DbAdapter,
-  params: { buyerUserId: string; productId: string; receiverAddrId: string; qty?: number; referrerCreatorId?: string; idempotencyKey?: string; legalEntityId?: string; mchId: string; mpHorizonDays?: number; nowUtcMs?: number },
+  params: { buyerUserId: string; productId: string; receiverAddrId: string; qty?: number; referrerCreatorId?: string; preferredWeaverShortCode?: string; idempotencyKey?: string; legalEntityId?: string; mchId: string; mpHorizonDays?: number; nowUtcMs?: number },
 ): Promise<{ order: OrderDoc; payment: PaymentDoc; reservedStockWeaverId?: string; reservedStockDocId?: string; timeExpireIso: string; reused: boolean }> {
   const now = params.nowUtcMs ?? Date.now(), qty = params.qty ?? 1;
   if (!Number.isInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
@@ -128,12 +128,22 @@ export async function createMpBuyerOrder(
   ]);
   if (!prod || !prod.isOnSale) throw new AppError(ERROR_CODES.NOT_FOUND, "商品不存在或已下架");
   if (!addr || addr.ownerUserId !== buyerId || addr.type !== "buyer_recv") throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
+  const cleanPreferredCode = params.preferredWeaverShortCode?.trim().toUpperCase() || undefined;
+  let preferredWeaverId: UserId | undefined;
+  if (cleanPreferredCode) {
+    if (!isValidWeaverShortCode(cleanPreferredCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "手艺人短码格式无效，须为 7 位永久短码");
+    const matchedWeaver = (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: cleanPreferredCode }, undefined, { limit: 1 }))[0];
+    if (!matchedWeaver) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到短码为 ${cleanPreferredCode} 的手艺人`);
+    preferredWeaverId = matchedWeaver._id;
+  }
   const check = await evaluateProductSellability(db, prod, { buyerUserId: buyerId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
   if (!check.sellable) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "当前产能已满，暂时售罄，可预约到货提醒");
   const totalPaid = addFen(prod.buyerShipFeeFen, mulFen(prod.priceFen, qty)), payId = paymentId(ordId), timeExpireIso = new Date(now + STOCK_RESERVE_TTL_MS).toISOString();
   const paymentDoc: PaymentDoc = { _id: payId, orderId: ordId, buyerUserId: buyerId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), mchId: params.mchId, outTradeNo: `WXTZ_${ordId}`, amountFen: totalPaid, status: "init" };
   const needsReadyStockLock = prod.saleType === "ready_stock" || check.requiresReadyStockReserve;
-  let stockCandidates = needsReadyStockLock ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt) : [];
+  let stockCandidates = needsReadyStockLock
+    ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => (a.weaverId === preferredWeaverId ? 0 : 1) - (b.weaverId === preferredWeaverId ? 0 : 1) || a.oldestCreatedAt - b.oldestCreatedAt)
+    : [];
   const buyerTokens = buildBuyerAntiSelfTokens({ buyerPhone: buyerUser?.phone, address: addr });
   if (stockCandidates.length > 0 && buyerTokens.length > 0) {
     const candWeaverIds = [...new Set(stockCandidates.map((s) => s.weaverId))];
@@ -158,7 +168,10 @@ export async function createMpBuyerOrder(
     }
     const nextOrderDoc: OrderDoc = {
       _id: ordId, channel: "mp_wechat", ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), buyerUserId: buyerId,
-      referrerCreatorId: params.referrerCreatorId, receiverAddrId: addr._id, productId: prod._id, skuCode: prod.skuCode, qty, totalPaidFen: totalPaid,
+      referrerCreatorId: params.referrerCreatorId, receiverAddrId: addr._id, productId: prod._id,
+      ...(cleanPreferredCode ? { preferredWeaverShortCode: cleanPreferredCode } : {}),
+      ...(preferredWeaverId ? { preferredWeaverId } : {}),
+      skuCode: prod.skuCode, qty, totalPaidFen: totalPaid,
       buyerShipFeeFen: prod.buyerShipFeeFen, paymentId: payId, ...(chosenStockDocId ? { reservedStockDocId: asWeaverStockId(chosenStockDocId) } : {}), status: "unpaid", createdAt: now, updatedAt: now,
     };
     if (reopeningClosedOrder) {
@@ -225,11 +238,13 @@ export async function handleWxPaySuccessWebhook(
       else { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "ready_stock_expired_after_pay"; }
     }
     if (!(await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId))) {
+      const mpMergeKey = `mp:${ord.buyerUserId ?? ord._id}:${ord.receiverAddrId ?? ""}:pref:${ord.preferredWeaverId ?? "none"}`;
       await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
         _id: deterministicPkgId, channel: "mp_wechat", ...(ord.legalEntityId ? { legalEntityId: ord.legalEntityId } : {}), poolTarget: "mp",
         orderIds: [ord._id], externalOrderIds: [], buyerUserId: ord.buyerUserId,
         ...(buyerAntiSelfTokens.length > 0 ? { buyerAntiSelfTokens } : {}),
-        buyerProvince: addr?.province ?? "", buyerCity: addr?.city ?? "",
+        buyerProvince: addr?.province ?? "", buyerCity: addr?.city ?? "", mergeKey: mpMergeKey,
+        ...(ord.preferredWeaverId ? { preferredWeaverId: ord.preferredWeaverId } : {}),
         itemsSnapshot: [buildPackageItemSnapshot(style, ord.qty, prod?.saleType ?? "made_to_order")], totalMin: style.standardMin * ord.qty,
         status: pkgStatus, isReadyStockReuse, ...(boundStockDocId ? { reservedStockDocId: boundStockDocId } : {}),
         attemptCount: 0, reviewMode: "required", dispatchableAt: now, dueAt: now + 5 * DAY_MS, version: 1, updatedAt: now,
@@ -299,7 +314,10 @@ export async function requestMpBuyerRefund(
       return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, claimedRef, "succeeded", { wxRefundId: gwRes.wxRefundId, completedAt: now }, now, "退款单状态竞争冲突");
     });
   }
-  const inferredTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(pkg.status) || pkg.status === "manual_hold" ? "buyer_in_making" : pkg.status === "shipped" ? "logistics_loss" : "quality_defect");
+  if (params.trigger === "logistics_loss") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "物流丢件赔付仅限运营核实快递异常后登记，在途退款请走拦截退回流程 (in_transit_intercept)");
+  }
+  const inferredTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(pkg.status) || pkg.status === "manual_hold" ? "buyer_in_making" : pkg.status === "shipped" ? "in_transit_intercept" : "quality_defect");
   assertRefundTriggerAllowed(inferredTrigger, pkg.status);
   if (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) {
     throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中的退款单，请勿重复提交");
@@ -307,20 +325,22 @@ export async function requestMpBuyerRefund(
   if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
     await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now);
   }
+  const craftPolicyForBuyerTrigger = (t: RefundDoc["trigger"]): RefundDoc["weaverCraftPolicy"] =>
+    t === "buyer_in_making" ? "keep_as_stock" : t === "in_transit_intercept" ? "none" : "forfeit_craft_only";
   const refDoc: RefundDoc = {
     _id: rId, orderId: ord._id, packageId: pkg._id, channel: "mp_wechat", trigger: inferredTrigger, autoApproved: false, amountFen: ord.totalPaidFen,
-    weaverCraftPolicy: inferredTrigger === "buyer_in_making" ? "keep_as_stock" : inferredTrigger === "logistics_loss" ? "keep_paid" : "forfeit_craft_only",
+    weaverCraftPolicy: craftPolicyForBuyerTrigger(inferredTrigger),
     status: "pending_review", reason: params.reason, version: 1, createdAt: now,
   };
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
-    const effTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" ? "buyer_in_making" : freshPkg.status === "shipped" ? "logistics_loss" : "quality_defect");
+    const effTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" ? "buyer_in_making" : freshPkg.status === "shipped" ? "in_transit_intercept" : "quality_defect");
     assertRefundTriggerAllowed(effTrigger, freshPkg.status);
     const txRefDoc: RefundDoc = effTrigger === refDoc.trigger ? refDoc : {
       ...refDoc,
       trigger: effTrigger,
-      weaverCraftPolicy: effTrigger === "buyer_in_making" ? "keep_as_stock" : effTrigger === "logistics_loss" ? "keep_paid" : "forfeit_craft_only",
+      weaverCraftPolicy: craftPolicyForBuyerTrigger(effTrigger),
     };
     if (!(await tx.insert(COLLECTIONS.REFUNDS, txRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中的退款单，请勿重复提交");
     if (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" || freshPkg.status === "shipped" || freshPkg.status === "signed") {
@@ -406,4 +426,83 @@ export async function reconcileStuckRefundingDocs(
     }
   }
   return { checked: processedIds.length, completed, failed, stillProcessing, errors, processedIds };
+}
+
+const INVALID_PASSPORT_PKG_STATUSES = new Set<OrderPackageDoc["status"]>([
+  "cancelled_full", "cancelled_made", "quality_refunded", "returned", "lost_compensated",
+]);
+
+function extractBagQrCodeInput(raw: string): string {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed) && URL.canParse(trimmed)) {
+    const u = new URL(trimmed);
+    const q = (u.searchParams.get("code") ?? u.searchParams.get("bagQrCode") ?? "").trim();
+    if (q) return q;
+  }
+  return trimmed;
+}
+
+export async function claimBuyerPassport(
+  db: DbAdapter,
+  params: { buyerUserId: string; bagQrCode: string; nowUtcMs?: number },
+): Promise<BuyerPassportClaimView> {
+  const now = params.nowUtcMs ?? Date.now();
+  const buyerId = asUserId(params.buyerUserId);
+  const parsedCode = extractBagQrCodeInput(params.bagQrCode);
+  if (!parsedCode || parsedCode.length > 64) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提供有效的袋卡二维码编号");
+  const sticker = (await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId(parsedCode)))
+    ?? (parsedCode !== parsedCode.toUpperCase() ? await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId(parsedCode.toUpperCase())) : null);
+  if (!sticker) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到该袋卡编号，请核对后重试");
+  if (sticker.status !== "bound" || !sticker.boundPackageId) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该袋卡尚未绑定已完成封袋的作品，暂不可认领护照");
+  }
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sticker.boundPackageId);
+  if (!pkg || pkg.bagQrCode !== sticker.code) throw new AppError(ERROR_CODES.NOT_FOUND, "袋卡关联作品信息异常，请联系客服核查");
+  if (INVALID_PASSPORT_PKG_STATUSES.has(pkg.status)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该袋卡对应订单已取消或退货，无法认领作品护照");
+  if (pkg.buyerUserId && pkg.buyerUserId !== buyerId) throw new AppError(ERROR_CODES.FORBIDDEN, "该袋卡归属其他买家订单，无法跨账号认领");
+  if (pkg.assignedWeaverId === buyerId || sticker.weaverId === buyerId) throw new AppError(ERROR_CODES.FORBIDDEN, "手艺人本人无法认领自己制作的作品护照");
+
+  const claimOutcome = await db.transaction(async (tx) => {
+    const freshStk = await tx.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, sticker._id);
+    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!freshStk || freshStk.status !== "bound" || !freshPkg || freshPkg.bagQrCode !== freshStk.code) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "袋卡绑定状态已变化，请刷新重试");
+    }
+    if (freshPkg.buyerUserId && freshPkg.buyerUserId !== buyerId) throw new AppError(ERROR_CODES.FORBIDDEN, "该袋卡归属其他买家订单，无法跨账号认领");
+    const existingOwner = freshStk.passportClaimedByUserId ?? freshPkg.passportClaimedByUserId;
+    if (existingOwner) {
+      if (existingOwner !== buyerId) throw new AppError(ERROR_CODES.FORBIDDEN, "该袋卡作品护照已被其他买家认领");
+      return { alreadyClaimed: true, claimedAt: freshStk.passportClaimedAt ?? freshPkg.passportClaimedAt ?? now };
+    }
+    const stkUpd = await atomicPatchStateDoc(
+      tx, COLLECTIONS.BAG_STICKERS, freshStk._id,
+      (cur) => cur.version === freshStk.version && !cur.passportClaimedByUserId,
+      (cur) => ({ passportClaimedByUserId: buyerId, passportClaimedAt: now, version: cur.version + 1 }),
+    );
+    if (!stkUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "袋卡认领发生并发冲突，请重试");
+    const pkgUpd = await atomicPatchStateDoc(
+      tx, COLLECTIONS.ORDER_PACKAGES, freshPkg._id,
+      (cur) => cur.version === freshPkg.version && !cur.passportClaimedByUserId,
+      (cur) => ({ passportClaimedByUserId: buyerId, passportClaimedAt: now, version: cur.version + 1, updatedAt: now }),
+    );
+    if (!pkgUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "作品护照认领发生并发冲突，请重试");
+    return { alreadyClaimed: false, claimedAt: now };
+  });
+
+  const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId ?? sticker.weaverId);
+  const proj = projectDoubleBlindWeaverIdentity(weaver ?? undefined);
+  return {
+    bagQrCode: sticker.code,
+    packageId: pkg._id,
+    claimedAt: claimOutcome.claimedAt,
+    alreadyClaimed: claimOutcome.alreadyClaimed,
+    weaverProvince: proj.weaverProvince ?? "",
+    weaverShortCode: proj.weaverShortCode ?? "",
+    weaverDisplayLabel: proj.weaverDisplayLabel ?? "",
+    items: pkg.itemsSnapshot.map((it) => ({ skuCode: it.skuCode, ...(it.skuName ? { skuName: it.skuName } : {}), qty: it.qty })),
+    ...(pkg.shippedAt ? { shippedAt: pkg.shippedAt } : {}),
+    ...(pkg.signedAt ? { signedAt: pkg.signedAt } : {}),
+    canRepeatOrder: Boolean(proj.weaverShortCode && weaver?.funnelStage === "approved" && weaver.exitStatus !== "exiting" && weaver.exitStatus !== "exited"),
+  };
 }

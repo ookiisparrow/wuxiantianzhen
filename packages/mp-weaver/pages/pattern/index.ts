@@ -2,7 +2,7 @@ import { callWeaverCloud, getCachedWeaverDashboard, readErrorMessage } from "../
 import { safeDecodeQueryParam } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
-type PatternStepItem = { rowNo: number; text: string; stitchCount?: number; note?: string; videoId?: string };
+type PatternStepItem = { rowNo: number; text: string; stitchCount?: number; note?: string; imageUrl?: string; videoId?: string };
 type PatternPartItem = { partName: string; steps: PatternStepItem[] };
 const VIDEO_TITLES: Record<string, string> = {
   vid_magic_ring: "环形起针防松脱（12秒）", vid_inv_color: "隐形换色无阶梯（15秒）", vid_direct_emb: "纯毛线直绣字母居中法（24秒）",
@@ -10,7 +10,7 @@ const VIDEO_TITLES: Record<string, string> = {
 };
 
 createWeaverPage({
-  _parts: [] as PatternPartItem[], _initialStep: 0,
+  _parts: [] as PatternPartItem[], _initialStep: 0, _urlExpiresAt: 0, _loadedOnce: false, _initialLoadInFlight: false,
   data: {
     packageId: "", submitting: false, darkMode: true, showDrawer: false, showTipSheet: false, watermarkText: "",
     styleTitle: "当前图解", partIdx: 0, stepIdx: 0, currentPartName: "", progressText: "", progressPct: 35, isLastStep: false,
@@ -22,13 +22,19 @@ createWeaverPage({
     const packageId = safeDecodeQueryParam(query?.packageId), parsed = Number(query?.stepIdx);
     const initialStep = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
     this._initialStep = initialStep;
+    this._urlExpiresAt = 0;
+    this._loadedOnce = false;
     if (!packageId) return this.setData({ packageId: "", loadError: "未找到当前订单，请返回重试。" });
     this.setData({ packageId });
-    void this.loadHeadPattern(packageId, initialStep);
+    this._initialLoadInFlight = true;
+    void this.loadHeadPattern(packageId, initialStep, 0).finally(() => { this._initialLoadInFlight = false; });
   },
   onShow() {
     if (wx?.setKeepScreenOn) wx.setKeepScreenOn({ keepScreenOn: true });
     if (wx?.setVisualEffectOnCapture) wx.setVisualEffectOnCapture({ visualEffect: "hidden" });
+    if (this._loadedOnce && !this._initialLoadInFlight && this.data.packageId) {
+      void this.loadHeadPattern(this.data.packageId, this.data.stepIdx, this.data.partIdx);
+    }
   },
   _releaseScreenGuard() {
     if (wx?.setKeepScreenOn) wx.setKeepScreenOn({ keepScreenOn: false });
@@ -52,7 +58,7 @@ createWeaverPage({
     };
   },
 
-  async loadHeadPattern(packageId: string, initialStepIdx = 0) {
+  async loadHeadPattern(packageId: string, initialStepIdx = 0, targetPartIdx = 0) {
     const isStale = nextReqSeq(this);
     try {
       const res = await callWeaverCloud("weaver.getHeadPattern", { packageId }, { silent: true });
@@ -68,14 +74,25 @@ createWeaverPage({
         ? multi.map((pat) => String(pat.skuCode || "").trim()).filter(Boolean).join(" + ") || res?.pattern?.skuCode || "当前图解"
         : (res?.pattern?.skuCode || "当前图解");
       this._parts = parts;
-      if (!parts.length) return this.setData({ loadError: "暂未找到该款图解，请找客服协助。" });
-      const initStep = Math.min(Math.max(0, initialStepIdx), Math.max(0, (parts[0]?.steps || []).length - 1));
+      this._loadedOnce = true;
+      this._urlExpiresAt = Number(res?.urlExpiresAt) > 0 ? Number(res.urlExpiresAt) : Date.now() + 300_000;
+      if (!parts.length) return this.setData({ loadError: "暂未找到该款图解，请找客服协助。", currStep: null, prevStep: null, nextStep: null });
+      const initPart = Math.min(Math.max(0, targetPartIdx), parts.length - 1);
+      const initStep = Math.min(Math.max(0, initialStepIdx), Math.max(0, (parts[initPart]?.steps || []).length - 1));
       this.setData({
         watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "", styleTitle, loadError: "",
-        ...(this._buildLyricPatch(0, initStep) || { partIdx: 0, stepIdx: initStep }),
+        ...(this._buildLyricPatch(initPart, initStep) || { partIdx: initPart, stepIdx: initStep }),
       });
     } catch (err: unknown) {
-      if (!isStale()) this.setData({ loadError: readErrorMessage(err, "暂时无法打开图解，请返回重试。") });
+      if (!isStale()) {
+        this._parts = [];
+        this._urlExpiresAt = 0;
+        this._loadedOnce = true;
+        this.setData({
+          loadError: readErrorMessage(err, "暂时无法打开图解，请返回重试。"),
+          currStep: null, prevStep: null, nextStep: null, showDrawer: false, showTipSheet: false,
+        });
+      }
     }
   },
 
@@ -123,6 +140,10 @@ createWeaverPage({
       else nextStep = 0;
     }
     if (nextPart === partIdx && nextStep === stepIdx) return;
+    if (this._urlExpiresAt > 0 && Date.now() >= this._urlExpiresAt && this.data.packageId) {
+      void this.loadHeadPattern(this.data.packageId, nextStep, nextPart);
+      return;
+    }
     if (wx?.vibrateShort) wx.vibrateShort({ type: "light" });
     const patch = this._buildLyricPatch(nextPart, nextStep);
     if (patch) this.setData(patch);

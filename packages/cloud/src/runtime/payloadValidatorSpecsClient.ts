@@ -113,7 +113,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   "buyer.saveAddress": ADDRESS_SPEC,
   "buyer.checkSellability": { fields: { productId: "string", qty: "number" }, required: ["productId"] },
   "buyer.createOrder": {
-    fields: { productId: "string", receiverAddrId: "string", qty: "number", referrerCreatorId: "string", idempotencyKey: "string" },
+    fields: { productId: "string", receiverAddrId: "string", qty: "number", referrerCreatorId: "string", preferredWeaverShortCode: "string", idempotencyKey: "string" },
     required: ["productId", "receiverAddrId"],
   },
   "buyer.listOrders": { fields: { limit: "number" } },
@@ -121,11 +121,12 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   "buyer.requestRefund": {
     fields: { orderId: "string", reason: "string", trigger: "string" },
     required: ["orderId"],
-    enums: { trigger: ["buyer_pre_dispatch", "buyer_in_making", "buyer_return_7d", "quality_defect", "logistics_loss"] },
+    enums: { trigger: ["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"] },
   },
   "buyer.subscribeRestock": { fields: { productId: "string" }, required: ["productId"] },
   "buyer.submitTicket": TICKET_SPEC,
   "buyer.myTickets": { fields: { limit: "number" } },
+  "buyer.claimPassport": { fields: { bagQrCode: "string" }, required: ["bagQrCode"] },
   "system.health": EMPTY_SPEC,
   "webhook.wxpay": {
     fields: { headers: "object", rawBody: "string", orderId: "string", wxTransactionId: "string" },

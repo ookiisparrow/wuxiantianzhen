@@ -62,6 +62,7 @@ interface BuyerGlobalData {
   _cloudInitPromise?: Promise<WxCloudInstance> | null;
   referrerCreatorId?: string;
   pendingCheckoutProductId?: string;
+  pendingPreferredWeaverShortCode?: string;
   localDev?: WxLocalDevConfig;
   _buyerCatalogCache?: BuyerCatalogCacheEntry | null;
   _buyerCatalogInFlight?: { key: string; promise: Promise<BuyerProductView[]> } | null;
@@ -73,7 +74,9 @@ interface WxApi {
   showToast?(opts: { title: string; icon?: "success" | "error" | "loading" | "none"; duration?: number }): void;
   showModal?(opts: { title?: string; content?: string; confirmText?: string; cancelText?: string; success?: (res: { confirm?: boolean; cancel?: boolean }) => void; fail?: (err: WxErrorLike) => void }): void;
   chooseAddress?(opts: { success?: (res: WxChooseAddressSuccess) => void; fail?: (err: WxErrorLike) => void }): void;
+  scanCode?(opts: { onlyFromCamera?: boolean; success?: (res: { result?: string }) => void; fail?: (err: WxErrorLike) => void; complete?: () => void }): void;
   requestPayment?(opts: Record<string, unknown> & { success?: (res: unknown) => void; fail?: (err: WxErrorLike) => void; complete?: () => void }): void;
+  navigateTo?(opts: { url: string; fail?: (err: WxErrorLike) => void }): void;
   switchTab?(opts: { url: string; fail?: (err: WxErrorLike) => void }): void;
   getAccountInfoSync?(): { miniProgram?: { envVersion?: "develop" | "trial" | "release" } };
   getDeviceInfo?(): { platform?: string };

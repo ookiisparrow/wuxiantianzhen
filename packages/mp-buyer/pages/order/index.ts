@@ -5,12 +5,13 @@ import {
   type BuyerAddressRaw,
 } from "../../utils/cloud";
 
-type BuyerRefundTrigger = "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect" | "logistics_loss";
+type BuyerRefundTrigger = "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect";
 type PendingPayEntry = { orderId: string; productId: string; receiverAddrId: string; createdAt: number; payParams?: Record<string, unknown> };
 type OrderView = {
   orderId: string; productId: string; skuCode: string; qty: number; totalYuan: string;
   orderStatus: string; orderStatusLabel: string; packageId: string; packageStatus: string;
   packageStatusLabel: string; trackingNo: string; carrierCode: string; latestRefundStatus: string;
+  weaverDisplayLabel: string; weaverShortCode: string; bagQrCode: string;
   canRetryPay: boolean; canConfirmReceipt: boolean; canPreDispatchCancel: boolean;
   canInMakingRefund: boolean; canPostShipAfterSale: boolean; canInTransitAfterSale: boolean;
 };
@@ -21,7 +22,7 @@ const IN_MAKING = new Set(["making", "photo_review", "awaiting_seal", "ready_to_
 const POST_SHIP = new Set(["signed"]);
 const NON_REFUNDABLE = new Set(["unpaid", "pending_pay", "cancelled", "closed", "refunded", "refunded_instant"]);
 const BLOCKING_REFUND = new Set(["pending_review", "refunding", "succeeded"]);
-const VALID_TRIGGERS = new Set<BuyerRefundTrigger>(["buyer_pre_dispatch", "buyer_in_making", "buyer_return_7d", "quality_defect", "logistics_loss"]);
+const VALID_TRIGGERS = new Set<BuyerRefundTrigger>(["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"]);
 const ORDER_LABELS: Record<string, string> = {
   unpaid: "待支付", pending_pay: "待支付", closed: "已关闭", paid: "已支付",
   paid_waiting_dispatch: "已支付 · 安排手艺人中", fulfilled: "已签收完成", cancelled: "已取消",
@@ -45,6 +46,7 @@ function makeOrderView(base: Partial<OrderView> & { orderId: string; orderStatus
     orderStatusLabel: refundStatus === "refunding" ? "退款处理中" : ORDER_LABELS[base.orderStatus] || base.orderStatus || "处理中",
     packageId: pkgId, packageStatus: pkgStatus, packageStatusLabel: (pkgStatus && PKG_LABELS[pkgStatus]) || "",
     trackingNo: base.trackingNo || "", carrierCode: base.carrierCode || "", latestRefundStatus: refundStatus,
+    weaverDisplayLabel: base.weaverDisplayLabel || "", weaverShortCode: base.weaverShortCode || "", bagQrCode: base.bagQrCode || "",
     canRetryPay: (base.orderStatus === "unpaid" || base.orderStatus === "pending_pay") && Boolean(pending && Date.now() - pending.createdAt < PENDING_PAY_TTL_MS),
     canConfirmReceipt: pkgStatus === "shipped" && Boolean(pkgId),
     canPreDispatchCancel: refundable && PRE_DISPATCH.has(pkgStatus),
@@ -59,11 +61,17 @@ Page({
   _createOrderIdemKey: "", _createOrderIdemScope: "",
   data: {
     submitting: false, loadingOrders: false, isLocalDev: false, needsPhoneAuth: false, inlineError: "",
-    productId: "", receiverAddrId: "", addr: null as BuyerAddressRaw | null, currentOrderId: "", orderStatus: "",
+    productId: "", preferredWeaverShortCode: "", receiverAddrId: "", addr: null as BuyerAddressRaw | null, currentOrderId: "", orderStatus: "",
     activeOrder: null as OrderView | null, pendingRetryOrderId: "", refundReason: "拍错重拍", orders: [] as OrderView[],
   },
 
-  onLoad(q: Record<string, string>) { this._unloaded = false; if (q?.productId) this.setData({ productId: q.productId }); },
+  onLoad(q: Record<string, string>) {
+    this._unloaded = false;
+    const patch: Record<string, unknown> = {};
+    if (q?.productId) patch.productId = q.productId;
+    if (q?.preferredWeaverShortCode) patch.preferredWeaverShortCode = String(q.preferredWeaverShortCode).trim().toUpperCase();
+    if (Object.keys(patch).length) this.setData(patch);
+  },
   onUnload() { this._unloaded = true; },
   onShow() {
     this._unloaded = false;
@@ -74,6 +82,10 @@ Page({
       gd.pendingCheckoutProductId = "";
       Object.assign(patch, { productId: pid, inlineError: "" });
       if (this.data.pendingRetryOrderId && this._pendingPayByOrder[this.data.pendingRetryOrderId]?.productId !== pid) patch.pendingRetryOrderId = "";
+    }
+    if (gd?.pendingPreferredWeaverShortCode) {
+      patch.preferredWeaverShortCode = String(gd.pendingPreferredWeaverShortCode).trim().toUpperCase();
+      gd.pendingPreferredWeaverShortCode = "";
     }
     if (Object.keys(patch).length) this.setData(patch);
     void this.loadOrderHistory();
@@ -113,9 +125,10 @@ Page({
           }
         }
       }
-      const orders = rawOrders.map(({ order: o, packageId, packageStatus, trackingNo, carrierCode, latestRefund }) => makeOrderView({
+      const orders = rawOrders.map(({ order: o, packageId, packageStatus, trackingNo, carrierCode, latestRefund, weaverDisplayLabel, weaverShortCode, bagQrCode }) => makeOrderView({
         orderId: o._id, productId: o.productId, skuCode: o.skuCode, qty: o.qty, totalYuan: fenToYuanText(o.totalPaidFen),
         orderStatus: o.status || "", packageId, packageStatus, trackingNo, carrierCode, latestRefundStatus: latestRefund?.status,
+        weaverDisplayLabel, weaverShortCode, bagQrCode,
       }, this._pendingPayByOrder));
       const target = (this.data.currentOrderId ? orders.find((v) => v.orderId === this.data.currentOrderId) : undefined) || orders[0];
       const patch: Record<string, unknown> = { orders, needsPhoneAuth: false, loadingOrders: false };
@@ -219,13 +232,15 @@ Page({
         return void (await this._invokePay(existing));
       }
       const gd = getAppGlobal();
-      const idemScope = `${this.data.productId}|${addrId}`;
+      const preferredCode = String(this.data.preferredWeaverShortCode || "").trim().toUpperCase();
+      const idemScope = `${this.data.productId}|${addrId}|${preferredCode}`;
       if (this._createOrderIdemScope !== idemScope || !this._createOrderIdemKey) {
         this._createOrderIdemScope = idemScope;
         this._createOrderIdemKey = `mp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       }
       const res = await callBuyerCloud("buyer.createOrder", {
         productId: this.data.productId, receiverAddrId: addrId, qty: 1, referrerCreatorId: gd?.referrerCreatorId || undefined,
+        ...(preferredCode ? { preferredWeaverShortCode: preferredCode } : {}),
         idempotencyKey: this._createOrderIdemKey,
       });
       this._createOrderIdemKey = "";
@@ -290,10 +305,17 @@ Page({
   onInstantCancelPreDispatch(e?: WxEvent) {
     return this._submitRefund(String(e?.currentTarget?.dataset?.orderId || this.data.currentOrderId || ""), "buyer_pre_dispatch", this.data.refundReason);
   },
+  onClearPreferredWeaver() {
+    this.setData({ preferredWeaverShortCode: "" });
+  },
+  onOpenPassport(e?: WxEvent) {
+    const code = String(e?.currentTarget?.dataset?.code || "").trim();
+    wx?.navigateTo?.({ url: code ? `/pages/passport/index?code=${encodeURIComponent(code)}` : "/pages/passport/index" });
+  },
   onAfterSaleApply(e?: WxEvent) {
     const ds = e?.currentTarget?.dataset, orderId = String(ds?.orderId || this.data.currentOrderId || "");
     const raw = String(ds?.trigger || "") as BuyerRefundTrigger, pkgStatus = String(ds?.pkgStatus ?? this.data.activeOrder?.packageStatus ?? "");
-    const trigger: BuyerRefundTrigger = VALID_TRIGGERS.has(raw) ? raw : PRE_DISPATCH.has(pkgStatus) ? "buyer_pre_dispatch" : POST_SHIP.has(pkgStatus) ? "buyer_return_7d" : pkgStatus === "shipped" ? "logistics_loss" : "buyer_in_making";
-    return this._submitRefund(orderId, trigger, trigger === "quality_defect" ? "质量问题申请售后" : trigger === "buyer_return_7d" ? "7天无理由退货" : trigger === "logistics_loss" ? "在途物流异常申请售后" : this.data.refundReason);
+    const trigger: BuyerRefundTrigger = VALID_TRIGGERS.has(raw) ? raw : PRE_DISPATCH.has(pkgStatus) ? "buyer_pre_dispatch" : POST_SHIP.has(pkgStatus) ? "buyer_return_7d" : pkgStatus === "shipped" ? "in_transit_intercept" : "buyer_in_making";
+    return this._submitRefund(orderId, trigger, trigger === "quality_defect" ? "质量问题申请售后" : trigger === "buyer_return_7d" ? "7天无理由退货" : trigger === "in_transit_intercept" ? "在途申请拦截退货退款" : this.data.refundReason);
   },
 });
