@@ -36,6 +36,7 @@ const strArr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => 
 const cfgInt = (c: Obj, k: string, fb: number, min: number, max: number) => (typeof c[k] === "number" && Number.isSafeInteger(c[k]) && c[k] >= min && c[k] <= max ? c[k] : fb);
 const cfgStr = (c: Obj, k: string, fb?: string) => (typeof c[k] === "string" && c[k].trim() ? c[k].trim() : typeof fb === "string" && fb.trim() ? fb.trim() : undefined);
 const skuSum = (p: OrderPackageDoc) => p.itemsSnapshot.map((it) => `${it.skuCode} × ${it.qty}`).join("、");
+const reviewItemsSum = (p: OrderPackageDoc) => p.itemsSnapshot.map((it) => (it.skuName && it.skuName !== it.skuCode ? `${it.skuName}（${it.skuCode}）×${it.qty}` : `${it.skuCode}×${it.qty}`)).join("、") || undefined;
 
 export function parseDouyinOrderRows(raw: unknown): DouyinOrderCsvRow[] {
   return reqRA(raw, "orderRows", 5000).map((r) => compact({
@@ -85,10 +86,11 @@ export async function getAdminOverviewData<TDG>(
   db: DbAdapter, opts: { now: number; envStage?: EnvStage; envId?: string; legalEntityId?: string; loadDoudianDispatchGroups: () => Promise<TDG[]>; computeMonthSalesFen: (id?: string) => Promise<number>; resolveReviewPhotos: (r: PhotoReviewDoc[]) => Promise<PhotoReviewDoc[]> },
 ) {
   const finCfg = await getTypedConfig(db, "finance");
-  const [readyPackages, doudianDispatchGroups, liveWeavers, manualHoldPackages, escalatedReviews, rawFunnel, pendingKits, pendingRefunds, returnStationItems, pendingCourierClaims, openTickets, currentMonthSalesFen, openSettlementBatches, settledBatches, latestRecDoc, coolingPkgs, inTransitPkgs, cancelPendingPkgs, otherAftersalePkgs, pickupShips] = await Promise.all([
+  const [readyPackages, doudianDispatchGroups, liveWeavers, manualHoldPackages, needsAdminReviews, slaOverduePendingReviews, rawFunnel, pendingKits, pendingRefunds, returnStationItems, pendingCourierClaims, openTickets, currentMonthSalesFen, openSettlementBatches, settledBatches, latestRecDoc, coolingPkgs, inTransitPkgs, cancelPendingPkgs, otherAftersalePkgs, pickupShips] = await Promise.all([
     db.findWhere<OrderPackageDoc>(C.ORDER_PACKAGES, { status: "ready_to_ship" }), opts.loadDoudianDispatchGroups(),
     db.findWhere<UserDoc>(C.USERS, { pool: "live", funnelStage: "approved" }), db.findWhere<OrderPackageDoc>(C.ORDER_PACKAGES, { status: "manual_hold" }),
     db.findWhere<PhotoReviewDoc>(C.PHOTO_REVIEWS, { status: "needs_admin" }),
+    db.findWhere<PhotoReviewDoc>(C.PHOTO_REVIEWS, { status: "pending" }, (r) => typeof r.slaAlertedAt === "number" && r.slaAlertedAt > 0),
     db.findWhere<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, { stage: { $in: ["apply_entry", "trial_make", "sample_inspect", "wait_capacity", "pending_contract"] } }),
     db.findWhere<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, { stage: "approved", starterKitStatus: "pending_pack" }),
     db.findWhere<RefundDoc>(C.REFUNDS, { status: { $in: ["pending_review", "failed"] } }),
@@ -113,6 +115,10 @@ export async function getAdminOverviewData<TDG>(
       }
     }
   }
+  const escRevMap = new Map<string, PhotoReviewDoc>();
+  for (const rev of [...needsAdminReviews, ...slaOverduePendingReviews]) if (!escRevMap.has(rev._id)) escRevMap.set(rev._id, rev);
+  const escalatedReviews = [...escRevMap.values()].sort((a, b) => a.createdAt - b.createdAt);
+  const missingEscSummaryPkgIds = escalatedReviews.filter((r) => r.scene === "shipment_qc" && !r.itemsSummary).map((r) => asPackageId(String(r.targetId)));
   const activeAs = [...asMap.values()], portRevIds: PhotoReviewId[] = [], applyNoRev: string[] = [];
   for (const f of rawFunnel) {
     if (f.stage !== "apply_entry") continue;
@@ -122,7 +128,7 @@ export async function getAdminOverviewData<TDG>(
   const shipPkgIds = [...new Set([...inTransitPkgs.map((p) => p._id), ...activeAs.map((p) => p._id)])];
   const asWeaverIds = [...new Set(activeAs.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))];
   const kitUids = pendingKits.map((k) => k.userId), asExtIds = [...new Set(activeAs.flatMap((p) => p.externalOrderIds ?? []).filter(Boolean))];
-  const [portRevMap, fbApproved, relShips, asWeaverMap, doudianAddressTodos, kitUsers, kitAddrs, extIdxMap, resolvedEscalatedReviews] = await Promise.all([
+  const [portRevMap, fbApproved, relShips, asWeaverMap, doudianAddressTodos, kitUsers, kitAddrs, extIdxMap, escPkgMap, resolvedEscalatedReviewsRaw] = await Promise.all([
     portRevIds.length > 0 ? getManyByIds<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, portRevIds) : Promise.resolve(new Map<string, PhotoReviewDoc>()),
     applyNoRev.length > 0 ? findWhereChunked<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, "targetId", applyNoRev, { scene: "funnel_portfolio", status: "approved" }) : Promise.resolve<PhotoReviewDoc[]>([]),
     shipPkgIds.length > 0 ? findWhereChunked<ShipmentDoc>(db, C.SHIPMENTS, "packageId", shipPkgIds) : Promise.resolve<ShipmentDoc[]>([]),
@@ -131,8 +137,15 @@ export async function getAdminOverviewData<TDG>(
     kitUids.length > 0 ? db.findWhere<UserDoc>(C.USERS, { _id: { $in: kitUids } }) : Promise.resolve<UserDoc[]>([]),
     kitUids.length > 0 ? db.findWhere<AddressDoc>(C.ADDRESSES, { ownerUserId: { $in: kitUids }, type: "weaver_send" }) : Promise.resolve<AddressDoc[]>([]),
     asExtIds.length > 0 ? getManyByIds<ExternalOrderIndexDoc>(db, C.EXTERNAL_ORDER_INDEX, asExtIds.map((id) => externalOrderIndexId("douyin_online", id))) : Promise.resolve(new Map<string, ExternalOrderIndexDoc>()),
+    missingEscSummaryPkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, C.ORDER_PACKAGES, missingEscSummaryPkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
     opts.resolveReviewPhotos(escalatedReviews),
   ]);
+  const resolvedEscalatedReviews = resolvedEscalatedReviewsRaw.map((rev) => {
+    if (rev.itemsSummary || rev.scene !== "shipment_qc") return rev;
+    const pkg = escPkgMap.get(rev.targetId);
+    const itemsSummary = pkg ? reviewItemsSum(pkg) : undefined;
+    return itemsSummary ? { ...rev, itemsSummary } : rev;
+  });
   const fbApprovedSet = new Set(fbApproved.map((r) => r.targetId));
   const funnelCandidates = rawFunnel.filter((f) => {
     if (f.stage !== "apply_entry") return true;

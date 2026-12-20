@@ -21,10 +21,10 @@ CONSTANTS
   Verdicts,                     \* {"exquisite", "pass", "reject"}
   MaxVersion,                   \* 6
   \* --- Guard flags (all TRUE in BlindQcSla.cfg; flipped FALSE in mutants) ---
-  G_BlockSelfReview,            \* photoReviewOps.ts:36-37,62 (isSelfReview check)
-  G_SlaAlertOnlyNeverAutoApprove, \* photoReviewOps.ts:241-253 (alert only, keep pending)
-  G_PhotoReviewCas,             \* photoReviewOps.ts:204,267 (mustTransitionDoc CAS)
-  G_BlockCancelledPkgApproval   \* photoReviewOps.ts:140-146 & status.ts:20
+  G_BlockSelfReview,            \* photoReviewOps.ts:45-46,71 (isSelfReview check)
+  G_SlaAlertOnlyNeverAutoApprove, \* photoReviewOps.ts:269-282 (alert only, keep pending)
+  G_PhotoReviewCas,             \* photoReviewOps.ts:233,296 (mustTransitionDoc CAS)
+  G_BlockCancelledPkgApproval   \* photoReviewOps.ts:166-172 & status.ts:20
 
 VARIABLES
   \* --- Order package state (assigned to weaver "w1") ---
@@ -292,7 +292,8 @@ ReviewerCasReject(r) ==
                  adminPc, adminSnapVer, adminDecided, revHasDecisionDoc,
                  revTotal, revExquisite, revPass, revReject>>
 
-\* adminArbitratePhotoReview pre-tx read (photoReviewOps.ts:261-262)
+\* adminArbitratePhotoReview pre-tx read (photoReviewOps.ts:289-291;
+\* adminConsoleService.ts:91-92 surfaces both needs_admin and pending+slaAlerted)
 AdminLoad ==
   /\ adminPc = "idle"
   /\ ActiveReview
@@ -360,7 +361,7 @@ TickSlaClock ==
                  adminPc, adminSnapVer, adminDecided, revPc, revSnapVer,
                  revHasDecisionDoc, revTotal, revExquisite, revPass, revReject>>
 
-\* sweepPhotoReviewSla (photoReviewOps.ts:231-256)
+\* sweepPhotoReviewSla (photoReviewOps.ts:260-285)
 SweepPhotoReviewSla ==
   /\ revStatus = "pending"
   /\ clock = 1

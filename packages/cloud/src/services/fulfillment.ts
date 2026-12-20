@@ -24,7 +24,7 @@ import { submitKeptStockQcWork } from "./fulfillment/keptStock.ts";
 import { handleKuaidi100Webhook } from "./fulfillment/kuaidi100Webhook.ts";
 import {
   MIN_REVIEWER_DWELL_MS, adminArbitratePhotoReview, authenticateReviewerAccount,
-  getBlindReviewCardForReviewer, listPendingReviewsForReviewer, listReviewerHistory,
+  formatPackageItemsSummary, getBlindReviewCardForReviewer, listPendingReviewsForReviewer, listReviewerHistory,
   submitReviewerDecision, sweepPhotoReviewSla, upsertReviewerAccount,
   type BlindPendingReviewItem,
 } from "./fulfillment/photoReviewOps.ts";
@@ -197,13 +197,17 @@ export async function submitFinishedWork(
   const cleanHashes = (Array.isArray(params.imageHashes) ? params.imageHashes : []).map((h) => String(h ?? "").trim()).filter(Boolean);
   const duplicateFlag = cleanHashes.length > 0 && (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { imageHashes: { $in: cleanHashes } }, (r) => r.targetId !== pkg!._id)).length > 0;
   const customEmbroideryText = pkg.itemsSnapshot.map((i) => i.customSpec?.text?.trim()).filter(Boolean).join(" / ") || undefined;
+  const itemsSummary = formatPackageItemsSummary(pkg);
   const baseReview = {
     scene: "shipment_qc" as const, targetId: pkg._id, weaverId, skuCode: pkg.itemsSnapshot[0]?.skuCode,
+    ...(itemsSummary ? { itemsSummary } : {}),
     ...(customEmbroideryText ? { customEmbroideryText } : {}),
     photoSlots: { frontOnScaleCard: params.photoSlots.frontOnScaleCard, sidePlumpness: params.photoSlots.sidePlumpness },
     photoFileIds: [params.photoSlots.frontOnScaleCard, params.photoSlots.sidePlumpness], imageHashes: cleanHashes, isCalibrationSample: false, voteCount: 0, version: 1, createdAt: now,
   };
-  const canSkipReview = cleanHashes.length > 0 && (pkg.reviewMode === "skip" || (pkg.reviewMode === "sampled" && !isSampledForFullQc(pkg._id)));
+  const weaverDoc = pkg.reviewMode !== "required" && cleanHashes.length > 0 ? await db.get<UserDoc>(COLLECTIONS.USERS, weaverId) : null;
+  const effectiveReviewMode: OrderPackageDoc["reviewMode"] = (weaverDoc?.qcRejectCooldownOrders ?? 0) > 0 ? "required" : pkg.reviewMode;
+  const canSkipReview = cleanHashes.length > 0 && (effectiveReviewMode === "skip" || (effectiveReviewMode === "sampled" && !isSampledForFullQc(pkg._id)));
   if (isKeptStockQc) return submitKeptStockQcWork(db, { pkg, baseReview, canSkipReview, duplicateFlag, reviewSlaHours: params.reviewSlaHours, now });
   if (canSkipReview && !duplicateFlag) {
     const hasSticker = Boolean(params.bagStickerCode), hasSealPhoto = Boolean(params.sealedPhotoFileId);

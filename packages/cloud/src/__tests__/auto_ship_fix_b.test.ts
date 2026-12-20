@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asPackageId, asSkuCode, asTicketId,
-  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, asOrderId,
+  COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asPackageId, asSkuCode, asStyleEnrollmentId, asTicketId,
+  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, asOrderId,
 } from "@wxtz/shared";
 import {
   InMemoryDb, atomicPatchStateDoc, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
@@ -19,7 +19,14 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
   const weaver = mkWeaver("usr_w_p014", {
     pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", dailyCapacityMin: 200,
   });
+  const pausedCertWeaver = mkWeaver("usr_w_p014_cert_paused", {
+    pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", dailyCapacityMin: 200, acceptingOrders: false,
+  });
   await db.insert(COLLECTIONS.USERS, weaver);
+  await db.insert(COLLECTIONS.USERS, pausedCertWeaver);
+  await db.insert<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, {
+    _id: asStyleEnrollmentId("enr_p014_enroll_hold"), skuCode: asSkuCode("TZ-ENROLL-HOLD"), weaverId: pausedCertWeaver._id, creatorUserId: "usr_admin", status: "certified", createdAt: T0,
+  });
 
   // (a) totalMin = 1200 > live 5-day max budget (200 * 5 = 1000) -> immediate manual_hold + tkt_dispatch_hold_*
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_over_budget", {

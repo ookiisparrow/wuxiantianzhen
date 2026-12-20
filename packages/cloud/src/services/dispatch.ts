@@ -15,6 +15,7 @@ import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage } from "../k
 import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
 import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
+import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
 import { mustTransitionDoc, revokeActiveDispatchOfferTx, transitionDoc } from "../kit/transition.ts";
 import type { NotificationPort } from "../ports/index.ts";
@@ -468,8 +469,36 @@ async function dispatchPoolTickLocked(
         }
         return true;
       });
-      if (rejectedOrExpired.size > 0 && remainingEligible.length === 0 && theoreticalPool.length === 0 && !hasEligibleReadyStock) {
-        holdPlans.push({ pkg, reason: `合格织女候选池已耗尽（${eligibleForPkg.length} 位合格织女均已拒单或超时）` });
+      const hasPotentialChannelWeaver = allApprovedWeavers.some((w) => {
+        if (!isMp) {
+          if (w.pool !== "live" || (w.shippingMode ?? "auto_pickup") !== "auto_pickup") return false;
+          if (normalizeDoudianShopId(w.doudianShopId) !== normalizeDoudianShopId(pkg.doudianShopId)) return false;
+        }
+        return true;
+      });
+      const hasPendingSyncChannelWeaver = !isMp && allApprovedWeavers.some((w) =>
+        w.pool === "live"
+        && (w.shippingMode ?? "auto_pickup") === "auto_pickup"
+        && w.doudianAddrSyncState === "pending_sync"
+        && normalizeDoudianShopId(w.doudianShopId) === normalizeDoudianShopId(pkg.doudianShopId)
+        && (requiredEnrollmentSkus.length === 0 || (() => {
+          const c = certifiedByWeaver.get(w._id);
+          return Boolean(c && requiredEnrollmentSkus.every((sku) => c.has(sku)));
+        })()),
+      );
+      if (
+        remainingEligible.length === 0
+        && theoreticalPool.length === 0
+        && !hasEligibleReadyStock
+        && !hasPendingSyncChannelWeaver
+        && (rejectedOrExpired.size > 0 || requiredEnrollmentSkus.length > 0 || hasPotentialChannelWeaver)
+      ) {
+        const reason = rejectedOrExpired.size > 0
+          ? `合格织女候选池已耗尽（${eligibleForPkg.length} 位合格织女均已拒单或超时）`
+          : requiredEnrollmentSkus.length > 0
+            ? `暂无已认证织女可接单（需认证款式：${requiredEnrollmentSkus.join("、")}）`
+            : "当前全池无符合条件的候选织女，已转人工改派处理";
+        holdPlans.push({ pkg, reason });
         continue;
       }
       if (!hasEligibleReadyStock) {
@@ -514,8 +543,7 @@ async function dispatchPoolTickLocked(
     if (chosen.isStockReuse) {
       if (!chosen.usesPaidReservation && chosen.stockDocId && singleItem) freeStockByDocId.set(chosen.stockDocId, Math.max(0, (freeStockByDocId.get(chosen.stockDocId) ?? 0) - singleItem.qty));
     } else backlogByWeaver.set(chosen.weaver._id, (backlogByWeaver.get(chosen.weaver._id) ?? 0) + pkg.totalMin);
-    const resolvedReviewMode: OrderPackageDoc["reviewMode"] =
-      chosen.weaver.qcTier ?? (chosen.weaver.creditScore >= 120 ? "skip" : "required");
+    const resolvedReviewMode: OrderPackageDoc["reviewMode"] = resolveEffectiveQcTier(chosen.weaver);
     plannedDispatches.push({
       pkg, pkgOrderSet, singleItem, nextAttempt, offerDoc, reviewMode: resolvedReviewMode,
       chosen: { weaver: chosen.weaver, tier: chosen.tier, isStockReuse: chosen.isStockReuse, usesPaidReservation: chosen.usesPaidReservation, ...(chosen.stockDocId ? { stockDocId: chosen.stockDocId } : {}) },

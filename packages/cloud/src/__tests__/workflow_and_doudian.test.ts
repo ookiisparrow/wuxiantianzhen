@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, asOrderId, asPatternId } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
-import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
+import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
 
 async function seedAdminModularCatalog(h: TestHarness): Promise<{ productId: string }> {
   await h.admin("admin.upsertYarn", { _id: "YARN-WHITE-01", name: "奶白4股棉", brand: "江南线厂", itemType: "yarn", isBase12: true, isMaterialPack: false, unitWeightG: 50, unitCostFen: 500, supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "active" });
@@ -172,6 +172,7 @@ test("Complete backend: MP Kuaidi100 pickup/3x fail/reassign, Douyin logistics s
   const h = createHarness({ now: Date.UTC(2026, 10, 24, 1, 0, 0) });
   const { productId } = await seedAdminModularCatalog(h);
   const { userId: w1 } = await onboardWeaver(h, { openid: "oid_w_kd1", phone: "13800010001", weaverNo: "ZJ26101", creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(h.db, COLLECTIONS.USERS, w1, { completedOrderCount: 20, qcTier: "skip" });
   const { userId: w2 } = await onboardWeaver(h, { openid: "oid_w_kd2", phone: "13800010002", weaverNo: "ZJ26102", setBankCard: true });
   await h.admin("admin.generateBagStickers", { weaverId: w1, batchId: "B1", codes: ["BAG-W1-01", "BAG-W1-02"] });
   await h.admin("admin.generateBagStickers", { weaverId: w2, batchId: "B2", codes: ["BAG-W2-01"] });
@@ -215,6 +216,7 @@ test("Complete backend: MP Kuaidi100 pickup/3x fail/reassign, Douyin logistics s
   const hDy = createHarness();
   await seedAdminModularCatalog(hDy);
   const { userId: wDy } = await onboardWeaver(hDy, { openid: "oid_w_dy", phone: "13800030001", pool: "live", markSynced: true, creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(hDy.db, COLLECTIONS.USERS, wDy, { completedOrderCount: 20, qcTier: "skip" });
   await hDy.admin("admin.generateBagStickers", { weaverId: wDy, batchId: "BDY", codes: ["BAG-DY-01"] });
   await hDy.admin("admin.commitDouyinCsv", { confirmZeroRefundsToday: true, dispatchableAtMs: hDy.now + 100, orderRows: [mkDyRow("6912345678901234567", { city: "宁波市", maskedName: "王*", maskedPhone: "135****1234" })] }, hDy.now + 100);
   await hDy.cron("cron.dispatchTick", {}, hDy.now + 200);
@@ -242,6 +244,7 @@ test("Complete backend: MP Kuaidi100 pickup/3x fail/reassign, Douyin logistics s
   const hEx = createHarness();
   const { productId: pEx } = await seedAdminModularCatalog(hEx);
   const { userId: wEx } = await onboardWeaver(hEx, { openid: "oid_w_exit", phone: "13800050001", creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(hEx.db, COLLECTIONS.USERS, wEx, { completedOrderCount: 20, qcTier: "skip" });
   await hEx.admin("admin.generateBagStickers", { weaverId: wEx, batchId: "BEXIT", codes: ["BAG-EXIT-01"] });
   const { buyerId: bEx, addrId: bExAddr } = await seedBuyerWithAddr(hEx, "oid_b_exit", "13900050002");
   const sub1 = await hEx.buyer("oid_b_exit", "buyer.subscribeRestock", { productId: pEx });
@@ -399,6 +402,7 @@ test("Doudian plugin: 31-province avoid-4 short codes, sync gate, Lock 1, collis
   await h2.db.put(COLLECTIONS.PATTERNS, mkPattern("pat_papa", "TZ-PAPA-01"));
   await h2.db.put(COLLECTIONS.STYLES, mkStyle("TZ-PAPA-01", { name: "papa挂件", patternId: asPatternId("pat_papa"), standardMin: 120 }));
   const { userId: wg } = await onboardWeaver(h2, { openid: "oid_w_gate", phone: "13922220001", province: "浙江省", city: "嘉兴市", realName: "林织巧", shippingMode: "auto_pickup", creditScore: 130 });
+  await patchDoc<UserDoc>(h2.db, COLLECTIONS.USERS, wg, { completedOrderCount: 20, qcTier: "skip" });
   await h2.admin("admin.generateBagStickers", { weaverId: wg, batchId: "B1", codes: ["BAG-G-01", "BAG-G-02"] }, h2.now + 100);
   assert.equal((await h2.admin("admin.liveSafeStockPlan", { horizonDays: 5 }, h2.now + 200))["TZ-SASA-01"].craftCapacity, 0);
   await h2.admin("admin.commitDouyinCsv", { confirmZeroRefundsToday: true, dispatchableAtMs: h2.now + 300, orderRows: [mkDyRow("6931000000000000101", { province: "广东省", city: "深圳市", maskedName: "白*", maskedPhone: "138****1001" }), mkDyRow("6931000000000000102", { skuCode: "TZ-PAPA-01", province: "广东省", city: "深圳市", maskedName: "白*", maskedPhone: "138****1002" })] }, h2.now + 300);
@@ -444,6 +448,7 @@ test("Bulk-preload logistics no-op skips redundant db.transaction on unchanged s
   const h = createHarness({ now: Date.UTC(2026, 11, 9, 2, 0, 0) });
   await seedAdminModularCatalog(h);
   const { userId: wId } = await onboardWeaver(h, { openid: "oid_w_log_noop", phone: "13800990001", pool: "live", markSynced: true, creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(h.db, COLLECTIONS.USERS, wId, { completedOrderCount: 20, qcTier: "skip" });
   await h.admin("admin.generateBagStickers", { weaverId: wId, batchId: "BNOOP", codes: ["BAG-NOOP-01"] });
   const extId = "6945000000000000881";
   await h.admin("admin.commitDouyinCsv", { confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 100, orderRows: [mkDyRow(extId, { maskedName: "沈*", maskedPhone: "138****8881" })] }, h.now + 100);

@@ -4,8 +4,8 @@ import {
   parseBoundedInt, parseHHMMMinutes, refreshOverview, yuanToFenInt,
 } from "../f3b3Core.js";
 import {
-  getActivePart, renderAll, renderBagStickerQrModalBody, renderCoolingModalBody, renderSettlementModalBody,
-  renderYarnModalBody,
+  getActivePart, renderAll, renderBagStickerQrModalBody, renderCoolingModalBody, renderPartialRefundChildPicker,
+  renderSettlementModalBody, renderYarnModalBody, syncPartialRefundConfirmButton,
 } from "../f3b3Views.js";
 import { setDictEntry } from "../safeHtml.js";
 import { buildCourierClaimPayload } from "./csvChunking.js";
@@ -49,12 +49,74 @@ const runInbox = async (task, action, payload, done, log, toast, syncSel = true)
 /** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudCallPayload<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] @returns {() => Promise<void>} */
 const inboxStep = (task, action, payload, done, log, toast, syncSel = true) => () => runInbox(task, action, payload, done, log, toast, syncSel);
 
+/** @param {string} packageId @param {AdminInboxTask | null} [task] @returns {Promise<void>} */
+export async function handleConfirmPendingAftersaleRefund(packageId, task = null) {
+  const pid = String(packageId || "").trim();
+  if (!pid) return;
+  const c = (STATE.overview?.aftersaleCases || []).find((x) => x.packageId === pid) || null;
+  const extIds = Array.isArray(c?.externalOrderIds) ? c.externalOrderIds.filter(Boolean) : [];
+  /** @param {string[] | undefined} confirmedExternalOrderIds */
+  const execConfirm = (confirmedExternalOrderIds) => {
+    const payload = confirmedExternalOrderIds && confirmedExternalOrderIds.length > 0
+      ? { packageId: pid, confirmedExternalOrderIds }
+      : { packageId: pid };
+    const suffix = confirmedExternalOrderIds && confirmedExternalOrderIds.length > 0
+      ? `（子单 ${confirmedExternalOrderIds.join("、")}）`
+      : "";
+    if (task) {
+      return runInbox(
+        task,
+        "admin.confirmPendingAftersaleRefund",
+        payload,
+        `已确认退单并按阶段流转止损${suffix}`,
+        `确认待审退单：${confirmedExternalOrderIds?.join(" / ") || c?.externalOrderIds?.[0] || pid}`,
+        `已确认退单并按阶段止损${suffix}`,
+      );
+    }
+    return runAdminAction(
+      "确认待审退单",
+      "admin.confirmPendingAftersaleRefund",
+      payload,
+      `已确认退单并止损 ${pid}${suffix}`,
+      { log: `确认待审退单：${pid}${suffix}` },
+    );
+  };
+  if (extIds.length > 1 && $("confirmModal") && $("cfmTitle") && $("cfmDetails") && $("btnCfmOk")) {
+    openConfirmDialog({
+      title: `多件合包局部退单确认（${pid}）`,
+      desc: "请勾选买家实际退单的子订单号；未勾选的健康子单将自动拆单保留并解除冻结。",
+      details: [],
+      okLabel: "确认拆单退单",
+      danger: true,
+      onConfirm: async () => {
+        const checked = [...document.querySelectorAll("#cfmDetails input[data-as-child-order]:checked")]
+          .map((el) => (el instanceof HTMLInputElement ? el.value.trim() : ""))
+          .filter(Boolean);
+        if (checked.length === 0) {
+          showToast("请至少勾选 1 个需要确认退单的子订单");
+          return;
+        }
+        if (task) await runAction(() => execConfirm(checked), "确认待审退单");
+        else await execConfirm(checked);
+      },
+    });
+    renderPartialRefundChildPicker({ packageId: pid, aftersaleCase: c });
+    syncPartialRefundConfirmButton();
+    $("confirmModal")?.addEventListener?.("close", () => {
+      const okBtn = $("btnCfmOk");
+      if (okBtn) okBtn.disabled = false;
+    }, { once: true });
+    return;
+  }
+  return execConfirm(undefined);
+}
+
 /** @param {AdminInboxTask} task */
 export async function executeInboxPrimary(task) {
   const r = task.raw, pkgId = String(r.packageId || ""), docId = String(r._id || ""), pid = pkgId || docId, uid = String(r.userId || "");
   /** @type {Record<string, (() => Promise<void>) | undefined>} */
   const asDirect = {
-    pending_review: inboxStep(task, "admin.confirmPendingAftersaleRefund", { packageId: pkgId }, "已确认退单并按阶段流转止损", `确认待审退单：${r.externalOrderIds?.[0] || pkgId}`, "已确认退单并按阶段止损"),
+    pending_review: () => handleConfirmPendingAftersaleRefund(pkgId, task),
     cancel_pickup_pending: inboxStep(task, "admin.confirmDouyinPickupCancelled", { packageId: pkgId, outcome: "cancelled" }, "已确认取消在线寄件，成品转入织女余货", `确认撤回在线寄件：${pkgId}`, `已确认撤件并转余货 ${pkgId}`),
     in_transit_intercept: inboxStep(task, "admin.resolveInTransitReturn", { packageId: pkgId, outcome: "return_to_weaver_stock" }, "已拦截退回织女余货（100%保留工价）", `在途拦截退回织女余货：${pkgId}`, `在途包裹 ${pkgId} 已转织女余货`),
     signed_return_pending: inboxStep(task, "admin.recordDouyinReturnAtStation", { packageId: pkgId }, "退货已到站，已预付 50% 工价并入待重售", `退货到站预付50%：${pkgId}`, `已登记退货到站 ${pkgId}`),

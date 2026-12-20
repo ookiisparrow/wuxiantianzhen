@@ -19,9 +19,10 @@ export {
 } from "./views/viewHelpers.js";
 export {
   patchProductDerivedUI, renderAuthModalBody, renderBagStickerQrModalBody, renderCoolingModalBody,
-  renderLightboxContent, renderOfflineShipModalBody, renderPhonePreviewHtml, renderPhonePreviewModalBody,
-  renderReviewerModalBody, renderSafeStockModalBody, renderSelfCheckModalBody, renderSettlementModalBody,
-  renderSpotlightBody, renderVideoPickerModalBody, renderWeaverDrawerBody, renderYarnModalBody,
+  renderLightboxContent, renderOfflineShipModalBody, renderPartialRefundChildPicker, renderPhonePreviewHtml,
+  renderPhonePreviewModalBody, renderReviewerModalBody, renderSafeStockModalBody, renderSelfCheckModalBody,
+  renderSettlementModalBody, renderSpotlightBody, renderVideoPickerModalBody, renderWeaverDrawerBody,
+  renderYarnModalBody, syncPartialRefundConfirmButton,
 } from "./views/modals.js";
 
 /** @typedef {import("./safeHtml.d.ts").SafeHtml} SafeHtml */
@@ -227,16 +228,19 @@ function renderInboxView() {
     if (t.hasStationReturnBtn) moreItems.push([html`data-as-station-inbox="${t.raw.packageId || ""}"`, "改退回余货站（先付 50%）"]);
     if (t.kind === "aftersale") moreItems.push([html`data-open-aftersales`, "去售后详情页"]);
     if (t.kind === "address_sync") moreItems.push([html`data-settings-sec="weaver"`, "去织女名册查看"]);
+    const revMeta = t.kind === "review" ? (STATE.overview?.escalatedReviews || []).find((r) => r._id === t.raw._id) : null;
+    const revSlaBadge = revMeta && revMeta.status === "pending" && Number(revMeta.slaAlertedAt || 0) > 0 ? badge("b-err", "审照超时待仲裁") : "";
+    const revItemsLine = revMeta?.itemsSummary ? html`<div class="q-sub">包裹明细：${revMeta.itemsSummary}</div>` : "";
     const more = moreItems.map(([a, l]) => html`<button class="popover-item" ${a} type="button">${l}</button>`);
     cards.push(taskCard(
-      html`<span class="task-tag-pill">${cat.label}</span><h3 class="type-heading">${t.title}</h3>${copyVal ? copyPill(copyVal, copyLbl, "tap-btn") : ""}`,
+      html`<span class="task-tag-pill">${cat.label}</span>${revSlaBadge}<h3 class="type-heading">${t.title}</h3>${copyVal ? copyPill(copyVal, copyLbl, "tap-btn") : ""}`,
       `${t.sub || ""}${t.missingSendAddr ? " · 织女还没在小程序填发货地址" : ""}`,
       html`<div class="fx g10">${useAutofill
         ? html`${btn("btn-primary tap-btn", "去抖店填地址", html`data-inbox-autofill-addr="${t.raw.userId || ""}"`)}<span class="q-sub">存完自动补发</span>`
         : btn("btn-primary tap-btn", t.primaryLabel, html`data-resolve="${tid}"${defCnt > 0 || t.missingSendAddr ? html` disabled` : ""}`)}
         ${t.kind === "manual_hold" ? btn("btn-soft tap-btn", "解除暂挂", html`data-release-hold-pkg="${t.raw._id || ""}"`) : ""}
         ${defCnt > 0 ? btn("btn-danger tap-btn", `打回重做（${defCnt}）`, html`data-secondary="${tid}"`) : ""}</div>${more.length ? html`<details class="card-more-details"><summary>更多</summary><div class="card-more-menu">${more}</div></details>` : ""}`,
-      html`${photoStrip}${kitInput}${pickupChoice}`,
+      html`${revItemsLine}${photoStrip}${kitInput}${pickupChoice}`,
     ));
   }
   if (STATE.inboxFilter === "all" || STATE.inboxFilter === "chat") {
