@@ -129,24 +129,37 @@ export async function reconcileDouyinShippingBills(
     }
   }
 
-  const resolveLegacyOwnerTrack = (curShip: ShipmentDoc, fallbackTrack: string): string => {
+  const resolveLegacyOwnerTrack = (curShip: ShipmentDoc, trackTasks: readonly ShipTrackTask[]): string => {
     const candidates = [
       ...(curShip.trackingNo ? [curShip.trackingNo] : []),
       ...(curShip.voidedTrackingNos ?? []),
     ];
     for (const rawKey of curShip.reconciledBillKeys ?? []) {
-      for (const cand of candidates) {
-        if (rawKey.startsWith(`${cand}|`)) return cand;
+      for (const rawPart of splitRawParts(rawKey)) {
+        const stripped = rawPart.replace(/^csv:/i, "").trim();
+        const canonical = canonicalizeBillPart(rawPart);
+        for (const cand of candidates) {
+          if (rawPart.startsWith(`${cand}|`) || stripped.startsWith(`${cand}|`) || canonical.startsWith(`${cand}|`)) {
+            return cand;
+          }
+        }
       }
     }
-    return curShip.trackingNo ?? curShip.voidedTrackingNos?.[0] ?? fallbackTrack;
+    const voidedSet = new Set(curShip.voidedTrackingNos ?? []);
+    if (voidedSet.size > 0) {
+      const reversingVoided = trackTasks.find(
+        (tt) => voidedSet.has(tt.trackingNo) && tt.billItems.reduce((sum, it) => sum + it.costFen, 0) < 0,
+      );
+      if (reversingVoided) return reversingVoided.trackingNo;
+    }
+    return curShip.trackingNo ?? curShip.voidedTrackingNos?.[0] ?? trackTasks[0]!.trackingNo;
   };
 
   const computeBatchForShip = (curShip: ShipmentDoc, trackTasks: readonly ShipTrackTask[]) => {
     const amountByPart: Record<string, number> = { ...(curShip.reconciledBillAmountsByKey ?? {}) };
     const hasStructuredWaybills = Object.keys(amountByPart).some((k) => k.startsWith(WB_NET_PREFIX));
     if (!hasStructuredWaybills && (curShip.reconciledBillKeys?.length ?? 0) > 0) {
-      const legacyOwner = resolveLegacyOwnerTrack(curShip, trackTasks[0]!.trackingNo);
+      const legacyOwner = resolveLegacyOwnerTrack(curShip, trackTasks);
       const legacyTotal = typeof curShip.reconciledWaybillNetFen === "number"
         ? curShip.reconciledWaybillNetFen
         : (curShip.shippingCostFen ?? 0);
@@ -157,11 +170,17 @@ export async function reconcileDouyinShippingBills(
       if (curLedgerNet === 0 && legacyTotal > 0) {
         amountByPart[`${WB_SECONDARY_PREFIX}${legacyOwner}`] = 1;
       }
-      for (const p of (curShip.reconciledBillKeys ?? []).flatMap(splitParts)) {
-        if (typeof amountByPart[p] === "number") {
-          amountByPart[`${WB_PART_PREFIX}${legacyOwner}|${p}`] = amountByPart[p]!;
-        } else {
-          amountByPart[`${WB_COVERED_PREFIX}${legacyOwner}|${p}`] = 1;
+      for (const rawKey of curShip.reconciledBillKeys ?? []) {
+        for (const rawPart of splitRawParts(rawKey)) {
+          const p = canonicalizeBillPart(rawPart);
+          const knownAmt = typeof amountByPart[p] === "number"
+            ? amountByPart[p]
+            : (typeof amountByPart[rawPart] === "number" ? amountByPart[rawPart] : undefined);
+          if (typeof knownAmt === "number") {
+            amountByPart[`${WB_PART_PREFIX}${legacyOwner}|${p}`] = knownAmt;
+          } else {
+            amountByPart[`${WB_COVERED_PREFIX}${legacyOwner}|${p}`] = 1;
+          }
         }
       }
     }

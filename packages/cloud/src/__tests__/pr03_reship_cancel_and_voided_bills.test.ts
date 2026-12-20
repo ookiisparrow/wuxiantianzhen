@@ -362,3 +362,69 @@ test("PR-03 #35: orphan reversal on voided T1 is skipped without eating into T2 
   );
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_35_neg")))?.shippingCostFen, 580);
 });
+
+test("PR-03 #35 regression: pre-PR-03 legacy csv:<trackingNo>| and unprefixed csv:id: shipments attribute T1 legacy balance properly after reship", async () => {
+  const db = new InMemoryDb();
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_35_leg_csv", { channel: "douyin_online", status: "shipped" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_35_leg_csv", {
+      fulfillMode: "douyin_online",
+      status: "in_transit",
+      trackingNo: "T2_NEW_LEG1",
+      voidedTrackingNos: ["T1_OLD_LEG1"],
+      shippingCostFen: asFen(300),
+      reconciledWaybillNetFen: 300,
+      shipFeeLedgerNetFen: asFen(300),
+      shipFeeLedgerSeq: 1,
+      reconciledBillKeys: ["csv:T1_OLD_LEG1|配送费（预扣）||300#1"],
+      reconciledBillAmountsByKey: { "csv:T1_OLD_LEG1|配送费（预扣）||300#1": 300 },
+    })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_35_leg_id", { channel: "douyin_online", status: "shipped" })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_35_leg_id", {
+      fulfillMode: "douyin_online",
+      status: "in_transit",
+      trackingNo: "T2_NEW_LEG2",
+      voidedTrackingNos: ["T1_OLD_LEG2"],
+      shippingCostFen: asFen(300),
+      reconciledWaybillNetFen: 300,
+      shipFeeLedgerNetFen: asFen(300),
+      shipFeeLedgerSeq: 1,
+      reconciledBillKeys: ["csv:id:legacy_pre_1"],
+      reconciledBillAmountsByKey: { "id:legacy_pre_1": 300 },
+    })],
+  ]);
+
+  const resCsv = await reconcileDouyinShippingBills(db, {
+    bills: [
+      { trackingNo: "T1_OLD_LEG1", totalCostFen: -300 as never, billKey: "csv:T1_OLD_LEG1|配送费（冲销）||-300#1" },
+      { trackingNo: "T2_NEW_LEG1", totalCostFen: asFen(280), billKey: "csv:T2_NEW_LEG1|配送费（预扣）||280#1" },
+    ],
+    nowUtcMs: T0,
+  });
+  assert.deepEqual(resCsv.skippedOrphanReversalTrackingNos, []);
+  assert.deepEqual(resCsv.notFoundTrackingNos, []);
+  assert.deepEqual(resCsv.negativeNetTrackingNos, []);
+  const ship1 = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_35_leg_csv"));
+  assert.equal(ship1?.shippingCostFen, 280);
+  assert.equal(ship1?.reconciledWaybillNetFen, 280);
+  assert.equal(ship1?.shipFeeLedgerNetFen, 280);
+  assert.equal(ship1?.reconciledBillAmountsByKey?.["wb:T1_OLD_LEG1"], 0);
+  assert.equal(ship1?.reconciledBillAmountsByKey?.["wb:T2_NEW_LEG1"], 280);
+
+  const resId = await reconcileDouyinShippingBills(db, {
+    bills: [
+      { trackingNo: "T1_OLD_LEG2", totalCostFen: -300 as never, billKey: "csv:id:legacy_rev_1" },
+      { trackingNo: "T2_NEW_LEG2", totalCostFen: asFen(280), billKey: "csv:id:legacy_pre_2" },
+    ],
+    nowUtcMs: T0 + 1000,
+  });
+  assert.deepEqual(resId.skippedOrphanReversalTrackingNos, []);
+  assert.deepEqual(resId.notFoundTrackingNos, []);
+  assert.deepEqual(resId.negativeNetTrackingNos, []);
+  const ship2 = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_35_leg_id"));
+  assert.equal(ship2?.shippingCostFen, 280);
+  assert.equal(ship2?.reconciledWaybillNetFen, 280);
+  assert.equal(ship2?.shipFeeLedgerNetFen, 280);
+  assert.equal(ship2?.reconciledBillAmountsByKey?.["wb:T1_OLD_LEG2"], 0);
+  assert.equal(ship2?.reconciledBillAmountsByKey?.["wb:T2_NEW_LEG2"], 280);
+});
