@@ -45,9 +45,11 @@ export async function handleFunnelSampleWebhookFallback(
 }
 
 export function isStaleCourierCallback(
-  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount">,
+  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "anomalyTypes">,
   params: { thirdOrderId?: string; taskId?: string; orderId?: string; state: string },
 ): boolean {
+  const allowCancelledReconcile = ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed");
+  if (allowCancelledReconcile) return false;
   if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;
   if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) return true;
   const cleanThirdOrderId = params.thirdOrderId?.trim();
@@ -56,8 +58,14 @@ export function isStaleCourierCallback(
     if (genMatch?.[1]) {
       const cbGen = Number(genMatch[1]);
       if (Number.isInteger(cbGen) && cbGen < ship.pickupRetryCount) {
-        const allowCancelledReconcile = ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed");
-        if (!allowCancelledReconcile) return true;
+        const isReconciledTaskMatch =
+          (ship.status === "in_transit" || ship.status === "signed") &&
+          Boolean(ship.anomalyTypes?.includes("picked_up_after_cancelled")) &&
+          Boolean(
+            (params.taskId && ship.kuaidi100TaskId && params.taskId === ship.kuaidi100TaskId) ||
+            (params.orderId && ship.kuaidi100OrderId && params.orderId === ship.kuaidi100OrderId),
+          );
+        if (!isReconciledTaskMatch) return true;
       }
     }
   }
@@ -171,16 +179,24 @@ export async function handleKuaidi100Webhook(
             return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0, wasCancelledShip: false };
           }
           const wasCancelledShip = curShip.status === "cancelled";
-          const metaPatch = (s: ShipmentDoc) => ({
-            trackingNo: params.trackingNo ?? s.trackingNo,
-            carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
-            courierName: params.courierName ?? s.courierName,
-            courierPhone: params.courierPhone ?? s.courierPhone,
-            pickupCode: params.pickupCode ?? s.pickupCode,
-            kuaidi100TaskId: s.kuaidi100TaskId ?? params.taskId,
-            kuaidi100OrderId: s.kuaidi100OrderId ?? params.orderId,
-            shippingCostFen: costFen ?? s.shippingCostFen,
-          });
+          const metaPatch = (s: ShipmentDoc) => {
+            const switchingReconciledTask =
+              wasCancelledShip &&
+              Boolean(
+                (params.taskId && s.kuaidi100TaskId && params.taskId !== s.kuaidi100TaskId) ||
+                (params.orderId && s.kuaidi100OrderId && params.orderId !== s.kuaidi100OrderId),
+              );
+            return {
+              trackingNo: params.trackingNo ?? s.trackingNo,
+              carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
+              courierName: params.courierName ?? s.courierName,
+              courierPhone: params.courierPhone ?? s.courierPhone,
+              pickupCode: params.pickupCode ?? s.pickupCode,
+              kuaidi100TaskId: switchingReconciledTask ? params.taskId : (s.kuaidi100TaskId ?? params.taskId),
+              kuaidi100OrderId: switchingReconciledTask ? params.orderId : (s.kuaidi100OrderId ?? params.orderId),
+              shippingCostFen: costFen ?? s.shippingCostFen,
+            };
+          };
           if (wasCancelledShip) {
             const targetShipStatus: ShipmentDoc["status"] = isSigned ? "signed" : "in_transit";
             const reconciled = await reconcileCancelledShipmentPickupTx(

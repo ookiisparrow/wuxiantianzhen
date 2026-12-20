@@ -75,18 +75,21 @@ GenForTask(t) == IF t = "t0" THEN 0 ELSE IF t = "t1" THEN 1 ELSE -1
 TaskMismatch(sTask, cbTask, checkFlag) ==
   checkFlag /\ cbTask # "none" /\ sTask # "none" /\ cbTask # sTask
 
-GenTooOld(sStatus, sGen, cbGen, cbState, checkFlag) ==
+GenTooOld(sStatus, sTask, sGen, sReconciled, cbTask, cbGen, cbState, checkFlag) ==
   /\ checkFlag
   /\ cbGen >= 0
   /\ cbGen < sGen
   /\ ~(sStatus = "cancelled" /\ cbState \in {"picked_up", "signed"})
+  /\ ~(sStatus \in {"in_transit", "signed"} /\ sReconciled /\ cbTask # "none" /\ sTask # "none" /\ cbTask = sTask)
 
-IsStaleCb(sStatus, sTask, sGen, cbTask, cbGen, cbState) ==
-  TaskMismatch(sTask, cbTask, G_CheckTaskId) \/ GenTooOld(sStatus, sGen, cbGen, cbState, G_CheckGenGuard)
+IsStaleCb(sStatus, sTask, sGen, sReconciled, cbTask, cbGen, cbState) ==
+  IF G_CheckGenGuard /\ sStatus = "cancelled" /\ cbState \in {"picked_up", "signed"} THEN FALSE
+  ELSE TaskMismatch(sTask, cbTask, G_CheckTaskId) \/ GenTooOld(sStatus, sTask, sGen, sReconciled, cbTask, cbGen, cbState, G_CheckGenGuard)
 
 \* True specification predicate (always full checks, independent of mutant flags)
-IsTrulyStale(sStatus, sTask, sGen, cbTask, cbGen, cbState) ==
-  TaskMismatch(sTask, cbTask, TRUE) \/ GenTooOld(sStatus, sGen, cbGen, cbState, TRUE)
+IsTrulyStale(sStatus, sTask, sGen, sReconciled, cbTask, cbGen, cbState) ==
+  IF sStatus = "cancelled" /\ cbState \in {"picked_up", "signed"} THEN FALSE
+  ELSE TaskMismatch(sTask, cbTask, TRUE) \/ GenTooOld(sStatus, sTask, sGen, sReconciled, cbTask, cbGen, cbState, TRUE)
 
 \* Valid courier events that external world can emit for this shipment
 ValidCourierCb(cbTask, cbGen, cbState) ==
@@ -223,6 +226,7 @@ WxPaySuccessWebhook ==
 RequestPreDispatchRefund ==
   /\ orderStatus = "paid"
   /\ pkgStatus \in {"waiting_dispatch", "manual_hold"}
+  /\ shipStatus = "absent"
   /\ refundStatus = "none"
   /\ pkgStatus' = "cancelled_full"
   /\ refundStatus' = "refunding"
@@ -236,6 +240,7 @@ RequestPreDispatchRefund ==
 \* reconcileStuckRefundingDocs / refund gateway completion (buyerMall.ts:274-278,327-387)
 CompletePreDispatchRefund ==
   /\ refundStatus = "refunding"
+  /\ orderStatus = "paid"
   /\ orderStatus' = "refunded"
   /\ refundStatus' = "succeeded"
   /\ refundLedgerCount' = IF refundLedgerCount = 0 THEN 1 ELSE refundLedgerCount
@@ -300,9 +305,9 @@ SchedulePickup ==
 
 \* Apply a courier webhook (already passed guard check) to current shipment/package
 ApplyCourierEffect(cbTask, cbGen, cbState) ==
-  LET wasStaleNonCancel == IsTrulyStale(shipStatus, activeTask, shipGen, cbTask, cbGen, cbState)
+  LET wasStaleNonCancel == IsTrulyStale(shipStatus, activeTask, shipGen, cancelledReconciled, cbTask, cbGen, cbState)
       isCancelledReconcile == (shipStatus = "cancelled" /\ cbState \in {"picked_up", "signed"})
-      nextTaskKeep == IF activeTask = "none" THEN cbTask ELSE activeTask
+      nextTaskKeep == IF activeTask = "none" \/ (isCancelledReconcile /\ cbTask # "none") THEN cbTask ELSE activeTask
   IN
   /\ staleGenViolation' = (staleGenViolation \/ wasStaleNonCancel)
   /\ IF cbState = "pickup_failed" THEN
@@ -393,7 +398,7 @@ ApplyCourierEffect(cbTask, cbGen, cbState) ==
 PrecheckCourierCallback(cbTask, cbGen, cbState) ==
   /\ precheckedCb = NoCb
   /\ ValidCourierCb(cbTask, cbGen, cbState)
-  /\ ~IsStaleCb(shipStatus, activeTask, shipGen, cbTask, cbGen, cbState)
+  /\ ~IsStaleCb(shipStatus, activeTask, shipGen, cancelledReconciled, cbTask, cbGen, cbState)
   /\ precheckedCb' = [task |-> cbTask, gen |-> cbGen, state |-> cbState]
   /\ UNCHANGED <<orderSaleType, orderStatus, payStatus, stockLock, payWebhookDelivered,
                  payLedgerCount, refundStatus, refundLedgerCount, pkgStatus,
@@ -407,7 +412,7 @@ CommitPrecheckedCb ==
   /\ precheckedCb # NoCb
   /\ precheckedCb' = NoCb
   /\ LET cb == precheckedCb IN
-     IF G_RecheckInTx /\ IsStaleCb(shipStatus, activeTask, shipGen, cb.task, cb.gen, cb.state) THEN
+     IF G_RecheckInTx /\ IsStaleCb(shipStatus, activeTask, shipGen, cancelledReconciled, cb.task, cb.gen, cb.state) THEN
        UNCHANGED <<orderSaleType, orderStatus, payStatus, stockLock, payWebhookDelivered,
                    payLedgerCount, refundStatus, refundLedgerCount, pkgStatus,
                    latePayHoldReason, latePayAlerted, closedBeforePay, stockExpiredBeforePay,
@@ -424,7 +429,7 @@ CommitPrecheckedCb ==
 \* Direct atomic courier webhook arrival (no interleaving between pre-tx read and tx)
 DeliverCourierCallback(cbTask, cbGen, cbState) ==
   /\ ValidCourierCb(cbTask, cbGen, cbState)
-  /\ ~IsStaleCb(shipStatus, activeTask, shipGen, cbTask, cbGen, cbState)
+  /\ ~IsStaleCb(shipStatus, activeTask, shipGen, cancelledReconciled, cbTask, cbGen, cbState)
   /\ ApplyCourierEffect(cbTask, cbGen, cbState)
   /\ UNCHANGED <<orderSaleType, payStatus, stockLock, payWebhookDelivered,
                  payLedgerCount, refundStatus, refundLedgerCount,
@@ -475,6 +480,7 @@ StaleCourierGenerationIgnored ==
 
 ShipmentMonotonicAfterTerminal ==
   /\ ~terminalRegressViolation
+  /\ ~(signedObserved /\ orderStatus = "refunded")
   /\ (signedObserved => shipStatus = "signed")
   /\ (lostObserved => shipStatus = "lost_or_damaged")
   /\ (cancelledReconciled =>

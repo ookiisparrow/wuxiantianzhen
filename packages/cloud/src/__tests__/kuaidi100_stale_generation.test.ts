@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   COLLECTIONS, asAddressId, asFen, asOrderId, asPackageId, asSkuCode, asTicketId, asUserId,
-  type OrderPackageDoc, type ShipmentDoc, type TicketDoc,
+  type LedgerEntryDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import { InMemoryDb } from "../kit/db.ts";
 import { shipmentId } from "../kit/ids.ts";
@@ -170,6 +170,44 @@ test("kuaidi100 cancelled shipment reconciles physical picked_up/signed for olde
   assert.ok(shipP?.anomalyTypes?.includes("picked_up_after_cancelled"));
   assert.ok(await dbP.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_kd100_cancelled_ship_reconciled_pkg_can_p")));
 
+  // Follow-up webhooks for the reconciled _r0 task must continue to advance state & post ship_fee
+  const rForeign = await handleKuaidi100Webhook(dbP, {
+    packageId: "pkg_can_p", thirdOrderId: "pkg_can_p_r1", taskId: "t_other", state: "signed", nowUtcMs: T0 + 250,
+  });
+  assert.equal(rForeign.handled, false);
+  const rFollowSign = await handleKuaidi100Webhook(dbP, {
+    packageId: "pkg_can_p", thirdOrderId: "pkg_can_p_r0", taskId: "t_old", state: "signed",
+    trackingNo: "YT_REAL_PICK", carrierCode: "yuantong", nowUtcMs: T0 + 300,
+  });
+  assert.equal(rFollowSign.shipmentStatus, "signed");
+  assert.equal(rFollowSign.packageStatus, "signed");
+  const rFollowFee = await handleKuaidi100Webhook(dbP, {
+    packageId: "pkg_can_p", thirdOrderId: "pkg_can_p_r0", taskId: "t_old", state: "settled_fee",
+    shippingCostFen: 800, nowUtcMs: T0 + 350,
+  });
+  assert.notEqual(rFollowFee.handled, false);
+  const feeEntriesP = await dbP.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: asPackageId("pkg_can_p") });
+  assert.ok(feeEntriesP.length > 0, "Expected ship_fee ledger posting after reconciled _r0 settled_fee");
+
+  // Reconciling a cancelled shipment that still retains prior cancelled taskId/orderId switches IDs cleanly
+  const dbOldIds = new InMemoryDb();
+  await seedPickupPkg(dbOldIds, "pkg_can_ids", {
+    status: "cancelled", kuaidi100TaskId: "t1", kuaidi100OrderId: "o1", pickupRetryCount: 3,
+  });
+  const rPickIds = await handleKuaidi100Webhook(dbOldIds, {
+    packageId: "pkg_can_ids", thirdOrderId: "pkg_can_ids_r0", taskId: "t0", orderId: "o0", state: "picked_up",
+    trackingNo: "YT_REAL_OLD", carrierCode: "yuantong", nowUtcMs: T0 + 200,
+  });
+  assert.equal(rPickIds.shipmentStatus, "in_transit");
+  const shipIds = await dbOldIds.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_can_ids"));
+  assert.equal(shipIds?.kuaidi100TaskId, "t0");
+  assert.equal(shipIds?.kuaidi100OrderId, "o0");
+  const rSignIds = await handleKuaidi100Webhook(dbOldIds, {
+    packageId: "pkg_can_ids", thirdOrderId: "pkg_can_ids_r0", taskId: "t0", orderId: "o0", state: "signed",
+    trackingNo: "YT_REAL_OLD", carrierCode: "yuantong", nowUtcMs: T0 + 300,
+  });
+  assert.equal(rSignIds.shipmentStatus, "signed");
+
   const dbS = new InMemoryDb();
   await seedPickupPkg(dbS, "pkg_can_s", {
     status: "cancelled", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupRetryCount: 3,
@@ -183,4 +221,26 @@ test("kuaidi100 cancelled shipment reconciles physical picked_up/signed for olde
   const shipS = await dbS.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_can_s"));
   assert.ok(shipS?.anomalyTypes?.includes("picked_up_after_cancelled"));
   assert.ok(await dbS.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_kd100_cancelled_ship_reconciled_pkg_can_s")));
+});
+
+test("kuaidi100 TOCTOU stale _r0 settled_fee writes zero ship_fee ledger entries", async () => {
+  const dbFee = new InMemoryDb();
+  await seedPickupPkg(dbFee, "pkg_fee_toctou");
+  const origTx = dbFee.transaction.bind(dbFee);
+  let injected = false;
+  const racingDb = Object.create(dbFee) as InMemoryDb;
+  racingDb.transaction = async (fn) => {
+    if (!injected) {
+      injected = true;
+      await advanceToRetry1Scheduled(dbFee, "pkg_fee_toctou");
+    }
+    return origTx(fn);
+  };
+  const res = await handleKuaidi100Webhook(racingDb, {
+    packageId: "pkg_fee_toctou", thirdOrderId: "pkg_fee_toctou_r0", taskId: "t0", orderId: "o0",
+    state: "settled_fee", shippingCostFen: 800, nowUtcMs: T0 + 300,
+  });
+  assert.equal(res.handled, false);
+  const feeEntries = await dbFee.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: asPackageId("pkg_fee_toctou") });
+  assert.equal(feeEntries.length, 0);
 });
