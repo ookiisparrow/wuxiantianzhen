@@ -45,20 +45,22 @@ export const TASK_POLICIES = {
 } as const satisfies Record<WorkstationTaskKind, TaskKindPolicy>;
 
 function sanitizeExpiredConfirmation(task: WorkstationQueuedTask, now: number): WorkstationQueuedTask {
-  if (task.kind !== "dispatch" || task.payload.humanConfirmed !== true) return task;
+  if (task.kind !== "dispatch" || (task.payload.humanConfirmed !== true && !task.payload.collisionConfirmedWeaverId)) return task;
   const ttl = TASK_POLICIES.dispatch.confirmationTtlMs;
   const confirmedAt =
     typeof task.payload.humanConfirmedAt === "number" && Number.isFinite(task.payload.humanConfirmedAt)
       ? task.payload.humanConfirmedAt
       : task.createdAt;
   if (now - confirmedAt > ttl) {
+    const nextPayload: Record<string, unknown> = {
+      ...task.payload,
+      humanConfirmed: false,
+      expiredHumanConfirmation: true,
+    };
+    delete nextPayload.collisionConfirmedWeaverId;
     return {
       ...task,
-      payload: {
-        ...task.payload,
-        humanConfirmed: false,
-        expiredHumanConfirmation: true,
-      },
+      payload: nextPayload,
     };
   }
   return task;
