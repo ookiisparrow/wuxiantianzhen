@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES, asNotificationId,
+  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES,
+  asNotificationId, asOrderId, asPackageId, asRefundId, asShipmentId,
   checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
-  type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SettlementBatchDoc, type SystemConfigDoc,
+  type EnvStage, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc,
+  type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
@@ -124,10 +126,69 @@ export async function listOpenDeadLetters(db: DbAdapter, limit = 50): Promise<De
   const docs = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: Math.max(1, Math.min(200, Math.floor(limit))) });
   return docs.map(toDeadLetterRecord);
 }
-export async function resolveDeadLetter(db: DbAdapter, p: { id: string; resolvedBy: string; note?: string; nowUtcMs?: number }): Promise<DeadLetterRecord> {
+export interface DeadLetterResolveOutcome {
+  mode: "replayed" | "cleared_outbox" | "verified_terminal";
+  detail: string;
+}
+export async function verifyGenericDeadLetterTerminalState(
+  db: DbAdapter,
+  record: DeadLetterRecord,
+): Promise<DeadLetterResolveOutcome> {
+  const targetId = record.targetId?.trim() ?? "";
+  if (record.service === "wxpay" && (record.operation === "refund_webhook_resolve" || record.operation === "reconcile_stuck_refund") && targetId) {
+    const refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(targetId));
+    if (refDoc && refDoc.status !== "succeeded" && refDoc.status !== "rejected") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退款单 ${refDoc._id} 当前状态为 ${refDoc.status}，尚未终态闭环，请先完成退款核销后再关闭死信`, { refundId: refDoc._id, refundStatus: refDoc.status });
+    }
+    return { mode: "verified_terminal", detail: refDoc ? `退款单 ${refDoc._id} 已处终态 (${refDoc.status})` : "关联退款单不存在，按终态归档" };
+  }
+  if (record.service === "wxpay" && record.operation === "sweep_expired_unpaid_heal" && targetId) {
+    const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(targetId));
+    if (ord && ord.status !== "paid" && ord.status !== "fulfilled" && ord.status !== "refunded") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `订单 ${ord._id} 当前状态为 ${ord.status}，尚未完成补单闭环，禁止直接关闭死信`, { orderId: ord._id, orderStatus: ord.status });
+    }
+    return { mode: "verified_terminal", detail: ord ? `订单 ${ord._id} 已处有效终态 (${ord.status})` : "关联订单不存在，按终态归档" };
+  }
+  if (record.service === "kuaidi100" && (record.operation === "sweep_schedule_mp_pickup" || record.operation === "schedulePickup") && targetId) {
+    const [pkg, ship] = await Promise.all([
+      db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(targetId)),
+      db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId(`ship_${targetId}`)),
+    ]);
+    if (pkg && pkg.status === "ready_to_ship" && ship && ship.status === "ready_to_ship" && !ship.kuaidi100TaskId) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${pkg._id} 仍处于待约件状态且无取件任务，请先完成约件或转人工挂起后再关闭死信`, { packageId: pkg._id });
+    }
+    return { mode: "verified_terminal", detail: pkg ? `包裹 ${pkg._id} 已流转至 ${pkg.status}` : "目标包裹不存在，按终态归档" };
+  }
+  return { mode: "verified_terminal", detail: "已核验死信无活跃阻塞记录" };
+}
+export async function resolveDeadLetter(
+  db: DbAdapter,
+  p: {
+    id: string;
+    resolvedBy: string;
+    note?: string;
+    nowUtcMs?: number;
+    onResolve?: (record: DeadLetterRecord) => Promise<DeadLetterResolveOutcome | void>;
+  },
+): Promise<DeadLetterRecord> {
   const now = p.nowUtcMs ?? Date.now(), doc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(p.id));
   if (!doc || doc.scene !== DLQ_SCENE) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
-  const updated: NotificationDoc = { ...doc, status: "sent", payload: { ...(doc.payload ?? {}), resolvedBy: p.resolvedBy, resolvedAt: now, ...(p.note ? { resolutionNote: p.note } : {}) }, updatedAt: now };
+  if (doc.status !== "queued") return toDeadLetterRecord(doc);
+  const outcome = p.onResolve ? await p.onResolve(toDeadLetterRecord(doc)) : undefined;
+  const noteParts = [outcome ? `[${outcome.mode}] ${outcome.detail}` : "", p.note?.trim() ?? ""].filter(Boolean);
+  const resolutionNote = noteParts.length > 0 ? noteParts.join(" · ").slice(0, 500) : undefined;
+  const updated: NotificationDoc = {
+    ...doc,
+    status: "sent",
+    payload: {
+      ...(doc.payload ?? {}),
+      resolvedBy: p.resolvedBy,
+      resolvedAt: now,
+      ...(resolutionNote ? { resolutionNote } : {}),
+      ...(outcome ? { resolutionMode: outcome.mode } : {}),
+    },
+    updatedAt: now,
+  };
   await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, updated);
   return toDeadLetterRecord(updated);
 }

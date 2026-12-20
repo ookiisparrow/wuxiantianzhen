@@ -34,6 +34,7 @@ export interface StateWatchSweepResult {
   staleNeedsAdminQcAlerted: number;
   staleReadyToShipAlerted: number;
   staleSettledReadyAlerted: number;
+  staleLostCompensatedAlerted: number;
   staleSignedRefundAlerted: number;
   totalAlerted: number;
 }
@@ -56,6 +57,7 @@ export async function sweepStaleStates(
     shippedPkgs,
     readyToShipPkgs,
     settledReadyPkgs,
+    lostCompensatedPkgs,
     signedPkgs,
     openRefunds,
     pickupScheduledShips,
@@ -68,6 +70,7 @@ export async function sweepStaleStates(
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "settled_ready" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "lost_compensated" }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "signed" }),
     db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "refunding"] } }),
     db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { status: "pickup_scheduled" }),
@@ -89,6 +92,7 @@ export async function sweepStaleStates(
   let staleNeedsAdminQcAlerted = 0;
   let staleReadyToShipAlerted = 0;
   let staleSettledReadyAlerted = 0;
+  let staleLostCompensatedAlerted = 0;
   let staleSignedRefundAlerted = 0;
 
   const agedAftersaleTargets: Array<{ pkg: OrderPackageDoc; state: NonNullable<OrderPackageDoc["aftersaleState"]>; slaMs: number; ageHours: number; severity: "warn" | "critical" }> = [];
@@ -306,6 +310,17 @@ export async function sweepStaleStates(
     })) staleSettledReadyAlerted++;
   });
 
+  const lostCompRule = STATE_WATCH_RULES["orderPackages:status:lost_compensated"];
+  const lostCompSlaMs = lostCompRule.slaMs!;
+  await runBounded(lostCompensatedPkgs.filter((p) => nowUtcMs - p.updatedAt >= lostCompSlaMs), SWEEP_CONCURRENCY, async (pkg) => {
+    const ageDays = Number(((nowUtcMs - pkg.updatedAt) / DAY_MS).toFixed(1));
+    if (await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_watch_stale_lost_compensated_${pkg._id}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: lostCompRule.ticketType, relatedId: pkg._id,
+      nowUtcMs, alertSeverity: lostCompRule.alertSeverity, reopenOnlyAfterMs: nowUtcMs - 3 * DAY_MS,
+      content: `[stale_lost_compensated] 丢件先赔包裹 ${pkg._id} 已滞留 lost_compensated 达 ${ageDays} 天未入批次打款（超 ${Math.round(lostCompSlaMs / DAY_MS)} 天红线），请管理员核查结款批次`,
+    })) staleLostCompensatedAlerted++;
+  });
+
   const signedRule = STATE_WATCH_RULES["orderPackages:status:signed"];
   const signedSlaMs = signedRule.slaMs!;
   const openRefundPkgSet = new Set(openRefunds.map((r) => r.packageId));
@@ -327,6 +342,7 @@ export async function sweepStaleStates(
     staleNeedsAdminQcAlerted,
     staleReadyToShipAlerted,
     staleSettledReadyAlerted,
+    staleLostCompensatedAlerted,
     staleSignedRefundAlerted,
     totalAlerted:
       staleAftersaleAlerted +
@@ -337,6 +353,7 @@ export async function sweepStaleStates(
       staleNeedsAdminQcAlerted +
       staleReadyToShipAlerted +
       staleSettledReadyAlerted +
+      staleLostCompensatedAlerted +
       staleSignedRefundAlerted,
   };
 }

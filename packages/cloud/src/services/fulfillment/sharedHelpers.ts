@@ -1,12 +1,12 @@
 import {
-  COLLECTIONS, inferCarrierCodeFromTrackingNo, normalizeCarrierCode,
+  AppError, COLLECTIONS, ERROR_CODES, asPackageId, asShipmentId, inferCarrierCodeFromTrackingNo, normalizeCarrierCode,
   type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { atomicPatchStateDoc, getManyByIds, type DbAdapter } from "../../kit/db.ts";
-import { paymentId } from "../../kit/ids.ts";
-import { recordDeadLetter } from "../../kit/resilience.ts";
+import { paymentId, shipmentId } from "../../kit/ids.ts";
+import { recordDeadLetter, type DeadLetterResolveOutcome } from "../../kit/resilience.ts";
 import type { WeChatShippingPort } from "../../ports/index.ts";
 
 export const MAX_WX_SHIPPING_RETRIES = 5;
@@ -121,4 +121,82 @@ export async function syncWeChatShippingInfoBestEffort(
     }
     return "failed";
   }
+}
+
+const TERMINAL_NO_WX_SHIPPING_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set([
+  "cancelled_full",
+  "cancelled_made",
+  "returned",
+  "quality_refunded",
+]);
+
+export async function replayWeChatShippingDeadLetter(
+  db: DbAdapter,
+  p: { targetId?: string; payload?: Record<string, unknown>; shippingPort?: WeChatShippingPort; nowUtcMs: number },
+): Promise<DeadLetterResolveOutcome> {
+  const rawPkgId = (typeof p.targetId === "string" && p.targetId.trim())
+    || (typeof p.payload?.packageId === "string" && p.payload.packageId.trim())
+    || "";
+  const rawShipId = (typeof p.payload?.shipmentId === "string" && p.payload.shipmentId.trim())
+    || (rawPkgId ? shipmentId(rawPkgId) : "");
+  const [pkg, ship] = await Promise.all([
+    rawPkgId ? db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(rawPkgId)) : Promise.resolve(null),
+    rawShipId ? db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId(rawShipId)) : Promise.resolve(null),
+  ]);
+  if (!pkg && !ship) {
+    return { mode: "verified_terminal", detail: "关联包裹与运单不存在，按终态归档" };
+  }
+  if (ship?.wxShippingSyncStatus === "uploaded") {
+    return { mode: "verified_terminal", detail: `运单 ${ship._id} 微信发货信息已回传成功` };
+  }
+  if (pkg && (pkg.channel !== "mp_wechat" || TERMINAL_NO_WX_SHIPPING_STATUSES.has(pkg.status))) {
+    if (ship && ship.wxShippingSyncStatus !== "skipped") {
+      const skipUpd = await atomicPatchStateDoc(db, COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", () => ({
+        wxShippingSyncStatus: "skipped" as const,
+        updatedAt: p.nowUtcMs,
+      }));
+      if (!skipUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "replayWeChatShippingDlq.skipPatchMissed", shipmentId: ship._id }));
+    }
+    return { mode: "verified_terminal", detail: `包裹 ${pkg._id} 已处于终态 (${pkg.status}/${pkg.channel})，无需回传微信发货` };
+  }
+  if (!pkg || !ship) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `死信缺少有效包裹或运单记录（packageId=${rawPkgId || "-"}, shipmentId=${rawShipId || "-"}），无法重推微信发货信息`);
+  }
+  if (!p.shippingPort) {
+    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信发货接口未配置，无法重放 upload_shipping_info 死信");
+  }
+  const resetUpd = await atomicPatchStateDoc(
+    db,
+    COLLECTIONS.SHIPMENTS,
+    ship._id,
+    (cur) => cur.wxShippingSyncStatus !== "uploaded",
+    () => ({
+      wxShippingSyncStatus: "pending" as const,
+      wxShippingRetryCount: 0,
+      wxShippingLastError: undefined,
+      updatedAt: p.nowUtcMs,
+    }),
+  );
+  if (!resetUpd.updated || !resetUpd.doc) {
+    const freshShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
+    if (freshShip?.wxShippingSyncStatus === "uploaded") {
+      return { mode: "verified_terminal", detail: `运单 ${ship._id} 微信发货信息已回传成功` };
+    }
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单 ${ship._id} 状态并发冲突，请重试`);
+  }
+  const syncRes = await syncWeChatShippingInfoBestEffort(db, {
+    pkg,
+    ship: resetUpd.doc,
+    shippingPort: p.shippingPort,
+    nowUtcMs: p.nowUtcMs,
+  });
+  if (syncRes === "uploaded") {
+    return { mode: "replayed", detail: `已重推微信发货信息成功（包裹 ${pkg._id} / 运单 ${ship.trackingNo ?? ship._id}）` };
+  }
+  const latestShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
+  throw new AppError(
+    ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+    `重推微信发货信息失败（包裹 ${pkg._id}，结果 ${syncRes}）：${latestShip?.wxShippingLastError || "上游未确认上传"}`,
+    { packageId: pkg._id, shipmentId: ship._id, syncResult: syncRes },
+  );
 }
