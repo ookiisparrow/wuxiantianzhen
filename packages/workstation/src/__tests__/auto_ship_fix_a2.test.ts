@@ -347,7 +347,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
   const locators = loadEffectiveLocators();
   const seen: Array<{ weaverId: string; mode: string }> = [];
 
-  // 1) collision_high_risk with humanConfirmed=true runs full_auto
+  // 1) collision_high_risk with single-weaver humanConfirmed=true runs full_auto
   const resConfirmed = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
@@ -364,7 +364,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
       fallbackCarrier: "中通快递",
       maxFreightFen: 600,
     },
-    { mode: "full_auto", humanConfirmed: true, interWeaverDelayMs: 0 },
+    { mode: "full_auto", singleWeaverId: "usr_w1", humanConfirmed: true, interWeaverDelayMs: 0 },
   ));
   assert.deepEqual(seen, [{ weaverId: "usr_w1", mode: "full_auto" }]);
   assert.equal(resConfirmed.dispatchedWeavers, 1);

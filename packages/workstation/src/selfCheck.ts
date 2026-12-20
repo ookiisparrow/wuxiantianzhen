@@ -160,7 +160,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     const q = input.queueSnapshot;
     const blockedCount = (q?.counts.paused_auth ?? 0) + (q?.counts.paused_captcha ?? 0) + (q?.counts.dead_letter ?? 0);
     if (q && (q.breakerState !== "closed" || blockedCount > 0)) {
-      return { status: "warn", summary: `队列存在阻断项（${q.breakerState} · 暂停/死信 ${blockedCount} 条）`, hint: "排查登录或验证码后，可在右侧栏点「恢复队列」继续执行积压任务。" };
+      return { status: "warn", summary: `队列存在阻断项（${q.breakerState} · 暂停/死信 ${blockedCount} 条）`, hint: "排查登录、验证码或失败原因后，可在待处理异常卡片点「恢复队列 / 重试失败任务」继续执行积压任务。" };
     }
     if (input.activeCriticalExceptionCount > 0) {
       return { status: "warn", summary: `工作站存在 ${input.activeCriticalExceptionCount} 条未确认高危告警`, hint: "请核对右侧栏红色安全拦截卡片后再发件。" };

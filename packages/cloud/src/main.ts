@@ -1,4 +1,4 @@
-import { ALL_COLLECTION_NAMES, ERROR_CODES, resolveEnvStageFromEnv } from "@wxtz/shared";
+import { ALL_COLLECTION_NAMES, AppError, ERROR_CODES, resolveEnvStageFromEnv } from "@wxtz/shared";
 import {
   buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, formatKuaidi100Ack, formatWxPayV3Ack, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
@@ -115,7 +115,14 @@ export function createCloudMainHandler(deps: {
     const sig = `${rawPub}\0${rawV3}\0${rawLegacy}\0${rawKdSalt}`;
     if (sig === cachedWebhookEnvSig) return cachedWebhookSecrets;
     const wxpayPlatformPubPem = normalizePemEnv(rawPub), wxpayApiV3Key = rawV3.trim() || undefined, kdSalt = rawKdSalt.trim() || undefined;
-    const legacyMerchants = wxpayConfig?.legacyMerchants ?? (deps.ports ? [] : loadWxPayV3LegacyMerchantsFromEnv(env));
+    const legacyMerchants = wxpayConfig?.legacyMerchants ?? (rawLegacy.trim() ? loadWxPayV3LegacyMerchantsFromEnv(env) : []);
+    if (isProd || envStage === "prod") {
+      for (const m of legacyMerchants) {
+        if (!m.platformPublicKeyPem || !m.apiV3Key) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `生产环境历史商户号 ${m.mchId} 缺少回调验签必填凭证 apiV3Key/platformPublicKeyPem`);
+        }
+      }
+    }
     const wxpayLegacyKeys: WxPayWebhookVerifierKey[] = legacyMerchants.filter((m) => m.platformPublicKeyPem && m.apiV3Key).map((m) => ({
       mchId: m.mchId, ...(m.serial ? { serial: m.serial } : {}), platformPublicKeyPem: m.platformPublicKeyPem!, apiV3Key: m.apiV3Key!,
     }));
@@ -171,8 +178,14 @@ export function createCloudMainHandler(deps: {
         }
         return jsonHttp(404, { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unsupported HTTP route ${maybeHttp.httpMethod} ${maybeHttp.path}` });
       }
+      const rawRec = safeEvent as Record<string, unknown>;
+      const hasHttpTriggerFields =
+        rawRec.httpMethod !== undefined ||
+        rawRec.headers !== undefined ||
+        rawRec.requestContext !== undefined ||
+        rawRec.isBase64Encoded !== undefined;
       const triggerName = typeof maybeRpc?.TriggerName === "string" ? maybeRpc.TriggerName.trim() : "";
-      const isTimerEventShape = !hasMpContext && typeof maybeRpc?.Type === "string" && maybeRpc.Type.trim().toLowerCase() === "timer" && triggerName.length > 0;
+      const isTimerEventShape = !hasMpContext && !hasHttpTriggerFields && typeof maybeRpc?.Type === "string" && maybeRpc.Type.trim().toLowerCase() === "timer" && triggerName.length > 0;
       const isKnownTimerTrigger = isTimerEventShape && Object.hasOwn(TIMER_TRIGGER_TO_ACTION, triggerName);
       if (isTimerEventShape && !isKnownTimerTrigger) return { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unknown timer trigger: ${triggerName}` };
       const triggerSrc = typeof wxCtx.TRIGGER_SRC === "string" ? wxCtx.TRIGGER_SRC.trim().toLowerCase() : "";
@@ -187,7 +200,6 @@ export function createCloudMainHandler(deps: {
       if (isKnownTimerTrigger && !isVerifiedTimer) {
         console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", event: "timer_context_unverified", triggerName, sdkFlavor, triggerSrc, wxSource }));
       }
-      const rawRec = safeEvent as Record<string, unknown>;
       if (!hasMpContext && !isTimerEventShape && !maybeRpc?.action && typeof rawRec.param === "string" && typeof rawRec.sign === "string") {
         const apiRes = await dispatchCloudAction(buildCtx(), "webhook.kuaidi100", { paramRaw: rawRec.param, sign: rawRec.sign });
         return (apiRes.ok ? formatKuaidi100Ack(true, "成功", "200") : formatKuaidi100Ack(false, apiRes.message, String(errorCodeToHttpStatus(apiRes.code)))) as unknown as ApiResponse;

@@ -55,6 +55,7 @@ import {
   weaverReportCourierNoShow,
   weaverStockId,
 } from "../index.ts";
+import { REFRESH_TOKEN_GRACE_MS } from "../services/adminSessionService.ts";
 import {
   T0,
   createHarness,
@@ -612,7 +613,7 @@ test("L4-10 & L3-06: scheduleFunnelSampleShipment books & commits new pickup BEF
   assert.ok(dlqs.length >= 1);
 });
 
-test("L1-02 / L8-04: admin.refreshSession allows previous token within 5m grace window, invalidates after new token use or window expiry", async () => {
+test("L1-02 / L8-04: admin.refreshSession allows previous token within REFRESH_TOKEN_GRACE_MS grace window, invalidates after new token use or window expiry", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const baseCtx = {
@@ -644,12 +645,12 @@ test("L1-02 / L8-04: admin.refreshSession allows previous token within 5m grace 
   assert.equal(rOldAfterNew.ok, false);
   assert.equal(rOldAfterNew.code, ERROR_CODES.FORBIDDEN);
 
-  // Previous token rt3 outside 5-minute grace window is also rejected!
-  const rExpiredGrace = await dispatchCloudAction({ ...baseCtx, nowUtcMs: T0 + 12 * HOUR_MS + 90_000 + 5 * MINUTE_MS + 1 }, "admin.refreshSession", { deviceId, refreshToken: rt3 });
+  // Previous token rt3 outside REFRESH_TOKEN_GRACE_MS grace window is also rejected!
+  const rExpiredGrace = await dispatchCloudAction({ ...baseCtx, nowUtcMs: T0 + 12 * HOUR_MS + 90_000 + REFRESH_TOKEN_GRACE_MS + 1 }, "admin.refreshSession", { deviceId, refreshToken: rt3 });
   assert.equal(rExpiredGrace.ok, false);
   assert.equal(rExpiredGrace.code, ERROR_CODES.FORBIDDEN);
 
   // Current token rt4 still works!
-  const rCurrentOk = await dispatchCloudAction({ ...baseCtx, nowUtcMs: T0 + 12 * HOUR_MS + 90_000 + 6 * MINUTE_MS }, "admin.refreshSession", { deviceId, refreshToken: rt4 });
+  const rCurrentOk = await dispatchCloudAction({ ...baseCtx, nowUtcMs: T0 + 12 * HOUR_MS + 90_000 + REFRESH_TOKEN_GRACE_MS + MINUTE_MS }, "admin.refreshSession", { deviceId, refreshToken: rt4 });
   assert.equal(rCurrentOk.ok, true);
 });
