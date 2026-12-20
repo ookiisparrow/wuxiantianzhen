@@ -15,34 +15,34 @@ import { isMainModule, resolveGitToplevel } from "../verify-receipt.mjs";
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_WRAPPERS = new Set(["env", "command", "builtin", "nohup", "time", "sudo", "exec"]);
-const SUDO_VALUE_FLAGS = new Set([
-  "-u",
+const SUDO_LONG_VALUE_FLAGS = new Set([
   "--user",
-  "-g",
   "--group",
-  "-C",
   "--close-from",
-  "-D",
   "--chdir",
-  "-R",
   "--chroot",
-  "-T",
   "--command-timeout",
-  "-h",
   "--host",
-  "-p",
   "--prompt",
-  "-r",
   "--role",
-  "-t",
   "--type",
-  "-U",
   "--other-user",
-  "-a",
   "--auth-type",
-  "-c",
   "--class",
 ]);
+const SUDO_SHORT_VALUE_CHARS = new Set(["a", "C", "c", "D", "g", "h", "p", "R", "r", "T", "t", "U", "u"]);
+
+function sudoFlagTakesNextToken(flag) {
+  if (flag.startsWith("--")) {
+    return !flag.includes("=") && SUDO_LONG_VALUE_FLAGS.has(flag);
+  }
+  for (let j = 1; j < flag.length; j += 1) {
+    if (SUDO_SHORT_VALUE_CHARS.has(flag[j])) {
+      return j === flag.length - 1;
+    }
+  }
+  return false;
+}
 const CONFIG_READ_FLAGS = new Set([
   "--get",
   "--get-all",
@@ -343,17 +343,13 @@ function consumeWrapperPrefix(tokens) {
           idx += 2;
           continue;
         }
-        if (
-          base === "sudo" &&
-          (SUDO_VALUE_FLAGS.has(flag) || (/^-[A-Za-z]{2,}$/.test(flag) && /[ugCDRTphrtUac]$/.test(flag))) &&
-          idx + 1 < tokens.length
-        ) {
-          idx += 2;
-          continue;
-        }
         if (flag === "--") {
           idx += 1;
           break;
+        }
+        if (base === "sudo") {
+          idx += sudoFlagTakesNextToken(flag) && idx + 1 < tokens.length ? 2 : 1;
+          continue;
         }
         idx += 1;
       }
@@ -878,7 +874,9 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
     if (ghAdminMerge) {
       const cwdRepo = resolveGitToplevel(trackedCwd);
       const inGuardedRepo = Boolean(cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs")));
-      const targetsThisRepo = typeof ghAdminMerge.repoArg === "string" && /(?:^|\/)wuxiantianzhen$/i.test(ghAdminMerge.repoArg.trim());
+      const targetsThisRepo =
+        typeof ghAdminMerge.repoArg === "string" &&
+        /(?:^|[/:])wuxiantianzhen(?:\.git)?\/?$/i.test(ghAdminMerge.repoArg.trim());
       if (inGuardedRepo || targetsThisRepo) {
         return {
           decision: "deny",

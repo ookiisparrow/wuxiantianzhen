@@ -585,13 +585,15 @@ async function dispatchPoolTickLocked(
     await emitDispatchHoldAlert(db, pkg, reason, now);
   });
   await runBounded(waitAlertPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
+    const safeExternalOrderIds = Array.isArray(pkg.externalOrderIds) ? pkg.externalOrderIds : [];
+    const safeOrderIds = normalizeOrderIdList(pkg.orderIds);
     await ensureIdempotentAlertTicket(db, {
       _id: `tkt_dispatch_wait_${pkg._id}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-      content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/") || "无关联订单号"}）待派预警：${reason}，系统仍保留在待派池自动重试派单`,
+      content: `包裹 ${pkg._id}（订单 ${safeExternalOrderIds.join("/") || safeOrderIds.join("/") || "无关联订单号"}）待派预警：${reason}，系统仍保留在待派池自动重试派单`,
     });
     await emitAdminSystemAlert(db, {
       alertId: `alert_dispatch_wait_${pkg._id}`, scene: "dispatch_wait_alert", nowUtcMs: now,
-      payload: { packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, reason },
+      payload: { packageId: pkg._id, externalOrderIds: safeExternalOrderIds, reason },
     });
   });
   return { promotedConfirming, dispatchedCount, movedToManualHold };

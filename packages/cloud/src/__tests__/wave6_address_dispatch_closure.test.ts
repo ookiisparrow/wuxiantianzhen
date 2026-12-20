@@ -4,7 +4,7 @@ import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asNotificationId, asOrderId, asTicketId,
   type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
-import { InMemoryDb, matchesDbFilter, type DbFilter } from "../kit/db.ts";
+import { InMemoryDb, assertUniversalSingleDocInvariant, matchesDbFilter, type DbFilter } from "../kit/db.ts";
 import { WxCloudDbAdapter, type WxCloudDatabase, type WxCloudQuery } from "../runtime/wxCloudAdapter.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { generateBagStickerBatch } from "../services/catalogAdmin.ts";
@@ -388,5 +388,23 @@ test("dispatchPoolTick quarantines pre-existing empty-orderIds packages into man
     );
     assert.equal(notice?.channel, "system_alert");
     assert.equal(notice?.scene, "dispatch_manual_hold");
+  }
+
+  for (const nonArrayOrderIds of ["ab", {}]) {
+    const prevMalformed = {
+      ...badMalformedPkg,
+      status: "waiting_dispatch" as const,
+      orderIds: nonArrayOrderIds,
+    } as unknown as OrderPackageDoc;
+    const nextMalformed = {
+      ...badMalformedPkg,
+      status: "manual_hold" as const,
+      orderIds: nonArrayOrderIds,
+    } as unknown as OrderPackageDoc;
+    assert.throws(
+      () => assertUniversalSingleDocInvariant(COLLECTIONS.ORDER_PACKAGES, nextMalformed, prevMalformed),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+      `expected manual_hold with non-array orderIds (${JSON.stringify(nonArrayOrderIds)}) to fail closed`,
+    );
   }
 });

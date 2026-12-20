@@ -268,6 +268,9 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
       'sudo -E -u root git push origin main',
       'sudo -u root gh pr merge 6 --admin',
       'sudo -Eu root sh -c "gh pr merge 6 --admin"',
+      'sudo -uroot git push origin main',
+      'sudo -Euroot git commit --no-verify -m x',
+      'sudo -uroot gh pr merge 6 --admin',
     ];
     for (const cmd of deniedOnMain) {
       const dec = inspectCommandForHookBypass(cmd, onMain);
@@ -280,6 +283,14 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
     assert.equal(inspectCommandForHookBypass("git push origin :refs/heads/master", onFeature).decision, "deny");
     assert.equal(
       inspectCommandForHookBypass("gh --repo ookiisparrow/wuxiantianzhen pr merge 6 --admin", unrelated).decision,
+      "deny",
+    );
+    assert.equal(
+      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen.git pr merge 6 --admin", unrelated).decision,
+      "deny",
+    );
+    assert.equal(
+      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen/ pr merge 6 --admin", unrelated).decision,
       "deny",
     );
 

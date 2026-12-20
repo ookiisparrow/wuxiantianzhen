@@ -28,7 +28,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-payout-settlement-formal/SKILL.md
 export const SYNC_COMMIT = "73d32d9";
-export const SYNC_COVERED_SHA256 = "ef1766dfe2b5d61ab982ced726f293a8c3843b1dde0e4499ed8de49ecb16e403";
+export const SYNC_COVERED_SHA256 = "f767b8691d8eca5090fdb7f7544a77667ec4909fd676a4c2a0c440ac70180fac";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/supplyAndPayout.ts",
   "packages/cloud/src/kit/ledger.ts",
