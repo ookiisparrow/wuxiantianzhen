@@ -142,7 +142,17 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
           const elapsedWait = Math.max(0, now - scheduledAt);
           const minNearDeadlineWait = s.carrierCode === "jd" ? AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS : AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS;
           const overdue = elapsedPickupHoursCst(scheduledAt, now) >= AUTO_RESHIP_OVERDUE_PICKUP_HOURS;
-          const nearDeadline = typeof pkg.promisedShipDeadlineAt === "number" && pkg.promisedShipDeadlineAt - now <= 6 * HOUR_MS && elapsedWait >= minNearDeadlineWait;
+          const hasPriorWaybill = (s.autoReshipCount ?? 0) > 0 || (s.voidedTrackingNos?.length ?? 0) > 0;
+          const firstScheduledAt =
+            hasPriorWaybill && typeof s.dispatchEligibleAt === "number" && Number.isFinite(s.dispatchEligibleAt) && s.dispatchEligibleAt < scheduledAt
+              ? s.dispatchEligibleAt
+              : scheduledAt;
+          const pickupDeadlineAt = firstScheduledAt + 24 * HOUR_MS;
+          const effectiveDeadlineAt =
+            typeof pkg.promisedShipDeadlineAt === "number" && Number.isFinite(pkg.promisedShipDeadlineAt)
+              ? Math.min(pkg.promisedShipDeadlineAt, pickupDeadlineAt)
+              : pickupDeadlineAt;
+          const nearDeadline = effectiveDeadlineAt - now <= 6 * HOUR_MS && elapsedWait >= minNearDeadlineWait;
           if (s.reshipRequestedAt || overdue || nearDeadline) {
             if (w?.doudianAddrSyncState !== "synced") {
               autoReshipDirtyAlerts.push({ pkgId: pkg._id, weaverId: pkg.assignedWeaverId, syncState: w?.doudianAddrSyncState ?? "pending_sync" });
@@ -153,7 +163,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
                 ...(expectedAddrByWeaver.get(pkg.assignedWeaverId) ? { expectedSenderAddress: expectedAddrByWeaver.get(pkg.assignedWeaverId) } : {}),
                 trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
                 excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w?.blockedCarriers ?? [],
-                preferJdUrgentRelay: Boolean(nearDeadline), reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : "超过 6 小时未揽收自动换快递"),
+                preferJdUrgentRelay: Boolean(nearDeadline), reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : `超过 ${AUTO_RESHIP_OVERDUE_PICKUP_HOURS} 小时未揽收自动换快递`),
               });
             }
           }
