@@ -444,6 +444,11 @@ test("#2 [P0]: Unattended cruise never triggers SMS-gated orders export on >800 
         assert.equal(tick2.orders.ordersCount, 1, "orders must still be pulled via page_json pagination");
         assert.deepEqual(committedOrderIds, ["6962000000000020001"]);
 
+        // Tick 2b: after cooldown expires, a second identical aftersales CSV download (duplicate hash) must NOT stall order pulling!
+        nowMs += 6 * 60_000;
+        const tick2b = await engine.runOrdersAndStockCruise({ pullOnly: true });
+        assert.equal(tick2b.orders.ordersCount, 1, "identical aftersales CSV hash must not starve page_json order pulling");
+
         // Tick 3: aftersales export returns needs_human_verify -> degrade export channel ONLY, NEVER trip global manualOnly=true riskPaused!
         nowMs += 10 * 60_000;
         aftersaleExportMode = "needs_verify";

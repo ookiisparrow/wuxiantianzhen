@@ -214,14 +214,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   private verifyObservedShopId(observedShopId: string | undefined, contextLabel: string): void {
     const normalized = normalizePlatformShopId(observedShopId);
     if (!normalized) return;
-    this.lastObservedShopId = normalized;
     const verdict = evaluateShopIdentityGuard({
       logicalShopId: this.getCurrentShopId(),
       observedShopId: normalized,
       bindings: this.shopBindings,
       contextLabel,
     });
-    if (!verdict.ok) throw new Error(verdict.message);
+    if (!verdict.ok) {
+      this.lastObservedShopId = undefined;
+      throw new Error(verdict.message);
+    }
+    this.lastObservedShopId = normalized;
     if (verdict.learned) {
       this.shopBindings = { ...this.shopBindings, [verdict.learned.logicalShopId]: verdict.learned.platformShopId };
       this.onShopBindingsChange?.(this.getShopBindings());
@@ -234,9 +237,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   private async ensureActiveShopIdentity(contextLabel: string): Promise<void> {
-    const observed = this.forensics?.getRecentObservedShopId() ?? this.lastObservedShopId;
-    if (observed) {
-      this.verifyObservedShopId(observed, contextLabel);
+    const freshObserved = this.forensics?.getRecentObservedShopId();
+    if (freshObserved) {
+      this.verifyObservedShopId(freshObserved, contextLabel);
       return;
     }
     const slot = normalizeLogicalShopSlot(this.getCurrentShopId());
@@ -248,6 +251,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (snap && typeof snap.errorDetail === "string" && /SHOP_MISMATCH/.test(snap.errorDetail)) {
         throw new Error(snap.errorDetail);
       }
+      return;
     }
     this.verifyActiveShopIdentity(contextLabel);
   }
@@ -461,6 +465,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async executeDispatchWave(opts: WorkstationDispatchWaveOptions & { preferDirectRpc?: boolean } = {}): Promise<DispatchWaveResult> {
     if (!this.opts.cloud) throw new Error("执行 5 锁发件前必须连接云端后台接口");
+    await this.ensureActiveShopIdentity("执行发件波次");
     const cloud = this.opts.cloud;
     return this.withBrowserLock("dispatch_wave", opts.lockToken, (lockToken) =>
       executeDispatchWaveOp(

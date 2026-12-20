@@ -739,33 +739,12 @@ export async function runOrdersAndStockCruiseOp(
               ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
               throw new Error(errText);
             }
-            if (scan.ingestedFiles.some((f) => f.kind === "refunds")) aftersalesCsvSynced = true;
-          }
-        }
-        if (!scan.ingestedFiles.some((f) => f.kind === "orders") && !st.riskPaused) {
-          if (!aftersalesCsvSynced) {
-            ctx.log("warn", "售后导出通道本轮未完成同步（排队/冷却/验证降级），按 Fail-Closed 暂缓本轮订单分页入库防漏拦退单");
-          } else if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
-            assertEnginePullAllowed(ctx, "pull_orders");
-            let preWalOk = false;
-            if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
-              try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
-                if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
-                for (const card of buildWalStuckExceptionPayloads(walErr.entries)) ctx.pushException(card);
-                ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
-              }
+            const downloadedName = afterRes.savedPath ? path.basename(afterRes.savedPath) : (afterRes.fileName ?? "");
+            const wasQuarantined = Boolean(downloadedName && scan.quarantinedFiles?.some((q) => q.fileName === downloadedName));
+            if (!wasQuarantined && (scan.ingestedFiles.some((f) => f.kind === "refunds") || scan.skippedDuplicateFiles > 0)) {
+              aftersalesCsvSynced = true;
             }
-            orderPullFromPage = await deps.opts.egoDriver.pullOrdersAndAftersales({
-              forceFull: opts?.forceFull,
-              priorDeltaProbe: st.lastSyncedDeltaProbe,
-              skipPrePullWalReconcile: preWalOk,
-              skipAftersalePull: true,
-              onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
-            });
-          } else {
-            orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales();
           }
-          for (const id of orderPullFromPage?.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
         }
       }
       const combinedScan: CsvHotFolderScanResult = {
@@ -773,6 +752,31 @@ export async function runOrdersAndStockCruiseOp(
         ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
       };
       const { highRiskMakingRefunds, highRiskMakingRefundCards } = await handleCsvHotFolderPostIngestOp(ctx, token, combinedScan, { skipAutoCancel: true });
+      if (!hasPairedCsvAlready && !st.riskPaused && !scan.ingestedFiles.some((f) => f.kind === "orders")) {
+        if (!aftersalesCsvSynced) {
+          ctx.log("warn", "售后导出通道本轮未完成同步（排队/冷却/验证降级），按 Fail-Closed 暂缓本轮订单分页入库防漏拦退单");
+        } else if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+          assertEnginePullAllowed(ctx, "pull_orders");
+          let preWalOk = false;
+          if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
+            try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
+              if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
+              for (const card of buildWalStuckExceptionPayloads(walErr.entries)) ctx.pushException(card);
+              ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
+            }
+          }
+          orderPullFromPage = await deps.opts.egoDriver.pullOrdersAndAftersales({
+            forceFull: opts?.forceFull,
+            priorDeltaProbe: st.lastSyncedDeltaProbe,
+            skipPrePullWalReconcile: preWalOk,
+            skipAftersalePull: true,
+            onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
+          });
+        } else {
+          orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales();
+        }
+        for (const id of orderPullFromPage?.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
+      }
       const allHighRisk = [...new Set([...highRiskMakingRefunds, ...(orderPullFromPage?.highRiskMakingRefunds ?? [])])];
       const allHighRiskCards: Record<string, OrderFulfillmentCard> = {
         ...(orderPullFromPage?.highRiskMakingRefundCards ?? {}),

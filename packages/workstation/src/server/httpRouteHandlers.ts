@@ -472,13 +472,14 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         }
 
         const liveCfg = engine.getConfig();
+        const isLiveProd = inferStage(liveCfg.cloudEndpointUrl) === "prod";
         const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
         const candidateToken =
           trimStr(body.cloudAdminToken) ||
-          (inferStage(liveCfg.cloudEndpointUrl) === "prod" ? liveCfg.cloudAdminToken.trim() : "") ||
+          (isLiveProd ? liveCfg.cloudAdminToken.trim() : "") ||
           (curProfile?.cloudAdminToken ?? "").trim();
-        const candidateDeviceId = trimStr(body.deviceId) || (curProfile?.deviceId ?? "").trim() || (liveCfg.deviceId ?? "").trim();
-        const candidateRefreshToken = trimStr(body.deviceRefreshToken) || (curProfile?.deviceRefreshToken ?? "").trim() || (liveCfg.deviceRefreshToken ?? "").trim();
+        const candidateDeviceId = trimStr(body.deviceId) || (curProfile?.deviceId ?? "").trim() || (isLiveProd ? (liveCfg.deviceId ?? "").trim() : "");
+        const candidateRefreshToken = trimStr(body.deviceRefreshToken) || (curProfile?.deviceRefreshToken ?? "").trim() || (isLiveProd ? (liveCfg.deviceRefreshToken ?? "").trim() : "");
 
         const steps: SwitchEnvStepRecord[] = [];
         const s1Start = Date.now();
