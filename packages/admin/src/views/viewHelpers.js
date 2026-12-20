@@ -223,14 +223,15 @@ export function renderWorkstationExceptionActionsSafe(ex) {
       const wsQueue = /** @type {{ breakerState?: string; counts?: { dead_letter?: number } } | undefined} */ (STATE.wsSnapshot?.queue);
       const hasQueueBlock = Number(wsQueue?.counts?.dead_letter ?? 0) > 0
         || Boolean(wsQueue?.breakerState && wsQueue.breakerState !== "closed");
-      const needsQueueResume = /死信|队列/.test(txt) || hasQueueBlock;
+      const matchesQueueTxt = /死信|队列/.test(txt);
+      const needsQueueResume = matchesQueueTxt || hasQueueBlock;
       const allExcs = Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions : [];
       const fallbackCards = allExcs.filter((e) => e && (e.kind === "system_error" || e.kind === "browser_disconnected" || e.kind === "restart_storm"));
-      const primaryQueueCard = fallbackCards.find((e) => /死信|队列/.test(`${String(e.detail || "")} ${String(e.title || "")}`)) || fallbackCards[0];
+      const queueTextCard = fallbackCards.find((e) => /死信|队列/.test(`${String(e.detail || "")} ${String(e.title || "")}`));
+      const primaryQueueCard = queueTextCard || fallbackCards[0];
       const isPrimaryQueueBtn = !primaryQueueCard || !eid || primaryQueueCard.id === eid;
-      const resumeAttrs = isPrimaryQueueBtn
-        ? html`id="btnWsResumeQueue" data-ws-action="resume-queue" data-ws-exc-id="${eid}"`
-        : html`data-ws-action="resume-queue" data-ws-exc-id="${eid}"`;
+      const resumeExcId = matchesQueueTxt ? eid : (queueTextCard?.id || "");
+      const resumeAttrs = html`${isPrimaryQueueBtn ? html`id="btnWsResumeQueue" ` : ""}data-ws-action="resume-queue"${resumeExcId ? html` data-ws-exc-id="${resumeExcId}"` : ""}`;
       return fx6(html`${needsQueueResume ? btn("btn-primary btn-sm tap-btn", "恢复队列 / 重试失败任务", resumeAttrs) : ""}${btn(`${needsQueueResume ? "btn-soft" : "btn-primary"} btn-sm tap-btn`, "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
     }
   }

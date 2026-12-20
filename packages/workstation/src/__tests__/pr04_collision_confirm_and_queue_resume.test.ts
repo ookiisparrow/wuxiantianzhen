@@ -231,8 +231,9 @@ test("[PR-04 #12] assist_fill locks backend & dispatchWriter against full_auto /
 });
 
 test("[PR-04 #16] full_auto marks daily slot done on first run when isolated awaiting_confirm or per-weaver blocked remains, without 3x reruns or false daily_slot_exhausted", async () => {
-  let nowMs = Date.parse("2026-12-20T15:35:00+08:00");
+  let nowMs = Date.parse("2026-12-19T15:35:00+08:00");
   let dispatchRuns = 0;
+  let simulateHaltedDay = true;
   const persistedSchedules: Array<{ lastDispatchDateKey?: string }> = [];
 
   await withEngine(
@@ -244,6 +245,16 @@ test("[PR-04 #16] full_auto marks daily slot done on first run when isolated awa
       adapterOverrides: {
         async executeDispatchWave() {
           dispatchRuns++;
+          if (simulateHaltedDay) {
+            return {
+              driver: "ego_cdp" as const,
+              dispatchedWeavers: 0,
+              capturedWaybills: 0,
+              blockedExceptions: 1,
+              haltedEarly: true,
+              details: [{ weaverId: "usr_w_halt", weaverNo: "ZJ26410", outcome: "blocked" as const, reason: "结果未确认" }],
+            };
+          }
           return {
             driver: "ego_cdp" as const,
             dispatchedWeavers: 2,
@@ -262,10 +273,18 @@ test("[PR-04 #16] full_auto marks daily slot done on first run when isolated awa
       },
     },
     async ({ engine }) => {
-      // Seed a stale daily_slot_exhausted card to verify clean wave completion clears it while preserving per-weaver blocked/awaiting cards
-      const snap0 = engine.getSnapshot();
-      assert.equal(snap0.exceptions.length, 0);
+      // Seed a real daily_slot_exhausted card via 3 haltedEarly runs on 2026-12-19
+      await engine.tickDailySchedule(nowMs);
+      nowMs += 6 * 60_000;
+      await engine.tickDailySchedule(nowMs);
+      nowMs += 16 * 60_000;
+      await engine.tickDailySchedule(nowMs);
+      assert.equal(engine.getSnapshot().exceptions.some((e) => e.kind === "daily_slot_exhausted"), true);
 
+      // Next day (2026-12-20): wave completes without haltedEarly, with isolated awaiting_confirm + per-weaver blocked
+      simulateHaltedDay = false;
+      dispatchRuns = 0;
+      nowMs = Date.parse("2026-12-20T15:35:00+08:00");
       const t1 = await engine.tickDailySchedule(nowMs);
       assert.equal(t1.triggered, "dispatch");
       assert.equal(dispatchRuns, 1);
@@ -279,7 +298,7 @@ test("[PR-04 #16] full_auto marks daily slot done on first run when isolated awa
       assert.equal(dispatchRuns, 1, "full_auto must not rerun daily slot when only isolated awaiting_confirm/blocked remain");
 
       const exKinds = engine.getSnapshot().exceptions.map((e) => e.kind);
-      assert.equal(exKinds.includes("daily_slot_exhausted"), false, "must not emit false daily_slot_exhausted");
+      assert.equal(exKinds.includes("daily_slot_exhausted"), false, "clean wave completion must clear stale daily_slot_exhausted card");
       assert.equal(exKinds.includes("awaiting_confirm"), true, "must retain per-weaver awaiting_confirm card");
       assert.equal(exKinds.includes("dispatch_blocked"), true, "must retain per-weaver dispatch_blocked card");
     },
@@ -311,6 +330,7 @@ test("[PR-04 #24] Admin #btnWsResumeQueue recovers dead-letter queue, selfCheck 
     const otherHtml = renderWorkstationExceptionActions(STATE.wsSnapshot.exceptions[0]);
     const actionHtml = renderWorkstationExceptionActions(STATE.wsSnapshot.exceptions[1]);
     assert.doesNotMatch(otherHtml, /id="btnWsResumeQueue"/, "non-primary system_error card must not duplicate #btnWsResumeQueue");
+    assert.doesNotMatch(otherHtml, /data-ws-action="resume-queue"[^>]*data-ws-exc-id="exc_wh_other"/, "non-queue system_error card must not dismiss itself on resume-queue");
     assert.match(otherHtml, /data-ws-action="resume-queue"/);
     assert.match(actionHtml, /id="btnWsResumeQueue"/);
     assert.match(actionHtml, /data-ws-action="resume-queue"/);
