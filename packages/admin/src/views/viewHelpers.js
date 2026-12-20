@@ -221,10 +221,17 @@ export function renderWorkstationExceptionActionsSafe(ex) {
     default: {
       const txt = `${String(ex?.detail || "")} ${String(ex?.title || "")}`;
       const wsQueue = /** @type {{ breakerState?: string; counts?: { dead_letter?: number } } | undefined} */ (STATE.wsSnapshot?.queue);
-      const needsQueueResume = /死信|队列/.test(txt)
-        || Number(wsQueue?.counts?.dead_letter ?? 0) > 0
+      const hasQueueBlock = Number(wsQueue?.counts?.dead_letter ?? 0) > 0
         || Boolean(wsQueue?.breakerState && wsQueue.breakerState !== "closed");
-      return fx6(html`${needsQueueResume ? btn("btn-primary btn-sm tap-btn", "恢复队列 / 重试失败任务", html`id="btnWsResumeQueue" data-ws-action="resume-queue" data-ws-exc-id="${eid}"`) : ""}${btn(`${needsQueueResume ? "btn-soft" : "btn-primary"} btn-sm tap-btn`, "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
+      const needsQueueResume = /死信|队列/.test(txt) || hasQueueBlock;
+      const allExcs = Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions : [];
+      const fallbackCards = allExcs.filter((e) => e && (e.kind === "system_error" || e.kind === "browser_disconnected" || e.kind === "restart_storm"));
+      const primaryQueueCard = fallbackCards.find((e) => /死信|队列/.test(`${String(e.detail || "")} ${String(e.title || "")}`)) || fallbackCards[0];
+      const isPrimaryQueueBtn = !primaryQueueCard || !eid || primaryQueueCard.id === eid;
+      const resumeAttrs = isPrimaryQueueBtn
+        ? html`id="btnWsResumeQueue" data-ws-action="resume-queue" data-ws-exc-id="${eid}"`
+        : html`data-ws-action="resume-queue" data-ws-exc-id="${eid}"`;
+      return fx6(html`${needsQueueResume ? btn("btn-primary btn-sm tap-btn", "恢复队列 / 重试失败任务", resumeAttrs) : ""}${btn(`${needsQueueResume ? "btn-soft" : "btn-primary"} btn-sm tap-btn`, "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
     }
   }
 }

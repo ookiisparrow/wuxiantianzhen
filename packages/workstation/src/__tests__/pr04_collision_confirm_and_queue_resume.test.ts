@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { BrowserSession } from "../browserSession.ts";
 import { runWorkstationSelfCheck } from "../selfCheck.ts";
+import { TASK_POLICIES, WorkstationTaskQueue } from "../taskQueue.ts";
 import { runDispatchWaveWriter } from "../writers/dispatchWriter.ts";
 import {
   makeCaptureByRoute,
@@ -301,10 +302,16 @@ test("[PR-04 #24] Admin #btnWsResumeQueue recovers dead-letter queue, selfCheck 
       running: false,
       config: { autopilotEnabled: true, autopilotMode: "confirm_once" },
       queue: { breakerState: "closed", counts: { queued: 0, running: 0, succeeded: 0, retrying: 0, paused_auth: 0, paused_captcha: 0, dead_letter: 1 }, tasks: [] },
-      exceptions: [{ id: "exc_dlq_1", kind: "system_error", severity: "critical", title: "后台任务进入死信 (reconcile)", detail: "重试耗尽进入死信" }],
+      exceptions: [
+        { id: "exc_wh_other", kind: "system_error", severity: "warn", title: "手机告警 Webhook 推送失败", detail: "网络超时" },
+        { id: "exc_dlq_1", kind: "system_error", severity: "critical", title: "后台任务进入死信 (reconcile)", detail: "重试耗尽进入死信" },
+      ],
     };
 
-    const actionHtml = renderWorkstationExceptionActions(STATE.wsSnapshot.exceptions[0]);
+    const otherHtml = renderWorkstationExceptionActions(STATE.wsSnapshot.exceptions[0]);
+    const actionHtml = renderWorkstationExceptionActions(STATE.wsSnapshot.exceptions[1]);
+    assert.doesNotMatch(otherHtml, /id="btnWsResumeQueue"/, "non-primary system_error card must not duplicate #btnWsResumeQueue");
+    assert.match(otherHtml, /data-ws-action="resume-queue"/);
     assert.match(actionHtml, /id="btnWsResumeQueue"/);
     assert.match(actionHtml, /data-ws-action="resume-queue"/);
     assert.match(actionHtml, /data-ws-exc-id="exc_dlq_1"/);
@@ -415,4 +422,42 @@ test("[PR-04 #24] Admin #btnWsResumeQueue recovers dead-letter queue, selfCheck 
       assert.equal(resJson.data.queue.counts.succeeded, 2);
     },
   );
+});
+
+test("[PR-04 #12] taskQueue TTL expiry strips collisionConfirmedWeaverId both with and without humanConfirmed", async () => {
+  const ttlMs = TASK_POLICIES.dispatch.confirmationTtlMs;
+  let now = 1_764_200_000_000;
+  const executedPayloads: Array<Record<string, unknown>> = [];
+  const queue = new WorkstationTaskQueue({
+    queuePath: null,
+    nowFn: () => now,
+    executor: async (task) => {
+      executedPayloads.push({ ...task.payload });
+      return { ok: true };
+    },
+  });
+  try {
+    queue.enqueue({
+      kind: "dispatch",
+      idempotencyKey: "ttl-col-with-hc",
+      payload: { singleWeaverId: "usr_w1", mode: "confirm_once", humanConfirmed: true, collisionConfirmedWeaverId: "usr_w1" },
+    });
+    queue.enqueue({
+      kind: "dispatch",
+      idempotencyKey: "ttl-col-only",
+      payload: { singleWeaverId: "usr_w2", mode: "full_auto", collisionConfirmedWeaverId: "usr_w2" },
+    });
+
+    now += ttlMs + 1_000;
+    await queue.drain();
+
+    assert.equal(executedPayloads.length, 2);
+    for (const p of executedPayloads) {
+      assert.equal(p.humanConfirmed, false);
+      assert.equal(p.expiredHumanConfirmation, true);
+      assert.equal("collisionConfirmedWeaverId" in p, false);
+    }
+  } finally {
+    queue.dispose();
+  }
 });
