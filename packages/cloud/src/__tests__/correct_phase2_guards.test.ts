@@ -267,3 +267,55 @@ test("Agent docs forbid recommended bare tcb deploy commands while allowing expl
   assert.match(sampleHits[0] ?? "", /:4:.*tcb hosting deploy/);
   assert.match(sampleHits[1] ?? "", /:5:.*tcb fn deploy/);
 });
+
+function checkVerifyWorkflowStackedPrTrigger(workflowYaml: string): string[] {
+  const lines = workflowYaml.split(/\r?\n/);
+  const onIdx = lines.findIndex((line) => /^on:\s*$/.test(line));
+  if (onIdx < 0) return [".github/workflows/verify.yml missing top-level on: block"];
+  const onLines: string[] = [];
+  for (let i = onIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.length > 0 && !line.startsWith(" ") && !line.startsWith("#")) break;
+    onLines.push(line);
+  }
+  const prIdx = onLines.findIndex((line) => /^ {2}pull_request:\s*(?:#.*)?$/.test(line));
+  if (prIdx < 0) {
+    return [".github/workflows/verify.yml on: block must declare pull_request: so stacked PRs trigger CI"];
+  }
+  const errors: string[] = [];
+  for (let i = prIdx + 1; i < onLines.length; i += 1) {
+    const line = onLines[i] ?? "";
+    if (line.trim() === "" || line.trim().startsWith("#")) continue;
+    if (/^ {2}[a-zA-Z0-9_-]+:/.test(line)) break;
+    if (/^ {4}branches(?:-ignore)?:\s*/.test(line)) {
+      errors.push(
+        `.github/workflows/verify.yml pull_request must not declare "${line.trim()}" (excludes stacked PRs whose base is not main)`,
+      );
+    }
+  }
+  const pushIdx = onLines.findIndex((line) => /^ {2}push:\s*(?:#.*)?$/.test(line));
+  if (pushIdx < 0) {
+    errors.push(".github/workflows/verify.yml on: block must retain push: branches: [main]");
+  }
+  return errors;
+}
+
+test("Verify workflow triggers CI on stacked PRs without pull_request branch filters", () => {
+  const liveYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
+  assert.deepEqual(checkVerifyWorkflowStackedPrTrigger(liveYaml), []);
+
+  const historicalBrokenYaml = [
+    "name: Verify",
+    "on:",
+    "  push:",
+    "    branches:",
+    "      - main",
+    "  pull_request:",
+    "    branches:",
+    "      - main",
+    "  workflow_dispatch:",
+  ].join("\n");
+  const hits = checkVerifyWorkflowStackedPrTrigger(historicalBrokenYaml);
+  assert.equal(hits.length, 1);
+  assert.match(hits[0] ?? "", /\.github\/workflows\/verify\.yml.*branches:/);
+});
