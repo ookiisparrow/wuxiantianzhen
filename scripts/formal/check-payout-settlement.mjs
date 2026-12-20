@@ -27,7 +27,7 @@ const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/$
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-payout-settlement-formal/SKILL.md
-export const SYNC_COMMIT = "3891c8d";
+export const SYNC_COMMIT = "6c29c08";
 export const SYNC_COVERED_SHA256 = "a2e34e8a75672d0a9b25f13f5dcae363d9660e0cd866e723bead790d3461c240";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/supplyAndPayout.ts",
