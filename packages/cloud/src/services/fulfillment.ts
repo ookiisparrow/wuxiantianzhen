@@ -102,9 +102,10 @@ async function finalizeSealAndDispatchShipment(
 ): Promise<{ status: OrderPackageDoc["status"]; bagQrCode: string; expectedPickupText?: string; dispatchEligibleAt?: number }> {
   if (hasActiveAftersaleFreeze(p.pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
   const rawBagCode = p.bagStickerCode.trim();
-  if (!HANDWRITTEN_BAG_CODE_RE.test(rawBagCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "袋码格式非法，请输入 1-40 位字母、数字、短横线或下划线");
+  const isAlreadyEmg = EMERGENCY_BAG_CODE_RE.test(rawBagCode);
+  if (!isAlreadyEmg && !HANDWRITTEN_BAG_CODE_RE.test(rawBagCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "袋码格式非法，请输入 1-40 位字母、数字、短横线或下划线");
   const { shipDoc, isSelfShipped, weaver } = await prepareReadyShipmentDoc(db, p.pkg, p.weaverId, p.sealedPhotoFileId, p.pickupWindow, p.now, p.selfDropoffTrackingNo, p.standardSelfShipReimbFen, p.selfDropoffCarrierCode);
-  const candidateEmgCode = EMERGENCY_BAG_CODE_RE.test(rawBagCode) ? rawBagCode : `EMG-${resolveWeaverShortCode(weaver, p.weaverId)}-${rawBagCode.toUpperCase()}`;
+  const candidateEmgCode = isAlreadyEmg ? rawBagCode.toUpperCase() : `EMG-${resolveWeaverShortCode(weaver, p.weaverId)}-${rawBagCode.toUpperCase()}`;
   const collidingPkgs = await db.findWhere<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
     { assignedWeaverId: p.weaverId },

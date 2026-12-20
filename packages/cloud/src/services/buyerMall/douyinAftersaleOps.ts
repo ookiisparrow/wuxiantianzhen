@@ -103,6 +103,9 @@ export async function completeReturnStationResale(
   if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`);
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg || !pkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
+  if (pkg.externalOrderIds.includes(resaleOrderId)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 不得与原退货订单号相同`);
+  }
   const resalePriceFen = params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined, balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
   const updatedRef = await db.transaction(async (tx) => {
     const upd = await atomicPatchStateDoc(tx, COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station", (cur) => ({ returnStationStatus: "resold" as const, resaleOrderId, resalePriceFen, resoldAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
@@ -121,6 +124,9 @@ export async function completeReturnStationResale(
       if (!existingResaleIdx.returnStationResale) {
         const dupPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, existingResaleIdx.packageId);
         const dupOrd = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, existingResaleIdx.orderId);
+        if (dupPkg && dupPkg._id === pkg._id) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 属于原退货包裹 ${pkg._id}，不可重复核销为重售单`);
+        }
         if (dupPkg && dupPkg._id !== pkg._id) {
           if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
             if (dupPkg.orderIds.length <= 1) {

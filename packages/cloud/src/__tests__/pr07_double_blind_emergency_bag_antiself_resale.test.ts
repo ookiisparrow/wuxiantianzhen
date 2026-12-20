@@ -39,6 +39,7 @@ import {
   mkPkg,
   mkShipment,
   mkSticker,
+  mkStock,
   mkWeaver,
   onboardWeaver,
   patchDoc,
@@ -380,6 +381,16 @@ test("#28 [P0] Cross-channel anti-self-buy / anti-relative-buy blocks MP and Dou
   assert.equal(afterRelPhone?.assignedWeaverId, wB._id, "MP same-phone relative order must skip Weaver A and dispatch to Weaver B");
   assert.equal(afterDySelf?.assignedWeaverId, wB._id, "Douyin self/relative order must skip Weaver A and dispatch to Weaver B");
   assert.equal(afterDyNormal?.assignedWeaverId, wA._id, "Unrelated same-province buyer must still match Weaver A");
+
+  // 5) Ready-stock anti-self exclusion: relative buyer cannot reserve Weaver A's ready stock
+  await putMany(h.db, [[COLLECTIONS.WEAVER_STOCK, mkStock(wA._id, "TZ-SASA-01", { availableQty: 1 })]]);
+  await assert.rejects(
+    () => createMpBuyerOrder(h.db, {
+      buyerUserId: relBuyer._id, productId: "prod_rs_01", receiverAddrId: "addr_b_rel_addr", mchId: "MCH_01", nowUtcMs: T0 + 1500,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INSUFFICIENT_STOCK,
+    "relative buyer must not reserve related weaver's ready stock",
+  );
 });
 
 test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDEX both before and after CSV import", async () => {
@@ -398,6 +409,13 @@ test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDE
   ]);
   await confirmPackageSigned(h.db, { packageId: "pkg_ret_a", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
   const retA = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_a", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+  // Original returned order ID must be rejected as its own resaleOrderId
+  await assert.rejects(
+    () => completeReturnStationResale(h.db, {
+      refundId: retA.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_ORIG_A", resalePriceFen: 5800, nowUtcMs: T0 + 2 * DAY_MS + 1000,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+  );
   const resoldA = await completeReturnStationResale(h.db, {
     refundId: retA.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_999", resalePriceFen: 5800, nowUtcMs: T0 + 3 * DAY_MS,
   });
@@ -454,4 +472,41 @@ test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDE
   assert.equal(reImp998.createdPackages, 0);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_ret_b")))?.status, "returned");
   assert.ok(await h.db.get(COLLECTIONS.ORDERS, asOrderId("ord_ret_b")));
+
+  // Case 43C: Merged 2-order confirming package detaches resaleOrderId cleanly; active making package & duplicate resaleOrderId fail closed
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_c", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_c"], externalOrderIds: ["DY_ORIG_C"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_c", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_RET_C" })],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_c", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const retC = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_c", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+
+  // Reusing DY_999 (already claimed by retA) must fail with DUPLICATE_IDEMPOTENCY_KEY
+  await assert.rejects(
+    () => completeReturnStationResale(h.db, {
+      refundId: retC.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_999", nowUtcMs: T0 + 3 * DAY_MS,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+
+  // Merged 2-order package containing DY_997_1 and DY_997_2 under same parent
+  await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow("DY_997_1", { parentExternalOrderId: "DY_P997" }),
+      mkDyRow("DY_997_2", { parentExternalOrderId: "DY_P997" }),
+    ],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: T0 + 5 * DAY_MS,
+    nowUtcMs: T0 + 2 * DAY_MS + HOUR_MS,
+  });
+  const mergedIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_997_1"));
+  assert.ok(mergedIdx);
+  await completeReturnStationResale(h.db, {
+    refundId: retC.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_997_1", nowUtcMs: T0 + 3 * DAY_MS + 1000,
+  });
+  const survivingMerged = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedIdx!.packageId);
+  assert.deepEqual(survivingMerged?.externalOrderIds, ["DY_997_2"], "merged package must detach resold order while preserving sibling");
 });
