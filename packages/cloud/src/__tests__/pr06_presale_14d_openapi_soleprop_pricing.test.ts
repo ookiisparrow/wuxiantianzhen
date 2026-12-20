@@ -400,3 +400,56 @@ test("[PR06 #9 & #10] fixes double-halving in computePublishedCatalogStockAlloca
     );
   }
 });
+
+test("[PR06 review regression] admin.publishUnifiedCatalogItem preserves creatorQcFeeFen, doudianPriceFen, applicableAge & fallbackLegalEntityId works in updateSettings", async () => {
+  const { db, ctx } = await setupHarness();
+  const baseReq = {
+    skuCode: "TZ-QC-01",
+    title: "原创手工钩织毛线挂件成人收藏摆件",
+    patternId: "pat_sasa_01",
+    standardMin: 90,
+    yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }],
+    craftFeeFen: 2800,
+    yarnPoolAccrualFen: 400,
+    weaverShipShareFen: 300,
+    royaltyFen: 500,
+    creatorQcFeeFen: 200,
+    trafficCommissionBp: 1000,
+    shipMode: { kind: "presale" as const, days: 14 },
+  };
+
+  // 1. creatorQcFeeFen=200 lifts break-even from 4706 to 4942 -> priceFen=4900 MUST fail at action boundary
+  const lowPrice = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...baseReq, priceFen: 4900 });
+  assert.equal(lowPrice.ok, false);
+  assert.equal(lowPrice.code, ERROR_CODES.VALIDATION_ERROR);
+
+  // 2. doudianPriceFen mismatch against priceFen MUST fail at action boundary
+  const parityErr = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...baseReq, priceFen: 5800, doudianPriceFen: 6800 });
+  assert.equal(parityErr.ok, false);
+  assert.equal(parityErr.code, ERROR_CODES.VALIDATION_ERROR);
+  assert.match(parityErr.message, /双端同价|一致/);
+
+  // 3. applicableAge !== "14岁及以上" MUST fail at action boundary
+  const ageErr = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", { ...baseReq, priceFen: 5800, applicableAge: "3岁以上" });
+  assert.equal(ageErr.ok, false);
+  assert.equal(ageErr.code, ERROR_CODES.VALIDATION_ERROR);
+  assert.match(ageErr.message, /14岁及以上/);
+
+  // 4. Valid call persists creatorQcFeeFen=200 on StyleDoc
+  const okPub = await dispatchCloudAction(ctx, "admin.publishUnifiedCatalogItem", {
+    ...baseReq,
+    priceFen: 5800,
+    doudianPriceFen: 5800,
+    applicableAge: "14岁及以上",
+  });
+  assert.equal(okPub.ok, true, okPub.ok ? undefined : okPub.message);
+  const savedStyle = await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode("TZ-QC-01"));
+  assert.equal(savedStyle?.creatorQcFeeFen, 200);
+
+  // 5. fallbackLegalEntityId="ltd" allows saving doudian_openapi when finance config is unset
+  const ltdCtx = { ...ctx, legalEntityId: "ltd" };
+  const okFallbackLtd = await dispatchCloudAction(ltdCtx, "admin.updateSettings", {
+    doudian: { driver: "doudian_openapi" },
+  });
+  assert.equal(okFallbackLtd.ok, true, okFallbackLtd.ok ? undefined : okFallbackLtd.message);
+});

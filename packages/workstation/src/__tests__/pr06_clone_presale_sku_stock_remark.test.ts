@@ -10,6 +10,7 @@ import { DoudianOpenApiDriver, type DoudianOpenApiTransport } from "../drivers/o
 import { DOM_HELPERS_JS } from "../ego/inPageSnippets.ts";
 import {
   evalEditAndSaveStockDrawer,
+  evalFillAndReadbackCloneSkus,
   evalPrefillAddressModal,
 } from "../ego/in-page/listingAndAddressDom.ts";
 import { createProductFromTemplateOp, syncCloudSettingsOp } from "../engine/scheduleAndDispatchOps.ts";
@@ -593,4 +594,198 @@ test("[PR06 #25 & #26] Admin offline .xlsx generator round-trips via parseSpread
     core.STATE.adminToken = prevToken;
     settingsViews.setSelectedCsvShopId("D1");
   }
+});
+
+test("[PR06 review regression] OpenAPI skips empty-string fallback fields, clone readback ignores radio inputs, Auxo nested remark works, and OpenAPI fails closed before cloud sync", async () => {
+  // 1. OpenAPI empty-string code:"" must fall back to out_sku_id:"TZ-PAPA-01" instead of isolating
+  const committed: Array<Record<string, unknown>> = [];
+  const transport: DoudianOpenApiTransport = {
+    async call<T>(method: string): Promise<T> {
+      if (method === "order.searchList") {
+        return {
+          total: 1,
+          shop_order_list: [
+            {
+              shop_order_id: "",
+              order_id: "P_EMPTY_FALLBACK_01",
+              post_addr: { province: { name: "浙江省" }, city: { name: "杭州市" } },
+              mask_post_receiver: "",
+              post_receiver: "林*",
+              mask_post_tel: "",
+              post_tel: "139****0001",
+              sku_order_list: [
+                { sku_order_id: "", order_id: "C_EMPTY_01", code: "", out_sku_id: "TZ-PAPA-01", item_num: 1, pay_amount: 5800 },
+              ],
+            },
+          ],
+        } as T;
+      }
+      if (method === "afterSale.List") return { total: 0, items: [] } as T;
+      return {} as T;
+    },
+  };
+  const driver = new DoudianOpenApiDriver({
+    config: { appKey: "k", appSecret: "s", accessToken: "t", shopId: "D1" },
+    transport,
+    cloud: makeMockCloud({
+      "admin.commitDouyinCsv": (p) => {
+        committed.push(...((p.orderRows as Array<Record<string, unknown>>) ?? []));
+        return { createdPackages: 1, mergedOrders: 0, cancelledPreMake: 0 };
+      },
+    }),
+  });
+  const pulled = await driver.pullOrdersAndAftersales();
+  assert.equal(pulled.ordersCount, 1);
+  assert.equal(committed.length, 1);
+  assert.equal(committed[0]!.externalOrderId, "C_EMPTY_01");
+  assert.equal(committed[0]!.skuCode, "TZ-PAPA-01");
+  assert.equal(committed[0]!.maskedName, "林*");
+  assert.equal(committed[0]!.maskedPhone, "139****0001");
+
+  // 2. evalFillAndReadbackCloneSkus DOM harness: radio button with value="2" before text input value="14"
+  class MiniDomEl {
+    tagName: string;
+    className = "";
+    value = "";
+    type = "text";
+    checked = false;
+    innerText = "";
+    textContent = "";
+    attrs = new Map<string, string>();
+    children: MiniDomEl[] = [];
+    parentElement: MiniDomEl | null = null;
+    constructor(tag: string, init?: { className?: string; value?: string; type?: string; checked?: boolean; text?: string; attrs?: Record<string, string> }) {
+      this.tagName = tag.toUpperCase();
+      if (init?.className) this.className = init.className;
+      if (init?.value !== undefined) this.value = init.value;
+      if (init?.type) this.type = init.type;
+      if (init?.checked) this.checked = true;
+      if (init?.text !== undefined) { this.innerText = init.text; this.textContent = init.text; }
+      if (init?.attrs) for (const [k, v] of Object.entries(init.attrs)) this.attrs.set(k, v);
+    }
+    append(...nodes: MiniDomEl[]) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } return this; }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    getBoundingClientRect() { return { width: 120, height: 32 }; }
+    dispatchEvent() { return true; }
+    focus() {}
+    matches(sel: string): boolean {
+      return sel.split(",").map((s) => s.trim()).some((part) => {
+        if (part === "input") return this.tagName === "INPUT";
+        if (part === "textarea") return this.tagName === "TEXTAREA";
+        if (part === "label") return this.tagName === "LABEL";
+        if (part === "div") return this.tagName === "DIV";
+        if (part === "tr") return this.tagName === "TR";
+        if (part === "input[type='radio']:checked") return this.tagName === "INPUT" && this.type === "radio" && this.checked;
+        if (part === ".auxo-form-item") return this.className.split(/\s+/).includes("auxo-form-item");
+        if (part === "[class$='-form-item']") return this.className.split(/\s+/).some((c) => c.endsWith("-form-item"));
+        const attrEq = /^\[([a-z-]+)='([^']+)'\]$/i.exec(part);
+        if (attrEq) return this.getAttribute(attrEq[1]!) === attrEq[2];
+        const attrSub = /^\[([a-z-]+)\*='([^']+)'\]$/i.exec(part);
+        if (attrSub) {
+          const val = attrSub[1] === "class" ? this.className : (this.getAttribute(attrSub[1]!) ?? "");
+          return val.includes(attrSub[2]!);
+        }
+        return false;
+      });
+    }
+    closest(sel: string): MiniDomEl | null {
+      let cur: MiniDomEl | null = this;
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+      return null;
+    }
+    querySelectorAll(sel: string): MiniDomEl[] {
+      const out: MiniDomEl[] = [];
+      const walk = (n: MiniDomEl) => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): MiniDomEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+  }
+
+  const pageRoot = new MiniDomEl("div");
+  const titleInp = new MiniDomEl("input", { value: "原创手工钩织毛线挂件成人收藏摆件", attrs: { "data-k": "title" } });
+  const erpInp = new MiniDomEl("input", { value: "TZ-PR06-CLONE", attrs: { "data-k": "erp" } });
+  const priceInp = new MiniDomEl("input", { value: "58.00", attrs: { "data-k": "price" } });
+  const stockInp = new MiniDomEl("input", { value: "4", attrs: { "data-k": "stock" } });
+  const formItem = new MiniDomEl("div", { className: "auxo-form-item", text: "发货模式 全款预售（3-15天发货） 14 天内发货" });
+  const radioLbl = new MiniDomEl("label", { text: "全款预售（3-15天发货）" });
+  const presaleRadio = new MiniDomEl("input", { type: "radio", value: "2", checked: true });
+  const daysInput = new MiniDomEl("input", { type: "text", value: "14", attrs: { placeholder: "请输入" } });
+  radioLbl.append(presaleRadio);
+  formItem.append(radioLbl, daysInput);
+  pageRoot.append(titleInp, erpInp, priceInp, stockInp, formItem);
+
+  const cloneCode = evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "ARG");
+  const cloneRes = await vm.runInNewContext(
+    `(async () => { const page = { evaluate: (fn, arg) => fn(arg) }; return await ${cloneCode}; })()`,
+    {
+      ARG: {
+        titleSel: "[data-k='title']", erpSel: "[data-k='erp']", priceSel: "[data-k='price']", stockSel: "[data-k='stock']",
+        skus: [{ skuCode: "TZ-PR06-CLONE", priceFen: 5800, initialSafeStock: 4 }],
+        presaleText: "全款预售", spotText: "现货",
+      },
+      document: pageRoot,
+      window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }), HTMLInputElement: MiniDomEl, HTMLTextAreaElement: MiniDomEl },
+      HTMLElement: MiniDomEl,
+      HTMLInputElement: MiniDomEl,
+      HTMLTextAreaElement: MiniDomEl,
+      Event: class { constructor(_t: string, _o?: unknown) {} },
+      setTimeout,
+    },
+  ) as { shipModeKind?: string; presaleDays?: number | null };
+  assert.equal(cloneRes.shipModeKind, "presale");
+  assert.equal(cloneRes.presaleDays, 14, "Must read visible text input (14), never radio button value (2)");
+
+  // 3. evalPrefillAddressModal DOM harness: nested Auxo form item (.auxo-form-item > .auxo-form-item-control > .auxo-form-item-control-input > textarea)
+  const modalRoot = new MiniDomEl("div");
+  const modal = new MiniDomEl("div", { className: "auxo-modal", text: "新建地址 联系人 详细地址 售后备注" });
+  const nEl = new MiniDomEl("input", { attrs: { "data-f": "name" } });
+  const pEl = new MiniDomEl("input", { attrs: { "data-f": "phone" } });
+  const dEl = new MiniDomEl("input", { attrs: { "data-f": "detail" } });
+  const remarkRow = new MiniDomEl("div", { className: "auxo-form-item", text: "售后备注" });
+  const remarkCtrl = new MiniDomEl("div", { className: "auxo-form-item-control", text: "" });
+  const remarkWrap = new MiniDomEl("div", { className: "auxo-form-item-control-input", text: "" });
+  const remarkTa = new MiniDomEl("textarea", { value: "旧备注", attrs: { placeholder: "选填" } });
+  remarkWrap.append(remarkTa);
+  remarkCtrl.append(remarkWrap);
+  remarkRow.append(remarkCtrl);
+  modal.append(nEl, pEl, dEl, remarkRow);
+  modalRoot.append(modal);
+
+  const addrCode = evalPrefillAddressModal(DOM_HELPERS_JS, "ARG");
+  const addrRes = await vm.runInNewContext(
+    `(async () => { const page = { evaluate: (fn, arg) => fn(arg) }; return await ${addrCode}; })()`,
+    {
+      ARG: {
+        inp: { alias: "D1-ZJ26101-林梅", contactPhone: "13800138000", detail: "测试路88号" },
+        loc: { drawerContainer: "[class*='auxo-modal']", contactNameInput: "[data-f='name']", contactPhoneInput: "[data-f='phone']", detailAddressInput: "[data-f='detail']" },
+      },
+      document: modalRoot,
+      window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }), HTMLInputElement: MiniDomEl, HTMLTextAreaElement: MiniDomEl },
+      HTMLElement: MiniDomEl,
+      HTMLInputElement: MiniDomEl,
+      HTMLTextAreaElement: MiniDomEl,
+      Event: class { constructor(_t: string, _o?: unknown) {} },
+      setTimeout,
+    },
+  ) as { ok: boolean; readback?: { aftersaleRemark?: string } };
+  assert.equal(addrRes.ok, true, "Nested Auxo .auxo-form-item remark textarea must be located and cleared");
+  assert.equal(addrRes.readback?.aftersaleRemark, "");
+
+  // 4. ensureOpenApiAllowedForEntity fails closed when channelDriver=doudian_openapi and cloudSettings is unsynced/offline
+  await assert.rejects(
+    () =>
+      createProductFromTemplateOp(
+        {
+          st: { config: { channelDriver: "doudian_openapi" }, cloudSettings: undefined, cloud: null },
+          deps: { opts: {} },
+          assertNotRiskPaused: () => undefined,
+          runExclusive: async () => { throw new Error("should not reach runExclusive"); },
+          log: () => undefined,
+          emit: () => undefined,
+        } as never,
+        makePresaleSpec(14),
+      ),
+    /个体工商户主体|sole_prop|ltd/,
+  );
 });

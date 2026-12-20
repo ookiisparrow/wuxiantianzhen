@@ -307,15 +307,26 @@ export async function handlePublishProduct(alsoPushDoudian) {
   else if (!STATE.wsOnline) showToast("云端与小程序已发布！本机助手离线，请启动 npm run workstation 或下载 .xlsx 上架抖店", 5000);
   else {
     const cloneRes = await callWorkstation("/api/workstation/create-product", { spec: res.doudianDraftSpec }, { timeoutMs: 120_000 });
-    if (cloneRes?.ok && cloneRes?.productId) {
-      const pid = String(cloneRes.productId).trim();
-      const bindSkus = [...new Set([res.style?._id, ...(res.doudianDraftSpec?.skus || []).map((s) => s?.skuCode)].filter(Boolean))];
-      for (const skuCode of bindSkus) {
-        await callAdmin("admin.bindStyleDoudianProduct", { skuCode: String(skuCode), doudianProductId: pid });
+    const pid = String(cloneRes?.productId ?? "").trim();
+    /** @type {string[]} */
+    const bindFailures = [];
+    if (cloneRes?.ok && pid) {
+      const canonicalSku = String(res.style?._id || publishPayload.skuCode || "").trim();
+      if (canonicalSku) {
+        try {
+          await callAdmin("admin.bindStyleDoudianProduct", { skuCode: canonicalSku, doudianProductId: pid });
+        } catch (bindErr) {
+          bindFailures.push(`${canonicalSku}: ${bindErr instanceof Error ? bindErr.message : String(bindErr)}`);
+        }
       }
     }
-    addLog(`已触发本机助手克隆抖店：${res.style?._id}`);
-    showToast(`三端落库完成并已提交本机助手克隆抖店（初始安全库存 ${stock} 件）`);
+    addLog(`已触发本机助手克隆抖店：${res.style?._id}${bindFailures.length ? `（回绑警告：${bindFailures.join("；")}）` : ""}`);
+    showToast(
+      bindFailures.length
+        ? `三端落库与抖店克隆已提交，但商品 ID 回绑失败（${bindFailures[0]}），请手动核对`
+        : `三端落库完成并已提交本机助手克隆抖店（初始安全库存 ${stock} 件）`,
+      bindFailures.length ? 5500 : 3500,
+    );
   }
   await loadCatalogStudio();
   renderAll();

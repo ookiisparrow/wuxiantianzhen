@@ -130,10 +130,14 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
       if (preLbl && txt.includes(preLbl.replace(/\s+/g, ""))) { shipModeKind = "presale"; break; }
       if (spotLbl && txt.includes(spotLbl.replace(/\s+/g, ""))) { shipModeKind = "spot"; }
     }
-    const daysEl = [...document.querySelectorAll("input")].find(
-      (i) => /预售|天后发货|发货天数/.test(i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")
-        && /天|请输入/.test((i.getAttribute("placeholder") || "") + (i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")),
-    );
+    const daysEl = [...document.querySelectorAll("input")].find((i) => {
+      const t = String(i.type || "text").toLowerCase();
+      if (t === "radio" || t === "checkbox" || t === "hidden" || t === "file" || t === "button" || t === "submit") return false;
+      if (!isVis(i)) return false;
+      const host = i.closest(".auxo-form-item, .ant-form-item, [class$='-form-item'], [class*='presale'], label, div");
+      const hostText = host?.textContent || "";
+      return /预售|天后发货|发货天数/.test(hostText) && /天|请输入/.test((i.getAttribute("placeholder") || "") + hostText);
+    });
     const parsedDays = daysEl ? Number.parseInt(String(daysEl.value || "").trim(), 10) : Number.NaN;
     const presaleDays = Number.isSafeInteger(parsedDays) && parsedDays > 0 ? parsedDays : null;
     return { title, skuCodes, pricesFen, stocks, ...(shipModeKind ? { shipModeKind } : {}), presaleDays };
@@ -318,7 +322,9 @@ export function evalPrefillAddressModal(domHelpersJs: string, argExpr: string): 
       if (/售后备注|退货备注/.test(attrs)) return true;
       const id = readAttr("id");
       const linkedLbl = id && typeof modal.querySelector === "function" ? modal.querySelector(`label[for="${id}"]`) : null;
-      const host = typeof el.closest === "function" ? el.closest("[class*='form-item'], label, tr, div") : null;
+      const host = typeof el.closest === "function"
+        ? (el.closest(".auxo-form-item, .ant-form-item, [class$='-form-item'], tr, label") || el.closest("div"))
+        : null;
       const ctxText = `${linkedLbl ? textOf(linkedLbl) : ""} ${host ? textOf(host) : ""}`;
       return /售后备注|退货备注/.test(ctxText);
     };

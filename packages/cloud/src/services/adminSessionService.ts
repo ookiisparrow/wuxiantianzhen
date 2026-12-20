@@ -314,7 +314,10 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   }
   if (planned.length === 0 && !partialWh && !clearPaymentMchPatch) throw vErr("提交的配置分区未包含任何有效变更字段");
   const updatedSections: string[] = [];
-  for (const item of planned) { await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub); updatedSections.push(item.key); }
+  for (const item of planned) {
+    await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub, opts.fallbackLegalEntityId ? { fallbackLegalEntityId: opts.fallbackLegalEntityId } : undefined);
+    updatedSections.push(item.key);
+  }
   if (clearPaymentMchPatch) {
     const buildClearedPaymentDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
       const merged: Obj = { selfShipReimbFen: D.payment.selfShipReimbFen, ...extractConfigPayload(prevDoc), ...clearPaymentMchPatch };
@@ -442,8 +445,9 @@ export function parsePublishUnifiedCatalogPayload(raw: Obj) {
     sortOrder: optIntOrFb(raw.sortOrder), trafficCommissionBp, publishAction: eO(raw, "publishAction", ["save_draft", "pause_before_publish", "submit_publish"] as const) satisfies DoudianPublishAction | undefined,
     riskClass: eO(raw, "riskClass", ["core", "trial"] as const),
     productId: rawProdId ? asProductId(rawProdId) : undefined,
-    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64]] as const),
-    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen"] as const),
+    doudianPriceFen: raw.doudianPriceFen !== undefined ? asPositiveFen(reqPI(raw.doudianPriceFen, "doudianPriceFen")) : undefined,
+    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64], ["applicableAge", 64]] as const),
+    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen", "creatorQcFeeFen"] as const),
     ...pickBools(raw, ["enableCustomEmbroiderySku", "isOnSale", "requiresEnrollment", "autoSyncDoudianStock", "isZeroProfitSku", "isCreatorCollab"] as const),
   });
   return compact({ horizonDays: optBI(raw.horizonDays, "horizonDays", 1, 14), doudianShopId: sO(raw, "doudianShopId", 32), input });

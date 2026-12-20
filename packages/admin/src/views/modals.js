@@ -62,12 +62,9 @@ export function renderPhonePreviewHtml() {
   return renderSafeHtml(renderPhonePreviewSafeHtml());
 }
 
-const EXTRA_14PLUS_FORBIDDEN_WORDS = ["宝宝", "婴儿", "婴童", "幼童", "儿童", "少儿", "玩具", "安抚偶"];
-
 export function patchProductDerivedUI() {
   const p = STATE.prod, eco = calcProductEconomics(), bLen = byteLen(p.title);
-  const allForbidden = [...new Set([...FORBIDDEN_TITLE_WORDS, ...EXTRA_14PLUS_FORBIDDEN_WORDS])];
-  const hits = allForbidden.filter((w) => String(p.title || "").includes(w));
+  const hits = FORBIDDEN_TITLE_WORDS.filter((w) => String(p.title || "").includes(w));
   const titleOk = bLen >= 15 && bLen <= 60 && hits.length === 0, hasOut = eco.outOfStockYarns.length > 0;
   /** @param {string} id @param {string} cls @param {string} txt */
   const setBadge = (id, cls, txt) => { const el = byId(id); if (el) { el.className = `badge ${cls} tabular`; el.textContent = txt; } };

@@ -165,6 +165,9 @@ test("[A-01 & F-02] Workstation calls & WS carry X-Workstation-Token; product .x
       assert.equal(createdBlobs.length, 1);
       const xlsxBytes = new Uint8Array(await createdBlobs[0]!.arrayBuffer());
       assert.equal(xlsxBytes[0], 0x50); assert.equal(xlsxBytes[1], 0x4b);
+      const xlsxXml = Buffer.from(xlsxBytes).toString("utf8");
+      assert.ok(xlsxXml.includes("TZ-MOMO-01") && xlsxXml.includes("TZ-MOMO-01-CUST"), "product .xlsx must embed base and -CUST SKUs");
+      assert.ok(xlsxXml.includes("<v>7</v>") || xlsxXml.includes(">7<"), "product .xlsx must embed live safe stock qty 7");
       const liveSpec = buildProductXlsxSpec(
         { skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线小挂件包包挂饰", priceFen: 5800, enableCustomEmbroiderySku: true, customEmbroideryExtraFen: 1000, shipMode: { kind: "presale", days: 5 }, publishAction: "save_draft" },
         { "TZ-MOMO-01": { readyStock: 2, craftCapacity: 12, totalSafeQty: 14 } },

@@ -369,14 +369,19 @@ export async function tickDailyScheduleOp(
   return { triggered: "none" };
 }
 
-function assertOpenApiAllowedForEntity(ctx: EngineContext): void {
-  if (ctx.st.config?.channelDriver === "doudian_openapi" && ctx.st.cloudSettings?.entity?.legalEntityId === "sole_prop") {
-    throw new Error("个体工商户主体（sole_prop）禁止运行抖店开放平台官方接口（doudian_openapi），请切回 ego_cdp 或升级有限责任公司（ltd）");
+async function ensureOpenApiAllowedForEntity(ctx: EngineContext): Promise<void> {
+  if (ctx.st.config?.channelDriver !== "doudian_openapi") return;
+  if (!ctx.st.cloudSettings && ctx.st.cloud) {
+    await syncCloudSettingsOp(ctx);
+  }
+  const effEntity = ctx.st.cloudSettings?.entity?.legalEntityId ?? "sole_prop";
+  if (effEntity !== "ltd") {
+    throw new Error("个体工商户主体（sole_prop）或未同步确认有限责任公司（ltd）主体时禁止运行抖店开放平台官方接口（doudian_openapi），请切回 ego_cdp 或升级有限责任公司（ltd）");
   }
 }
 
 export async function createProductFromTemplateOp(ctx: EngineContext, spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
-  assertOpenApiAllowedForEntity(ctx);
+  await ensureOpenApiAllowedForEntity(ctx);
   ctx.assertNotRiskPaused("product_clone");
   return ctx.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async (token) => {
     await ctx.ensureCloudEnvStageResolved();
@@ -406,7 +411,7 @@ export async function createProductFromTemplateOp(ctx: EngineContext, spec: Doud
 
 export async function executeDispatchWaveOp(ctx: EngineContext, opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> {
   const { st, deps } = ctx;
-  assertOpenApiAllowedForEntity(ctx);
+  await ensureOpenApiAllowedForEntity(ctx);
   ctx.assertNotRiskPaused("dispatch_submit");
   return ctx.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async (token) => {
     const dispatchSrc = st.config.cloudEndpointUrl.trim();
@@ -574,7 +579,7 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
 
 export async function reconcileParcelsAndBillsOp(ctx: EngineContext): Promise<ParcelsReconcileResult> {
   const { st, deps } = ctx;
-  assertOpenApiAllowedForEntity(ctx);
+  await ensureOpenApiAllowedForEntity(ctx);
   if (!st.running && !st.riskProbeInFlight) ctx.assertNotRiskPaused("reconcile");
   return ctx.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async () => {
     const res = await deps.opts.adapter.reconcileParcelsAndBills();
@@ -598,7 +603,7 @@ export async function reconcileParcelsAndBillsOp(ctx: EngineContext): Promise<Pa
 }
 
 export async function prepareWeaverAddressSyncOp(ctx: EngineContext, action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
-  assertOpenApiAllowedForEntity(ctx);
+  await ensureOpenApiAllowedForEntity(ctx);
   ctx.assertNotRiskPaused("address_sync");
   return ctx.runExclusive(
     "address_sync",

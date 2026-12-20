@@ -146,8 +146,8 @@ export type PublishUnifiedCatalogItemContractInput = {
   templateProductId?: string; leafCategoryId?: string; publishAction?: DoudianPublishAction;
   riskClass?: "core" | "trial"; requiresEnrollment?: boolean; doudianProductId?: string;
   autoSyncDoudianStock?: boolean; isZeroProfitSku?: boolean; customCraftBonusFen?: number;
-  isCreatorCollab?: boolean; creatorName?: string; royaltyFen?: number; trafficCommissionBp?: number;
-  horizonDays?: number; doudianShopId?: string;
+  isCreatorCollab?: boolean; creatorName?: string; royaltyFen?: number; creatorQcFeeFen?: number; trafficCommissionBp?: number;
+  doudianPriceFen?: number; applicableAge?: string; horizonDays?: number; doudianShopId?: string;
 };
 
 export interface PublishUnifiedCatalogItemContractResult {

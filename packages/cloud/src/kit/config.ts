@@ -264,6 +264,7 @@ export async function readMaskedCloudAlertWebhook(db: DbAdapter): Promise<Masked
 }
 export async function mergeSystemConfig(
   db: DbAdapter, key: string, patch: Record<string, unknown>, nowUtcMs: number = Date.now(), validator?: ConfigValidator, updatedBy?: string,
+  opts?: { fallbackLegalEntityId?: string },
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) badCfg("配置项 key 与对象 patch 不能为空");
@@ -291,7 +292,12 @@ export async function mergeSystemConfig(
   const buildMergedDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
     const merged: Record<string, unknown> = { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(prevDoc), ...cleanPatch };
     validateConfigPayload(cleanKey, merged);
-    if (cleanKey === "doudian") assertDoudianDriverAllowedForEntity(merged.driver, peerFinanceCfg?.legalEntityId);
+    if (cleanKey === "doudian") {
+      const peerEntity = typeof peerFinanceCfg?.legalEntityId === "string" && peerFinanceCfg.legalEntityId.trim()
+        ? peerFinanceCfg.legalEntityId.trim()
+        : opts?.fallbackLegalEntityId?.trim();
+      assertDoudianDriverAllowedForEntity(merged.driver, peerEntity);
+    }
     if (cleanKey === "finance") assertDoudianDriverAllowedForEntity(peerDoudianCfg?.driver, merged.legalEntityId);
     validator?.(merged);
     const actor = updatedBy ?? prevDoc?.updatedBy;

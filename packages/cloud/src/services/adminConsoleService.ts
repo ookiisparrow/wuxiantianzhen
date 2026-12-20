@@ -389,8 +389,9 @@ export async function computePublishedCatalogStockAllocation<TPub extends PubCat
       const remTotalFen = Math.max(0, hardStopFen - currentMonthSalesFen);
       const isLtdDefault = effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen);
       const apportionBudget = !isLtdDefault && currentMonthSalesFen >= warnFen;
-      const budgetBySku = apportionBudget
-        ? apportionByLargestRemainder(remTotalFen, draftSkus.map((s) => ({ key: s.skuCode, weight: Math.max(1, basePlan[s.skuCode]!.craftCapacity) })))
+      const craftSkus = draftSkus.filter((s) => (basePlan[s.skuCode]?.craftCapacity ?? 0) > 0);
+      const budgetBySku = apportionBudget && craftSkus.length > 0
+        ? apportionByLargestRemainder(remTotalFen, craftSkus.map((s) => ({ key: s.skuCode, weight: basePlan[s.skuCode]!.craftCapacity })))
         : null;
       let sumSafe = 0, sumBase = 0, sumReady = 0, sumCraft = 0;
       allocatedSkus = draftSkus.map((s) => {

@@ -363,10 +363,18 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       maskedName: string; maskedPhone: string; promisedShipDeadlineAt?: number;
       saleMode?: "presale" | "spot"; buyerNote?: string; doudianRiskTags?: string[];
     }> = [];
+    const firstNonEmpty = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (v === undefined || v === null) continue;
+        const s = String(v).trim();
+        if (s) return s;
+      }
+      return "";
+    };
     const missingSkuOrderIds: string[] = [];
     const isolatedOrderIds: string[] = [];
     for (const o of rawOrders) {
-      const parentId = String(o.shop_order_id ?? o.order_id ?? o.sku_order_id ?? "").trim();
+      const parentId = firstNonEmpty(o.shop_order_id, o.order_id, o.sku_order_id);
       const hasSkuList = Array.isArray(o.sku_order_list);
       if (hasSkuList && o.sku_order_list!.length === 0) {
         isolatedOrderIds.push(parentId);
@@ -385,9 +393,9 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         extractOpenApiAddrPart(o.post_addr, "city") ||
         extractOpenApiAddrPart(o.receiver_info?.post_addr, "city") ||
         String(o.city ?? "").trim();
-      const parentMaskedName = String(o.mask_post_receiver ?? o.post_receiver ?? o.receiver_info?.post_receiver ?? o.masked_name ?? "买家*");
-      const parentMaskedPhone = String(o.mask_post_tel ?? o.post_tel ?? o.receiver_info?.post_tel ?? o.masked_phone ?? "");
-      const parentBuyerWords = String(o.buyer_words ?? o.buyer_note ?? "").trim();
+      const parentMaskedName = firstNonEmpty(o.mask_post_receiver, o.post_receiver, o.receiver_info?.post_receiver, o.masked_name) || "买家*";
+      const parentMaskedPhone = firstNonEmpty(o.mask_post_tel, o.post_tel, o.receiver_info?.post_tel, o.masked_phone);
+      const parentBuyerWords = firstNonEmpty(o.buyer_words, o.buyer_note);
       const parentDeadline = normalizeDoudianEpochMs(o.exp_ship_time ?? o.promise_ship_time);
       const parentRiskTags = [
         ...(Array.isArray(o.doudian_risk_tags) ? o.doudian_risk_tags.map((x) => String(x ?? "").trim()).filter(Boolean) : []),
@@ -406,14 +414,14 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       let parentInvalidField = false;
       for (const c of children) {
         if (!isRecord(c)) { parentInvalidField = true; break; }
-        const rawChildId = String(c.sku_order_id ?? c.order_id ?? c.sub_order_id ?? c.item_order_id ?? "").trim();
+        const rawChildId = firstNonEmpty(c.sku_order_id, c.order_id, c.sub_order_id, c.item_order_id);
         const childId = children.length === 1 ? (rawChildId || parentId) : rawChildId;
         if (!childId || (children.length > 1 && (childId === parentId || seenChildIds.has(childId)))) {
           parentInvalidField = true;
           break;
         }
         seenChildIds.add(childId);
-        const skuCode = String(c.sku_code ?? c.merchant_sku_code ?? c.code ?? c.out_sku_id ?? c.out_product_id ?? "").trim();
+        const skuCode = firstNonEmpty(c.sku_code, c.merchant_sku_code, c.code, c.out_sku_id, c.out_product_id);
         if (!skuCode) { parentMissingSku = true; break; }
         const rawQty = c.qty ?? c.combo_num ?? c.item_num;
         const qty = rawQty === undefined ? 1 : Number(rawQty);
@@ -426,7 +434,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         const childProv = extractOpenApiAddrPart(c.post_addr, "province") || String(c.province ?? "").trim() || parentProv || "待核对";
         const childCity = extractOpenApiAddrPart(c.post_addr, "city") || String(c.city ?? "").trim() || parentCity || "待核对";
         const deadline = normalizeDoudianEpochMs(c.exp_ship_time ?? c.promise_ship_time) ?? parentDeadline;
-        const buyerNote = String(c.buyer_words ?? c.buyer_note ?? "").trim() || parentBuyerWords || undefined;
+        const buyerNote = firstNonEmpty(c.buyer_words, c.buyer_note, parentBuyerWords) || undefined;
         const rawSaleMode = c.sale_mode ?? o.sale_mode;
         const rawPresell = c.presell_type ?? o.presell_type;
         const saleMode: "presale" | "spot" | undefined = rawSaleMode === "presale" || rawSaleMode === "spot"
@@ -443,8 +451,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
           ...(children.length > 1 ? { parentTotalSkuCount: children.length } : {}),
           skuCode, qty, paidFen: Math.round(paidFen),
           province: childProv, city: childCity,
-          maskedName: String(c.masked_name ?? parentMaskedName),
-          maskedPhone: String(c.masked_phone ?? parentMaskedPhone),
+          maskedName: firstNonEmpty(c.masked_name, parentMaskedName) || "买家*",
+          maskedPhone: firstNonEmpty(c.masked_phone, parentMaskedPhone),
           ...(deadline !== undefined ? { promisedShipDeadlineAt: deadline } : {}),
           ...(saleMode ? { saleMode } : {}),
           ...(buyerNote ? { buyerNote } : {}),

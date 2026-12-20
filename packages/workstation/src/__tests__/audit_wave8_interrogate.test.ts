@@ -2345,6 +2345,7 @@ test("[D-5] DoudianOpenApiDriver verify_delete_3locks fills inFlightPackageCount
 
   let preflightCalls = 0;
   const cloud = makeMockCloud({
+    "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" } }),
     "admin.checkWeaverAddressDeletePreflight": () => {
       preflightCalls++;
       return { userId: "usr_w1", weaverNo: "ZJ26010", canDelete: true, inFlightPackageIds: [] };
