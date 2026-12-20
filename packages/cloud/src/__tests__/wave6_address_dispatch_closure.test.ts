@@ -327,6 +327,15 @@ test("dispatchPoolTick quarantines pre-existing empty-orderIds packages into man
     channel: "mp_wechat", status: "confirming", dispatchableAt: T0 - 2 * MINUTE_MS,
     orderIds: [], externalOrderIds: [], isReadyStockReuse: false, attemptCount: 0, totalMin: 60,
   });
+  const badMalformedPkg = mkPkg("pkg_w6_malformed_orderids_bad", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - 2 * MINUTE_MS,
+    orderIds: [], externalOrderIds: [], isReadyStockReuse: false, attemptCount: 0, totalMin: 60,
+  });
+  const badMalformedRaw = {
+    ...badMalformedPkg,
+    orderIds: undefined,
+    externalOrderIds: undefined,
+  } as unknown as OrderPackageDoc;
   const stk = mkStock(wStock._id, "TZ-SASA-01", {
     availableQty: 1, reservedQty: 0, reservations: [],
   });
@@ -344,31 +353,35 @@ test("dispatchPoolTick quarantines pre-existing empty-orderIds packages into man
   seedRaw(COLLECTIONS.ORDER_PACKAGES, badStockPkg._id, badStockPkg);
   seedRaw(COLLECTIONS.ORDER_PACKAGES, badMtoPkg._id, badMtoPkg);
   seedRaw(COLLECTIONS.ORDER_PACKAGES, badConfirmingPkg._id, badConfirmingPkg);
+  seedRaw(COLLECTIONS.ORDER_PACKAGES, badMalformedPkg._id, badMalformedRaw);
 
   const tick = await dispatchPoolTick(wxDb, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
-  assert.equal(tick.movedToManualHold, 3, `expected all 3 empty-orderIds packages quarantined into manual_hold, got ${JSON.stringify(tick)}`);
+  assert.equal(tick.movedToManualHold, 4, `expected all 4 empty/malformed-orderIds packages quarantined into manual_hold, got ${JSON.stringify(tick)}`);
   assert.equal(tick.dispatchedCount, 1, `expected only healthy sibling dispatched, got ${JSON.stringify(tick)}`);
 
   const badStockAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badStockPkg._id);
   const badMtoAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badMtoPkg._id);
   const badConfirmingAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badConfirmingPkg._id);
+  const badMalformedAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badMalformedPkg._id);
   const goodStockAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, goodStockPkg._id);
   assert.equal(badStockAfter?.status, "manual_hold");
   assert.equal(badMtoAfter?.status, "manual_hold");
   assert.equal(badConfirmingAfter?.status, "manual_hold");
+  assert.equal(badMalformedAfter?.status, "manual_hold");
+  assert.deepEqual(badMalformedAfter?.orderIds, []);
   assert.equal(goodStockAfter?.status, "offered");
 
   const offersBadMto = await wxDb.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: badMtoPkg._id });
   assert.equal(offersBadMto.length, 0, "empty-orderIds made-to-order package must never create a dispatch offer");
 
-  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id]) {
+  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id, badMalformedPkg._id]) {
     const tkt = await wxDb.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dispatch_hold_${badId}`));
     assert.equal(tkt?.alertSeverity, "critical");
     assert.match(tkt?.content ?? "", /orderIds 为空/);
     assert.match(tkt?.content ?? "", /无关联订单号/);
   }
 
-  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id]) {
+  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id, badMalformedPkg._id]) {
     const notice = await wxDb.get<NotificationDoc>(
       COLLECTIONS.NOTIFICATIONS,
       asNotificationId(`alert_dispatch_hold_${badId}_0`),

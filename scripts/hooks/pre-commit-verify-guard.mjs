@@ -15,6 +15,34 @@ import { isMainModule, resolveGitToplevel } from "../verify-receipt.mjs";
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_WRAPPERS = new Set(["env", "command", "builtin", "nohup", "time", "sudo", "exec"]);
+const SUDO_VALUE_FLAGS = new Set([
+  "-u",
+  "--user",
+  "-g",
+  "--group",
+  "-C",
+  "--close-from",
+  "-D",
+  "--chdir",
+  "-R",
+  "--chroot",
+  "-T",
+  "--command-timeout",
+  "-h",
+  "--host",
+  "-p",
+  "--prompt",
+  "-r",
+  "--role",
+  "-t",
+  "--type",
+  "-U",
+  "--other-user",
+  "-a",
+  "--auth-type",
+  "-c",
+  "--class",
+]);
 const CONFIG_READ_FLAGS = new Set([
   "--get",
   "--get-all",
@@ -215,12 +243,7 @@ function expandNestedShellSegments(segments, depth = 0) {
   const expanded = [];
   for (const seg of segments) {
     expanded.push(seg);
-    let idx = 0;
-    while (idx < seg.length && ENV_ASSIGN_RE.test(seg[idx])) idx += 1;
-    while (idx < seg.length && SHELL_WRAPPERS.has(path.basename(seg[idx]).toLowerCase())) {
-      idx += 1;
-      while (idx < seg.length && (seg[idx].startsWith("-") || ENV_ASSIGN_RE.test(seg[idx]))) idx += 1;
-    }
+    const { idx } = consumeWrapperPrefix(seg);
     const exe = seg[idx] ? path.basename(seg[idx]).toLowerCase() : "";
     if (exe === "sh" || exe === "bash" || exe === "zsh") {
       for (let i = idx + 1; i < seg.length - 1; i += 1) {
@@ -316,7 +339,15 @@ function consumeWrapperPrefix(tokens) {
           idx += 1;
           continue;
         }
-        if (base === "env" && flag === "-C" && idx + 1 < tokens.length) {
+        if (base === "env" && (flag === "-C" || flag === "--chdir") && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (
+          base === "sudo" &&
+          (SUDO_VALUE_FLAGS.has(flag) || (/^-[A-Za-z]{2,}$/.test(flag) && /[ugCDRTphrtUac]$/.test(flag))) &&
+          idx + 1 < tokens.length
+        ) {
           idx += 2;
           continue;
         }

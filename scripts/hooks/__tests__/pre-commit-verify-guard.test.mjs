@@ -265,6 +265,9 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
       "exec gh pr merge 6 --admin",
       "sh -c 'gh pr merge 6 --admin'",
       "gh -R ookiisparrow/wuxiantianzhen pr merge 6 --admin",
+      'sudo -E -u root git push origin main',
+      'sudo -u root gh pr merge 6 --admin',
+      'sudo -Eu root sh -c "gh pr merge 6 --admin"',
     ];
     for (const cmd of deniedOnMain) {
       const dec = inspectCommandForHookBypass(cmd, onMain);

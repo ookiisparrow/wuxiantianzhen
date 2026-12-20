@@ -124,7 +124,6 @@ test("Pre-push guard: .githooks/pre-push exists and verify receipt blocks missin
     ]);
     assert.equal(pushClean.ok, true, JSON.stringify(pushClean.failures));
 
-    // 2b) Direct push or delete targeting refs/heads/main or refs/heads/master is blocked even with a valid receipt
     for (const protectedRef of ["refs/heads/main", "refs/heads/master"]) {
       const directPush = prePushMod.checkPrePushRefs(dir, [
         { localRef: "refs/heads/feat/verified-branch", localSha: head1, remoteRef: protectedRef, remoteSha: "0".repeat(40) },

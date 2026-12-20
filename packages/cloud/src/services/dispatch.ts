@@ -112,17 +112,20 @@ async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: num
 }
 const EMPTY_ORDER_IDS_HOLD_REASON = "包裹关联子订单列表为空（orderIds 为空），已拦截自动派单并转人工核查";
 const hasEmptyOrderIds = (pkg: OrderPackageDoc): boolean => !Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0;
+const normalizeOrderIdList = (ids: unknown): OrderPackageDoc["orderIds"] => (Array.isArray(ids) ? ids : []);
 async function emitDispatchHoldAlert(db: DbAdapter, pkg: OrderPackageDoc, reason: string, now: number): Promise<void> {
+  const safeExternalOrderIds = Array.isArray(pkg.externalOrderIds) ? pkg.externalOrderIds : [];
+  const safeOrderIds = normalizeOrderIdList(pkg.orderIds);
   const ticketId = pkg.lastManualResetAttempt ? `tkt_dispatch_hold_${pkg._id}_r${pkg.lastManualResetAttempt}` : `tkt_dispatch_hold_${pkg._id}`;
   await ensureIdempotentAlertTicket(db, {
     _id: ticketId, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-    content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/") || "无关联订单号"}）无法自动匹配织女已转人工挂起：${reason}，请运营人工拆单或改派`,
+    content: `包裹 ${pkg._id}（订单 ${safeExternalOrderIds.join("/") || safeOrderIds.join("/") || "无关联订单号"}）无法自动匹配织女已转人工挂起：${reason}，请运营人工拆单或改派`,
   });
   await emitAdminSystemAlert(db, {
     alertId: `alert_dispatch_hold_${pkg._id}_${pkg.attemptCount}`,
     scene: "dispatch_manual_hold",
     nowUtcMs: now,
-    payload: { packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, reason },
+    payload: { packageId: pkg._id, externalOrderIds: safeExternalOrderIds, reason },
   });
 }
 function resolveDispatchWindowStartUtcMs(nowUtcMs: number, startHHMM: string): number {
@@ -237,10 +240,13 @@ async function dispatchPoolTickLocked(
   await runBounded(confirming, BATCH_CONCURRENCY, async (pkg) => {
     if (!isDispatchEligiblePkg(pkg)) return;
     if (hasEmptyOrderIds(pkg)) {
-      const clearStockPatch = pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+      const clearStockPatch = {
+        ...(pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
+        ...(Array.isArray(pkg.orderIds) ? {} : { orderIds: [] }),
+      };
       if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
         movedToManualHold++;
-        await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
+        await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
         await emitDispatchHoldAlert(db, pkg, EMPTY_ORDER_IDS_HOLD_REASON, now);
       }
       return;
@@ -566,13 +572,16 @@ async function dispatchPoolTickLocked(
       moved = await db.transaction(async (tx) => {
         const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
         if (!freshPkg || freshPkg.status !== "waiting_dispatch" || hasActiveAftersaleFreeze(freshPkg)) return false;
-        const clearStockPatch = freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+        const clearStockPatch = {
+          ...(freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
+          ...(Array.isArray(freshPkg.orderIds) ? {} : { orderIds: [] }),
+        };
         return (await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, now)).moved;
       });
     } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
     if (!moved) return;
     movedToManualHold++;
-    await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
+    await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
     await emitDispatchHoldAlert(db, pkg, reason, now);
   });
   await runBounded(waitAlertPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
