@@ -193,7 +193,12 @@ test("multi-package >60 KB diff chunks deterministically with truncatedBytes ===
     assert.equal(allPrompts.includes(wsMarker), true);
 
     const receipt = JSON.parse(fs.readFileSync(mod.getAiReviewReceiptPath(repoDir), "utf8"));
+    assert.equal(receipt.schemaVersion, 4);
     assert.equal(receipt.schemaVersion, mod.AI_REVIEW_RECEIPT_SCHEMA_VERSION);
+    assert.equal(receipt.diffScope, "worktree");
+    assert.equal(receipt.baseRef, null);
+    assert.equal(receipt.baseCommit, null);
+    assert.match(String(receipt.patchId), /^sha256:[0-9a-f]{64}$/);
     assert.equal(receipt.reviewerVendor, "google");
     assert.equal(receipt.reviewerModel, "gemini-2.5-pro");
     assert.equal(receipt.effort, "medium");
@@ -233,6 +238,10 @@ test("receipt evaluation rejects tampered metadata fields and non-zero truncated
       { reviewerVendor: "" },
       { reviewerModel: "" },
       { effort: "" },
+      { diffScope: "base" },
+      { baseRef: "main" },
+      { baseCommit: "a".repeat(40) },
+      { patchId: "not-a-valid-patch-id" },
     ]) {
       const next = { ...base, ...patch };
       next.digest = mod.computeAiReviewReceiptDigest(next);
@@ -243,8 +252,287 @@ test("receipt evaluation rejects tampered metadata fields and non-zero truncated
     const unsignedTamper = { ...base, reviewerVendor: "openai" };
     fs.writeFileSync(rPath, JSON.stringify(unsignedTamper), "utf8");
     assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+
+    const unsignedPatchIdTamper = { ...base, patchId: "0".repeat(40) };
+    fs.writeFileSync(rPath, JSON.stringify(unsignedPatchIdTamper), "utf8");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("receipt v4 preserves validity across amend/rebase via patchId, rejects 1-line edits, widened base, and tampered patchId/digest", async () => {
+  const mod = await loadAiReview();
+  const repoDir = initTempRepo();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ai-rev-pid-"));
+  try {
+    const m0 = runGit(repoDir, ["rev-parse", "HEAD"]);
+    writeFile(repoDir, "docs/base.md", "base\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "base"]);
+    const m1 = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    runGit(repoDir, ["checkout", "-b", "feat"]);
+    writeFile(repoDir, "packages/cloud/src/feature.ts", "export const feat = 1;\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "feat initial"]);
+
+    const logFile = path.join(binDir, "calls.jsonl");
+    const fakeAgy = makeFakeAgy(binDir, logFile);
+    const run = spawnSync(process.execPath, [AI_REVIEW_SCRIPT, "--base", "main", "--agy-bin", fakeAgy, "--json"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    const rPath = mod.getAiReviewReceiptPath(repoDir);
+    const receipt = JSON.parse(fs.readFileSync(rPath, "utf8"));
+    assert.equal(receipt.schemaVersion, 4);
+    assert.equal(receipt.diffScope, "base");
+    assert.equal(receipt.baseRef, "main");
+    assert.equal(receipt.baseCommit, m1);
+    assert.equal(receipt.patchId, mod.computeDiffPatchId(repoDir, { baseRef: "main" }));
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "pass");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: m0 }).status, "stale");
+
+    runGit(repoDir, ["commit", "--amend", "-m", "feat amended message"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "pass");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: "main" }).status, "pass");
+
+    runGit(repoDir, ["checkout", "main"]);
+    writeFile(repoDir, "docs/upstream.md", "upstream change\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "upstream"]);
+    runGit(repoDir, ["checkout", "feat"]);
+    runGit(repoDir, ["rebase", "main"]);
+
+    const rebasedTree = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
+    assert.notEqual(rebasedTree, receipt.reviewedTreeHash);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "pass");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: "main" }).status, "pass");
+
+    const tamperedPatchSigned = { ...receipt, patchId: `sha256:${"0".repeat(64)}` };
+    tamperedPatchSigned.digest = mod.computeAiReviewReceiptDigest(tamperedPatchSigned);
+    fs.writeFileSync(rPath, JSON.stringify(tamperedPatchSigned), "utf8");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+
+    const legacySha1Signed = { ...receipt, patchId: "0".repeat(40) };
+    legacySha1Signed.digest = mod.computeAiReviewReceiptDigest(legacySha1Signed);
+    fs.writeFileSync(rPath, JSON.stringify(legacySha1Signed), "utf8");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+
+    const tamperedDigest = { ...receipt, digest: "f".repeat(64) };
+    fs.writeFileSync(rPath, JSON.stringify(tamperedDigest), "utf8");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+
+    fs.writeFileSync(rPath, JSON.stringify(receipt), "utf8");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "pass");
+
+    writeFile(repoDir, "packages/cloud/src/feature.ts", "export const feat = 2;\n");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "one-line edit"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "stale");
+
+    assert.equal(mod.computeDiffPatchId(repoDir, {}), null);
+    writeFile(repoDir, "empty.txt", "");
+    assert.match(String(mod.computeDiffPatchId(repoDir, {})), /^sha256:[0-9a-f]{64}$/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("receipt v4 rejects whitespace-only edits in strings and moved hunks after commit", async () => {
+  const mod = await loadAiReview();
+  const repoDir = initTempRepo();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ai-rev-ws-"));
+  try {
+    writeFile(
+      repoDir,
+      "guard.ts",
+      [
+        "export const preamble = 0;",
+        "export function run() {",
+        "  step1();",
+        "  step2();",
+        "  sensitive();",
+        "  step3();",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFile(repoDir, "cmd.ts", 'export const cmd = "init";\n');
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "seed"]);
+    const baseHead = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFile(repoDir, "cmd.ts", 'export const cmd = "rm -rf /tmp/x y";\n');
+    writeFile(
+      repoDir,
+      "guard.ts",
+      [
+        "export const preamble = 0;",
+        "export function run() {",
+        "  step1();",
+        "  checkAuth();",
+        "  step2();",
+        "  sensitive();",
+        "  step3();",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFile(repoDir, "alpha.ts", "export const alpha = true;\n");
+
+    const fakeAgy = makeFakeAgy(binDir, path.join(binDir, "calls.jsonl"));
+    const run = spawnSync(process.execPath, [AI_REVIEW_SCRIPT, "--agy-bin", fakeAgy, "--json"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const receipt = JSON.parse(fs.readFileSync(mod.getAiReviewReceiptPath(repoDir), "utf8"));
+    assert.match(receipt.patchId, /^sha256:[0-9a-f]{64}$/);
+
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "reviewed"]);
+    assert.equal(mod.computeDiffPatchId(repoDir, { baseRef: baseHead }), receipt.patchId);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: baseHead }).status, "pass");
+
+    writeFile(repoDir, "cmd.ts", 'export const cmd = "rm -rf /tmp/xy";\n');
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "--amend", "-m", "whitespace mutation"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: baseHead }).status, "stale");
+
+    writeFile(repoDir, "cmd.ts", 'export const cmd = "rm -rf /tmp/x y";\n');
+    writeFile(
+      repoDir,
+      "guard.ts",
+      [
+        "export const preamble = 0;",
+        "export function run() {",
+        "  step1();",
+        "  step2();",
+        "  sensitive();",
+        "  checkAuth();",
+        "  step3();",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "--amend", "-m", "moved guard hunk"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: baseHead }).status, "stale");
+
+    writeFile(
+      repoDir,
+      "guard.ts",
+      [
+        "export const preamble = 0;",
+        "export function run() {",
+        "  step1();",
+        "  checkAuth();",
+        "  step2();",
+        "  sensitive();",
+        "  step3();",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "--amend", "-m", "restored"]);
+    runGit(repoDir, ["checkout", "-b", "upstream-shift", baseHead]);
+    writeFile(
+      repoDir,
+      "guard.ts",
+      [
+        "export const header1 = 1;",
+        "export const header2 = 2;",
+        "export const header3 = 3;",
+        "export const header4 = 4;",
+        "export const header5 = 5;",
+        "export const preamble = 0;",
+        "export function run() {",
+        "  step1();",
+        "  step2();",
+        "  sensitive();",
+        "  step3();",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "shift guard lines"]);
+    const shiftedBase = runGit(repoDir, ["rev-parse", "HEAD"]);
+    runGit(repoDir, ["checkout", "main"]);
+    runGit(repoDir, ["rebase", "upstream-shift"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: shiftedBase }).status, "pass");
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("worktree receipt survives committing the reviewed dirty diff and rejects widened baseRef", async () => {
+  const mod = await loadAiReview();
+  const repoDir = initTempRepo();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ai-rev-wt-"));
+  try {
+    const earlierBase = runGit(repoDir, ["rev-parse", "HEAD"]);
+    writeFile(repoDir, "a.ts", "export const a = 1;\n");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "intermediate"]);
+    const reviewedBase = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFile(repoDir, "b.ts", "export const b = 1;\n");
+    const fakeAgy = makeFakeAgy(binDir, path.join(binDir, "calls.jsonl"));
+    const run = spawnSync(process.execPath, [AI_REVIEW_SCRIPT, "--agy-bin", fakeAgy, "--json"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "commit reviewed dirty diff"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: reviewedBase }).status, "pass");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: earlierBase }).status, "stale");
+
+    runGit(repoDir, ["commit", "--amend", "-m", "amended message"]);
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "pass");
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir, null, { baseRef: reviewedBase }).status, "pass");
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("--cached review does not create or overwrite the worktree receipt", async () => {
+  const mod = await loadAiReview();
+  const repoDir = initTempRepo();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ai-rev-cached-"));
+  try {
+    writeFile(repoDir, "staged.ts", "export const s = 1;\n");
+    runGit(repoDir, ["add", "staged.ts"]);
+    const fakeAgy = makeFakeAgy(binDir, path.join(binDir, "calls.jsonl"));
+    const first = spawnSync(process.execPath, [AI_REVIEW_SCRIPT, "--cached", "--agy-bin", fakeAgy, "--json"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.equal(first.status, 0, first.stderr);
+    const rPath = mod.getAiReviewReceiptPath(repoDir);
+    assert.equal(fs.existsSync(rPath), false);
+
+    mod.writeAiReviewReceipt(repoDir, { status: "warn", blockers: [], warnings: [{}] });
+    const beforeContent = fs.readFileSync(rPath, "utf8");
+    const second = spawnSync(process.execPath, [AI_REVIEW_SCRIPT, "--cached", "--agy-bin", fakeAgy, "--json"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(fs.readFileSync(rPath, "utf8"), beforeContent);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
   }
 });
 
