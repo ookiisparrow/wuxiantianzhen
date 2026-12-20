@@ -290,6 +290,7 @@ test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local
       "admin.workstationHeartbeat": () => ({ ok: true }),
       "admin.bindStyleDoudianProduct": () => ({ ok: true }),
     });
+    const exportCalls: Array<{ reportKind: string; resumeTaskId?: string }> = [];
     await withWorkstationServer(
       {
         statePath,
@@ -298,8 +299,9 @@ test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local
         doudianOrigin: TWIN_DOUDIAN,
         cloudClient: prodCloud,
         transport: makeTransport({
-          async triggerExportReport({ reportKind }) {
-            return { ok: true, reportKind, status: "queued", taskId: `prod_task_${reportKind}` };
+          async triggerExportReport({ reportKind, resumeTaskId }) {
+            exportCalls.push({ reportKind, ...(resumeTaskId ? { resumeTaskId } : {}) });
+            return { ok: true, reportKind, status: "queued", taskId: resumeTaskId ?? `task_${exportCalls.length}_${reportKind}` };
           },
           async capturePassiveJson(p) {
             if (p.directFetchKind === "orderList") {
@@ -326,19 +328,21 @@ test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local
         });
         assert.equal(swLocal.status, 200);
         assert.deepEqual(ws.egoDriver.getLearnedProductIds(), {}, "prod learnedProductIdBySku must not leak into local");
-        // Cooldown from prod must not block local export against Digital Twin!
+        // Cooldown & pendingExportTasks from prod must not leak into local export against Digital Twin!
         const localExp = await ws.engine.triggerExportAndIngest("aftersales");
         assert.equal(localExp.status, "queued", "prod exportCooldownUntil must not leak into local");
+        assert.equal(exportCalls[1]?.resumeTaskId, undefined, "local export must NOT inherit prod's pendingExportTasks.aftersales");
 
-        // Switch local -> prod: prod's learnedProductIdBySku & cooldown must restore!
+        // Switch local -> prod: prod's learnedProductIdBySku & pendingExportTasks must restore!
         const swProd = await req("/api/workstation/switch-env", {
           method: "POST",
           body: { target: "prod", cloudEndpointUrl: PROD_DB, cloudAdminToken: "tok_prod", runSelfCheck: false },
         });
         assert.equal(swProd.status, 200);
         assert.equal(ws.egoDriver.getLearnedProductIds()["TZ-PROD-ONLY"], "39990001", "prod learnedProductIdBySku must restore on return to prod");
-        const prodExpCooldown = await ws.engine.triggerExportAndIngest("aftersales");
-        assert.equal(prodExpCooldown.status, "queued", "prod pendingExportTasks.aftersales should resume (not leak local's)");
+        const prodExpResume = await ws.engine.triggerExportAndIngest("aftersales");
+        assert.equal(prodExpResume.status, "queued");
+        assert.equal(exportCalls[2]?.resumeTaskId, "task_1_aftersales", "returning to prod must resume prod's exact saved taskId");
       },
     );
 

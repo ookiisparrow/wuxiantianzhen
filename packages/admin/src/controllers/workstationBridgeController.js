@@ -410,14 +410,19 @@ export async function handleSwitchDbMode(targetMode) {
         : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
     let nextTok = getStoredStageJwt(nextMode) || "";
     let switchedWsViaEndpoint = false;
+    let stagingAuthRequired = false;
     let nextWsSnapshot = null;
     if ((nextMode === "local" || nextMode === "staging") && STATE.wsOnline) {
       try {
-        const swRes = await callWorkstation("/api/workstation/switch-env", {
-          target: nextMode,
-          cloudEndpointUrl: nextUrl,
-          ...(nextTok ? { cloudAdminToken: nextTok } : {}),
-        });
+        const swRes = await callWorkstation(
+          "/api/workstation/switch-env",
+          {
+            target: nextMode,
+            cloudEndpointUrl: nextUrl,
+            ...(nextTok ? { cloudAdminToken: nextTok } : {}),
+          },
+          nextMode === "staging" ? { timeoutMs: 25_000 } : undefined,
+        );
         if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
         if (nextMode === "staging" && typeof swRes?.cloudAdminToken === "string" && swRes.cloudAdminToken.trim()) {
           nextTok = swRes.cloudAdminToken.trim();
@@ -427,10 +432,12 @@ export async function handleSwitchDbMode(targetMode) {
         if (!(nextMode === "staging" && swErr && typeof swErr === "object" && "code" in swErr && swErr.code === "STAGING_AUTH_REQUIRED")) {
           throw swErr;
         }
+        stagingAuthRequired = true;
+        storageSet(STAGING_JWT_SESSION_KEY, "");
         nextTok = "";
       }
     }
-    if (curMode === "staging" && STATE.adminToken) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
+    if (curMode === "staging" && STATE.adminToken && !stagingAuthRequired) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
     if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
     Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false, envRecoveredBannerText: "" });
     applyStageSession({ endpointUrl: nextUrl, token: nextTok, dbModeToPersist: nextMode, snapshot: nextWsSnapshot });

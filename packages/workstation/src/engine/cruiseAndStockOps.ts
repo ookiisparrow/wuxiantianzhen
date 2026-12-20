@@ -698,9 +698,10 @@ export async function runOrdersAndStockCruiseOp(
       const mergedRefundParents: Record<string, string> = { ...(scan.committedRefundParentByExternalId ?? {}) };
       const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
       let orderPullFromPage: OrdersPullResult | undefined;
+      let aftersalesCsvSynced = scan.ingestedFiles.some((f) => f.kind === "refunds");
 
       if (!hasPairedCsvAlready && !st.riskPaused) {
-        if (isBackgroundAutoExportAllowed("aftersales") && !scan.ingestedFiles.some((f) => f.kind === "refunds")) {
+        if (isBackgroundAutoExportAllowed("aftersales") && !aftersalesCsvSynced) {
           const validAfterResume = ctx.getValidPendingExportTaskId("aftersales");
           const afterRes = await runExportAndIngestInternalOp(ctx, token, "aftersales", 30, {
             skipHotFolderScan: true,
@@ -709,6 +710,11 @@ export async function runOrdersAndStockCruiseOp(
           });
           if (afterRes.status === "needs_human_verify" && afterRes.verifyType === "auth_expired") {
             throw new Error(`AUTH_EXPIRED: ${afterRes.reason ?? "抖店 aftersales 导出登录失效"}`);
+          }
+          if (afterRes.status === "failed") {
+            const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`;
+            ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales");
+            throw new Error(errText);
           }
           if (afterRes.status === "downloaded" && !st.riskPaused) {
             const downloadedPaths = afterRes.savedPath ? new Set([path.resolve(afterRes.savedPath)]) : undefined;
@@ -722,10 +728,24 @@ export async function runOrdersAndStockCruiseOp(
             if (scan.committedRefundParentByExternalId) Object.assign(mergedRefundParents, scan.committedRefundParentByExternalId);
             for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
             emitQuarantinedCsvAlert(ctx, scan);
+            if (scan.errors.length > 0) {
+              if (mergedRefundExternalIds.size > 0) {
+                await handleCsvHotFolderPostIngestOp(ctx, token, {
+                  ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
+                  ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
+                }, { skipAutoCancel: true });
+              }
+              const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
+              ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
+              throw new Error(errText);
+            }
+            if (scan.ingestedFiles.some((f) => f.kind === "refunds")) aftersalesCsvSynced = true;
           }
         }
         if (!scan.ingestedFiles.some((f) => f.kind === "orders") && !st.riskPaused) {
-          if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+          if (!aftersalesCsvSynced) {
+            ctx.log("warn", "售后导出通道本轮未完成同步（排队/冷却/验证降级），按 Fail-Closed 暂缓本轮订单分页入库防漏拦退单");
+          } else if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
             assertEnginePullAllowed(ctx, "pull_orders");
             let preWalOk = false;
             if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
@@ -745,7 +765,7 @@ export async function runOrdersAndStockCruiseOp(
           } else {
             orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales();
           }
-          for (const id of orderPullFromPage.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
+          for (const id of orderPullFromPage?.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
         }
       }
       const combinedScan: CsvHotFolderScanResult = {

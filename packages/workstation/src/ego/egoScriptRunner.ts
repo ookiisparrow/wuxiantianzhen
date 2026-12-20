@@ -428,6 +428,7 @@ if (!authBlocked && !verifyBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !
   authBlocked = LOGIN_URL_RE.test(curHref);
   verifyBlocked = VERIFY_URL_RE.test(curHref);
   onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
+  if (verifyBlocked) preCaptcha = true;
 }
 if ((authBlocked || verifyBlocked) && !navigatedToTarget) {
   let _shouldGoto = authBlocked && !verifyBlocked ? _FORCE_NAV_ON_LOGIN : false;

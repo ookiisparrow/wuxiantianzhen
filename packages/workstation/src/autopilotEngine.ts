@@ -683,6 +683,10 @@ export class WorkstationAutopilotEngine {
         if (!existingIds.has(saved.id)) { st.exceptions.push({ ...saved }); existingIds.add(saved.id); }
       }
       st.stashedProdExceptions = null;
+    } else if (opts?.fromStage && opts.fromStage !== targetStage && opts.fromStage !== "prod" && targetStage !== "prod") {
+      const beforeCrossPrune = st.exceptions.length;
+      st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
+      clearedExceptionsCount += beforeCrossPrune - st.exceptions.length;
     }
     if (st.riskPaused?.source === "cloud") {
       const preservedCaptchas = st.exceptions.filter((e) => e.kind === "captcha");

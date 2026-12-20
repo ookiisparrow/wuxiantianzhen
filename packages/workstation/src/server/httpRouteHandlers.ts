@@ -641,6 +641,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       if (target === "staging") {
         const curStagingProfile = deps.getStagingProfile();
         const curProdProfile = deps.getProdProfile();
+        const liveBefore = engine.getConfig();
         const rawCandidate = typeof body.cloudEndpointUrl === "string" ? body.cloudEndpointUrl.trim() : "";
         const targetEndpoint =
           rawCandidate ||
@@ -649,15 +650,21 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         if (!targetEndpoint || !isAllowedEndpoint(targetEndpoint) || isLoopbackHttpUrl(targetEndpoint)) {
           return badReq(res, `线上测试（staging）网关地址非法：${targetEndpoint || "(空)"}`);
         }
-        const prodProtectedUrls = new Set<string>([
-          DEFAULT_PROD_CLOUD_ENDPOINT_URL,
-          ...(curProdProfile?.cloudEndpointUrl ? [curProdProfile.cloudEndpointUrl.trim()] : []),
+        const normalizeEndpointKey = (raw: string): string => {
+          const c = raw.trim();
+          if (!c || !URL.canParse(c)) return c.toLowerCase().replace(/\/+$/, "");
+          const u = new URL(c);
+          return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+        };
+        const prodProtectedKeys = new Set<string>([
+          normalizeEndpointKey(DEFAULT_PROD_CLOUD_ENDPOINT_URL),
+          ...(curProdProfile?.cloudEndpointUrl ? [normalizeEndpointKey(curProdProfile.cloudEndpointUrl)] : []),
+          ...(inferStage(liveBefore.cloudEndpointUrl) === "prod" ? [normalizeEndpointKey(liveBefore.cloudEndpointUrl)] : []),
         ]);
-        if (prodProtectedUrls.has(targetEndpoint)) {
+        if (prodProtectedKeys.has(normalizeEndpointKey(targetEndpoint))) {
           return badReq(res, `禁止将正式云端地址作为线上测试（staging）地址切换：${targetEndpoint}`);
         }
 
-        const liveBefore = engine.getConfig();
         const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
         const candidateToken =
           trimStr(body.cloudAdminToken) ||
@@ -715,16 +722,31 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
           validToken = refreshed.token;
           validDeviceId = refreshed.deviceId;
           validRefreshToken = refreshed.refreshToken;
+          const latestStgProfile = deps.getStagingProfile();
+          deps.setStagingProfile(buildStagingProfile({
+            cloudEndpointUrl: targetEndpoint,
+            cloudAdminToken: validToken,
+            deviceId: validDeviceId,
+            deviceRefreshToken: validRefreshToken,
+            autopilotEnabled: latestStgProfile?.autopilotEnabled,
+            autopilotMode: latestStgProfile?.autopilotMode,
+          }));
+          if (inferStage(engine.getConfig().cloudEndpointUrl) === "staging") {
+            deps.setLiveCreds({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
+            engine.applyRefreshedCloudToken({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
+          }
+          deps.persistNow();
         }
         steps.push({ id: "auth_verify", label: "核验线上测试云端凭证", ok: true, durationMs: Date.now() - s1Start });
 
         const s2Start = Date.now();
         await deps.httpCloudClient?.waitForIdle(2_000);
         if (rejectIfSwitchEnvBlocked()) return;
-        if (inferStage(liveBefore.cloudEndpointUrl) === "prod") {
-          deps.syncProdProfileFromLiveConfig(liveBefore);
+        const liveBeforeNow = engine.getConfig();
+        if (inferStage(liveBeforeNow.cloudEndpointUrl) === "prod") {
+          deps.syncProdProfileFromLiveConfig(liveBeforeNow, { preserveRotatedCreds: true });
         }
-        const pauseLiveAutopilot = deps.isLiveDoudianTarget && liveBefore.autopilotEnabled && body.keepAutopilot !== true;
+        const pauseLiveAutopilot = deps.isLiveDoudianTarget && liveBeforeNow.autopilotEnabled && body.keepAutopilot !== true;
         deps.setStagingProfile(buildStagingProfile({
           cloudEndpointUrl: targetEndpoint,
           cloudAdminToken: validToken,

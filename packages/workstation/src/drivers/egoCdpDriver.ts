@@ -233,9 +233,23 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     this.verifyObservedShopId(this.extractObservedShopIdFromCapture(cap), contextLabel);
   }
 
-  private verifyActiveShopIdentity(contextLabel: string): void {
+  private async ensureActiveShopIdentity(contextLabel: string): Promise<void> {
     const observed = this.forensics?.getRecentObservedShopId() ?? this.lastObservedShopId;
-    this.verifyObservedShopId(observed, contextLabel);
+    if (observed) {
+      this.verifyObservedShopId(observed, contextLabel);
+      return;
+    }
+    const slot = normalizeLogicalShopSlot(this.getCurrentShopId());
+    const hasConfiguredBinding = Object.entries(this.shopBindings).some(
+      ([k, v]) => normalizeLogicalShopSlot(k) === slot && Boolean(normalizePlatformShopId(v)),
+    );
+    if (hasConfiguredBinding && typeof this.opts.transport.runDeltaProbe === "function") {
+      const snap = await this.runDeltaProbe();
+      if (snap && typeof snap.errorDetail === "string" && /SHOP_MISMATCH/.test(snap.errorDetail)) {
+        throw new Error(snap.errorDetail);
+      }
+    }
+    this.verifyActiveShopIdentity(contextLabel);
   }
 
   private getDispatchConfig(): CdpDispatchConfig {
@@ -311,6 +325,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return watermark ? Math.max(floor, watermark - 24 * 3600) : floor;
   }
 
+  private verifyActiveShopIdentity(contextLabel: string): void {
+    const observed = this.forensics?.getRecentObservedShopId() ?? this.lastObservedShopId;
+    this.verifyObservedShopId(observed, contextLabel);
+  }
+
   private async captureEndpoint(
     key: keyof DoudianLocatorsConfig["passiveJsonEndpoints"],
     label: string,
@@ -345,8 +364,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> { return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] }; }
   async triggerExportReport(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; lockToken?: BrowserLockToken }): Promise<DoudianExportTriggerResult> {
     if (!this.opts.transport.triggerExportReport) return { ok: false, reportKind: params.reportKind, status: "failed", reason: "当前传输层未启用抖店导出中心直连能力" };
+    await this.ensureActiveShopIdentity("抖店导出中心");
+    const res = await this.withBrowserLock("trigger_export_report", params.lockToken, (lockToken) => this.opts.transport.triggerExportReport!({ ...params, lockToken }));
     this.verifyActiveShopIdentity("抖店导出中心");
-    return this.withBrowserLock("trigger_export_report", params.lockToken, (lockToken) => this.opts.transport.triggerExportReport!({ ...params, lockToken }));
+    return res;
   }
 
   async runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> {
@@ -364,7 +385,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult> {
-    this.verifyActiveShopIdentity("商品模板新建");
+    await this.ensureActiveShopIdentity("商品模板新建");
     return this.withBrowserLock("creating_product", opts?.lockToken, async (lockToken) => {
       const res = await runProductCloneWriter(spec, { transport: this.opts.transport, locators: this.getLocators(), lockToken, healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath });
       if (res.productId) {
@@ -576,7 +597,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     checkSameCloudEnv?: () => boolean;
     lockToken?: BrowserLockToken;
   }): Promise<AutoReshipResult> {
-    this.verifyActiveShopIdentity("自动换快递");
+    await this.ensureActiveShopIdentity("自动换快递");
     return this.withBrowserLock("auto_reship", opts?.lockToken, (lockToken) =>
       executeAutoReshipTasksOp(
         {
@@ -605,7 +626,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     liveRefundedOrderIds: readonly string[];
     lockToken?: BrowserLockToken;
   }): Promise<DryRunOnlinePostResult> {
-    this.verifyActiveShopIdentity("在线寄件演练");
+    await this.ensureActiveShopIdentity("在线寄件演练");
     return this.withBrowserLock("dry_run_online_post", params.lockToken, (lockToken) =>
       dryRunOnlinePostSingleOrderOp(
         {

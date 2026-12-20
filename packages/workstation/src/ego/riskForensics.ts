@@ -205,7 +205,7 @@ export function resolveEffectiveWriteStage(input: {
 }): EnvStage {
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
   const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
-  const stagingUrls = input.stagingUrls?.length ? input.stagingUrls : resolveStagingUrlsFromEnv();
+  const stagingUrls = [...new Set([...resolveStagingUrlsFromEnv(), ...(input.stagingUrls ?? [])].map((u) => String(u ?? "").trim()).filter(Boolean))];
   const inferOpts = stagingUrls.length > 0 ? { stagingUrls } : undefined;
   const cloudUrlStage = inferEnvStageFromUrl(cloudUrl, inferOpts);
   const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl, inferOpts) : undefined;
@@ -351,7 +351,13 @@ export function evaluateShopIdentityGuard(input: {
   const observed = normalizePlatformShopId(input.observedShopId);
   if (!observed) return { ok: true };
   const slot = normalizeLogicalShopSlot(input.logicalShopId);
-  const boundForSlot = normalizePlatformShopId(input.bindings[slot]);
+  let boundForSlot: string | undefined;
+  for (const [k, v] of Object.entries(input.bindings)) {
+    if (normalizeLogicalShopSlot(k) === slot) {
+      boundForSlot = normalizePlatformShopId(v);
+      if (boundForSlot) break;
+    }
+  }
   if (boundForSlot) {
     if (boundForSlot !== observed) {
       return {
