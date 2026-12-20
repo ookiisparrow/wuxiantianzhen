@@ -125,7 +125,10 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     let shipModeKind: "spot" | "presale" | undefined;
     const checkedRadios = [...document.querySelectorAll("input[type='radio']:checked, [role='radio'][aria-checked='true'], [class*='radio'][class*='checked'], [aria-pressed='true']")];
     for (const el of checkedRadios) {
-      const labelHost = el.closest("label, [role='radio'], [class*='radio-wrapper'], [class*='radio'], [class*='option']") || el.parentElement || el;
+      const labelHost = el.closest("label, [class*='radio-wrapper'], [role='radio'], [class*='option']")
+        || el.closest("[class*='radio']")
+        || el.parentElement
+        || el;
       const txt = norm(labelHost, true);
       if (preLbl && txt.includes(preLbl.replace(/\s+/g, ""))) { shipModeKind = "presale"; break; }
       if (spotLbl && txt.includes(spotLbl.replace(/\s+/g, ""))) { shipModeKind = "spot"; }
@@ -134,7 +137,8 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
       const t = String(i.type || "text").toLowerCase();
       if (t === "radio" || t === "checkbox" || t === "hidden" || t === "file" || t === "button" || t === "submit") return false;
       if (!isVis(i)) return false;
-      const host = i.closest(".auxo-form-item, .ant-form-item, [class$='-form-item'], [class*='presale'], label, div");
+      const host = i.closest(".auxo-form-item, .ant-form-item, [class$='-form-item'], [class*='presale'], label")
+        || i.closest("div");
       const hostText = host?.textContent || "";
       return /预售|天后发货|发货天数/.test(hostText) && /天|请输入/.test((i.getAttribute("placeholder") || "") + hostText);
     });

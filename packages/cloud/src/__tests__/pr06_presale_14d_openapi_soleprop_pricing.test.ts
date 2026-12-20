@@ -6,6 +6,7 @@ import {
   REQUIRED_APPLICABLE_AGE,
   asFen,
   asPatternId,
+  asProductId,
   asSkuCode,
   asUserId,
   computeMinBreakEvenPriceFen,
@@ -452,4 +453,39 @@ test("[PR06 review regression] admin.publishUnifiedCatalogItem preserves creator
     doudian: { driver: "doudian_openapi" },
   });
   assert.equal(okFallbackLtd.ok, true, okFallbackLtd.ok ? undefined : okFallbackLtd.message);
+
+  // 6. Dual-saleType SKU parity: creating mismatched ready_stock sibling fails, repricing existing syncs sibling atomically
+  const mismatchReady = await dispatchCloudAction(ctx, "admin.upsertProduct", {
+    _id: "prod_qc_ready_mismatch",
+    skuCode: "TZ-QC-01",
+    saleType: "ready_stock",
+    title: "原创手工钩织毛线挂件现货版",
+    priceFen: 6400,
+    isOnSale: true,
+  });
+  assert.equal(mismatchReady.ok, false);
+  assert.equal(mismatchReady.code, ERROR_CODES.VALIDATION_ERROR);
+
+  const okReady = await dispatchCloudAction(ctx, "admin.upsertProduct", {
+    _id: "prod_qc_ready_ok",
+    skuCode: "TZ-QC-01",
+    saleType: "ready_stock",
+    title: "原创手工钩织毛线挂件现货版",
+    priceFen: 5800,
+    isOnSale: true,
+  });
+  assert.equal(okReady.ok, true, okReady.ok ? undefined : okReady.message);
+
+  const okMtoProdId = (okPub.data as { product: { _id: string } }).product._id;
+  const repriceMto = await dispatchCloudAction(ctx, "admin.upsertProduct", {
+    _id: okMtoProdId,
+    skuCode: "TZ-QC-01",
+    saleType: "made_to_order",
+    title: "原创手工钩织毛线挂件成人收藏摆件",
+    priceFen: 6200,
+    isOnSale: true,
+  });
+  assert.equal(repriceMto.ok, true, repriceMto.ok ? undefined : repriceMto.message);
+  const syncedReady = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId("prod_qc_ready_ok"));
+  assert.equal(syncedReady?.priceFen, 6200, "Repricing made_to_order must atomically sync ready_stock sibling price");
 });

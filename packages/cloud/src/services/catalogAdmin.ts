@@ -228,10 +228,19 @@ export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, no
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `无利润公开账目专款（isZeroProfitSku）售价 (${priceFen} 分) 超出保本容差上限 (${minFloorFen + ZERO_PROFIT_MAX_MARGIN_FEN} 分)`, { priceFen, minFloorFen });
   }
   const prodId = input._id ?? newProductId();
+  const existingProd = input._id ? await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, prodId) : null;
+  let siblingsToSync: ProductDoc[] = [];
   if (isOnSale) {
     const siblings = await db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { skuCode, isOnSale: true });
-    const diffSibling = siblings.find((p) => p._id !== prodId && Number(p.priceFen) !== Number(priceFen));
-    if (diffSibling) vErr(`双端同价拦截：同款 ${skuCode} 已有在售商品 (${diffSibling._id}) 售价为 ${diffSibling.priceFen} 分，须保持一致`);
+    const diffSiblings = siblings.filter((p) => p._id !== prodId && Number(p.priceFen) !== Number(priceFen));
+    if (diffSiblings.length > 0) {
+      const isRepricingExisting = Boolean(existingProd?.isOnSale && existingProd.skuCode === skuCode && Number(existingProd.priceFen) !== Number(priceFen));
+      if (isRepricingExisting && diffSiblings.every((p) => p.saleType !== saleType)) {
+        siblingsToSync = diffSiblings;
+      } else {
+        vErr(`双端同价拦截：同款 ${skuCode} 已有在售商品 (${diffSiblings[0]!._id}) 售价为 ${diffSiblings[0]!.priceFen} 分，须保持一致`);
+      }
+    }
   }
   const doc = buildProductDoc({
     _id: prodId, skuCode, saleType, title,
@@ -239,7 +248,16 @@ export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, no
     priceFen, buyerShipFeeFen, etaText: input.etaText?.trim() || (saleType === "ready_stock" ? "现货 48 小时内发出" : "下单后 3–5 天内发出"),
     sortOrder: input.sortOrder, isOnSale, updatedAt: nowUtcMs,
   });
-  await db.put(COLLECTIONS.PRODUCTS, doc);
+  if (siblingsToSync.length > 0) {
+    await db.transaction(async (tx) => {
+      await tx.put(COLLECTIONS.PRODUCTS, doc);
+      for (const sib of siblingsToSync) {
+        await tx.put(COLLECTIONS.PRODUCTS, { ...sib, priceFen, updatedAt: nowUtcMs });
+      }
+    });
+  } else {
+    await db.put(COLLECTIONS.PRODUCTS, doc);
+  }
   return doc;
 }
 const buildBagStickerCsv = (codes: readonly string[], weaverNo: string, weaverId: string, batchId: string): string =>

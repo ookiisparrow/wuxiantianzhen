@@ -15,7 +15,7 @@ import {
 } from "../ego/in-page/listingAndAddressDom.ts";
 import { createProductFromTemplateOp, syncCloudSettingsOp } from "../engine/scheduleAndDispatchOps.ts";
 import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
-import { makeMockCloud, makeTransport, withTestBrowserLock } from "./_helpers.ts";
+import { makeAftersaleJson, makeMockCloud, makeTransport, withTestBrowserLock } from "./_helpers.ts";
 
 function makePresaleSpec(days = 14): DoudianListingDraftSpec {
   return {
@@ -676,6 +676,7 @@ test("[PR06 review regression] OpenAPI skips empty-string fallback fields, clone
         if (part === "div") return this.tagName === "DIV";
         if (part === "tr") return this.tagName === "TR";
         if (part === "input[type='radio']:checked") return this.tagName === "INPUT" && this.type === "radio" && this.checked;
+        if (part === "[class*='radio'][class*='checked']") return this.className.includes("radio") && this.className.includes("checked");
         if (part === ".auxo-form-item") return this.className.split(/\s+/).includes("auxo-form-item");
         if (part === "[class$='-form-item']") return this.className.split(/\s+/).some((c) => c.endsWith("-form-item"));
         const attrEq = /^\[([a-z-]+)='([^']+)'\]$/i.exec(part);
@@ -708,11 +709,15 @@ test("[PR06 review regression] OpenAPI skips empty-string fallback fields, clone
   const priceInp = new MiniDomEl("input", { value: "58.00", attrs: { "data-k": "price" } });
   const stockInp = new MiniDomEl("input", { value: "4", attrs: { "data-k": "stock" } });
   const formItem = new MiniDomEl("div", { className: "auxo-form-item", text: "发货模式 全款预售（3-15天发货） 14 天内发货" });
-  const radioLbl = new MiniDomEl("label", { text: "全款预售（3-15天发货）" });
+  const radioLbl = new MiniDomEl("label", { className: "auxo-radio-wrapper", text: "全款预售（3-15天发货）" });
+  const radioSpan = new MiniDomEl("span", { className: "auxo-radio auxo-radio-checked", text: "" });
   const presaleRadio = new MiniDomEl("input", { type: "radio", value: "2", checked: true });
+  const daysWrap = new MiniDomEl("div", { className: "auxo-input-number-input-wrap", text: "" });
   const daysInput = new MiniDomEl("input", { type: "text", value: "14", attrs: { placeholder: "请输入" } });
-  radioLbl.append(presaleRadio);
-  formItem.append(radioLbl, daysInput);
+  radioSpan.append(presaleRadio);
+  radioLbl.append(radioSpan);
+  daysWrap.append(daysInput);
+  formItem.append(radioLbl, daysWrap);
   pageRoot.append(titleInp, erpInp, priceInp, stockInp, formItem);
 
   const cloneCode = evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "ARG");
@@ -788,4 +793,59 @@ test("[PR06 review regression] OpenAPI skips empty-string fallback fields, clone
       ),
     /个体工商户主体|sole_prop|ltd/,
   );
+
+  // 5. OpenAPI isolatedOrderIds cases (empty sku_order_list, duplicate childId, qty<=0, negative pay_amount)
+  //    AND all-poisoned batch with pending refundRows commits refundRows before throwing fail-closed
+  const refundOnlyCommits: Array<Record<string, unknown>> = [];
+  const poisonedTransport: DoudianOpenApiTransport = {
+    async call<T>(method: string): Promise<T> {
+      if (method === "order.searchList") {
+        return {
+          total: 4,
+          shop_order_list: [
+            { shop_order_id: "P_EMPTY_SKUS", sku_order_list: [] },
+            {
+              shop_order_id: "P_DUP_CHILD",
+              sku_order_list: [
+                { sku_order_id: "C_DUP", sku_code: "TZ-SASA-01", qty: 1, pay_amount: 5800 },
+                { sku_order_id: "C_DUP", sku_code: "TZ-PAPA-01", qty: 1, pay_amount: 5800 },
+              ],
+            },
+            {
+              shop_order_id: "P_BAD_QTY",
+              sku_order_list: [{ sku_order_id: "C_QTY0", sku_code: "TZ-SASA-01", qty: 0, pay_amount: 5800 }],
+            },
+            {
+              shop_order_id: "P_NEG_PAY",
+              sku_order_list: [{ sku_order_id: "C_NEG", sku_code: "TZ-SASA-01", qty: 1, pay_amount: -100 }],
+            },
+          ],
+        } as T;
+      }
+      if (method === "afterSale.List") {
+        return {
+          total: 1,
+          items: [makeAftersaleJson("C_REF_99", 6)],
+        } as T;
+      }
+      return {} as T;
+    },
+  };
+  const poisonedDriver = new DoudianOpenApiDriver({
+    config: { appKey: "k", appSecret: "s", accessToken: "t", shopId: "D1" },
+    transport: poisonedTransport,
+    cloud: makeMockCloud({
+      "admin.commitDouyinCsv": (p) => {
+        refundOnlyCommits.push(p);
+        return { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 1 };
+      },
+    }),
+  });
+  await assert.rejects(
+    () => poisonedDriver.pullOrdersAndAftersales(),
+    /Fail-Closed|隔离|缺失/,
+  );
+  assert.equal(refundOnlyCommits.length, 1, "Pending refundRows MUST commit before throwing on all-isolated orders");
+  assert.equal((refundOnlyCommits[0]!.orderRows as unknown[]).length, 0);
+  assert.equal((refundOnlyCommits[0]!.refundRows as unknown[]).length, 1);
 });
