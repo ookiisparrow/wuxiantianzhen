@@ -1,0 +1,72 @@
+---
+title: "微信支付与快递100乱序回调状态图"
+---
+stateDiagram-v2
+  direction LR
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（订单、支付、库存锁、退款、包裹、运单与回调缓冲不会出现非法取值）" as inv_0
+    state "2. 同一订单收款凭证最多入账一次（重复支付回调不会重复记收款账，已付或已退状态与单次入账严格对应）" as inv_1
+    state "3. 关单或现货锁过期后的晚到支付绝不静默派单（触发晚到支付时必须转入人工挂起并同步写入告警与挂起原因）" as inv_2
+    state "4. 过期重试批次或任务号不匹配的回调绝不改动新运单（预检查与事务内复检共同拦截旧 _rN 或错配 taskId 回调，防止覆盖新任务）" as inv_3
+    state "5. 已签收与丢件终态绝不回退且取消运单对账必留异常（签收和丢件状态单调保持，已取消运单仅在实测揽收或签收时恢复并标异常与告警）" as inv_4
+  }
+  state "两个并发子状态机（同时存在）" as all_regions {
+    state "微信支付回调、关单回收与派单前退款" as r_pay {
+      state "待支付" as p_unpaid
+      state "待支付但现货锁已被回收" as p_stock_exp
+      state "超时已关单" as p_closed
+      state "已支付待派单" as p_waiting
+      state "晚到支付人工挂起且已告警" as p_hold
+      state "退款处理中" as p_refunding
+      state "退款失败待巡检重试" as p_ref_fail
+      state "已退款" as p_refunded
+      state "异常：同一订单重复记收款账" as p_bug_dup
+      state "异常：晚到支付静默进入待派单" as p_bug_silent
+      [*] --> p_unpaid
+      p_unpaid --> p_closed: 超时关单并释放未付库存锁
+      p_unpaid --> p_stock_exp: 其他买家回收过期现货锁
+      p_unpaid --> p_waiting: 处理微信支付成功回调并建包
+      p_closed --> p_hold: 处理微信支付成功回调并建包
+      p_stock_exp --> p_hold: 处理微信支付成功回调并建包
+      p_waiting --> p_refunding: 派单前或未接单挂起时发起秒退
+      p_hold --> p_refunding: 派单前或未接单挂起时发起秒退
+      p_refunding --> p_refunded: 完成退款记账并更新订单为已退款
+      p_refunding --> p_ref_fail: 退款网关返回明确失败
+      p_ref_fail --> p_refunding: 巡检重试失败的退款单
+      p_waiting --> p_bug_dup: [关闭幂等键] 重复支付回调再次记账
+      p_closed --> p_bug_silent: [关闭挂起守卫] 晚到支付未转人工挂起
+      p_refunded --> p_refunded: 全部停在安全终态
+    }
+    --
+    state "快递100乱序回调、重试批次与终态单调" as r_ship {
+      state "待预约取件" as s_ready
+      state "已预约取件" as s_sched
+      state "回调暂存待事务复检" as s_buf
+      state "运输中" as s_transit
+      state "已签收" as s_signed
+      state "丢件或损毁" as s_lost
+      state "已取消" as s_cancelled
+      state "已取消运单实测揽收或签收对账" as s_reconciled
+      state "异常：过期或错配回调改动新运单" as s_bug_stale
+      state "异常：已签收状态回退到运输中" as s_bug_regress
+      [*] --> s_ready
+      p_waiting --> s_ready: 完成派单钩织质检进入待发件
+      s_ready --> s_sched: 向快递100预约上门取件任务
+      s_sched --> s_buf: 快递回调通过事务前预检暂存
+      s_buf --> s_sched: 暂存回调进事务复检并决定是否写入
+      s_sched --> s_ready: 快递回调原子到达并按规则处理
+      s_sched --> s_transit: 快递回调原子到达并按规则处理
+      s_sched --> s_cancelled: 快递回调原子到达并按规则处理
+      s_transit --> s_signed: 快递回调原子到达并按规则处理
+      s_transit --> s_lost: 快递回调原子到达并按规则处理
+      s_cancelled --> s_reconciled: 快递回调原子到达并按规则处理
+      s_sched --> s_bug_stale: [关闭任务号或批次校验或事务复检] 过期回调覆盖新任务
+      s_signed --> s_bug_regress: [关闭终态单调校验] 迟到运输中回调回退签收
+      s_signed --> s_signed: 全部停在安全终态
+      s_lost --> s_lost: 全部停在安全终态
+    }
+  }
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class p_bug_dup,p_bug_silent,s_bug_stale,s_bug_regress breaks
+  class p_refunded,s_signed,s_lost safe
