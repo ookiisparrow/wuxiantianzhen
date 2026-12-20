@@ -267,7 +267,9 @@ export function evaluateStopGuard(rootDir, opts = {}) {
   }
 
   const verifyOk = verifyRes.status === "valid_clean" || verifyRes.status === "valid_dirty_uncommitted";
-  const reviewRes = reviewEvaluator(rootDir, currentState);
+  const reviewRes = baseCommit
+    ? reviewEvaluator(rootDir, currentState, { baseRef: baseCommit })
+    : reviewEvaluator(rootDir, currentState);
   const reviewOk = reviewRes.status === "pass" || reviewRes.status === "warn";
 
   if (verifyOk && reviewOk) {

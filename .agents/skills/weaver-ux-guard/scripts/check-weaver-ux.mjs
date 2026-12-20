@@ -33,8 +33,14 @@ export const FORBIDDEN_WEAVER_COPY = [
   { term: "用现货发", replace: "有现货直接寄" },
   { term: "核对余线", replace: "看看家里剩的线" },
   { term: "免拍身份证", replace: "（删除已取消功能的说明）" },
+  { term: "不用拍身份证", replace: "（删除已取消功能的说明）" },
+  { term: "无需拍身份证", replace: "（删除已取消功能的说明）" },
+  { term: "无须拍身份证", replace: "（删除已取消功能的说明）" },
+  { term: "不需要拍身份证", replace: "（删除已取消功能的说明）" },
   { term: "仓库扫码", replace: "（删除内部流程词）" },
   { term: "无需写纸条", replace: "（删除已取消功能的说明）" },
+  { term: "不用写纸条", replace: "（删除已取消功能的说明）" },
+  { term: "不需要写纸条", replace: "（删除已取消功能的说明）" },
   { term: "免纸条", replace: "（删除已取消功能的说明）" },
   { term: "不设门槛", replace: "（删除令人起疑的表述）" },
   { term: "无门槛", replace: "（删除令人起疑的表述）" },
@@ -64,6 +70,28 @@ export const FORBIDDEN_WEAVER_COPY = [
 
 export function findWeaverCopyLeaks(text) {
   return FORBIDDEN_WEAVER_COPY.filter(({ term }) => text.includes(term));
+}
+
+const WEAVER_LOGIC_CONTRADICTION_RULES = [
+  {
+    id: "UNBOUND_CARD_DIRECT_PAYOUT",
+    pattern: /(?:未绑卡|没绑卡|尚未绑卡)[^。\n；;，,]{0,24}?(?:打款到卡|打到银行卡|汇入银行卡|自动打到卡)/g,
+    allowIf: (matchText) =>
+      /绑卡后|(?:不会|不能|无法|不给|不)(?:直接|自动)?(?:打款到卡|打到银行卡|汇入银行卡|自动打到卡)/.test(matchText),
+    message: "未绑卡时不得描述为直接打款到银行卡；应写「先记在待领工钱，绑卡后再打款」。",
+  },
+];
+
+export function findWeaverLogicContradictions(text) {
+  const src = String(text ?? "");
+  const hits = [];
+  for (const rule of WEAVER_LOGIC_CONTRADICTION_RULES) {
+    for (const match of src.matchAll(rule.pattern)) {
+      if (rule.allowIf && rule.allowIf(match[0])) continue;
+      hits.push({ id: rule.id, match: match[0], message: rule.message });
+    }
+  }
+  return hits;
 }
 
 export function findWeaverMetricUnitLeaks(text) {
@@ -217,6 +245,11 @@ export function checkWeaverUxStaticSource(src) {
   if (leakedEntries.length > 0) {
     const details = leakedEntries.map(({ term, replace }) => `「${term}」→ ${replace}`).join("；");
     failures.push(`STATIC_WEAVER_COPY_LEAK: Found forbidden weaver copy: ${details}`);
+  }
+  const logicContradictions = findWeaverLogicContradictions(weaverFacingSrc);
+  if (logicContradictions.length > 0) {
+    const details = logicContradictions.map(({ id, match, message }) => `${id}「${match}」：${message}`).join("；");
+    failures.push(`STATIC_WEAVER_LOGIC_CONTRADICTION: ${details}`);
   }
   const metricUnitMatches = findWeaverMetricUnitLeaks(weaverFacingSrc);
   if (metricUnitMatches.length > 0) {

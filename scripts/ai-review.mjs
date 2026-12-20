@@ -1,9 +1,20 @@
 #!/usr/bin/env node
-import crypto from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  AI_REVIEW_RECEIPT_REL_PATH,
+  AI_REVIEW_RECEIPT_SCHEMA_VERSION,
+  DEFAULT_EFFORT,
+  computeAiReviewReceiptDigest,
+  computeDiffPatchId,
+  evaluateAiReviewReceipt,
+  getAiReviewReceiptPath,
+  hasGitHead,
+  runGit,
+  writeAiReviewReceipt,
+} from "./ai-review-receipt.mjs";
 import {
   computeWorktreeState,
   isMainModule,
@@ -11,11 +22,18 @@ import {
   resolveGitToplevel,
 } from "./verify-receipt.mjs";
 
-export const AI_REVIEW_RECEIPT_REL_PATH = ".local-dev/ai-review-receipt.json";
-export const AI_REVIEW_RECEIPT_SCHEMA_VERSION = 3;
+export {
+  AI_REVIEW_RECEIPT_REL_PATH,
+  AI_REVIEW_RECEIPT_SCHEMA_VERSION,
+  DEFAULT_EFFORT,
+  computeAiReviewReceiptDigest,
+  computeDiffPatchId,
+  evaluateAiReviewReceipt,
+  getAiReviewReceiptPath,
+  writeAiReviewReceipt,
+};
 
 export const DEFAULT_TIMEOUT = "180s";
-export const DEFAULT_EFFORT = "medium";
 export const DEFAULT_MAX_DIFF_BYTES = 60000;
 
 const VENDOR_ALIASES = new Map([
@@ -32,7 +50,6 @@ const HIGH_RISK_PATH_RE =
   /(?:^|[\t\n])(?:packages\/cloud\/src\/services\/|packages\/workstation\/src\/(?:drivers|ego)\/|formal\/|scripts\/(?:formal|audit)\/|\.github\/workflows\/)/m;
 
 const VALID_SEVERITIES = new Set(["blocker", "warning"]);
-const VALID_REVIEW_STATUSES = new Set(["pass", "warn", "block"]);
 const VALID_CATEGORIES = new Set([
   "security",
   "correctness",
@@ -181,24 +198,6 @@ export function parseCliArgs(argv) {
   }
 
   return opts;
-}
-
-function runGit(rootDir, args) {
-  return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
-    cwd: rootDir,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
-function hasGitHead(rootDir) {
-  try {
-    runGit(rootDir, ["rev-parse", "--verify", "HEAD"]);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function sliceUtf8Safe(buf, maxBytes) {
@@ -857,141 +856,6 @@ export function runReviewChunks(diffContext, opts = {}) {
   };
 }
 
-export function getAiReviewReceiptPath(rootDir = process.cwd()) {
-  return path.join(rootDir, AI_REVIEW_RECEIPT_REL_PATH);
-}
-
-export function computeAiReviewReceiptDigest(receipt) {
-  const canonical = JSON.stringify({
-    schemaVersion: receipt.schemaVersion,
-    commit: receipt.commit,
-    reviewedTreeHash: receipt.reviewedTreeHash,
-    worktreeFingerprint: receipt.worktreeFingerprint,
-    baseRef: receipt.baseRef ?? null,
-    status: receipt.status,
-    blockerCount: Number(receipt.blockerCount ?? 0),
-    warningCount: Number(receipt.warningCount ?? 0),
-    authorVendor: receipt.authorVendor ?? null,
-    reviewerVendor: receipt.reviewerVendor,
-    reviewerModel: receipt.reviewerModel,
-    effort: receipt.effort,
-    chunkCount: Number(receipt.chunkCount),
-    truncatedBytes: Number(receipt.truncatedBytes),
-    finishedAt: receipt.finishedAt,
-  });
-  return crypto.createHash("sha256").update(canonical).digest("hex");
-}
-
-function isConsistentVerdictCounts(status, blockerCount, warningCount) {
-  if (status === "pass") return blockerCount === 0 && warningCount === 0;
-  if (status === "warn") return blockerCount === 0 && warningCount > 0;
-  if (status === "block") return blockerCount > 0;
-  return false;
-}
-
-export function writeAiReviewReceipt(rootDir, verdict, opts = {}) {
-  const state = opts.worktreeState ?? computeWorktreeState(rootDir);
-  if (!state.ok) throw new Error(`Cannot write AI review receipt: ${state.error}`);
-  const status = verdict?.status;
-  if (!VALID_REVIEW_STATUSES.has(status)) throw new Error(`Invalid AI review verdict status: ${String(status)}`);
-
-  const resolveCount = (list, num) =>
-    Array.isArray(list) ? list.length : Number.isInteger(num) && num >= 0 ? num : 0;
-  const blockerCount = resolveCount(verdict?.blockers, verdict?.blockerCount);
-  const warningCount = resolveCount(verdict?.warnings, verdict?.warningCount);
-  if (!isConsistentVerdictCounts(status, blockerCount, warningCount)) {
-    throw new Error(
-      `Inconsistent AI review receipt counts for status=${status}: blockerCount=${blockerCount}, warningCount=${warningCount}`,
-    );
-  }
-
-  const meta = verdict?.meta ?? {};
-  const reviewerVendor = String(opts.reviewerVendor ?? meta.reviewerVendor ?? "auto").trim();
-  const reviewerModel = String(opts.reviewerModel ?? meta.reviewerModel ?? "default").trim();
-  const effort = String(opts.effort ?? meta.effort ?? DEFAULT_EFFORT).trim();
-  const chunkCount = opts.chunkCount ?? meta.chunkCount ?? 1;
-  const truncatedBytes = opts.truncatedBytes ?? meta.truncatedBytes ?? 0;
-  if (!reviewerVendor || !reviewerModel || !effort) {
-    throw new Error("AI review receipt requires non-empty reviewerVendor, reviewerModel, and effort");
-  }
-  if (!Number.isInteger(chunkCount) || chunkCount < 1) {
-    throw new Error(`Invalid AI review receipt chunkCount: ${String(chunkCount)}`);
-  }
-  if (!Number.isInteger(truncatedBytes) || truncatedBytes < 0) {
-    throw new Error(`Invalid AI review receipt truncatedBytes: ${String(truncatedBytes)}`);
-  }
-
-  const reviewedTreeHash = state.worktreeTreeHash ?? state.worktreeFingerprint;
-  const receipt = {
-    schemaVersion: AI_REVIEW_RECEIPT_SCHEMA_VERSION,
-    commit: state.commit,
-    reviewedTreeHash,
-    worktreeFingerprint: reviewedTreeHash,
-    baseRef: opts.baseRef ?? null,
-    status,
-    blockerCount,
-    warningCount,
-    reviewerVendor,
-    reviewerModel,
-    effort,
-    chunkCount,
-    truncatedBytes,
-    finishedAt: new Date().toISOString(),
-    digest: "",
-  };
-  if (opts.authorVendor ?? meta.authorVendor) {
-    receipt.authorVendor = String(opts.authorVendor ?? meta.authorVendor).trim();
-  }
-  receipt.digest = computeAiReviewReceiptDigest(receipt);
-
-  const absPath = getAiReviewReceiptPath(rootDir);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  const tmpPath = `${absPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, absPath);
-  return receipt;
-}
-
-export function evaluateAiReviewReceipt(rootDir, currentState = null) {
-  const absPath = getAiReviewReceiptPath(rootDir);
-  if (!fs.existsSync(absPath)) return { status: "missing" };
-  const state = currentState ?? computeWorktreeState(rootDir);
-  if (!state || !state.ok) return { status: "stale" };
-  let parsed;
-  try { parsed = JSON.parse(fs.readFileSync(absPath, "utf8")); } catch { return { status: "stale" }; }
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { status: "stale" };
-  if (parsed.schemaVersion !== AI_REVIEW_RECEIPT_SCHEMA_VERSION) return { status: "stale" };
-  if (typeof parsed.reviewedTreeHash !== "string" || !/^[0-9a-f]{40,64}$/.test(parsed.reviewedTreeHash)) {
-    return { status: "stale" };
-  }
-  const hasValidStrings =
-    typeof parsed.reviewerVendor === "string" &&
-    parsed.reviewerVendor.length > 0 &&
-    typeof parsed.reviewerModel === "string" &&
-    parsed.reviewerModel.length > 0 &&
-    typeof parsed.effort === "string" &&
-    parsed.effort.length > 0;
-  if (!hasValidStrings) return { status: "stale" };
-  if (!Number.isInteger(parsed.chunkCount) || parsed.chunkCount < 1) return { status: "stale" };
-  if (!Number.isInteger(parsed.truncatedBytes) || parsed.truncatedBytes !== 0) return { status: "stale" };
-  const expectedDigest = computeAiReviewReceiptDigest(parsed);
-  if (typeof parsed.digest !== "string" || parsed.digest !== expectedDigest) return { status: "stale" };
-  const currentTreeHash = state.worktreeTreeHash ?? state.worktreeFingerprint;
-  if (parsed.reviewedTreeHash !== currentTreeHash) return { status: "stale" };
-  if (!VALID_REVIEW_STATUSES.has(parsed.status)) return { status: "stale" };
-  if (!Number.isInteger(parsed.blockerCount) || parsed.blockerCount < 0) return { status: "stale" };
-  if (!Number.isInteger(parsed.warningCount) || parsed.warningCount < 0) return { status: "stale" };
-  if (!isConsistentVerdictCounts(parsed.status, parsed.blockerCount, parsed.warningCount)) return { status: "stale" };
-  const finishedMs = Date.parse(String(parsed.finishedAt ?? ""));
-  if (!Number.isFinite(finishedMs) || finishedMs > Date.now() + 5 * 60 * 1000) return { status: "stale" };
-
-  return {
-    status: parsed.status,
-    receipt: parsed,
-  };
-}
-
 function formatHumanReport(verdict, diffContext) {
   if (verdict.kind === "runner_error") {
     const lines = [`[review:ai] ERROR — ${verdict.reason}`];
@@ -1049,6 +913,21 @@ function main() {
 
   const rootDir = resolveGitToplevel(process.cwd()) ?? process.cwd();
   const preState = !opts.cached ? computeWorktreeState(rootDir) : null;
+  const baseRef = !opts.cached && opts.base !== null ? String(opts.base).trim() : null;
+  let prePatchReady = false;
+  let preBaseCommit = null;
+  let prePatchId = null;
+  if (!opts.cached && preState?.ok) {
+    try {
+      preBaseCommit = baseRef ? resolveCommitSha(rootDir, baseRef) : null;
+      if (!baseRef || preBaseCommit) {
+        prePatchId = computeDiffPatchId(rootDir, { baseRef });
+        prePatchReady = true;
+      }
+    } catch {
+      prePatchReady = false;
+    }
+  }
 
   let diffContext;
   try {
@@ -1116,15 +995,26 @@ function main() {
   if (!opts.cached && verdict.kind === "reviewed") {
     try {
       const postState = computeWorktreeState(rootDir);
+      const postBaseCommit = baseRef ? resolveCommitSha(rootDir, baseRef) : null;
+      const postPatchId =
+        postState.ok && (!baseRef || postBaseCommit) ? computeDiffPatchId(rootDir, { baseRef }) : null;
       if (
+        prePatchReady &&
         preState?.ok &&
         postState.ok &&
         postState.commit === preState.commit &&
-        postState.worktreeTreeHash === preState.worktreeTreeHash
+        postState.worktreeTreeHash === preState.worktreeTreeHash &&
+        postBaseCommit === preBaseCommit &&
+        postPatchId === prePatchId &&
+        (!baseRef || postBaseCommit !== null)
       ) {
+        const diffScope = baseRef ? "base" : "worktree";
         writeAiReviewReceipt(rootDir, verdict, {
           worktreeState: postState,
-          baseRef: opts.base,
+          diffScope,
+          baseRef,
+          baseCommit: postBaseCommit,
+          patchId: postPatchId,
           authorVendor: verdict.meta.authorVendor,
           reviewerVendor: verdict.meta.reviewerVendor,
           reviewerModel: verdict.meta.reviewerModel,
@@ -1133,7 +1023,7 @@ function main() {
           truncatedBytes: verdict.meta.truncatedBytes,
         });
       } else {
-        receiptSkippedReason = "审查期间检测到提交或工作区内容发生变化，拒绝写入回执，请保持文件稳定后重跑 npm run review:ai。";
+        receiptSkippedReason = "审查期间检测到提交、基准分支或工作区内容发生变化，拒绝写入回执，请保持文件稳定后重跑 npm run review:ai。";
       }
     } catch {
       // Receipt persistence is best-effort and must not change review:ai exit code.

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   classifyWorktreeComplexity,
+  evaluateStopGuard,
   isGuardedGateOrConfigPath,
   isSubagentTranscript,
 } from "../stop-complex-diff-guard.mjs";
@@ -199,4 +200,57 @@ test("stop-complex-diff-guard fails closed on malformed non-empty stdin and allo
   assert.equal(parsed.decision, "continue");
   assert.match(String(parsed.reason), /fail-closed/);
   assert.match(badRes.stderr, /fail-closed/);
+});
+
+test("evaluateStopGuard passes baseRef only when turn created a new commit", () => {
+  const seenCalls = [];
+  const startHead = "a".repeat(40);
+  const nextHead = "b".repeat(40);
+
+  const committedRes = evaluateStopGuard("/tmp/fake", {
+    turnSnapshot: { startHead, startTreeHash: "1".repeat(40) },
+    verifyEvaluator: () => ({
+      status: "valid_clean",
+      currentState: { ok: true, commit: nextHead, worktreeTreeHash: "2".repeat(40), worktreeClean: true },
+    }),
+    complexityClassifier: () => ({
+      isComplex: true,
+      prodCodeFiles: 1,
+      prodCodeChurn: 10,
+      touchedPackages: 1,
+      guardedConfigFiles: 0,
+      sampleFiles: ["packages/cloud/src/a.ts"],
+    }),
+    reviewEvaluator: (...args) => {
+      seenCalls.push(args);
+      return { status: "pass" };
+    },
+  });
+  assert.equal(committedRes.decision, "allow");
+  assert.equal(seenCalls.length, 1);
+  assert.deepEqual(seenCalls[0]?.[2], { baseRef: startHead });
+
+  seenCalls.length = 0;
+  const dirtyRes = evaluateStopGuard("/tmp/fake", {
+    turnSnapshot: { startHead, startTreeHash: "1".repeat(40) },
+    verifyEvaluator: () => ({
+      status: "valid_dirty_uncommitted",
+      currentState: { ok: true, commit: startHead, worktreeTreeHash: "2".repeat(40), worktreeClean: false },
+    }),
+    complexityClassifier: () => ({
+      isComplex: true,
+      prodCodeFiles: 1,
+      prodCodeChurn: 10,
+      touchedPackages: 1,
+      guardedConfigFiles: 0,
+      sampleFiles: ["packages/cloud/src/a.ts"],
+    }),
+    reviewEvaluator: (...args) => {
+      seenCalls.push(args);
+      return { status: "pass" };
+    },
+  });
+  assert.equal(dirtyRes.decision, "allow");
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0]?.length, 2);
 });
