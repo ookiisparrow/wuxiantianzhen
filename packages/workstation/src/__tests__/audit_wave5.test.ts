@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { COLLECTIONS, asAddressId, asFen, asOrderId, asPackageId, asUserId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { shipmentId } from "@wxtz/cloud";
-import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
+import { parseSpreadsheetBytes } from "../../../admin/src/sharedDoudianCsvParse.js";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, DoudianOutboundLimiter, SalesChannelAdapter,

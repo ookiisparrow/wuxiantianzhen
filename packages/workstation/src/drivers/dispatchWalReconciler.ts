@@ -40,13 +40,7 @@ export interface LogisticsImportFailureSummary {
   notFoundCount: number;
 }
 
-/**
- * L4-01 Fail-Closed extractor for `admin.importDouyinLogistics` responses.
- * Uses `casConflictExternalOrderIds` (A1 contract) for per-order matching, and
- * falls back to marking the entire chunk conflicted whenever `casConflictIds`
- * is non-empty without `casConflictExternalOrderIds` so ID-domain mismatches
- * (`packageId` vs `externalOrderId`) can never falsely clear a WAL entry.
- */
+// L4-01: if casConflictIds arrives without casConflictExternalOrderIds, mark whole chunk conflicted.
 export function extractFailedLogisticsImportIds(
   res: DouyinLogisticsImportResponse | undefined,
   chunkExternalOrderIds: readonly string[],
@@ -157,7 +151,6 @@ export async function reconcilePendingDispatchWalCore(deps: {
 
   const replayedOrderIds = new Set<string>();
 
-  // Phase A1: Replay saved waybills for `reship:` checkpoints via `admin.recordAutoReship` (L2-06, L4-07).
   for (const replay of plan.reshipReplays) {
     try {
       await cloud.invoke("admin.recordAutoReship", {
@@ -172,7 +165,6 @@ export async function reconcilePendingDispatchWalCore(deps: {
     }
   }
 
-  // Phase A2: Replay saved waybills for normal `dispatch:` checkpoints via `admin.importDouyinLogistics` (L4-01).
   if (plan.dispatchSavedRows.length > 0) {
     const failedIds = new Set<string>();
     for (const chunk of chunkArray(plan.dispatchSavedRows, 250)) {
@@ -187,7 +179,6 @@ export async function reconcilePendingDispatchWalCore(deps: {
 
   const unresolved = new Set(pendingCps.flatMap((cp) => cp.targetOrderIds).filter((oid) => !replayedOrderIds.has(oid)));
 
-  // Phase B: ParcelCenter fallback recovery for remaining unresolved orders.
   if (forceReconcile || unresolved.size > 0) {
     for (const delayMs of unresolved.size > 0 ? [0, 600, 1200] : [0]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));

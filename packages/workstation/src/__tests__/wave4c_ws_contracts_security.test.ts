@@ -330,7 +330,7 @@ test("T17b.3 (R2B-04b): isolated tmpdir negative-tsc rejects WorkstationCloudCli
             path.join(ADMIN_SRC_DIR, "**/*.d.ts"),
             adminProbePath,
           ],
-          exclude: [path.join(ADMIN_SRC_DIR, "sharedDoudianRules.js")],
+          exclude: [path.join(ADMIN_SRC_DIR, "sharedDoudianRules.js"), path.join(ADMIN_SRC_DIR, "sharedDoudianCsvParse.js")],
         },
         null,
         2,

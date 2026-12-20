@@ -1,0 +1,13 @@
+.oxlintrc.json @ookiisparrow
+/scripts/audit/ @ookiisparrow
+/scripts/lint/ @ookiisparrow
+/scripts/formal/ @ookiisparrow
+/formal/ @ookiisparrow
+/scripts/run-verify.mjs @ookiisparrow
+/scripts/verify-receipt.mjs @ookiisparrow
+/scripts/pre-commit-guard.mjs @ookiisparrow
+/scripts/pre-push-guard.mjs @ookiisparrow
+/.github/workflows/verify.yml @ookiisparrow
+/.github/CODEOWNERS @ookiisparrow
+/.githooks/ @ookiisparrow
+/.agents/hooks.json @ookiisparrow

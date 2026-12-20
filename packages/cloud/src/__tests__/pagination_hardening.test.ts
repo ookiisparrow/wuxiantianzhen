@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asNotificationId, asPackageId, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, asNotificationId, asPackageId, asSkuCode, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -203,7 +203,7 @@ test("sweepRestockWatchNotifications rotates failed delivery behind newer valid 
       userId: badBuyer._id,
       channel: "restock_watch",
       scene: "restock_reminder",
-      skuCode: "TZ-SASA-01",
+      skuCode: asSkuCode("TZ-SASA-01"),
       status: "watching",
       payload: { title: "小萨萨" },
       createdAt: T0,
@@ -214,7 +214,7 @@ test("sweepRestockWatchNotifications rotates failed delivery behind newer valid 
       userId: goodBuyer._id,
       channel: "restock_watch",
       scene: "restock_reminder",
-      skuCode: "TZ-SASA-01",
+      skuCode: asSkuCode("TZ-SASA-01"),
       status: "watching",
       payload: { title: "小萨萨" },
       createdAt: T0 + 1000,

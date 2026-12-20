@@ -178,10 +178,10 @@ test("Architecture guard: single-source Doudian rules stay in sync across shared
   const syncRes = syncSharedBrowser({ checkOnly: true });
   assert.equal(syncRes.ok, true);
 
-  const adminCsvSrc = fs.readFileSync(path.join(ROOT, "packages/admin/src/douyinCsvParse.js"), "utf8");
-  assert.ok(adminCsvSrc.includes("./sharedDoudianRules.js"), "douyinCsvParse.js must import single-source rules from ./sharedDoudianRules.js");
-  assert.equal(/\bconst\s+ORDER_RISK_TAG_RULES\b/.test(adminCsvSrc), false, "douyinCsvParse.js must not duplicate ORDER_RISK_TAG_RULES");
-  assert.equal(/\bconst\s+CARRIERS\s*=/.test(adminCsvSrc), false, "douyinCsvParse.js must not duplicate CARRIERS map");
+  const adminCsvSrc = fs.readFileSync(path.join(ROOT, "packages/admin/src/sharedDoudianCsvParse.js"), "utf8");
+  assert.ok(adminCsvSrc.includes("./sharedDoudianRules.js"), "sharedDoudianCsvParse.js must import single-source rules from ./sharedDoudianRules.js");
+  assert.equal(/\bconst\s+ORDER_RISK_TAG_RULES\b/.test(adminCsvSrc), false, "sharedDoudianCsvParse.js must not duplicate ORDER_RISK_TAG_RULES");
+  assert.equal(/\bconst\s+CARRIERS\s*=/.test(adminCsvSrc), false, "sharedDoudianCsvParse.js must not duplicate CARRIERS map");
 
   const inPageSrc = fs.readFileSync(path.join(ROOT, "packages/workstation/src/ego/inPageSnippets.ts"), "utf8");
   assert.ok(inPageSrc.includes("./sharedRulesSnippet.ts"), "inPageSnippets.ts must inject generated SHARED_DOUDIAN_RULES_JS");
@@ -678,7 +678,7 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
   assert.ok(scanTestFileHygiene(`test("x", { skip: true }, () => { assert.equal(1, 1); });`, "c.test.ts").length >= 1);
   assert.ok(scanTestFileHygiene(`const skip = true; test("x", { skip }, () => { assert.equal(1, 1); });`, "c2.test.ts").length >= 1);
   assert.ok(scanTestFileHygiene(`const opts = { skip: true }; test("x", opts, () => { assert.equal(1, 1); });`, "c3.test.ts").length >= 1);
-  assert.deepEqual(scanTestFileHygiene(`test("active", { skip: false }, () => { assert.equal(1, 1); });`, "c4.test.ts"), []);
+  assert.deepEqual(scanTestFileHygiene(`test("active", { skip: false }, () => { const n = 1 + 1; assert.equal(n, 2); });`, "c4.test.ts"), []);
   assert.ok(
     scanTestFileHygiene(
       `// M4-01 是产品拍板项，这里只做当前行为刻画，不断言“应当降级”。\ntest("m4", () => { assert.equal(1, 1, "当前实现把 collision_high_risk 按 full_auto 下发"); });`,
@@ -1076,7 +1076,7 @@ test("Architecture guard: packages/admin/src/douyinCsvParse.js never hand-rolls 
   );
 
   // Live check on packages/admin/src/douyinCsvParse.js
-  const rel = "packages/admin/src/douyinCsvParse.js";
+  const rel = "packages/admin/src/sharedDoudianCsvParse.js";
   const liveSrc = fs.readFileSync(path.join(ROOT, rel), "utf8");
   assert.deepEqual(scanAdminCsv(rel, liveSrc), []);
 });

@@ -33,7 +33,7 @@ function renderPhonePreviewSafeHtml() {
             <div>${rd.text}</div>${rd.note ? html`<div class="fs-xs" style="opacity:0.88;margin-top:2px">提示：${rd.note}</div>` : ""}</button>`;
         })}</div>
         <div class="fx g4" style="margin-top:auto">
-          ${btn("btn-soft btn-xs f1", curVid ? `▶ ${curVid.title.slice(0, 8)}` : "本圈无视频", html`${curVid ? "" : html`disabled `}data-say="本圈短视频：${vidSay}（零音频焦点抢占）"`)}
+          ${btn("btn-soft btn-xs f1", curVid?.title ? `▶ ${curVid.title.slice(0, 8)}` : "本圈无视频", html`${curVid ? "" : html`disabled `}data-say="本圈短视频：${vidSay}（零音频焦点抢占）"`)}
           ${btn("btn-primary btn-xs f1", "下一圈 ✓", html`data-next-round`)}
         </div>
       </div>`;
@@ -202,6 +202,7 @@ export function renderLightboxContent() {
   const task = [...STATE.tasks, ...STATE.resolvedToday].find((t) => t.id === STATE.lbTaskId);
   if (!task?.photos) return;
   const ph = task.photos[STATE.lbPhotoIdx] || task.photos[0];
+  if (!ph) return;
   const lbTitle = byId("lbTitle"), lbChk = byId("lbChecklist");
   if (lbTitle) lbTitle.textContent = `实拍放大 · ${ph.label}（${STATE.lbPhotoIdx + 1} / ${task.photos.length}）`;
   if (ref) {
@@ -249,7 +250,7 @@ export function renderSelfCheckModalBody() {
   const grouped = Object.entries(LAYERS).map(([ly, title]) => {
     const list = (sc.items || []).filter((it) => it.layer === ly);
     return list.length ? subBox(html`<strong class="fs-xs c-mid">${title}</strong>${list.map((it) => {
-      const [sl, scCls] = stMap.get(it.status) || ["通过", "b-ok"];
+      const [sl = "通过", scCls = "b-ok"] = stMap.get(it.status) || [];
       return html`<div class="row-item sm" style="align-items:flex-start"><div class="f1 min0">
         ${fx6(html`<strong>${it.label}</strong>${badge(scCls, sl)}<span class="q-sub">${Number(it.durationMs || 0)} ms</span>`)}
         <div class="fs-xs" style="margin-top:3px">${it.summary || ""}</div>
@@ -373,7 +374,9 @@ export function renderBagStickerQrModalBody() {
     setHtml(bodyEl, html`<div class="sub-panel"><div class="q-sub">这位织女当前没有未使用的专属袋码，请先点「生成并下载袋码表」。</div></div>`);
     return;
   }
-  const selectedCode = data.selectedCode && items.some((x) => x.code === data.selectedCode) ? data.selectedCode : items[0].code;
+  const firstItem = items[0];
+  if (!firstItem) return;
+  const selectedCode = data.selectedCode && items.some((x) => x.code === data.selectedCode) ? data.selectedCode : firstItem.code;
   data.selectedCode = selectedCode;
   const listHtml = items.map((it) => {
     const active = it.code === selectedCode;

@@ -25,7 +25,43 @@ const INSTANCE_FILE = path.join(DATA_DIR, "instance.json");
 const DB_FILE = path.join(DATA_DIR, "db.json");
 const LOG_FILE = path.join(DATA_DIR, "server.log");
 const OUT_DIR = path.join(REPO_ROOT, ".verify-artifacts", RUN_ID);
-fs.mkdirSync(OUT_DIR, { recursive: true });
+
+export function buildDevServerArgs({
+  serverScript = SERVER_SCRIPT,
+  runId,
+  dataDir,
+  port = 0,
+  host = "127.0.0.1",
+  reset = true,
+  mockPorts = true,
+} = {}) {
+  if (!runId || !/^[a-zA-Z0-9_-]+$/.test(String(runId))) throw new Error(`Invalid --run-id: ${runId}`);
+  if (!dataDir || typeof dataDir !== "string") throw new Error(`Invalid --data-dir: ${dataDir}`);
+  const args = [serverScript, "--run-id", String(runId), "--port", String(port), "--host", String(host), "--data-dir", dataDir];
+  if (reset) args.push("--reset");
+  if (mockPorts) args.push("--mock-ports");
+  args.push("--strict-auth");
+  return args;
+}
+
+export function buildAdminAuthHeaders(adminToken) {
+  if (!adminToken || typeof adminToken !== "string") throw new Error("Missing signed adminToken");
+  return { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` };
+}
+
+export function buildPhoneCodeLoginBody(app, openid, phoneCode, nickname) {
+  if (app !== "mp-buyer" && app !== "mp-weaver") throw new Error(`Invalid app: ${app}`);
+  if (!openid || typeof openid !== "string") throw new Error("Missing openid");
+  if (!phoneCode || typeof phoneCode !== "string" || !phoneCode.startsWith("wx_phone_")) {
+    throw new Error(`Invalid phoneCode for strict-auth login: ${phoneCode}`);
+  }
+  return {
+    action: "auth.login",
+    app,
+    openid,
+    payload: { phoneCode, ...(nickname ? { nickname } : {}) },
+  };
+}
 
 let BASE_URL = "";
 let API_URL = "";
@@ -45,11 +81,12 @@ async function ensureIsolatedDevServer() {
   const outFd = fs.openSync(LOG_FILE, "a");
   const child = spawn(
     process.execPath,
-    [SERVER_SCRIPT, "--run-id", RUN_ID, "--port", "0", "--host", "127.0.0.1", "--data-dir", DATA_DIR, "--reset", "--mock-ports"],
+    buildDevServerArgs({ runId: RUN_ID, dataDir: DATA_DIR, port: 0, host: "127.0.0.1", reset: true, mockPorts: true }),
     { cwd: REPO_ROOT, detached: true, stdio: ["ignore", outFd, outFd] },
   );
   child.unref();
   fs.closeSync(outFd);
+  let ready = null;
   const deadline = Date.now() + 12_000;
   while (Date.now() < deadline) {
     if (fs.existsSync(INSTANCE_FILE)) {
@@ -57,18 +94,30 @@ async function ensureIsolatedDevServer() {
         const meta = JSON.parse(fs.readFileSync(INSTANCE_FILE, "utf8"));
         const doc = await (await fetch(`${meta.baseUrl}/__doctor`)).json();
         if (doc?.ok && doc?.runId === RUN_ID) {
-          BASE_URL = meta.baseUrl;
-          API_URL = meta.apiUrl;
-          ADMIN_TOKEN = meta.adminToken;
-          SERVER_PID = meta.pid;
-          console.log(`[server] READY ${BASE_URL} (pid=${SERVER_PID}, strictAuth=${doc.strictAuth})`);
-          return;
+          ready = { meta, doc };
+          break;
         }
       } catch {}
     }
     await sleep(200);
   }
-  throw new Error(`Isolated dev-server did not become READY. Log: ${LOG_FILE}`);
+  if (!ready) {
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      try { process.kill(child.pid, "SIGTERM"); } catch {}
+    }
+    throw new Error(`Isolated dev-server did not become READY. Log: ${LOG_FILE}`);
+  }
+  if (ready.doc.strictAuth !== true) {
+    if (Number.isInteger(ready.meta?.pid) && ready.meta.pid > 0) {
+      try { process.kill(ready.meta.pid, "SIGTERM"); } catch {}
+    }
+    throw new Error(`Expected isolated dev-server strictAuth=true, got ${JSON.stringify(ready.doc.strictAuth)}`);
+  }
+  BASE_URL = ready.meta.baseUrl;
+  API_URL = ready.meta.apiUrl;
+  ADMIN_TOKEN = ready.meta.adminToken;
+  SERVER_PID = ready.meta.pid;
+  console.log(`[server] READY ${BASE_URL} (pid=${SERVER_PID}, strictAuth=${ready.doc.strictAuth})`);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -172,11 +221,33 @@ async function enterHiddenReviewerLogin(proj) {
 async function adminCall(action, payload = {}) {
   const res = await fetch(API_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, adminToken: ADMIN_TOKEN, payload }),
+    headers: buildAdminAuthHeaders(ADMIN_TOKEN),
+    body: JSON.stringify({ action, payload }),
   });
   const json = await res.json();
   if (!json.ok) throw new Error(`admin ${action} failed: ${JSON.stringify(json)}`);
+  return json.data;
+}
+
+async function clientAuthLogin(app, openid, phoneCode, nickname) {
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildPhoneCodeLoginBody(app, openid, phoneCode, nickname)),
+  });
+  const json = await res.json();
+  if (!json.ok) throw new Error(`client auth.login (${app}) failed: ${JSON.stringify(json)}`);
+  return json.data;
+}
+
+async function clientCall(app, openid, action, payload = {}) {
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action, app, openid, payload }),
+  });
+  const json = await res.json();
+  if (!json.ok) throw new Error(`client ${action} (${app}) failed: ${JSON.stringify(json)}`);
   return json.data;
 }
 
@@ -238,6 +309,7 @@ const recordShot = (proj, name, extra = []) => {
 };
 
 async function main() {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
   try {
     await ensureIsolatedDevServer();
     summary.baseUrl = BASE_URL;
@@ -267,9 +339,17 @@ async function main() {
     await waitForRoute(BUYER_PROJ, "pages/order/index");
     await sleep(600);
 
-    ide("automation_page_action", ["--project", BUYER_PROJ, "--action", "setData", "--patch", JSON.stringify({ receiverAddrId: "" })]);
-    await sleep(200);
-    tap(BUYER_PROJ, ".demo-addr-btn", ["--wait-for-selector", ".demo-addr-btn"]);
+    await clientAuthLogin("mp-buyer", "oid_b_demo_01", "wx_phone_13955556666");
+    const savedBuyerAddr = await clientCall("mp-buyer", "oid_b_demo_01", "buyer.saveAddress", {
+      contactName: "陈买家",
+      contactPhone: "13955556666",
+      province: "浙江省",
+      city: "杭州市",
+      district: "西湖区",
+      detail: "文三路 99 号",
+      isDefault: true,
+    });
+    ide("automation_page_action", ["--project", BUYER_PROJ, "--action", "setData", "--patch", JSON.stringify({ receiverAddrId: savedBuyerAddr._id, addr: savedBuyerAddr })]);
     await waitForData(BUYER_PROJ, "receiverAddrId", (v) => Boolean(v && v !== "addr_buyer_default"), { label: "buyer saved receiverAddrId" });
     tap(BUYER_PROJ, ".pay-btn", ["--wait-for-selector", ".pay-btn"]);
     const buyerOrderId = await waitForData(BUYER_PROJ, "currentOrderId", (v) => typeof v === "string" && v.startsWith("ord_"), { timeoutMs: 12_000, label: "buyer currentOrderId" });
@@ -536,6 +616,7 @@ async function main() {
     summary.weaverPages.push("pages/address/index");
     summary.checks.addressDirtyGuard = liveAfterAddr?.doudianAddrSyncState;
 
+    await clientAuthLogin("mp-weaver", "oid_w_new_1213", "wx_phone_13900001213", "本地测试报名");
     wireWeaver("oid_w_new_1213");
     mockWx(WEAVER_PROJ, "chooseMedia", {
       errMsg: "chooseMedia:ok",
@@ -548,6 +629,7 @@ async function main() {
     });
     nav(WEAVER_PROJ, "reLaunch", "/pages/funnel/index", ["--wait", "1"]);
     await waitForData(WEAVER_PROJ, "wizardStep", (v) => v === "welcome", { label: "funnel welcome" });
+    await waitForData(WEAVER_PROJ, "loggedIn", (v) => v === true, { label: "funnel loggedIn" });
     tap(WEAVER_PROJ, ".bar-foot button.v10-cta");
     await waitForData(WEAVER_PROJ, "wizardStep", (v) => v === "region", { timeoutMs: 8000, label: "funnel region" });
     tap(WEAVER_PROJ, ".bar-foot button.v10-cta");
@@ -677,7 +759,21 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[verify-mp-devtools] FAILED:", err);
-  process.exit(1);
-});
+function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  const argPath = path.resolve(process.argv[1]);
+  const modPath = fileURLToPath(metaUrl);
+  if (argPath === modPath) return true;
+  try {
+    return fs.realpathSync(argPath) === fs.realpathSync(modPath);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  main().catch((err) => {
+    console.error("[verify-mp-devtools] FAILED:", err);
+    process.exit(1);
+  });
+}

@@ -1650,7 +1650,7 @@ void test("Workstation architecture guard: synthetic child order ID suffix logic
   for (const { dir, exts } of scanSpecs) {
     for (const abs of walkProdTsFiles(dir, exts)) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
-      if (rel === "packages/shared/src/doudian/orderIdentity.ts" || rel === "packages/admin/src/sharedDoudianRules.js") continue;
+      if (rel === "packages/shared/src/doudian/orderIdentity.ts" || rel === "packages/admin/src/sharedDoudianRules.js" || rel === "packages/admin/src/sharedDoudianCsvParse.js") continue;
       violations.push(...scanSyntheticChildDup(rel, fs.readFileSync(abs, "utf8")));
     }
   }

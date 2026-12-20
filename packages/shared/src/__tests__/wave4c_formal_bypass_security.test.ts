@@ -15,11 +15,15 @@ const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
 type DispatchFormalDriftReport = {
   ok: boolean;
   hasDrift: boolean;
+  coveredHashMatched: boolean;
+  staleSyncCommits: string[];
+  committedDiff: string;
 };
 
 type DispatchReshipModule = {
   evaluateFormalDrift: (opts?: {
     rootDir?: string;
+    syncCommit?: string;
     skipGit?: boolean;
   }) => DispatchFormalDriftReport;
 };
@@ -27,6 +31,9 @@ type DispatchReshipModule = {
 type OrderSplitDriftReport = {
   ok: boolean;
   hasDrift: boolean;
+  coveredHashMatched: boolean;
+  staleSyncCommits: string[];
+  committedDiff: string;
 };
 
 type OrderSplitModule = Record<string, unknown> & {
@@ -34,6 +41,7 @@ type OrderSplitModule = Record<string, unknown> & {
   computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateOrderSplitStockDrift: (opts?: {
     rootDir?: string;
+    syncCommit?: string;
     skipGit?: boolean;
     skipSany?: boolean;
   }) => OrderSplitDriftReport;
@@ -87,7 +95,12 @@ function createTempDispatchRepoCopy(): string {
 
 function createTempOrderSplitRepoCopy(): string {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-t17d-ordersplit-formal-"));
-  for (const relDir of ["packages/cloud/src", "packages/shared/src", "formal/order-split-stock"]) {
+  for (const relDir of [
+    "packages/cloud/src",
+    "packages/shared/src",
+    "formal/order-split-stock",
+    ".agents/skills/verify-order-split-stock-formal",
+  ]) {
     fs.cpSync(path.join(ROOT, relDir), path.join(tmpRoot, relDir), {
       recursive: true,
       filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
@@ -297,4 +310,25 @@ test("T17d.2 (R2B-05): B32 probes uncoupled new DOMParser() without .parseFromSt
     false,
     "runBatchedTscGroup must not short-circuit || line.includes(p.relPath) past an explicit p.matchToken",
   );
+});
+
+test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for both DispatchReship and OrderSplitStock", async () => {
+  const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
+  const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
+
+  const staleDispatch = dispatchMod.evaluateFormalDrift({ rootDir: ROOT, syncCommit: "ef4e1fa" });
+  assert.equal(staleDispatch.ok, false);
+  assert.equal(staleDispatch.coveredHashMatched, true);
+  assert.ok(staleDispatch.staleSyncCommits.length > 0);
+  assert.ok(staleDispatch.committedDiff.length > 0);
+
+  const staleOrderSplit = orderSplitMod.evaluateOrderSplitStockDrift({
+    rootDir: ROOT,
+    syncCommit: "ef4e1fa",
+    skipSany: true,
+  });
+  assert.equal(staleOrderSplit.ok, false);
+  assert.equal(staleOrderSplit.coveredHashMatched, true);
+  assert.ok(staleOrderSplit.staleSyncCommits.length > 0);
+  assert.ok(staleOrderSplit.committedDiff.length > 0);
 });

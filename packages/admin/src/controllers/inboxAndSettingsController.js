@@ -33,7 +33,7 @@ async function finishInboxTask(task, doneText, logMsg, toastMsg, syncSel = true)
   if (logMsg) addLog(logMsg);
   if (toastMsg) showToast(toastMsg);
   await refreshOverview();
-  if (syncSel && STATE.tasks.length && !STATE.tasks.some((t) => t.id === STATE.selectedId)) {
+  if (syncSel && STATE.tasks[0] && !STATE.tasks.some((t) => t.id === STATE.selectedId)) {
     STATE.selectedId = STATE.tasks[0].id;
     syncUrlFromState();
   }
@@ -147,8 +147,9 @@ export async function executeInboxSecondary(task, isRetakeOnly = false) {
     return switchTab("cs");
   }
   const idx = STATE.tasks.findIndex((t) => t.id === task.id);
-  if (STATE.tasks.length > 1) {
-    STATE.selectedId = STATE.tasks[(idx + 1) % STATE.tasks.length].id;
+  const nextTask = STATE.tasks.length > 1 ? STATE.tasks[(idx + 1) % STATE.tasks.length] : undefined;
+  if (nextTask) {
+    STATE.selectedId = nextTask.id;
     syncUrlFromState();
     renderAll();
   }
@@ -609,15 +610,17 @@ export function handleProdAddRound() {
 /** @param {string} v */
 export function handleProdRoundOp(v) {
   const [op, idxStr] = v.split(":"), idx = Number(idxStr), rds = getActivePart().rounds;
-  if (op === "up" && idx > 0 && idx < rds.length) rds.splice(idx - 1, 2, rds[idx], rds[idx - 1]);
-  else if (op === "down" && idx >= 0 && idx < rds.length - 1) rds.splice(idx, 2, rds[idx + 1], rds[idx]);
-  else if (op === "ins") rds.splice(idx + 1, 0, { r: `R${idx + 2}`, text: "不加不减短针", sts: rds[idx]?.sts || 12, note: "", videoId: "" });
+  const curRd = rds[idx], prevRd = rds[idx - 1], nextRd = rds[idx + 1];
+  if (op === "up" && idx > 0 && curRd && prevRd) rds.splice(idx - 1, 2, curRd, prevRd);
+  else if (op === "down" && idx >= 0 && curRd && nextRd) rds.splice(idx, 2, nextRd, curRd);
+  else if (op === "ins") rds.splice(idx + 1, 0, { r: `R${idx + 2}`, text: "不加不减短针", sts: curRd?.sts || 12, note: "", videoId: "" });
   else if (op === "del" && rds.length > 1) {
     const [removed] = rds.splice(idx, 1);
+    if (!removed) return;
     STATE.lastUndo = { kind: "round_delete", partIdx: STATE.prod.activePartIdx, idx, round: removed };
     saveProductDraftLocally();
     renderAll();
-    return showToast(`已删除 ${removed?.r || `第 ${idx + 1} 圈`}`, 5200, { canUndo: true });
+    return showToast(`已删除 ${removed.r || `第 ${idx + 1} 圈`}`, 5200, { canUndo: true });
   }
   commitProd();
 }
@@ -670,7 +673,9 @@ export function handleResyncAddr(v) {
 
 /** @param {string} v */
 export function handlePreflightDel(v) {
-  const [userId, weaverNo] = v.split(":"), w = STATE.weavers.find((x) => x.userId === userId);
+  const [userId, weaverNo] = v.split(":");
+  if (!userId || !weaverNo) return;
+  const w = STATE.weavers.find((x) => x.userId === userId);
   const dirtyFlag = w?.doudianAddrSyncState === "dirty_addr_changed" ? { allowDirtyAddressReplace: true } : {};
   return runAction(async () => {
     if (STATE.wsOnline) {
@@ -693,7 +698,7 @@ export function handlePreflightDel(v) {
 /** @param {string} v */
 export const handleCreditDelta = (v) => {
   const [userId, s] = v.split(":");
-  return runWeaverAct("调整信用分", "admin.manageWeaverStatus", { userId, creditScore: Number(s) }, `调整织女信用分：${userId} -> ${s}`, `信用分已调整为 ${s}`);
+  return userId && runWeaverAct("调整信用分", "admin.manageWeaverStatus", { userId, creditScore: Number(s) }, `调整织女信用分：${userId} -> ${s}`, `信用分已调整为 ${s}`);
 };
 
 /** @param {string} v */
@@ -705,13 +710,13 @@ export const handleSwitchPool = (v) => {
 /** @param {string} v */
 export const handleToggleTaking = (v) => {
   const [userId, f] = v.split(":"), on = f === "1";
-  return runWeaverAct("切换接单开关", "admin.manageWeaverStatus", { userId, acceptingOrders: on }, `切换织女接单开关：${userId} -> ${on ? "开" : "关"}`, `已${on ? "开启" : "暂停"}该织女接单`);
+  return userId && runWeaverAct("切换接单开关", "admin.manageWeaverStatus", { userId, acceptingOrders: on }, `切换织女接单开关：${userId} -> ${on ? "开" : "关"}`, `已${on ? "开启" : "暂停"}该织女接单`);
 };
 
 /** @param {string} v */
 export const handleToggleStyle = (v) => {
   const [weaverId, skuCode, f] = v.split(":"), cert = f === "1";
-  return runWeaverAct("款式认证", "admin.toggleStyleEnrollment", { weaverId, skuCode, certified: cert }, `${cert ? "开通" : "撤销"}款式认证：${weaverId} · ${skuCode}`, `已${cert ? "认证" : "撤销"} ${skuCode}`);
+  return weaverId && skuCode && runWeaverAct("款式认证", "admin.toggleStyleEnrollment", { weaverId, skuCode, certified: cert }, `${cert ? "开通" : "撤销"}款式认证：${weaverId} · ${skuCode}`, `已${cert ? "认证" : "撤销"} ${skuCode}`);
 };
 
 /** @param {string} rid */

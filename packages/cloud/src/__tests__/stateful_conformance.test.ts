@@ -907,7 +907,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
     batchDate: "2026-11-25",
     payeeCount: 1,
     totalAmountFen: asFen(2800),
-    items: [{ weaverId: "usr_w_m1", realName: "林芳", bankCard: "****1234", amountFen: asFen(2800), packageIds: ["pkg_m1"], status: "paid" }],
+    items: [{ weaverId: asUserId("usr_w_m1"), realName: "林芳", bankCard: "****1234", amountFen: asFen(2800), packageIds: [asPackageId("pkg_m1")], status: "paid" }],
     status: "paid",
     createdAt: T0,
   };
@@ -916,7 +916,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
     batchDate: "2026-11-26",
     payeeCount: 1,
     totalAmountFen: asFen(2800),
-    items: [{ weaverId: "usr_w_m1", realName: "林芳", bankCard: "****1234", amountFen: asFen(2800), packageIds: ["pkg_m1"], status: "pending" }],
+    items: [{ weaverId: asUserId("usr_w_m1"), realName: "林芳", bankCard: "****1234", amountFen: asFen(2800), packageIds: [asPackageId("pkg_m1")], status: "pending" }],
     status: "exported",
     createdAt: T0 + 1000,
   };

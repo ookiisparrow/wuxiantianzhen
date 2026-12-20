@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId, asTicketId,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId, asTicketId,
   type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
@@ -135,7 +135,7 @@ test("R4-M2: dirty_addr_changed preflight requires allowDirtyAddressReplace and 
 test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past window rollover & thirdOrderId, Law 5 escalation, sweep starvation fix, and no-show guards", async () => {
   // M3-01: WeChat never fabricates ZTO and normalizes Chinese carrier names
   assert.equal(mapCarrierToWeChatExpressCompany("顺丰速运"), "SF");
-  assert.throws(() => mapCarrierToWeChatExpressCompany(""), /快递公司|承运商|自动|auto|carrier/i);
+  assert.throws(() => mapCarrierToWeChatExpressCompany(""), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
   const wxPorts = createWeChatOpenApiPorts(
     { buyer: { appId: "wx_test", appSecret: "sec_test" } },
     { fetchImpl: (async () => new Response(JSON.stringify({ errcode: 0, access_token: "tok", expires_in: 7200 }), { status: 200 })) as typeof fetch },

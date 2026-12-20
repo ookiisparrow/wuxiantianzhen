@@ -83,9 +83,6 @@ function extractPayloadList(payload: unknown, ...dataKeys: string[]): unknown[] 
   return Array.isArray(payload.data) ? payload.data : [];
 }
 
-// ============================================================================
-// 1. 商品列表 /product/tproduct/list & SKU 预览 /product/tproduct/previewOnline
-// ============================================================================
 export interface ParsedDoudianProductSku { skuId: string; code?: string; stockNum: number; priceFen?: number; specText?: string; }
 export interface ParsedDoudianProduct {
   productId: string; title: string; skuCode: string; img?: string;
@@ -190,9 +187,6 @@ export function parseDoudianPreviewOnlineJson(payload: unknown): ParsedDoudianSk
   return { productId, reqToken, skuLockInfos, skus };
 }
 
-// ============================================================================
-// 2. 订单列表 /api/order/searchlist
-// ============================================================================
 export interface ParsedOrderListResult {
   rows: DouyinOrderCsvRow[];
   totalCount?: number;
@@ -501,9 +495,6 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
   };
 }
 
-// ============================================================================
-// 3. 售后列表 /after_sale/pc/list
-// ============================================================================
 export interface ParsedAftersaleRow extends DouyinRefundCsvRow { parentExternalOrderId?: string; }
 export interface ParsedAftersaleListResult {
   rows: ParsedAftersaleRow[];
@@ -615,9 +606,6 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
   };
 }
 
-// ============================================================================
-// 4. 包裹中心 /shopuser/power/getPackageList
-// ============================================================================
 export interface ParsedParcelLogisticsRow extends DouyinLogisticsCsvRow { parentExternalOrderId?: string; }
 export interface ParsedParcelCenterResult {
   logisticsRows: ParsedParcelLogisticsRow[];
@@ -742,9 +730,6 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
   };
 }
 
-// ============================================================================
-// 5. 地址库 /shopuser/tshopuser/getAfterSaleList + shopAddressPreCheck
-// ============================================================================
 export interface ParsedDoudianAddressEntry {
   id: string; userName: string; weaverNo?: string; mobile: string;
   province: string; city: string; district: string; detail: string;
@@ -858,9 +843,6 @@ export function evaluateJsonAddressDeleteLocks(input: {
   return { safeToDelete: locks.every((l) => l.passed), ...(single ? { targetAddressId: single.id } : {}), locks };
 }
 
-// ============================================================================
-// 6. 运费账单 /api/sc/onlinedeliver/settlement/QuerySettlementList
-// ============================================================================
 export interface ParsedShippingBillResult {
   bills: DouyinShippingBillInputRow[]; rawLineCount: number;
   duplicatesSkipped: number; cancelledRefundRowsSkipped?: number; errors: string[];
@@ -983,9 +965,6 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
   return { bills, rawLineCount: list.length, duplicatesSkipped, cancelledRefundRowsSkipped, errors };
 }
 
-// ============================================================================
-// Multi-page response mergers
-// ============================================================================
 export function mergeDoudianProductResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedDoudianProduct[] {
   const byId = new Map<string, ParsedDoudianProduct>();
   for (const r of responses) {

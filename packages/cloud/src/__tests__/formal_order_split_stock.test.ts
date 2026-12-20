@@ -43,16 +43,27 @@ type OrderSplitStockDrift = {
   actualCoveredSha256: string;
   coveredHashMatched: boolean;
   coveredHashMismatch: string | null;
+  staleSyncCommits: string[];
+  staleSyncMismatch: string | null;
+  committedDiff: string;
   effectiveCoveredFiles: string[];
   cfgValidation: OrderSplitStockValidation;
+  skillMismatches: string[];
   sany: { ok: boolean; skipped: boolean; errors: string[]; output: string };
   gitError: string | null;
 };
 
 type OrderSplitStockModule = {
+  SYNC_COMMIT: string;
+  SYNC_COVERED_SHA256: string;
   REQUIRED_MAIN_INVARIANTS: readonly string[];
   MUTANT_EXPECTATIONS: Readonly<Record<string, readonly string[]>>;
   COVERED_FILES: readonly string[];
+  checkSkillSyncParity: (
+    rootDir?: string,
+    syncCommit?: string,
+    opts?: { skipGit?: boolean; syncCoveredSha256?: string; coveredFiles?: readonly string[] },
+  ) => string[];
   findToolchain: (rootDir?: string) => {
     available: boolean;
     javaBin: string | null;
@@ -71,6 +82,7 @@ type OrderSplitStockModule = {
   };
   evaluateOrderSplitStockDrift: (opts?: {
     rootDir?: string;
+    syncCommit?: string;
     skipGit?: boolean;
     skipSany?: boolean;
     toolchainRootDir?: string;
@@ -109,7 +121,7 @@ function copyModelToTempRoot(): string {
   return tmpRoot;
 }
 
-test("OrderSplitStock formal configs: live spec, main cfg (5 invariants), and 3 mutant cfgs validate cleanly", async () => {
+test("OrderSplitStock formal configs: live spec, main cfg (5 invariants), and 4 mutant cfgs validate cleanly", async () => {
   const mod = await loadModule();
   const validation = mod.validateOrderSplitStockConfigs(ROOT);
   assert.equal(validation.ok, true, `Unexpected validation errors: ${validation.errors.join("; ")}`);
@@ -121,6 +133,7 @@ test("OrderSplitStock formal configs: live spec, main cfg (5 invariants), and 3 
     "no_circuit_open_stock_rollback.cfg",
     "no_partial_refund_split_freeze.cfg",
     "no_sibling_poison_isolation.cfg",
+    "no_sku_qty_conservation.cfg",
   ]);
 
   const cliCfg = spawnSync(process.execPath, [SCRIPT_PATH, "--cfg-only"], {
@@ -194,8 +207,41 @@ function copyCoveredFilesToTempRoot(coveredFiles: readonly string[]): string {
   const mutantsSrc = path.join(ROOT, "formal/order-split-stock/mutants");
   const mutantsDst = path.join(tmpRoot, "formal/order-split-stock/mutants");
   fs.cpSync(mutantsSrc, mutantsDst, { recursive: true });
+  const skillSrc = path.join(ROOT, ".agents/skills/verify-order-split-stock-formal");
+  const skillDst = path.join(tmpRoot, ".agents/skills/verify-order-split-stock-formal");
+  fs.cpSync(skillSrc, skillDst, { recursive: true });
   return tmpRoot;
 }
+
+test("OrderSplitStock SKILL.md parity & stale SYNC_COMMIT fail closed", async () => {
+  const mod = await loadModule();
+  const liveParity = mod.checkSkillSyncParity(ROOT, mod.SYNC_COMMIT);
+  assert.deepEqual(liveParity, []);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-order-split-skill-"));
+  try {
+    const skillDir = path.join(tmpRoot, ".agents/skills/verify-order-split-stock-formal");
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillPath = path.join(skillDir, "SKILL.md");
+    fs.writeFileSync(
+      skillPath,
+      `- **SYNC_COMMIT**：\`deadbeef\`\n- **SYNC_COVERED_SHA256**：\`${"0".repeat(64)}\`\n`,
+      "utf8",
+    );
+    const errs = mod.checkSkillSyncParity(tmpRoot, mod.SYNC_COMMIT, { skipGit: true });
+    assert.ok(errs.some((e) => e.includes("SYNC_COMMIT mismatch")), JSON.stringify(errs));
+    assert.ok(errs.some((e) => e.includes("SYNC_COVERED_SHA256 mismatch")), JSON.stringify(errs));
+    assert.ok(errs.some((e) => e.includes("COVERED_FILES entry missing")), JSON.stringify(errs));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  const stale = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT, syncCommit: "ef4e1fa", skipSany: true });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.coveredHashMatched, true);
+  assert.ok(stale.staleSyncCommits.length > 0, "Expected staleSyncCommits for ef4e1fa..HEAD");
+  assert.ok(stale.committedDiff.length > 0, "Expected committedDiff to remain populated even when hash matches");
+});
 
 test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, TLA corruption fails", async () => {
   const mod = await loadModule();
@@ -259,7 +305,7 @@ test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, 
   }
 });
 
-test("OrderSplitStock TLC end-to-end: main model passes with 0 deadlocks and all 3 historical-bug mutants fail on exact invariants", async () => {
+test("OrderSplitStock TLC end-to-end: main model passes with 0 deadlocks and all 4 mutants fail on exact invariants", async () => {
   const mod = await loadModule();
   const tc = mod.findToolchain(ROOT);
   assert.equal(
@@ -280,7 +326,7 @@ test("OrderSplitStock TLC end-to-end: main model passes with 0 deadlocks and all
   assert.ok((res.main.states?.distinct ?? 0) > 0, "Expected non-zero distinct states explored");
 
   const byName = new Map(res.mutants.map((m) => [m.name, m]));
-  assert.equal(res.mutants.length, 3, `Expected 3 mutants, got ${res.mutants.length}`);
+  assert.equal(res.mutants.length, 4, `Expected 4 mutants, got ${res.mutants.length}`);
 
   for (const [mutantName, expectedInvs] of Object.entries(mod.MUTANT_EXPECTATIONS)) {
     const m = byName.get(mutantName);

@@ -111,19 +111,19 @@ test("wxtz/package-boundary rejects DAG violations and sub-layer leaks", () => {
   );
 
   assert.notEqual(res.status, 0);
-  assert.match(res.output, /packages\/shared\/src\/bad\.ts:1:.*Package boundary violation/);
-  assert.match(res.output, /packages\/shared\/src\/bad\.ts:2:.*Package boundary violation/);
-  assert.match(res.output, /packages\/shared\/src\/bad\.ts:3:.*Package boundary violation/);
-  assert.match(res.output, /packages\/shared\/src\/bad\.ts:4:.*Package boundary violation/);
-  assert.match(res.output, /packages\/cloud\/src\/bad\.ts:1:.*Move shared types\/utilities to @wxtz\/shared/);
-  assert.match(res.output, /packages\/workstation\/src\/bad\.ts:1:.*Move shared types\/utilities to @wxtz\/shared/);
-  assert.match(res.output, /packages\/admin\/src\/bad\.js:1:.*Package boundary violation/);
-  assert.match(res.output, /packages\/admin\/src\/bad\.js:2:.*Package boundary violation/);
-  assert.match(res.output, /packages\/workstation\/src\/ego\/in-page\/bad\.ts:1:.*Sub-layer boundary violation/);
-  assert.match(res.output, /packages\/workstation\/src\/ego\/in-page\/bad\.ts:2:.*Sub-layer boundary violation/);
-  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:1:.*Pass host I\/O results as explicit parameters/);
-  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:2:.*Pass host I\/O results as explicit parameters/);
-  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:3:.*Pass host I\/O results as explicit parameters/);
+  assert.match(res.output, /packages\/shared\/src\/bad\.ts:1:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/shared\/src\/bad\.ts:2:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/shared\/src\/bad\.ts:3:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/shared\/src\/bad\.ts:4:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/cloud\/src\/bad\.ts:1:.*Move shared types\/utilities to @wxtz\/shared \(packages\/shared\/src\/index\.ts\)/);
+  assert.match(res.output, /packages\/workstation\/src\/bad\.ts:1:.*Move shared types\/utilities to @wxtz\/shared \(packages\/shared\/src\/index\.ts\)/);
+  assert.match(res.output, /packages\/admin\/src\/bad\.js:1:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/admin\/src\/bad\.js:2:.*Package boundary violation.*packages\/shared\/src\/index\.ts/);
+  assert.match(res.output, /packages\/workstation\/src\/ego\/in-page\/bad\.ts:1:.*Sub-layer boundary violation.*evalInPage\(\).*pageCommon\.ts/);
+  assert.match(res.output, /packages\/workstation\/src\/ego\/in-page\/bad\.ts:2:.*Sub-layer boundary violation.*evalInPage\(\).*pageCommon\.ts/);
+  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:1:.*Pass host I\/O results as explicit parameters.*drivers\/\* or stateStore\.ts/);
+  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:2:.*Pass host I\/O results as explicit parameters.*drivers\/\* or stateStore\.ts/);
+  assert.match(res.output, /packages\/workstation\/src\/bad\.kernel\.ts:3:.*Pass host I\/O results as explicit parameters.*drivers\/\* or stateStore\.ts/);
 });
 
 test("wxtz/package-boundary passes valid DAG imports and skips __tests__/__repro__", () => {
@@ -369,8 +369,10 @@ test("wxtz/package-boundary (B03) rejects createRequire, require(), and non-lite
       `Expected B03 violation on badModule.ts:${line}:\n${bad.output}`,
     );
   }
-  assert.match(bad.output, /badModule\.ts:10:.*dynamic import\(\.\.\.\) must use a static string literal/);
-  assert.match(bad.output, /reexportBad\.ts:1:.*Package boundary violation/);
+  assert.match(bad.output, /badModule\.ts:1:.*Use static ESM imports/);
+  assert.match(bad.output, /badModule\.ts:8:.*Use static ESM imports/);
+  assert.match(bad.output, /badModule\.ts:10:.*dynamic import\(\.\.\.\) must use a static string literal.*import\("\.\/routes\/auth\.ts"\)/);
+  assert.match(bad.output, /reexportBad\.ts:1:.*Package boundary violation.*Use static ESM imports/);
 
   const good = runOxlintOnFixtures(
     {
@@ -695,8 +697,11 @@ test("wxtz/no-empty-catch rejects empty catch blocks in production packages and 
   assert.notEqual(bad.status, 0);
   for (const line of [2, 3, 4]) {
     assert.ok(
-      bad.output.includes(`badCatch.ts:${line}:`) && bad.output.includes("Empty catch block is forbidden"),
-      `Expected wxtz/no-empty-catch diagnostic on line ${line}:\n${bad.output}`,
+      bad.output.includes(`badCatch.ts:${line}:`)
+        && bad.output.includes("Empty catch block is forbidden")
+        && bad.output.includes("packages/shared/src/outcome.ts")
+        && bad.output.includes("packages/workstation/src/outcome.ts"),
+      `Expected wxtz/no-empty-catch diagnostic with concrete outcome helper hint on line ${line}:\n${bad.output}`,
     );
   }
 
@@ -818,8 +823,9 @@ test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes 
   );
   for (const line of [2, 3, 4, 5]) {
     assert.ok(
-      bad.output.includes(`badCast.ts:${line}:`),
-      `Expected no-route-type-assertion diagnostic on line ${line}:\n${bad.output}`,
+      bad.output.includes(`badCast.ts:${line}:`)
+        && bad.output.includes("packages/cloud/src/kit/parse.ts"),
+      `Expected no-route-type-assertion diagnostic with kit/parse.ts hint on line ${line}:\n${bad.output}`,
     );
   }
 

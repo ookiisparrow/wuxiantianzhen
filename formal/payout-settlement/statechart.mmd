@@ -1,0 +1,64 @@
+---
+title: "14天批量结款、核销租约与复式账本状态图"
+---
+stateDiagram-v2
+  direction LR
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（批次、租约、包裹、应付余额和账本累计值不会出现非法取值）" as inv_0
+    state "2. 复式记账借贷相等且余额对账一致（借贷总额始终相等，每位织女应付快照与账本重算结果一致且非负）" as inv_1
+    state "3. 每个包裹最多入账打款一次（跨批次和重试下不会重复入账，包裹已结状态与打款记录一一对应）" as inv_2
+    state "4. 过期被接管或已作废批次禁止写入（旧进程被新租约接管或批次作废后无法落账，批次锁与状态一致）" as inv_3
+    state "5. 部分退票完整保留未付工价与待结资格（被标退票的织女当批零打款，全额应付余额与待结款包裹留待下批重试）" as inv_4
+  }
+  state "两个核心状态区域（同时存在）" as all_regions {
+    state "批次生命周期与5分钟核销租约" as r_batch {
+      state "尚未生成批次" as b_none
+      state "已导出待核销" as b_exported
+      state "核销中且租约有效" as b_leased
+      state "核销中但租约已过期" as b_expired
+      state "核销中等待接管或作废" as b_released
+      state "已结清关单" as b_paid
+      state "已作废" as b_voided
+      state "异常：过期或已作废批次仍被写入" as b_bug_lease
+      state "异常：已打款织女被误标退票" as b_bug_bounce
+      [*] --> b_none
+      b_none --> b_exported: 生成14天银行打款批次并加锁
+      b_exported --> b_leased: 领取5分钟核销租约并登记退票
+      b_leased --> b_leased: 逐人登记打款凭证并将包裹标为已结
+      b_leased --> b_paid: 全部核销完成后关单并释放批次锁
+      b_leased --> b_released: 中途故障时按租约号安全释放租约
+      b_leased --> b_expired: 时间推进直到5分钟租约到期
+      b_expired --> b_leased: 领取5分钟核销租约并登记退票
+      b_expired --> b_released: 失权旧进程被拒绝并退出
+      b_released --> b_leased: 领取5分钟核销租约并登记退票
+      b_exported --> b_voided: 作废未打款的导出或超时滞留批次
+      b_expired --> b_voided: 作废未打款的导出或超时滞留批次
+      b_released --> b_voided: 作废未打款的导出或超时滞留批次
+      b_voided --> b_exported: 生成14天银行打款批次并加锁
+      b_paid --> b_exported: 生成14天银行打款批次并加锁
+      b_paid --> b_paid: 全部停在安全终态
+      b_voided --> b_voided: 全部停在安全终态
+      b_expired --> b_bug_lease: [关闭租约校验] 失权旧进程绕过租约校验继续入账
+      b_released --> b_bug_lease: [关闭作废检查] 漏查打款凭证误作废已有入账的批次
+      b_expired --> b_bug_bounce: [关闭退票检查] 接管时漏查凭证误把已打款织女标为退票
+    }
+    --
+    state "复式账本与织女应付余额" as r_ledger {
+      state "两位织女待付" as l_unpaid
+      state "部分已结、仍有退票待下批重付" as l_partial
+      state "两位织女全额结清" as l_settled
+      state "异常：账本借贷不等" as l_bug_unbal
+      state "异常：同一织女重复入账" as l_bug_dup
+      [*] --> l_unpaid
+      l_unpaid --> l_partial: 逐人登记打款凭证并将包裹标为已结
+      l_partial --> l_settled: 逐人登记打款凭证并将包裹标为已结
+      l_unpaid --> l_settled: 逐人登记打款凭证并将包裹标为已结
+      l_unpaid --> l_bug_unbal: [关闭借贷平衡检查] 打款记账漏写银行贷方导致借贷不等
+      l_partial --> l_bug_dup: [关闭幂等键检查] 绕过幂等键导致同一包裹重复打款
+      l_settled --> l_settled: 全部停在安全终态
+    }
+  }
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class b_bug_lease,b_bug_bounce,l_bug_unbal,l_bug_dup breaks
+  class b_paid,b_voided,l_settled safe

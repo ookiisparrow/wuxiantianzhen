@@ -225,26 +225,13 @@ export interface SendOperatorAlertParams {
   nowUtcMs: number;
   dedupKey: string;
   payload: AlertWebhookPayloadInput;
-  /** Optional COLLECTIONS.CONFIG key (e.g. dailyReconcileWebhook_YYYYMMDD) for legacy-compatible outbox persistence. */
   outboxConfigKey?: string;
-  /** Persist failed delivery into the 24h exponential-backoff outbox. Defaults to true when outboxConfigKey is set. */
   persistOutbox?: boolean;
-  /** Optional explicit DLQ ID. Defaults to dlq_<outboxConfigKey || sanitized dedupKey>. */
   dlqId?: string;
-  /** Extra config fields merged when outboxConfigKey is written (e.g. ymd, sentAttempt). */
   outboxExtra?: Record<string, unknown>;
-  /** Extra metadata attached to DLQ entries on failure. */
   meta?: Record<string, unknown>;
 }
 
-/**
- * Single cloud exit for operator webhook alerts.
- * Guarantees:
- * 1. Atomic dedup claim inserted before HTTP send (prevents concurrent duplicate pushes).
- * 2. Optional persistent outbox with 24h exponential backoff.
- * 3. DLQ entry (`recordDeadLetter`) + surfaced `error` on every delivery failure.
- * 4. Primary webhook with automatic `WXTZ_ALERT_WEBHOOK_URL_BACKUP` fallback.
- */
 export async function sendOperatorAlert(params: SendOperatorAlertParams): Promise<OperatorAlertResult> {
   const { db, nowUtcMs: now, dedupKey, payload, outboxConfigKey, outboxExtra, meta } = params;
   const shouldPersistOutbox = params.persistOutbox ?? Boolean(outboxConfigKey);
@@ -509,7 +496,6 @@ export async function drainAlertOutbox(
   const deadline = Date.now() + Math.max(1_000, opts.maxDurationMs ?? 35_000);
   const concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 4)));
 
-  // 1. Config-backed outbox entries (dailyReconcileWebhook_*, dailyDueWebhook_*, cronFailWebhook_*, cronExhaustedWebhook_*, etc.)
   const configOutboxDocs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, isOutboxConfigDoc);
   await runBounded(configOutboxDocs, concurrency, async (doc) => {
     if (Date.now() >= deadline) return;
@@ -640,7 +626,6 @@ export async function drainAlertOutbox(
     }
   });
 
-  // 2. Notification-backed outbox entries (watchdog errors, DLQ alerts, analytics/restock alerts, etc.)
   const notifOutboxDocs = await db.findWhere<NotificationDoc>(
     COLLECTIONS.NOTIFICATIONS,
     { channel: "system_alert", scene: ALERT_OUTBOX_SCENE, status: "queued" },

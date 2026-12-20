@@ -143,11 +143,11 @@ test("buildAdminDist copies src/safeHtml.js and excludes .d.ts files", async () 
     assert.equal(fs.existsSync(copiedSafeHtml), true, "dist must include src/safeHtml.js");
     assert.equal(fs.existsSync(path.join(tmpDir, "src/safeHtml.d.ts")), false, "dist must exclude .d.ts");
     assert.equal(fs.existsSync(path.join(tmpDir, "src/adminTypes.d.ts")), false, "dist must exclude .d.ts");
-    const content = fs.readFileSync(copiedSafeHtml, "utf8");
-    assert.match(content, /export function setHtml/);
-    assert.match(content, /export function html/);
-    assert.match(content, /export function setDictEntry/);
-    assert.doesNotMatch(content, /trustedHtml/);
+    const copiedMod = (await import(pathToFileURL(copiedSafeHtml).href)) as Record<string, unknown>;
+    assert.equal(typeof copiedMod.setHtml, "function");
+    assert.equal(typeof copiedMod.html, "function");
+    assert.equal(typeof copiedMod.setDictEntry, "function");
+    assert.equal("trustedHtml" in copiedMod, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

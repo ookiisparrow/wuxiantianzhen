@@ -1,5 +1,5 @@
-import { AppError, ERROR_CODES, asFen } from "@wxtz/shared";
-import type { AddressDoc, CloudTicketSubmitInput, Fen, TicketDoc, UserDoc, YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asAddressId, asFen } from "@wxtz/shared";
+import type { AddressDoc, AddressId, CloudTicketSubmitInput, Fen, TicketDoc, UserDoc, UserId, YarnCatalogDoc } from "@wxtz/shared";
 import { saveUserAddressNormalized } from "../../kit/address.ts";
 import type { SaveUserAddressResult } from "../../kit/address.ts";
 import { getTypedConfig } from "../../kit/config.ts";
@@ -72,14 +72,25 @@ export async function getConfigString<K extends CfgKey>(db: Db, section: K, fiel
   const raw: unknown = (await getTypedConfig(db, section))[field];
   return typeof raw === "string" && raw.trim() ? raw.trim() : typeof envFallback === "string" && envFallback.trim() ? envFallback.trim() : undefined;
 }
-export function upsertUserAddress(db: Db, p: { ownerUserId: string; type: AddressDoc["type"]; payload: P; prevDefaultAddrId?: string; nowUtcMs: number }): Promise<SaveUserAddressResult> {
-  const d = p.payload;
+export interface ParsedSaveAddressInput {
+  addressId?: AddressId; contactName: string; contactPhone: string;
+  province: string; city: string; district: string; detail: string; isDefault: boolean;
+}
+export function parseSaveAddressPayload(d: P, phoneFallback?: string): ParsedSaveAddressInput {
+  const rawAddrId = optionalString(d.addressId, "addressId", 80);
+  return {
+    ...(rawAddrId ? { addressId: asAddressId(rawAddrId) } : {}),
+    contactName: requireString(d.contactName, "contactName", 64),
+    contactPhone: phoneFallback ? (optionalString(d.contactPhone, "contactPhone", 32) ?? phoneFallback) : requireString(d.contactPhone, "contactPhone", 32),
+    province: requireString(d.province, "province", 64), city: requireString(d.city, "city", 64),
+    district: requireString(d.district, "district", 64), detail: requireString(d.detail, "detail", 256),
+    isDefault: phoneFallback ? true : (optionalBoolean(d.isDefault, "isDefault") ?? true),
+  };
+}
+export function upsertUserAddress(db: Db, p: { ownerUserId: UserId; type: AddressDoc["type"]; payload: P; prevDefaultAddrId?: AddressId; nowUtcMs: number }): Promise<SaveUserAddressResult> {
   return saveUserAddressNormalized(db, {
     ownerUserId: p.ownerUserId, type: p.type, prevDefaultAddrId: p.prevDefaultAddrId, nowUtcMs: p.nowUtcMs,
-    addressId: optionalString(d.addressId, "addressId", 80), contactName: requireString(d.contactName, "contactName", 64),
-    contactPhone: requireString(d.contactPhone, "contactPhone", 32), province: requireString(d.province, "province", 64),
-    city: requireString(d.city, "city", 64), district: requireString(d.district, "district", 64),
-    detail: requireString(d.detail, "detail", 256), isDefault: optionalBoolean(d.isDefault, "isDefault") ?? true,
+    ...parseSaveAddressPayload(p.payload),
   });
 }
 function resolveTicketType(raw: string | undefined, fallback: TK): TK {

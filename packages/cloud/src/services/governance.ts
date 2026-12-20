@@ -326,7 +326,7 @@ export async function subscribeProductRestockReminder(db: DbAdapter, params: { u
   if (!prod) throw new AppError(ERROR_CODES.NOT_FOUND, `商品不存在：${params.productId}`);
   const id = restockReminderId(params.userId, prod.skuCode);
   const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
-  const doc: NotificationDoc = { _id: id, userId: params.userId, channel: "restock_watch", scene: "restock_reminder", skuCode: prod.skuCode, status: "watching", payload: { productId: prod._id, title: prod.title }, createdAt: existing?.createdAt ?? now, updatedAt: now };
+  const doc: NotificationDoc = { _id: id, userId: params.userId, channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode(prod.skuCode), status: "watching", payload: { productId: prod._id, title: prod.title }, createdAt: existing?.createdAt ?? now, updatedAt: now };
   await db.put(COLLECTIONS.NOTIFICATIONS, doc);
   return doc;
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asUserId, asYarnClaimId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -169,7 +169,7 @@ test("Interrogate A2: Concurrent submitWeeklyYarnClaim with different quantities
     submitWeeklyYarnClaim(db, { weaverId: weaver._id, sendAddrId: "addr_a2", items: [{ yarnCode: "YARN-W", qty: 10 }], shippingFeeFen: asFen(250), nowUtcMs: T0 + 100 }),
   ]);
   assert.deepEqual([r3.status, r10.status], ["fulfilled", "rejected"]);
-  await cancelWeeklyYarnClaim(db, { claimId: (r3 as PromiseFulfilledResult<{ _id: string }>).value._id, weaverId: weaver._id, nowUtcMs: T0 + 200 });
+  await cancelWeeklyYarnClaim(db, { claimId: asYarnClaimId((r3 as PromiseFulfilledResult<{ _id: string }>).value._id), weaverId: weaver._id, nowUtcMs: T0 + 200 });
   assert.equal((await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))?.yarnPoolBalanceFen, asFen(1500));
 });
 
@@ -234,7 +234,7 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   assert.ok((await h.admin("admin.overview")).openSettlementBatches.some((b: SettlementBatchDoc) => b._id === exp3.batchId && b.status === "confirming"));
   await assert.rejects(() => voidSettlementBatch(h.db, { batchId: exp3.batchId, reason: "尝试作废confirming", now: T0 + 200 }), (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   await assert.rejects(() => createSettlementBatchAndExportBankCsv(h.db, T0 + 300, h.bankKey), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
-  await assert.rejects(() => confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 400, { failedWeaverIds: ["usr_rec_1"] }), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
+  await assert.rejects(() => confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 400, { failedWeaverIds: [asUserId("usr_rec_1")] }), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
   assert.deepEqual(await confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 500), { paidPayees: 1, failedPayees: 1, settledPackages: 1 });
   assert.deepEqual([(await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp3.batchId)))?.status, (await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_rec_2")))?.payableBalanceFen, (await reconcileAllWeaverAccounts(h.db)).ok], ["paid", asFen(3200), true]);
 });

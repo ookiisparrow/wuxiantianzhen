@@ -75,7 +75,7 @@ export function parseBoundedInt(/** @type {unknown} */ raw, /** @type {string} *
   if (num < min || num > max) throw new Error(`「${label}」必须在 ${min} 到 ${max} 之间`);
   return num;
 }
-export const parseHHMMMinutes = (/** @type {string} */ hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + m; };
+export const parseHHMMMinutes = (/** @type {string} */ hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return (h ?? 0) * 60 + (m ?? 0); };
 export const byteLen = (/** @type {unknown} */ str) => [...String(str || "").trim()].reduce((n, ch) => n + ((ch.codePointAt(0) || 0) <= 0x7f ? 1 : 2), 0);
 const pad2 = (/** @type {number} */ n) => String(n).padStart(2, "0");
 export function formatCstDateTime(/** @type {unknown} */ ms) {
@@ -90,7 +90,7 @@ export function decodeJwtSubject(/** @type {string | null | undefined} */ token)
   try {
     const p = String(token || "").split(".");
     if (p.length !== 3) return "";
-    const b64 = p[1].replace(/-/g, "+").replace(/_/g, "/");
+    const b64 = (p[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
     const parsed = JSON.parse(decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)))));
     return typeof parsed?.sub === "string" ? parsed.sub : "";
   } catch (err) { console.warn("[admin] decodeJwtSubject failed:", errMsg(err)); return ""; }
@@ -145,24 +145,25 @@ for (let i = 0, x = 1; i < 255; i++) {
   if (x & 0x100) x ^= 0x11d;
 }
 /** @param {number} a @param {number} b */
-const qrGfMul = (a, b) => (a && b ? QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]] : 0);
+const qrGfMul = (a, b) => (a && b ? (QR_GF_EXP[(QR_GF_LOG[a] ?? 0) + (QR_GF_LOG[b] ?? 0)] ?? 0) : 0);
 /** @param {number[]} data @param {number} ecLen */
 function qrRsCompute(data, ecLen) {
   let gen = [1];
   for (let i = 0; i < ecLen; i++) {
     const next = Array.from({ length: gen.length + 1 }, () => 0);
     for (let j = 0; j < gen.length; j++) {
-      setDictEntry(next, j, next[j] ^ gen[j]);
-      setDictEntry(next, j + 1, next[j + 1] ^ qrGfMul(gen[j], QR_GF_EXP[i]));
+      const gj = gen[j] ?? 0;
+      setDictEntry(next, j, (next[j] ?? 0) ^ gj);
+      setDictEntry(next, j + 1, (next[j + 1] ?? 0) ^ qrGfMul(gj, QR_GF_EXP[i] ?? 0));
     }
     gen = next;
   }
   const rem = new Uint8Array(ecLen);
   for (const b of data) {
-    const f = b ^ rem[0];
-    for (let i = 0; i < ecLen - 1; i++) setDictEntry(rem, i, rem[i + 1]);
+    const f = b ^ (rem[0] ?? 0);
+    for (let i = 0; i < ecLen - 1; i++) setDictEntry(rem, i, rem[i + 1] ?? 0);
     setDictEntry(rem, ecLen - 1, 0);
-    if (f) for (let i = 0; i < ecLen; i++) setDictEntry(rem, i, rem[i] ^ qrGfMul(gen[i + 1], f));
+    if (f) for (let i = 0; i < ecLen; i++) setDictEntry(rem, i, (rem[i] ?? 0) ^ qrGfMul(gen[i + 1] ?? 0, f));
   }
   return rem;
 }
@@ -192,7 +193,7 @@ export function renderQrSvg(text, sizePx = 220) {
   const codewords = [];
   for (let i = 0; i < bits.length; i += 8) {
     let byte = 0;
-    for (let j = 0; j < 8; j++) byte = (byte << 1) | bits[i + j];
+    for (let j = 0; j < 8; j++) byte = (byte << 1) | (bits[i + j] ?? 0);
     codewords.push(byte);
   }
   for (let pad = 0; codewords.length < totalData; pad++) codewords.push(pad % 2 === 0 ? 0xec : 0x11);
@@ -207,19 +208,20 @@ export function renderQrSvg(text, sizePx = 220) {
   }
   /** @type {number[]} */
   const finalBytes = [];
-  for (let i = 0; i < blockData; i++) for (let b = 0; b < blocks; b++) finalBytes.push(dataBlocks[b][i]);
-  for (let i = 0; i < ecPerBlock; i++) for (let b = 0; b < blocks; b++) finalBytes.push(ecBlocks[b][i]);
+  for (let i = 0; i < blockData; i++) for (let b = 0; b < blocks; b++) finalBytes.push(dataBlocks[b]?.[i] ?? 0);
+  for (let i = 0; i < ecPerBlock; i++) for (let b = 0; b < blocks; b++) finalBytes.push(ecBlocks[b]?.[i] ?? 0);
   const n = ver * 4 + 17;
   const mat = Array.from({ length: n }, () => new Int8Array(n));
   const func = Array.from({ length: n }, () => new Uint8Array(n));
   /** @param {number} r @param {number} c @param {boolean} dark */
   const setFunc = (r, c, dark) => {
-    if (r >= 0 && r < n && c >= 0 && c < n) {
-      setDictEntry(mat[r], c, dark ? 1 : -1);
-      setDictEntry(func[r], c, 1);
+    const mr = mat[r], fr = func[r];
+    if (r >= 0 && r < n && c >= 0 && c < n && mr && fr) {
+      setDictEntry(mr, c, dark ? 1 : -1);
+      setDictEntry(fr, c, 1);
     }
   };
-  for (const [fr, fc] of [[0, 0], [0, n - 7], [n - 7, 0]]) {
+  for (const [fr, fc] of /** @type {ReadonlyArray<readonly [number, number]>} */ ([[0, 0], [0, n - 7], [n - 7, 0]])) {
     for (let dr = -1; dr <= 7; dr++) {
       for (let dc = -1; dc <= 7; dc++) {
         const inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
@@ -231,26 +233,28 @@ export function renderQrSvg(text, sizePx = 220) {
   for (let i = 8; i < n - 8; i++) { setFunc(6, i, i % 2 === 0); setFunc(i, 6, i % 2 === 0); }
   for (const ar of align) {
     for (const ac of align) {
-      if (func[ar][ac]) continue;
+      if (func[ar]?.[ac]) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) setFunc(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
       }
     }
   }
   setFunc(n - 8, 8, true);
-  for (let i = 0; i <= 8; i++) { if (!func[8][i]) setDictEntry(func[8], i, 1); if (!func[i][8]) setDictEntry(func[i], 8, 1); }
-  for (let i = n - 8; i < n; i++) { if (!func[8][i]) setDictEntry(func[8], i, 1); if (!func[i][8]) setDictEntry(func[i], 8, 1); }
+  const f8 = func[8];
+  for (let i = 0; i <= 8; i++) { const fi = func[i]; if (f8 && !f8[i]) setDictEntry(f8, i, 1); if (fi && !fi[8]) setDictEntry(fi, 8, 1); }
+  for (let i = n - 8; i < n; i++) { const fi = func[i]; if (f8 && !f8[i]) setDictEntry(f8, i, 1); if (fi && !fi[8]) setDictEntry(fi, 8, 1); }
   let bitIdx = 0;
   for (let col = n - 1; col > 0; col -= 2) {
     if (col === 6) col--;
     const upward = (((n - 1 - col) >> 1) & 1) === 0;
     for (let step = 0; step < n; step++) {
       const r = upward ? n - 1 - step : step;
+      const fr = func[r], mr = mat[r];
       for (const c of [col, col - 1]) {
-        if (func[r][c]) continue;
-        const bit = bitIdx < finalBytes.length * 8 ? (finalBytes[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1 : 0;
+        if (!fr || !mr || fr[c]) continue;
+        const bit = bitIdx < finalBytes.length * 8 ? ((finalBytes[bitIdx >> 3] ?? 0) >>> (7 - (bitIdx & 7))) & 1 : 0;
         bitIdx++;
-        setDictEntry(mat[r], c, (bit ^ (((r + c) % 2) === 0 ? 1 : 0)) ? 1 : -1);
+        setDictEntry(mr, c, (bit ^ (((r + c) % 2) === 0 ? 1 : 0)) ? 1 : -1);
       }
     }
   }
@@ -269,7 +273,7 @@ export function renderQrSvg(text, sizePx = 220) {
   const segs = [];
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
-      if (mat[r][c] === 1) segs.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+      if (mat[r]?.[c] === 1) segs.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
     }
   }
   const px = Math.max(96, Math.min(480, Math.round(Number(sizePx) || 220)));
@@ -493,7 +497,7 @@ export function formatEndpointShort(/** @type {unknown} */ rawUrl) {
       return u.port ? `:${u.port}` : h;
     }
     const cloudMatch = h.match(/^([a-z0-9-]+?)(?:-\d+)?\.ap-[a-z0-9-]+\.app\.tcloudbase\.com$/);
-    if (cloudMatch) return cloudMatch[1];
+    if (cloudMatch?.[1]) return cloudMatch[1];
     return u.host.length > 28 ? `${u.host.slice(0, 26)}…` : u.host;
   } catch {
     return clean.length > 28 ? `${clean.slice(0, 26)}…` : clean;
@@ -690,7 +694,7 @@ export function connectWorkstationWs(/** @type {(() => void) | undefined} */ onU
       const was = STATE.wsOnline; STATE.wsOnline = false;
       if (was) { addLog("本机电脑助手连接已断开，自动切入离线兜底态"); onUpdate?.(); }
       if (!wsReconnectTimer) {
-        const base = WS_BACKOFF_MS[Math.min(wsReconnectStep, 2)]; wsReconnectStep = Math.min(wsReconnectStep + 1, 2);
+        const base = WS_BACKOFF_MS[Math.min(wsReconnectStep, 2)] ?? 3000; wsReconnectStep = Math.min(wsReconnectStep + 1, 2);
         wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; connectWorkstationWs(onUpdate); }, base + Math.floor(Math.random() * Math.round(base * 0.25)));
       }
     });
@@ -834,7 +838,7 @@ export function buildInboxTasksFromOverview(/** @type {import("./adminTypes.d.ts
     mk(`hold:${p._id}`, "manual_hold", `包裹需要改派给其他织女（${(p.orderIds || []).length || 1} 笔订单）`, "点击后重新放回排单池，自动分给空闲织女", "改派其他人", "稍后处理", p);
   }
   for (const f of /** @type {InboxRawExt[]} */ (ov.funnelCandidates || [])) {
-    const [step, pLbl, sLbl] = (f.stage && FUNNEL_META[f.stage]) || FUNNEL_META.pending_contract;
+    const [step, pLbl, sLbl] = (f.stage && FUNNEL_META[f.stage]) || /** @type {[string, string, string]} */ (FUNNEL_META.pending_contract);
     const pickupChoice = (f.userId ? STATE.pickupChoices.get(f.userId) : "") || (f.sampleShippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup");
     mk(`funnel:${f.userId}:${f.stage}`, "funnel", `新人 ${f.realName || f.nickname || f.weaverNo || "新织女"} · ${step}`,
       f.sampleTrackingNo ? `寄样快递单号 ${f.sampleTrackingNo}` : "点击确认后自动进入下一步", pLbl, sLbl, f, f.stage === "sample_inspect" ? { pickupChoice } : {});
@@ -896,7 +900,8 @@ export const loadCatalogStudio = () => authedLoad(() => callAdmin("admin.listCat
     products: Array.isArray(assets?.products) ? assets.products : [],
     yarns: Array.isArray(assets?.yarns) ? assets.yarns : [],
   };
-  if (!STATE.activeProdKey && !STATE.prodDraftRestored && STATE.studioAssets.styles.length) loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
+  const firstStyle = STATE.studioAssets.styles[0];
+  if (!STATE.activeProdKey && !STATE.prodDraftRestored && firstStyle) loadStyleIntoStudio(firstStyle._id);
 }, null);
 export function loadStyleIntoStudio(/** @type {string} */ skuCode) {
   const st = (STATE.studioAssets.styles || []).find((s) => s._id === skuCode);

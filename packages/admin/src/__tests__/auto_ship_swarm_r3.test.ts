@@ -4,7 +4,7 @@ import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, shipmentId, s
 import { COLLECTIONS, ZERO_FEN, asOrderId, asPackageId } from "@wxtz/shared";
 
 const [csvMod, coreMod, viewsMod, consoleMod] = await Promise.all([
-  "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
+  "../sharedDoudianCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 
 const {

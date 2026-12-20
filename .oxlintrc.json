@@ -84,6 +84,9 @@
   ],
   "ignorePatterns": [
     "packages/workstation/src/ego/sharedRulesSnippet.ts",
-    "packages/admin/src/sharedDoudianRules.js"
+    "packages/admin/src/sharedDoudianRules.js",
+    "packages/admin/src/sharedDoudianRules.d.ts",
+    "packages/admin/src/sharedDoudianCsvParse.js",
+    "packages/admin/src/sharedDoudianCsvParse.d.ts"
   ]
 }

@@ -571,7 +571,7 @@ test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwel
 test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal, HEAD/ETag/304, and 413 limits", async () => {
   const viewFiles = fs.readdirSync(path.join(ROOT, "packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/views/${f}`);
   const ctrlFiles = fs.readdirSync(path.join(ROOT, "packages/admin/src/controllers")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/controllers/${f}`);
-  for (const rel of ["packages/admin/src/console.js", "packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/douyinCsvParse.js", ...viewFiles, ...ctrlFiles]) {
+  for (const rel of ["packages/admin/src/console.js", "packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/sharedDoudianCsvParse.js", ...viewFiles, ...ctrlFiles]) {
     execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
     assert.doesNotMatch(fs.readFileSync(path.join(ROOT, rel), "utf8"), /document\.querySelector\(`input\[data-/);
   }

@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { isSubagentTranscript } from "../stop-complex-diff-guard.mjs";
+import { fileURLToPath } from "node:url";
+import {
+  classifyWorktreeComplexity,
+  isGuardedGateOrConfigPath,
+  isSubagentTranscript,
+} from "../stop-complex-diff-guard.mjs";
+
+const HOOK_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../stop-complex-diff-guard.mjs");
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stop-guard-"));
@@ -70,4 +78,125 @@ test("isSubagentTranscript parses single-line SYSTEM_MESSAGE without trailing ne
     fs.writeFileSync(noNewline, line, "utf8");
     assert.equal(isSubagentTranscript(noNewline), true);
   });
+});
+
+function runGit(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function writeRepoFile(dir, relPath, content) {
+  const abs = path.join(dir, relPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, "utf8");
+}
+
+function initTempGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stop-guard-repo-"));
+  runGit(dir, ["init", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Test Bot"]);
+  runGit(dir, ["config", "user.email", "test@example.com"]);
+  writeRepoFile(dir, ".oxlintrc.json", '{"rules":{}}\n');
+  writeRepoFile(dir, "scripts/audit/ratchet-baseline.json", '{"defaultMaxFileLines":1200}\n');
+  writeRepoFile(dir, ".github/workflows/verify.yml", "name: Verify\n");
+  writeRepoFile(dir, ".agents/hooks.json", "{}\n");
+  writeRepoFile(dir, "docs/notes.md", "hello\n");
+  runGit(dir, ["add", "."]);
+  runGit(dir, ["commit", "-m", "init"]);
+  return dir;
+}
+
+test("isGuardedGateOrConfigPath matches protected gate, CI, hook, rule, skill, and config paths", () => {
+  const mustMatch = [
+    ".oxlintrc.json",
+    "tsconfig.json",
+    "tsconfig.base.json",
+    "packages/cloud/tsconfig.json",
+    "package.json",
+    "cloudbaserc.json",
+    "cloudbaserc.prod.json",
+    ".github/workflows/verify.yml",
+    ".github/CODEOWNERS",
+    ".githooks/pre-commit",
+    ".agents/hooks.json",
+    ".agents/rules/design-copy-rules.md",
+    ".agents/skills/verify-wxtz/SKILL.md",
+    "scripts/audit/ratchet-baseline.json",
+  ];
+  for (const rel of mustMatch) {
+    assert.equal(isGuardedGateOrConfigPath(rel), true, `expected guarded: ${rel}`);
+  }
+
+  const mustNotMatch = [
+    "",
+    "docs/guide.md",
+    "README.md",
+    "design/index.html",
+    "packages/cloud/src/index.ts",
+  ];
+  for (const rel of mustNotMatch) {
+    assert.equal(isGuardedGateOrConfigPath(rel), false, `expected unguarded: ${rel}`);
+  }
+});
+
+test("classifyWorktreeComplexity flags 1-line edits to guarded gate/config files as isComplex", () => {
+  const targets = [
+    [".oxlintrc.json", '{"rules":{"no-console":"off"}}\n'],
+    ["scripts/audit/ratchet-baseline.json", '{"defaultMaxFileLines":1300}\n'],
+    [".github/workflows/verify.yml", "name: Verify Changed\n"],
+    [".agents/hooks.json", '{"a":1}\n'],
+  ];
+
+  for (const [relPath, nextContent] of targets) {
+    const dir = initTempGitRepo();
+    try {
+      writeRepoFile(dir, relPath, nextContent);
+      const res = classifyWorktreeComplexity(dir);
+      assert.equal(res.isComplex, true, `expected isComplex for 1-line edit to ${relPath}`);
+      assert.equal(res.guardedConfigFiles, 1);
+      assert.ok(res.sampleFiles.includes(relPath));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const docDir = initTempGitRepo();
+  try {
+    writeRepoFile(docDir, "docs/notes.md", "updated\n");
+    const docRes = classifyWorktreeComplexity(docDir);
+    assert.equal(docRes.isComplex, false);
+    assert.equal(docRes.guardedConfigFiles, 0);
+
+    writeRepoFile(docDir, ".github/CODEOWNERS", ".oxlintrc.json @ookiisparrow\n");
+    const untrackedRes = classifyWorktreeComplexity(docDir);
+    assert.equal(untrackedRes.isComplex, true);
+    assert.equal(untrackedRes.guardedConfigFiles, 1);
+    assert.ok(untrackedRes.sampleFiles.includes(".github/CODEOWNERS"));
+  } finally {
+    fs.rmSync(docDir, { recursive: true, force: true });
+  }
+});
+
+test("stop-complex-diff-guard fails closed on malformed non-empty stdin and allows empty stdin", () => {
+  const emptyRes = spawnSync(process.execPath, [HOOK_SCRIPT], {
+    input: "",
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  assert.equal(emptyRes.status, 0);
+  assert.deepEqual(JSON.parse(emptyRes.stdout.trim()), { decision: "allow" });
+
+  const badRes = spawnSync(process.execPath, [HOOK_SCRIPT], {
+    input: "{not valid json",
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  assert.equal(badRes.status, 0);
+  const parsed = JSON.parse(badRes.stdout.trim());
+  assert.equal(parsed.decision, "continue");
+  assert.match(String(parsed.reason), /fail-closed/);
+  assert.match(badRes.stderr, /fail-closed/);
 });

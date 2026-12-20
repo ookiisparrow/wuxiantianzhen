@@ -2,17 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseCsvText,
-} from "../douyinCsvParse.js";
+} from "../sharedDoudianCsvParse.js";
 import { calculateBomMaterialCost, asFen, asOrderId, asPackageId, COLLECTIONS } from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, reconcileDouyinShippingBills, shipmentId } from "@wxtz/cloud";
 import { isAllowedDevOrigin, isJsonContentType, isPrivilegedDevAction, resolveDevSecrets } from "../../../../scripts/dev-server.ts";
 
 const [csvMod, coreMod, viewsMod, consoleMod, daemonMod] = await Promise.all([
-  "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js", "../../../../scripts/manage-daemons.mjs",
+  "../sharedDoudianCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js", "../../../../scripts/manage-daemons.mjs",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 const { isBadOrderId } = csvMod, { renderAll, renderLightboxContent, renderPhonePreviewHtml, readyStats } = viewsMod, { evaluateDaemonPortStatus, parseLsofPids } = daemonMod;
 const { STATE, buildInboxTasksFromOverview, buildWorkstationWsUrl, calcProductEconomics, callAdmin, callWorkstation, isAuthFailureResponse, resetSensitiveAdminState, resolveLoopbackWorkstationPort } = coreMod;
@@ -449,12 +451,80 @@ test("[S-F3, S-F4, S-F5] Admin preview escapes numeric draft fields and mp-weave
     }
   });
 
-  const yarnSrc = fs.readFileSync(path.resolve("packages/mp-weaver/pages/yarn/index.ts"), "utf8");
-  assert.match(yarnSrc, /defaultSendAddrId:\s*data\.user\?\.defaultSendAddrId\s*\|\|\s*data\.defaultAddress\?\._id\s*\|\|\s*""/);
+  let mpHooksReady = false;
+  if (!mpHooksReady) {
+    mpHooksReady = true;
+    registerHooks({
+      resolve(spec, ctx, next) {
+        const ts = spec.startsWith(".") && !path.extname(spec) && ctx.parentURL
+          ? path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), `${spec}.ts`)
+          : "";
+        return ts && fs.existsSync(ts) ? next(pathToFileURL(ts).href, ctx) : next(spec, ctx);
+      },
+    });
+  }
+  const uploadedPaths: string[] = [];
+  const loadMp = async (rel: string, callFn: (data: Record<string, unknown>) => Promise<{ result: unknown }>, seq: number) => {
+    const prevWx = (globalThis as Record<string, unknown>).wx;
+    const prevPage = (globalThis as Record<string, unknown>).Page;
+    const prevGetApp = (globalThis as Record<string, unknown>).getApp;
+    let inst: Record<string, any> | null = null;
+    (globalThis as Record<string, unknown>).getApp = () => ({ globalData: {} });
+    (globalThis as Record<string, unknown>).wx = {
+      cloud: {
+        callFunction: (a: { data: Record<string, unknown> }) => callFn(a.data),
+        uploadFile: async (a: { cloudPath: string }) => { uploadedPaths.push(a.cloudPath); return { fileID: `cloud://test/${a.cloudPath}` }; },
+      },
+      chooseMedia: async () => ({ tempFiles: [{ tempFilePath: "/tmp/p.jpg" }] }),
+      setTabBarBadge() {}, removeTabBarBadge() {}, showToast() {},
+    };
+    (globalThis as Record<string, unknown>).Page = (def: Record<string, any>) => {
+      inst = { ...def, data: structuredClone(def.data ?? {}) };
+      inst.setData = (p: Record<string, unknown>) => { Object.assign(inst!.data, p); };
+    };
+    await import(`${pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), rel)).href}?w4=${seq}`);
+    if (!inst) throw new Error(`Page did not register: ${rel}`);
+    const page: Record<string, any> = inst;
+    return {
+      page,
+      restore() {
+        if (prevWx === undefined) delete (globalThis as Record<string, unknown>).wx; else (globalThis as Record<string, unknown>).wx = prevWx;
+        if (prevPage === undefined) delete (globalThis as Record<string, unknown>).Page; else (globalThis as Record<string, unknown>).Page = prevPage;
+        if (prevGetApp === undefined) delete (globalThis as Record<string, unknown>).getApp; else (globalThis as Record<string, unknown>).getApp = prevGetApp;
+      },
+    };
+  };
 
-  const funnelSrc = fs.readFileSync(path.resolve("packages/mp-weaver/pages/funnel/index.ts"), "utf8");
-  assert.doesNotMatch(funnelSrc, /funnel-portfolio\/\$\{uid\}/);
-  assert.doesNotMatch(funnelSrc, /funnel-trial\/\$\{uid\}/);
-  assert.match(funnelSrc, /minDetailLen:\s*5/);
-  assert.match(funnelSrc, /\/\[\*<>\]\//);
+  let dashData: Record<string, unknown> = { user: { _id: "usr_w4_uid" }, defaultAddress: { _id: "addr_fb_01", province: "浙江省", city: "杭州市" }, yarnSummary: { redeemableSkeins: 3, minShipSkeins: 3 }, baseYarns: [], packages: [], yarnClaims: [] };
+  const yarnRt = await loadMp("../../../mp-weaver/pages/yarn/index.ts", async () => ({ result: { ok: true, data: dashData } }), 1);
+  try {
+    await yarnRt.page.loadYarnState({ useCache: false });
+    assert.equal(yarnRt.page.data.defaultSendAddrId, "addr_fb_01");
+    dashData = { ...dashData, user: { _id: "usr_w4_uid", defaultSendAddrId: "addr_user_02" } };
+    await yarnRt.page.loadYarnState({ useCache: false });
+    assert.equal(yarnRt.page.data.defaultSendAddrId, "addr_user_02");
+  } finally {
+    yarnRt.restore();
+  }
+
+  const funnelRt = await loadMp("../../../mp-weaver/pages/funnel/index.ts", async () => ({ result: { ok: true, data: { user: { _id: "usr_secret_uid_99" } } } }), 2);
+  try {
+    await funnelRt.page.onUploadPortfolio();
+    await funnelRt.page.onPickTrialPhoto({ currentTarget: { dataset: { slot: "front" } } });
+    assert.equal(uploadedPaths.length, 2);
+    assert.match(uploadedPaths[0]!, /^funnel-portfolio\/p-/);
+    assert.match(uploadedPaths[1]!, /^funnel-trial\/front-/);
+    assert.equal(uploadedPaths.some((p) => p.includes("usr_secret_uid_99")), false);
+
+    funnelRt.page.setData({ contactName: "林芳", contactPhone: "13800138000", addrDetail: "1234" });
+    assert.equal(funnelRt.page._validateCurrentAddr(1).ok, false);
+    funnelRt.page.setData({ contactName: "林*芳", addrDetail: "文三路 88 号" });
+    assert.equal(funnelRt.page._validateCurrentAddr(1).ok, false);
+    funnelRt.page.setData({ contactName: "林芳", addrDetail: "文三路<88>号" });
+    assert.equal(funnelRt.page._validateCurrentAddr(1).ok, false);
+    funnelRt.page.setData({ contactName: "林芳", addrDetail: "文三路 88 号" });
+    assert.equal(funnelRt.page._validateCurrentAddr(1).ok, true);
+  } finally {
+    funnelRt.restore();
+  }
 });

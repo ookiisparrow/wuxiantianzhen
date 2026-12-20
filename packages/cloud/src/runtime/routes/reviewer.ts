@@ -1,4 +1,4 @@
-import { HOUR_MS } from "@wxtz/shared";
+import { HOUR_MS, asPhotoReviewId } from "@wxtz/shared";
 import { sanitizeReviewerForClient } from "../../kit/crypto.ts";
 import { optionalBoundedInt, optionalStringArray, requireBoundedInt, requireEnum, requireString } from "../../kit/parse.ts";
 import * as fulfillment from "../../services/fulfillment.ts";
@@ -34,10 +34,10 @@ export const routes = defineRoutes({
     return { ...res, pendingReviews: await resolveReviewPhotos(ctx, res.pendingReviews.slice(0, optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50)) };
   }),
   "reviewer.getCard": withReviewer(async ({ ctx }, p, s) =>
-    (await resolveReviewPhotos(ctx, [await fulfillment.getBlindReviewCardForReviewer(ctx.db, { reviewId: requireString(p.reviewId, "reviewId", 80), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv })]))[0]!,
+    (await resolveReviewPhotos(ctx, [await fulfillment.getBlindReviewCardForReviewer(ctx.db, { reviewId: asPhotoReviewId(requireString(p.reviewId, "reviewId", 80)), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv })]))[0]!,
   ),
   "reviewer.decide": withReviewer(({ ctx, now }, p, s) => fulfillment.submitReviewerDecision(ctx.db, {
-    reviewId: requireString(p.reviewId, "reviewId", 80), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv,
+    reviewId: asPhotoReviewId(requireString(p.reviewId, "reviewId", 80)), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv,
     verdict: requireEnum(p.verdict, "verdict", ["exquisite", "pass", "reject"] as const),
     partTags: p.partTags !== undefined ? optionalStringArray(p.partTags, "partTags", 10, 64) : undefined,
     dwellMs: requireBoundedInt(p.dwellMs, "dwellMs", 0, 86_400_000), notifyPort: ctx.ports.notify, nowUtcMs: now,

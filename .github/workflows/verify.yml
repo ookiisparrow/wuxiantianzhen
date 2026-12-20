@@ -126,8 +126,14 @@ jobs:
           path: .tools/formal/tla2tools.jar
           key: tla2tools-v1.7.4
 
-      - name: Run TLA+ main model, control baseline, and 5 mutants
+      - name: Run TLA+ main model and 5 mutants
         run: npm run formal:dispatch-reship
 
-      - name: Run OrderSplitStock TLA+ main model and 3 mutants
+      - name: Run OrderSplitStock TLA+ main model and 4 mutants
         run: npm run formal:order-split-stock
+
+      - name: Run PayoutSettlement TLA+ main model and 5 mutants
+        run: npm run formal:payout-settlement
+
+      - name: Run CronLeaseWatchdog TLA+ main model and 5 mutants
+        run: npm run formal:cron-lease-watchdog

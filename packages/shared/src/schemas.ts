@@ -53,9 +53,9 @@ export interface AddressDoc {
 export interface RecruitFunnelDoc {
   _id: RecruitFunnelId; userId: UserId; stage: RecruitFunnelStage; silentPool?: SilentPoolTier;
   regionCheckPassed: boolean; ageConfirmed?: boolean;
-  quizAttempts: number; portfolioAttempts: number; portfolioReviewId?: string;
+  quizAttempts: number; portfolioAttempts: number; portfolioReviewId?: PhotoReviewId;
   portfolioRejected?: boolean; portfolioRejectReason?: string; examSampleCode?: string;
-  trialAttempts: number; trialReviewId?: string; trialPassedAt?: number;
+  trialAttempts: number; trialReviewId?: PhotoReviewId; trialPassedAt?: number;
   sampleAttempts: number; sampleShippingMode?: ShippingMode; sampleTrackingNo?: string;
   samplePickupWindow?: string; samplePickupTaskId?: string; samplePickupOrderId?: string; samplePickupCode?: string;
   sampleShippedAt?: number; sampleReceivedAt?: number; sampleInspectResult?: "pass" | "fail";
@@ -65,7 +65,7 @@ export interface RecruitFunnelDoc {
   starterKitShippedAt?: number; starterKitReceivedAt?: number;
   exitedAt?: number; cycleNo?: number;
   depositStatus?: "unpaid" | "paid" | "refunded" | "abolished"; depositAmountFen?: Fen; depositRefId?: string;
-  cooldownUntil?: number; firstOrderPkgId?: string;
+  cooldownUntil?: number; firstOrderPkgId?: PackageId;
   version: number; updatedAt: number;
 }
 export interface ReviewerAccountDoc {
@@ -101,8 +101,8 @@ export interface PatternModuleDoc {
   authorUserId: string; status: "draft" | "approved" | "archived"; updatedAt: number;
 }
 export interface PatternDoc {
-  _id: PatternId; skuCode: string; version: number; sourceModuleIds?: string[];
-  parts: Array<{ partName: string; moduleId?: string; steps: PatternStep[] }>;
+  _id: PatternId; skuCode: string; version: number; sourceModuleIds?: PatternModuleId[];
+  parts: Array<{ partName: string; moduleId?: PatternModuleId; steps: PatternStep[] }>;
   authorUserId: string; copyrightDocId?: string; status: "draft" | "approved"; updatedAt: number;
 }
 export interface WeaverStockDoc {
@@ -225,7 +225,7 @@ export interface YarnCatalogDoc {
 }
 export interface YarnClaimDoc {
   _id: YarnClaimId; weaverId: UserId; weekKey: string; sendAddrId: AddressId;
-  items: Array<{ yarnCode: string; supplierSkuCode: string; qty: number; unitWeightG: number; unitCostFen: Fen }>;
+  items: Array<{ yarnCode: YarnCode; supplierSkuCode: string; qty: number; unitWeightG: number; unitCostFen: Fen }>;
   totalQty: number; materialsCostFen: Fen; shippingFeeFen: Fen; poolDebitFen?: Fen;
   status: YarnClaimStatus; exportBatchId?: string; receivedConfirmedAt?: number; confirmPhotoFileId?: string;
   version: number; createdAt: number;
@@ -260,12 +260,12 @@ export interface WeaverAccountDoc {
   version: number; updatedAt: number;
 }
 export interface StyleEnrollmentDoc {
-  _id: StyleEnrollmentId; skuCode: string; weaverId: string; creatorUserId: string;
+  _id: StyleEnrollmentId; skuCode: SkuCode; weaverId: UserId; creatorUserId: string;
   status: "applied" | "materials_ready" | "certified" | "revoked";
   certifiedBy?: string; certifiedAt?: number; createdAt: number;
 }
 export interface SettlementBatchItem {
-  weaverId: string; weaverNo?: string; realName: string; bankCard: string; amountFen: Fen; packageIds: string[];
+  weaverId: UserId; weaverNo?: string; realName: string; bankCard: string; amountFen: Fen; packageIds: PackageId[];
   status?: "pending" | "paid" | "failed"; failReason?: string; paidAt?: number;
   entityAmounts?: Record<string, Fen>;
   soleEntity?: string;
@@ -278,7 +278,7 @@ export interface SettlementBatchDoc {
 }
 export interface NotificationDoc {
   _id: NotificationId; userId: string; channel: "subscribe" | "sms" | "restock_watch" | "system_alert";
-  scene: string; skuCode?: string; status: "queued" | "sent" | "watching" | "notified";
+  scene: string; skuCode?: SkuCode; status: "queued" | "sent" | "watching" | "notified";
   payload?: Record<string, unknown>; createdAt: number; updatedAt: number;
 }
 export interface SystemConfigDoc {

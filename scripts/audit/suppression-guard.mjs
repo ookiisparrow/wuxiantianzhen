@@ -37,6 +37,8 @@ const TS_SUPPRESSION_RE = /(?:^|[^A-Za-z0-9_])@ts-(?:ignore|expect-error|nocheck
 const WXTZ_RULE_MENTION_RE = /\bwxtz\//i;
 const VALID_RULE_NAME_RE = /^(?:@[a-z0-9-]+\/)?(?:[a-z0-9-]+\/)?[a-z][a-z0-9_-]*$/;
 const WORKAROUND_MARKER_RE = /\b(?:todo|fixme|hack|xxx|workaround)\b/i;
+const SCRIPT_WORKAROUND_MARKER_RE = /\b(?:fixme|hack|xxx|workaround)\b|\btodo\s*:|(?:\/\/|\/\*+|\*)\s*todo\b/i;
+const SCRIPT_UPPER_TODO_RE = /(?<!#\s)\bTODO\b/;
 
 const REASON_ATTR_RE = /\breason="([^"\r\n]*)"/;
 const APPROVED_BY_ATTR_RE = /\bapprovedBy="([^"\r\n]*)"/;
@@ -439,6 +441,13 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
         });
       }
       proseCommentLines += countProseCommentLines(relPath, comment.text);
+    } else if (SCRIPT_WORKAROUND_MARKER_RE.test(comment.text) || SCRIPT_UPPER_TODO_RE.test(comment.text)) {
+      violations.push({
+        relPath,
+        line: comment.line,
+        ruleId: "B02_workaround_marker",
+        message: "Unresolved TODO/FIXME/HACK/XXX/workaround comment is forbidden in scripts/",
+      });
     }
   }
 

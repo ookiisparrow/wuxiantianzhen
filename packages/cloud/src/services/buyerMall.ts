@@ -216,7 +216,7 @@ export async function handleWxPaySuccessWebhook(
     if (manualHoldReason) {
       const alertId = asNotificationId(manualHoldReason === "late_pay_after_close" ? `ntf_late_pay_${deterministicPkgId}` : `ntf_stock_expired_${deterministicPkgId}`);
       if (!(await tx.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertId))) {
-        await tx.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: alertId, userId: "admin", channel: "system_alert", scene: manualHoldReason, skuCode: ord.skuCode, status: "queued", payload: { orderId: ord._id, packageId: deterministicPkgId, reservedStockDocId: preStockDocId }, createdAt: now, updatedAt: now });
+        await tx.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: alertId, userId: "admin", channel: "system_alert", scene: manualHoldReason, skuCode: asSkuCode(ord.skuCode), status: "queued", payload: { orderId: ord._id, packageId: deterministicPkgId, reservedStockDocId: preStockDocId }, createdAt: now, updatedAt: now });
       }
     }
     return { packageId: deterministicPkgId, alreadyProcessed: false, ...(manualHoldReason ? { manualHoldReason } : {}) };

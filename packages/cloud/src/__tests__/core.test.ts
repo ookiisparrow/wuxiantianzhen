@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asBagStickerId, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asBagStickerId, asFen, asLedgerEntryId, asPackageId, asPatternModuleId, asUserId, calculateBomMaterialCost, composeModularPatternAndBom, computeSafeLiveStockPlan, formatYuan, inferRegionFromProvince, mulFen, type BagStickerDoc, type OrderPackageDoc, type RefundDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionDoc, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
@@ -12,7 +12,7 @@ test("CAS state transition succeeds once, rejects stale version, and throws on i
   const r1 = await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1);
   assert.deepEqual([r1.moved, r1.doc?.status, r1.doc?.version], [true, "making", 2]);
   assert.equal((await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1)).moved, false);
-  await assert.rejects(() => transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "making", "settled", 2), /Illegal state transition/);
+  await assert.rejects(() => transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_001"), ORDER_PACKAGE_STATUS_SPEC, "making", "settled", 2), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
 });
 
 test("Double-entry ledger separates pure craft fee from material cost, blocks overdraft, and reconciles 100%", async () => {
@@ -21,7 +21,7 @@ test("Double-entry ledger separates pure craft fee from material cost, blocks ov
   await assert.rejects(() => postLedgerEntry(db, {
     _id: asLedgerEntryId("bad_entry"), eventType: "adjustment", bizId: "test", memo: "unbalanced", createdAt: 1000,
     lines: [{ accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: asFen(100), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: asFen(90) }],
-  }), /Ledger unbalanced/);
+  }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.LEDGER_UNBALANCED);
   assert.equal((await recordWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, 1000)).posted, true);
   for (const pkgId of ["pkg_a", "pkg_b", "pkg_c"]) {
     assert.equal((await accrueSettledPackage(db, { packageId: pkgId, weaverId, craftFeeFen: asFen(2800), weaverShipShareFen: asFen(300), yarnPoolAccrualFen: asFen(600), nowUtcMs: 2000 })).posted, true);
@@ -30,8 +30,8 @@ test("Double-entry ledger separates pure craft fee from material cost, blocks ov
   assert.deepEqual([dup.posted, dup.alreadyExists], [false, true]);
   const rec1 = await reconcileWeaverAccount(db, weaverId);
   assert.deepEqual([rec1.ok, rec1.computed.payableBalanceFen, rec1.computed.yarnPoolBalanceFen, rec1.computed.depositFen], [true, 8400, 1800, 20000]);
-  await assert.rejects(() => debitYarnPoolAtomic(db, { claimId: "claim_too_small", weaverId, totalQty: 2, hasMaterialPack: false, materialsCostFen: asFen(1000), shippingFeeFen: asFen(300) }), /at least 3 skeins/);
-  await assert.rejects(() => debitYarnPoolAtomic(db, { claimId: "claim_overdraft", weaverId, totalQty: 4, hasMaterialPack: false, materialsCostFen: asFen(2000), shippingFeeFen: asFen(300) }), /Insufficient yarn pool balance/);
+  await assert.rejects(() => debitYarnPoolAtomic(db, { claimId: "claim_too_small", weaverId, totalQty: 2, hasMaterialPack: false, materialsCostFen: asFen(1000), shippingFeeFen: asFen(300) }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.YARN_CLAIM_MIN_QTY);
+  await assert.rejects(() => debitYarnPoolAtomic(db, { claimId: "claim_overdraft", weaverId, totalQty: 4, hasMaterialPack: false, materialsCostFen: asFen(2000), shippingFeeFen: asFen(300) }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INSUFFICIENT_YARN_POOL);
   assert.equal((await debitYarnPoolAtomic(db, { claimId: "claim_usr_weaver_01_2026W48", weaverId, totalQty: 3, hasMaterialPack: false, materialsCostFen: asFen(1500), shippingFeeFen: asFen(300), nowUtcMs: 3000 })).posted, true);
   assert.equal((await refundWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, 4000)).posted, true);
   const rec2 = await reconcileWeaverAccount(db, weaverId);
@@ -45,10 +45,10 @@ test("Cross-MP unified identity merges by phone, survives company openid reset, 
   const r2 = await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_buyer_soleprop_1", phone: "13800138000" });
   assert.deepEqual([r2.created, r2.mergedByPhone, r2.user._id], [false, true, r1.user._id]);
   assert.deepEqual(new Set(r2.user.roles), new Set(["weaver", "buyer"]));
-  await assert.rejects(() => loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_weaver_ltd_company_2", phone: "13800138000" }), /openid|迁移|绑定|FORBIDDEN/i);
+  await assert.rejects(() => loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_weaver_ltd_company_2", phone: "13800138000" }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   const r3 = await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_weaver_ltd_company_2", phone: "13800138000", allowOpenidRebind: true });
   assert.deepEqual([r3.user._id, r3.mergedByPhone], [r1.user._id, true]);
-  assert.throws(() => assertNotSelfOrder(r2.user._id, r1.user._id), /cannot be assigned their own buyer order/);
+  assert.throws(() => assertNotSelfOrder(r2.user._id, r1.user._id), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.SELF_ORDER_FORBIDDEN);
   const first = await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_race_1", phone: "13900001234", nowUtcMs: T0 });
   let findCount = 0;
   const racingDb: DbAdapter = {
@@ -144,7 +144,7 @@ test("Crypto (GCM tag, V2 key rotation, prod plaintext guard, scrypt <=128 char)
   assert.deepEqual([verifyReviewerPassword("ReviewPass#2026", hash), await verifyReviewerPasswordAsync("ReviewPass#2026", hash), await verifyReviewerPasswordAsync("WrongPass", hash)], [true, true, false]);
   assert.throws(() => hashReviewerPassword("x".repeat(129)), (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR);
   assert.ok(hashReviewerPassword("x".repeat(128)).startsWith("scrypt$"));
-  assert.throws(() => verifyAdminJwt("a.b.c", "                ", Date.now()), /at least 16 chars/);
+  assert.throws(() => verifyAdminJwt("a.b.c", "                ", Date.now()), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
   for (const [prov, reg] of [["四川", "sw_ygc"], ["山东", "north"], ["内蒙古", "north"], ["新疆", "nw"], ["陕西", "nw"], ["黑龙江", "north"], ["广东", "south_central"]] as const) assert.equal(inferRegionFromProvince(prov), reg);
   assert.equal(mulFen(asFen(2800), 3), asFen(8400));
   assert.throws(() => mulFen(asFen(2800), 1.5), (e: any) => e?.code === ERROR_CODES.VALIDATION_ERROR);

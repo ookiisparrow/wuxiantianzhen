@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen, asRecruitFunnelId, asSettlementBatchId, computeTaxBrakeSafeStock,
+  COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen, asRecruitFunnelId, asSettlementBatchId, asUserId, computeTaxBrakeSafeStock,
   type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc,
 } from "@wxtz/shared";
 import {
@@ -224,7 +224,7 @@ test("[L-F3 crash-recovery] Split-entity payout entries block voidSettlementBatc
     (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
   await assert.rejects(
-    () => confirmSettlementBatchPaid(db, exp.batchId, afterStaleMs, { failedWeaverIds: ["usr_w_split_crash"] }),
+    () => confirmSettlementBatchPaid(db, exp.batchId, afterStaleMs, { failedWeaverIds: [asUserId("usr_w_split_crash")] }),
     (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT,
   );
   const resumed = await confirmSettlementBatchPaid(db, exp.batchId, afterStaleMs + 1000);

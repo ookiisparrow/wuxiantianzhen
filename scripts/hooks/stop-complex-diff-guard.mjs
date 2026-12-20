@@ -64,7 +64,35 @@ export function isProdCodePath(relPath) {
   );
 }
 
-function accumulateNumstat(numstatRaw, fileChurn) {
+const GUARDED_CONFIG_EXACT_SET = new Set([
+  ".oxlintrc.json",
+  "package.json",
+  ".github/CODEOWNERS",
+  ".agents/hooks.json",
+  "scripts/audit/ratchet-baseline.json",
+]);
+const GUARDED_CONFIG_RES = [
+  /^tsconfig[^/]*\.json$/,
+  /^packages\/[^/]+\/tsconfig[^/]*\.json$/,
+  /^cloudbaserc[^/]*\.json$/,
+  /^\.github\/workflows\/[^/]+\.ya?ml$/,
+  /^\.githooks\/.+$/,
+  /^\.agents\/rules\/.+$/,
+  /^\.agents\/skills\/.+$/,
+];
+
+export function isGuardedGateOrConfigPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return false;
+  }
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (GUARDED_CONFIG_EXACT_SET.has(normalized)) {
+    return true;
+  }
+  return GUARDED_CONFIG_RES.some((re) => re.test(normalized));
+}
+
+function accumulateNumstat(numstatRaw, fileChurn, guardedConfigSet) {
   for (const entry of numstatRaw.split("\0")) {
     if (!entry) continue;
     const firstTab = entry.indexOf("\t");
@@ -74,6 +102,9 @@ function accumulateNumstat(numstatRaw, fileChurn) {
     const addedRaw = entry.slice(0, firstTab);
     const deletedRaw = entry.slice(firstTab + 1, secondTab);
     const relPath = entry.slice(secondTab + 1);
+    if (isGuardedGateOrConfigPath(relPath)) {
+      guardedConfigSet.add(relPath);
+    }
     if (!isProdCodePath(relPath)) continue;
 
     const added = addedRaw === "-" ? 0 : Number.parseInt(addedRaw, 10) || 0;
@@ -84,6 +115,7 @@ function accumulateNumstat(numstatRaw, fileChurn) {
 
 export function classifyWorktreeComplexity(rootDir, opts = {}) {
   const fileChurn = new Map();
+  const guardedConfigSet = new Set();
   const headExists = hasGitHead(rootDir);
   const baseCommit =
     typeof opts.baseCommit === "string" && opts.baseCommit.trim().length > 0
@@ -94,22 +126,27 @@ export function classifyWorktreeComplexity(rootDir, opts = {}) {
     // Compare directly from `baseCommit` to the current working tree (covers
     // both commits created during this turn and any remaining uncommitted edits).
     const numstatRaw = runGit(rootDir, ["diff", "--no-renames", "--numstat", "-z", baseCommit]);
-    accumulateNumstat(numstatRaw, fileChurn);
+    accumulateNumstat(numstatRaw, fileChurn, guardedConfigSet);
   } else {
     const numstatArgs = headExists
       ? ["diff", "--no-renames", "--numstat", "-z", "HEAD"]
       : ["diff", "--no-renames", "--cached", "--numstat", "-z"];
     const numstatRaw = runGit(rootDir, numstatArgs);
-    accumulateNumstat(numstatRaw, fileChurn);
+    accumulateNumstat(numstatRaw, fileChurn, guardedConfigSet);
   }
 
   const untrackedRaw = runGit(rootDir, ["ls-files", "--others", "--exclude-standard", "-z"]);
   for (const relPath of untrackedRaw.split("\0")) {
-    if (!relPath || !isProdCodePath(relPath) || fileChurn.has(relPath)) continue;
+    if (!relPath) continue;
+    if (isGuardedGateOrConfigPath(relPath)) {
+      guardedConfigSet.add(relPath);
+    }
+    if (!isProdCodePath(relPath) || fileChurn.has(relPath)) continue;
     fileChurn.set(relPath, countFileLines(path.join(rootDir, relPath)));
   }
 
   const sortedFiles = [...fileChurn.keys()].sort();
+  const sortedGuardedFiles = [...guardedConfigSet].sort();
   const packages = new Set();
   let prodCodeChurn = 0;
   for (const relPath of sortedFiles) {
@@ -121,15 +158,22 @@ export function classifyWorktreeComplexity(rootDir, opts = {}) {
   }
 
   const prodCodeFiles = sortedFiles.length;
+  const guardedConfigFiles = sortedGuardedFiles.length;
   const touchedPackages = packages.size;
-  const isComplex = prodCodeFiles >= 3 || (prodCodeFiles >= 1 && touchedPackages >= 2) || prodCodeChurn >= 60;
+  const isComplex =
+    prodCodeFiles >= 3 ||
+    (prodCodeFiles >= 1 && touchedPackages >= 2) ||
+    prodCodeChurn >= 60 ||
+    guardedConfigFiles >= 1;
+  const sampleFiles = [...new Set([...sortedFiles, ...sortedGuardedFiles])].sort().slice(0, 5);
 
   return {
     isComplex,
     prodCodeFiles,
     prodCodeChurn,
     touchedPackages,
-    sampleFiles: sortedFiles.slice(0, 5),
+    guardedConfigFiles,
+    sampleFiles,
   };
 }
 
@@ -250,9 +294,11 @@ export function evaluateStopGuard(rootDir, opts = {}) {
     );
   }
 
+  const guardedNote =
+    (complexity.guardedConfigFiles ?? 0) > 0 ? `, guardedConfigFiles=${complexity.guardedConfigFiles}` : "";
   const filesNote = complexity.sampleFiles.length > 0 ? `；涉及文件: ${complexity.sampleFiles.join(", ")}` : "";
   const reason = [
-    `复杂代码改动收尾检查（prodCodeFiles=${complexity.prodCodeFiles}, prodCodeChurn=${complexity.prodCodeChurn}, touchedPackages=${complexity.touchedPackages}${filesNote}）：`,
+    `复杂代码改动收尾检查（prodCodeFiles=${complexity.prodCodeFiles}, prodCodeChurn=${complexity.prodCodeChurn}, touchedPackages=${complexity.touchedPackages}${guardedNote}${filesNote}）：`,
     ...actions,
   ].join(" ");
 
@@ -312,8 +358,13 @@ function main() {
         result.decision === "continue"
           ? { decision: "continue", reason: String(result.reason ?? "Blocked by stop-complex-diff-guard") }
           : { decision: "allow" };
-    } catch {
-      decision = { decision: "allow" };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error(`[stop-complex-diff-guard] fail-closed error: ${detail}`);
+      decision = {
+        decision: "continue",
+        reason: `stop-complex-diff-guard 解析或执行异常（fail-closed）: ${detail}`,
+      };
     }
   }
   process.stdout.write(`${JSON.stringify(decision)}\n`);

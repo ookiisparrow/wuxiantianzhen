@@ -65,7 +65,7 @@ export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
                 note: typeof rd.note === "string" ? rd.note : "",
                 videoId: typeof rd.videoId === "string" ? rd.videoId : "",
               }))
-            : base.parts[0].rounds,
+            : (base.parts[0]?.rounds ?? []),
         }))
       : base.parts;
     const safeParts = cleanParts.length ? cleanParts : base.parts;

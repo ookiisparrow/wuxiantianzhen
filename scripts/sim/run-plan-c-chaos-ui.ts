@@ -30,7 +30,7 @@ import {
   mapDouyinRefundRows,
   parseCsvText,
   parseSpreadsheetBytes,
-} from "../../packages/admin/src/douyinCsvParse.js";
+} from "../../packages/admin/src/sharedDoudianCsvParse.js";
 import {
   SimHttpClient,
   buildIsolatedEnv,

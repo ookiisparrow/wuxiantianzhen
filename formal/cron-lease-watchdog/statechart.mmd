@@ -1,0 +1,64 @@
+---
+title: "派单定时任务租约与5分钟巡检状态图"
+---
+stateDiagram-v2
+  direction LR
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（租约状态、持有令牌、时钟和巡检结果不会出现非法值）" as inv_0
+    state "2. 同一时刻最多一个未过期执行者（两个执行者不能同时持有未过期租约进入派单执行区）" as inv_1
+    state "3. 持有未过期租约者必为锁记录主人（执行中且租约未过期时，锁记录必须归属该执行者且未到期）" as inv_2
+    state "4. 5分钟巡检不闯入运行中的有效租约（有工作实例持有未过期租约时，巡检补跑不得同时进入执行区）" as inv_3
+    state "5. 巡检不吞掉已过期的卡滞租约（发现崩溃留下的过期运行租约时，必须接管补跑而不能静默跳过）" as inv_4
+    state "6. 连续失败3次停止补跑并告警（任务连续失败满3次进入耗尽状态时，必须发出告警通知）" as inv_5
+    state "7. 运行中租约必带令牌和过期时间（只要状态为运行中，锁记录就必须存在且含有有效持有令牌与到期时间）" as inv_6
+  }
+  state "两个并行视图（派单实例与5分钟巡检）" as all_regions {
+    state "派单实例抢占与释放" as r_worker {
+      state "空闲等待" as w_idle
+      state "正在派单执行" as w_critical
+      state "执行超时待释放" as w_releasing
+      state "中途崩溃挂起" as w_crashed
+      state "误判空闲待写锁" as w_bug_nocas_read
+      state "异常：并发双持有效租约" as w_bug_dual
+      state "异常：迟到释放误删新锁" as w_bug_clobber
+      [*] --> w_idle
+      w_idle --> w_idle: 时间推进到下一检查点
+      w_idle --> w_critical: 原子抢占租约进入派单
+      w_critical --> w_idle: 执行成功并按令牌释放租约
+      w_critical --> w_idle: 执行失败记次数并按令牌释放
+      w_critical --> w_crashed: 中途崩溃留下未释放租约
+      w_critical --> w_releasing: 执行超时后进入延迟释放
+      w_releasing --> w_idle: 迟到释放按令牌防误删
+      w_releasing --> w_bug_clobber: [关闭令牌校验] 关闭令牌校验后迟到释放误删新锁
+      w_idle --> w_bug_nocas_read: [关闭原子抢占] 未加锁先读到空闲状态
+      w_bug_nocas_read --> w_bug_dual: [关闭原子抢占] 无校验覆盖写入租约
+      w_idle --> w_idle: 停在安全结束状态
+    }
+    --
+    state "5分钟巡检观察与补跑" as r_watchdog {
+      state "巡检待检查" as wd_pending
+      state "见有效租约跳过" as wd_skip_active
+      state "退避期内跳过" as wd_skip_backoff
+      state "巡检接管补跑中" as wd_running
+      state "补跑已完成" as wd_done
+      state "连续失败满3次已告警" as wd_exhausted_ok
+      state "异常：巡检闯入有效租约" as wd_bug_overlap
+      state "异常：吞掉过期租约" as wd_bug_swallow
+      state "异常：耗尽未告警" as wd_bug_silent
+      [*] --> wd_pending
+      wd_pending --> wd_skip_active: 巡检见未过期租约安全跳过
+      wd_pending --> wd_skip_backoff: 巡检见失败未满5分钟退避
+      wd_pending --> wd_exhausted_ok: 连续失败满3次停跑并告警
+      wd_pending --> wd_running: 巡检接管过期或到点任务补跑
+      wd_running --> wd_done: 巡检补跑完成并释放租约
+      wd_pending --> wd_bug_overlap: [关闭巡检避让] 关闭租约检查后巡检闯入执行区
+      wd_pending --> wd_bug_swallow: [关闭过期回收] 关闭过期回收后巡检吞掉卡滞租约
+      wd_pending --> wd_bug_silent: [关闭耗尽告警] 关闭告警后连续失败满3次静默停跑
+    }
+  }
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef mayBreak fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class w_bug_dual,w_bug_clobber,wd_bug_overlap,wd_bug_swallow,wd_bug_silent breaks
+  class w_bug_nocas_read mayBreak
+  class wd_skip_active,wd_skip_backoff,wd_done,wd_exhausted_ok safe

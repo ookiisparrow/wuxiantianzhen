@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
+import { AppError, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
@@ -13,16 +13,16 @@ test("JWT verification enforces expiry, tampering, missing token, and HMAC check
   const tok = signAdminJwt({ sub: "usr_admin_01", role: "admin", exp: now + 3600_000 }, TEST_SECRET);
   const v = verifyAdminJwt(tok, TEST_SECRET, now + 10_000);
   assert.deepEqual([v.sub, v.role], ["usr_admin_01", "admin"]);
-  assert.throws(() => verifyAdminJwt(tok, TEST_SECRET, now + 3600_001), /过期/);
-  assert.throws(() => verifyAdminJwt(`${tok.slice(0, -2)}xx`, TEST_SECRET, now), /签名无效/);
-  assert.throws(() => verifyAdminJwt(undefined, TEST_SECRET, now), /缺少运营后台登录凭证/);
+  assert.throws(() => verifyAdminJwt(tok, TEST_SECRET, now + 3600_001), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  assert.throws(() => verifyAdminJwt(`${tok.slice(0, -2)}xx`, TEST_SECRET, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  assert.throws(() => verifyAdminJwt(undefined, TEST_SECRET, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   const badH = Buffer.from("<<<NOT_VALID_JSON>>>", "utf8").toString("base64url");
   const body = Buffer.from(JSON.stringify({ sub: "usr_admin", role: "admin", exp: now + HOUR_MS }), "utf8").toString("base64url");
-  const isBadSig = (e: any) => e?.code === ERROR_CODES.FORBIDDEN && /签名无效/.test(e.message);
+  const isBadSig = (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN && /签名无效/.test(e.message);
   assert.throws(() => verifyAdminJwt(`${badH}.${body}.tampered_sig`, TEST_SECRET, now), isBadSig);
   assert.throws(() => verifyReviewerJwt(`${badH}.${body}.tampered_sig`, TEST_SECRET, now), isBadSig);
   const sig = crypto.createHmac("sha256", TEST_SECRET).update(`${badH}.${body}`).digest("base64url");
-  assert.throws(() => verifyAdminJwt(`${badH}.${body}.${sig}`, TEST_SECRET, now), (e: any) => e?.code === ERROR_CODES.FORBIDDEN && /头部非法/.test(e.message));
+  assert.throws(() => verifyAdminJwt(`${badH}.${body}.${sig}`, TEST_SECRET, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN && /头部非法/.test(e.message));
 });
 
 test("WxCloudDbAdapter + createCloudMainHandler RPC integration and reviewerToken forwarding", async () => {
@@ -250,6 +250,7 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   for (let i = 0; i < 19; i++) await postApi(main, { action: "admin.login", payload: { passcode: "wrong-pass", operatorId: "usr_rl_test" } });
   const rl = await postApi(main, { action: "admin.login", payload: { passcode: "WxtzTestPass2026!", operatorId: "usr_rl_test" } });
   assert.equal(rl.ok, false);
+  assert.equal(rl.code, ERROR_CODES.FORBIDDEN);
   assert.match(rl.message, /次数过多/);
   const loginJson = await postApi(main, { action: "admin.login", payload: { passcode: "WxtzTestPass2026!", operatorId: "usr_gw_ok" } });
   assert.equal(loginJson.ok, true);
@@ -273,6 +274,7 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   const rotatedPassMain = createCloudMainHandler({ wxCloud: fakeWxCloud, sdkFlavor: "tcb", ports, adminJwtSecret: TEST_SECRET, adminPasscode: "NewPasscode2027!" });
   const afterPass = await postApi(rotatedPassMain, { action: "admin.refreshSession", payload: { deviceId: loginJson.data.deviceId, refreshToken: afterNewUseJson.data.refreshToken } });
   assert.equal(afterPass.ok, false);
+  assert.equal(afterPass.code, ERROR_CODES.FORBIDDEN);
   assert.match(afterPass.message, /口令已变更/);
   assert.equal((await postApi(main, { action: "admin.overview", payload: {} }, { Authorization: `Bearer ${loginJson.data.token}` })).data.readyToShipCount, 0);
   await db.insert(COLLECTIONS.USERS, mkWeaver("usr_w_cloud_url", { weaverOpenid: "oid_w_cloud_url", funnelStage: "apply_entry", acceptingOrders: false, dailyCapacityMin: 0 }));

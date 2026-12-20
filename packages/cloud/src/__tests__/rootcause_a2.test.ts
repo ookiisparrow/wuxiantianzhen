@@ -128,7 +128,7 @@ test("L2-01: holdPackageByAdmin + releaseManualHoldPackage returns photo_review 
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l201", { status: "making" }));
 
   const sub = await submitFinishedWork(db, {
-    packageId: "pkg_l201",
+    packageId: asPackageId("pkg_l201"),
     weaverId: "usr_w1",
     photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "s1" },
     imageHashes: ["h1", "h2"],
@@ -137,21 +137,21 @@ test("L2-01: holdPackageByAdmin + releaseManualHoldPackage returns photo_review 
   assert.equal(sub.nextStatus, "photo_review");
 
   await holdPackageByAdmin(db, {
-    packageId: "pkg_l201",
+    packageId: asPackageId("pkg_l201"),
     reason: "临时核对定制文字",
     operatorId: "admin_1",
     nowUtcMs: T0 + 60_000,
   });
 
   const rel = await releaseManualHoldPackage(db, {
-    packageId: "pkg_l201",
+    packageId: asPackageId("pkg_l201"),
     adminUserId: "admin_1",
     nowUtcMs: T0 + 120_000,
   });
   assert.equal(rel.package.status, "making");
 
   const resub = await submitFinishedWork(db, {
-    packageId: "pkg_l201",
+    packageId: asPackageId("pkg_l201"),
     weaverId: "usr_w1",
     photoSlots: { frontOnScaleCard: "f2", sidePlumpness: "s2" },
     imageHashes: ["h3", "h4"],
@@ -321,7 +321,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   const heldSplit = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_split"));
   assert.equal(heldSplit?.status, "manual_hold");
   assert.equal(heldSplit?.preHoldStatus, "awaiting_seal");
-  const relSplit = await releaseManualHoldPackage(db, { packageId: "pkg_split", adminUserId: "admin_1", nowUtcMs: T0 + 2000 });
+  const relSplit = await releaseManualHoldPackage(db, { packageId: asPackageId("pkg_split"), adminUserId: "admin_1", nowUtcMs: T0 + 2000 });
   assert.equal(relSplit.package.status, "awaiting_seal");
 
   // Path 2: releaseAftersaleHold on ready_to_ship with cancelled shipment in buyerMall.ts
@@ -334,7 +334,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   const heldAf = await releaseAftersaleHold(db, { packageId: "pkg_rel_af", adminUserId: "admin_1", nowUtcMs: T0 + 3000 });
   assert.equal(heldAf.status, "manual_hold");
   assert.equal(heldAf.preHoldStatus, "awaiting_seal");
-  const relAf = await releaseManualHoldPackage(db, { packageId: "pkg_rel_af", adminUserId: "admin_1", nowUtcMs: T0 + 4000 });
+  const relAf = await releaseManualHoldPackage(db, { packageId: asPackageId("pkg_rel_af"), adminUserId: "admin_1", nowUtcMs: T0 + 4000 });
   assert.equal(relAf.package.status, "awaiting_seal");
 
   // Path 3: confirmDouyinPickupCancelled partial split surviving package in buyerMall.ts
@@ -356,7 +356,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   const splitPickupRes = await confirmDouyinPickupCancelled(db, { packageId: "pkg_split_pickup", outcome: "cancelled", adminUserId: "admin_1", nowUtcMs: T0 + 4500 });
   assert.equal(splitPickupRes.package.status, "manual_hold");
   assert.equal(splitPickupRes.package.preHoldStatus, "awaiting_seal");
-  const relSplitPickup = await releaseManualHoldPackage(db, { packageId: "pkg_split_pickup", adminUserId: "admin_1", nowUtcMs: T0 + 4600 });
+  const relSplitPickup = await releaseManualHoldPackage(db, { packageId: asPackageId("pkg_split_pickup"), adminUserId: "admin_1", nowUtcMs: T0 + 4600 });
   assert.equal(relSplitPickup.package.status, "awaiting_seal");
 
   // Path 4: legacy manual_hold without preHoldStatus but with cancelled shipment (voided bag) -> awaiting_seal
@@ -366,7 +366,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   await db.insert(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_legacy_void"), packageId: "pkg_legacy_void", fulfillMode: "douyin_online", status: "cancelled", pickupRetryCount: 0, version: 1, updatedAt: T0,
   } as ShipmentDoc);
-  const relLegacy = await releaseManualHoldPackage(db, { packageId: "pkg_legacy_void", adminUserId: "admin_1", nowUtcMs: T0 + 5000 });
+  const relLegacy = await releaseManualHoldPackage(db, { packageId: asPackageId("pkg_legacy_void"), adminUserId: "admin_1", nowUtcMs: T0 + 5000 });
   assert.equal(relLegacy.package.status, "awaiting_seal");
 });
 

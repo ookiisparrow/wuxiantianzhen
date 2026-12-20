@@ -133,7 +133,7 @@ test("T15d.3 (FB-07b): packages/admin tsc rejects saveSettingsPatch with unknown
             path.join(ADMIN_SRC_DIR, "**/*.d.ts"),
             probeJsPath,
           ],
-          exclude: [path.join(ADMIN_SRC_DIR, "sharedDoudianRules.js")],
+          exclude: [path.join(ADMIN_SRC_DIR, "sharedDoudianRules.js"), path.join(ADMIN_SRC_DIR, "sharedDoudianCsvParse.js")],
         },
         null,
         2,

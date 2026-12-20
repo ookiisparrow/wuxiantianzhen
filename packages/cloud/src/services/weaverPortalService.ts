@@ -1,5 +1,5 @@
-import { AppError, COLLECTIONS, ERROR_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asAddressId, asFen, asPackageId, asPhotoReviewId, asYarnClaimId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
-import type { AddressDoc, Fen, OrderPackageDoc, PhotoReviewDoc, RegionCode, ShippingMode, UserDoc, WeaverDashboardPackageView, WeaverDashboardResponse, WeaverSafePackageBaseView, WeaverSafeYarnView, YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
+import type { AddressDoc, AddressId, Fen, OrderPackageDoc, PackageId, PhotoReviewDoc, RegionCode, ShippingMode, UserDoc, UserId, WeaverDashboardPackageView, WeaverDashboardResponse, WeaverSafePackageBaseView, WeaverSafeYarnView, YarnCatalogDoc, YarnClaimId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
@@ -7,12 +7,14 @@ import type { DbAdapter } from "../kit/db.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { dispatchOfferId, recruitFunnelId, shipmentId, weaverAccountId } from "../kit/ids.ts";
 import { hasActiveAftersaleFreeze, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
-import { optionalBoolean, optionalString, requireString } from "../kit/parse.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 
 type Db = DbAdapter;
-type P = Record<string, unknown>;
 type Rev = PhotoReviewDoc;
+export interface WeaverSaveAddressInput {
+  addressId?: AddressId; contactName: string; contactPhone: string;
+  province: string; city: string; district: string; detail: string; isDefault: boolean;
+}
 const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250), FALLBACK_SKEIN_UNIT_FEN = 500;
 const sanitizeYarnForWeaverClient = ({ supplierId: _s, supplierSkuCode: _c, unitCostFen: _u, ...rest }: YarnCatalogDoc): WeaverSafeYarnView => rest;
 const sanitizePackageForWeaverClient = ({ buyerUserId: _b, mergeKey: _m, ...rest }: OrderPackageDoc): WeaverSafePackageBaseView => rest;
@@ -22,14 +24,11 @@ async function readInt<K extends keyof KnownSystemConfigMap>(db: Db, section: K,
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= min && raw <= max ? raw : fallback;
 }
 const getSkeinUnitFen = async (db: Db, defaultUnitFen = FALLBACK_SKEIN_UNIT_FEN) => asFen(await readInt(db, "yarn", "skeinRedeemUnitFen", defaultUnitFen, 1));
-const saveWeaverAddr = (db: Db, u: UserDoc, p: P, nowUtcMs: number, phoneFallback?: string) => saveUserAddressNormalized(db, {
-  ownerUserId: u._id, type: "weaver_send", prevDefaultAddrId: u.defaultSendAddrId, nowUtcMs, addressId: optionalString(p.addressId, "addressId", 80),
-  contactName: requireString(p.contactName, "contactName", 64), contactPhone: phoneFallback ? (optionalString(p.contactPhone, "contactPhone", 32) ?? phoneFallback) : requireString(p.contactPhone, "contactPhone", 32),
-  province: requireString(p.province, "province", 64), city: requireString(p.city, "city", 64), district: requireString(p.district, "district", 64),
-  detail: requireString(p.detail, "detail", 256), isDefault: phoneFallback ? true : (optionalBoolean(p.isDefault, "isDefault") ?? true),
+const saveWeaverAddr = (db: Db, u: UserDoc, addr: WeaverSaveAddressInput, nowUtcMs: number) => saveUserAddressNormalized(db, {
+  ownerUserId: u._id, type: "weaver_send", prevDefaultAddrId: u.defaultSendAddrId, nowUtcMs, ...addr,
 });
-export async function assertWeaverPackageReadyForSubmit(db: Db, u: UserDoc, packageId: string, expectedStatus: "making" | "awaiting_seal", errMsg: string, hasTrackingNo: boolean, sealingNow: boolean) {
-  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId));
+export async function assertWeaverPackageReadyForSubmit(db: Db, u: UserDoc, packageId: PackageId, expectedStatus: "making" | "awaiting_seal", errMsg: string, hasTrackingNo: boolean, sealingNow: boolean) {
+  const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, packageId);
   const isKeptStockQc = expectedStatus === "making" && Boolean(pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
   if (!pkg || pkg.assignedWeaverId !== u._id || (!isKeptStockQc && pkg.status !== expectedStatus)) throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
   if (!isKeptStockQc && hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
@@ -40,13 +39,13 @@ export async function resolveRecruitActiveRegions(db: Db): Promise<readonly Regi
   const { activeRecruitRegions: cfgRegions } = await getTypedConfig(db, "recruit");
   return Array.isArray(cfgRegions) && cfgRegions.length > 0 ? cfgRegions : ["jzh"] as const;
 }
-export async function assertWeaverInTrialMakeStage(db: Db, userId: string) {
+export async function assertWeaverInTrialMakeStage(db: Db, userId: UserId) {
   const curFunnel = await db.get(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(userId));
   if (!curFunnel || curFunnel.stage !== "trial_make") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在考级试钩拍照阶段");
 }
 export async function scheduleWeaverSampleShipment<TRes extends object>(
-  db: Db, u: UserDoc, p: P, parsed: { mode: ShippingMode; pickupWindow?: string; trackingNo?: string }, nowUtcMs: number,
-  submitSample: (args: { userId: string; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress: WarehouseAddressValue; pickupWindow?: string; trackingNo?: string; nowUtcMs: number }) => Promise<TRes>,
+  db: Db, u: UserDoc, parsed: { mode: ShippingMode; pickupWindow?: string; trackingNo?: string; senderAddressInput?: WeaverSaveAddressInput }, nowUtcMs: number,
+  submitSample: (args: { userId: UserId; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress: WarehouseAddressValue; pickupWindow?: string; trackingNo?: string; nowUtcMs: number }) => Promise<TRes>,
 ) {
   const curFunnel = await db.get(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id));
   if (!curFunnel || curFunnel.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
@@ -58,7 +57,7 @@ export async function scheduleWeaverSampleShipment<TRes extends object>(
   }
   let senderAddress: AddressDoc | undefined;
   if (parsed.mode === "auto_pickup") {
-    senderAddress = typeof p.detail === "string" && p.detail.trim().length > 0 ? (await saveWeaverAddr(db, u, p, nowUtcMs, u.phone)).address : (await resolveDefaultWeaverSendAddress(db, u)) ?? undefined;
+    senderAddress = parsed.senderAddressInput ? (await saveWeaverAddr(db, u, parsed.senderAddressInput, nowUtcMs)).address : (await resolveDefaultWeaverSendAddress(db, u)) ?? undefined;
     if (!senderAddress) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件须先填写取件家庭住址");
   }
   const res = await submitSample({ userId: u._id, mode: parsed.mode, senderAddress, receiverAddress, pickupWindow: parsed.pickupWindow, trackingNo: parsed.trackingNo, nowUtcMs });
@@ -134,8 +133,8 @@ export async function loadWeaverDashboardData(
     baseYarns: baseYarns.map(sanitizeYarnForWeaverClient), packages: packagesForClient, yarnClaims,
   };
 }
-export async function saveWeaverSendAddress(db: Db, u: UserDoc, payload: P, nowUtcMs: number) {
-  const saved = await saveWeaverAddr(db, u, payload, nowUtcMs), addr = saved.address;
+export async function saveWeaverSendAddress(db: Db, u: UserDoc, addrInput: WeaverSaveAddressInput, nowUtcMs: number) {
+  const saved = await saveWeaverAddr(db, u, addrInput, nowUtcMs), addr = saved.address;
   let trippedDirty = false;
   if (addr.isDefault || addr._id === u.defaultSendAddrId || saved.wasDefault) {
     const nextCityQuotaKey = addr.province && addr.city ? `${addr.province}-${addr.city}` : undefined, nextRegionCode = addr.province ? tryInferRegionFromProvince(addr.province) ?? undefined : undefined;
@@ -157,7 +156,7 @@ export async function saveWeaverYarnDraftPortal<TRes>(
   return runSave(await getSkeinUnitFen(db, defaultSkeinUnitFen));
 }
 export async function submitWeaverYarnClaimPortal<TRes extends object>(
-  db: Db, weaverId: string, sendAddrId: string, defaultSkeinUnitFen: number,
+  db: Db, weaverId: UserId, sendAddrId: AddressId, defaultSkeinUnitFen: number,
   computeSkeins: (yarnPoolBalanceFen: number, skeinUnitFen: Fen) => number,
   runSubmit: (args: { shippingFeeFen: Fen; skeinRedeemUnitFen: Fen }) => Promise<TRes>,
 ) {
@@ -165,7 +164,7 @@ export async function submitWeaverYarnClaimPortal<TRes extends object>(
   const baseShipFen = typeof yarnCfg.shippingFeeFen === "number" && Number.isSafeInteger(yarnCfg.shippingFeeFen) && yarnCfg.shippingFeeFen >= 0 ? yarnCfg.shippingFeeFen : DEFAULT_YARN_SHIP_FEE_FEN;
   let shippingFeeFen: Fen = asFen(baseShipFen);
   if (yarnCfg.shippingFeeInProvFen !== undefined || yarnCfg.shippingFeeCrossProvFen !== undefined) {
-    const [sendAddr, whCfg] = await Promise.all([db.get(COLLECTIONS.ADDRESSES, asAddressId(sendAddrId)), getTypedConfig(db, "warehouse")]);
+    const [sendAddr, whCfg] = await Promise.all([db.get(COLLECTIONS.ADDRESSES, sendAddrId), getTypedConfig(db, "warehouse")]);
     const whProv = normalizeProvinceBase(typeof whCfg.province === "string" && whCfg.province.trim() ? whCfg.province : "浙江"), addrProv = normalizeProvinceBase(sendAddr?.province ?? "");
     shippingFeeFen = asFen(Boolean(addrProv && whProv && addrProv === whProv) ? (yarnCfg.shippingFeeInProvFen ?? baseShipFen) : (yarnCfg.shippingFeeCrossProvFen ?? baseShipFen));
   }
@@ -173,7 +172,7 @@ export async function submitWeaverYarnClaimPortal<TRes extends object>(
   const accAfter = await db.get(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId));
   return { ...res, redeemableSkeins: computeSkeins(accAfter?.yarnPoolBalanceFen ?? 0, skeinRedeemUnitFen) };
 }
-export async function assertYarnClaimReadyForConfirm(db: Db, weaverId: string, claimId: string) {
-  const claim = await db.get(COLLECTIONS.YARN_CLAIMS, asYarnClaimId(claimId));
+export async function assertYarnClaimReadyForConfirm(db: Db, weaverId: UserId, claimId: YarnClaimId) {
+  const claim = await db.get(COLLECTIONS.YARN_CLAIMS, claimId);
   if (!claim || claim.weaverId !== weaverId || claim.status !== "dispatched") throw new AppError(ERROR_CODES.FORBIDDEN, "该申领单当前不可确认收货");
 }

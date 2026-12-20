@@ -1,20 +1,20 @@
 # Douyin dual-CSV import guard
 
-Blocks Douyin order imports unless a matching refund/after-sale file is provided or the operator explicitly confirms zero refunds today (`#chkZeroRefund`), preventing refunded orders from dispatching to weavers.
+Blocks Douyin order imports unless a matching refund/after-sale file is provided or the operator explicitly confirms zero refunds today (`#chkZeroRefund`), preventing refunded orders from dispatching to weavers, and covers unshipped cooling/hold guards.
 
 ## Sub-features
 
-- Hard block without refund rows or `#chkZeroRefund` on both `admin.previewDouyinCsv` and `admin.commitDouyinCsv`.
-- Dry-run preview (`admin.previewDouyinCsv`) and idempotent formal import (`admin.commitDouyinCsv`) persisting `confirming` packages (or immediate dispatch when `#chkAutoDispatchNow` is checked) plus `auditLog`. Closed refund records also carry structured `closedRefundEntries` (`{ externalOrderId, parentExternalOrderId? }`), and multi-chunk `commitCsvStep12` keeps same-parent orders together while sending `autoDispatchNow` only on the final chunk.
+- **Dual-CSV hard block & commit**: hard block without refund rows or `#chkZeroRefund` on both `admin.previewDouyinCsv` and `admin.commitDouyinCsv`; persists `confirming` packages (or immediate dispatch when `#chkAutoDispatchNow` is checked) plus `auditLog`. Closed refund records carry structured `closedRefundEntries` (`{ externalOrderId, parentExternalOrderId? }`), and multi-chunk `commitCsvStep12` keeps same-parent orders together while sending `autoDispatchNow` only on the final chunk.
+- **Cooling & manual-hold interception**: `#coolingModal` releases cooling packages (`admin.releaseCoolingPackage`); ready packages on `data-tab="csv"`, `#coolingModal`, and `#dispatchCard` expose `button[data-hold-pkg]` (`admin.holdPackage`); `manual_hold` packages expose `button[data-release-hold-pkg]` (`admin.releaseManualHold`) and `button[data-reassign-hold-pkg]` (`admin.reassignManualHold`).
 
 ## How to get to it (user POV)
 
-- Open `button[data-tab="csv"]` (under settings / manual fallback), upload or paste order & refund sheets, toggle `#chkZeroRefund` only when zero refunds exist, preview first, then commit.
+- Open `button[data-tab="csv"]` (from offline banner, `#btnManualMenu`, `settings` -> `data-settings-sec="device"` / `more`, or Spotlight), upload or paste order & refund sheets, toggle `#chkZeroRefund` only when zero refunds exist, preview first, then commit.
 
 ## Driving it with ego-browser and control-wxtz
 
-- **UI check**: Click `button[data-tab="csv"]`, verify `#chkZeroRefund` is unchecked by default, confirm preview/commit without refund data is blocked, then check `#chkZeroRefund` and commit. Save `.verify-artifacts/<RUN_ID>/tab-csv.png`.
-- **CLI & DB proof**: Exercise `admin.previewDouyinCsv` and `admin.commitDouyinCsv` (both blocked without `zeroRefundConfirmed: true` and succeeding with it), then inspect `orderPackages` and `auditLog` via `control-wxtz.mjs inspect`.
+- **UI check**: Open `data-tab="csv"`, verify `#chkZeroRefund` is unchecked by default, confirm preview/commit without refund data is blocked, then check `#chkZeroRefund` and commit. Save `.verify-artifacts/<RUN_ID>/tab-csv.png`.
+- **CLI & DB proof**: Exercise `admin.previewDouyinCsv`, `admin.commitDouyinCsv` (blocked without `confirmZeroRefundsToday: true`, succeeds with it), `admin.holdPackage`, `admin.releaseManualHold`, `admin.reassignManualHold`, and `admin.releaseCoolingPackage`, then inspect `orderPackages` and `auditLog` via `control-wxtz.mjs inspect`.
 
 ## Gotchas
 
