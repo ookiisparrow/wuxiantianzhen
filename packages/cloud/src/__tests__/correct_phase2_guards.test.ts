@@ -188,7 +188,9 @@ test("Weaver UX guard blocks cancelled ID/paper-note synonyms and unbound-card d
 
   const contradictions = [
     "未绑卡时将打款到卡",
+    "未绑卡时将直接打款到银行卡",
     "没绑卡也能打到银行卡",
+    "没绑卡也能转到银行卡",
     "尚未绑卡会直接汇入银行卡",
     "未绑卡会自动打到卡",
   ];
@@ -207,6 +209,8 @@ test("Weaver UX guard blocks cancelled ID/paper-note synonyms and unbound-card d
     "未绑卡时先记在待领工钱，绑卡后再打款",
     "未绑卡时先记在待领工钱，绑卡后再打款到卡",
     "没绑卡不会打到银行卡",
+    "没绑卡没法打款到银行卡",
+    "未绑卡没办法转到银行卡",
     "未绑卡无法自动打到卡",
     "绑卡后再打款到卡",
     "先报名接单，收到毛线再钩",
