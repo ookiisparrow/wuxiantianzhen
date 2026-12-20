@@ -83,11 +83,14 @@ export interface InPageDomHelpersRuntime {
   extractIds: (txt: string | null | undefined) => string[];
   matchSkuExact: (txt: string | null | undefined, code: string | null | undefined) => boolean;
   normCarrier: (raw: string | null | undefined, fallbackRaw?: boolean) => string;
+  extractWeaverShortCode: (text: string | null | undefined) => string | undefined;
+  matchesWeaverAddressOption: (optionText: string | null | undefined, weaverNo: string | null | undefined) => boolean;
   pickBestCarrier: <T extends InPageCarrierCandidate>(items: readonly T[], inp: InPageDispatchInput, fallbackRaw?: boolean) => T | null;
   isVcDomActive: () => boolean;
   checkPageRiskDom: () => InPageDomRisk;
 }
 
+const VALID_PROVINCE_CODE_ALT = "SH|JS|ZJ|AH|BJ|TJ|HE|SX|NM|LN|JL|HL|SD|HA|CQ|SC|GZ|YN|XZ|SN|GS|QH|NX|XJ|FJ|JX|HB|HN|GD|GX|HI";
 const DEFAULT_DRAWER_SELECTOR =
   ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']";
 const VC_DOM_SELECTOR =
@@ -269,6 +272,30 @@ const matchSkuExact = (txt, code) => {
 };
 const normCarrier = (raw, fallbackRaw = false) =>
   globalThis[Symbol.for("app.rules.v1")].matchKnownCarrierCode(raw) || (fallbackRaw ? String(raw || "").trim().toLowerCase() : "");
+const WEAVER_SHORT_CODE_RE = new RegExp("(?<![A-Z0-9])((?:" + ${JSON.stringify(VALID_PROVINCE_CODE_ALT)} + ")\\\\d{5}|WV-[A-Z0-9]{2,4}-\\\\d{3,4})(?![A-Z0-9])", "i");
+const SENDER_ALIAS_CUT_RE = /(?<!\\d)1[3-9]\\d(?:\\*{4}|\\d{4})\\d{4}(?!\\d)|(?:^|[\\s,，|｜/])(?:\\d{3,4}-\\d{7,8}|(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆)(?:省|市|壮族自治区|回族自治区|维吾尔自治区|自治区))/;
+const extractSenderAliasSegment = (text) => {
+  const s = String(text ?? "").trim();
+  if (!s) return "";
+  const m = SENDER_ALIAS_CUT_RE.exec(s);
+  return m && m.index !== undefined ? s.slice(0, m.index).trim() : s;
+};
+const extractWeaverShortCode = (text) => {
+  const seg = extractSenderAliasSegment(text);
+  return seg ? WEAVER_SHORT_CODE_RE.exec(seg.toUpperCase())?.[1] : undefined;
+};
+const matchesWeaverAddressOption = (optText, weaverNo) => {
+  const clean = String(weaverNo ?? "").trim().toUpperCase();
+  const raw = String(optText ?? "").trim().toUpperCase();
+  if (!clean || !raw) return false;
+  if (extractWeaverShortCode(clean) === clean) return extractWeaverShortCode(raw) === clean;
+  if (/^[A-Z]{2}\\d{5}$/.test(clean)) return false;
+  if (clean.length < 2) return false;
+  const senderSeg = extractSenderAliasSegment(raw);
+  if (!senderSeg) return false;
+  const esc = clean.replace(/[.*+?^$\{}()|[\\]\\\\]/g, "\\\\$&");
+  return new RegExp("(?:^|[\\\\s,，|｜\\\\-·：:（）()])" + esc + "(?:$|[\\\\s,，|｜\\\\-·：:（(）)\\\\d])", "i").test(senderSeg);
+};
 const pickBestCarrier = (items, inp, fallbackRaw = false) => {
   const blocked = new Set([...(inp.blockedCarriers || []), ...(inp.excludedCarriers || [])].map((c) => normCarrier(c, fallbackRaw)).filter(Boolean));
   const desired = [...(inp.preferJdUrgentRelay ? ["jd"] : []), normCarrier(inp.primaryCarrier, fallbackRaw), normCarrier(inp.fallbackCarrier, fallbackRaw)].filter(Boolean);
@@ -297,11 +324,12 @@ const pickBestCarrier = (items, inp, fallbackRaw = false) => {
     return Number.isFinite(c.priceFen) && c.priceFen > 0 && c.priceFen <= effMax * pkgCount;
   };
   const desiredMatched = desired.filter((w) => !blocked.has(w)).map((w) => allowed.find((c) => c.code === w)).filter(Boolean);
+  if (desiredMatched.length > 0) {
+    return desiredMatched.find(fitsBudget) || desiredMatched[0];
+  }
   const fallbackAllowed = allowed.filter((c) => fallbackAllowlist.has(c.code));
   const sortedAllowed = [...fallbackAllowed].sort((a, b) => a.priceFen - b.priceFen);
-  return desiredMatched.find(fitsBudget)
-    || sortedAllowed.find(fitsBudget)
-    || desiredMatched[0]
+  return sortedAllowed.find(fitsBudget)
     || sortedAllowed[0]
     || null;
 };

@@ -277,7 +277,7 @@ test("M4: Contract parity — ego_cdp and doudian_openapi yield identical domain
           "order.searchList": { shop_order_list: [{ order_id: sharedOrderId, sku_code: "TZ-SASA-01", qty: 1, pay_amount: 5800, province: "浙江省", city: "杭州市", masked_name: "赵*", masked_phone: "139****1122" }] },
           "afterSale.List": { items: [] },
           "logistics.trackNoRouteDetail": { rows: [{ externalOrderId: "DY_SEED_READY_01", trackingNo: "ZT758009999", carrierCode: "zhongtong", pickedUpAtMs: Math.floor((now + 60_000) / 1000) * 1000 }] },
-          "order.getSettleBillDetailV3": { bills: [{ trackingNo: "ZT758009999", totalCostFen: 350 }] },
+          "order.getSettleBillDetailV3": { bills: [{ trackingNo: "ZT758009999", totalCostFen: 350, billKey: "ZT758009999|id:b1" }] },
         };
         return (table[method] ?? {}) as T;
       },

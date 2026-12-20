@@ -48,12 +48,17 @@ const REFUND_COLUMNS                                    = {
 const PARCEL_CENTER_COLUMNS                                    = {
   trackingNo: ["运单号", "快递单号", "物流单号"], externalOrderId: ["子订单编号", "子订单号", "订单编号", "订单号"],
   parentExternalOrderId: ["主订单编号", "父订单编号"], carrierCode: ["物流商", "快递公司", "物流公司"],
+  parcelStatus: ["包裹状态", "寄件状态", "运单状态"],
   pickedUpAt: ["揽件时间", "揽收时间"], signedAt: ["签收时间"], anomalyType: ["当前异常类型", "异常类型"],
 };
 const SHIPPING_BILL_COLUMNS                                    = {
   trackingNo: ["运单号", "快递单号", "物流单号"], amountYuan: ["结算金额(元)", "结算金额（元）", "结算金额", "金额(元)", "金额（元）"],
-  billId: ["账单编号", "流水号", "计费流水号", "账单ID"], feeType: ["费用项", "费用类型", "收费项目"], billTime: ["计费时间", "结算时间", "账单时间"],
+  billId: ["账单编号", "结算单流水号", "动账流水号", "计费流水号", "流水号", "账单ID"],
+  feeType: ["费用项", "费用名称", "费用类型", "收费项目"],
+  billTime: ["计费时间", "结算时间", "动账时间", "入账时间", "账单时间"],
 };
+const CANCELLED_PARCEL_STATUS_RE = /已取消|取消寄件|已作废|作废|已关闭|商家取消/;
+const VALID_CANONICAL_BILL_TIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 const EXPLICIT_AFTERSALE_ID_ALIASES = ["售后单号", "售后单编号", "售后服务单号", "售后编号"]         ;
 const SUMMARY_ROW_LABEL_RE = /^(?:合计|总计|小计|汇总)[:：]?$/;
 const YUAN_EXACT_RE = /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/;
@@ -180,7 +185,7 @@ function collectOrderRows(
   const { idx, missing } = resolveColumns(headers, ORDER_COLUMNS, ["externalOrderId", "skuCode", "qty", "paid", "province", "city", "maskedName", "maskedPhone"], missingPrefix);
   if (missing.length > 0) return { rows: [], rowIssues: [], warnings: [], missing };
   const rows                            = [], rowIssues           = [], warnings           = [], nonPendingSamples           = [];
-  let skippedNonPendingCount = 0;
+  let skippedNonPendingCount = 0, missingSkuCount = 0;
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
     if (isSummaryRow(cells)) continue;
@@ -209,12 +214,12 @@ function collectOrderRows(
     const skuCode = colAt(cells, idx, "skuCode"), qty = Number(colAt(cells, idx, "qty")), paidFen = parseYuanToFen(cells[idx.paid ], false);
     if (isCorruptedExcelOrderId(externalOrderId)) rowErrs.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId ] ?? ""}`);
     if (parentRaw && isCorruptedExcelOrderId(parentRaw)) rowErrs.push(`订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId ] ?? ""}`);
-    if (!skuCode) rowErrs.push(`订单表第 ${line} 行商家编码为空`);
     if (!Number.isSafeInteger(qty) || qty <= 0) rowErrs.push(`订单表第 ${line} 行数量非法：${cells[idx.qty ] ?? ""}`);
     if (!Number.isSafeInteger(paidFen) || paidFen < 0) rowErrs.push(`订单表第 ${line} 行金额非法：${cells[idx.paid ] ?? ""}`);
     const promisedRaw = idx.promisedShipDeadlineAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.promisedShipDeadlineAt]) : undefined;
     if (Number.isNaN(promisedRaw)) rowErrs.push(`订单表第 ${line} 行承诺发货时间格式非法：${cells[idx.promisedShipDeadlineAt ] ?? ""}`);
     if (rowErrs.length > 0) { rowIssues.push(...rowErrs); continue; }
+    if (!skuCode) missingSkuCount++;
     const trackingNo = colAt(cells, idx, "trackingNo"), buyerNote = colAt(cells, idx, "buyerNote"), rawTags = colAt(cells, idx, "doudianRiskTags");
     const addressModified = colAt(cells, idx, "addressModified"), orderType = colAt(cells, idx, "orderType");
     const promisedShipDeadlineAt = typeof promisedRaw === "number" && Number.isFinite(promisedRaw) ? promisedRaw : undefined;
@@ -233,6 +238,9 @@ function collectOrderRows(
       ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}), ...(trackingNo ? { trackingNo } : {}),
       ...(saleMode ? { saleMode } : {}), ...(aftersaleHoldStage ? { aftersaleHoldStage } : {}),
     });
+  }
+  if (missingSkuCount > 0) {
+    warnings.push(`订单表含 ${missingSkuCount} 行缺失商家编码，已保留提交云端按整父单隔离防拆包`);
   }
   if (skippedNonPendingCount > 0) {
     const sampleText = nonPendingSamples.join("/") || "未知状态";
@@ -304,6 +312,8 @@ function collectParcelCenterRows(
   for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i] ;
     if (isSummaryRow(cells)) continue;
+    const parcelStatus = colAt(cells, idx, "parcelStatus");
+    if (parcelStatus && CANCELLED_PARCEL_STATUS_RE.test(parcelStatus)) continue;
     const line = i + 1, externalOrderId = colAt(cells, idx, "externalOrderId"), trackingNo = colAt(cells, idx, "trackingNo");
     if (isCorruptedExcelOrderId(externalOrderId)) { rowIssues.push(`包裹中心表第 ${line} 行订单号为空或疑似科学计数法：${cells[idx.externalOrderId ] ?? ""}`); continue; }
     const rawParent = colAt(cells, idx, "parentExternalOrderId");
@@ -340,8 +350,15 @@ function collectShippingBillRows(
     if (!trackingNo) { rowIssues.push(`账单表第 ${line} 行运单号为空`); continue; }
     const fen = parseYuanToFen(cells[idx.amountYuan ], true);
     if (Number.isNaN(fen)) { rowIssues.push(`账单表第 ${line} 行结算金额非法：${cells[idx.amountYuan ] ?? ""}`); continue; }
-    const billId = colAt(cells, idx, "billId"), normBillTime = normalizeCstBillTimeText(colAt(cells, idx, "billTime"));
-    const sig = `${trackingNo}|${colAt(cells, idx, "feeType")}|${normBillTime}|${fen}`;
+    const billId = colAt(cells, idx, "billId"), rawBillTime = colAt(cells, idx, "billTime");
+    const normBillTime = normalizeCstBillTimeText(rawBillTime);
+    const parsedBillTimeMs = VALID_CANONICAL_BILL_TIME_RE.test(normBillTime) ? parseCsvCstDateTimeMs(normBillTime) : Number.NaN;
+    const hasValidBillTime = typeof parsedBillTimeMs === "number" && Number.isFinite(parsedBillTimeMs);
+    if (!billId && !hasValidBillTime) {
+      rowIssues.push(`账单表第 ${line} 行缺少账单流水号且无有效动账/计费时间，拒绝生成空时间幂等键（Fail-Closed）`);
+      continue;
+    }
+    const sig = `${trackingNo}|${colAt(cells, idx, "feeType")}|${hasValidBillTime ? normBillTime : ""}|${fen}`;
     const billKey = billId ? `csv:id:${billId}` : (occ.set(sig, (occ.get(sig) ?? 0) + 1), `csv:${sig}#${occ.get(sig)}`);
     if (withLineCount) strictBills.push({ trackingNo, totalCostFen: fen, billKey, lineCount: 1 });
     else shippingBillRows.push({ trackingNo, totalCostFen: fen, billKey });

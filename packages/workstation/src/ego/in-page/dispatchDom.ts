@@ -19,6 +19,7 @@ declare const findTab: InPageDomHelpersRuntime["findTab"];
 declare const ensurePendingTab: InPageDomHelpersRuntime["ensurePendingTab"];
 declare const extractIds: InPageDomHelpersRuntime["extractIds"];
 declare const normCarrier: InPageDomHelpersRuntime["normCarrier"];
+declare const matchesWeaverAddressOption: InPageDomHelpersRuntime["matchesWeaverAddressOption"];
 declare const pickBestCarrier: InPageDomHelpersRuntime["pickBestCarrier"];
 declare const isVcDomActive: InPageDomHelpersRuntime["isVcDomActive"];
 declare const checkPageRiskDom: InPageDomHelpersRuntime["checkPageRiskDom"];
@@ -253,12 +254,7 @@ export function evalPrepOnlinePostDrawer(domHelpersJs: string, argExpr: string):
       localSteps.push("⚠️ 未检测到「发起寄件」抽屉渲染");
       return { steps: localSteps, matchedAddressOptions: [], duplicateAddressDetected: false, verifiedUniqueAddressCount: 0 };
     }
-    const matchesAddr = (optText: string, weaverNo: string): boolean => {
-      const clean = String(weaverNo || "").trim();
-      if (!clean) return false;
-      const esc = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp("(?<![A-Z0-9])" + esc + "(?![A-Z0-9])", "i").test(String(optText || ""));
-    };
+    const matchesAddr = (optText: string, weaverNo: string): boolean => matchesWeaverAddressOption(optText, weaverNo);
     const locAddrMatch = (() => {
       if (!loc.senderAddressTrigger) return null;
       try {

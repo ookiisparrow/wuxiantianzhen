@@ -74,13 +74,9 @@ const targetIds = (inp.targetOrderIds || []).map((s) => String(s).trim()).filter
 const parentMap = inp.parentOrderIdByTarget && typeof inp.parentOrderIdByTarget === "object" ? inp.parentOrderIdByTarget : {};
 const targetSet = new Set(targetIds), searchIds = [...new Set(targetIds.map((id) => String(parentMap[id] || "").trim() || id.replace(/_\\d+$/, "")))];
 const knownRefundSet = new Set((inp.knownRefundedOrderIds || []).map((s) => String(s).trim()));
-const SHORT_CODE_RE = /(?<![A-Z0-9])([A-Z]{2}\\d{5}|WV-[A-Z0-9]{2,4}-\\d{3,4})(?![A-Z0-9])/i;
-const matchesAddrOption = (optText, weaverNo) => {
-  const clean = String(weaverNo || "").trim().toUpperCase(), raw = String(optText || "").trim().toUpperCase();
-  if (!clean || !raw) return false;
-  if (SHORT_CODE_RE.exec(clean)?.[1] === clean) return SHORT_CODE_RE.exec(raw)?.[1] === clean;
-  return clean.length >= 2 && new RegExp("(?:^|[\\\\s,，|｜\\\\-·：:（）()])" + clean.replace(/[.*+?^$\{}()|[\\]\\\\]/g, "\\\\$&") + "(?:$|[\\\\s,，|｜\\\\-·：:（(）)\\\\d])", "i").test(raw);
-};
+const matchesAddrOption = (optText, weaverNo) => matchesWeaverAddressOption(optText, weaverNo);
+const getAddrSenderName = (a) => String(a?.user_name || a?.reciever_name || a?.recieve_name || "").trim();
+const matchesAddrRecord = (a, weaverNo) => matchesAddrOption(getAddrSenderName(a) || formatAddr(a), weaverNo);
 const formatAddr = (a) => [a?.user_name || a?.reciever_name || a?.recieve_name, a?.mobile, a?.province_name || a?.province, a?.city_name || a?.city, a?.town_name || a?.town, a?.street_name || a?.street, a?.detail, a?.remark].filter((x) => typeof x === "string" && x.trim()).join(" ");
 const extractAddrRecs = (body) => {
   const d = body?.data && typeof body.data === "object" ? body.data : {};
@@ -183,12 +179,12 @@ if (!listRes1.ok && listRes1.reason) blockingAlerts.push(listRes1.reason);
 if (!addrRes.ok && addrRes.reason) blockingAlerts.push(addrRes.reason);
 if (listRes1.truncated) blockingAlerts.push("待寄件列表 searchlist 分页不完整，已中止直连发件");
 if (addrRes.truncated) blockingAlerts.push("发件地址分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
-let matchedAddrRecs = (addrRes.rows || []).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
+let matchedAddrRecs = (addrRes.rows || []).filter((a) => matchesAddrRecord(a, cleanNo));
 if (matchedAddrRecs.length === 0 && !addrRes.truncated && cleanNo) {
   const fb = await fetchAllAddresses("");
   if (fb.captchaDetected || fb.authRedirected) return buildRiskAbort(Boolean(fb.authRedirected), fb.authRedirected ? "地址查询期间抖店登录已失效" : "地址查询触发抖店安全验证", "⛔ 地址兜底查询触发风控/登录门禁");
   if (fb.truncated) blockingAlerts.push("全量地址兜底分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
-  if (fb.ok) matchedAddrRecs = (fb.rows || []).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
+  if (fb.ok) matchedAddrRecs = (fb.rows || []).filter((a) => matchesAddrRecord(a, cleanNo));
 }
 const matchedAddressOptions = matchedAddrRecs.map(formatAddr), verifiedUniqueAddressCount = matchedAddressOptions.length, duplicateAddressDetected = verifiedUniqueAddressCount > 1;
 const matchedAddrRecord = verifiedUniqueAddressCount === 1 ? matchedAddrRecs[0] : null, selectedAddressText = verifiedUniqueAddressCount === 1 ? matchedAddressOptions[0] : "";

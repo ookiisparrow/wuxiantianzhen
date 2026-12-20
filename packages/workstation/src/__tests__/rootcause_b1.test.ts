@@ -557,7 +557,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
           ok: true,
           submitted: false,
           resetDone: true,
-          ...makePassSnapshots(["ORD_RESHIP_A"], "圆通快递"),
+          ...makePassSnapshots(["ORD_RESHIP_A"], "中通快递"),
           capturedTrackingNos: [],
           steps: ["prequote ok"],
         };
@@ -566,9 +566,9 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
       return {
         ok: true,
         submitted: true,
-        ...makePassSnapshots(["ORD_RESHIP_A"], "圆通快递"),
+        ...makePassSnapshots(["ORD_RESHIP_A"], "中通快递"),
         capturedTrackingNos: ["YT88800000001"],
-        capturedWaybills: [{ externalOrderId: "ORD_RESHIP_A", trackingNo: "YT88800000001", carrierCode: "yuantong" }],
+        capturedWaybills: [{ externalOrderId: "ORD_RESHIP_A", trackingNo: "YT88800000001", carrierCode: "zhongtong" }],
         steps: ["rebook ok"],
       };
     },
@@ -699,7 +699,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
     packageId: "pkg_reship_1",
     failedCarrierCode: "yunda",
     newTrackingNo: "YT88800000001",
-    newCarrierCode: "yuantong",
+    newCarrierCode: "zhongtong",
   });
 });
 

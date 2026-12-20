@@ -25,7 +25,7 @@ export const UNPAIRED_ORDERS_DEFER_REASON = "未检测到同批次售后导出�
 
 const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
 const SUPPORTED_EXTS = new Set([".csv", ".xlsx", ".zip"]);
-const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|商家编码为空|数量非法|金额非法|时间格式非法|运单号为空/;
+const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|数量非法|金额非法|时间格式非法|运单号为空|缺少账单流水号/;
 
 export type CsvHotFolderCloudClient = WorkstationCloudClient;
 export interface CsvHotFolderScanOptions {

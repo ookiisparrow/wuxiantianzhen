@@ -64,7 +64,11 @@ test("Douyin CSV parser handles mid-field quotes, fullwidth yen, scientific nota
   assert.deepEqual([parsed.errors, parsed.rows.map((r) => [r.externalOrderId, r.maskedName, r.paidFen]), yuanToFen("￥128.5"), Number.isNaN(yuanToFen("99999999999999999999"))],
     [[], [["6910000001", '周12"*', 4900], ["6910000002", '沈"小"明', 13650]], 12850, true]);
   const badO = mapOrd("6.9123E+18,TZ-SASA-01,1,49.00,浙江省,杭州市,周*,138****6611\n6910000003,,1,49.00,浙江省,杭州市,周*,138****6611\n");
-  assert.ok(badO.rows.length === 0 && badO.errors.some((e) => /科学计数法/.test(e)) && badO.errors.some((e) => /商家编码为空/.test(e)));
+  assert.ok(badO.rows.length === 0 && badO.errors.some((e) => /科学计数法/.test(e)));
+  const missingSkuOnly = mapOrd("6910000003,,1,49.00,浙江省,杭州市,周*,138****6611\n6910000004,TZ-SASA-01,1,49.00,浙江省,杭州市,林*,138****6612\n");
+  assert.deepEqual(missingSkuOnly.errors, []);
+  assert.equal(missingSkuOnly.rows.length, 2);
+  assert.equal(missingSkuOnly.rows[0]!.skuCode, "");
   const badR = mapRef("6.9123E+18,退款成功\n,退款中\n", "订单编号,售后状态");
   assert.deepEqual([badR.rows.length, badR.errors.length], [0, 2]);
   const lines = Array.from({ length: 5000 }, (_, i) => `="69123456789012${String(i + 1).padStart(5, "0")}",TZ-SASA-01,1,58.00,浙江省,杭州市,"买*, ${i}",138****6611`);
@@ -90,20 +94,23 @@ test("Zero-dep XLSX parser reads real 16-column Doudian 包裹中心 .xlsx, dedu
   assert.deepEqual([normalizeCarrierCode("韵达快递"), parseCstDateTimeMs("2026/11/24 12:46:16")], ["yunda", Date.UTC(2026, 10, 24, 4, 46, 16)]);
 });
 
-test("Doudian shipping bill parser emits per-row billKey entries and validates non-negative net per trackingNo", () => {
+test("Doudian shipping bill parser emits per-row billKey entries and fails closed without bill ID or valid timestamp", () => {
   const billCsv = [
-    "运单号,费用项,结算金额(元),计费重量,结算状态",
-    "JT2223482381997,配送费（预扣）,3.50,1.00kg,已结算", "JT2223482381997,配送费,0.43,1.20kg,已结算",
-    "770359917742954,配送费（预扣）,3.14,1.00kg,已结算", "770359917742954,配送费,-0.31,0.80kg,已结算",
+    "运单号,费用项,结算金额(元),动账时间,计费重量,结算状态",
+    "JT2223482381997,配送费（预扣）,3.50,2026-11-20 10:00:00,1.00kg,已结算", "JT2223482381997,配送费,0.43,2026-11-21 10:00:00,1.20kg,已结算",
+    "770359917742954,配送费（预扣）,3.14,2026-11-20 10:00:00,1.00kg,已结算", "770359917742954,配送费,-0.31,2026-11-21 10:00:00,0.80kg,已结算",
   ].join("\r\n");
   const mapped = mapDouyinShippingBillRows(parseCsvText(billCsv));
   assert.deepEqual(mapped.errors, []);
   assert.deepEqual(mapped.bills, [
-    { trackingNo: "JT2223482381997", totalCostFen: 350, billKey: "csv:JT2223482381997|配送费（预扣）||350#1", lineCount: 1 },
-    { trackingNo: "JT2223482381997", totalCostFen: 43, billKey: "csv:JT2223482381997|配送费||43#1", lineCount: 1 },
-    { trackingNo: "770359917742954", totalCostFen: 314, billKey: "csv:770359917742954|配送费（预扣）||314#1", lineCount: 1 },
-    { trackingNo: "770359917742954", totalCostFen: -31, billKey: "csv:770359917742954|配送费||-31#1", lineCount: 1 },
+    { trackingNo: "JT2223482381997", totalCostFen: 350, billKey: "csv:JT2223482381997|配送费（预扣）|2026-11-20 10:00:00|350#1", lineCount: 1 },
+    { trackingNo: "JT2223482381997", totalCostFen: 43, billKey: "csv:JT2223482381997|配送费|2026-11-21 10:00:00|43#1", lineCount: 1 },
+    { trackingNo: "770359917742954", totalCostFen: 314, billKey: "csv:770359917742954|配送费（预扣）|2026-11-20 10:00:00|314#1", lineCount: 1 },
+    { trackingNo: "770359917742954", totalCostFen: -31, billKey: "csv:770359917742954|配送费|2026-11-21 10:00:00|-31#1", lineCount: 1 },
   ]);
+  const missingTime = mapDouyinShippingBillRows(parseCsvText("运单号,费用项,结算金额(元)\r\nJT2223482381997,配送费,3.50\r\n"));
+  assert.equal(missingTime.bills.length, 0);
+  assert.ok(missingTime.errors.length > 0);
   assert.equal(signedYuanToFen("-0.31"), -31);
 });
 

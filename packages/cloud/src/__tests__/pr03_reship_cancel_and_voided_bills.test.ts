@@ -320,20 +320,20 @@ test("PR-03 #35: orphan reversal on voided T1 is skipped without eating into T2 
   assert.equal(sumOrphan.expNet, 280);
   assert.equal(sumOrphan.totalDebit, sumOrphan.totalCredit);
 
-  // Case C: No explicit billKey (auto-generated amt:300#1) on both T1 and T2 must NOT collide!
+  // Case C: Identical per-waybill keys on both T1 and T2 must NOT collide across waybills!
   await reconcileDouyinShippingBills(db, {
-    bills: [{ trackingNo: "T1_AMT_35", totalCostFen: asFen(300) }],
+    bills: [{ trackingNo: "T1_AMT_35", totalCostFen: asFen(300), billKey: "amt:300#1" }],
     nowUtcMs: T0,
   });
   await reconcileDouyinShippingBills(db, {
     bills: [
-      { trackingNo: "T1_AMT_35", totalCostFen: -300 as never },
-      { trackingNo: "T2_AMT_35", totalCostFen: asFen(300) },
+      { trackingNo: "T1_AMT_35", totalCostFen: -300 as never, billKey: "amt:-300#1" },
+      { trackingNo: "T2_AMT_35", totalCostFen: asFen(300), billKey: "amt:300#1" },
     ],
     nowUtcMs: T0 + 1000,
   });
   const shipAmt = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_35_sameamt"));
-  assert.equal(shipAmt?.shippingCostFen, 300, "T2 +300 without billKey must not collide with T1 +300");
+  assert.equal(shipAmt?.shippingCostFen, 300, "T2 +300 with same key must not collide with T1 +300");
 
   // Case D: Per-waybill negative net error on T1 (+300 then -500) must NOT be masked by T2 (+280)!
   await putMany(db, [
@@ -396,8 +396,8 @@ test("PR-03 #35 regression: pre-PR-03 legacy csv:<trackingNo>| and unprefixed cs
 
   const resCsv = await reconcileDouyinShippingBills(db, {
     bills: [
-      { trackingNo: "T1_OLD_LEG1", totalCostFen: -300 as never, billKey: "csv:T1_OLD_LEG1|配送费（冲销）||-300#1" },
-      { trackingNo: "T2_NEW_LEG1", totalCostFen: asFen(280), billKey: "csv:T2_NEW_LEG1|配送费（预扣）||280#1" },
+      { trackingNo: "T1_OLD_LEG1", totalCostFen: -300 as never, billKey: "csv:T1_OLD_LEG1|配送费（冲销）|2026-12-14 10:30:00|-300#1" },
+      { trackingNo: "T2_NEW_LEG1", totalCostFen: asFen(280), billKey: "csv:T2_NEW_LEG1|配送费（预扣）|2026-12-14 10:35:00|280#1" },
     ],
     nowUtcMs: T0,
   });
