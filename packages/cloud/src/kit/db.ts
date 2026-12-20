@@ -418,14 +418,17 @@ export function atomicTransitionStateDoc<C extends StateMachineCollectionName>(
     (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<CollectionDocMap[C]>(col, id, guard, mutate),
   );
 }
-export function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc): void {
+export function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc, prev?: BaseDoc | null): void {
   if (col === COLLECTIONS.ORDER_PACKAGES) {
     const pkg = doc as OrderPackageDoc;
-    if (!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) {
+    const prevPkg = prev as OrderPackageDoc | null | undefined;
+    const prevAlreadyEmpty = Boolean(prevPkg && (!Array.isArray(prevPkg.orderIds) || prevPkg.orderIds.length === 0));
+    const isQuarantineHold = prevAlreadyEmpty && pkg.status === "manual_hold";
+    if ((!Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0) && !isQuarantineHold) {
       throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `OrderPackageDoc ${pkg._id} requires non-empty orderIds`, { packageId: pkg._id });
     }
     const seenOrderIds = new Set<string>();
-    for (const oid of pkg.orderIds) {
+    for (const oid of pkg.orderIds ?? []) {
       if (typeof oid !== "string" || oid.length === 0 || seenOrderIds.has(oid)) {
         throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `OrderPackageDoc ${pkg._id} has invalid or duplicate orderId: ${String(oid)}`, { packageId: pkg._id });
       }
@@ -699,8 +702,8 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
     }
     for (const [col, sb] of this.staged) {
       if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES && col !== COLLECTIONS.ORDER_PACKAGES && col !== COLLECTIONS.WEAVER_ACCOUNTS) continue;
-      for (const [, val] of sb) {
-        if (val !== null) assertUniversalSingleDocInvariant(col, val);
+      for (const [id, val] of sb) {
+        if (val !== null) assertUniversalSingleDocInvariant(col, val, this.parentStore.get(col)?.get(id) ?? null);
       }
     }
     const touchedPkgIds = new Set<string>();
@@ -751,7 +754,7 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
     super({
       read: (col, id) => this.store.get(col)?.get(id) ?? null,
       write: (col, id, doc) => {
-        assertUniversalSingleDocInvariant(col, doc);
+        assertUniversalSingleDocInvariant(col, doc, this.store.get(col)?.get(id) ?? null);
         if (this.shouldEnforceWorldInvariants(col)) {
           assertWorldInvariantsSync(buildWorldSnapshotFromStore(this.store, undefined, col, id, doc), this.worldInvariantOpts);
         }

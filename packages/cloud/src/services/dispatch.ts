@@ -110,11 +110,13 @@ async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: num
   }
   if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId, ...(releaseErr ? { error: releaseErr } : {}) }));
 }
+const EMPTY_ORDER_IDS_HOLD_REASON = "包裹关联子订单列表为空（orderIds 为空），已拦截自动派单并转人工核查";
+const hasEmptyOrderIds = (pkg: OrderPackageDoc): boolean => !Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0;
 async function emitDispatchHoldAlert(db: DbAdapter, pkg: OrderPackageDoc, reason: string, now: number): Promise<void> {
   const ticketId = pkg.lastManualResetAttempt ? `tkt_dispatch_hold_${pkg._id}_r${pkg.lastManualResetAttempt}` : `tkt_dispatch_hold_${pkg._id}`;
   await ensureIdempotentAlertTicket(db, {
     _id: ticketId, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-    content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/")}）无法自动匹配织女已转人工挂起：${reason}，请运营人工拆单或改派`,
+    content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/") || "无关联订单号"}）无法自动匹配织女已转人工挂起：${reason}，请运营人工拆单或改派`,
   });
   await emitAdminSystemAlert(db, {
     alertId: `alert_dispatch_hold_${pkg._id}_${pkg.attemptCount}`,
@@ -233,13 +235,23 @@ async function dispatchPoolTickLocked(
   const isDispatchEligiblePkg = (pkg: OrderPackageDoc): boolean => !hasActiveAftersaleFreeze(pkg);
   const confirming = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming", dispatchableAt: { $lte: now } }, isDispatchEligiblePkg, { orderBy: { field: "dispatchableAt", direction: "asc" }, limit: maxWaiting });
   await runBounded(confirming, BATCH_CONCURRENCY, async (pkg) => {
-    if (isDispatchEligiblePkg(pkg) && (await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", undefined, now)).moved) promotedConfirming++;
+    if (!isDispatchEligiblePkg(pkg)) return;
+    if (hasEmptyOrderIds(pkg)) {
+      const clearStockPatch = pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+      if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
+        movedToManualHold++;
+        await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
+        await emitDispatchHoldAlert(db, pkg, EMPTY_ORDER_IDS_HOLD_REASON, now);
+      }
+      return;
+    }
+    if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", undefined, now)).moved) promotedConfirming++;
   });
   if (params.dispatchWindow && !isWithinDispatchWindowCst(now, params.dispatchWindow.start, params.dispatchWindow.end)) {
-    return { promotedConfirming, dispatchedCount: 0, movedToManualHold: 0, outsideDispatchWindow: true };
+    return { promotedConfirming, dispatchedCount: 0, movedToManualHold, outsideDispatchWindow: true };
   }
   const waiting = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "waiting_dispatch", dispatchableAt: { $lte: now } }, isDispatchEligiblePkg);
-  if (waiting.length === 0) return { promotedConfirming, dispatchedCount: 0, movedToManualHold: 0 };
+  if (waiting.length === 0) return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
   const exhausted: OrderPackageDoc[] = [], allDispatchable: OrderPackageDoc[] = [];
   for (const pkg of waiting) if (isDispatchEligiblePkg(pkg)) (pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0) >= maxAttempts ? exhausted : allDispatchable).push(pkg);
   await runBounded(exhausted, BATCH_CONCURRENCY, async (pkg) => {
@@ -354,6 +366,10 @@ async function dispatchPoolTickLocked(
     return { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined };
   };
   for (const pkg of allDispatchable) {
+    if (hasEmptyOrderIds(pkg)) {
+      holdPlans.push({ pkg, reason: EMPTY_ORDER_IDS_HOLD_REASON });
+      continue;
+    }
     if (plannedDispatches.length >= maxWaiting) break;
     const resetBaseline = pkg.lastManualResetAttempt ?? 0, isMp = pkg.channel === "mp_wechat";
     const buyerRegion = tryInferRegionFromProvince(pkg.buyerProvince), buyerProvNorm = normalizeProvinceBase(pkg.buyerProvince), pkgOrderSet = new Set(pkg.orderIds);
@@ -562,7 +578,7 @@ async function dispatchPoolTickLocked(
   await runBounded(waitAlertPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
     await ensureIdempotentAlertTicket(db, {
       _id: `tkt_dispatch_wait_${pkg._id}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-      content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/")}）待派预警：${reason}，系统仍保留在待派池自动重试派单`,
+      content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/") || "无关联订单号"}）待派预警：${reason}，系统仍保留在待派池自动重试派单`,
     });
     await emitAdminSystemAlert(db, {
       alertId: `alert_dispatch_wait_${pkg._id}`, scene: "dispatch_wait_alert", nowUtcMs: now,

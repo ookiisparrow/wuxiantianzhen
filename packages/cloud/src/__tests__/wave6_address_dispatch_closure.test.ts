@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asOrderId,
-  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type WeaverStockDoc,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asNotificationId, asOrderId, asTicketId,
+  type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
-import { InMemoryDb } from "../kit/db.ts";
+import { InMemoryDb, matchesDbFilter, type DbFilter } from "../kit/db.ts";
+import { WxCloudDbAdapter, type WxCloudDatabase, type WxCloudQuery } from "../runtime/wxCloudAdapter.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { generateBagStickerBatch } from "../services/catalogAdmin.ts";
 import {
@@ -248,4 +249,131 @@ test("PR4 regression: legacy package-keyed stock reservations (orderId === pkg._
     () => generateBagStickerBatch(h.db, { weaverId: w1._id, batchId: "   ", codes: ["W1-B260101-001"], nowUtcMs: T0 + 3000 }),
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR && err.message.includes("批次号与袋码列表不能为空"),
   );
+});
+
+test("dispatchPoolTick quarantines pre-existing empty-orderIds packages into manual_hold with critical alert without starving healthy siblings", async () => {
+  const store = new Map<string, Map<string, Record<string, unknown>>>();
+  const colMap = (name: string): Map<string, Record<string, unknown>> => {
+    let m = store.get(name);
+    if (!m) { m = new Map(); store.set(name, m); }
+    return m;
+  };
+  const buildQuery = (name: string, filter: Record<string, unknown>, offset = 0, sortSpec?: { field: string; order: "asc" | "desc" }): WxCloudQuery => ({
+    orderBy: (field, order) => buildQuery(name, filter, offset, { field, order }),
+    skip: (s) => buildQuery(name, filter, s, sortSpec),
+    limit: (lim) => ({
+      get: async () => {
+        let rows = [...colMap(name).entries()]
+          .map(([id, d]) => ({ ...structuredClone(d), _id: id }))
+          .filter((doc) => matchesDbFilter(doc as Record<string, unknown>, filter as DbFilter));
+        if (sortSpec) {
+          rows = rows.sort((a, b) => {
+            const av = (a as Record<string, unknown>)[sortSpec.field] as number | string | undefined;
+            const bv = (b as Record<string, unknown>)[sortSpec.field] as number | string | undefined;
+            const cmp = (av ?? 0) < (bv ?? 0) ? -1 : (av ?? 0) > (bv ?? 0) ? 1 : 0;
+            return sortSpec.order === "desc" ? -cmp : cmp;
+          });
+        }
+        return { data: rows.slice(offset, offset + lim) };
+      },
+    }),
+  });
+  const rawDb: WxCloudDatabase = {
+    collection: (name) => ({
+      doc: (id) => ({
+        get: async () => { const found = colMap(name).get(id); return found ? { data: structuredClone(found) } : {}; },
+        set: async ({ data }) => { colMap(name).set(id, structuredClone(data)); return {}; },
+        remove: async () => ({ stats: { removed: colMap(name).delete(id) ? 1 : 0 } }),
+      }),
+      add: async ({ data }) => {
+        const id = String(data._id ?? "");
+        if (colMap(name).has(id)) throw new Error("errCode: -502001 duplicate key");
+        const cp = structuredClone(data);
+        delete cp._id;
+        colMap(name).set(id, cp);
+        return {};
+      },
+      where: (q) => buildQuery(name, q),
+    }),
+    runTransaction: async (fn) => fn(rawDb),
+  };
+  const seedRaw = (col: string, id: string, doc: object) => {
+    const cp = structuredClone(doc) as Record<string, unknown>;
+    delete cp._id;
+    colMap(col).set(id, cp);
+  };
+
+  const wxDb = new WxCloudDbAdapter(rawDb);
+  await seedCatalog(wxDb, { now: T0 });
+  const wStock = mkWeaver("usr_w6_empty_stk", {
+    weaverNo: "ZJ26651", pool: "mp", acceptingOrders: true, dailyCapacityMin: 240,
+  });
+  const wMto = mkWeaver("usr_w6_empty_mto", {
+    weaverNo: "ZJ26652", pool: "mp", acceptingOrders: true, dailyCapacityMin: 240,
+  });
+  const badStockPkg = mkPkg("pkg_w6_empty_stk_bad", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - 2 * MINUTE_MS,
+    orderIds: [], externalOrderIds: [], isReadyStockReuse: true, attemptCount: 0, totalMin: 60,
+  });
+  const goodStockPkg = mkPkg("pkg_w6_empty_stk_good", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - MINUTE_MS,
+    isReadyStockReuse: true, attemptCount: 0, totalMin: 60,
+  });
+  const badMtoPkg = mkPkg("pkg_w6_empty_mto_bad", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - 2 * MINUTE_MS,
+    orderIds: [], externalOrderIds: [], isReadyStockReuse: false, attemptCount: 0, totalMin: 60,
+  });
+  const badConfirmingPkg = mkPkg("pkg_w6_empty_cfm_bad", {
+    channel: "mp_wechat", status: "confirming", dispatchableAt: T0 - 2 * MINUTE_MS,
+    orderIds: [], externalOrderIds: [], isReadyStockReuse: false, attemptCount: 0, totalMin: 60,
+  });
+  const stk = mkStock(wStock._id, "TZ-SASA-01", {
+    availableQty: 1, reservedQty: 0, reservations: [],
+  });
+  await wxDb.insert(COLLECTIONS.USERS, wStock);
+  await wxDb.insert(COLLECTIONS.USERS, wMto);
+  await wxDb.insert(COLLECTIONS.ORDER_PACKAGES, goodStockPkg);
+  await wxDb.insert(COLLECTIONS.WEAVER_STOCK, stk);
+
+  await assert.rejects(
+    () => wxDb.insert(COLLECTIONS.ORDER_PACKAGES, badStockPkg),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION && err.message.includes("requires non-empty orderIds"),
+    "insert must remain fail-closed for empty orderIds",
+  );
+
+  seedRaw(COLLECTIONS.ORDER_PACKAGES, badStockPkg._id, badStockPkg);
+  seedRaw(COLLECTIONS.ORDER_PACKAGES, badMtoPkg._id, badMtoPkg);
+  seedRaw(COLLECTIONS.ORDER_PACKAGES, badConfirmingPkg._id, badConfirmingPkg);
+
+  const tick = await dispatchPoolTick(wxDb, { nowUtcMs: T0, maxSimultaneousOffersPerWeaver: 1 });
+  assert.equal(tick.movedToManualHold, 3, `expected all 3 empty-orderIds packages quarantined into manual_hold, got ${JSON.stringify(tick)}`);
+  assert.equal(tick.dispatchedCount, 1, `expected only healthy sibling dispatched, got ${JSON.stringify(tick)}`);
+
+  const badStockAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badStockPkg._id);
+  const badMtoAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badMtoPkg._id);
+  const badConfirmingAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, badConfirmingPkg._id);
+  const goodStockAfter = await wxDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, goodStockPkg._id);
+  assert.equal(badStockAfter?.status, "manual_hold");
+  assert.equal(badMtoAfter?.status, "manual_hold");
+  assert.equal(badConfirmingAfter?.status, "manual_hold");
+  assert.equal(goodStockAfter?.status, "offered");
+
+  const offersBadMto = await wxDb.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: badMtoPkg._id });
+  assert.equal(offersBadMto.length, 0, "empty-orderIds made-to-order package must never create a dispatch offer");
+
+  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id]) {
+    const tkt = await wxDb.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dispatch_hold_${badId}`));
+    assert.equal(tkt?.alertSeverity, "critical");
+    assert.match(tkt?.content ?? "", /orderIds 为空/);
+    assert.match(tkt?.content ?? "", /无关联订单号/);
+  }
+
+  for (const badId of [badStockPkg._id, badMtoPkg._id, badConfirmingPkg._id]) {
+    const notice = await wxDb.get<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      asNotificationId(`alert_dispatch_hold_${badId}_0`),
+    );
+    assert.equal(notice?.channel, "system_alert");
+    assert.equal(notice?.scene, "dispatch_manual_hold");
+  }
 });
