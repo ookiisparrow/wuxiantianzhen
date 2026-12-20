@@ -20,6 +20,7 @@ type FormalParityInputs = {
   packageDriftCheckSlugs: ReadonlyArray<string>;
   verifyWorkflowFormalSlugs: ReadonlyArray<string>;
   agentsTableFormalSlugs: ReadonlyArray<string>;
+  bypassRangeFormalSlugs: ReadonlyArray<string>;
 };
 
 async function loadWeaverUxGuard(): Promise<WeaverUxGuardModule> {
@@ -63,7 +64,42 @@ function extractAgentsSection5(agentsMd: string): string {
   return nextHeadingOffset < 0 ? agentsMd.slice(start) : agentsMd.slice(start, start + 1 + nextHeadingOffset);
 }
 
-function collectFormalParityInputs(rootDir: string): FormalParityInputs {
+const BYPASS_WHICH_TO_FORMAL_SLUG: Record<string, string> = {
+  dispatch: "dispatch-reship",
+  "dispatch-reship": "dispatch-reship",
+  "order-split": "order-split-stock",
+  "order-split-stock": "order-split-stock",
+  "payout-settlement": "payout-settlement",
+  "cron-lease-watchdog": "cron-lease-watchdog",
+  "webhook-out-of-order": "webhook-out-of-order",
+  "blind-qc-sla": "blind-qc-sla",
+};
+
+async function collectBypassRangeFormalSlugs(rootDir: string): Promise<string[]> {
+  const auditDir = path.join(rootDir, "scripts/audit");
+  if (!fs.existsSync(auditDir)) return [];
+  const files = fs
+    .readdirSync(auditDir)
+    .filter((name) => /^bypass-range(?:-[A-Za-z0-9_]+)?\.mjs$/.test(name))
+    .sort();
+  const slugs = new Set<string>();
+  for (const name of files) {
+    const mod = (await import(pathToFileURL(path.join(auditDir, name)).href)) as Record<string, unknown>;
+    for (const [exportName, exportVal] of Object.entries(mod)) {
+      if (!/^build[A-Za-z0-9_]*Probes$/.test(exportName) || typeof exportVal !== "function") continue;
+      const bundle = (exportVal as () => { formalDrift?: Array<{ which?: string; expectExitZero?: boolean }> })();
+      for (const probe of bundle.formalDrift ?? []) {
+        if (probe.expectExitZero) continue;
+        const raw = String(probe.which ?? "").trim();
+        if (!raw) continue;
+        slugs.add(BYPASS_WHICH_TO_FORMAL_SLUG[raw] ?? raw);
+      }
+    }
+  }
+  return [...slugs].sort();
+}
+
+async function collectFormalParityInputs(rootDir: string): Promise<FormalParityInputs> {
   const formalRoot = path.join(rootDir, "formal");
   const formalDirSlugs = fs.existsSync(formalRoot)
     ? fs
@@ -110,6 +146,7 @@ function collectFormalParityInputs(rootDir: string): FormalParityInputs {
     extractAgentsSection5(agentsMd),
     /\bnpm run formal:([a-z0-9-]+)/g,
   );
+  const bypassRangeFormalSlugs = await collectBypassRangeFormalSlugs(rootDir);
 
   return {
     formalDirSlugs,
@@ -118,6 +155,7 @@ function collectFormalParityInputs(rootDir: string): FormalParityInputs {
     packageDriftCheckSlugs,
     verifyWorkflowFormalSlugs,
     agentsTableFormalSlugs,
+    bypassRangeFormalSlugs,
   };
 }
 
@@ -129,6 +167,7 @@ function checkFormalRegistrationParity(inputs: FormalParityInputs): string[] {
     { label: "package.json (scripts[\"check:formal-drift\"])", slugs: inputs.packageDriftCheckSlugs },
     { label: ".github/workflows/verify.yml (jobs.formal)", slugs: inputs.verifyWorkflowFormalSlugs },
     { label: "AGENTS.md (§5 table)", slugs: inputs.agentsTableFormalSlugs },
+    { label: "scripts/audit/bypass-range-*.mjs (formalDrift)", slugs: inputs.bypassRangeFormalSlugs },
   ];
   const universe = new Set<string>();
   for (const source of sources) {
@@ -221,9 +260,9 @@ test("Weaver UX guard blocks cancelled ID/paper-note synonyms and unbound-card d
   }
 });
 
-test("Formal TLA+ 5-way registration parity guard passes on live repo and fails loudly on synthetic mismatch", () => {
-  const inputs = collectFormalParityInputs(ROOT);
-  assert.ok(inputs.formalDirSlugs.length >= 4, `Expected >=4 formal models, got ${inputs.formalDirSlugs.length}`);
+test("Formal TLA+ 6-way registration parity guard passes on live repo and fails loudly on synthetic mismatch", async () => {
+  const inputs = await collectFormalParityInputs(ROOT);
+  assert.ok(inputs.formalDirSlugs.length >= 6, `Expected >=6 formal models, got ${inputs.formalDirSlugs.length}`);
   assert.deepEqual(checkFormalRegistrationParity(inputs), []);
 
   const mismatch = checkFormalRegistrationParity({
@@ -233,8 +272,9 @@ test("Formal TLA+ 5-way registration parity guard passes on live repo and fails 
     packageDriftCheckSlugs: ["alpha-model"],
     verifyWorkflowFormalSlugs: ["alpha-model"],
     agentsTableFormalSlugs: ["alpha-model"],
+    bypassRangeFormalSlugs: ["alpha-model"],
   });
-  assert.equal(mismatch.length, 5);
+  assert.equal(mismatch.length, 6);
   assert.ok(mismatch.some((msg) => msg.includes("scripts/formal/check-<slug>.mjs") && msg.includes("beta-model")));
   assert.ok(mismatch.some((msg) => msg.includes("package.json (scripts.formal:<slug>)") && msg.includes("beta-model")));
   assert.ok(
@@ -242,6 +282,7 @@ test("Formal TLA+ 5-way registration parity guard passes on live repo and fails 
   );
   assert.ok(mismatch.some((msg) => msg.includes(".github/workflows/verify.yml (jobs.formal)") && msg.includes("beta-model")));
   assert.ok(mismatch.some((msg) => msg.includes("AGENTS.md (§5 table)") && msg.includes("beta-model")));
+  assert.ok(mismatch.some((msg) => msg.includes("scripts/audit/bypass-range-*.mjs (formalDrift)") && msg.includes("beta-model")));
 });
 
 test("Agent docs forbid recommended bare tcb deploy commands while allowing explicit prohibitions", () => {

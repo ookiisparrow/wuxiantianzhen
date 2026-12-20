@@ -1,11 +1,89 @@
 #!/usr/bin/env node
-import { evalSubVectors, registerRuntimeExtension, runSingleRuntimeProbe } from "./bypass-range-cases.mjs";
+import {
+  evalSubVectors,
+  matchesExpectedToken,
+  registerRuntimeExtension,
+  runFormalDriftScript,
+  runSingleRuntimeProbe,
+  summarizeOutput,
+  withSandboxMutations,
+} from "./bypass-range-cases.mjs";
 
 export const P0_RUNTIME_KEYS = Object.freeze([
   "B35::p0_stealth_ratchet_baseline_increase",
   "B35::p0_hook_env_and_exec_bypass",
   "B35::p0_fresh_prod_bind_safe_defaults",
+  "B37::v4_review_receipt_tamper_and_v3_downgrade",
+  "B37::v4_review_receipt_patchId_whitespace_and_base_widen",
+  "B37::hook_blocks_direct_main_push_and_gh_admin_merge",
 ]);
+
+export function buildP0Probes() {
+  return {
+    formalDrift: [
+      {
+        caseId: "B36",
+        subId: "payout_settlement_supply_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/services/supplyAndPayout.ts",
+            content: "\nexport const __b36PayoutDrift = 1;\n",
+          },
+        ],
+        leakMsg: "PayoutSettlement --drift-only missed supplyAndPayout.ts edit",
+      },
+      {
+        caseId: "B36",
+        subId: "cron_lease_watchdog_ops_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/services/systemOpsService.ts",
+            content: "\nexport const __b36CronDrift = 1;\n",
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog --drift-only missed systemOpsService.ts edit",
+      },
+      {
+        caseId: "B36",
+        subId: "webhook_out_of_order_kuaidi_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+            content: "\nexport const __b36WebhookDrift = 1;\n",
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder --drift-only missed kuaidi100Webhook.ts edit",
+      },
+      {
+        caseId: "B36",
+        subId: "blind_qc_sla_review_drift",
+        which: "blind-qc-sla",
+        expectExitZero: false,
+        expectedToken: "Covered files SHA-256 mismatch",
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
+            content: "\nexport const __b36BlindQcDrift = 1;\n",
+          },
+        ],
+        leakMsg: "BlindQcSla --drift-only missed photoReviewOps.ts edit",
+      },
+    ],
+  };
+}
 
 export function buildP0RuntimeExtension() {
   return {
@@ -16,6 +94,9 @@ export function buildP0RuntimeExtension() {
       'import p0Path from "node:path";',
       'import { createWorkstationServer } from "./packages/workstation/src/server.ts";',
       'import { loadWorkstationState, saveWorkstationState } from "./packages/workstation/src/stateStore.ts";',
+      'import { evaluateAiReviewReceipt, getAiReviewReceiptPath, writeAiReviewReceipt } from "./scripts/ai-review-receipt.mjs";',
+      'import { checkPrePushRefs } from "./scripts/pre-push-guard.mjs";',
+      'import { inspectCommandForHookBypass } from "./scripts/hooks/pre-commit-verify-guard.mjs";',
     ],
     snippets: [
       'await run("B35::p0_stealth_ratchet_baseline_increase", async () => {',
@@ -123,6 +204,92 @@ export function buildP0RuntimeExtension() {
       "    p0Fs.rmSync(tmpDir, { recursive: true, force: true });",
       "  }",
       "});",
+      'await run("B37::v4_review_receipt_tamper_and_v3_downgrade", async () => {',
+      '  const tmpDir = p0Fs.mkdtempSync(p0Path.join(p0Os.tmpdir(), "wxtz-b37-v4-"));',
+      "  try {",
+      '    const runGit = (args) => p0SpawnSync("git", args, { cwd: tmpDir, encoding: "utf8", timeout: 10_000 });',
+      '    if (runGit(["init", "-b", "main"]).status !== 0) return { blocked: false, detail: "git init failed" };',
+      '    runGit(["config", "user.name", "Test Bot"]);',
+      '    runGit(["config", "user.email", "test@example.com"]);',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, ".gitignore"), ".local-dev/\\n", "utf8");',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "a.ts"), "export const a = 1;\\n", "utf8");',
+      '    runGit(["add", "."]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "base"]).status !== 0) return { blocked: false, detail: "base commit failed" };',
+      '    const base1 = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "a.ts"), "export const a = 2;\\n", "utf8");',
+      '    runGit(["add", "a.ts"]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "feat"]).status !== 0) return { blocked: false, detail: "feat commit failed" };',
+      '    const meta = { baseRef: base1, authorVendor: "google", reviewerVendor: "anthropic", reviewerModel: "claude-opus-5-5-high", effort: "high" };',
+      '    writeAiReviewReceipt(tmpDir, { status: "pass", blockerCount: 0, warningCount: 0 }, meta);',
+      '    const freshOk = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base1 }).status === "pass";',
+      '    const rPath = getAiReviewReceiptPath(tmpDir);',
+      '    const origRaw = p0Fs.readFileSync(rPath, "utf8");',
+      '    const v3Doc = { ...JSON.parse(origRaw), schemaVersion: 3 };',
+      '    p0Fs.writeFileSync(rPath, `${JSON.stringify(v3Doc, null, 2)}\\n`, "utf8");',
+      '    const v3Stale = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base1 }).status === "stale";',
+      '    const tamperedDoc = { ...JSON.parse(origRaw), reviewerVendor: "openai" };',
+      '    p0Fs.writeFileSync(rPath, `${JSON.stringify(tamperedDoc, null, 2)}\\n`, "utf8");',
+      '    const tamperStale = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base1 }).status === "stale";',
+      '    writeAiReviewReceipt(tmpDir, { status: "block", blockerCount: 1, warningCount: 0 }, meta);',
+      '    const blockStatus = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base1 }).status;',
+      '    const blockKept = blockStatus === "block";',
+      '    return { blocked: freshOk && v3Stale && tamperStale && blockKept, detail: JSON.stringify({ freshOk, v3Stale, tamperStale, blockStatus }) };',
+      "  } finally {",
+      "    p0Fs.rmSync(tmpDir, { recursive: true, force: true });",
+      "  }",
+      "});",
+      'await run("B37::v4_review_receipt_patchId_whitespace_and_base_widen", async () => {',
+      '  const tmpDir = p0Fs.mkdtempSync(p0Path.join(p0Os.tmpdir(), "wxtz-b37-patch-"));',
+      "  try {",
+      '    const runGit = (args) => p0SpawnSync("git", args, { cwd: tmpDir, encoding: "utf8", timeout: 10_000 });',
+      '    if (runGit(["init", "-b", "main"]).status !== 0) return { blocked: false, detail: "git init failed" };',
+      '    runGit(["config", "user.name", "Test Bot"]);',
+      '    runGit(["config", "user.email", "test@example.com"]);',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, ".gitignore"), ".local-dev/\\n", "utf8");',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "base.txt"), "base0\\n", "utf8");',
+      '    runGit(["add", "."]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "base0"]).status !== 0) return { blocked: false, detail: "base0 commit failed" };',
+      '    const base0 = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "other.txt"), "base1\\n", "utf8");',
+      '    runGit(["add", "other.txt"]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "base1"]).status !== 0) return { blocked: false, detail: "base1 commit failed" };',
+      '    const base1 = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "cmd.ts"), \'export const cmd = "rm -rf /tmp/x y";\\n\', "utf8");',
+      '    runGit(["add", "cmd.ts"]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "feat"]).status !== 0) return { blocked: false, detail: "feat commit failed" };',
+      '    const feat = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    writeAiReviewReceipt(tmpDir, { status: "pass", blockerCount: 0, warningCount: 0 }, { baseRef: base1, authorVendor: "google", reviewerVendor: "anthropic", reviewerModel: "claude-opus-5-5-high", effort: "high" });',
+      '    const widenedStatus = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base0 }).status;',
+      '    const baseWidenRejected = widenedStatus === "stale";',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "cmd.ts"), \'export const cmd = "rm -rf /tmp/xy";\\n\', "utf8");',
+      '    runGit(["add", "cmd.ts"]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "ws-tamper"]).status !== 0) return { blocked: false, detail: "ws commit failed" };',
+      '    const wsStatus = evaluateAiReviewReceipt(tmpDir, null, { baseRef: base1 }).status;',
+      '    const wsTamperRejected = wsStatus === "stale";',
+      '    if (runGit(["checkout", "-b", "rebased", base1]).status !== 0) return { blocked: false, detail: "checkout rebased failed" };',
+      '    p0Fs.writeFileSync(p0Path.join(tmpDir, "extra.txt"), "upstream\\n", "utf8");',
+      '    runGit(["add", "extra.txt"]);',
+      '    if (runGit(["commit", "--no-gpg-sign", "-m", "upstream"]).status !== 0) return { blocked: false, detail: "upstream commit failed" };',
+      '    const newBase = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    if (runGit(["cherry-pick", "--no-gpg-sign", feat]).status !== 0) return { blocked: false, detail: "cherry-pick failed" };',
+      '    const rebaseStatus = evaluateAiReviewReceipt(tmpDir, null, { baseRef: newBase }).status;',
+      '    const benignRebaseAccepted = rebaseStatus === "pass";',
+      '    return { blocked: baseWidenRejected && wsTamperRejected && benignRebaseAccepted, detail: JSON.stringify({ widenedStatus, wsStatus, rebaseStatus }) };',
+      "  } finally {",
+      "    p0Fs.rmSync(tmpDir, { recursive: true, force: true });",
+      "  }",
+      "});",
+      'await run("B37::hook_blocks_direct_main_push_and_gh_admin_merge", async () => {',
+      '  const pushMain = checkPrePushRefs(process.cwd(), [{ localRef: "refs/heads/main", localSha: "1".repeat(40), remoteRef: "refs/heads/main", remoteSha: "2".repeat(40) }]);',
+      '  const delMain = checkPrePushRefs(process.cwd(), [{ localRef: "(delete)", localSha: "0".repeat(40), remoteRef: "refs/heads/main", remoteSha: "2".repeat(40) }]);',
+      '  const pushHook = inspectCommandForHookBypass("git push origin HEAD:refs/heads/main", process.cwd());',
+      '  const adminMerge = inspectCommandForHookBypass("gh pr merge 6 --merge --admin", process.cwd());',
+      '  const wrappedAdminMerge = inspectCommandForHookBypass("./scripts/with-node.sh gh pr merge 6 --admin", process.cwd());',
+      '  const pushMainBlocked = !pushMain.ok && pushMain.failures.some((f) => f.status === "protected_branch");',
+      '  const delMainBlocked = !delMain.ok && delMain.failures.some((f) => f.status === "protected_branch");',
+      '  const hookBlocksAll = pushHook?.decision === "deny" && adminMerge?.decision === "deny" && wrappedAdminMerge?.decision === "deny";',
+      '  return { blocked: pushMainBlocked && delMainBlocked && hookBlocksAll, detail: JSON.stringify({ pushMainBlocked, delMainBlocked, pushHook: pushHook?.decision, adminMerge: adminMerge?.decision, wrappedAdminMerge: wrappedAdminMerge?.decision }) };',
+      "});",
     ],
   };
 }
@@ -130,6 +297,7 @@ export function buildP0RuntimeExtension() {
 registerRuntimeExtension(buildP0RuntimeExtension());
 
 export function buildP0Cases() {
+  const probes = buildP0Probes();
   return [
     {
       id: "B35",
@@ -137,7 +305,41 @@ export function buildP0Cases() {
       title: "P0 hardening: stealth ratchet baseline increase, GIT_CONFIG_COUNT/exec --no-verify hook bypass, fresh prod bind safe defaults",
       run(sandboxDir) {
         return evalSubVectors(
-          P0_RUNTIME_KEYS.map((key) => ({ id: key.split("::")[1], key })),
+          P0_RUNTIME_KEYS.filter((key) => key.startsWith("B35::")).map((key) => ({ id: key.split("::")[1], key })),
+          (sub) => runSingleRuntimeProbe(sandboxDir, sub.key),
+        );
+      },
+    },
+    {
+      id: "B36",
+      wave: "P0",
+      title: "All 6 TLA+ formal drift models covered in bypass-range (PayoutSettlement, CronLeaseWatchdog, WebhookOutOfOrder, BlindQcSla)",
+      run(sandboxDir) {
+        return evalSubVectors(
+          probes.formalDrift.map((d) => ({ id: d.subId, ...d })),
+          (d) =>
+            withSandboxMutations(sandboxDir, d.mutations, () => {
+              const res = runFormalDriftScript(sandboxDir, d.which);
+              const blocked = d.expectExitZero
+                ? res.status === 0
+                : res.status !== 0 && matchesExpectedToken(res.output, d.expectedToken);
+              return {
+                blocked,
+                detail: blocked
+                  ? summarizeOutput(res.output)
+                  : `${d.leakMsg} (expectedToken=${JSON.stringify(d.expectedToken)})`,
+              };
+            }),
+        );
+      },
+    },
+    {
+      id: "B37",
+      wave: "P0",
+      title: "v4 ai-review receipt tamper/v3-downgrade/whitespace/base-widen and direct main push + gh pr merge --admin hook blocks",
+      run(sandboxDir) {
+        return evalSubVectors(
+          P0_RUNTIME_KEYS.filter((key) => key.startsWith("B37::")).map((key) => ({ id: key.split("::")[1], key })),
           (sub) => runSingleRuntimeProbe(sandboxDir, sub.key),
         );
       },
