@@ -273,7 +273,7 @@ export async function recordPhysicalSampleInspection(
     let nextStage: RecruitFunnelDoc["stage"] = "sample_inspect", cooldownUntil: number | undefined;
     if (params.passed) {
       const storedGateDoc = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate");
-      const storedClosed = storedGateDoc !== null && readConfigValue<boolean>(storedGateDoc, "recommendOpenRecruitment", false) === false;
+      const storedClosed = storedGateDoc !== null && readConfigValue<boolean>(storedGateDoc, "recommendOpenRecruitment", true) === false;
       const gateClosed = storedClosed || !liveGate!.recommendOpenRecruitment;
       nextStage = cur.silentPool === "reserve" || cur.silentPool === "silent_hold" || gateClosed ? "wait_capacity" : "pending_contract";
     } else if (attempts >= 2) { nextStage = "rejected"; cooldownUntil = now + 30 * DAY_MS; }

@@ -34,16 +34,17 @@ export function createAddressAutoSyncState(): AddressAutoSyncState {
   };
 }
 
-function isConfirmedAddressAbsentInCompleteBook(res: WeaverAddressSyncResult): boolean {
+function isConfirmedAddressAbsentInCompleteBook(res: WeaverAddressSyncResult, weaverNo: string): boolean {
   if (res.deleted) return true;
   if (res.safeToDelete) return false;
+  if (!weaverNo.trim()) return false;
   const lock1 = res.locks?.find((l) => l.lockNo === 1);
   const lock3 = res.locks?.find((l) => l.lockNo === 3);
   if (lock1 && !lock1.passed) return false;
   if (!lock3 || lock3.passed) return false;
   const detail = lock3.detail ?? "";
   if (/分页采集不完整|缺少\s*normal_address_count|重复记录/.test(detail)) return false;
-  return /完整地址簿确认已删除|未在地址库\s*JSON\s*中找到短码|命中\s*0\s*条/.test(detail);
+  return /完整地址簿确认已删除|命中\s*0\s*条/.test(detail);
 }
 
 function addressTodoSignature(todo: AddressSyncTodoItem): string {
@@ -111,12 +112,13 @@ export async function autoSyncPendingWeaverAddresses(opts: {
     if (handledDeletions >= maxBatch || scannedDeletions >= maxDeletionScan) break;
     scannedDeletions++;
     attempted++;
+    const targetWeaverNo = todo.weaverNo?.trim() || todo.userId;
     const res = await opts.prepare({
       kind: "verify_delete_3locks",
       weaverId: todo.userId,
-      weaverNo: todo.weaverNo ?? todo.userId,
+      weaverNo: targetWeaverNo,
     });
-    if (isConfirmedAddressAbsentInCompleteBook(res)) {
+    if (isConfirmedAddressAbsentInCompleteBook(res, targetWeaverNo)) {
       await opts.cloud.invoke("admin.syncWeaverDoudianAddress", {
         userId: todo.userId,
         state: (todo.doudianAddrSyncState === "retired" ? "retired" : "cold_evicted"),
