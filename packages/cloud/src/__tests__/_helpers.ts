@@ -462,7 +462,8 @@ export async function onboardWeaver(h: TestHarness, opts: {
   await h.admin("admin.funnelPassPortfolio", { userId }, t);
   await h.weaver(opts.openid, "weaver.unlockExamSample", {}, t);
   await h.admin("admin.funnelPassTrialPhotos", { userId }, t);
-  await h.admin("admin.funnelSampleInspect", { userId, trackingNo: `SF_${opts.weaverNo ?? opts.phone}`, passed: true, shippingModeConfirmed: opts.shippingMode ?? "auto_pickup" }, t);
+  const insp = await h.admin<{ stage?: string }>("admin.funnelSampleInspect", { userId, trackingNo: `SF_${opts.weaverNo ?? opts.phone}`, passed: true, shippingModeConfirmed: opts.shippingMode ?? "auto_pickup" }, t);
+  if (insp.stage === "wait_capacity") await h.admin("admin.funnelReleaseWaitCapacity", { userId }, t);
   const approved = await h.admin<UserDoc>("admin.funnelApproveContract", { userId, ...(opts.weaverNo ? { weaverNo: opts.weaverNo } : {}), contractVersion: "v2026.11", dailyCapacityMin: 300 }, t);
   if (opts.creditScore !== undefined || opts.setBankCard) {
     await patchDoc<UserDoc>(h.db, COLLECTIONS.USERS, userId, (u) => ({ ...u, ...(opts.creditScore !== undefined ? { creditScore: opts.creditScore } : {}), ...(opts.setBankCard ? { verifyLevel: "payee", realName: opts.realName ?? `实名${opts.weaverNo ?? userId}`, bankCardEncrypted: `CARD_${opts.weaverNo ?? userId}` } : {}) }));

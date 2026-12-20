@@ -63,13 +63,14 @@ test("Unified router: cross-app merge, zero-deposit funnel + audits, UGC imageCh
   await h.admin("admin.funnelPassPortfolio", { userId: weaverId }, h.now + 500);
   await h.weaver("oid_w_01", "weaver.unlockExamSample", {}, h.now + 1000);
   await h.admin("admin.funnelPassTrialPhotos", { userId: weaverId }, h.now + 2000);
-  await h.admin("admin.funnelSampleInspect", { userId: weaverId, trackingNo: "SF1001", passed: true, shippingModeConfirmed: "auto_pickup" }, h.now + 3000);
+  assert.equal((await h.admin("admin.funnelSampleInspect", { userId: weaverId, trackingNo: "SF1001", passed: true, shippingModeConfirmed: "auto_pickup" }, h.now + 3000)).stage, "wait_capacity");
+  await h.admin("admin.funnelReleaseWaitCapacity", { userId: weaverId }, h.now + 3500);
   assert.equal((await h.admin("admin.funnelApproveContract", { userId: weaverId, weaverNo: "ZJ26101", contractVersion: "v2026.11" }, h.now + 4000)).contractVersion, "v2026.11");
   await h.weaver("oid_w_01", "weaver.saveAddress", { contactName: "林织女", contactPhone: "13600001111", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文一西路 88 号", isDefault: true }, h.now + 4200);
   await h.admin("admin.promoteWeaverPool", { userId: weaverId, pool: "live", markSynced: true }, h.now + 4500);
   assert.ok((await h.admin("admin.liveSafeStockPlan", { horizonDays: 5 }, h.now + 5000))["TZ-SASA-01"].totalSafeQty > 0);
   assert.equal((await h.admin("admin.commitDouyinCsv", { confirmZeroRefundsToday: true, dispatchableAtMs: h.now + 6000, orderRows: [mkDyRow("DY99001", { paidFen: 4900, maskedName: "林*", maskedPhone: "137****9999" })] }, h.now + 6000)).createdPackages, 1);
-  assert.equal((await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, () => true)).length, 6);
+  assert.equal((await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, () => true)).length, 7);
   await h.cron("cron.dispatchTick", {}, h.now + 7000);
   const dash = await h.weaver("oid_w_01", "weaver.dashboard", {}, h.now + 7500);
   assert.equal("yarnPoolBalanceFen" in dash.account, false);

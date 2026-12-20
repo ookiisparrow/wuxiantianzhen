@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asBagStickerBatchId, asNonNegativeFen, asPhotoReviewId, asUserId, canTransition, formatDoudianAddressAlias,
-  formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AcceptEntityId, type AddressDoc,
+  formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, normalizeDoudianShopId, type AcceptEntityId, type AddressDoc,
   type BagStickerDoc, type CollectionIdBrandMap, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type ProvinceShortCode, type RecruitFunnelDoc, type RecruitFunnelId, type RegionCode, type ShipmentDoc, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc, type UserId
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
-import { readConfigValue } from "../kit/config.ts";
+import { evaluateLiveRecruitGate, getTypedConfig, readConfigValue } from "../kit/config.ts";
 import { atomicPatchStateDoc, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbReadWrite, type PuttableCollectionName } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx, replaceFunnelQuizStateTx } from "../kit/funnelTransition.ts";
@@ -17,8 +17,10 @@ import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString 
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { mustTransitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
+import { KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS } from "../ports/kuaidi100.ts";
 
-const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 500;
+const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 495, MAX_D1_PHYSICAL_SLOTS = 499, SOLE_PROP_EVICT_MIN_REST_MS = 30 * DAY_MS;
+const SAMPLE_COD_ALLOWED_CARRIERS: ReadonlySet<string> = new Set(KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS);
 const WEAVER_NO_COLLISION_SENTINEL = "WXTZ_WEAVER_NO_COLLISION_RETRY";
 const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): PhotoReviewId => {
   const digest = crypto.createHash("sha256").update(`wxtz-blind-rev:${kind}:${userId}:c${cycleNo}:a${attemptNo}`).digest("hex").slice(0, 18);
@@ -172,7 +174,7 @@ export async function submitFunnelTrialPhotos(
 }
 export async function scheduleFunnelSampleShipment(
   db: DbAdapter, logistics: LogisticsPort,
-  params: { userId: string; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">; pickupWindow?: string; trackingNo?: string; nowUtcMs?: number },
+  params: { userId: string; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">; pickupWindow?: string; trackingNo?: string; carrierCode?: string; nowUtcMs?: number },
 ): Promise<{ funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string }> {
   const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
   const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, asUserId(params.userId))]);
@@ -198,9 +200,18 @@ export async function scheduleFunnelSampleShipment(
       if (prevCount >= MAX_SAMPLE_PICKUP_RESCHEDULES) throw new AppError(ERROR_CODES.FORBIDDEN, `单次实物寄样改约次数已达上限（最多 ${MAX_SAMPLE_PICKUP_RESCHEDULES} 次），请联系运营协助`);
       nextReschedCount = prevCount + 1;
     }
+    const rawCarrier = params.carrierCode?.trim().toLowerCase();
+    if (rawCarrier && !SAMPLE_COD_ALLOWED_CARRIERS.has(rawCarrier)) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `考级寄样到付仅支持零手续费快递白名单 (${KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS.join("/")})，不支持：${params.carrierCode}`,
+        { carrierCode: params.carrierCode, allowedCarriers: [...KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS] },
+      );
+    }
+    const sampleCarrierCode = rawCarrier || KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS[0];
     const pickup = await logistics.scheduleDoorstepPickup({
       packageId: nextReschedCount > 0 ? `${fId}_sample_r${nextReschedCount}` : `${fId}_sample`, sender: params.senderAddress, receiver: params.receiverAddress,
-      pickupWindow, privacyWaybill: false, billingMode: "sender_cod", cargoName: "手工钩织考级小样", weightKg: "0.2",
+      pickupWindow, privacyWaybill: false, billingMode: "sender_cod", carrierCode: sampleCarrierCode, cargoName: "手工钩织考级小样", weightKg: "0.2",
     });
     let next: RecruitFunnelDoc;
     try {
@@ -254,13 +265,16 @@ export async function recordPhysicalSampleInspection(
     else throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法发货模式：${rawMode}`);
   }
   const fId = recruitFunnelId(params.userId);
+  const liveGate = params.passed ? await evaluateLiveRecruitGate(db, now) : undefined;
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
     if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物样品验收阶段");
     const attempts = cur.sampleAttempts + 1;
     let nextStage: RecruitFunnelDoc["stage"] = "sample_inspect", cooldownUntil: number | undefined;
     if (params.passed) {
-      const gateClosed = readConfigValue<boolean>(await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"), "recommendOpenRecruitment", true) === false;
+      const storedGateDoc = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate");
+      const storedClosed = storedGateDoc !== null && readConfigValue<boolean>(storedGateDoc, "recommendOpenRecruitment", false) === false;
+      const gateClosed = storedClosed || !liveGate!.recommendOpenRecruitment;
       nextStage = cur.silentPool === "reserve" || cur.silentPool === "silent_hold" || gateClosed ? "wait_capacity" : "pending_contract";
     } else if (attempts >= 2) { nextStage = "rejected"; cooldownUntil = now + 30 * DAY_MS; }
     const isRetryableFail = !params.passed && nextStage === "sample_inspect";
@@ -327,8 +341,15 @@ export async function signContractAndApproveWeaver(
       if (occupied < MAX_D1_AUTO_SLOTS) {
         canJoinD1 = true;
       } else {
+        const finCfg = await getTypedConfig(db, "finance");
+        const isSoleProp = (finCfg.legalEntityId ?? "sole_prop") === "sole_prop";
         const pausedLive = (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: false }))
-          .filter((u) => u._id !== params.userId && (u.doudianShopId ?? "D1") === "D1" && u.doudianAddrSyncState === "synced")
+          .filter((u) =>
+            u._id !== params.userId
+            && normalizeDoudianShopId(u.doudianShopId) === "D1"
+            && u.doudianAddrSyncState === "synced"
+            && (!isSoleProp || now - (u.updatedAt ?? 0) >= SOLE_PROP_EVICT_MIN_REST_MS),
+          )
           .sort((a, b) => a.updatedAt - b.updatedAt);
         let evictedId: string | undefined;
         const lock1Set = new Set<string>(LOCK1_IN_FLIGHT_DOUYIN_STATUSES);
@@ -348,10 +369,10 @@ export async function signContractAndApproveWeaver(
           if (ev.updated) { evictedId = cand._id; break; }
         }
         if (evictedId) {
-          canJoinD1 = true;
+          canJoinD1 = occupied < MAX_D1_PHYSICAL_SLOTS;
           await emitAdminSystemAlert(db, { alertId: `alert_d1_cold_evict_${evictedId}_${now}`, scene: "doudian_slot_cold_evicted", payload: { evictedUserId: evictedId, incomingUserId: params.userId, shopId: "D1" }, nowUtcMs: now });
         } else {
-          await ensureIdempotentAlertTicket(db, { _id: `tkt_d1_slots_full_${params.userId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: params.userId, content: `D1 抖店地址槽位已满 ${MAX_D1_AUTO_SLOTS} 且无零在途停接织女可冷淘汰，新签约织女 ${params.userId} 已暂入小程序池`, nowUtcMs: now, alertSeverity: "critical" });
+          await ensureIdempotentAlertTicket(db, { _id: `tkt_d1_slots_full_${params.userId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: params.userId, content: `D1 抖店地址槽位已满 ${MAX_D1_AUTO_SLOTS} 且无满足条件可冷淘汰织女，新签约织女 ${params.userId} 已暂入小程序池`, nowUtcMs: now, alertSeverity: "critical" });
         }
       }
     }

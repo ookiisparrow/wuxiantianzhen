@@ -219,7 +219,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   const [pkgOffer1, pkgOffer2] = [offeredPkgs[0]!, offeredPkgs[1]!];
   await h.weaver(openidFor(pkgOffer1.assignedWeaverId!), "weaver.respondOffer", { packageId: pkgOffer1._id, decision: "accept" }, tNextMorning + 1000);
   const relPenalty = await h.weaver(openidFor(pkgOffer1.assignedWeaverId!), "weaver.releaseOrder", { packageId: pkgOffer1._id }, tNextMorning + 1000 + 3 * HOUR_MS);
-  assert.deepEqual([relPenalty.penaltyApplied, (await h.db.get<UserDoc>(COLLECTIONS.USERS, pkgOffer1.assignedWeaverId!))?.creditScore], [5, 95]);
+  assert.deepEqual([relPenalty.penaltyApplied, (await h.db.get<UserDoc>(COLLECTIONS.USERS, pkgOffer1.assignedWeaverId!))?.creditScore], [0, 100]);
   await h.weaver(openidFor(pkgOffer2.assignedWeaverId!), "weaver.respondOffer", { packageId: pkgOffer2._id, decision: "accept" }, tNextMorning + 2000);
   const submitAt = tNextMorning + 5000;
   const subRes = await h.weaver(openidFor(pkgOffer2.assignedWeaverId!), "weaver.submitFinishedWork", { packageId: pkgOffer2._id, photoSlots: { frontOnScaleCard: "cloud://front_sla.jpg", sidePlumpness: "cloud://side_sla.jpg" }, imageHashes: ["sla_h1", "sla_h2"] }, submitAt);

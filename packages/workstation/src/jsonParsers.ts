@@ -687,6 +687,7 @@ export function evaluateJsonAddressDeleteLocks(input: {
   book: ParsedDoudianAddressBook;
 }): {
   safeToDelete: boolean;
+  alreadyDeleted: boolean;
   targetAddressId?: string;
   locks: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }>;
 } {
@@ -696,6 +697,7 @@ export function evaluateJsonAddressDeleteLocks(input: {
   );
   const countUnknown = input.book.normalAddressCountKnown === false;
   const bookIncomplete = countUnknown || input.book.normalAddressCount > input.book.addresses.length;
+  const alreadyDeleted = !bookIncomplete && cleanNo.length > 0 && matches.length === 0;
   const single = matches.length === 1 ? matches[0] : undefined;
   const known = typeof input.inFlightPackageCount === "number" && Number.isSafeInteger(input.inFlightPackageCount) && input.inFlightPackageCount >= 0;
   const lock1 = known && input.inFlightPackageCount === 0;
@@ -718,10 +720,10 @@ export function evaluateJsonAddressDeleteLocks(input: {
         ? `⛔ 地址簿缺少 normal_address_count/total 总数元数据，无法确认分页完整性，按 Fail-Closed 禁止删除`
         : bookIncomplete
           ? `⛔ 地址簿分页采集不完整（已抓 ${input.book.addresses.length} / 总计 ${input.book.normalAddressCount} 条），无法确认无重复地址，禁止删除`
-          : lock3 ? `✅ 唯一命中 addressId=${single!.id}（${single!.userName}）` : matches.length === 0 ? `未在地址库 JSON 中找到短码 ${cleanNo}` : `⛔ 危险：短码 ${cleanNo} 命中 ${matches.length} 条重复记录，禁止删除`,
+          : lock3 ? `✅ 唯一命中 addressId=${single!.id}（${single!.userName}）` : alreadyDeleted ? `未在地址库 JSON 中找到短码 ${cleanNo}（完整地址簿确认已删除）` : matches.length === 0 ? `未在地址库 JSON 中找到短码 ${cleanNo}` : `⛔ 危险：短码 ${cleanNo} 命中 ${matches.length} 条重复记录，禁止删除`,
     },
   ];
-  return { safeToDelete: locks.every((l) => l.passed), ...(single ? { targetAddressId: single.id } : {}), locks };
+  return { safeToDelete: locks.every((l) => l.passed), alreadyDeleted, ...(single ? { targetAddressId: single.id } : {}), locks };
 }
 
 export interface ParsedShippingBillResult {

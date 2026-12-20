@@ -8,6 +8,19 @@ export const KUAIDI100_DEFAULT_CORDER_URL = "https://order.kuaidi100.com/order/c
 export const KUAIDI100_DEFAULT_CARGO = "手工钩织毛绒挂件";
 export const KUAIDI100_DEFAULT_WEIGHT_KG = "0.3";
 export const KUAIDI100_DEFAULT_TIMEOUT_MS = 8000;
+export const KUAIDI100_MAX_CALLBACK_URL_BYTES = 200;
+export const KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS = ["yuantong", "jd", "debangkuaidi"] as const;
+const SENDER_COD_CARRIER_SET: ReadonlySet<string> = new Set(KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS);
+function assertKuaidi100CallbackUrlByteLimit(callbackUrl: string): void {
+  const byteLen = Buffer.byteLength(callbackUrl, "utf8");
+  if (byteLen > KUAIDI100_MAX_CALLBACK_URL_BYTES) {
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      `快递100回调地址 WXTZ_KD100_CALLBACK_URL UTF-8 字节长度 (${byteLen}) 超过 ${KUAIDI100_MAX_CALLBACK_URL_BYTES} 字节上限`,
+      { byteLen, maxBytes: KUAIDI100_MAX_CALLBACK_URL_BYTES },
+    );
+  }
+}
 export interface Kuaidi100Config {
   key: string; secret: string; callbackUrl: string; webhookSalt: string;
   defaultCarrierCode?: string; defaultCargo?: string; defaultWeightKg?: string; borderUrl?: string; corderUrl?: string; timeoutMs?: number;
@@ -38,6 +51,7 @@ export function loadKuaidi100ConfigFromEnv(env: Readonly<Record<string, string |
   if (!(key || secret || callbackUrl || defaultCarrierCode || rawCargo || rawWeightKg || rawBorderUrl || rawCorderUrl || rawTimeout)) return null;
   assertRequiredEnvs([["WXTZ_KD100_KEY", key], ["WXTZ_KD100_SECRET", secret], ["WXTZ_KD100_CALLBACK_URL", callbackUrl], ["WXTZ_KD100_SALT", webhookSalt]], "快递100配置不完整，缺少环境变量");
   parseHttpUrl(callbackUrl, "WXTZ_KD100_CALLBACK_URL");
+  assertKuaidi100CallbackUrlByteLimit(callbackUrl);
   return {
     key, secret, callbackUrl, webhookSalt, defaultCarrierCode,
     defaultCargo: rawCargo || KUAIDI100_DEFAULT_CARGO, defaultWeightKg: rawWeightKg || KUAIDI100_DEFAULT_WEIGHT_KG,
@@ -186,6 +200,7 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
   if (!config.key?.trim() || !config.secret?.trim() || !config.callbackUrl?.trim() || !config.webhookSalt?.trim()) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递100适配器缺少 key/secret/callbackUrl/webhookSalt");
   }
+  assertKuaidi100CallbackUrlByteLimit(config.callbackUrl.trim());
   const fetchImpl = resolveFetchImpl(deps?.fetchImpl), nowUtcMs = deps?.nowUtcMs ?? Date.now;
   const borderUrl = config.borderUrl || KUAIDI100_DEFAULT_BORDER_URL, corderUrl = config.corderUrl || KUAIDI100_DEFAULT_CORDER_URL;
   const defaultCargo = config.defaultCargo || KUAIDI100_DEFAULT_CARGO, defaultWeightKg = config.defaultWeightKg || KUAIDI100_DEFAULT_WEIGHT_KG;
@@ -211,7 +226,25 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件缺少完整的寄件或收件地址信息");
       }
       const isPrepaid = (params.billingMode ?? "platform_prepaid") === "platform_prepaid", method = isPrepaid ? "bOrder" : "cOrder";
-      const carrier = params.carrierCode?.trim() || config.defaultCarrierCode, win = parsePickupWindow(params.pickupWindow, nowUtcMs());
+      const explicitCarrier = params.carrierCode?.trim();
+      let carrier: string | undefined;
+      if (isPrepaid) {
+        carrier = explicitCarrier || config.defaultCarrierCode;
+      } else if (explicitCarrier) {
+        const lower = explicitCarrier.toLowerCase();
+        if (!SENDER_COD_CARRIER_SET.has(lower)) {
+          throw new AppError(
+            ERROR_CODES.VALIDATION_ERROR,
+            `到付寄件 (sender_cod/cOrder) 仅允许零手续费快递白名单 (${KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS.join("/")})，已拒绝：${explicitCarrier}`,
+            { carrierCode: explicitCarrier, allowedCarriers: [...KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS] },
+          );
+        }
+        carrier = lower;
+      } else {
+        const defLower = config.defaultCarrierCode?.trim().toLowerCase();
+        carrier = defLower && SENDER_COD_CARRIER_SET.has(defLower) ? defLower : KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS[0];
+      }
+      const win = parsePickupWindow(params.pickupWindow, nowUtcMs());
       const thirdOrderId = params.thirdOrderId?.trim() || params.packageId.trim();
       const env = await postSignedForm(isPrepaid ? borderUrl : corderUrl, method, {
         recManName: params.receiver.contactName.trim(), recManMobile: params.receiver.contactPhone.trim(), recManPrintAddr: recAddr,

@@ -508,6 +508,8 @@ test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrde
   assert.ok(fp.data.sampleShippedAt > 0);
   assert.deepEqual([fp.data.sampleShippingMode, fp.data.samplePickupCode, lastP?.billingMode, lastP?.sender?.detail], ["auto_pickup", "2241", "sender_cod", "乌镇镇植材路 12 幢"]);
   await adm("admin.funnelSampleInspect", { userId: wId, trackingNo: "ZT100001", passed: true, shippingModeConfirmed: "auto_pickup" });
+  await fp.syncStage(); assert.equal(fp.data.funnelStage, "wait_capacity");
+  await adm("admin.funnelReleaseWaitCapacity", { userId: wId });
   await fp.syncStage(); assert.deepEqual([fp.data.funnelStage, fp.data.startedWithoutAddress, fp.data.onboardStep, fp.data.hasSavedAddress], ["pending_contract", false, "contract", true]);
   fp.onToggleContractAgree(); await fp.onTapSignContract(); assert.equal(fp.data.funnelStage, "approved");
   const self = (a: string, p: Record<string, unknown> = {}) => act({ app: "mp-weaver", openid: "oid_w_self_1" }, a, p);
@@ -516,6 +518,7 @@ test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrde
   await adm("admin.funnelPassPortfolio", { userId: selfId }); await self("weaver.unlockExamSample"); await adm("admin.funnelPassTrialPhotos", { userId: selfId });
   const ship = (await self("weaver.scheduleSampleShipment", { mode: "self_dropoff", trackingNo: "ZT8899001122" })) as any;
   await adm("admin.funnelSampleInspect", { userId: selfId, trackingNo: "ZT8899001122", passed: true, shippingModeConfirmed: "self_dropoff" });
+  await adm("admin.funnelReleaseWaitCapacity", { userId: selfId });
   const dash = (await self("weaver.dashboard")) as any;
   assert.deepEqual([ship.ok, ship.data.funnel.sampleShippingMode, dash.data.funnel.stage, dash.data.defaultAddress], [true, "self_dropoff", "pending_contract", null]);
 });

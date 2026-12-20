@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -271,7 +271,7 @@ export async function mergeSystemConfig(
   if (FORBIDDEN_CONFIG_KEYS.has(cleanKey) || UNSAFE_CONFIG_KEY_RE.test(cleanKey)) badCfg(`配置项 key 非法：${cleanKey}`);
   if (
     isHardProtectedConfigKey(cleanKey) ||
-    (cleanKey === "dailyReconcile" && updatedBy !== "system_cron") ||
+    ((cleanKey === "dailyReconcile" || cleanKey === "recruitGate") && updatedBy !== "system_cron") ||
     (cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron") ||
     ((cleanKey.startsWith("dailyReconcileWebhook_") ||
       cleanKey.startsWith("dailyDueWebhook_") ||
@@ -326,4 +326,37 @@ export async function getDefaultSampleWarehouseAddress(db: DbAdapter, nodeEnv: s
   }
   if (nodeEnv === "production") badCfg("生产环境尚未配置实物样品收件仓地址（config/warehouse）");
   return { ...DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS };
+}
+const RECRUIT_SHORT_REST_WINDOW_MS = 30 * DAY_MS;
+function isAdmittedWeaverForRecruitGate(u: UserDoc, nowUtcMs: number): boolean {
+  if (u.funnelStage !== "approved") return false;
+  if (u.exitStatus === "exiting" || u.exitStatus === "exited") return false;
+  if (u.acceptingOrders) return true;
+  const pausedWithinShortRest = typeof u.updatedAt === "number" && nowUtcMs - u.updatedAt < RECRUIT_SHORT_REST_WINDOW_MS;
+  const timedResumeSoon = typeof u.pauseUntil === "number" && u.pauseUntil > nowUtcMs && u.pauseUntil - nowUtcMs <= RECRUIT_SHORT_REST_WINDOW_MS;
+  return pausedWithinShortRest || timedResumeSoon;
+}
+export async function evaluateLiveRecruitGate(db: DbAdapter, nowUtcMs: number = Date.now()): Promise<{
+  activeWeaverCount: number; recent4WeekPackages: number; avgWeeklyOrdersPerWeaver: number;
+  minWeeklyOrdersPerWeaver: number; recommendOpenRecruitment: boolean;
+  inFlightPkgs: OrderPackageDoc[];
+}> {
+  const windowStart = nowUtcMs - 28 * DAY_MS;
+  const [approvedWeavers, inFlightPkgs, recentSettledPkgs, existingGateCfg] = await Promise.all([
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.GOVERNANCE_IN_FLIGHT } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.SETTLED_OR_READY }, updatedAt: { $gte: windowStart } }),
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"),
+  ]);
+  const completedInWindow = (p: OrderPackageDoc) => (p.shippedAt ?? p.signedAt ?? p.updatedAt) >= windowStart;
+  let recent4WeekPackages = 0;
+  for (const p of inFlightPkgs) if ((p.status === "shipped" || p.status === "signed") && completedInWindow(p)) recent4WeekPackages++;
+  for (const p of recentSettledPkgs) if (completedInWindow(p)) recent4WeekPackages++;
+  const activeWeaverCount = approvedWeavers.filter((w) => isAdmittedWeaverForRecruitGate(w, nowUtcMs)).length;
+  const rawMinWeekly = readConfigValue<unknown>(existingGateCfg, "minWeeklyOrdersPerWeaver", 4);
+  const minWeeklyOrdersPerWeaver = typeof rawMinWeekly === "number" && rawMinWeekly > 0 ? rawMinWeekly : 4;
+  const avgWeeklyOrdersPerWeaver = activeWeaverCount > 0 ? Number((recent4WeekPackages / activeWeaverCount / 4).toFixed(2)) : 0;
+  const effectiveWeeklyDemand = activeWeaverCount > 0 ? avgWeeklyOrdersPerWeaver : Number((recent4WeekPackages / 4).toFixed(2));
+  const recommendOpenRecruitment = recent4WeekPackages > 0 && effectiveWeeklyDemand >= minWeeklyOrdersPerWeaver;
+  return { activeWeaverCount, recent4WeekPackages, avgWeeklyOrdersPerWeaver, minWeeklyOrdersPerWeaver, recommendOpenRecruitment, inFlightPkgs };
 }

@@ -11,7 +11,7 @@ import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
-import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage } from "../kit/eligibility.ts";
+import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
 import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
@@ -232,8 +232,7 @@ async function dispatchPoolTickLocked(
 ): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean; lockContended?: boolean }> {
   const mpHorizon = params.mpHorizonDays ?? 3, liveHorizon = params.liveHorizonDays ?? 5;
   const maxOffersPerWeaver = params.maxSimultaneousOffersPerWeaver ?? 3, maxAttempts = params.maxDispatchAttempts ?? 5, maxWaiting = params.maxWaitingPerTick ?? DEFAULT_MAX_WAITING_PER_TICK;
-  const offerWindowMin = typeof params.offerWindowMin === "number" && Number.isSafeInteger(params.offerWindowMin) && params.offerWindowMin >= 15 && params.offerWindowMin <= 60 ? params.offerWindowMin : 60;
-  const offerWindowMs = offerWindowMin * MINUTE_MS;
+  const baseOfferWindowMin = typeof params.offerWindowMin === "number" && Number.isSafeInteger(params.offerWindowMin) && params.offerWindowMin >= 15 && params.offerWindowMin <= 60 ? params.offerWindowMin : 60;
   const todayCstYmd = formatCstYmd(now);
   let promotedConfirming = 0, dispatchedCount = 0, movedToManualHold = 0;
   await resumeExpiredTimedPauses(db, now);
@@ -535,9 +534,10 @@ async function dispatchPoolTickLocked(
     }
     assertNotSelfOrder(pkg.buyerUserId, chosen.weaver._id, pkg.buyerAntiSelfTokens, antiSelfTokensByWeaver.get(chosen.weaver._id));
     const nextAttempt = pkg.attemptCount + 1;
+    const chosenOfferWindowMin = resolveWeaverOfferWindowMin(chosen.weaver.consecutiveTimeouts, baseOfferWindowMin);
     const offerDoc: DispatchOfferDoc = {
       _id: dispatchOfferId(pkg._id, nextAttempt), packageId: pkg._id, attemptNo: nextAttempt, weaverId: chosen.weaver._id,
-      matchTier: chosen.tier, status: "pending", offeredAt: now, expireAt: now + offerWindowMs, yarnAvailabilityConfirmed: false, version: 1,
+      matchTier: chosen.tier, status: "pending", offeredAt: now, expireAt: now + chosenOfferWindowMin * MINUTE_MS, yarnAvailabilityConfirmed: false, version: 1,
     };
     pendingOfferCountByWeaver.set(chosen.weaver._id, (pendingOfferCountByWeaver.get(chosen.weaver._id) ?? 0) + 1);
     if (chosen.isStockReuse) {
@@ -593,11 +593,12 @@ async function dispatchPoolTickLocked(
       dispatchedCount++;
       if (params.notifyPort) {
         const skuTitle = pkg.itemsSnapshot[0]?.skuName || pkg.itemsSnapshot[0]?.skuCode || "手工挂件";
-        await notifyWeaverEvent(db, params.notifyPort, {
+          const winMin = Math.max(15, Math.round((offerDoc.expireAt - offerDoc.offeredAt) / MINUTE_MS));
+          await notifyWeaverEvent(db, params.notifyPort, {
           weaver: chosen.weaver, scene: "dispatch_offer_assigned", packageId: pkg._id,
           subscribeTemplateId: process.env.WXTZ_WEAVER_OFFER_TPL_ID,
           page: "pages/workbench/index",
-          subscribeData: { thing1: { value: skuTitle.slice(0, 20) }, thing2: { value: "请在1小时内确认接单" } },
+          subscribeData: { thing1: { value: skuTitle.slice(0, 20) }, thing2: { value: winMin >= 60 ? "请在1小时内确认接单" : `请在${winMin}分钟内确认接单` } },
           smsTemplateCode: "SMS_WEAVER_DISPATCH_OFFER",
           smsParams: { packageId: pkg._id, skuName: skuTitle.slice(0, 20) },
           nowUtcMs: now,
@@ -727,7 +728,6 @@ export async function releaseMakingOrderVoluntarily(
   db: DbAdapter, params: { packageId: string; weaverId: string; cancelFreeHours?: number; nowUtcMs?: number },
 ): Promise<{ penaltyApplied: number }> {
   const now = params.nowUtcMs ?? Date.now();
-  const freeHours = typeof params.cancelFreeHours === "number" && Number.isSafeInteger(params.cancelFreeHours) && params.cancelFreeHours >= 1 ? params.cancelFreeHours : 12;
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") throw new AppError(ERROR_CODES.FORBIDDEN, "Cannot release package");
   const priorAcceptedOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted");
@@ -752,20 +752,15 @@ export async function releaseMakingOrderVoluntarily(
   if (hasActiveAftersaleFreeze(pkg)) {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
   }
-  const penalty = now - (pkg.acceptedAt ?? now) <= freeHours * HOUR_MS ? 0 : 5;
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复转单");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
     await closeAcceptedOffersTx(tx, freshPkg);
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", RECLAIM_MAKING_PATCH, now, "包裹状态已变更，无法重复转单");
-    if (penalty > 0) {
-      const penUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(params.weaverId), () => true, (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - penalty), updatedAt: now }));
-      if (!penUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseMakingOrder.weaverMissing", weaverId: params.weaverId }));
-    }
   });
   await compactWeaverQueue(db, params.weaverId, now);
-  return { penaltyApplied: penalty };
+  return { penaltyApplied: 0 };
 }
 export async function sweepOffersAndStalledPackages(
   db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { stallPingHours?: number; stallReclaimHours?: number; notifyPort?: NotificationPort },
