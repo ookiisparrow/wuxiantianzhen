@@ -340,6 +340,54 @@ test("PR-09 #17: 495 D1 slot cap, sole_prop <30d rest protection, un-deleted col
   assert.deepEqual(syncCalls, [{ userId: "usr_gone_0", state: "cold_evicted", markAddressDeleted: true }]);
   const duplicateBlockedAlerts = alerts.filter((a) => a.weaverId === "usr_blk_1");
   assert.equal(duplicateBlockedAlerts.length, 1, `Blocked-delete alert for usr_blk_1 must be deduplicated across ticks (r1 alerts=${alertsAfterR1}, total=${alerts.length})`);
+
+  // 4) Regression: missing/empty weaverNo must NEVER fall back to userId and falsely markAddressDeleted
+  const emptySyncCalls: Array<Record<string, unknown>> = [];
+  const emptyAlerts: Array<{ title: string; detail: string; weaverId: string }> = [];
+  const emptyState = createAddressAutoSyncState();
+  const emptyCloud = {
+    async invoke(action: string, payload: Record<string, unknown>) {
+      if (action === "admin.getCopilotStateSnapshot") {
+        return {
+          addressTodos: [],
+          addressDeletionTodos: [
+            { userId: "usr_empty_wno", weaverNo: "", doudianAddrSyncState: "cold_evicted" },
+            { userId: "usr_ws_wno", weaverNo: "   ", doudianAddrSyncState: "retired" },
+          ],
+        };
+      }
+      if (action === "admin.syncWeaverDoudianAddress") {
+        emptySyncCalls.push(payload);
+        return { ok: true };
+      }
+      return {};
+    },
+  };
+  let emptyPrepareCalls = 0;
+  const emptyPrepare = async (action: { kind: string; weaverNo?: string }) => {
+    emptyPrepareCalls++;
+    const check = evaluateJsonAddressDeleteLocks({
+      targetWeaverNo: action.weaverNo ?? "",
+      inFlightPackageCount: 0,
+      book: completeBook0,
+    });
+    return { driver: "ego_cdp" as const, safeToDelete: check.safeToDelete, locks: check.locks };
+  };
+  const rEmpty1 = await autoSyncPendingWeaverAddresses({
+    cloud: emptyCloud as never, now: T0, channelDriver: "ego_cdp", state: emptyState,
+    prepare: emptyPrepare as never,
+    onAlert: (title, detail, weaverId) => emptyAlerts.push({ title, detail, weaverId }),
+  });
+  const rEmpty2 = await autoSyncPendingWeaverAddresses({
+    cloud: emptyCloud as never, now: T0 + 5 * MINUTE_MS, channelDriver: "ego_cdp", state: emptyState,
+    prepare: emptyPrepare as never,
+    onAlert: (title, detail, weaverId) => emptyAlerts.push({ title, detail, weaverId }),
+  });
+  assert.equal(emptyPrepareCalls, 0, "Empty weaverNo deletion todo must fail closed before calling prepare");
+  assert.equal(emptySyncCalls.length, 0, "Empty weaverNo deletion todo must NEVER invoke markAddressDeleted");
+  assert.equal(rEmpty1.deleted + rEmpty2.deleted, 0);
+  assert.equal(rEmpty1.failed, 2);
+  assert.equal(emptyAlerts.length, 2, "Empty weaverNo blocked-delete alerts must be deduplicated across ticks");
 });
 
 test("PR-09 #40: trial sample sender_cod restricts to 3 zero-fee carriers (rejects shunfeng) & callbackUrl > 200 UTF-8 bytes fails closed", async () => {
