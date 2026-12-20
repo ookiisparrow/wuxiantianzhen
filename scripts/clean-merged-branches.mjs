@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Safe cleanup helper for merged temporary `subagent-*` and `swarm/*` branches.
+ * Safe cleanup helper for merged temporary `subagent-*`, `swarm/*`, and `*-fork-YYYYMMDD-HHMM-<hex>` branches.
  *
  * Defaults to DRY-RUN (read-only listing). Never deletes unmerged branches,
  * never touches non-temp branches (`main`, `wip/*`, `legacy-*`, etc.), and
- * refuses to remove any linked worktree that contains uncommitted files.
+ * refuses to remove any linked worktree that contains uncommitted files or live lock PIDs.
  *
  * Usage:
  *   npm run branches:clean                             # dry-run listing only
@@ -15,9 +15,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspectWorktreeActivePids, isPidAlive } from "./worktree-env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const TEMP_BRANCH_RE = /^(?:subagent-|swarm\/)/;
+export const TEMP_BRANCH_RE = /^(?:subagent-|swarm\/|[^/]+-fork-\d{8}-\d{4}-[0-9a-fA-F]+$)/;
 
 function tryGit(rootDir, args) {
   try {
@@ -96,9 +97,11 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
 
   const standaloneMerged = [];
   const worktreeMergedClean = [];
+  const skippedActiveWorktree = [];
   const skippedDirtyWorktree = [];
   const skippedUnmerged = [];
   const outsideScope = [];
+  const isPidAliveFn = opts.isPidAlive ?? isPidAlive;
 
   for (const b of allBranches) {
     if (b.name === baseBranch || b.name === currentBranch) continue;
@@ -126,6 +129,18 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
       continue;
     }
 
+    const activePids = inspectWorktreeActivePids(wt.path, isPidAliveFn);
+    if (activePids.length > 0) {
+      const pidSummary = activePids.map((h) => `${h.pid} (${h.file})`).join(", ");
+      skippedActiveWorktree.push({
+        ...b,
+        worktreePath: wt.path,
+        activePids,
+        reason: `存在存活进程持有锁: ${pidSummary}`,
+      });
+      continue;
+    }
+
     const wtStatus = tryGit(wt.path, ["status", "--porcelain=v1", "-uall"]);
     if (!wtStatus.ok) {
       skippedDirtyWorktree.push({ ...b, worktreePath: wt.path, reason: `无法读取 worktree 状态: ${wtStatus.error}` });
@@ -148,6 +163,7 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
     currentBranch,
     standaloneMerged,
     worktreeMergedClean,
+    skippedActiveWorktree,
     skippedDirtyWorktree,
     skippedUnmerged,
     outsideScope,
@@ -183,23 +199,33 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
 
   if (withWorktrees) {
     let needsPrune = false;
+    const readyToDeleteBranches = [];
+    const isPidAliveFn = opts.isPidAlive ?? isPidAlive;
     for (const item of plan.worktreeMergedClean) {
       if (item.worktreeState === "missing_or_prunable") {
         needsPrune = true;
+        readyToDeleteBranches.push(item);
       } else {
+        const activePids = inspectWorktreeActivePids(item.worktreePath, isPidAliveFn);
+        if (activePids.length > 0) {
+          const pidSummary = activePids.map((h) => `${h.pid} (${h.file})`).join(", ");
+          errors.push(`拒绝移除存在存活进程锁的 worktree ${item.worktreePath}：PID ${pidSummary}`);
+          continue;
+        }
         const rmRes = tryGit(rootDir, ["worktree", "remove", item.worktreePath]);
         if (!rmRes.ok) {
           errors.push(`移除干净 worktree ${item.worktreePath} 失败：${rmRes.error}`);
           continue;
         }
         removedWorktrees.push(item.worktreePath);
+        readyToDeleteBranches.push(item);
       }
     }
     if (needsPrune) {
       const pruneRes = tryGit(rootDir, ["worktree", "prune"]);
       if (!pruneRes.ok) errors.push(`git worktree prune 失败：${pruneRes.error}`);
     }
-    for (const item of plan.worktreeMergedClean) {
+    for (const item of readyToDeleteBranches) {
       const res = tryGit(rootDir, ["branch", "-d", item.name]);
       if (res.ok) deletedBranches.push(item.name);
       else errors.push(`删除已卸 worktree 分支 ${item.name} 失败：${res.error}`);
@@ -233,9 +259,13 @@ export function formatCleanupReport(result, opts = {}) {
     lines.push(`   - ${b.name} (${b.sha}, ${b.date}) [${b.worktreeState}]`);
   }
 
-  lines.push(`\n3) 保护跳过（未合并或 worktree 存在未提交文件，绝不自动删除）：${plan.skippedUnmerged.length + plan.skippedDirtyWorktree.length} 条`);
+  const skippedActiveWorktree = plan.skippedActiveWorktree ?? [];
+  lines.push(`\n3) 保护跳过（未合并、脏 worktree 或存活进程锁，绝不自动删除）：${plan.skippedUnmerged.length + plan.skippedDirtyWorktree.length + skippedActiveWorktree.length} 条`);
   for (const b of plan.skippedUnmerged) {
     lines.push(`   - [未合并] ${b.name} (${b.sha}, ${b.date})`);
+  }
+  for (const b of skippedActiveWorktree) {
+    lines.push(`   - [存活进程锁] ${b.name} (${b.reason}) -> ${b.worktreePath}`);
   }
   for (const b of plan.skippedDirtyWorktree) {
     lines.push(`   - [脏 worktree] ${b.name} (${b.reason}) -> ${b.worktreePath}`);

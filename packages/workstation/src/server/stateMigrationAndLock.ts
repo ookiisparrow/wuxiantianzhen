@@ -169,13 +169,29 @@ export function buildProdProfile(input: {
   };
 }
 
+export function isLinkedWorktreeRoot(repoRoot: string = REPO_ROOT): boolean {
+  const dotGitPath = path.join(repoRoot, ".git");
+  try {
+    return fs.statSync(dotGitPath).isFile();
+  } catch (err) {
+    warnIfNotEnoent(err, `stat ${dotGitPath} failed`);
+    return false;
+  }
+}
+
 export function resolveWorkstationStatePath(
   opts: { statePath?: string | null; transport?: unknown } = {},
   env: NodeJS.ProcessEnv = process.env,
+  repoRoot: string = REPO_ROOT,
 ): string | null {
   if (opts.statePath !== undefined) return opts.statePath;
   if (opts.transport) return null;
-  return env.WXTZ_STATE_PATH?.trim() || DEFAULT_STATE_PATH;
+  const explicitEnv = env.WXTZ_STATE_PATH?.trim();
+  if (explicitEnv) return explicitEnv;
+  if (isLinkedWorktreeRoot(repoRoot)) {
+    return path.join(repoRoot, ".local-dev", "workstation-state.json");
+  }
+  return DEFAULT_STATE_PATH;
 }
 
 export function isPidAlive(pid: number): boolean {

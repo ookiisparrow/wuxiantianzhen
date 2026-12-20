@@ -23,6 +23,7 @@ import {
   type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
 } from "@wxtz/cloud";
 import { seedDevBaseline } from "./dev/seed.ts";
+import { resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -35,10 +36,17 @@ function parseArgs(argv: string[]) {
     if (next !== undefined && !next.startsWith("--")) { flags.set(a.slice(2), next); i++; }
     else flags.set(a.slice(2), "true");
   }
+  const rawPortFlag = flags.get("port");
+  const rawDataDirFlag = flags.get("data-dir");
+  const worktreeEnv = resolveWorktreeEnv(REPO_ROOT, process.env, {
+    ...(rawPortFlag !== undefined && rawPortFlag.trim() !== "" ? { devPort: Number(rawPortFlag) } : {}),
+    ...(rawDataDirFlag !== undefined ? { dataDir: rawDataDirFlag } : {}),
+  });
   return {
-    port: Number(flags.get("port") ?? process.env.WXTZ_DEV_PORT ?? 3880),
+    port: worktreeEnv.devPort,
     host: flags.get("host") ?? process.env.WXTZ_DEV_HOST ?? "0.0.0.0",
-    dataDir: path.resolve(flags.get("data-dir") ?? path.join(REPO_ROOT, ".local-dev")),
+    dataDir: worktreeEnv.dataDir,
+    worktreeEnv,
     runId: flags.get("run-id") ?? "local",
     reset: flags.get("reset") === "true",
     strictAuth: flags.get("strict-auth") === "true",
@@ -873,6 +881,19 @@ async function main(): Promise<void> {
       runId: ARGS.runId, pid: process.pid, port: ARGS.port, baseUrl, apiUrl: `${baseUrl}/wxtz-api`,
       dataDir: ARGS.dataDir, adminToken, internalKey: INTERNAL_KEY, gitHead: GIT_HEAD, startedAt: Date.now(),
     }, null, 2), { mode: 0o600 });
+    writeWorktreeEnvManifest(ARGS.dataDir, {
+      repoRoot: ARGS.worktreeEnv.repoRoot,
+      isLinkedWorktree: ARGS.worktreeEnv.isLinkedWorktree,
+      slot: ARGS.worktreeEnv.slot,
+      devPort: ARGS.port,
+      workstationPort: ARGS.worktreeEnv.workstationPort,
+      previewPort: ARGS.worktreeEnv.previewPort,
+      dataDir: ARGS.dataDir,
+      workstationStatePath: ARGS.worktreeEnv.workstationStatePath,
+      service: "dev-server",
+      pid: process.pid,
+      port: ARGS.port,
+    });
     console.log(`\n[wxtz-dev] 已启动（run ${ARGS.runId}，数据 ${hydrated ? "已加载" : "已重置为种子"}）`);
     console.log(`  运营总控台   ${baseUrl}/\n  联调控制台   ${baseUrl}/dev\n  HTML 预览    ${baseUrl}/preview`);
     console.log(`  小程序 API   ${baseUrl}/wxtz-api${lanIp ? `   真机 http://${lanIp}:${ARGS.port}/wxtz-api` : ""}`);
