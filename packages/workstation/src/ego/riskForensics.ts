@@ -13,9 +13,10 @@ import {
   type StagingDoudianAllowlist,
 } from "@wxtz/shared";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
-import { evalForensicsDrain } from "./in-page/pageCommon.ts";
+import { evalForensicsDrain, evalInPage } from "./in-page/pageCommon.ts";
 
 export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
+export type DoudianOutboundReadAction = "pull_orders" | "reconcile_parcels" | "export_report";
 
 export interface OutboundRateBudgetConfig {
   maxPer10s: number; maxPer60s: number; maxHeavyGoodsPer60s: number; heavyPathPrefixes?: readonly string[];
@@ -39,9 +40,41 @@ export function buildForensicsDrainAndScreenshotSnippet(
       const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : (Array.isArray(window["__wx" + "tzFlightLog"]) ? window["__wx" + "tzFlightLog"] : []);
       const _legDelta = window["__wx" + "tzRateLimiterDelta"];
       const d = _st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object" ? _st.rateLimiterDelta : (_legDelta && typeof _legDelta === "object" ? _legDelta : null);`;
+  const readPageShopId: () => string = () => {
+    try {
+      const w = window as unknown as {
+        __INITIAL_USER_INFO__?: { shop_id?: unknown; shopId?: unknown; data?: { shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown } } };
+        __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { shop_id?: unknown; shopId?: unknown } };
+      };
+      const candidates = [
+        w.__INITIAL_USER_INFO__?.data?.shop_id,
+        w.__INITIAL_USER_INFO__?.data?.shopId,
+        w.__INITIAL_USER_INFO__?.data?.shop_info?.shop_id,
+        w.__INITIAL_USER_INFO__?.shop_id,
+        w.__INITIAL_USER_INFO__?.shopId,
+        w.__INITIAL_STATE__?.user?.shop_id,
+        w.__INITIAL_STATE__?.user?.shopId,
+        w.__INITIAL_STATE__?.shop?.shop_id,
+        w.__INITIAL_STATE__?.shop?.shopId,
+      ];
+      for (const c of candidates) {
+        const s = String(c ?? "").trim();
+        if (s && s !== "0" && s !== "null" && s !== "undefined") return s;
+      }
+      const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
+      const m = /(?:^|;\s*)(?:shop_id|fxg_shop_id)=([^;\s]+)/i.exec(ck);
+      if (m?.[1] && m[1] !== "0") return decodeURIComponent(m[1]).trim();
+      const q = new URLSearchParams(String(location.search || ""));
+      const qs = (q.get("shop_id") || q.get("shopId") || "").trim();
+      if (qs && qs !== "0") return qs;
+    } catch (err) {
+      console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
+    }
+    return "";
+  };
   return `
 const _forensicsSnap = await (async () => {
-  let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
+  let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "", observedShopId = "";
   try {
     const drained = await ${evalForensicsDrain(drainExpr)};
     if (drained && typeof drained === "object") {
@@ -51,6 +84,8 @@ const _forensicsSnap = await (async () => {
       if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
       if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
     }
+    const rawShopId = await ${evalInPage(readPageShopId)}.catch((err) => { console.warn("[forensics] eval shop_id failed:", err instanceof Error ? err.message : String(err)); return ""; });
+    if (typeof rawShopId === "string" && rawShopId.trim()) observedShopId = rawShopId.trim();
   } catch (err) { console.warn("[forensics] drain failed:", err instanceof Error ? err.message : String(err)); }
   if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
     try {
@@ -61,7 +96,7 @@ const _forensicsSnap = await (async () => {
       if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
     } catch (err) { console.warn("[forensics] screenshot failed:", err instanceof Error ? err.message : String(err)); }
   }
-  return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}) };
+  return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}), ...(observedShopId ? { observedShopId } : {}) };
 })();`;
 }
 
@@ -150,16 +185,30 @@ function isValidHttpsUrl(rawUrl: string): boolean {
   return parsed.protocol === "https:" && Boolean(parsed.hostname);
 }
 
+export function resolveStagingUrlsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  const out: string[] = [];
+  const add = (raw?: string) => {
+    const clean = String(raw ?? "").trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  add(env.WXTZ_STAGING_API_URL);
+  for (const part of String(env.WXTZ_STAGING_API_URLS ?? "").split(",")) add(part);
+  return out;
+}
+
 export function resolveEffectiveWriteStage(input: {
   cloudEndpointUrl: string;
   sourceCloudEndpointUrl?: string;
   envStage?: EnvStage;
   sourceEnvStage?: EnvStage;
+  stagingUrls?: readonly string[];
 }): EnvStage {
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
   const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
-  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl);
-  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl) : undefined;
+  const stagingUrls = [...new Set([...resolveStagingUrlsFromEnv(), ...(input.stagingUrls ?? [])].map((u) => String(u ?? "").trim()).filter(Boolean))];
+  const inferOpts = stagingUrls.length > 0 ? { stagingUrls } : undefined;
+  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl, inferOpts);
+  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl, inferOpts) : undefined;
   if (
     !isValidHttpsUrl(cloudUrl) ||
     cloudUrlStage === "local" ||
@@ -181,6 +230,158 @@ export function resolveEffectiveWriteStage(input: {
   return "prod";
 }
 
+export function assertLiveDoudianPullAllowed(input: {
+  cloudEndpointUrl: string;
+  sourceCloudEndpointUrl?: string;
+  doudianOrigin: string;
+  action: DoudianOutboundReadAction;
+  allowOverride?: boolean;
+  envStage?: EnvStage;
+  sourceEnvStage?: EnvStage;
+  stagingUrls?: readonly string[];
+}): void {
+  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL === "1") return;
+  const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
+  if (isLoopbackHttpUrl(origin)) return;
+
+  const effectiveStage = resolveEffectiveWriteStage({
+    cloudEndpointUrl: input.cloudEndpointUrl,
+    ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
+    ...(input.envStage ? { envStage: input.envStage } : {}),
+    ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
+    ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
+  });
+
+  if (effectiveStage === "local") {
+    throw new Error(
+      `LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local），严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`,
+    );
+  }
+  if (effectiveStage === "staging") {
+    throw new Error(
+      `LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），严禁从真实抖店拉取真实订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`,
+    );
+  }
+}
+
+export function normalizeLogicalShopSlot(raw?: string): string {
+  const clean = String(raw ?? "").trim().toUpperCase();
+  return clean || "D1";
+}
+
+export function normalizePlatformShopId(raw: unknown): string | undefined {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : undefined;
+  }
+  if (typeof raw !== "string") return undefined;
+  const clean = raw.trim();
+  if (!clean || clean === "0" || clean === "null" || clean === "undefined" || clean.length > 64) return undefined;
+  return clean;
+}
+
+export function loadDoudianShopBindingsFromEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  const rawJson = String(env.WXTZ_DOUDIAN_SHOP_BINDINGS ?? "").trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (isRecord(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          const slot = normalizeLogicalShopSlot(k);
+          const pid = normalizePlatformShopId(v);
+          if (slot && pid) out[slot] = pid;
+        }
+      }
+    } catch (err) {
+      console.warn("[riskForensics] parse WXTZ_DOUDIAN_SHOP_BINDINGS failed:", errMsg(err));
+    }
+  }
+  const d1 = normalizePlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1 ?? env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID);
+  const d2 = normalizePlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D2);
+  if (d1) out.D1 = d1;
+  if (d2) out.D2 = d2;
+  return out;
+}
+
+export function extractPlatformShopIdFromUrl(rawUrl: string): string | undefined {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean || !URL.canParse(clean, DOUDIAN_ORIGIN)) return undefined;
+  const parsed = new URL(clean, DOUDIAN_ORIGIN);
+  return normalizePlatformShopId(
+    parsed.searchParams.get("shop_id") ??
+    parsed.searchParams.get("shopId") ??
+    parsed.searchParams.get("seller_shop_id"),
+  );
+}
+
+export function extractPlatformShopIdFromPayload(body: unknown, maxDepth = 4): string | undefined {
+  const walk = (node: unknown, depth: number): string | undefined => {
+    if (!node || depth > maxDepth) return undefined;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < Math.min(node.length, 3); i++) {
+        const hit = walk(node[i], depth + 1);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    if (!isRecord(node)) return undefined;
+    for (const k of ["shop_id", "shopId", "seller_shop_id", "sellerShopId", "observedShopId", "platformShopId"]) {
+      const pid = normalizePlatformShopId(node[k]);
+      if (pid) return pid;
+    }
+    for (const nest of ["shop_info", "shopInfo", "user_info", "userInfo", "order_info", "after_sale_info", "data", "list", "items", "extra"]) {
+      if (nest in node) {
+        const hit = walk(node[nest], depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  return walk(body, 0);
+}
+
+export function evaluateShopIdentityGuard(input: {
+  logicalShopId?: string;
+  observedShopId?: string;
+  bindings: Readonly<Record<string, string>>;
+  contextLabel: string;
+}):
+  | { ok: true; learned?: { logicalShopId: string; platformShopId: string } }
+  | { ok: false; code: "SHOP_MISMATCH"; message: string } {
+  const observed = normalizePlatformShopId(input.observedShopId);
+  if (!observed) return { ok: true };
+  const slot = normalizeLogicalShopSlot(input.logicalShopId);
+  let boundForSlot: string | undefined;
+  for (const [k, v] of Object.entries(input.bindings)) {
+    if (normalizeLogicalShopSlot(k) === slot) {
+      boundForSlot = normalizePlatformShopId(v);
+      if (boundForSlot) break;
+    }
+  }
+  if (boundForSlot) {
+    if (boundForSlot !== observed) {
+      return {
+        ok: false,
+        code: "SHOP_MISMATCH",
+        message: `SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 当前配置逻辑店铺 ${slot} 已锁定 platformShopId=${boundForSlot}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断操作防止跨店串单/误发件`,
+      };
+    }
+    return { ok: true };
+  }
+  for (const [otherSlot, otherPid] of Object.entries(input.bindings)) {
+    const normSlot = normalizeLogicalShopSlot(otherSlot);
+    const normPid = normalizePlatformShopId(otherPid);
+    if (normSlot !== slot && normPid && normPid === observed) {
+      return {
+        ok: false,
+        code: "SHOP_MISMATCH",
+        message: `SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份冲突 — 当前页面 shop_id=${observed} 已锁定归属逻辑店铺 ${normSlot}，禁止在逻辑店铺 ${slot} 下操作`,
+      };
+    }
+  }
+  return { ok: true, learned: { logicalShopId: slot, platformShopId: observed } };
+}
+
 function normalizeTargetTokens(items?: readonly string[]): string[] {
   return [...new Set((items ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
 }
@@ -193,6 +394,7 @@ export function assertLiveDoudianWriteAllowed(input: {
   allowOverride?: boolean;
   envStage?: EnvStage;
   sourceEnvStage?: EnvStage;
+  stagingUrls?: readonly string[];
   target?: LiveDoudianWriteTarget;
   stagingAllowlist?: StagingDoudianAllowlist;
 }): void {
@@ -205,6 +407,7 @@ export function assertLiveDoudianWriteAllowed(input: {
     ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
     ...(input.envStage ? { envStage: input.envStage } : {}),
     ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
+    ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
   });
 
   if (effectiveStage === "local") {
@@ -514,6 +717,7 @@ export class RiskForensicsStore {
   private flightDedupeKeys = new Set<string>();
   private recentIncidents: RiskIncidentRecord[] = [];
   private lastRiskContext?: TransientRiskContext;
+  private lastObservedShop?: { shopId: string; ts: number };
 
   constructor(opts: { incidentsDir: string | null; maxEntries?: number; maxFiles?: number; nowFn?: () => number }) {
     this.incidentsDir = opts.incidentsDir?.trim() || null;
@@ -523,6 +727,18 @@ export class RiskForensicsStore {
   }
 
   getIncidentsDir(): string | null { return this.incidentsDir; }
+
+  recordObservedShopId(rawShopId: unknown, ts?: number): void {
+    const pid = normalizePlatformShopId(rawShopId);
+    if (!pid) return;
+    this.lastObservedShop = { shopId: pid, ts: asPosInt(ts) ?? this.nowFn() };
+  }
+
+  getRecentObservedShopId(maxAgeMs = 120_000): string | undefined {
+    const cur = this.lastObservedShop;
+    if (!cur) return undefined;
+    return Math.abs(this.nowFn() - cur.ts) <= maxAgeMs ? cur.shopId : undefined;
+  }
 
   recordLastRiskContext(ctx: Omit<TransientRiskContext, "ts"> & { ts?: number }): void {
     const cleanPath = ctx.triggerPath ? sanitizeDoudianUrlPath(ctx.triggerPath) : undefined;
