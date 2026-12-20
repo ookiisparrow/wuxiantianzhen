@@ -21,6 +21,13 @@ import {
   pruneBoundedTimestampMap,
 } from "./livenessGuard.ts";
 
+function isTransientCloudRefreshError(errOrText: unknown): boolean {
+  if (errOrText !== null && typeof errOrText === "object" && "code" in errOrText && (errOrText as { code?: unknown }).code === "CLOUD_REFRESH_TRANSIENT") {
+    return true;
+  }
+  return /\[CLOUD_REFRESH_TRANSIENT\]/i.test(errMsg(errOrText));
+}
+
 export function pushExceptionOp(ctx: EngineContext, item: Omit<WorkstationExceptionCard, "id" | "createdAt">): void {
   const { st, deps } = ctx;
   const title = redactSensitiveText(item.title), detail = redactSensitiveText(item.detail);
@@ -227,7 +234,7 @@ export async function sendCloudHeartbeatOp(ctx: EngineContext): Promise<boolean>
     return true;
   } catch (err) {
     const msg = errMsg(err);
-    const rk = classifyRiskOrAuthError(err);
+    const rk = isTransientCloudRefreshError(err) ? null : classifyRiskOrAuthError(err);
     if (rk?.kind === "auth_expired" && rk.source === "cloud") {
       ctx.tripRisk("auth_expired", msg, { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" }, skipPauseIfAlreadyPaused: true });
     } else {
@@ -274,7 +281,7 @@ export async function probeRiskRecoveryOp(ctx: EngineContext, opts?: { humanConf
           ctx.emit();
           return { recovered: true };
         }
-        return { recovered: false, reason: classifyRiskOrAuthError(err)?.kind === "auth_expired" ? "cloud_auth_expired" : "probe_error" };
+        return { recovered: false, reason: !isTransientCloudRefreshError(err) && classifyRiskOrAuthError(err)?.kind === "auth_expired" ? "cloud_auth_expired" : "probe_error" };
       }
     }
     if (st.frontierPollPromise) {
@@ -709,7 +716,8 @@ export async function runSelfCheckOp(
       let hitRiskInCheck = false;
       for (const item of report.items) {
         if (item.status !== "fail") continue;
-        const rk = classifyRiskOrAuthError(`${item.summary} ${item.detail ?? ""}`);
+        const itemText = `${item.summary} ${item.detail ?? ""}`;
+        const rk = isTransientCloudRefreshError(itemText) ? null : classifyRiskOrAuthError(itemText);
         if (rk) {
           hitRiskInCheck = true;
           if (!activeDoudianRiskPause) {
