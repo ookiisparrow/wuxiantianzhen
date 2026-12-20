@@ -28,7 +28,7 @@ const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/$
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-blind-qc-sla-formal/SKILL.md
-export const SYNC_COMMIT = "839229a";
+export const SYNC_COMMIT = "08f0e91";
 export const SYNC_COVERED_SHA256 = "c55a9ae689d2c8d5c7ddada65209536fdb5ebc0c742dc6a315fc4c24b96886bd";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
