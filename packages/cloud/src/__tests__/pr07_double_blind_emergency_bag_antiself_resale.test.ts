@@ -13,6 +13,7 @@ import {
   type ExternalOrderIndexDoc,
   type OrderPackageDoc,
   type RecruitFunnelDoc,
+  type ShipmentDoc,
   type TicketDoc,
   type UserDoc,
 } from "@wxtz/shared";
@@ -25,10 +26,12 @@ import {
   dispatchPoolTick,
   externalOrderIndexId,
   handleWxPaySuccessWebhook,
+  importDouyinLogisticsCsv,
   previewDouyinImport,
   recordDouyinReturnAtStation,
   recruitFunnelId,
   sealAndSubmitShipment,
+  shipmentId,
 } from "../index.ts";
 import {
   T0,
@@ -37,6 +40,7 @@ import {
   mkDyRow,
   mkFunnel,
   mkPkg,
+  mkRefundRow,
   mkShipment,
   mkSticker,
   mkStock,
@@ -509,4 +513,60 @@ test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDE
   });
   const survivingMerged = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedIdx!.packageId);
   assert.deepEqual(survivingMerged?.externalOrderIds, ["DY_997_2"], "merged package must detach resold order while preserving sibling");
+});
+
+test("#43 [P1] importDouyinLogisticsCsv and refund/closed-refund CSV ignore returnStationResale indices on cancelled_made packages", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = mkWeaver("usr_w_resale_log", { weaverNo: "ZJ26902", pool: "live", doudianAddrSyncState: "synced" });
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_canc_int_1", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_canc_int_1"], externalOrderIds: ["DY_ORIG_CANC_1"],
+      assignedWeaverId: w._id, status: "cancelled_made", aftersaleState: "in_transit_intercept", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_canc_int_1", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "SF_OLD_INTERCEPT" })],
+  ]);
+
+  const ret = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_canc_int_1", adminUserId: "usr_admin", nowUtcMs: T0 + DAY_MS });
+  await completeReturnStationResale(h.db, {
+    refundId: ret.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_RESALE_AFTER_CANC", resalePriceFen: 5800, nowUtcMs: T0 + 2 * DAY_MS,
+  });
+
+  // 1) Logistics CSV for resaleOrderId MUST NOT resurrect cancelled shipment, mutate aftersaleState, or leak ticket to weaver
+  const logRes = await importDouyinLogisticsCsv(h.db, {
+    rows: [{ externalOrderId: "DY_RESALE_AFTER_CANC", trackingNo: "SF_RESALE_NEW_999", pickedUpAtMs: T0 + 3 * DAY_MS }],
+    nowUtcMs: T0 + 3 * DAY_MS,
+  });
+  assert.deepEqual(logRes.notFoundIds, [], "returnStationResale order should be skipped cleanly, not reported as notFound");
+  assert.equal(logRes.pickupScheduledUpdated, 0);
+  assert.equal(logRes.shippedUpdated, 0);
+  assert.equal(logRes.signedUpdated, 0);
+
+  const pkgAfterLog = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_canc_int_1"));
+  const shipAfterLog = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_canc_int_1"));
+  assert.equal(pkgAfterLog?.status, "cancelled_made");
+  assert.equal(pkgAfterLog?.aftersaleState, "resolved");
+  assert.equal(shipAfterLog?.status, "cancelled");
+  assert.equal(shipAfterLog?.trackingNo, "SF_OLD_INTERCEPT");
+  assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_cancelled_live_track_pkg_canc_int_1_SF_RESALE_NEW_999")), null);
+  const myTickets = await h.weaver(w.weaverOpenid!, "weaver.myTickets", {}, T0 + 3 * DAY_MS + 1000);
+  assert.equal(JSON.stringify(myTickets).includes("SF_RESALE_NEW_999"), false, "resale trackingNo must never leak into weaver.myTickets");
+
+  // 2) Refund and closed-refund CSV rows on resaleOrderId MUST NOT touch original weaver's closed package
+  const refCsv = await commitDouyinImport(h.db, {
+    orderRows: [],
+    refundRows: [mkRefundRow("DY_RESALE_AFTER_CANC", { stage: "pending_review", reason: "重售买家申请退款" })],
+    closedRefundExternalIds: ["DY_RESALE_AFTER_CANC"],
+    dispatchableAtMs: T0 + 4 * DAY_MS,
+    nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  assert.equal(refCsv.cancelledPreMake, 0);
+  assert.equal(refCsv.cancelledInMake, 0);
+  assert.equal(refCsv.pendingReviewHeld, 0);
+  assert.equal(refCsv.autoUnfrozenCount, 0);
+  assert.deepEqual(refCsv.needsAdminRefundExternalIds, []);
+  const pkgAfterRef = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_canc_int_1"));
+  assert.equal(pkgAfterRef?.aftersaleState, "resolved");
 });

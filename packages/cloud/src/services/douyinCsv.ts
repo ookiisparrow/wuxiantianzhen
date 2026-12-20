@@ -238,7 +238,7 @@ export async function commitDouyinImport(
     resolveDoudianRefundTargets({
       refundExternalOrderId: safeTrimStr(r.externalOrderId),
       refundParentOrderId: safeTrimStr(r.parentExternalOrderId) || undefined,
-      lookupById: (id) => refundResolvedMap.get(id) ?? [],
+      lookupById: (id) => (refundResolvedMap.get(id) ?? []).filter((idx) => !idx.returnStationResale),
       extractExtId: extractDouyinExtIdFromIndex,
     });
   const unmatchedConfirmedSynthByParent = new Map<string, Set<string>>();
@@ -290,7 +290,7 @@ export async function commitDouyinImport(
       const resolved = resolveDoudianRefundTargets({
         refundExternalOrderId: entry.externalOrderId,
         refundParentOrderId: entry.parentExternalOrderId,
-        lookupById: (id) => closedResolvedMap.get(id) ?? [],
+        lookupById: (id) => (closedResolvedMap.get(id) ?? []).filter((idx) => !idx.returnStationResale),
         extractExtId: extractDouyinExtIdFromIndex,
       });
       if (resolved.kind === "ambiguous_synthetic_partial") {

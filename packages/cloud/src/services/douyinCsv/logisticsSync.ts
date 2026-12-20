@@ -364,7 +364,7 @@ export async function importDouyinLogisticsCsv(
   const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(activeRows);
   const lookupIds = dedupedRows.flatMap((r) => (r.parentExternalOrderId ? [r.externalOrderId, r.parentExternalOrderId] : [r.externalOrderId]));
   const resolvedIdxMap = await resolveDouyinExternalOrderIndices(db, lookupIds);
-  const allTargetPkgIds = [...new Set([...resolvedIdxMap.values()].flat().map((idx) => idx.packageId).filter(Boolean))];
+  const allTargetPkgIds = [...new Set([...resolvedIdxMap.values()].flat().filter((idx) => !idx.returnStationResale).map((idx) => idx.packageId).filter(Boolean))];
   const [pkgCache, shipCache] = await Promise.all([
     getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, allTargetPkgIds),
     getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, allTargetPkgIds.map((pid) => shipmentId(pid))),
@@ -373,7 +373,8 @@ export async function importDouyinLogisticsCsv(
   for (const r of dedupedRows) {
     const directMatches = resolvedIdxMap.get(r.externalOrderId) ?? [];
     const matchedIndices = directMatches.length > 0 ? directMatches : (r.parentExternalOrderId ? (resolvedIdxMap.get(r.parentExternalOrderId) ?? []) : []);
-    const targetPkgIds = [...new Set(matchedIndices.map((idx) => idx.packageId).filter((pid) => pkgCache.has(pid)))];
+    if (matchedIndices.length > 0 && matchedIndices.every((idx) => idx.returnStationResale)) continue;
+    const targetPkgIds = [...new Set(matchedIndices.filter((idx) => !idx.returnStationResale).map((idx) => idx.packageId).filter((pid) => pkgCache.has(pid)))];
     if (targetPkgIds.length === 0) { notFoundIds.push(r.externalOrderId); continue; }
     for (const pid of targetPkgIds) pushToMapList(rowsByPkgId, pid, r);
   }
