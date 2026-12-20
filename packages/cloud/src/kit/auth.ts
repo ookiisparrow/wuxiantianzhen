@@ -1,4 +1,5 @@
-import { COLLECTIONS, AppError, ERROR_CODES, type UserDoc, type UserRole } from "@wxtz/shared";
+import crypto from "node:crypto";
+import { COLLECTIONS, AppError, ERROR_CODES, normalizeProvinceBase, type AddressDoc, type DouyinOrderCsvRow, type UserDoc, type UserRole } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import { newUserId } from "./ids.ts";
 
@@ -84,8 +85,120 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
   if (racedByPhone) return mergeExistingUserByPhone(db, racedByPhone, input, openidField, defaultRole, now);
   throw new AppError(ERROR_CODES.CAS_CONFLICT, "账号注册并发冲突，请重试");
 }
-export function assertNotSelfOrder(buyerUserId: string | undefined, candidateWeaverId: string): void {
-  if (buyerUserId && buyerUserId === candidateWeaverId) {
-    throw new AppError(ERROR_CODES.SELF_ORDER_FORBIDDEN, `Weaver ${candidateWeaverId} cannot be assigned their own buyer order`);
+const getAntiSelfSalt = (): string => process.env.WXTZ_ANTI_SELF_SALT?.trim() || "wxtz:anti-self:v1";
+const hashAntiSelfToken = (kind: string, value: string): string =>
+  `as1_${kind}_${crypto.createHash("sha256").update(`${getAntiSelfSalt()}|${kind}|${value}`).digest("hex").slice(0, 24)}`;
+function parsePhoneFeatures(raw?: string): { full?: string; prefix3?: string; suffix4?: string } {
+  const s = String(raw ?? "").trim().replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
+  if (!s) return {};
+  if (CN_MOBILE_RE.test(s)) return { full: s, prefix3: s.slice(0, 3), suffix4: s.slice(-4) };
+  const p3 = /^(1[3-9]\d)/.exec(s)?.[1];
+  const s4 = !/\*$/.test(s) && !/^000\*{4}/.test(s) ? /(\d{4})$/.exec(s)?.[1] : undefined;
+  return { ...(p3 ? { prefix3: p3 } : {}), ...(s4 ? { suffix4: s4 } : {}) };
+}
+const normalizeCityPart = (raw?: string): string => String(raw ?? "").trim().replace(/(?:市|地区|盟|自治州)$/u, "").toLowerCase();
+const normalizeDistrictPart = (raw?: string): string => String(raw ?? "").trim().replace(/(?:区|县|市)$/u, "").toLowerCase();
+function normalizeStreetDoor(raw?: string): string {
+  const half = String(raw ?? "").replace(/[\uff01-\uff5e]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  return half
+    .toLowerCase()
+    .replace(/[\s\-_.,，。、#（）()/\\]+/g, "")
+    .replace(/(?:幢|号楼|号栋|楼)/gu, "栋")
+    .replace(/(?:号室|室|户)$/u, "室");
+}
+function extractSurname(raw?: string): string {
+  const clean = String(raw ?? "").trim().replace(/^\*+/, "");
+  if (!clean) return "";
+  const cjk = /^([\u4e00-\u9fff])/u.exec(clean);
+  if (cjk?.[1]) return cjk[1];
+  const word = /^([a-z]{2,16})/i.exec(clean);
+  return word?.[1] ? word[1].toLowerCase() : "";
+}
+function collectAntiSelfTokens(input: {
+  phones?: readonly (string | undefined)[];
+  names?: readonly (string | undefined)[];
+  addresses?: readonly { province?: string; city?: string; district?: string; detail?: string }[];
+}): string[] {
+  const tokens = new Set<string>();
+  const phoneFeats = (input.phones ?? []).map(parsePhoneFeatures).filter((f) => f.full || f.prefix3 || f.suffix4);
+  const surnames = [...new Set((input.names ?? []).map(extractSurname).filter(Boolean))];
+  const locs: Array<{ prov: string; city: string; dist: string; street: string }> = [];
+  for (const a of input.addresses ?? []) {
+    const prov = normalizeProvinceBase(a.province ?? ""), city = normalizeCityPart(a.city), dist = normalizeDistrictPart(a.district), street = normalizeStreetDoor(a.detail);
+    if (prov || city || street) locs.push({ prov, city, dist, street });
+  }
+  for (const f of phoneFeats) {
+    if (f.full) tokens.add(hashAntiSelfToken("pf", f.full));
+    if (f.prefix3 && f.suffix4) {
+      for (const sn of surnames) tokens.add(hashAntiSelfToken("sm", `${sn}|${f.prefix3}|${f.suffix4}`));
+    }
+  }
+  for (const loc of locs) {
+    if (loc.prov && loc.city && loc.street.length >= 4) {
+      if (loc.dist) tokens.add(hashAntiSelfToken("ad", `${loc.prov}|${loc.city}|${loc.dist}|${loc.street}`));
+      if (loc.street.length >= 6) tokens.add(hashAntiSelfToken("ac", `${loc.prov}|${loc.city}|${loc.street}`));
+    }
+    if (loc.prov && loc.city) {
+      for (const f of phoneFeats) {
+        if (f.prefix3 && f.suffix4) tokens.add(hashAntiSelfToken("lm", `${loc.prov}|${loc.city}|${f.prefix3}|${f.suffix4}`));
+        if (f.suffix4) for (const sn of surnames) tokens.add(hashAntiSelfToken("ls4", `${loc.prov}|${loc.city}|${sn}|${f.suffix4}`));
+      }
+    }
+  }
+  return [...tokens];
+}
+export function buildBuyerAntiSelfTokens(params: {
+  buyerPhone?: string;
+  address?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail"> | null;
+}): string[] {
+  return collectAntiSelfTokens({
+    phones: [params.buyerPhone, params.address?.contactPhone],
+    names: [params.address?.contactName],
+    addresses: params.address ? [params.address] : [],
+  });
+}
+export function buildDouyinBuyerAntiSelfTokens(
+  row: Pick<DouyinOrderCsvRow, "province" | "city" | "maskedName" | "maskedPhone"> & { district?: string; detail?: string },
+): string[] {
+  return collectAntiSelfTokens({
+    phones: [row.maskedPhone],
+    names: [row.maskedName],
+    addresses: [{ province: row.province, city: row.city, district: row.district, detail: row.detail }],
+  });
+}
+export function buildWeaverAntiSelfTokens(
+  weaver: Pick<UserDoc, "phone" | "realName" | "cityQuotaKey">,
+  addresses: readonly Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">[] = [],
+): ReadonlySet<string> {
+  const [quotaProv, quotaCity] = String(weaver.cityQuotaKey ?? "").split("-");
+  const extraLocs = quotaProv && quotaCity ? [{ province: quotaProv, city: quotaCity }] : [];
+  return new Set(collectAntiSelfTokens({
+    phones: [weaver.phone, ...addresses.map((a) => a.contactPhone)],
+    names: [weaver.realName, ...addresses.map((a) => a.contactName)],
+    addresses: [...addresses, ...extraLocs],
+  }));
+}
+export function hasAntiSelfTokenOverlap(
+  weaverTokens: ReadonlySet<string> | readonly string[] | undefined,
+  buyerTokens: readonly string[] | undefined,
+): boolean {
+  if (!weaverTokens || !buyerTokens?.length) return false;
+  if (!Array.isArray(weaverTokens)) {
+    const tokenSet = weaverTokens as ReadonlySet<string>;
+    if (tokenSet.size === 0) return false;
+    return buyerTokens.some((t) => tokenSet.has(t));
+  }
+  if (weaverTokens.length === 0) return false;
+  const set = new Set<string>(weaverTokens);
+  return buyerTokens.some((t) => set.has(t));
+}
+export function assertNotSelfOrder(
+  buyerUserId: string | undefined,
+  candidateWeaverId: string,
+  buyerAntiSelfTokens?: readonly string[],
+  weaverAntiSelfTokens?: ReadonlySet<string> | readonly string[],
+): void {
+  if ((buyerUserId && buyerUserId === candidateWeaverId) || hasAntiSelfTokenOverlap(weaverAntiSelfTokens, buyerAntiSelfTokens)) {
+    throw new AppError(ERROR_CODES.SELF_ORDER_FORBIDDEN, `Weaver ${candidateWeaverId} cannot be assigned their own or relative buyer order`);
   }
 }

@@ -1,4 +1,5 @@
 import { isDoudianDispatchEligibleWeaver, normalizeDoudianShopId, type OrderPackageDoc, type UserDoc } from "@wxtz/shared";
+import { hasAntiSelfTokenOverlap } from "./auth.ts";
 
 export type WeaverIneligibilityReason =
   | "not_approved" | "exiting_or_exited" | "not_accepting_orders" | "paused" | "penalty_paused"
@@ -6,10 +7,11 @@ export type WeaverIneligibilityReason =
 export interface WeaverEligibilityOptions {
   nowUtcMs?: number; minCreditScore?: number; certifiedStyleCodes?: ReadonlySet<string> | readonly string[];
   requiredEnrollmentSkus?: readonly string[]; skipEnrollmentCheck?: boolean; isStalledHead?: boolean; ignoreAcceptingOrders?: boolean;
+  weaverAntiSelfTokens?: ReadonlySet<string> | readonly string[];
 }
 export interface WeaverEligibilityResult { eligible: boolean; reason?: WeaverIneligibilityReason }
 export type EligibleWeaverCandidate = Pick<UserDoc, "_id" | "funnelStage" | "acceptingOrders" | "pauseUntil" | "penaltyPauseUntil" | "exitStatus" | "creditScore" | "pool" | "shippingMode" | "doudianAddrSyncState" | "doudianShopId">;
-export type DispatchablePackageTarget = Pick<OrderPackageDoc, "channel" | "buyerUserId" | "doudianShopId">;
+export type DispatchablePackageTarget = Pick<OrderPackageDoc, "channel" | "buyerUserId" | "doudianShopId" | "buyerAntiSelfTokens">;
 export const DEFAULT_DISPATCH_MIN_CREDIT_SCORE = 60;
 const deny = (reason: WeaverIneligibilityReason): WeaverEligibilityResult => ({ eligible: false, reason });
 export function evaluateWeaverPackageEligibility(weaver: EligibleWeaverCandidate, pkg: DispatchablePackageTarget, opts: WeaverEligibilityOptions = {}): WeaverEligibilityResult {
@@ -22,6 +24,7 @@ export function evaluateWeaverPackageEligibility(weaver: EligibleWeaverCandidate
   if (opts.isStalledHead) return deny("stalled_head");
   if (weaver.creditScore < (opts.minCreditScore ?? DEFAULT_DISPATCH_MIN_CREDIT_SCORE)) return deny("low_credit_score");
   if (pkg.buyerUserId && pkg.buyerUserId === weaver._id) return deny("self_order");
+  if (hasAntiSelfTokenOverlap(opts.weaverAntiSelfTokens, pkg.buyerAntiSelfTokens)) return deny("self_order");
   if (
     pkg.channel === "douyin_online" &&
     !isDoudianDispatchEligibleWeaver(weaver, normalizeDoudianShopId(pkg.doudianShopId), { ignoreAcceptingOrders: Boolean(opts.ignoreAcceptingOrders) })

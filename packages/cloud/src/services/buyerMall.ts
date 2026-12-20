@@ -8,8 +8,9 @@ import {
   type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc, type WeaverStockId,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
+import { buildBuyerAntiSelfTokens, buildWeaverAntiSelfTokens, hasAntiSelfTokenOverlap } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
-import { atomicPatchStateDoc, findFirst, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
+import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
 import { postLedgerPair } from "../kit/ledger.ts";
@@ -120,7 +121,11 @@ export async function createMpBuyerOrder(
     }
   }
   const buyerId = asUserId(params.buyerUserId);
-  const [prod, addr] = await Promise.all([db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId)), db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.receiverAddrId))]);
+  const [prod, addr, buyerUser] = await Promise.all([
+    db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId)),
+    db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(params.receiverAddrId)),
+    db.get<UserDoc>(COLLECTIONS.USERS, buyerId),
+  ]);
   if (!prod || !prod.isOnSale) throw new AppError(ERROR_CODES.NOT_FOUND, "商品不存在或已下架");
   if (!addr || addr.ownerUserId !== buyerId || addr.type !== "buyer_recv") throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
   const check = await evaluateProductSellability(db, prod, { buyerUserId: buyerId, qty, mpHorizonDays: params.mpHorizonDays, nowUtcMs: now });
@@ -128,7 +133,20 @@ export async function createMpBuyerOrder(
   const totalPaid = addFen(prod.buyerShipFeeFen, mulFen(prod.priceFen, qty)), payId = paymentId(ordId), timeExpireIso = new Date(now + STOCK_RESERVE_TTL_MS).toISOString();
   const paymentDoc: PaymentDoc = { _id: payId, orderId: ordId, buyerUserId: buyerId, ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), mchId: params.mchId, outTradeNo: `WXTZ_${ordId}`, amountFen: totalPaid, status: "init" };
   const needsReadyStockLock = prod.saleType === "ready_stock" || check.requiresReadyStockReserve;
-  const stockCandidates = needsReadyStockLock ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt) : [];
+  let stockCandidates = needsReadyStockLock ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt) : [];
+  const buyerTokens = buildBuyerAntiSelfTokens({ buyerPhone: buyerUser?.phone, address: addr });
+  if (stockCandidates.length > 0 && buyerTokens.length > 0) {
+    const candWeaverIds = [...new Set(stockCandidates.map((s) => s.weaverId))];
+    const [candWeavers, candAddrs] = await Promise.all([
+      getManyByIds<UserDoc>(db, COLLECTIONS.USERS, candWeaverIds),
+      findWhereChunked<AddressDoc>(db, COLLECTIONS.ADDRESSES, "ownerUserId", candWeaverIds, { type: "weaver_send" }),
+    ]);
+    stockCandidates = stockCandidates.filter((s) => {
+      const w = candWeavers.get(s.weaverId);
+      if (!w) return true;
+      return !hasAntiSelfTokenOverlap(buildWeaverAntiSelfTokens(w, candAddrs.filter((a) => a.ownerUserId === w._id)), buyerTokens);
+    });
+  }
   const { orderDoc, reservedStockWeaverId, reservedStockDocId, reused } = await db.transaction(async (tx) => {
     let chosenWeaverId: string | undefined, chosenStockDocId: string | undefined;
     if (needsReadyStockLock) {
@@ -190,12 +208,14 @@ export async function handleWxPaySuccessWebhook(
       await tx.put<PaymentDoc>(COLLECTIONS.PAYMENTS, { ...payDoc, wxTransactionId: params.wxTransactionId, status: "paid", paidAt: now, rawNotifyAt: now });
     }
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
-    const [style, prod, addr] = await Promise.all([
+    const [style, prod, addr, buyerUser] = await Promise.all([
       tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),
       ord.productId ? tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, ord.productId) : Promise.resolve(null),
       ord.receiverAddrId ? tx.get<AddressDoc>(COLLECTIONS.ADDRESSES, ord.receiverAddrId) : Promise.resolve(null),
+      ord.buyerUserId ? tx.get<UserDoc>(COLLECTIONS.USERS, ord.buyerUserId) : Promise.resolve(null),
     ]);
     if (!style) throw new AppError(ERROR_CODES.NOT_FOUND, `款式主数据不存在：${ord.skuCode}`);
+    const buyerAntiSelfTokens = buildBuyerAntiSelfTokens({ buyerPhone: buyerUser?.phone, address: addr });
     let pkgStatus: OrderPackageDoc["status"] = "waiting_dispatch", isReadyStockReuse = false, boundStockDocId: WeaverStockId | undefined;
     let manualHoldReason: "ready_stock_expired_after_pay" | "late_pay_after_close" | undefined;
     if (isLateClosedRecovery) { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "late_pay_after_close"; }
@@ -207,7 +227,9 @@ export async function handleWxPaySuccessWebhook(
     if (!(await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId))) {
       await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
         _id: deterministicPkgId, channel: "mp_wechat", ...(ord.legalEntityId ? { legalEntityId: ord.legalEntityId } : {}), poolTarget: "mp",
-        orderIds: [ord._id], externalOrderIds: [], buyerUserId: ord.buyerUserId, buyerProvince: addr?.province ?? "", buyerCity: addr?.city ?? "",
+        orderIds: [ord._id], externalOrderIds: [], buyerUserId: ord.buyerUserId,
+        ...(buyerAntiSelfTokens.length > 0 ? { buyerAntiSelfTokens } : {}),
+        buyerProvince: addr?.province ?? "", buyerCity: addr?.city ?? "",
         itemsSnapshot: [buildPackageItemSnapshot(style, ord.qty, prod?.saleType ?? "made_to_order")], totalMin: style.standardMin * ord.qty,
         status: pkgStatus, isReadyStockReuse, ...(boundStockDocId ? { reservedStockDocId: boundStockDocId } : {}),
         attemptCount: 0, reviewMode: "required", dispatchableAt: now, dueAt: now + 5 * DAY_MS, version: 1, updatedAt: now,

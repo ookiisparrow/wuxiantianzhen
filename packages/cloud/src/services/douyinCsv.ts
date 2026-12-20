@@ -10,6 +10,7 @@ import {
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert } from "../kit/alerts.ts";
+import { buildDouyinBuyerAntiSelfTokens } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
@@ -156,10 +157,11 @@ async function validateAndPreloadDouyinImport(
   const newRowMergeEntries: Array<{ mergeKey: string; hasParent: boolean }> = [], seenExtIds = new Set<string>();
   for (const item of parsedRows) {
     if (skippedOrderRowSet.has(item.row as object)) continue;
-    const exists = existingIdxMap.has(item.idxKey) || seenExtIds.has(item.extId);
+    const existingIdx = existingIdxMap.get(item.idxKey);
+    const exists = Boolean(existingIdx) || seenExtIds.has(item.extId);
     seenExtIds.add(item.extId);
     if (exists) {
-      if (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs) logisticsUpdatesCount++;
+      if (!existingIdx?.returnStationResale && (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs)) logisticsUpdatesCount++;
       continue;
     }
     if (item.parentId && poisonParentIds.has(item.parentId)) {
@@ -464,8 +466,8 @@ export async function commitDouyinImport(
       }
       await ensureCriticalAlertTicket(db, {
         _id: `tkt_dy_ambig_synth_ref_${pkgId}`,
-        userId: ambigOutcome.weaverId ?? "admin",
-        role: "weaver",
+        userId: "admin",
+        role: "admin",
         type: "after_sale",
         relatedId: pkgId,
         nowUtcMs: now,
@@ -654,8 +656,8 @@ export async function commitDouyinImport(
       if (refundOutcome.splitSealedHoldPkgId) {
         await ensureCriticalAlertTicket(db, {
           _id: `tkt_dy_split_seal_hold_${refundOutcome.splitSealedHoldPkgId}_${childExtId}`,
-          userId: refundOutcome.weaverId ?? "admin",
-          role: "weaver",
+          userId: "admin",
+          role: "admin",
           type: "after_sale",
           relatedId: refundOutcome.splitSealedHoldPkgId,
           nowUtcMs: now,
@@ -667,7 +669,7 @@ export async function commitDouyinImport(
       if (refundOutcome.pkgId && refundOutcome.pkgStatus === "shipped") inTransitInterceptPackageIds.push(refundOutcome.pkgId);
       else if (refundOutcome.pkgId && refundOutcome.pkgStatus === "signed") signedReturnPendingPackageIds.push(refundOutcome.pkgId);
       await ensureCriticalAlertTicket(db, {
-        _id: `tkt_dy_postship_ref_${childExtId}`, userId: refundOutcome.weaverId ?? "admin", role: "weaver", type: "after_sale", relatedId: refundOutcome.pkgId ?? childExtId, nowUtcMs: now,
+        _id: `tkt_dy_postship_ref_${childExtId}`, userId: "admin", role: "admin", type: "after_sale", relatedId: refundOutcome.pkgId ?? childExtId, nowUtcMs: now,
         content: `抖店已发/已签收订单退单预警（订单 ${childExtId}，包裹 ${refundOutcome.pkgId ?? "未知"} 当前状态 ${refundOutcome.pkgStatus ?? "未知"}，请运营跟进退货站点或售后处理）`,
       });
     }
@@ -739,6 +741,7 @@ export async function commitDouyinImport(
     for (const r of groupRows) {
       const extId = r.externalOrderId.trim(), idxKey = externalOrderIndexId("douyin_online", extId), existingIdx = existingIdxMap.get(idxKey);
       if (existingIdx) {
+        if (existingIdx.returnStationResale) continue;
         if (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) {
           await syncDouyinPackageLogistics(db, logisticsPkgCache, existingIdx.packageId, r, now, logCounts, logisticsShipCache, deferredCommitWeaverStats);
         }
@@ -781,9 +784,12 @@ export async function commitDouyinImport(
                   note: "订单表检测到进行中售后，已冻结履约防错发",
                 })
               : {};
+            const rowTokens = buildDouyinBuyerAntiSelfTokens(r);
+            const mergedAntiSelfTokens = rowTokens.length > 0 ? [...new Set([...(curPkg.buyerAntiSelfTokens ?? []), ...rowTokens])] : curPkg.buyerAntiSelfTokens;
             const metaPatch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> = {
               ...(addrChanged || provBackfill ? { buyerProvince: nextProv || curPkg.buyerProvince } : {}),
               ...(addrChanged || cityBackfill ? { buyerCity: nextCity || curPkg.buyerCity } : {}),
+              ...(mergedAntiSelfTokens?.length ? { buyerAntiSelfTokens: mergedAntiSelfTokens } : {}),
               ...(mergedTags.length > 0 ? { doudianRiskTags: mergedTags } : {}),
               ...(nextNote ? { buyerNote: nextNote } : {}),
               ...(deadlineChanged && nextDeadline ? { promisedShipDeadlineAt: nextDeadline, dueAt: Math.min(curPkg.dueAt ?? nextDeadline, nextDeadline) } : {}),
@@ -836,7 +842,7 @@ export async function commitDouyinImport(
               }
               if (addrChanged || nextPreAction === "hold_for_review") {
                 await ensureCriticalAlertTicket(db, {
-                  _id: `tkt_dy_updhold_${extId}`, userId: updatedPkg.assignedWeaverId ?? "admin", role: "weaver", type: "order_issue", relatedId: updatedPkg._id, nowUtcMs: now,
+                  _id: `tkt_dy_updhold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: updatedPkg._id, nowUtcMs: now,
                   content: `抖店在途订单发生变更（订单 ${extId}，状态 ${updatedPkg.status}）：${addrChanged ? `地址变更至 ${updatedPkg.buyerProvince}${updatedPkg.buyerCity}` : ""}${mergedTags.length ? ` 标签：${mergedTags.join("/")}` : ""}${nextNote ? ` 留言：${nextNote}` : ""}，请客服核实`,
                 });
               }
@@ -861,7 +867,7 @@ export async function commitDouyinImport(
         ? { externalOrderId: extId, ...(cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : {}), refundStatus: "refunding", stage: "pending_review", reason: "订单表显示存在进行中售后，已冻结派单防错发" }
         : undefined;
       const pendingRefundRow = pendingReviewByExt.get(extId) ?? (cleanParentExtId ? pendingReviewByExt.get(cleanParentExtId) : pendingReviewByParent.get(extId)) ?? (isSynthChild ? fallbackPendingByParent.get(cleanParentExtId!) : undefined) ?? ambiguousSynthRefRow ?? orderRowAftersalePending;
-      const itemMin = style.standardMin * r.qty, snapItem = buildPackageItemSnapshot(style, r.qty, "made_to_order"), mergeKey = buildCustomerMergeKey(r);
+      const itemMin = style.standardMin * r.qty, snapItem = buildPackageItemSnapshot(style, r.qty, "made_to_order"), mergeKey = buildCustomerMergeKey(r), rowAntiSelfTokens = buildDouyinBuyerAntiSelfTokens(r);
       const overBudgetSingle = sameParent && itemMin > maxMin;
       const rowShopId = normalizeDoudianShopId(r.doudianShopId?.trim() || params.doudianShopId?.trim()), rowEntityId = params.legalEntityId?.trim() || undefined;
       const cleanBuyerNote = safeTrimStr(r.buyerNote) || undefined;
@@ -884,7 +890,7 @@ export async function commitDouyinImport(
         };
         const buildFreshPkg = (status: "cancelled_full" | "confirming" | "manual_hold"): OrderPackageDoc => ({
           _id: newPackageId(), channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}), doudianShopId: rowShopId, poolTarget: "live",
-          orderIds: [ordId], externalOrderIds: [extId], buyerProvince: safeTrimStr(r.province), buyerCity: safeTrimStr(r.city), mergeKey,
+          orderIds: [ordId], externalOrderIds: [extId], ...(rowAntiSelfTokens.length > 0 ? { buyerAntiSelfTokens: rowAntiSelfTokens } : {}), buyerProvince: safeTrimStr(r.province), buyerCity: safeTrimStr(r.city), mergeKey,
           itemsSnapshot: [snapItem], totalMin: itemMin, status, isReadyStockReuse: false, attemptCount: 0, reviewMode: "required", dispatchableAt: effectiveDispatchableAt,
           ...(promisedDeadline ? { promisedShipDeadlineAt: promisedDeadline } : {}), ...(cleanRiskTags?.length ? { doudianRiskTags: cleanRiskTags } : {}),
           ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}), ...(regionProtectUntilAt ? { regionProtectUntilAt } : {}),
@@ -943,6 +949,7 @@ export async function commitDouyinImport(
                 : {};
               return {
                 ...cur, status: nextStatus, orderIds: [...cur.orderIds, ordId], externalOrderIds: [...cur.externalOrderIds, extId], itemsSnapshot: [...cur.itemsSnapshot, snapItem], totalMin: nextTotalMin,
+                ...(rowAntiSelfTokens.length > 0 ? { buyerAntiSelfTokens: [...new Set([...(cur.buyerAntiSelfTokens ?? []), ...rowAntiSelfTokens])] } : {}),
                 dispatchableAt: nextDispatchableAt,
                 ...(preAction !== "dispatch_now" ? { regionProtectUntilAt: undefined } : {}),
                 ...(mergedTags?.length ? { doudianRiskTags: mergedTags } : {}), ...(mergedNote ? { buyerNote: mergedNote } : {}),
@@ -974,12 +981,12 @@ export async function commitDouyinImport(
           heldForRiskReview++;
           if (isAmbiguousSynthPartialRefund && cleanParentExtId && ambiguousSynthRefRow) {
             await ensureCriticalAlertTicket(db, {
-              _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "weaver", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+              _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "admin", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
               content: `多SKU合成子单同批局部退单歧义挂起（包裹 ${rowResult.pkgDoc._id}，父单 ${cleanParentExtId}，合成槽位 ${extId}，真实退单号 ${safeTrimStr(ambiguousSynthRefRow.externalOrderId)}）：已冻结并保留未退商品，请运营核对`,
             });
           } else {
             await ensureCriticalAlertTicket(db, {
-              _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+              _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
               content: `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
             });
           }
@@ -991,19 +998,19 @@ export async function commitDouyinImport(
         if (pendingRefundRow) pendingReviewHeld++;
         if (isAmbiguousSynthPartialRefund && cleanParentExtId && ambiguousSynthRefRow) {
           await ensureCriticalAlertTicket(db, {
-            _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "weaver", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+            _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "admin", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
             content: `多SKU合成子单同批局部退单歧义挂起（包裹 ${rowResult.pkgDoc._id}，父单 ${cleanParentExtId}，合成槽位 ${extId}，真实退单号 ${safeTrimStr(ambiguousSynthRefRow.externalOrderId)}）：已冻结并保留未退商品，请运营核对`,
           });
         } else {
           await ensureCriticalAlertTicket(db, {
-            _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+            _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
             content: `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
           });
         }
       }
       if (rowResult.overBudgetHold && rowResult.pkgDoc && cleanParentExtId) {
         await ensureCriticalAlertTicket(db, {
-          _id: `tkt_dy_parent_overbudget_${cleanParentExtId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+          _id: `tkt_dy_parent_overbudget_${cleanParentExtId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
           content: `抖店同父单超载挂起（父单 ${cleanParentExtId}，包裹 ${rowResult.pkgDoc._id}，总工时 ${rowResult.pkgDoc.totalMin} 分钟 > 上限 ${maxMin} 分钟，整包保留未拆单，请人工拆派或指派高产能织女）`,
         });
       }
@@ -1037,7 +1044,7 @@ export async function commitDouyinImport(
     await runBounded(parentEntries, 8, async ([parentKey, items]) => {
       const sample = items.slice(0, 6).map((e) => `${e.externalOrderId}(${e.reason})`).join("；");
       await ensureCriticalAlertTicket(db, {
-        _id: `tkt_dy_poison_sku_${parentKey}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: parentKey, nowUtcMs: now,
+        _id: `tkt_dy_poison_sku_${parentKey}`, userId: "admin", role: "admin", type: "order_issue", relatedId: parentKey, nowUtcMs: now,
         content: `抖店进件已整父单隔离 ${items.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`,
       });
       await emitAdminSystemAlert(db, {

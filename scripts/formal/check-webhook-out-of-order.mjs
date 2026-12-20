@@ -29,7 +29,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-webhook-out-of-order-formal/SKILL.md
 export const SYNC_COMMIT = "2226c99";
-export const SYNC_COVERED_SHA256 = "af4b37c8d9d02f681430823008a2acd9bdedfc362de4d41b40c4d7ba47adb06a";
+export const SYNC_COVERED_SHA256 = "250bcd096ba58ec4de35a30b5fe4a2a3710623140a8ca97dd4469e380b22f513";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",

@@ -103,8 +103,8 @@
     </view>
     <view class="paper-toggle flex-center" wx:if="{{!showManualBag}}" data-flag="showManualBag" bindtap="onToggleFlag"><text>包装袋还没寄到或用完了？先手写编号 ›</text></view>
     <view class="manual-bag-box" wx:if="{{showManualBag}}">
-      <text class="field-label">手填每袋编号</text>
-      <input class="big-input" value="{{bagStickerCode}}" data-field="bagStickerCode" bindinput="onFieldInput" placeholder="例如 BAG-DEV-001" />
+      <text class="field-label">手写编号（没收到包装袋时填，每袋不重复）</text>
+      <input class="big-input" value="{{bagStickerCode}}" data-field="bagStickerCode" bindinput="onFieldInput" placeholder="例如 BAG-001" />
       <view class="demo-row" wx:if="{{isLocalDev}}">
         <view class="demo-chip flex-center c-brand" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">BAG-DEV-001</view>
         <view class="demo-chip flex-center c-brand" data-code="BAG-DEV-002" bindtap="onUseDemoBagCode">BAG-DEV-002</view>

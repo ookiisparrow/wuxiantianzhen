@@ -1,0 +1,457 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  COLLECTIONS,
+  DAY_MS,
+  ERROR_CODES,
+  HOUR_MS,
+  asBagStickerId,
+  asOrderId,
+  asPackageId,
+  asTicketId,
+  type BagStickerDoc,
+  type ExternalOrderIndexDoc,
+  type OrderPackageDoc,
+  type RecruitFunnelDoc,
+  type TicketDoc,
+  type UserDoc,
+} from "@wxtz/shared";
+import {
+  bagStickerId,
+  commitDouyinImport,
+  completeReturnStationResale,
+  confirmPackageSigned,
+  createMpBuyerOrder,
+  dispatchPoolTick,
+  externalOrderIndexId,
+  handleWxPaySuccessWebhook,
+  previewDouyinImport,
+  recordDouyinReturnAtStation,
+  recruitFunnelId,
+  sealAndSubmitShipment,
+} from "../index.ts";
+import {
+  T0,
+  createHarness,
+  mkAddr,
+  mkDyRow,
+  mkFunnel,
+  mkPkg,
+  mkShipment,
+  mkSticker,
+  mkWeaver,
+  onboardWeaver,
+  patchDoc,
+  putMany,
+  seedCatalog,
+} from "./_helpers.ts";
+
+test("#1 [P0] Double-blind privacy allowlist isolation on weaver.dashboard and weaver.myTickets", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = await onboardWeaver(h, {
+    openid: "oid_w_pr07_p1",
+    phone: "13600007701",
+    weaverNo: "ZJ26701",
+    province: "浙江省",
+    city: "杭州市",
+    realName: "林芳",
+    pool: "live",
+    markSynced: true,
+  });
+
+  const secretExtId = "DY_PRIV_998877";
+  const secretBuyerNote = "我是买家林小姐，微信号wx_secret_buyer99，手机13987654321请发顺丰";
+  const secretAftersaleNote = "买家来电13987654321要求改寄地址";
+  const secretRiskTag = "高危备注_PR07";
+
+  const imp1 = await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow(secretExtId, {
+        province: "浙江省",
+        city: "杭州市",
+        maskedName: "王*红",
+        maskedPhone: "135****4455",
+      }),
+    ],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: T0,
+    nowUtcMs: T0 + 1000,
+  });
+  assert.equal(imp1.createdPackages, 1);
+
+  const idx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", secretExtId));
+  assert.ok(idx);
+  const pkgId = idx!.packageId;
+
+  // Dispatch and accept so the weaver owns this package in "making" state.
+  await dispatchPoolTick(h.db, { nowUtcMs: T0 + 2000 });
+  await h.weaver("oid_w_pr07_p1", "weaver.respondOffer", { packageId: pkgId, decision: "accept" }, T0 + 3000);
+
+  // Second CSV import updates address + buyerNote + doudianRiskTags while making -> triggers tkt_dy_updhold_* + pendingRiskHoldReason
+  await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow(secretExtId, {
+        province: "江苏省",
+        city: "苏州市",
+        maskedName: "王*红",
+        maskedPhone: "135****4455",
+        buyerNote: secretBuyerNote,
+        doudianRiskTags: [secretRiskTag],
+      }),
+    ],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: T0,
+    nowUtcMs: T0 + 4000,
+  });
+
+  // Also attach aftersaleNote & buyerAntiSelfTokens on the package doc to verify full allowlist stripping.
+  await patchDoc<OrderPackageDoc>(h.db, COLLECTIONS.ORDER_PACKAGES, pkgId, (cur) => ({
+    ...cur,
+    aftersaleState: "pending_review",
+    aftersaleNote: secretAftersaleNote,
+    aftersaleOrderIds: [secretExtId],
+    pendingAftersaleOrderIds: [secretExtId],
+    orderAftersaleMap: { [secretExtId]: "pending_review" },
+    buyerAntiSelfTokens: ["as1_test_secret_token_xyz"],
+  }));
+
+  // Weaver submits their own feedback ticket (should still be visible in weaver.myTickets).
+  await h.weaver("oid_w_pr07_p1", "weaver.submitTicket", {
+    type: "yarn_issue",
+    content: "奶白线少了一团",
+  }, T0 + 5000);
+
+  // Verify the risk-hold alert ticket is strictly owned by admin with role "admin".
+  const updTicket = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_dy_updhold_${secretExtId}`));
+  assert.ok(updTicket, "expected tkt_dy_updhold_* ticket to be created");
+  assert.equal(updTicket!.userId, "admin");
+  assert.equal(updTicket!.role, "admin");
+
+  // Verify weaver.dashboard and weaver.myTickets leak ZERO buyer PII or sensitive fields.
+  const dash = await h.weaver("oid_w_pr07_p1", "weaver.dashboard", {}, T0 + 6000);
+  const myTickets = await h.weaver("oid_w_pr07_p1", "weaver.myTickets", {}, T0 + 6000);
+
+  const dashJson = JSON.stringify(dash);
+  const ticketsJson = JSON.stringify(myTickets);
+
+  for (const forbidden of [
+    secretExtId,
+    secretBuyerNote,
+    "wx_secret_buyer99",
+    "13987654321",
+    secretAftersaleNote,
+    secretRiskTag,
+    "as1_test_secret_token_xyz",
+    "buyerNote",
+    "aftersaleNote",
+    "pendingRiskHoldReason",
+    "externalOrderIds",
+    "doudianRiskTags",
+    "buyerAntiSelfTokens",
+    "aftersaleOrderIds",
+    "confirmedRefundOrderIds",
+    "pendingAftersaleOrderIds",
+    "orderAftersaleMap",
+    "mergeKey",
+    "buyerUserId",
+  ]) {
+    assert.equal(dashJson.includes(forbidden), false, `weaver.dashboard leaked forbidden token/key: ${forbidden}`);
+    assert.equal(ticketsJson.includes(forbidden), false, `weaver.myTickets leaked forbidden token/key: ${forbidden}`);
+  }
+
+  // Positive assertions: allowlisted fields remain intact for weaver UI.
+  const pkgView = dash.packages.find((p: { _id: string }) => p._id === pkgId);
+  assert.ok(pkgView, "weaver.dashboard should still include the weaver's package");
+  assert.equal(pkgView.channel, "douyin_online");
+  assert.equal(pkgView.status, "making");
+  assert.equal(pkgView.buyerProvince, "江苏省");
+  assert.equal(pkgView.buyerCity, "苏州市");
+  assert.ok(Array.isArray(pkgView.itemsSnapshot) && pkgView.itemsSnapshot.length === 1);
+
+  assert.equal(myTickets.length, 1, "weaver.myTickets should only return weaver's own tickets");
+  assert.equal(myTickets[0].content, "奶白线少了一团");
+  assert.equal(w.userId.startsWith("usr_"), true);
+});
+
+test("#27 [P0] Handwritten emergency bag code normalizes to EMG-<shortCode>-<cleanCode> and enforces uniqueness", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w1 = await onboardWeaver(h, {
+    openid: "oid_w_pr07_emg1",
+    phone: "13600007727",
+    weaverNo: "ZJ26727",
+    province: "浙江省",
+    city: "杭州市",
+    realName: "周阿姨",
+    pool: "live",
+    markSynced: true,
+  });
+  const w2 = await onboardWeaver(h, {
+    openid: "oid_w_pr07_emg2",
+    phone: "13600007728",
+    weaverNo: "ZJ26728",
+    province: "浙江省",
+    city: "宁波市",
+    realName: "吴阿姨",
+    pool: "live",
+    markSynced: true,
+  });
+
+  // Starter kit is still in transit ("shipped"), so weaver has no physical pre-printed BAG-001 sticker.
+  await putMany(h.db, [
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(w1.userId, { stage: "approved", starterKitStatus: "shipped", starterKitTrackingNo: "ZT_KIT_727" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_emg_1", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_emg_2", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_emg_3", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("OTHER-W2-001", w2.userId)],
+  ]);
+
+  // Handwritten BAG-001 -> normalized to EMG-ZJ26727-BAG-001 and package moves to ready_to_ship
+  const seal1 = await h.weaver("oid_w_pr07_emg1", "weaver.sealAndSubmit", {
+    packageId: "pkg_emg_1",
+    bagStickerCode: "BAG-001",
+    sealedPhotoFileId: "cloud://seal_emg_1.jpg",
+  }, T0 + 1000);
+  assert.equal(seal1.status, "ready_to_ship");
+
+  const pkg1 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_emg_1"));
+  assert.equal(pkg1?.status, "ready_to_ship");
+  assert.equal(pkg1?.bagQrCode, "EMG-ZJ26727-BAG-001");
+
+  const emgStk = await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId("EMG-ZJ26727-BAG-001"));
+  assert.ok(emgStk, "emergency bag sticker record must be persisted");
+  assert.equal(emgStk?.status, "bound");
+  assert.equal(emgStk?.weaverId, w1.userId);
+  assert.equal(emgStk?.boundPackageId, "pkg_emg_1");
+  assert.equal(emgStk?.batchId, "EMERGENCY_HANDWRITTEN");
+
+  // Reusing the same handwritten BAG-001 on a second package must collide and fail cleanly
+  const dupErr = await h.weaverErr("oid_w_pr07_emg1", "weaver.sealAndSubmit", {
+    packageId: "pkg_emg_2",
+    bagStickerCode: "BAG-001",
+    sealedPhotoFileId: "cloud://seal_emg_2.jpg",
+  }, T0 + 2000);
+  assert.notEqual(dupErr.ok, true);
+
+  // Using another weaver's pre-printed sticker must still be rejected with 403 FORBIDDEN
+  const hijackErr = await h.weaverErr("oid_w_pr07_emg1", "weaver.sealAndSubmit", {
+    packageId: "pkg_emg_2",
+    bagStickerCode: "OTHER-W2-001",
+    sealedPhotoFileId: "cloud://seal_emg_hijack.jpg",
+  }, T0 + 2500);
+  assert.equal(hijackErr.code, ERROR_CODES.FORBIDDEN);
+
+  // Invalid characters in handwritten bag code must fail validation
+  const badFmtErr = await h.weaverErr("oid_w_pr07_emg1", "weaver.sealAndSubmit", {
+    packageId: "pkg_emg_2",
+    bagStickerCode: "BAG / 002 !!",
+    sealedPhotoFileId: "cloud://seal_emg_bad.jpg",
+  }, T0 + 2800);
+  assert.equal(badFmtErr.code, ERROR_CODES.VALIDATION_ERROR);
+
+  // Distinct handwritten code BAG-002 succeeds on pkg_emg_2
+  const seal2 = await h.weaver("oid_w_pr07_emg1", "weaver.sealAndSubmit", {
+    packageId: "pkg_emg_2",
+    bagStickerCode: "BAG-002",
+    sealedPhotoFileId: "cloud://seal_emg_2.jpg",
+  }, T0 + 3000);
+  assert.equal(seal2.status, "ready_to_ship");
+  const pkg2 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_emg_2"));
+  assert.equal(pkg2?.bagQrCode, "EMG-ZJ26727-BAG-002");
+
+  // Already-prefixed EMG-... code still works directly without double-prefixing
+  const seal3 = await sealAndSubmitShipment(h.db, {
+    packageId: "pkg_emg_3",
+    weaverId: w1.userId,
+    bagStickerCode: "EMG-ZJ26727-003",
+    sealedPhotoFileId: "cloud://seal_emg_3.jpg",
+    nowUtcMs: T0 + 4000,
+  });
+  assert.equal(seal3.status, "ready_to_ship");
+  const pkg3 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_emg_3"));
+  assert.equal(pkg3?.bagQrCode, "EMG-ZJ26727-003");
+  assert.ok(await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId(bagStickerId("EMG-ZJ26727-003"))));
+});
+
+test("#28 [P0] Cross-channel anti-self-buy / anti-relative-buy blocks MP and Douyin self/relative orders in dispatchPoolTick", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+
+  // Weaver A is in Zhejiang Hangzhou with higher creditScore (would normally win same_province!).
+  const wA = mkWeaver("usr_w_anti_a", {
+    weaverNo: "ZJ26801",
+    phone: "13800001234",
+    realName: "张桂芬",
+    regionCode: "jzh",
+    cityQuotaKey: "浙江省-杭州市",
+    pool: "live",
+    doudianAddrSyncState: "synced",
+    creditScore: 120,
+    defaultSendAddrId: "addr_w_anti_a",
+  });
+  // Weaver B is in Guangdong Shenzhen (national fallback).
+  const wB = mkWeaver("usr_w_anti_b", {
+    weaverNo: "GD26802",
+    phone: "13799998888",
+    realName: "陈丽",
+    regionCode: "south_central",
+    cityQuotaKey: "广东省-深圳市",
+    pool: "live",
+    doudianAddrSyncState: "synced",
+    creditScore: 100,
+    defaultSendAddrId: "addr_w_anti_b",
+  });
+  // Relative buyer account (different userId, different phone, different name, SAME street/door address as Weaver A)
+  const relBuyer: UserDoc = {
+    ...mkWeaver("usr_b_rel_addr", { roles: ["buyer"], funnelStage: "none", acceptingOrders: false }),
+    phone: "13911119999",
+    realName: "李小明",
+  };
+  // Relative buyer account #2 (different address, SAME phone as Weaver A)
+  const relPhoneBuyer: UserDoc = {
+    ...mkWeaver("usr_b_rel_phone", { roles: ["buyer"], funnelStage: "none", acceptingOrders: false }),
+    phone: "13922228888",
+    realName: "赵强",
+  };
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wA],
+    [COLLECTIONS.USERS, wB],
+    [COLLECTIONS.USERS, relBuyer],
+    [COLLECTIONS.USERS, relPhoneBuyer],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_w_anti_a", wA._id, "weaver_send", {
+      contactName: "张桂芬", contactPhone: "13800001234", province: "浙江省", city: "杭州市", district: "余杭区", detail: "文一西路188号3幢201室",
+    })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_w_anti_b", wB._id, "weaver_send", {
+      contactName: "陈丽", contactPhone: "13799998888", province: "广东省", city: "深圳市", district: "南山区", detail: "科技园路99号",
+    })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b_rel_addr", relBuyer._id, "buyer_recv", {
+      contactName: "李小明", contactPhone: "13911119999", province: "浙江省", city: "杭州市", district: "余杭区", detail: "文一西路 188 号 3 栋 201 室",
+    })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b_rel_phone", relPhoneBuyer._id, "buyer_recv", {
+      contactName: "赵强", contactPhone: "13800001234", province: "浙江省", city: "杭州市", district: "西湖区", detail: "龙井路66号",
+    })],
+  ]);
+
+  // 1) MP relative-order (same address, different userId & phone)
+  const ordRelAddr = await createMpBuyerOrder(h.db, {
+    buyerUserId: relBuyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_rel_addr", mchId: "MCH_01", nowUtcMs: T0 + 100,
+  });
+  const paidRelAddr = await handleWxPaySuccessWebhook(h.db, { orderId: ordRelAddr.order._id, wxTransactionId: "wx_rel_addr", nowUtcMs: T0 + 200 });
+  const pkgRelAddr = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(paidRelAddr.packageId));
+  assert.ok((pkgRelAddr?.buyerAntiSelfTokens?.length ?? 0) > 0, "MP checkout must populate buyerAntiSelfTokens");
+  assert.equal(JSON.stringify(pkgRelAddr?.buyerAntiSelfTokens).includes("13911119999"), false, "tokens must be hashed, never raw phone");
+  assert.equal(JSON.stringify(pkgRelAddr?.buyerAntiSelfTokens).includes("文一西路"), false, "tokens must be hashed, never raw address");
+
+  // 2) MP relative-order (same contactPhone as Weaver A, different address)
+  const ordRelPhone = await createMpBuyerOrder(h.db, {
+    buyerUserId: relPhoneBuyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_rel_phone", mchId: "MCH_01", nowUtcMs: T0 + 300,
+  });
+  const paidRelPhone = await handleWxPaySuccessWebhook(h.db, { orderId: ordRelPhone.order._id, wxTransactionId: "wx_rel_phone", nowUtcMs: T0 + 400 });
+
+  // 3) Douyin self/relative-order (same province + city + surname + masked phone as Weaver A)
+  await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow("DY_SELF_A1", { province: "浙江省", city: "杭州市", maskedName: "张**", maskedPhone: "138****1234" }),
+      // 4) Unrelated buyer in same province/city (positive control -> MUST still go to Weaver A!)
+      mkDyRow("DY_NORMAL_HZ", { province: "浙江省", city: "杭州市", maskedName: "王**", maskedPhone: "135****4321" }),
+    ],
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: T0,
+    nowUtcMs: T0 + 500,
+  });
+  const dySelfIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_SELF_A1"));
+  const dyNormalIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_NORMAL_HZ"));
+  assert.ok(dySelfIdx && dyNormalIdx);
+  const pkgDySelfPre = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dySelfIdx!.packageId);
+  assert.ok((pkgDySelfPre?.buyerAntiSelfTokens?.length ?? 0) > 0, "Douyin CSV import must populate buyerAntiSelfTokens");
+  assert.equal(JSON.stringify(pkgDySelfPre?.buyerAntiSelfTokens).includes("1234"), false, "Douyin anti-self tokens must be hashed");
+
+  // Run dispatchPoolTick -> all 3 self/relative orders MUST skip Weaver A and assign to Weaver B!
+  await dispatchPoolTick(h.db, { nowUtcMs: T0 + 1000, maxSimultaneousOffersPerWeaver: 5 });
+
+  const afterRelAddr = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(paidRelAddr.packageId));
+  const afterRelPhone = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(paidRelPhone.packageId));
+  const afterDySelf = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dySelfIdx!.packageId);
+  const afterDyNormal = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dyNormalIdx!.packageId);
+
+  assert.equal(afterRelAddr?.assignedWeaverId, wB._id, "MP same-address relative order must skip Weaver A and dispatch to Weaver B");
+  assert.equal(afterRelPhone?.assignedWeaverId, wB._id, "MP same-phone relative order must skip Weaver A and dispatch to Weaver B");
+  assert.equal(afterDySelf?.assignedWeaverId, wB._id, "Douyin self/relative order must skip Weaver A and dispatch to Weaver B");
+  assert.equal(afterDyNormal?.assignedWeaverId, wA._id, "Unrelated same-province buyer must still match Weaver A");
+});
+
+test("#43 [P1] Return-station resale dedups resaleOrderId in EXTERNAL_ORDER_INDEX both before and after CSV import", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = mkWeaver("usr_w_resale_1", { weaverNo: "ZJ26901", pool: "live", doudianAddrSyncState: "synced" });
+
+  // Case 43A: completeReturnStationResale("DY_999") FIRST, then CSV import("DY_999") creates 0 duplicate packages.
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_a", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_a"], externalOrderIds: ["DY_ORIG_A"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_a", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_RET_A" })],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_a", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const retA = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_a", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+  const resoldA = await completeReturnStationResale(h.db, {
+    refundId: retA.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_999", resalePriceFen: 5800, nowUtcMs: T0 + 3 * DAY_MS,
+  });
+  assert.equal(resoldA.refund.returnStationStatus, "resold");
+
+  const idx999 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_999"));
+  assert.ok(idx999, "completeReturnStationResale must register resaleOrderId in EXTERNAL_ORDER_INDEX");
+  assert.equal(idx999?.packageId, "pkg_ret_a");
+
+  const prev999 = await previewDouyinImport(h.db, { orderRows: [mkDyRow("DY_999")], confirmZeroRefundsToday: true });
+  assert.equal(prev999.newOrderCount, 0, "preview must recognize DY_999 as already fulfilled by return station");
+
+  const imp999 = await commitDouyinImport(h.db, {
+    orderRows: [mkDyRow("DY_999")], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 4 * DAY_MS, nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  assert.equal(imp999.createdPackages, 0, "CSV import of DY_999 must create 0 duplicate packages");
+  const allPkgs999 = await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_999"));
+  assert.equal(allPkgs999.length, 0);
+
+  // Case 43B: CSV pre-imports "DY_998" into confirming/waiting_dispatch BEFORE completeReturnStationResale("DY_998").
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_b", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_b"], externalOrderIds: ["DY_ORIG_B"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_b", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_RET_B" })],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_b", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const retB = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_b", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+
+  const preImp998 = await commitDouyinImport(h.db, {
+    orderRows: [mkDyRow("DY_998")], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 5 * DAY_MS, nowUtcMs: T0 + 2 * DAY_MS + HOUR_MS,
+  });
+  assert.equal(preImp998.createdPackages, 1);
+  const preIdx998 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_998"));
+  assert.ok(preIdx998);
+  const dupPkgId = preIdx998!.packageId;
+
+  // Now admin completes return-station resale for DY_998 -> duplicate unstarted package must be atomically closed!
+  await completeReturnStationResale(h.db, {
+    refundId: retB.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_998", resalePriceFen: 5800, nowUtcMs: T0 + 3 * DAY_MS,
+  });
+
+  const closedDupPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dupPkgId);
+  assert.equal(closedDupPkg?.status, "cancelled_full", "pre-imported duplicate unstarted package for DY_998 must be atomically closed");
+  const idx998After = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_998"));
+  assert.equal(idx998After?.packageId, "pkg_ret_b");
+  assert.equal(idx998After?.returnStationResale, true);
+
+  // Subsequent re-import of DY_998 still creates 0 new packages
+  const reImp998 = await commitDouyinImport(h.db, {
+    orderRows: [mkDyRow("DY_998")], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 5 * DAY_MS, nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  assert.equal(reImp998.createdPackages, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_ret_b")))?.status, "returned");
+  assert.ok(await h.db.get(COLLECTIONS.ORDERS, asOrderId("ord_ret_b")));
+});

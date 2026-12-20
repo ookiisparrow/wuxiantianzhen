@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, asDispatchOfferId, asPackageId, asSkuCode, asUserId, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
-  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
+  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type AddressDoc, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId
 } from "@wxtz/shared";
-import { assertNotSelfOrder } from "../kit/auth.ts";
+import { assertNotSelfOrder, buildWeaverAntiSelfTokens, hasAntiSelfTokenOverlap } from "../kit/auth.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
@@ -30,6 +30,7 @@ interface DispatchTickLockDoc extends SystemConfigDoc { holderId?: string; expir
 interface PreparedWeaver {
   weaver: UserDoc; provinceNorm: string; grossBudgetMp: number; grossBudgetLive: number;
   maxNoRestBudgetMp: number; maxNoRestBudgetLive: number; certifiedSet?: ReadonlySet<string>;
+  antiSelfTokens: ReadonlySet<string>;
 }
 export type DispatchCandidateRankTuple = readonly [
   priorAccepted: 0 | 1,
@@ -285,6 +286,13 @@ async function dispatchPoolTickLocked(
     db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "douyin_online", shippingCostFen: { $gt: 0 } }, (s) => s.status !== "cancelled", { orderBy: { field: "updatedAt", direction: "desc" }, limit: 500 }),
   ]);
   const weavers = allApprovedWeavers.filter((w) => w.acceptingOrders);
+  const weaverSendAddrs = allApprovedWeavers.length > 0
+    ? await findWhereChunked<AddressDoc>(db, COLLECTIONS.ADDRESSES, "ownerUserId", allApprovedWeavers.map((w) => w._id), { type: "weaver_send" })
+    : [];
+  const addrsByWeaver = new Map<string, AddressDoc[]>();
+  for (const a of weaverSendAddrs) pushToMapList(addrsByWeaver, a.ownerUserId, a);
+  const antiSelfTokensByWeaver = new Map<string, ReadonlySet<string>>();
+  for (const w of allApprovedWeavers) antiSelfTokensByWeaver.set(w._id, buildWeaverAntiSelfTokens(w, addrsByWeaver.get(w._id) ?? []));
   const enrollmentSkus = allApprovedWeavers.length > 0 ? waitingSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment) : [];
   const enrollments = enrollmentSkus.length > 0 ? await findWhereChunked<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, "skuCode", enrollmentSkus, { status: "certified" }) : [];
   const { byWeaver: certifiedByWeaver } = indexCertifiedEnrollments(enrollments);
@@ -339,7 +347,7 @@ async function dispatchPoolTickLocked(
     const maxNoRestBudgetMp = computeWeaverFreeMin(noRestCapInput, { nowUtcMs: now, horizonDays: mpHorizon, precomputedHorizonDates: mpHorizonDates });
     const maxNoRestBudgetLive = mpHorizon === liveHorizon ? maxNoRestBudgetMp : computeWeaverFreeMin(noRestCapInput, { nowUtcMs: now, horizonDays: liveHorizon, precomputedHorizonDates: liveHorizonDates });
     const provinceNorm = normalizeProvinceBase(w.cityQuotaKey?.split("-")[0] ?? "");
-    const prepared: PreparedWeaver = { weaver: w, provinceNorm, grossBudgetMp, grossBudgetLive, maxNoRestBudgetMp, maxNoRestBudgetLive, certifiedSet: certifiedByWeaver.get(w._id) };
+    const prepared: PreparedWeaver = { weaver: w, provinceNorm, grossBudgetMp, grossBudgetLive, maxNoRestBudgetMp, maxNoRestBudgetLive, certifiedSet: certifiedByWeaver.get(w._id), antiSelfTokens: antiSelfTokensByWeaver.get(w._id) ?? new Set() };
     allPrepared.push(prepared);
     if (provinceNorm) allProvSet.add(provinceNorm);
     if (w.regionCode) allRegionSet.add(w.regionCode);
@@ -401,6 +409,7 @@ async function dispatchPoolTickLocked(
       if (!isWeaverReadyForPackage(cand.weaver, pkg, {
         nowUtcMs: now, isStalledHead: false, certifiedStyleCodes: cand.certifiedSet,
         requiredEnrollmentSkus: requiredEnrollmentSkus.length > 0 ? requiredEnrollmentSkus : undefined, skipEnrollmentCheck: stockInfo.holdsReadyStock,
+        weaverAntiSelfTokens: cand.antiSelfTokens,
       })) continue;
       eligibleForPkg.push({ cand, ...stockInfo });
     }
@@ -446,6 +455,7 @@ async function dispatchPoolTickLocked(
         if (rejectedOrExpired.has(w._id)) return false;
         if (isReadyStockOnly && !checkReadyStock(w._id, pkg, pkgOrderSet, singleItem, skuStockByWeaver).holdsReadyStock) return false;
         if (!isCapacityEligibleWeaver(w, now, pkg.buyerUserId)) return false;
+        if (hasAntiSelfTokenOverlap(antiSelfTokensByWeaver.get(w._id), pkg.buyerAntiSelfTokens)) return false;
         if ((w.creditScore ?? 100) < DEFAULT_DISPATCH_MIN_CREDIT_SCORE) return false;
         if (!isMp) {
           if (w.pool !== "live" || (w.shippingMode ?? "auto_pickup") !== "auto_pickup") return false;
@@ -494,7 +504,7 @@ async function dispatchPoolTickLocked(
       }
       continue;
     }
-    assertNotSelfOrder(pkg.buyerUserId, chosen.weaver._id);
+    assertNotSelfOrder(pkg.buyerUserId, chosen.weaver._id, pkg.buyerAntiSelfTokens, antiSelfTokensByWeaver.get(chosen.weaver._id));
     const nextAttempt = pkg.attemptCount + 1;
     const offerDoc: DispatchOfferDoc = {
       _id: dispatchOfferId(pkg._id, nextAttempt), packageId: pkg._id, attemptNo: nextAttempt, weaverId: chosen.weaver._id,
@@ -524,6 +534,7 @@ async function dispatchPoolTickLocked(
             freshWeaver.funnelStage !== "approved" ||
             !freshWeaver.acceptingOrders ||
             !isCapacityEligibleWeaver(freshWeaver, now, pkg.buyerUserId) ||
+            hasAntiSelfTokenOverlap(antiSelfTokensByWeaver.get(freshWeaver._id), pkg.buyerAntiSelfTokens) ||
             (freshWeaver.pauseUntil !== undefined && freshWeaver.pauseUntil > now) ||
             (pkg.channel === "douyin_online" && !isDoudianDispatchEligibleWeaver(freshWeaver, normalizeDoudianShopId(pkg.doudianShopId)))
           ) {
