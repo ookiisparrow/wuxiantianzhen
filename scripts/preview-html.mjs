@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
 
 const ALLOWED_ROOTS = ["design", "docs"];
 
@@ -239,11 +240,17 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  let port = Number(process.env.WXTZ_PREVIEW_PORT ?? 3890), host = process.env.WXTZ_PREVIEW_HOST ?? "0.0.0.0";
+  let portOverride, host = process.env.WXTZ_PREVIEW_HOST ?? "0.0.0.0", dataDirOverride;
   for (let i = 2; i < process.argv.length; i++) {
-    if (process.argv[i] === "--port" && process.argv[i + 1]) port = Number(process.argv[++i]);
+    if (process.argv[i] === "--port" && process.argv[i + 1]) portOverride = Number(process.argv[++i]);
     if (process.argv[i] === "--host" && process.argv[i + 1]) host = process.argv[++i];
+    if (process.argv[i] === "--data-dir" && process.argv[i + 1]) dataDirOverride = process.argv[++i];
   }
+  const wtEnv = resolveWorktreeEnv(repoRoot, process.env, {
+    ...(portOverride !== undefined ? { previewPort: portOverride } : {}),
+    ...(dataDirOverride !== undefined ? { dataDir: dataDirOverride } : {}),
+  });
+  let port = wtEnv.previewPort;
   const server = http.createServer((req, res) => {
     if (handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths: ["/", "/preview"] })) return;
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("Not Found");
@@ -253,6 +260,25 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     process.exit(1);
   });
   server.listen(port, host, () => {
+    const addr = server.address();
+    if (typeof addr === "object" && addr) port = addr.port;
+    try {
+      writeWorktreeEnvManifest(wtEnv.dataDir, {
+        repoRoot: wtEnv.repoRoot,
+        isLinkedWorktree: wtEnv.isLinkedWorktree,
+        slot: wtEnv.slot,
+        devPort: wtEnv.devPort,
+        workstationPort: wtEnv.workstationPort,
+        previewPort: port,
+        dataDir: wtEnv.dataDir,
+        workstationStatePath: wtEnv.workstationStatePath,
+        service: "preview-html",
+        pid: process.pid,
+        port,
+      });
+    } catch (err) {
+      console.warn("[preview:html] 写入 worktree-env.json 失败：", err instanceof Error ? err.message : String(err));
+    }
     const ips = collectLanIps();
     console.log(`[preview:html] Listening on http://${host}:${port}\n[preview:html] Local:     http://127.0.0.1:${port}/`);
     for (const ip of ips.wifi) console.log(`[preview:html] Wi-Fi LAN: http://${ip}:${port}/`);

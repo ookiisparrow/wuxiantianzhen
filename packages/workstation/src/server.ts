@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +15,7 @@ import {
   type DoudianExportReportKind,
   type DoudianListingDraftSpec,
 } from "@wxtz/shared";
+import { deriveWorktreePorts } from "@wxtz/shared/worktreePorts";
 import type { WorkstationAlertNotifier } from "./alertNotifier.ts";
 import {
   WorkstationAutopilotEngine,
@@ -52,6 +54,7 @@ import {
   applyEnvSlotToTarget,
   buildEnvRuntimeSlotFromSource,
   buildProdProfile,
+  isLinkedWorktreeRoot,
   isPidAlive,
   migrateLegacyWorkstationStateIfNeeded,
   resolveWorkstationStatePath,
@@ -719,13 +722,38 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   };
 }
 
+function hasPersistedCloudEndpoint(statePath: string | null): boolean {
+  if (!statePath) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
+    return isRecord(parsed)
+      && isRecord(parsed.config)
+      && typeof parsed.config.cloudEndpointUrl === "string"
+      && parsed.config.cloudEndpointUrl.trim().length > 0;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+      console.warn(`[wxtz-workstation] inspect persisted cloudEndpointUrl failed for ${statePath}:`, errMsg(err));
+    }
+    return false;
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const env = process.env;
-  const rawPort = Number(env.WXTZ_WORKSTATION_PORT ?? 3881);
-  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 3881;
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  let canonicalRoot = repoRoot;
+  try {
+    canonicalRoot = fs.realpathSync(repoRoot);
+  } catch (err) {
+    console.warn(`[wxtz-workstation] realpath failed for ${repoRoot}:`, errMsg(err));
+  }
+  const isLinked = isLinkedWorktreeRoot(canonicalRoot);
+  const derivedPorts = deriveWorktreePorts(canonicalRoot, isLinked);
+  const rawPort = Number(env.WXTZ_WORKSTATION_PORT ?? derivedPorts.workstationPort);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : derivedPorts.workstationPort;
   const rawHost = String(env.WXTZ_WORKSTATION_HOST ?? "127.0.0.1").trim();
   const host = rawHost === "127.0.0.1" || rawHost === "localhost" || rawHost === "::1" ? rawHost : "127.0.0.1";
-  const cliStatePath = resolveWorkstationStatePath({}, env);
+  const cliStatePath = resolveWorkstationStatePath({}, env, canonicalRoot);
   let releaseInstanceLock: (() => void) | undefined;
   if (cliStatePath) {
     const lockRes = acquireWorkstationInstanceLock(cliStatePath, process.pid);
@@ -736,6 +764,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     releaseInstanceLock = lockRes.release;
     process.on("exit", () => releaseInstanceLock?.());
   }
+  const hasEnvEndpoint = Boolean(env.WXTZ_CLOUD_API_URL?.trim());
+  const rawEnvDevPort = Number(env.WXTZ_DEV_PORT);
+  const effectiveDevPort = Number.isInteger(rawEnvDevPort) && rawEnvDevPort >= 1 && rawEnvDevPort <= 65535
+    ? rawEnvDevPort
+    : derivedPorts.devPort;
+  const defaultCloudEndpointUrl = isLinked && !hasEnvEndpoint && !hasPersistedCloudEndpoint(cliStatePath)
+    ? `http://127.0.0.1:${effectiveDevPort}/wxtz-api`
+    : undefined;
+  const cliInitialConfig: Partial<WorkstationConfig> = {
+    ...(env.WXTZ_HOT_FOLDER_DIR?.trim() ? { csvHotFolderDir: env.WXTZ_HOT_FOLDER_DIR.trim() } : {}),
+    ...(defaultCloudEndpointUrl ? { cloudEndpointUrl: defaultCloudEndpointUrl } : {}),
+  };
   const { server, engine, taskQueue, wsHub, start, waitForCloudIdle, closeTransport } = createWorkstationServer({
     port, host,
     deferAutostart: true,
@@ -743,7 +783,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...(env.WXTZ_QUEUE_PATH?.trim() ? { queuePath: env.WXTZ_QUEUE_PATH.trim() } : {}),
     ...(env.WXTZ_DISPATCH_WAL_PATH?.trim() ? { dispatchCheckpointPath: env.WXTZ_DISPATCH_WAL_PATH.trim() } : {}),
     ...(env.WXTZ_OVERRIDE_PATH?.trim() ? { overridePath: env.WXTZ_OVERRIDE_PATH.trim() } : {}),
-    ...(env.WXTZ_HOT_FOLDER_DIR?.trim() ? { initialConfig: { csvHotFolderDir: env.WXTZ_HOT_FOLDER_DIR.trim() } } : {}),
+    ...(Object.keys(cliInitialConfig).length > 0 ? { initialConfig: cliInitialConfig } : {}),
   });
   attachCliLifecycleGuards({ env, server, engine, taskQueue, wsHub, waitForCloudIdle, closeTransport, releaseInstanceLock });
   server.listen(port, host, () => {
