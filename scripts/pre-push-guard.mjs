@@ -9,6 +9,11 @@ import fs from "node:fs";
 import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
+const PROTECTED_REMOTE_REFS = new Set(["refs/heads/main", "refs/heads/master"]);
+
+export function isProtectedRemoteRef(remoteRef) {
+  return PROTECTED_REMOTE_REFS.has(String(remoteRef ?? "").trim());
+}
 
 export function parsePrePushLines(stdinText) {
   const refs = [];
@@ -27,14 +32,30 @@ export function parsePrePushLines(stdinText) {
   return refs;
 }
 
-export function checkPrePushRefs(rootDir, refs) {
-  const nonDeletes = refs.filter((r) => r.localSha && r.localSha !== ZERO_SHA);
-  if (nonDeletes.length === 0) {
-    return { ok: true, checked: [], failures: [] };
-  }
-
+export function checkPrePushRefs(rootDir, refs, opts = {}) {
+  const allowProtectedBranch = Boolean(opts.allowProtectedBranch);
   const checked = [];
   const failures = [];
+  const nonDeletes = [];
+
+  for (const ref of refs) {
+    if (!allowProtectedBranch && isProtectedRemoteRef(ref.remoteRef)) {
+      failures.push({
+        ref: ref.remoteRef,
+        localSha: ref.localSha || ZERO_SHA,
+        status: "protected_branch",
+        reason: `禁止直推或删除受保护分支 ${ref.remoteRef}，请推送特性分支并通过 PR 过 CI 后合入`,
+      });
+      continue;
+    }
+    if (ref.localSha && ref.localSha !== ZERO_SHA) {
+      nonDeletes.push(ref);
+    }
+  }
+
+  if (nonDeletes.length === 0) {
+    return { ok: failures.length === 0, checked, failures };
+  }
 
   for (const ref of nonDeletes) {
     const resolvedCommit = resolveCommitSha(rootDir, ref.localSha);
@@ -87,15 +108,17 @@ if (isMainModule(import.meta.url)) {
     refs = parsePrePushLines(readStdinSync());
   }
 
-  const result = checkPrePushRefs(ROOT, refs);
+  const result = checkPrePushRefs(ROOT, refs, { allowProtectedBranch: checkHeadMode });
   if (!result.ok) {
-    console.error("\n[pre-push] 推送已拦截：待推送提交未通过本地防造假 verify 回执校验。");
+    console.error("\n[pre-push] 推送已拦截：");
     for (const f of result.failures) {
-      console.error(`  - ${f.ref} (${f.localSha.slice(0, 7)}): ${f.reason}`);
+      console.error(`  - ${f.ref} (${String(f.localSha || ZERO_SHA).slice(0, 7)}): ${f.reason}`);
     }
-    console.error("\n请先提交并保持干净工作区，执行以下两条命令后再推送：");
-    console.error("  1) npm run verify");
-    console.error("  2) git push\n");
+    if (result.failures.some((f) => f.status !== "protected_branch")) {
+      console.error("\n请先提交并保持干净工作区，执行以下两条命令后再推送：");
+      console.error("  1) npm run verify");
+      console.error("  2) git push\n");
+    }
     process.exit(1);
   }
 

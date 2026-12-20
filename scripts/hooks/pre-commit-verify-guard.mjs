@@ -49,6 +49,7 @@ const TCB_VALUE_FLAGS = new Set([
   "--token",
 ]);
 const TCB_DEPLOY_GROUPS = new Set(["fn", "hosting", "framework"]);
+const GH_GLOBAL_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
 const NPX_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call"]);
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C",
@@ -290,6 +291,10 @@ function consumeWrapperPrefix(tokens) {
       continue;
     }
     const base = path.basename(tok).toLowerCase();
+    if (base === "with-node.sh") {
+      idx += 1;
+      continue;
+    }
     if (SHELL_WRAPPERS.has(base)) {
       idx += 1;
       while (idx < tokens.length && tokens[idx].startsWith("-")) {
@@ -420,6 +425,7 @@ function parseGitSegment(tokens, inheritedEnv = new Map()) {
 
   let hasNoVerify = false;
   let isReadOnlyCommit = false;
+  let isReadOnlyPush = false;
   let isHardReset = false;
   let hasForcePush = false;
   let hasForceWithLease = false;
@@ -431,6 +437,10 @@ function parseGitSegment(tokens, inheritedEnv = new Map()) {
     for (let i = 0; i < subArgs.length; i += 1) {
       const arg = subArgs[i];
       if (arg === "--") break;
+      if (arg === "--help" || arg === "-h") {
+        isReadOnlyPush = true;
+        continue;
+      }
       if (arg === "--no-verify") {
         hasNoVerify = true;
         continue;
@@ -467,6 +477,10 @@ function parseGitSegment(tokens, inheritedEnv = new Map()) {
       }
       if (afterDoubleDash) {
         positionals.push(arg);
+        continue;
+      }
+      if (arg === "--help" || arg === "-h") {
+        isReadOnlyPush = true;
         continue;
       }
       if (arg === "--no-verify") {
@@ -509,6 +523,7 @@ function parseGitSegment(tokens, inheritedEnv = new Map()) {
         const flags = arg.slice(1);
         for (let j = 0; j < flags.length; j += 1) {
           const ch = flags[j];
+          if (ch === "h") isReadOnlyPush = true;
           if (ch === "f") hasForcePush = true;
           if (ch === "o") {
             if (j === flags.length - 1) i += 1;
@@ -598,6 +613,7 @@ function parseGitSegment(tokens, inheritedEnv = new Map()) {
     hasGlobalOrSystemConfigRedirect: envFlags.hasGlobalOrSystemConfigRedirect,
     hasNoVerify,
     isReadOnlyCommit,
+    isReadOnlyPush,
     isHardReset,
     hasForcePush,
     hasForceWithLease,
@@ -662,6 +678,53 @@ function parseBareTcbDeploySegment(tokens) {
   return null;
 }
 
+function parseGhAdminMergeSegment(tokens) {
+  let { idx } = consumeWrapperPrefix(tokens);
+  if (idx >= tokens.length) return null;
+  if (path.basename(tokens[idx]).toLowerCase() !== "gh") return null;
+
+  let repoArg = null;
+  const positionals = [];
+  let hasAdmin = false;
+  let afterDoubleDash = false;
+  for (let i = idx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash) {
+      if (tok === "--admin" || tok.startsWith("--admin=")) {
+        hasAdmin = true;
+        continue;
+      }
+      if (GH_GLOBAL_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+        if (tok === "-R" || tok === "--repo") repoArg = tokens[i + 1];
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("--repo=")) {
+        repoArg = tok.slice("--repo=".length);
+        continue;
+      }
+      if (tok.startsWith("-R") && tok.length > 2) {
+        repoArg = tok.slice(2);
+        continue;
+      }
+      if (tok.startsWith("--hostname=")) {
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+    }
+    positionals.push(tok.toLowerCase());
+  }
+
+  if (hasAdmin && positionals[0] === "pr" && positionals[1] === "merge") {
+    return { repoArg };
+  }
+  return null;
+}
+
 function getCurrentBranchName(repoRoot) {
   try {
     return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
@@ -674,7 +737,7 @@ function getCurrentBranchName(repoRoot) {
   }
 }
 
-function leasePushTargetsProtectedBranch(parsed, repoRoot) {
+function pushTargetsProtectedBranch(parsed, repoRoot) {
   if (parsed.hasAllOrMirrorPush) return true;
   if (parsed.forceWithLeaseTarget && isProtectedBranchRef(parsed.forceWithLeaseTarget)) return true;
 
@@ -780,6 +843,20 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
       continue;
     }
 
+    const ghAdminMerge = parseGhAdminMergeSegment(seg);
+    if (ghAdminMerge) {
+      const cwdRepo = resolveGitToplevel(trackedCwd);
+      const inGuardedRepo = Boolean(cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs")));
+      const targetsThisRepo = typeof ghAdminMerge.repoArg === "string" && /(?:^|\/)wuxiantianzhen$/i.test(ghAdminMerge.repoArg.trim());
+      if (inGuardedRepo || targetsThisRepo) {
+        return {
+          decision: "deny",
+          reason: "禁止使用 `gh pr merge --admin` 绕过分支保护或必填 CI，请先通过 `npm run check:remote-ci` 确认远端 CI 全绿后使用 `gh pr merge <pr> --merge`。",
+        };
+      }
+      continue;
+    }
+
     const parsed = parseGitSegment(seg, trackedEnv);
     if (!parsed) continue;
 
@@ -821,17 +898,17 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
           reason: `禁止使用 \`--no-verify\` / \`-n\` 跳过 \`git ${parsed.subcommand}\` 门禁，请先运行 \`npm run verify\`。`,
         };
       }
-      if (parsed.subcommand === "push") {
+      if (parsed.subcommand === "push" && !parsed.isReadOnlyPush) {
         if (parsed.hasForcePush || parsed.hasPlusRefspec) {
           return {
             decision: "deny",
             reason: "禁止执行 `git push --force` / `-f` / `+refspec` 强推（非受保护分支请使用 `--force-with-lease`）。",
           };
         }
-        if (parsed.hasForceWithLease && leasePushTargetsProtectedBranch(parsed, repoRoot)) {
+        if (pushTargetsProtectedBranch(parsed, repoRoot)) {
           return {
             decision: "deny",
-            reason: "禁止对 `main` / `master`（或目标分支不明确的推送）执行 `--force-with-lease` 强推。",
+            reason: "禁止直接向 `main` / `master`（或目标分支不明确的推送）执行 `git push`，请推送特性分支并走 PR 过 CI 合入。",
           };
         }
       }
