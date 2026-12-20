@@ -15,6 +15,7 @@ import {
   asRefundId,
   asSkuCode,
   asTicketId,
+  asTrackingNo,
   asUserId,
   asYarnCode,
   toCstDate,
@@ -133,7 +134,7 @@ function makeSignedWxPayRefundEvent(params: {
 
 function makeItemSnapshot(): PackageItemSnapshot {
   return {
-    skuCode: "TZ-SOAK-01",
+    skuCode: asSkuCode("TZ-SOAK-01"),
     skuName: "天真宝宝·仿真款",
     qty: 1,
     standardMin: 90,
@@ -298,7 +299,7 @@ async function runSoak(): Promise<{
     };
     const pattern: PatternDoc = {
       _id: asPatternId("pat_soak_01"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       version: 1,
       parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起 6X", stitchCount: 6 }] }],
       authorUserId: "usr_admin_soak",
@@ -310,7 +311,7 @@ async function runSoak(): Promise<{
       name: "天真宝宝·仿真款",
       riskClass: "core",
       standardMin: 90,
-      patternId: "pat_soak_01",
+      patternId: asPatternId("pat_soak_01"),
       yarnBom: [{ yarnCode: "YARN-SOAK-01", netWeightG: 20 }],
       wasteRateBp: 1000,
       extraAccessoryCostFen: asFen(0),
@@ -328,7 +329,7 @@ async function runSoak(): Promise<{
     };
     const product: ProductDoc = {
       _id: asProductId("prod_soak_01"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       saleType: "made_to_order",
       title: "天真宝宝·仿真款",
       coverFileIds: ["c1"],
@@ -442,7 +443,7 @@ async function runSoak(): Promise<{
       channel: "mp_wechat",
       buyerUserId: asUserId("usr_soak_buyer"),
       receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -489,7 +490,7 @@ async function runSoak(): Promise<{
       channel: "mp_wechat",
       buyerUserId: asUserId("usr_soak_buyer"),
       receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -535,7 +536,7 @@ async function runSoak(): Promise<{
       channel: "douyin_online",
       externalOrderId: "6948000000000001001",
       buyerUserId: asUserId("usr_soak_buyer"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -569,7 +570,7 @@ async function runSoak(): Promise<{
       channel: "mp_wechat",
       buyerUserId: asUserId("usr_soak_buyer"),
       receiverAddrId: asAddressId("addr_b_soak_1"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -604,7 +605,7 @@ async function runSoak(): Promise<{
       packageId: asPackageId("pkg_aged_shipped"),
       fulfillMode: "weaver_self_ship",
       carrierCode: "yunda",
-      trackingNo: "YD777000111222",
+      trackingNo: asTrackingNo("YD777000111222"),
       pickupRetryCount: 0,
       status: "in_transit",
       pickedUpAt: T0 - 10 * DAY_MS,
@@ -616,7 +617,7 @@ async function runSoak(): Promise<{
       channel: "douyin_online",
       externalOrderId: "6948000000000001002",
       buyerUserId: asUserId("usr_soak_buyer"),
-      skuCode: "TZ-SOAK-01",
+      skuCode: asSkuCode("TZ-SOAK-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -735,7 +736,7 @@ async function runSoak(): Promise<{
       if (simNow === OUTAGE_START_MS + 10 * MINUTE_MS) {
         const outageTicket: TicketDoc = {
           _id: asTicketId("tkt_soak_outage_crit"),
-          userId: "usr_w_soak_1",
+          userId: asUserId("usr_w_soak_1"),
           role: "weaver",
           type: "order_issue",
           relatedId: "pkg_soak_outage_test",

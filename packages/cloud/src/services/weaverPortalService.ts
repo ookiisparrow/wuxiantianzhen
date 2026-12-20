@@ -96,7 +96,7 @@ export async function loadWeaverDashboardData(
     getManyByIds(db, COLLECTIONS.DISPATCH_OFFERS, offerIds),
     findWhereChunked(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", makingPkgIds, { scene: "shipment_qc", status: "rejected" }),
     funnel && (funnel.portfolioReviewId || (funnel.stage === "apply_entry" && funnel.portfolioAttempts > 0)) ? db.get(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`)) : undefined,
-    funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(funnel.trialReviewId)) : undefined,
+    funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.trialReviewId) : undefined,
     funnel ? getDefaultSampleWarehouseAddress(db).catch((err: unknown) => {
       console.warn("[cloud:weaverPortalService] sampleWarehouse unavailable:", err instanceof Error ? err.message : String(err));
       return null;

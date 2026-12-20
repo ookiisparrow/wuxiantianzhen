@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asPatternId, asSkuCode, type ShipmentDoc, type StyleDoc } from "@wxtz/shared";
+import { COLLECTIONS, asPatternId, asSkuCode, type ShipmentDoc, type StyleDoc, asTrackingNo } from "@wxtz/shared";
 import {
   bindStyleDoudianProduct, buildDoudianDispatchQueue, publishUnifiedCatalogItem, shipmentId, upsertStyleWithBom,
 } from "../index.ts";
@@ -15,14 +15,14 @@ test("Wave 5 [M4-01 D8a]: buildDoudianDispatchQueue excludes already pickup_sche
   const pkg1 = mkPkg("pkg_w5_sched", {
     channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", assignedWeaverId: weaver._id,
     status: "ready_to_ship", buyerProvince: "浙江省", buyerCity: "杭州市",
-    externalOrderIds: ["6965000000000000001"], itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "SASA", qty: 1, standardMin: 30, craftFeeFen: 1200 as any, yarnPoolAccrualFen: 300 as any, yarnBomSnapshot: [], materialCostFen: 200 as any, weaverShipShareFen: 300 as any, saleType: "made_to_order" }],
+    externalOrderIds: ["6965000000000000001"], itemsSnapshot: [{ skuCode: asSkuCode("TZ-SASA-01"), skuName: "SASA", qty: 1, standardMin: 30, craftFeeFen: 1200 as any, yarnPoolAccrualFen: 300 as any, yarnBomSnapshot: [], materialCostFen: 200 as any, weaverShipShareFen: 300 as any, saleType: "made_to_order" }],
   });
-  const ship1: ShipmentDoc = { _id: shipmentId(pkg1._id), packageId: pkg1._id, fulfillMode: "douyin_online", trackingNo: "YD500001", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
+  const ship1: ShipmentDoc = { _id: shipmentId(pkg1._id), packageId: pkg1._id, fulfillMode: "douyin_online", trackingNo: asTrackingNo("YD500001"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
   // Package 2: UNSCHEDULED to Hangzhou with SKU-B (different SKU, same city, but pkg1 is ALREADY scheduled!)
   const pkg2 = mkPkg("pkg_w5_unsched", {
     channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", assignedWeaverId: weaver._id,
     status: "ready_to_ship", buyerProvince: "浙江省", buyerCity: "杭州市",
-    externalOrderIds: ["6965000000000000002"], itemsSnapshot: [{ skuCode: "TZ-PAPA-01", skuName: "PAPA", qty: 1, standardMin: 30, craftFeeFen: 1200 as any, yarnPoolAccrualFen: 300 as any, yarnBomSnapshot: [], materialCostFen: 200 as any, weaverShipShareFen: 300 as any, saleType: "made_to_order" }],
+    externalOrderIds: ["6965000000000000002"], itemsSnapshot: [{ skuCode: asSkuCode("TZ-PAPA-01"), skuName: "PAPA", qty: 1, standardMin: 30, craftFeeFen: 1200 as any, yarnPoolAccrualFen: 300 as any, yarnBomSnapshot: [], materialCostFen: 200 as any, weaverShipShareFen: 300 as any, saleType: "made_to_order" }],
   });
   const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "douyin_online", pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: T0 };
   await putMany(h.db, [
@@ -42,7 +42,7 @@ test("Wave 5 [M8-06 D6]: newly published/bound styles default autoSyncDoudianSto
   await seedCatalog(h.db, { now: T0, skuCode: "TZ-SASA-01" });
 
   // 1) Unbound legacy style via upsertStyleWithBom stays undefined (protected)
-  await h.db.put(COLLECTIONS.PATTERNS, { _id: asPatternId("pat_leg_w5"), skuCode: "SKU-LEG-W5", version: 1, status: "approved", authorUserId: "usr_admin", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }], updatedAt: T0 });
+  await h.db.put(COLLECTIONS.PATTERNS, { _id: asPatternId("pat_leg_w5"), skuCode: asSkuCode("SKU-LEG-W5"), version: 1, status: "approved", authorUserId: "usr_admin", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }], updatedAt: T0 });
   await upsertStyleWithBom(h.db, {
     _id: asSkuCode("SKU-LEG-W5"), name: "旧款测试", riskClass: "core", standardMin: 40, patternId: asPatternId("pat_leg_w5"),
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }], wasteRateBp: 1000, extraAccessoryCostFen: 0,

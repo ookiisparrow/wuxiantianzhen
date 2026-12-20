@@ -117,7 +117,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const weaverMap = weaverIds.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : new Map<string, UserDoc>();
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
-  const autoReshipDirtyAlerts: Array<{ pkgId: string; weaverId: string; syncState: string }> = [];
+  const autoReshipDirtyAlerts: Array<{ pkgId: PackageId; weaverId: UserId; syncState: string }> = [];
   const expectedAddrByWeaver = new Map(allReadyGroups.filter((g) => g.expectedSenderAddress).map((g) => [g.weaverId, g.expectedSenderAddress!]));
   for (const pkg of scopedActive) {
     const s = pkg.status === "ready_to_ship" ? (shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id)) : undefined;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, HOUR_MS, MINUTE_MS, type BagStickerDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, MINUTE_MS, type BagStickerDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, asBagStickerBatchId } from "@wxtz/shared";
 import { InMemoryDb, bagStickerId, commitDouyinImport, createMockExternalPorts, dispatchCloudAction, dispatchPoolTick, getDoudianCopilotStateSnapshot, importDouyinLogisticsCsv, loginOrMergeUser, recordAutoReshipOutcome, respondDispatchOffer, sealAndSubmitShipment, shipmentId, signAdminJwt, weaverReportCourierNoShow, weaverResolveEarlyRefundChoice } from "../index.ts";
 import { mkDyRow, seedCatalog , patchDoc } from "./_helpers.ts";
 
@@ -60,7 +60,7 @@ test("Pre-dispatch buyerNote holds package in manual_hold and post-16:45 seal de
   const [urgPkg] = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("6932000000000000012"));
   for (const [pkg, code] of [[normPkg!, "BAG-N1"], [urgPkg!, "BAG-U1"]] as const) {
     await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg._id, (c) => ({ ...c, status: "awaiting_seal", assignedWeaverId: w._id }));
-    await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: w._id, batchId: "b1", status: "unused", version: 1 });
+    await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: w._id, batchId: asBagStickerBatchId("b1"), status: "unused", version: 1 });
   }
   const sealNorm = await sealAndSubmitShipment(db, { packageId: normPkg!._id, weaverId: w._id, bagStickerCode: "BAG-N1", sealedPhotoFileId: "f1", nowUtcMs: tEvening });
   const sealUrg = await sealAndSubmitShipment(db, { packageId: urgPkg!._id, weaverId: w._id, bagStickerCode: "BAG-U1", sealedPhotoFileId: "f2", nowUtcMs: tEvening });
@@ -114,7 +114,7 @@ test("Courier no-show triggers zero-human auto-reship, pushes courier phone to w
   for (let i = 0; i < pkgs.length; i++) {
     const pkg = pkgs[i]!; const code = `BAG-R${i + 1}`;
     await patchDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg._id, (c) => ({ ...c, status: "awaiting_seal", assignedWeaverId: w._id }));
-    await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: w._id, batchId: "b1", status: "unused", version: 1 });
+    await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: w._id, batchId: asBagStickerBatchId("b1"), status: "unused", version: 1 });
     await sealAndSubmitShipment(db, { packageId: pkg._id, weaverId: w._id, bagStickerCode: code, sealedPhotoFileId: `f_${i}`, nowUtcMs: t0 });
   }
   await importDouyinLogisticsCsv(db, {

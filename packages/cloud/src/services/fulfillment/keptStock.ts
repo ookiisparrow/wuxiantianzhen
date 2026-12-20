@@ -1,4 +1,4 @@
-import { COLLECTIONS, addAwakeHoursCst, asSkuCode, type OrderPackageDoc, type PhotoReviewDoc, type StyleDoc } from "@wxtz/shared";
+import { COLLECTIONS, addAwakeHoursCst, type OrderPackageDoc, type PhotoReviewDoc, type StyleDoc } from "@wxtz/shared";
 import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { newReviewId } from "../../kit/ids.ts";
 import { mustCasPatchDoc } from "../../kit/orderLifecycle.ts";
@@ -19,7 +19,7 @@ export async function submitKeptStockQcWork(
   const revId = newReviewId();
   const slaH = typeof opts.reviewSlaHours === "number" && Number.isSafeInteger(opts.reviewSlaHours) && opts.reviewSlaHours >= 1 && opts.reviewSlaHours <= 12 ? opts.reviewSlaHours : 2;
   const styleMap = canSkipReview && !duplicateFlag
-    ? await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))].map((s) => asSkuCode(s)))
+    ? await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))])
     : new Map<string, StyleDoc>();
   await db.transaction(async (tx) => {
     if (canSkipReview && !duplicateFlag) {
@@ -40,7 +40,7 @@ export async function submitKeptStockQcWork(
 }
 
 export async function finalizeKeptStockQcApprovalTx(tx: DbReadWrite, pkg: OrderPackageDoc, now: number): Promise<void> {
-  const styleMap = await getManyByIds<StyleDoc>(tx, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))].map((s) => asSkuCode(s)));
+  const styleMap = await getManyByIds<StyleDoc>(tx, COLLECTIONS.STYLES, [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))]);
   await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
   await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { pendingStockQcAt: undefined }, now, "入库审核状态并发变更，请重试");
 }

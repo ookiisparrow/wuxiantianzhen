@@ -1,6 +1,6 @@
 import {
   AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, SHIPMENT_STATUS_SPEC, ZERO_FEN,
-  addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRecruitFunnelId, asRefundId, asSkuCode,
+  addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRecruitFunnelId, asRefundId, asUserId,
   buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError,
   type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
@@ -61,7 +61,7 @@ export async function raiseRefundFailedAlert(db: DbAdapter, refDoc: RefundDoc, r
   const isDeposit = refDoc.trigger === "pilot_deposit";
   await ensureIdempotentAlertTicket(db, {
     _id: `tkt_wx_refund_failed_${refDoc._id}`,
-    userId: refDoc.operatorId ?? "admin",
+    userId: refDoc.operatorId?.startsWith("usr_") ? asUserId(refDoc.operatorId) : "admin",
     role: isDeposit ? "weaver" : "buyer",
     type: "after_sale",
     relatedId: refDoc.packageId,
@@ -226,7 +226,7 @@ export async function resolvePendingRefundByAdmin(
     ? await Promise.all([
         db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc" }),
         db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
-        getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, pkg.itemsSnapshot.map((i) => asSkuCode(i.skuCode))),
+        getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, pkg.itemsSnapshot.map((i) => i.skuCode)),
       ])
     : [[] as PhotoReviewDoc[], null as ShipmentDoc | null, new Map<string, StyleDoc>()];
   const openQcReviewIds = pkgReviews.filter((r) => r.status === "pending" || r.status === "needs_admin").map((r) => r._id);

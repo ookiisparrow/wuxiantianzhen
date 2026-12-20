@@ -13,7 +13,7 @@ import {
   type NotificationDoc,
   type OrderPackageDoc,
   type SystemConfigDoc,
-  type TicketDoc,
+  type TicketDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -282,7 +282,7 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     externalOrderIds: ["ext_s1"],
     buyerProvince: "浙江省",
     buyerCity: "杭州市",
-    itemsSnapshot: [{ skuCode: "S1", skuName: "Test", qty: 1, standardMin: 60, yarnBomSnapshot: [], saleType: "made_to_order", craftFeeFen: asNonNegativeFen(1000), yarnPoolAccrualFen: asNonNegativeFen(200), materialCostFen: asNonNegativeFen(200), weaverShipShareFen: asNonNegativeFen(0) }],
+    itemsSnapshot: [{ skuCode: asSkuCode("S1"), skuName: "Test", qty: 1, standardMin: 60, yarnBomSnapshot: [], saleType: "made_to_order", craftFeeFen: asNonNegativeFen(1000), yarnPoolAccrualFen: asNonNegativeFen(200), materialCostFen: asNonNegativeFen(200), weaverShipShareFen: asNonNegativeFen(0) }],
     totalMin: 60,
     status: "signed",
     assignedWeaverId: asUserId("usr_w1"),

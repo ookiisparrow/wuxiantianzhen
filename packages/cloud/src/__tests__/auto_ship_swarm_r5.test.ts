@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COLLECTIONS, HOUR_MS, asFen, asLedgerEntryId,
-  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type SystemConfigDoc, type YarnCatalogDoc,
+  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type SystemConfigDoc, type YarnCatalogDoc, asSkuCode, asYarnCode,
 } from "@wxtz/shared";
 import {
   confirmPackageSigned,
@@ -16,7 +16,7 @@ import {
 } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
-  skuCode,
+  skuCode: asSkuCode(skuCode),
   skuName,
   qty: 1,
   standardMin: 60,
@@ -25,7 +25,7 @@ const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
   yarnPoolAccrualFen: asFen(200),
   weaverShipShareFen: asFen(0),
   saleType: "made_to_order",
-  yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }],
+  yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 20 }],
 });
 
 test("R5-M2 & M5 & M8: holdPackage -> releaseManualHold restores previous status and blocks release when aftersale freeze appears", async () => {

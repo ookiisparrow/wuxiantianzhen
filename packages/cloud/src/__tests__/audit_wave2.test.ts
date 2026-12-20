@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asLedgerEntryId, asOrderId, asPackageId, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asLedgerEntryId, asOrderId, asPackageId, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type WeaverStockDoc, asSkuCode, asTrackingNo, asYarnCode } from "@wxtz/shared";
 import { CircuitBreaker, InMemoryDb, buildCustomerMergeKey, buildDoudianAddressTodos, buildDoudianAddressTodosDetailed, buildDoudianDispatchQueue, commitDouyinImport, compactWeaverQueue, confirmDouyinPickupCancelled, confirmPackageSigned, createMockExternalPorts, dispatchCloudAction, dispatchPoolTick, externalOrderIndexId, getDoudianCopilotStateSnapshot, getHeadPatternForWeaver, getTypedConfig, handleKuaidi100Webhook, importDouyinLogisticsCsv, ledgerKeyShipFee, mergeSystemConfig, previewDouyinImport, reconcileDouyinShippingBills, recordAutoReshipOutcome, releaseMakingOrderVoluntarily, reserveReadyStock, respondDispatchOffer, scheduleMpPickupForShipment, shipmentId, signAdminJwt, submitFinishedWork, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, weaverStockId, type DbAdapter, type WeChatShippingPort } from "../index.ts";
 import { T0, mkAddr, mkDyRow, mkOrder, mkPayment, mkPkg, mkRefund, mkReview, mkShipment, mkSnap, mkStock, mkStyle, mkWeaver, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -60,14 +60,14 @@ test("S-03: cancel_pickup_pending routes to urgentCancelShipments, aftersale exc
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg(id, { channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w._id, externalOrderIds: [ext], ...extraPkg }));
     await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(id, { fulfillMode: "douyin_online", status: sStatus, carrierCode: "YUNDA", reshipRequestedAt: T0 - HOUR_MS, ...extraShip }));
   };
-  await seed("pkg_cancel_pu", "6941000000000000301", "pickup_scheduled", { aftersaleState: "cancel_pickup_pending" }, { trackingNo: "YD301000111" });
-  await seed("pkg_pending_rev", "6941000000000000302", "pickup_scheduled", { aftersaleState: "pending_review" }, { trackingNo: "YD302000111" });
-  await seed("pkg_ok_reship", "6941000000000000303", "pickup_scheduled", {}, { trackingNo: "YD303000111" });
+  await seed("pkg_cancel_pu", "6941000000000000301", "pickup_scheduled", { aftersaleState: "cancel_pickup_pending" }, { trackingNo: asTrackingNo("YD301000111") });
+  await seed("pkg_pending_rev", "6941000000000000302", "pickup_scheduled", { aftersaleState: "pending_review" }, { trackingNo: asTrackingNo("YD302000111") });
+  await seed("pkg_ok_reship", "6941000000000000303", "pickup_scheduled", {}, { trackingNo: asTrackingNo("YD303000111") });
   const snap = await getDoudianCopilotStateSnapshot(db, { shopId: "D1", nowUtcMs: T0 });
   assert.deepEqual(snap.urgentCancelShipments.map((u) => u.packageId), ["pkg_cancel_pu"]);
   assert.deepEqual(snap.autoReshipTasks.map((t) => t.packageId), ["pkg_ok_reship"]);
   await assert.rejects(() => recordAutoReshipOutcome(db, { packageId: "pkg_pending_rev", newTrackingNo: "JT999888777", nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
-  await seed("pkg_cancelled_ship", "6941000000000000304", "cancelled", {}, { trackingNo: "YD304000111", reshipRequestedAt: undefined });
+  await seed("pkg_cancelled_ship", "6941000000000000304", "cancelled", {}, { trackingNo: asTrackingNo("YD304000111"), reshipRequestedAt: undefined });
   await assert.rejects(() => recordAutoReshipOutcome(db, { packageId: "pkg_cancelled_ship", newTrackingNo: "JT999888778", nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   const okRes = await recordAutoReshipOutcome(db, { packageId: "pkg_ok_reship", failedCarrierCode: "YUNDA", newTrackingNo: "JT999888779", newCarrierCode: "JITU", nowUtcMs: T0 });
   assert.equal(okRes.shipment.status, "pickup_scheduled"); assert.equal(okRes.shipment.trackingNo, "JT999888779"); assert.equal(okRes.shipment.autoReshipCount, 1); assert.equal(okRes.shipment.reshipRequestedAt, undefined);
@@ -243,14 +243,14 @@ test("F-08: dispatchPoolTick atomically reserves ready stock on offer, releases 
   assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 })).dispatchedCount, 1);
   const stk1 = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01"));
   assert.equal(stk1?.availableQty, 0); assert.equal(stk1?.reservedQty, 1);
-  assert.equal((await reserveReadyStock(db, { weaverId: w._id, skuCode: "TZ-SASA-01", orderId: "ord_steal", qty: 1, nowUtcMs: T0 + 500 })).reserved, false);
+  assert.equal((await reserveReadyStock(db, { weaverId: w._id, skuCode: asSkuCode("TZ-SASA-01"), orderId: asOrderId("ord_steal"), qty: 1, nowUtcMs: T0 + 500 })).reserved, false);
   await respondDispatchOffer(db, { packageId: "pkg_f08_1", weaverId: w._id, action: "reject", nowUtcMs: T0 + 1000 });
   const stk2 = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01"));
   assert.equal(stk2?.availableQty, 1); assert.equal(stk2?.reservedQty, 0);
   await db.seedBatch(async () => {
     const stkId = weaverStockId(w._id, "TZ-SASA-01");
     await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_f08_mh", { status: "paid", reservedStockDocId: stkId }));
-    await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_f08_mh", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_f08_mh" }] }));
+    await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_f08_mh"), qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: asPackageId("pkg_f08_mh") }] }));
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_f08_mh", { orderIds: ["ord_f08_mh"], status: "waiting_dispatch", attemptCount: 5, dispatchableAt: T0 }));
   });
   assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 + 2000, maxDispatchAttempts: 5 })).movedToManualHold, 2);
@@ -389,7 +389,7 @@ test("Wave1 P0-1/P0-2/P1-1: config env precedence, merged-pkg partial cancel spl
   for (const n of [1, 2]) {
     await db.insert(COLLECTIONS.ORDERS, mkOrder(`ord_part_${n}`, { channel: "douyin_online", externalOrderId: `DY_PART_${n}` }));
   }
-  const snap60 = [mkSnap({ qty: 2, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(300), yarnPoolAccrualFen: asFen(400) })];
+  const snap60 = [mkSnap({ qty: 2, standardMin: 60, yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 20 }], materialCostFen: asFen(300), yarnPoolAccrualFen: asFen(400) })];
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_merged_part", { channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: "usr_w_part", orderIds: ["ord_part_1", "ord_part_2"], externalOrderIds: ["DY_PART_1", "DY_PART_2"], itemsSnapshot: snap60, totalMin: 120, aftersaleState: "cancel_pickup_pending", aftersaleOrderIds: ["DY_PART_1"] }));
   for (const n of [1, 2]) {
     await db.insert(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", `DY_PART_${n}`), orderId: asOrderId(`ord_part_${n}`), packageId: asPackageId("pkg_merged_part"), createdAt: T0 });
@@ -405,7 +405,7 @@ test("Wave1 P0-1/P0-2/P1-1: config env precedence, merged-pkg partial cancel spl
   await putMany(db2, [
     [COLLECTIONS.USERS, mkWeaver("usr_w_a", { weaverNo: "ZJ26802", acceptingOrders: false })], [COLLECTIONS.USERS, mkWeaver("usr_w_b", { weaverNo: "ZJ26803", acceptingOrders: true, pool: "mp" })],
     [COLLECTIONS.ORDERS, mkOrder("ord_x_re", { status: "paid", reservedStockDocId: weaverStockId("usr_w_a", "TZ-SASA-01") })],
-    [COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_a", "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_x_re", packageId: "pkg_x_re", qty: 1, expireAt: T0 + HOUR_MS, paid: true }] })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_a", "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_x_re"), packageId: asPackageId("pkg_x_re"), qty: 1, expireAt: T0 + HOUR_MS, paid: true }] })],
     [COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_b", "TZ-SASA-01")], [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_x_re", { status: "waiting_dispatch", orderIds: ["ord_x_re"], itemsSnapshot: [{ ...snap60[0]!, qty: 1 }], totalMin: 60 })],
   ]);
   await dispatchPoolTick(db2, { nowUtcMs: T0 + 2000 });

@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, AppError, ERROR_CODES, asPackageId, classifyGatewayError,
+  COLLECTIONS, AppError, ERROR_CODES, asPackageId, asTrackingNo, classifyGatewayError,
   type AddressDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
@@ -166,7 +166,7 @@ export async function scheduleMpPickupForShipment(
       }
       const sTr = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, lockedShip, "pickup_scheduled", {
         senderAddrId: senderAddr._id, receiverAddrId: receiverAddr._id, kuaidi100TaskId: gw.taskId, kuaidi100OrderId: gw.orderId,
-        pickupCode: gw.pickupCode, carrierCode: mergeCarrierCode(gw.carrierCode, lockedShip.carrierCode), trackingNo: gw.trackingNo ?? lockedShip.trackingNo,
+        pickupCode: gw.pickupCode, carrierCode: mergeCarrierCode(gw.carrierCode, lockedShip.carrierCode), trackingNo: gw.trackingNo?.trim() ? asTrackingNo(gw.trackingNo) : lockedShip.trackingNo,
         pickupScheduledAt: nowUtcMs, reshipRequestedAt: undefined, reshipReason: undefined,
         pickupSchedulingLockAt: undefined, pickupAmbiguousRetryCount: 0,
       }, nowUtcMs);

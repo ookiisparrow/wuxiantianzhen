@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
+  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
   type DispatchOfferDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc
 } from "@wxtz/shared";
@@ -74,7 +74,7 @@ export function buildPackageItemSnapshot(style: StyleDoc, qty: number, saleType:
   if (!Number.isSafeInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Package item qty must be a positive safe integer, got: ${qty}`);
   return {
     skuCode: style._id, skuName: style.name, qty, standardMin: style.standardMin,
-    yarnBomSnapshot: style.yarnBom.map((b) => ({ yarnCode: b.yarnCode, consumedG: computeBomConsumedG(b.netWeightG, style.wasteRateBp) })),
+    yarnBomSnapshot: style.yarnBom.map((b) => ({ yarnCode: asYarnCode(b.yarnCode), consumedG: computeBomConsumedG(b.netWeightG, style.wasteRateBp) })),
     materialCostFen: style.materialCostFen, craftFeeFen: style.craftFeeFen,
     yarnPoolAccrualFen: style.yarnPoolAccrualFen, weaverShipShareFen: style.weaverShipShareFen, saleType,
   };

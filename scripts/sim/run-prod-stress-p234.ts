@@ -8,7 +8,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN,
-  asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asProductId, asSkuCode, asUserId, cstMonthBounds,
+  asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asProductId, asSkuCode, asTrackingNo, asUserId, asYarnCode, cstMonthBounds,
   type AddressDoc, type CollectionName, type ExternalOrderIndexDoc, type LedgerEntryDoc,
   type OrderDoc, type OrderPackageDoc, type ProductDoc, type RegionCode, type ShipmentDoc,
   type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc,
@@ -498,7 +498,7 @@ function buildStyleDoc(idx: number): StyleDoc {
   const sku = `TZ-STRESS-0${idx + 1}`;
   return {
     _id: asSkuCode(sku), name: `无限天真压测挂件0${idx + 1}号`, riskClass: "core", standardMin: 60 + idx * 15,
-    patternId: `pat_${sku}`, yarnBom: [{ yarnCode: "YARN_WHITE_01", netWeightG: 15 }], wasteRateBp: 1500,
+    patternId: asPatternId(`pat_${sku}`), yarnBom: [{ yarnCode: "YARN_WHITE_01", netWeightG: 15 }], wasteRateBp: 1500,
     extraAccessoryCostFen: asFen(200), materialCostFen: asFen(450), yarnPoolAccrualFen: asFen(500),
     craftFeeFen: asFen(2000 + idx * 200), weaverShipShareFen: ZERO_FEN, ownerType: "platform",
     qcOwner: "reviewer_or_admin", royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN, trafficCommissionBp: 0,
@@ -795,7 +795,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
       buyerProvince: loc.province, buyerCity: loc.city,
       itemsSnapshot: [{
         skuCode: st._id, skuName: st.name, qty: 1, standardMin: st.standardMin,
-        yarnBomSnapshot: [{ yarnCode: "YARN_WHITE_01", consumedG: 18 }], materialCostFen: st.materialCostFen,
+        yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN_WHITE_01"), consumedG: 18 }], materialCostFen: st.materialCostFen,
         craftFeeFen: st.craftFeeFen, yarnPoolAccrualFen: st.yarnPoolAccrualFen, weaverShipShareFen: st.weaverShipShareFen, saleType: "made_to_order",
       }],
       totalMin: st.standardMin, status: "confirming", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required",
@@ -813,7 +813,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7501, i, { status: "ready_to_ship", assignedWeaverId: asUserId(weaverIds[i % 270]!), bagQrCode: `BAG_RTS_${i + 1}`, acceptedAt: now - 36 * HOUR_MS }));
     seedDoc(simDb, COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "douyin_online", carrierCode: "yunda",
-      trackingNo: i < 100 ? `YD_RTS_${String(i + 1).padStart(6, "0")}` : undefined, pickupRetryCount: 0,
+      trackingNo: i < 100 ? asTrackingNo(`YD_RTS_${String(i + 1).padStart(6, "0")}`) : undefined, pickupRetryCount: 0,
       status: i < 100 ? "pickup_scheduled" : "ready_to_ship", version: 1, updatedAt: now - 30 * MINUTE_MS,
     } satisfies ShipmentDoc);
   }
@@ -822,7 +822,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     seedDoc(simDb, COLLECTIONS.ORDER_PACKAGES, mkPkgBase(pkgId, 7701, i, { status: "shipped", assignedWeaverId: asUserId(weaverIds[i % 270]!), dispatchableAt: now - 4 * DAY_MS, acceptedAt: now - 3 * DAY_MS, shippedAt: now - 12 * HOUR_MS, dueAt: now + DAY_MS, version: 5, updatedAt: now - 6 * HOUR_MS - i * 1000 }));
     seedDoc(simDb, COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "douyin_online", carrierCode: "zhongtong",
-      trackingNo: `ZT_SHP_${String(i + 1).padStart(6, "0")}`, shippingCostFen: asFen(550),
+      trackingNo: asTrackingNo(`ZT_SHP_${String(i + 1).padStart(6, "0")}`), shippingCostFen: asFen(550),
       pickedUpAt: now - 12 * HOUR_MS, pickupRetryCount: 0, status: "in_transit", version: 2, updatedAt: now - 6 * HOUR_MS - i * 1000,
     } satisfies ShipmentDoc);
   }
@@ -844,7 +844,7 @@ async function runP3(opts: { baseRttMs: number; jitterMs: number; rttScale: numb
     if (spec.pkgStatus !== "making") {
       seedDoc(simDb, COLLECTIONS.SHIPMENTS, {
         _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "douyin_online", carrierCode: "yunda",
-        trackingNo: `YD_AS_${String(i + 1).padStart(6, "0")}`, pickupRetryCount: 0, status: spec.shipStatus, version: 2, updatedAt: now - HOUR_MS,
+        trackingNo: asTrackingNo(`YD_AS_${String(i + 1).padStart(6, "0")}`), pickupRetryCount: 0, status: spec.shipStatus, version: 2, updatedAt: now - HOUR_MS,
       } satisfies ShipmentDoc);
     }
   });
@@ -988,7 +988,7 @@ async function runP4SingleWave(opts: { baseRttMs: number; jitterMs: number; rttS
 
   simDb.setRttEnabled(false);
   seedBaseConfigs(simDb, now);
-  const flashStyle: StyleDoc = { ...buildStyleDoc(0), _id: asSkuCode("TZ-FLASH-01"), name: "限量现货闪购款-小兔子挂件", patternId: "pat_TZ-FLASH-01" };
+  const flashStyle: StyleDoc = { ...buildStyleDoc(0), _id: asSkuCode("TZ-FLASH-01"), name: "限量现货闪购款-小兔子挂件", patternId: asPatternId("pat_TZ-FLASH-01") };
   const flashProduct: ProductDoc = { ...buildProductDoc(flashStyle, 0, "ready_stock"), _id: asProductId("prod_TZ-FLASH-01"), priceFen: asFen(6800), etaText: "24小时现货发出", updatedAt: now - DAY_MS };
   seedDoc(simDb, COLLECTIONS.STYLES, flashStyle);
   seedDoc(simDb, COLLECTIONS.PRODUCTS, flashProduct);
@@ -997,8 +997,8 @@ async function runP4SingleWave(opts: { baseRttMs: number; jitterMs: number; rttS
   seedDoc(simDb, COLLECTIONS.USERS, stockWeaver); seedDoc(simDb, COLLECTIONS.ADDRESSES, weaverAddr); seedDoc(simDb, COLLECTIONS.WEAVER_ACCOUNTS, weaverAcc);
   const stockDocId = weaverStockId(stockWeaver._id, "TZ-FLASH-01");
   seedDoc(simDb, COLLECTIONS.WEAVER_STOCK, {
-    _id: stockDocId, weaverId: stockWeaver._id, skuCode: "TZ-FLASH-01", availableQty: 5, reservedQty: 0, reservations: [],
-    items: Array.from({ length: 5 }, (_, k) => ({ sourceType: "premade_quota" as const, sourcePkgId: `premade_${k + 1}`, createdAt: now - (5 - k) * HOUR_MS })),
+    _id: stockDocId, weaverId: stockWeaver._id, skuCode: asSkuCode("TZ-FLASH-01"), availableQty: 5, reservedQty: 0, reservations: [],
+    items: Array.from({ length: 5 }, (_, k) => ({ sourceType: "premade_quota" as const, sourcePkgId: asPackageId(`premade_${k + 1}`), createdAt: now - (5 - k) * HOUR_MS })),
     oldestCreatedAt: now - 5 * HOUR_MS, version: 1, updatedAt: now - HOUR_MS,
   } satisfies WeaverStockDoc);
 

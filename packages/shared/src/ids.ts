@@ -30,6 +30,7 @@ export type TicketId = EntityId<"TicketId">;
 export type YarnCode = EntityId<"YarnCode">;
 export type YarnClaimId = EntityId<"YarnClaimId">;
 export type BagStickerId = EntityId<"BagStickerId">;
+export type BagStickerBatchId = EntityId<"BagStickerBatchId">;
 export type LedgerAccountId = EntityId<"LedgerAccountId">;
 export type LedgerEntryId = EntityId<"LedgerEntryId">;
 export type WeaverAccountId = EntityId<"WeaverAccountId">;
@@ -130,6 +131,7 @@ export const asTicketId = (raw: EntityIdBuilderInput<"TicketId">, label = "ticke
 export const asYarnCode = (raw: EntityIdBuilderInput<"YarnCode">, label = "yarnCode"): YarnCode => parseEntityId<"YarnCode">(raw, label);
 export const asYarnClaimId = (raw: EntityIdBuilderInput<"YarnClaimId">, label = "yarnClaimId"): YarnClaimId => parseEntityId<"YarnClaimId">(raw, label);
 export const asBagStickerId = (raw: EntityIdBuilderInput<"BagStickerId">, label = "bagStickerId"): BagStickerId => parseEntityId<"BagStickerId">(raw, label);
+export const asBagStickerBatchId = (raw: EntityIdBuilderInput<"BagStickerBatchId">, label = "bagStickerBatchId"): BagStickerBatchId => parseEntityId<"BagStickerBatchId">(raw, label);
 export const asLedgerAccountId = (raw: EntityIdBuilderInput<"LedgerAccountId">, label = "ledgerAccountId"): LedgerAccountId => parseEntityId<"LedgerAccountId">(raw, label);
 export const asLedgerEntryId = (raw: EntityIdBuilderInput<"LedgerEntryId">, label = "ledgerEntryId"): LedgerEntryId => parseEntityId<"LedgerEntryId">(raw, label);
 export const asWeaverAccountId = (raw: EntityIdBuilderInput<"WeaverAccountId">, label = "weaverAccountId"): WeaverAccountId => parseEntityId<"WeaverAccountId">(raw, label);

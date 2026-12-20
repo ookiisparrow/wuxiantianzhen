@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt } from "@wxtz/cloud";
-import { COLLECTIONS, ZERO_FEN, asOrderId, asPackageId } from "@wxtz/shared";
+import { COLLECTIONS, ZERO_FEN, asOrderId, asPackageId, asSkuCode, asTrackingNo,
+} from "@wxtz/shared";
 
 const [csvMod, coreMod, viewsMod, consoleMod] = await Promise.all([
   "../sharedDoudianCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
@@ -225,8 +226,8 @@ test("R3 M7-01 & M8-05: Admin callAdmin setAlertWebhook & holdPackage integrate 
     assert.equal(cleared.source, "none");
     assert.equal(cleared.hasUrl, false);
 
-    await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_1"), channel: "douyin_online", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
-    await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_2"), channel: "douyin_online", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+    await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_1"), channel: "douyin_online", skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+    await db.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_2"), channel: "douyin_online", skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
     await db.insert(COLLECTIONS.ORDER_PACKAGES, {
       _id: asPackageId("pkg_r3_hold_1"), channel: "douyin_online", poolTarget: "live", status: "ready_to_ship", reviewMode: "required", isReadyStockReuse: false,
       orderIds: [asOrderId("ord_1")], externalOrderIds: ["695500001"], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [], totalMin: 90, attemptCount: 1, dispatchableAt: now, dueAt: now + 86_400_000, version: 1, updatedAt: now,
@@ -237,7 +238,7 @@ test("R3 M7-01 & M8-05: Admin callAdmin setAlertWebhook & holdPackage integrate 
     });
     await db.insert(COLLECTIONS.SHIPMENTS, {
       _id: shipmentId("pkg_r3_hold_sched"), packageId: asPackageId("pkg_r3_hold_sched"), fulfillMode: "douyin_online", status: "pickup_scheduled",
-      trackingNo: "YD8899001", pickupRetryCount: 0, version: 1, updatedAt: now,
+      trackingNo: asTrackingNo("YD8899001"), pickupRetryCount: 0, version: 1, updatedAt: now,
     });
 
     const held = await callAdmin("admin.holdPackage", { packageId: "pkg_r3_hold_1", reason: "买家协商改期" });

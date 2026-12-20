@@ -2,7 +2,7 @@ import {
   COLLECTIONS, AppError, ERROR_CODES,
   type DoudianInternalFlagColor, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow,
   type DouyinRefundCsvRow, type DouyinShippingBillInputRow, type ExpectedSenderAddress,
-  type ExternalOrderIndexDoc, type Fen, type ShipmentDoc, type ShipmentId, type TicketDoc, type UserDoc,
+  type ExternalOrderIndexDoc, type Fen, type ShipmentDoc, type ShipmentId, type TicketDoc, type TrackingNo, type UserDoc,
 } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
@@ -48,7 +48,7 @@ export interface UrgentCancelShipmentTaskItem { packageId: string; externalOrder
 export interface FlagSyncTaskItem { packageId: string; externalOrderIds: string[]; flagColor: DoudianInternalFlagColor }
 export interface LogisticsUpdateCounts { pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number }
 export interface ShipmentMetaInput {
-  shipId: ShipmentId; packageId: string; trackingNo?: string; carrierCode?: string;
+  shipId: ShipmentId; packageId: string; trackingNo?: TrackingNo; carrierCode?: string;
   courierName?: string; courierPhone?: string; stationPhone?: string;
   anomalyTypes?: readonly string[]; shippingCostFen?: Fen; now: number;
 }
@@ -115,5 +115,5 @@ export function mergeAnomalyTypes(existing?: readonly string[], incoming?: reado
 
 export const ensureCriticalAlertTicket = (
   db: DbAdapter,
-  p: { _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number },
+  p: { _id: string; userId: TicketDoc["userId"]; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number },
 ): Promise<boolean> => ensureIdempotentAlertTicket(db, { ...p, alertSeverity: "critical" });

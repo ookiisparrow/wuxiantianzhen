@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc, asSkuCode, asYarnCode } from "@wxtz/shared";
 import { isWithinDispatchWindowCst, weaverAccountId } from "../index.ts";
 import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkShipment, mkStock, mkWeaver, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
@@ -235,7 +235,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   assert.equal((await h.weaver("oid_w_rt1", "weaver.submitYarnClaim", { sendAddrId: "addr_zj_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 300);
   assert.equal((await h.weaver("oid_w_rt2", "weaver.submitYarnClaim", { sendAddrId: "addr_gd_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 700);
   await putMany(h.db, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: asSkuCode("TZ-SASA-01"), skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] })],
     [COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_ret_cfg", { fulfillMode: "douyin_online", status: "signed", trackingNo: "ZT_DY_RET_CFG", pickedUpAt: h.now - 2 * DAY_MS, updatedAt: h.now - DAY_MS })],
   ]);
   const retRes = await h.admin("admin.recordDouyinReturnAtStation", { packageId: "pkg_dy_ret_cfg" });

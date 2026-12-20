@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, asNonNegativeFen,
+  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, asNonNegativeFen, asTrackingNo,
   type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
@@ -136,7 +136,7 @@ export async function handleKuaidi100Webhook(
       if (isStaleCourierCallback(latestShip, staleMeta)) return staleResult(latestShip, pkg);
       if (latestShip.status === "cancelled") break;
       const upd = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, latestShip, {
-        trackingNo: params.trackingNo ?? latestShip.trackingNo,
+        trackingNo: params.trackingNo?.trim() ? asTrackingNo(params.trackingNo) : latestShip.trackingNo,
         carrierCode: mergeCarrierCode(params.carrierCode, latestShip.carrierCode),
         courierName: params.courierName ?? latestShip.courierName,
         courierPhone: params.courierPhone ?? latestShip.courierPhone,
@@ -179,6 +179,7 @@ export async function handleKuaidi100Webhook(
             return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0, wasCancelledShip: false };
           }
           const wasCancelledShip = curShip.status === "cancelled";
+          const parsedTrack = params.trackingNo?.trim() ? asTrackingNo(params.trackingNo) : undefined;
           const metaPatch = (s: ShipmentDoc) => {
             const switchingReconciledTask =
               wasCancelledShip &&
@@ -187,7 +188,7 @@ export async function handleKuaidi100Webhook(
                 (params.orderId && s.kuaidi100OrderId && params.orderId !== s.kuaidi100OrderId),
               );
             return {
-              trackingNo: params.trackingNo ?? s.trackingNo,
+              trackingNo: parsedTrack ?? s.trackingNo,
               carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
               courierName: params.courierName ?? s.courierName,
               courierPhone: params.courierPhone ?? s.courierPhone,
@@ -361,16 +362,18 @@ export async function handleKuaidi100Webhook(
               targetFen: costFen, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID,
               memoBase: `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`, nowUtcMs: now, legacyEntries,
             });
+            const parsedTrack = params.trackingNo?.trim() ? asTrackingNo(params.trackingNo) : undefined;
             const updated = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
-              shippingCostFen: costFen, trackingNo: params.trackingNo ?? freshShip.trackingNo,
+              shippingCostFen: costFen, trackingNo: parsedTrack ?? freshShip.trackingNo,
               carrierCode: mergeCarrierCode(params.carrierCode, freshShip.carrierCode),
               shipFeeLedgerSeq: led.nextSeq, shipFeeLedgerNetFen: led.nextNetFen,
               ...wxPatch,
             }, now, "settled_fee 并发冲突，触发重试");
             return { done: true as const, stale: false as const, doc: updated };
           }
+          const parsedTrack = params.trackingNo?.trim() ? asTrackingNo(params.trackingNo) : undefined;
           const updated = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
-            shippingCostFen: costFen, trackingNo: params.trackingNo ?? freshShip.trackingNo,
+            shippingCostFen: costFen, trackingNo: parsedTrack ?? freshShip.trackingNo,
             carrierCode: mergeCarrierCode(params.carrierCode, freshShip.carrierCode),
             ...wxPatch,
           }, now, "settled_fee 预写入并发冲突，触发重试");
@@ -416,7 +419,8 @@ export async function handleKuaidi100Webhook(
     if (curMetaShip.status === "cancelled") break;
     const nextCarrier = mergeCarrierCode(params.carrierCode, curMetaShip.carrierCode);
     const isPrePickup = curMetaShip.status === "ready_to_ship" || curMetaShip.status === "pickup_scheduled";
-    const nextTrack = params.trackingNo && (isPrePickup || !curMetaShip.trackingNo) ? params.trackingNo : curMetaShip.trackingNo;
+    const parsedTrack = params.trackingNo?.trim() ? asTrackingNo(params.trackingNo) : undefined;
+    const nextTrack = parsedTrack && (isPrePickup || !curMetaShip.trackingNo) ? parsedTrack : curMetaShip.trackingNo;
     const nextTaskId = curMetaShip.kuaidi100TaskId ?? params.taskId;
     const nextOrderId = curMetaShip.kuaidi100OrderId ?? params.orderId;
     const nextCourierName = params.courierName ?? curMetaShip.courierName;

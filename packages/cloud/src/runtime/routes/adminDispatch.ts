@@ -1,4 +1,4 @@
-import { asPackageId } from "@wxtz/shared";
+import { asPackageId, asUserId } from "@wxtz/shared";
 import {
   optionalBoolean,
   optionalEnum,
@@ -83,7 +83,7 @@ export const adminDispatchRoutes = defineRoutes({
   "admin.lookupOrderFulfillmentCard": adminRead(({ ctx }, p) => douyin.lookupDoudianOrderFulfillmentCard(ctx.db, { externalOrderId: reqS(p, "externalOrderId", 64) })),
   "admin.batchLookupOrderFulfillmentCards": adminRead(({ ctx }, p) => douyin.batchLookupDoudianOrderFulfillmentCards(ctx.db, { externalOrderIds: p.externalOrderIds === undefined ? [] : optionalStringArray(p.externalOrderIds, "externalOrderIds", 200, 64) })),
   "admin.reportDoudianAnomalies": auditedAdmin("reportDoudianAnomalies", async ({ ctx, now }, p, adm) => {
-    const res = await adminConsole.reportDoudianAnomaliesWorkflow(ctx.db, { rawItems: p.items, importLogistics: (rows) => douyin.importDouyinLogisticsCsv(ctx.db, { rows, nowUtcMs: now }), createTicket: ({ relatedId, content }) => governance.submitTicket(ctx.db, { userId: adm.sub, role: "weaver", type: "order_issue", relatedId, content, nowUtcMs: now }) });
+    const res = await adminConsole.reportDoudianAnomaliesWorkflow(ctx.db, { rawItems: p.items, importLogistics: (rows) => douyin.importDouyinLogisticsCsv(ctx.db, { rows, nowUtcMs: now }), createTicket: ({ relatedId, content }) => governance.submitTicket(ctx.db, { userId: asUserId(adm.sub), role: "weaver", type: "order_issue", relatedId, content, nowUtcMs: now }) });
     return { data: res, summary: `包裹中心异常推送：新建工单 ${res.ticketsCreated} 条，跳过已开 ${res.ticketsSkippedExisting} 条` };
   }),
   "admin.resetCancelledDouyinPickup": auditedAdmin("resetCancelledDouyinPickup", async ({ ctx, now }, p) => {

@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, asAddressId, asFen, asOrderId, asPackageId, asUserId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, asAddressId, asFen, asOrderId, asPackageId, asUserId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, asSkuCode, asTrackingNo } from "@wxtz/shared";
 import { shipmentId } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/sharedDoudianCsvParse.js";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
@@ -372,9 +372,9 @@ test("F-04: Day 1 + Day 2 shipping bill reconciliation against cloud produces ex
   const { db, cloud } = await makeSeededCloud(now);
   const f04OrdId = asOrderId("ord_f04_1"), f04PkgId = asPackageId("pkg_f04_1"), f04ShipId = shipmentId(f04PkgId);
   await db.seedBatch(async () => {
-    await db.insert(COLLECTIONS.ORDERS, { _id: f04OrdId, channel: "douyin_online", doudianShopId: "D1", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now } satisfies OrderDoc);
+    await db.insert(COLLECTIONS.ORDERS, { _id: f04OrdId, channel: "douyin_online", doudianShopId: "D1", skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now } satisfies OrderDoc);
     await db.insert(COLLECTIONS.ORDER_PACKAGES, { _id: f04PkgId, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", orderIds: [f04OrdId], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [], totalMin: 90, status: "shipped", isReadyStockReuse: false, attemptCount: 1, reviewMode: "skip", dispatchableAt: now, version: 1, updatedAt: now } satisfies OrderPackageDoc);
-    assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, { _id: f04ShipId, packageId: f04PkgId, fulfillMode: "douyin_online", trackingNo: "ZT758000999", pickupRetryCount: 0, status: "in_transit", pickedUpAt: now, version: 1, updatedAt: now } satisfies ShipmentDoc)).inserted, true);
+    assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, { _id: f04ShipId, packageId: f04PkgId, fulfillMode: "douyin_online", trackingNo: asTrackingNo("ZT758000999"), pickupRetryCount: 0, status: "in_transit", pickedUpAt: now, version: 1, updatedAt: now } satisfies ShipmentDoc)).inserted, true);
   });
 
   const day1 = parseDoudianShippingBillJson({ data: { list: [{ id: "B1", logisticsNo: "ZT758000999", feeCategoryId: 601, settlementAmount: 300, settlementAmountYuan: "3" }] } });
@@ -544,11 +544,11 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
     await db.put(COLLECTIONS.ADDRESSES, { _id: asAddressId("addr_w_wal_w1"), ownerUserId: w0Id, type: "weaver_send", isDefault: true, contactName: "林测试", contactPhone: "13800008888", province: "浙江省", city: "杭州市", district: "西湖区", detail: "西溪路88号", createdAt: now, updatedAt: now });
     for (const [idx, prov, city] of [["1", "浙江省", "杭州市"], ["2", "江苏省", "苏州市"]] as const) {
       const ordId = asOrderId(`ord_wal_m${idx}`);
-      await db.insert(COLLECTIONS.ORDERS, { _id: ordId, channel: "douyin_online", externalOrderId: `DY_WAL_M${idx}`, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(0), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now });
+      await db.insert(COLLECTIONS.ORDERS, { _id: ordId, channel: "douyin_online", externalOrderId: `DY_WAL_M${idx}`, skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: asFen(0), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now });
       assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
         _id: asPackageId(`pkg_wal_m${idx}`), channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w0Id,
         orderIds: [ordId], externalOrderIds: [`DY_WAL_M${idx}`], totalMin: 60, attemptCount: 1, buyerProvince: prov, buyerCity: city,
-        itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+        itemsSnapshot: [{ skuCode: asSkuCode("TZ-SASA-01"), skuName: "sasa", qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
         reviewMode: "skip", isReadyStockReuse: false, dispatchableAt: now, updatedAt: now, version: 1,
       })).inserted, true);
     }
@@ -558,7 +558,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
     assert.equal(loadDispatchCheckpoints(walPath).length, 1);
 
     const { db: dbTax, cloud: taxCloud } = await makeSeededCloud(now);
-    await dbTax.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_tax_warn"), buyerUserId: asUserId("usr_b_tax"), channel: "mp_wechat", legalEntityId: "sole_prop", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(8_750_000), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now });
+    await dbTax.insert(COLLECTIONS.ORDERS, { _id: asOrderId("ord_tax_warn"), buyerUserId: asUserId("usr_b_tax"), channel: "mp_wechat", legalEntityId: "sole_prop", skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: asFen(8_750_000), buyerShipFeeFen: asFen(0), status: "paid", createdAt: now, updatedAt: now });
     const directPlan = await taxCloud.invoke("admin.liveSafeStockPlan", { horizonDays: 5 });
     const syncedTargets: Array<{ skuCode: string; targetStock: number }> = [];
     await withEngine({
@@ -650,9 +650,9 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
   const { db: dbBill, cloud: billCloud } = await makeSeededCloud(billNow);
   const w3OrdId = asOrderId("ord_w3_neg_1"), w3PkgId = asPackageId("pkg_w3_neg_1"), w3ShipId = shipmentId(w3PkgId);
   await dbBill.seedBatch(async () => {
-    await dbBill.insert(COLLECTIONS.ORDERS, { _id: w3OrdId, channel: "douyin_online", doudianShopId: "D1", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid", createdAt: billNow, updatedAt: billNow } satisfies OrderDoc);
+    await dbBill.insert(COLLECTIONS.ORDERS, { _id: w3OrdId, channel: "douyin_online", doudianShopId: "D1", skuCode: asSkuCode("TZ-SASA-01"), qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid", createdAt: billNow, updatedAt: billNow } satisfies OrderDoc);
     await dbBill.insert(COLLECTIONS.ORDER_PACKAGES, { _id: w3PkgId, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", orderIds: [w3OrdId], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [], totalMin: 90, status: "shipped", isReadyStockReuse: false, attemptCount: 1, reviewMode: "skip", dispatchableAt: billNow, version: 1, updatedAt: billNow } satisfies OrderPackageDoc);
-    await dbBill.insert(COLLECTIONS.SHIPMENTS, { _id: w3ShipId, packageId: w3PkgId, fulfillMode: "douyin_online", trackingNo: "YT999", status: "in_transit", pickedUpAt: billNow, pickupRetryCount: 0, version: 1, updatedAt: billNow } satisfies ShipmentDoc);
+    await dbBill.insert(COLLECTIONS.SHIPMENTS, { _id: w3ShipId, packageId: w3PkgId, fulfillMode: "douyin_online", trackingNo: asTrackingNo("YT999"), status: "in_transit", pickedUpAt: billNow, pickupRetryCount: 0, version: 1, updatedAt: billNow } satisfies ShipmentDoc);
   });
   await billCloud.invoke("admin.reconcileDouyinShippingBills", { bills: [{ trackingNo: "YT999", totalCostFen: 500, billKey: "YT999|id:d1" }] });
   await billCloud.invoke("admin.reconcileDouyinShippingBills", { bills: [adjRow] });

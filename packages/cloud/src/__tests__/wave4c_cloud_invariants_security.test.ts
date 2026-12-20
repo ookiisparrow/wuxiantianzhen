@@ -33,7 +33,7 @@ import {
   type TicketDoc,
   type WeaverAccountDoc,
   type WeaverStockDoc,
-  type YarnClaimDoc,
+  type YarnClaimDoc, asBagStickerBatchId, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -140,7 +140,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
   const stk1Cross: WeaverStockDoc = {
     _id: weaverStockId(w1._id, sku),
     weaverId: w1._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 0,
     reservedQty: 1,
     reservations: [{ orderId: ordCross._id, qty: 1, expireAt: T0 + DAY_MS, paid: true }],
@@ -152,7 +152,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
   const stk2Cross: WeaverStockDoc = {
     _id: weaverStockId(w2._id, sku),
     weaverId: w2._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 0,
     reservedQty: 1,
     reservations: [{ orderId: ordCross._id, qty: 1, expireAt: T0 + DAY_MS, paid: true }],
@@ -182,7 +182,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
   const stkQty3: WeaverStockDoc = {
     _id: weaverStockId(w1._id, sku),
     weaverId: w1._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 0,
     reservedQty: 3,
     reservations: [{ orderId: ordQty1._id, qty: 3, expireAt: T0 + DAY_MS, paid: true }],
@@ -210,7 +210,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
   const stkFulfilledLeak: WeaverStockDoc = {
     _id: weaverStockId(w1._id, sku),
     weaverId: w1._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 0,
     reservedQty: 1,
     reservations: [{ orderId: ordFulfilled._id, qty: 1, expireAt: T0 + DAY_MS, paid: true }],
@@ -233,7 +233,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
   const stkCanon: WeaverStockDoc = {
     _id: weaverStockId(w1._id, sku),
     weaverId: w1._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 1,
     reservedQty: 0,
     reservations: [],
@@ -323,7 +323,7 @@ test("T17a.1 (R2-01 Law 2 & Law 5): InMemoryDb({ enforceWorldInvariants: true })
     _id: bagStickerId("ZJ26905-B261219-001"),
     code: "ZJ26905-B261219-001",
     weaverId: w1._id,
-    batchId: "batch_t17a_1",
+    batchId: asBagStickerBatchId("batch_t17a_1"),
     status: "bound",
     boundPackageId: asPackageId("pkg_t17a_nonexistent"),
     boundAt: T0,
@@ -409,7 +409,7 @@ test("T17a.2 (R2-01 WxCloudDbAdapter single-doc parity): WxCloudDbAdapter.insert
   const nonCanonStock: WeaverStockDoc = {
     _id: asWeaverStockId("stk_t17a_noncanonical"),
     weaverId: w1._id,
-    skuCode: "TZ-SASA-01",
+    skuCode: asSkuCode("TZ-SASA-01"),
     availableQty: 1,
     reservedQty: 0,
     reservations: [],
@@ -429,7 +429,7 @@ test("T17a.3 (R2-03 + R2-04): reopenAlertTicketDoc & reopenCancelledYarnClaimTx 
   const db = new InMemoryDb({ enforceWorldInvariants: true });
   const tkt: TicketDoc = {
     _id: asTicketId("tkt_t17a_resolved"),
-    userId: "usr_t17a_u1",
+    userId: asUserId("usr_t17a_u1"),
     role: "weaver",
     type: "other",
     content: "initial alert",
@@ -541,7 +541,7 @@ test("T17a.3 (R2-03 + R2-04): reopenAlertTicketDoc & reopenCancelledYarnClaimTx 
   const stkRefunding: WeaverStockDoc = {
     _id: stkId,
     weaverId: wRef._id,
-    skuCode: sku,
+    skuCode: asSkuCode(sku),
     availableQty: 0,
     reservedQty: 1,
     reservations: [{ orderId: ordRefunding._id, qty: 1, expireAt: T0 + DAY_MS, paid: true }],

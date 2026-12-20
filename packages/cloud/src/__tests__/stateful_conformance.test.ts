@@ -20,7 +20,7 @@ import {
   type SettlementBatchDoc,
   type ShipmentDoc,
   type WeaverAccountDoc,
-  type WeaverStockDoc,
+  type WeaverStockDoc, asOrderId,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -939,7 +939,7 @@ test("Suite 3 Mutant 2 (Law 2): rejects leaked WeaverStockDoc reservation pointi
   const leakedStock = mkStock("usr_w_m2", "TZ-SASA-01", {
     availableQty: 0,
     reservedQty: 1,
-    reservations: [{ orderId: "ord_m2_closed", qty: 1, expireAt: T0 + 15 * MINUTE_MS }],
+    reservations: [{ orderId: asOrderId("ord_m2_closed"), qty: 1, expireAt: T0 + 15 * MINUTE_MS }],
     items: [{ sourceType: "cancelled_order", createdAt: T0 }],
   });
   await putMany(db, [

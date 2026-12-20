@@ -15,7 +15,7 @@ import {
   type OrderPackageDoc,
   type ShipmentDoc,
   type StyleDoc,
-  type UserDoc,
+  type UserDoc, asTrackingNo,
 } from "@wxtz/shared";
 import { commitDouyinImport, externalOrderIndexId, mustTransitionDoc, shipmentId } from "@wxtz/cloud";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
@@ -63,7 +63,7 @@ async function setupSeededPkg(opts: {
       channel: "douyin_online",
       doudianShopId: "D1",
       externalOrderId: o.extOrderId,
-      skuCode,
+      skuCode: asSkuCode(skuCode),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -75,7 +75,7 @@ async function setupSeededPkg(opts: {
   }
   const style = (await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(skuCode)))!;
   const itemsSnapshot = allOrders.map(() => ({
-    skuCode,
+    skuCode: asSkuCode(skuCode),
     skuName: style.name,
     qty: 1,
     standardMin: style.standardMin,
@@ -123,7 +123,7 @@ async function setupSeededPkg(opts: {
       _id: shipmentId(opts.pkgId),
       packageId: asPackageId(opts.pkgId),
       fulfillMode: "douyin_online",
-      ...(opts.trackingNo ? { trackingNo: opts.trackingNo } : {}),
+      ...(opts.trackingNo ? { trackingNo: asTrackingNo(opts.trackingNo) } : {}),
       carrierCode: "yunda",
       pickupRetryCount: 0,
       status: opts.shipStatus,
@@ -857,7 +857,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     channel: "douyin_online",
     doudianShopId: "D1",
     externalOrderId: "6948000000000005002",
-    skuCode: "TZ-SASA-01",
+    skuCode: asSkuCode("TZ-SASA-01"),
     qty: 1,
     totalPaidFen: asFen(5800),
     buyerShipFeeFen: asFen(0),
@@ -900,7 +900,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     _id: shipmentId("pkg_good"),
     packageId: asPackageId("pkg_good"),
     fulfillMode: "douyin_online",
-    trackingNo: "YD5002",
+    trackingNo: asTrackingNo("YD5002"),
     carrierCode: "yunda",
     pickupRetryCount: 0,
     status: "pickup_scheduled",

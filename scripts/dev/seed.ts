@@ -3,8 +3,8 @@
  * Every document is typed against @wxtz/shared schemas so schema drift fails `npm run typecheck`.
  */
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asFen, asOrderId, asPackageId, asPatternId,
-  asPhotoReviewId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asUserId, asYarnCode, formatCstYmd,
+  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asBagStickerBatchId, asFen, asOrderId, asPackageId, asPatternId,
+  asPhotoReviewId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asTrackingNo, asUserId, asYarnCode, formatCstYmd,
   type AcceptEntityId, type AddressDoc, type BagStickerDoc, type CollectionIdBrandMap, type DispatchOfferDoc,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc,
@@ -54,18 +54,18 @@ const STYLE_DEFAULTS = {
 } as const;
 
 const SASA_SNAP: PackageItemSnapshot[] = [{
-  skuCode: "TZ-SASA-01", skuName: "天真宝宝·sasa 挂件", qty: 1, standardMin: 90,
-  yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 22 }, { yarnCode: "YARN-PINK-02", consumedG: 11 }],
+  skuCode: asSkuCode("TZ-SASA-01"), skuName: "天真宝宝·sasa 挂件", qty: 1, standardMin: 90,
+  yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 22 }, { yarnCode: asYarnCode("YARN-PINK-02"), consumedG: 11 }],
   materialCostFen: asFen(269), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400),
   weaverShipShareFen: asFen(300), saleType: "made_to_order",
 }];
 
 const PAPA_SNAP: PackageItemSnapshot[] = [{
-  skuCode: "TZ-PAPA-01", skuName: "天真宝宝·papa 桌面摆件", qty: 1, standardMin: 110,
+  skuCode: asSkuCode("TZ-PAPA-01"), skuName: "天真宝宝·papa 桌面摆件", qty: 1, standardMin: 110,
   yarnBomSnapshot: [
-    { yarnCode: "YARN-WHITE-01", consumedG: 16 },
-    { yarnCode: "YARN-TAN-04", consumedG: 14 },
-    { yarnCode: "YARN-PINK-02", consumedG: 12 },
+    { yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 16 },
+    { yarnCode: asYarnCode("YARN-TAN-04"), consumedG: 14 },
+    { yarnCode: asYarnCode("YARN-PINK-02"), consumedG: 12 },
   ],
   materialCostFen: asFen(231), craftFeeFen: asFen(3200), yarnPoolAccrualFen: asFen(350),
   weaverShipShareFen: asFen(300), saleType: "made_to_order",
@@ -226,7 +226,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
           },
         ],
       },
-    ].map((p): PatternDoc => ({ ...p, _id: asPatternId(p._id), authorUserId: "usr_admin_local", updatedAt: now })),
+    ].map((p): PatternDoc => ({ ...p, _id: asPatternId(p._id), skuCode: asSkuCode(p.skuCode), authorUserId: "usr_admin_local", updatedAt: now })),
   );
 
   await putAll(
@@ -235,6 +235,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       ...BASE_STYLES.map((s): StyleDoc => ({
         ...STYLE_DEFAULTS, ...s,
         _id: asSkuCode(s._id),
+        patternId: asPatternId(s.patternId),
         materialCostFen: asFen(s.materialCostFen),
         yarnPoolAccrualFen: asFen(s.yarnPoolAccrualFen),
         craftFeeFen: asFen(s.craftFeeFen),
@@ -244,7 +245,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
         _id: asSkuCode("TZ-TEST-01"),
         name: "天真宝宝·全链路实测挂件",
         standardMin: 45,
-        patternId: "pat_test_01",
+        patternId: asPatternId("pat_test_01"),
         yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }, { yarnCode: "YARN-PINK-02", netWeightG: 8 }],
         materialCostFen: asFen(206),
         yarnPoolAccrualFen: asFen(300),
@@ -259,20 +260,20 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     COLLECTIONS.PRODUCTS,
     [
       ...BASE_PRODUCTS.map(([_id, skuCode, saleType, title, asset, price, sortOrder]): ProductDoc => ({
-        _id: asProductId(_id), skuCode, saleType, title,
+        _id: asProductId(_id), skuCode: asSkuCode(skuCode), saleType, title,
         coverFileIds: [`cloud://local/${asset}_cover.jpg`], detailFileIds: [`cloud://local/${asset}_detail.jpg`],
         priceFen: asFen(price), buyerShipFeeFen: ZERO_FEN,
         etaText: saleType === "ready_stock" ? "48小时内发出" : "3-5天发出",
         sortOrder, isOnSale: true, updatedAt: now,
       })),
       {
-        _id: asProductId("prod_test_ready"), skuCode: "TZ-TEST-01", saleType: "ready_stock",
+        _id: asProductId("prod_test_ready"), skuCode: asSkuCode("TZ-TEST-01"), saleType: "ready_stock",
         title: "天真宝宝·全链路实测挂件（48小时内发出）",
         coverFileIds: ["cloud://local/sasa_cover.jpg"], detailFileIds: ["cloud://local/sasa_detail.jpg"],
         priceFen: asFen(1990), buyerShipFeeFen: ZERO_FEN, etaText: "48小时内发出", sortOrder: 5, isOnSale: true, updatedAt: now,
       },
       {
-        _id: asProductId("prod_test_mto"), skuCode: "TZ-TEST-01", saleType: "made_to_order",
+        _id: asProductId("prod_test_mto"), skuCode: asSkuCode("TZ-TEST-01"), saleType: "made_to_order",
         title: "天真宝宝·全链路实测挂件（手艺人现钩）",
         coverFileIds: ["cloud://local/sasa_cover.jpg"], detailFileIds: ["cloud://local/sasa_detail.jpg"],
         priceFen: asFen(1990), buyerShipFeeFen: ZERO_FEN, etaText: "3-5天发出", sortOrder: 6, isOnSale: true, updatedAt: now,
@@ -337,9 +338,9 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     ["rev_hist_seed_01", "TZ-SASA-01", "exquisite", [], 3400, 55],
     ["rev_hist_seed_02", "TZ-PAPA-01", "reject", ["五官歪斜", "收口线头"], 4100, 25],
   ] as const).map(([reviewId, skuCode, verdict, partTags, dwellMs, agoMin]): ReviewDecisionDoc => ({
-    _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId,
+    _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId: asPhotoReviewId(reviewId),
     reviewerId: SEED.reviewer._id, reviewerName: SEED.reviewer.displayName,
-    skuCode, verdict, partTags: [...partTags], dwellMs, createdAt: now - agoMin * MIN_MS,
+    skuCode: asSkuCode(skuCode), verdict, partTags: [...partTags], dwellMs, createdAt: now - agoMin * MIN_MS,
   })));
 
   await putAll(COLLECTIONS.ADDRESSES, ([
@@ -367,7 +368,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     [SEED.weaverLive.userId, "TZ-PAPA-01", [1]],
     ["usr_e2e_weaver_zj01", "TZ-TEST-01", [2, 1]],
   ] as const).map(([weaverId, skuCode, ages]): WeaverStockDoc => ({
-    _id: weaverStockId(weaverId, skuCode), weaverId: asUserId(weaverId), skuCode,
+    _id: weaverStockId(weaverId, skuCode), weaverId: asUserId(weaverId), skuCode: asSkuCode(skuCode),
     availableQty: ages.length, reservedQty: 0, reservations: [],
     items: ages.map((d) => ({ sourceType: "cancelled_order", createdAt: now - d * DAY_MS })),
     oldestCreatedAt: now - Math.max(...ages) * DAY_MS, version: 1, updatedAt: now,
@@ -382,7 +383,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       batchId: "BATCH_E2E_ZJ26901",
     })),
   ].map(({ code, weaverId, batchId }): BagStickerDoc => ({
-    _id: bagStickerId(code), code, weaverId: asUserId(weaverId), batchId, status: "unused", version: 1,
+    _id: bagStickerId(code), code, weaverId: asUserId(weaverId), batchId: asBagStickerBatchId(batchId), status: "unused", version: 1,
   })));
 
   // 3) Operational packages, external order index, dispatch offers, photo reviews, tickets
@@ -449,7 +450,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
         packageId: p._id,
         fulfillMode: p.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup",
         carrierCode: "sf",
-        trackingNo: `SF_SEED_${p._id}`,
+        trackingNo: asTrackingNo(`SF_SEED_${p._id}`),
         pickupRetryCount: 0,
         status: "signed",
         pickedUpAt,
@@ -488,7 +489,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     photos: readonly [string, string], hashes: readonly [string, string],
     extra: Partial<PhotoReviewDoc> & Pick<PhotoReviewDoc, "createdAt">,
   ): PhotoReviewDoc => ({
-    _id: asPhotoReviewId(_id), scene: "shipment_qc", targetId, weaverId: SEED.weaverMp.userId, skuCode,
+    _id: asPhotoReviewId(_id), scene: "shipment_qc", targetId: asPackageId(targetId), weaverId: SEED.weaverMp.userId, skuCode: asSkuCode(skuCode),
     photoSlots: { frontOnScaleCard: photos[0], sidePlumpness: photos[1] },
     photoFileIds: [photos[0], photos[1]], imageHashes: [hashes[0], hashes[1]],
     duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,

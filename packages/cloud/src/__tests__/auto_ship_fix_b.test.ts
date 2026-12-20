@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asPackageId, asSkuCode, asTicketId,
-  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
+  type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, asOrderId,
 } from "@wxtz/shared";
 import {
   InMemoryDb, atomicPatchStateDoc, commitDouyinImport, dispatchOfferId, dispatchPoolTick, respondDispatchOffer,
@@ -36,11 +36,11 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
     await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_wait_2h", { channel: "douyin_online", status: "paid", reservedStockDocId: stkId }));
     await db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(weaver._id, "TZ-SASA-01", {
       availableQty: 0, reservedQty: 1,
-      reservations: [{ orderId: "ord_pkg_wait_2h", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_wait_2h" }],
+      reservations: [{ orderId: asOrderId("ord_pkg_wait_2h"), qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: asPackageId("pkg_wait_2h") }],
     }));
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
       channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-ENROLL-HOLD") })], totalMin: 90,
       isReadyStockReuse: true, reservedStockDocId: stkId,
       dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
     }));
@@ -48,14 +48,14 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
   // (c) promisedShipDeadlineAt < 24h away -> stays waiting_dispatch and creates tkt_dispatch_wait_* alert
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
+    itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-ENROLL-HOLD") })], totalMin: 90,
     dispatchableAt: T0 - 10 * MINUTE_MS, promisedShipDeadlineAt: T0 + 23 * HOUR_MS, updatedAt: T0 - 10 * MINUTE_MS,
     externalOrderIds: ["DY_NEAR_DDL"],
   }));
   // Fresh unmatchable package (<2h, no <24h deadline, totalMin <= max budget) -> stays waiting_dispatch without alert
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_keep_waiting", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
+    itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-ENROLL-HOLD") })], totalMin: 90,
     dispatchableAt: T0 - 30 * MINUTE_MS, promisedShipDeadlineAt: T0 + 48 * HOUR_MS, updatedAt: T0 - 30 * MINUTE_MS,
     externalOrderIds: ["DY_KEEP_WAIT"],
   }));
@@ -178,7 +178,7 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
     [COLLECTIONS.ORDERS, mkOrder("ord_dy_rs_1", { channel: "douyin_online", externalOrderId: "DY_RS_REF_1", status: "paid", reservedStockDocId: stkId })],
     [COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", {
       availableQty: 0, reservedQty: 1,
-      reservations: [{ orderId: "ord_dy_rs_1", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_dy_rs_1" }],
+      reservations: [{ orderId: asOrderId("ord_dy_rs_1"), qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: asPackageId("pkg_dy_rs_1") }],
     })],
     [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: "douyin_online:DY_RS_REF_1", orderId: "ord_dy_rs_1", packageId: "pkg_dy_rs_1", createdAt: T0 }],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_rs_1", {

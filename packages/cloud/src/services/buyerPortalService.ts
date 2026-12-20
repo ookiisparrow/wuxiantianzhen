@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, asSkuCode, classifyGatewayError } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, classifyGatewayError } from "@wxtz/shared";
 import type { Fen, ProductDoc, UserDoc } from "@wxtz/shared";
 import { pickDefaultAddress } from "../kit/address.ts";
 import type { MiniProgramApp } from "../kit/auth.ts";
@@ -42,7 +42,7 @@ export async function listBuyerCatalog(
   for (const s of stocks) readyStockBySku[s.skuCode] = (readyStockBySku[s.skuCode] ?? 0) + s.availableQty;
   if (!includeSellability) return { products, readyStockBySku };
   const [buyer, styleMap, rawWeavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
-    findOptionalMpBuyer(db, app, openid), getManyByIds(db, COLLECTIONS.STYLES, skuCodes.map((s) => asSkuCode(s))),
+    findOptionalMpBuyer(db, app, openid), getManyByIds(db, COLLECTIONS.STYLES, skuCodes),
     db.findWhere(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
     db.findWhere(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
     readMiniappHorizon(db),

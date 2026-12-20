@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, asFen, asPackageId, asPhotoReviewId, asShipmentId, asTicketId, type PhotoReviewDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, asFen, asPackageId, asPhotoReviewId, asShipmentId, asTicketId, type PhotoReviewDoc, asSkuCode, asTrackingNo } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -47,7 +47,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     _id: asShipmentId("shp_pkg_1530"),
     packageId: asPackageId("pkg_1530"),
     fulfillMode: "douyin_online",
-    trackingNo: "758000111222",
+    trackingNo: asTrackingNo("758000111222"),
     carrierCode: "zhongtong",
     pickupScheduledAt: booked1530,
     pickupRetryCount: 0,
@@ -82,7 +82,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     _id: asShipmentId("shp_pkg_1030"),
     packageId: asPackageId("pkg_1030"),
     fulfillMode: "douyin_online",
-    trackingNo: "758000111333",
+    trackingNo: asTrackingNo("758000111333"),
     carrierCode: "yunda",
     pickupScheduledAt: booked1030,
     pickupRetryCount: 0,
@@ -165,7 +165,7 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
     reviewMode: "required",
     dispatchableAt: t2230,
     dueAt: t2230 + 72 * HOUR_MS,
-    itemsSnapshot: [{ skuCode: "SKU-1", skuName: "挂件", qty: 1, standardMin: 30, yarnBomSnapshot: [], materialCostFen: asFen(100), craftFeeFen: asFen(1500), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+    itemsSnapshot: [{ skuCode: asSkuCode("SKU-1"), skuName: "挂件", qty: 1, standardMin: 30, yarnBomSnapshot: [], materialCostFen: asFen(100), craftFeeFen: asFen(1500), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
     updatedAt: t2230,
   }));
 

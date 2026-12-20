@@ -6,7 +6,7 @@ import {
   classifyDoudianPreDispatchAction, computeDoudianPickupSchedule, evaluateFourDispatchGates,
   inferEnvStageFromUrl, parseDouyinSpreadsheetBuffer,
   type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
-  type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
+  type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, asOrderId, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb, buildDoudianAddressTodos, commitDouyinImport, confirmDouyinPickupCancelled,
@@ -176,8 +176,8 @@ test("R3-M2-01 & M2-03 & M2-04 & M2-05: multi-item stock restock, shop-scoped di
     assignedWeaverId: "usr_w_m201",
     status: "cancelled_made",
     itemsSnapshot: [
-      { skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(0), saleType: "made_to_order" },
-      { skuCode: "TZ-SASA-01", skuName: "sasa", qty: 2, standardMin: 90, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(0), saleType: "made_to_order" },
+      { skuCode: asSkuCode("TZ-SASA-01"), skuName: "sasa", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(0), saleType: "made_to_order" },
+      { skuCode: asSkuCode("TZ-SASA-01"), skuName: "sasa", qty: 2, standardMin: 90, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(0), saleType: "made_to_order" },
     ],
   });
   await registerCancelledPackageToWeaverStock(db, multiSkuPkg, T0);
@@ -495,7 +495,7 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
     [COLLECTIONS.SHIPMENTS, mkShipment("pkg_m805_sched", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD805001" })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_m805_offered", { channel: "douyin_online", status: "offered", assignedWeaverId: wHold._id, attemptCount: 1, isReadyStockReuse: true, reservedStockDocId: stockId805 })],
     [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId("pkg_m805_offered", 1), "pkg_m805_offered", wHold._id, { status: "pending" })],
-    [COLLECTIONS.WEAVER_STOCK, mkStock(wHold._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_pkg_m805_offered", packageId: "pkg_m805_offered", qty: 1, expireAt: T0 + HOUR_MS }] })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wHold._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_pkg_m805_offered"), packageId: asPackageId("pkg_m805_offered"), qty: 1, expireAt: T0 + HOUR_MS }] })],
   ]);
   const held = await h.admin("admin.holdPackage", { packageId: "pkg_m805_ok", reason: "买家要求改期" }, T0);
   assert.equal(held.package.status, "manual_hold");
