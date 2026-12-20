@@ -1,13 +1,21 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   evaluateAftersaleGuard, normalizeDoudianShopId, resolveRefundFulfillmentCard,
-  type DoudianExportReportKind, type DoudianExportTriggerResult,
+  type DoudianExportReportKind, type DoudianExportTriggerResult, type EnvStage,
   type OrderFulfillmentCard, type OrdersPullResult, type StockSyncResult,
 } from "@wxtz/shared";
 import type { BrowserLockToken } from "../browserSession.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "../csvHotFolder.ts";
 import { buildWalStuckExceptionPayloads } from "../drivers/dispatchWalReconciler.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
-import { isLoopbackHttpUrl, resolveEffectiveWriteStage } from "../ego/riskForensics.ts";
+import { isBackgroundAutoExportAllowed } from "../ego/exportCenterDriver.ts";
+import {
+  assertLiveDoudianPullAllowed,
+  isLoopbackHttpUrl,
+  resolveEffectiveWriteStage,
+  type DoudianOutboundReadAction,
+} from "../ego/riskForensics.ts";
 import { errMsg } from "../fsUtils.ts";
 import {
   AUTO_CANCEL_COOLDOWN_MS, decideAutoCancelItemAction, decideAutoCancelPostConfirmCooldown, decideAutoReshipEligibility,
@@ -17,7 +25,7 @@ import { maybeAutoSyncPendingWeaverAddresses } from "./addressAutoSync.ts";
 import {
   AUTO_OVERFLOW_STICKY_MS, EXPORT_REPORT_KINDS, PENDING_EXPORT_TASK_TTL_MS,
   classifyRiskOrAuthError, isPosNum, type AutoReshipTasksResult,
-  type EgoDriverWithR3Extensions, type EngineContext, type WorkstationAutopilotMode,
+  type EgoDriverWithR3Extensions, type EngineContext, type EngineMutableState, type WorkstationAutopilotMode,
 } from "./autopilotTypes.ts";
 import { isBrowserDisconnectError } from "./livenessGuard.ts";
 import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./poisonOrderAlerts.ts";
@@ -25,6 +33,75 @@ import {
   buildHotFolderErrorAlert, computeExportWindowSec, computeSafeStockCruiseTargets,
   filterStagingSafeStockTargets, resolveSafeStockCloudSettings,
 } from "./scheduleBoundary.ts";
+
+export const DEFAULT_HOT_FOLDER_STABILITY_MS = 2500;
+
+export interface EngineHotFolderPolicy {
+  scopeByEnv?: boolean;
+  minFileStabilityMs?: number;
+}
+
+const engineHotFolderPolicyMap = new WeakMap<EngineMutableState, EngineHotFolderPolicy>();
+const engineKnownStagingUrlsMap = new WeakMap<EngineMutableState, readonly string[]>();
+
+export function setEngineHotFolderPolicy(st: EngineMutableState, policy: EngineHotFolderPolicy): void {
+  engineHotFolderPolicyMap.set(st, { ...policy });
+}
+
+export function setEngineKnownStagingUrls(st: EngineMutableState, urls: readonly string[]): void {
+  engineKnownStagingUrlsMap.set(st, [...new Set(urls.map((u) => String(u ?? "").trim()).filter(Boolean))]);
+}
+
+export function getEngineKnownStagingUrls(st: EngineMutableState): readonly string[] {
+  return engineKnownStagingUrlsMap.get(st) ?? [];
+}
+
+function hasAnyEnvSubdirOnDisk(baseDir: string): boolean {
+  if (!baseDir || !fs.existsSync(baseDir)) return false;
+  for (const stage of ["local", "staging", "prod"] as const) {
+    const sub = path.join(baseDir, stage);
+    if (!fs.existsSync(sub)) continue;
+    try {
+      if (fs.statSync(sub).isDirectory()) return true;
+    } catch (err) {
+      console.warn(`[workstation] stat hot-folder stage subdir failed (${sub}):`, errMsg(err));
+    }
+  }
+  return false;
+}
+
+export function resolveEnvScopedHotFolderDir(
+  baseDir: string,
+  envStage: EnvStage,
+  opts?: { scopeByEnv?: boolean },
+): { hotFolderDir: string; scoped: boolean } {
+  const clean = baseDir.trim();
+  if (!clean) return { hotFolderDir: "", scoped: false };
+  const baseName = path.basename(clean).toLowerCase();
+  if (baseName === envStage) return { hotFolderDir: clean, scoped: true };
+  const shouldScope =
+    opts?.scopeByEnv === true
+      ? true
+      : opts?.scopeByEnv === false
+        ? false
+        : envStage !== "local" || hasAnyEnvSubdirOnDisk(clean);
+  if (!shouldScope) return { hotFolderDir: clean, scoped: false };
+  return { hotFolderDir: path.join(clean, envStage), scoped: true };
+}
+
+export function assertEnginePullAllowed(ctx: EngineContext, action: DoudianOutboundReadAction): void {
+  const { st, deps } = ctx;
+  if (st.config.channelDriver !== "ego_cdp") return;
+  const origin = deps.doudianOrigin?.trim();
+  if (!origin) return;
+  assertLiveDoudianPullAllowed({
+    cloudEndpointUrl: st.config.cloudEndpointUrl.trim(),
+    doudianOrigin: origin,
+    action,
+    envStage: ctx.getCloudEnvStage(),
+    stagingUrls: getEngineKnownStagingUrls(st),
+  });
+}
 
 function emitMakingRefundAlerts(
   ctx: EngineContext, ids: readonly string[],
@@ -47,6 +124,28 @@ function emitQuarantinedCsvAlert(ctx: EngineContext, scan: CsvHotFolderScanResul
   if (!qAlert) return;
   ctx.pushException({ kind: "system_error", severity: "critical", title: qAlert.cardTitle, detail: qAlert.detail });
   ctx.notifyHumanAlert(qAlert.alertType, qAlert.alertTitle, qAlert.detail, "critical", qAlert.dedupeKey);
+}
+
+function emitHotFolderPoisonSkuAlerts(ctx: EngineContext, scan: CsvHotFolderScanResult): void {
+  if (!scan.skippedOrderErrors?.length) return;
+  const syntheticOrders: OrdersPullResult = {
+    driver: ctx.st.config.channelDriver,
+    ordersCount: scan.committedOrders,
+    aftersalesCount: scan.committedRefunds,
+    skippedClosedAftersales: 0,
+    highRiskMakingRefunds: [],
+    committedSummary: {
+      createdPackages: scan.committedOrders,
+      mergedOrders: 0,
+      cancelledPreMake: 0,
+      skippedOrderErrors: scan.skippedOrderErrors,
+    },
+  };
+  for (const sp of buildPoisonOrderAlertSpecs(syntheticOrders)) {
+    ctx.log("warn", sp.detail);
+    ctx.pushException({ kind: "system_error", severity: "critical", title: sp.cardTitle, detail: sp.detail });
+    ctx.notifyHumanAlert(sp.alertType, sp.alertTitle, sp.detail, "critical", sp.dedupeKey);
+  }
 }
 
 export async function handleCsvHotFolderPostIngestOp(
@@ -76,20 +175,35 @@ export async function handleCsvHotFolderPostIngestOp(
 }
 
 export function executeHotFolderScanWithLockOp(
-  ctx: EngineContext, token: BrowserLockToken, opts?: { deferPostIngest?: boolean },
+  ctx: EngineContext, token: BrowserLockToken, opts?: { deferPostIngest?: boolean; skipStabilityPaths?: ReadonlySet<string> },
 ): Promise<CsvHotFolderScanResult> {
   const { st, deps } = ctx;
   if (st.hotFolderScanPromise) return st.hotFolderScanPromise;
   const run = (async () => {
+    const policy = engineHotFolderPolicyMap.get(st);
+    const envStage = ctx.getCloudEnvStage();
+    const rawBaseDir = (st.config.csvHotFolderDir ?? deps.opts.defaultHotFolderDir ?? "").trim();
+    const { hotFolderDir, scoped } = resolveEnvScopedHotFolderDir(rawBaseDir, envStage, {
+      ...(policy?.scopeByEnv !== undefined ? { scopeByEnv: policy.scopeByEnv } : {}),
+    });
+    const minFileStabilityMs =
+      policy?.minFileStabilityMs !== undefined
+        ? policy.minFileStabilityMs
+        : scoped
+          ? DEFAULT_HOT_FOLDER_STABILITY_MS
+          : 0;
     const res = await scanAndIngestCsvHotFolder({
-      hotFolderDir: (st.config.csvHotFolderDir ?? deps.opts.defaultHotFolderDir ?? "").trim(),
+      hotFolderDir,
       cloud: st.cloud, doudianShopId: st.config.doudianShopId, processedHashes: st.processedCsvHashes,
       onProcessedHashesChange: (next) => { st.processedCsvHashes = next; deps.opts.onProcessedCsvHashesPersist?.(next); },
       nowFn: deps.nowFn,
+      ...(minFileStabilityMs > 0 ? { minFileStabilityMs } : {}),
+      ...(opts?.skipStabilityPaths?.size ? { skipStabilityPaths: opts.skipStabilityPaths } : {}),
     });
     st.processedCsvHashes = res.nextProcessedHashes;
     st.lastHotFolderScan = res;
     if (res.ingestedFiles.length) ctx.log("ok", `热文件夹入库 ${res.ingestedFiles.length} 份文件（订单 ${res.committedOrders} / 售后 ${res.committedRefunds} / 物流 ${res.committedLogistics} / 运费 ${res.committedBills}）`);
+    emitHotFolderPoisonSkuAlerts(ctx, res);
     if (res.deferredUnpairedOrders.length) {
       st.consecutiveDeferredUnpairedScans++;
       ctx.log("warn", `热文件夹暂缓 ${res.deferredUnpairedOrders.length} 份未配对订单表（等待同批售后表）`);
@@ -168,17 +282,22 @@ export function setPendingExportTaskOp(ctx: EngineContext, reportKind: DoudianEx
 
 export async function runExportAndIngestInternalOp(
   ctx: EngineContext, token: BrowserLockToken, reportKind: DoudianExportReportKind,
-  lookbackDays?: number, opts?: { skipHotFolderScan?: boolean; resumeTaskId?: string },
+  lookbackDays?: number, opts?: { skipHotFolderScan?: boolean; resumeTaskId?: string; degradeOnlyOnVerify?: boolean },
 ): Promise<DoudianExportTriggerResult> {
   const { st, deps } = ctx;
   if (st.riskPaused) return makeRiskPausedExportResult(ctx, reportKind);
+  assertEnginePullAllowed(ctx, "export_report");
   const resumeTaskId = opts?.resumeTaskId?.trim() || undefined;
   const nowMs = deps.nowFn(), cooldownUntil = st.exportCooldownUntil[reportKind] ?? 0;
   if (!resumeTaskId && cooldownUntil > nowMs) {
     return { ok: false, reportKind, status: "cooldown", reason: `抖店 ${reportKind} 导出处于冷却期内，请 ${Math.max(1, Math.ceil((cooldownUntil - nowMs) / 1000))} 秒后再试` };
   }
   const { startSec, endSec } = computeExportWindowSec(nowMs, lookbackDays);
-  const saveDir = (st.config.csvHotFolderDir ?? deps.opts.defaultHotFolderDir ?? ".local-dev/csv-hotfolder").trim();
+  const policy = engineHotFolderPolicyMap.get(st);
+  const rawBaseDir = (st.config.csvHotFolderDir ?? deps.opts.defaultHotFolderDir ?? ".local-dev/csv-hotfolder").trim();
+  const { hotFolderDir: saveDir } = resolveEnvScopedHotFolderDir(rawBaseDir, ctx.getCloudEnvStage(), {
+    ...(policy?.scopeByEnv !== undefined ? { scopeByEnv: policy.scopeByEnv } : {}),
+  });
   const res = await deps.opts.egoDriver.triggerExportReport({ reportKind, startSec, endSec, saveDir, ...(resumeTaskId ? { resumeTaskId } : {}), lockToken: token });
   const cooldownMs = res.status !== "failed" && (reportKind === "orders" || reportKind === "aftersales") ? 5 * 60_000 : 3 * 60_000;
   if (res.status === "downloaded" || res.status === "queued" || res.status === "cooldown" || res.status === "failed") {
@@ -190,6 +309,22 @@ export async function runExportAndIngestInternalOp(
   if (res.status === "needs_human_verify") {
     if (res.verifyType === "password_zip" || res.verifyType === "not_allowed") setPendingExportTaskOp(ctx, reportKind, undefined);
     const kind: "captcha" | "auth_expired" = res.verifyType === "auth_expired" ? "auth_expired" : "captcha";
+    if (opts?.degradeOnlyOnVerify && kind !== "auth_expired") {
+      st.exportCooldownUntil = { ...st.exportCooldownUntil, [reportKind]: deps.nowFn() + 10 * 60_000 };
+      deps.opts.onExportCooldownsPersist?.({ ...st.exportCooldownUntil });
+      const detail = res.reason || `抖店 ${reportKind} 后台导出触发安全验证，已仅降级导出通道并保持自动巡航继续运行`;
+      ctx.log("warn", detail);
+      ctx.pushException({
+        kind: "system_error",
+        severity: "warn",
+        title: `抖店导出通道（${reportKind}）触发验证已降级`,
+        detail,
+        sourcePhase: "sync_orders",
+      });
+      ctx.notifyHumanAlert("export_verify_degraded", `无限天真 · 导出通道（${reportKind}）降级提醒`, detail, "warn", reportKind);
+      ctx.emit();
+      return res;
+    }
     ctx.tripRisk(kind, res.reason || "请在抖店导出中心完成安全验证后恢复自动巡航", {
       title: `抖店导出（${reportKind}）触发人工验证`, pauseReason: res.reason || `抖店导出（${reportKind}）需要人工验证`,
       pauseOpts: {
@@ -202,7 +337,8 @@ export async function runExportAndIngestInternalOp(
   if (res.status === "downloaded") {
     ctx.log("ok", `抖店导出文件已下载（${reportKind}）：${res.fileName ?? res.savedPath ?? ""}`);
     if (!opts?.skipHotFolderScan) {
-      try { await executeHotFolderScanWithLockOp(ctx, token); } catch (err) {
+      const skipStabilityPaths = res.savedPath ? new Set([path.resolve(res.savedPath)]) : undefined;
+      try { await executeHotFolderScanWithLockOp(ctx, token, { ...(skipStabilityPaths ? { skipStabilityPaths } : {}) }); } catch (err) {
         if (classifyRiskOrAuthError(err)) throw err;
         const detail = `导出后自动扫描热文件夹异常：${errMsg(err)}`;
         ctx.log("error", detail);
@@ -239,10 +375,12 @@ export async function resumePendingExportsAndScanOp(ctx: EngineContext): Promise
   }
   await ctx.runExclusive("sync_orders", "收到导出就绪推送，正在续拉导出文件并入库...", async (token) => {
     const resumeErrors: string[] = [];
+    const downloadedPaths = new Set<string>();
     for (const [kind, taskId] of entries) {
       if (st.riskPaused || ctx.isAborting()) break;
       try {
-        const r = await runExportAndIngestInternalOp(ctx, token, kind, undefined, { skipHotFolderScan: true, resumeTaskId: taskId });
+        const r = await runExportAndIngestInternalOp(ctx, token, kind, undefined, { skipHotFolderScan: true, resumeTaskId: taskId, degradeOnlyOnVerify: true });
+        if (r.status === "downloaded" && r.savedPath) downloadedPaths.add(path.resolve(r.savedPath));
         if (r.status === "failed") resumeErrors.push(`抖店 ${kind} 续拉导出失败：${r.reason ?? "未知原因"}`);
       } catch (err) {
         if (classifyRiskOrAuthError(err)) throw err;
@@ -251,7 +389,10 @@ export async function resumePendingExportsAndScanOp(ctx: EngineContext): Promise
     }
     const scanErrors: string[] = [];
     if (!st.riskPaused && !ctx.isAborting()) {
-      const scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
+      const scan = await executeHotFolderScanWithLockOp(ctx, token, {
+        deferPostIngest: true,
+        ...(downloadedPaths.size > 0 ? { skipStabilityPaths: downloadedPaths } : {}),
+      });
       await handleCsvHotFolderPostIngestOp(ctx, token, scan);
       if (scan.errors.length > 0) scanErrors.push(`导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`);
     }
@@ -473,10 +614,11 @@ export async function runOrdersAndStockCruiseOp(
   const suppressFirstIdle = !opts?.pullOnly, runStartEndpoint = st.config.cloudEndpointUrl.trim();
   const orders = await ctx.runExclusive("sync_orders", "正在旁路抓单与实时拦退...", async (token) => {
     const startedAt = deps.nowFn();
-    const useScheduledCsv = st.config.syncMode === "scheduled_csv" ||
-      (st.config.syncMode !== "page_json" && (Boolean(st.lastOrderPull?.overflowWarning?.overflow) || (st.lastOverflowAt > 0 && startedAt - st.lastOverflowAt < AUTO_OVERFLOW_STICKY_MS)));
+    const isExplicitScheduledCsv = st.config.syncMode === "scheduled_csv";
+    const isAutoOverflow = !isExplicitScheduledCsv && st.config.syncMode !== "page_json" &&
+      (Boolean(st.lastOrderPull?.overflowWarning?.overflow) || (st.lastOverflowAt > 0 && startedAt - st.lastOverflowAt < AUTO_OVERFLOW_STICKY_MS));
     let res: OrdersPullResult, csvPostIngestHandled = false;
-    if (useScheduledCsv) {
+    if (isExplicitScheduledCsv) {
       let scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
       emitQuarantinedCsvAlert(ctx, scan);
       if (scan.errors.length > 0) {
@@ -501,8 +643,14 @@ export async function runOrdersAndStockCruiseOp(
         if (afterRes?.status === "failed") { const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`; ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales"); throw new Error(errText); }
         const waitingQueuedOrders = ordRes.status === "queued" && scan.deferredUnpairedOrders.length === 0 && !scan.ingestedFiles.some((f) => f.kind === "orders");
         const waitingQueuedAftersales = afterRes?.status === "queued" && !scan.ingestedFiles.some((f) => f.kind === "refunds");
+        const downloadedPaths = new Set<string>();
+        if (ordRes.status === "downloaded" && ordRes.savedPath) downloadedPaths.add(path.resolve(ordRes.savedPath));
+        if (afterRes?.status === "downloaded" && afterRes.savedPath) downloadedPaths.add(path.resolve(afterRes.savedPath));
         if ((ordRes.status === "downloaded" || afterRes?.status === "downloaded") && !waitingQueuedOrders && !waitingQueuedAftersales && !st.riskPaused) {
-          scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
+          scan = await executeHotFolderScanWithLockOp(ctx, token, {
+            deferPostIngest: true,
+            ...(downloadedPaths.size > 0 ? { skipStabilityPaths: downloadedPaths } : {}),
+          });
           totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
           if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
           for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
@@ -534,9 +682,111 @@ export async function runOrdersAndStockCruiseOp(
         captureMetrics: { orderPagesCaptured: 0, orderCaptureMethod: "scheduled_csv", aftersalePagesCaptured: 0, aftersaleCaptureMethod: "scheduled_csv", durationMs: Math.max(0, deps.nowFn() - startedAt) },
         committedSummary: { createdPackages: totalCommittedOrders, mergedOrders: 0, cancelledPreMake: 0, ...(anyCsvCommitted || mergedCancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] } : {}) },
       };
+    } else if (isAutoOverflow) {
+      let scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
+      emitQuarantinedCsvAlert(ctx, scan);
+      if (scan.errors.length > 0) {
+        if (scan.committedRefundExternalIds.length > 0) await handleCsvHotFolderPostIngestOp(ctx, token, scan, { skipAutoCancel: true });
+        const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
+        ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
+        throw new Error(errText);
+      }
+      const hasPairedCsvAlready = scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds");
+      let totalCommittedOrders = scan.committedOrders, totalCommittedRefunds = scan.committedRefunds;
+      let anyCsvCommitted = scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0;
+      const mergedRefundExternalIds = new Set<string>(scan.committedRefundExternalIds);
+      const mergedRefundParents: Record<string, string> = { ...(scan.committedRefundParentByExternalId ?? {}) };
+      const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
+      let orderPullFromPage: OrdersPullResult | undefined;
+
+      if (!hasPairedCsvAlready && !st.riskPaused) {
+        if (isBackgroundAutoExportAllowed("aftersales") && !scan.ingestedFiles.some((f) => f.kind === "refunds")) {
+          const validAfterResume = ctx.getValidPendingExportTaskId("aftersales");
+          const afterRes = await runExportAndIngestInternalOp(ctx, token, "aftersales", 30, {
+            skipHotFolderScan: true,
+            degradeOnlyOnVerify: true,
+            ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}),
+          });
+          if (afterRes.status === "needs_human_verify" && afterRes.verifyType === "auth_expired") {
+            throw new Error(`AUTH_EXPIRED: ${afterRes.reason ?? "抖店 aftersales 导出登录失效"}`);
+          }
+          if (afterRes.status === "downloaded" && !st.riskPaused) {
+            const downloadedPaths = afterRes.savedPath ? new Set([path.resolve(afterRes.savedPath)]) : undefined;
+            scan = await executeHotFolderScanWithLockOp(ctx, token, {
+              deferPostIngest: true,
+              ...(downloadedPaths ? { skipStabilityPaths: downloadedPaths } : {}),
+            });
+            totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
+            if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
+            for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
+            if (scan.committedRefundParentByExternalId) Object.assign(mergedRefundParents, scan.committedRefundParentByExternalId);
+            for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
+            emitQuarantinedCsvAlert(ctx, scan);
+          }
+        }
+        if (!scan.ingestedFiles.some((f) => f.kind === "orders") && !st.riskPaused) {
+          if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+            assertEnginePullAllowed(ctx, "pull_orders");
+            let preWalOk = false;
+            if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
+              try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
+                if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
+                for (const card of buildWalStuckExceptionPayloads(walErr.entries)) ctx.pushException(card);
+                ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
+              }
+            }
+            orderPullFromPage = await deps.opts.egoDriver.pullOrdersAndAftersales({
+              forceFull: opts?.forceFull,
+              priorDeltaProbe: st.lastSyncedDeltaProbe,
+              skipPrePullWalReconcile: preWalOk,
+              skipAftersalePull: true,
+              onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
+            });
+          } else {
+            orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales();
+          }
+          for (const id of orderPullFromPage.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
+        }
+      }
+      const combinedScan: CsvHotFolderScanResult = {
+        ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
+        ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
+      };
+      const { highRiskMakingRefunds, highRiskMakingRefundCards } = await handleCsvHotFolderPostIngestOp(ctx, token, combinedScan, { skipAutoCancel: true });
+      const allHighRisk = [...new Set([...highRiskMakingRefunds, ...(orderPullFromPage?.highRiskMakingRefunds ?? [])])];
+      const allHighRiskCards: Record<string, OrderFulfillmentCard> = {
+        ...(orderPullFromPage?.highRiskMakingRefundCards ?? {}),
+        ...highRiskMakingRefundCards,
+      };
+      csvPostIngestHandled = true;
+      res = {
+        driver: st.config.channelDriver,
+        ordersCount: totalCommittedOrders + (orderPullFromPage?.ordersCount ?? 0),
+        aftersalesCount: totalCommittedRefunds + (orderPullFromPage?.aftersalesCount ?? 0),
+        skippedClosedAftersales: orderPullFromPage?.skippedClosedAftersales ?? 0,
+        highRiskMakingRefunds: allHighRisk,
+        ...(orderPullFromPage?.missingSkuOrderIds?.length ? { missingSkuOrderIds: orderPullFromPage.missingSkuOrderIds } : {}),
+        ...(orderPullFromPage?.isolatedOrderIds?.length ? { isolatedOrderIds: orderPullFromPage.isolatedOrderIds } : {}),
+        ...(Object.keys(allHighRiskCards).length > 0 ? { highRiskMakingRefundCards: allHighRiskCards } : {}),
+        captureMetrics: {
+          orderPagesCaptured: orderPullFromPage?.captureMetrics?.orderPagesCaptured ?? 0,
+          orderCaptureMethod: hasPairedCsvAlready || !orderPullFromPage ? "scheduled_csv" : (orderPullFromPage.captureMetrics?.orderCaptureMethod ?? "direct_fetch"),
+          aftersalePagesCaptured: 0,
+          aftersaleCaptureMethod: "scheduled_csv",
+          durationMs: Math.max(0, deps.nowFn() - startedAt),
+        },
+        committedSummary: {
+          createdPackages: totalCommittedOrders + (orderPullFromPage?.committedSummary?.createdPackages ?? 0),
+          mergedOrders: orderPullFromPage?.committedSummary?.mergedOrders ?? 0,
+          cancelledPreMake: orderPullFromPage?.committedSummary?.cancelledPreMake ?? 0,
+          ...(orderPullFromPage?.committedSummary?.skippedOrderErrors?.length ? { skippedOrderErrors: orderPullFromPage.committedSummary.skippedOrderErrors } : {}),
+          ...(anyCsvCommitted || mergedCancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] } : {}),
+        },
+      };
     } else {
       try {
         if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+          assertEnginePullAllowed(ctx, "pull_orders");
           let preWalOk = false;
           if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
             try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
@@ -554,8 +804,8 @@ export async function runOrdersAndStockCruiseOp(
       } catch (err) {
         if ((st.config.syncMode ?? "auto") === "auto" && /truncated|截断/i.test(errMsg(err))) {
           st.lastOverflowAt = deps.nowFn();
-          ctx.log("warn", `页面直抓触发分页截断，已记录溢出时间戳以自动切换定时导出 CSV：${errMsg(err)}`);
-          ctx.notifyHumanAlert("overflow_csv", "无限天真 · 已触发自动切换表格导单", `页面直抓分页截断（${errMsg(err).slice(0, 80)}），工作站将在后续巡航自动切换定时导出 CSV`, "warn");
+          ctx.log("warn", `页面直抓触发分页截断，已记录溢出时间戳以自动切换后台售后导出（订单保持分页直抓）：${errMsg(err)}`);
+          ctx.notifyHumanAlert("overflow_csv", "无限天真 · 已触发自动切换表格导单", `页面直抓分页截断（${errMsg(err).slice(0, 80)}），工作站将在后续巡航自动切换后台售后导表`, "warn");
         }
         throw err;
       }
@@ -621,7 +871,8 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
   return ctx.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async (token) => {
     const planSrc = st.config.cloudEndpointUrl.trim(), initialStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
     const stockOrigin = ctx.resolveFirewallDoudianOrigin("stock_update");
-    if (stockOrigin && !isLoopbackHttpUrl(stockOrigin) && resolveEffectiveWriteStage({ cloudEndpointUrl: planSrc, envStage: initialStage }) === "local") {
+    const knownStagingUrls = getEngineKnownStagingUrls(st);
+    if (stockOrigin && !isLoopbackHttpUrl(stockOrigin) && resolveEffectiveWriteStage({ cloudEndpointUrl: planSrc, envStage: initialStage, stagingUrls: knownStagingUrls }) === "local") {
       ctx.assertEngineWriteAllowed("stock_update", { sourceCloudEndpointUrl: planSrc, sourceEnvStage: initialStage });
     }
     if (!st.cloud) throw new Error("未连接云端后台，无法获取安全库存水位");
@@ -650,7 +901,7 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       ctx.notifyHumanAlert("tax_redline", "无限天真 · 月度免税红线自动刹车已触发", brakeHitReason, taxSeverity);
     }
     let effectiveTargets = targets;
-    const effectiveStage = resolveEffectiveWriteStage({ cloudEndpointUrl: st.config.cloudEndpointUrl.trim(), sourceCloudEndpointUrl: planSrc, envStage: ctx.getCloudEnvStage(), sourceEnvStage: planSrcStage });
+    const effectiveStage = resolveEffectiveWriteStage({ cloudEndpointUrl: st.config.cloudEndpointUrl.trim(), sourceCloudEndpointUrl: planSrc, envStage: ctx.getCloudEnvStage(), sourceEnvStage: planSrcStage, stagingUrls: knownStagingUrls });
     if (effectiveStage === "staging" && stockOrigin && !isLoopbackHttpUrl(stockOrigin)) {
       const { allowed, skipped } = filterStagingSafeStockTargets(targets, process.env);
       if (skipped.length > 0) ctx.log("warn", `线上测试库（staging）安全红线：已跳过 ${skipped.length} 款非白名单正式商品库存写入（${skipped.map((s) => s.skuCode).slice(0, 5).join("、")}）`);

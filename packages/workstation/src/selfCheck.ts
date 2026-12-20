@@ -247,6 +247,14 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
             healedNote = rec2.detail;
           }
         }
+        if (probe.shopMismatch) {
+          return {
+            status: "fail",
+            summary: "抖店登录店铺身份不匹配（SHOP_MISMATCH）",
+            detail: probe.shopMismatch.slice(0, 240),
+            hint: "请核对 ego lite 当前登录的抖店店铺与工作站配置的 D1/D2 店铺是否一致，切回正确店铺后重试。",
+          };
+        }
         if (probe.authRedirected) {
           return { status: "fail", summary: "抖店后台登录已失效", detail: `页面已跳至登录页：${probe.finalUrl}`, hint: "请在 ego lite 浏览器中重新扫码登录抖店后台，再点「一键自检」复核。" };
         }
@@ -259,7 +267,16 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           ? { status: "healed", summary: `已自动修复假死：${healedNote}` }
           : { status: "pass", summary: "ego-browser 在线，抖店登录态有效且无滑块拦截" };
       } catch (err) {
-        return { status: "fail", summary: "无法探测抖店会话或 ego-browser 异常", detail: errMsg(err).slice(0, 200), hint: "自动恢复未成功，请手动重启 ego lite 浏览器或检查工作站日志。" };
+        const msg = errMsg(err);
+        if (/SHOP_MISMATCH/.test(msg)) {
+          return {
+            status: "fail",
+            summary: "抖店登录店铺身份不匹配（SHOP_MISMATCH）",
+            detail: msg.slice(0, 240),
+            hint: "请核对 ego lite 当前登录的抖店店铺与工作站配置的 D1/D2 店铺是否一致，切回正确店铺后重试。",
+          };
+        }
+        return { status: "fail", summary: "无法探测抖店会话或 ego-browser 异常", detail: msg.slice(0, 200), hint: "自动恢复未成功，请手动重启 ego lite 浏览器或检查工作站日志。" };
       }
     });
 

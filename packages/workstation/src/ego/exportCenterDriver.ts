@@ -58,6 +58,13 @@ export const EXPORT_PAGE_URLS: Readonly<Record<DoudianExportReportKind, string>>
   shipping_bills: DOUDIAN_PAGE_URLS.shippingBill,
 });
 
+export const SMS_GATED_EXPORT_KINDS: ReadonlySet<DoudianExportReportKind> = new Set<DoudianExportReportKind>(["orders"]);
+export const BACKGROUND_AUTO_EXPORT_KINDS: ReadonlySet<DoudianExportReportKind> = new Set<DoudianExportReportKind>(["aftersales", "parcels"]);
+
+export function isBackgroundAutoExportAllowed(reportKind: DoudianExportReportKind): boolean {
+  return BACKGROUND_AUTO_EXPORT_KINDS.has(reportKind) && !SMS_GATED_EXPORT_KINDS.has(reportKind);
+}
+
 export function buildExportTriggerScriptSnippet(params: {
   reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; inPageRateOpts?: InPageRiskFetchOptions; maxPollTries?: number; pollDelayMs?: number;
 }): string {

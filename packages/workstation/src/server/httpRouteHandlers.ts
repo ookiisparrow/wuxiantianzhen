@@ -31,7 +31,7 @@ import {
   probeSwitchCloud,
   type RunSharedRefreshSessionFn,
 } from "./cloudHttpClient.ts";
-import { buildProdProfile } from "./stateMigrationAndLock.ts";
+import { buildProdProfile, buildStagingProfile, type PersistedStagingCloudProfile } from "./stateMigrationAndLock.ts";
 
 const BOOL_CONFIG_KEYS = [
   "autopilotEnabled", "enableAutoStockCruise",
@@ -172,6 +172,21 @@ export interface WorkstationHttpRoutesDeps {
     },
     syncOpts?: { preserveRotatedCreds?: boolean },
   ) => void;
+  getStagingProfile: () => PersistedStagingCloudProfile | undefined;
+  setStagingProfile: (profile: PersistedStagingCloudProfile | undefined) => void;
+  clearInvalidStagingProfileCreds: () => void;
+  syncStagingProfileFromLiveConfig: (
+    cfg: {
+      cloudEndpointUrl: string;
+      cloudAdminToken?: string;
+      deviceId?: string;
+      deviceRefreshToken?: string;
+      autopilotEnabled?: boolean;
+      autopilotMode?: WorkstationConfig["autopilotMode"];
+    },
+    syncOpts?: { preserveRotatedCreds?: boolean },
+  ) => void;
+  getKnownStagingUrls: () => readonly string[];
   setPreserveProdProfileCreds: (val: boolean) => void;
   swapEnvRuntimeSlot: (fromStage: EnvRuntimeSlotKey, toStage: EnvRuntimeSlotKey) => void;
   persistNow: (cfgOverride?: WorkstationConfig) => boolean;
@@ -186,6 +201,14 @@ function logDrainError(err: unknown): void {
 
 export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record<string, RouteHandler> {
   const { engine, taskQueue, wsHub, forensics, cloud } = deps;
+  const inferStage = (rawUrl: string) => {
+    const stagingUrls = deps.getKnownStagingUrls();
+    return inferEnvStageFromUrl(rawUrl, stagingUrls.length > 0 ? { stagingUrls } : undefined);
+  };
+  const isAllowedEndpoint = (rawUrl: string) => {
+    if (isAllowedCloudEndpointUrl(rawUrl)) return true;
+    return deps.getKnownStagingUrls().includes(rawUrl.trim()) && isAllowedExternalEndpointUrl(rawUrl);
+  };
   const okJson = (res: http.ServerResponse, data: unknown, extra?: Record<string, unknown>) =>
     sendJson(res, 200, { ok: true, ...extra, data });
   const badReq = (res: http.ServerResponse, message: string, code = "VALIDATION_ERROR") =>
@@ -244,14 +267,14 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     }
     if (typeof body.cloudEndpointUrl === "string") {
       const candidate = body.cloudEndpointUrl.trim();
-      if (candidate && !isAllowedCloudEndpointUrl(candidate)) return badReq(res, `云端网关地址不在受信任白名单内：${candidate}`);
+      if (candidate && !isAllowedEndpoint(candidate)) return badReq(res, `云端网关地址不在受信任白名单内：${candidate}`);
       body.cloudEndpointUrl = candidate;
     }
     if (
       typeof body.cloudEndpointUrl === "string" &&
       liveBefore.prodEndpointLocked !== false &&
-      inferEnvStageFromUrl(liveBefore.cloudEndpointUrl) === "prod" &&
-      inferEnvStageFromUrl(body.cloudEndpointUrl) !== "prod" &&
+      inferStage(liveBefore.cloudEndpointUrl) === "prod" &&
+      inferStage(body.cloudEndpointUrl) !== "prod" &&
       body.prodEndpointLocked !== false
     ) {
       return errJson(res, 409, "PROD_ENDPOINT_LOCKED", "生产防劫持锁已开启，禁止测试页静默改写工作站网关；如需本地演练请使用环境切换功能显式切换");
@@ -260,7 +283,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       typeof body.cloudEndpointUrl === "string" &&
       body.cloudEndpointUrl.trim() !== "" &&
       liveBefore.cloudEndpointUrl.trim() !== "" &&
-      inferEnvStageFromUrl(body.cloudEndpointUrl) !== inferEnvStageFromUrl(liveBefore.cloudEndpointUrl)
+      inferStage(body.cloudEndpointUrl) !== inferStage(liveBefore.cloudEndpointUrl)
     ) {
       return errJson(res, 409, "ENV_STAGE_SWITCH_REQUIRED", "跨环境阶段切换请通过 /api/workstation/switch-env 执行，以保障待跑队列、WAL 与运行时槽位隔离");
     }
@@ -269,7 +292,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     if (typeof body.deviceRefreshToken === "string") body.deviceRefreshToken = body.deviceRefreshToken.trim();
     if (isBlockedProdCredentialWipe({
       prodEndpointLocked: liveBefore.prodEndpointLocked,
-      isProdEndpoint: inferEnvStageFromUrl(liveBefore.cloudEndpointUrl) === "prod",
+      isProdEndpoint: inferStage(liveBefore.cloudEndpointUrl) === "prod",
       bodyProdEndpointLocked: body.prodEndpointLocked,
       allowCredentialClear: body.allowCredentialClear,
       liveAdminToken: liveBefore.cloudAdminToken,
@@ -295,8 +318,12 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       deviceId: (liveAfter.deviceId ?? "").trim(),
       deviceRefreshToken: (liveAfter.deviceRefreshToken ?? "").trim(),
     });
-    if (inferEnvStageFromUrl(nextEndpoint) === "prod") {
+    const nextStage = inferStage(nextEndpoint);
+    if (nextStage === "prod") {
       deps.syncProdProfileFromLiveConfig(liveAfter, { preserveRotatedCreds: preserveProdProfileCreds });
+      deps.persistNow(liveAfter);
+    } else if (nextStage === "staging") {
+      deps.syncStagingProfileFromLiveConfig(liveAfter, { preserveRotatedCreds: preserveProdProfileCreds });
       deps.persistNow(liveAfter);
     }
     if (body.autopilotEnabled === true) {
@@ -382,8 +409,8 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
   const handleSwitchEnv: RouteHandler = async (req, res) => {
     const body = await readJsonBody(req);
     const target = body.target;
-    if (target !== "prod" && target !== "local") {
-      return badReq(res, `不支持的目标环境：${String(target ?? "(空)")}（仅支持 prod / local）`);
+    if (target !== "prod" && target !== "staging" && target !== "local") {
+      return badReq(res, `不支持的目标环境：${String(target ?? "(空)")}（仅支持 prod / staging / local）`);
     }
     if (switchEnvInFlight) return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再试");
     const prevStage = engine.getCloudEnvStage();
@@ -436,7 +463,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         let targetEndpoint: string;
         if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim()) {
           const candidate = body.cloudEndpointUrl.trim();
-          if (!isAllowedCloudEndpointUrl(candidate) || inferEnvStageFromUrl(candidate) !== "prod") {
+          if (!isAllowedCloudEndpointUrl(candidate) || inferStage(candidate) !== "prod") {
             return badReq(res, `正式云端网关地址非法或非生产地址：${candidate}`);
           }
           targetEndpoint = candidate;
@@ -448,7 +475,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
         const candidateToken =
           trimStr(body.cloudAdminToken) ||
-          (inferEnvStageFromUrl(liveCfg.cloudEndpointUrl) === "prod" ? liveCfg.cloudAdminToken.trim() : "") ||
+          (inferStage(liveCfg.cloudEndpointUrl) === "prod" ? liveCfg.cloudAdminToken.trim() : "") ||
           (curProfile?.cloudAdminToken ?? "").trim();
         const candidateDeviceId = trimStr(body.deviceId) || (curProfile?.deviceId ?? "").trim() || (liveCfg.deviceId ?? "").trim();
         const candidateRefreshToken = trimStr(body.deviceRefreshToken) || (curProfile?.deviceRefreshToken ?? "").trim() || (liveCfg.deviceRefreshToken ?? "").trim();
@@ -508,7 +535,7 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
             cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
             autopilotEnabled: latestProfile?.autopilotEnabled, autopilotMode: latestProfile?.autopilotMode,
           }));
-          if (inferEnvStageFromUrl(engine.getConfig().cloudEndpointUrl) === "prod") {
+          if (inferStage(engine.getConfig().cloudEndpointUrl) === "prod") {
             deps.setLiveCreds({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
             engine.applyRefreshedCloudToken({ cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken });
           }
@@ -611,6 +638,155 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         });
       }
 
+      if (target === "staging") {
+        const curStagingProfile = deps.getStagingProfile();
+        const curProdProfile = deps.getProdProfile();
+        const rawCandidate = typeof body.cloudEndpointUrl === "string" ? body.cloudEndpointUrl.trim() : "";
+        const targetEndpoint =
+          rawCandidate ||
+          curStagingProfile?.cloudEndpointUrl ||
+          (process.env.WXTZ_STAGING_API_URL?.trim() || "");
+        if (!targetEndpoint || !isAllowedEndpoint(targetEndpoint) || isLoopbackHttpUrl(targetEndpoint)) {
+          return badReq(res, `线上测试（staging）网关地址非法：${targetEndpoint || "(空)"}`);
+        }
+        const prodProtectedUrls = new Set<string>([
+          DEFAULT_PROD_CLOUD_ENDPOINT_URL,
+          ...(curProdProfile?.cloudEndpointUrl ? [curProdProfile.cloudEndpointUrl.trim()] : []),
+        ]);
+        if (prodProtectedUrls.has(targetEndpoint)) {
+          return badReq(res, `禁止将正式云端地址作为线上测试（staging）地址切换：${targetEndpoint}`);
+        }
+
+        const liveBefore = engine.getConfig();
+        const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+        const candidateToken =
+          trimStr(body.cloudAdminToken) ||
+          (inferStage(liveBefore.cloudEndpointUrl) === "staging" ? liveBefore.cloudAdminToken.trim() : "") ||
+          (curStagingProfile?.cloudAdminToken ?? "").trim();
+        const candidateDeviceId = trimStr(body.deviceId) || (curStagingProfile?.deviceId ?? "").trim();
+        const candidateRefreshToken = trimStr(body.deviceRefreshToken) || (curStagingProfile?.deviceRefreshToken ?? "").trim();
+
+        const steps: SwitchEnvStepRecord[] = [];
+        const s1Start = Date.now();
+        if (!candidateToken && !(candidateDeviceId && candidateRefreshToken)) {
+          return errJson(res, 401, "STAGING_AUTH_REQUIRED", "线上测试（staging）尚未授权登录，请输入运营口令完成切换");
+        }
+
+        let validToken = candidateToken;
+        let validDeviceId = candidateDeviceId;
+        let validRefreshToken = candidateRefreshToken;
+        let needRefresh = !validToken;
+
+        if (validToken) {
+          const probe = await probeSwitchCloud({ endpoint: targetEndpoint, token: validToken, action: "admin.getSettingsSnapshot", payload: {}, cloudClientOverride: deps.optsCloudClient });
+          if (!probe.ok) {
+            if (probe.isAuthRejection) needRefresh = true;
+            else return errJson(res, 502, "CLOUD_UNREACHABLE", `线上测试网关连接失败：${probe.message}`);
+          }
+        }
+        if (needRefresh) {
+          if (!(candidateDeviceId && candidateRefreshToken)) {
+            return errJson(res, 401, "STAGING_AUTH_REQUIRED", "线上测试（staging）登录凭证已过期，请输入运营口令完成切换");
+          }
+          const refreshed = await deps.runSharedRefreshSession({
+            endpoint: targetEndpoint,
+            deviceId: candidateDeviceId,
+            refreshToken: candidateRefreshToken,
+            invokeRefresh: async () => {
+              const r = await probeSwitchCloud({
+                endpoint: targetEndpoint, token: "", action: "admin.refreshSession",
+                payload: { deviceId: candidateDeviceId, refreshToken: candidateRefreshToken }, cloudClientOverride: deps.optsCloudClient,
+              });
+              if (!r.ok) return r;
+              const nextToken = typeof r.data?.token === "string" ? r.data.token.trim() : "";
+              if (!nextToken) return { ok: false, isAuthRejection: true, message: "线上测试设备凭证已过期，请重新输入口令登录" };
+              const nextRefresh = typeof r.data?.refreshToken === "string" && r.data.refreshToken.trim() ? r.data.refreshToken.trim() : candidateRefreshToken;
+              const nextDevId = typeof r.data?.deviceId === "string" && r.data.deviceId.trim() ? r.data.deviceId.trim() : candidateDeviceId;
+              return { ok: true, token: nextToken, refreshToken: nextRefresh, deviceId: nextDevId };
+            },
+          });
+          if (!refreshed.ok) {
+            if (refreshed.isAuthRejection) {
+              deps.clearInvalidStagingProfileCreds();
+              return errJson(res, 401, "STAGING_AUTH_REQUIRED", "线上测试设备凭证已过期或已吊销，请重新输入口令登录");
+            }
+            return errJson(res, 502, "CLOUD_UNREACHABLE", `线上测试免密续期请求失败：${refreshed.message}`);
+          }
+          validToken = refreshed.token;
+          validDeviceId = refreshed.deviceId;
+          validRefreshToken = refreshed.refreshToken;
+        }
+        steps.push({ id: "auth_verify", label: "核验线上测试云端凭证", ok: true, durationMs: Date.now() - s1Start });
+
+        const s2Start = Date.now();
+        await deps.httpCloudClient?.waitForIdle(2_000);
+        if (rejectIfSwitchEnvBlocked()) return;
+        if (inferStage(liveBefore.cloudEndpointUrl) === "prod") {
+          deps.syncProdProfileFromLiveConfig(liveBefore);
+        }
+        const pauseLiveAutopilot = deps.isLiveDoudianTarget && liveBefore.autopilotEnabled && body.keepAutopilot !== true;
+        deps.setStagingProfile(buildStagingProfile({
+          cloudEndpointUrl: targetEndpoint,
+          cloudAdminToken: validToken,
+          deviceId: validDeviceId,
+          deviceRefreshToken: validRefreshToken,
+          autopilotEnabled: pauseLiveAutopilot ? false : curStagingProfile?.autopilotEnabled,
+          autopilotMode: curStagingProfile?.autopilotMode,
+        }));
+        deps.setLiveCreds({
+          cloudEndpointUrl: targetEndpoint,
+          cloudAdminToken: validToken,
+          deviceId: validDeviceId,
+          deviceRefreshToken: validRefreshToken,
+        });
+        engine.updateConfig({
+          cloudEndpointUrl: targetEndpoint,
+          cloudAdminToken: validToken,
+          deviceId: validDeviceId,
+          deviceRefreshToken: validRefreshToken,
+          ...(pauseLiveAutopilot ? { autopilotEnabled: false } : {}),
+        }, { deferSideEffects: true });
+        deps.swapEnvRuntimeSlot(prevStage, "staging");
+        if (prevStage !== "staging") clearAuditCheckpointsSafe("staging");
+        deps.persistNow();
+        steps.push({ id: "bind_staging", label: "切换至线上测试网关（隔离正式凭证）", ok: true, durationMs: Date.now() - s2Start });
+
+        const s3Start = Date.now();
+        const purged = engine.resetEnvironmentTransientState("staging", { fromStage: prevStage, deferScheduleWake: true });
+        try {
+          await engine.syncCloudSettings();
+        } catch (err) {
+          console.warn("[workstation] syncCloudSettings failed after switching to staging:", redactSensitiveText(errMsg(err)));
+        }
+        engine.finalizeEnvironmentSwitch();
+        steps.push({ id: "purge_transient_errors", label: "清理瞬态故障与当日槽位锁", ok: true, durationMs: Date.now() - s3Start });
+
+        let selfCheck: Awaited<ReturnType<WorkstationAutopilotEngine["runSelfCheck"]>> | undefined;
+        if (body.runSelfCheck === true && !engine.isRunning()) {
+          const s4Start = Date.now();
+          selfCheck = await engine.runSelfCheck({
+            mode: "light",
+            force: true,
+            queueSnapshot: taskQueue.getSnapshot(),
+            healedNotes: ["已切换至线上测试环境（正式凭证已隔离保留）"],
+          });
+          steps.push({ id: "light_self_check", label: "轻量自检", ok: selfCheck.status !== "red", durationMs: Date.now() - s4Start });
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          data: {
+            target: "staging",
+            cloudEndpointUrl: targetEndpoint,
+            cloudAdminToken: validToken,
+            purged,
+            ...(selfCheck ? { selfCheck } : {}),
+            steps,
+            snapshot: deps.buildStatePayload(),
+          },
+        });
+      }
+
       const localUrl = typeof body.cloudEndpointUrl === "string" ? body.cloudEndpointUrl.trim() : "";
       if (!localUrl || !isLoopbackHttpUrl(localUrl) || !isAllowedCloudEndpointUrl(localUrl)) {
         return badReq(res, "切换到本地演练环境必须提供合法的本机回环地址（如 http://127.0.0.1:3880/wxtz-api）");
@@ -620,8 +796,11 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       await deps.httpCloudClient?.waitForIdle(2_000);
       if (rejectIfSwitchEnvBlocked()) return;
       const liveBefore = engine.getConfig();
-      if (inferEnvStageFromUrl(liveBefore.cloudEndpointUrl) === "prod") {
+      const liveBeforeStage = inferStage(liveBefore.cloudEndpointUrl);
+      if (liveBeforeStage === "prod") {
         deps.syncProdProfileFromLiveConfig(liveBefore);
+      } else if (liveBeforeStage === "staging") {
+        deps.syncStagingProfileFromLiveConfig(liveBefore);
       }
       const pauseLiveAutopilot = deps.isLiveDoudianTarget && liveBefore.autopilotEnabled && body.keepAutopilot !== true;
       const localToken = typeof body.cloudAdminToken === "string" ? body.cloudAdminToken.trim() : "";
@@ -700,13 +879,13 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       const healedNotes: string[] = [];
       const patch: Partial<WorkstationConfig> = {};
       const liveCfg = engine.getConfig();
-      const isProdLocked = liveCfg.prodEndpointLocked !== false && inferEnvStageFromUrl(liveCfg.cloudEndpointUrl) === "prod";
+      const isProdLocked = liveCfg.prodEndpointLocked !== false && inferStage(liveCfg.cloudEndpointUrl) === "prod";
       const rawCandidateUrl = typeof body.cloudEndpointUrl === "string" ? body.cloudEndpointUrl.trim() : "";
-      const ignoreNonProdHijack = Boolean(isProdLocked && rawCandidateUrl && inferEnvStageFromUrl(rawCandidateUrl) !== "prod");
+      const ignoreNonProdHijack = Boolean(isProdLocked && rawCandidateUrl && inferStage(rawCandidateUrl) !== "prod");
       if (!ignoreNonProdHijack) {
         if (rawCandidateUrl && rawCandidateUrl !== liveCfg.cloudEndpointUrl.trim()) {
-          if (!isAllowedCloudEndpointUrl(rawCandidateUrl)) return badReq(res, `云端网关地址不在受信任白名单内：${rawCandidateUrl}`);
-          if (liveCfg.cloudEndpointUrl.trim() !== "" && inferEnvStageFromUrl(rawCandidateUrl) !== inferEnvStageFromUrl(liveCfg.cloudEndpointUrl)) {
+          if (!isAllowedEndpoint(rawCandidateUrl)) return badReq(res, `云端网关地址不在受信任白名单内：${rawCandidateUrl}`);
+          if (liveCfg.cloudEndpointUrl.trim() !== "" && inferStage(rawCandidateUrl) !== inferStage(liveCfg.cloudEndpointUrl)) {
             return errJson(res, 409, "ENV_STAGE_SWITCH_REQUIRED", "自检接口禁止直接跨环境阶段切换云端网关，请使用 /api/workstation/switch-env");
           }
           patch.cloudEndpointUrl = rawCandidateUrl; healedNotes.push("已自动更新云端网关地址");

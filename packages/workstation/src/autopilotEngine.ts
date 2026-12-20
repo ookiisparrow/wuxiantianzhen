@@ -22,7 +22,7 @@ import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from ".
 import { BrowserSession, type BrowserLockToken } from "./browserSession.ts";
 import type { CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import type { ReadonlyAuditSummary, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
-import { isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
+import { isLoopbackHttpUrl, redactSensitiveText, resolveStagingUrlsFromEnv } from "./ego/riskForensics.ts";
 import { createAddressAutoSyncState } from "./engine/addressAutoSync.ts";
 import {
   BOOL_CONFIG_KEY_SET,
@@ -49,7 +49,9 @@ import {
   type WorkstationStateSnapshot,
 } from "./engine/autopilotTypes.ts";
 import {
+  assertEnginePullAllowed,
   clearResolvedDispatchWalCardsIfDiskCleanOp,
+  getEngineKnownStagingUrls,
   getValidPendingExportTaskIdOp,
   processPendingAutoCancelsOp,
   resumePendingExportsAndScanOp,
@@ -57,7 +59,10 @@ import {
   runOrdersAndStockCruiseOp,
   runSafeStockCruiseOp,
   scanCsvHotFolderOp,
+  setEngineHotFolderPolicy,
+  setEngineKnownStagingUrls,
   triggerExportAndIngestOp,
+  type EngineHotFolderPolicy,
 } from "./engine/cruiseAndStockOps.ts";
 import { isBrowserDisconnectError, isCriticalHaltException } from "./engine/livenessGuard.ts";
 import {
@@ -280,6 +285,7 @@ export class WorkstationAutopilotEngine {
     };
 
     hydrateDailySlotFailuresOp(this.ctx, opts.initialDailySlotFailures);
+    setEngineKnownStagingUrls(this.st, resolveStagingUrlsFromEnv(process.env));
     const shouldAbort = () => this.isAborting();
     opts.egoDriver.setShouldAbort(shouldAbort);
     if (typeof opts.adapter.setOpenApiShouldAbort === "function") opts.adapter.setOpenApiShouldAbort(shouldAbort);
@@ -353,10 +359,18 @@ export class WorkstationAutopilotEngine {
   getActiveRunEnvStage(): EnvStage | undefined { return this.st.activeRunEnvStage; }
   getActiveCancelPickupWeaverNo(): string | undefined { return this.st.activeCancelPickupWeaverNo; }
 
+  setHotFolderPolicy(policy: EngineHotFolderPolicy): void { setEngineHotFolderPolicy(this.st, policy); }
+  setKnownStagingUrls(urls: readonly string[]): void {
+    setEngineKnownStagingUrls(this.st, [...resolveStagingUrlsFromEnv(process.env), ...urls]);
+    this.st.resolvedCloudEnvStage = undefined;
+  }
+  getKnownStagingUrls(): readonly string[] { return getEngineKnownStagingUrls(this.st); }
+
   getCloudEnvStage(): EnvStage {
     const endpoint = this.st.config.cloudEndpointUrl.trim();
     if (isLoopbackHttpUrl(endpoint)) return "local";
-    return this.st.resolvedCloudEnvStage ?? inferEnvStageFromUrl(endpoint);
+    const stagingUrls = getEngineKnownStagingUrls(this.st);
+    return this.st.resolvedCloudEnvStage ?? inferEnvStageFromUrl(endpoint, stagingUrls.length > 0 ? { stagingUrls } : undefined);
   }
 
   private recordOverviewEnvStage(overview: unknown, expectedEndpoint?: string): void {
@@ -655,7 +669,7 @@ export class WorkstationAutopilotEngine {
     const envScopedBizKinds = new Set<WorkstationExceptionCard["kind"]>([
       "making_refund_alert", "dispatch_ready", "awaiting_confirm", "freight_over_limit", "dispatch_blocked",
     ]);
-    if (targetStage === "local" && opts?.fromStage === "prod") {
+    if ((targetStage === "local" || targetStage === "staging") && opts?.fromStage === "prod") {
       st.stashedProdExceptions = st.exceptions.filter((e) => envScopedBizKinds.has(e.kind)).map((e) => ({ ...e }));
       st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
     } else if (targetStage === "prod" && st.stashedProdExceptions !== null) {
@@ -691,7 +705,11 @@ export class WorkstationAutopilotEngine {
     }
   }
 
-  exportEnvironmentRuntimeSlot(): Omit<PersistedEnvRuntimeSlot, "syncCursors"> {
+  exportEnvironmentRuntimeSlot(): Omit<PersistedEnvRuntimeSlot, "syncCursors"> & {
+    exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+    pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
+    pendingExportTaskMeta?: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>;
+  } {
     const st = this.st;
     const slotFailures = serializeDailySlotFailuresOp(this.ctx);
     const dailySchedule: NonNullable<PersistedEnvRuntimeSlot["dailySchedule"]> = {
@@ -701,6 +719,9 @@ export class WorkstationAutopilotEngine {
     };
     const syncedStock = Object.fromEntries(st.lastSyncedTargetStockBySku.entries());
     const hashes = { ...st.processedCsvHashes };
+    const cooldowns = { ...st.exportCooldownUntil };
+    const pendingTasks = { ...st.pendingExportTasks };
+    const pendingMeta = { ...st.pendingExportTaskMeta };
     return {
       ...(Object.keys(dailySchedule).length > 0 ? { dailySchedule } : {}),
       ...(slotFailures ? { dailySlotFailures: slotFailures } : {}),
@@ -709,10 +730,17 @@ export class WorkstationAutopilotEngine {
       ...(Object.keys(syncedStock).length > 0 ? { lastSyncedTargetStockBySku: syncedStock } : {}),
       ...(st.cloudSettings ? { cloudSettings: { ...st.cloudSettings } } : {}),
       ...(Object.keys(hashes).length > 0 ? { processedCsvHashes: hashes } : {}),
+      ...(Object.keys(cooldowns).length > 0 ? { exportCooldownUntil: cooldowns } : {}),
+      ...(Object.keys(pendingTasks).length > 0 ? { pendingExportTasks: pendingTasks } : {}),
+      ...(Object.keys(pendingMeta).length > 0 ? { pendingExportTaskMeta: pendingMeta } : {}),
     };
   }
 
-  swapEnvironmentRuntimeSlot(slot?: PersistedEnvRuntimeSlot): void {
+  swapEnvironmentRuntimeSlot(slot?: PersistedEnvRuntimeSlot & {
+    exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+    pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
+    pendingExportTaskMeta?: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>;
+  }): void {
     const st = this.st;
     st.dailySuccessDateKeys = {
       ...(slot?.dailySchedule?.lastReconcileDateKey ? { reconcile: slot.dailySchedule.lastReconcileDateKey } : {}),
@@ -737,6 +765,9 @@ export class WorkstationAutopilotEngine {
     st.cloudSettings = slot?.cloudSettings ? sanitizeCloudSettings(slot.cloudSettings) : undefined;
     st.lastCloudSettingsSyncedAt = 0;
     st.processedCsvHashes = { ...(slot?.processedCsvHashes ?? {}) };
+    st.exportCooldownUntil = { ...(slot?.exportCooldownUntil ?? {}) };
+    st.pendingExportTasks = { ...(slot?.pendingExportTasks ?? {}) };
+    st.pendingExportTaskMeta = { ...(slot?.pendingExportTaskMeta ?? {}) };
     st.lastHotFolderScan = undefined;
     st.lastDeltaProbe = slot?.lastDeltaProbe ? { ...slot.lastDeltaProbe } : undefined;
     st.lastSyncedDeltaProbe = undefined;
@@ -918,7 +949,10 @@ export class WorkstationAutopilotEngine {
   runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> { return runSafeStockCruiseOp(this.ctx, opts); }
   createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> { return createProductFromTemplateOp(this.ctx, spec); }
   executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> { return executeDispatchWaveOp(this.ctx, opts); }
-  reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> { return reconcileParcelsAndBillsOp(this.ctx); }
+  async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
+    assertEnginePullAllowed(this.ctx, "reconcile_parcels");
+    return reconcileParcelsAndBillsOp(this.ctx);
+  }
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> { return prepareWeaverAddressSyncOp(this.ctx, action); }
   runSelfCheck(opts?: { mode?: SelfCheckMode; force?: boolean; queueSnapshot?: TaskQueueSnapshot; healedNotes?: string[]; nowFn?: () => number }): Promise<SelfCheckReport> { return runSelfCheckOp(this.ctx, opts); }
 }

@@ -378,7 +378,7 @@ export async function handleSwitchDbMode(targetMode) {
   if (nextMode === "prod" && !STATE.prodApiUrl) {
     return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
   }
-  if (!STATE.wsOnline && isLoopbackOriginPage() && (nextMode === "prod" || nextMode === "local")) {
+  if (!STATE.wsOnline && isLoopbackOriginPage() && (nextMode === "prod" || nextMode === "staging" || nextMode === "local")) {
     await ensureLoopbackWorkstationOnline();
   }
   if (nextMode === "prod" && STATE.wsOnline) {
@@ -389,6 +389,7 @@ export async function handleSwitchDbMode(targetMode) {
   const dual = computeDualEnvState();
   const nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
   const splitNeedsResync = (nextMode === "local" && (dual.kind === "split_web_local_ws_prod" || dual.kind === "split_ws_on_local"))
+    || (nextMode === "staging" && dual.wsOnline && dual.wsStage !== "staging")
     || (nextMode === "prod" && dual.wsOnline && dual.wsStage !== "prod");
   if (nextMode === curMode && isAdminAuthed() && !splitNeedsResync) {
     renderAll();
@@ -407,17 +408,27 @@ export async function handleSwitchDbMode(targetMode) {
       : nextMode === "staging"
         ? (STATE.stagingApiUrl || DEFAULT_STAGING_API_URL)
         : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
-    const nextTok = getStoredStageJwt(nextMode) || "";
+    let nextTok = getStoredStageJwt(nextMode) || "";
     let switchedWsViaEndpoint = false;
     let nextWsSnapshot = null;
-    if (nextMode === "local" && STATE.wsOnline) {
-      const swRes = await callWorkstation("/api/workstation/switch-env", {
-        target: "local",
-        cloudEndpointUrl: nextUrl,
-        ...(nextTok ? { cloudAdminToken: nextTok } : {}),
-      });
-      if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
-      switchedWsViaEndpoint = true;
+    if ((nextMode === "local" || nextMode === "staging") && STATE.wsOnline) {
+      try {
+        const swRes = await callWorkstation("/api/workstation/switch-env", {
+          target: nextMode,
+          cloudEndpointUrl: nextUrl,
+          ...(nextTok ? { cloudAdminToken: nextTok } : {}),
+        });
+        if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
+        if (nextMode === "staging" && typeof swRes?.cloudAdminToken === "string" && swRes.cloudAdminToken.trim()) {
+          nextTok = swRes.cloudAdminToken.trim();
+        }
+        switchedWsViaEndpoint = true;
+      } catch (swErr) {
+        if (!(nextMode === "staging" && swErr && typeof swErr === "object" && "code" in swErr && swErr.code === "STAGING_AUTH_REQUIRED")) {
+          throw swErr;
+        }
+        nextTok = "";
+      }
     }
     if (curMode === "staging" && STATE.adminToken) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
     if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
@@ -511,6 +522,22 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
         await syncCredentialsToWorkstation({ force: true, deviceId: data.deviceId, deviceRefreshToken: data.refreshToken });
       }
       showToast(`网页已登录，但切回助手失败：${errMsg(swErr)}`, 5000);
+    }
+  } else if (STATE.wsOnline && activeMode === "staging") {
+    try {
+      const swRes = await callWorkstation("/api/workstation/switch-env", {
+        target: "staging",
+        cloudEndpointUrl: STATE.endpointUrl,
+        cloudAdminToken: tok,
+        ...(data.deviceId ? { deviceId: data.deviceId } : {}),
+        ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}),
+      }, { timeoutMs: 25_000 });
+      if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
+      await finishAuthedSession(`运营口令登录并切换至线上测试成功（${STATE.adminUser}）`, `欢迎回来，${STATE.adminUser} · 已切至线上测试`, { skipWsSync: true });
+      return;
+    } catch (swErr) {
+      addLog(`登录后同步切换助手至线上测试失败：${errMsg(swErr)}`);
+      showToast(`网页已登录，但切换助手至线上测试失败：${errMsg(swErr)}`, 5000);
     }
   }
   await finishAuthedSession(`运营口令登录成功（${STATE.adminUser} · ${modeLabel}）`, `欢迎回来，${STATE.adminUser}`);

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DOUDIAN_API_ENDPOINTS, DOUDIAN_BIZ_CODE_JS_SNIPPET, DOUDIAN_ORIGIN, WorkstationFaultError } from "@wxtz/shared";
 import { errMsg, isRecord } from "../fsUtils.ts";
-import { DOUDIAN_LOGIN_URL_RE } from "../rules/doudianRiskRules.ts";
+import { DOUDIAN_LOGIN_URL_RE, DOUDIAN_VERIFY_REDIRECT_URL_RE } from "../rules/doudianRiskRules.ts";
 import {
   DEFAULT_DOUDIAN_ORIGIN,
   EGO_SIDECAR_SESSIONS_EXPR,
@@ -19,8 +19,10 @@ import {
 import {
   DEFAULT_OUTBOUND_RATE_BUDGET,
   DoudianOutboundLimiter,
+  assertLiveDoudianPullAllowed,
   assertLiveDoudianWriteAllowed,
   buildForensicsDrainAndScreenshotSnippet,
+  type DoudianOutboundReadAction,
   type DoudianOutboundWriteAction,
   type LiveDoudianWriteTarget,
   type OutboundRateBudgetConfig,
@@ -291,13 +293,39 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
     });
   };
 
+  const checkPullAllowedIfScoped = (forensicsSource?: string) => {
+    if (!forensicsSource) return;
+    let action: DoudianOutboundReadAction | null = null;
+    if (forensicsSource.startsWith("triggerExportReport:")) action = "export_report";
+    else if (forensicsSource === "capturePassiveJson:orderList" || forensicsSource === "capturePassiveJson:aftersaleList") action = "pull_orders";
+    else if (forensicsSource === "capturePassiveJson:parcelCenter" || forensicsSource === "capturePassiveJson:shippingBill") action = "reconcile_parcels";
+    if (!action) return;
+    const hasCloudContext = Boolean(opts.getCloudEndpointUrl || opts.getCloudEnvStage || process.env.WXTZ_CLOUD_API_URL?.trim());
+    if (!hasCloudContext) return;
+    const cloudUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
+    const sourceUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
+    const envStage = opts.getCloudEnvStage?.();
+    const sourceEnvStage = opts.getSourceEnvStage?.();
+    assertLiveDoudianPullAllowed({
+      cloudEndpointUrl: cloudUrl,
+      ...(sourceUrl ? { sourceCloudEndpointUrl: sourceUrl } : {}),
+      ...(envStage ? { envStage } : {}),
+      ...(sourceEnvStage ? { sourceEnvStage } : {}),
+      doudianOrigin,
+      action,
+    });
+  };
+
   const ingestTransportForensics = <T extends object>(
     triggerSource: string,
-    raw: T & { _forensics?: TransportForensicsPayload },
+    raw: T & { _forensics?: TransportForensicsPayload & { observedShopId?: string } },
     riskFlags?: { captchaDetected?: boolean; authRedirected?: boolean },
   ): T => {
     const meta = raw?._forensics;
     if (meta && forensics) {
+      if (typeof meta.observedShopId === "string" && meta.observedShopId.trim()) {
+        forensics.recordObservedShopId(meta.observedShopId);
+      }
       if (Array.isArray(meta.flightLog) && meta.flightLog.length > 0) forensics.ingestFlightBatch(meta.flightLog);
       const isCap = Boolean(riskFlags?.captchaDetected), isAuth = Boolean(riskFlags?.authRedirected);
       if (isCap || isAuth) {
@@ -358,6 +386,7 @@ if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)}) || 
     recoveryOpts: { forceNavigateOnLogin?: boolean; requireSubstring?: string; postGotoWaitMs?: number } = {},
   ) => `
 const LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
+const VERIFY_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
 const _RECOVERY_TARGET_URL = ${JSON.stringify(gotoUrl)};
 const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
 const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
@@ -365,48 +394,56 @@ const _POST_GOTO_WAIT_MS = ${Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs 
 const _isAuthProbeBizOk = (r) => Boolean(r?.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) && !firstNonZeroDoudianBizCode(r.body));
 let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
 let authBlocked = LOGIN_URL_RE.test(curHref);
+let verifyBlocked = VERIFY_URL_RE.test(curHref);
 let preCaptcha = false;
 const _DOUDIAN_ORIGIN_PREFIX = ${JSON.stringify(`${DOUDIAN_ORIGIN}/`)};
 let onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
 let navigatedToTarget = false;
-if (authBlocked || !onDoudianOrigin) {
+if (authBlocked || verifyBlocked || !onDoudianOrigin) {
   const _tabs = typeof task?.tabs === "function" ? await task.tabs().catch((e) => { console.warn("[ego] task.tabs failed:", e?.message || e); return []; }) : [];
   for (const _t of Array.isArray(_tabs) ? _tabs : []) {
     if (!_t?.page) continue;
     const _samePage = _t.page === page || (_t.label && page?.label && _t.label === page.label) || (_t.targetId && page?.targetId && _t.targetId === page.targetId);
     if (_samePage) continue;
     const _u = String(_t.url || (typeof _t.page.url === "function" ? await _t.page.url().catch((e) => { console.warn("[ego] tab page.url failed:", e?.message || e); return ""; }) : "") || "");
-    if (_u.startsWith(_DOUDIAN_ORIGIN_PREFIX) && !LOGIN_URL_RE.test(_u)) {
+    if (_u.startsWith(_DOUDIAN_ORIGIN_PREFIX) && !LOGIN_URL_RE.test(_u) && !VERIFY_URL_RE.test(_u)) {
       const _adopted = _t.label ? _t.page : (typeof task?.adopt === "function" ? await task.adopt(_t.page).catch((e) => { console.warn("[ego] task.adopt failed:", e?.message || e); return null; }) : _t.page);
       if (_adopted) {
         page = _adopted;
         if (${EGO_SIDECAR_SESSIONS_EXPR}) ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page };
         curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read adopted location.href failed:", e?.message || e); return _u; });
         authBlocked = LOGIN_URL_RE.test(curHref);
+        verifyBlocked = VERIFY_URL_RE.test(curHref);
         onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
         break;
       }
     }
   }
 }
-if (!authBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !curHref.includes(_REQUIRE_SUBSTR)))) {
+if (!authBlocked && !verifyBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !curHref.includes(_REQUIRE_SUBSTR)))) {
   await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
   if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
   navigatedToTarget = true;
   curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
   authBlocked = LOGIN_URL_RE.test(curHref);
+  verifyBlocked = VERIFY_URL_RE.test(curHref);
   onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
 }
-if (authBlocked && !navigatedToTarget) {
-  let _shouldGoto = _FORCE_NAV_ON_LOGIN;
+if ((authBlocked || verifyBlocked) && !navigatedToTarget) {
+  let _shouldGoto = authBlocked && !verifyBlocked ? _FORCE_NAV_ON_LOGIN : false;
   if (onDoudianOrigin) {
-    const _cookieProbe = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 8000, true);
+    const _cookieProbe = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 8000, false, true);
     if (_cookieProbe?.captchaDetected) {
       preCaptcha = true;
       _shouldGoto = false;
     } else if (_isAuthProbeBizOk(_cookieProbe)) {
       _shouldGoto = true;
+    } else if (verifyBlocked) {
+      if (_cookieProbe?.authRedirected) authBlocked = true;
+      else preCaptcha = true;
     }
+  } else if (verifyBlocked) {
+    preCaptcha = true;
   }
   if (_shouldGoto) {
     await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
@@ -414,7 +451,9 @@ if (authBlocked && !navigatedToTarget) {
     navigatedToTarget = true;
     curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
     authBlocked = LOGIN_URL_RE.test(curHref);
+    verifyBlocked = VERIFY_URL_RE.test(curHref);
     onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
+    if (verifyBlocked) preCaptcha = true;
   }
 }`;
 
@@ -422,7 +461,8 @@ if (authBlocked && !navigatedToTarget) {
   let consecutiveUnverifiedRestarts = 0;
 
   async function runEgoPage<T extends object>(cfg: EgoPageRunConfig<T>): Promise<T> {
-    const raw = await runTransportScript<T & { _forensics?: TransportForensicsPayload }>(
+    checkPullAllowedIfScoped(cfg.forensicsSource);
+    const raw = await runTransportScript<T & { _forensics?: TransportForensicsPayload & { observedShopId?: string } }>(
       (outFile) => `
 const fs = await import("node:fs");
 ${buildOpenSpaceSnippet(spaceName, persistent)}
@@ -558,16 +598,18 @@ const waitNodeRateSlot = async (url) => {
   }
   return { abortedByCaptcha: false };
 };
-const _runSinglePageFetch = async (url, init, timeoutMs = 10000, allowLoginPage = false) => {
-  const slot = await waitNodeRateSlot(url);
-  if (slot?.abortedByCaptcha) {
-    return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", preflightAborted: true, captchaDetected: true, authRedirected: false, body: null };
+const _runSinglePageFetch = async (url, init, timeoutMs = 10000, _csrfRetried = false, allowLoginPage = false) => {
+  if (!allowLoginPage) {
+    const slot = await waitNodeRateSlot(url);
+    if (slot?.abortedByCaptcha) {
+      return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", preflightAborted: true, captchaDetected: true, authRedirected: false, body: null };
+    }
   }
   const safeFetchArg = { u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) };
   return await ${evalSafeFetchJson(inPageRisk, "safeFetchArg")};
 };
-const safeFetchJson = (url, init, timeoutMs = 10000, allowLoginPage = false) => {
-  const next = _pacedFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs, allowLoginPage));
+const safeFetchJson = (url, init, timeoutMs = 10000, _csrfRetried = false, allowLoginPage = false) => {
+  const next = _pacedFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs, _csrfRetried, allowLoginPage));
   _pacedFetchChain = next.then(() => undefined, (e) => { console.warn("[ego] paced fetch rejected:", e?.message || e); });
   return next;
 };`;

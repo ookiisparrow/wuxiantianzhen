@@ -252,8 +252,9 @@ function _getNetRateState() {
   }
   return holder[key];
 }
-function _peekNetRateWaitMs(rawUrl) {
-  if (isVerifyCenterActive()) return { abortedByCaptcha: true, waitMs: 0 };
+function _peekNetRateWaitMs(rawUrl, allowVerifyCenterRecovery = false) {
+  const blockedByVc = allowVerifyCenterRecovery ? isCaptchaDomVisible() : isVerifyCenterActive();
+  if (blockedByVc) return { abortedByCaptcha: true, waitMs: 0 };
   const st = _getNetRateState(), isHeavy = isHeavyGoodsPathInPage(rawUrl), now = Date.now();
   const win10 = 10000 + _NET_RATE_GUARD_MS, win60 = 60000 + _NET_RATE_GUARD_MS;
   st.timestamps = st.timestamps.filter((t) => t >= now - win60 && t <= now);
@@ -264,7 +265,7 @@ function _peekNetRateWaitMs(rawUrl) {
   for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now + 1));
   return { abortedByCaptcha: false, waitMs };
 }
-async function acquireInPageRateSlot(rawUrl) {
+async function acquireInPageRateSlot(rawUrl, allowVerifyCenterRecovery = false) {
   const st = _getNetRateState(), isHeavy = isHeavyGoodsPathInPage(rawUrl);
   const recordSlot = (now) => {
     st.timestamps.push(now); _netCallRateDelta.timestamps.push(now);
@@ -274,7 +275,7 @@ async function acquireInPageRateSlot(rawUrl) {
     return { abortedByCaptcha: false };
   };
   for (let guard = 0; guard < 1200; guard++) {
-    const peek = _peekNetRateWaitMs(rawUrl);
+    const peek = _peekNetRateWaitMs(rawUrl, allowVerifyCenterRecovery);
     if (peek.abortedByCaptcha) return { abortedByCaptcha: true };
     if (peek.waitMs <= 0) return recordSlot(Date.now());
     await new Promise((r) => setTimeout(r, Math.min(peek.waitMs, 250)));
@@ -338,7 +339,7 @@ function replaceTokenInInit(initObj, token) {
   } catch (err) { console.warn("[riskGuard] replace init token failed:", err?.message || err); }
   return next;
 }
-async function runWithVerifySentinel(timeoutMs, work) {
+async function runWithVerifySentinel(timeoutMs, work, vcCheckFn = isVerifyCenterActive) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   let settled = false, timer = null;
   const stop = () => { if (timer !== null) { window.clearInterval(timer); timer = null; } };
@@ -346,7 +347,7 @@ async function runWithVerifySentinel(timeoutMs, work) {
     const started = Date.now();
     timer = window.setInterval(() => {
       if (settled) { stop(); return; }
-      if (isVerifyCenterActive()) { settled = true; stop(); resolve({ _sentinel: "captcha" }); }
+      if (vcCheckFn()) { settled = true; stop(); resolve({ _sentinel: "captcha" }); }
       else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch (err) { console.warn("[riskGuard] abort timed out fetch failed:", err?.message || err); } resolve({ _sentinel: "timeout" }); }
     }, Math.min(100, Math.max(15, Math.floor(timeoutMs / 2) || 15)));
   });
@@ -386,10 +387,13 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     return (r.captchaDetected || r.authRedirected)
       ? { ...r, pageUrl: sanitizeFlightUrl(String(location.href || "")), triggerPath: safeReqPath, flightLog: _getNetFlightLog().slice(-60) } : r;
   };
-  if (!_allowLoginPage && _NET_VERIFY_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ captchaDetected: true, reason: "verify_center_page", verifyType: "verify_center" }));
+  const onVerifyCenterPage = _NET_VERIFY_REDIRECT_URL_RE.test(String(location.href || ""));
+  const allowVerifyCenterRecovery = Boolean(_allowLoginPage && onVerifyCenterPage && !isCaptchaDomVisible());
+  const isVcBlockedNow = () => (allowVerifyCenterRecovery ? isCaptchaDomVisible() : isVerifyCenterActive());
+  if (!_allowLoginPage && onVerifyCenterPage) return finalize(fail({ captchaDetected: true, reason: "verify_center_page", verifyType: "verify_center" }));
   if (!_allowLoginPage && _NET_AUTH_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
-  if (isVerifyCenterActive()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_preflight", verifyType: "captcha" }));
-  const rateSlot = await acquireInPageRateSlot(reqUrl);
+  if (isVcBlockedNow()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_preflight", verifyType: "captcha" }));
+  const rateSlot = await acquireInPageRateSlot(reqUrl, allowVerifyCenterRecovery);
   if (rateSlot.abortedByCaptcha) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_during_rate_wait", verifyType: "captcha" }));
   reqStartedAt = Date.now();
 
@@ -398,7 +402,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     const resp = await window.fetch(reqUrl, fetchInit);
     if (isSettled()) return null;
     const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
-    const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
+    const hr = classifyInPageRisk(resp.status, vh, null, isVcBlockedNow());
     if (hr.kind === "captcha" || (resp.redirected && _NET_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
       settle();
       return fail({ status: resp.status, captchaDetected: true, reason: hr.kind === "captcha" ? hr.reason : "verify_center_redirected", verifyType: hr.kind === "captcha" ? hr.verifyType : "verify_center" });
@@ -420,19 +424,19 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
       return fail({ status: resp.status, authRedirected: isLoginHtml, reason: isLoginHtml ? "auth_html_response" : "invalid_json" });
     }
-    const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
+    const br = classifyInPageRisk(resp.status, vh, body, isVcBlockedNow());
     if (br.kind === "captcha") { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType }); }
     if (br.kind === "auth_expired") { settle(); return fail({ status: resp.status, body, authRedirected: true, reason: br.reason }); }
     const csrfCodes = extractDoudianBizCodes(body);
     if (!_csrfRetried && csrfCodes.some((cs) => cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
-        if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
+        if (isVcBlockedNow()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
         const _csrfHolder = ${csrfHolderExpr};
         const _csrfKey = ${csrfKeyExpr};
         if (!_csrfHolder[_csrfKey]) {
           _csrfHolder[_csrfKey] = (async () => {
             try {
-              if ((await acquireInPageRateSlot("/common/index/index")).abortedByCaptcha) {
+              if ((await acquireInPageRateSlot("/common/index/index", allowVerifyCenterRecovery)).abortedByCaptcha) {
                 return { token: "", captchaDetected: true, reason: "vc_is_render_during_csrf_rate_wait", verifyType: "captcha" };
               }
               const csrfResp = await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", {
@@ -440,7 +444,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 ...(ctrl ? { signal: ctrl.signal } : {}),
               });
               const csrfVh = csrfResp.headers.get("bdturing-verify") || csrfResp.headers.get("x-vc-bdturing-parameters") || null;
-              const csrfHr = classifyInPageRisk(csrfResp.status, csrfVh, null, isVerifyCenterActive());
+              const csrfHr = classifyInPageRisk(csrfResp.status, csrfVh, null, isVcBlockedNow());
               if (csrfHr.kind === "captcha" || (csrfResp.redirected && _NET_VERIFY_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
                 return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfHr.kind === "captcha" ? csrfHr.reason : "verify_center_redirected", verifyType: csrfHr.kind === "captcha" ? csrfHr.verifyType : "verify_center" };
               }
@@ -459,7 +463,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 if (isLoginHtml) return { token: "", status: csrfResp.status, authRedirected: true, reason: "auth_html_response" };
                 return { token: "", status: csrfResp.status };
               }
-              const csrfBr = classifyInPageRisk(csrfResp.status, csrfVh, j, isVerifyCenterActive());
+              const csrfBr = classifyInPageRisk(csrfResp.status, csrfVh, j, isVcBlockedNow());
               if (csrfBr.kind === "captcha") return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfBr.reason, verifyType: csrfBr.verifyType };
               if (csrfBr.kind === "auth_expired") return { token: "", status: csrfResp.status, authRedirected: true, reason: csrfBr.reason };
               const tok = String(j?.data?.token || "").trim();
@@ -474,7 +478,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
         }
         const csrfOut = await _csrfHolder[_csrfKey];
         if (isSettled()) return null;
-        if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_after_csrf_refresh", verifyType: "captcha" }); }
+        if (isVcBlockedNow()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_after_csrf_refresh", verifyType: "captcha" }); }
         if (csrfOut?.captchaDetected) { settle(); return fail({ status: csrfOut.status || resp.status, body, captchaDetected: true, reason: csrfOut.reason, verifyType: csrfOut.verifyType }); }
         if (csrfOut?.authRedirected) { settle(); return fail({ status: csrfOut.status || resp.status, body, authRedirected: true, reason: csrfOut.reason }); }
         const freshToken = String(csrfOut?.token || "").trim();
@@ -488,12 +492,12 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     }
     settle();
     return { ok: true, status: resp.status, body, captchaDetected: false, authRedirected: false };
-  });
+  }, isVcBlockedNow);
   if (winner?.__alreadyFinalized) return winner.result;
   if (winner?._sentinel === "captcha") return finalize(fail({ captchaDetected: true, reason: "vc_is_render_intercepted", verifyType: "captcha" }));
   if (winner?._sentinel === "timeout") return finalize(fail({ reason: "fetch_timeout" }));
   if (winner?._error) {
-    if (isVerifyCenterActive()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_on_error", verifyType: "captcha" }));
+    if (isVcBlockedNow()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_on_error", verifyType: "captcha" }));
     return finalize(fail({ reason: "fetch_error:" + (winner._error?.message ? String(winner._error.message).slice(0, 80) : "unknown") }));
   }
   return finalize(winner);

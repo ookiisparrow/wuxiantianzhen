@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
+  CST_OFFSET_MS,
   parseDouyinSpreadsheetBuffer,
   type DetectedDouyinCsvKind,
   type ParsedClosedRefundEntry,
@@ -32,13 +33,17 @@ export interface CsvHotFolderScanOptions {
   processedHashes?: Record<string, number>; onProcessedHashesChange?: (next: Record<string, number>) => void;
   maxPairAgeDiffMs?: number; chunkSize?: number; archiveProcessed?: boolean; nowFn?: () => number;
   minFileStabilityMs?: number;
+  skipStabilityPaths?: ReadonlySet<string>;
 }
 export interface CsvHotFolderIngestedFile { fileName: string; sha256: string; kind: DetectedDouyinCsvKind; rowCount: number; warnings?: string[]; }
 export interface CsvHotFolderDeferredOrderFile { fileName: string; sha256: string; rowCount: number; reason: string; }
+export interface CsvHotFolderSkippedOrderError { externalOrderId: string; parentExternalOrderId?: string; reason: string; }
 export interface CsvHotFolderScanResult {
   scannedFiles: number; skippedDuplicateFiles: number; ingestedFiles: CsvHotFolderIngestedFile[];
   deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[]; warnings: string[]; errors: string[];
   quarantinedFiles?: Array<{ fileName: string; targetPath: string; reason: string }>;
+  skippedOrderErrors?: CsvHotFolderSkippedOrderError[];
+  retryableRemainderFiles?: string[];
   committedOrders: number; committedRefunds: number; committedLogistics: number; committedBills: number;
   committedRefundExternalIds: string[];
   committedRefundParentByExternalId?: Record<string, string>;
@@ -50,6 +55,72 @@ type ParsedOrdersFile = ParsedFileBase & { kind: "orders"; rows: ParsedDouyinOrd
 type ParsedRefundsFile = ParsedFileBase & { kind: "refunds"; rows: ParsedDouyinRefundCsvRow[]; closedRefundExternalIds: string[]; closedRefundEntries: ParsedClosedRefundEntry[]; alreadyProcessedHash?: boolean; skipArchive?: boolean };
 type ParsedLogisticsFile = ParsedFileBase & { kind: "logistics"; rows: ParsedDouyinLogisticsCsvRow[] };
 type ParsedBillsFile = ParsedFileBase & { kind: "shipping_bills"; bills: ParsedDouyinShippingBillCsvRow[] };
+
+function escapeCsvCell(val: string): string {
+  return /[",\r\n]/.test(val) ? `"${val.replace(/"/g, '""')}"` : val;
+}
+
+function formatCstDateTimeForCsv(utcMs?: number): string {
+  if (typeof utcMs !== "number" || !Number.isFinite(utcMs) || utcMs <= 0) return "";
+  return new Date(utcMs + CST_OFFSET_MS).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function serializeRetryableOrdersCsv(rows: readonly ParsedDouyinOrderCsvRow[]): string {
+  const header = [
+    "主订单编号", "子订单编号", "商家编码", "商品数量", "商品实付金额",
+    "省", "市", "收件人", "收件人手机号", "快递单号",
+    "承诺发货时间", "买家留言", "订单标签", "销售模式", "售后状态",
+  ];
+  const lines = [header.join(",")];
+  for (const r of rows) {
+    const cells = [
+      r.parentExternalOrderId ?? r.externalOrderId,
+      r.externalOrderId,
+      r.skuCode,
+      String(r.qty),
+      (r.paidFen / 100).toFixed(2),
+      r.province,
+      r.city,
+      r.maskedName,
+      r.maskedPhone,
+      r.trackingNo ?? "",
+      formatCstDateTimeForCsv(r.promisedShipDeadlineAt),
+      r.buyerNote ?? "",
+      r.doudianRiskTags?.join(",") ?? "",
+      r.saleMode === "spot" ? "现货" : r.saleMode === "presale" ? "预售" : "",
+      r.aftersaleHoldStage === "pending_review" ? "退款待处理" : "",
+    ];
+    lines.push(cells.map(escapeCsvCell).join(","));
+  }
+  return `\uFEFF${lines.join("\r\n")}\r\n`;
+}
+
+function writeRetryableRemainderCsv(
+  hotFolderDir: string,
+  sourceFile: ParsedOrdersFile,
+  skippedRows: readonly ParsedDouyinOrderCsvRow[],
+): string {
+  const parsed = path.parse(sourceFile.fileName);
+  const cleanStem = parsed.name.replace(/\.retry-[a-f0-9]{6,12}(?:\.\d+)?$/i, "");
+  const content = serializeRetryableOrdersCsv(skippedRows);
+  const shortHash = crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 8);
+  let fileName = `${cleanStem}.retry-${shortHash}.csv`;
+  let targetPath = path.join(hotFolderDir, fileName);
+  for (let i = 1; fs.existsSync(targetPath) && path.resolve(targetPath) !== path.resolve(sourceFile.filePath); i++) {
+    fileName = `${cleanStem}.retry-${shortHash}.${i}.csv`;
+    targetPath = path.join(hotFolderDir, fileName);
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.renameSync(tmpPath, targetPath);
+  try {
+    const mtime = new Date(sourceFile.mtimeMs);
+    fs.utimesSync(targetPath, mtime, mtime);
+  } catch (err) {
+    console.warn("[csvHotFolder] preserve remainder mtime failed:", fileName, errMsg(err));
+  }
+  return fileName;
+}
 
 function isSupportedName(name: string): boolean {
   if (!name || name.startsWith(".") || name.startsWith("~$")) return false;
@@ -158,6 +229,8 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   let hashesChanged = false, skippedDuplicateFiles = 0, committedOrders = 0, committedRefunds = 0, committedLogistics = 0, committedBills = 0;
   const ingestedFiles: CsvHotFolderIngestedFile[] = [], deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[] = [];
   const quarantinedFiles: Array<{ fileName: string; targetPath: string; reason: string }> = [];
+  const skippedOrderErrors: CsvHotFolderSkippedOrderError[] = [];
+  const retryableRemainderFiles: string[] = [];
   const warnings: string[] = [], errors: string[] = [], cancelPickupSet = new Set<string>();
   const recordQuarantine = (filePath: string, fileName: string, sha256: string, reason: string) => {
     errors.push(`${fileName}: ${reason}`);
@@ -173,9 +246,13 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     try {
       const stBefore = fs.statSync(c.filePath);
       if (stBefore.size === 0) { warnings.push(`${c.fileName}: 文件当前为 0 字节，疑似仍在写入，已跳过待下次扫描`); continue; }
-      if (minFileStabilityMs > 0 && nowFn() - stBefore.mtimeMs < minFileStabilityMs) {
-        warnings.push(`${c.fileName}: 文件刚写入（< ${minFileStabilityMs}ms），暂缓本轮扫描防读到半写入数据`);
-        continue;
+      const skipStability = Boolean(opts.skipStabilityPaths?.has(path.resolve(c.filePath)));
+      if (minFileStabilityMs > 0 && !skipStability) {
+        const refNowMs = stBefore.mtimeMs - nowFn() > 60_000 ? Date.now() : nowFn();
+        if (refNowMs - stBefore.mtimeMs < minFileStabilityMs) {
+          warnings.push(`${c.fileName}: 文件刚写入（< ${minFileStabilityMs}ms），暂缓本轮扫描防读到半写入数据`);
+          continue;
+        }
       }
       bytes = fs.readFileSync(c.filePath);
       const stAfter = fs.statSync(c.filePath);
@@ -343,6 +420,12 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     }
     const closedIds = [...new Set(closedEntries.map((e) => e.externalOrderId))];
     let pairCommitOk = true;
+    const skippedKeySet = new Set<string>();
+    const isOrderRowSkipped = (r: ParsedDouyinOrderCsvRow): boolean => {
+      const ext = r.externalOrderId.trim();
+      const parent = r.parentExternalOrderId?.trim() ?? "";
+      return (ext.length > 0 && skippedKeySet.has(ext)) || (parent.length > 0 && skippedKeySet.has(parent));
+    };
     if (!opts.cloud) {
       pairCommitOk = false;
       errors.push("缺少云端客户端（cloud 未配置），拒绝入库与归档表格文件");
@@ -356,9 +439,25 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           onRefundPhaseCommitted: () => { refundPhaseCommitted = true; },
         });
         for (const id of summary.cancelPickupPendingPackageIds ?? []) cancelPickupSet.add(id);
-        committedOrders += mergedOrders.length; committedRefunds += mergedRefunds.length;
+        const batchSkipped = summary.skippedOrderErrors ?? [];
+        for (const e of batchSkipped) {
+          skippedOrderErrors.push(e);
+          const ext = e.externalOrderId.trim();
+          const parent = e.parentExternalOrderId?.trim();
+          if (ext) skippedKeySet.add(ext);
+          if (parent) skippedKeySet.add(parent);
+        }
+        const committedOrderRowsCount = batchSkipped.length > 0
+          ? mergedOrders.filter((r) => !isOrderRowSkipped(r)).length
+          : mergedOrders.length;
+        committedOrders += committedOrderRowsCount; committedRefunds += mergedRefunds.length;
         committedRefundExternalIds = [...activeDirectIds];
         committedRefundParentByExternalId = { ...activeParentByExt };
+        if (batchSkipped.length > 0) {
+          warnings.push(
+            `云端已整父单隔离 ${batchSkipped.length} 条未上架/未知商家编码订单，已保留待补齐款号后重试：${batchSkipped.slice(0, 5).map((e) => `${e.externalOrderId}(${e.reason})`).join("；")}`,
+          );
+        }
       } catch (err) {
         pairCommitOk = false;
         errors.push(`订单/售后批次入库失败: ${errMsg(err)}`);
@@ -370,7 +469,26 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       }
     }
     if (pairCommitOk) {
-      for (const f of pairedOrdersFiles) markCommitted(f);
+      for (const f of pairedOrdersFiles) {
+        if (skippedKeySet.size === 0) {
+          markCommitted(f);
+          continue;
+        }
+        const skippedRows = f.rows.filter(isOrderRowSkipped);
+        if (skippedRows.length === 0) {
+          markCommitted(f);
+        } else if (skippedRows.length === f.rows.length) {
+          retryableRemainderFiles.push(f.fileName);
+        } else {
+          try {
+            const remainderName = writeRetryableRemainderCsv(opts.hotFolderDir, f, skippedRows);
+            retryableRemainderFiles.push(remainderName);
+            markCommitted({ ...f, rowCount: f.rows.length - skippedRows.length });
+          } catch (remErr) {
+            errors.push(`${f.fileName}: 生成待重试剩余订单表失败 (${errMsg(remErr)})`);
+          }
+        }
+      }
       for (const f of activeRefundsFiles) {
         if (f.skipArchive) continue;
         const isZeroRefundEmpty = f.rows.length === 0 && f.closedRefundExternalIds.length === 0;
@@ -480,6 +598,8 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   return {
     scannedFiles: candidates.length, skippedDuplicateFiles, ingestedFiles, deferredUnpairedOrders, warnings, errors,
     ...(quarantinedFiles.length > 0 ? { quarantinedFiles } : {}),
+    ...(skippedOrderErrors.length > 0 ? { skippedOrderErrors } : {}),
+    ...(retryableRemainderFiles.length > 0 ? { retryableRemainderFiles } : {}),
     committedOrders, committedRefunds, committedLogistics, committedBills,
     committedRefundExternalIds,
     ...(Object.keys(committedRefundParentByExternalId).length > 0 ? { committedRefundParentByExternalId } : {}),

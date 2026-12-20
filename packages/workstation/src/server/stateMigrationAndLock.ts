@@ -3,9 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inferEnvStageFromUrl } from "@wxtz/shared";
+import { inferEnvStageFromUrl, type DoudianExportReportKind } from "@wxtz/shared";
 import type { WorkstationConfig } from "../autopilotEngine.ts";
-import { errMsg, isRecord } from "../fsUtils.ts";
+import {
+  normalizeLogicalShopSlot,
+  normalizePlatformShopId,
+  resolveStagingUrlsFromEnv,
+} from "../ego/riskForensics.ts";
+import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
 import type {
   EnvRuntimeSlotKey,
   PersistedEnvRuntimeSlot,
@@ -90,6 +95,7 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
   const companionPairs: Array<[string, string]> = [
     [`${legacyStatePath}.queue.json`, `${targetStatePath}.queue.json`],
     [`${legacyStatePath}.dispatch-wal.json`, `${targetStatePath}.dispatch-wal.json`],
+    [`${legacyStatePath}.ext.json`, `${targetStatePath}.ext.json`],
     [legacyOverridePath, targetOverridePath],
   ];
   for (const [src, dst] of companionPairs) {
@@ -142,9 +148,158 @@ export function applyEnvSlotToTarget(
   }
 }
 
-export function toEnvSlotKey(rawUrl: string): EnvRuntimeSlotKey {
-  const stage = inferEnvStageFromUrl(rawUrl);
+export function toEnvSlotKey(rawUrl: string, stagingUrls?: readonly string[]): EnvRuntimeSlotKey {
+  const effectiveStaging = stagingUrls?.length ? stagingUrls : resolveStagingUrlsFromEnv();
+  const stage = inferEnvStageFromUrl(rawUrl, effectiveStaging.length > 0 ? { stagingUrls: effectiveStaging } : undefined);
   return stage === "prod" || stage === "staging" ? stage : "local";
+}
+
+export type PersistedStagingCloudProfile = PersistedProdCloudProfile;
+
+export interface ExtendedEnvRuntimeSlot {
+  exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+  pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
+  pendingExportTaskMeta?: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>;
+  learnedProductIdBySku?: Record<string, string>;
+}
+
+export interface WorkstationExtState {
+  stagingProfile?: PersistedStagingCloudProfile;
+  platformShopIdByShop?: Record<string, string>;
+  envExtSlots?: Partial<Record<EnvRuntimeSlotKey, ExtendedEnvRuntimeSlot>>;
+}
+
+const VALID_EXPORT_KINDS = new Set<DoudianExportReportKind>(["orders", "aftersales", "parcels", "shipping_bills"]);
+
+function sanitizeProfile(raw: unknown): PersistedStagingCloudProfile | undefined {
+  if (!isRecord(raw)) return undefined;
+  const cloudEndpointUrl = typeof raw.cloudEndpointUrl === "string" ? raw.cloudEndpointUrl.trim() : "";
+  if (!cloudEndpointUrl) return undefined;
+  const cloudAdminToken = typeof raw.cloudAdminToken === "string" ? raw.cloudAdminToken.trim() : "";
+  const deviceId = typeof raw.deviceId === "string" ? raw.deviceId.trim() : "";
+  const deviceRefreshToken = typeof raw.deviceRefreshToken === "string" ? raw.deviceRefreshToken.trim() : "";
+  const mode = raw.autopilotMode === "assist_fill" || raw.autopilotMode === "confirm_once" || raw.autopilotMode === "full_auto"
+    ? raw.autopilotMode
+    : undefined;
+  const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : Date.now();
+  return {
+    cloudEndpointUrl,
+    ...(cloudAdminToken ? { cloudAdminToken } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
+    ...(typeof raw.autopilotEnabled === "boolean" ? { autopilotEnabled: raw.autopilotEnabled } : {}),
+    ...(mode ? { autopilotMode: mode } : {}),
+    updatedAt,
+  };
+}
+
+function sanitizeExtSlot(raw: unknown): ExtendedEnvRuntimeSlot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: ExtendedEnvRuntimeSlot = {};
+  if (isRecord(raw.exportCooldownUntil)) {
+    const cd: Partial<Record<DoudianExportReportKind, number>> = {};
+    for (const [k, v] of Object.entries(raw.exportCooldownUntil)) {
+      if (VALID_EXPORT_KINDS.has(k as DoudianExportReportKind) && typeof v === "number" && Number.isFinite(v) && v > 0) {
+        cd[k as DoudianExportReportKind] = v;
+      }
+    }
+    if (Object.keys(cd).length > 0) out.exportCooldownUntil = cd;
+  }
+  if (isRecord(raw.pendingExportTasks)) {
+    const pt: Partial<Record<DoudianExportReportKind, string>> = {};
+    for (const [k, v] of Object.entries(raw.pendingExportTasks)) {
+      if (VALID_EXPORT_KINDS.has(k as DoudianExportReportKind) && typeof v === "string" && v.trim()) {
+        pt[k as DoudianExportReportKind] = v.trim();
+      }
+    }
+    if (Object.keys(pt).length > 0) out.pendingExportTasks = pt;
+  }
+  if (isRecord(raw.pendingExportTaskMeta)) {
+    const pm: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>> = {};
+    for (const [k, v] of Object.entries(raw.pendingExportTaskMeta)) {
+      if (
+        VALID_EXPORT_KINDS.has(k as DoudianExportReportKind) &&
+        isRecord(v) &&
+        typeof v.taskId === "string" &&
+        v.taskId.trim() &&
+        typeof v.createdAt === "number" &&
+        Number.isFinite(v.createdAt) &&
+        v.createdAt > 0
+      ) {
+        pm[k as DoudianExportReportKind] = { taskId: v.taskId.trim(), createdAt: v.createdAt };
+      }
+    }
+    if (Object.keys(pm).length > 0) out.pendingExportTaskMeta = pm;
+  }
+  if (isRecord(raw.learnedProductIdBySku)) {
+    const lp: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.learnedProductIdBySku)) {
+      const sku = k.trim().toUpperCase();
+      const pid = typeof v === "string" ? v.trim() : "";
+      if (sku && pid) lp[sku] = pid;
+    }
+    if (Object.keys(lp).length > 0) out.learnedProductIdBySku = lp;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function loadWorkstationExtState(statePath?: string | null): WorkstationExtState {
+  if (!statePath) return {};
+  const parsed = readJsonSafe(`${statePath}.ext.json`);
+  if (!isRecord(parsed)) return {};
+  const out: WorkstationExtState = {};
+  const sp = sanitizeProfile(parsed.stagingProfile);
+  if (sp) out.stagingProfile = sp;
+  if (isRecord(parsed.platformShopIdByShop)) {
+    const bindings: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.platformShopIdByShop)) {
+      const slot = normalizeLogicalShopSlot(k);
+      const pid = normalizePlatformShopId(v);
+      if (slot && pid) bindings[slot] = pid;
+    }
+    if (Object.keys(bindings).length > 0) out.platformShopIdByShop = bindings;
+  }
+  if (isRecord(parsed.envExtSlots)) {
+    const slots: Partial<Record<EnvRuntimeSlotKey, ExtendedEnvRuntimeSlot>> = {};
+    for (const k of ["prod", "staging", "local"] as const) {
+      const s = sanitizeExtSlot(parsed.envExtSlots[k]);
+      if (s) slots[k] = s;
+    }
+    if (Object.keys(slots).length > 0) out.envExtSlots = slots;
+  }
+  return out;
+}
+
+export function saveWorkstationExtState(statePath: string | null | undefined, ext: WorkstationExtState): void {
+  if (!statePath) return;
+  writeFileAtomic0600(`${statePath}.ext.json`, `${JSON.stringify(ext, null, 2)}\n`);
+}
+
+export function collectKnownStagingUrls(
+  stagingProfile?: PersistedStagingCloudProfile,
+  extraUrls?: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const out: string[] = [];
+  const add = (raw?: string) => {
+    const clean = String(raw ?? "").trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  add(stagingProfile?.cloudEndpointUrl);
+  for (const u of resolveStagingUrlsFromEnv(env)) add(u);
+  for (const u of extraUrls ?? []) add(u);
+  return out;
+}
+
+export function buildStagingProfile(input: {
+  cloudEndpointUrl: string;
+  cloudAdminToken?: string;
+  deviceId?: string;
+  deviceRefreshToken?: string;
+  autopilotEnabled?: boolean;
+  autopilotMode?: WorkstationConfig["autopilotMode"];
+}): PersistedStagingCloudProfile {
+  return buildProdProfile(input);
 }
 
 export function buildProdProfile(input: {
