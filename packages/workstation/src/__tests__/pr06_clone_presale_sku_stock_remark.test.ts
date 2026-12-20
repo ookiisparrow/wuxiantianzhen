@@ -1,0 +1,596 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { parseSpreadsheetBytes, type DoudianListingDraftSpec } from "@wxtz/shared";
+import { loadEffectiveLocators } from "../ariaHealer.ts";
+import { DoudianOpenApiDriver, type DoudianOpenApiTransport } from "../drivers/openApiDriver.ts";
+import { DOM_HELPERS_JS } from "../ego/inPageSnippets.ts";
+import {
+  evalEditAndSaveStockDrawer,
+  evalPrefillAddressModal,
+} from "../ego/in-page/listingAndAddressDom.ts";
+import { createProductFromTemplateOp, syncCloudSettingsOp } from "../engine/scheduleAndDispatchOps.ts";
+import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
+import { makeMockCloud, makeTransport, withTestBrowserLock } from "./_helpers.ts";
+
+function makePresaleSpec(days = 14): DoudianListingDraftSpec {
+  return {
+    skuCode: "TZ-PR06-CLONE",
+    templateProductId: "3858030749064233873",
+    leafCategoryId: "1000005698",
+    title: "原创手工钩织毛线挂件成人收藏摆件",
+    mainImagePaths: [],
+    detailImagePaths: [],
+    shipMode: { kind: "presale", days },
+    skus: [{ skuCode: "TZ-PR06-CLONE", priceFen: 5800, initialSafeStock: 4 }],
+    publishAction: "submit_publish",
+    applicableAge: "14岁及以上",
+  };
+}
+
+test("[PR06 #4] OpenApiDriver expands shop_order_list[].sku_order_list[] + post_addr and isolates whole poisoned parent", async () => {
+  const committedOrders: Array<Record<string, unknown>> = [];
+  const cloud = makeMockCloud({
+    "admin.commitDouyinCsv": (p) => {
+      committedOrders.push(...((p.orderRows as Array<Record<string, unknown>>) ?? []));
+      return {
+        createdPackages: committedOrders.length,
+        mergedOrders: 0,
+        cancelledPreMake: 0,
+      };
+    },
+  });
+
+  const transport: DoudianOpenApiTransport = {
+    async call<T>(method: string): Promise<T> {
+      if (method === "order.searchList") {
+        return {
+          shop_order_list: [
+            {
+              order_id: "P_HEALTHY_001",
+              post_addr: { province: { name: "浙江省" }, city: { name: "杭州市" } },
+              mask_post_receiver: "林*",
+              mask_post_tel: "138****1234",
+              buyer_words: "请包装仔细",
+              sku_order_list: [
+                { order_id: "C_H1", code: "TZ-SASA-01", item_num: 1, pay_amount: 5800, presell_type: 1 },
+                { order_id: "C_H2", out_sku_id: "TZ-PAPA-01", item_num: 2, pay_amount: 11600, presell_type: 1 },
+              ],
+            },
+            {
+              order_id: "P_POISON_002",
+              post_addr: { province: { name: "江苏省" }, city: { name: "苏州市" } },
+              sku_order_list: [
+                { order_id: "C_P1_GOOD", code: "TZ-SASA-01", item_num: 1, pay_amount: 5800 },
+                { order_id: "C_P2_BAD", code: "", item_num: 1, pay_amount: 5800 },
+              ],
+            },
+          ],
+          total: 2,
+        } as T;
+      }
+      return { items: [], total: 0 } as T;
+    },
+  };
+
+  const driver = new DoudianOpenApiDriver({
+    config: { appKey: "k", appSecret: "s", accessToken: "t", shopId: "D1" },
+    transport,
+    cloud,
+  });
+  const res = await driver.pullOrdersAndAftersales();
+  assert.equal(res.ordersCount, 2);
+  assert.deepEqual(
+    committedOrders.map((r) => [r.externalOrderId, r.parentExternalOrderId, r.skuCode, r.qty, r.province, r.city]),
+    [
+      ["C_H1", "P_HEALTHY_001", "TZ-SASA-01", 1, "浙江省", "杭州市"],
+      ["C_H2", "P_HEALTHY_001", "TZ-PAPA-01", 2, "浙江省", "杭州市"],
+    ],
+  );
+  // Good child C_P1_GOOD of poisoned parent P_POISON_002 must NEVER be committed!
+  assert.equal(committedOrders.some((r) => r.externalOrderId === "C_P1_GOOD"), false);
+  assert.deepEqual(res.missingSkuOrderIds, ["P_POISON_002"]);
+});
+
+test("[PR06 #4] syncCloudSettingsOp refuses switching to doudian_openapi when legalEntityId is sole_prop", async () => {
+  const switched: string[] = [];
+  const logs: string[] = [];
+  const makeCtx = (legalEntityId: "sole_prop" | "ltd", initialDriver: "ego_cdp" | "doudian_openapi" = "ego_cdp") => ({
+    st: {
+      cloud: makeMockCloud({
+        "admin.getSettingsSnapshot": () => ({
+          doudian: { driver: "doudian_openapi", shipPolicy: "dual", presaleCoolMin: 120, spotCoolMin: 30 },
+          entity: { legalEntityId },
+        }),
+      }),
+      config: { channelDriver: initialDriver } as { channelDriver: "ego_cdp" | "doudian_openapi" },
+      cloudSettings: undefined as unknown,
+      lastCloudSettingsSyncedAt: 0,
+    },
+    deps: {
+      nowFn: () => 1_764_200_000_000,
+      opts: {
+        adapter: { setActiveDriver: (d: string) => { switched.push(d); } },
+        onConfigPersist: () => undefined,
+        onCloudSettingsPersist: () => undefined,
+      },
+    },
+    getConfig: () => ({}),
+    log: (_lvl: string, txt: string) => { logs.push(txt); },
+    emit: () => undefined,
+  });
+
+  // Under sole_prop: must refuse doudian_openapi and force ego_cdp
+  const soleCtx = makeCtx("sole_prop", "doudian_openapi");
+  await syncCloudSettingsOp(soleCtx as never);
+  assert.equal(soleCtx.st.config.channelDriver, "ego_cdp");
+  assert.deepEqual(switched, ["ego_cdp"]);
+  assert.ok(logs.some((l) => /sole_prop|个体|禁止|ego_cdp/.test(l)));
+
+  // Under ltd: switching to doudian_openapi succeeds
+  switched.length = 0;
+  const ltdCtx = makeCtx("ltd", "ego_cdp");
+  await syncCloudSettingsOp(ltdCtx as never);
+  assert.equal(ltdCtx.st.config.channelDriver, "doudian_openapi");
+  assert.deepEqual(switched, ["doudian_openapi"]);
+});
+
+test("[PR06 #5 & #8] productCloneWriter enforces presale shipMode + days readback and auto-binds productId", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr06-clone-"));
+  try {
+    const locators = loadEffectiveLocators();
+    const spec = makePresaleSpec(14);
+
+    // 1. If page readback shows spot instead of presale -> abort fail-closed to XlsxFallback
+    const spotMismatch = await withTestBrowserLock((lockToken) =>
+      runProductCloneWriter(spec, {
+        locators,
+        lockToken,
+        fallbackOutputDir: tmpDir,
+        transport: makeTransport({
+          async executeCloneListing() {
+            return {
+              ok: true,
+              mode: "SubmittedForReview",
+              productId: "3858999900001",
+              checkPassed: true,
+              checkMessages: [],
+              readback: {
+                title: spec.title,
+                skuCodes: ["TZ-PR06-CLONE"],
+                pricesFen: [5800],
+                stocks: [4],
+                shipModeKind: "spot",
+                presaleDays: null,
+              },
+            };
+          },
+        }),
+      }),
+    );
+    assert.equal(spotMismatch.ok, false);
+    assert.equal(spotMismatch.mode, "XlsxFallback");
+    assert.ok((spotMismatch.warnings ?? []).some((w) => /预售|发货模式/.test(w)));
+
+    // 2. If page readback shows wrong presale days (5 != 14) -> abort fail-closed
+    const daysMismatch = await withTestBrowserLock((lockToken) =>
+      runProductCloneWriter(spec, {
+        locators,
+        lockToken,
+        fallbackOutputDir: tmpDir,
+        transport: makeTransport({
+          async executeCloneListing() {
+            return {
+              ok: true,
+              mode: "SubmittedForReview",
+              productId: "3858999900002",
+              checkPassed: true,
+              checkMessages: [],
+              readback: {
+                title: spec.title,
+                skuCodes: ["TZ-PR06-CLONE"],
+                pricesFen: [5800],
+                stocks: [4],
+                shipModeKind: "presale",
+                presaleDays: 5,
+              },
+            };
+          },
+        }),
+      }),
+    );
+    assert.equal(daysMismatch.ok, false);
+    assert.equal(daysMismatch.mode, "XlsxFallback");
+
+    // 3. When readback matches presale 14d AND productId returned -> auto-binds via admin.bindStyleDoudianProduct
+    const boundCalls: Array<Record<string, unknown>> = [];
+    const cloud = makeMockCloud({
+      "admin.bindStyleDoudianProduct": (p) => {
+        boundCalls.push(p);
+        return { _id: p.skuCode, doudianProductId: p.doudianProductId };
+      },
+    });
+    const okRes = await withTestBrowserLock((lockToken) =>
+      runProductCloneWriter(spec, {
+        locators,
+        lockToken,
+        fallbackOutputDir: tmpDir,
+        cloud,
+        transport: makeTransport({
+          async executeCloneListing() {
+            return {
+              ok: true,
+              mode: "SubmittedForReview",
+              productId: "3858999914001",
+              checkPassed: true,
+              checkMessages: [],
+              readback: {
+                title: spec.title,
+                skuCodes: ["TZ-PR06-CLONE"],
+                pricesFen: [5800],
+                stocks: [4],
+                shipModeKind: "presale",
+                presaleDays: 14,
+              },
+            };
+          },
+        }),
+      }),
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.productId, "3858999914001");
+    assert.equal(boundCalls.length, 1);
+    assert.equal(boundCalls[0]!.skuCode, "TZ-PR06-CLONE");
+    assert.equal(boundCalls[0]!.doudianProductId, "3858999914001");
+
+    // 4. Also verify createProductFromTemplateOp binds productId automatically on engine level
+    boundCalls.length = 0;
+    const engineCtx = {
+      st: { cloud },
+      deps: {
+        opts: {
+          adapter: {
+            async createProductFromTemplate() {
+              return {
+                ok: true,
+                driver: "doudian_openapi" as const,
+                mode: "SubmittedForReview" as const,
+                productId: "3858999914002",
+                readbackVerified: {
+                  title: spec.title,
+                  skuCodes: ["TZ-PR06-CLONE"],
+                  pricesFen: [5800],
+                  stocks: [4],
+                  shipModeKind: "presale" as const,
+                  presaleDays: 14,
+                },
+              };
+            },
+          },
+        },
+      },
+      assertNotRiskPaused: () => undefined,
+      runExclusive: async (_p: string, _t: string, fn: (tok: unknown) => Promise<unknown>) => fn({ __brand: "BrowserLockToken" }),
+      ensureCloudEnvStageResolved: async () => undefined,
+      assertEngineWriteAllowed: () => undefined,
+      pushException: () => undefined,
+      log: () => undefined,
+    };
+    await createProductFromTemplateOp(engineCtx as never, spec);
+    assert.equal(boundCalls.length, 1);
+    assert.equal(boundCalls[0]!.doudianProductId, "3858999914002");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[PR06 #8] stock drawer requires exact SKU match (no single-row blind fallback) and address modal fails closed on missing remark or unknown non-empty input", async () => {
+  // Minimal DOM harness for evaluating listingAndAddressDom in-page snippets
+  class FakeEl {
+    tagName: string;
+    className = "";
+    innerText = "";
+    textContent = "";
+    value = "";
+    type = "text";
+    attrs = new Map<string, string>();
+    children: FakeEl[] = [];
+    parentElement: FakeEl | null = null;
+    clicked = false;
+    constructor(tag: string, init?: { className?: string; text?: string; value?: string; type?: string; attrs?: Record<string, string> }) {
+      this.tagName = tag.toUpperCase();
+      if (init?.className) this.className = init.className;
+      if (init?.text !== undefined) { this.innerText = init.text; this.textContent = init.text; }
+      if (init?.value !== undefined) this.value = init.value;
+      if (init?.type) this.type = init.type;
+      if (init?.attrs) for (const [k, v] of Object.entries(init.attrs)) this.attrs.set(k, v);
+    }
+    append(...kids: FakeEl[]) {
+      for (const k of kids) { k.parentElement = this; this.children.push(k); }
+      return this;
+    }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    getBoundingClientRect() { return { width: 120, height: 32, left: 0, top: 0 }; }
+    click() { this.clicked = true; }
+    focus() {}
+    dispatchEvent() { return true; }
+    matches(sel: string): boolean {
+      for (const part of sel.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (this.matchSingle(part)) return true;
+      }
+      return false;
+    }
+    private matchSingle(part: string): boolean {
+      const tokens = part.trim().split(/\s+/);
+      const leaf = tokens[tokens.length - 1]!;
+      if (!this.matchAtomic(leaf)) return false;
+      if (tokens.length === 1) return true;
+      let cur = this.parentElement;
+      for (let i = tokens.length - 2; i >= 0; i--) {
+        while (cur && !cur.matchAtomic(tokens[i]!)) cur = cur.parentElement;
+        if (!cur) return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    }
+    private matchAtomic(atom: string): boolean {
+      let rest = atom;
+      const attrChecks: Array<{ k: string; op?: string; v?: string }> = [];
+      rest = rest.replace(/\[([^=\]]+)(?:([*^$]?=)["']?([^"'\]]*)["']?)?\]/g, (_m, k, op, v) => {
+        attrChecks.push({ k, op, v });
+        return "";
+      });
+      const classes: string[] = [];
+      rest = rest.replace(/\.([A-Za-z0-9_-]+)/g, (_m, c) => { classes.push(c); return ""; });
+      if (rest && rest !== "*" && this.tagName !== rest.toUpperCase()) return false;
+      for (const c of classes) if (!this.className.split(/\s+/).includes(c)) return false;
+      for (const a of attrChecks) {
+        const actual = a.k === "type" ? this.type : a.k === "class" ? this.className : (this.attrs.get(a.k) ?? "");
+        if (!a.op) { if (!actual && !this.attrs.has(a.k)) return false; }
+        else if (a.op === "=") { if (actual !== a.v) return false; }
+        else if (a.op === "*=") { if (!actual.includes(a.v ?? "")) return false; }
+      }
+      return true;
+    }
+    querySelectorAll(sel: string): FakeEl[] {
+      const out: FakeEl[] = [];
+      const walk = (node: FakeEl) => {
+        for (const ch of node.children) {
+          if (ch.matches(sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+    closest(sel: string): FakeEl | null {
+      let cur: FakeEl | null = this;
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+      return null;
+    }
+  }
+  class FakeInput extends FakeEl {
+    constructor(init?: ConstructorParameters<typeof FakeEl>[1]) { super("input", init); }
+  }
+  class FakeTextarea extends FakeEl {
+    constructor(init?: ConstructorParameters<typeof FakeEl>[1]) { super("textarea", init); }
+  }
+
+  const runSnippet = async (root: FakeEl, code: string) => {
+    const page = {
+      async evaluate(fn: (...a: unknown[]) => unknown, arg: unknown) {
+        return fn(arg);
+      },
+    };
+    const sandbox = {
+      page,
+      document: root,
+      window: {
+        HTMLInputElement: FakeInput,
+        HTMLTextAreaElement: FakeTextarea,
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      },
+      HTMLElement: FakeEl,
+      HTMLInputElement: FakeInput,
+      HTMLTextAreaElement: FakeTextarea,
+      Element: FakeEl,
+      Event: class {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      setTimeout,
+      console,
+    };
+    const wrapped = `(async () => { return await (${code}); })()`;
+    return vm.runInNewContext(wrapped, sandbox);
+  };
+
+  // Case 1: Single-row stock drawer with WRONG SKU must fail closed (never blind-write row 0!)
+  const docWrongSku = new FakeEl("div");
+  const drawer = new FakeEl("div", { className: "auxo-drawer-content" });
+  const tbody = new FakeEl("tbody");
+  const rowOther = new FakeEl("tr", { text: "TZ-OTHER-99 可售库存" });
+  const stockInp = new FakeInput({ className: "optimus_fems-input-number-input", value: "10" });
+  const saveBtn = new FakeEl("button", { text: "保 存" });
+  rowOther.append(stockInp);
+  tbody.append(rowOther);
+  drawer.append(tbody, saveBtn);
+  docWrongSku.append(drawer);
+
+  const editExpr = evalEditAndSaveStockDrawer(
+    DOM_HELPERS_JS,
+    JSON.stringify({
+      drawerSel: ".auxo-drawer-content",
+      inputSel: "input.optimus_fems-input-number-input",
+      saveRegexStr: "^保\\s*存$",
+      target: 3,
+      sku: "TZ-SASA-01",
+    }),
+  );
+  const wrongRes = (await runSnippet(docWrongSku, editExpr)) as { ok: boolean; error?: string };
+  assert.equal(wrongRes.ok, false);
+  assert.equal(stockInp.value, "10");
+  assert.equal(saveBtn.clicked, false);
+
+  // Case 2: Address modal missing aftersale remark input -> must fail closed!
+  const loc = loadEffectiveLocators().writers.addressModal;
+  const buildModalDoc = (opts: { includeRemark: boolean; unknownNonEmpty?: boolean }) => {
+    const root = new FakeEl("div");
+    const modal = new FakeEl("div", { className: "auxo-modal-content", text: "新建地址 联系人 详细地址" });
+    const nameEl = new FakeInput({ attrs: { placeholder: "请输入联系人" } });
+    const phoneEl = new FakeInput({ attrs: { placeholder: "请输入手机号" } });
+    const detailEl = new FakeTextarea({ attrs: { placeholder: "请输入详细地址" } });
+    modal.append(nameEl, phoneEl, detailEl);
+    if (opts.includeRemark) {
+      const formItem = new FakeEl("div", { className: "auxo-form-item", text: "售后备注" });
+      const remarkEl = new FakeTextarea({ value: "残留旧备注", attrs: { "aria-label": "售后备注", placeholder: "请输入售后备注" } });
+      formItem.append(remarkEl);
+      modal.append(formItem);
+    }
+    if (opts.unknownNonEmpty) {
+      const mystery = new FakeInput({ value: "泄露织女电话", attrs: { placeholder: "自定义附言" } });
+      modal.append(mystery);
+    }
+    root.append(modal);
+    return root;
+  };
+
+  const addrArg = JSON.stringify({
+    inp: { alias: "D1-ZJ26001-林姨", contactPhone: "13800001111", detail: "测试路88号" },
+    loc,
+  });
+  const missingRemarkRes = (await runSnippet(
+    buildModalDoc({ includeRemark: false }),
+    evalPrefillAddressModal(DOM_HELPERS_JS, addrArg),
+  )) as { ok: boolean; error?: string };
+  assert.equal(missingRemarkRes.ok, false);
+  assert.match(missingRemarkRes.error ?? "", /售后备注/);
+
+  const unknownNonEmptyRes = (await runSnippet(
+    buildModalDoc({ includeRemark: true, unknownNonEmpty: true }),
+    evalPrefillAddressModal(DOM_HELPERS_JS, addrArg),
+  )) as { ok: boolean; error?: string };
+  assert.equal(unknownNonEmptyRes.ok, false);
+  assert.match(unknownNonEmptyRes.error ?? "", /未识别|未知|非空/);
+
+  const cleanAddrRes = (await runSnippet(
+    buildModalDoc({ includeRemark: true, unknownNonEmpty: false }),
+    evalPrefillAddressModal(DOM_HELPERS_JS, addrArg),
+  )) as { ok: boolean; readback: { aftersaleRemark: string } };
+  assert.equal(cleanAddrRes.ok, true);
+  assert.equal(cleanAddrRes.readback.aftersaleRemark, "");
+});
+
+test("[PR06 #25 & #26] Admin offline .xlsx generator round-trips via parseSpreadsheetBytes and csvImportController merges chunk summaries + sends D2 shopId", async () => {
+  const uiFeedback = await import(new URL("../../../admin/src/controllers/uiFeedback.js", import.meta.url).href) as {
+    generateProductImportXlsxBytes: (specs: unknown[]) => Uint8Array;
+    generateStockUpdateXlsxBytes: (targets: unknown[]) => Uint8Array;
+  };
+  assert.equal(typeof uiFeedback.generateProductImportXlsxBytes, "function");
+  assert.equal(typeof uiFeedback.generateStockUpdateXlsxBytes, "function");
+
+  const prodBytes = uiFeedback.generateProductImportXlsxBytes([makePresaleSpec(14)]);
+  const prodRows = await parseSpreadsheetBytes(prodBytes);
+  assert.equal(prodRows[0]![0], "商品标题");
+  assert.equal(prodRows[1]![4], "TZ-PR06-CLONE");
+  assert.match(prodRows[1]![7]!, /14/);
+
+  const stockBytes = uiFeedback.generateStockUpdateXlsxBytes([
+    { productId: "38580001", skuCode: "TZ-SASA-01", targetStock: 7, allowAutoIncrease: true },
+  ]);
+  const stockRows = await parseSpreadsheetBytes(stockBytes);
+  assert.equal(stockRows[0]![1], "商家编码");
+  assert.equal(stockRows[1]![1], "TZ-SASA-01");
+  assert.equal(stockRows[1]![3], "7");
+
+  // Also test commitCsvStep12 >450-row chunked summary merge + D2 shop selector
+  const core = await import(new URL("../../../admin/src/f3b3Core.js", import.meta.url).href) as {
+    STATE: Record<string, unknown>;
+  };
+  const csvCtrl = await import(new URL("../../../admin/src/controllers/csvImportController.js", import.meta.url).href) as {
+    commitCsvStep12: () => Promise<{ committed: Record<string, unknown> }>;
+  };
+  const settingsViews = await import(new URL("../../../admin/src/views/settingsViews.js", import.meta.url).href) as {
+    setSelectedCsvShopId: (v: string) => void;
+  };
+  const prevFetch = globalThis.fetch;
+  const prevEndpoint = core.STATE.endpointUrl;
+  const prevToken = core.STATE.adminToken;
+  const commitCalls: Array<Record<string, unknown>> = [];
+  let chunkIdx = 0;
+  try {
+    core.STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    core.STATE.adminToken = "hdr.eyJzdWIiOiJ1c3JfYWRtaW5fMDEifQ.sig";
+    core.STATE.csvOrderRows = Array.from({ length: 460 }, (_, i) => ({
+      externalOrderId: `DY_PR06_${String(i + 1).padStart(4, "0")}`,
+      skuCode: "TZ-SASA-01",
+      qty: 1,
+      paidFen: 5800,
+      province: "浙江省",
+      city: "杭州市",
+      maskedName: `买家${i}*`,
+      maskedPhone: `138****${String(i).padStart(4, "0")}`,
+    }));
+    core.STATE.csvRefundRows = [];
+    core.STATE.csvClosedRefundExternalIds = [];
+    core.STATE.csvClosedRefundEntries = [];
+    core.STATE.csvZeroRefund = true;
+    settingsViews.setSelectedCsvShopId("D2");
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const req = JSON.parse(String(init?.body || "{}")) as { action?: string; payload?: Record<string, unknown> };
+      if (req.action === "admin.previewDouyinCsv") {
+        const rows = Array.isArray(req.payload?.orderRows) ? req.payload.orderRows : [];
+        return new Response(JSON.stringify({ ok: true, data: { valid: true, validOrderCount: rows.length } }), { status: 200 });
+      }
+      if (req.action === "admin.commitDouyinCsv") {
+        chunkIdx++;
+        commitCalls.push(req.payload ?? {});
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            createdPackages: chunkIdx === 1 ? 450 : 10,
+            mergedOrders: chunkIdx === 1 ? 2 : 3,
+            cancelledPreMake: chunkIdx === 1 ? 1 : 2,
+            cancelledInMake: 0,
+            earlyRefundChoiceQueued: chunkIdx,
+            heldForRiskReview: chunkIdx * 2,
+            pendingReviewHeld: chunkIdx,
+            autoUnfrozenCount: 0,
+            autoDispatchedCount: chunkIdx === 2 ? 460 : 0,
+            cancelPickupPendingPackageIds: [`pkg_c_${chunkIdx}`],
+            inTransitInterceptPackageIds: [`pkg_i_${chunkIdx}`],
+            signedReturnPendingPackageIds: [`pkg_s_${chunkIdx}`],
+            pickupScheduledUpdated: chunkIdx,
+            shippedUpdated: chunkIdx,
+            signedUpdated: chunkIdx,
+            needsAdminRefundExternalIds: [`ext_ref_${chunkIdx}`],
+          },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    const res = await csvCtrl.commitCsvStep12();
+    assert.equal(commitCalls.length, 2, "460 rows should split into 2 commit chunks");
+    assert.ok(commitCalls.every((p) => p.doudianShopId === "D2"), "Every chunk must carry doudianShopId === D2");
+    assert.equal(res.committed.createdPackages, 460);
+    assert.equal(res.committed.mergedOrders, 5);
+    assert.equal(res.committed.cancelledPreMake, 3);
+    assert.equal(res.committed.heldForRiskReview, 6);
+    assert.equal(res.committed.earlyRefundChoiceQueued, 3);
+    assert.deepEqual(res.committed.cancelPickupPendingPackageIds, ["pkg_c_1", "pkg_c_2"]);
+    assert.deepEqual(res.committed.inTransitInterceptPackageIds, ["pkg_i_1", "pkg_i_2"]);
+    assert.deepEqual(res.committed.signedReturnPendingPackageIds, ["pkg_s_1", "pkg_s_2"]);
+    assert.deepEqual(res.committed.needsAdminRefundExternalIds, ["ext_ref_1", "ext_ref_2"]);
+    assert.match(String(core.STATE.csvStep12Summary), /D2/);
+  } finally {
+    globalThis.fetch = prevFetch;
+    core.STATE.endpointUrl = prevEndpoint;
+    core.STATE.adminToken = prevToken;
+    settingsViews.setSelectedCsvShopId("D1");
+  }
+});

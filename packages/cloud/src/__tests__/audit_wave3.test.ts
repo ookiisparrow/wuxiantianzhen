@@ -302,7 +302,7 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   for (let i = 0; i < 205; i++) await catH.db.put<ProductDoc>(COLLECTIONS.PRODUCTS, mkProduct(`prod_bulk_${i}`, { title: `挂件 ${i}`, coverFileIds: [], detailFileIds: [], etaText: "3天", sortOrder: 300 - i, updatedAt: catH.now }));
   const cat1 = await catH.callOk("buyer.listCatalog", { includeSellability: true }, { nowUtcMs: catH.now });
   assert.equal(cat1.products.length, 205); assert.equal(cat1.products[0]._id, "prod_bulk_204"); assert.equal(cat1.readyStockBySku["TZ-SASA-01"], 3);
-  await catH.admin("admin.upsertProduct", { _id: "prod_bulk_204", skuCode: "TZ-SASA-01", saleType: "made_to_order", title: "刚刚改名的新品", priceFen: 6800, sortOrder: 1, isOnSale: true }, catH.now + 500);
+  await catH.admin("admin.upsertProduct", { _id: "prod_bulk_204", skuCode: "TZ-SASA-01", saleType: "made_to_order", title: "刚刚改名的新品", priceFen: 5800, sortOrder: 1, isOnSale: true }, catH.now + 500);
   assert.equal((await catH.callOk("buyer.listCatalog", { includeSellability: true }, { nowUtcMs: catH.now + 1000 })).products[0].title, "刚刚改名的新品");
   const { privateKey: mchPrivPem } = createWxPayTestCrypto();
   const dbQ6 = new InMemoryDb(), fakeTcbQ6 = makeTcbDatabaseFromMemory(dbQ6);

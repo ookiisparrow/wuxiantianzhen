@@ -82,7 +82,7 @@
       "contactPhoneInput": "input[placeholder=\"请输入手机号\"], input[placeholder*=\"手机\"], input[placeholder*=\"电话\"]",
       "smsCodeInput": "input[placeholder*=\"验证码\"]",
       "detailAddressInput": "textarea[placeholder=\"请输入详细地址\"], textarea[placeholder*=\"详细地址\"], input[placeholder*=\"详细地址\"]",
-      "aftersaleRemarkInput": "textarea[placeholder*=\"售后备注\"], input[placeholder*=\"售后备注\"]"
+      "aftersaleRemarkInput": "textarea[placeholder*=\"售后备注\"], input[placeholder*=\"售后备注\"], textarea[aria-label*=\"售后备注\"], input[aria-label*=\"售后备注\"]"
     }
   }
 }

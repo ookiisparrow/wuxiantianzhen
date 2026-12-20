@@ -13,6 +13,14 @@ import {
 /** @typedef {import("../safeHtml.d.ts").HtmlInterpolant} HtmlInterpolant */
 /** @typedef {ReturnType<typeof getSettingsDefaults>} SettingsDefaults */
 
+let selectedCsvShopId = "D1";
+/** @returns {"D1" | "D2"} */
+export const getSelectedCsvShopId = () => (selectedCsvShopId === "D2" ? "D2" : "D1");
+/** @param {unknown} raw */
+export function setSelectedCsvShopId(raw) {
+  selectedCsvShopId = String(raw || "").trim().toUpperCase() === "D2" ? "D2" : "D1";
+}
+
 /** @param {SettingsDefaults} cfg @returns {SafeHtml} */
 function renderSettingsAutoSection(cfg) {
   const wsCfg = /** @type {import("../adminTypes.d.ts").WorkstationConfig} */ (STATE.wsSnapshot?.config || {});
@@ -88,8 +96,8 @@ function renderSettingsAutoSection(cfg) {
       <div class="price-grid-3">${fldGrid([
         ["cfgDispStart", "每天派单开始", String(cfg.dispatch.dispatchStart)], ["cfgDispEnd", "每天派单结束", String(cfg.dispatch.dispatchEnd)],
         ["cfgRevSla", "审照几小时超时转运营", Number(cfg.dispatch.reviewSlaHours), html`type="number" min="1" max="24"`],
-        ["cfgHorMini", "小程序最多排队（天）", Number(cfg.dispatch.miniappHorizonDays), html`type="number" min="1" max="30"`],
-        ["cfgHorDy", "抖店预售最多排队（天）", Number(cfg.dispatch.douyinHorizonDays), html`type="number" min="1" max="30"`],
+        ["cfgHorMini", "小程序最多排队（天）", Number(cfg.dispatch.miniappHorizonDays), html`type="number" min="1" max="14"`],
+        ["cfgHorDy", "抖店预售最多排队（天）", Number(cfg.dispatch.douyinHorizonDays), html`type="number" min="1" max="14"`],
         ["cfgCancelFree", "免责退单时间（小时）", Number(cfg.dispatch.cancelFreeHours), html`type="number" min="1" max="72"`],
         ["cfgStallPing", "开工超几小时提醒", Number(cfg.dispatch.stallPingHours), html`type="number" min="6" max="96"`],
         ["cfgStallReclaim", "再超几小时收回改派", Number(cfg.dispatch.stallReclaimHours), html`type="number" min="1" max="48"`],
@@ -349,7 +357,7 @@ export function renderCsvView() {
     ${sum ? html`<div class="transparent-box">${sum}</div>` : ""}`);
   return html`<div class="page-wrap">
     <div class="fx-b g10"><div><h1 class="type-title">手动导入抖店表格</h1><div class="q-sub" style="margin-top:2px">仅在单量过大或电脑助手离线时作为备用</div></div>${btn("btn-ghost btn-sm tap-btn", "← 返回待处理", html`data-tab="inbox"`)}</div>
-    ${cardBox(html`${subBox(html`<div class="kv-line"><strong>第 1 / 2 步 · 订单表与退单表</strong>${badge("b-brand", `冷静期：预售 ${Number(cfg.doudian.presaleCoolMin)} 分 / 现货 ${Number(cfg.doudian.spotCoolMin)} 分`)}</div>
+    ${cardBox(html`${subBox(html`<div class="kv-line"><strong>第 1 / 2 步 · 订单表与退单表</strong><div class="fx g6"><label class="fx g4 fs-xs" for="selCsvShop"><span class="q-sub">目标店铺</span><select id="selCsvShop" class="grouped-select" aria-label="导入目标抖店店铺">${optList([["D1", "D1 主店"], ["D2", "D2 备店"]], getSelectedCsvShopId())}</select></label>${badge("b-brand", `冷静期：预售 ${Number(cfg.doudian.presaleCoolMin)} 分 / 现货 ${Number(cfg.doudian.spotCoolMin)} 分`)}</div></div>
         ${fileRow("csvOrderFile", "① 抖店订单表 (.csv / .xlsx / .zip)", STATE.csvOrderFileName, STATE.csvOrderRows.length)}
         ${fileRow("csvRefundFile", "② 抖店退单表 (.csv / .xlsx / .zip)", STATE.csvRefundFileName, (STATE.csvRefundRows || []).length)}
         <div class="fx-b"><div class="fx g12">

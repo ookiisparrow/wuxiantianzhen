@@ -11,7 +11,7 @@ async function seedAdminModularCatalog(h: TestHarness): Promise<{ productId: str
   await h.admin("admin.upsertPattern", { _id: "pat_sasa_mod", skuCode: "TZ-SASA-01", sourceModuleIds: ["mod_body_01"], colorSlotOverridesByModule: { mod_body_01: { MAIN_COLOR: "YARN-MINT-03" } }, authorUserId: "usr_admin", status: "approved" });
   const st = await h.admin("admin.upsertStyle", { _id: "TZ-SASA-01", name: "天真宝宝·薄荷sasa", standardMin: 90, patternId: "pat_sasa_mod", yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], wasteRateBp: 1000, extraAccessoryCostFen: 100, yarnPoolAccrualFen: 400, craftFeeFen: 2800, weaverShipShareFen: 300 });
   assert.equal(st.materialCostFen, 320);
-  await h.admin("admin.upsertProduct", { _id: "prod_sasa_01", skuCode: "TZ-SASA-01", saleType: "made_to_order", title: "天真宝宝·手作挂件", priceFen: 5800, buyerShipFeeFen: 0, isOnSale: true });
+  await h.admin("admin.upsertProduct", { _id: "prod_sasa_01", skuCode: "TZ-SASA-01", saleType: "made_to_order", title: "无限天真·手作挂件", priceFen: 5800, buyerShipFeeFen: 0, isOnSale: true });
   return { productId: "prod_sasa_01" };
 }
 

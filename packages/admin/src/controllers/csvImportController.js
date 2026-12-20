@@ -4,13 +4,37 @@ import {
   parseBoundedInt, refreshOverview,
 } from "../f3b3Core.js";
 import { renderAll, renderSafeStockModalBody } from "../f3b3Views.js";
+import { getSelectedCsvShopId, setSelectedCsvShopId } from "../views/settingsViews.js";
 import { setDictEntry } from "../safeHtml.js";
 import {
   CSV_UPLOAD_CHUNK_SIZE, buildMatchingRefundSubset, chunkBillsByTrackingNo,
   chunkOrdersByParent, chunkRows, indexRefundsByOrderKeys, partitionRefundsForFirstChunk,
 } from "./csvChunking.js";
 import { buildProductXlsxSpec, buildStockXlsxTargets, buildUnifiedCatalogPayload, clearProductDraftLocally } from "./productDraft.js";
-import { $, closeDialog, downloadWorkstationXlsx, runAction, safeRenderAll, showToast } from "./uiFeedback.js";
+import {
+  $, closeDialog, downloadClientXlsx, generateProductImportXlsxBytes, generateStockUpdateXlsxBytes,
+  runAction, safeRenderAll, showToast,
+} from "./uiFeedback.js";
+
+let csvShopListenerBound = false;
+function ensureCsvShopChangeListener() {
+  if (csvShopListenerBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  csvShopListenerBound = true;
+  document.addEventListener("change", (ev) => {
+    const t = ev?.target;
+    if (t && typeof t === "object" && "id" in t && t.id === "selCsvShop" && "value" in t) {
+      setSelectedCsvShopId(t.value);
+    }
+  });
+}
+ensureCsvShopChangeListener();
+
+/** @param {readonly string[] | undefined} base @param {readonly string[] | undefined} inc @returns {string[]} */
+function mergeUniqueStrings(base, inc) {
+  const out = new Set(Array.isArray(base) ? base : []);
+  if (Array.isArray(inc)) for (const item of inc) if (typeof item === "string" && item) out.add(item);
+  return [...out];
+}
 
 /** @param {HTMLInputElement} inputEl */
 export async function handleCsvFileSelection(inputEl) {
@@ -139,7 +163,10 @@ export async function commitCsvStep12() {
       confirmZeroRefundsToday: matched.length === 0,
     };
   };
-  const commitPayloads = !isMultiChunk
+  const shopElVal = $("selCsvShop")?.value;
+  if (shopElVal) setSelectedCsvShopId(shopElVal);
+  const doudianShopId = getSelectedCsvShopId();
+  const commitPayloads = (!isMultiChunk
     ? [
         {
           ...firstPayload,
@@ -168,33 +195,33 @@ export async function commitCsvStep12() {
           };
         }),
         ...closedEntryChunks.map(closedPayloadOf),
-      ];
-  let firstRes = /** @type {import("@wxtz/shared").CloudActionOutput<"admin.commitDouyinCsv"> | null} */ (null);
+      ]).map((pl) => ({ ...pl, doudianShopId }));
   for (const pl of commitPayloads) {
     const res = await callAdmin("admin.commitDouyinCsv", pl);
-    if (!firstRes && res) {
-      firstRes = res;
-      committed = {
-        ...res,
-        createdPackages: Number(res.createdPackages ?? 0),
-        mergedOrders: Number(res.mergedOrders ?? 0),
-        cancelledPreMake: Number(res.cancelledPreMake ?? 0),
-        cancelledInMake: Number(res.cancelledInMake ?? 0),
-        autoUnfrozenCount: Number(res.autoUnfrozenCount ?? 0),
-        autoDispatchedCount: Number(res.autoDispatchedCount ?? 0),
-      };
-    } else if (res) {
-      committed.createdPackages += Number(res.createdPackages ?? 0);
-      committed.mergedOrders += Number(res.mergedOrders ?? 0);
-      committed.cancelledPreMake += Number(res.cancelledPreMake ?? 0);
-      committed.cancelledInMake += Number(res.cancelledInMake ?? 0);
-      committed.autoUnfrozenCount += Number(res.autoUnfrozenCount ?? 0);
-      committed.autoDispatchedCount = (committed.autoDispatchedCount ?? 0) + Number(res.autoDispatchedCount ?? 0);
+    if (!res) continue;
+    committed.createdPackages += Number(res.createdPackages ?? 0);
+    committed.mergedOrders += Number(res.mergedOrders ?? 0);
+    committed.cancelledPreMake += Number(res.cancelledPreMake ?? 0);
+    committed.cancelledInMake += Number(res.cancelledInMake ?? 0);
+    committed.earlyRefundChoiceQueued += Number(res.earlyRefundChoiceQueued ?? 0);
+    committed.heldForRiskReview += Number(res.heldForRiskReview ?? 0);
+    committed.pendingReviewHeld += Number(res.pendingReviewHeld ?? 0);
+    committed.autoUnfrozenCount += Number(res.autoUnfrozenCount ?? 0);
+    committed.autoDispatchedCount = (committed.autoDispatchedCount ?? 0) + Number(res.autoDispatchedCount ?? 0);
+    committed.pickupScheduledUpdated += Number(res.pickupScheduledUpdated ?? 0);
+    committed.shippedUpdated += Number(res.shippedUpdated ?? 0);
+    committed.signedUpdated += Number(res.signedUpdated ?? 0);
+    committed.cancelPickupPendingPackageIds = mergeUniqueStrings(committed.cancelPickupPendingPackageIds, res.cancelPickupPendingPackageIds);
+    committed.inTransitInterceptPackageIds = mergeUniqueStrings(committed.inTransitInterceptPackageIds, res.inTransitInterceptPackageIds);
+    committed.signedReturnPendingPackageIds = mergeUniqueStrings(committed.signedReturnPendingPackageIds, res.signedReturnPendingPackageIds);
+    committed.needsAdminRefundExternalIds = mergeUniqueStrings(committed.needsAdminRefundExternalIds, res.needsAdminRefundExternalIds);
+    if (Array.isArray(res.skippedOrderErrors) && res.skippedOrderErrors.length > 0) {
+      committed.skippedOrderErrors = [...(committed.skippedOrderErrors || []), ...res.skippedOrderErrors];
     }
   }
   const extra = `${committed.autoUnfrozenCount ? ` · 解冻撤回 ${committed.autoUnfrozenCount} 笔` : ""}${committed.autoDispatchedCount ? ` · 即时派单 ${committed.autoDispatchedCount} 包` : ""}`;
-  STATE.csvStep12Summary = `预检通过 ${totalValid} 行 · 正式建包 ${committed.createdPackages} 个 · 同买家合单 ${committed.mergedOrders} 笔 · 拦退 ${committed.cancelledPreMake} 笔${extra}`;
-  addLog(`离线 CSV 导入：建包 ${committed.createdPackages} / 合单 ${committed.mergedOrders}`);
+  STATE.csvStep12Summary = `店铺 ${doudianShopId} · 预检通过 ${totalValid} 行 · 正式建包 ${committed.createdPackages} 个 · 同买家合单 ${committed.mergedOrders} 笔 · 拦退 ${committed.cancelledPreMake} 笔${extra}`;
+  addLog(`离线 CSV 导入（${doudianShopId}）：建包 ${committed.createdPackages} / 合单 ${committed.mergedOrders}`);
   showToast(STATE.csvStep12Summary);
   await refreshOverview();
   safeRenderAll();
@@ -279,7 +306,14 @@ export async function handlePublishProduct(alsoPushDoudian) {
   if (!alsoPushDoudian) showToast(`云端图解/款式/小程序商品已发布（安全库存 ${stock} 件）`);
   else if (!STATE.wsOnline) showToast("云端与小程序已发布！本机助手离线，请启动 npm run workstation 或下载 .xlsx 上架抖店", 5000);
   else {
-    await callWorkstation("/api/workstation/create-product", { spec: res.doudianDraftSpec }, { timeoutMs: 120_000 });
+    const cloneRes = await callWorkstation("/api/workstation/create-product", { spec: res.doudianDraftSpec }, { timeoutMs: 120_000 });
+    if (cloneRes?.ok && cloneRes?.productId) {
+      const pid = String(cloneRes.productId).trim();
+      const bindSkus = [...new Set([res.style?._id, ...(res.doudianDraftSpec?.skus || []).map((s) => s?.skuCode)].filter(Boolean))];
+      for (const skuCode of bindSkus) {
+        await callAdmin("admin.bindStyleDoudianProduct", { skuCode: String(skuCode), doudianProductId: pid });
+      }
+    }
     addLog(`已触发本机助手克隆抖店：${res.style?._id}`);
     showToast(`三端落库完成并已提交本机助手克隆抖店（初始安全库存 ${stock} 件）`);
   }
@@ -292,21 +326,20 @@ export async function handleDownloadProductXlsx() {
   if (eco.outOfStockYarns.length) throw new Error(`断色硬拦截：当前 BOM 包含已断色毛线（${eco.outOfStockYarns.join("、")}），禁止导出官方 .xlsx`);
   if (eco.yarnPoolDeficit) throw new Error(`防亏空硬拦截：毛线池划入低于含损实耗线材费（¥${eco.materialCostWithWaste.toFixed(2)}），禁止导出官方 .xlsx`);
   const { publishPayload } = buildUnifiedCatalogPayload();
-  const plan = await callAdmin("admin.liveSafeStockPlan", { horizonDays: STATE.safeStock.horizonDays || STATE.settings?.dispatch?.douyinHorizonDays || 5 });
+  const horizonDays = Math.min(14, Math.max(1, Math.floor(Number(STATE.safeStock.horizonDays || STATE.settings?.dispatch?.douyinHorizonDays || 5))));
+  const plan = await callAdmin("admin.liveSafeStockPlan", { horizonDays });
   STATE.safeStock.plan = plan;
   const spec = buildProductXlsxSpec(publishPayload, plan);
-  await downloadWorkstationXlsx(
-    "/api/workstation/xlsx/product",
-    { spec },
+  downloadClientXlsx(
+    generateProductImportXlsxBytes([spec]),
     `doudian_product_${publishPayload.skuCode}.xlsx`,
-    "下载官方 .xlsx 失败",
     `已下载 ${publishPayload.skuCode} 抖店官方 .xlsx 建品表`,
     `已下载抖店建品官方 .xlsx：${publishPayload.skuCode}（安全库存 ${spec.skus[0]?.initialSafeStock ?? 0} 件）`,
   );
 }
 
 function safeStockPayload() {
-  const horizonDays = parseBoundedInt($("inpSsHorizon")?.value, "制作窗口天数", 1, 30);
+  const horizonDays = parseBoundedInt($("inpSsHorizon")?.value, "制作窗口天数", 1, 14);
   const sasaPct = parseBoundedInt($("inpSsWeight")?.value, "主款占比", 0, 100);
   const activeStyles = (STATE.studioAssets?.styles || [])
     .filter((s) => !s?.status || s.status === "active")
@@ -317,12 +350,8 @@ function safeStockPayload() {
   const shareWeights = { "TZ-SASA-01": sasaPct };
   const restPct = Math.max(0, 100 - sasaPct);
   if (otherStyles.length > 0) {
-    const each = Math.floor(restPct / otherStyles.length);
-    let rem = restPct - each * otherStyles.length;
-    for (const code of otherStyles) {
-      setDictEntry(shareWeights, code, each + (rem > 0 ? 1 : 0));
-      if (rem > 0) rem--;
-    }
+    const each = restPct > 0 ? Number((restPct / otherStyles.length).toFixed(4)) : 0;
+    for (const code of otherStyles) setDictEntry(shareWeights, code, each);
   } else {
     setDictEntry(shareWeights, "TZ-PAPA-01", restPct);
   }
@@ -357,7 +386,7 @@ export const handleSafeStockXlsx = () => runAction(async () => {
   const plan = await callAdmin("admin.liveSafeStockPlan", payload);
   STATE.safeStock.plan = plan;
   const targets = buildStockXlsxTargets(plan);
-  await downloadWorkstationXlsx("/api/workstation/xlsx/stock", { targets }, `doudian_safe_stock_${Date.now()}.xlsx`, "下载库存表失败", "已下载抖店安全库存官方 .xlsx");
+  downloadClientXlsx(generateStockUpdateXlsxBytes(targets), `doudian_safe_stock_${Date.now()}.xlsx`, "已下载抖店安全库存官方 .xlsx");
 }, "下载库存表");
 
 /** @param {string} kind @param {HTMLElement} btn */
@@ -371,7 +400,8 @@ export const handleWsDownloadXlsx = (kind, btn) => runAction(async () => {
     return handleDownloadProductXlsx();
   }
   if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
-  const plan = STATE.safeStock.plan || await callAdmin("admin.liveSafeStockPlan", { horizonDays: STATE.safeStock.horizonDays });
+  const horizonDays = Math.min(14, Math.max(1, Math.floor(Number(STATE.safeStock.horizonDays || 5))));
+  const plan = STATE.safeStock.plan || await callAdmin("admin.liveSafeStockPlan", { horizonDays });
   const targets = buildStockXlsxTargets(plan);
-  await downloadWorkstationXlsx("/api/workstation/xlsx/stock", { targets }, `doudian_safe_stock_${Date.now()}.xlsx`, "下载库存表失败", "已下载抖店安全库存官方 .xlsx");
+  downloadClientXlsx(generateStockUpdateXlsxBytes(targets), `doudian_safe_stock_${Date.now()}.xlsx`, "已下载抖店安全库存官方 .xlsx");
 }, kind === "product" ? "下载建品 .xlsx" : "下载库存 .xlsx");

@@ -343,7 +343,7 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
     },
   };
   const cloud = makeMockCloud({
-    "admin.getSettingsSnapshot": () => ({ doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
+    "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
     "admin.liveSafeStockPlan": () => ({ "TZ-SASA-01": { readyStock: 2, craftCapacity: 3, totalSafeQty: 5 } }),
     "admin.overview": () => ({ currentMonthSalesFen: 0, envStage: "local" }),
     "admin.listCatalogStudioAssets": () => ({
@@ -447,7 +447,7 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
   }) as typeof fetch;
 
   const prodCloud = makeMockCloud({
-    "admin.getSettingsSnapshot": () => ({ doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
+    "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
     "admin.liveSafeStockPlan": () => ({
       "TZ-SASA-01": { readyStock: 2, craftCapacity: 3, totalSafeQty: 5 },
       "TZ-PAPA-01": { readyStock: 2, craftCapacity: 3, totalSafeQty: 5 },
@@ -629,7 +629,7 @@ test("[A-F7a] concurrent runDeltaProbe setting riskPaused aborts in-flight runSa
   });
   const openApiWritten: string[] = [];
   const oaCloud = makeMockCloud({
-    "admin.getSettingsSnapshot": () => ({ doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
+    "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" }, dispatch: { douyinHorizonDays: 5 } }),
     "admin.liveSafeStockPlan": () => ({
       "TZ-SASA-01": { readyStock: 1, craftCapacity: 1, totalSafeQty: 2 },
       "TZ-PAPA-01": { readyStock: 1, craftCapacity: 1, totalSafeQty: 2 },

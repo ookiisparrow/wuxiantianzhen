@@ -308,8 +308,31 @@ export async function getRecruitAdminStateSnapshot(db: DbAdapter) {
     waitingByRegion,
   };
 }
+function apportionByLargestRemainder(total: number, items: ReadonlyArray<{ key: string; weight: number }>): Map<string, number> {
+  const out = new Map<string, number>();
+  const cleanTotal = Math.max(0, Math.floor(total));
+  const valid = items.map((it) => ({ key: it.key, w: Number.isFinite(it.weight) && it.weight > 0 ? it.weight : 0 }));
+  const sumW = valid.reduce((s, it) => s + it.w, 0);
+  if (cleanTotal === 0 || sumW <= 0) {
+    for (const it of valid) out.set(it.key, 0);
+    return out;
+  }
+  const scored = valid.map((it, idx) => {
+    const exact = (cleanTotal * it.w) / sumW;
+    const base = Math.floor(exact);
+    return { key: it.key, base, rem: exact - base, idx };
+  });
+  let leftover = cleanTotal - scored.reduce((s, it) => s + it.base, 0);
+  const byRem = [...scored].sort((a, b) => b.rem - a.rem || a.idx - b.idx);
+  for (let i = 0; i < leftover && i < byRem.length; i++) byRem[i]!.base += 1;
+  for (const s of scored) out.set(s.key, s.base);
+  return out;
+}
 async function loadStockSnapCtx(db: DbAdapter, opts: { horizonDays?: number; doudianShopId?: string; shareWeights?: Record<string, number>; fallbackLegalEntityId?: string; now: number; computeMonthSalesFen: MonthSalesFn }) {
-  const dispCfg = await getTypedConfig(db, "dispatch"), horizonDays = opts.horizonDays ?? cfgInt(dispCfg, "douyinHorizonDays", 5, 1, 20);
+  if (opts.horizonDays !== undefined && (!Number.isSafeInteger(opts.horizonDays) || opts.horizonDays < 1 || opts.horizonDays > 14)) {
+    throw vErr(`参数 horizonDays 须为 1–14 天的整数（预留 24 小时揽收缓冲，当前：${opts.horizonDays}）`);
+  }
+  const dispCfg = await getTypedConfig(db, "dispatch"), horizonDays = opts.horizonDays ?? cfgInt(dispCfg, "douyinHorizonDays", 5, 1, 14);
   const { basePlan, finCfg } = await computeLiveSafeStockSnapshot(db, { nowUtcMs: opts.now, horizonDays, shopFilter: opts.doudianShopId, ...(opts.shareWeights ? { shareWeights: opts.shareWeights } : {}) });
   const effId = cfgStr(finCfg, "legalEntityId", opts.fallbackLegalEntityId) ?? D.finance.legalEntityId;
   return { basePlan, finCfg, effId, finCfgWithEntity: { ...finCfg, legalEntityId: effId }, currentMonthSalesFen: await opts.computeMonthSalesFen(effId) };
@@ -335,31 +358,66 @@ export async function computeLiveSafeStockPlanSnapshot(db: DbAdapter, opts: { ho
   const entries = Object.entries(basePlan), warnFen = typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? finCfg.monthlyRevenueTaxAlertFen : D.finance.monthlyRevenueTaxAlertFen;
   const hardStopFen = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : D.finance.taxBrakeFen, remTotalFen = Math.max(0, hardStopFen - currentMonthSalesFen), craftEntries = entries.filter(([, e]) => e.craftCapacity > 0);
   const apportion = !(effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen)) && currentMonthSalesFen >= warnFen && craftEntries.length > 1;
-  const totalW = apportion ? craftEntries.reduce((s, [sku]) => s + (typeof weights[sku] === "number" && weights[sku]! > 0 ? weights[sku]! : 1), 0) : 0;
+  const budgetBySku = apportion
+    ? apportionByLargestRemainder(remTotalFen, craftEntries.map(([sku]) => ({ key: sku, weight: typeof weights[sku] === "number" && weights[sku]! > 0 ? weights[sku]! : 1 })))
+    : null;
   return Object.fromEntries(entries.map(([skuCode, entry]) => {
-    const bo = apportion && entry.craftCapacity > 0 && totalW > 0 ? Math.floor((remTotalFen * (typeof weights[skuCode] === "number" && weights[skuCode]! > 0 ? weights[skuCode]! : 1)) / totalW) : undefined;
+    const bo = budgetBySku && entry.craftCapacity > 0 ? budgetBySku.get(skuCode) : undefined;
     return [skuCode, applyTaxBrakeToPlanEntry(entry, currentMonthSalesFen, resolvePrice(skuCode), finCfgWithEntity, bo !== undefined ? { remainingBudgetOverrideFen: bo } : undefined)];
   }));
 }
 export async function computePublishedCatalogStockAllocation<TPub extends PubCatalogRes>(
   db: DbAdapter, opts: { now: number; horizonDays?: number; doudianShopId?: string; fallbackLegalEntityId?: string; published: TPub; computeMonthSalesFen: MonthSalesFn },
 ) {
-  const { basePlan, finCfgWithEntity, currentMonthSalesFen } = await loadStockSnapCtx(db, opts), skuPlan = basePlan[opts.published.style._id] ?? { readyStock: 0, craftCapacity: 0, totalSafeQty: 0 };
-  const { taxBrake } = applyTaxBrakeToPlanEntry(skuPlan, currentMonthSalesFen, Number(opts.published.product.priceFen), finCfgWithEntity), initialSafeStock = taxBrake.adjustedSafeQty;
+  const { basePlan, finCfg, effId, finCfgWithEntity, currentMonthSalesFen } = await loadStockSnapCtx(db, opts);
+  const skuPlan = basePlan[opts.published.style._id] ?? { readyStock: 0, craftCapacity: 0, totalSafeQty: 0 };
+  const baseBrakeRes = applyTaxBrakeToPlanEntry(skuPlan, currentMonthSalesFen, Number(opts.published.product.priceFen), finCfgWithEntity);
   const draftSkus = opts.published.doudianDraftSpec.skus;
   let allocatedSkus: Array<(typeof draftSkus)[number] & { initialSafeStock: number }>;
-  if (draftSkus.length <= 1) allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock }));
-  else {
-    let remaining = initialSafeStock;
-    allocatedSkus = draftSkus.map((s, idx) => {
-      const perEntry = basePlan[s.skuCode], perPrice = s.skuCode.endsWith("-CUST") ? Number(opts.published.product.priceFen) + Number(opts.published.style.customCraftBonusFen ?? 0) : Number(opts.published.product.priceFen);
-      const perBrake = perEntry ? applyTaxBrakeToPlanEntry(perEntry, currentMonthSalesFen, perPrice, finCfgWithEntity).taxBrake.adjustedSafeQty : Math.floor(initialSafeStock / draftSkus.length);
-      const share = idx === draftSkus.length - 1 ? Math.max(0, Math.min(remaining, perBrake)) : Math.max(0, Math.min(remaining, Math.min(perBrake, Math.ceil(initialSafeStock / draftSkus.length))));
-      remaining = Math.max(0, remaining - share);
-      return { ...s, initialSafeStock: share };
-    });
+  let initialSafeStock = baseBrakeRes.taxBrake.adjustedSafeQty;
+  let baseSafeStock = skuPlan.totalSafeQty;
+  let readyStock = skuPlan.readyStock;
+  let craftCapacity = skuPlan.craftCapacity;
+  let taxBrake = baseBrakeRes.taxBrake;
+  if (draftSkus.length <= 1) {
+    allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock }));
+  } else {
+    const allInBasePlan = draftSkus.every((s) => Boolean(basePlan[s.skuCode]));
+    if (allInBasePlan) {
+      const warnFen = typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? finCfg.monthlyRevenueTaxAlertFen : D.finance.monthlyRevenueTaxAlertFen;
+      const hardStopFen = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : D.finance.taxBrakeFen;
+      const remTotalFen = Math.max(0, hardStopFen - currentMonthSalesFen);
+      const isLtdDefault = effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen);
+      const apportionBudget = !isLtdDefault && currentMonthSalesFen >= warnFen;
+      const budgetBySku = apportionBudget
+        ? apportionByLargestRemainder(remTotalFen, draftSkus.map((s) => ({ key: s.skuCode, weight: Math.max(1, basePlan[s.skuCode]!.craftCapacity) })))
+        : null;
+      let sumSafe = 0, sumBase = 0, sumReady = 0, sumCraft = 0;
+      allocatedSkus = draftSkus.map((s) => {
+        const perEntry = basePlan[s.skuCode]!;
+        const perPrice = s.priceFen > 0 ? s.priceFen : Number(opts.published.product.priceFen);
+        const bo = budgetBySku && perEntry.craftCapacity > 0 ? budgetBySku.get(s.skuCode) : undefined;
+        const perRes = applyTaxBrakeToPlanEntry(perEntry, currentMonthSalesFen, perPrice, finCfgWithEntity, bo !== undefined ? { remainingBudgetOverrideFen: bo } : undefined);
+        sumSafe += perRes.taxBrake.adjustedSafeQty;
+        sumBase += perEntry.totalSafeQty;
+        sumReady += perEntry.readyStock;
+        sumCraft += perRes.craftCapacity;
+        if (perRes.taxBrake.brakeLevel === "hard_stop" || (perRes.taxBrake.brakeLevel === "throttle" && taxBrake.brakeLevel === "normal")) {
+          taxBrake = perRes.taxBrake;
+        }
+        return { ...s, initialSafeStock: perRes.taxBrake.adjustedSafeQty };
+      });
+      initialSafeStock = sumSafe;
+      baseSafeStock = sumBase;
+      readyStock = sumReady;
+      craftCapacity = sumCraft;
+      taxBrake = { ...taxBrake, adjustedSafeQty: sumSafe, craftCapQty: sumCraft, readyStockQty: sumReady };
+    } else {
+      const split = apportionByLargestRemainder(initialSafeStock, draftSkus.map((s) => ({ key: s.skuCode, weight: 1 })));
+      allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock: split.get(s.skuCode) ?? 0 }));
+    }
   }
-  return { ...opts.published, initialSafeStock, baseSafeStock: skuPlan.totalSafeQty, readyStock: skuPlan.readyStock, craftCapacity: skuPlan.craftCapacity, currentMonthSalesFen, taxBrake, doudianDraftSpec: { ...opts.published.doudianDraftSpec, skus: allocatedSkus } };
+  return { ...opts.published, initialSafeStock, baseSafeStock, readyStock, craftCapacity, currentMonthSalesFen, taxBrake, doudianDraftSpec: { ...opts.published.doudianDraftSpec, skus: allocatedSkus } };
 }
 export async function prepareCommitDouyinCsvContext(db: DbAdapter, opts: { now: number; skipCoolingOff: boolean; explicitDispatchableAt?: number; saleMode: "presale" | "spot"; fallbackLegalEntityId?: string; autoDispatchNow: boolean }) {
   let dispatchableAtMs = opts.explicitDispatchableAt ?? opts.now, spotDispatchableAtMs: number | undefined;

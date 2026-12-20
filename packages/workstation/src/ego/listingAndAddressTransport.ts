@@ -158,18 +158,29 @@ if (Array.isArray(SPEC.detailImagePaths) && SPEC.detailImagePaths.length > 0) {
   try { await page.click("text=" + LOC.detailFromMainButtonText, { timeout: 3000 }); }
   catch (e) { warnings.push("点击「" + String(LOC.detailFromMainButtonText || "从主图填入") + "」失败：" + errText(e)); }
 }
-const readback = await ${evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "{ titleSel: LOC.titleInput, stockSel: LOC.stockInput, erpSel: LOC.erpCodeInput, priceSel: LOC.priceInput, skus: SPEC.skus }")};
+const cloneReadbackArg = {
+  titleSel: LOC.titleInput, stockSel: LOC.stockInput, erpSel: LOC.erpCodeInput, priceSel: LOC.priceInput, skus: SPEC.skus,
+  presaleText: LOC.shipPresaleText || "全款预售", spotText: LOC.shipSpotText || "现货",
+};
+const readback = await ${evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "cloneReadbackArg")};
 
 const takeShot = async () => { if (!SHOT_PATH) return ""; try { await page.screenshot({ path: SHOT_PATH }); return fs.existsSync(SHOT_PATH) ? SHOT_PATH : ""; } catch (e) { console.warn("[ego] screenshot failed:", e?.message || e); return ""; } };
+const shipModeOk = SPEC.shipMode?.kind === "presale"
+  ? (readback.shipModeKind === "presale" && Number.isSafeInteger(readback.presaleDays) && readback.presaleDays === SPEC.shipMode.days && readback.presaleDays >= 2 && readback.presaleDays <= 14)
+  : (SPEC.shipMode?.kind === "spot" ? readback.shipModeKind === "spot" : true);
 const preOk = readback.title.trim() === String(SPEC.title || "").trim() && Array.isArray(SPEC.skus) && SPEC.skus.length > 0 && readback.skuCodes.length === SPEC.skus.length
-  && SPEC.skus.every((s, i) => readback.skuCodes[i] === String(s.skuCode || "").trim() && readback.pricesFen[i] === s.priceFen && readback.stocks[i] === s.initialSafeStock);
+  && SPEC.skus.every((s, i) => readback.skuCodes[i] === String(s.skuCode || "").trim() && readback.pricesFen[i] === s.priceFen && readback.stocks[i] === s.initialSafeStock)
+  && shipModeOk;
 if (!preOk) {
   let aria = ""; try { aria = String(await page.snapshot()).slice(0, 4000); } catch (e) { console.warn("[ego] snapshot failed:", e?.message || e); }
   const savedShot = await takeShot();
+  const reason = !shipModeOk
+    ? "发布前预售/发货模式读回校验未通过（期望 " + (SPEC.shipMode?.kind === "presale" ? "全款预售 " + String(SPEC.shipMode.days) + " 天" : "现货") + "，实际 " + String(readback.shipModeKind || "未识别") + (readback.presaleDays != null ? " " + String(readback.presaleDays) + " 天" : "") + "），已中止提交防误发为 48h 现货"
+    : "发布前读回校验未通过（标题或多规格 SKU/价格/库存不匹配），已中止提交";
   return {
     ok: false, mode: "ReadyForHumanPublish", readback, checkPassed: false,
-    checkMessages: ["发布前全规格读回校验未通过，已中止点击发布/保存草稿", ...warnings], ...(warnings.length ? { warnings } : {}),
-    error: "发布前读回校验未通过（标题或多规格 SKU/价格/库存不匹配），已中止提交",
+    checkMessages: [reason, ...warnings], ...(warnings.length ? { warnings } : {}),
+    error: reason,
     ...(aria ? { ariaSnapshot: aria } : {}), ...(savedShot ? { screenshotPath: savedShot } : {}),
   };
 }

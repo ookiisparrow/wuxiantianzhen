@@ -53,12 +53,23 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     erpSel: string;
     priceSel: string;
     skus?: readonly CloneSkuInput[];
-  }) => Promise<{ title: string; skuCodes: string[]; pricesFen: number[]; stocks: number[] }> = async ({
+    presaleText?: string;
+    spotText?: string;
+  }) => Promise<{
+    title: string;
+    skuCodes: string[];
+    pricesFen: number[];
+    stocks: number[];
+    shipModeKind?: "spot" | "presale";
+    presaleDays?: number | null;
+  }> = async ({
     titleSel,
     stockSel,
     erpSel,
     priceSel,
     skus,
+    presaleText,
+    spotText,
   }) => {
     const isFieldEl = (el: Element | null | undefined): el is HTMLInputElement | HTMLTextAreaElement =>
       Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement) || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement)));
@@ -109,7 +120,23 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
       pricesFen.push(Number.isFinite(p) && p > 0 ? p : 0);
       stocks.push(Number.isFinite(st) ? st : -1);
     }
-    return { title, skuCodes, pricesFen, stocks };
+    const preLbl = String(presaleText || "全款预售").trim();
+    const spotLbl = String(spotText || "现货").trim();
+    let shipModeKind: "spot" | "presale" | undefined;
+    const checkedRadios = [...document.querySelectorAll("input[type='radio']:checked, [role='radio'][aria-checked='true'], [class*='radio'][class*='checked'], [aria-pressed='true']")];
+    for (const el of checkedRadios) {
+      const labelHost = el.closest("label, [role='radio'], [class*='radio-wrapper'], [class*='radio'], [class*='option']") || el.parentElement || el;
+      const txt = norm(labelHost, true);
+      if (preLbl && txt.includes(preLbl.replace(/\s+/g, ""))) { shipModeKind = "presale"; break; }
+      if (spotLbl && txt.includes(spotLbl.replace(/\s+/g, ""))) { shipModeKind = "spot"; }
+    }
+    const daysEl = [...document.querySelectorAll("input")].find(
+      (i) => /预售|天后发货|发货天数/.test(i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")
+        && /天|请输入/.test((i.getAttribute("placeholder") || "") + (i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")),
+    );
+    const parsedDays = daysEl ? Number.parseInt(String(daysEl.value || "").trim(), 10) : Number.NaN;
+    const presaleDays = Number.isSafeInteger(parsedDays) && parsedDays > 0 ? parsedDays : null;
+    return { title, skuCodes, pricesFen, stocks, ...(shipModeKind ? { shipModeKind } : {}), presaleDays };
   };
   return evalInPageWithPreamble(domHelpersJs, fillAndReadback, argExpr);
 }
@@ -177,15 +204,25 @@ export function evalEditAndSaveStockDrawer(domHelpersJs: string, argExpr: string
       el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
     const drawer = document.querySelector(drawerSel);
     if (!drawer) return { ok: false, error: "库存抽屉未渲染" };
+    const cleanSku = String(sku || "").trim();
     const tbodyRows = [...drawer.querySelectorAll("tbody tr")];
-    const matchedRow = sku ? tbodyRows.find((tr) => matchSkuExact(textOf(tr), sku)) : undefined;
-    if (tbodyRows.length > 1 && sku && !matchedRow) {
-      return { ok: false, error: "多规格抽屉未精确定位目标商家编码 " + sku.trim().toUpperCase() + "，拒绝盲改最后一行" };
+    const matchedRows = cleanSku ? tbodyRows.filter((tr) => matchSkuExact(textOf(tr), cleanSku)) : [];
+    if (cleanSku) {
+      if (matchedRows.length > 1) {
+        return { ok: false, error: "库存抽屉存在多行重复商家编码 " + cleanSku.toUpperCase() + "，拒绝盲改" };
+      }
+      if (tbodyRows.length > 0 && matchedRows.length === 0) {
+        return { ok: false, error: "库存抽屉未精确匹配目标商家编码 " + cleanSku.toUpperCase() + "，拒绝盲改首行" };
+      }
+      if (tbodyRows.length === 0 && !matchSkuExact(textOf(drawer), cleanSku)) {
+        return { ok: false, error: "库存抽屉未包含目标商家编码 " + cleanSku.toUpperCase() + "，拒绝盲改" };
+      }
     }
-    const scope = matchedRow || tbodyRows[0] || drawer;
+    const matchedRow = matchedRows[0];
+    const scope = matchedRow || (!cleanSku ? tbodyRows[0] : undefined) || drawer;
     const scopeNums = [...scope.querySelectorAll("input.optimus_fems-input-number-input, input[type='text'], input[type='number']")];
     const allNums = [...drawer.querySelectorAll(inputSel)];
-    const input = asField(scopeNums[scopeNums.length - 1]) || (tbodyRows.length <= 1 ? asField(allNums[allNums.length - 1]) : null);
+    const input = asField(scopeNums[scopeNums.length - 1]) || (!cleanSku && tbodyRows.length <= 1 ? asField(allNums[allNums.length - 1]) : null);
     if (!input) return { ok: false, error: "库存输入框未找到" };
     const prev = Number.parseInt(String(input.value || "").replace(/[^\d]/g, ""), 10);
     setNative(input, String(target), true);
@@ -273,18 +310,40 @@ export function evalPrefillAddressModal(domHelpersJs: string, argExpr: string): 
     const nameEl = loc.contactNameInput ? asField(modal.querySelector(loc.contactNameInput)) : null;
     const phoneEl = loc.contactPhoneInput ? asField(modal.querySelector(loc.contactPhoneInput)) : null;
     const detailEl = loc.detailAddressInput ? asField(modal.querySelector(loc.detailAddressInput)) : null;
-    const remarkEl = loc.aftersaleRemarkInput ? asField(modal.querySelector(loc.aftersaleRemarkInput)) : null;
     const smsEl = asField(modal.querySelector(loc.smsCodeInput || "input[placeholder*='验证码']"));
+    const knownCoreSet = new Set<Element>([smart, nameEl, phoneEl, detailEl, smsEl].filter((x): x is HTMLInputElement | HTMLTextAreaElement => Boolean(x)));
+    const isRemarkContext = (el: HTMLInputElement | HTMLTextAreaElement): boolean => {
+      const readAttr = (name: string): string => (typeof el.getAttribute === "function" ? String(el.getAttribute(name) || "") : "");
+      const attrs = `${readAttr("aria-label")} ${readAttr("placeholder")} ${readAttr("name")}`;
+      if (/售后备注|退货备注/.test(attrs)) return true;
+      const id = readAttr("id");
+      const linkedLbl = id && typeof modal.querySelector === "function" ? modal.querySelector(`label[for="${id}"]`) : null;
+      const host = typeof el.closest === "function" ? el.closest("[class*='form-item'], label, tr, div") : null;
+      const ctxText = `${linkedLbl ? textOf(linkedLbl) : ""} ${host ? textOf(host) : ""}`;
+      return /售后备注|退货备注/.test(ctxText);
+    };
+    const directRemark = loc.aftersaleRemarkInput ? asField(modal.querySelector(loc.aftersaleRemarkInput)) : null;
+    const remarkEl = (directRemark && !knownCoreSet.has(directRemark) && isRemarkContext(directRemark) ? directRemark : null)
+      || [...modal.querySelectorAll("textarea, input")].map(asField).find((el) => Boolean(el && !knownCoreSet.has(el) && isRemarkContext(el)))
+      || null;
     if (nameEl) setNative(nameEl, inp.alias, true);
     if (phoneEl) setNative(phoneEl, inp.contactPhone, true);
     if (detailEl) setNative(detailEl, inp.detail, true);
     if (remarkEl) setNative(remarkEl, "", true);
     if (smsEl && isVis(smsEl)) smsEl.focus();
     const regionEl = [...modal.querySelectorAll("[class*='cascader'], [class*='region'], [class*='area'], input[placeholder*='省'], input[placeholder*='地区']")].find(isVis);
-    const regionInputVals = regionEl ? [...regionEl.querySelectorAll("input")].filter(isVis).map((el) => String(el.value || "").trim()).filter(Boolean) : [];
+    const regionInputEls = regionEl ? [...regionEl.querySelectorAll("input")].map(asField).filter((x): x is HTMLInputElement => Boolean(x)) : [];
+    const regionInputVals = regionInputEls.filter(isVis).map((el) => String(el.value || "").trim()).filter(Boolean);
     const regionField = asField(regionEl || null);
     const regionText = regionEl ? (String(regionField?.value || "").trim() || regionInputVals.join("/") || norm(regionEl)) : "";
     const hasRegionValue = !regionEl || (Boolean(regionText) && !/^请选择/.test(regionText));
+    const allowedFields = new Set<Element>([smart, nameEl, phoneEl, detailEl, remarkEl, smsEl, regionField, ...regionInputEls].filter((x): x is HTMLInputElement | HTMLTextAreaElement => Boolean(x)));
+    const unexpectedNonEmpty = [...modal.querySelectorAll("input, textarea")].map(asField).filter((el): el is HTMLInputElement | HTMLTextAreaElement => {
+      if (!el || allowedFields.has(el) || !isVis(el)) return false;
+      const t = String(el.type || "").toLowerCase();
+      if (t === "hidden" || t === "checkbox" || t === "radio" || t === "button" || t === "submit" || t === "file") return false;
+      return String(el.value || "").trim() !== "";
+    });
     const readback = {
       alias: String(nameEl?.value || "").trim(),
       contactPhone: String(phoneEl?.value || "").trim(),
@@ -299,6 +358,12 @@ export function evalPrefillAddressModal(domHelpersJs: string, argExpr: string): 
       if (closeBtn instanceof HTMLElement) closeBtn.click();
     }
     const needSmart = Boolean(inp.smartFillLine && smart && isVis(smart));
+    if (!remarkEl) {
+      return { ok: false, error: "未按标签/无障碍上下文定位到售后备注输入框，按 Fail-Closed 中止防隐私残留", readback };
+    }
+    if (unexpectedNonEmpty.length > 0) {
+      return { ok: false, error: `新建地址弹窗存在 ${unexpectedNonEmpty.length} 个未识别的非空输入框，按 Fail-Closed 中止防隐私泄露`, readback };
+    }
     const ok = Boolean(
       nameEl && phoneEl && detailEl
         && readback.alias === inp.alias

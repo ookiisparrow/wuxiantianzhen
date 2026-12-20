@@ -140,12 +140,35 @@ export interface DoudianOpenApiDriverOptions {
   getEnvStage?: () => EnvStage | undefined;
   allowLocalDbWrite?: boolean;
 }
-type OpenApiOrderRaw = {
-  order_id?: string; shop_order_id?: string; sku_order_id?: string; sku_code?: string; merchant_sku_code?: string;
-  qty?: number; combo_num?: number; pay_amount?: number; province?: string; city?: string; masked_name?: string; masked_phone?: string;
-  buyer_words?: string; buyer_note?: string; exp_ship_time?: number | string; promise_ship_time?: number | string;
+type OpenApiPostAddrRaw = {
+  province?: { name?: string; id?: string } | string;
+  city?: { name?: string; id?: string } | string;
+  town?: { name?: string; id?: string } | string;
+  detail?: string;
+};
+type OpenApiSkuOrderRaw = {
+  order_id?: string; shop_order_id?: string; sku_order_id?: string; sub_order_id?: string; item_order_id?: string;
+  sku_code?: string; merchant_sku_code?: string; code?: string; out_sku_id?: string; out_product_id?: string;
+  qty?: number; combo_num?: number; item_num?: number; pay_amount?: number; order_amount?: number;
+  province?: string; city?: string; post_addr?: OpenApiPostAddrRaw;
+  masked_name?: string; masked_phone?: string; buyer_words?: string; buyer_note?: string;
+  exp_ship_time?: number | string; promise_ship_time?: number | string;
   presell_type?: number; sale_mode?: string; doudian_risk_tags?: string[]; order_tag_list?: unknown;
 };
+type OpenApiOrderRaw = OpenApiSkuOrderRaw & {
+  sku_order_list?: OpenApiSkuOrderRaw[];
+  mask_post_receiver?: string; post_receiver?: string; mask_post_tel?: string; post_tel?: string;
+  receiver_info?: { post_addr?: OpenApiPostAddrRaw; post_receiver?: string; post_tel?: string };
+  transfer_receiver_info?: { post_addr?: OpenApiPostAddrRaw; province?: string; city?: string };
+};
+
+function extractOpenApiAddrPart(addr: unknown, field: "province" | "city"): string {
+  if (!isRecord(addr)) return "";
+  const val = addr[field];
+  if (typeof val === "string") return val.trim();
+  if (isRecord(val) && typeof val.name === "string") return val.name.trim();
+  return "";
+}
 
 export class DoudianOpenApiDriver implements SalesChannelPort {
   readonly driverKind = "doudian_openapi" as const;
@@ -195,10 +218,24 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       presell_delay: spec.shipMode.kind === "presale" ? spec.shipMode.days : 0,
       skus: spec.skus.map((s) => ({ spec_label: s.specLabel ?? "", code: s.skuCode, price: s.priceFen, stock_num: s.initialSafeStock })),
     });
+    const productId = res?.product_id ? String(res.product_id) : undefined;
+    if (productId && this.opts.cloud) {
+      const uniqueSkus = [...new Set([spec.skuCode, ...spec.skus.map((s) => s.skuCode)].map((s) => s.trim()).filter(Boolean))];
+      for (const skuCode of uniqueSkus) {
+        try {
+          await this.opts.cloud.invoke("admin.bindStyleDoudianProduct", { skuCode, doudianProductId: productId });
+        } catch (err) {
+          console.warn("[openApiDriver] auto bindStyleDoudianProduct failed:", skuCode, productId, err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
     return {
       ok: true, driver: "doudian_openapi", mode: spec.publishAction === "submit_publish" ? "SubmittedForReview" : "SaveDraft",
-      ...(res?.product_id ? { productId: String(res.product_id) } : {}),
-      readbackVerified: { title: spec.title, skuCodes: spec.skus.map((s) => s.skuCode), pricesFen: spec.skus.map((s) => s.priceFen), stocks: spec.skus.map((s) => s.initialSafeStock) },
+      ...(productId ? { productId } : {}),
+      readbackVerified: {
+        title: spec.title, skuCodes: spec.skus.map((s) => s.skuCode), pricesFen: spec.skus.map((s) => s.priceFen), stocks: spec.skus.map((s) => s.initialSafeStock),
+        shipModeKind: spec.shipMode.kind, presaleDays: spec.shipMode.kind === "presale" ? spec.shipMode.days : null,
+      },
       ...(check.warnings.length > 0 ? { warnings: check.warnings } : {}),
     };
   }
@@ -320,34 +357,107 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     const afterMerged = mergeDoudianAftersaleResponses(afterPages);
     if (afterMerged.unrecognizedStatusCount > 0) throw new Error(`OpenAPI 售后含 ${afterMerged.unrecognizedStatusCount} 条未识别状态，按 Fail-Closed 中止自动入库防漏拦退单`);
 
-    const orderRows = rawOrders.map((o) => {
-      const childId = String(o.sku_order_id ?? o.order_id ?? o.shop_order_id ?? "").trim(), parentId = String(o.shop_order_id ?? "").trim();
-      const deadline = normalizeDoudianEpochMs(o.exp_ship_time ?? o.promise_ship_time);
-      const buyerNote = String(o.buyer_words ?? o.buyer_note ?? "").trim() || undefined;
-      const saleMode: "presale" | "spot" | undefined = o.sale_mode === "presale" || o.sale_mode === "spot"
-        ? o.sale_mode
-        : (typeof o.presell_type === "number" ? (o.presell_type > 0 ? "presale" : "spot") : undefined);
-      const riskTags = [...new Set([
+    const orderRows: Array<{
+      externalOrderId: string; parentExternalOrderId?: string; parentTotalSkuCount?: number;
+      skuCode: string; qty: number; paidFen: number; province: string; city: string;
+      maskedName: string; maskedPhone: string; promisedShipDeadlineAt?: number;
+      saleMode?: "presale" | "spot"; buyerNote?: string; doudianRiskTags?: string[];
+    }> = [];
+    const missingSkuOrderIds: string[] = [];
+    const isolatedOrderIds: string[] = [];
+    for (const o of rawOrders) {
+      const parentId = String(o.shop_order_id ?? o.order_id ?? o.sku_order_id ?? "").trim();
+      const hasSkuList = Array.isArray(o.sku_order_list);
+      if (hasSkuList && o.sku_order_list!.length === 0) {
+        isolatedOrderIds.push(parentId);
+        continue;
+      }
+      const children: OpenApiSkuOrderRaw[] = hasSkuList ? o.sku_order_list! : [o];
+      const parentProv =
+        extractOpenApiAddrPart(o.transfer_receiver_info?.post_addr, "province") ||
+        String(o.transfer_receiver_info?.province ?? "").trim() ||
+        extractOpenApiAddrPart(o.post_addr, "province") ||
+        extractOpenApiAddrPart(o.receiver_info?.post_addr, "province") ||
+        String(o.province ?? "").trim();
+      const parentCity =
+        extractOpenApiAddrPart(o.transfer_receiver_info?.post_addr, "city") ||
+        String(o.transfer_receiver_info?.city ?? "").trim() ||
+        extractOpenApiAddrPart(o.post_addr, "city") ||
+        extractOpenApiAddrPart(o.receiver_info?.post_addr, "city") ||
+        String(o.city ?? "").trim();
+      const parentMaskedName = String(o.mask_post_receiver ?? o.post_receiver ?? o.receiver_info?.post_receiver ?? o.masked_name ?? "买家*");
+      const parentMaskedPhone = String(o.mask_post_tel ?? o.post_tel ?? o.receiver_info?.post_tel ?? o.masked_phone ?? "");
+      const parentBuyerWords = String(o.buyer_words ?? o.buyer_note ?? "").trim();
+      const parentDeadline = normalizeDoudianEpochMs(o.exp_ship_time ?? o.promise_ship_time);
+      const parentRiskTags = [
         ...(Array.isArray(o.doudian_risk_tags) ? o.doudian_risk_tags.map((x) => String(x ?? "").trim()).filter(Boolean) : []),
         ...extractDoudianOrderTags(typeof o.order_tag_list === "string" ? o.order_tag_list : JSON.stringify(o.order_tag_list ?? "")),
-      ])];
-      return {
-        externalOrderId: childId, ...(parentId && parentId !== childId ? { parentExternalOrderId: parentId } : {}),
-        skuCode: String(o.sku_code ?? o.merchant_sku_code ?? "").trim(), qty: Math.max(1, Number(o.qty ?? o.combo_num ?? 1)),
-        paidFen: Math.max(0, Number(o.pay_amount ?? 0)),
-        province: String(o.province ?? "").trim() || "待核对",
-        city: String(o.city ?? "").trim() || "待核对",
-        maskedName: String(o.masked_name ?? "买家*"), maskedPhone: String(o.masked_phone ?? ""),
-        ...(deadline !== undefined ? { promisedShipDeadlineAt: deadline } : {}),
-        ...(saleMode ? { saleMode } : {}),
-        ...(buyerNote ? { buyerNote } : {}),
-        ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}),
-      };
-    });
+      ];
+      const parentPayRaw = o.pay_amount ?? o.order_amount;
+      const parentPayNum = parentPayRaw !== undefined ? Number(parentPayRaw) : 0;
+      if (parentPayRaw !== undefined && (!Number.isFinite(parentPayNum) || parentPayNum < 0)) {
+        isolatedOrderIds.push(parentId);
+        continue;
+      }
+
+      const seenChildIds = new Set<string>();
+      const stagedRows: typeof orderRows = [];
+      let parentMissingSku = false;
+      let parentInvalidField = false;
+      for (const c of children) {
+        if (!isRecord(c)) { parentInvalidField = true; break; }
+        const rawChildId = String(c.sku_order_id ?? c.order_id ?? c.sub_order_id ?? c.item_order_id ?? "").trim();
+        const childId = children.length === 1 ? (rawChildId || parentId) : rawChildId;
+        if (!childId || (children.length > 1 && (childId === parentId || seenChildIds.has(childId)))) {
+          parentInvalidField = true;
+          break;
+        }
+        seenChildIds.add(childId);
+        const skuCode = String(c.sku_code ?? c.merchant_sku_code ?? c.code ?? c.out_sku_id ?? c.out_product_id ?? "").trim();
+        if (!skuCode) { parentMissingSku = true; break; }
+        const rawQty = c.qty ?? c.combo_num ?? c.item_num;
+        const qty = rawQty === undefined ? 1 : Number(rawQty);
+        if (!Number.isSafeInteger(qty) || qty <= 0) { parentInvalidField = true; break; }
+        const rawPay = c.pay_amount ?? c.order_amount;
+        const paidFen = rawPay !== undefined
+          ? Number(rawPay)
+          : (children.length === 1 ? parentPayNum : Math.round(parentPayNum / children.length));
+        if (!Number.isFinite(paidFen) || paidFen < 0) { parentInvalidField = true; break; }
+        const childProv = extractOpenApiAddrPart(c.post_addr, "province") || String(c.province ?? "").trim() || parentProv || "待核对";
+        const childCity = extractOpenApiAddrPart(c.post_addr, "city") || String(c.city ?? "").trim() || parentCity || "待核对";
+        const deadline = normalizeDoudianEpochMs(c.exp_ship_time ?? c.promise_ship_time) ?? parentDeadline;
+        const buyerNote = String(c.buyer_words ?? c.buyer_note ?? "").trim() || parentBuyerWords || undefined;
+        const rawSaleMode = c.sale_mode ?? o.sale_mode;
+        const rawPresell = c.presell_type ?? o.presell_type;
+        const saleMode: "presale" | "spot" | undefined = rawSaleMode === "presale" || rawSaleMode === "spot"
+          ? rawSaleMode
+          : (typeof rawPresell === "number" ? (rawPresell > 0 ? "presale" : "spot") : undefined);
+        const riskTags = [...new Set([
+          ...parentRiskTags,
+          ...(Array.isArray(c.doudian_risk_tags) ? c.doudian_risk_tags.map((x) => String(x ?? "").trim()).filter(Boolean) : []),
+          ...extractDoudianOrderTags(typeof c.order_tag_list === "string" ? c.order_tag_list : JSON.stringify(c.order_tag_list ?? "")),
+        ])];
+        stagedRows.push({
+          externalOrderId: childId,
+          ...(parentId && parentId !== childId ? { parentExternalOrderId: parentId } : {}),
+          ...(children.length > 1 ? { parentTotalSkuCount: children.length } : {}),
+          skuCode, qty, paidFen: Math.round(paidFen),
+          province: childProv, city: childCity,
+          maskedName: String(c.masked_name ?? parentMaskedName),
+          maskedPhone: String(c.masked_phone ?? parentMaskedPhone),
+          ...(deadline !== undefined ? { promisedShipDeadlineAt: deadline } : {}),
+          ...(saleMode ? { saleMode } : {}),
+          ...(buyerNote ? { buyerNote } : {}),
+          ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}),
+        });
+      }
+      if (parentMissingSku) { missingSkuOrderIds.push(parentId); continue; }
+      if (parentInvalidField) { isolatedOrderIds.push(parentId); continue; }
+      orderRows.push(...stagedRows);
+    }
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
     const highRiskMakingRefundCards: Record<string, OrderFulfillmentCard> = {};
-    const missingSkuOrders = orderRows.filter((r) => !r.skuCode).map((r) => r.externalOrderId);
-    if (missingOrderIdCount > 0 || missingSkuOrders.length > 0) {
+    if (missingOrderIdCount > 0 || (orderRows.length === 0 && (missingSkuOrderIds.length > 0 || isolatedOrderIds.length > 0))) {
       if (this.opts.cloud && (refundRows.length > 0 || (afterMerged.closedOrderIds?.length ?? 0) > 0)) {
         await commitDouyinBatchToCloud({
           cloud: this.opts.cloud, orderRows: [], refundRows,
@@ -359,7 +469,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       }
       const reasons: string[] = [];
       if (missingOrderIdCount > 0) reasons.push(`${missingOrderIdCount} 笔订单缺少订单号`);
-      if (missingSkuOrders.length > 0) reasons.push(`${missingSkuOrders.length} 笔订单缺少商家编码（${missingSkuOrders.slice(0, 5).join(",")}）`);
+      if (missingSkuOrderIds.length > 0) reasons.push(`${missingSkuOrderIds.length} 笔订单缺少商家编码（${missingSkuOrderIds.slice(0, 5).join(",")}）`);
+      if (isolatedOrderIds.length > 0) reasons.push(`${isolatedOrderIds.length} 笔订单子单号或数量/金额字段非法（${isolatedOrderIds.slice(0, 5).join(",")}）`);
       throw new Error(`OpenAPI 订单数据异常（${reasons.join("；")}），已优先入库售后退单并按 Fail-Closed 中止订单入库`);
     }
     let committedSummary: OrdersPullResult["committedSummary"];
@@ -386,6 +497,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     return {
       driver: "doudian_openapi", ordersCount: orderRows.length, aftersalesCount: refundRows.length,
       skippedClosedAftersales: afterMerged.skippedClosedCount, highRiskMakingRefunds,
+      ...(missingSkuOrderIds.length > 0 ? { missingSkuOrderIds } : {}),
+      ...(isolatedOrderIds.length > 0 ? { isolatedOrderIds } : {}),
       ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
       ...(committedSummary ? { committedSummary } : {}),
     };

@@ -262,7 +262,18 @@ test("M4: Contract parity — ego_cdp and doudian_openapi yield identical domain
         bills: { data: { list: [{ id: "b1", logisticsNo: "ZT758009999", settlementAmount: "3.50" }] } },
       }),
       async executeCloneListing({ spec }) {
-        return { ok: true, mode: "SaveDraft", productId: "385800001", readback: { title: spec.title, skuCodes: spec.skus.map((s) => s.skuCode), pricesFen: spec.skus.map((s) => s.priceFen), stocks: spec.skus.map((s) => s.initialSafeStock) }, checkPassed: true, checkMessages: [] };
+        return {
+          ok: true, mode: "SaveDraft", productId: "385800001",
+          readback: {
+            title: spec.title,
+            skuCodes: spec.skus.map((s) => s.skuCode),
+            pricesFen: spec.skus.map((s) => s.priceFen),
+            stocks: spec.skus.map((s) => s.initialSafeStock),
+            shipModeKind: spec.shipMode.kind,
+            ...(spec.shipMode.kind === "presale" ? { presaleDays: spec.shipMode.days } : {}),
+          },
+          checkPassed: true, checkMessages: [],
+        };
       },
       async executeOnlinePostGroup() { throw new Error("not used"); },
     }),
@@ -320,7 +331,7 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
   await baseCloud.invoke("admin.updateSettings", {
     doudian: { driver: "doudian_openapi", shipPolicy: "single" },
     dispatch: { douyinHorizonDays: 9 },
-    finance: { monthlyRevenueTaxAlertFen: 150_000, taxBrakeFen: 200_000 },
+    finance: { legalEntityId: "ltd", monthlyRevenueTaxAlertFen: 150_000, taxBrakeFen: 200_000 },
   });
 
   const capturedHorizonDays: number[] = [];
@@ -856,9 +867,11 @@ if (m) fs.writeFileSync(m[1], JSON.stringify({ ok: true, readyForSmsInput: true 
         focus() {}
         click() {}
         querySelectorAll(_sel: string): FakeEl[] { return []; }
+        getAttribute(_name: string): string | null { return null; }
+        closest(_sel: string): FakeEl | null { return null; }
       }
       const makeBox = (extra: Record<string, unknown> = {}) => Object.assign(new FakeEl(), extra);
-      const nameEl = makeBox(), phoneEl = makeBox(), detailEl = makeBox(), remarkEl = makeBox(), smsEl = makeBox();
+      const nameEl = makeBox(), phoneEl = makeBox(), detailEl = makeBox(), remarkEl = makeBox({ getAttribute: (n: string) => (n === "placeholder" ? "售后备注" : null) }), smsEl = makeBox();
       const childInputs = regionWrapper.childInputValues.map((v) => makeBox({ value: v }));
       const regionDiv = makeBox({ value: regionWrapper.value ?? "", innerText: regionWrapper.innerText, textContent: regionWrapper.innerText, querySelectorAll: (sel: string) => (sel === "input" ? childInputs : []) });
       const modal = makeBox({

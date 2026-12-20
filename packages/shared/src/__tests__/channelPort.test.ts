@@ -5,7 +5,7 @@ import { DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, buildDoudianTemplateCloneUrl, computeD
 test("Doudian title byte length & compliance forbidden word locks", () => {
   assert.deepEqual([computeDoudianTitleByteLength("手工钩织sasa挂件"), computeDoudianTitleByteLength("天真宝宝手工钩织毛线挂件")], [16, 24]);
   assert.deepEqual(findForbiddenTitleWords("原创手工毛线钩织小花挂件包包挂饰"), []);
-  assert.deepEqual(findForbiddenTitleWords("公益零抽佣全网最低儿童玩具钩织挂件"), ["零抽佣", "公益", "儿童玩具", "全网最低"]);
+  assert.deepEqual(findForbiddenTitleWords("公益零抽佣全网最低儿童玩具钩织挂件"), ["零抽佣", "公益", "儿童", "玩具", "儿童玩具", "全网最低"]);
 });
 
 test("validateDoudianListingDraft enforces 15-60 bytes, forbidden words, yarn pool non-deficit & price coverage", () => {

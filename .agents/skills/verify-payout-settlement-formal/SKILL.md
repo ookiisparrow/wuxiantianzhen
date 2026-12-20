@@ -8,7 +8,7 @@ description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/�
 本技能用 **TLA+ / TLC** 穷举两织女两批次结款、两管理员进程并发领租约/崩溃释放/超时接管、未打款批次作废、部分退票重入下批与复式记账借贷校验的全部可达状态。
 
 - **SYNC_COMMIT**：`3d88c66`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`deb7676e84b26b84fd1d5f1afb90bb8703bfdd7214aeb0ba6a3076a7cc361bfb`（仅在确认 `formal/payout-settlement/PayoutSettlement.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-payout-settlement.mjs](../../../scripts/formal/check-payout-settlement.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COVERED_SHA256**：`d9d0b17b73faabcf9b5f92eec2c0f9ac12d2b7f6b5890bfa56bb1fc5bf17964f`（仅在确认 `formal/payout-settlement/PayoutSettlement.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-payout-settlement.mjs](../../../scripts/formal/check-payout-settlement.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
