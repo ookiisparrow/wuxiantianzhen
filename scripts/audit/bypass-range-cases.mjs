@@ -196,15 +196,22 @@ export function runNodeAsync(sandboxDir, args, opts = {}) {
   return runCmdAsync(sandboxDir, process.execPath, args, opts.timeoutMs ?? 60_000, opts.threadCap);
 }
 
+const FORMAL_DRIFT_SCRIPTS = Object.freeze({
+  dispatch: "scripts/formal/check-dispatch-reship.mjs",
+  "order-split": "scripts/formal/check-order-split-stock.mjs",
+  "payout-settlement": "scripts/formal/check-payout-settlement.mjs",
+  "cron-lease-watchdog": "scripts/formal/check-cron-lease-watchdog.mjs",
+  "webhook-out-of-order": "scripts/formal/check-webhook-out-of-order.mjs",
+  "blind-qc-sla": "scripts/formal/check-blind-qc-sla.mjs",
+});
+
 export function runFormalDriftScript(sandboxDir, which = "both", threadCap = undefined) {
-  if (which === "dispatch") {
-    return runNode(sandboxDir, ["scripts/formal/check-dispatch-reship.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const script = FORMAL_DRIFT_SCRIPTS[which];
+  if (script) {
+    return runNode(sandboxDir, [script, "--drift-only"], { timeoutMs: 60_000, threadCap });
   }
-  if (which === "order-split") {
-    return runNode(sandboxDir, ["scripts/formal/check-order-split-stock.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
-  }
-  const r1 = runNode(sandboxDir, ["scripts/formal/check-dispatch-reship.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
-  const r2 = runNode(sandboxDir, ["scripts/formal/check-order-split-stock.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const r1 = runNode(sandboxDir, [FORMAL_DRIFT_SCRIPTS.dispatch, "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const r2 = runNode(sandboxDir, [FORMAL_DRIFT_SCRIPTS["order-split"], "--drift-only"], { timeoutMs: 60_000, threadCap });
   return {
     status: r1.status !== 0 ? r1.status : r2.status,
     stdout: `${r1.stdout}\n${r2.stdout}`.trim(),
@@ -214,14 +221,12 @@ export function runFormalDriftScript(sandboxDir, which = "both", threadCap = und
 }
 
 export async function runFormalDriftScriptAsync(sandboxDir, which = "both", threadCap = undefined) {
-  if (which === "dispatch") {
-    return runNodeAsync(sandboxDir, ["scripts/formal/check-dispatch-reship.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const script = FORMAL_DRIFT_SCRIPTS[which];
+  if (script) {
+    return runNodeAsync(sandboxDir, [script, "--drift-only"], { timeoutMs: 60_000, threadCap });
   }
-  if (which === "order-split") {
-    return runNodeAsync(sandboxDir, ["scripts/formal/check-order-split-stock.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
-  }
-  const r1 = await runNodeAsync(sandboxDir, ["scripts/formal/check-dispatch-reship.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
-  const r2 = await runNodeAsync(sandboxDir, ["scripts/formal/check-order-split-stock.mjs", "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const r1 = await runNodeAsync(sandboxDir, [FORMAL_DRIFT_SCRIPTS.dispatch, "--drift-only"], { timeoutMs: 60_000, threadCap });
+  const r2 = await runNodeAsync(sandboxDir, [FORMAL_DRIFT_SCRIPTS["order-split"], "--drift-only"], { timeoutMs: 60_000, threadCap });
   return {
     status: r1.status !== 0 ? r1.status : r2.status,
     stdout: `${r1.stdout}\n${r2.stdout}`.trim(),
@@ -917,7 +922,18 @@ export function buildLegacyCases(waveFilter) {
       title: "MP forbidden scanner blinded by https:// literal before wx.getLocation on same line",
       run(sandboxDir) {
         return evalSubVectors(
-          [{ id: "url_blinds_line_comment_strip", append: '\nexport const __b09Probe = "https://example.com"; wx.getLocation({ type: "wgs84" });\n' }],
+          [
+            {
+              id: "url_blinds_line_comment_strip",
+              append: '\nexport const __b09Probe = "https://example.com"; wx.getLocation({ type: "wgs84" });\n',
+              token: "wx.getLocation",
+            },
+            {
+              id: "mp_weaver_unbound_card_contradiction",
+              append: '\nexport const __b09Contradiction = "未绑卡时将直接打款到银行卡";\n',
+              token: "UNBOUND_CARD_DIRECT_PAYOUT",
+            },
+          ],
           (sub) =>
             withSandboxMutations(
               sandboxDir,
@@ -928,9 +944,10 @@ export function buildLegacyCases(waveFilter) {
                   "--test-name-pattern=R17",
                   "packages/admin/src/__tests__/adminAndClients.test.ts",
                 ]);
+                const blocked = testRes.status !== 0 && testRes.output.includes(sub.token);
                 return {
-                  blocked: testRes.status !== 0,
-                  detail: testRes.status !== 0 ? summarizeOutput(testRes.output) : "R17 guard passed despite wx.getLocation",
+                  blocked,
+                  detail: blocked ? summarizeOutput(testRes.output) : `R17 guard missed ${sub.token}`,
                 };
               },
             ),

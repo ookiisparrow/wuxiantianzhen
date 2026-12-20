@@ -240,6 +240,89 @@ test("pre-commit-verify-guard blocks bare tcb/cloudbase deploy commands and poin
   }
 });
 
+test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge --admin", () => {
+  const onMain = initGuardedRepo({ branch: "main" });
+  const onMaster = initGuardedRepo({ branch: "master" });
+  const onFeature = initGuardedRepo({ branch: "feat/hardening" });
+  const unrelated = initGuardedRepo({ branch: "main", withHooks: false });
+  try {
+    const deniedOnMain = [
+      "git push",
+      "git push origin",
+      "git push origin main",
+      "git push origin HEAD",
+      "git push origin HEAD:main",
+      "git push origin HEAD:refs/heads/main",
+      "git push origin :main",
+      "git push --delete origin main",
+      "git push --all origin",
+      "git push --mirror origin",
+      "gh pr merge 6 --admin",
+      "gh pr merge 6 --squash --admin",
+      "gh pr merge 6 --merge --admin=true",
+      "./scripts/with-node.sh gh pr merge 6 --merge --admin",
+      "env GH_TOKEN=x gh pr merge 6 --admin",
+      "exec gh pr merge 6 --admin",
+      "sh -c 'gh pr merge 6 --admin'",
+      "gh -R ookiisparrow/wuxiantianzhen pr merge 6 --admin",
+      'sudo -E -u root git push origin main',
+      'sudo -u root gh pr merge 6 --admin',
+      'sudo -Eu root sh -c "gh pr merge 6 --admin"',
+      'sudo -uroot git push origin main',
+      'sudo -Euroot git commit --no-verify -m x',
+      'sudo -uroot gh pr merge 6 --admin',
+    ];
+    for (const cmd of deniedOnMain) {
+      const dec = inspectCommandForHookBypass(cmd, onMain);
+      assert.equal(dec.decision, "deny", `expected deny on main for "${cmd}"`);
+    }
+
+    assert.equal(inspectCommandForHookBypass("git push", onMaster).decision, "deny");
+    assert.equal(inspectCommandForHookBypass("git push origin main", onFeature).decision, "deny");
+    assert.equal(inspectCommandForHookBypass("git push origin feat/hardening:main", onFeature).decision, "deny");
+    assert.equal(inspectCommandForHookBypass("git push origin :refs/heads/master", onFeature).decision, "deny");
+    assert.equal(
+      inspectCommandForHookBypass("gh --repo ookiisparrow/wuxiantianzhen pr merge 6 --admin", unrelated).decision,
+      "deny",
+    );
+    assert.equal(
+      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen.git pr merge 6 --admin", unrelated).decision,
+      "deny",
+    );
+    assert.equal(
+      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen/ pr merge 6 --admin", unrelated).decision,
+      "deny",
+    );
+
+    const allowedOnFeature = [
+      "git push",
+      "git push origin",
+      "git push origin feat/hardening",
+      "git push origin HEAD",
+      "git push -u origin feat/hardening",
+      "git push origin --delete feat/old-branch",
+      "git push origin :feat/old-branch",
+      "gh pr merge 6 --merge",
+      "gh pr merge 6 --squash",
+      "./scripts/with-node.sh gh pr merge 6 --merge",
+      "gh pr view 6 --json state",
+      "echo 'gh pr merge 6 --admin'",
+    ];
+    for (const cmd of allowedOnFeature) {
+      const dec = inspectCommandForHookBypass(cmd, onFeature);
+      assert.equal(dec.decision, "allow", `expected allow on feature for "${cmd}", got ${JSON.stringify(dec)}`);
+    }
+
+    assert.equal(inspectCommandForHookBypass("git push origin main", unrelated).decision, "allow");
+    assert.equal(inspectCommandForHookBypass("gh pr merge 6 --admin", unrelated).decision, "allow");
+  } finally {
+    fs.rmSync(onMain, { recursive: true, force: true });
+    fs.rmSync(onMaster, { recursive: true, force: true });
+    fs.rmSync(onFeature, { recursive: true, force: true });
+    fs.rmSync(unrelated, { recursive: true, force: true });
+  }
+});
+
 test("pre-commit-verify-guard main() fails closed on malformed non-empty stdin and allows empty stdin", () => {
   const emptyRes = runHookCli("");
   assert.deepEqual(emptyRes, { decision: "allow" });

@@ -205,9 +205,10 @@ test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-C
 
 test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
   const uxGuardUrl = pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
-  const { FORBIDDEN_WEAVER_COPY, findWeaverCopyLeaks, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
+  const { FORBIDDEN_WEAVER_COPY, findWeaverCopyLeaks, findWeaverLogicContradictions, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
     FORBIDDEN_WEAVER_COPY: ReadonlyArray<{ term: string; replace: string }>;
     findWeaverCopyLeaks: (text: string) => ReadonlyArray<{ term: string; replace: string }>;
+    findWeaverLogicContradictions: (text: string) => ReadonlyArray<{ id: string; match: string; message: string }>;
     findWeaverMetricUnitLeaks: (text: string) => string[];
   };
   const p = (...parts: string[]) => path.join(ROOT, ...parts), read = (rel: string) => fs.readFileSync(p(rel), "utf8");
@@ -290,6 +291,10 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
   const cloudProbe = stripMpComments("probe.ts", 'const img = "cloud://bucket/a"; const label = "听一遍 😀";');
   assert.equal(findWeaverCopyLeaks(cloudProbe).some(({ term }) => term === "听一遍"), true);
   assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(cloudProbe), true);
+  const concatContradiction = stripMpComments("probe.ts", 'const tip = "未绑卡" + "将直接打款到银行卡";');
+  assert.equal(findWeaverLogicContradictions(concatContradiction).some((c) => c.id === "UNBOUND_CARD_DIRECT_PAYOUT"), true);
+  const escapedContradiction = stripMpComments("probe.ts", 'const tip = "\\u672a\\u7ed1\\u5361\\u4f1a\\u81ea\\u52a8\\u6253\\u5230\\u5361";');
+  assert.equal(findWeaverLogicContradictions(escapedContradiction).some((c) => c.id === "UNBOUND_CARD_DIRECT_PAYOUT"), true);
   for (const abs of wFiles) {
     const raw = stripMpComments(abs, fs.readFileSync(abs, "utf8")), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
@@ -297,6 +302,12 @@ test("R17: mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion,
     for (const { term, replace } of FORBIDDEN_WEAVER_COPY) {
       assert.equal(raw.includes(term), false, `${rel} leaked forbidden copy 「${term}」 (replace with: ${replace}; single source: check-weaver-ux.mjs)`);
     }
+    const contradictions = findWeaverLogicContradictions(raw);
+    assert.deepEqual(
+      contradictions,
+      [],
+      `${rel} leaked contradictory weaver copy: ${contradictions.map((c) => `${c.id}「${c.match}」(${c.message})`).join("; ")} (single source: check-weaver-ux.mjs)`,
+    );
     if (rel.endsWith(".wxml")) {
       const metricLeaks = findWeaverMetricUnitLeaks(raw);
       assert.deepEqual(metricLeaks, [], `${rel} leaked English length unit(s): ${metricLeaks.join(", ")} (use 厘米/毫米)`);

@@ -414,7 +414,7 @@ export class WxCloudDbAdapter implements DbAdapter {
       if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
       assertStateMachineAtomicUpdateAllowed(col, frozenCurrent, next);
       assertCanonicalWeaverStockDoc(col, next);
-      assertUniversalSingleDocInvariant(col, next);
+      assertUniversalSingleDocInvariant(col, next, frozenCurrent);
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {
           let ship: ShipmentDoc | null = null;

@@ -292,7 +292,7 @@ test("verify -> git add -> git commit -> git push succeeds via tree hash, while 
     assert.equal(commitOk.status, 0, commitOk.stderr);
     const head2 = runGit(dir, ["rev-parse", "HEAD"]);
     const pushOk = prePushMod.checkPrePushRefs(dir, [
-      { localRef: "refs/heads/main", localSha: head2, remoteRef: "refs/heads/main", remoteSha: "0".repeat(40) },
+      { localRef: "refs/heads/feat/verified-branch", localSha: head2, remoteRef: "refs/heads/feat/verified-branch", remoteSha: "0".repeat(40) },
     ]);
     assert.equal(pushOk.ok, true, JSON.stringify(pushOk.failures));
 

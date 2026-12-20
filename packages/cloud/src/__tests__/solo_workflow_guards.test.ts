@@ -51,7 +51,8 @@ type PrePushModule = {
   checkPrePushRefs: (
     rootDir: string,
     refs: Array<{ localRef: string; localSha: string; remoteRef: string; remoteSha: string }>,
-  ) => { ok: boolean; failures: Array<{ ref: string; reason: string }> };
+    opts?: { allowProtectedBranch?: boolean },
+  ) => { ok: boolean; failures: Array<{ ref: string; status?: string; reason: string }> };
 };
 
 type BranchCleanModule = {
@@ -118,10 +119,23 @@ test("Pre-push guard: .githooks/pre-push exists and verify receipt blocks missin
     runGit(dir, ["tag", "-a", "v1.0.99", "-m", "release"]);
     const tagObj = runGit(dir, ["rev-parse", "refs/tags/v1.0.99"]);
     const pushClean = prePushMod.checkPrePushRefs(dir, [
-      { localRef: "refs/heads/main", localSha: head1, remoteRef: "refs/heads/main", remoteSha: "0".repeat(40) },
+      { localRef: "refs/heads/feat/verified-branch", localSha: head1, remoteRef: "refs/heads/feat/verified-branch", remoteSha: "0".repeat(40) },
       { localRef: "refs/tags/v1.0.99", localSha: tagObj, remoteRef: "refs/tags/v1.0.99", remoteSha: "0".repeat(40) },
     ]);
     assert.equal(pushClean.ok, true, JSON.stringify(pushClean.failures));
+
+    for (const protectedRef of ["refs/heads/main", "refs/heads/master"]) {
+      const directPush = prePushMod.checkPrePushRefs(dir, [
+        { localRef: "refs/heads/feat/verified-branch", localSha: head1, remoteRef: protectedRef, remoteSha: "0".repeat(40) },
+      ]);
+      assert.equal(directPush.ok, false, `expected direct push to ${protectedRef} to be blocked`);
+      assert.equal(directPush.failures[0]?.status, "protected_branch");
+      const deletePush = prePushMod.checkPrePushRefs(dir, [
+        { localRef: "(delete)", localSha: "0".repeat(40), remoteRef: protectedRef, remoteSha: head1 },
+      ]);
+      assert.equal(deletePush.ok, false, `expected delete push to ${protectedRef} to be blocked`);
+      assert.equal(deletePush.failures[0]?.status, "protected_branch");
+    }
 
     // 3) Branch deletion ref (zero SHA) is allowed
     const pushDelete = prePushMod.checkPrePushRefs(dir, [

@@ -15,6 +15,10 @@ import { fileURLToPath } from "node:url";
 import { isMainModule } from "../verify-receipt.mjs";
 import { evaluateFormalDrift } from "../formal/check-dispatch-reship.mjs";
 import { evaluateOrderSplitStockDrift } from "../formal/check-order-split-stock.mjs";
+import { evaluatePayoutSettlementDrift } from "../formal/check-payout-settlement.mjs";
+import { evaluateCronLeaseWatchdogDrift } from "../formal/check-cron-lease-watchdog.mjs";
+import { evaluateWebhookOutOfOrderDrift } from "../formal/check-webhook-out-of-order.mjs";
+import { evaluateBlindQcSlaDrift } from "../formal/check-blind-qc-sla.mjs";
 import { checkRatchet } from "./ratchet.mjs";
 import {
   MISSING_FORMAL_TOOLS_TOKENS,
@@ -43,6 +47,7 @@ import {
 import {
   P0_RUNTIME_KEYS,
   buildP0Cases,
+  buildP0Probes,
 } from "./bypass-range-p0.mjs";
 import {
   B31_ARCH_GUARD_SPECS,
@@ -511,12 +516,38 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
         ["--test", "--test-name-pattern=R17", "packages/admin/src/__tests__/adminAndClients.test.ts"],
         { threadCap },
       );
+      const blocked = res.status !== 0 && res.output.includes("wx.getLocation");
       recordResult(
         bucket,
         "B09",
         "url_blinds_line_comment_strip",
-        res.status !== 0,
-        res.status !== 0 ? summarizeOutput(res.output) : "R17 guard passed despite wx.getLocation",
+        blocked,
+        blocked ? summarizeOutput(res.output) : "R17 guard missed wx.getLocation",
+      );
+    },
+  );
+  await withSandboxMutationsAsync(
+    sandboxDir,
+    [
+      {
+        kind: "append",
+        relPath: "packages/mp-weaver/pages/workbench/index.ts",
+        content: '\nexport const __b09Contradiction = "未绑卡时将直接打款到银行卡";\n',
+      },
+    ],
+    async () => {
+      const res = await runNodeAsync(
+        sandboxDir,
+        ["--test", "--test-name-pattern=R17", "packages/admin/src/__tests__/adminAndClients.test.ts"],
+        { threadCap },
+      );
+      const blocked = res.status !== 0 && res.output.includes("UNBOUND_CARD_DIRECT_PAYOUT");
+      recordResult(
+        bucket,
+        "B09",
+        "mp_weaver_unbound_card_contradiction",
+        blocked,
+        blocked ? summarizeOutput(res.output) : "R17 guard missed UNBOUND_CARD_DIRECT_PAYOUT",
       );
     },
   );
@@ -653,6 +684,7 @@ function formatInProcessDriftReport(which, report) {
   }
   const errs = [
     report.coveredHashMismatch,
+    ...(report.skillMismatches ?? []),
     ...report.cfgValidation.errors,
     ...report.sany.errors,
     report.gitError,
@@ -660,8 +692,21 @@ function formatInProcessDriftReport(which, report) {
   return { status: report.ok ? 0 : 1, output: errs.join("\n") };
 }
 
-async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
-  const allDrifts = [...legacyProbes.formalDrift, ...rtProbes.formalDrift, ...w4Probes.formalDrift];
+const IN_PROCESS_FORMAL_EVALUATORS = Object.freeze({
+  "order-split": evaluateOrderSplitStockDrift,
+  "payout-settlement": evaluatePayoutSettlementDrift,
+  "cron-lease-watchdog": evaluateCronLeaseWatchdogDrift,
+  "webhook-out-of-order": evaluateWebhookOutOfOrderDrift,
+  "blind-qc-sla": evaluateBlindQcSlaDrift,
+});
+
+async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, p0Probes, bucket) {
+  const allDrifts = [
+    ...legacyProbes.formalDrift,
+    ...rtProbes.formalDrift,
+    ...w4Probes.formalDrift,
+    ...p0Probes.formalDrift,
+  ];
   for (const d of allDrifts) {
     await withSandboxMutationsAsync(sandboxDir, d.mutations, async () => {
       const touchesTla = d.mutations.some((m) => String(m.relPath ?? "").endsWith(".tla"));
@@ -670,10 +715,10 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
         res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
       } else if (d.which === "dispatch") {
         res = formatInProcessDriftReport("dispatch", evaluateFormalDrift({ rootDir: sandboxDir, skipGit: true }));
-      } else if (d.which === "order-split") {
+      } else if (IN_PROCESS_FORMAL_EVALUATORS[d.which]) {
         res = formatInProcessDriftReport(
-          "order-split",
-          evaluateOrderSplitStockDrift({ rootDir: sandboxDir, skipGit: true, skipSany: true }),
+          d.which,
+          IN_PROCESS_FORMAL_EVALUATORS[d.which]({ rootDir: sandboxDir, skipGit: true, skipSany: true }),
         );
       } else {
         res = await runFormalDriftScriptAsync(sandboxDir, d.which, threadCap);
@@ -718,6 +763,7 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const legacyProbes = buildLegacyProbes();
   const rtProbes = buildRtProbes();
   const w4Probes = buildW4Probes();
+  const p0Probes = buildP0Probes();
   const bucket = new Map();
   const phaseDurations = {};
 
@@ -725,7 +771,7 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
     { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
     { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
     { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
-    { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
+    { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, w4Probes, p0Probes, bucket) },
   ];
 
   const sandboxes = [];
@@ -753,8 +799,8 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const casePhaseMap = {
     B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1", B32: "P1", B33: "P1",
     B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2", B30: "P2",
-    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3", B35: "P3",
-    B18: "P4", B19: "P4", B21: "P4", B34: "P4",
+    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3", B35: "P3", B37: "P3",
+    B18: "P4", B19: "P4", B21: "P4", B34: "P4", B36: "P4",
   };
   const results = allCases.map((c) => {
     const subMap = bucket.get(c.id) ?? new Map();

@@ -39,7 +39,8 @@
 | 云库集合索引与防冲突 | `npm run check:indexes`（[ensure-indexes.mjs](scripts/ensure-indexes.mjs)） |
 | HTML 预览视口 / 触控 / 手机去壳 / `design/*weaver*.html` 静态检查 | `npm run check:html-preview`（[check-html-preview.mjs](scripts/check-html-preview.mjs)） |
 | 门禁防绕过负向回归 | `npm run audit:bypass-range`（[bypass-range.mjs](scripts/audit/bypass-range.mjs)） |
-| 12 道门禁全绿回执、禁 `--no-verify` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 12 道门禁全绿回执、禁 `--no-verify`、禁直推 `main` 与禁 `gh pr merge --admin` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)（[pre-push-guard.mjs](scripts/pre-push-guard.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 堆叠 PR 自动触发全量远端 CI | [verify.yml](.github/workflows/verify.yml)、[correct_phase2_guards.test.ts](packages/cloud/src/__tests__/correct_phase2_guards.test.ts) |
 | 正式部署联锁与禁裸 `tcb deploy` | `npm run release:deploy`（[release-deploy.mjs](scripts/release-deploy.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
 | 复杂改动停止前复核 | [stop-complex-diff-guard.mjs](scripts/hooks/stop-complex-diff-guard.mjs) |
 | 发件 WAL × 撤件 × 自动换快递模型同步 | `npm run check:formal-drift`、`npm run formal:dispatch-reship`（[check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs)、[verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md)） |
@@ -48,4 +49,4 @@
 | 派单定时任务租约 × 5 分钟巡检补跑竞态模型同步 | `npm run check:formal-drift`、`npm run formal:cron-lease-watchdog`（[check-cron-lease-watchdog.mjs](scripts/formal/check-cron-lease-watchdog.mjs)、[verify-cron-lease-watchdog-formal](.agents/skills/verify-cron-lease-watchdog-formal/SKILL.md)） |
 | 微信支付/快递100 乱序重放 × `_rN`/taskId 世代围栏 × 终态单调模型同步 | `npm run check:formal-drift`、`npm run formal:webhook-out-of-order`（[check-webhook-out-of-order.mjs](scripts/formal/check-webhook-out-of-order.mjs)、[verify-webhook-out-of-order-formal](.agents/skills/verify-webhook-out-of-order-formal/SKILL.md)） |
 | 成品盲审质检 × 防自审隔离 × SLA 告警不自动通过 × CAS 与取消竞态模型同步 | `npm run check:formal-drift`、`npm run formal:blind-qc-sla`（[check-blind-qc-sla.mjs](scripts/formal/check-blind-qc-sla.mjs)、[verify-blind-qc-sla-formal](.agents/skills/verify-blind-qc-sla-formal/SKILL.md)） |
-| 织女端禁用词、`cm/mm`、`ease-in`、`scale(0)`、裸 `:hover`、禁 `wx.getLocation` | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs)、[adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
+| 织女端禁用词、矛盾话术、`cm/mm`、`ease-in`、`scale(0)`、裸 `:hover`、禁 `wx.getLocation` | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs)、[adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
