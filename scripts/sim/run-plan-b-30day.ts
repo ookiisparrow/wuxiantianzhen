@@ -542,7 +542,7 @@ async function main(): Promise<void> {
     await assertBillUpdate(weightSurchargeTrackers.map((t) => ({ trackingNo: t.trackingNo, totalCostFen: 470, billKey: `BILL_BASE_${t.trackingNo};csv:id:WT_SURCHARGE_${t.trackingNo}` })), 0, 10);
     const reversalTrackers = stage3CancelledTrackers.slice(0, 5);
     await assertBillUpdate(reversalTrackers.map((t) => ({ trackingNo: t.trackingNo, totalCostFen: -350, billKey: `BILL_REV_${t.trackingNo}` })), 5, 15);
-    const shipByTrack = new Map(readDbJson(dbFilePath).collections.shipments.map((s) => [s.trackingNo, s]));
+    const shipByTrack = new Map<string | undefined, ShipmentDoc>(readDbJson(dbFilePath).collections.shipments.map((s) => [s.trackingNo, s]));
     for (const t of weightSurchargeTrackers) assert.equal(shipByTrack.get(t.trackingNo)?.shippingCostFen, 470);
     for (const t of reversalTrackers) assert.equal(shipByTrack.get(t.trackingNo)?.shippingCostFen, 0);
 

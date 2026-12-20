@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asPackageId, asTicketId,
-  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
+  type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -35,7 +35,7 @@ import {
   T0, createHarness, makeMockWxDb, mkAddr, mkOffer, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
-  skuCode,
+  skuCode: asSkuCode(skuCode),
   skuName,
   qty: 1,
   standardMin: 60,

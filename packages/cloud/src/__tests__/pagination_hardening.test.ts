@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asNotificationId, asPackageId, asSkuCode, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, asNotificationId, asPackageId, asSkuCode, asTicketId, type NotificationDoc, type OrderPackageDoc, type TicketDoc, type UserDoc, asUserId } from "@wxtz/shared";
 import {
   InMemoryDb,
   dispatchPoolTick,
@@ -109,7 +109,7 @@ test("listTickets without status filter surfaces open/processing tickets ahead o
   const db = new InMemoryDb();
   const oldOpen: TicketDoc = {
     _id: asTicketId("tkt_old_open"),
-    userId: "usr_b_1",
+    userId: asUserId("usr_b_1"),
     role: "buyer",
     type: "order_issue",
     content: "很久以前的未处理工单",
@@ -124,7 +124,7 @@ test("listTickets without status filter surfaces open/processing tickets ahead o
   for (let i = 1; i <= 105; i++) {
     const tkt: TicketDoc = {
       _id: asTicketId(`tkt_res_${i}`),
-      userId: "usr_b_2",
+      userId: asUserId("usr_b_2"),
       role: "buyer",
       type: "other",
       content: `已完结工单 ${i}`,
@@ -158,7 +158,7 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
       mkPkg(`pkg_unmatch_${i}`, {
         status: "waiting_dispatch",
         attemptCount: 0,
-        itemsSnapshot: [mkSnap({ skuCode: "TZ-LOCKED-01", skuName: "需认证款式" })],
+        itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-LOCKED-01"), skuName: "需认证款式" })],
         dispatchableAt: T0 + i * 1000,
         updatedAt: T0 + i * 1000,
       }),
@@ -170,7 +170,7 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
     mkPkg("pkg_match_tail", {
       status: "waiting_dispatch",
       attemptCount: 0,
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01" })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01") })],
       dispatchableAt: T0 + 99_000,
       updatedAt: T0 + 99_000,
     }),

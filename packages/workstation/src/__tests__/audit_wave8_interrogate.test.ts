@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, asSkuCode, asTrackingNo } from "@wxtz/shared";
 import { shipmentId } from "@wxtz/cloud";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
@@ -2221,7 +2221,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
         _id: ordId,
         channel: "douyin_online",
         doudianShopId: "D1",
-        skuCode: "TZ-SASA-01",
+        skuCode: asSkuCode("TZ-SASA-01"),
         qty: 1,
         totalPaidFen: asFen(5800),
         buyerShipFeeFen: asFen(0),
@@ -2252,7 +2252,7 @@ test("[D-3] csvHotFolder chunks shipping bills by trackingNo so one trackingNo n
         _id: shipId,
         packageId: pkgId,
         fulfillMode: "douyin_online",
-        trackingNo: "YT7700112233",
+        trackingNo: asTrackingNo("YT7700112233"),
         pickupRetryCount: 0,
         status: "in_transit",
         pickedUpAt: now,

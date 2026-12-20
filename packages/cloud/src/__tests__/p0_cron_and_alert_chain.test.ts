@@ -20,7 +20,7 @@ import {
   type NotificationDoc,
   type OrderDoc,
   type SystemConfigDoc,
-  type WeaverAccountDoc,
+  type WeaverAccountDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -627,7 +627,7 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
       channel: "mp_wechat",
       buyerUserId: asUserId("usr_buyer_1"),
       legalEntityId: "sole_prop",
-      skuCode: "SKU_TEST",
+      skuCode: asSkuCode("SKU_TEST"),
       qty: 1,
       totalPaidFen: asNonNegativeFen(8_500_000),
       buyerShipFeeFen: asNonNegativeFen(0),

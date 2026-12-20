@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, WEAVER_SHORT_CODE_RE, ZERO_FEN, asFen, asPackageId, asUserId, asYarnCode, detectDouyinCsvKind, formatCstWeekKey, formatDoudianAddressAlias, formatWeaverShortCode, inferProvinceShortCode, nextNonFourShortSeq, parseDouyinCsvText, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, asOrderId, asPatternId } from "@wxtz/shared";
 import { InMemoryDb, accrueSettledPackage, adminArbitratePhotoReview, atomicSpecValidatedTransition, bagStickerId, checkProductSellability, commitDouyinImport, confirmSettlementBatchPaid, confirmYarnClaimReceived, createCloudMainHandler, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, decryptBankCard, dispatchPoolTick, exportSupplierCsvAndMarkDispatched, getBlindReviewCardForReviewer, getHeadPatternForWeaver, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyCourierClaim, ledgerKeyReturnAdvance, ledgerKeyReturnResaleBalance, ledgerKeyShipFee, listReviewerHistory, loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect, previewDouyinImport, reconcileDouyinShippingBills, reconcileWeaverAccount, recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, resolvePendingRefundByAdmin, respondDispatchOffer, restockReminderId, sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepPhotoReviewSla, sweepSettleEligiblePackages, upsertReviewerAccount, weaverAccountId, weaverStockId, type AuditLogDoc, type SettlementBatchDoc } from "../index.ts";
 import { createHarness, makeMockWxCloud, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPattern, mkPkg, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, onboardWeaver, putMany, seedBuyerWithAddr, seedCatalog, type TestHarness, seedDoc } from "./_helpers.ts";
 
@@ -397,7 +397,7 @@ test("Doudian plugin: 31-province avoid-4 short codes, sync gate, Lock 1, collis
   const h2 = createHarness({ now: Date.UTC(2026, 11, 6, 4, 0, 0) });
   await seedCatalog(h2.db, { now: h2.now });
   await h2.db.put(COLLECTIONS.PATTERNS, mkPattern("pat_papa", "TZ-PAPA-01"));
-  await h2.db.put(COLLECTIONS.STYLES, mkStyle("TZ-PAPA-01", { name: "papa挂件", patternId: "pat_papa", standardMin: 120 }));
+  await h2.db.put(COLLECTIONS.STYLES, mkStyle("TZ-PAPA-01", { name: "papa挂件", patternId: asPatternId("pat_papa"), standardMin: 120 }));
   const { userId: wg } = await onboardWeaver(h2, { openid: "oid_w_gate", phone: "13922220001", province: "浙江省", city: "嘉兴市", realName: "林织巧", shippingMode: "auto_pickup", creditScore: 130 });
   await h2.admin("admin.generateBagStickers", { weaverId: wg, batchId: "B1", codes: ["BAG-G-01", "BAG-G-02"] }, h2.now + 100);
   assert.equal((await h2.admin("admin.liveSafeStockPlan", { horizonDays: 5 }, h2.now + 200))["TZ-SASA-01"].craftCapacity, 0);
@@ -496,7 +496,7 @@ test("buyer.createOrder converts exhausted DATABASE_TRANSACTION_CONFLICT into fr
   h.db.transaction = (async () => {
     await h.db.seedBatch(async () => {
       await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_flash_winner", { skuCode: "TZ-SASA-01", qty: 1, status: "unpaid", reservedStockDocId: stockId, createdAt: h.now, updatedAt: h.now }));
-      await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, () => true, (c) => ({ ...c, availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_flash_winner", qty: 1, expireAt: h.now + 60_000 }] }));
+      await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, () => true, (c) => ({ ...c, availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_flash_winner"), qty: 1, expireAt: h.now + 60_000 }] }));
     });
     throw Object.assign(new Error("DATABASE_TRANSACTION_CONFLICT"), { code: "DATABASE_TRANSACTION_CONFLICT" });
   }) as typeof h.db.transaction;

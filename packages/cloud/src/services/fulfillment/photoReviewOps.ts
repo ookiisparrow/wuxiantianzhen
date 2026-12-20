@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, asPackageId, asPhotoReviewId, asReviewerAccountId, asSkuCode, formatCstYmd,
+  COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, asPackageId, asPhotoReviewId, asReviewerAccountId, formatCstYmd,
   type OrderPackageDoc, type PhotoReviewDoc, type ReviewDecisionDoc, type ReviewerAccountDoc,
   type ReviewVerdict, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
@@ -115,7 +115,7 @@ export async function listPendingReviewsForReviewer(
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" }),
   ]);
   const eligible = allPending.filter((rev) => !isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)).sort((a, b) => a.createdAt - b.createdAt);
-  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.map((r) => r.skuCode).filter((c): c is string => Boolean(c)).map((s) => asSkuCode(s)));
+  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.flatMap((r) => (r.skuCode ? [r.skuCode] : [])));
   const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => ({
     _id: rev._id, scene: rev.scene, skuCode: rev.skuCode, skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
     customEmbroideryText: rev.customEmbroideryText, photoSlots: rev.photoSlots, photoFileIds: rev.photoFileIds, createdAt: rev.createdAt, slaDeadlineAt: rev.slaDeadlineAt,
@@ -127,16 +127,17 @@ export async function getBlindReviewCardForReviewer(
   db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number },
 ) {
   const { rev } = await loadPendingReviewForReviewer(db, { ...params, distinguishNotFound: true });
-  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(rev.skuCode)) : null;
+  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : null;
   const { weaverId: _w, finalDecisionBy: _d, exifMeta: _e, ...safeCard } = rev;
-  return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? "funnel_redacted" : rev.targetId, skuName: style?.name };
+  return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? ("funnel_redacted" as const) : rev.targetId, skuName: style?.name };
 }
 
 async function dispatchReviewOutcomeTx(
   tx: DbReadWrite, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number,
 ): Promise<string | undefined> {
   if (rev.scene === "shipment_qc") {
-    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(rev.targetId));
+    const rawTargetId: string = rev.targetId;
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(rawTargetId));
     if (pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt) {
       if (approved) await finalizeKeptStockQcApprovalTx(tx, pkg, now);
       return undefined;
@@ -233,8 +234,8 @@ export async function sweepPhotoReviewSla(
 ): Promise<{ autoApproved: number; escalatedToAdmin: number; autoClosedCancelled?: number }> {
   const overdue = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending", slaDeadlineAt: { $lte: nowUtcMs } });
   if (overdue.length === 0) return { autoApproved: 0, escalatedToAdmin: 0, autoClosedCancelled: 0 };
-  const shipmentPkgIds = overdue.filter((r) => r.scene === "shipment_qc").map((r) => r.targetId);
-  const pkgMap = shipmentPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, shipmentPkgIds.map((id) => asPackageId(id))) : new Map<string, OrderPackageDoc>();
+  const shipmentPkgIds = overdue.filter((r) => r.scene === "shipment_qc").map((r) => { const raw: string = r.targetId; return asPackageId(raw); });
+  const pkgMap = shipmentPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, shipmentPkgIds) : new Map<string, OrderPackageDoc>();
   let escalatedToAdmin = 0, autoClosedCancelled = 0;
   await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
     const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;

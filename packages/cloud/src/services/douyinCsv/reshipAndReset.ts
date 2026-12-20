@@ -1,5 +1,5 @@
 import {
-  CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, AppError, ERROR_CODES, asPackageId,
+  CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, AppError, ERROR_CODES, asPackageId, asTrackingNo,
   type OrderPackageDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { findFirst, type DbAdapter } from "../../kit/db.ts";
@@ -12,8 +12,9 @@ export async function recordAutoReshipOutcome(
   db: DbAdapter,
   params: { packageId: string; failedCarrierCode?: string; newTrackingNo: string; newCarrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string; nowUtcMs?: number },
 ): Promise<{ shipment: ShipmentDoc; carrierAutoBlocked?: string }> {
-  const now = params.nowUtcMs ?? Date.now(), cleanTrack = safeTrimStr(params.newTrackingNo);
-  if (cleanTrack.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新运单号格式非法");
+  const now = params.nowUtcMs ?? Date.now(), cleanTrackRaw = safeTrimStr(params.newTrackingNo);
+  if (cleanTrackRaw.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新运单号格式非法");
+  const cleanTrack = asTrackingNo(cleanTrackRaw);
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined, nextCarrier = safeTrimStr(params.newCarrierCode) || undefined;
   const pkgId = asPackageId(params.packageId);
   const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);

@@ -1,4 +1,4 @@
-import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
+import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderId, type OrderPackageDoc, type PackageId, type SkuCode, type StyleDoc, type UserId, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
 import { TX_QUERY_FORBIDDEN_MSG, atomicPatchStateDoc, type DbAdapter, type DbReadWrite } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
@@ -103,7 +103,7 @@ function applyReclaimAndReserve(cur: WeaverStockDoc, expired: (r: Reservation) =
 }
 export async function registerCancelledPackageToWeaverStock(db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number): Promise<void> {
   if (!pkg.assignedWeaverId) return;
-  const qtyBySku = new Map<string, number>();
+  const qtyBySku = new Map<SkuCode, number>();
   for (const item of pkg.itemsSnapshot) {
     if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
     qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
@@ -139,7 +139,7 @@ export async function reverseCancelledPackageWeaverStock(
   db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number,
 ): Promise<{ reversedQty: number; shortageQty: number }> {
   if (!pkg.assignedWeaverId) return { reversedQty: 0, shortageQty: 0 };
-  const qtyBySku = new Map<string, number>();
+  const qtyBySku = new Map<SkuCode, number>();
   for (const item of pkg.itemsSnapshot) {
     if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
     qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
@@ -194,7 +194,7 @@ export async function reverseCancelledPackageWeaverStock(
 }
 export async function restoreClawedBackWeaverStockTx(db: DbReadWrite, pkg: OrderPackageDoc, nowUtcMs: number): Promise<number> {
   if (!pkg.assignedWeaverId) return 0;
-  const qtyBySku = new Map<string, number>();
+  const qtyBySku = new Map<SkuCode, number>();
   for (const item of pkg.itemsSnapshot) {
     if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
     qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
@@ -253,7 +253,7 @@ export async function restockFilteredItemsTx(
   await registerCancelledPackageToWeaverStock(db, { ...pkg, itemsSnapshot: items }, nowUtcMs);
   return true;
 }
-export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: string; skuCode: string; orderId: string; qty: number; nowUtcMs?: number }): Promise<{ reserved: boolean; doc: WeaverStockDoc | null }> {
+export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: UserId; skuCode: SkuCode; orderId: OrderId; qty: number; nowUtcMs?: number }): Promise<{ reserved: boolean; doc: WeaverStockDoc | null }> {
   if (!Number.isInteger(params.qty) || params.qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid reserve qty: ${params.qty}`);
   const now = params.nowUtcMs ?? Date.now(), expired = isExpiredUnpaidAt(now);
   const stockId = weaverStockId(params.weaverId, params.skuCode);
@@ -276,13 +276,13 @@ export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: str
     return { reserved: res.updated, doc: res.doc };
   });
 }
-export const findStockDocIdForOrderReservation = async (db: DbAdapter, orderId: string): Promise<string | undefined> =>
+export const findStockDocIdForOrderReservation = async (db: DbAdapter, orderId: string): Promise<WeaverStockId | undefined> =>
   (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId)))[0]?._id;
-export const findStockDocIdsForOrderReservation = async (db: DbAdapter, orderId: string): Promise<string[]> =>
+export const findStockDocIdsForOrderReservation = async (db: DbAdapter, orderId: string): Promise<WeaverStockId[]> =>
   (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId))).map((d) => d._id);
-export interface CommitPaidStockReservationStrictResult { status: "committed" | "reclaimed" | "exhausted"; stockDocId?: string; weaverId?: string }
+export interface CommitPaidStockReservationStrictResult { status: "committed" | "reclaimed" | "exhausted"; stockDocId?: WeaverStockId; weaverId?: UserId }
 export async function commitPaidStockReservationStrict(
-  db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number },
+  db: DbReadWrite, params: { orderId: OrderId; packageId: PackageId; stockDocId?: WeaverStockId; qty?: number; nowUtcMs?: number },
 ): Promise<CommitPaidStockReservationStrictResult> {
   let targetId = params.stockDocId;
   if (!targetId) {
@@ -294,7 +294,7 @@ export async function commitPaidStockReservationStrict(
   }
   const now = params.nowUtcMs ?? Date.now();
   if (!targetId) return { status: "exhausted" };
-  const targetStockId = asWeaverStockId(targetId);
+  const targetStockId = targetId;
   const fallbackQty = params.qty !== undefined && Number.isInteger(params.qty) && params.qty > 0 ? params.qty : undefined;
   const expired = isExpiredUnpaidAt(now, params.orderId);
   return runInTxIfTopLevel(db, async (tx) => {
@@ -329,7 +329,7 @@ export async function commitPaidStockReservationStrict(
     return !res.updated || !res.doc ? { status: "exhausted", stockDocId: targetId } : { status: state.outcome, stockDocId: targetId, weaverId: res.doc.weaverId };
   });
 }
-export async function commitPaidStockReservation(db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number }): Promise<string | undefined> {
+export async function commitPaidStockReservation(db: DbReadWrite, params: { orderId: OrderId; packageId: PackageId; stockDocId?: WeaverStockId; qty?: number; nowUtcMs?: number }): Promise<UserId | undefined> {
   const s = await commitPaidStockReservationStrict(db, params);
   return s.status === "committed" || s.status === "reclaimed" ? s.weaverId : undefined;
 }

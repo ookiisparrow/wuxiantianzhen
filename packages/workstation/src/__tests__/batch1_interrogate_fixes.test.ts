@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { COLLECTIONS, WorkstationFaultError, ZERO_FEN, asOrderId, asPackageId, asUserId, classifyWorkstationFault, toOutboundDoudianOrderId, type PackageItemSnapshot } from "@wxtz/shared";
+import { COLLECTIONS, WorkstationFaultError, ZERO_FEN, asOrderId, asPackageId, asUserId, classifyWorkstationFault, toOutboundDoudianOrderId, type PackageItemSnapshot, asSkuCode } from "@wxtz/shared";
 import { InMemoryDb, batchLookupDoudianOrderFulfillmentCards, externalOrderIndexId } from "@wxtz/cloud";
 import { attemptAriaSelectorHeal } from "../ariaHealer.ts";
 import { SalesChannelAdapter } from "../channelRouter.ts";
@@ -164,7 +164,7 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const db = new InMemoryDb();
   const now = Date.now();
   const mkSnap = (skuCode: string, skuName: string): PackageItemSnapshot => ({
-    skuCode, skuName, qty: 1, standardMin: 90, yarnBomSnapshot: [],
+    skuCode: asSkuCode(skuCode), skuName, qty: 1, standardMin: 90, yarnBomSnapshot: [],
     materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN,
     weaverShipShareFen: ZERO_FEN, saleType: "made_to_order",
   });
@@ -180,7 +180,7 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const makingC1 = "6948500000000000101";
   const unimportedC2 = "6948500000000000102";
   const ordC1 = asOrderId("ord_c1"), pkgC1 = asPackageId("pkg_c1_making");
-  await db.insert(COLLECTIONS.ORDERS, { _id: ordC1, channel: "douyin_online", externalOrderId: makingC1, skuCode: "TZ-MOMO-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordC1, channel: "douyin_online", externalOrderId: makingC1, skuCode: asSkuCode("TZ-MOMO-01"), qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: pkgC1,
     channel: "douyin_online",
@@ -213,7 +213,7 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const legacyParent2 = "6948500000000000200";
   const legacyChild2 = "6948500000000000201";
   const ordP2 = asOrderId("ord_p2"), pkgP2 = asPackageId("pkg_legacy_p2");
-  await db.insert(COLLECTIONS.ORDERS, { _id: ordP2, channel: "douyin_online", externalOrderId: legacyParent2, skuCode: "TZ-MOMO-02", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordP2, channel: "douyin_online", externalOrderId: legacyParent2, skuCode: asSkuCode("TZ-MOMO-02"), qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: pkgP2,
     channel: "douyin_online",
@@ -246,7 +246,7 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const synthSlot3 = `${synthParent3}_1`;
   const realChild3 = "6948500000000000301";
   const ordP3 = asOrderId("ord_p3"), pkgP3 = asPackageId("pkg_synth_p3");
-  await db.insert(COLLECTIONS.ORDERS, { _id: ordP3, channel: "douyin_online", externalOrderId: synthSlot3, skuCode: "TZ-MOMO-03", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: ordP3, channel: "douyin_online", externalOrderId: synthSlot3, skuCode: asSkuCode("TZ-MOMO-03"), qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now - 7200_000, updatedAt: now });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: pkgP3,
     channel: "douyin_online",

@@ -8,7 +8,7 @@ import {
   asWeaverStockId,
   type OrderDoc,
   type ShipmentDoc,
-  type WeaverStockDoc,
+  type WeaverStockDoc, asSkuCode,
 } from "@wxtz/shared";
 import { SEED, seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 import {
@@ -222,7 +222,7 @@ test("T15a_pre.1: releaseExpiredReservations atomically clears reservedStockDocI
     reservedQty: 2,
     reservations: [
       { orderId: wxOrd._id, qty: 1, expireAt: T0 - 1000 },
-      { orderId: "pkg_non_ord_expired_01", qty: 1, expireAt: T0 - 1000 },
+      { orderId: asOrderId("pkg_non_ord_expired_01"), qty: 1, expireAt: T0 - 1000 },
     ],
   });
   seedRaw(COLLECTIONS.ORDERS, wxOrd._id, { ...wxOrd });
@@ -247,7 +247,7 @@ test("T15a_pre.2: releaseStockReservationForOrderOrPackage atomically clears res
         availableQty: 0,
         reservedQty: 1,
         reservations: [
-          { orderId: ordPaid._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: "pkg_pre2_1" },
+          { orderId: ordPaid._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: asPackageId("pkg_pre2_1") },
         ],
       }),
     );
@@ -268,8 +268,8 @@ test("T15a_pre.2: releaseStockReservationForOrderOrPackage atomically clears res
     availableQty: 0,
     reservedQty: 2,
     reservations: [
-      { orderId: wxOrd._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: "pkg_pre2_wx" },
-      { orderId: "pkg_pre2_wx", qty: 1, expireAt: T0 + 600_000, packageId: "pkg_pre2_wx" },
+      { orderId: wxOrd._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: asPackageId("pkg_pre2_wx") },
+      { orderId: asOrderId("pkg_pre2_wx"), qty: 1, expireAt: T0 + 600_000, packageId: asPackageId("pkg_pre2_wx") },
     ],
   });
   seedRaw(COLLECTIONS.ORDERS, wxOrd._id, { ...wxOrd });
@@ -306,7 +306,7 @@ test("T15a_pre.3: reserveReadyStock (expired-reclaim path) atomically clears res
 
   const out = await reserveReadyStock(db, {
     weaverId: w1._id,
-    skuCode: "TZ-SASA-01",
+    skuCode: asSkuCode("TZ-SASA-01"),
     orderId: ordFresh._id,
     qty: 1,
     nowUtcMs: T0,
@@ -338,7 +338,7 @@ test("T15a_pre.4: commitPaidStockReservationStrict atomically clears reservedSto
 
   const reclaimRes = await commitPaidStockReservationStrict(db, {
     orderId: ordReclaimer._id,
-    packageId: "pkg_pre4_reclaim",
+    packageId: asPackageId("pkg_pre4_reclaim"),
     stockDocId: stock1Id,
     qty: 1,
     nowUtcMs: T0,
@@ -350,7 +350,7 @@ test("T15a_pre.4: commitPaidStockReservationStrict atomically clears reservedSto
   await db.insert(COLLECTIONS.ORDERS, ordExhausted);
   const exhaustedRes = await commitPaidStockReservationStrict(db, {
     orderId: ordExhausted._id,
-    packageId: "pkg_pre4_exhausted",
+    packageId: asPackageId("pkg_pre4_exhausted"),
     stockDocId: stock1Id,
     qty: 1,
     nowUtcMs: T0 + 100,
@@ -361,7 +361,7 @@ test("T15a_pre.4: commitPaidStockReservationStrict atomically clears reservedSto
   const txUndefinedStockRes = await db.transaction((tx) =>
     commitPaidStockReservationStrict(tx, {
       orderId: ordExhausted._id,
-      packageId: "pkg_pre4_tx_undef",
+      packageId: asPackageId("pkg_pre4_tx_undef"),
       stockDocId: undefined,
       qty: 1,
       nowUtcMs: T0 + 150,
@@ -379,13 +379,13 @@ test("T15a_pre.4: commitPaidStockReservationStrict atomically clears reservedSto
   const wxFullStock = mkStock(w1._id, "TZ-SASA-01", {
     availableQty: 0,
     reservedQty: 1,
-    reservations: [{ orderId: ordReclaimer._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: "pkg_pre4_reclaim" }],
+    reservations: [{ orderId: ordReclaimer._id, qty: 1, expireAt: T0 + 600_000, paid: true, packageId: asPackageId("pkg_pre4_reclaim") }],
   });
   seedRaw(COLLECTIONS.ORDERS, wxStaleOrd._id, { ...wxStaleOrd });
   seedRaw(COLLECTIONS.WEAVER_STOCK, wxFullStock._id, { ...wxFullStock });
   const wxExhausted = await commitPaidStockReservationStrict(wx, {
     orderId: wxStaleOrd._id,
-    packageId: "pkg_pre4_wx_exhausted",
+    packageId: asPackageId("pkg_pre4_wx_exhausted"),
     stockDocId: stock1Id,
     qty: 1,
     nowUtcMs: T0 + 100,
@@ -413,7 +413,7 @@ test("T15a_pre.5: consumeReadyStockForAcceptedOffer atomically clears reservedSt
         availableQty: 1,
         reservedQty: 1,
         reservations: [
-          { orderId: asOrderId(ordPaid._id), qty: 1, expireAt: T0 + 600_000, paid: true, packageId: "pkg_pre5_1" },
+          { orderId: asOrderId(ordPaid._id), qty: 1, expireAt: T0 + 600_000, paid: true, packageId: asPackageId("pkg_pre5_1") },
         ],
       }),
     );
@@ -437,8 +437,8 @@ test("T15a_pre.5: consumeReadyStockForAcceptedOffer atomically clears reservedSt
     availableQty: 0,
     reservedQty: 2,
     reservations: [
-      { orderId: asOrderId(wxOrd._id), qty: 1, expireAt: T0 + 600_000, paid: true, packageId: "pkg_pre5_wx" },
-      { orderId: "pkg_pre5_wx", qty: 1, expireAt: T0 + 600_000, packageId: "pkg_pre5_wx" },
+      { orderId: asOrderId(wxOrd._id), qty: 1, expireAt: T0 + 600_000, paid: true, packageId: asPackageId("pkg_pre5_wx") },
+      { orderId: asOrderId("pkg_pre5_wx"), qty: 1, expireAt: T0 + 600_000, packageId: asPackageId("pkg_pre5_wx") },
     ],
   });
   seedRaw(COLLECTIONS.ORDERS, wxOrd._id, { ...wxOrd });

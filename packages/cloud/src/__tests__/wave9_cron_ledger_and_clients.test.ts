@@ -5,7 +5,7 @@ import test from "node:test";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPhotoReviewId, asSettlementBatchId, asUserId, formatCstCompactYmd, formatCstYmd,
   type DispatchOfferDoc, type LedgerEntryDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
-  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc,
+  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb, accrueSettledPackage, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
@@ -67,11 +67,11 @@ test("Wave 9 [M2-08 & M2-09]: dispatchTickLock TTL >= 180s with lockContended fl
   const wStockPaused = mkWeaver("usr_w9_spause", { pool: "mp", acceptingOrders: false, pauseUntil: now + 2 * DAY_MS, dailyCapacityMin: 600 });
   const pkgSpot = mkPkg("pkg_w9_spot", {
     channel: "mp_wechat", status: "waiting_dispatch", isReadyStockReuse: true, attemptCount: 0,
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", skuName: "萨萨", qty: 1, craftFeeFen: asFen(2000), saleType: "ready_stock" })],
+    itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), skuName: "萨萨", qty: 1, craftFeeFen: asFen(2000), saleType: "ready_stock" })],
     dispatchableAt: now - MINUTE_MS, updatedAt: now - MINUTE_MS,
   });
-  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
-  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockRest: WeaverStockDoc = { _id: weaverStockId(wStockRest._id, "TZ-SASA-01"), weaverId: wStockRest._id, skuCode: asSkuCode("TZ-SASA-01"), availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
+  const stockPaused: WeaverStockDoc = { _id: weaverStockId(wStockPaused._id, "TZ-SASA-01"), weaverId: wStockPaused._id, skuCode: asSkuCode("TZ-SASA-01"), availableQty: 2, reservedQty: 0, items: [{ sourceType: "premade_quota", createdAt: now - DAY_MS }, { sourceType: "premade_quota", createdAt: now - DAY_MS }], reservations: [], oldestCreatedAt: now - DAY_MS, version: 1, updatedAt: now };
   await putMany(db, [
     [COLLECTIONS.USERS, wMto],
     [COLLECTIONS.USERS, wStockRest],
@@ -164,7 +164,7 @@ test("Wave 9 [M3-07 D1]: keep_as_stock & Douyin making refund write pendingStock
 test("Wave 9 [M3-08]: buyer prepay re-signs after 15m, listOrders exposes valid unpaid prepayPayParams, and mp-weaver format distinguishes unscheduled pickup", async () => {
   const h = createHarness();
   await seedCatalog(h.db, { now: T0 });
-  await h.db.put<ProductDoc>(COLLECTIONS.PRODUCTS, mkProduct("prod_w9_pay", { skuCode: "TZ-SASA-01", title: "萨萨挂件", priceFen: asFen(5800), buyerShipFeeFen: asFen(0), saleType: "made_to_order", updatedAt: T0 }));
+  await h.db.put<ProductDoc>(COLLECTIONS.PRODUCTS, mkProduct("prod_w9_pay", { skuCode: asSkuCode("TZ-SASA-01"), title: "萨萨挂件", priceFen: asFen(5800), buyerShipFeeFen: asFen(0), saleType: "made_to_order", updatedAt: T0 }));
   await h.db.insert(COLLECTIONS.USERS, mkWeaver("usr_w9_cap", { pool: "mp", acceptingOrders: true, dailyCapacityMin: 600 }));
   await h.buyer("oid_b_w9", "auth.login", { phone: "13900009999", nickname: "买家W9" }, T0);
   await h.buyer("oid_b_w9", "buyer.saveAddress", { contactName: "买家W9", contactPhone: "13900009999", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路1号" }, T0);

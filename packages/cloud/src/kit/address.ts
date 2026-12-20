@@ -25,14 +25,14 @@ export function indexDefaultAddressesByOwner(addrs: readonly AddressDoc[]): Map<
 export const formatSmartAddress = (a?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail"> | null): string =>
   a ? `${a.contactName} ${a.contactPhone} ${a.province}${a.city}${a.district}${a.detail}`.trim() : "";
 export async function resolveDefaultWeaverSendAddress(
-  db: DbAdapter, user: { _id: AcceptEntityId<"UserId">; defaultSendAddrId?: string }, preloadedAddrs?: readonly AddressDoc[],
+  db: DbAdapter, user: { _id: AcceptEntityId<"UserId">; defaultSendAddrId?: AcceptEntityId<"AddressId"> }, preloadedAddrs?: readonly AddressDoc[],
 ): Promise<AddressDoc | null> {
   if (preloadedAddrs) {
     const owned = preloadedAddrs.filter((a) => a.ownerUserId === user._id && a.type === "weaver_send");
     return (user.defaultSendAddrId ? owned.find((a) => a._id === user.defaultSendAddrId) : undefined) ?? pickDefaultAddress(owned);
   }
   if (user.defaultSendAddrId) {
-    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(user.defaultSendAddrId));
+    const direct = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, user.defaultSendAddrId);
     if (direct && direct.ownerUserId === user._id && direct.type === "weaver_send") return direct;
   }
   return pickDefaultAddress(await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: user._id, type: "weaver_send" }));

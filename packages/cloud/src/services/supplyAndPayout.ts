@@ -338,7 +338,7 @@ export async function bindWeaverBankCard(
   });
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到织女账号");
   if (trippedDirty) {
-    await revertPendingOffersAndAlertDirtyAddress(db, params.weaverId, "实名或收款姓名变更导致抖店发件别名变动", now);
+    await revertPendingOffersAndAlertDirtyAddress(db, upd.doc._id, "实名或收款姓名变更导致抖店发件别名变动", now);
   }
   return { weaverId: upd.doc._id, realName, bankName, bankCardLast4: last4, bankCardMasked: maskBankCard(last4), verifyLevel: upd.doc.verifyLevel };
 }
@@ -476,7 +476,7 @@ export async function redownloadBankPayoutCsv(
   db: DbAdapter, params: { batchId: SettlementBatchId; bankCryptoSecret?: string; excelSafeBankCard?: boolean },
 ): Promise<BankPayoutCsvBase & { status: SettlementBatchDoc["status"] }> {
   const batch = await loadSettlementBatch(db, params.batchId, "结款批次已作废，不可重新下载");
-  const userMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batch.items.map((i) => asUserId(i.weaverId)));
+  const userMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batch.items.map((i) => i.weaverId));
   const csvRows: BankPayoutCsvRow[] = [], decryptFailedWeavers: DecryptFailure[] = [];
   let includedTotalFen = ZERO_FEN;
   for (const item of batch.items) {

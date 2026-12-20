@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asLedgerEntryId, asNonNegativeFen, asOrderId, asPackageId, asPositiveFen, asRefundId, asSkuCode,
+  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asLedgerEntryId, asNonNegativeFen, asOrderId, asPackageId, asPositiveFen, asRefundId,
   buildNormalizedPackageAftersalePatch, mulFen, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition,
   type ExternalOrderIndexDoc, type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderId,
@@ -271,7 +271,7 @@ export async function confirmDouyinPickupCancelled(
   const [orderMap, extIdxMap, styleMap] = await Promise.all([
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
     pkg.externalOrderIds.length > 0 ? getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, pkg.externalOrderIds.map((id) => externalOrderIndexId("douyin_online", id))) : Promise.resolve(new Map<string, ExternalOrderIndexDoc>()),
-    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
+    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
   ]);
   const isRestockableItem = (it: PackageItemSnapshot) => isRestockablePackageItem(it, styleMap.get(it.skuCode));
   let splitManualHoldPkgId: string | undefined;
@@ -417,7 +417,7 @@ export async function resolveInTransitReturn(
   const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
   const [{ primaryOrderId, orderMap, orderPaidTotalFen, rId }, styleMap, openMpRefsPre] = await Promise.all([
     loadPkgRefundContext(db, pkg),
-    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
+    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
     pkg.channel === "mp_wechat" ? db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: pkg._id }, (r) => r.status === "pending_review" || r.status === "failed") : Promise.resolve([] as RefundDoc[]),
   ]);
   const openMpRefId = openMpRefsPre[0]?._id;

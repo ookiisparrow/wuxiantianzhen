@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseCsvText,
 } from "../sharedDoudianCsvParse.js";
-import { calculateBomMaterialCost, asFen, asOrderId, asPackageId, COLLECTIONS } from "@wxtz/shared";
+import { calculateBomMaterialCost, asFen, asOrderId, asPackageId, COLLECTIONS, asSkuCode, asTrackingNo,
+} from "@wxtz/shared";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, reconcileDouyinShippingBills, shipmentId } from "@wxtz/cloud";
 import { isAllowedDevOrigin, isJsonContentType, isPrivilegedDevAction, resolveDevSecrets } from "../../../../scripts/dev-server.ts";
 
@@ -323,7 +324,7 @@ test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doub
   const db = new InMemoryDb();
   const ordId = asOrderId("ord_w4_bill"), pkgId = asPackageId("pkg_w4_bill");
   await db.insert(COLLECTIONS.ORDERS, {
-    _id: ordId, channel: "douyin_online", doudianShopId: "D1", skuCode: "TZ-SASA-01", qty: 1,
+    _id: ordId, channel: "douyin_online", doudianShopId: "D1", skuCode: asSkuCode("TZ-SASA-01"), qty: 1,
     totalPaidFen: asFen(5800), buyerShipFeeFen: asFen(0), status: "paid",
     createdAt: 1_765_000_000_000, updatedAt: 1_765_000_000_000,
   });
@@ -337,7 +338,7 @@ test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doub
     });
     await db.insert(COLLECTIONS.SHIPMENTS, {
       _id: shipmentId("pkg_w4_bill"), packageId: pkgId, fulfillMode: "douyin_online", status: "in_transit",
-      trackingNo: "JT_W4_BILL_01", pickupRetryCount: 0, pickedUpAt: 1_765_000_000_000,
+      trackingNo: asTrackingNo("JT_W4_BILL_01"), pickupRetryCount: 0, pickedUpAt: 1_765_000_000_000,
       version: 1, updatedAt: 1_765_000_000_000,
     });
   });

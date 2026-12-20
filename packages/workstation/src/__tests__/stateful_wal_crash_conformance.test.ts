@@ -255,7 +255,7 @@ async function seedWorld(walPath: string, now = T0): Promise<WorldState> {
   };
   const pattern: PatternDoc = {
     _id: asPatternId("pat_sasa_01"),
-    skuCode: "TZ-SASA-01",
+    skuCode: asSkuCode("TZ-SASA-01"),
     version: 1,
     parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起 6X", stitchCount: 6 }] }],
     authorUserId: "usr_admin",
@@ -267,7 +267,7 @@ async function seedWorld(walPath: string, now = T0): Promise<WorldState> {
     name: "天真宝宝·小萨萨",
     riskClass: "core",
     standardMin: 90,
-    patternId: "pat_sasa_01",
+    patternId: asPatternId("pat_sasa_01"),
     yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }],
     wasteRateBp: 1000,
     extraAccessoryCostFen: ZERO_FEN,

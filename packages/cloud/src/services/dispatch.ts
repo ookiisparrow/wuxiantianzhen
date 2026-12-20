@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, asDispatchOfferId, asPackageId, asPatternId, asSkuCode, asUserId, asWeaverStockId, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, asDispatchOfferId, asPackageId, asSkuCode, asUserId, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
-  type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type WeaverStockDoc
+  type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId
 } from "@wxtz/shared";
 import { assertNotSelfOrder } from "../kit/auth.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
@@ -78,7 +78,7 @@ export function compareDispatchRankTuples(a: DispatchCandidateRankTuple, b: Disp
 }
 interface ScoredCandidate {
   weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; rankTuple: DispatchCandidateRankTuple;
-  isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string;
+  isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: WeaverStockId;
 }
 const isCasAbort = (err: unknown): boolean => err instanceof TxAbortSentinel || (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT);
 async function acquireDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<boolean> {
@@ -152,8 +152,8 @@ async function revertOfferedPackageToWaiting(
   if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
   if (pkg.isReadyStockReuse && pkg.itemsSnapshot.length === 1) stockDocIds.add(weaverStockId(offer.weaverId, pkg.itemsSnapshot[0]!.skuCode));
   if (stockDocIds.size > 0) {
-    const orderSet = new Set<string>(pkg.orderIds);
-    await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
+    const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
+    await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);
   }
   return pTr.doc;
 }
@@ -333,7 +333,7 @@ async function dispatchPoolTickLocked(
   }
   interface PlannedDispatch {
     pkg: OrderPackageDoc; pkgOrderSet: Set<string>; singleItem: OrderPackageDoc["itemsSnapshot"][number] | null;
-    chosen: { weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string };
+    chosen: { weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: WeaverStockId };
     nextAttempt: number; offerDoc: DispatchOfferDoc; reviewMode: OrderPackageDoc["reviewMode"];
   }
   const windowStartMs = params.dispatchWindow ? resolveDispatchWindowStartUtcMs(now, params.dispatchWindow.start) : 0;
@@ -351,7 +351,7 @@ async function dispatchPoolTickLocked(
       if (reserved >= singleItem.qty) return { holdsReadyStock: true, usesPaidReservation: true, stockDocId: st._id };
       if ((freeStockByDocId.get(st._id) ?? 0) >= singleItem.qty) return { holdsReadyStock: true, usesPaidReservation: false, stockDocId: st._id };
     }
-    return { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined as string | undefined };
+    return { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined };
   };
   for (const pkg of allDispatchable) {
     if (plannedDispatches.length >= maxWaiting) break;
@@ -370,11 +370,11 @@ async function dispatchPoolTickLocked(
     const candidates = isMp ? allPrepared : livePrepared;
     const sameBuyerWeavers = pkg.mergeKey ? activeWeaversByMergeKey.get(pkg.mergeKey) : undefined;
     const pkgSkus = pkg.itemsSnapshot.map((i) => i.skuCode);
-    const eligibleForPkg: Array<{ cand: PreparedWeaver; holdsReadyStock: boolean; usesPaidReservation: boolean; stockDocId?: string }> = [];
+    const eligibleForPkg: Array<{ cand: PreparedWeaver; holdsReadyStock: boolean; usesPaidReservation: boolean; stockDocId?: WeaverStockId }> = [];
     for (const cand of candidates) {
       const restingToday = Array.isArray(cand.weaver.restDays) && cand.weaver.restDays.includes(todayCstYmd);
       const rawStockInfo = checkReadyStock(cand.weaver._id, pkg, pkgOrderSet, singleItem, skuStockByWeaver);
-      const stockInfo = restingToday ? { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined as string | undefined } : rawStockInfo;
+      const stockInfo = restingToday ? { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined } : rawStockInfo;
       if (isReadyStockOnly && !stockInfo.holdsReadyStock) continue;
       if (!isWeaverReadyForPackage(cand.weaver, pkg, {
         nowUtcMs: now, isStalledHead: false, certifiedStyleCodes: cand.certifiedSet,
@@ -516,11 +516,13 @@ async function dispatchPoolTickLocked(
             }
           }
           if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
-            if ((await commitPaidStockReservationStrict(tx, { orderId: pkg.orderIds[0] ?? pkg._id, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();
+            const primaryOrderId = pkg.orderIds[0];
+            if (!primaryOrderId) throw new TxAbortSentinel();
+            if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();
           }
           const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {
             assignedWeaverId: chosen.weaver._id, attemptCount: nextAttempt, isReadyStockReuse: chosen.isStockReuse,
-            reservedStockDocId: chosen.isStockReuse && chosen.stockDocId ? asWeaverStockId(chosen.stockDocId) : undefined, reviewMode,
+            reservedStockDocId: chosen.isStockReuse ? chosen.stockDocId : undefined, reviewMode,
           }, now);
           if (!tr.moved || !(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new TxAbortSentinel();
           return true;
@@ -644,8 +646,8 @@ export async function getHeadPatternForWeaver(
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后冻结中，暂不可查看图解制作");
   }
   const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode))];
-  const [styleMap, weaver] = await Promise.all([getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))), db.get<UserDoc>(COLLECTIONS.USERS, weaverId)]);
-  const patternMap = await getManyByIds<PatternDoc>(db, COLLECTIONS.PATTERNS, uniqueSkus.map((sku) => styleMap.get(sku)?.patternId).filter((id): id is string => Boolean(id)).map((id) => asPatternId(id)));
+  const [styleMap, weaver] = await Promise.all([getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus), db.get<UserDoc>(COLLECTIONS.USERS, weaverId)]);
+  const patternMap = await getManyByIds<PatternDoc>(db, COLLECTIONS.PATTERNS, uniqueSkus.flatMap((sku) => { const pid = styleMap.get(sku)?.patternId; return pid ? [pid] : []; }));
   const patterns = uniqueSkus.map((sku) => { const st = styleMap.get(sku); return st ? patternMap.get(st.patternId) : undefined; }).filter((p): p is PatternDoc => Boolean(p));
   const primary = (params.skuCode ? patterns.find((p) => p.skuCode === params.skuCode) : undefined) ?? patterns[0];
   if (!primary) throw new AppError(ERROR_CODES.NOT_FOUND, "Pattern not found for style");

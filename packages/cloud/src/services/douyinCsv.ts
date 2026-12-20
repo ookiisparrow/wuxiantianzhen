@@ -407,7 +407,7 @@ export async function commitDouyinImport(
   for (const [pkgId, ambig] of ambiguousSynthRefundByPkg.entries()) {
     const synthIds = [...ambig.synthExtIds];
     const cleanReason = safeTrimStr(ambig.ref.reason) || undefined;
-    const ambigOutcome = await db.transaction(async (tx): Promise<{ held: boolean; pkgStatus?: OrderPackageDoc["status"]; weaverId?: string; cancelPickup?: boolean; needsAdmin?: boolean }> => {
+    const ambigOutcome = await db.transaction(async (tx): Promise<{ held: boolean; pkgStatus?: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; cancelPickup?: boolean; needsAdmin?: boolean }> => {
       const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
       if (!pkg || REFUND_TERMINAL_STATUSES.has(pkg.status)) return { held: false };
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
@@ -442,8 +442,8 @@ export async function commitDouyinImport(
             if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
             if (pkg.isReadyStockReuse && pkg.assignedWeaverId) for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
             if (stockDocIds.size > 0) {
-              const orderSet = new Set<string>(pkg.orderIds);
-              await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === pkg._id || rv.orderId === pkg._id, now);
+              const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
+              await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === pkg._id, now);
             }
           }
         }
@@ -493,7 +493,7 @@ export async function commitDouyinImport(
     const cleanRetTrack = safeTrimStr(ref.returnTrackingNo) || undefined, cleanReason = safeTrimStr(ref.reason) || undefined;
     const refundOutcome = await db.transaction(async (tx): Promise<{
       kind: "none" | "pre" | "post" | "early_choice" | "pending_hold" | "cancel_pickup" | "needs_admin";
-      compactWeaverId?: string; pkgId?: string; pkgStatus?: OrderPackageDoc["status"]; weaverId?: string; splitSealedHoldPkgId?: string;
+      compactWeaverId?: string; pkgId?: string; pkgStatus?: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; splitSealedHoldPkgId?: string;
     }> => {
       const idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, preIdx._id);
       const ord = idx ? await tx.get<OrderDoc>(COLLECTIONS.ORDERS, idx.orderId) : null;
@@ -628,8 +628,8 @@ export async function commitDouyinImport(
             for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
           }
           if (stockDocIds.size > 0) {
-            const orderSet = new Set<string>(pkg.orderIds);
-            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
+            const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
+            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);
           }
         }
       } else {
@@ -816,8 +816,8 @@ export async function commitDouyinImport(
                       for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(fresh.assignedWeaverId, item.skuCode));
                     }
                     if (stockDocIds.size > 0) {
-                      const orderSet = new Set<string>(fresh.orderIds);
-                      await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, now);
+                      const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
+                      await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, now);
                     }
                   }
                 }

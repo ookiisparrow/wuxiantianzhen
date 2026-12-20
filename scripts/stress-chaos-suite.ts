@@ -10,7 +10,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN,
-  asAddressId, asFen, asLedgerAccountId, asOrderId, asPackageId, asProductId, asShipmentId, asUserId,
+  asAddressId, asFen, asLedgerAccountId, asOrderId, asPackageId, asProductId, asShipmentId, asSkuCode, asUserId, asYarnCode,
   computeDoudianPickupSchedule, computeTaxBrakeSafeStock,
   type AddressDoc, type CloudActionOutput, type CloudCallArgs, type OrderDoc, type OrderPackageDoc, type PatternDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type SharedCloudActionName, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
@@ -52,7 +52,7 @@ function makePkg(id: string, overrides: Partial<OrderPackageDoc> = {}): OrderPac
     poolTarget: "live", status: "waiting_dispatch", totalMin: 60, attemptCount: 1,
     buyerProvince: "浙江省", buyerCity: "杭州市", isReadyStockReuse: false, reviewMode: "required",
     itemsSnapshot: [{
-      skuCode: "SKU-HOT-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-W1", consumedG: 20 }],
+      skuCode: asSkuCode("SKU-HOT-01"), qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-W1"), consumedG: 20 }],
       materialCostFen: asFen(200), craftFeeFen: asFen(2200), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order",
     }],
     dispatchableAt: T0 - 1000, version: 1, updatedAt: T0,
@@ -108,12 +108,12 @@ async function scenarioS1() {
   for (let i = 1; i <= 10; i++) await db.insert(COLLECTIONS.USERS, makeWeaverDoc(`usr_w_${i}`, i, { pool: i <= 5 ? "mp" : "live" }));
   const stockId = weaverStockId("usr_w_1", "SKU-HOT-01");
   await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    _id: stockId, weaverId: asUserId("usr_w_1"), skuCode: "SKU-HOT-01", availableQty: 5, reservedQty: 0, reservations: [],
-    items: Array.from({ length: 5 }, (_, idx) => ({ sourceType: "cancelled_order" as const, sourcePkgId: `pkg_seed_${idx}`, createdAt: T0 - DAY_MS })),
+    _id: stockId, weaverId: asUserId("usr_w_1"), skuCode: asSkuCode("SKU-HOT-01"), availableQty: 5, reservedQty: 0, reservations: [],
+    items: Array.from({ length: 5 }, (_, idx) => ({ sourceType: "cancelled_order" as const, sourcePkgId: asPackageId(`pkg_seed_${idx}`), createdAt: T0 - DAY_MS })),
     oldestCreatedAt: T0 - DAY_MS, version: 1, updatedAt: T0,
   });
   await db.insert<ProductDoc>(COLLECTIONS.PRODUCTS, {
-    _id: asProductId("prod_hot_ready"), skuCode: "SKU-HOT-01", saleType: "ready_stock", title: "现货爆款天真挂件",
+    _id: asProductId("prod_hot_ready"), skuCode: asSkuCode("SKU-HOT-01"), saleType: "ready_stock", title: "现货爆款天真挂件",
     priceFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, etaText: "48小时发", isOnSale: true, sortOrder: 1, coverFileIds: [], detailFileIds: [], updatedAt: T0,
   });
 

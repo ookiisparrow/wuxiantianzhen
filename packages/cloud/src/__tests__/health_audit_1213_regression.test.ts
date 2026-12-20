@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asFen, asRecruitFunnelId, asSettlementBatchId, asUserId, computeTaxBrakeSafeStock,
-  type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc,
+  type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type SettlementBatchDoc, type UserDoc, type WeaverAccountDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb, accrueSettledPackage, confirmSettlementBatchPaid, createSettlementBatchAndExportBankCsv, encryptBankCard,
@@ -143,7 +143,7 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   await db.seedBatch(async () => {
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_1", {
       channel: "douyin_online", orderIds: ["ord_ret_1"], assignedWeaverId: "usr_w_ret", status: "shipped",
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
     }));
     await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_1", { status: "in_transit" }));
   });
@@ -174,7 +174,7 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   await db.seedBatch(async () => {
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
       channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
     }));
     await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
   });

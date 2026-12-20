@@ -24,7 +24,7 @@ import {
   type ShipmentDoc,
   type ShipmentId,
   type SystemConfigDoc,
-  type WeaverStockDoc,
+  type WeaverStockDoc, asBagStickerBatchId, asTrackingNo,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
@@ -366,7 +366,7 @@ test("T15a.4 (F-06b): checkWorldInvariantsSync and InMemoryDb({ enforceWorldInva
               _id: asBagStickerId(`stk_${postPickupStatus}`),
               code: pkg4.bagQrCode!,
               weaverId: weaver._id,
-              batchId: "EMERGENCY_HANDWRITTEN",
+              batchId: asBagStickerBatchId("EMERGENCY_HANDWRITTEN"),
               status: "bound",
               boundPackageId: pkg4._id,
               boundAt: T0,
@@ -468,7 +468,7 @@ test("T15a.5 (F-09): reconcileCancelledShipmentPickupTx rejects non-'cancelled' 
         shipAwaiting._id,
         () => true,
         "signed",
-        () => ({ trackingNo: "SF_ILLEGAL_JUMP", pickedUpAt: T0 }),
+        () => ({ trackingNo: asTrackingNo("SF_ILLEGAL_JUMP"), pickedUpAt: T0 }),
         T0 + 1000,
       ),
     "reconcileCancelledShipmentPickupTx on awaiting_seal -> signed",
@@ -482,7 +482,7 @@ test("T15a.5 (F-09): reconcileCancelledShipmentPickupTx rejects non-'cancelled' 
       replaceShipmentOnResealTx(db, shipAwaiting.version, {
         ...shipAwaiting,
         status: "signed",
-        trackingNo: "SF_RESEAL_JUMP",
+        trackingNo: asTrackingNo("SF_RESEAL_JUMP"),
         pickedUpAt: T0,
       }),
     "replaceShipmentOnResealTx on awaiting_seal -> signed",

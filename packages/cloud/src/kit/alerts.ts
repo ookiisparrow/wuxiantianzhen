@@ -16,7 +16,7 @@ export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; 
 export async function ensureIdempotentAlertTicket(
   db: DbReadWrite,
   p: {
-    _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string;
+    _id: string; userId: TicketDoc["userId"]; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string;
     nowUtcMs: number; alertSeverity?: "warn" | "critical"; reopenOnlyAfterMs?: number;
   },
 ): Promise<boolean> {

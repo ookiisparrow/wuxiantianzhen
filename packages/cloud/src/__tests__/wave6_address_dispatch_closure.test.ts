@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asOrderId,
   type DispatchOfferDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
+import { InMemoryDb } from "../kit/db.ts";
+import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
+import { generateBagStickerBatch } from "../services/catalogAdmin.ts";
 import {
   dispatchPoolTick, respondDispatchOffer, sweepOffersAndStalledPackages,
 } from "../services/dispatch.ts";
@@ -194,5 +197,55 @@ test("Wave 6 [M2-01 cloud]: copilot snapshot exposes addressDeletionTodos for co
   assert.ok(
     !snap2.addressDeletionTodos?.some((t: any) => t.userId === wEvicted._id),
     "markAddressDeleted: true must clear weaver from addressDeletionTodos",
+  );
+});
+
+test("PR4 regression: legacy package-keyed stock reservations (orderId === pkg._id, packageId unset) release on dirty-address revert and pause", async () => {
+  const h = createHarness({ db: new InMemoryDb({ enforceWorldInvariants: false }) });
+  await seedCatalog(h.db, { now: T0 });
+  const w1 = mkWeaver("usr_w6_leg1", { weaverNo: "ZJ26641", pool: "mp", acceptingOrders: true, dailyCapacityMin: 240 });
+  const w2 = mkWeaver("usr_w6_leg2", { weaverNo: "ZJ26642", pool: "mp", acceptingOrders: true, dailyCapacityMin: 240 });
+  const stkId1 = weaverStockId(w1._id, "TZ-SASA-01");
+  const stkId2 = weaverStockId(w2._id, "TZ-SASA-01");
+  const pkg1 = mkPkg("pkg_w6_leg_dirty", {
+    channel: "douyin_online", status: "offered", assignedWeaverId: w1._id, attemptCount: 1,
+    isReadyStockReuse: true, reservedStockDocId: stkId1,
+  });
+  const pkg2 = mkPkg("pkg_w6_leg_pause", {
+    channel: "mp_wechat", status: "offered", assignedWeaverId: w2._id, attemptCount: 1,
+    isReadyStockReuse: true, reservedStockDocId: stkId2,
+  });
+  const stk1 = mkStock(w1._id, "TZ-SASA-01", {
+    availableQty: 0, reservedQty: 1,
+    reservations: [{ orderId: asOrderId(String(pkg1._id)), qty: 1, expireAt: T0 + HOUR_MS, paid: true }],
+  });
+  const stk2 = mkStock(w2._id, "TZ-SASA-01", {
+    availableQty: 0, reservedQty: 1,
+    reservations: [{ orderId: asOrderId(String(pkg2._id)), qty: 1, expireAt: T0 + HOUR_MS, paid: true }],
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w1], [COLLECTIONS.USERS, w2],
+    [COLLECTIONS.ORDER_PACKAGES, pkg1], [COLLECTIONS.ORDER_PACKAGES, pkg2],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkg1._id, 1), pkg1._id, w1._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkg2._id, 1), pkg2._id, w2._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.WEAVER_STOCK, stk1], [COLLECTIONS.WEAVER_STOCK, stk2],
+  ]);
+
+  const dirtyRes = await revertPendingOffersAndAlertDirtyAddress(h.db, w1._id, "测试改址", T0 + 1000);
+  assert.equal(dirtyRes.revertedOfferCount, 1);
+  const stk1After = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stkId1);
+  assert.equal(stk1After?.reservedQty, 0);
+  assert.equal(stk1After?.availableQty, 1);
+  assert.equal(stk1After?.reservations.length, 0);
+
+  await setWeaverOrderAcceptance(h.db, { weaverId: w2._id, acceptingOrders: false, nowUtcMs: T0 + 2000 });
+  const stk2After = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stkId2);
+  assert.equal(stk2After?.reservedQty, 0);
+  assert.equal(stk2After?.availableQty, 1);
+  assert.equal(stk2After?.reservations.length, 0);
+
+  await assert.rejects(
+    () => generateBagStickerBatch(h.db, { weaverId: w1._id, batchId: "   ", codes: ["W1-B260101-001"], nowUtcMs: T0 + 3000 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR && err.message.includes("批次号与袋码列表不能为空"),
   );
 });

@@ -4,7 +4,7 @@ import {
   COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, ERROR_CODES, AppError, REVIEW_REJECT_PART_TAGS, asFen, asPackageId, asTicketId,
   parseAlertWebhookResponse,
   type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc,
-  type ShipmentDoc, type TicketDoc, type WeaverStockDoc,
+  type ShipmentDoc, type TicketDoc, type WeaverStockDoc, asOrderId, asSkuCode,
 } from "@wxtz/shared";
 import {
   InMemoryDb, atomicPatchStateDoc, commitDouyinImport, computeLiveSafeStockSnapshot, dispatchOfferId, dispatchPoolTick,
@@ -218,7 +218,7 @@ test("S2-5a [BLOCKS]: exceedsPoolMax protects paid ready-stock packages and excl
     [COLLECTIONS.USERS, w1],
     [COLLECTIONS.WEAVER_STOCK, mkStock(w1._id, "SKU-BIG", {
       availableQty: 0, reservedQty: 1,
-      reservations: [{ orderId: "ord_rs_big", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_rs_big" }],
+      reservations: [{ orderId: asOrderId("ord_rs_big"), qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: asPackageId("pkg_rs_big") }],
     })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_busy_1", { channel: "douyin_online", poolTarget: "live", status: "offered", assignedWeaverId: w1._id, totalMin: 30 })],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_busy_2", { channel: "douyin_online", poolTarget: "live", status: "offered", assignedWeaverId: w1._id, totalMin: 30 })],
@@ -226,7 +226,7 @@ test("S2-5a [BLOCKS]: exceedsPoolMax protects paid ready-stock packages and excl
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rs_big", {
       channel: "douyin_online", poolTarget: "live", doudianShopId: "D1",
       orderIds: ["ord_rs_big"], externalOrderIds: ["DY_RS_BIG"],
-      itemsSnapshot: [mkSnap({ skuCode: "SKU-BIG", standardMin: 300 })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("SKU-BIG"), standardMin: 300 })],
       totalMin: 300, status: "waiting_dispatch", attemptCount: 0,
       isReadyStockReuse: true, reservedStockDocId: stkId, dispatchableAt: T0, updatedAt: T0,
     })],
@@ -622,13 +622,13 @@ test("S7-2 [BLOCKS]: computeLiveSafeStockSnapshot deducts unassigned backlog onl
   for (let i = 0; i < 4; i++) {
     await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_full_${i + 1}`, {
       channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", qty: 7, standardMin: 120 })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), qty: 7, standardMin: 120 })],
       totalMin: 840, assignedWeaverId: `usr_w${i + 1}`, status: "making",
     }));
   }
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_unassigned_1", {
     channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
-    itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", qty: 7, standardMin: 120 })],
+    itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), qty: 7, standardMin: 120 })],
     totalMin: 840, assignedWeaverId: undefined, status: "confirming", attemptCount: 0,
   }));
 
@@ -648,7 +648,7 @@ test("S7-2 [BLOCKS]: computeLiveSafeStockSnapshot deducts unassigned backlog onl
     [COLLECTIONS.STYLE_ENROLLMENTS, { _id: "TZ-PRO-01__usr_w_cert", skuCode: "TZ-PRO-01", weaverId: wCert._id, creatorUserId: "usr_admin", status: "certified", createdAt: T0 }],
     [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_unassigned_pro", {
       channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
-      itemsSnapshot: [mkSnap({ skuCode: "TZ-PRO-01", qty: 3, standardMin: 120 })],
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-PRO-01"), qty: 3, standardMin: 120 })],
       totalMin: 360, assignedWeaverId: undefined, status: "waiting_dispatch", attemptCount: 0,
     })],
   ]);

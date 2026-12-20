@@ -193,7 +193,7 @@ export interface ReviewerContractMap {
   };
   "reviewer.getCard": {
     req: { reviewId: string; reviewerToken?: string };
-    res: Omit<PhotoReviewDoc, "weaverId" | "finalDecisionBy" | "exifMeta"> & { skuName?: string };
+    res: Omit<PhotoReviewDoc, "weaverId" | "finalDecisionBy" | "exifMeta" | "targetId"> & { targetId: PhotoReviewDoc["targetId"] | "funnel_redacted"; skuName?: string };
   };
   "reviewer.decide": {
     req: { reviewId: string; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; reviewerToken?: string };

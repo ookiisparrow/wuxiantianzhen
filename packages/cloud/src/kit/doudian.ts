@@ -1,4 +1,4 @@
-import { COLLECTIONS, PACKAGE_STATUS_GROUPS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, PACKAGE_STATUS_GROUPS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type UserId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
@@ -32,7 +32,7 @@ export async function resumeExpiredTimedPauses(db: DbAdapter, nowUtcMs: number):
 }
 export async function revertPendingOffersAndAlertDirtyAddress(
   db: DbAdapter,
-  weaverId: string,
+  weaverId: UserId,
   reasonLabel: string,
   nowUtcMs: number,
 ): Promise<{ revertedOfferCount: number; inFlightDouyinCount: number }> {
@@ -60,8 +60,8 @@ export async function revertPendingOffersAndAlertDirtyAddress(
         if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
         if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(weaverId, item.skuCode));
         if (stockDocIds.size > 0) {
-          const orderSet = new Set<string>(fresh.orderIds);
-          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, nowUtcMs);
+          const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
+          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, nowUtcMs);
         }
       }
       return true;

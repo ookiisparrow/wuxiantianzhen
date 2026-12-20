@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, asOrderId, asPackageId, asSettlementBatchId, asSkuCode, asUserId,
   type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
-  type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc,
+  type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, asBagStickerBatchId, asPatternId,
 } from "@wxtz/shared";
 import {
   InMemoryDb, bagStickerId, commitDouyinImport, confirmDouyinPickupCancelled, createMockExternalPorts,
@@ -21,7 +21,7 @@ const mkStyle = (skuCode = "SKU-001"): StyleDoc => ({
   name: "测试手作挂件",
   riskClass: "core",
   standardMin: 60,
-  patternId: "pat_1",
+  patternId: asPatternId("pat_1"),
   yarnBom: [],
   wasteRateBp: 1000,
   extraAccessoryCostFen: ZERO_FEN,
@@ -78,7 +78,7 @@ const mkPkg = (id: string, o: Partial<LooseIds<OrderPackageDoc>> = {}): OrderPac
   buyerCity: "杭州市",
   itemsSnapshot: [
     {
-      skuCode: "SKU-001",
+      skuCode: asSkuCode("SKU-001"),
       qty: 1,
       standardMin: 60,
       yarnBomSnapshot: [],
@@ -168,7 +168,7 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
 
   const ord1: OrderDoc = {
     _id: asOrderId("ord_p1"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "EXT_P1",
-    skuCode: "SKU-001", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid",
+    skuCode: asSkuCode("SKU-001"), qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid",
     paidAt: T0 - DAY_MS, createdAt: T0 - DAY_MS, updatedAt: T0 - DAY_MS,
   };
   await db.insert(COLLECTIONS.ORDERS, ord1);
@@ -236,7 +236,7 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_self", { pool: "mp", shippingMode: "self_dropoff", doudianAddrSyncState: undefined }));
   await db.insert(COLLECTIONS.BAG_STICKERS, {
-    _id: bagStickerId("BAG_SELF_A2"), code: "BAG_SELF_A2", batchId: "b1", weaverId: asUserId("usr_self"), status: "unused", version: 1,
+    _id: bagStickerId("BAG_SELF_A2"), code: "BAG_SELF_A2", batchId: asBagStickerBatchId("b1"), weaverId: asUserId("usr_self"), status: "unused", version: 1,
   });
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_self_a2", {
     channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
@@ -299,7 +299,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w1"));
 
   // Path 1: partial refund on sealed ready_to_ship in douyinCsv.ts
-  const ord1: OrderDoc = { _id: asOrderId("ord_s1"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "EXT_S1", skuCode: "SKU-001", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0 };
+  const ord1: OrderDoc = { _id: asOrderId("ord_s1"), channel: "douyin_online", doudianShopId: "D1", externalOrderId: "EXT_S1", skuCode: asSkuCode("SKU-001"), qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN, status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0 };
   const ord2: OrderDoc = { ...ord1, _id: asOrderId("ord_s2"), externalOrderId: "EXT_S2" };
   await db.insert(COLLECTIONS.ORDERS, ord1);
   await db.insert(COLLECTIONS.ORDERS, ord2);
@@ -307,7 +307,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S2"), orderId: "ord_s2", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split", {
     orderIds: ["ord_s1", "ord_s2"], externalOrderIds: ["EXT_S1", "EXT_S2"],
-    itemsSnapshot: [{ skuCode: "SKU-001", qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
+    itemsSnapshot: [{ skuCode: asSkuCode("SKU-001"), qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
     totalMin: 120, status: "ready_to_ship", bagQrCode: "BAG_SP_1",
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_split"), packageId: "pkg_split", fulfillMode: "douyin_online", status: "ready_to_ship", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
@@ -346,7 +346,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S4"), orderId: "ord_s4", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split_pickup", {
     orderIds: ["ord_s3", "ord_s4"], externalOrderIds: ["EXT_S3", "EXT_S4"],
-    itemsSnapshot: [{ skuCode: "SKU-001", qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
+    itemsSnapshot: [{ skuCode: asSkuCode("SKU-001"), qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
     totalMin: 120, status: "ready_to_ship", bagQrCode: "BAG_SP_2",
     aftersaleState: "cancel_pickup_pending", confirmedRefundOrderIds: ["EXT_S3"], orderAftersaleMap: { EXT_S3: "confirmed" }, aftersaleOrderIds: ["EXT_S3"],
   }));

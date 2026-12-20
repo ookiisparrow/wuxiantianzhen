@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
-  addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asSkuCode, asUserId, asWeaverStockId,
+  addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asUserId, asWeaverStockId,
   buildNormalizedPackageAftersalePatch, formatCstYmd, mulFen,
   LEDGER_ACCOUNT_CODES,
   type AddressDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
@@ -57,7 +57,7 @@ async function evaluateProductSellability(
   const rawStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: prod.skuCode, availableQty: { $gt: 0 } }, (s) => s.weaverId !== params.buyerUserId);
   const stockWeaverMap = rawStocks.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId)) : new Map<string, UserDoc>();
   const stocks = rawStocks.filter((s) => isMpSellableStockWeaver(stockWeaverMap.get(s.weaverId), params.nowUtcMs, params.buyerUserId));
-  const style = prod.saleType === "ready_stock" ? null : await db.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(prod.skuCode));
+  const style = prod.saleType === "ready_stock" ? null : await db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode);
   const needsCap = prod.saleType !== "ready_stock" && Boolean(style && style.status === "active" && Number.isSafeInteger(style.standardMin * params.qty) && style.standardMin * params.qty > 0);
   const [rawWeavers, inFlightPkgs, enrollments] = needsCap
     ? await Promise.all([
@@ -191,7 +191,7 @@ export async function handleWxPaySuccessWebhook(
     }
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
     const [style, prod, addr] = await Promise.all([
-      tx.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(ord.skuCode)),
+      tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),
       ord.productId ? tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, ord.productId) : Promise.resolve(null),
       ord.receiverAddrId ? tx.get<AddressDoc>(COLLECTIONS.ADDRESSES, ord.receiverAddrId) : Promise.resolve(null),
     ]);
@@ -201,7 +201,7 @@ export async function handleWxPaySuccessWebhook(
     if (isLateClosedRecovery) { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "late_pay_after_close"; }
     else if (prod?.saleType === "ready_stock" || Boolean(ord.reservedStockDocId)) {
       const commitRes = await commitPaidStockReservationStrict(tx, { orderId: ord._id, packageId: deterministicPkgId, stockDocId: preStockDocId, qty: ord.qty, nowUtcMs: now });
-      if (commitRes.status === "committed" || commitRes.status === "reclaimed") { isReadyStockReuse = true; boundStockDocId = commitRes.stockDocId ? asWeaverStockId(commitRes.stockDocId) : undefined; }
+      if (commitRes.status === "committed" || commitRes.status === "reclaimed") { isReadyStockReuse = true; boundStockDocId = commitRes.stockDocId; }
       else { pkgStatus = "manual_hold"; boundStockDocId = preStockDocId ? asWeaverStockId(preStockDocId) : undefined; manualHoldReason = "ready_stock_expired_after_pay"; }
     }
     if (!(await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId))) {
@@ -216,7 +216,7 @@ export async function handleWxPaySuccessWebhook(
     if (manualHoldReason) {
       const alertId = asNotificationId(manualHoldReason === "late_pay_after_close" ? `ntf_late_pay_${deterministicPkgId}` : `ntf_stock_expired_${deterministicPkgId}`);
       if (!(await tx.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertId))) {
-        await tx.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: alertId, userId: "admin", channel: "system_alert", scene: manualHoldReason, skuCode: asSkuCode(ord.skuCode), status: "queued", payload: { orderId: ord._id, packageId: deterministicPkgId, reservedStockDocId: preStockDocId }, createdAt: now, updatedAt: now });
+        await tx.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: alertId, userId: "admin", channel: "system_alert", scene: manualHoldReason, skuCode: ord.skuCode, status: "queued", payload: { orderId: ord._id, packageId: deterministicPkgId, reservedStockDocId: preStockDocId }, createdAt: now, updatedAt: now });
       }
     }
     return { packageId: deterministicPkgId, alreadyProcessed: false, ...(manualHoldReason ? { manualHoldReason } : {}) };
@@ -319,7 +319,7 @@ export async function requestMpBuyerRefund(
     }
   });
   if (pkg.status === "making" && pkg.assignedWeaverId) await compactWeaverQueue(db, pkg.assignedWeaverId, now);
-  await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_refund_req_${rId}`, userId: params.buyerUserId, role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${pkg.status}）：${params.reason || "未填写原因"}，请尽快审核处理` });
+  await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_refund_req_${rId}`, userId: asUserId(params.buyerUserId), role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${pkg.status}）：${params.reason || "未填写原因"}，请尽快审核处理` });
   await emitAdminSystemAlert(db, { alertId: `alert_mp_refund_req_${rId}`, scene: "mp_buyer_refund_requested", nowUtcMs: now, payload: { refundId: rId, orderId: ord._id, packageId: pkg._id, pkgStatus: pkg.status, trigger: inferredTrigger } });
   return refDoc;
 }
@@ -358,7 +358,7 @@ export async function reconcileStuckRefundingDocs(
         stillProcessing++;
         await ensureIdempotentAlertTicket(db, {
           _id: `tkt_wx_refund_reconcile_${ref._id}`,
-          userId: curRef.operatorId ?? "admin",
+          userId: curRef.operatorId?.startsWith("usr_") ? asUserId(curRef.operatorId) : "admin",
           role: curRef.trigger === "pilot_deposit" ? "weaver" : "buyer",
           type: "after_sale",
           relatedId: curRef.packageId,

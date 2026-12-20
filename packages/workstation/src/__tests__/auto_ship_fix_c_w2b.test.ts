@@ -14,7 +14,7 @@ import {
   type OrderDoc,
   type OrderPackageDoc,
   type ShipmentDoc,
-  type UserDoc,
+  type UserDoc, asSkuCode, asTrackingNo,
 } from "@wxtz/shared";
 import {
   buildDoudianDispatchQueue,
@@ -473,7 +473,7 @@ test("W2B-08 (S1-9): order missing skuCode still fetches aftersaleList and commi
   const pkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId))!;
   await stepPkgToReadyToShip(db, pkg, NOW);
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
-    _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", trackingNo: "YD900100001", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: NOW,
+    _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "douyin_online", trackingNo: asTrackingNo("YD900100001"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: NOW,
   })).inserted, true);
 
   let aftersaleCalls = 0;
@@ -909,7 +909,7 @@ test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCoun
       _id: ordId,
       channel: "douyin_online",
       doudianShopId: "D1",
-      skuCode: "TZ-SASA-01",
+      skuCode: asSkuCode("TZ-SASA-01"),
       qty: 1,
       totalPaidFen: asFen(5800),
       buyerShipFeeFen: asFen(0),
@@ -938,7 +938,7 @@ test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCoun
     } satisfies OrderPackageDoc);
     const ship: ShipmentDoc = {
       _id: shipmentId("pkg_cancel_1"), packageId: pkgId, fulfillMode: "douyin_online",
-      trackingNo: "YT_CANCEL_001", carrierCode: "yuantong", pickupRetryCount: 0, status: "cancelled", version: 1, updatedAt: NOW,
+      trackingNo: asTrackingNo("YT_CANCEL_001"), carrierCode: "yuantong", pickupRetryCount: 0, status: "cancelled", version: 1, updatedAt: NOW,
     };
     assert.equal((await db.insert(COLLECTIONS.SHIPMENTS, ship)).inserted, true);
 

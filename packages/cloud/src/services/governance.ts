@@ -2,7 +2,7 @@ import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asPackageId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asTicketId, asUserId,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
-  type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc
+  type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc, type SkuCode, type UserId
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
@@ -40,7 +40,7 @@ function parseNonNegativeTs(value: unknown, field: string): number | undefined {
 }
 export async function submitTicket(
   db: DbAdapter,
-  params: { userId: string; role: "buyer" | "weaver"; type: TicketDoc["type"]; relatedId?: string; content: string; photoFileIds?: string[]; voiceFileId?: string; nowUtcMs?: number },
+  params: { userId: TicketDoc["userId"]; role: "buyer" | "weaver"; type: TicketDoc["type"]; relatedId?: string; content: string; photoFileIds?: string[]; voiceFileId?: string; nowUtcMs?: number },
 ): Promise<TicketDoc> {
   const now = params.nowUtcMs ?? Date.now(), content = String(params.content ?? "").trim();
   if (!content) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "工单反馈内容不能为空");
@@ -129,8 +129,8 @@ export async function setWeaverOrderAcceptance(
           if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
           if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(params.weaverId, item.skuCode));
           if (stockDocIds.size > 0) {
-            const orderSet = new Set<string>(fresh.orderIds);
-            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, now);
+            const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
+            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, now);
           }
         }
       });
@@ -213,7 +213,7 @@ async function refundLegacyPilotDeposit(
           if (tr.moved && tr.doc) latestRef = tr.doc;
         }
         await ensureIdempotentAlertTicket(db, {
-          _id: `tkt_wx_refund_failed_${rId}`, userId: weaverId, role: "weaver", type: "after_sale", relatedId: fId,
+          _id: `tkt_wx_refund_failed_${rId}`, userId: asUserId(weaverId), role: "weaver", type: "after_sale", relatedId: fId,
           nowUtcMs: now, alertSeverity: "critical",
           content: `历史保证金微信退款单 ${rId}（织女 ${weaverId}，金额 ${(WEAVER_DEPOSIT_FEN / 100).toFixed(2)} 元）退款失败：${reason}，请人工核实补退`,
         });
@@ -320,13 +320,13 @@ export async function requestWeaverExit(
   }
   return refundLegacyPilotDeposit(db, weaverId, fId, funnel, params.paymentPort, now);
 }
-export async function subscribeProductRestockReminder(db: DbAdapter, params: { userId: string; productId: string; nowUtcMs?: number }): Promise<NotificationDoc> {
+export async function subscribeProductRestockReminder(db: DbAdapter, params: { userId: UserId; productId: string; nowUtcMs?: number }): Promise<NotificationDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, asProductId(params.productId));
   if (!prod) throw new AppError(ERROR_CODES.NOT_FOUND, `商品不存在：${params.productId}`);
   const id = restockReminderId(params.userId, prod.skuCode);
   const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
-  const doc: NotificationDoc = { _id: id, userId: params.userId, channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode(prod.skuCode), status: "watching", payload: { productId: prod._id, title: prod.title }, createdAt: existing?.createdAt ?? now, updatedAt: now };
+  const doc: NotificationDoc = { _id: id, userId: params.userId, channel: "restock_watch", scene: "restock_reminder", skuCode: prod.skuCode, status: "watching", payload: { productId: prod._id, title: prod.title }, createdAt: existing?.createdAt ?? now, updatedAt: now };
   await db.put(COLLECTIONS.NOTIFICATIONS, doc);
   return doc;
 }
@@ -355,7 +355,7 @@ export async function sweepRestockWatchNotifications(
     certifiedBySku = enrollmentSkus.length > 0 && eligibleWeaverIds.size > 0
       ? indexCertifiedEnrollments((await findWhereChunked<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, "skuCode", enrollmentSkus, { status: "certified" })).filter((e) => eligibleWeaverIds.has(e.weaverId))).bySku
       : new Map();
-    const availableSkuSet = new Set<string>(readyStockSkus);
+    const availableSkuSet = new Set<SkuCode>(readyStockSkus);
     for (const style of activeStyles) if (style.requiresEnrollment ? certifiedBySku.has(style._id) : eligibleWeaverIds.size > 0) availableSkuSet.add(style._id);
     if (availableSkuSet.size === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
     watches = (await findWhereChunked<NotificationDoc>(db, COLLECTIONS.NOTIFICATIONS, "skuCode", [...availableSkuSet], { channel: "restock_watch", status: "watching" }))
@@ -363,7 +363,7 @@ export async function sweepRestockWatchNotifications(
     if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
   }
   const buyerMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => asUserId(w.userId)));
-  const isSkuAvailable = (sku: string | undefined): boolean => {
+  const isSkuAvailable = (sku: SkuCode | undefined): boolean => {
     if (!sku) return false;
     if (readyStockSkus.has(sku)) return true;
     const style = styleMap.get(sku);

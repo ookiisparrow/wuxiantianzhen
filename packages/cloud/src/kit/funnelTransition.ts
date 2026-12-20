@@ -28,7 +28,8 @@ export async function applyFunnelReviewOutcomeTx(
   tx: DbReadWrite, review: Pick<PhotoReviewDoc, "_id" | "scene" | "targetId" | "weaverId">, outcome: FunnelReviewOutcome,
 ): Promise<FunnelTransitionResult> {
   if (review.scene !== "funnel_portfolio" && review.scene !== "funnel_trial") return { updated: false };
-  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(review.targetId));
+  const rawTargetId: string = review.targetId;
+  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(rawTargetId));
   if (!funnel) return { updated: false };
   if (review.scene === "funnel_portfolio") {
     if (funnel.stage !== "apply_entry" || (funnel.portfolioReviewId && funnel.portfolioReviewId !== review._id)) return { updated: false };

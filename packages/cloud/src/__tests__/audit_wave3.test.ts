@@ -230,7 +230,7 @@ test("F-08: Sellability weaver filter (resting/inactive/low-credit) and upsertWe
   const sid = weaverStockId("usr_prof_f08", "TZ-SASA-01");
   await h.db.seedBatch(async () => {
     await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_res_keep", { status: "paid", reservedStockDocId: sid }));
-    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (c) => ({ ...c, availableQty: 1, reservedQty: 1, reservations: [{ orderId: "ord_res_keep", qty: 1, expireAt: h.now + 15 * MINUTE_MS, paid: true }] }));
+    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (c) => ({ ...c, availableQty: 1, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_res_keep"), qty: 1, expireAt: h.now + 15 * MINUTE_MS, paid: true }] }));
   });
   await upsertWeaverProfileService(h.db, { ...baseProf, phone: "13800998877", stockBySku: { "TZ-SASA-01": 3 } }, { now: h.now + 100 });
   const stkAfter = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid);
@@ -275,9 +275,9 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   const h = createHarness();
   await seedCatalog(h.db, { now: h.now, products: true });
   await putMany(h.db, [[COLLECTIONS.STYLES, mkStyle("SKU-OOS-OLD", { status: "archived" })], [COLLECTIONS.STYLES, mkStyle("SKU-RESTOCKED", { status: "active" })], [COLLECTIONS.USERS, mkWeaver("usr_w_restock")], [COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_restock", "SKU-RESTOCKED", { availableQty: 2, items: [{ sourceType: "cancelled_order", createdAt: T0 }, { sourceType: "cancelled_order", createdAt: T0 }] })]]);
-  for (let i = 0; i < 110; i++) await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId(`ntf_oos_${i}`), userId: `usr_b_oos_${i}`, channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-OOS-OLD"), status: "watching", payload: { title: "旧缺货款" }, createdAt: h.now - 10_000 + i, updatedAt: h.now - 10_000 + i });
+  for (let i = 0; i < 110; i++) await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId(`ntf_oos_${i}`), userId: asUserId(`usr_b_oos_${i}`), channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-OOS-OLD"), status: "watching", payload: { title: "旧缺货款" }, createdAt: h.now - 10_000 + i, updatedAt: h.now - 10_000 + i });
   await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_b_lucky", { buyerOpenid: "oid_b_lucky", roles: ["buyer"], funnelStage: "none", acceptingOrders: false }));
-  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId("ntf_restocked_1"), userId: "usr_b_lucky", channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-RESTOCKED"), status: "watching", payload: { title: "新补货款" }, createdAt: h.now, updatedAt: h.now });
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: asNotificationId("ntf_restocked_1"), userId: asUserId("usr_b_lucky"), channel: "restock_watch", scene: "restock_reminder", skuCode: asSkuCode("SKU-RESTOCKED"), status: "watching", payload: { title: "新补货款" }, createdAt: h.now, updatedAt: h.now });
   assert.equal((await sweepRestockWatchNotifications(h.db, { notifyPort: h.ports.notify, now: h.now + 100 })).notifiedCount, 1);
   assert.equal((await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("ntf_restocked_1")))?.status, "notified");
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_urgent_cancel", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", updatedAt: h.now - DAY_MS }));

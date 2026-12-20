@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, SHIPMENT_STATUS_SPEC, asNonNegativeFen, asPackageId, canTransition,
+  COLLECTIONS, DAY_MS, AppError, ERROR_CODES, SHIPMENT_STATUS_SPEC, asNonNegativeFen, asPackageId, asTrackingNo, canTransition,
   isCorruptedExcelOrderId, type DouyinLogisticsCsvRow, type OrderPackageDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { runBounded } from "../../kit/concurrency.ts";
@@ -108,7 +108,7 @@ export async function syncDouyinPackageLogistics(
   now: number, counts: LogisticsUpdateCounts, shipCache?: Map<string, ShipmentDoc>,
   deferredWeaverStats?: Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>,
 ): Promise<{ casConflict: boolean }> {
-  const cleanTracking = row.trackingNo?.trim() || undefined, cleanCarrier = row.carrierCode?.trim() || undefined;
+  const cleanTracking = row.trackingNo?.trim() ? asTrackingNo(row.trackingNo) : undefined, cleanCarrier = row.carrierCode?.trim() || undefined;
   const cleanCourierName = row.courierName?.trim() || undefined, cleanCourierPhone = row.courierPhone?.trim() || undefined, cleanStationPhone = row.stationPhone?.trim() || undefined;
   const { pickedUpAtMs, signedAtMs } = row, hasRealPickup = Boolean(pickedUpAtMs || signedAtMs);
   const cleanCostFen = row.shippingCostFen !== undefined ? asNonNegativeFen(row.shippingCostFen) : undefined;
@@ -130,7 +130,7 @@ export async function syncDouyinPackageLogistics(
   type SyncTxResult = {
     pickupScheduledMoved: boolean; shippedMoved: boolean; signedMoved: boolean;
     latestPkg: OrderPackageDoc | undefined; latestShip: ShipmentDoc | undefined;
-    cancelledLiveTrackAlert: { trackingNo: string; pkgStatus: OrderPackageDoc["status"]; weaverId?: string; phantomStockShortage?: number } | undefined;
+    cancelledLiveTrackAlert: { trackingNo: string; pkgStatus: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; phantomStockShortage?: number } | undefined;
   };
   let res: SyncTxResult | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {

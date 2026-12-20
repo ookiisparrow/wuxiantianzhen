@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, asPhotoReviewId, asUserId, canTransition, formatDoudianAddressAlias,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asBagStickerBatchId, asNonNegativeFen, asPhotoReviewId, asUserId, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AcceptEntityId, type AddressDoc,
-  type BagStickerDoc, type CollectionIdBrandMap, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
+  type BagStickerDoc, type CollectionIdBrandMap, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type PhotoReviewId, type ProvinceShortCode, type RecruitFunnelDoc, type RecruitFunnelId, type RegionCode, type ShipmentDoc, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc, type UserId
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
@@ -50,7 +50,7 @@ async function mustAdvanceFunnelStageTx(
   if (!res.updated || !res.funnel) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return res.funnel;
 }
-const buildFunnelPhotoReview = (p: { _id: PhotoReviewId; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: UserId; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
+const buildFunnelPhotoReview = (p: { _id: PhotoReviewId; scene: "funnel_portfolio" | "funnel_trial"; targetId: RecruitFunnelId; weaverId: UserId; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
   _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
   photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
 });
@@ -62,7 +62,7 @@ async function assertNoBlockingReviewTx(tx: DbReadWrite, reviewId: string | unde
 }
 async function cancelSamplePickupWithAlert(
   db: DbAdapter, logistics: LogisticsPort,
-  p: { taskId: string; reason: string; orderId?: string; funnelId: string; userId: string; nowUtcMs: number },
+  p: { taskId: string; reason: string; orderId?: string; funnelId: string; userId: UserId; nowUtcMs: number },
 ): Promise<void> {
   try {
     await logistics.cancelPickup(p.taskId, p.reason, p.orderId, "sender_cod");
@@ -209,11 +209,11 @@ export async function scheduleFunnelSampleShipment(
         samplePickupTaskId: pickup.taskId, samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
       }), { shippingMode: "auto_pickup", defaultSendAddrId: params.senderAddress._id }, nextReschedCount);
     } catch (err) {
-      await cancelSamplePickupWithAlert(db, logistics, { taskId: pickup.taskId, reason: "duplicate_sample_pickup", orderId: pickup.orderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
+      await cancelSamplePickupWithAlert(db, logistics, { taskId: pickup.taskId, reason: "duplicate_sample_pickup", orderId: pickup.orderId, funnelId: fId, userId: asUserId(params.userId), nowUtcMs: now });
       throw err;
     }
     if (prevTaskId && prevTaskId !== pickup.taskId) {
-      await cancelSamplePickupWithAlert(db, logistics, { taskId: prevTaskId, reason: "reschedule_sample_pickup", orderId: prevOrderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
+      await cancelSamplePickupWithAlert(db, logistics, { taskId: prevTaskId, reason: "reschedule_sample_pickup", orderId: prevOrderId, funnelId: fId, userId: asUserId(params.userId), nowUtcMs: now });
     }
     return { funnel: next, trackingNo: pickup.trackingNo, pickupCode: pickup.pickupCode, taskId: pickup.taskId, carrierCode: pickup.carrierCode };
   }
@@ -223,7 +223,7 @@ export async function scheduleFunnelSampleShipment(
     sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined, sampleShippedAt: now,
   }), { shippingMode: "self_dropoff" });
   if (cur.samplePickupTaskId) {
-    await cancelSamplePickupWithAlert(db, logistics, { taskId: cur.samplePickupTaskId, reason: "switch_to_self_dropoff", orderId: cur.samplePickupOrderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
+    await cancelSamplePickupWithAlert(db, logistics, { taskId: cur.samplePickupTaskId, reason: "switch_to_self_dropoff", orderId: cur.samplePickupOrderId, funnelId: fId, userId: asUserId(params.userId), nowUtcMs: now });
   }
   return { funnel: next, trackingNo };
 }
@@ -234,7 +234,7 @@ export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: stri
     if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "sample_inspect")) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前阶段不可进入实物寄验");
     const next = await mustAdvanceFunnelStageTx(tx, cur, "sample_inspect", nowUtcMs, "试钩审核状态并发冲突", () => ({ trialPassedAt: nowUtcMs }));
     if (cur.trialReviewId) {
-      const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(cur.trialReviewId));
+      const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, cur.trialReviewId);
       if (trialRev && (trialRev.status === "pending" || trialRev.status === "needs_admin")) {
         await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, trialRev, "approved", { finalDecisionBy: "admin_override", decidedAt: nowUtcMs }, nowUtcMs, "试钩审照状态并发冲突");
       }
@@ -386,7 +386,7 @@ export async function signContractAndApproveWeaver(
           contractSignedAt: now, contractVersion, acceptingOrders: true, dailyCapacityMin: resolvedCapMin, updatedAt: now,
         }));
         if (!upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
-        const starterBatchId = `BAG_START_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const starterBatchId = asBagStickerBatchId(`BAG_START_${crypto.randomBytes(3).toString("hex").toUpperCase()}`);
         const prefix = candidateWeaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR";
         for (let seq = 1; seq <= 50; seq++) {
           const code = `${prefix}-${starterBatchId}-${String(seq).padStart(3, "0")}`;

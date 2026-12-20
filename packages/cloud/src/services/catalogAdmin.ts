@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS, REGION_LABELS, ZERO_FEN, addFen, asAddressId, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asYarnCode,
+  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS, REGION_LABELS, ZERO_FEN, addFen, asAddressId, asBagStickerBatchId, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asYarnCode,
   canTransition, composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
   validateCrochetPattern, validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
   type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PackageId, type PatternDoc, type PatternId, type PatternModuleDoc, type PatternStep, type PatternValidationWarning,
@@ -65,7 +65,7 @@ function normalizeYarnBom(rawBom: readonly YarnBomEntry[] | undefined, allowEmpt
 export async function upsertYarnCatalogItem(db: DbAdapter, item: YarnCatalogDoc): Promise<YarnCatalogDoc & { impactedStyleIds: string[] }> {
   const id = item._id, status = item.status ?? "active", unitWeightG = item.unitWeightG;
   if (item.itemType === "yarn" && unitWeightG <= 0) vErr("毛线单团克重须为正整数克");
-  const packItems = item.packItems?.map((pi) => ({ yarnCode: pi.yarnCode.trim(), qty: pi.qty }));
+  const packItems = item.packItems?.map((pi) => ({ yarnCode: asYarnCode(pi.yarnCode), qty: pi.qty }));
   const doc: YarnCatalogDoc = {
     _id: id, name: item.name.trim(), brand: (item.brand ?? "").trim(), itemType: item.itemType, isBase12: Boolean(item.isBase12),
     isMaterialPack: Boolean(item.isMaterialPack || item.itemType === "material_pack"), ...(packItems ? { packItems } : {}), unitWeightG,
@@ -105,7 +105,7 @@ export async function upsertPattern(
   db: DbAdapter, pat: Omit<PatternDoc, "_id" | "updatedAt" | "version" | "parts"> & { _id?: PatternId; version?: number; parts?: PatternDoc["parts"]; colorSlotOverridesByModule?: Record<string, Record<string, string>> },
   nowUtcMs: number = Date.now(),
 ): Promise<PatternDoc & { validationWarnings?: PatternValidationWarning[] }> {
-  const id = pat._id ?? newPatternId(), skuCode = pat.skuCode.trim(), version = pat.version ?? 1, status = pat.status ?? "approved";
+  const id = pat._id ?? newPatternId(), skuCode = asSkuCode(pat.skuCode), version = pat.version ?? 1, status = pat.status ?? "approved";
   if (status === "draft") {
     const activeStyles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }, (s) => s.patternId === id, { limit: 1 });
     if (activeStyles.length > 0) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `图解 ${id} 正被在售款式 (${activeStyles[0]!._id}) 引用，禁止降级为草稿`);
@@ -199,7 +199,7 @@ export interface UpsertProductInput
     Partial<Omit<ProductDoc, "skuCode" | "saleType" | "title" | "priceFen" | "buyerShipFeeFen" | "updatedAt">> {
   skuCode: SkuCode; priceFen: number | Fen; buyerShipFeeFen?: number | Fen;
 }
-const buildProductDoc = (p: { _id: ProductDoc["_id"]; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string; coverFileIds: string[]; detailFileIds: string[]; priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: unknown; isOnSale: boolean; updatedAt: number }): ProductDoc => ({
+const buildProductDoc = (p: { _id: ProductDoc["_id"]; skuCode: SkuCode; saleType: "made_to_order" | "ready_stock"; title: string; coverFileIds: string[]; detailFileIds: string[]; priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: unknown; isOnSale: boolean; updatedAt: number }): ProductDoc => ({
   _id: p._id, skuCode: p.skuCode, saleType: p.saleType, title: p.title, coverFileIds: p.coverFileIds, detailFileIds: p.detailFileIds, priceFen: p.priceFen,
   buyerShipFeeFen: p.buyerShipFeeFen, etaText: p.etaText, sortOrder: typeof p.sortOrder === "number" && Number.isInteger(p.sortOrder) ? p.sortOrder : 10, isOnSale: p.isOnSale, updatedAt: p.updatedAt,
 });
@@ -232,8 +232,9 @@ export async function generateBagStickerBatch(
   if (!weaver) throw new AppError(ERROR_CODES.NOT_FOUND, `织女不存在：${weaverId}`);
   const weaverNo = weaver.weaverNo ?? weaver._id;
   if (params.codes !== undefined) {
-    const batchId = params.batchId?.trim() ?? "";
-    if (!batchId || params.codes.length === 0) vErr("批次号与袋码列表不能为空");
+    const rawBatchId = params.batchId?.trim() ?? "";
+    if (!rawBatchId || params.codes.length === 0) vErr("批次号与袋码列表不能为空");
+    const batchId = asBagStickerBatchId(rawBatchId);
     if (params.codes.length > MAX_STICKER_BATCH_SIZE) vErr(`参数 codes 最多允许 ${MAX_STICKER_BATCH_SIZE} 项`);
     const uniqueCodes: string[] = [], seen = new Set<string>();
     let skippedCount = 0;
@@ -265,7 +266,7 @@ export async function generateBagStickerBatch(
   if (!Number.isSafeInteger(params.qty) || params.qty < 1 || params.qty > MAX_STICKER_BATCH_SIZE) vErr(`参数 qty 必须在 1 到 ${MAX_STICKER_BATCH_SIZE} 之间`);
   const qty = params.qty, yymmdd = formatCstCompactYmd(params.nowUtcMs ?? Date.now()).slice(2);
   const weaverPrefix = weaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR";
-  const batchId = params.batchId?.trim() || `BAG_${yymmdd}_${weaverPrefix}_${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  const batchId = asBagStickerBatchId(params.batchId?.trim() || `BAG_${yymmdd}_${weaverPrefix}_${crypto.randomBytes(2).toString("hex").toUpperCase()}`);
   const dayPrefix = `${weaverPrefix}-B${yymmdd}-`;
   let maxSeq = 0;
   for (const s of await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId })) {
@@ -828,8 +829,9 @@ export async function upsertWeaverProfileService(
     if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
       const mkPremade = (n: number) => Array.from({ length: n }, (_, i) => ({ sourceType: "premade_quota" as const, createdAt: now - (i + 1) * DAY_MS }));
       for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
-        const skuCode = rawSku.trim(), qty = Number(rawQty);
-        if (!skuCode || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
+        const skuCodeRaw = rawSku.trim(), qty = Number(rawQty);
+        if (!skuCodeRaw || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
+        const skuCode = asSkuCode(skuCodeRaw);
         const sid = weaverStockId(userId, skuCode);
         const stkUpd = await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (cur) => {
           const rCnt = Math.max(0, cur.reservedQty), keptRes = cur.items.slice(0, rCnt);
@@ -883,8 +885,8 @@ export async function holdPackageByAdmin(
           for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
         }
         if (stockDocIds.size > 0) {
-          const orderSet = new Set<string>(pkg.orderIds);
-          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
+          const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
+          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);
         }
       }
     } else if (pkg.status === "photo_review" && openRevIds.length > 0) {

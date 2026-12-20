@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asPhotoReviewId, asRefundId, classifyGatewayError,
-  type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc,
+  type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc, asBagStickerBatchId, asPackageId, asTrackingNo,
 } from "@wxtz/shared";
 import {
   CircuitBreaker, bagStickerId, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
@@ -53,7 +53,7 @@ test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx
   const ord = mkOrder("ord_w4_m301", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg = mkPkg("pkg_w4_m301", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [ord._id], status: "shipped", shippedAt: T0 });
   const pay: PaymentDoc = { _id: paymentId(ord._id), orderId: ord._id, buyerUserId: buyerId, mchId: "MCH1", outTradeNo: ord._id, wxTransactionId: "WX_M301", amountFen: 5800 as any, status: "paid", paidAt: T0 };
-  const ship: ShipmentDoc = { _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "kuaidi100_pickup", carrierCode: "auto", trackingNo: "SF1234567890123", wxShippingSyncStatus: "pending", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
+  const ship: ShipmentDoc = { _id: shipmentId(pkg._id), packageId: pkg._id, fulfillMode: "kuaidi100_pickup", carrierCode: "auto", trackingNo: asTrackingNo("SF1234567890123"), wxShippingSyncStatus: "pending", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.PAYMENTS, pay], [COLLECTIONS.SHIPMENTS, ship]]);
 
   const uploadedCarriers: Array<string | undefined> = [];
@@ -71,7 +71,7 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   const weaver = mkWeaver("usr_w_w4_m502", { pool: "mp", weaverNo: "ZJ26402" });
   const ord1 = mkOrder("ord_w4_m502_1", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg1 = mkPkg("pkg_w4_m502_1", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord1._id], status: "ready_to_ship" });
-  const ship1: ShipmentDoc = { _id: shipmentId(pkg1._id), packageId: pkg1._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_task_502_1", trackingNo: "YT5020001", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
+  const ship1: ShipmentDoc = { _id: shipmentId(pkg1._id), packageId: pkg1._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_task_502_1", trackingNo: asTrackingNo("YT5020001"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
   await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, ord1], [COLLECTIONS.ORDER_PACKAGES, pkg1], [COLLECTIONS.SHIPMENTS, ship1]]);
 
   const cancelledTasks: string[] = [];
@@ -95,7 +95,7 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   // M5-02 3-way deadlock exit: MP package already shipped + in_transit_intercept + open pending_review refund can settle via resolveInTransitReturn
   const ord2 = mkOrder("ord_w4_m502_2", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg2 = mkPkg("pkg_w4_m502_2", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord2._id], status: "shipped", shippedAt: T0, aftersaleState: "in_transit_intercept" });
-  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
+  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: asTrackingNo("YT5020002"), pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
   const ref2: RefundDoc = { _id: asRefundId("ref_w4_m502_2"), orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.SHIPMENTS, ship2], [COLLECTIONS.REFUNDS, ref2]]);
 
@@ -117,7 +117,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   // M3-03: weaver_self_ship calls subscribeTracking on seal
   const ordSelf = mkOrder("ord_w4_self", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkgSelf = mkPkg("pkg_w4_self", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ordSelf._id], status: "awaiting_seal" });
-  const stk: BagStickerDoc = { _id: bagStickerId("BAG-SELF-01"), code: "BAG-SELF-01", weaverId: weaver._id, batchId: "B1", status: "unused", version: 1 };
+  const stk: BagStickerDoc = { _id: bagStickerId("BAG-SELF-01"), code: "BAG-SELF-01", weaverId: weaver._id, batchId: asBagStickerBatchId("B1"), status: "unused", version: 1 };
   await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, ordSelf], [COLLECTIONS.ORDER_PACKAGES, pkgSelf], [COLLECTIONS.BAG_STICKERS, stk]]);
   const subscribed: string[] = [];
   await sealAndSubmitShipment(h.db, {
@@ -139,7 +139,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
   const cst1500 = Date.parse("2026-12-15T15:00:00+08:00");
   const ordOverdue = mkOrder("ord_ov", { buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: 5800 as any });
   const pkgOverdue = mkPkg("pkg_w4_overdue_mp", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ordOverdue._id], status: "ready_to_ship" });
-  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: asAddressId("addr_w_m304"), receiverAddrId: asAddressId(addrId), kuaidi100TaskId: "kd_ov_1", trackingNo: "YD9090", pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
+  const shipOverdue: ShipmentDoc = { _id: shipmentId(pkgOverdue._id), packageId: pkgOverdue._id, fulfillMode: "kuaidi100_pickup", senderAddrId: asAddressId("addr_w_m304"), receiverAddrId: asAddressId(addrId), kuaidi100TaskId: "kd_ov_1", trackingNo: asTrackingNo("YD9090"), pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ordOverdue], [COLLECTIONS.ORDER_PACKAGES, pkgOverdue], [COLLECTIONS.SHIPMENTS, shipOverdue]]);
   const ovRes = await sweepOverdueMpPickups(h.db, h.ports.logistics, cst1500);
   assert.equal(ovRes.reshippedCount, 1);
@@ -157,7 +157,7 @@ test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confi
 
   // M3-04c: weaverReportCourierNoShow timeout keeps ready_to_ship/pickup_scheduled for retry instead of immediate manual_hold
   const pkgNoShow = mkPkg("pkg_w4_noshow", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: ["ord_ns"], status: "ready_to_ship" });
-  const shipNoShow: ShipmentDoc = { _id: shipmentId(pkgNoShow._id), packageId: pkgNoShow._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_ns_1", trackingNo: "YD4041", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
+  const shipNoShow: ShipmentDoc = { _id: shipmentId(pkgNoShow._id), packageId: pkgNoShow._id, fulfillMode: "kuaidi100_pickup", kuaidi100TaskId: "kd_ns_1", trackingNo: asTrackingNo("YD4041"), pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0 };
   await putMany(h.db, [[COLLECTIONS.ORDER_PACKAGES, pkgNoShow], [COLLECTIONS.SHIPMENTS, shipNoShow]]);
   const nsRes = await weaverReportCourierNoShow(h.db, {
     packageId: pkgNoShow._id, weaverId: weaver._id, reason: "超时未取",
@@ -177,7 +177,7 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   const reviewer = await upsertReviewerAccount(h.db, { username: "rev_w4", displayName: "审图员", password: "Password123!", nowUtcMs: T0 });
   const weaver = mkWeaver("usr_w_w4_qc", { pool: "live", weaverNo: "ZJ26405", creditScore: 110, completedOrderCount: 19, qcTier: "required" });
   const pkg = mkPkg("pkg_w4_qc", { assignedWeaverId: weaver._id, status: "making", queueSeq: 1 });
-  const revDup: PhotoReviewDoc = { _id: asPhotoReviewId("rev_w4_dup"), scene: "shipment_qc", targetId: "pkg_other", weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
+  const revDup: PhotoReviewDoc = { _id: asPhotoReviewId("rev_w4_dup"), scene: "shipment_qc", targetId: asPackageId("pkg_other"), weaverId: weaver._id, photoFileIds: ["f1", "f2"], imageHashes: ["H_DUP"], duplicateFlag: true, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0, voteCount: 0, status: "needs_admin", version: 1, createdAt: T0 };
   await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.PHOTO_REVIEWS, revDup]]);
 
   // Submit work -> pending review
