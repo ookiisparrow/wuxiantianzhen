@@ -44,6 +44,34 @@ export async function handleFunnelSampleWebhookFallback(
   return { handled: true as const, scene: "funnel_sample" as const, funnelId: curFunnel._id, packageId: curFunnel._id, shipmentStatus, packageStatus: "ready_to_ship" as const };
 }
 
+export function isStaleCourierCallback(
+  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "anomalyTypes">,
+  params: { thirdOrderId?: string; taskId?: string; orderId?: string; state: string },
+): boolean {
+  const allowCancelledReconcile = ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed");
+  if (allowCancelledReconcile) return false;
+  if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;
+  if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) return true;
+  const cleanThirdOrderId = params.thirdOrderId?.trim();
+  if (cleanThirdOrderId) {
+    const genMatch = /_r(\d+)$/.exec(cleanThirdOrderId);
+    if (genMatch?.[1]) {
+      const cbGen = Number(genMatch[1]);
+      if (Number.isInteger(cbGen) && cbGen < ship.pickupRetryCount) {
+        const isReconciledTaskMatch =
+          (ship.status === "in_transit" || ship.status === "signed") &&
+          Boolean(ship.anomalyTypes?.includes("picked_up_after_cancelled")) &&
+          Boolean(
+            (params.taskId && ship.kuaidi100TaskId && params.taskId === ship.kuaidi100TaskId) ||
+            (params.orderId && ship.kuaidi100OrderId && params.orderId === ship.kuaidi100OrderId),
+          );
+        if (!isReconciledTaskMatch) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function handleKuaidi100Webhook(
   db: DbAdapter,
   params: { packageId?: string; thirdOrderId?: string; taskId?: string; orderId?: string; state: "picked_up" | "in_transit" | "signed" | "pickup_failed" | "cancelled" | "transit_alert" | "lost" | "settled_fee" | (string & {}); trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; pickupCode?: string; shippingCostFen?: number; logisticsPort?: LogisticsPort; shippingPort?: WeChatShippingPort; nowUtcMs?: number },
@@ -60,21 +88,9 @@ export async function handleKuaidi100Webhook(
   if (!ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应的快递100发货单");
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ship.packageId);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到关联履约订单包");
-  if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) {
-    return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status, handled: false, retries: ship.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
-  }
-  if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) {
-    return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status, handled: false, retries: ship.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
-  }
-  if (cleanThirdOrderId) {
-    const genMatch = /_r(\d+)$/.exec(cleanThirdOrderId);
-    if (genMatch?.[1]) {
-      const cbGen = Number(genMatch[1]);
-      if (Number.isInteger(cbGen) && cbGen < ship.pickupRetryCount && (ship.status === "ready_to_ship" || (ship.status === "pickup_scheduled" && !params.taskId))) {
-        return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status, handled: false, retries: ship.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
-      }
-    }
-  }
+  const staleMeta = { thirdOrderId: cleanThirdOrderId, taskId: params.taskId, orderId: params.orderId, state: params.state };
+  const staleResult = (s: ShipmentDoc, p: OrderPackageDoc) => ({ packageId: p._id, shipmentStatus: s.status, packageStatus: p.status, handled: false, retries: s.pickupRetryCount, movedToManualHold: p.status === "manual_hold" });
+  if (isStaleCourierCallback(ship, staleMeta)) return staleResult(ship, pkg);
   const computeWxPatch = (curPkg: OrderPackageDoc, s: ShipmentDoc): Partial<Pick<ShipmentDoc, "wxShippingSyncStatus" | "wxShippingRetryCount" | "wxShippingLastError">> => {
     if (curPkg.channel !== "mp_wechat" || s.wxShippingSyncStatus === "uploaded") return {};
     const nextTrack = params.trackingNo ?? s.trackingNo;
@@ -88,6 +104,7 @@ export async function handleKuaidi100Webhook(
   if (params.state === "pickup_failed" || params.state === "cancelled") {
     let curFailShip = ship;
     for (let attempt = 0; attempt < 5; attempt++) {
+      if (isStaleCourierCallback(curFailShip, staleMeta)) return staleResult(curFailShip, pkg);
       if (curFailShip.status !== "pickup_scheduled") {
         return { packageId: pkg._id, shipmentStatus: curFailShip.status, packageStatus: pkg.status, retries: curFailShip.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
       }
@@ -116,6 +133,7 @@ export async function handleKuaidi100Webhook(
   if (params.state === "transit_alert") {
     let latestShip = ship;
     for (let attempt = 0; attempt < 5; attempt++) {
+      if (isStaleCourierCallback(latestShip, staleMeta)) return staleResult(latestShip, pkg);
       if (latestShip.status === "cancelled") break;
       const upd = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, latestShip, {
         trackingNo: params.trackingNo ?? latestShip.trackingNo,
@@ -148,26 +166,37 @@ export async function handleKuaidi100Webhook(
     const legacyEntries = costFen && costFen > 0 && ship.shipFeeLedgerNetFen === undefined
       ? await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id })
       : undefined;
-    type PickupTxRes = { latestShip: ShipmentDoc; latestPkg: OrderPackageDoc; pkgShippedMoved: boolean; cancelledInterceptEscalated: boolean; phantomStockShortage: number; wasCancelledShip: boolean };
+    type PickupTxRes = { latestShip: ShipmentDoc; latestPkg: OrderPackageDoc; pkgShippedMoved: boolean; cancelledInterceptEscalated: boolean; phantomStockShortage: number; wasCancelledShip: boolean; staleIgnored?: boolean };
     let txRes: PickupTxRes | null = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         txRes = await db.transaction(async (tx): Promise<PickupTxRes> => {
           let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id)) ?? ship, curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)) ?? pkg, shipUpdated = false;
+          if (isStaleCourierCallback(curShip, staleMeta)) {
+            return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0, wasCancelledShip: false, staleIgnored: true };
+          }
           if (curShip.status === "lost_or_damaged" || (curShip.status === "cancelled" && !allowCancelledReconcile)) {
             return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0, wasCancelledShip: false };
           }
           const wasCancelledShip = curShip.status === "cancelled";
-          const metaPatch = (s: ShipmentDoc) => ({
-            trackingNo: params.trackingNo ?? s.trackingNo,
-            carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
-            courierName: params.courierName ?? s.courierName,
-            courierPhone: params.courierPhone ?? s.courierPhone,
-            pickupCode: params.pickupCode ?? s.pickupCode,
-            kuaidi100TaskId: params.taskId ?? s.kuaidi100TaskId,
-            kuaidi100OrderId: params.orderId ?? s.kuaidi100OrderId,
-            shippingCostFen: costFen ?? s.shippingCostFen,
-          });
+          const metaPatch = (s: ShipmentDoc) => {
+            const switchingReconciledTask =
+              wasCancelledShip &&
+              Boolean(
+                (params.taskId && s.kuaidi100TaskId && params.taskId !== s.kuaidi100TaskId) ||
+                (params.orderId && s.kuaidi100OrderId && params.orderId !== s.kuaidi100OrderId),
+              );
+            return {
+              trackingNo: params.trackingNo ?? s.trackingNo,
+              carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
+              courierName: params.courierName ?? s.courierName,
+              courierPhone: params.courierPhone ?? s.courierPhone,
+              pickupCode: params.pickupCode ?? s.pickupCode,
+              kuaidi100TaskId: switchingReconciledTask ? params.taskId : (s.kuaidi100TaskId ?? params.taskId),
+              kuaidi100OrderId: switchingReconciledTask ? params.orderId : (s.kuaidi100OrderId ?? params.orderId),
+              shippingCostFen: costFen ?? s.shippingCostFen,
+            };
+          };
           if (wasCancelledShip) {
             const targetShipStatus: ShipmentDoc["status"] = isSigned ? "signed" : "in_transit";
             const reconciled = await reconcileCancelledShipmentPickupTx(
@@ -264,6 +293,7 @@ export async function handleKuaidi100Webhook(
       }
     }
     if (!txRes) throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递100揽收/签收回调并发冲突超过重试上限");
+    if (txRes.staleIgnored) return staleResult(txRes.latestShip, txRes.latestPkg);
     if (txRes.wasCancelledShip) {
       await ensureIdempotentAlertTicket(db, {
         _id: `tkt_kd100_cancelled_ship_reconciled_${pkg._id}`,
@@ -316,12 +346,13 @@ export async function handleKuaidi100Webhook(
     const costFen = params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
     let latestShip = ship;
     if (costFen !== undefined && costFen > 0) {
-      let committed = false;
+      let committed = false, staleFee = false;
       for (let attempt = 0; attempt < 5; attempt++) {
         const legacyEntries = await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id });
         const step = await db.transaction(async (tx) => {
           const freshShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id)) ?? ship;
-          if (freshShip.status === "cancelled" || freshShip.status === "lost_or_damaged") return { done: true as const, doc: freshShip };
+          if (isStaleCourierCallback(freshShip, staleMeta)) return { done: true as const, stale: true as const, doc: freshShip };
+          if (freshShip.status === "cancelled" || freshShip.status === "lost_or_damaged") return { done: true as const, stale: false as const, doc: freshShip };
           const wxPatch = computeWxPatch(pkg, freshShip);
           if (freshShip.status === "in_transit" || freshShip.status === "signed") {
             const led = await syncShipFeeLedgerTx(tx, {
@@ -336,27 +367,29 @@ export async function handleKuaidi100Webhook(
               shipFeeLedgerSeq: led.nextSeq, shipFeeLedgerNetFen: led.nextNetFen,
               ...wxPatch,
             }, now, "settled_fee 并发冲突，触发重试");
-            return { done: true as const, doc: updated };
+            return { done: true as const, stale: false as const, doc: updated };
           }
           const updated = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
             shippingCostFen: costFen, trackingNo: params.trackingNo ?? freshShip.trackingNo,
             carrierCode: mergeCarrierCode(params.carrierCode, freshShip.carrierCode),
             ...wxPatch,
           }, now, "settled_fee 预写入并发冲突，触发重试");
-          return { done: true as const, doc: updated };
+          return { done: true as const, stale: false as const, doc: updated };
         }).catch((err: unknown) => {
-          if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 4) return { done: false as const, doc: ship };
+          if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 4) return { done: false as const, stale: false as const, doc: ship };
           throw err;
         });
-        if (step.done) { latestShip = step.doc; committed = true; break; }
+        if (step.done) { latestShip = step.doc; staleFee = step.stale; committed = true; break; }
       }
       if (!committed) throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递100结算回调并发冲突超过重试上限");
+      if (staleFee) return staleResult(latestShip, pkg);
     }
     return { packageId: pkg._id, shipmentStatus: latestShip.status, packageStatus: pkg.status };
   }
   if (params.state === "lost") {
     let latest = ship;
     for (let attempt = 0; attempt < 5; attempt++) {
+      if (isStaleCourierCallback(latest, staleMeta)) return staleResult(latest, pkg);
       if (latest.status !== "in_transit") break;
       const tr = await transitionDoc(db, COLLECTIONS.SHIPMENTS, latest, "lost_or_damaged", undefined, now);
       if (tr.moved && tr.doc) { latest = tr.doc; break; }
@@ -379,12 +412,13 @@ export async function handleKuaidi100Webhook(
   }
   let curMetaShip = ship;
   for (let attempt = 0; attempt < 5; attempt++) {
+    if (isStaleCourierCallback(curMetaShip, staleMeta)) return staleResult(curMetaShip, pkg);
     if (curMetaShip.status === "cancelled") break;
     const nextCarrier = mergeCarrierCode(params.carrierCode, curMetaShip.carrierCode);
     const isPrePickup = curMetaShip.status === "ready_to_ship" || curMetaShip.status === "pickup_scheduled";
     const nextTrack = params.trackingNo && (isPrePickup || !curMetaShip.trackingNo) ? params.trackingNo : curMetaShip.trackingNo;
-    const nextTaskId = params.taskId ?? curMetaShip.kuaidi100TaskId;
-    const nextOrderId = params.orderId ?? curMetaShip.kuaidi100OrderId;
+    const nextTaskId = curMetaShip.kuaidi100TaskId ?? params.taskId;
+    const nextOrderId = curMetaShip.kuaidi100OrderId ?? params.orderId;
     const nextCourierName = params.courierName ?? curMetaShip.courierName;
     const nextCourierPhone = params.courierPhone ?? curMetaShip.courierPhone;
     const nextPickupCode = params.pickupCode ?? curMetaShip.pickupCode;

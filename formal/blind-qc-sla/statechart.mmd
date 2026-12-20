@@ -1,0 +1,81 @@
+---
+title: "盲审质检、SLA告警与取消并发防护状态图"
+---
+stateDiagram-v2
+  direction LR
+  state "安全规则（全部需满足）" as legend_rules {
+    state "1. 字段取值都在允许范围内（包裹、审照单、时钟、告警和审核员计数不会出现非法取值）" as inv_0
+    state "2. 每张审照单最多一次终审决定且计数一致（并发抢单下不会重复落锤，决定记录数、票数与审核员计数严格对应）" as inv_1
+    state "3. 织女不能审核本人提交的成品照片（绑定同一织女的审核账号不能读取或提交本人审照单的终审结果）" as inv_2
+    state "4. 审核超时只发一次告警且绝不自动通过（超时后保持审照单待审队列开放，只发一次幂等工单与系统告警）" as inv_3
+    state "5. 已取消包裹不会因并发通过回到待发件（包裹一旦取消，即使并发收到审核通过也不会进入待封袋或待发件状态）" as inv_4
+  }
+  state "两个核心状态区域（同时存在）" as all_regions {
+    state "包裹履约与取消防回退" as r_pkg {
+      state "制作中" as p_making
+      state "待成品审照" as p_review
+      state "审过待封袋" as p_await
+      state "已封袋待发件" as p_ready
+      state "已全额取消" as p_cfull
+      state "已制作后取消" as p_cmade
+      state "异常：已取消包裹回到待发件" as p_bug_cancel
+      [*] --> p_making
+      p_making --> p_review: 提交成品照进入盲审或疑重仲裁队列
+      p_making --> p_await: 免审直发归档并进入待封袋
+      p_making --> p_making: 买家申请售后冻结提交与封袋
+      p_review --> p_await: 审核员在版本锁内提交终审与计数
+      p_review --> p_making: 审核员在版本锁内提交终审与计数
+      p_review --> p_await: 管理员在版本锁内完成仲裁
+      p_review --> p_making: 管理员在版本锁内完成仲裁
+      p_await --> p_ready: 核对无冻结后封袋转待发件
+      p_making --> p_cfull: 取消订单包并按情况关闭审照单
+      p_making --> p_cmade: 取消订单包并按情况关闭审照单
+      p_review --> p_cmade: 取消订单包并按情况关闭审照单
+      p_await --> p_cmade: 取消订单包并按情况关闭审照单
+      p_cmade --> p_cmade: 已取消留货包裹补交入库质检照
+      p_cmade --> p_bug_cancel: [关闭取消守卫] 关闭取消守卫导致已取消包裹回到待发件
+      p_ready --> p_ready: 全部停在安全终态
+      p_cfull --> p_cfull: 全部停在安全终态
+      p_cmade --> p_cmade: 全部停在安全终态
+    }
+    --
+    state "盲审单版本锁与SLA告警" as r_rev {
+      state "未创建审照单" as v_none
+      state "待审核员盲审" as v_pending
+      state "待审核员盲审（已超时告警）" as v_alerted
+      state "疑重待管理员仲裁" as v_admin
+      state "审核通过" as v_ok
+      state "退回返工或关闭" as v_rej
+      state "免审归档" as v_skip
+      state "异常：本人审核落锤" as v_bug_self
+      state "异常：超时自动通过" as v_bug_sla
+      state "异常：重复终审导致计数漂移" as v_bug_dup
+      [*] --> v_none
+      v_none --> v_pending: 提交成品照进入盲审或疑重仲裁队列
+      v_none --> v_admin: 提交成品照进入盲审或疑重仲裁队列
+      v_none --> v_skip: 免审直发归档并进入待封袋
+      v_none --> v_pending: 已取消留货包裹补交入库质检照
+      v_pending --> v_pending: 审核员读取待审单并校验非自审
+      v_pending --> v_pending: 审核员遇版本冲突被拒绝并重试
+      v_pending --> v_pending: 管理员读取待审或疑重审照单快照
+      v_pending --> v_pending: 管理员遇版本冲突被拒绝并重试
+      v_pending --> v_pending: 审照单等待超时触发SLA时钟
+      v_pending --> v_alerted: 巡检超时审照单并幂等告警或关单
+      v_pending --> v_ok: 审核员在版本锁内提交终审与计数
+      v_pending --> v_rej: 审核员在版本锁内提交终审与计数
+      v_alerted --> v_ok: 审核员在版本锁内提交终审与计数
+      v_admin --> v_ok: 管理员在版本锁内完成仲裁
+      v_admin --> v_rej: 管理员在版本锁内完成仲裁
+      v_pending --> v_rej: 巡检超时审照单并幂等告警或关单
+      v_pending --> v_bug_self: [关闭非自审检查] 关闭非自审检查导致本人审核落锤
+      v_pending --> v_bug_sla: [关闭只告警守卫] 关闭只告警守卫导致超时自动通过
+      v_ok --> v_bug_dup: [关闭版本锁] 关闭版本锁导致并发重复终审与计数漂移
+      v_ok --> v_ok: 全部停在安全终态
+      v_rej --> v_rej: 全部停在安全终态
+      v_skip --> v_skip: 全部停在安全终态
+    }
+  }
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef safe fill:#eef8f2,stroke:#2e8555,stroke-width:1.5px,color:#1b5e3a
+  class p_bug_cancel,v_bug_self,v_bug_sla,v_bug_dup breaks
+  class p_ready,p_cfull,p_cmade,v_ok,v_rej,v_skip safe
