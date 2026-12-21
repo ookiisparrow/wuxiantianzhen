@@ -13,6 +13,13 @@ export interface WeaverEligibilityResult { eligible: boolean; reason?: WeaverIne
 export type EligibleWeaverCandidate = Pick<UserDoc, "_id" | "funnelStage" | "acceptingOrders" | "pauseUntil" | "penaltyPauseUntil" | "exitStatus" | "creditScore" | "pool" | "shippingMode" | "doudianAddrSyncState" | "doudianShopId">;
 export type DispatchablePackageTarget = Pick<OrderPackageDoc, "channel" | "buyerUserId" | "doudianShopId" | "buyerAntiSelfTokens">;
 export const DEFAULT_DISPATCH_MIN_CREDIT_SCORE = 60;
+export function resolveWeaverOfferWindowMin(consecutiveTimeouts: number | undefined, baseOfferWindowMin = 60): number {
+  const base = Number.isSafeInteger(baseOfferWindowMin) && baseOfferWindowMin >= 15 && baseOfferWindowMin <= 60 ? baseOfferWindowMin : 60;
+  const timeouts = typeof consecutiveTimeouts === "number" && Number.isFinite(consecutiveTimeouts) ? consecutiveTimeouts : 0;
+  if (timeouts >= 3) return Math.min(base, 15);
+  if (timeouts === 2) return Math.min(base, 30);
+  return base;
+}
 const deny = (reason: WeaverIneligibilityReason): WeaverEligibilityResult => ({ eligible: false, reason });
 export function evaluateWeaverPackageEligibility(weaver: EligibleWeaverCandidate, pkg: DispatchablePackageTarget, opts: WeaverEligibilityOptions = {}): WeaverEligibilityResult {
   const now = opts.nowUtcMs ?? Date.now();

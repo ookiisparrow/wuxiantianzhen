@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, PACKAGE_STATUS_GROUPS, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asPackageId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asTicketId, asUserId,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen, asPackageId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asTicketId, asUserId,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc, type SkuCode, type UserId
@@ -7,7 +7,7 @@ import {
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
-import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, evaluateLiveRecruitGate, mergeSystemConfig, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
@@ -102,8 +102,7 @@ export async function setWeaverOrderAcceptance(
   const upd = await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS, asUserId(params.weaverId), (u) => u.funnelStage === "approved" && u.exitStatus !== "exiting" && u.exitStatus !== "exited",
     (u) => {
-      const activePenaltyFloor = u.penaltyPauseUntil !== undefined && u.penaltyPauseUntil > now
-        ? u.penaltyPauseUntil : (u.consecutiveTimeouts >= 3 && u.pauseUntil !== undefined && u.pauseUntil > now ? u.pauseUntil : undefined);
+      const activePenaltyFloor = u.penaltyPauseUntil !== undefined && u.penaltyPauseUntil > now ? u.penaltyPauseUntil : undefined;
       let nextPause = u.pauseUntil;
       if (pauseUntil !== undefined) nextPause = activePenaltyFloor !== undefined ? Math.max(activePenaltyFloor, pauseUntil) : (pauseUntil > now ? pauseUntil : undefined);
       else if (Boolean(params.acceptingOrders) && activePenaltyFloor === undefined) nextPause = undefined;
@@ -497,31 +496,20 @@ export async function runWeeklyGovernance(db: DbAdapter, nowUtcMs: number = Date
   activeWeaverCount: number; recent4WeekPackages: number; avgWeeklyOrdersPerWeaver: number;
   recommendOpenRecruitment: boolean; accruedPayableFen: Fen; unaccruedInFlightCraftFen: Fen; projected14dCashOutflowFen: Fen;
 }> {
-  const windowStart = nowUtcMs - 28 * DAY_MS;
-  const [activeWeavers, inFlightPkgs, recentSettledPkgs, accounts, existingGateCfg] = await Promise.all([
-    db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.GOVERNANCE_IN_FLIGHT } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.SETTLED_OR_READY }, updatedAt: { $gte: windowStart } }),
+  const [liveGate, accounts] = await Promise.all([
+    evaluateLiveRecruitGate(db, nowUtcMs),
     db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
-    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"),
   ]);
-  const completedInWindow = (p: OrderPackageDoc) => (p.shippedAt ?? p.signedAt ?? p.updatedAt) >= windowStart;
-  let recent4WeekPackages = 0, unaccruedInFlightCraftFen = ZERO_FEN;
-  for (const p of inFlightPkgs) {
-    if ((p.status === "shipped" || p.status === "signed") && completedInWindow(p)) recent4WeekPackages++;
-    unaccruedInFlightCraftFen = addFen(unaccruedInFlightCraftFen, sumPackageCraftFen(p));
-  }
-  for (const p of recentSettledPkgs) if (completedInWindow(p)) recent4WeekPackages++;
+  let unaccruedInFlightCraftFen = ZERO_FEN;
+  for (const p of liveGate.inFlightPkgs) unaccruedInFlightCraftFen = addFen(unaccruedInFlightCraftFen, sumPackageCraftFen(p));
   const accruedPayableFen = accounts.reduce<Fen>((sum, acc) => addFen(sum, acc.payableBalanceFen), ZERO_FEN);
-  const activeWeaverCount = activeWeavers.length;
-  const rawMinWeekly = readConfigValue<unknown>(existingGateCfg, "minWeeklyOrdersPerWeaver", 4);
-  const minWeeklyOrdersPerWeaver = typeof rawMinWeekly === "number" && rawMinWeekly > 0 ? rawMinWeekly : 4;
-  const avgWeeklyOrdersPerWeaver = activeWeaverCount > 0 ? Number((recent4WeekPackages / activeWeaverCount / 4).toFixed(2)) : 0;
   const result = {
-    activeWeaverCount, recent4WeekPackages, avgWeeklyOrdersPerWeaver,
-    recommendOpenRecruitment: activeWeaverCount === 0 || avgWeeklyOrdersPerWeaver >= minWeeklyOrdersPerWeaver,
+    activeWeaverCount: liveGate.activeWeaverCount,
+    recent4WeekPackages: liveGate.recent4WeekPackages,
+    avgWeeklyOrdersPerWeaver: liveGate.avgWeeklyOrdersPerWeaver,
+    recommendOpenRecruitment: liveGate.recommendOpenRecruitment,
     accruedPayableFen, unaccruedInFlightCraftFen, projected14dCashOutflowFen: addFen(accruedPayableFen, unaccruedInFlightCraftFen),
   };
-  await mergeSystemConfig(db, "recruitGate", { ...result, minWeeklyOrdersPerWeaver }, nowUtcMs, undefined, "cron.weeklyGovernance");
+  await mergeSystemConfig(db, "recruitGate", { ...result, minWeeklyOrdersPerWeaver: liveGate.minWeeklyOrdersPerWeaver }, nowUtcMs, undefined, "system_cron");
   return result;
 }

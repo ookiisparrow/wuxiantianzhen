@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asAddressId, asDispatchOfferId, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asPatternId, asProductId, asSkuCode, asTicketId, asUserId, formatCstWeekKey, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminArbitratePhotoReview, bagStickerId, bindWeaverBankCard, buildDoudianDispatchQueue, cancelWeeklyYarnClaim, commitDouyinImport, compactWeaverQueue, computeCurrentMonthSalesFen, createMockExternalPorts, createSettlementBatchAndExportBankCsv, dispatchOfferId, dispatchPoolTick, encryptBankCardV2, exportSupplierCsvAndMarkDispatched, getHeadPatternForWeaver, handleKuaidi100Webhook, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyShipFee, listTickets, loginOrMergeUser, paymentId, postLedgerEntry, previewDouyinImport, reassignManualHoldPackage, reconcileStuckRefundingDocs, recordCourierClaimRecovery, recordPackageLogisticsLoss, recordPhysicalSampleInspection, recruitFunnelId, releaseExpiredReservations, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, runWeeklyGovernance, sealAndSubmitShipment, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOfferPreExpirySmsReminders, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, upsertProduct, upsertReviewerAccount, upsertStyleWithBom, upsertSystemConfig, upsertYarnCatalogItem, weaverAccountId, weaverStockId, type DbAdapter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminArbitratePhotoReview, bagStickerId, bindWeaverBankCard, buildDoudianDispatchQueue, cancelWeeklyYarnClaim, commitDouyinImport, compactWeaverQueue, computeCurrentMonthSalesFen, createMockExternalPorts, createSettlementBatchAndExportBankCsv, dispatchOfferId, dispatchPoolTick, encryptBankCardV2, exportSupplierCsvAndMarkDispatched, getHeadPatternForWeaver, handleKuaidi100Webhook, handleWxPaySuccessWebhook, importDouyinLogisticsCsv, ledgerKeyShipFee, listTickets, loginOrMergeUser, paymentId, postLedgerEntry, previewDouyinImport, reassignManualHoldPackage, reconcileStuckRefundingDocs, recordCourierClaimRecovery, recordPackageLogisticsLoss, recordPhysicalSampleInspection, recruitFunnelId, releaseExpiredReservations, releaseMakingOrderVoluntarily, releaseWaitCapacityToContract, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, runWeeklyGovernance, sealAndSubmitShipment, setWeaverOrderAcceptance, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitFunnelEntryStep1, submitReviewerDecision, submitWeeklyYarnClaim, sweepOfferPreExpirySmsReminders, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, upsertProduct, upsertReviewerAccount, upsertStyleWithBom, upsertSystemConfig, upsertYarnCatalogItem, weaverAccountId, weaverStockId, type DbAdapter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { T0, createHarness, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkReview, mkShipment, mkSticker, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 async function seedOptWeaver(db: InMemoryDb, suffix: string, overrides: Partial<UserDoc> = {}, now = T0): Promise<{ user: UserDoc; addrId: string }> {
@@ -70,8 +70,8 @@ test("Dispatch, DouyinCsv & BuyerMall P0: ready-stock accept race, double releas
   assert.equal((await respondDispatchOffer(db, { packageId: "pkg_disp_race", weaverId: weaver._id, action: "accept", nowUtcMs: T0 + 10_000 })).status, "waiting_dispatch");
   assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offId))?.status, "cancelled");
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_disp_rel", { assignedWeaverId: weaver._id, queueSeq: 1, acceptedAt: T0 - 13 * HOUR_MS, dispatchableAt: T0 - 13 * HOUR_MS }));
-  assert.equal((await releaseMakingOrderVoluntarily(db, { packageId: "pkg_disp_rel", weaverId: weaver._id, nowUtcMs: T0 + 20_000 })).penaltyApplied, 5);
-  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, weaver._id))?.creditScore, 95);
+  assert.equal((await releaseMakingOrderVoluntarily(db, { packageId: "pkg_disp_rel", weaverId: weaver._id, nowUtcMs: T0 + 20_000 })).penaltyApplied, 0);
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, weaver._id))?.creditScore, 100);
   await assert.rejects(() => releaseMakingOrderVoluntarily(db, { packageId: "pkg_disp_rel", weaverId: weaver._id, nowUtcMs: T0 + 21_000 }), (e: any) => e.code === ERROR_CODES.FORBIDDEN || e.code === ERROR_CODES.CAS_CONFLICT);
   assert.ok((await dispatchPoolTick(db, { nowUtcMs: T0 + 30_000 })).dispatchedCount >= 1);
   assert.ok((await sweepOffersAndStalledPackages(db, T0 + 2 * HOUR_MS)).timedOutOffers >= 1);
@@ -115,7 +115,8 @@ test("Funnel, Governance & SupplyAndPayout P0/P1: reset block, quiz reject sync,
   await assert.rejects(() => recordPhysicalSampleInspection(db, { userId: insp._id, trackingNo: "SF-1", passed: true, shippingModeConfirmed: "bogus" as any, nowUtcMs: t0 + 1000 }), (e: any) => e.code === ERROR_CODES.VALIDATION_ERROR);
   assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(insp._id)))?.version, 3);
   await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, insp._id, () => true, (u) => ({ ...u, cityQuotaKey: "浙江省-杭州市" }));
-  await recordPhysicalSampleInspection(db, { userId: insp._id, trackingNo: "SF-1", passed: true, shippingModeConfirmed: "auto_pickup", nowUtcMs: t0 + 2000 });
+  assert.equal((await recordPhysicalSampleInspection(db, { userId: insp._id, trackingNo: "SF-1", passed: true, shippingModeConfirmed: "auto_pickup", nowUtcMs: t0 + 2000 })).stage, "wait_capacity");
+  await releaseWaitCapacityToContract(db, { userId: insp._id, nowUtcMs: t0 + 2500 });
   const signed = await signContractAndApproveWeaver(db, { userId: insp._id, dailyCapacityMin: 240, nowUtcMs: t0 + 3000 });
   assert.deepEqual([signed.funnelStage, signed.weaverNo], ["approved", "ZJ26102"]);
   assert.match(signed.weaverNo!, /^[A-Z]{2}\d{2}[1-35-9][0-35-9]{2}$/);
@@ -435,7 +436,7 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
   const wdRes = await h5d.callOk("cron.fiveMinuteWatchdog", {}, { db: faultyDb, invocationSource: "timer" });
   assert.ok(String(wdRes.errors?.sla ?? "").includes("PHOTO_REVIEWS") && wdRes.unpaidOrders?.closedOrders === 1);
   const coldGov = await runWeeklyGovernance(new InMemoryDb(), T0);
-  assert.deepEqual([coldGov.activeWeaverCount, coldGov.recommendOpenRecruitment], [0, true]);
+  assert.deepEqual([coldGov.activeWeaverCount, coldGov.recommendOpenRecruitment], [0, false]);
   const hPf = createHarness();
   await hPf.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_pf", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" }));
   await seedDoc(hPf.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pf_d1", { channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", assignedWeaverId: "usr_w_pf", status: "making", itemsSnapshot: [] }));

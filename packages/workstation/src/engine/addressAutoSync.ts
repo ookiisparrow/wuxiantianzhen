@@ -21,11 +21,30 @@ export interface AddressSyncTodoItem {
 export interface AddressAutoSyncState {
   waitingForSms: Set<string>;
   waitingSignatures?: Map<string, string>;
+  blockedDeletes?: Map<string, { reason: string; alertedAt: number; lastCheckedAt?: number }>;
   lastRunAt: number;
 }
 
 export function createAddressAutoSyncState(): AddressAutoSyncState {
-  return { waitingForSms: new Set<string>(), waitingSignatures: new Map<string, string>(), lastRunAt: 0 };
+  return {
+    waitingForSms: new Set<string>(),
+    waitingSignatures: new Map<string, string>(),
+    blockedDeletes: new Map<string, { reason: string; alertedAt: number; lastCheckedAt?: number }>(),
+    lastRunAt: 0,
+  };
+}
+
+function isConfirmedAddressAbsentInCompleteBook(res: WeaverAddressSyncResult, weaverNo: string): boolean {
+  if (res.deleted) return true;
+  if (res.safeToDelete) return false;
+  if (!weaverNo.trim()) return false;
+  const lock1 = res.locks?.find((l) => l.lockNo === 1);
+  const lock3 = res.locks?.find((l) => l.lockNo === 3);
+  if (lock1 && !lock1.passed) return false;
+  if (!lock3 || lock3.passed) return false;
+  const detail = lock3.detail ?? "";
+  if (/分页采集不完整|缺少\s*normal_address_count|重复记录/.test(detail)) return false;
+  return /完整地址簿确认已删除|命中\s*0\s*条/.test(detail);
 }
 
 function addressTodoSignature(todo: AddressSyncTodoItem): string {
@@ -53,9 +72,17 @@ export async function autoSyncPendingWeaverAddresses(opts: {
   const waitingSignatures = opts.state
     ? (opts.state.waitingSignatures ?? (opts.state.waitingSignatures = new Map<string, string>()))
     : new Map<string, string>();
+  const blockedDeletes = opts.state
+    ? (opts.state.blockedDeletes ?? (opts.state.blockedDeletes = new Map<string, { reason: string; alertedAt: number; lastCheckedAt?: number }>()))
+    : new Map<string, { reason: string; alertedAt: number; lastCheckedAt?: number }>();
   const snap = await opts.cloud.invoke("admin.getCopilotStateSnapshot", opts.shopId ? { doudianShopId: opts.shopId } : {});
   const todos = (snap?.addressTodos ?? []).filter((t) => t.doudianAddrSyncState !== "synced" && Boolean(t.address));
   const deletionTodos = snap?.addressDeletionTodos ?? [];
+
+  const activeDeletionIds = new Set(deletionTodos.map((t) => t.userId));
+  for (const uid of [...blockedDeletes.keys()]) {
+    if (!activeDeletionIds.has(uid)) blockedDeletes.delete(uid);
+  }
 
   const activeTodoSigByUser = new Map(todos.map((t) => [t.userId, addressTodoSignature(t)]));
   for (const uid of [...waitingForSms]) {
@@ -73,31 +100,54 @@ export async function autoSyncPendingWeaverAddresses(opts: {
   const maxDeletionScan = Math.max(maxBatch * 5, 10);
   let attempted = 0, synced = 0, failed = 0, deleted = 0;
 
+  const recordBlockedDelete = (todo: { userId: string; weaverNo?: string; doudianAddrSyncState?: string }, reason: string) => {
+    const blockKey = `${todo.doudianAddrSyncState ?? "cold_evicted"}|${reason}`;
+    const prev = blockedDeletes.get(todo.userId);
+    if (!prev || prev.reason !== blockKey) {
+      opts.onAlert("冷淘汰织女旧址删址受阻", `织女 ${todo.weaverNo?.trim() || todo.userId} 旧址未通过 3 重删址锁：${reason}`, todo.userId);
+      blockedDeletes.set(todo.userId, { reason: blockKey, alertedAt: opts.now, lastCheckedAt: opts.now });
+    } else {
+      blockedDeletes.set(todo.userId, { ...prev, lastCheckedAt: opts.now });
+    }
+    failed++;
+  };
+  const orderedDeletionTodos = [
+    ...deletionTodos.filter((t) => !blockedDeletes.has(t.userId)),
+    ...deletionTodos
+      .filter((t) => blockedDeletes.has(t.userId))
+      .sort((a, b) => (blockedDeletes.get(a.userId)?.lastCheckedAt ?? blockedDeletes.get(a.userId)?.alertedAt ?? 0) - (blockedDeletes.get(b.userId)?.lastCheckedAt ?? blockedDeletes.get(b.userId)?.alertedAt ?? 0)),
+  ];
   let handledDeletions = 0;
   let scannedDeletions = 0;
-  for (const todo of deletionTodos) {
+  for (const todo of orderedDeletionTodos) {
     if (handledDeletions >= maxBatch || scannedDeletions >= maxDeletionScan) break;
     scannedDeletions++;
+    const cleanWeaverNo = todo.weaverNo?.trim() ?? "";
+    if (!cleanWeaverNo) {
+      recordBlockedDelete(todo, "缺少织女短码 weaverNo，按 Fail-Closed 禁止自动确认已删址");
+      continue;
+    }
     attempted++;
     const res = await opts.prepare({
       kind: "verify_delete_3locks",
       weaverId: todo.userId,
-      weaverNo: todo.weaverNo ?? todo.userId,
+      weaverNo: cleanWeaverNo,
     });
-    if (res.deleted) {
+    if (isConfirmedAddressAbsentInCompleteBook(res, cleanWeaverNo)) {
       await opts.cloud.invoke("admin.syncWeaverDoudianAddress", {
         userId: todo.userId,
         state: (todo.doudianAddrSyncState === "retired" ? "retired" : "cold_evicted"),
         markAddressDeleted: true,
       });
+      blockedDeletes.delete(todo.userId);
       deleted++;
       handledDeletions++;
     } else if (res.safeToDelete) {
-      opts.onAlert("冷淘汰织女旧址待清理", `织女 ${todo.weaverNo ?? todo.userId} 已通过 3 重删址核验，请在抖店地址库删除旧址后标记清理完成`, todo.userId);
+      blockedDeletes.delete(todo.userId);
+      opts.onAlert("冷淘汰织女旧址待清理", `织女 ${cleanWeaverNo} 已通过 3 重删址核验，请在抖店地址库删除旧址后标记清理完成`, todo.userId);
       handledDeletions++;
     } else {
-      opts.onAlert("冷淘汰织女旧址删址受阻", `织女 ${todo.weaverNo ?? todo.userId} 旧址未通过 3 重删址锁：${res.blockReason ?? "仍有在途或默认地址保护"}`, todo.userId);
-      failed++;
+      recordBlockedDelete(todo, res.blockReason ?? "仍有在途或默认地址保护");
     }
   }
 

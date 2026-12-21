@@ -304,7 +304,8 @@ test("F07-F12: 7d suspension immutability, legacy deposit & zero-deposit re-onbo
   await h.admin("admin.funnelPassPortfolio", { userId: w9 }, tRe + 10);
   await h.weaver("oid_w_f09", "weaver.unlockExamSample", {}, tRe + 20);
   await h.admin("admin.funnelPassTrialPhotos", { userId: w9 }, tRe + 30);
-  await h.admin("admin.funnelSampleInspect", { userId: w9, trackingNo: "SF_F09_2", passed: true }, tRe + 40);
+  assert.equal((await h.admin("admin.funnelSampleInspect", { userId: w9, trackingNo: "SF_F09_2", passed: true }, tRe + 40)).stage, "wait_capacity");
+  await h.admin("admin.funnelReleaseWaitCapacity", { userId: w9 }, tRe + 45);
   const sign9 = await h.weaver("oid_w_f09", "weaver.signContract", { contractVersion: "v2026.11", dailyCapacityMin: 300 }, tRe + 50);
   assert.equal(sign9.funnelStage, "approved");
   assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(w9)))?.depositFen ?? 0, 0);

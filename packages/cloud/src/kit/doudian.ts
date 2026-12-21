@@ -103,14 +103,24 @@ export interface DoudianAddressTodoDetailed extends DoudianAddressTodoItem {
 }
 export function countOccupiedSlotsFromWeavers(weavers: readonly UserDoc[], shopId: string, excludeUserId?: string): number {
   const normalizedShop = normalizeDoudianShopId(shopId);
-  return weavers.filter(
-    (u) => u._id !== excludeUserId && u.pool === "live" && u.funnelStage === "approved" &&
-      normalizeDoudianShopId(u.doudianShopId) === normalizedShop &&
-      u.doudianAddrSyncState !== "cold_evicted" && u.doudianAddrSyncState !== "retired",
-  ).length;
+  return weavers.filter((u) => {
+    if (u._id === excludeUserId) return false;
+    if (normalizeDoudianShopId(u.doudianShopId) !== normalizedShop) return false;
+    if (u.doudianAddrSyncState === "cold_evicted" || u.doudianAddrSyncState === "retired") {
+      return !u.doudianAddressDeletedAt;
+    }
+    return u.pool === "live" && u.funnelStage === "approved";
+  }).length;
 }
 export async function countOccupiedDoudianShopSlots(db: DbAdapter, shopId: string, excludeUserId?: string): Promise<number> {
-  return countOccupiedSlotsFromWeavers(await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }), shopId, excludeUserId);
+  const [liveApproved, pendingDelete] = await Promise.all([
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }),
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { doudianAddrSyncState: { $in: ["cold_evicted", "retired"] } }, (u) => !u.doudianAddressDeletedAt),
+  ]);
+  const byId = new Map<string, UserDoc>();
+  for (const u of liveApproved) byId.set(u._id, u);
+  for (const u of pendingDelete) byId.set(u._id, u);
+  return countOccupiedSlotsFromWeavers([...byId.values()], shopId, excludeUserId);
 }
 const pendingSyncWeavers = (liveWeavers: readonly UserDoc[], shopId?: string): UserDoc[] => {
   const normalizedShop = shopId ? normalizeDoudianShopId(shopId) : undefined;
