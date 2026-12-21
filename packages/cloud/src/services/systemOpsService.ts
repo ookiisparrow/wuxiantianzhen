@@ -14,7 +14,11 @@ import { atomicPatchStateDoc, type DbAdapter } from "../kit/db.ts";
 import { paymentId } from "../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { readPlainRecord, requirePlainObject, requireString } from "../kit/parse.ts";
-import { DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS, recordDeadLetter } from "../kit/resilience.ts";
+import {
+  DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS,
+  findAdminDeviceSessionDocs, isActiveAdminDeviceSession, readDeviceSessionCreatedAt, recordDeadLetter,
+} from "../kit/resilience.ts";
+export { isActiveAdminDeviceSession, readDeviceSessionCreatedAt };
 import { sweepStaleStates } from "../kit/stateWatch.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionDoc } from "../kit/transition.ts";
@@ -68,17 +72,6 @@ export function currentCstMondayCompactYmd(nowUtcMs: number): string {
 export async function resolveAdminAlertPhone(db: DbAdapter): Promise<string> {
   const finCfg = await db.get<SystemConfigDoc>(C.CONFIG, "finance");
   return tStr(readConfigValue(finCfg, "reconcileAlertPhone", undefined) ?? readConfigValue(finCfg, "taxAlertPhone", undefined) ?? process.env.WXTZ_ALERT_PHONE);
-}
-export function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
-  if (!doc._id.startsWith("admin_device_session:")) return false;
-  const raw = readObj(doc) ?? {}, val = readObj(doc.value) ?? {};
-  if (val.revoked === true || raw.revoked === true || val.revokedAt || raw.revokedAt) return false;
-  const exp = typeof val.expiresAt === "number" ? val.expiresAt : (typeof raw.expiresAt === "number" ? raw.expiresAt : undefined);
-  return exp === undefined || exp > now;
-}
-export function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {
-  const raw = readObj(doc) ?? {}, val = readObj(doc.value) ?? {};
-  return finNum(val.createdAt) ?? finNum(raw.createdAt) ?? finNum(doc.updatedAt);
 }
 export function logSystemError(action: string, subtask: string, err: unknown, extra: Obj = {}): void {
   console.error(JSON.stringify({ level: "error", service: "wxtz-api", action, subtask, message: errMsgOf(err), ...extra, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
@@ -325,7 +318,7 @@ async function runWorkstationHeartbeatWatchdog(
   const lastHbAt = typeof hb.lastHeartbeatAt === "number" ? hb.lastHeartbeatAt : undefined, shopId = tStr(hb.shopId) || "D1";
   if (!hbDoc || lastHbAt === undefined) {
     if (hb.autopilotEnabled === false && !isProdEnv) return { checked: true, stale: false, alerted: false };
-    const activeDevs = (await db.findWhere<SystemConfigDoc>(C.CONFIG, {}, (d) => d._id.startsWith("admin_device_session:"))).filter((d) => isActiveAdminDeviceSession(d, now));
+    const activeDevs = (await findAdminDeviceSessionDocs(db)).filter((d) => isActiveAdminDeviceSession(d, now));
     if (!(isProdEnv || activeDevs.length > 0 || hb.autopilotEnabled === true)) return { checked: true, stale: false, alerted: false };
     let firstExp: number | undefined;
     for (const d of activeDevs) { const c = readDeviceSessionCreatedAt(d); if (c !== undefined && (firstExp === undefined || c < firstExp)) firstExp = c; }
@@ -543,7 +536,7 @@ export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrd
     sub("pendingAlertWebhooks", async () => {
       const dr = await drainAlertOutbox(db, now);
       if (dr.errors.length > 0) alertErrs.pendingAlertWebhooks = dr.errors.join("; ").slice(0, 500);
-      return { checkedCount: dr.checkedCount, retriedCount: dr.retriedCount, deliveredCount: dr.deliveredCount, stillPendingCount: dr.stillPendingCount, ...(dr.expiredCount > 0 ? { expiredCount: dr.expiredCount } : {}), ...(dr.backoffSkippedCount > 0 ? { backoffSkippedCount: dr.backoffSkippedCount } : {}) };
+      return { checkedCount: dr.checkedCount, retriedCount: dr.retriedCount, deliveredCount: dr.deliveredCount, stillPendingCount: dr.stillPendingCount, ...(dr.migratedCount > 0 ? { migratedCount: dr.migratedCount } : {}), ...(dr.expiredCount > 0 ? { expiredCount: dr.expiredCount } : {}), ...(dr.backoffSkippedCount > 0 ? { backoffSkippedCount: dr.backoffSkippedCount } : {}) };
     }),
   ]);
   const criticalTicketAlerts = await sub("criticalTicketAlerts", () => runCriticalTicketAlertsWatchdog(db, now, alertErrs));

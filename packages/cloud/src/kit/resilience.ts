@@ -204,23 +204,100 @@ export interface SystemHealthReport {
   checks: { ledgerReconcile: HealthCheckItem; cloudCrons: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem; workstationHeartbeat: HealthCheckItem };
 }
 const SEVERITY_RANK: Record<HealthSeverity, number> = { green: 0, yellow: 1, red: 2 };
-function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
-  if (!doc._id.startsWith("admin_device_session:")) return false;
+export const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";
+export const ADMIN_DEVICE_SESSION_KIND = "admin_device_session";
+const LEGACY_DEVICE_SESSION_FIELDS = [
+  "sub", "tokenHash", "prevTokenHash", "prevTokenGraceUntil", "passcodeFingerprint",
+  "deviceLabel", "deviceType", "tokenPreview", "expiresAt", "revoked", "revokedAt", "createdAt", "lastRefreshedAt",
+] as const;
+function readSessionValueRecord(doc: SystemConfigDoc): Record<string, unknown> {
+  return doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? (doc.value as Record<string, unknown>) : {};
+}
+export function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
+  if (!doc._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX)) return false;
   const raw = doc as unknown as Record<string, unknown>;
-  const val = (doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? doc.value : {}) as Record<string, unknown>;
+  const val = readSessionValueRecord(doc);
   if (val.revoked === true || raw.revoked === true) return false;
   if (val.revokedAt || raw.revokedAt) return false;
-  const expiresAt = typeof val.expiresAt === "number" ? val.expiresAt : (typeof raw.expiresAt === "number" ? raw.expiresAt : undefined);
+  const expiresAt = typeof val.expiresAt === "number" && Number.isFinite(val.expiresAt)
+    ? val.expiresAt
+    : (typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : undefined);
   if (expiresAt !== undefined && expiresAt <= now) return false;
   return true;
 }
-function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {
+export function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {
   const raw = doc as unknown as Record<string, unknown>;
-  const val = (doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? doc.value : {}) as Record<string, unknown>;
+  const val = readSessionValueRecord(doc);
   if (typeof val.createdAt === "number" && Number.isFinite(val.createdAt)) return val.createdAt;
   if (typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt)) return raw.createdAt;
   if (typeof doc.updatedAt === "number" && Number.isFinite(doc.updatedAt)) return doc.updatedAt;
   return undefined;
+}
+export function findAdminDeviceSessionDocs(db: DbAdapter): Promise<SystemConfigDoc[]> {
+  return db.findWhere<SystemConfigDoc>(
+    COLLECTIONS.CONFIG,
+    { kind: ADMIN_DEVICE_SESSION_KIND },
+    (d) => d._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX),
+  );
+}
+function needsDeviceSessionBackfill(doc: SystemConfigDoc): boolean {
+  if (!doc._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX)) return false;
+  if (doc.kind !== ADMIN_DEVICE_SESSION_KIND) return true;
+  if (!doc.value || typeof doc.value !== "object" || Array.isArray(doc.value)) return true;
+  const raw = doc as unknown as Record<string, unknown>;
+  const val = doc.value as Record<string, unknown>;
+  for (const field of LEGACY_DEVICE_SESSION_FIELDS) {
+    if (val[field] === undefined && raw[field] !== undefined) return true;
+  }
+  return false;
+}
+export interface AdminDeviceSessionBackfillResult {
+  scannedCount: number;
+  alreadyIndexedCount: number;
+  repairedIds: string[];
+  dryRun: boolean;
+}
+export async function backfillAdminDeviceSessionKinds(
+  db: DbAdapter,
+  opts: { nowUtcMs?: number; dryRun?: boolean } = {},
+): Promise<AdminDeviceSessionBackfillResult> {
+  const now = opts.nowUtcMs ?? Date.now();
+  const dryRun = opts.dryRun === true;
+  const docs = await db.find<SystemConfigDoc>(COLLECTIONS.CONFIG, (d) => d._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX));
+  let alreadyIndexedCount = 0;
+  const repairedIds: string[] = [];
+  for (const doc of docs) {
+    if (!needsDeviceSessionBackfill(doc)) {
+      alreadyIndexedCount += 1;
+      continue;
+    }
+    if (dryRun) {
+      repairedIds.push(doc._id);
+      continue;
+    }
+    const res = await db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      doc._id,
+      (cur) => needsDeviceSessionBackfill(cur),
+      (cur) => {
+        const raw = cur as unknown as Record<string, unknown>;
+        const nextVal: Record<string, unknown> = { ...readSessionValueRecord(cur) };
+        for (const field of LEGACY_DEVICE_SESSION_FIELDS) {
+          if (nextVal[field] === undefined && raw[field] !== undefined) nextVal[field] = raw[field];
+        }
+        return {
+          ...cur,
+          _id: cur._id,
+          kind: ADMIN_DEVICE_SESSION_KIND,
+          value: nextVal,
+          updatedAt: typeof cur.updatedAt === "number" && Number.isFinite(cur.updatedAt) ? cur.updatedAt : now,
+        };
+      },
+    );
+    if (res.updated) repairedIds.push(doc._id);
+    else alreadyIndexedCount += 1;
+  }
+  return { scannedCount: docs.length, alreadyIndexedCount, repairedIds, dryRun };
 }
 export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: number; currentMonthSalesFen: number; envStage?: EnvStage }): Promise<SystemHealthReport> {
   const now = opts.nowUtcMs ?? Date.now();
@@ -233,7 +310,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }, undefined, { limit: 100 }),
     getTypedConfig(db, "finance"), getTypedConfig(db, "dispatch"), countOccupiedDoudianShopSlots(db, "D1"), countOccupiedDoudianShopSlots(db, "D2"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
-    db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => d._id.startsWith("admin_device_session:")),
+    findAdminDeviceSessionDocs(db),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dailySettleAndReconcile"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dailyDueAndStockAlert"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_weeklyGovernance"),

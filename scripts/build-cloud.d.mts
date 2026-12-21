@@ -1,8 +1,24 @@
-export function buildCloudArtifact(): {
+export interface BuildCloudArtifactOptions {
+  outDir?: string;
+  maxColdStartMs?: number;
+}
+
+export interface CloudBundleDirBreakdownItem {
+  dir: string;
+  bytes: number;
+  kb: number;
+}
+
+export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   ok: boolean;
   outDir: string;
   collections: number;
   totalBytes: number;
   totalKb: number;
+  maxBytes: number;
+  headroomBytes: number;
+  headroomKb: number;
   coldStartMs: number;
+  prunedFiles: string[];
+  dirBreakdown: CloudBundleDirBreakdownItem[];
 };

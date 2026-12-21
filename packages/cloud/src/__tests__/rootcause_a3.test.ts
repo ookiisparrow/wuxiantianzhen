@@ -17,6 +17,7 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  alertOutboxDocId,
   createMockExternalPorts,
   dispatchCloudAction,
   listOpenDeadLetters,
@@ -446,8 +447,10 @@ test("L3-12: cronFailWebhook_* and cronExhaustedWebhook_* persist to outbox on f
     assert.equal(failRes.ok, false);
 
     const failKey = "cronFailWebhook_dispatchTick_20261214H10";
-    const failDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, failKey);
-    assert.equal(failDoc?.value?.pending, true, "cronFailWebhook_* must be persisted as pending in outbox");
+    assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, failKey), null);
+    const failDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(failKey));
+    assert.equal(failDoc?.status, "queued", "cronFailWebhook_* must be persisted as queued in NOTIFICATIONS outbox");
+    assert.equal(failDoc?.payload?.pending, true, "cronFailWebhook_* must be persisted as pending in outbox");
 
     // 2. Seed exhausted dailyDueAndStockAlert -> watchdog triggers cronExhaustedWebhook_* while webhook is down
     await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
@@ -457,8 +460,10 @@ test("L3-12: cronFailWebhook_* and cronExhaustedWebhook_* persist to outbox on f
     });
     await dispatchCloudAction(makeCloudCtx(db, now + MINUTE_MS, { envStage: "local" }), "cron.fiveMinuteWatchdog", {});
     const exKey = "cronExhaustedWebhook_dailyDueAndStockAlert_20261214";
-    const exDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, exKey);
-    assert.equal(exDoc?.value?.pending, true, "cronExhaustedWebhook_* must be persisted as pending in outbox");
+    assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, exKey), null);
+    const exDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(exKey));
+    assert.equal(exDoc?.status, "queued", "cronExhaustedWebhook_* must be persisted as queued in NOTIFICATIONS outbox");
+    assert.equal(exDoc?.payload?.pending, true, "cronExhaustedWebhook_* must be persisted as pending in outbox");
 
     // 3. Webhook recovers -> next watchdog drains both outbox entries cleanly
     webhookOk = true;
@@ -468,8 +473,8 @@ test("L3-12: cronFailWebhook_* and cronExhaustedWebhook_* persist to outbox on f
     assert.ok(pOut.deliveredCount >= 2, `Expected >=2 delivered outbox alerts, got ${JSON.stringify(pOut)}`);
     assert.ok(deliveredBodies.some((b) => b.includes("DISPATCH_BOOM_L3_12")));
     assert.ok(deliveredBodies.some((b) => b.includes("EXHAUSTED_L3_12")));
-    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, failKey))?.value?.sent, true);
-    assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, exKey))?.value?.sent, true);
+    assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(failKey)))?.payload?.sent, true);
+    assert.equal((await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(exKey)))?.payload?.sent, true);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -516,16 +521,23 @@ test("L5-10: persistent alert outbox uses exponential backoff over 24h and survi
     for (let m = 5; m <= 120; m += 5) {
       await dispatchCloudAction(makeCloudCtx(db, t0 + m * MINUTE_MS, { envStage: "local" }), "cron.fiveMinuteWatchdog", {});
     }
-    const midDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxKey);
-    assert.equal(midDoc?.value?.pending, true, "Outbox must still be pending after 2h outage");
+    const midCfgDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxKey);
+    const midNotifDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(outboxKey));
+    assert.equal(midCfgDoc?.value?.migratedToNotificationId, alertOutboxDocId(outboxKey));
+    assert.equal(midNotifDoc?.status, "queued", "Migrated NOTIFICATIONS outbox must still be queued after 2h outage");
+    assert.equal(midNotifDoc?.payload?.pending, true, "Outbox must still be pending after 2h outage");
     assert.ok(attemptsMade < 12, `Exponential backoff must throttle attempts across 2h (made ${attemptsMade} attempts, not 24)`);
 
     // Recover after 6 hours (well beyond old 1h cap) -> must deliver!
     webhookOk = true;
     const wdRecover = await dispatchCloudAction(makeCloudCtx(db, t0 + 6 * HOUR_MS, { envStage: "local" }), "cron.fiveMinuteWatchdog", {});
     assert.equal(wdRecover.ok, true);
+    const finalNotifDoc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(outboxKey));
+    assert.equal(finalNotifDoc?.status, "sent");
+    assert.equal(finalNotifDoc?.payload?.sent, true, "Outbox alert must deliver after 6h outage");
+    assert.equal(finalNotifDoc?.payload?.pending, false);
     const finalDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxKey);
-    assert.equal(finalDoc?.value?.sent, true, "Outbox alert must deliver after 6h outage");
+    assert.equal(finalDoc?.value?.sent, true, "Legacy CONFIG record must also sync to sent=true after 6h recovery");
     assert.equal(finalDoc?.value?.pending, false);
   } finally {
     globalThis.fetch = origFetch;
