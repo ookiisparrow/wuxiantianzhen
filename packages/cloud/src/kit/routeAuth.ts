@@ -62,7 +62,9 @@ export async function assertAdminDeviceSessionActive(db: Db, deviceId: string, n
   const topRevokedAt = top ? Reflect.get(top, "revokedAt") : undefined;
   const valExp = val ? Reflect.get(val, "expiresAt") : undefined;
   const topExp = top ? Reflect.get(top, "expiresAt") : undefined;
-  const expiresAt = typeof valExp === "number" ? valExp : (typeof topExp === "number" ? topExp : undefined);
+  const rawExp = valExp !== undefined ? valExp : topExp;
+  const hasInvalidExp = rawExp !== undefined && !(typeof rawExp === "number" && Number.isFinite(rawExp));
+  const expiresAt = typeof rawExp === "number" && Number.isFinite(rawExp) ? rawExp : undefined;
   if (
     !doc
     || (!val && expiresAt === undefined && topRevoked === undefined)
@@ -70,6 +72,7 @@ export async function assertAdminDeviceSessionActive(db: Db, deviceId: string, n
     || topRevoked === true
     || Boolean(revokedAt)
     || Boolean(topRevokedAt)
+    || hasInvalidExp
     || (expiresAt !== undefined && expiresAt <= nowUtcMs)
   ) {
     markAdminDeviceRevoked(db, deviceId);

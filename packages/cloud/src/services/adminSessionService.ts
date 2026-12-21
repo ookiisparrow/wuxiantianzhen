@@ -8,7 +8,7 @@ import type { DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { styleEnrollmentId } from "../kit/ids.ts";
 import { allowEmptyString, compactObject, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalNonNegativeInt, optionalPositiveInt, optionalString, optionalStringArray, readPlainRecord, requireArray, requireEnum, requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString } from "../kit/parse.ts";
-import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, findAdminDeviceSessionDocs } from "../kit/resilience.ts";
+import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, backfillAdminDeviceSessionKinds, findAdminDeviceSessionDocs } from "../kit/resilience.ts";
 
 export const DEVICE_SESSION_PREFIX = ADMIN_DEVICE_SESSION_PREFIX;
 export const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
@@ -94,6 +94,7 @@ export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub
 export async function revokeMatchingActiveDeviceSessions(
   db: DbAdapter, opts: { now: number; keepDeviceId?: string; sub?: string; deviceType?: DevType; deviceLabel?: string; revokeAllActive?: boolean; onDeviceRevoked?: (id: string) => void },
 ): Promise<string[]> {
+  if (opts.revokeAllActive) await backfillAdminDeviceSessionKinds(db, { nowUtcMs: opts.now });
   const docs = await findAdminDeviceSessionDocs(db), revokedIds: string[] = [];
   for (const doc of docs) {
     const val = readDevSessDoc(doc);

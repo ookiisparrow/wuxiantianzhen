@@ -95,28 +95,60 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
   return names;
 }
 
-function collectCloudSharedNamedImports(outDir, reachableFiles) {
+function parseNamedImportBindings(clause) {
+  const trimmed = clause.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const inner = trimmed.slice(1, -1);
+  if (inner.includes("{") || inner.includes("}")) return null;
+  const names = [];
+  for (const part of inner.split(",")) {
+    const p = part.trim();
+    if (!p) continue;
+    const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+[A-Za-z_$][\w$]*)?$/.exec(p);
+    if (!m) return null;
+    names.push(m[1]);
+  }
+  return names;
+}
+
+export function collectBarrelNamedImports(outDir, reachableFiles) {
   const sharedIndexAbs = path.resolve(outDir, "shared/index.mjs");
-  const cloudPrefix = `${path.resolve(outDir, "cloud")}${path.sep}`;
+  const cloudContractsAbs = path.resolve(outDir, "shared/contracts/cloudContracts.mjs");
+  const barrelTargets = new Set([sharedIndexAbs, cloudContractsAbs]);
   const imported = new Set();
+
   for (const file of reachableFiles) {
-    if (!file.startsWith(cloudPrefix)) continue;
-    const { codeNoComments } = lexJsTs(fs.readFileSync(file, "utf8"));
+    const absFile = path.resolve(file);
+    const { codeNoComments } = lexJsTs(fs.readFileSync(absFile, "utf8"));
+
     for (const m of codeNoComments.matchAll(/\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
-      if (path.resolve(path.dirname(file), m[1]) === sharedIndexAbs) return null;
+      if (barrelTargets.has(path.resolve(path.dirname(absFile), m[1]))) return null;
     }
-    for (const m of codeNoComments.matchAll(/\b(?:import|export)\s+([^;]*?)\s+from\s*["'](\.\.?\/[^"']+)["']/g)) {
-      if (path.resolve(path.dirname(file), m[2]) !== sharedIndexAbs) continue;
-      const clause = m[1].trim();
-      if (!clause.startsWith("{") || !clause.endsWith("}")) return null;
-      for (const part of clause.slice(1, -1).split(",")) {
-        const p = part.trim();
-        if (!p) continue;
-        imported.add(p.split(/\s+as\s+/)[0].trim());
+    for (const m of codeNoComments.matchAll(/(?:^|[\n;])\s*import\s+["'](\.\.?\/[^"']+)["']/g)) {
+      if (barrelTargets.has(path.resolve(path.dirname(absFile), m[1]))) return null;
+    }
+
+    const fromRe = /\bfrom\s*["'](\.\.?\/[^"']+)["']/g;
+    let m;
+    while ((m = fromRe.exec(codeNoComments)) !== null) {
+      const targetAbs = path.resolve(path.dirname(absFile), m[1]);
+      if (!barrelTargets.has(targetAbs)) continue;
+
+      const prefix = codeNoComments.slice(0, m.index);
+      let lastKw = null;
+      let lastClauseStart = -1;
+      for (const sm of prefix.matchAll(/(?:^|[\n;])\s*(import|export)\b/g)) {
+        lastKw = sm[1];
+        lastClauseStart = (sm.index ?? 0) + sm[0].length;
       }
-    }
-    for (const m of codeNoComments.matchAll(/(?:^|\n)\s*import\s+["'](\.\.?\/[^"']+)["']/g)) {
-      if (path.resolve(path.dirname(file), m[1]) === sharedIndexAbs) return null;
+      if (!lastKw || lastClauseStart < 0) return null;
+      const clause = prefix.slice(lastClauseStart).trim();
+      if (lastKw === "export" && clause === "*" && absFile === sharedIndexAbs && targetAbs === cloudContractsAbs) {
+        continue;
+      }
+      const names = parseNamedImportBindings(clause);
+      if (!names) return null;
+      for (const name of names) imported.add(name);
     }
   }
   return imported;
@@ -159,7 +191,7 @@ function removeEmptyDirs(dir, rootDir) {
 
 function pruneUnreachableCloudModules(outDir, entryFile) {
   const initialReachable = collectReachableMjs(outDir, entryFile);
-  const sharedNamed = collectCloudSharedNamedImports(outDir, initialReachable);
+  const sharedNamed = collectBarrelNamedImports(outDir, initialReachable);
   if (sharedNamed !== null) {
     const exportCache = new Map();
     pruneBarrelStarExports(path.join(outDir, "shared/index.mjs"), sharedNamed, exportCache);

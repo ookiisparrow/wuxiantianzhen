@@ -4,7 +4,14 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
-import { ALERT_OUTBOX_SCENE, alertOutboxDocId, drainAlertOutbox } from "../kit/alertExit.ts";
+import {
+  ALERT_OUTBOX_SCENE,
+  alertOutboxDocId,
+  cleanupLegacyConfigAlertOutbox,
+  drainAlertOutbox,
+  migrateLegacyConfigAlertOutbox,
+  sendOperatorAlert,
+} from "../kit/alertExit.ts";
 import { computePasscodeFingerprint } from "../runtime/routes/guards.ts";
 import {
   ADMIN_DEVICE_SESSION_KIND,
@@ -13,10 +20,12 @@ import {
   findAdminDeviceSessionDocs,
   isActiveAdminDeviceSession,
   readDeviceSessionCreatedAt,
+  recordDeadLetter,
   runSystemHealthCheck,
   type SystemHealthReport,
 } from "../kit/resilience.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
+import { revokeMatchingActiveDeviceSessions } from "../services/adminSessionService.ts";
 import { reconcileStuckRefundingDocs } from "../services/buyerMall.ts";
 import { createHarness, mkOrder, mkPkg, mkRefund, seedDoc } from "./_helpers.ts";
 
@@ -594,4 +603,150 @@ test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dua
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("PR-01d review regressions: legacy sent CONFIG is materialized into NOTIFICATIONS before cleanup, and older sentAttempt does not close newer open DLQ", async () => {
+  const h = createHarness();
+  await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-review-reg", enabled: true });
+
+  // 1. Legacy sent=true CONFIG with no NOTIFICATIONS doc must materialize into NOTIFICATIONS before cleanup deletes CONFIG
+  const legacySentKey = "cronFailWebhook_dailySettleAndReconcile_20261220";
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: legacySentKey,
+    value: {
+      alertOutbox: true,
+      dedupKey: `${legacySentKey}_a2`,
+      sent: true,
+      pending: false,
+      sentAt: h.now - 10 * MINUTE_MS,
+      sentAttempt: 2,
+      channel: "primary",
+      attempts: 2,
+      kind: "cron_job_failed",
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - 10 * MINUTE_MS,
+  });
+
+  const mig = await migrateLegacyConfigAlertOutbox(h.db, h.now);
+  assert.equal(mig.alreadySentSettledCount, 1);
+  const materialized = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(legacySentKey));
+  assert.equal(materialized?.status, "sent");
+  assert.equal(materialized?.payload?.sent, true);
+  assert.equal(materialized?.payload?.sentAttempt, 2);
+  assert.equal(materialized?.payload?.legacyConfigKey, legacySentKey);
+
+  // Cleanup removes legacy CONFIG doc; subsequent sendOperatorAlert with sentAttempt <= 2 must still dedup!
+  const cleaned = await cleanupLegacyConfigAlertOutbox(h.db, h.now + 1000);
+  assert.deepEqual(cleaned.deletedKeys, [legacySentKey]);
+  assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, legacySentKey), null);
+
+  let webhookCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    webhookCalls += 1;
+    return new Response(JSON.stringify({ StatusCode: 0 }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const dupRes = await sendOperatorAlert({
+      db: h.db,
+      nowUtcMs: h.now + 2000,
+      dedupKey: `${legacySentKey}_a2`,
+      outboxConfigKey: legacySentKey,
+      outboxExtra: { sentAttempt: 2 },
+      persistOutbox: true,
+      payload: { kind: "cron_job_failed", severity: "critical", title: "dup-after-cleanup", message: "must dedup", ts: h.now + 2000 },
+    });
+    assert.equal(dupRes.deduped, true);
+    assert.equal(dupRes.sent, false);
+    assert.equal(webhookCalls, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 2. Older legacy sentAttempt=1 must NOT close open DLQ for newer queued sentAttempt=2 in NOTIFICATIONS
+  const newerKey = "cronFailWebhook_dailyDueAndStockAlert_20261221";
+  const sharedDlqId = `dlq_${newerKey}`;
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: newerKey,
+    value: {
+      alertOutbox: true,
+      dedupKey: `${newerKey}_a1`,
+      sent: true,
+      pending: false,
+      sentAt: h.now - 15 * MINUTE_MS,
+      sentAttempt: 1,
+      dlqId: sharedDlqId,
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - 15 * MINUTE_MS,
+  });
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertOutboxDocId(newerKey),
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_OUTBOX_SCENE,
+    status: "queued",
+    payload: {
+      eventKey: newerKey,
+      dedupKey: `${newerKey}_a2`,
+      legacyConfigKey: newerKey,
+      sent: false,
+      pending: true,
+      sentAttempt: 2,
+      kind: "cron_job_failed",
+      payload: { kind: "cron_job_failed", severity: "critical", title: "attempt-2-queued", message: "retry me", ts: h.now },
+      attempts: 1,
+      firstFailedAt: h.now - MINUTE_MS,
+      lastAttemptAt: h.now - MINUTE_MS,
+      nextRetryAt: h.now + 4 * MINUTE_MS,
+      dlqId: sharedDlqId,
+    },
+    createdAt: h.now - MINUTE_MS,
+    updatedAt: h.now - MINUTE_MS,
+  });
+  await recordDeadLetter(h.db, {
+    id: sharedDlqId,
+    service: "alert_webhook",
+    operation: newerKey,
+    targetId: newerKey,
+    errorMessage: "HTTP 503 on attempt 2",
+    nowUtcMs: h.now - MINUTE_MS,
+  });
+
+  await migrateLegacyConfigAlertOutbox(h.db, h.now + 5000);
+  const queuedNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(newerKey));
+  const dlqDoc = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(sharedDlqId));
+  assert.equal(queuedNotif?.status, "queued", "newer queued sentAttempt=2 must stay queued");
+  assert.equal(dlqDoc?.status, "queued", "open DLQ for undelivered sentAttempt=2 must NOT be resolved by older sentAttempt=1");
+});
+
+test("PR-01b review regressions: assertAdminDeviceSessionActive rejects NaN expiresAt and revokeAllActive revokes unbackfilled legacy sessions", async () => {
+  const h = createHarness();
+  const now = h.now;
+
+  // 1. Corrupt NaN expiresAt must be rejected instead of bypassing expiry
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_nan_exp`,
+    kind: ADMIN_DEVICE_SESSION_KIND,
+    value: { sub: "usr_admin_01", expiresAt: Number.NaN, revoked: false },
+    updatedAt: now - 1000,
+  });
+  await assert.rejects(
+    () => assertAdminDeviceSessionActive(h.db, "dev_nan_exp", now),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+
+  // 2. Unbackfilled legacy session without kind must be caught and revoked by revokeAllActive
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_legacy_nokind`,
+    value: { sub: "usr_admin_01", deviceLabel: "legacy-ws", deviceType: "win11_helper", expiresAt: now + DAY_MS, revoked: false, createdAt: now - MINUTE_MS },
+    updatedAt: now - MINUTE_MS,
+  });
+  const revoked = await revokeMatchingActiveDeviceSessions(h.db, { now, revokeAllActive: true });
+  assert.ok(revoked.includes("dev_legacy_nokind"), "revokeAllActive must backfill and revoke legacy sessions missing kind");
+  await assert.rejects(
+    () => assertAdminDeviceSessionActive(h.db, "dev_legacy_nokind", now + 1000),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
 });
