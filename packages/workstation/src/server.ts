@@ -634,7 +634,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onIdle: () => {
       if (!taskQueueRef || engine.getSnapshot().riskPaused || engine.isManuallyStopped()) return;
       const breaker = taskQueueRef.getSnapshot().breakerState;
-      if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueueRef.resume(undefined, { includeDeadLetter: false });
+      if (
+        breaker === "paused_auth" ||
+        breaker === "paused_captcha" ||
+        (breaker === "paused_manual" && engine.getConfig().autopilotEnabled)
+      ) {
+        taskQueueRef.resume(undefined, { includeDeadLetter: false });
+      }
       void taskQueueRef.drain().catch((err) => {
         console.warn("[workstation] taskQueue.drain failed on idle:", errMsg(err));
       });
