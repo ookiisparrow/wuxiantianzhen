@@ -4,17 +4,18 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
-import { compactJsWhitespace } from "./audit/js-lexer.mjs";
+import { compactJsWhitespace, lexJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
+const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'](\.\.?\/[^"']+)["']/g;
 
 function walkSourceTs(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     if (ent.name === "__tests__" || ent.name.startsWith(".")) continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walkSourceTs(full, out);
-    else if (ent.isFile() && ent.name.endsWith(".ts")) out.push(full);
+    else if (ent.isFile() && ent.name.endsWith(".ts") && !ent.name.endsWith(".d.ts")) out.push(full);
   }
   return out;
 }
@@ -30,23 +31,172 @@ function rewriteImports(jsCode, depthFromOutRoot) {
     .replace(/(import\s*\(\s*["'](?:\.\.?\/[^"']+))\.ts(["']\s*\))/g, "$1.mjs$2");
 }
 
-function compileTree(srcDir, outSubdir) {
+function compileTree(srcDir, outDir, outSubdir) {
   for (const absTs of walkSourceTs(srcDir)) {
-    const dest = path.join(OUT_DIR, outSubdir, path.relative(srcDir, absTs).replace(/\.ts$/, ".mjs"));
-    const relFromOutRoot = path.relative(OUT_DIR, path.dirname(dest));
+    const dest = path.join(outDir, outSubdir, path.relative(srcDir, absTs).replace(/\.ts$/, ".mjs"));
+    const relFromOutRoot = path.relative(outDir, path.dirname(dest));
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, compactJsWhitespace(rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth)), "utf8");
   }
 }
 
-function computeDirBytes(dir) {
-  let total = 0;
+function walkMjsFiles(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
-    total += ent.isDirectory() ? computeDirBytes(full) : ent.isFile() ? fs.statSync(full).size : 0;
+    if (ent.isDirectory()) walkMjsFiles(full, out);
+    else if (ent.isFile() && ent.name.endsWith(".mjs")) out.push(full);
   }
-  return total;
+  return out;
+}
+
+function collectReachableMjs(outDir, entryFile) {
+  const reachable = new Set();
+  const queue = [path.resolve(entryFile)];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (reachable.has(cur) || !fs.existsSync(cur)) continue;
+    reachable.add(cur);
+    const { codeNoComments } = lexJsTs(fs.readFileSync(cur, "utf8"));
+    for (const m of codeNoComments.matchAll(REL_IMPORT_RE)) {
+      const target = path.resolve(path.dirname(cur), m[1]);
+      if (fs.existsSync(target) && fs.statSync(target).isFile() && !reachable.has(target)) {
+        queue.push(target);
+      }
+    }
+  }
+  return reachable;
+}
+
+function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set()) {
+  const abs = path.resolve(filePath);
+  if (cache.has(abs)) return cache.get(abs);
+  if (visiting.has(abs) || !fs.existsSync(abs)) return new Set();
+  visiting.add(abs);
+  const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+  const names = new Set();
+  for (const m of codeNoComments.matchAll(/\bexport\s+(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+    names.add(m[1]);
+  }
+  for (const m of codeNoComments.matchAll(/\bexport\s*\{([^}]*)\}(?:\s*from\s*["']([^"']+)["'])?/g)) {
+    for (const part of m[1].split(",")) {
+      const p = part.trim();
+      if (!p) continue;
+      const asParts = p.split(/\s+as\s+/);
+      names.add((asParts[1] ?? asParts[0]).trim());
+    }
+  }
+  for (const m of codeNoComments.matchAll(/\bexport\s*\*\s*from\s*["'](\.\.?\/[^"']+)["']/g)) {
+    const target = path.resolve(path.dirname(abs), m[1]);
+    for (const sym of collectExportedSymbols(target, cache, visiting)) names.add(sym);
+  }
+  visiting.delete(abs);
+  cache.set(abs, names);
+  return names;
+}
+
+function collectCloudSharedNamedImports(outDir, reachableFiles) {
+  const sharedIndexAbs = path.resolve(outDir, "shared/index.mjs");
+  const cloudPrefix = `${path.resolve(outDir, "cloud")}${path.sep}`;
+  const imported = new Set();
+  for (const file of reachableFiles) {
+    if (!file.startsWith(cloudPrefix)) continue;
+    const { codeNoComments } = lexJsTs(fs.readFileSync(file, "utf8"));
+    for (const m of codeNoComments.matchAll(/\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
+      if (path.resolve(path.dirname(file), m[1]) === sharedIndexAbs) return null;
+    }
+    for (const m of codeNoComments.matchAll(/\b(?:import|export)\s+([^;]*?)\s+from\s*["'](\.\.?\/[^"']+)["']/g)) {
+      if (path.resolve(path.dirname(file), m[2]) !== sharedIndexAbs) continue;
+      const clause = m[1].trim();
+      if (!clause.startsWith("{") || !clause.endsWith("}")) return null;
+      for (const part of clause.slice(1, -1).split(",")) {
+        const p = part.trim();
+        if (!p) continue;
+        imported.add(p.split(/\s+as\s+/)[0].trim());
+      }
+    }
+    for (const m of codeNoComments.matchAll(/(?:^|\n)\s*import\s+["'](\.\.?\/[^"']+)["']/g)) {
+      if (path.resolve(path.dirname(file), m[1]) === sharedIndexAbs) return null;
+    }
+  }
+  return imported;
+}
+
+function pruneBarrelStarExports(barrelPath, neededSymbols, exportCache) {
+  if (!fs.existsSync(barrelPath)) return;
+  const src = fs.readFileSync(barrelPath, "utf8");
+  const lines = src.split("\n");
+  const kept = [];
+  for (const line of lines) {
+    const m = line.match(/^\s*export\s*\*\s*from\s*["'](\.\.?\/[^"']+)["']\s*;?\s*$/);
+    if (!m) {
+      kept.push(line);
+      continue;
+    }
+    const target = path.resolve(path.dirname(barrelPath), m[1]);
+    const syms = collectExportedSymbols(target, exportCache);
+    let used = false;
+    for (const s of syms) {
+      if (neededSymbols.has(s)) {
+        used = true;
+        break;
+      }
+    }
+    if (used) kept.push(line);
+  }
+  const next = kept.join("\n");
+  if (next !== src) fs.writeFileSync(barrelPath, next, "utf8");
+}
+
+function removeEmptyDirs(dir, rootDir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const sub = path.join(dir, ent.name);
+    removeEmptyDirs(sub, rootDir);
+    if (sub !== rootDir && fs.readdirSync(sub).length === 0) fs.rmdirSync(sub);
+  }
+}
+
+function pruneUnreachableCloudModules(outDir, entryFile) {
+  const initialReachable = collectReachableMjs(outDir, entryFile);
+  const sharedNamed = collectCloudSharedNamedImports(outDir, initialReachable);
+  if (sharedNamed !== null) {
+    const exportCache = new Map();
+    pruneBarrelStarExports(path.join(outDir, "shared/index.mjs"), sharedNamed, exportCache);
+    pruneBarrelStarExports(path.join(outDir, "shared/contracts/cloudContracts.mjs"), sharedNamed, exportCache);
+  }
+  const finalReachable = collectReachableMjs(outDir, entryFile);
+  const prunedFiles = [];
+  for (const file of walkMjsFiles(outDir)) {
+    if (!finalReachable.has(path.resolve(file))) {
+      fs.rmSync(file, { force: true });
+      prunedFiles.push(path.relative(outDir, file).replace(/\\/g, "/"));
+    }
+  }
+  removeEmptyDirs(outDir, outDir);
+  return prunedFiles.sort();
+}
+
+function computeDirBreakdown(outDir) {
+  const byDir = new Map();
+  let totalBytes = 0;
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) {
+        const bytes = fs.statSync(full).size;
+        totalBytes += bytes;
+        const relDir = path.relative(outDir, path.dirname(full)).replace(/\\/g, "/") || ".";
+        byDir.set(relDir, (byDir.get(relDir) ?? 0) + bytes);
+      }
+    }
+  };
+  walk(outDir);
+  const dirBreakdown = [...byDir.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([dir, bytes]) => ({ dir, bytes, kb: Number((bytes / 1024).toFixed(2)) }));
+  return { totalBytes, dirBreakdown };
 }
 
 const NODE_BUILTINS = new Set(builtinModules.flatMap((m) => (m.startsWith("node:") ? [m, m.slice(5)] : [m, `node:${m}`])));
@@ -96,14 +246,17 @@ function assertNoUndeclaredBareImports(outDir, declaredDeps) {
   }
 }
 
-export function buildCloudArtifact() {
-  fs.rmSync(OUT_DIR, { recursive: true, force: true });
-  fs.mkdirSync(OUT_DIR, { recursive: true });
-  compileTree(path.join(ROOT, "packages/shared/src"), "shared");
-  compileTree(path.join(ROOT, "packages/cloud/src"), "cloud");
+export function buildCloudArtifact(opts = {}) {
+  const outDir = opts.outDir ? path.resolve(opts.outDir) : OUT_DIR;
+  const maxColdStartMs = Number(opts.maxColdStartMs ?? 150);
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  compileTree(path.join(ROOT, "packages/shared/src"), outDir, "shared");
+  compileTree(path.join(ROOT, "packages/cloud/src"), outDir, "cloud");
 
-  fs.writeFileSync(path.join(OUT_DIR, "entry.mjs"), `export { doctor, main } from "./cloud/cloudEntry.mjs";\n`, "utf8");
-  fs.writeFileSync(path.join(OUT_DIR, "index.js"), `"use strict";
+  const entryFile = path.join(outDir, "entry.mjs");
+  fs.writeFileSync(entryFile, `export { doctor, main } from "./cloud/cloudEntry.mjs";\n`, "utf8");
+  fs.writeFileSync(path.join(outDir, "index.js"), `"use strict";
 let entryPromise = null;
 function loadEntry() {
   if (!entryPromise) entryPromise = import("./entry.mjs").catch((err) => { entryPromise = null; throw err; });
@@ -113,28 +266,34 @@ exports.doctor = async function doctor() { return (await loadEntry()).doctor(); 
 exports.main = async function main(event, context) { return (await loadEntry()).main(event, context); };
 `, "utf8");
 
-  const declaredDeps = readExternalRuntimeDeps(["packages/shared/package.json", "packages/cloud/package.json"]);
-  assertNoUndeclaredBareImports(OUT_DIR, declaredDeps);
+  const prunedFiles = pruneUnreachableCloudModules(outDir, entryFile);
 
-  fs.writeFileSync(path.join(OUT_DIR, "package.json"), JSON.stringify({
+  const declaredDeps = readExternalRuntimeDeps(["packages/shared/package.json", "packages/cloud/package.json"]);
+  assertNoUndeclaredBareImports(outDir, declaredDeps);
+
+  fs.writeFileSync(path.join(outDir, "package.json"), JSON.stringify({
     name: "wxtz-api", version: "0.1.0", private: true, main: "index.js", engines: { node: ">=18.0.0" },
     dependencies: declaredDeps,
   }, null, 2) + "\n", "utf8");
 
-  const totalBytes = computeDirBytes(OUT_DIR), maxBytes = Math.floor(1.5 * 1024 * 1024);
+  const { totalBytes, dirBreakdown } = computeDirBreakdown(outDir);
+  const maxBytes = Math.floor(1.5 * 1024 * 1024);
   if (totalBytes > maxBytes) throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
+  const headroomBytes = maxBytes - totalBytes;
 
   const probeEnv = { ...process.env, NODE_ENV: process.env.NODE_ENV === "production" ? "test" : (process.env.NODE_ENV ?? "test") };
   const coldProbe = execFileSync(process.execPath, [
     "-e",
-    `const t0=performance.now();const fn=require(${JSON.stringify(path.join(OUT_DIR, "index.js"))});fn.main({action:"__doctor"}).then((r)=>{const coldMs=Number((performance.now()-t0).toFixed(2));if(!r.ok||!r.data.ok)process.exit(1);console.log(JSON.stringify({ok:true,coldMs,data:r.data}));}).catch((e)=>{console.error(e);process.exit(1);});`,
+    `const t0=performance.now();const fn=require(${JSON.stringify(path.join(outDir, "index.js"))});fn.main({action:"__doctor"}).then((r)=>{const coldMs=Number((performance.now()-t0).toFixed(2));if(!r.ok||!r.data.ok)process.exit(1);console.log(JSON.stringify({ok:true,coldMs,data:r.data}));}).catch((e)=>{console.error(e);process.exit(1);});`,
   ], { encoding: "utf8", env: probeEnv });
   const probeResult = JSON.parse(coldProbe.trim());
-  if (probeResult.coldMs > 150) throw new Error(`Cloud bundle cold start ${probeResult.coldMs}ms exceeds 150ms budget`);
+  if (probeResult.coldMs > maxColdStartMs) throw new Error(`Cloud bundle cold start ${probeResult.coldMs}ms exceeds ${maxColdStartMs}ms budget`);
 
   return {
-    ok: true, outDir: OUT_DIR, totalBytes, totalKb: Number((totalBytes / 1024).toFixed(2)),
+    ok: true, outDir, totalBytes, totalKb: Number((totalBytes / 1024).toFixed(2)),
+    maxBytes, headroomBytes, headroomKb: Number((headroomBytes / 1024).toFixed(2)),
     coldStartMs: probeResult.coldMs, collections: probeResult.data.collections,
+    prunedFiles, dirBreakdown,
   };
 }
 

@@ -52,7 +52,17 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
 
     const importStart = performance.now();
     const importFailures = [];
+    const missingDynamicTargets = [];
     for (const file of mjsFiles) {
+      const src = fs.readFileSync(file, "utf8");
+      for (const m of src.matchAll(/\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
+        const spec = m[1];
+        const target = path.resolve(path.dirname(file), spec);
+        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+          const rel = path.relative(absOutDir, file).replace(/\\/g, "/");
+          missingDynamicTargets.push(`${rel} -> ${spec}`);
+        }
+      }
       try {
         await import(pathToFileURL(file).href);
       } catch (err) {
@@ -62,6 +72,9 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
       }
     }
     const importMs = Number((performance.now() - importStart).toFixed(2));
+    if (missingDynamicTargets.length > 0) {
+      throw new Error(`Cloud artifact dynamic import target missing on ${missingDynamicTargets.length} reference(s):\n  - ${missingDynamicTargets.join("\n  - ")}`);
+    }
     if (importFailures.length > 0) {
       throw new Error(`Cloud artifact ESM import smoke failed on ${importFailures.length} file(s) under ${process.version}:\n  - ${importFailures.join("\n  - ")}`);
     }
