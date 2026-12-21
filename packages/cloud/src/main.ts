@@ -2,7 +2,7 @@ import { ALL_COLLECTION_NAMES, AppError, ERROR_CODES, resolveEnvStageFromEnv } f
 import {
   buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, formatKuaidi100Ack, formatWxPayV3Ack, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
-  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type ExternalPorts, type WxPayWebhookVerifierKey
+  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type CloudTempFileRequestItem, type ExternalPorts, type MediaTempUrlOptions, type WxPayWebhookVerifierKey
 } from "./ports/index.ts";
 import { isPlainRecord, pickNonEmptyString } from "./ports/http.ts";
 import { dispatchCloudAction, type ApiResponse, type CloudActionName, type CloudRequestContext, type WebhookSecretsConfig } from "./runtime/router.ts";
@@ -29,7 +29,7 @@ export interface CloudBaseSdkLike {
     FROM_OPENID?: string; FROM_UNIONID?: string; FROM_APPID?: string;
     WX_FROM_OPENID?: string; WX_FROM_UNIONID?: string; WX_FROM_APPID?: string; SOURCE?: string; TRIGGER_SRC?: string;
   };
-  getTempFileURL?(opts: { fileList: string[] }): Promise<{ fileList?: Array<{ fileID?: string; tempFileURL?: string }> }>;
+  getTempFileURL?(opts: { fileList: CloudTempFileRequestItem[] }): Promise<{ fileList?: Array<{ fileID?: string; tempFileURL?: string }> }>;
 }
 const JSON_HEADERS: Record<string, string> = { "Content-Type": "application/json; charset=utf-8" };
 export const REQUIRED_SCF_TIMER_TRIGGERS = [
@@ -72,18 +72,23 @@ export function createCloudMainHandler(deps: {
   deps.wxCloud.init({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV });
   const db = new WxCloudDbAdapter(deps.wxCloud.database({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV }), false, sdkFlavor);
   const resolveMediaUrls = deps.wxCloud.getTempFileURL
-    ? async (fileIds: readonly string[]): Promise<Record<string, string>> => {
+    ? async (fileIds: readonly string[], opts?: MediaTempUrlOptions): Promise<Record<string, string>> => {
         const out: Record<string, string> = {}, cloudIds: string[] = [];
         for (const fid of new Set(fileIds.filter(Boolean))) { if (fid.startsWith("cloud://")) cloudIds.push(fid); else out[fid] = fid; }
+        const safeMaxAge = typeof opts?.maxAge === "number" && Number.isFinite(opts.maxAge) && opts.maxAge > 0 ? Math.trunc(opts.maxAge) : undefined;
         for (let i = 0; i < cloudIds.length; i += 50) {
-          const chunk = cloudIds.slice(i, i + 50), res = await deps.wxCloud.getTempFileURL!({ fileList: chunk });
+          const chunk = cloudIds.slice(i, i + 50);
+          const reqList: CloudTempFileRequestItem[] = safeMaxAge !== undefined ? chunk.map((fileID) => ({ fileID, maxAge: safeMaxAge })) : chunk;
+          const res = await deps.wxCloud.getTempFileURL!({ fileList: reqList });
           for (const item of res?.fileList ?? []) if (item?.fileID) out[item.fileID] = item.tempFileURL?.trim() || item.fileID;
           for (const fid of chunk) if (!out[fid]) out[fid] = fid;
         }
         return out;
       }
     : undefined;
-  const resolveMediaUrl = resolveMediaUrls ? async (fid: string) => (!fid.startsWith("cloud://") ? fid : ((await resolveMediaUrls([fid]))[fid] ?? fid)) : undefined;
+  const resolveMediaUrl = resolveMediaUrls
+    ? async (fid: string, opts?: MediaTempUrlOptions) => (!fid.startsWith("cloud://") ? fid : ((await resolveMediaUrls([fid], opts))[fid] ?? fid))
+    : undefined;
   const kdConfig = deps.ports ? null : loadKuaidi100ConfigFromEnv(env);
   const wxpayConfig = deps.ports ? null : loadWxPayV3ConfigFromEnv(env);
   const wxOpenConfig = deps.ports ? null : loadWeChatMiniAppConfigFromEnv(env);

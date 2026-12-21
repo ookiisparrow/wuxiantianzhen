@@ -5,6 +5,11 @@ export * from "./kuaidi100.ts";
 export * from "./wxpay.ts";
 export * from "./wechat.ts";
 export type PaymentRefundStatus = "SUCCESS" | "PROCESSING" | "CLOSED" | "ABNORMAL";
+export const PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC = 300;
+export interface MediaTempUrlOptions { maxAge?: number }
+export type CloudTempFileRequestItem = string | { fileID: string; maxAge?: number };
+export type MediaUrlResolver = (fileId: string, opts?: MediaTempUrlOptions) => Promise<string>;
+export type MediaUrlBatchResolver = (fileIds: readonly string[], opts?: MediaTempUrlOptions) => Promise<Record<string, string>>;
 type AddressSummary = Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">;
 export interface PaymentPort {
   createJsapiPrepay(p: { mchId: string; outTradeNo: string; buyerOpenid: string; amountFen: Fen; description: string; timeExpireIso?: string }): Promise<{ prepayId: string; payParams: Record<string, string> }>;

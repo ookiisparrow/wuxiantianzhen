@@ -1,0 +1,50 @@
+<view class="passport-page">
+  <view class="card">
+    <view class="sec-title">🎫 扫码认领手作作品护照</view>
+    <view class="muted-note">扫描包装袋卡二维码或输入袋卡编号，点亮您的专属手工收藏护照，并可指定同一位手艺人复购。</view>
+    <view class="input-label">袋卡编号</view>
+    <input
+      class="code-input"
+      value="{{bagQrCode}}"
+      placeholder="例如 ZJ26101-B261220-001"
+      bindinput="onInputBagQrCode"
+      confirm-type="done"
+      bindconfirm="onClaimPassport"
+    />
+    <view class="btn-row">
+      <view class="btn-ghost action-btn" bindtap="onScanBagQrCode">📷 扫码识别</view>
+      <view class="btn-primary action-btn" bindtap="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</view>
+    </view>
+    <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
+    <button
+      wx:if="{{needsPhoneAuth && !isLocalDev}}"
+      class="btn-primary auth-btn"
+      open-type="getPhoneNumber"
+      bindgetphonenumber="onGetPhoneNumber"
+      disabled="{{submitting}}"
+    >
+      {{submitting ? '正在授权…' : '微信一键授权手机号后认领'}}
+    </button>
+  </view>
+
+  <view wx:if="{{passport}}" class="card passport-card">
+    <view class="flex-between">
+      <text class="passport-badge">{{passport.alreadyClaimed ? '已收藏护照' : '新点亮护照'}}</text>
+      <text class="muted-note">{{passport.claimedDateText}}</text>
+    </view>
+    <view class="passport-weaver">{{passport.weaverDisplayLabel}}</view>
+    <view class="muted-note">双盲隐私保护：仅展示手艺人所在省份与 7 位永久短码</view>
+    <view class="passport-meta">
+      <view class="meta-line">作品内容：{{passport.itemsSummary || '手作挂件'}}</view>
+      <view class="meta-line">唯一袋卡号：{{passport.bagQrCode}}</view>
+    </view>
+    <view
+      wx:if="{{passport.canRepeatOrder}}"
+      class="btn-primary repeat-btn"
+      bindtap="onRepeatOrder"
+    >
+      ✨ 指定这位手艺人复购下一件
+    </view>
+    <view wx:else class="muted-note repeat-note">该手艺人当前暂休中，下单将为您优先安排同省优质手艺人。</view>
+  </view>
+</view>

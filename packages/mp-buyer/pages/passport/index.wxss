@@ -1,0 +1,15 @@
+.passport-page { padding-bottom: 48rpx; }
+.sec-title { font-weight: 700; font-size: 32rpx; margin-bottom: 12rpx; }
+.input-label { margin-top: 24rpx; margin-bottom: 10rpx; font-size: 26rpx; font-weight: 600; color: #4d433d; }
+.code-input { background: #faf5ef; border: 2rpx solid #eadfd4; border-radius: 16rpx; padding: 20rpx 24rpx; font-size: 28rpx; color: #2c2623; }
+.btn-row { display: flex; gap: 16rpx; margin-top: 24rpx; }
+.action-btn { flex: 1; }
+.auth-btn { margin-top: 20rpx; }
+.err-note { margin-top: 16rpx; padding: 12rpx 18rpx; border-radius: 14rpx; background: #fde8df; color: #b43c1c; font-size: 24rpx; }
+.passport-card { border: 2rpx solid #f0dfd1; background: linear-gradient(180deg, #fffdf9 0%, #fff7ef 100%); }
+.passport-badge { display: inline-block; padding: 6rpx 18rpx; border-radius: 999rpx; background: #fde8df; color: #c85228; font-size: 22rpx; font-weight: 600; }
+.passport-weaver { margin-top: 20rpx; font-size: 40rpx; font-weight: 700; color: #2c2623; letter-spacing: 1rpx; }
+.passport-meta { margin-top: 20rpx; padding-top: 18rpx; border-top: 2rpx solid #f1eae3; }
+.meta-line { font-size: 26rpx; color: #4d433d; margin-bottom: 8rpx; }
+.repeat-btn { margin-top: 24rpx; }
+.repeat-note { margin-top: 20rpx; }

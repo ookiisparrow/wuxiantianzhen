@@ -13,8 +13,24 @@ import type { CloudAddressInput, CloudTicketSubmitInput } from "./sharedContract
 export interface BuyerOrderHistoryItemView {
   order: OrderDoc; packageId?: string; packageStatus?: OrderPackageStatus; dueAt?: number; shippedAt?: number;
   signedAt?: number; trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentStatus;
+  bagQrCode?: string; passportClaimedAt?: number;
+  weaverProvince?: string; weaverShortCode?: string; weaverDisplayLabel?: string; preferredWeaverShortCode?: string;
   prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
   latestRefund?: Pick<RefundDoc, "_id" | "status" | "trigger" | "amountFen" | "createdAt" | "completedAt">;
+}
+
+export interface BuyerPassportClaimView {
+  bagQrCode: string;
+  packageId: string;
+  claimedAt: number;
+  alreadyClaimed: boolean;
+  weaverProvince: string;
+  weaverShortCode: string;
+  weaverDisplayLabel: string;
+  items: Array<{ skuCode: string; skuName?: string; qty: number }>;
+  shippedAt?: number;
+  signedAt?: number;
+  canRepeatOrder: boolean;
 }
 
 export interface BuyerContractMap {
@@ -31,7 +47,7 @@ export interface BuyerContractMap {
     res: { sellable: boolean; availableReadyUnits: number; reason?: "temporarily_sold_out" | "off_sale" };
   };
   "buyer.createOrder": {
-    req: { productId: string; receiverAddrId: string; qty?: number; referrerCreatorId?: string; idempotencyKey?: string };
+    req: { productId: string; receiverAddrId: string; qty?: number; referrerCreatorId?: string; preferredWeaverShortCode?: string; idempotencyKey?: string };
     res: {
       order: OrderDoc; payment: PaymentDoc; reservedStockWeaverId?: string; reservedStockDocId?: string;
       timeExpireIso: string; reused: boolean; prepay: { prepayId: string; payParams: Record<string, string> };
@@ -43,10 +59,11 @@ export interface BuyerContractMap {
     res: { packageId: string; packageStatus: OrderPackageStatus; shipmentStatus?: ShipmentStatus; signedAt: number; settleEligibleAt: number; fulfilledOrders: number };
   };
   "buyer.requestRefund": {
-    req: { orderId: string; reason?: string; trigger?: "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect" | "logistics_loss" };
+    req: { orderId: string; reason?: string; trigger?: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" };
     res: RefundDoc;
   };
   "buyer.subscribeRestock": { req: { productId: string }; res: NotificationDoc };
   "buyer.submitTicket": { req: CloudTicketSubmitInput; res: TicketDoc };
   "buyer.myTickets": { req: { limit?: number }; res: TicketDoc[] };
+  "buyer.claimPassport": { req: { bagQrCode: string }; res: BuyerPassportClaimView };
 }

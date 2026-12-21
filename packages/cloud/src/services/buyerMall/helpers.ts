@@ -1,7 +1,7 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, SHIPMENT_STATUS_SPEC, ZERO_FEN,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN,
   addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRecruitFunnelId, asRefundId, asUserId,
-  buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError,
+  buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, normalizeProvinceBase,
   type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
@@ -332,7 +332,7 @@ export async function resolvePendingRefundByAdmin(
     } else if (ref.trigger === "logistics_loss") await accrueLostPackageForWeaverTx(tx, pkg, now);
     if (ord) await markPackageOrdersRefundedTx(tx, [ord._id], now);
     return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, tr1Doc, "succeeded", {
-      wxRefundId, completedAt: now, ...(ref.trigger === "logistics_loss" ? { courierClaimStatus: "pending" as const } : {}), ...(ref.trigger === "buyer_return_7d" ? { returnStationStatus: "received_at_station" as const } : {}),
+      wxRefundId, completedAt: now, ...(ref.trigger === "logistics_loss" ? { courierClaimStatus: "pending" as const } : {}), ...(ref.trigger === "buyer_return_7d" || (ref.trigger === "in_transit_intercept" && ref.weaverCraftPolicy !== "keep_as_stock") ? { returnStationStatus: "received_at_station" as const } : {}),
     }, now, "退款单状态竞争冲突");
   });
   if (ref.trigger === "buyer_in_making" && pkg.assignedWeaverId) await compactWeaverQueue(db, pkg.assignedWeaverId, now);
@@ -457,9 +457,35 @@ export async function selectReturnedPackageOrderIds(
   return matched.size > 0 ? existingOrderIds.filter((oid) => matched.has(oid)) : existingOrderIds;
 }
 
+const PROVINCE_BY_SHORT_CODE: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(PROVINCE_SHORT_CODES).map(([prov, code]) => [code, prov]),
+);
+
+export interface DoubleBlindWeaverProjection {
+  weaverProvince?: string;
+  weaverShortCode?: string;
+  weaverDisplayLabel?: string;
+}
+
+export function projectDoubleBlindWeaverIdentity(weaver: UserDoc | undefined): DoubleBlindWeaverProjection {
+  if (!weaver) return {};
+  const weaverShortCode = weaver.weaverNo?.trim().toUpperCase() || undefined;
+  const fromQuota = normalizeProvinceBase(weaver.cityQuotaKey?.split("-")[0] ?? "");
+  const fromCode = weaverShortCode && weaverShortCode.length >= 2 ? PROVINCE_BY_SHORT_CODE[weaverShortCode.slice(0, 2)] : undefined;
+  const weaverProvince = fromQuota || fromCode || undefined;
+  const weaverDisplayLabel = weaverProvince && weaverShortCode ? `${weaverProvince} · ${weaverShortCode}` : (weaverShortCode ?? weaverProvince);
+  return {
+    ...(weaverProvince ? { weaverProvince } : {}),
+    ...(weaverShortCode ? { weaverShortCode } : {}),
+    ...(weaverDisplayLabel ? { weaverDisplayLabel } : {}),
+  };
+}
+
 export interface BuyerOrderHistoryItem {
   order: OrderDoc; packageId?: string; packageStatus?: OrderPackageDoc["status"]; dueAt?: number; shippedAt?: number; signedAt?: number;
   trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentDoc["status"];
+  bagQrCode?: string; passportClaimedAt?: number;
+  weaverProvince?: string; weaverShortCode?: string; weaverDisplayLabel?: string; preferredWeaverShortCode?: string;
   prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
   latestRefund?: Pick<RefundDoc, "_id" | "status" | "trigger" | "amountFen" | "createdAt" | "completedAt">;
 }
@@ -477,17 +503,26 @@ export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit:
   ]);
   const pkgByOrderId = new Map<string, OrderPackageDoc>(), latestRefundByOrderId = new Map<string, RefundDoc>();
   for (const pkg of pkgs) for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
-  const relevantPkgIds = [...new Set([...pkgByOrderId.values()].map((p) => p._id))];
-  const shipMap = relevantPkgIds.length > 0 ? await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, relevantPkgIds.map((id) => shipmentId(id))) : new Map<string, ShipmentDoc>();
+  const relevantPkgs = [...new Set(pkgByOrderId.values())];
+  const relevantPkgIds = relevantPkgs.map((p) => p._id);
+  const weaverIds = [...new Set(relevantPkgs.map((p) => p.assignedWeaverId).filter((id): id is NonNullable<OrderPackageDoc["assignedWeaverId"]> => Boolean(id)))];
+  const [shipMap, weaverMap] = await Promise.all([
+    relevantPkgIds.length > 0 ? getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, relevantPkgIds.map((id) => shipmentId(id))) : Promise.resolve(new Map<string, ShipmentDoc>()),
+    weaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : Promise.resolve(new Map<string, UserDoc>()),
+  ]);
   for (const r of refunds) { const prev = latestRefundByOrderId.get(r.orderId); if (!prev || r.createdAt > prev.createdAt) latestRefundByOrderId.set(r.orderId, r); }
   return orders.map((order) => {
     const pkg = pkgByOrderId.get(order._id), ship = pkg ? shipMap.get(shipmentId(pkg._id)) : undefined, latestRef = latestRefundByOrderId.get(order._id);
+    const weaverProj = pkg?.assignedWeaverId ? projectDoubleBlindWeaverIdentity(weaverMap.get(pkg.assignedWeaverId)) : {};
     const payDoc = order.status === "unpaid" ? unpaidPayMap.get(order.paymentId ?? paymentId(order._id)) : undefined;
     const payTs = payDoc?.prepayCreatedAt ?? order.createdAt;
     const validPrepay = payDoc?.status === "init" && payDoc.prepayPayParams && nowUtcMs - payTs < 15 * MINUTE_MS;
+    const safeOrder: OrderDoc = order.preferredWeaverId ? { ...order, preferredWeaverId: undefined } : order;
     return {
-      order,
-      ...(pkg ? { packageId: pkg._id, packageStatus: pkg.status, dueAt: pkg.dueAt, shippedAt: pkg.shippedAt, signedAt: pkg.signedAt } : {}),
+      order: safeOrder,
+      ...(pkg ? { packageId: pkg._id, packageStatus: pkg.status, dueAt: pkg.dueAt, shippedAt: pkg.shippedAt, signedAt: pkg.signedAt, ...(pkg.bagQrCode ? { bagQrCode: pkg.bagQrCode } : {}), ...(pkg.passportClaimedAt ? { passportClaimedAt: pkg.passportClaimedAt } : {}) } : {}),
+      ...weaverProj,
+      ...(order.preferredWeaverShortCode ? { preferredWeaverShortCode: order.preferredWeaverShortCode } : {}),
       ...(ship ? { trackingNo: ship.trackingNo, carrierCode: ship.carrierCode, shipmentStatus: ship.status } : {}),
       ...(validPrepay ? { prepayPayParams: payDoc!.prepayPayParams, prepayCreatedAt: payTs } : {}),
       ...(latestRef ? { latestRefund: { _id: latestRef._id, status: latestRef.status, trigger: latestRef.trigger, amountFen: latestRef.amountFen, createdAt: latestRef.createdAt, completedAt: latestRef.completedAt } } : {}),

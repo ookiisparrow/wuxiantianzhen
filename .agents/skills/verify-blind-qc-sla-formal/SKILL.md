@@ -7,8 +7,8 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 
 本技能用 **TLA+ / TLC** 穷举单包裹成品提交（常规/疑重/免审）、留货入库质检、绑定织女的自审账号与两名独立审核员并发读快照/落锤/版本冲突重试、管理员仲裁、审核 SLA 超时幂等告警与取消包裹并发竞态的全部可达状态。
 
-- **SYNC_COMMIT**：`069b58a`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`cd1dca5fcff7774cbf997a32eb53c56c397a52ecf9ab3d826ef7828512f29faa`（仅在确认 `formal/blind-qc-sla/BlindQcSla.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`eeda4c7`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`6828bb6e8f5e46ea42f7f1d94ddd00756ef1e2f4be5ad888ddc7a509c47a31d0`（仅在确认 `formal/blind-qc-sla/BlindQcSla.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---

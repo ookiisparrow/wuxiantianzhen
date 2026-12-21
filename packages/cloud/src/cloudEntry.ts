@@ -2,7 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ALL_COLLECTION_NAMES, resolveEnvStageFromEnv, type EnvStage } from "@wxtz/shared";
 import { InMemoryDb } from "./kit/db.ts";
-import { createMockExternalPorts } from "./ports/index.ts";
+import { createMockExternalPorts, type CloudTempFileRequestItem } from "./ports/index.ts";
 import { pickNonEmptyString } from "./ports/http.ts";
 import { dispatchCloudAction, type ApiResponse } from "./runtime/router.ts";
 import type { CloudDatabaseLike } from "./runtime/wxCloudAdapter.ts";
@@ -10,7 +10,7 @@ import { createCloudMainHandler, type CloudBaseEvent, type CloudBaseHttpEvent, t
 
 export interface TcbAppLike {
   database(): CloudDatabaseLike;
-  getTempFileURL?(opts: { fileList: string[] }): Promise<{ fileList?: Array<{ fileID?: string; tempFileURL?: string }> }>;
+  getTempFileURL?(opts: { fileList: CloudTempFileRequestItem[] }): Promise<{ fileList?: Array<{ fileID?: string; tempFileURL?: string }> }>;
 }
 export interface TcbSdkLike {
   SYMBOL_CURRENT_ENV?: string | symbol;

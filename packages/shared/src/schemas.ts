@@ -94,7 +94,7 @@ export interface ProductDoc {
   priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: number; isOnSale: boolean; updatedAt: number;
 }
 export interface PatternStep {
-  rowNo: number; text: string; stitchCount?: number; note?: string; imageFileId?: string; videoId?: string;
+  rowNo: number; text: string; stitchCount?: number; note?: string; imageFileId?: string; imageUrl?: string; videoId?: string;
 }
 export interface PatternModuleDoc {
   _id: PatternModuleId; name: string; category: "body" | "head" | "outfit" | "accessory" | "joint";
@@ -118,6 +118,7 @@ export interface WeaverStockDoc {
 export interface OrderDoc {
   _id: OrderId; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; externalOrderId?: string;
   buyerUserId?: UserId; referrerCreatorId?: string; receiverAddrId?: AddressId; productId?: ProductId;
+  preferredWeaverShortCode?: string; preferredWeaverId?: UserId;
   skuCode: SkuCode; qty: number; totalPaidFen: Fen; buyerShipFeeFen: Fen;
   paymentId?: PaymentId; reservedStockDocId?: WeaverStockId;
   status: "unpaid" | "paid" | "fulfilled" | "refunding" | "refunded" | "closed";
@@ -134,12 +135,12 @@ export type PackageAftersaleState = "pending_review" | "cancel_pickup_pending" |
 export interface OrderPackageDoc {
   _id: PackageId; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; poolTarget: WeaverPool;
   orderIds: OrderId[]; externalOrderIds: string[]; buyerUserId?: UserId; buyerAntiSelfTokens?: string[];
-  buyerProvince: string; buyerCity: string; mergeKey?: string;
+  buyerProvince: string; buyerCity: string; mergeKey?: string; preferredWeaverId?: UserId;
   itemsSnapshot: PackageItemSnapshot[]; totalMin: number; status: OrderPackageStatus;
   preHoldStatus?: OrderPackageStatus; pendingRiskHoldReason?: string;
   assignedWeaverId?: UserId; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: WeaverStockId;
   attemptCount: number; lastManualResetAttempt?: number; reviewMode: "required" | "sampled" | "skip";
-  bagQrCode?: string; dispatchableAt: number; promisedShipDeadlineAt?: number;
+  bagQrCode?: string; passportClaimedByUserId?: UserId; passportClaimedAt?: number; dispatchableAt: number; promisedShipDeadlineAt?: number;
   doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number; pendingStockQcAt?: number;
   aftersaleState?: PackageAftersaleState; aftersaleOrderIds?: string[]; aftersaleRequestedAt?: number;
   confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
@@ -234,7 +235,8 @@ export interface YarnClaimDoc {
 }
 export interface BagStickerDoc {
   _id: BagStickerId; code: string; weaverId: UserId; batchId: BagStickerBatchId; status: BagStickerStatus;
-  boundPackageId?: PackageId; boundAt?: number; version: number;
+  boundPackageId?: PackageId; boundAt?: number;
+  passportClaimedByUserId?: UserId; passportClaimedAt?: number; version: number;
 }
 export const LEDGER_ACCOUNT_CODES = {
   ASSET_WXPAY_CASH: "ASSET_WXPAY_CASH", ASSET_DOUYIN_AR: "ASSET_DOUYIN_AR",

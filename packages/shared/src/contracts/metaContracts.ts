@@ -77,6 +77,7 @@ export const CLOUD_ACTION_META = {
   "buyer.subscribeRestock": { domain: "buyer", readOnly: false, authLevel: "buyer" },
   "buyer.submitTicket": { domain: "buyer", readOnly: false, authLevel: "buyer" },
   "buyer.myTickets": { domain: "buyer", readOnly: true, authLevel: "buyer" },
+  "buyer.claimPassport": { domain: "buyer", readOnly: false, authLevel: "buyer" },
 
   "admin.login": { domain: "admin", readOnly: false, authLevel: "public" },
   "admin.refreshSession": { domain: "admin", readOnly: false, authLevel: "public" },

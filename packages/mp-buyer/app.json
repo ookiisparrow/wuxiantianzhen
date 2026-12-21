@@ -1,7 +1,8 @@
 {
   "pages": [
     "pages/mall/index",
-    "pages/order/index"
+    "pages/order/index",
+    "pages/passport/index"
   ],
   "window": {
     "navigationBarTitleText": "无限天真手作商城",

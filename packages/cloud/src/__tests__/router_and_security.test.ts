@@ -239,7 +239,7 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   const fakeTcbDb = makeTcbDatabaseFromMemory(db);
   const fakeWxCloud: CloudBaseSdkLike = {
     DYNAMIC_CURRENT_ENV: "gengduomi-test", init() {}, database: () => fakeTcbDb, getWXContext: () => ({}),
-    async getTempFileURL({ fileList }) { return { fileList: fileList.map((fileID) => ({ fileID, tempFileURL: `https://cdn.example.com/${encodeURIComponent(fileID)}` })) }; },
+    async getTempFileURL({ fileList }) { return { fileList: fileList.map((entry) => { const fileID = typeof entry === "string" ? entry : entry.fileID; return { fileID, tempFileURL: `https://cdn.example.com/${encodeURIComponent(fileID)}` }; }) }; },
   };
   const main = createCloudMainHandler({ wxCloud: fakeWxCloud, sdkFlavor: "tcb", ports, adminJwtSecret: TEST_SECRET, adminPasscode: "WxtzTestPass2026!" });
   const postApi = async (m: typeof main, body: Record<string, unknown>, headers?: Record<string, string>) => JSON.parse((await m({ httpMethod: "POST", path: "/wxtz-api", headers, body: JSON.stringify(body) })).body);
