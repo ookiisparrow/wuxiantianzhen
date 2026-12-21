@@ -54,13 +54,20 @@ import {
   applyEnvSlotToTarget,
   buildEnvRuntimeSlotFromSource,
   buildProdProfile,
+  buildStagingProfile,
+  collectKnownStagingUrls,
   isLinkedWorktreeRoot,
   isPidAlive,
+  loadWorkstationExtState,
   migrateLegacyWorkstationStateIfNeeded,
   resolveWorkstationStatePath,
+  saveWorkstationExtState,
   toEnvSlotKey,
   type EnvSlotFieldKey,
+  type ExtendedEnvRuntimeSlot,
+  type PersistedStagingCloudProfile,
 } from "./server/stateMigrationAndLock.ts";
+import { DEFAULT_HOT_FOLDER_STABILITY_MS } from "./engine/cruiseAndStockOps.ts";
 import {
   DEFAULT_PROD_CLOUD_ENDPOINT_URL,
   loadWorkstationStateWithBackup,
@@ -132,6 +139,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     migrateLegacyWorkstationStateIfNeeded({ targetStatePath: resolvedStatePath, targetOverridePath: overridePath });
   }
   const { state: persisted, corruptBackupPath } = loadWorkstationStateWithBackup(resolvedStatePath);
+  const extPersisted = loadWorkstationExtState(resolvedStatePath);
   const mergedInit: Partial<WorkstationConfig> = {
     ...(persisted.config ?? {}),
     ...(opts.initialConfig ?? {}),
@@ -163,12 +171,19 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ? opts.initialConfig!.alertWebhookUrl!.trim()
     : nonEmptyStr(mergedInit.alertWebhookUrl, process.env.WXTZ_ALERT_WEBHOOK_URL);
 
+  let initialStagingProfile: PersistedStagingCloudProfile | undefined = extPersisted.stagingProfile
+    ? { ...extPersisted.stagingProfile }
+    : undefined;
+  const initialKnownStagingUrls = collectKnownStagingUrls(initialStagingProfile);
+  const inferInitialStage = (rawUrl: string) =>
+    inferEnvStageFromUrl(rawUrl, initialKnownStagingUrls.length > 0 ? { stagingUrls: initialKnownStagingUrls } : undefined);
+
   let initialProdProfile: PersistedProdCloudProfile | undefined = persisted.prodProfile
     ? { ...persisted.prodProfile }
     : undefined;
   let _hydratedProdProfile = false;
   if (!initialProdProfile) {
-    if (inferEnvStageFromUrl(cloudEndpointUrl) === "prod") {
+    if (inferInitialStage(cloudEndpointUrl) === "prod") {
       initialProdProfile = buildProdProfile({
         cloudEndpointUrl,
         cloudAdminToken,
@@ -176,7 +191,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         deviceRefreshToken,
       });
       _hydratedProdProfile = true;
-    } else if (deviceId && deviceRefreshToken) {
+    } else if (inferInitialStage(cloudEndpointUrl) !== "staging" && deviceId && deviceRefreshToken) {
       initialProdProfile = buildProdProfile({
         cloudEndpointUrl: DEFAULT_PROD_CLOUD_ENDPOINT_URL,
         deviceId,
@@ -185,8 +200,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       _hydratedProdProfile = true;
     }
   }
+  if (!initialStagingProfile && inferInitialStage(cloudEndpointUrl) === "staging") {
+    initialStagingProfile = buildStagingProfile({
+      cloudEndpointUrl,
+      cloudAdminToken,
+      deviceId,
+      deviceRefreshToken,
+    });
+  }
 
-  const initialSlotKey = toEnvSlotKey(cloudEndpointUrl);
+  const initialSlotKey = toEnvSlotKey(cloudEndpointUrl, collectKnownStagingUrls(initialStagingProfile));
   const initialEnvSlots: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = { ...(persisted.envSlots ?? {}) };
   const legacyBootSlot: PersistedEnvRuntimeSlot = buildEnvRuntimeSlotFromSource(persisted);
   const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? legacyBootSlot;
@@ -194,19 +217,43 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     initialEnvSlots[initialSlotKey] = activeBootSlot;
   }
 
+  const initialEnvExtSlots: Partial<Record<EnvRuntimeSlotKey, ExtendedEnvRuntimeSlot>> = { ...(extPersisted.envExtSlots ?? {}) };
+  const hasPersistedExtSlots = Object.keys(initialEnvExtSlots).length > 0;
+  const buildExtSlotFromFields = (src: ExtendedEnvRuntimeSlot): ExtendedEnvRuntimeSlot => {
+    const out: ExtendedEnvRuntimeSlot = {};
+    if (src.exportCooldownUntil && Object.keys(src.exportCooldownUntil).length > 0) out.exportCooldownUntil = { ...src.exportCooldownUntil };
+    if (src.pendingExportTasks && Object.keys(src.pendingExportTasks).length > 0) out.pendingExportTasks = { ...src.pendingExportTasks };
+    if (src.pendingExportTaskMeta && Object.keys(src.pendingExportTaskMeta).length > 0) out.pendingExportTaskMeta = { ...src.pendingExportTaskMeta };
+    if (src.learnedProductIdBySku && Object.keys(src.learnedProductIdBySku).length > 0) out.learnedProductIdBySku = { ...src.learnedProductIdBySku };
+    return out;
+  };
+  const legacyBootExtSlot = buildExtSlotFromFields({
+    exportCooldownUntil: persisted.exportCooldownUntil,
+    pendingExportTasks: persisted.pendingExportTasks,
+    pendingExportTaskMeta: persisted.pendingExportTaskMeta,
+    learnedProductIdBySku: persisted.learnedProductIdBySku,
+  });
+  const activeBootExtSlot: ExtendedEnvRuntimeSlot = initialEnvExtSlots[initialSlotKey] ?? (hasPersistedExtSlots ? {} : legacyBootExtSlot);
+  if (!initialEnvExtSlots[initialSlotKey] && Object.keys(activeBootExtSlot).length > 0) {
+    initialEnvExtSlots[initialSlotKey] = activeBootExtSlot;
+  }
+
   const state = {
     prodProfile: initialProdProfile,
+    stagingProfile: initialStagingProfile,
+    platformShopIdByShop: { ...(extPersisted.platformShopIdByShop ?? {}) } as Record<string, string>,
     envSlots: initialEnvSlots,
+    envExtSlots: initialEnvExtSlots,
     cloudSettings: undefined as CloudWorkstationSettings | undefined,
-    learnedProductIdBySku: { ...(persisted.learnedProductIdBySku ?? {}) } as Record<string, string>,
+    learnedProductIdBySku: { ...(activeBootExtSlot.learnedProductIdBySku ?? {}) } as Record<string, string>,
     dailySchedule: {} as NonNullable<PersistedEnvRuntimeSlot["dailySchedule"]>,
     dailySlotFailures: {} as NonNullable<PersistedEnvRuntimeSlot["dailySlotFailures"]>,
     syncCursors: {} as NonNullable<PersistedEnvRuntimeSlot["syncCursors"]>,
     processedCsvHashes: {} as Record<string, number>,
     lastDeltaProbe: undefined as DoudianDeltaProbeSnapshot | undefined,
-    exportCooldownUntil: { ...(persisted.exportCooldownUntil ?? {}) } as Partial<Record<DoudianExportReportKind, number>>,
-    pendingExportTasks: { ...(persisted.pendingExportTasks ?? {}) } as Partial<Record<DoudianExportReportKind, string>>,
-    pendingExportTaskMeta: { ...(persisted.pendingExportTaskMeta ?? {}) } as Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>,
+    exportCooldownUntil: { ...(activeBootExtSlot.exportCooldownUntil ?? {}) } as Partial<Record<DoudianExportReportKind, number>>,
+    pendingExportTasks: { ...(activeBootExtSlot.pendingExportTasks ?? {}) } as Partial<Record<DoudianExportReportKind, string>>,
+    pendingExportTaskMeta: { ...(activeBootExtSlot.pendingExportTaskMeta ?? {}) } as Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>,
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
     lastAutoStockCruiseAt: undefined as number | undefined,
     lastSyncedTargetStockBySku: undefined as Record<string, number> | undefined,
@@ -218,12 +265,27 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   applyEnvSlotToTarget(state as Record<EnvSlotFieldKey, unknown>, activeBootSlot);
   let engineRef: WorkstationAutopilotEngine | undefined;
   let preserveProdProfileCredsInPersist = false;
+  const getKnownStagingUrls = () => collectKnownStagingUrls(state.stagingProfile);
+  const inferStageWithKnown = (rawUrl: string) => {
+    const stagingUrls = getKnownStagingUrls();
+    return inferEnvStageFromUrl(rawUrl, stagingUrls.length > 0 ? { stagingUrls } : undefined);
+  };
+
+  const ENV_EXT_SLOT_FIELD_KEYS = new Set<string>([
+    "exportCooldownUntil",
+    "pendingExportTasks",
+    "pendingExportTaskMeta",
+    "learnedProductIdBySku",
+  ]);
 
   const syncActiveEnvSlot = (explicitKey?: EnvRuntimeSlotKey) => {
-    const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl);
+    const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl, getKnownStagingUrls());
     const slot = buildEnvRuntimeSlotFromSource(state);
     if (Object.keys(slot).length > 0) state.envSlots[key] = slot;
     else delete state.envSlots[key];
+    const extSlot = buildExtSlotFromFields(state);
+    if (Object.keys(extSlot).length > 0) state.envExtSlots[key] = extSlot;
+    else delete state.envExtSlots[key];
   };
 
   const syncProdProfileFromLiveConfig = (
@@ -238,7 +300,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     syncOpts?: { preserveRotatedCreds?: boolean },
   ) => {
     const ep = cfg.cloudEndpointUrl.trim();
-    if (inferEnvStageFromUrl(ep) !== "prod") return;
+    if (inferStageWithKnown(ep) !== "prod") return;
     const keepProfileCreds = Boolean(
       syncOpts?.preserveRotatedCreds &&
       state.prodProfile &&
@@ -252,6 +314,35 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       deviceRefreshToken: keepProfileCreds ? state.prodProfile!.deviceRefreshToken : cfg.deviceRefreshToken,
       autopilotEnabled: typeof cfg.autopilotEnabled === "boolean" ? cfg.autopilotEnabled : state.prodProfile?.autopilotEnabled,
       autopilotMode: cfg.autopilotMode ?? state.prodProfile?.autopilotMode,
+    });
+  };
+
+  const syncStagingProfileFromLiveConfig = (
+    cfg: {
+      cloudEndpointUrl: string;
+      cloudAdminToken?: string;
+      deviceId?: string;
+      deviceRefreshToken?: string;
+      autopilotEnabled?: boolean;
+      autopilotMode?: WorkstationConfig["autopilotMode"];
+    },
+    syncOpts?: { preserveRotatedCreds?: boolean },
+  ) => {
+    const ep = cfg.cloudEndpointUrl.trim();
+    if (inferStageWithKnown(ep) !== "staging") return;
+    const keepProfileCreds = Boolean(
+      syncOpts?.preserveRotatedCreds &&
+      state.stagingProfile &&
+      state.stagingProfile.cloudEndpointUrl === ep &&
+      state.stagingProfile.deviceRefreshToken?.trim(),
+    );
+    state.stagingProfile = buildStagingProfile({
+      cloudEndpointUrl: ep,
+      cloudAdminToken: keepProfileCreds ? (state.stagingProfile!.cloudAdminToken ?? cfg.cloudAdminToken) : cfg.cloudAdminToken,
+      deviceId: keepProfileCreds ? (state.stagingProfile!.deviceId ?? cfg.deviceId) : cfg.deviceId,
+      deviceRefreshToken: keepProfileCreds ? state.stagingProfile!.deviceRefreshToken : cfg.deviceRefreshToken,
+      autopilotEnabled: typeof cfg.autopilotEnabled === "boolean" ? cfg.autopilotEnabled : state.stagingProfile?.autopilotEnabled,
+      autopilotMode: cfg.autopilotMode ?? state.stagingProfile?.autopilotMode,
     });
   };
 
@@ -275,11 +366,24 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         else pendingStateSaveErrors.push(info);
       },
     });
+    if (resolvedStatePath) {
+      try {
+        saveWorkstationExtState(resolvedStatePath, {
+          ...(state.stagingProfile ? { stagingProfile: state.stagingProfile } : {}),
+          ...(Object.keys(state.platformShopIdByShop).length ? { platformShopIdByShop: state.platformShopIdByShop } : {}),
+          ...(Object.keys(state.envExtSlots).length ? { envExtSlots: state.envExtSlots } : {}),
+        });
+      } catch (err) {
+        const info = { statePath: `${resolvedStatePath}.ext.json`, reason: errMsg(err) };
+        if (engineRef) engineRef.recordPersistenceFailure("state_save", info.statePath, info.reason);
+        else pendingStateSaveErrors.push(info);
+      }
+    }
     return ok;
   };
   const patchState = <K extends keyof typeof state>(key: K, val: (typeof state)[K]) => {
     state[key] = val;
-    if (ENV_SLOT_FIELD_KEY_SET.has(key)) {
+    if (ENV_SLOT_FIELD_KEY_SET.has(key) || ENV_EXT_SLOT_FIELD_KEYS.has(key)) {
       syncActiveEnvSlot();
     }
     persistNow();
@@ -299,6 +403,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       if (next.refreshToken) deviceRefreshToken = next.refreshToken;
       if (next.deviceId) deviceId = next.deviceId;
       syncProdProfileFromLiveConfig({ cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken });
+      syncStagingProfileFromLiveConfig({ cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken });
       if (engineRef) {
         engineRef.applyRefreshedCloudToken({
           cloudAdminToken: next.token,
@@ -357,6 +462,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     dispatchCheckpointPath: resolvedDispatchWalPath,
     ...(opts.waybillRetryDelaysMs ? { waybillRetryDelaysMs: opts.waybillRetryDelaysMs } : {}),
   });
+  egoDriver.setForensics(forensics);
+  const mergedShopBindings = { ...state.platformShopIdByShop, ...egoDriver.getShopBindings() };
+  if (Object.keys(mergedShopBindings).length > 0) {
+    egoDriver.setShopBindings(mergedShopBindings);
+    state.platformShopIdByShop = mergedShopBindings;
+  }
+  egoDriver.setShopBindingsObserver((bindings) => {
+    state.platformShopIdByShop = { ...bindings };
+    persistNow();
+  });
 
   const envOpenApi: DoudianOpenApiConfig | undefined =
     opts.openApiConfig ??
@@ -380,7 +495,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const wsHub = new MinimalWsHub();
   let taskQueueRef: WorkstationTaskQueue | undefined;
   const buildProdSwitchStatus = (liveCfg: WorkstationConfig): ProdSwitchStatusSnapshot => {
-    const isCurrentlyProd = inferEnvStageFromUrl(liveCfg.cloudEndpointUrl) === "prod";
+    const isCurrentlyProd = inferStageWithKnown(liveCfg.cloudEndpointUrl) === "prod";
     const profile = state.prodProfile;
     const prodEndpointUrl =
       profile?.cloudEndpointUrl ||
@@ -408,10 +523,52 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       prodEndpointLocked: liveCfg.prodEndpointLocked !== false,
     };
   };
+  const buildStagingSwitchStatus = (liveCfg: WorkstationConfig) => {
+    const isCurrentlyStaging = inferStageWithKnown(liveCfg.cloudEndpointUrl) === "staging";
+    const profile = state.stagingProfile;
+    const stagingEndpointUrl =
+      profile?.cloudEndpointUrl ||
+      (isCurrentlyStaging ? liveCfg.cloudEndpointUrl.trim() : (process.env.WXTZ_STAGING_API_URL?.trim() || ""));
+    const stagingToken = profile
+      ? (profile.cloudAdminToken ?? "").trim()
+      : isCurrentlyStaging
+        ? liveCfg.cloudAdminToken.trim()
+        : "";
+    const stagingDevId = profile
+      ? (profile.deviceId ?? "").trim()
+      : isCurrentlyStaging
+        ? (liveCfg.deviceId ?? "").trim()
+        : "";
+    const stagingRefresh = profile
+      ? (profile.deviceRefreshToken ?? "").trim()
+      : isCurrentlyStaging
+        ? (liveCfg.deviceRefreshToken ?? "").trim()
+        : "";
+    return {
+      stagingEndpointUrl,
+      hasStagingToken: Boolean(stagingToken),
+      hasStagingDeviceRefreshToken: Boolean(stagingDevId && stagingRefresh),
+      ...(stagingDevId ? { stagingDeviceId: stagingDevId } : {}),
+    };
+  };
+  const buildCombinedEnvSlots = () => {
+    const activeKey = toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl, getKnownStagingUrls());
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const key of ["prod", "staging", "local"] as const) {
+      const base = key === activeKey ? buildEnvRuntimeSlotFromSource(state) : (state.envSlots[key] ?? {});
+      const ext = key === activeKey ? buildExtSlotFromFields(state) : (state.envExtSlots[key] ?? {});
+      const combined = { ...base, ...ext };
+      if (Object.keys(combined).length > 0) out[key] = combined;
+    }
+    return out;
+  };
   const buildStatePayload = (snap?: ReturnType<WorkstationAutopilotEngine["getSnapshot"]>) => ({
     ...(snap ?? engine.getSnapshot()),
     ...(taskQueueRef ? { queue: taskQueueRef.getSnapshot() } : {}),
     prodSwitchStatus: buildProdSwitchStatus(engine.getConfig()),
+    stagingSwitchStatus: buildStagingSwitchStatus(engine.getConfig()),
+    envSlots: buildCombinedEnvSlots(),
+    shopBindings: egoDriver.getShopBindings(),
   });
 
   const engine = new WorkstationAutopilotEngine({
@@ -447,6 +604,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     },
     onConfigPersist: (cfg) => {
       syncProdProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
+      syncStagingProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
       persistNow(cfg);
     },
     onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
@@ -485,6 +643,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onStateChange: (snap) => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
   });
   engineRef = engine;
+  engine.setHotFolderPolicy({ scopeByEnv: true, minFileStabilityMs: DEFAULT_HOT_FOLDER_STABILITY_MS });
+  engine.setKnownStagingUrls(getKnownStagingUrls());
   openApiDriver?.setShouldAbort(() => engine.isAborting());
   for (const errInfo of pendingStateSaveErrors.splice(0)) {
     engine.recordPersistenceFailure("state_save", errInfo.statePath, errInfo.reason);
@@ -590,16 +750,31 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const swapEnvRuntimeSlot = (fromStage: EnvRuntimeSlotKey, toStage: EnvRuntimeSlotKey) => {
     if (fromStage === toStage) return;
+    const exported = engine.exportEnvironmentRuntimeSlot();
     const outgoing = buildEnvRuntimeSlotFromSource({
-      ...engine.exportEnvironmentRuntimeSlot(),
+      ...exported,
       ...(Object.keys(egoDriver.getSyncCursors()).length ? { syncCursors: egoDriver.getSyncCursors() } : {}),
     });
     if (Object.keys(outgoing).length > 0) state.envSlots[fromStage] = outgoing;
     else delete state.envSlots[fromStage];
+    const outgoingExt = buildExtSlotFromFields({
+      exportCooldownUntil: exported.exportCooldownUntil,
+      pendingExportTasks: exported.pendingExportTasks,
+      pendingExportTaskMeta: exported.pendingExportTaskMeta,
+      learnedProductIdBySku: egoDriver.getLearnedProductIds(),
+    });
+    if (Object.keys(outgoingExt).length > 0) state.envExtSlots[fromStage] = outgoingExt;
+    else delete state.envExtSlots[fromStage];
     const incoming: PersistedEnvRuntimeSlot = state.envSlots[toStage] ?? {};
+    const incomingExt: ExtendedEnvRuntimeSlot = state.envExtSlots[toStage] ?? {};
     egoDriver.setSyncCursors(incoming.syncCursors);
-    engine.swapEnvironmentRuntimeSlot(incoming);
+    egoDriver.setLearnedProductIds(incomingExt.learnedProductIdBySku);
+    engine.swapEnvironmentRuntimeSlot({ ...incoming, ...incomingExt });
     applyEnvSlotToTarget(state as Record<EnvSlotFieldKey, unknown>, incoming);
+    state.exportCooldownUntil = { ...(incomingExt.exportCooldownUntil ?? {}) };
+    state.pendingExportTasks = { ...(incomingExt.pendingExportTasks ?? {}) };
+    state.pendingExportTaskMeta = { ...(incomingExt.pendingExportTaskMeta ?? {}) };
+    state.learnedProductIdBySku = { ...(incomingExt.learnedProductIdBySku ?? {}) };
   };
 
   const clearInvalidProdProfileCreds = () => {
@@ -609,6 +784,18 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(state.prodProfile.deviceId ? { deviceId: state.prodProfile.deviceId } : {}),
       ...(typeof state.prodProfile.autopilotEnabled === "boolean" ? { autopilotEnabled: state.prodProfile.autopilotEnabled } : {}),
       ...(state.prodProfile.autopilotMode ? { autopilotMode: state.prodProfile.autopilotMode } : {}),
+      updatedAt: Date.now(),
+    };
+    persistNow();
+  };
+
+  const clearInvalidStagingProfileCreds = () => {
+    if (!state.stagingProfile) return;
+    state.stagingProfile = {
+      cloudEndpointUrl: state.stagingProfile.cloudEndpointUrl,
+      ...(state.stagingProfile.deviceId ? { deviceId: state.stagingProfile.deviceId } : {}),
+      ...(typeof state.stagingProfile.autopilotEnabled === "boolean" ? { autopilotEnabled: state.stagingProfile.autopilotEnabled } : {}),
+      ...(state.stagingProfile.autopilotMode ? { autopilotMode: state.stagingProfile.autopilotMode } : {}),
       updatedAt: Date.now(),
     };
     persistNow();
@@ -645,6 +832,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     setProdProfile: (profile: PersistedProdCloudProfile | undefined) => { state.prodProfile = profile; },
     clearInvalidProdProfileCreds,
     syncProdProfileFromLiveConfig,
+    getStagingProfile: () => state.stagingProfile,
+    setStagingProfile: (profile: PersistedStagingCloudProfile | undefined) => {
+      state.stagingProfile = profile;
+      engine.setKnownStagingUrls(getKnownStagingUrls());
+    },
+    clearInvalidStagingProfileCreds,
+    syncStagingProfileFromLiveConfig,
+    getKnownStagingUrls,
     setPreserveProdProfileCreds: (val: boolean) => { preserveProdProfileCredsInPersist = val; },
     swapEnvRuntimeSlot,
     persistNow,

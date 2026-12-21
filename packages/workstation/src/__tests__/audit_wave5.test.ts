@@ -1072,6 +1072,7 @@ test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound 
         }),
       }, async ({ ws, req }) => {
         await assert.rejects(() => ws.engine.executeDispatchWave({ mode: "full_auto" }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);
+        await assert.rejects(() => ws.engine.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }), /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/);
         assert.equal((await fetch(`${twin.origin}/__chaos/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ autoWaf: { enabled: true, maxReqPer10s: 4, maxReqPer60s: 20, maxHeavyGoodsPer60s: 2, crossEndpointContagionMs: 60_000 } }) })).status, 200);
 
         for (let i = 0; i < 4; i++) {
@@ -1092,6 +1093,7 @@ test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound 
         await fetch(`${twin.origin}/__chaos/captcha/solve`, { method: "POST" });
         assert.equal(((await (await fetch(`${twin.origin}/api/order/tabcnt?tab=stock_up`)).json()) as { code?: number }).code, 0);
 
+        ws.engine.updateConfig({ cloudEndpointUrl: PROD_DB });
         await assert.rejects(() => ws.engine.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }), /CAPTCHA_REQUIRED/);
         assert.ok(ws.engine.getSnapshot().riskPaused?.incidentId);
 

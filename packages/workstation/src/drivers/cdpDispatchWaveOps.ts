@@ -196,6 +196,8 @@ export interface DispatchWaveOpDeps {
   updateSyncCursors: (patch: SyncCursorsState) => void;
   reconcilePendingDispatchWal: (forceReconcile: boolean) => Promise<void>;
   assertValidAftersaleCapture: (cap: PassiveCaptureResult, label: string) => PassiveCaptureResult["responses"];
+  verifyCaptureShopIdentity?: (cap: PassiveCaptureResult, label: string) => void;
+  verifyActiveShopIdentity?: (label: string) => void;
 }
 
 export async function executeDispatchWaveOp(
@@ -269,6 +271,7 @@ export async function executeDispatchWaveOp(
       for (const chunk of chunkArray(queryIds, 160)) {
         const cap = await deps.transport.queryAftersalesByOrderIds(chunk);
         assertCaptureHealthy(cap, "发前精准退单核对");
+        deps.verifyCaptureShopIdentity?.(cap, "发前精准退单核对");
         const merged = mergeDoudianAftersaleResponses(deps.assertValidAftersaleCapture(cap, "发前精准退单核对"));
         if (merged.unrecognizedStatusCount > 0) throw new Error(`发前精准退单核对含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止发件`);
         for (const r of merged.rows) {
@@ -366,6 +369,7 @@ export async function executeDispatchWaveOp(
   let pendingUpload: Promise<void> | null = null;
   const flushPending = async () => { if (!pendingUpload) return; const p = pendingUpload; pendingUpload = null; await p; };
 
+  deps.verifyActiveShopIdentity?.("执行发件波次");
   const res = await runDispatchWaveWriter(
     {
       transport: dispatchTransport,

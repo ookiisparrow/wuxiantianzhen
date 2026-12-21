@@ -236,11 +236,14 @@ export async function syncProductSafeStocksOp(
     getShouldAbort: () => (() => boolean) | undefined;
     captureEndpoint: CaptureEndpointFn;
     rememberSkuProductIds: (map?: Record<string, string>) => Promise<void>;
+    verifyActiveShopIdentity?: (label: string) => void;
+    verifyPayloadShopIdentity?: (body: unknown, label: string) => void;
   },
   targets: StockSyncTarget[],
   lockToken: BrowserLockToken,
 ): Promise<StockSyncResult> {
   const products = await fetchCurrentShelfProductsOp(deps.captureEndpoint);
+  deps.verifyActiveShopIdentity?.("抖店库存同步");
   const embeddedPidBySku = new Map<string, string>();
   for (const p of products) {
     if (p.skuCode) embeddedPidBySku.set(p.skuCode.trim().toUpperCase(), p.productId);
@@ -276,6 +279,7 @@ export async function syncProductSafeStocksOp(
     const res = await fetchPreview.call(deps.transport, productId);
     if (res.authRedirected) throw new Error(`AUTH_EXPIRED: 抖店商品库存预览（${productId}）登录已失效，请在 ego lite 中重新扫码登录`);
     if (res.captchaDetected) throw new Error(`CAPTCHA_REQUIRED: 抖店商品库存预览（${productId}）触发安全验证，请人工处理后重试`);
+    deps.verifyPayloadShopIdentity?.(res.body, `商品库存预览（${productId}）`);
     const parsed = res.ok && res.body ? parseDoudianPreviewOnlineJson(res.body) : null;
     previewCache.set(productId, parsed);
     for (const s of parsed?.skus ?? []) {
@@ -367,6 +371,7 @@ export async function syncProductSafeStocksOp(
       }
     }
 
+    deps.verifyActiveShopIdentity?.("抖店库存直连写入");
     const upd = await execDirect.call(deps.transport, {
       productId, skuId: matchedSku.skuId, skuCode: target.skuCode, specDetailIds: matchedSku.specDetailIds.join(","),
       stepStockNum: matchedSku.stepStockNum, currentStock, targetStock: effectiveTarget, reqToken: preview.reqToken, lockToken,
@@ -432,10 +437,13 @@ export async function pullOrdersAndAftersalesOp(
     reconcilePendingDispatchWal: (forceReconcile: boolean) => Promise<void>;
     captureEndpoint: CaptureEndpointFn;
     rememberSkuProductIds: (map?: Record<string, string>) => Promise<void>;
+    verifyObservedShopId?: (observedShopId: string | undefined, label: string) => void;
+    verifyActiveShopIdentity?: (label: string) => void;
   },
   opts?: {
     forceFull?: boolean;
     skipPrePullWalReconcile?: boolean;
+    skipAftersalePull?: boolean;
     priorDeltaProbe?: DoudianDeltaProbeSnapshot;
     onDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
     onSyncedDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
@@ -452,6 +460,11 @@ export async function pullOrdersAndAftersalesOp(
     opts?.onDeltaProbe?.(probe);
     if (probe.authRedirected) throw new Error("AUTH_EXPIRED: 抖店轻探针检测到登录已失效，请在 ego lite 中重新扫码登录");
     if (probe.captchaDetected) throw new Error("CAPTCHA_REQUIRED: 抖店轻探针检测到安全验证，请人工处理后重试");
+    if (typeof probe.errorDetail === "string" && /SHOP_MISMATCH/.test(probe.errorDetail)) {
+      throw new Error(probe.errorDetail);
+    }
+    const probeShopId = isRecord(probe) && typeof probe.observedShopId === "string" ? probe.observedShopId : undefined;
+    if (probeShopId) deps.verifyObservedShopId?.(probeShopId, "抖店轻探针");
     if (opts?.priorDeltaProbe?.ok) {
       const cursors = deps.getSyncCursors();
       const unchanged =
@@ -500,13 +513,24 @@ export async function pullOrdersAndAftersalesOp(
   }
 
   const afterStart30dSec = nowSec - 30 * 86400;
-  const afterCap = await deps.captureEndpoint("aftersaleList", "售后列表", {
-    paginate: true, maxPages: 30, preferMaxPageSize: true, stopBeforeEpochSec: afterStart30dSec, applyTimeStartSec: afterStart30dSec,
-  });
-  const afterMerged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(afterCap, "抓单拦退"));
-  if (afterMerged.unrecognizedStatusCount > 0) {
-    throw new Error(`售后 JSON 含 ${afterMerged.unrecognizedStatusCount} 条未识别状态，按 Fail-Closed 中止自动入库防漏拦退单`);
+  let afterCap: PassiveCaptureResult | undefined;
+  let afterMerged: ReturnType<typeof mergeDoudianAftersaleResponses> = {
+    rows: [],
+    skippedClosedCount: 0,
+    unrecognizedStatusCount: 0,
+    closedOrderIds: [],
+    closedEntries: [],
+  };
+  if (!opts?.skipAftersalePull) {
+    afterCap = await deps.captureEndpoint("aftersaleList", "售后列表", {
+      paginate: true, maxPages: 30, preferMaxPageSize: true, stopBeforeEpochSec: afterStart30dSec, applyTimeStartSec: afterStart30dSec,
+    });
+    afterMerged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(afterCap, "抓单拦退"));
+    if (afterMerged.unrecognizedStatusCount > 0) {
+      throw new Error(`售后 JSON 含 ${afterMerged.unrecognizedStatusCount} 条未识别状态，按 Fail-Closed 中止自动入库防漏拦退单`);
+    }
   }
+  deps.verifyActiveShopIdentity?.("抓单拦退入库");
 
   const refundRows = afterMerged.rows;
   const highRiskMakingRefunds: string[] = [];
@@ -540,11 +564,11 @@ export async function pullOrdersAndAftersalesOp(
     });
   }
 
-  const nextWm = afterCap.newestItemEpochSec;
+  const nextWm = afterCap?.newestItemEpochSec;
   if (nextWm) deps.updateSyncCursors({ aftersaleWatermarkSec: nextWm });
   const isolatedOrderIds = [...new Set([...missingChildIdOrderIds, ...invalidFieldOrderIds])];
-  deps.markCompletedInitialAftersalePull();
-  if (currentProbe?.ok) opts?.onSyncedDeltaProbe?.(currentProbe);
+  if (!opts?.skipAftersalePull) deps.markCompletedInitialAftersalePull();
+  if (currentProbe?.ok && !opts?.skipAftersalePull) opts?.onSyncedDeltaProbe?.(currentProbe);
 
   const evalOv = (ep: "orderList" | "aftersaleList", cap: PassiveCaptureResult | undefined, count: number, maxPages: number) =>
     evaluatePageCaptureOverflow({
@@ -553,8 +577,16 @@ export async function pullOrdersAndAftersalesOp(
       softOverflowThreshold: cap?.captureMethod === "direct_fetch" ? 2500 : 800,
     });
   const ovOrd = evalOv("orderList", orderCap, orderRows.length, 50);
-  const ovAft = evalOv("aftersaleList", afterCap, refundRows.length, 30);
-  const overflowWarning = ovOrd.overflow ? ovOrd : ovAft.overflow ? ovAft : ovOrd.utilizationPct >= ovAft.utilizationPct ? ovOrd : ovAft;
+  const ovAft = opts?.skipAftersalePull ? undefined : evalOv("aftersaleList", afterCap, refundRows.length, 30);
+  const overflowWarning = !ovAft
+    ? ovOrd
+    : ovOrd.overflow
+      ? ovOrd
+      : ovAft.overflow
+        ? ovAft
+        : ovOrd.utilizationPct >= ovAft.utilizationPct
+          ? ovOrd
+          : ovAft;
   const finalCursors = deps.getSyncCursors();
 
   return {
@@ -571,10 +603,10 @@ export async function pullOrdersAndAftersalesOp(
       ...(orderCap?.pageSizeObserved ? { orderPageSize: orderCap.pageSizeObserved } : {}),
       ...(orderCap?.stopReason ? { orderStopReason: orderCap.stopReason } : {}),
       ...(skipOrderList ? { orderCaptureMethod: "delta_skipped" as const } : orderCap?.captureMethod ? { orderCaptureMethod: orderCap.captureMethod } : {}),
-      aftersalePagesCaptured: afterCap.pagesCaptured ?? 1,
-      ...(afterCap.pageSizeObserved ? { aftersalePageSize: afterCap.pageSizeObserved } : {}),
-      ...(afterCap.stopReason ? { aftersaleStopReason: afterCap.stopReason } : {}),
-      ...(afterCap.captureMethod ? { aftersaleCaptureMethod: afterCap.captureMethod } : {}),
+      aftersalePagesCaptured: opts?.skipAftersalePull ? 0 : (afterCap?.pagesCaptured ?? 1),
+      ...(afterCap?.pageSizeObserved ? { aftersalePageSize: afterCap.pageSizeObserved } : {}),
+      ...(afterCap?.stopReason ? { aftersaleStopReason: afterCap.stopReason } : {}),
+      ...(opts?.skipAftersalePull ? { aftersaleCaptureMethod: "scheduled_csv" as const } : afterCap?.captureMethod ? { aftersaleCaptureMethod: afterCap.captureMethod } : {}),
       ...(finalCursors.aftersaleWatermarkSec ? { aftersaleWatermarkSec: finalCursors.aftersaleWatermarkSec } : {}),
       durationMs: Math.max(0, Date.now() - startedAt),
     },
