@@ -53,7 +53,7 @@ export const JD_URGENT_CUTOFF_HOUR_CST = 18;
 export const JD_URGENT_CUTOFF_MINUTE_CST = 0;
 export const JD_URGENT_CUTOFF_LEAD_MINUTES = 10;
 
-export const AUTO_RESHIP_OVERDUE_PICKUP_HOURS = 6;
+export const AUTO_RESHIP_OVERDUE_PICKUP_HOURS = 2;
 
 export function parseCstHmToMinutes(hm: string): number | null {
   if (typeof hm !== "string" || !HHMM_CST_RE.test(hm)) return null;

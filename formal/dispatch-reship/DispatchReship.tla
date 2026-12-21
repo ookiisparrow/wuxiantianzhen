@@ -36,7 +36,7 @@ VARIABLES
   shipTrack,          \* Tracks \cup {NoTrack}
   voided,             \* SUBSET Tracks (ship.voidedTrackingNos)
   reshipCount,        \* 0..2 (ship.autoReshipCount, AUTO_RESHIP_MAX_COUNT = 2)
-  overdue,            \* BOOLEAN (6h CST overdue or weaverReportCourierNoShow)
+  overdue,            \* BOOLEAN (2h CST overdue, 24h pickup deadline, or weaverReportCourierNoShow)
   \* Workstation persistent WAL (survives crashes)
   walDispStatus,      \* {"none", "submitting", "pending_waybill_upload"}
   walDispTrack,       \* Tracks \cup {NoTrack}
@@ -250,9 +250,24 @@ ApplyRecordAutoReship(t) ==
     /\ shipStatus' = "pickup_scheduled"
     /\ shipTrack' = t
     /\ voided' = voided \cup (IF shipTrack # NoTrack /\ shipTrack # t THEN {shipTrack} ELSE {})
-    /\ reshipCount' = reshipCount + 1
+    /\ reshipCount' = IF reshipCount < 2 THEN reshipCount + 1 ELSE reshipCount
     /\ overdue' = FALSE
     /\ UNCHANGED <<pkgStatus, aft, hasConfirmedRefund>>
+
+\* packages/cloud/src/services/douyinCsv/reshipAndReset.ts:62-103 (recordAutoReshipCancelOnly tx)
+ApplyRecordAutoReshipCancelOnly(expectedTrack) ==
+  IF pkgStatus \in {"ready_to_ship", "manual_hold"}
+     /\ shipStatus = "pickup_scheduled"
+     /\ (expectedTrack = NoTrack \/ shipTrack = expectedTrack)
+  THEN
+    /\ shipStatus' = "ready_to_ship"
+    /\ shipTrack' = NoTrack
+    /\ voided' = voided \cup (IF shipTrack # NoTrack THEN {shipTrack} ELSE {})
+    /\ reshipCount' = IF reshipCount < 2 THEN reshipCount + 1 ELSE reshipCount
+    /\ overdue' = FALSE
+    /\ UNCHANGED <<pkgStatus, aft, hasConfirmedRefund>>
+  ELSE
+    UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue>>
 
 \* ---------------------------------------------------------------------------
 \* 1. Environment actions (Buyer / Merchant / Courier / Clock)
@@ -384,19 +399,32 @@ WsReconcileDispPhaseBStuck ==
                  walReshipStatus, walReshipTrack,
                  wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, alerted>>
 
-\* Phase A1: Replay saved reship waybill via admin.recordAutoReship (dispatchWalReconciler.ts:170-190)
+\* Phase A1: Replay saved reship waybill via admin.recordAutoReship, or on INVALID_STATE_TRANSITION (~CanRecordAutoReship)
+\* self-heal via optional cancelScheduledPickup + recordAutoReshipCancelOnly or fallback admin.importDouyinLogistics
+\* (dispatchWalReconciler.ts:144-256)
 WsReconcileReshipSavedOk ==
   /\ wsPc = "idle"
   /\ walReshipStatus = "pending_waybill_upload"
   /\ walReshipTrack # NoTrack
-  /\ CanRecordAutoReship(walReshipTrack)
-  /\ ApplyRecordAutoReship(walReshipTrack)
+  /\ \/ ( /\ CanRecordAutoReship(walReshipTrack)
+          /\ ApplyRecordAutoReship(walReshipTrack)
+          /\ UNCHANGED <<dd, alerted>> )
+     \/ ( /\ ~CanRecordAutoReship(walReshipTrack)
+          /\ dd[walReshipTrack] \in {"live", "cancelled"}
+          /\ dd' = [dd EXCEPT ![walReshipTrack] = "cancelled"]
+          /\ ApplyRecordAutoReshipCancelOnly(NoTrack)
+          /\ UNCHANGED <<alerted>> )
+     \/ ( /\ ~CanRecordAutoReship(walReshipTrack)
+          /\ \E isPicked \in (IF dd[walReshipTrack] = "picked" THEN {FALSE, TRUE} ELSE {FALSE}) :
+               ApplyImportLogistics(walReshipTrack, isPicked)
+          /\ UNCHANGED <<dd>> )
   /\ walReshipStatus' = "none"
   /\ walReshipTrack' = NoTrack
-  /\ UNCHANGED <<dd, nextIdx, refund, walDispStatus, walDispTrack,
-                 wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, alerted, walStuckAlert>>
+  /\ UNCHANGED <<nextIdx, refund, walDispStatus, walDispTrack,
+                 wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, walStuckAlert>>
 
-\* Phase A1/B (reship) rejected or ParcelCenter unmatched -> Fail-Closed (dispatchWalReconciler.ts:186-190, 300-303, 324-348)
+\* Phase A1/B (reship) transient failure, import failure, or ParcelCenter unmatched -> Fail-Closed
+\* dispatchWalReconciler.ts:211-345
 WsReconcileReshipStuck ==
   /\ wsPc = "idle"
   /\ walReshipStatus # "none"
@@ -413,17 +441,28 @@ WsReconcileReshipStuck ==
                  walDispStatus, walDispTrack,
                  wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, alerted>>
 
-\* Phase B (reship): ParcelCenter matches live/picked booking t and recordAutoReship succeeds (dispatchWalReconciler.ts:289-303)
+\* Phase B (reship): ParcelCenter matches live/picked booking t and resolves via recordAutoReship,
+\* or on INVALID_STATE_TRANSITION (~CanRecordAutoReship) self-heals via cancel+cancelOnly or importDouyinLogistics
+\* (dispatchWalReconciler.ts:276-328)
 WsReconcileReshipPhaseBMatchOk(t) ==
   /\ wsPc = "idle"
   /\ walReshipStatus = "submitting"
   /\ dd[t] \in {"live", "picked"}
-  /\ CanRecordAutoReship(t)
-  /\ ApplyRecordAutoReship(t)
+  /\ \/ ( /\ CanRecordAutoReship(t)
+          /\ ApplyRecordAutoReship(t)
+          /\ UNCHANGED <<dd, alerted>> )
+     \/ ( /\ ~CanRecordAutoReship(t)
+          /\ dd[t] = "live"
+          /\ dd' = [dd EXCEPT ![t] = "cancelled"]
+          /\ ApplyRecordAutoReshipCancelOnly(NoTrack)
+          /\ UNCHANGED <<alerted>> )
+     \/ ( /\ ~CanRecordAutoReship(t)
+          /\ ApplyImportLogistics(t, dd[t] = "picked")
+          /\ UNCHANGED <<dd>> )
   /\ walReshipStatus' = "none"
   /\ walReshipTrack' = NoTrack
-  /\ UNCHANGED <<dd, nextIdx, refund, walDispStatus, walDispTrack,
-                 wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, alerted, walStuckAlert>>
+  /\ UNCHANGED <<nextIdx, refund, walDispStatus, walDispTrack,
+                 wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, walStuckAlert>>
 
 \* ---------------------------------------------------------------------------
 \* 6. Workstation Dispatch Wave (executeDispatchWave + runDispatchWaveWriter)
@@ -767,20 +806,20 @@ WsReshipRecordRejected ==
                  walDispStatus, walDispTrack, walReshipStatus, walReshipTrack,
                  wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, alerted, walStuckAlert>>
 
-\* Rollback cancel new trackingNo + emit auto_reship_failed alert naming wsNewTrack
-\* egoCdpDriver.ts:2089-2115; autopilotEngine.ts:2705-2723
+\* Rollback cancel new trackingNo + release old trackingNo via recordAutoReshipCancelOnly + emit alert naming wsNewTrack
+\* cdpAutoReshipOps.ts:461-474; reshipAndReset.ts:62-103
 WsReshipRollbackCancelOk ==
   /\ wsPc = "reship_rollback"
   /\ dd[wsNewTrack] \in {"live", "cancelled"}
   /\ dd' = [dd EXCEPT ![wsNewTrack] = "cancelled"]
+  /\ ApplyRecordAutoReshipCancelOnly(wsOldTrack)
   /\ walReshipStatus' = "none"
   /\ walReshipTrack' = NoTrack
   /\ alerted' = alerted \cup {wsNewTrack}
   /\ wsOldTrack' = NoTrack
   /\ wsNewTrack' = NoTrack
   /\ wsPc' = "idle"
-  /\ UNCHANGED <<nextIdx, refund, pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue,
-                 walDispStatus, walDispTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, walStuckAlert>>
+  /\ UNCHANGED <<nextIdx, refund, walDispStatus, walDispTrack, wsOutcome, crashes, csvRow, csvPicked, csvCaptures, walStuckAlert>>
 
 WsReshipRollbackCancelFail ==
   /\ wsPc = "reship_rollback"

@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, asNonNegativeFen, asPositiveFen } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asNonNegativeFen, asPositiveFen, resolveEnvStageFromEnv } from "@wxtz/shared";
 import type { PaymentPort, PaymentRefundStatus } from "./index.ts";
 import { assertRequiredEnvs, fetchJsonChecked, isPlainRecord, normalizePemEnv, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl, truncateUtf8Bytes } from "./http.ts";
 
@@ -20,6 +20,7 @@ export const formatWxPayV3Ack = (ok: boolean, message?: string): WxPayV3AckRespo
 export function loadWxPayV3LegacyMerchantsFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): WxPayV3LegacyMerchantCredential[] {
   const raw = env.WXTZ_WXPAY_LEGACY_MCHS_JSON?.trim() ?? "";
   if (!raw) return [];
+  const isProd = env.NODE_ENV === "production" || resolveEnvStageFromEnv(env) === "prod";
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_LEGACY_MCHS_JSON 不是合法 JSON 数组"); }
   if (!Array.isArray(parsed)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_LEGACY_MCHS_JSON 必须为 JSON 数组");
@@ -33,7 +34,12 @@ export function loadWxPayV3LegacyMerchantsFromEnv(env: Readonly<Record<string, s
     if (seen.has(mchId)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON 存在重复的商户号 mchId: ${mchId}`);
     seen.add(mchId);
     const serial = pickNonEmptyString(item.serial, item.platformCertSerial);
-    out.push({ mchId, serialNo, privateKeyPem, appId: pickNonEmptyString(item.appId), platformPublicKeyPem: typeof item.platformPublicKeyPem === "string" ? normalizePemEnv(item.platformPublicKeyPem) || undefined : undefined, ...(serial ? { serial } : {}), apiV3Key: pickNonEmptyString(item.apiV3Key) });
+    const platformPublicKeyPem = typeof item.platformPublicKeyPem === "string" ? normalizePemEnv(item.platformPublicKeyPem) || undefined : undefined;
+    const apiV3Key = pickNonEmptyString(item.apiV3Key);
+    if (isProd && (!apiV3Key || !platformPublicKeyPem)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `生产环境 WXTZ_WXPAY_LEGACY_MCHS_JSON[${i}] (${mchId}) 缺少回调验签必填字段 apiV3Key/platformPublicKeyPem`);
+    }
+    out.push({ mchId, serialNo, privateKeyPem, appId: pickNonEmptyString(item.appId), platformPublicKeyPem, ...(serial ? { serial } : {}), apiV3Key });
   }
   return out;
 }

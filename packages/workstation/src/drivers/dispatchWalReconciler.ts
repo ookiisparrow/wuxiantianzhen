@@ -3,13 +3,18 @@ import type { PassiveCaptureResult } from "../egoDriver.ts";
 import { chunkArray } from "../fsUtils.ts";
 import { mergeDoudianParcelResponses } from "../jsonParsers.ts";
 import {
+  buildReshipFallbackLogisticsRows,
   buildWalReconciliationPlan,
   decidePostReconcileWalState,
   filterRemainingWalAfterParcelsImport,
+  isReshipInvalidStateTransitionError,
   isReshipWalCheckpoint,
   matchParcelRowsForWalReconciliation,
   planPostParcelsImportWalUpdate,
+  resolveReshipCancelTargetOrderId,
   resolveReshipWalPackageId,
+  type ReshipFallbackLogisticsRow,
+  type ReshipReplayAction,
 } from "../kernel/dispatchReship.kernel.ts";
 import {
   DispatchWalStuckError,
@@ -130,6 +135,61 @@ function isFatalAuthOrRiskFault(err: unknown): boolean {
   );
 }
 
+export type WalReshipCancelPickupFn = (params: {
+  externalOrderId: string;
+  trackingNo: string;
+  weaverNo?: string;
+}) => Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; detail?: string }>;
+
+async function resolveReshipInvalidStateViaCancelOrPlanFallback(params: {
+  replay: ReshipReplayAction;
+  weaverNo?: string;
+  walParentByTarget?: Readonly<Record<string, string>>;
+  nowFn: () => number;
+  cloud: WorkstationCloudClient;
+  cancelScheduledPickup?: WalReshipCancelPickupFn;
+}): Promise<{ kind: "cancelled" } | { kind: "import_fallback"; rows: ReshipFallbackLogisticsRow[] }> {
+  let alreadyPickedUp = false;
+  if (params.cancelScheduledPickup) {
+    const cancelTargetOrderId = resolveReshipCancelTargetOrderId(params.replay, params.walParentByTarget);
+    if (cancelTargetOrderId) {
+      try {
+        const cleanWeaverNo = params.weaverNo?.trim();
+        const cancelRes = await params.cancelScheduledPickup({
+          externalOrderId: cancelTargetOrderId,
+          trackingNo: params.replay.trackingNo,
+          ...(cleanWeaverNo ? { weaverNo: cleanWeaverNo } : {}),
+        });
+        if (cancelRes.outcome === "cancelled") {
+          try {
+            await params.cloud.invoke("admin.recordAutoReshipCancelOnly", {
+              packageId: params.replay.packageId,
+              ...(params.replay.failedCarrierCode ? { failedCarrierCode: params.replay.failedCarrierCode } : {}),
+              reason: "发件 WAL 恢复期间遇并发售后/状态变更，已回滚取消换发新运单",
+            });
+          } catch (cancelOnlyErr) {
+            if (isFatalAuthOrRiskFault(cancelOnlyErr)) throw cancelOnlyErr;
+          }
+          return { kind: "cancelled" };
+        }
+        if (cancelRes.outcome === "already_picked_up") {
+          alreadyPickedUp = true;
+        }
+      } catch (cancelErr) {
+        if (isFatalAuthOrRiskFault(cancelErr)) throw cancelErr;
+      }
+    }
+  }
+  return {
+    kind: "import_fallback",
+    rows: buildReshipFallbackLogisticsRows({
+      replay: params.replay,
+      walParentByTarget: params.walParentByTarget,
+      ...(alreadyPickedUp ? { pickedUpAtMs: params.nowFn() } : {}),
+    }),
+  };
+}
+
 export async function reconcilePendingDispatchWalCore(deps: {
   walPath: string | null | undefined;
   forceReconcile: boolean;
@@ -137,6 +197,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
   cloud: WorkstationCloudClient;
   captureParcelCenter: (stopBeforeEpochSec: number) => Promise<PassiveCaptureResult>;
   assertMatchedParcelJson: (cap: PassiveCaptureResult) => PassiveCaptureResult["responses"];
+  cancelScheduledPickup?: WalReshipCancelPickupFn;
 }): Promise<void> {
   const { walPath, forceReconcile, nowFn, cloud } = deps;
   if (!forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)) return;
@@ -150,6 +211,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
   if (plan.kind === "noop") return;
 
   const replayedOrderIds = new Set<string>();
+  const phaseA1ReshipFallbacks: Array<{ targetOrderIds: string[]; rows: ReshipFallbackLogisticsRow[] }> = [];
 
   for (const replay of plan.reshipReplays) {
     try {
@@ -162,18 +224,42 @@ export async function reconcilePendingDispatchWalCore(deps: {
       for (const oid of replay.targetOrderIds) replayedOrderIds.add(oid);
     } catch (err) {
       if (isFatalAuthOrRiskFault(err)) throw err;
+      if (isReshipInvalidStateTransitionError(err)) {
+        const replayWeaverNo = replay.targetOrderIds
+          .map((oid) => plan.reshipCheckpointsByOrderId[oid]?.weaverNo?.trim())
+          .find(Boolean);
+        const healed = await resolveReshipInvalidStateViaCancelOrPlanFallback({
+          replay,
+          ...(replayWeaverNo ? { weaverNo: replayWeaverNo } : {}),
+          walParentByTarget: plan.walParentByTarget,
+          nowFn,
+          cloud,
+          cancelScheduledPickup: deps.cancelScheduledPickup,
+        });
+        if (healed.kind === "cancelled") {
+          for (const oid of replay.targetOrderIds) replayedOrderIds.add(oid);
+        } else if (healed.rows.length > 0) {
+          phaseA1ReshipFallbacks.push({ targetOrderIds: replay.targetOrderIds, rows: healed.rows });
+        }
+      }
     }
   }
 
-  if (plan.dispatchSavedRows.length > 0) {
+  const phaseA2Rows = [...plan.dispatchSavedRows, ...phaseA1ReshipFallbacks.flatMap((fb) => fb.rows)];
+  if (phaseA2Rows.length > 0) {
     const failedIds = new Set<string>();
-    for (const chunk of chunkArray(plan.dispatchSavedRows, 250)) {
+    for (const chunk of chunkArray(phaseA2Rows, 250)) {
       const r = await cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
       const parsed = extractFailedLogisticsImportIds(r, chunk.map((w) => w.externalOrderId));
       for (const id of parsed.failedExternalOrderIds) failedIds.add(id);
     }
     for (const w of plan.dispatchSavedRows) {
       if (!failedIds.has(w.externalOrderId)) replayedOrderIds.add(w.externalOrderId);
+    }
+    for (const fb of phaseA1ReshipFallbacks) {
+      if (fb.targetOrderIds.every((oid) => !failedIds.has(oid))) {
+        for (const oid of fb.targetOrderIds) replayedOrderIds.add(oid);
+      }
     }
   }
 
@@ -197,6 +283,7 @@ export async function reconcilePendingDispatchWalCore(deps: {
           forceReconcile,
         });
 
+        const phaseBReshipFallbacks: Array<{ targetOrderIds: string[]; rows: ReshipFallbackLogisticsRow[] }> = [];
         for (const match of matchDecision.reshipMatches) {
           try {
             await cloud.invoke("admin.recordAutoReship", {
@@ -208,18 +295,45 @@ export async function reconcilePendingDispatchWalCore(deps: {
             for (const oid of match.targetOrderIds) unresolved.delete(oid);
           } catch (err) {
             if (isFatalAuthOrRiskFault(err)) throw err;
+            if (isReshipInvalidStateTransitionError(err)) {
+              const matchWeaverNo = match.targetOrderIds
+                .map((oid) => plan.reshipCheckpointsByOrderId[oid]?.weaverNo?.trim())
+                .find(Boolean);
+              const healed = await resolveReshipInvalidStateViaCancelOrPlanFallback({
+                replay: match,
+                ...(matchWeaverNo ? { weaverNo: matchWeaverNo } : {}),
+                walParentByTarget: plan.walParentByTarget,
+                nowFn,
+                cloud,
+                cancelScheduledPickup: deps.cancelScheduledPickup,
+              });
+              if (healed.kind === "cancelled") {
+                for (const oid of match.targetOrderIds) unresolved.delete(oid);
+              } else if (healed.rows.length > 0) {
+                phaseBReshipFallbacks.push({ targetOrderIds: match.targetOrderIds, rows: healed.rows });
+              }
+            }
           }
         }
 
-        if (matchDecision.fallbackDispatchRows.length > 0) {
+        const phaseBImportRows = [
+          ...matchDecision.fallbackDispatchRows,
+          ...phaseBReshipFallbacks.flatMap((fb) => fb.rows),
+        ];
+        if (phaseBImportRows.length > 0) {
           const failedIds = new Set<string>();
-          for (const chunk of chunkArray(matchDecision.fallbackDispatchRows, 250)) {
+          for (const chunk of chunkArray(phaseBImportRows, 250)) {
             const r = await cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
             const parsed = extractFailedLogisticsImportIds(r, chunk.map((x) => x.externalOrderId));
             for (const id of parsed.failedExternalOrderIds) failedIds.add(id);
           }
           for (const oid of matchDecision.matchedDispatchTargetIds) {
             if (!failedIds.has(oid)) unresolved.delete(oid);
+          }
+          for (const fb of phaseBReshipFallbacks) {
+            if (fb.targetOrderIds.every((oid) => !failedIds.has(oid))) {
+              for (const oid of fb.targetOrderIds) unresolved.delete(oid);
+            }
           }
         }
       }
@@ -243,9 +357,18 @@ export async function reconcilePendingDispatchWalCore(deps: {
 
 export async function reconcileWalAfterParcelsImport(params: {
   walPath: string | null | undefined;
-  logisticsRows: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo?: string; carrierCode?: string }>;
+  logisticsRows: ReadonlyArray<{
+    externalOrderId: string;
+    parentExternalOrderId?: string;
+    trackingNo?: string;
+    carrierCode?: string;
+    pickedUpAtMs?: number;
+    signedAtMs?: number;
+  }>;
   failedLogisticsOrderIds: ReadonlySet<string>;
   cloud: WorkstationCloudClient;
+  cancelScheduledPickup?: WalReshipCancelPickupFn;
+  nowFn?: () => number;
 }): Promise<void> {
   const { walPath, logisticsRows, failedLogisticsOrderIds, cloud } = params;
   if (!walPath || logisticsRows.length === 0) return;
@@ -258,6 +381,18 @@ export async function reconcileWalAfterParcelsImport(params: {
   });
   if (walPlan.confirmedOrderIds.size === 0 && walPlan.reshipReplays.length === 0) return;
 
+  const walParentByTarget: Record<string, string> = {};
+  const weaverNoByCheckpointKey = new Map<string, string>();
+  for (const cp of existingCps) {
+    const wNo = cp.weaverNo?.trim();
+    if (wNo) weaverNoByCheckpointKey.set(deriveDispatchCheckpointKey(cp), wNo);
+    for (const [childId, parentId] of Object.entries(cp.parentOrderIdByTarget ?? {})) {
+      const c = childId.trim();
+      const p = String(parentId ?? "").trim();
+      if (c && p && c !== p) walParentByTarget[c] = p;
+    }
+  }
+  const nowFn = params.nowFn ?? Date.now;
   const replayedReshipKeys = new Set<string>();
   for (const replay of walPlan.reshipReplays) {
     try {
@@ -270,6 +405,30 @@ export async function reconcileWalAfterParcelsImport(params: {
       replayedReshipKeys.add(replay.checkpointKey);
     } catch (err) {
       if (isFatalAuthOrRiskFault(err)) throw err;
+      if (isReshipInvalidStateTransitionError(err)) {
+        const replayWeaverNo = weaverNoByCheckpointKey.get(replay.checkpointKey);
+        const healed = await resolveReshipInvalidStateViaCancelOrPlanFallback({
+          replay,
+          ...(replayWeaverNo ? { weaverNo: replayWeaverNo } : {}),
+          walParentByTarget,
+          nowFn,
+          cloud,
+          cancelScheduledPickup: params.cancelScheduledPickup,
+        });
+        if (healed.kind === "cancelled") {
+          replayedReshipKeys.add(replay.checkpointKey);
+        } else if (healed.rows.length > 0) {
+          try {
+            const r = await cloud.invoke("admin.importDouyinLogistics", { rows: healed.rows });
+            const parsed = extractFailedLogisticsImportIds(r, healed.rows.map((row) => row.externalOrderId));
+            if (replay.targetOrderIds.every((oid) => !parsed.failedExternalOrderIds.has(oid))) {
+              replayedReshipKeys.add(replay.checkpointKey);
+            }
+          } catch (importErr) {
+            if (isFatalAuthOrRiskFault(importErr)) throw importErr;
+          }
+        }
+      }
     }
   }
 
