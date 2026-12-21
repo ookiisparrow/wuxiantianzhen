@@ -132,7 +132,7 @@ export interface PackageItemSnapshot {
 export type PackageAftersaleState = "pending_review" | "cancel_pickup_pending" | "in_transit_intercept" | "signed_return_pending" | "resolved";
 export interface OrderPackageDoc {
   _id: PackageId; channel: OrderChannel; legalEntityId?: string; doudianShopId?: string; poolTarget: WeaverPool;
-  orderIds: OrderId[]; externalOrderIds: string[]; buyerUserId?: UserId;
+  orderIds: OrderId[]; externalOrderIds: string[]; buyerUserId?: UserId; buyerAntiSelfTokens?: string[];
   buyerProvince: string; buyerCity: string; mergeKey?: string;
   itemsSnapshot: PackageItemSnapshot[]; totalMin: number; status: OrderPackageStatus;
   preHoldStatus?: OrderPackageStatus; pendingRiskHoldReason?: string;
@@ -150,7 +150,8 @@ export interface OrderPackageDoc {
   version: number; updatedAt: number;
 }
 export interface ExternalOrderIndexDoc {
-  _id: ExternalOrderIndexId; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string; createdAt: number;
+  _id: ExternalOrderIndexId; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string;
+  returnStationResale?: boolean; resaleRefundId?: RefundId; createdAt: number;
 }
 export interface DispatchOfferDoc {
   _id: DispatchOfferId; packageId: PackageId; attemptNo: number; weaverId: UserId;
@@ -210,7 +211,7 @@ export interface RefundDoc {
   version: number; createdAt: number; completedAt?: number;
 }
 export interface TicketDoc {
-  _id: TicketId; userId: UserId | "admin" | "system" | "usr_admin"; role: "buyer" | "weaver";
+  _id: TicketId; userId: UserId | "admin" | "system" | "usr_admin"; role: "buyer" | "weaver" | "admin";
   type: "order_issue" | "after_sale" | "yarn_issue" | "pattern_bug" | "other";
   relatedId?: string; content: string; photoFileIds: string[]; voiceFileId?: string;
   status: TicketStatus; reply?: string; handlerId?: string;

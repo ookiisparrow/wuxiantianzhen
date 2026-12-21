@@ -19,8 +19,8 @@ import {
   insertSplitCancelledPackageTx, markPackageOrdersRefundedTx, mustCasPatchDoc, sumItemsMin, sumPackageCraftAndYarn,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
-import { isRestockablePackageItem, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
-import { mustTransitionDoc } from "../../kit/transition.ts";
+import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
+import { mustTransitionDoc, transitionOrderStatus } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../../ports/index.ts";
 import {
   accrueLostPackageForWeaverTx, callWxInitiateRefund, executeWxRefundWithRevert,
@@ -103,10 +103,66 @@ export async function completeReturnStationResale(
   if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`);
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg || !pkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
+  if (pkg.externalOrderIds.includes(resaleOrderId)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 不得与原退货订单号相同`);
+  }
   const resalePriceFen = params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined, balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
   const updatedRef = await db.transaction(async (tx) => {
     const upd = await atomicPatchStateDoc(tx, COLLECTIONS.REFUNDS, ref._id, (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station", (cur) => ({ returnStationStatus: "resold" as const, resaleOrderId, resalePriceFen, resoldAt: now, operatorId: params.adminUserId, version: cur.version + 1 }));
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点状态竞争冲突，请刷新重试");
+    const resaleIdxKey = externalOrderIndexId("douyin_online", resaleOrderId);
+    const existingResaleIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleIdxKey);
+    if (!existingResaleIdx) {
+      const ins = await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+        _id: resaleIdxKey, orderId: ref.orderId, packageId: pkg._id, returnStationResale: true, resaleRefundId: ref._id, createdAt: now,
+      });
+      if (!ins.inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${resaleOrderId} 已被并发登记，请刷新重试`);
+    } else {
+      if (existingResaleIdx.returnStationResale && existingResaleIdx.resaleRefundId !== ref._id) {
+        throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${resaleOrderId} 已被其他退货重售单占用`);
+      }
+      if (!existingResaleIdx.returnStationResale) {
+        const dupPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, existingResaleIdx.packageId);
+        const dupOrd = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, existingResaleIdx.orderId);
+        if (dupPkg && dupPkg._id === pkg._id) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 属于原退货包裹 ${pkg._id}，不可重复核销为重售单`);
+        }
+        if (dupPkg && dupPkg._id !== pkg._id) {
+          if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
+            if (dupPkg.orderIds.length <= 1) {
+              await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, "cancelled_full", {
+                assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined,
+                aftersaleState: "resolved", aftersaleNote: `该订单 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），自动关闭重复待派包裹防重做重付`,
+              }, now, "关联重复包裹状态竞争冲突，请刷新重试");
+              if (dupPkg.reservedStockDocId) {
+                const orderSet = new Set<string>([...dupPkg.orderIds, dupPkg._id]);
+                await releaseReservationsByDocIdsTx(tx, [dupPkg.reservedStockDocId], (r) => orderSet.has(r.orderId) || r.packageId === dupPkg._id, now);
+              }
+            } else if (dupOrd && dupPkg.orderIds.includes(dupOrd._id)) {
+              const { nextItems, nextMin } = detachOrderFromItems(dupPkg.itemsSnapshot, dupOrd.skuCode, dupOrd.qty);
+              await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, {
+                orderIds: dupPkg.orderIds.filter((id) => id !== dupOrd._id),
+                externalOrderIds: dupPkg.externalOrderIds.filter((id) => id !== resaleOrderId),
+                itemsSnapshot: nextItems, totalMin: nextMin,
+                aftersaleNote: `合单中 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），已自动拆出防重派`,
+              }, now, "关联重复包裹状态竞争冲突，请刷新重试");
+              if (dupPkg.reservedStockDocId) {
+                await releaseReservationsByDocIdsTx(tx, [dupPkg.reservedStockDocId], (r) => r.orderId === dupOrd._id, now);
+              }
+            }
+            if (dupOrd && dupOrd.status === "paid") {
+              const ordRes = await transitionOrderStatus(tx, dupOrd._id, "fulfilled", (cur) => cur.status === "paid", undefined, now);
+              if (!ordRes.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "关联重复订单状态竞争冲突，请刷新重试");
+            }
+          } else if (dupPkg.status !== "cancelled_full" && dupPkg.status !== "cancelled_made" && dupPkg.status !== "returned") {
+            throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${resaleOrderId} 已进入履约包裹 ${dupPkg._id}（当前状态 ${dupPkg.status}），请先拦截或取消原包裹后再登记重售`);
+          }
+        }
+      }
+      await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+        ...existingResaleIdx, packageId: pkg._id, returnStationResale: true, resaleRefundId: ref._id,
+      });
+    }
     if (balanceFen > 0) {
       await postLedgerPair(tx, { _id: ledgerKeyReturnResaleBalance(pkg._id), eventType: "return_resale_balance", bizId: pkg._id, legalEntityId: pkg.legalEntityId, payeeId: pkg.assignedWeaverId!, debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: pkg.assignedWeaverId!, amountFen: balanceFen, memo: `退货站点二次售出 (${resaleOrderId}) 补付织女剩余工价尾款`, createdAt: now });
     }
@@ -370,7 +426,7 @@ export async function confirmDouyinPickupCancelled(
   });
   if (splitManualHoldPkgId) {
     await ensureIdempotentAlertTicket(db, {
-      _id: `tkt_dy_split_cancel_hold_${splitManualHoldPkgId}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: "after_sale", relatedId: splitManualHoldPkgId, nowUtcMs: now, alertSeverity: "critical",
+      _id: `tkt_dy_split_cancel_hold_${splitManualHoldPkgId}`, userId: "admin", role: "admin", type: "after_sale", relatedId: splitManualHoldPkgId, nowUtcMs: now, alertSeverity: "critical",
       content: `合并包裹 ${splitManualHoldPkgId} 部分子单已取消寄件并拆出退款，剩余未退商品已置为 manual_hold 并作废原封袋码，请通知织女拆袋重新贴码后放行`,
     });
   }

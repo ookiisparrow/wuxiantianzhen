@@ -130,9 +130,11 @@ createWeaverPage({
         : aftersaleFrozen ? "买家已申请售后处理，暂不可继续操作寄出" : "";
       const resolvedTracking = curPkg ? (fmt?.boundTrackingNo || "") : String(this.data.boundTrackingNo || "").trim();
       const pickupCode = curPkg ? String(curPkg.shipmentPreview?.pickupCode || "").trim() : this.data.pickupCode;
+      const starterKitPending = data.starterKit?.status === "pending_pack" || data.starterKit?.status === "shipped";
       const patch: Record<string, unknown> = {
         channel, shippingMode: user?.shippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup", weaverShortCode,
         packageTitle: fmt?.title || this.data.packageTitle, bagShortDisplay: shortBagTail(bagCode),
+        ...(starterKitPending && !bagCode ? { showManualBag: true } : {}),
         pickupAddrText: formatAddrLine(data.defaultAddress) || this.data.pickupAddrText,
         destArea: fmt && (fmt.buyerProvince || fmt.buyerCity) ? `${fmt.buyerProvince}${fmt.buyerCity}` : this.data.destArea,
         nextOrderTitle: nextMaking?.itemsSnapshot?.[0]?.skuName || "", aftersaleFrozen, aftersaleNoticeText,
@@ -371,6 +373,7 @@ createWeaverPage({
         : null;
       if (this._unloaded) return;
       const nextStatus = (workRes?.nextStatus ?? sealRes?.status) || (needsSeal ? "ready_to_ship" : "photo_review");
+      const boundBagQrCode = (workRes?.bagQrCode ?? sealRes?.bagQrCode) || d.bagStickerCode;
       const expectedPickupText = workRes?.expectedPickupText ?? sealRes?.expectedPickupText;
       const nextStep: SubmitStep =
         nextStatus === "photo_review" || (isKeptStockQc && Boolean(workRes?.reviewId)) ? "photo_wait"
@@ -379,7 +382,7 @@ createWeaverPage({
           : nextStatus === "manual_hold" ? "done"
           : d.channel === "douyin_online" ? "douyin_wait" : "done";
       this.setStep(nextStep, {
-        status: nextStatus, ...(d.bagStickerCode ? { bagShortDisplay: shortBagTail(d.bagStickerCode) } : {}),
+        status: nextStatus, ...(boundBagQrCode ? { bagStickerCode: boundBagQrCode, bagShortDisplay: shortBagTail(boundBagQrCode) } : {}),
         ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
         ...(expectedPickupText ? { expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const } : {}),
       });

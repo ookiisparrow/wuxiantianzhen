@@ -17,7 +17,31 @@ export interface WeaverSaveAddressInput {
 }
 const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250), FALLBACK_SKEIN_UNIT_FEN = 500;
 const sanitizeYarnForWeaverClient = ({ supplierId: _s, supplierSkuCode: _c, unitCostFen: _u, ...rest }: YarnCatalogDoc): WeaverSafeYarnView => rest;
-const sanitizePackageForWeaverClient = ({ buyerUserId: _b, mergeKey: _m, ...rest }: OrderPackageDoc): WeaverSafePackageBaseView => rest;
+function sanitizePackageForWeaverClient(p: OrderPackageDoc): WeaverSafePackageBaseView {
+  return {
+    _id: p._id,
+    channel: p.channel,
+    buyerProvince: p.buyerProvince,
+    buyerCity: p.buyerCity,
+    itemsSnapshot: p.itemsSnapshot,
+    totalMin: p.totalMin,
+    status: p.status,
+    ...(p.queueSeq !== undefined ? { queueSeq: p.queueSeq } : {}),
+    isReadyStockReuse: p.isReadyStockReuse,
+    reviewMode: p.reviewMode,
+    ...(p.bagQrCode !== undefined ? { bagQrCode: p.bagQrCode } : {}),
+    ...(p.earlyRefundPendingAt !== undefined ? { earlyRefundPendingAt: p.earlyRefundPendingAt } : {}),
+    ...(p.pendingStockQcAt !== undefined ? { pendingStockQcAt: p.pendingStockQcAt } : {}),
+    ...(p.aftersaleState !== undefined ? { aftersaleState: p.aftersaleState } : {}),
+    ...(p.stallPromptedAt !== undefined ? { stallPromptedAt: p.stallPromptedAt } : {}),
+    ...(p.acceptedAt !== undefined ? { acceptedAt: p.acceptedAt } : {}),
+    ...(p.dueAt !== undefined ? { dueAt: p.dueAt } : {}),
+    ...(p.shippedAt !== undefined ? { shippedAt: p.shippedAt } : {}),
+    ...(p.signedAt !== undefined ? { signedAt: p.signedAt } : {}),
+    ...(p.settleEligibleAt !== undefined ? { settleEligibleAt: p.settleEligibleAt } : {}),
+    updatedAt: p.updatedAt,
+  };
+}
 const sumCraft = (list: readonly OrderPackageDoc[]): Fen => list.reduce((s, p) => addFen(s, sumPackageCraftFen(p)), ZERO_FEN);
 async function readInt<K extends keyof KnownSystemConfigMap>(db: Db, section: K, field: keyof KnownSystemConfigMap[K] & string, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) {
   const raw: unknown = (await getTypedConfig(db, section))[field];

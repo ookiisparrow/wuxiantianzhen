@@ -35,7 +35,34 @@ export type WeaverDashboardSafeUserView = Omit<
 >;
 
 export type WeaverSafeYarnView = Omit<YarnCatalogDoc, "supplierId" | "supplierSkuCode" | "unitCostFen">;
-export type WeaverSafePackageBaseView = Omit<OrderPackageDoc, "buyerUserId" | "mergeKey">;
+export type WeaverSafePackageBaseView = Pick<
+  OrderPackageDoc,
+  | "_id"
+  | "channel"
+  | "buyerProvince"
+  | "buyerCity"
+  | "itemsSnapshot"
+  | "totalMin"
+  | "status"
+  | "queueSeq"
+  | "isReadyStockReuse"
+  | "reviewMode"
+  | "bagQrCode"
+  | "earlyRefundPendingAt"
+  | "pendingStockQcAt"
+  | "aftersaleState"
+  | "stallPromptedAt"
+  | "acceptedAt"
+  | "dueAt"
+  | "shippedAt"
+  | "signedAt"
+  | "settleEligibleAt"
+  | "updatedAt"
+>;
+export type WeaverSafeTicketView = Pick<
+  TicketDoc,
+  "_id" | "type" | "relatedId" | "content" | "photoFileIds" | "voiceFileId" | "status" | "reply" | "createdAt" | "updatedAt"
+>;
 
 export interface WeaverShipmentPreviewView {
   status: ShipmentStatus; trackingNo?: string; carrierCode?: string; pickupCode?: string;
@@ -154,14 +181,14 @@ export interface WeaverContractMap {
       imageHashes?: string[]; bagStickerCode?: string; pickupWindow?: string;
       selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
     };
-    res: { nextStatus: OrderPackageStatus; reviewId?: string; duplicateFlagged?: boolean; expectedPickupText?: string; dispatchEligibleAt?: number };
+    res: { nextStatus: OrderPackageStatus; reviewId?: string; duplicateFlagged?: boolean; bagQrCode?: string; expectedPickupText?: string; dispatchEligibleAt?: number };
   };
   "weaver.sealAndSubmit": {
     req: {
       packageId: string; bagStickerCode: string; sealedPhotoFileId: string; pickupWindow?: string;
       selfDropoffTrackingNo?: string; selfDropoffCarrierCode?: string;
     };
-    res: { status: OrderPackageStatus; expectedPickupText?: string; dispatchEligibleAt?: number };
+    res: { status: OrderPackageStatus; bagQrCode?: string; expectedPickupText?: string; dispatchEligibleAt?: number };
   };
   "weaver.saveYarnDraft": {
     req: { items: Array<{ yarnCode: string; qty: number }> };
@@ -178,8 +205,8 @@ export interface WeaverContractMap {
     res: ClientSafeUserView;
   };
   "weaver.requestExit": { req: CloudEmptyPayload; res: { refundedFen: Fen; wxRefundId?: string } };
-  "weaver.submitTicket": { req: CloudTicketSubmitInput; res: TicketDoc };
-  "weaver.myTickets": { req: { limit?: number }; res: TicketDoc[] };
+  "weaver.submitTicket": { req: CloudTicketSubmitInput; res: WeaverSafeTicketView };
+  "weaver.myTickets": { req: { limit?: number }; res: WeaverSafeTicketView[] };
 }
 
 export interface ReviewerContractMap {
