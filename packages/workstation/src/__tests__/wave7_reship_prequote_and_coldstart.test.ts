@@ -11,7 +11,7 @@ import {
   makeGoodSnap, makeMockAdapter, makeMockCloud, makeOkCap, makeSubmitRes, makeTransport, withTempDir,
 } from "./_helpers.ts";
 
-test("Wave 7 [M4-05 D8b]: pickBestCarrier & Gate 3 accept in-budget whitelisted carrier when primary/fallback exceed ¥6.00 while still rejecting shunfeng", () => {
+test("Wave 7 [PR-05 #11]: pickBestCarrier & Gate 3 enforce 1-primary + 1-fallback carrier tier and only allowlist fallback when both are unreachable (never shunfeng)", () => {
   const ctx = vm.createContext({ globalThis: {} });
   ctx.globalThis = ctx;
   vm.runInContext(`${SHARED_DOUDIAN_RULES_JS}\n${DOM_HELPERS_JS}\nglobalThis.__pickBestCarrier = pickBestCarrier;`, ctx);
@@ -22,24 +22,41 @@ test("Wave 7 [M4-05 D8b]: pickBestCarrier & Gate 3 accept in-budget whitelisted 
     { code: "jtexpress", priceFen: 450 },
     { code: "yuantong", priceFen: 520 },
   ];
-  const chosen = pick(items, { primaryCarrier: "yunda", fallbackCarrier: "zhongtong", maxFreightFen: 600, targetOrderIds: ["6957000000000700001"] }, true);
-  assert.equal(chosen?.code, "jtexpress", "must choose cheapest in-budget whitelisted carrier over over-budget primary/fallback");
+  const chosenReachable = pick(items, { primaryCarrier: "yunda", fallbackCarrier: "zhongtong", maxFreightFen: 600, targetOrderIds: ["6957000000000700001"] }, true);
+  assert.equal(chosenReachable?.code, "yunda", "must return primary desiredMatched[0] so Gate 4 flags freight_over_limit instead of scattering");
 
-  const gatePass = evaluateFourDispatchGates({
+  const chosenBothDown = pick(
+    [{ code: "jtexpress", priceFen: 450 }, { code: "yuantong", priceFen: 520 }, { code: "shunfeng", priceFen: 350 }],
+    { primaryCarrier: "yunda", fallbackCarrier: "zhongtong", maxFreightFen: 600, targetOrderIds: ["6957000000000700001"] },
+    true,
+  );
+  assert.equal(chosenBothDown?.code, "jtexpress", "only when both primary and fallback are unreachable may cheapest in-budget allowlist carrier be chosen");
+
+  const gateRejectScatter = evaluateFourDispatchGates({
     targetOrderIds: ["6957000000000700001"], selectedOrderIds: ["6957000000000700001"],
     weaverNo: "ZJ26701", matchedAddressOptions: ["D1-ZJ26701-林姨 浙江省杭州市"], selectedAddressText: "D1-ZJ26701-林姨 浙江省杭州市",
     selectedCarrierText: "极兔速递", primaryCarrier: "yunda", fallbackCarrier: "zhongtong",
     estimatedFreightFen: 450, maxFreightFen: 600, blockingAlerts: [],
   });
-  assert.equal(gatePass.allGreen, true, "Gate 3 must pass in-budget whitelisted jtexpress");
+  assert.equal(gateRejectScatter.allGreen, false, "Gate 3 must reject jtexpress while primary/fallback remain reachable");
+
+  const gatePassBothDown = evaluateFourDispatchGates({
+    targetOrderIds: ["6957000000000700001"], selectedOrderIds: ["6957000000000700001"],
+    weaverNo: "ZJ26701", matchedAddressOptions: ["D1-ZJ26701-林姨 浙江省杭州市"], selectedAddressText: "D1-ZJ26701-林姨 浙江省杭州市",
+    selectedCarrierText: "极兔速递", primaryCarrier: "yunda", fallbackCarrier: "zhongtong",
+    unavailableCarriers: ["yunda", "zhongtong"],
+    estimatedFreightFen: 450, maxFreightFen: 600, blockingAlerts: [],
+  });
+  assert.equal(gatePassBothDown.allGreen, true, "Gate 3 must pass in-budget allowlist jtexpress when both primary and fallback are unavailable");
 
   const gateRejectSf = evaluateFourDispatchGates({
     targetOrderIds: ["6957000000000700001"], selectedOrderIds: ["6957000000000700001"],
     weaverNo: "ZJ26701", matchedAddressOptions: ["D1-ZJ26701-林姨 浙江省杭州市"], selectedAddressText: "D1-ZJ26701-林姨 浙江省杭州市",
     selectedCarrierText: "顺丰速运", primaryCarrier: "yunda", fallbackCarrier: "zhongtong",
+    unavailableCarriers: ["yunda", "zhongtong"],
     estimatedFreightFen: 450, maxFreightFen: 600, blockingAlerts: [],
   });
-  assert.equal(gateRejectSf.allGreen, false, "Gate 3 must still reject non-allowlist shunfeng even if cheap");
+  assert.equal(gateRejectSf.allGreen, false, "Gate 3 must still reject non-allowlist shunfeng even when both primary and fallback are unavailable");
 });
 
 test("Wave 7 [M4-06 D8c]: AUTO_RESHIP_MAX_COUNT=2 and executeAutoReshipTasks pre-quotes with expectedSenderAddress BEFORE cancelling live waybill", async () => {

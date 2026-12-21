@@ -1,6 +1,6 @@
 import {
   COLLECTIONS, DAY_MS, AppError, ERROR_CODES, SHIPMENT_STATUS_SPEC, asNonNegativeFen, asPackageId, asTrackingNo, canTransition,
-  isCorruptedExcelOrderId, type DouyinLogisticsCsvRow, type OrderPackageDoc, type ShipmentDoc,
+  isCancelledShippedWaybillText, isCorruptedExcelOrderId, type DouyinLogisticsCsvRow, type OrderPackageDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { runBounded } from "../../kit/concurrency.ts";
 import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
@@ -18,6 +18,26 @@ import {
   resolveDouyinExternalOrderIndices, safeTrimStr, sameStringList, validateLogisticsTimestamps,
   type LogisticsUpdateCounts, type ShipmentMetaInput,
 } from "./shared.ts";
+
+function hasCancelledLogisticsRowStatus(row: unknown): boolean {
+  if (!isPlainRowObject(row)) return false;
+  for (const k of ["parcelStatus", "packageStateDesc", "waybillStatus", "shipmentStatusText"]) {
+    const v = row[k];
+    if (typeof v === "string" && isCancelledShippedWaybillText(v)) return true;
+  }
+  return false;
+}
+
+function shouldSkipVoidedTrackOnActive(
+  pkgStatus: OrderPackageDoc["status"],
+  ship: ShipmentDoc | undefined,
+  trackingNo: string | undefined,
+  pickedUpAtMs: number | undefined,
+): boolean {
+  if (!trackingNo || !ship?.voidedTrackingNos?.includes(trackingNo) || ship.trackingNo === trackingNo) return false;
+  if (!pickedUpAtMs) return true;
+  return pkgStatus === "shipped" || pkgStatus === "signed" || ship.status === "in_transit" || ship.status === "signed";
+}
 
 function computeShipmentPatch(
   ship: ShipmentDoc | null,
@@ -89,7 +109,7 @@ function isLogisticsSyncNoOp(
     if (ship && ship.trackingNo === meta.trackingNo && !hasRealPickup && ship.status === "pickup_scheduled" && pkg.aftersaleState === "cancel_pickup_pending") return true;
     return false;
   }
-  if (meta.trackingNo && !hasRealPickup && ship?.voidedTrackingNos?.includes(meta.trackingNo)) return true;
+  if (shouldSkipVoidedTrackOnActive(st, ship, meta.trackingNo, pickedUpAtMs)) return true;
   const isManualHoldPickup = st === "manual_hold" && hasRealPickup && ship?.status === "pickup_scheduled";
   if ((!isManualHoldPickup && st !== "ready_to_ship" && st !== "shipped" && st !== "signed") || (ship && (ship.status === "cancelled" || ship.status === "lost_or_damaged"))) return true;
   if (isManualHoldPickup) return false;
@@ -108,6 +128,7 @@ export async function syncDouyinPackageLogistics(
   now: number, counts: LogisticsUpdateCounts, shipCache?: Map<string, ShipmentDoc>,
   deferredWeaverStats?: Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>,
 ): Promise<{ casConflict: boolean }> {
+  if (hasCancelledLogisticsRowStatus(row)) return { casConflict: false };
   const cleanTracking = row.trackingNo?.trim() ? asTrackingNo(row.trackingNo) : undefined, cleanCarrier = row.carrierCode?.trim() || undefined;
   const cleanCourierName = row.courierName?.trim() || undefined, cleanCourierPhone = row.courierPhone?.trim() || undefined, cleanStationPhone = row.stationPhone?.trim() || undefined;
   const { pickedUpAtMs, signedAtMs } = row, hasRealPickup = Boolean(pickedUpAtMs || signedAtMs);
@@ -202,8 +223,8 @@ export async function syncDouyinPackageLogistics(
             cancelledLiveTrackAlert: { trackingNo: cleanTracking, pkgStatus: curPkg.status, weaverId: curPkg.assignedWeaverId, phantomStockShortage },
           };
         }
-        if (cleanTracking && !hasRealPickup && curShip?.voidedTrackingNos?.includes(cleanTracking)) {
-          return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip, cancelledLiveTrackAlert: undefined };
+        if (shouldSkipVoidedTrackOnActive(curPkg.status, curShip ?? undefined, cleanTracking, pickedUpAtMs)) {
+          return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip ?? undefined, cancelledLiveTrackAlert: undefined };
         }
         if (curShip && (curShip.status === "cancelled" || curShip.status === "lost_or_damaged")) {
           return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip, cancelledLiveTrackAlert: undefined };
@@ -338,8 +359,9 @@ export async function importDouyinLogisticsCsv(
     }
   }
   if (blockingErrors.length > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, blockingErrors.join("；"), { errors: blockingErrors });
-  if (params.rows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] };
-  const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(params.rows);
+  const activeRows = params.rows.filter((r) => !hasCancelledLogisticsRowStatus(r));
+  if (activeRows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] };
+  const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(activeRows);
   const lookupIds = dedupedRows.flatMap((r) => (r.parentExternalOrderId ? [r.externalOrderId, r.parentExternalOrderId] : [r.externalOrderId]));
   const resolvedIdxMap = await resolveDouyinExternalOrderIndices(db, lookupIds);
   const allTargetPkgIds = [...new Set([...resolvedIdxMap.values()].flat().map((idx) => idx.packageId).filter(Boolean))];

@@ -1,7 +1,7 @@
 import type { ExpectedSenderAddress, FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
 import { toCstDate } from "../cst.ts";
 import { hasSyntheticChildSuffix, stripSyntheticChildSuffix } from "./orderIdentity.ts";
-import { normalizeProvinceBase } from "../regions.ts";
+import { VALID_PROVINCE_SHORT_CODES, normalizeProvinceBase } from "../regions.ts";
 import {
   AFTERSALE_CLOSED_SUCCESS_RE,
   AFTERSALE_COUNTDOWN_PAREN_RE,
@@ -44,7 +44,15 @@ export {
   type DoudianAftersaleClassification,
 };
 
-const SHORT_CODE_RE = /(?<![A-Z0-9])([A-Z]{2}\d{5}|WV-[A-Z0-9]{2,4}-\d{3,4})(?![A-Z0-9])/i;
+const VALID_PROVINCE_CODE_ALT = [...VALID_PROVINCE_SHORT_CODES].join("|");
+const SHORT_CODE_RE = new RegExp(`(?<![A-Z0-9])((?:${VALID_PROVINCE_CODE_ALT})\\d{5}|WV-[A-Z0-9]{2,4}-\\d{3,4})(?![A-Z0-9])`, "i");
+const SENDER_ALIAS_CUT_RE = /(?<!\d)1[3-9]\d(?:\*{4}|\d{4})\d{4}(?!\d)|(?:^|[\s,，|｜/])(?:\d{3,4}-\d{7,8}|(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆)(?:省|市|壮族自治区|回族自治区|维吾尔自治区|自治区))/;
+const extractSenderAliasSegment = (text: string): string => {
+  const s = String(text ?? "").trim();
+  if (!s) return "";
+  const m = SENDER_ALIAS_CUT_RE.exec(s);
+  return m && m.index !== undefined ? s.slice(0, m.index).trim() : s;
+};
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 export const AUTH_REDIRECT_ALERT_RE = /登录抖店|扫码登录|登录已过期|登录失效|请先登录|跳转登录|\/login/i;
 const ANOMALY_KEYWORDS: readonly string[] = [
@@ -104,17 +112,22 @@ export function extractActiveParcelAnomalies(rawAnomalyCell: string, fullText = 
   return [...detected];
 }
 
-export const extractWeaverShortCode = (text: string): string | undefined =>
-  text ? SHORT_CODE_RE.exec(text.toUpperCase())?.[1] : undefined;
+export const extractWeaverShortCode = (text: string): string | undefined => {
+  const seg = extractSenderAliasSegment(text);
+  return seg ? SHORT_CODE_RE.exec(seg.toUpperCase())?.[1] : undefined;
+};
 
 export function matchesWeaverAddressOption(optionText: string, weaverNo: string): boolean {
   const cleanNo = String(weaverNo ?? "").trim().toUpperCase();
   const rawOpt = String(optionText ?? "").trim().toUpperCase();
   if (!cleanNo || !rawOpt) return false;
   if (extractWeaverShortCode(cleanNo) === cleanNo) return extractWeaverShortCode(rawOpt) === cleanNo;
+  if (/^[A-Z]{2}\d{5}$/.test(cleanNo)) return false;
   if (cleanNo.length < 2) return false;
+  const senderSeg = extractSenderAliasSegment(rawOpt);
+  if (!senderSeg) return false;
   const esc = cleanNo.replace(REGEX_META_RE, "\\$&");
-  return new RegExp(`(?:^|[\\s,，|｜\\-·：:（）()])${esc}(?:$|[\\s,，|｜\\-·：:（(）)\\d])`, "i").test(rawOpt);
+  return new RegExp(`(?:^|[\\s,，|｜\\-·：:（）()])${esc}(?:$|[\\s,，|｜\\-·：:（(）)\\d])`, "i").test(senderSeg);
 }
 
 export function extractAllSkuCodesFromOrderRowText(text: string): string[] {
@@ -234,7 +247,7 @@ export function evaluateFourDispatchGates(input: {
     freightOk = true;
     freightDetail = pkgCount > 1 ? `总报价 ¥${fmtYuan(fen ?? perPkgSum)}（${pkgCount} 包，单包最高 ¥${fmtYuan(maxSingleFen ?? 0)} ≤ 上限 ¥${limitYuan}），无拦截弹窗` : `预估运费 ¥${fmtYuan(fen ?? perPkgSum)} ≤ 上限 ¥${limitYuan}，无拦截弹窗`;
   }
-  const gate3 = Boolean(carrierCode) && !forbidden.has(carrierCode!) && (allowedCarriers.includes(carrierCode!) || (freightOk && allowlistAllowed.includes(carrierCode!)));
+  const gate3 = Boolean(carrierCode) && !forbidden.has(carrierCode!) && allowedCarriers.includes(carrierCode!);
   const gate4 = freightOk && cleanAlerts.length === 0;
 
   const refundSet = new Set([...toSet(input.knownRefundedOrderIds), ...toSet(input.rowRefundedOrderIds)]);

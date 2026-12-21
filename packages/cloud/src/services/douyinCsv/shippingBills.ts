@@ -11,6 +11,55 @@ import {
   BILL_RECONCILE_CONCURRENCY, assertBatchArray, ensureCriticalAlertTicket, isPlainRowObject, safeTrimStr,
 } from "./shared.ts";
 
+const VALID_CANONICAL_BILL_TIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
+function isValidCanonicalBillTime(norm: string): boolean {
+  const m = VALID_CANONICAL_BILL_TIME_RE.exec(norm);
+  if (!m) return false;
+  const [y, mo, d, hh, mm, ss] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d, hh, mm, ss));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d
+    && dt.getUTCHours() === hh && dt.getUTCMinutes() === mm && dt.getUTCSeconds() === ss;
+}
+
+function assertValidIncomingBillKey(billKey: string, lineNo: number): void {
+  if (!billKey) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号或有效动账时间（billKey 不能为空，Fail-Closed 拦截防跨日碰撞）`);
+  }
+  const parts = billKey.split(";").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号或有效动账时间（billKey 为空）`);
+  }
+  const isInt = (s: string) => /^-?\d+$/.test(s);
+  for (const part of parts) {
+    const stripped = part.replace(/^csv:/i, "").trim();
+    const directId = /^id:(.*)$/i.exec(stripped);
+    if (directId) {
+      if (!directId[1]?.trim()) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行账单流水号为空`);
+      continue;
+    }
+    const trackId = /^[^|;]+\|id:(.*)$/i.exec(stripped);
+    if (trackId) {
+      if (!trackId[1]?.trim()) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行账单流水号为空`);
+      continue;
+    }
+    const segs = stripped.split("|").map((x) => x.trim());
+    if (segs.length === 4) {
+      const lastClean = segs[3]!.replace(/#\d+$/, "").trim();
+      const third = segs[2]!;
+      let rawTime = "";
+      if (isInt(third) && !isInt(lastClean)) rawTime = lastClean;
+      else if (!isInt(third) && isInt(lastClean)) rawTime = third;
+      else {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号且无有效动账/计费时间，拒绝使用空时间幂等键`);
+      }
+      if (!rawTime || !isValidCanonicalBillTime(normalizeCstBillTimeText(rawTime))) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号且无有效动账/计费时间，拒绝使用空时间幂等键`);
+      }
+    }
+  }
+}
+
 export async function reconcileDouyinShippingBills(
   db: DbAdapter, params: { bills: readonly DouyinShippingBillInputRow[]; tolerateNegativeNet?: boolean; nowUtcMs?: number },
 ): Promise<{
@@ -18,19 +67,15 @@ export async function reconcileDouyinShippingBills(
   skippedReversalCount: number; skippedOrphanReversalTrackingNos: string[]; negativeNetTrackingNos: string[];
 }> {
   assertBatchArray(params.bills, "运费账单 bills", "运费账单");
-  const now = params.nowUtcMs ?? Date.now(), billItemsByTrack = new Map<string, Array<{ key: string; costFen: number }>>(), amtOccByTrack = new Map<string, Map<number, number>>();
+  const now = params.nowUtcMs ?? Date.now(), billItemsByTrack = new Map<string, Array<{ key: string; costFen: number }>>();
   for (let i = 0; i < params.bills.length; i++) {
     const row = params.bills[i];
     if (!isPlainRowObject(row)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行格式非法`);
     const trackingNo = safeTrimStr(row.trackingNo);
     if (!trackingNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行运单号不能为空`);
     if (typeof row.totalCostFen !== "number" || !Number.isSafeInteger(row.totalCostFen)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行金额非法：${String(row.totalCostFen)}`);
-    let billKey = safeTrimStr(row.billKey);
-    if (!billKey) {
-      const occMap = amtOccByTrack.get(trackingNo) ?? amtOccByTrack.set(trackingNo, new Map()).get(trackingNo)!;
-      const occ = (occMap.get(row.totalCostFen) ?? 0) + 1; occMap.set(row.totalCostFen, occ);
-      billKey = `amt:${row.totalCostFen}#${occ}`;
-    }
+    const billKey = safeTrimStr(row.billKey);
+    assertValidIncomingBillKey(billKey, i + 1);
     pushToMapList(billItemsByTrack, trackingNo, { key: billKey, costFen: row.totalCostFen });
   }
   if (billItemsByTrack.size === 0) return { updatedCount: 0, notFoundTrackingNos: [], casConflictTrackingNos: [], skippedReversalCount: 0, skippedOrphanReversalTrackingNos: [], negativeNetTrackingNos: [] };

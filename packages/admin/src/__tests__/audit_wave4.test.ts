@@ -342,9 +342,9 @@ test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doub
       version: 1, updatedAt: 1_765_000_000_000,
     });
   });
-  const bill = (csv: string, now: number) => reconcileDouyinShippingBills(db, { bills: mapDouyinShippingBillRows(parseCsvText(`运单号,费用项,结算金额(元)\n${csv}`)).bills, nowUtcMs: now });
-  await bill("JT_W4_BILL_01,配送费（预扣）,3.50\n", 1_765_000_000_000);
-  await bill("JT_W4_BILL_01,配送费（预扣）,3.50\nJT_W4_BILL_01,配送费,0.43\n", 1_765_086_400_000);
+  const bill = (csv: string, now: number) => reconcileDouyinShippingBills(db, { bills: mapDouyinShippingBillRows(parseCsvText(`运单号,费用项,结算金额(元),动账时间\n${csv}`)).bills, nowUtcMs: now });
+  await bill("JT_W4_BILL_01,配送费（预扣）,3.50,2026-12-10 10:00:00\n", 1_765_000_000_000);
+  await bill("JT_W4_BILL_01,配送费（预扣）,3.50,2026-12-10 10:00:00\nJT_W4_BILL_01,配送费,0.43,2026-12-11 10:00:00\n", 1_765_086_400_000);
   assert.equal((await db.get<any>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_w4_bill")))?.shippingCostFen, 393);
   assert.deepEqual(
     ["https://evil-tenant.tcloudbaseapp.com", "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "https://cloud1-d8g0zdtwsc86f0ed8.tcloudbaseapp.com"].map((o) => isAllowedDevOrigin(o)),

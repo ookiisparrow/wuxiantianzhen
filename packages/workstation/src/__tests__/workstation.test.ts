@@ -70,10 +70,11 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
       list: [
         { trackNo: "YD460000111", express: "yunda", expressName: "韵达快递", deliveryTime: 1764200000, collectTime: 0, packageState: 1, exceptionList: [], orderList: [{ orderId: "6948123456789012345" }] },
         { trackNo: "ZT758000222", express: "zhongtong", expressName: "中通快递", deliveryTime: 1764200000, collectTime: 1764210000, packageState: 2, exceptionList: [{ exceptionName: "揽收超时", statusDesc: "已完结" }, { exceptionName: "滞留", statusDesc: "待处理", exceptionDesc: "分拨中心滞留超过24小时" }], orderList: ["6948123456789012350"] },
+        { trackNo: "YD460000333", express: "yunda", expressName: "韵达快递", deliveryTime: 1764200000, updateTime: 1764290000, collectTime: 1764210000, signTime: 0, packageState: 3, packageStateDesc: "已签收", exceptionList: [], orderList: [{ orderId: "6948123456789012351" }] },
       ],
     },
   });
-  assert.deepEqual([parcels.pickupScheduledOnlyCount, parcels.pickedUpCount, parcels.logisticsRows[0]!.pickedUpAtMs, parcels.logisticsRows[1]!.pickedUpAtMs, parcels.anomalyItems[0]!.anomalyTypes], [1, 1, undefined, 1764210000 * 1000, ["滞留"]]);
+  assert.deepEqual([parcels.pickupScheduledOnlyCount, parcels.pickedUpCount, parcels.signedCount, parcels.logisticsRows[0]!.pickedUpAtMs, parcels.logisticsRows[1]!.pickedUpAtMs, parcels.logisticsRows[2]!.signedAtMs, parcels.anomalyItems[0]!.anomalyTypes], [1, 2, 0, undefined, 1764210000 * 1000, undefined, ["滞留"]]);
 
   const book = parseDoudianAddressListJson({
     data: {
@@ -277,7 +278,7 @@ test("M4: Contract parity — ego_cdp and doudian_openapi yield identical domain
           "order.searchList": { shop_order_list: [{ order_id: sharedOrderId, sku_code: "TZ-SASA-01", qty: 1, pay_amount: 5800, province: "浙江省", city: "杭州市", masked_name: "赵*", masked_phone: "139****1122" }] },
           "afterSale.List": { items: [] },
           "logistics.trackNoRouteDetail": { rows: [{ externalOrderId: "DY_SEED_READY_01", trackingNo: "ZT758009999", carrierCode: "zhongtong", pickedUpAtMs: Math.floor((now + 60_000) / 1000) * 1000 }] },
-          "order.getSettleBillDetailV3": { bills: [{ trackingNo: "ZT758009999", totalCostFen: 350 }] },
+          "order.getSettleBillDetailV3": { bills: [{ trackingNo: "ZT758009999", totalCostFen: 350, billKey: "ZT758009999|id:b1" }] },
         };
         return (table[method] ?? {}) as T;
       },

@@ -93,14 +93,13 @@ test("[P0-08a] csvHotFolder fails closed without archiving or committing when an
       warnPat: /科学计数法/,
     },
     {
-      name: "order empty skuCode alongside valid row",
-      fileName: "orders_nosku.csv",
+      name: "shipping bill missing both billId and timestamp",
+      fileName: "bills_notime.csv",
       content: [
-        "子订单编号,商家编码,商品数量,商品实付金额,省,市,收件人,收件人手机号",
-        "6951000000000000001,TZ-SASA-01,1,58.00,浙江省,杭州市,林*,138****1111",
-        "6951000000000000003,,1,58.00,浙江省,杭州市,王*,138****2222",
+        "运单号,费用项,结算金额(元)",
+        "YT69510000001,配送费,3.50",
       ].join("\r\n"),
-      warnPat: /商家编码为空/,
+      warnPat: /缺少账单流水号/,
     },
     {
       name: "order invalid qty and paid alongside valid row",
