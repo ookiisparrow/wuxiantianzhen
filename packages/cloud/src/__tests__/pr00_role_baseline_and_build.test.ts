@@ -20,7 +20,7 @@ import {
   type UserDoc,
 } from "@wxtz/shared";
 import { encryptBankCard, signAdminJwt } from "../index.ts";
-import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
+import { buildCloudArtifact, collectBarrelNamedImports } from "../../../../scripts/build-cloud.mjs";
 import {
   TEST_BANK_KEY,
   TEST_SECRET,
@@ -797,5 +797,37 @@ test("PR-00 build & smoke: cloud bundle stays under 1536 KiB, prunes unreachable
     await assert.rejects(() => smokeMod.smokeCloudArtifact(tmpOutDir, { maxColdStartMs: 500 }), /dynamic import target missing/);
   } finally {
     fs.rmSync(tmpOutDir, { recursive: true, force: true });
+  }
+});
+
+test("PR-00 review regression: barrel import collector handles semicolon-less imports, direct cloudContracts/intra-shared imports, and fails closed", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr00-barrel-"));
+  try {
+    fs.mkdirSync(path.join(tmpDir, "cloud"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "shared/contracts"), { recursive: true });
+    const sharedIdx = path.join(tmpDir, "shared/index.mjs");
+    const contractsIdx = path.join(tmpDir, "shared/contracts/cloudContracts.mjs");
+    const sharedHelper = path.join(tmpDir, "shared/helper.mjs");
+    const cloudConsumer = path.join(tmpDir, "cloud/consumer.mjs");
+
+    const sharedRel = ["..", "shared"].join("/");
+    fs.writeFileSync(sharedIdx, 'export * from "./contracts/cloudContracts.mjs"\n', "utf8");
+    fs.writeFileSync(contractsIdx, 'export const CONTRACT_A = 1;\n', "utf8");
+    fs.writeFileSync(sharedHelper, 'import { CONTRACT_A } from "./contracts/cloudContracts.mjs"\nexport const H = CONTRACT_A;\n', "utf8");
+    fs.writeFileSync(
+      cloudConsumer,
+      `import { localA } from "./local.mjs"\nimport { FOO, BAR as B } from "${sharedRel}/index.mjs"\nimport { DIRECT_C } from "${sharedRel}/contracts/cloudContracts.mjs"\n`,
+      "utf8",
+    );
+
+    const collected = collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, sharedHelper, cloudConsumer]);
+    assert.ok(collected instanceof Set);
+    assert.deepEqual([...collected].sort(), ["BAR", "CONTRACT_A", "DIRECT_C", "FOO"]);
+
+    // Fail closed on namespace import of either barrel
+    fs.writeFileSync(cloudConsumer, `import * as contracts from "${sharedRel}/contracts/cloudContracts.mjs";\n`, "utf8");
+    assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -22,3 +22,5 @@ export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   prunedFiles: string[];
   dirBreakdown: CloudBundleDirBreakdownItem[];
 };
+
+export function collectBarrelNamedImports(outDir: string, reachableFiles: Iterable<string>): Set<string> | null;
