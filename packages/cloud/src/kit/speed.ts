@@ -2,6 +2,26 @@ import { COLLECTIONS, type OrderPackageDoc, type UserDoc, type UserId } from "@w
 import { runBounded } from "./concurrency.ts";
 import type { DbAdapter } from "./db.ts";
 
+export type WeaverQcTier = NonNullable<UserDoc["qcTier"]>;
+export const QC_SAMPLED_MIN_ORDERS = 10;
+export const QC_SKIP_MIN_ORDERS = 20;
+export const QC_REJECT_RECOVERY_CLEAN_ORDERS = 3;
+
+export function computeQcTierForCompletedCount(completedOrderCount?: number): WeaverQcTier {
+  const count = typeof completedOrderCount === "number" && Number.isFinite(completedOrderCount) ? completedOrderCount : 0;
+  if (count >= QC_SKIP_MIN_ORDERS) return "skip";
+  if (count >= QC_SAMPLED_MIN_ORDERS) return "sampled";
+  return "required";
+}
+
+export function resolveEffectiveQcTier(
+  user: Pick<UserDoc, "completedOrderCount" | "qcTier" | "qcRejectCooldownOrders">,
+): WeaverQcTier {
+  if ((user.qcRejectCooldownOrders ?? 0) > 0) return "required";
+  if (user.qcTier) return user.qcTier;
+  return computeQcTierForCompletedCount(user.completedOrderCount);
+}
+
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 const canSmooth = (pkg: OrderPackageDoc) =>
   !pkg.isReadyStockReuse && Boolean(pkg.acceptedAt) && Number.isFinite(pkg.acceptedAt) && Number.isFinite(pkg.totalMin) && pkg.totalMin > 0;
@@ -16,9 +36,15 @@ function applySingleShippedStatToUser(u: UserDoc, pkg: OrderPackageDoc, shippedA
       nextSpeed = Math.round(clamp((u.speedFactor || 1.0) * 0.9 + clamp(expectedWallMin / elapsedMin, 0.6, 1.3) * 0.1, 0.6, 1.3) * 1000) / 1000;
     }
   }
+  const nextCount = (u.completedOrderCount ?? 0) + 1;
+  const prevCooldown = u.qcRejectCooldownOrders ?? 0;
+  const nextCooldown = prevCooldown > 0 ? prevCooldown - 1 : 0;
+  const nextQcTier: WeaverQcTier = nextCooldown > 0 ? "required" : computeQcTierForCompletedCount(nextCount);
   return {
     ...u, ...(nextSpeed !== u.speedFactor ? { speedFactor: nextSpeed } : {}),
-    completedOrderCount: (u.completedOrderCount ?? 0) + 1,
+    completedOrderCount: nextCount,
+    qcTier: nextQcTier,
+    ...(nextCooldown > 0 ? { qcRejectCooldownOrders: nextCooldown } : { qcRejectCooldownOrders: undefined }),
     ...(resetCarrier && u.carrierNoShowCounts?.[resetCarrier] ? { carrierNoShowCounts: { ...u.carrierNoShowCounts, [resetCarrier]: 0 } } : {}),
     updatedAt: shippedAtMs,
   };

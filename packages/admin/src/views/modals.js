@@ -397,3 +397,41 @@ export function renderBagStickerQrModalBody() {
     <div class="q-sub fs-xs">点击下方任意未用袋码可切换二维码（共显示前 ${items.length} / ${Number(data.unusedCount || items.length)} 枚）：</div>
     <div class="col g4" style="max-height:220px;overflow-y:auto">${listHtml}</div>`);
 }
+
+/** @param {{ packageId: string; aftersaleCase: { externalOrderIds?: string[]; pendingAftersaleOrderIds?: string[]; skuSummary?: string; aftersaleNote?: string } | null }} opts */
+export function renderPartialRefundChildPicker({ packageId, aftersaleCase }) {
+  const detailsEl = byId("cfmDetails");
+  if (!detailsEl) return;
+  const extIds = Array.isArray(aftersaleCase?.externalOrderIds) ? aftersaleCase.externalOrderIds.filter(Boolean) : [];
+  const pendingIds = Array.isArray(aftersaleCase?.pendingAftersaleOrderIds) ? aftersaleCase.pendingAftersaleOrderIds.filter(Boolean) : [];
+  const note = String(aftersaleCase?.aftersaleNote || "");
+  const isAmbiguous = note.includes("多SKU合成子单") || pendingIds.length === 0 || pendingIds.length >= extIds.length;
+  const prechecked = new Set(isAmbiguous ? [] : pendingIds);
+  setHtml(detailsEl, html`
+    ${subBox(html`
+      <div class="kv-line"><span class="q-sub">包裹编号</span><strong class="mono-code fs-xs">${packageId}</strong></div>
+      ${aftersaleCase?.skuSummary ? html`<div class="kv-line"><span class="q-sub">合包商品</span><strong class="fs-xs">${aftersaleCase.skuSummary}</strong></div>` : ""}
+      ${note ? html`<div class="q-sub fs-xs">${note}</div>` : ""}
+    `)}
+    <div class="sec-lbl"><span>勾选要确认退单的子订单号（共 ${extIds.length} 笔）</span></div>
+    <div class="col g6">${extIds.map((extId) => {
+      const checked = prechecked.has(extId);
+      const isPendingHint = !isAmbiguous && prechecked.has(extId);
+      return html`<label class="row-item sm fx g8" style="cursor:pointer;justify-content:space-between">
+        <span class="fx g8 min0">
+          <input type="checkbox" data-as-child-order="${extId}" value="${extId}"${checked ? html` checked` : ""} />
+          <span class="mono-code fs-xs trunc">${extId}</span>
+        </span>
+        ${badge(isPendingHint ? "b-warn" : "b-muted", isPendingHint ? "待审退单" : "可选子单")}
+      </label>`;
+    })}</div>
+    <div class="q-sub fs-xs">仅拆分并退回勾选的子订单；未勾选的健康兄弟子单将保留并自动解除售后冻结。</div>`);
+}
+
+export function syncPartialRefundConfirmButton() {
+  const okBtn = byId("btnCfmOk");
+  if (!okBtn || typeof document === "undefined") return;
+  const checkedCount = document.querySelectorAll("#cfmDetails input[data-as-child-order]:checked").length;
+  okBtn.disabled = checkedCount === 0;
+  okBtn.textContent = checkedCount > 0 ? `确认拆单退单（已选 ${checkedCount} 笔）` : "请先勾选要退单的子订单";
+}

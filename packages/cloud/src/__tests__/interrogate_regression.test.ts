@@ -119,7 +119,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   await seedCatalog(db, { now: T0, styleOverrides: { yarnPoolAccrualFen: asFen(400) } });
   const w1 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w1_r11", phone: "13600001101", nowUtcMs: T0 })).user;
   const w2 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w2_r11", phone: "13600001102", nowUtcMs: T0 })).user;
-  await db.put(COLLECTIONS.USERS, { ...w1, pool: "live", doudianAddrSyncState: "synced", regionCode: "jzh", cityQuotaKey: "浙江省-杭州市", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, creditScore: 130 });
+  await db.put(COLLECTIONS.USERS, { ...w1, pool: "live", doudianAddrSyncState: "synced", regionCode: "jzh", cityQuotaKey: "浙江省-杭州市", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, creditScore: 130, completedOrderCount: 20, qcTier: "skip" });
   await db.put(COLLECTIONS.USERS, { ...w2, pool: "live", doudianAddrSyncState: "synced", regionCode: "jzh", cityQuotaKey: "浙江省-宁波市", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, creditScore: 100 });
   await db.insert(COLLECTIONS.YARN_CATALOG, mkYarn("PACK-SASA-01", { name: "材料包", itemType: "material_pack", isBase12: false, isMaterialPack: true, packItems: [{ yarnCode: asYarnCode("YARN-PINK-02"), qty: 2 }], unitWeightG: 100, unitCostFen: asFen(800), supplierSkuCode: "JZH-PACK-01" }));
   await db.insert(COLLECTIONS.ADDRESSES, mkAddr("addr_w1_r11", w1._id, "weaver_send", { contactPhone: w1.phone }));
@@ -209,6 +209,7 @@ test("F01-F03: Kuaidi100 7d post-signoff window, in_transit lost guard, and move
   const h = createHarness();
   const { mtoProductId } = await seedCatalog(h.db, { now: h.now, products: true });
   const { userId: w1 } = await onboardWeaver(h, { openid: "oid_w_f123a", phone: "13810000001", creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(h.db, COLLECTIONS.USERS, w1, { completedOrderCount: 20, qcTier: "skip" });
   const { userId: w2 } = await onboardWeaver(h, { openid: "oid_w_f123b", phone: "13810000004", creditScore: 100, setBankCard: true });
   await h.admin("admin.generateBagStickers", { weaverId: w1, batchId: "BF123", codes: ["BAG-F01", "BAG-F02", "BAG-F03A"] });
   await h.admin("admin.generateBagStickers", { weaverId: w2, batchId: "BF123B", codes: ["BAG-F03B"] });
@@ -241,6 +242,7 @@ test("F04-F06: Pickup retry escalation to manual_hold, pool-reset attempt budget
   const h4 = createHarness();
   const { mtoProductId } = await seedCatalog(h4.db, { now: h4.now, products: true });
   const { userId: w4 } = await onboardWeaver(h4, { openid: "oid_w_f04", phone: "13810000005", creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(h4.db, COLLECTIONS.USERS, w4, { completedOrderCount: 20, qcTier: "skip" });
   await h4.admin("admin.generateBagStickers", { weaverId: w4, batchId: "BF04", codes: ["BAG-F04"] });
   const o4 = await shipOneMpOrder(h4, { wOpenid: "oid_w_f04", bOpenid: "oid_b_f04", bPhone: "13910000005", sticker: "BAG-F04", productId: mtoProductId, t0: h4.now, beforeSubmit: () => { h4.ports.logistics.scheduleDoorstepPickup = async () => { throw new Error("KUAIDI100_HTTP_503"); }; } });
   for (let m = 1; m <= 6; m++) await h4.cron("cron.fiveMinuteWatchdog", {}, h4.now + HOUR_MS + m * 5 * MINUTE_MS);
@@ -248,6 +250,7 @@ test("F04-F06: Pickup retry escalation to manual_hold, pool-reset attempt budget
   const h5 = createHarness();
   const { mtoProductId: p5 } = await seedCatalog(h5.db, { now: h5.now, products: true });
   const { userId: w5a } = await onboardWeaver(h5, { openid: "oid_w1_f05", phone: "13810000006", creditScore: 130, setBankCard: true });
+  await patchDoc<UserDoc>(h5.db, COLLECTIONS.USERS, w5a, { completedOrderCount: 20, qcTier: "skip" });
   await h5.admin("admin.generateBagStickers", { weaverId: w5a, batchId: "BF05A", codes: ["BAG-F05A"] });
   const o5 = await shipOneMpOrder(h5, { wOpenid: "oid_w1_f05", bOpenid: "oid_b_f05", bPhone: "13910000006", sticker: "BAG-F05A", productId: p5, t0: h5.now });
   for (let i = 1; i <= 3; i++) await h5.internal("webhook.kuaidi100", { packageId: o5.pkgId, state: "pickup_failed" }, h5.now + HOUR_MS + i * 1000);

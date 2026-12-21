@@ -11,6 +11,7 @@ import { applyFunnelReviewOutcomeTx } from "../../kit/funnelTransition.ts";
 import { reviewDecisionId, reviewerAccountId } from "../../kit/ids.ts";
 import { casPatchDoc, hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
+import { QC_REJECT_RECOVERY_CLEAN_ORDERS, computeQcTierForCompletedCount } from "../../kit/speed.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { NotificationPort } from "../../ports/index.ts";
 import { finalizeKeptStockQcApprovalTx } from "./keptStock.ts";
@@ -26,11 +27,19 @@ export interface BlindPendingReviewItem {
   scene: PhotoReviewDoc["scene"];
   skuCode?: string;
   skuName?: string;
+  itemsSummary?: string;
   customEmbroideryText?: string;
   photoSlots?: PhotoReviewDoc["photoSlots"];
   photoFileIds: string[];
   createdAt: number;
   slaDeadlineAt: number;
+}
+
+export function formatPackageItemsSummary(pkg: Pick<OrderPackageDoc, "itemsSnapshot">): string | undefined {
+  const parts = (pkg.itemsSnapshot ?? []).map((i) =>
+    i.skuName && i.skuName !== i.skuCode ? `${i.skuName}（${i.skuCode}）×${i.qty}` : `${i.skuCode}×${i.qty}`,
+  );
+  return parts.length > 0 ? parts.join("、") : undefined;
 }
 
 const isSelfReview = (reviewer: ReviewerAccountDoc, targetWeaverId: string | undefined, callerWeaverUserId?: string): boolean =>
@@ -115,11 +124,19 @@ export async function listPendingReviewsForReviewer(
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" }),
   ]);
   const eligible = allPending.filter((rev) => !isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)).sort((a, b) => a.createdAt - b.createdAt);
-  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.flatMap((r) => (r.skuCode ? [r.skuCode] : [])));
-  const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => ({
-    _id: rev._id, scene: rev.scene, skuCode: rev.skuCode, skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
-    customEmbroideryText: rev.customEmbroideryText, photoSlots: rev.photoSlots, photoFileIds: rev.photoFileIds, createdAt: rev.createdAt, slaDeadlineAt: rev.slaDeadlineAt,
-  }));
+  const missingSummaryPkgIds = eligible.filter((r) => r.scene === "shipment_qc" && !r.itemsSummary).map((r) => { const raw: string = r.targetId; return asPackageId(raw); });
+  const [styleMap, pkgMap] = await Promise.all([
+    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.flatMap((r) => (r.skuCode ? [r.skuCode] : []))),
+    missingSummaryPkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, missingSummaryPkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
+  ]);
+  const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => {
+    const itemsSummary = rev.itemsSummary ?? (rev.scene === "shipment_qc" ? (() => { const p = pkgMap.get(rev.targetId); return p ? formatPackageItemsSummary(p) : undefined; })() : undefined);
+    return {
+      _id: rev._id, scene: rev.scene, skuCode: rev.skuCode, skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
+      ...(itemsSummary ? { itemsSummary } : {}),
+      customEmbroideryText: rev.customEmbroideryText, photoSlots: rev.photoSlots, photoFileIds: rev.photoFileIds, createdAt: rev.createdAt, slaDeadlineAt: rev.slaDeadlineAt,
+    };
+  });
   return { reviewer: sanitizeReviewerForClient(reviewer), stats: { pendingCount: pendingReviews.length, ...buildReviewerStats(reviewer, now) }, pendingReviews };
 }
 
@@ -127,9 +144,18 @@ export async function getBlindReviewCardForReviewer(
   db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number },
 ) {
   const { rev } = await loadPendingReviewForReviewer(db, { ...params, distinguishNotFound: true });
-  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : null;
+  const [style, pkg] = await Promise.all([
+    rev.skuCode ? db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : Promise.resolve(null),
+    !rev.itemsSummary && rev.scene === "shipment_qc" ? db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(String(rev.targetId))) : Promise.resolve(null),
+  ]);
+  const itemsSummary = rev.itemsSummary ?? (pkg ? formatPackageItemsSummary(pkg) : undefined);
   const { weaverId: _w, finalDecisionBy: _d, exifMeta: _e, ...safeCard } = rev;
-  return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? ("funnel_redacted" as const) : rev.targetId, skuName: style?.name };
+  return {
+    ...safeCard,
+    ...(itemsSummary ? { itemsSummary } : {}),
+    targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? ("funnel_redacted" as const) : rev.targetId,
+    skuName: style?.name,
+  };
 }
 
 async function dispatchReviewOutcomeTx(
@@ -147,9 +173,11 @@ async function dispatchReviewOutcomeTx(
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
     if (pkg.assignedWeaverId) {
       const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
-        if (!approved) return { ...u, qcTier: "required", updatedAt: now };
-        const nextCount = (u.completedOrderCount ?? 0) + 1;
-        return { ...u, completedOrderCount: nextCount, qcTier: nextCount >= 20 ? (u.creditScore >= 120 ? "skip" : "sampled") : (u.qcTier ?? "required"), updatedAt: now };
+        if (!approved) return { ...u, qcTier: "required", qcRejectCooldownOrders: QC_REJECT_RECOVERY_CLEAN_ORDERS, updatedAt: now };
+        if ((u.qcRejectCooldownOrders ?? 0) > 0) return u;
+        const syncedTier = computeQcTierForCompletedCount(u.completedOrderCount);
+        if (u.qcTier === syncedTier) return u;
+        return { ...u, qcTier: syncedTier, updatedAt: now };
       });
       if (!uUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "dispatchReviewOutcomeTx.weaverMissing", weaverId: pkg.assignedWeaverId }));
     }

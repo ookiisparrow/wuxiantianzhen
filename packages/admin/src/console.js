@@ -7,7 +7,7 @@ import {
   getActivePart, patchProductDerivedUI, renderAll, renderAuthModalBody, renderBagStickerQrModalBody,
   renderCoolingModalBody, renderLightboxContent, renderPhonePreviewModalBody, renderReviewerModalBody,
   renderSafeStockModalBody, renderSelfCheckModalBody, renderSettlementModalBody, renderSpotlightBody,
-  renderVideoPickerModalBody, renderWorkstationRailOnly, renderYarnModalBody,
+  renderVideoPickerModalBody, renderWorkstationRailOnly, renderYarnModalBody, syncPartialRefundConfirmButton,
 } from "./f3b3Views.js";
 import { setDictEntry } from "./safeHtml.js";
 import { buildCourierClaimPayload, chunkBillsByTrackingNo, chunkOrdersByParent, chunkRows } from "./controllers/csvChunking.js";
@@ -35,14 +35,14 @@ import {
 } from "./controllers/workstationBridgeController.js";
 import {
   applyWorkstationTokenInput, confirmVoidBatch, executeInboxPrimary, executeInboxSecondary, handleBagReplenish,
-  handleCourierClaim, handleCreditDelta, handleCsLookupOrder, handleCsSend, handleExportBankPayout,
-  handleExportYarnCsv, handleGenBagStickers, handleHoldPkg, handleInboxAutofillAddr, handleIssueDevice,
-  handleNewProd, handlePassPct, handlePickVid, handlePreflightDel, handleProdAddModule, handleProdAddPart,
-  handleProdAddRound, handleProdClone, handleProdRoundOp, handleProdSwitch, handlePruneOtherDevices,
-  handleRedownloadYarnCsv, handleReleaseHoldPkg, handleReleaseWait, handleResaleSettle, handleResetCancelledPickup,
-  handleResetProdDraft, handleResyncAddr, handleRevSave, handleSaveAllScheduleSettings, handleSaveEntitySettings,
-  handleSaveLegalCfg, handleSaveWsAutoSettings, handleSettleConfirm, handleSwitchPool, handleToggleRegion,
-  handleToggleRev, handleToggleStyle, handleToggleTaking, handleToggleYarn, handleToggleYarnStock,
+  handleConfirmPendingAftersaleRefund, handleCourierClaim, handleCreditDelta, handleCsLookupOrder, handleCsSend,
+  handleExportBankPayout, handleExportYarnCsv, handleGenBagStickers, handleHoldPkg, handleInboxAutofillAddr,
+  handleIssueDevice, handleNewProd, handlePassPct, handlePickVid, handlePreflightDel, handleProdAddModule,
+  handleProdAddPart, handleProdAddRound, handleProdClone, handleProdRoundOp, handleProdSwitch,
+  handlePruneOtherDevices, handleRedownloadYarnCsv, handleReleaseHoldPkg, handleReleaseWait, handleResaleSettle,
+  handleResetCancelledPickup, handleResetProdDraft, handleResyncAddr, handleRevSave, handleSaveAllScheduleSettings,
+  handleSaveEntitySettings, handleSaveLegalCfg, handleSaveWsAutoSettings, handleSettleConfirm, handleSwitchPool,
+  handleToggleRegion, handleToggleRev, handleToggleStyle, handleToggleTaking, handleToggleYarn, handleToggleYarnStock,
   handleViewUnusedBagStickers, readWsAutoConfigPatch, updateDoudianCool,
 } from "./controllers/inboxAndSettingsController.js";
 
@@ -144,7 +144,6 @@ const pkgDirect = (attr, label, action, makePayload, toastPre, logPre) => [
 const PKG_DIRECT_ATTRS = Object.fromEntries([
   pkgDirect("data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", (packageId) => ({ packageId, outcome: /** @type {"return_to_station"} */ ("return_to_station") }), "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"),
   pkgDirect("data-as-release", "解除售后冻结", "admin.releaseAftersaleHold", (packageId) => ({ packageId }), "已解除售后冻结", "解除售后冻结"),
-  pkgDirect("data-as-confirm-refund", "确认待审退单", "admin.confirmPendingAftersaleRefund", (packageId) => ({ packageId }), "已确认退单并止损", "确认待审退单"),
   pkgDirect("data-as-return-station", "登记退货到站", "admin.recordDouyinReturnAtStation", (packageId) => ({ packageId }), "已登记到站并预付 50% 工价", "登记退货到站"),
   pkgDirect("data-as-loss", "快递丢件立项", "admin.recordPackageLogisticsLoss", (packageId) => ({ packageId, reason: "运营售后看板确认快递丢件立项" }), "已立项快递丢件赔付", "快递丢件立项"),
   pkgDirect("data-confirm-signed", "确认签收", "admin.confirmPackageSigned", (packageId) => ({ packageId }), "已确认签收，7 天后解冻入账", "手动确认签收"),
@@ -152,6 +151,7 @@ const PKG_DIRECT_ATTRS = Object.fromEntries([
 
 const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) => unknown>} */ ({
   ...PKG_DIRECT_ATTRS,
+  "data-as-confirm-refund": (id) => handleConfirmPendingAftersaleRefund(id),
   "data-spot-lookup": lookupSpotlightOrder,
   "data-open-weaver-drawer": async (v) => { if (!(STATE.weavers || []).some((x) => x.userId === v)) await runAction(loadWeaversAndReviewers, "加载织女"); openDrawer(v); },
   "data-say": (v) => showToast(v),
@@ -444,6 +444,10 @@ export async function handleGlobalChange(e) {
     if (uid) STATE.pickupChoices.set(uid, el.value);
     if (task) task.pickupChoice = el.value;
     return renderAll();
+  }
+  if (el.hasAttribute("data-as-child-order")) {
+    syncPartialRefundConfirmButton();
+    return;
   }
   if (el.hasAttribute("data-settle-fail")) {
     const wid = el.getAttribute("data-settle-fail") || "";

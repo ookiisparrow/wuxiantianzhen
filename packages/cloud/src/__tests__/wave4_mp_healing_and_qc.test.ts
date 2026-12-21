@@ -5,7 +5,7 @@ import {
   type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc, asBagStickerBatchId, asPackageId, asTrackingNo,
 } from "@wxtz/shared";
 import {
-  CircuitBreaker, bagStickerId, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
+  CircuitBreaker, applyShippedWeaverStatsBatch, bagStickerId, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
   paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId,
   signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, sweepExpiredUnpaidOrders,
   sweepOverdueMpPickups, sweepOverdueSelfShipAutoConfirm, sweepPendingWeChatShippingUploads, sweepPhotoReviewSla,
@@ -197,11 +197,11 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   // Anti-P0-4 #1: reviewer MUST STILL be blocked from deciding needs_admin duplicate review
   await assert.rejects(() => submitReviewerDecision(h.db, { reviewId: revDup._id, reviewerId: reviewer._id, verdict: "pass", dwellMs: 3000, nowUtcMs: T0 + 3 * HOUR_MS }));
 
-  // Reviewer approves -> completedOrderCount becomes 20 -> qcTier upgrades to "sampled"
+  // Reviewer approves -> does NOT double-increment completedOrderCount (canonical increment happens on shipment)
   await submitReviewerDecision(h.db, { reviewId: sub.reviewId!, reviewerId: reviewer._id, verdict: "pass", dwellMs: 3000, nowUtcMs: T0 + 3 * HOUR_MS + 1000 });
   const weaverAfterQc = await h.db.get<UserDoc>(COLLECTIONS.USERS, weaver._id);
-  assert.equal(weaverAfterQc?.completedOrderCount, 20);
-  assert.equal(weaverAfterQc?.qcTier, "sampled", "20 approved orders with creditScore<120 must upgrade qcTier to sampled");
+  assert.equal(weaverAfterQc?.completedOrderCount, 19, "#29: QC approval must not double-increment completedOrderCount");
+  assert.equal(weaverAfterQc?.qcTier, "sampled", "19 completed orders must map to sampled QC tier");
 
   // M3-06 D9b: emergency handwritten bag code EMG-... works on seal without 403
   const sealRes = await sealAndSubmitShipment(h.db, {
@@ -210,6 +210,13 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   assert.equal(sealRes.status, "ready_to_ship");
   const emgSticker = await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId("EMG-ZJ26405-001"));
   assert.equal(emgSticker?.status, "bound");
+
+  // Shipment completion increments completedOrderCount to 20 -> upgrades to skip even with creditScore < 120
+  const pkgSealed = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+  await applyShippedWeaverStatsBatch(h.db, [{ pkg: pkgSealed, shippedAtMs: T0 + 3 * HOUR_MS + 3000 }]);
+  const weaverAfterShip = await h.db.get<UserDoc>(COLLECTIONS.USERS, weaver._id);
+  assert.equal(weaverAfterShip?.completedOrderCount, 20);
+  assert.equal(weaverAfterShip?.qcTier, "skip", "#29: 20 shipped orders must upgrade qcTier to skip without creditScore>=120 gate");
 
   // M3-06 D9b: signContractAndApproveWeaver auto-provisions 50 digital bag stickers
   const uNew = mkWeaver("usr_w_w4_new", { roles: ["buyer"], funnelStage: "pending_contract", weaverNo: undefined, acceptingOrders: false });

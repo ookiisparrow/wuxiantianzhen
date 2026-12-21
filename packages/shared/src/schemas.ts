@@ -37,6 +37,7 @@ export interface UserDoc {
   stockQuota: Record<string, number>; savedYarnDraft?: Record<string, number>;
   creditScore: number; consecutiveTimeouts: number; pauseUntil?: number; penaltyPauseUntil?: number;
   qcTier?: "required" | "sampled" | "skip";
+  qcRejectCooldownOrders?: number;
   exitStatus?: "active" | "exiting" | "exited";
   doudianShopId?: string; doudianAddressAlias?: string; fallbackCarrierTag?: string;
   blockedCarriers?: string[]; carrierNoShowCounts?: Record<string, number>;
@@ -161,7 +162,7 @@ export interface DispatchOfferDoc {
 }
 export interface PhotoReviewDoc {
   _id: PhotoReviewId; scene: "shipment_qc" | "funnel_portfolio" | "funnel_trial";
-  targetId: PackageId | RecruitFunnelId | WeaverStockId; weaverId: UserId; skuCode?: SkuCode; customEmbroideryText?: string;
+  targetId: PackageId | RecruitFunnelId | WeaverStockId; weaverId: UserId; skuCode?: SkuCode; itemsSummary?: string; customEmbroideryText?: string;
   photoSlots?: { frontOnScaleCard: string; sidePlumpness: string };
   photoFileIds: string[]; imageHashes: string[]; duplicateFlag: boolean; exifMeta?: Record<string, unknown>;
   isCalibrationSample: boolean; isPublicStandard?: boolean; requiredVotes: number;
