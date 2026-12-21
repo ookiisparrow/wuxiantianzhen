@@ -48,7 +48,18 @@ export interface ReshipReplayAction {
   readonly failedCarrierCode?: string;
   readonly trackingNo: string;
   readonly carrierCode?: string;
+  readonly pickedUpAtMs?: number;
+  readonly signedAtMs?: number;
   readonly targetOrderIds: string[];
+}
+
+export interface ReshipFallbackLogisticsRow {
+  readonly externalOrderId: string;
+  readonly parentExternalOrderId?: string;
+  readonly trackingNo: string;
+  readonly carrierCode?: string;
+  readonly pickedUpAtMs?: number;
+  readonly signedAtMs?: number;
 }
 
 export interface DispatchSavedWaybillRow {
@@ -312,6 +323,8 @@ export function matchParcelRowsForWalReconciliation<TRow extends ParcelLogistics
             ...(failedCarrier ? { failedCarrierCode: failedCarrier } : {}),
             trackingNo: track,
             ...(carrierCode ? { carrierCode } : {}),
+            ...(typeof row.pickedUpAtMs === "number" ? { pickedUpAtMs: row.pickedUpAtMs } : {}),
+            ...(typeof row.signedAtMs === "number" ? { signedAtMs: row.signedAtMs } : {}),
             targetOrderIds: [...reshipCp.targetOrderIds],
           });
         }
@@ -385,18 +398,23 @@ export function decidePostReconcileWalState<TCp extends WalCheckpointSnapshot>(p
 
 export function planPostParcelsImportWalUpdate(params: {
   existingCheckpoints: readonly WalCheckpointSnapshot[];
-  logisticsRows: ReadonlyArray<Pick<ParcelLogisticsRowSnapshot, "externalOrderId" | "parentExternalOrderId" | "trackingNo" | "carrierCode">>;
+  logisticsRows: ReadonlyArray<Pick<ParcelLogisticsRowSnapshot, "externalOrderId" | "parentExternalOrderId" | "trackingNo" | "carrierCode" | "pickedUpAtMs" | "signedAtMs">>;
   failedLogisticsOrderIds: ReadonlySet<string>;
 }): PostParcelsImportWalPlan {
   const confirmedOrderIds = new Set<string>();
-  const reshipRowByOrderId = new Map<string, { trackingNo: string; carrierCode?: string }>();
+  const reshipRowByOrderId = new Map<string, { trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }>();
   for (const row of params.logisticsRows) {
     const extId = String(row.externalOrderId ?? "").trim();
     const parentId = String(row.parentExternalOrderId ?? "").trim();
     const track = String(row.trackingNo ?? "").trim();
     if (!track || !extId) continue;
     const carrierCode = row.carrierCode?.trim();
-    const rowInfo = { trackingNo: track, ...(carrierCode ? { carrierCode } : {}) };
+    const rowInfo = {
+      trackingNo: track,
+      ...(carrierCode ? { carrierCode } : {}),
+      ...(typeof row.pickedUpAtMs === "number" ? { pickedUpAtMs: row.pickedUpAtMs } : {}),
+      ...(typeof row.signedAtMs === "number" ? { signedAtMs: row.signedAtMs } : {}),
+    };
     if (!reshipRowByOrderId.has(extId)) reshipRowByOrderId.set(extId, rowInfo);
     if (parentId && !reshipRowByOrderId.has(parentId)) reshipRowByOrderId.set(parentId, rowInfo);
     if (params.failedLogisticsOrderIds.has(extId) || (parentId && params.failedLogisticsOrderIds.has(parentId))) {
@@ -422,7 +440,7 @@ export function planPostParcelsImportWalUpdate(params: {
           reshipRowByOrderId.get(stripSyntheticChildSuffix(oid)) ??
           (cp.parentOrderIdByTarget?.[oid] ? reshipRowByOrderId.get(cp.parentOrderIdByTarget[oid]!.trim()) : undefined),
       )
-      .find((r): r is { trackingNo: string; carrierCode?: string } => Boolean(r));
+      .find((r): r is { trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number } => Boolean(r));
     if (!matchedRow) continue;
     const failedCarrier = cp.failedCarrierCode?.trim();
     reshipReplays.push({
@@ -431,11 +449,54 @@ export function planPostParcelsImportWalUpdate(params: {
       ...(failedCarrier ? { failedCarrierCode: failedCarrier } : {}),
       trackingNo: matchedRow.trackingNo,
       ...(matchedRow.carrierCode ? { carrierCode: matchedRow.carrierCode } : {}),
+      ...(typeof matchedRow.pickedUpAtMs === "number" ? { pickedUpAtMs: matchedRow.pickedUpAtMs } : {}),
+      ...(typeof matchedRow.signedAtMs === "number" ? { signedAtMs: matchedRow.signedAtMs } : {}),
       targetOrderIds: [...cp.targetOrderIds],
     });
   }
 
   return { confirmedOrderIds, reshipReplays };
+}
+
+export function isReshipInvalidStateTransitionError(err: unknown): boolean {
+  if (err && typeof err === "object" && (err as { code?: unknown }).code === "INVALID_STATE_TRANSITION") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /INVALID_STATE_TRANSITION|状态已变更|存在进行中的?售后|不允许自动换发/.test(msg);
+}
+
+export function resolveReshipCancelTargetOrderId(
+  replay: Pick<ReshipReplayAction, "targetOrderIds">,
+  walParentByTarget?: Readonly<Record<string, string>>,
+): DoudianOutboundOrderId | undefined {
+  const firstTarget = replay.targetOrderIds.map((oid) => oid.trim()).find(Boolean);
+  if (!firstTarget) return undefined;
+  const parentId = walParentByTarget?.[firstTarget]?.trim();
+  return toOutboundDoudianOrderId(parentId || firstTarget, parentId);
+}
+
+export function buildReshipFallbackLogisticsRows(params: {
+  replay: ReshipReplayAction;
+  walParentByTarget?: Readonly<Record<string, string>>;
+  pickedUpAtMs?: number;
+}): ReshipFallbackLogisticsRow[] {
+  const effectivePickedUpAtMs =
+    typeof params.pickedUpAtMs === "number" ? params.pickedUpAtMs : params.replay.pickedUpAtMs;
+  return params.replay.targetOrderIds
+    .map((oid) => oid.trim())
+    .filter(Boolean)
+    .map((externalOrderId) => {
+      const parentExternalOrderId = params.walParentByTarget?.[externalOrderId]?.trim();
+      return {
+        externalOrderId,
+        ...(parentExternalOrderId ? { parentExternalOrderId } : {}),
+        trackingNo: params.replay.trackingNo,
+        ...(params.replay.carrierCode ? { carrierCode: params.replay.carrierCode } : {}),
+        ...(typeof effectivePickedUpAtMs === "number" ? { pickedUpAtMs: effectivePickedUpAtMs } : {}),
+        ...(typeof params.replay.signedAtMs === "number" ? { signedAtMs: params.replay.signedAtMs } : {}),
+      };
+    });
 }
 
 export function filterRemainingWalAfterParcelsImport<TCp extends WalCheckpointSnapshot>(params: {

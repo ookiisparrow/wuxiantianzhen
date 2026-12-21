@@ -34,12 +34,32 @@ export async function reconcileDouyinShippingBills(
     pushToMapList(billItemsByTrack, trackingNo, { key: billKey, costFen: row.totalCostFen });
   }
   if (billItemsByTrack.size === 0) return { updatedCount: 0, notFoundTrackingNos: [], casConflictTrackingNos: [], skippedReversalCount: 0, skippedOrphanReversalTrackingNos: [], negativeNetTrackingNos: [] };
+  const allTracks = [...billItemsByTrack.keys()];
+  const [byCurrentTrack, byVoidedTrack] = await Promise.all([
+    findWhereChunked<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, "trackingNo", allTracks, { fulfillMode: "douyin_online" }),
+    findWhereChunked<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, "voidedTrackingNos", allTracks, { fulfillMode: "douyin_online" }),
+  ]);
   const shipByTrack = new Map<string, ShipmentDoc[]>();
-  for (const s of await findWhereChunked<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, "trackingNo", [...billItemsByTrack.keys()], { fulfillMode: "douyin_online" })) {
-    if (s.trackingNo) pushToMapList(shipByTrack, s.trackingNo, s);
+  const seenShipIdsByTrack = new Map<string, Set<string>>();
+  const addShipForTrack = (track: string, s: ShipmentDoc) => {
+    if (!billItemsByTrack.has(track)) return;
+    const seen = seenShipIdsByTrack.get(track) ?? seenShipIdsByTrack.set(track, new Set()).get(track)!;
+    if (seen.has(s._id)) return;
+    seen.add(s._id);
+    pushToMapList(shipByTrack, track, s);
+  };
+  for (const s of byCurrentTrack) {
+    if (s.trackingNo) addShipForTrack(s.trackingNo, s);
+  }
+  for (const s of byVoidedTrack) {
+    for (const vt of s.voidedTrackingNos ?? []) addShipForTrack(vt, s);
   }
   let updatedCount = 0, skippedReversalCount = 0;
   const notFoundTrackingNos: string[] = [], casConflictTrackingNos: string[] = [], skippedOrphanReversalTrackingNos: string[] = [], negativeNetErrors: string[] = [], negativeNetTrackingNos: string[] = [];
+  const WB_NET_PREFIX = "wb:";
+  const WB_PART_PREFIX = "wbp:";
+  const WB_COVERED_PREFIX = "wbc:";
+  const WB_SECONDARY_PREFIX = "wbs:";
   const canonicalizeBillPart = (rawPart: string): string => {
     const p = rawPart.trim();
     if (!p) return "";
@@ -74,136 +94,330 @@ export async function reconcileDouyinShippingBills(
     const normalized = [...new Set(splitRawParts(k).map(canonicalizeBillPart).filter(Boolean))];
     return normalized.length > 0 ? normalized : [k.trim()];
   };
-  await runBounded([...billItemsByTrack.entries()], BILL_RECONCILE_CONCURRENCY, async ([trackingNo, billItems]) => {
+
+  interface ShipTrackTask {
+    trackingNo: string;
+    isPrimaryForTrack: boolean;
+    sharedAcrossMultipleShips: boolean;
+    billItems: Array<{ key: string; costFen: number }>;
+  }
+  const tasksByShipId = new Map<string, { ship: ShipmentDoc; trackTasks: ShipTrackTask[] }>();
+  for (const [trackingNo, billItems] of billItemsByTrack.entries()) {
     const rawShips = shipByTrack.get(trackingNo);
-    if (!rawShips?.length) { notFoundTrackingNos.push(trackingNo); return; }
+    if (!rawShips?.length) {
+      notFoundTrackingNos.push(trackingNo);
+      continue;
+    }
     const ships = [...rawShips].sort((a, b) => {
       const aCanc = a.status === "cancelled" ? 1 : 0;
       const bCanc = b.status === "cancelled" ? 1 : 0;
       if (aCanc !== bCanc) return aCanc - bCanc;
+      const aVoid = a.trackingNo === trackingNo ? 0 : 1;
+      const bVoid = b.trackingNo === trackingNo ? 0 : 1;
+      if (aVoid !== bVoid) return aVoid - bVoid;
       return a.packageId.localeCompare(b.packageId);
     });
     for (let shipIdx = 0; shipIdx < ships.length; shipIdx++) {
       const s = ships[shipIdx]!;
-      const isPrimaryShipForTrack = shipIdx === 0;
-      const computeDeltaForShip = (curShip: ShipmentDoc) => {
-        const initialCovered = new Set((curShip.reconciledBillKeys ?? []).flatMap(splitParts));
-        const coveredParts = new Set(initialCovered), newKeys: string[] = [];
-        const amountByPart: Record<string, number> = { ...(curShip.reconciledBillAmountsByKey ?? {}) };
-        const existingTotal = typeof curShip.reconciledWaybillNetFen === "number"
-          ? curShip.reconciledWaybillNetFen
-          : (curShip.reconciledBillKeys?.length ? (curShip.shippingCostFen ?? 0) : 0);
-        const orderedItems = [...billItems].sort((a, b) => {
-          const pa = splitParts(a.key), pb = splitParts(b.key);
-          const aSup = initialCovered.size > 0 && pa.length > 1 && [...initialCovered].every((p) => pa.includes(p)) ? 1 : 0;
-          const bSup = initialCovered.size > 0 && pb.length > 1 && [...initialCovered].every((p) => pb.includes(p)) ? 1 : 0;
-          if (aSup !== bSup) return bSup - aSup;
-          return pb.length - pa.length;
-        });
-        let baseTotal = existingTotal, batchDelta = 0, usedSuperset = false, changed = false, partialOverlapConflict = false;
-        for (const item of orderedItems) {
-          const rawParts = splitRawParts(item.key);
-          const parts = rawParts.map(canonicalizeBillPart);
-          if (parts.every((p) => coveredParts.has(p))) continue;
-          if (parts.every((p) => !coveredParts.has(p))) {
-            batchDelta += item.costFen;
-            if (!Number.isSafeInteger(batchDelta) || !Number.isSafeInteger(baseTotal + batchDelta)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计总运费溢出`);
-            if (parts.length === 1) amountByPart[parts[0]!] = item.costFen;
-            for (let i = 0; i < parts.length; i++) { coveredParts.add(parts[i]!); newKeys.push(rawParts[i]!); }
-            changed = true;
-          } else if (coveredParts.size > 0 && [...coveredParts].every((p) => parts.includes(p))) {
-            baseTotal = item.costFen; batchDelta = 0; usedSuperset = true;
-            for (let i = 0; i < parts.length; i++) if (!coveredParts.has(parts[i]!)) { coveredParts.add(parts[i]!); newKeys.push(rawParts[i]!); }
-            changed = true;
+      const task = tasksByShipId.get(s._id) ?? tasksByShipId.set(s._id, { ship: s, trackTasks: [] }).get(s._id)!;
+      task.trackTasks.push({
+        trackingNo,
+        isPrimaryForTrack: shipIdx === 0,
+        sharedAcrossMultipleShips: ships.length > 1,
+        billItems,
+      });
+    }
+  }
+
+  const resolveLegacyOwnerTrack = (curShip: ShipmentDoc, trackTasks: readonly ShipTrackTask[]): string => {
+    const candidates = [
+      ...(curShip.trackingNo ? [curShip.trackingNo] : []),
+      ...(curShip.voidedTrackingNos ?? []),
+    ];
+    for (const rawKey of curShip.reconciledBillKeys ?? []) {
+      for (const rawPart of splitRawParts(rawKey)) {
+        const stripped = rawPart.replace(/^csv:/i, "").trim();
+        const canonical = canonicalizeBillPart(rawPart);
+        for (const cand of candidates) {
+          if (rawPart.startsWith(`${cand}|`) || stripped.startsWith(`${cand}|`) || canonical.startsWith(`${cand}|`)) {
+            return cand;
+          }
+        }
+      }
+    }
+    const voidedSet = new Set(curShip.voidedTrackingNos ?? []);
+    if (voidedSet.size > 0) {
+      const reversingVoided = trackTasks.find(
+        (tt) => voidedSet.has(tt.trackingNo) && tt.billItems.reduce((sum, it) => sum + it.costFen, 0) < 0,
+      );
+      if (reversingVoided) return reversingVoided.trackingNo;
+    }
+    return curShip.trackingNo ?? curShip.voidedTrackingNos?.[0] ?? trackTasks[0]!.trackingNo;
+  };
+
+  const computeBatchForShip = (curShip: ShipmentDoc, trackTasks: readonly ShipTrackTask[]) => {
+    const amountByPart: Record<string, number> = { ...(curShip.reconciledBillAmountsByKey ?? {}) };
+    const hasStructuredWaybills = Object.keys(amountByPart).some((k) => k.startsWith(WB_NET_PREFIX));
+    if (!hasStructuredWaybills && (curShip.reconciledBillKeys?.length ?? 0) > 0) {
+      const legacyOwner = resolveLegacyOwnerTrack(curShip, trackTasks);
+      const legacyTotal = typeof curShip.reconciledWaybillNetFen === "number"
+        ? curShip.reconciledWaybillNetFen
+        : (curShip.shippingCostFen ?? 0);
+      amountByPart[`${WB_NET_PREFIX}${legacyOwner}`] = legacyTotal;
+      const curLedgerNet = typeof curShip.shipFeeLedgerNetFen === "number"
+        ? curShip.shipFeeLedgerNetFen
+        : (curShip.shippingCostFen ?? 0);
+      if (curLedgerNet === 0 && legacyTotal > 0) {
+        amountByPart[`${WB_SECONDARY_PREFIX}${legacyOwner}`] = 1;
+      }
+      for (const rawKey of curShip.reconciledBillKeys ?? []) {
+        for (const rawPart of splitRawParts(rawKey)) {
+          const p = canonicalizeBillPart(rawPart);
+          const knownAmt = typeof amountByPart[p] === "number"
+            ? amountByPart[p]
+            : (typeof amountByPart[rawPart] === "number" ? amountByPart[rawPart] : undefined);
+          if (typeof knownAmt === "number") {
+            amountByPart[`${WB_PART_PREFIX}${legacyOwner}|${p}`] = knownAmt;
           } else {
-            const alreadyInParts = parts.filter((p) => coveredParts.has(p));
-            const uncoveredIdx = parts.map((p, idx) => (!coveredParts.has(p) ? idx : -1)).filter((idx) => idx >= 0);
-            if (alreadyInParts.length > 0 && uncoveredIdx.length > 0 && alreadyInParts.every((p) => typeof amountByPart[p] === "number")) {
-              const coveredSum = alreadyInParts.reduce((sum, p) => sum + amountByPart[p]!, 0);
-              const uncoveredDelta = item.costFen - coveredSum;
-              batchDelta += uncoveredDelta;
-              if (!Number.isSafeInteger(batchDelta) || !Number.isSafeInteger(baseTotal + batchDelta)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计总运费溢出`);
-              if (uncoveredIdx.length === 1) amountByPart[parts[uncoveredIdx[0]!]!] = uncoveredDelta;
-              for (const idx of uncoveredIdx) { coveredParts.add(parts[idx]!); newKeys.push(rawParts[idx]!); }
-              changed = true;
-            } else {
-              partialOverlapConflict = true;
+            amountByPart[`${WB_COVERED_PREFIX}${legacyOwner}|${p}`] = 1;
+          }
+        }
+      }
+    }
+
+    const newKeys: string[] = [];
+    const updatedTracks: string[] = [];
+    const overlapTracks: string[] = [];
+    const skipReversalTracks: string[] = [];
+    const negErrors: Array<{ trackingNo: string; message: string }> = [];
+    let anyChanged = false;
+
+    for (const tt of trackTasks) {
+      const track = tt.trackingNo;
+      const partPrefix = `${WB_PART_PREFIX}${track}|`;
+      const covPrefix = `${WB_COVERED_PREFIX}${track}|`;
+      const trackInitialCovered = new Set<string>();
+      const trackAmountByPart: Record<string, number> = {};
+      for (const [k, v] of Object.entries(amountByPart)) {
+        if (k.startsWith(partPrefix)) {
+          const p = k.slice(partPrefix.length);
+          trackInitialCovered.add(p);
+          trackAmountByPart[p] = v;
+        } else if (k.startsWith(covPrefix)) {
+          trackInitialCovered.add(k.slice(covPrefix.length));
+        }
+      }
+      const coveredParts = new Set(trackInitialCovered);
+      const trackNewKeys: string[] = [];
+      const trackNewAmounts: Record<string, number> = {};
+      const trackNewCovered = new Set<string>();
+      const existingTotal = typeof amountByPart[`${WB_NET_PREFIX}${track}`] === "number"
+        ? amountByPart[`${WB_NET_PREFIX}${track}`]!
+        : 0;
+      const orderedItems = [...tt.billItems].sort((a, b) => {
+        const pa = splitParts(a.key), pb = splitParts(b.key);
+        const aSup = trackInitialCovered.size > 0 && pa.length > 1 && [...trackInitialCovered].every((p) => pa.includes(p)) ? 1 : 0;
+        const bSup = trackInitialCovered.size > 0 && pb.length > 1 && [...trackInitialCovered].every((p) => pb.includes(p)) ? 1 : 0;
+        if (aSup !== bSup) return bSup - aSup;
+        return pb.length - pa.length;
+      });
+      let baseTotal = existingTotal, batchDelta = 0, usedSuperset = false, changed = false, partialOverlapConflict = false;
+      for (const item of orderedItems) {
+        const rawParts = splitRawParts(item.key);
+        const parts = rawParts.map(canonicalizeBillPart);
+        if (parts.every((p) => coveredParts.has(p))) continue;
+        if (parts.every((p) => !coveredParts.has(p))) {
+          batchDelta += item.costFen;
+          if (!Number.isSafeInteger(batchDelta) || !Number.isSafeInteger(baseTotal + batchDelta)) {
+            throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${track} 累计总运费溢出`);
+          }
+          if (parts.length === 1) {
+            trackAmountByPart[parts[0]!] = item.costFen;
+            trackNewAmounts[parts[0]!] = item.costFen;
+          }
+          for (let i = 0; i < parts.length; i++) {
+            coveredParts.add(parts[i]!);
+            trackNewCovered.add(parts[i]!);
+            trackNewKeys.push(rawParts[i]!);
+          }
+          changed = true;
+        } else if (coveredParts.size > 0 && [...coveredParts].every((p) => parts.includes(p))) {
+          baseTotal = item.costFen; batchDelta = 0; usedSuperset = true;
+          for (let i = 0; i < parts.length; i++) {
+            if (!coveredParts.has(parts[i]!)) {
+              coveredParts.add(parts[i]!);
+              trackNewCovered.add(parts[i]!);
+              trackNewKeys.push(rawParts[i]!);
             }
           }
-        }
-        return { changed, newKeys, finalNet: baseTotal + batchDelta, batchDelta, usedSuperset, amountByPart, partialOverlapConflict };
-      };
-      let committed = false, skippedOrNoOp = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const legacyEntries = await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: s.packageId });
-        const step = await db.transaction(async (tx) => {
-          const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s._id);
-          if (!freshShip) return { kind: "noop" as const };
-          const calc = computeDeltaForShip(freshShip);
-          if (calc.partialOverlapConflict) {
-            return { kind: "overlap_conflict" as const };
+          changed = true;
+        } else {
+          const alreadyInParts = parts.filter((p) => coveredParts.has(p));
+          const uncoveredIdx = parts.map((p, idx) => (!coveredParts.has(p) ? idx : -1)).filter((idx) => idx >= 0);
+          if (alreadyInParts.length > 0 && uncoveredIdx.length > 0 && alreadyInParts.every((p) => typeof trackAmountByPart[p] === "number")) {
+            const coveredSum = alreadyInParts.reduce((sum, p) => sum + trackAmountByPart[p]!, 0);
+            const uncoveredDelta = item.costFen - coveredSum;
+            batchDelta += uncoveredDelta;
+            if (!Number.isSafeInteger(batchDelta) || !Number.isSafeInteger(baseTotal + batchDelta)) {
+              throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${track} 累计总运费溢出`);
+            }
+            if (uncoveredIdx.length === 1) {
+              const up = parts[uncoveredIdx[0]!]!;
+              trackAmountByPart[up] = uncoveredDelta;
+              trackNewAmounts[up] = uncoveredDelta;
+            }
+            for (const idx of uncoveredIdx) {
+              coveredParts.add(parts[idx]!);
+              trackNewCovered.add(parts[idx]!);
+              trackNewKeys.push(rawParts[idx]!);
+            }
+            changed = true;
+          } else {
+            partialOverlapConflict = true;
           }
-          const ledgerTargetFen = isPrimaryShipForTrack ? calc.finalNet : 0;
-          const currentLedgerNet = typeof freshShip.shipFeeLedgerNetFen === "number" ? freshShip.shipFeeLedgerNetFen : (freshShip.reconciledBillKeys?.length ? (freshShip.shippingCostFen ?? 0) : 0);
-          const needsPrimaryShiftSync = ships.length > 1 && calc.finalNet >= 0 && (currentLedgerNet !== ledgerTargetFen || freshShip.reconciledWaybillNetFen !== calc.finalNet);
-          if ((!calc.changed || calc.newKeys.length === 0) && !needsPrimaryShiftSync) {
-            return { kind: "noop" as const };
-          }
-          if (!Number.isSafeInteger(calc.finalNet)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计总运费溢出`);
-          if (calc.finalNet < 0) {
-            const curExistingTotal = typeof freshShip.reconciledWaybillNetFen === "number" ? freshShip.reconciledWaybillNetFen : (freshShip.reconciledBillKeys?.length ? (freshShip.shippingCostFen ?? 0) : 0);
-            if (curExistingTotal === 0 && !calc.usedSuperset && calc.batchDelta < 0 && !billItems.some((it) => it.costFen > 0)) return { kind: "skip_reversal" as const };
-            return { kind: "neg_error" as const, message: `运费账单运单 ${trackingNo} 对账后净运费为负：${calc.finalNet}` };
-          }
-          const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, freshShip.packageId);
-          const led = await syncShipFeeLedgerTx(tx, {
-            packageId: freshShip.packageId,
-            legalEntityId: pkg?.legalEntityId,
-            shipFeeLedgerSeq: freshShip.shipFeeLedgerSeq,
-            shipFeeLedgerNetFen: freshShip.shipFeeLedgerNetFen,
-            targetFen: ledgerTargetFen,
-            creditAccount: LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
-            memoBase: `抖店在线寄件运费对账（运单 ${trackingNo}）`,
-            nowUtcMs: now,
-            legacyEntries,
-          });
-          const nextReconciledKeys = [...(freshShip.reconciledBillKeys ?? []), ...calc.newKeys];
-          await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
-            shippingCostFen: asNonNegativeFen(ledgerTargetFen),
-            reconciledBillKeys: nextReconciledKeys,
-            reconciledWaybillNetFen: asNonNegativeFen(calc.finalNet),
-            ...(Object.keys(calc.amountByPart).length > 0 ? { reconciledBillAmountsByKey: calc.amountByPart } : {}),
-            shipFeeLedgerSeq: led.nextSeq,
-            shipFeeLedgerNetFen: led.nextNetFen,
-          }, now, "运费对账运单并发冲突");
-          return { kind: "updated" as const };
-        }).catch((err: unknown) => {
-          if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 2) return { kind: "retry" as const };
-          throw err;
-        });
-        if (step.kind === "updated") { committed = true; break; }
-        if (step.kind === "overlap_conflict") {
-          if (!casConflictTrackingNos.includes(trackingNo)) casConflictTrackingNos.push(trackingNo);
-          skippedOrNoOp = true;
-          break;
         }
-        if (step.kind === "neg_error") {
-          negativeNetErrors.push(step.message);
-          if (!negativeNetTrackingNos.includes(trackingNo)) negativeNetTrackingNos.push(trackingNo);
-          skippedOrNoOp = true;
-          break;
-        }
-        if (step.kind === "skip_reversal") {
-          skippedReversalCount++;
-          if (!skippedOrphanReversalTrackingNos.includes(trackingNo)) skippedOrphanReversalTrackingNos.push(trackingNo);
-          skippedOrNoOp = true;
-          break;
-        }
-        if (step.kind === "noop") { skippedOrNoOp = true; break; }
       }
-      if (committed) updatedCount++;
-      else if (!skippedOrNoOp && !casConflictTrackingNos.includes(trackingNo)) casConflictTrackingNos.push(trackingNo);
+      if (partialOverlapConflict) {
+        overlapTracks.push(track);
+        continue;
+      }
+      const trackFinalNet = baseTotal + batchDelta;
+      if (!Number.isSafeInteger(trackFinalNet)) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${track} 累计总运费溢出`);
+      }
+      if (trackFinalNet < 0) {
+        if (existingTotal === 0 && !usedSuperset && batchDelta < 0 && !tt.billItems.some((it) => it.costFen > 0)) {
+          skipReversalTracks.push(track);
+        } else {
+          negErrors.push({ trackingNo: track, message: `运费账单运单 ${track} 对账后净运费为负：${trackFinalNet}` });
+        }
+        continue;
+      }
+      const prevSecondary = amountByPart[`${WB_SECONDARY_PREFIX}${track}`] === 1;
+      const nextSecondary = !tt.isPrimaryForTrack;
+      if (changed || (tt.sharedAcrossMultipleShips && prevSecondary !== nextSecondary)) {
+        amountByPart[`${WB_NET_PREFIX}${track}`] = trackFinalNet;
+        if (nextSecondary) amountByPart[`${WB_SECONDARY_PREFIX}${track}`] = 1;
+        else delete amountByPart[`${WB_SECONDARY_PREFIX}${track}`];
+        for (const [p, amt] of Object.entries(trackNewAmounts)) {
+          amountByPart[`${partPrefix}${p}`] = amt;
+          if (track === curShip.trackingNo && !(curShip.voidedTrackingNos?.length)) {
+            amountByPart[p] = amt;
+          }
+        }
+        for (const p of trackNewCovered) {
+          if (typeof amountByPart[`${partPrefix}${p}`] !== "number") {
+            amountByPart[`${covPrefix}${p}`] = 1;
+          }
+        }
+        newKeys.push(...trackNewKeys);
+        updatedTracks.push(track);
+        if (changed) anyChanged = true;
+      }
     }
+
+    let totalWaybillNet = 0;
+    let ledgerTargetFen = 0;
+    for (const [k, v] of Object.entries(amountByPart)) {
+      if (!k.startsWith(WB_NET_PREFIX)) continue;
+      const t = k.slice(WB_NET_PREFIX.length);
+      totalWaybillNet += v;
+      if (amountByPart[`${WB_SECONDARY_PREFIX}${t}`] !== 1) {
+        ledgerTargetFen += v;
+      }
+    }
+    return {
+      anyChanged,
+      newKeys,
+      updatedTracks,
+      totalWaybillNet,
+      ledgerTargetFen,
+      amountByPart,
+      overlapTracks,
+      skipReversalTracks,
+      negErrors,
+    };
+  };
+
+  await runBounded([...tasksByShipId.values()], BILL_RECONCILE_CONCURRENCY, async (shipTask) => {
+    const s = shipTask.ship;
+    const hasSharedTrack = shipTask.trackTasks.some((t) => t.sharedAcrossMultipleShips);
+    let committed = false;
+    let terminalMeta: {
+      overlapTracks: string[];
+      skipReversalTracks: string[];
+      negErrors: Array<{ trackingNo: string; message: string }>;
+    } | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const legacyEntries = await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: s.packageId });
+      const step = await db.transaction(async (tx) => {
+        const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s._id);
+        if (!freshShip) return { kind: "noop" as const, overlapTracks: [] as string[], skipReversalTracks: [] as string[], negErrors: [] as Array<{ trackingNo: string; message: string }> };
+        const calc = computeBatchForShip(freshShip, shipTask.trackTasks);
+        const currentLedgerNet = typeof freshShip.shipFeeLedgerNetFen === "number"
+          ? freshShip.shipFeeLedgerNetFen
+          : (freshShip.reconciledBillKeys?.length ? (freshShip.shippingCostFen ?? 0) : 0);
+        const needsPrimaryShiftSync = hasSharedTrack && calc.totalWaybillNet >= 0 && (currentLedgerNet !== calc.ledgerTargetFen || freshShip.reconciledWaybillNetFen !== calc.totalWaybillNet);
+        if ((!calc.anyChanged || calc.newKeys.length === 0) && !needsPrimaryShiftSync) {
+          return { kind: "noop" as const, overlapTracks: calc.overlapTracks, skipReversalTracks: calc.skipReversalTracks, negErrors: calc.negErrors };
+        }
+        if (!Number.isSafeInteger(calc.totalWaybillNet) || !Number.isSafeInteger(calc.ledgerTargetFen)) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${shipTask.trackTasks.map((t) => t.trackingNo).join("、")} 累计总运费溢出`);
+        }
+        const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, freshShip.packageId);
+        const memoTracks = calc.updatedTracks.length > 0 ? calc.updatedTracks.join("、") : shipTask.trackTasks.map((t) => t.trackingNo).join("、");
+        const led = await syncShipFeeLedgerTx(tx, {
+          packageId: freshShip.packageId,
+          legalEntityId: pkg?.legalEntityId,
+          shipFeeLedgerSeq: freshShip.shipFeeLedgerSeq,
+          shipFeeLedgerNetFen: freshShip.shipFeeLedgerNetFen,
+          targetFen: calc.ledgerTargetFen,
+          creditAccount: LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
+          memoBase: `抖店在线寄件运费对账（运单 ${memoTracks}）`,
+          nowUtcMs: now,
+          legacyEntries,
+        });
+        const nextReconciledKeys = [...(freshShip.reconciledBillKeys ?? []), ...calc.newKeys];
+        await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
+          shippingCostFen: asNonNegativeFen(calc.ledgerTargetFen),
+          reconciledBillKeys: nextReconciledKeys,
+          reconciledWaybillNetFen: asNonNegativeFen(calc.totalWaybillNet),
+          ...(Object.keys(calc.amountByPart).length > 0 ? { reconciledBillAmountsByKey: calc.amountByPart } : {}),
+          shipFeeLedgerSeq: led.nextSeq,
+          shipFeeLedgerNetFen: led.nextNetFen,
+        }, now, "运费对账运单并发冲突");
+        return { kind: "updated" as const, overlapTracks: calc.overlapTracks, skipReversalTracks: calc.skipReversalTracks, negErrors: calc.negErrors };
+      }).catch((err: unknown) => {
+        if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 2) return { kind: "retry" as const };
+        throw err;
+      });
+      if (step.kind === "retry") continue;
+      terminalMeta = {
+        overlapTracks: step.overlapTracks,
+        skipReversalTracks: step.skipReversalTracks,
+        negErrors: step.negErrors,
+      };
+      if (step.kind === "updated") committed = true;
+      break;
+    }
+    if (terminalMeta) {
+      for (const t of terminalMeta.overlapTracks) {
+        if (!casConflictTrackingNos.includes(t)) casConflictTrackingNos.push(t);
+      }
+      for (const ne of terminalMeta.negErrors) {
+        negativeNetErrors.push(ne.message);
+        if (!negativeNetTrackingNos.includes(ne.trackingNo)) negativeNetTrackingNos.push(ne.trackingNo);
+      }
+      for (const t of terminalMeta.skipReversalTracks) {
+        skippedReversalCount++;
+        if (!skippedOrphanReversalTrackingNos.includes(t)) skippedOrphanReversalTrackingNos.push(t);
+      }
+    } else if (!committed) {
+      for (const tt of shipTask.trackTasks) {
+        if (!casConflictTrackingNos.includes(tt.trackingNo)) casConflictTrackingNos.push(tt.trackingNo);
+      }
+    }
+    if (committed) updatedCount++;
   });
   for (const negTrack of negativeNetTrackingNos) {
     await ensureCriticalAlertTicket(db, {

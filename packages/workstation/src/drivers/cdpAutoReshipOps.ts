@@ -460,13 +460,17 @@ export async function executeAutoReshipTasksOp(
         if (fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED" || fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED") throw err;
         let rollbackCancelErr = "";
         if (/INVALID_STATE_TRANSITION|状态已变更|已取消|售后/.test(errMsg(err))) {
+          let cancelNewRes: CancelPickupExecutionResult | undefined;
           try {
-            const cancelNewRes = await deps.cancelScheduledPickup({ externalOrderId: cancelTargetOrderId, trackingNo: confirmedTrack, ...(weaverNo ? { weaverNo } : {}), lockToken });
+            cancelNewRes = await deps.cancelScheduledPickup({ externalOrderId: cancelTargetOrderId, trackingNo: confirmedTrack, ...(weaverNo ? { weaverNo } : {}), lockToken });
             if (cancelNewRes?.outcome === "cancelled" && deps.walPath) {
               removeDispatchCheckpoint(deps.walPath, task.weaverId, { checkpointKey: reshipCpKey });
             }
           } catch (cancelErr) {
             rollbackCancelErr = `（且回滚取消新运单失败：${errMsg(cancelErr)}）`;
+          }
+          if (cancelNewRes?.outcome === "cancelled") {
+            await recordCancelOnly("自动换发遇并发售后回滚取消新旧运单，释放待揽收运单号");
           }
         }
         failed++;
