@@ -18,6 +18,7 @@ export interface TcbSdkLike {
   getCloudbaseContext?(context?: unknown): Record<string, unknown> | undefined;
 }
 export const requestContextStorage = new AsyncLocalStorage<Record<string, unknown> | undefined>();
+const requestEventStorage = new AsyncLocalStorage<Record<string, unknown> | undefined>();
 async function unwrapDefaultExport<T>(modPromise: Promise<unknown>): Promise<T> {
   const mod = (await modPromise) as Record<string, unknown>;
   return (mod.default ?? mod) as T;
@@ -25,6 +26,7 @@ async function unwrapDefaultExport<T>(modPromise: Promise<unknown>): Promise<T> 
 export function createTcbCloudAdapter(
   tcb: TcbSdkLike, getRequestContext: () => Record<string, unknown> | undefined = () => requestContextStorage.getStore(),
   env: Readonly<Record<string, string | undefined>> = process.env,
+  getRequestEvent: () => Record<string, unknown> | undefined = () => requestEventStorage.getStore(),
 ): CloudBaseSdkLike {
   let app: TcbAppLike | null = null;
   const resolvedEnv: string | symbol = pickNonEmptyString(env.WXTZ_TCB_ENV_ID, env.TCB_ENV, env.SCF_NAMESPACE) ?? tcb.SYMBOL_CURRENT_ENV ?? "";
@@ -41,7 +43,7 @@ export function createTcbCloudAdapter(
       if (typeof tcb.getCloudbaseContext === "function") {
         try { const r = tcb.getCloudbaseContext(reqCtx); if (r && typeof r === "object") wxCtx = r; } catch (err) { console.warn("[cloudEntry] getCloudbaseContext failed:", err); }
       }
-      const scf = extractScfTimerContext(reqCtx);
+      const scf = extractScfTimerContext(reqCtx, getRequestEvent(), wxCtx);
       const fromOpenid = pickNonEmptyString(wxCtx.WX_FROM_OPENID, wxCtx.FROM_OPENID);
       const fromAppid = pickNonEmptyString(wxCtx.WX_FROM_APPID, wxCtx.FROM_APPID);
       const fromUnionid = pickNonEmptyString(wxCtx.WX_FROM_UNIONID, wxCtx.FROM_UNIONID);
@@ -94,23 +96,64 @@ function parseScfEnvObj(reqCtx: Record<string, unknown> | undefined): Record<str
   if (!fromEnviron && !fromEnvironment) return undefined;
   return { ...(fromEnviron ?? {}), ...(fromEnvironment ?? {}) };
 }
-function extractScfTimerContext(reqCtx: Record<string, unknown> | undefined): { source?: string; triggerSrc?: string } {
+const TRUSTED_TIMER_SOURCE_RE = /^(?:timer|scf_timer|tcb_timer|scf_trigger|tcb_trigger|wx_trigger|wx_timer)$/i;
+function isNativeScfTimerEvent(ev: Record<string, unknown> | undefined): boolean {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return false;
+  if (typeof ev.Type !== "string" || ev.Type.trim().toLowerCase() !== "timer") return false;
+  if (typeof ev.TriggerName !== "string" || !ev.TriggerName.trim()) return false;
+  return ev.httpMethod === undefined && ev.headers === undefined && ev.requestContext === undefined && ev.isBase64Encoded === undefined;
+}
+function hasMpIdentity(obj: Record<string, unknown> | undefined): boolean {
+  if (!obj || typeof obj !== "object") return false;
+  return Boolean(pickNonEmptyString(
+    obj.OPENID, obj.WX_OPENID, obj.FROM_OPENID, obj.WX_FROM_OPENID,
+    obj.APPID, obj.WX_APPID, obj.FROM_APPID, obj.WX_FROM_APPID,
+  ));
+}
+function hasValidScfRuntimeMeta(reqCtx: Record<string, unknown>): boolean {
+  return Boolean(
+    pickNonEmptyString(reqCtx.request_id, reqCtx.requestId) &&
+    pickNonEmptyString(reqCtx.function_name, reqCtx.functionName, reqCtx.namespace, reqCtx.tencentcloud_appid),
+  );
+}
+function extractScfTimerContext(
+  reqCtx: Record<string, unknown> | undefined,
+  reqEvent?: Record<string, unknown> | undefined,
+  baseWxCtx?: Record<string, unknown> | undefined,
+): { source?: string; triggerSrc?: string } {
   if (!reqCtx || typeof reqCtx !== "object") return {};
   const envObj = parseScfEnvObj(reqCtx);
-  const source = pickNonEmptyString(
-    reqCtx.WX_SOURCE as string | undefined, reqCtx.SOURCE as string | undefined, reqCtx.TCB_SOURCE as string | undefined,
-    envObj?.WX_SOURCE as string | undefined, envObj?.SOURCE as string | undefined, envObj?.TCB_SOURCE as string | undefined,
+  const explicitSource = pickNonEmptyString(
+    reqCtx.WX_SOURCE as string | undefined, reqCtx.SOURCE as string | undefined,
+    envObj?.WX_SOURCE as string | undefined, envObj?.SOURCE as string | undefined,
   );
-  const triggerSrc = pickNonEmptyString(
+  const rawTcbSource = pickNonEmptyString(reqCtx.TCB_SOURCE as string | undefined, envObj?.TCB_SOURCE as string | undefined);
+  const source = explicitSource ?? (rawTcbSource && rawTcbSource.toLowerCase() !== "scf" ? rawTcbSource : undefined);
+  const explicitTriggerSrc = pickNonEmptyString(
     reqCtx.TRIGGER_SRC as string | undefined, reqCtx.SCF_TRIGGER_TYPE as string | undefined,
     envObj?.TRIGGER_SRC as string | undefined, envObj?.SCF_TRIGGER_TYPE as string | undefined,
   );
+  const baseSource = pickNonEmptyString(baseWxCtx?.WX_SOURCE, baseWxCtx?.SOURCE);
+  const baseTriggerSrc = pickNonEmptyString(baseWxCtx?.TRIGGER_SRC);
+  const effectiveSource = source ?? baseSource;
+  const hasUntrustedSource = Boolean(effectiveSource && !TRUSTED_TIMER_SOURCE_RE.test(effectiveSource));
+  const isVerifiedNativeTimer =
+    !explicitTriggerSrc &&
+    !baseTriggerSrc &&
+    !hasUntrustedSource &&
+    isNativeScfTimerEvent(reqEvent) &&
+    !hasMpIdentity(reqCtx) &&
+    !hasMpIdentity(envObj) &&
+    !hasMpIdentity(baseWxCtx) &&
+    hasValidScfRuntimeMeta(reqCtx);
+  const triggerSrc = explicitTriggerSrc ?? (isVerifiedNativeTimer ? "scf_timer" : undefined);
   return { ...(source ? { source } : {}), ...(triggerSrc ? { triggerSrc } : {}) };
 }
 function wrapWxSdkWithScfContext(
   wxSdk: CloudBaseSdkLike,
   getRequestContext: () => Record<string, unknown> | undefined,
   env?: Readonly<Record<string, string | undefined>>,
+  getRequestEvent: () => Record<string, unknown> | undefined = () => requestEventStorage.getStore(),
 ): CloudBaseSdkLike {
   const resolvedDynamicEnv = pickNonEmptyString(env?.WXTZ_TCB_ENV_ID, env?.TCB_ENV, env?.SCF_NAMESPACE) ?? wxSdk.DYNAMIC_CURRENT_ENV;
   return {
@@ -121,7 +164,7 @@ function wrapWxSdkWithScfContext(
     getWXContext() {
       const reqCtx = getRequestContext(), envObj = parseScfEnvObj(reqCtx);
       const base = wxSdk.getWXContext() ?? {};
-      const scf = extractScfTimerContext(reqCtx);
+      const scf = extractScfTimerContext(reqCtx, getRequestEvent(), base as Record<string, unknown>);
       const triggerSrc = pickNonEmptyString(scf.triggerSrc, base.TRIGGER_SRC);
       const source = pickNonEmptyString(scf.source, base.SOURCE);
       if (envObj) {
@@ -157,12 +200,15 @@ export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseE
   let cachedHandlerPromise: Promise<CloudMainHandler> | null = null;
   const getOrInitHandler = () => (cachedHandlerPromise ??= (async () =>
     String(env.WXTZ_CLOUD_SDK || "").trim().toLowerCase() === "tcb"
-      ? createCloudMainHandler({ wxCloud: createTcbCloudAdapter(await loadTcbSdk(), () => requestContextStorage.getStore(), env), sdkFlavor: "tcb", env })
-      : createCloudMainHandler({ wxCloud: wrapWxSdkWithScfContext(await loadWxSdk(), () => requestContextStorage.getStore(), env), sdkFlavor: "wx", env })
+      ? createCloudMainHandler({ wxCloud: createTcbCloudAdapter(await loadTcbSdk(), () => requestContextStorage.getStore(), env, () => requestEventStorage.getStore()), sdkFlavor: "tcb", env })
+      : createCloudMainHandler({ wxCloud: wrapWxSdkWithScfContext(await loadWxSdk(), () => requestContextStorage.getStore(), env, () => requestEventStorage.getStore()), sdkFlavor: "wx", env })
   )().catch((err: unknown) => { cachedHandlerPromise = null; throw err; }));
   return async function main(event: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown> = {}, context: Record<string, unknown> = {}) {
     if (envStage !== "prod" && event && typeof event === "object" && (event as Record<string, unknown>).action === "__doctor") return { ok: true, data: await runDoctor(env) };
-    return requestContextStorage.run(context, async () => (await getOrInitHandler())(event as CloudBaseEvent));
+    const reqEvent = event && typeof event === "object" && !Array.isArray(event) ? (event as Record<string, unknown>) : undefined;
+    return requestContextStorage.run(context, () =>
+      requestEventStorage.run(reqEvent, async () => (await getOrInitHandler())(event as CloudBaseEvent)),
+    );
   };
 }
 export const main = createCloudEntryMain();

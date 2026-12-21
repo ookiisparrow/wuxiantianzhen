@@ -165,6 +165,12 @@ export async function probeSwitchCloud<A extends SharedCloudActionName>(params: 
   }
 }
 
+type RefreshSingleFlightResult =
+  | { kind: "refreshed"; token: string }
+  | { kind: "transient_error"; message: string }
+  | { kind: "auth_rejected"; message: string }
+  | { kind: "skipped" };
+
 export function createHttpCloudClient(opts: {
   getEndpoint: () => string;
   getToken: () => string;
@@ -179,13 +185,13 @@ export function createHttpCloudClient(opts: {
     return p.finally(() => { inflightCalls.delete(p); });
   };
 
-  const refreshSingleFlight = async (endpoint: string, failedToken: string): Promise<string | null> => {
-    if (opts.getEndpoint().trim() !== endpoint) return null;
+  const refreshSingleFlight = async (endpoint: string, failedToken: string): Promise<RefreshSingleFlightResult> => {
+    if (opts.getEndpoint().trim() !== endpoint) return { kind: "skipped" };
     const currentToken = opts.getToken().trim();
-    if (currentToken && currentToken !== failedToken) return currentToken;
+    if (currentToken && currentToken !== failedToken) return { kind: "refreshed", token: currentToken };
     const sentDeviceId = opts.getDeviceId().trim();
     const sentRefreshToken = opts.getRefreshToken().trim();
-    if (!sentDeviceId || !sentRefreshToken) return null;
+    if (!sentDeviceId || !sentRefreshToken) return { kind: "skipped" };
 
     const refreshed = await track(
       opts.runSharedRefreshSession({
@@ -221,8 +227,12 @@ export function createHttpCloudClient(opts: {
       }),
     );
 
-    if (opts.getEndpoint().trim() !== endpoint) return null;
-    if (!refreshed.ok) return null;
+    if (opts.getEndpoint().trim() !== endpoint) return { kind: "skipped" };
+    if (!refreshed.ok) {
+      return refreshed.isAuthRejection
+        ? { kind: "auth_rejected", message: refreshed.message }
+        : { kind: "transient_error", message: refreshed.message };
+    }
     const curDevId = opts.getDeviceId().trim();
     const curRefresh = opts.getRefreshToken().trim();
     if (curDevId === sentDeviceId && curRefresh === sentRefreshToken) {
@@ -231,12 +241,14 @@ export function createHttpCloudClient(opts: {
         ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
         deviceId: refreshed.deviceId,
       });
-      return refreshed.token;
+      return { kind: "refreshed", token: refreshed.token };
     }
     if (curDevId === refreshed.deviceId && curRefresh === refreshed.refreshToken && opts.getToken().trim() === refreshed.token) {
-      return refreshed.token;
+      return { kind: "refreshed", token: refreshed.token };
     }
-    return null;
+    const updatedToken = opts.getToken().trim();
+    if (updatedToken && updatedToken !== failedToken) return { kind: "refreshed", token: updatedToken };
+    return { kind: "skipped" };
   };
 
   return {
@@ -251,8 +263,23 @@ export function createHttpCloudClient(opts: {
         const sentToken = opts.getToken().trim();
         let json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, sentToken, action, payload);
         if (!json.ok && action !== "admin.refreshSession" && isCloudAuthRejection(json.code, json.message ?? "")) {
-          const nextToken = await refreshSingleFlight(endpoint, sentToken);
-          if (nextToken) json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, nextToken, action, payload);
+          const refreshRes = await refreshSingleFlight(endpoint, sentToken);
+          if (refreshRes.kind === "refreshed") {
+            json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, refreshRes.token, action, payload);
+          } else if (refreshRes.kind === "transient_error") {
+            const transientErr = new Error(
+              `[CLOUD_REFRESH_TRANSIENT] 云端自动续期临时网络或服务异常，将稍后重试：${refreshRes.message}`,
+            ) as Error & { code?: string; faultCode?: "TRANSIENT_OR_UNKNOWN" };
+            transientErr.code = "CLOUD_REFRESH_TRANSIENT";
+            transientErr.faultCode = "TRANSIENT_OR_UNKNOWN";
+            throw transientErr;
+          } else if (refreshRes.kind === "auth_rejected") {
+            const authErr = new Error(
+              `[FORBIDDEN] ${refreshRes.message || "云端免密续期凭证已失效，请重新登录"}`,
+            ) as Error & { authScope?: "cloud" };
+            authErr.authScope = "cloud";
+            throw authErr;
+          }
         }
         if (!json.ok) {
           const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
