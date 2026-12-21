@@ -8,7 +8,21 @@ import { compactJsWhitespace, lexJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
-const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'](\.\.?\/[^"']+)["']/g;
+const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'`](\.\.?\/[^"'`${}]+)["'`]/g;
+const DYNAMIC_IMPORT_FIRST_ARG_RE = /(?:^|[^.\w$])import\s*\(\s*([^,)]*)/g;
+const STATIC_LITERAL_RE = /^(["'`])([^"'`${}]+)\1$/;
+
+function stripSpecifierQueryHash(spec) {
+  return spec.replace(/[?#][\s\S]*$/, "");
+}
+
+function hasUnresolvableDynamicImport(codeNoComments) {
+  for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
+    const arg = m[1].trim();
+    if (!STATIC_LITERAL_RE.test(arg)) return true;
+  }
+  return false;
+}
 
 function walkSourceTs(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -59,7 +73,7 @@ function collectReachableMjs(outDir, entryFile) {
     reachable.add(cur);
     const { codeNoComments } = lexJsTs(fs.readFileSync(cur, "utf8"));
     for (const m of codeNoComments.matchAll(REL_IMPORT_RE)) {
-      const target = path.resolve(path.dirname(cur), m[1]);
+      const target = path.resolve(path.dirname(cur), stripSpecifierQueryHash(m[1]));
       if (fs.existsSync(target) && fs.statSync(target).isFile() && !reachable.has(target)) {
         queue.push(target);
       }
@@ -121,18 +135,26 @@ export function collectBarrelNamedImports(outDir, reachableFiles) {
     const absFile = path.resolve(file);
     const { codeNoComments } = lexJsTs(fs.readFileSync(absFile, "utf8"));
 
-    for (const m of codeNoComments.matchAll(/\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
-      if (barrelTargets.has(path.resolve(path.dirname(absFile), m[1]))) return null;
+    for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
+      const arg = m[1].trim();
+      const lit = STATIC_LITERAL_RE.exec(arg);
+      if (!lit) return null;
+      const cleanSpec = stripSpecifierQueryHash(lit[2]);
+      if (cleanSpec.startsWith(".") && barrelTargets.has(path.resolve(path.dirname(absFile), cleanSpec))) return null;
     }
     for (const m of codeNoComments.matchAll(/(?:^|[\n;])\s*import\s+["'](\.\.?\/[^"']+)["']/g)) {
-      if (barrelTargets.has(path.resolve(path.dirname(absFile), m[1]))) return null;
+      const cleanSpec = stripSpecifierQueryHash(m[1]);
+      if (barrelTargets.has(path.resolve(path.dirname(absFile), cleanSpec))) return null;
     }
 
     const fromRe = /\bfrom\s*["'](\.\.?\/[^"']+)["']/g;
     let m;
     while ((m = fromRe.exec(codeNoComments)) !== null) {
-      const targetAbs = path.resolve(path.dirname(absFile), m[1]);
+      const rawSpec = m[1];
+      const cleanSpec = stripSpecifierQueryHash(rawSpec);
+      const targetAbs = path.resolve(path.dirname(absFile), cleanSpec);
       if (!barrelTargets.has(targetAbs)) continue;
+      if (cleanSpec !== rawSpec) return null;
 
       const prefix = codeNoComments.slice(0, m.index);
       let lastKw = null;
@@ -191,6 +213,10 @@ function removeEmptyDirs(dir, rootDir) {
 
 function pruneUnreachableCloudModules(outDir, entryFile) {
   const initialReachable = collectReachableMjs(outDir, entryFile);
+  for (const file of initialReachable) {
+    const { codeNoComments } = lexJsTs(fs.readFileSync(file, "utf8"));
+    if (hasUnresolvableDynamicImport(codeNoComments)) return [];
+  }
   const sharedNamed = collectBarrelNamedImports(outDir, initialReachable);
   if (sharedNamed !== null) {
     const exportCache = new Map();

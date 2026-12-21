@@ -145,6 +145,11 @@ const isNotifDelivered = (doc: NotificationDoc | null | undefined) => {
   const pl = (doc.payload ?? {}) as Rec;
   return pl.sent === true || (doc.status === "sent" && pl.expired !== true && !pl.clearedAt && posN(pl.sentAt) > 0);
 };
+const isReplayableExpiredOutbox = (doc: NotificationDoc | null | undefined): boolean => {
+  if (!doc || doc.scene !== ALERT_OUTBOX_SCENE || doc.status !== "sent" || isNotifDelivered(doc)) return false;
+  const pl = (doc.payload ?? {}) as Rec;
+  return pl.expired === true && !pl.clearedAt;
+};
 const isDeliveredAt = (ok: boolean, prevAttempt: number, nextAttempt?: number) => ok && (nextAttempt === undefined || prevAttempt >= nextAttempt);
 const isCfgDeliveredAt = (doc: SystemConfigDoc | null | undefined, next?: number) =>
   Boolean(doc) && isDeliveredAt(cv<boolean>(doc, "sent", false) === true, finN(cv<unknown>(doc, "sentAttempt", 0)) ?? 0, next);
@@ -189,7 +194,7 @@ async function settleDelivered(
 ) {
   const patch: Rec = {
     ...(p.extra ?? {}), alertOutbox: true, eventKey: p.eventKey, dedupKey: p.dedupKey, ...(p.legacyKey ? { legacyConfigKey: p.legacyKey } : {}),
-    sent: true, pending: false, sentAt: p.sentAt, channel: p.channel, ...(p.attempts !== undefined ? { attempts: p.attempts } : {}),
+    sent: true, pending: false, expired: false, sentAt: p.sentAt, channel: p.channel, ...(p.attempts !== undefined ? { attempts: p.attempts } : {}),
     lastAttemptAt: p.now, nextRetryAt: 0, retryClaimedAt: 0, lastError: null,
     ...(p.payload ? { kind: p.kind, payload: p.payload } : {}), ...(p.dlqId ? { dlqId: p.dlqId } : {}), ...(p.resolvedBy ? { resolvedBy: p.resolvedBy } : {}),
   };
@@ -199,9 +204,13 @@ async function settleDelivered(
   if (p.dlqId) await resolveDlqIfOpen(db, p.dlqId, p.now, `alert webhook delivered via ${p.channel}`);
 }
 
-const acquireLease = (db: DbAdapter, id: NotificationId, now: number) =>
-  db.atomicUpdate<NotificationDoc>(N, id, (cur) => cur.status === "queued" && now - posN((cur.payload ?? {}).retryClaimedAt, 0) >= ALERT_OUTBOX_CLAIM_LEASE_MS,
-    (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), retryClaimedAt: now }, updatedAt: now }));
+const acquireLease = (db: DbAdapter, id: NotificationId, now: number, opts?: { allowExpired?: boolean }) =>
+  db.atomicUpdate<NotificationDoc>(
+    N,
+    id,
+    (cur) => (cur.status === "queued" || (opts?.allowExpired === true && isReplayableExpiredOutbox(cur))) && now - posN((cur.payload ?? {}).retryClaimedAt, 0) >= ALERT_OUTBOX_CLAIM_LEASE_MS,
+    (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), retryClaimedAt: now }, updatedAt: now }),
+  );
 
 const retryPatch = (now: number, attempts: number, reason: string): Rec =>
   ({ sent: false, pending: true, attempts, lastAttemptAt: now, nextRetryAt: now + computeAlertBackoffMs(attempts), retryClaimedAt: 0, lastError: reason });
@@ -319,7 +328,7 @@ async function reconcileLegacyDoc(db: DbAdapter, doc: SystemConfigDoc, now: numb
     const channel = tStr(cv<unknown>(doc, "channel", "")) || tStr(exNotif?.payload?.channel) || tStr(claimDoc?.payload?.channel) || "primary";
     const sentAt = posN(cv<unknown>(doc, "sentAt", 0)) || posN(exNotif?.payload?.sentAt) || posN(claimDoc?.payload?.sentAt) || now;
     const nAtt = finN(exNotif?.payload?.sentAttempt);
-    const newerAttemptQueued = Boolean(exNotif?.status === "queued" && cfgSent && nAtt !== undefined && (cfgSentAtt ?? 0) < nAtt);
+    const newerAttemptUndelivered = Boolean(exNotif && !isNotifDelivered(exNotif) && cfgSent && nAtt !== undefined && (cfgSentAtt ?? 0) < nAtt);
     const donePatch: Rec = { sent: true, pending: false, sentAt, channel, nextRetryAt: 0, retryClaimedAt: 0, lastError: null };
     if (!exNotif) {
       const storedPayload = parseStoredAlertWebhookPayload(cv<unknown>(doc, "payload", null));
@@ -339,7 +348,7 @@ async function reconcileLegacyDoc(db: DbAdapter, doc: SystemConfigDoc, now: numb
         dlqId: cfgDlqId,
         ...donePatch,
       }, "alertExit.migrateSentMaterializeMissed");
-    } else if (exNotif.status === "queued" && !newerAttemptQueued) {
+    } else if (exNotif.status === "queued" && !newerAttemptUndelivered) {
       const mergedSentAtt = cfgSentAtt !== undefined || nAtt !== undefined ? Math.max(cfgSentAtt ?? 0, nAtt ?? 0) : undefined;
       await upsertNotif(db, outboxId, ALERT_OUTBOX_SCENE, now, exNotif.createdAt, "sent", {
         ...donePatch,
@@ -347,13 +356,13 @@ async function reconcileLegacyDoc(db: DbAdapter, doc: SystemConfigDoc, now: numb
         legacyConfigKey: eventKey,
       }, "alertExit.migrateSettleMissed");
     }
-    if (altNotif?.status === "queued" && !newerAttemptQueued) {
+    if (altNotif?.status === "queued" && !newerAttemptUndelivered) {
       await upsertNotif(db, altNotif._id, ALERT_OUTBOX_SCENE, now, altNotif.createdAt, "sent", { ...donePatch, mergedIntoNotificationId: outboxId }, "alertExit.migrateAltSettleMissed");
     }
     if (cfgPending || !tStr(cv<unknown>(doc, "migratedToNotificationId", ""))) {
       await mergeSystemConfig(db, eventKey, { ...donePatch, migratedToNotificationId: outboxId, migratedAt: now }, now, undefined, "system_cron");
     }
-    if (!newerAttemptQueued) {
+    if (!newerAttemptUndelivered) {
       await resolveDlqIfOpen(db, cfgDlqId, now, `alert webhook already delivered via ${channel}`);
     }
     return "settled_sent";
@@ -412,7 +421,15 @@ async function reconcileLegacyDoc(db: DbAdapter, doc: SystemConfigDoc, now: numb
 }
 
 export async function migrateLegacyConfigAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise<MigrateLegacyAlertOutboxResult> {
-  const legacyDocs = await db.findWhere<SystemConfigDoc>(C, {}, (d) => isAnyLegacyCfg(d) && (cv<boolean>(d, "pending", false) === true || !tStr(cv<unknown>(d, "migratedToNotificationId", ""))));
+  const allLegacyDocs = await db.findWhere<SystemConfigDoc>(C, {}, isAnyLegacyCfg);
+  const legacyDocs: SystemConfigDoc[] = [];
+  for (const doc of allLegacyDocs) {
+    if (cv<boolean>(doc, "pending", false) === true || !tStr(cv<unknown>(doc, "migratedToNotificationId", ""))) {
+      legacyDocs.push(doc);
+    } else if (cv<boolean>(doc, "sent", false) === true && !(await db.get<NotificationDoc>(N, alertOutboxDocId(doc._id)))) {
+      legacyDocs.push(doc);
+    }
+  }
   let migratedCount = 0, reconciledDualCount = 0, alreadySentSettledCount = 0, skippedCount = 0;
   for (const doc of legacyDocs) {
     const r = await reconcileLegacyDoc(db, doc, nowUtcMs);
@@ -563,7 +580,9 @@ export async function replayOrClearAlertOutboxDeadLetter(
     }, { limit: 50 }),
   ]);
   const byId = new Map<string, NotificationDoc>();
-  for (const d of [...pointDocs, ...indexedDocs]) if (d && d.scene === ALERT_OUTBOX_SCENE && d.status === "queued") byId.set(d._id, d);
+  for (const d of [...pointDocs, ...indexedDocs]) {
+    if (d && d.scene === ALERT_OUTBOX_SCENE && (d.status === "queued" || isReplayableExpiredOutbox(d))) byId.set(d._id, d);
+  }
   const queued = [...byId.values()];
   if (queued.length === 0) return { mode: "verified_terminal", detail: "告警发件箱无待重试记录，已核验终态" };
 
@@ -581,24 +600,37 @@ export async function replayOrClearAlertOutboxDeadLetter(
     }
 
     if (channels.hasActiveChannel && stored) {
-      const claimed = await acquireLease(db, doc._id, now);
+      const wasExpired = isReplayableExpiredOutbox(doc);
+      const claimed = await acquireLease(db, doc._id, now, { allowExpired: true });
       if (!claimed.updated || !claimed.doc) {
-        if (claimed.doc && claimed.doc.status !== "queued") continue;
+        if (claimed.doc && claimed.doc.status !== "queued" && !isReplayableExpiredOutbox(claimed.doc)) continue;
         throw new AppError(ERROR_CODES.CAS_CONFLICT, `告警推送（${doc._id}）正在发送中，外部结果尚未确认，请稍后核对或重放`, { dlqId: p.dlqId, outboxId: doc._id });
       }
       const nextAttempts = nnInt((claimed.doc.payload ?? {}).attempts) + 1;
       const wh = await dispatchToChannels(db, stored);
       if (!wh.sent) {
         const reason = wh.reason ?? "WEBHOOK_SEND_FAILED";
-        const fu = await db.atomicUpdate<NotificationDoc>(N, doc._id, () => true, (c) => ({ ...c, status: "queued", payload: { ...(c.payload ?? {}), ...retryPatch(now, nextAttempts, reason) }, updatedAt: now }));
+        const fu = await db.atomicUpdate<NotificationDoc>(
+          N,
+          doc._id,
+          (c) => posN((c.payload ?? {}).retryClaimedAt, 0) === now && (c.status === "queued" || isReplayableExpiredOutbox(c)),
+          (c) => (wasExpired
+            ? { ...c, status: "sent", payload: { ...(c.payload ?? {}), sent: false, pending: false, expired: true, attempts: nextAttempts, lastAttemptAt: now, retryClaimedAt: 0, lastError: reason }, updatedAt: now }
+            : { ...c, status: "queued", payload: { ...(c.payload ?? {}), ...retryPatch(now, nextAttempts, reason) }, updatedAt: now }),
+        );
         if (!fu.updated) warnLog("alertExit.dlqReplayFailUpdateMissed", { docId: doc._id });
         throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `重放告警推送失败（${doc._id}）：${reason}`, { dlqId: p.dlqId, outboxId: doc._id, reason });
       }
       await settleDelivered(db, { outboxId: doc._id, createdAt: doc.createdAt, dedupKey: docDedup, eventKey, kind: stored.kind, legacyKey, now, sentAt: now, channel: wh.channel ?? "primary", attempts: nextAttempts, resolvedBy: p.resolvedBy, markClaim: true });
       replayed++;
     } else {
-      const cp = { pending: false, nextRetryAt: 0, retryClaimedAt: 0, clearedAt: now, clearedBy: p.resolvedBy, clearNote: p.note || "dlq_resolved" };
-      const cu = await db.atomicUpdate<NotificationDoc>(N, doc._id, () => true, (c) => ({ ...c, status: "sent", payload: { ...(c.payload ?? {}), sent: false, ...cp }, updatedAt: now }));
+      const cp = { pending: false, expired: false, nextRetryAt: 0, retryClaimedAt: 0, clearedAt: now, clearedBy: p.resolvedBy, clearNote: p.note || "dlq_resolved" };
+      const cu = await db.atomicUpdate<NotificationDoc>(
+        N,
+        doc._id,
+        (c) => c.status === "queued" || isReplayableExpiredOutbox(c),
+        (c) => ({ ...c, status: "sent", payload: { ...(c.payload ?? {}), sent: false, ...cp }, updatedAt: now }),
+      );
       if (!cu.updated) warnLog("alertExit.dlqClearNotifMissed", { docId: doc._id });
       await syncLegacyCfg(db, legacyKey, { ...cp, migratedToNotificationId: doc._id }, now);
       cleared++;
