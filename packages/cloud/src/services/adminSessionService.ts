@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asUserId, asYarnCode } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asUserId, asYarnCode } from "@wxtz/shared";
 import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, Fen, PatternDoc, PatternModuleId, RegionCode, SkuCode, StyleEnrollmentDoc, SystemConfigDoc, UserId, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, extractConfigPayload, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
 import type { WarehouseAddressValue } from "../kit/config.ts";
 import { timingSafeHexEqual } from "../kit/crypto.ts";
 import type { DbAdapter } from "../kit/db.ts";
@@ -12,7 +12,7 @@ import { allowEmptyString, compactObject, optionalBoolean, optionalBoundedInt, o
 export const DEVICE_SESSION_PREFIX = "admin_device_session:";
 export const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
 export const ADMIN_JWT_TTL_MS = 12 * HOUR_MS;
-export const REFRESH_TOKEN_GRACE_MS = 5 * MINUTE_MS;
+export const REFRESH_TOKEN_GRACE_MS = 24 * HOUR_MS;
 export const ADMIN_DEVICE_TYPES = ["win11_helper", "chrome_ext"] as const;
 type DevType = (typeof ADMIN_DEVICE_TYPES)[number];
 type Obj = Record<string, unknown>;
@@ -216,9 +216,14 @@ export async function buildSettingsSnapshot<TBagStickers>(db: DbAdapter, opts: {
     listSanitizedDeviceSessions(db, opts.now), countOccupiedDoudianShopSlots(db, "D1"), countOccupiedDoudianShopSlots(db, "D2"), readMaskedCloudAlertWebhook(db),
   ]);
   const D = DEFAULT_SETTINGS_VALUES, legalEntityId = strTrim(finCfg.legalEntityId) || opts.legalEntityId?.trim() || D.finance.legalEntityId;
-  const currentMonthSalesFen = await opts.computeMonthSalesFen(legalEntityId), activeMchId = strTrim(payCfg.mchId) || opts.wxpayMchId?.trim() || D.payment.mchId;
+  const currentMonthSalesFen = await opts.computeMonthSalesFen(legalEntityId);
   const oldMchId = typeof payCfg.oldMchId === "string" ? payCfg.oldMchId : (legalEntityId === "sole_prop" && typeof payCfg.mchId === "string" ? payCfg.mchId : D.payment.oldMchId);
   const newMchId = typeof payCfg.newMchId === "string" ? payCfg.newMchId : (legalEntityId === "ltd" && typeof payCfg.mchId === "string" ? payCfg.mchId : D.payment.newMchId);
+  const cleanOldMchId = oldMchId.trim(), cleanNewMchId = newMchId.trim();
+  const candidateMch = strTrim(payCfg.mchId) || opts.wxpayMchId?.trim() || "";
+  const activeMchId = legalEntityId === "ltd" && !cleanNewMchId
+    ? (candidateMch && (!cleanOldMchId || candidateMch !== cleanOldMchId) ? candidateMch : "")
+    : (candidateMch || D.payment.mchId);
   const isProd = process.env.NODE_ENV === "production", whF = (f: keyof WarehouseAddressValue) => strTrim(whCfg[f]) || (isProd ? "" : String(DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS[f] ?? ""));
   const wh: WarehouseAddressValue = { contactName: whF("contactName"), contactPhone: whF("contactPhone"), province: whF("province"), city: whF("city"), district: whF("district"), detail: whF("detail") };
   return {
@@ -254,15 +259,33 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
     planned.push({ key: sec, patch });
   }
   const syncMch = Boolean(rawPatches.payment?.oldMchId !== undefined || rawPatches.payment?.newMchId !== undefined || rawPatches.finance?.legalEntityId !== undefined);
+  let clearPaymentMchPatch: Obj | null = null;
   if (rawPatches.payment || syncMch) {
     const pp: Obj = { ...(rawPatches.payment ?? {}) };
     if (pp.mchId === undefined && syncMch) {
       const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) }, mPay = { ...(ex.payment ?? {}), ...pp };
-      const effE = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId, effO = strTrim(mPay.oldMchId), effN = strTrim(mPay.newMchId);
-      const synced = effE === "ltd" && effN ? effN : effO || undefined;
-      if (synced) pp.mchId = synced;
+      const prevEffE = strTrim(ex.finance?.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
+      const effE = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
+      const prevMchId = strTrim(ex.payment?.mchId), effO = strTrim(mPay.oldMchId), effN = strTrim(mPay.newMchId);
+      if (effE === "ltd") {
+        if (effN) {
+          pp.mchId = effN;
+        } else {
+          if (pp.oldMchId === undefined && !effO && prevEffE === "sole_prop" && prevMchId) pp.oldMchId = prevMchId;
+          if (Object.keys(pp).length > 0 || prevMchId) clearPaymentMchPatch = pp;
+        }
+      } else if (effO) {
+        pp.mchId = effO;
+      }
     }
-    if (Object.keys(pp).length > 0) { validateConfigPayload("payment", { ...(ex.payment ?? {}), ...pp }); planned.push({ key: "payment", patch: pp }); }
+    if (clearPaymentMchPatch) {
+      const nextPay: Obj = { ...(ex.payment ?? {}), ...clearPaymentMchPatch };
+      delete nextPay.mchId;
+      validateConfigPayload("payment", nextPay);
+    } else if (Object.keys(pp).length > 0) {
+      validateConfigPayload("payment", { ...(ex.payment ?? {}), ...pp });
+      planned.push({ key: "payment", patch: pp });
+    }
   }
   let partialWh: Obj | null = null;
   if (rawPatches.warehouse && Object.keys(rawPatches.warehouse).length > 0) {
@@ -274,9 +297,26 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
     if ((["contactName", "contactPhone", "province", "city", "district"] as const).some((f) => mWh[f] !== undefined)) { validateConfigPayload("warehouse", mWh); planned.push({ key: "warehouse", patch: mWh }); }
     else { if (mWh.fullAddress !== undefined) requireString(mWh.fullAddress, "warehouse.fullAddress", 300); if (mWh.detail !== undefined) requireString(mWh.detail, "warehouse.detail", 256); partialWh = mWh; }
   }
-  if (planned.length === 0 && !partialWh) throw vErr("提交的配置分区未包含任何有效变更字段");
+  if (planned.length === 0 && !partialWh && !clearPaymentMchPatch) throw vErr("提交的配置分区未包含任何有效变更字段");
   const updatedSections: string[] = [];
   for (const item of planned) { await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub); updatedSections.push(item.key); }
+  if (clearPaymentMchPatch) {
+    const buildClearedPaymentDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
+      const merged: Obj = { selfShipReimbFen: D.payment.selfShipReimbFen, ...extractConfigPayload(prevDoc), ...clearPaymentMchPatch };
+      delete merged.mchId;
+      validateConfigPayload("payment", merged);
+      return { ...merged, _id: "payment", value: merged, updatedBy: opts.adminSub, updatedAt: opts.now };
+    };
+    const upd = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, "payment", () => true, buildClearedPaymentDoc);
+    if (!upd.updated) {
+      const fresh = buildClearedPaymentDoc(null);
+      if (!(await db.insert<SystemConfigDoc>(C.CONFIG, fresh)).inserted) {
+        const retry = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, "payment", () => true, buildClearedPaymentDoc);
+        if (!retry.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "系统配置 payment 并发更新失败，请重试");
+      }
+    }
+    updatedSections.push("payment");
+  }
   if (partialWh) { await db.put<SystemConfigDoc>(C.CONFIG, { ...partialWh, _id: "warehouse", value: { ...partialWh }, updatedBy: opts.adminSub, updatedAt: opts.now }); updatedSections.push("warehouse"); }
   return { updatedSections };
 }

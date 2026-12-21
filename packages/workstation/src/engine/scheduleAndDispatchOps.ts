@@ -19,6 +19,22 @@ import {
 import { filterActiveExceptionsAfterMaintenance } from "./livenessGuard.ts";
 import { evaluateDailyRelayPlan, isUrgentGroupEligibleNow, shouldMarkReconcileDayDone } from "./scheduleBoundary.ts";
 
+function isDispatchWaveCompletedCleanly(
+  ctx: EngineContext,
+  res: DispatchWaveResult | undefined,
+  opts?: { dryRunReset?: boolean },
+): boolean {
+  const { st } = ctx;
+  return Boolean(res)
+    && !opts?.dryRunReset
+    && !res!.haltedEarly
+    && !(res!.unresolvedWaybillOrderIds?.length)
+    && !st.lastRunAborted
+    && !st.abortRequested
+    && !st.manualStopped
+    && !st.riskPaused;
+}
+
 function bumpRelayFailure(ctx: EngineContext, kindLabel: "跨夜补发" | "加急接力", dateKey: string, nowMs: number): void {
   const { st } = ctx;
   if (kindLabel === "跨夜补发") {
@@ -225,7 +241,7 @@ export async function tickDailyScheduleOp(
           announceDispatchReadyOp(ctx, s.slotTime, nowMs, "assist_fill");
           return { triggered: s.result };
         }
-        const isCleanDispatch = Boolean(dRes) && !dRes!.haltedEarly && !(dRes!.unresolvedWaybillOrderIds?.length) && !dRes!.awaitingConfirmWeaverId && !(dRes!.awaitingConfirmWeaverIds?.length) && !(dRes!.details?.some((d) => d.outcome === "awaiting_confirm")) && !st.lastRunAborted && !st.abortRequested && !st.manualStopped && !st.riskPaused;
+        const isCleanDispatch = isDispatchWaveCompletedCleanly(ctx, dRes);
         if (!isCleanDispatch) { if (!st.riskPaused) recordDailySlotFailureOp(ctx, s.slot, dateKey, nowMs); return { triggered: s.result }; }
       }
       const hadSlotFailure = Boolean(st.dailySlotFailures[s.slot]);
@@ -362,8 +378,15 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
   const { st, deps } = ctx;
   ctx.assertNotRiskPaused("dispatch_submit");
   return ctx.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async (token) => {
-    const dispatchSrc = st.config.cloudEndpointUrl.trim(), effectiveMode = opts?.mode ?? st.config.autopilotMode;
-    const submitMode = effectiveMode === "confirm_once" && opts?.humanConfirmed ? "full_auto" : effectiveMode;
+    const dispatchSrc = st.config.cloudEndpointUrl.trim();
+    const isAssistLocked = st.config.autopilotMode === "assist_fill" || Boolean(opts?.dryRunReset);
+    const effectiveMode = isAssistLocked ? "assist_fill" : (opts?.mode ?? st.config.autopilotMode);
+    const submitMode = isAssistLocked
+      ? "assist_fill"
+      : (effectiveMode === "confirm_once" && opts?.humanConfirmed ? "full_auto" : effectiveMode);
+    const collisionConfirmedWeaverId = isAssistLocked
+      ? undefined
+      : (opts?.collisionConfirmedWeaverId?.trim() || (opts?.singleWeaverId && opts?.humanConfirmed ? opts.singleWeaverId : undefined));
     const isLiveWrite = effectiveMode !== "assist_fill" && !opts?.dryRunReset;
     if (isLiveWrite) await ctx.ensureCloudEnvStageResolved();
     const dispatchSrcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage(), dispatchOrigin = ctx.resolveFirewallDoudianOrigin("dispatch_submit");
@@ -410,10 +433,21 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
     }
     let res: DispatchWaveResult;
     try {
-      res = await deps.opts.adapter.executeDispatchWave({
+      const adapterOpts: WorkstationDispatchWaveOptions = {
         shouldAbort: () => ctx.isAborting() || (Boolean(st.activeRunCloudEndpointUrl) && st.config.cloudEndpointUrl.trim() !== st.activeRunCloudEndpointUrl) || (Boolean(st.activeRunEnvStage) && ctx.getCloudEnvStage() !== st.activeRunEnvStage),
-        ...opts, mode: opts?.dryRunReset ? "assist_fill" : submitMode, lockToken: token,
-      } as WorkstationDispatchWaveOptions);
+        ...opts,
+        mode: submitMode,
+        lockToken: token,
+      };
+      if (isAssistLocked) {
+        adapterOpts.humanConfirmed = false;
+        delete adapterOpts.collisionConfirmedWeaverId;
+      } else if (collisionConfirmedWeaverId) {
+        adapterOpts.collisionConfirmedWeaverId = collisionConfirmedWeaverId;
+      } else {
+        delete adapterOpts.collisionConfirmedWeaverId;
+      }
+      res = await deps.opts.adapter.executeDispatchWave(adapterOpts);
     } catch (err) {
       if (err instanceof DispatchWalStuckError) {
         for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
@@ -432,11 +466,12 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       }
     }
     const blockedDetails = (res.details ?? []).filter((d) => d.outcome === "blocked");
-    const isCleanDispatchWave = !opts?.dryRunReset && !res.haltedEarly && res.blockedExceptions === 0 && blockedDetails.length === 0 && !(res.unresolvedWaybillOrderIds?.length) && !st.abortRequested && !st.riskPaused;
+    const hasBlockedItems = res.blockedExceptions > 0 || blockedDetails.length > 0;
+    const isCleanDispatchWave = isDispatchWaveCompletedCleanly(ctx, res, opts);
     if (isCleanDispatchWave && !opts?.singleWeaverId && !(opts?.weaverIds?.length) && !opts?.urgentOnly) {
       st.exceptions = st.exceptions.filter((e) =>
-        !(e.kind === "dispatch_blocked" && e.sourcePhase !== "reconciling" && e.sourcePhase !== "auto_reship" && !e.title.includes("未回传运单")) &&
-        !(e.kind === "daily_slot_exhausted" && !e.detail.includes("（reconcile）")),
+        !(e.kind === "daily_slot_exhausted" && !e.detail.includes("（reconcile）")) &&
+        !(!hasBlockedItems && e.kind === "dispatch_blocked" && e.sourcePhase !== "reconciling" && e.sourcePhase !== "auto_reship" && !e.title.includes("未回传运单")),
       );
       ctx.syncHeartbeatAfterCriticalClear();
       if (submitMode === "full_auto") {

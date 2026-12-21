@@ -44,7 +44,7 @@ function detectDispatchRiskError(
 export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   urgentOnly?: boolean; weaverIds?: string[]; reconcileBeforeDispatch?: boolean;
   shouldAbort?: () => boolean; interWeaverDelayMs?: number; dryRunReset?: boolean;
-  humanConfirmed?: boolean; maxConsecutiveFailures?: number;
+  humanConfirmed?: boolean; collisionConfirmedWeaverId?: string; maxConsecutiveFailures?: number;
   lockToken?: BrowserLockToken;
 }
 
@@ -118,11 +118,16 @@ export async function runDispatchWaveWriter(
 
       const rawTargetSet = new Set(rawTargetOrderIds);
       const allUnscheduledPkgs = (group.packages ?? []).filter((p) => (p.externalOrderIds ?? []).some((id) => rawTargetSet.has(String(id).trim())));
+      const isCollisionConfirmed = Boolean(
+        (waveOpts.collisionConfirmedWeaverId && waveOpts.collisionConfirmedWeaverId === group.weaverId) ||
+        (waveOpts.singleWeaverId && waveOpts.singleWeaverId === group.weaverId && waveOpts.humanConfirmed),
+      );
       let targetOrderIds = rawTargetOrderIds;
-      let effectiveMode = waveOpts.dryRunReset
-        ? "assist_fill"
-        : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed ? "confirm_once" : mode);
-      if (!waveOpts.dryRunReset && mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed && allUnscheduledPkgs.length > 0) {
+      let effectiveMode: "assist_fill" | "confirm_once" | "full_auto" =
+        waveOpts.dryRunReset || mode === "assist_fill"
+          ? "assist_fill"
+          : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !isCollisionConfirmed ? "confirm_once" : mode);
+      if (!waveOpts.dryRunReset && mode === "full_auto" && group.riskLevel === "collision_high_risk" && !isCollisionConfirmed && allUnscheduledPkgs.length > 0) {
         const citySkuSets = new Map<string, Set<string>>();
         for (const p of allUnscheduledPkgs) {
           const cityKey = String(p.buyerCity ?? "").trim();

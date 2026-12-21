@@ -552,7 +552,7 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
 
 /** @param {string} wsAction @param {HTMLElement} btn */
 export function handleWsAction(wsAction, btn) {
-  if ((wsAction === "toggle-auto" || wsAction === "resume-risk-pause") && !STATE.wsOnline) return showToast("本机电脑助手未连接");
+  if ((wsAction === "toggle-auto" || wsAction === "resume-risk-pause" || wsAction === "resume-queue") && !STATE.wsOnline) return showToast("本机电脑助手未连接");
   if (wsAction === "toggle-auto") {
     const on = STATE.wsSnapshot?.config?.autopilotEnabled === false, msg = on ? "已恢复自动处理" : "已暂停自动处理";
     return wsCfgPatch("切换自动运行", { autopilotEnabled: on }, msg, msg, true);
@@ -593,6 +593,23 @@ export function handleWsAction(wsAction, btn) {
       addLog(msg);
       showToast(msg, 4500);
       await refreshOverview();
+      safeRenderAll();
+    }],
+    "resume-queue": ["恢复队列", async () => {
+      const excId = btn.getAttribute("data-ws-exc-id") || "";
+      const res = await callWorkstation("/api/workstation/queue/resume", { includeDeadLetter: true }, { timeoutMs: 30_000 });
+      if (res?.queue && STATE.wsSnapshot && typeof STATE.wsSnapshot === "object") STATE.wsSnapshot.queue = res.queue;
+      if (excId) {
+        await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
+        if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+          STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+        }
+      }
+      await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
+      const resumed = Number(res?.resumedCount || 0);
+      const msg = resumed > 0 ? `队列已恢复，正在重试 ${resumed} 条任务` : "队列已恢复运行";
+      addLog(msg);
+      showToast(msg, 4000);
       safeRenderAll();
     }],
   };
@@ -739,8 +756,12 @@ export const handleResolveWsExc = (id) => runAction(async () => {
   renderAll();
 }, "清除异常提示");
 
+const isAssistFillActive = () =>
+  STATE.wsSnapshot?.config?.autopilotMode === "assist_fill" || (!STATE.wsOnline && STATE.mode === "assist");
+
 /** @param {string} _v @param {HTMLElement} btn */
 export const handleConfirmReadyWave = (_v, btn) => runAction(async () => {
+  if (isAssistFillActive()) return showToast("当前为「只填单」档位，已禁止自动提交；请人工核对提交或切换为「确认后发 / 全自动」", 5000);
   if (!STATE.wsOnline) return handleDispatchWave("dispatch_all");
   const excId = btn.getAttribute("data-ws-exc-id")
     || (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === "dispatch_ready")?.id
@@ -767,6 +788,7 @@ export const handleWsRetryWeaver = (weaverId, btn) => runAction(async () => {
 /** @param {string} weaverId @param {HTMLElement} btn */
 export const handleWsConfirmWeaver = (weaverId, btn) => runAction(async () => {
   if (!weaverId) throw new Error("没找到这位织女的发件记录，请刷新后重试");
+  if (isAssistFillActive()) return showToast("当前为「只填单」档位，已禁止自动提交；请人工核对提交或切换为「确认后发 / 全自动」", 5000);
   const excId = btn.getAttribute("data-ws-exc-id") || (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === "awaiting_confirm" && (!e.weaverId || e.weaverId === weaverId))?.id || "";
   await dispatchSingleFromExceptionCard({ excId, payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true }, toastMsg: "已确认发出，正在更新发件状态" });
 }, "确认发出");

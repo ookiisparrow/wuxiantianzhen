@@ -174,8 +174,12 @@ export function renderWorkstationExceptionActionsSafe(ex) {
   const extOrderId = ex?.externalOrderId || (Array.isArray(ex?.orderIds) ? ex.orderIds[0] : "") || "";
   const dismiss = (lbl = "知道了") => btn("btn-ghost btn-sm tap-btn", lbl, html`data-resolve-ws-exc="${eid}"`);
   switch (ex?.kind) {
-    case "dispatch_ready":
-      return fx6(html`${btn("btn-primary btn-sm tap-btn", "确认发出", html`data-confirm-ready-wave="1" data-wave="dispatch_all" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+    case "dispatch_ready": {
+      const isAssist = STATE.wsSnapshot?.config?.autopilotMode === "assist_fill" || (!STATE.wsOnline && STATE.mode === "assist");
+      return isAssist
+        ? fx6(html`${btn("btn-primary btn-sm tap-btn", "只填单预填", html`data-wave="dispatch_all"`)}${dismiss("知道了")}`)
+        : fx6(html`${btn("btn-primary btn-sm tap-btn", "确认发出", html`data-confirm-ready-wave="1" data-wave="dispatch_all" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+    }
     case "awaiting_confirm":
       return fx6(html`${btn("btn-primary btn-sm tap-btn", "确认发出", html`data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
     case "freight_over_limit":
@@ -214,8 +218,22 @@ export function renderWorkstationExceptionActionsSafe(ex) {
     case "tax_redline":
       return fx6(html`${btn("btn-danger btn-sm tap-btn", "核查免税刹车线", html`data-settings-sec="more"`)}${btn("btn-soft btn-sm tap-btn", "查看账单报表", html`data-settings-sec="money"`)}${dismiss("知道了")}`);
     case "system_error":
-    default:
-      return fx6(html`${btn("btn-primary btn-sm tap-btn", "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
+    default: {
+      const txt = `${String(ex?.detail || "")} ${String(ex?.title || "")}`;
+      const wsQueue = /** @type {{ breakerState?: string; counts?: { dead_letter?: number } } | undefined} */ (STATE.wsSnapshot?.queue);
+      const hasQueueBlock = Number(wsQueue?.counts?.dead_letter ?? 0) > 0
+        || Boolean(wsQueue?.breakerState && wsQueue.breakerState !== "closed");
+      const matchesQueueTxt = /死信|队列/.test(txt);
+      const needsQueueResume = matchesQueueTxt || hasQueueBlock;
+      const allExcs = Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions : [];
+      const fallbackCards = allExcs.filter((e) => e && (e.kind === "system_error" || e.kind === "browser_disconnected" || e.kind === "restart_storm"));
+      const queueTextCard = fallbackCards.find((e) => /死信|队列/.test(`${String(e.detail || "")} ${String(e.title || "")}`));
+      const primaryQueueCard = queueTextCard || fallbackCards[0];
+      const isPrimaryQueueBtn = !primaryQueueCard || !eid || primaryQueueCard.id === eid;
+      const resumeExcId = matchesQueueTxt ? eid : (queueTextCard?.id || "");
+      const resumeAttrs = html`${isPrimaryQueueBtn ? html`id="btnWsResumeQueue" ` : ""}data-ws-action="resume-queue"${resumeExcId ? html` data-ws-exc-id="${resumeExcId}"` : ""}`;
+      return fx6(html`${needsQueueResume ? btn("btn-primary btn-sm tap-btn", "恢复队列 / 重试失败任务", resumeAttrs) : ""}${btn(`${needsQueueResume ? "btn-soft" : "btn-primary"} btn-sm tap-btn`, "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
+    }
   }
 }
 
