@@ -3,33 +3,47 @@ import assert from "node:assert/strict";
 import {
   COLLECTIONS,
   DAY_MS,
+  ERROR_CODES,
   HOUR_MS,
+  asAddressId,
+  asFen,
   asOrderId,
   asPackageId,
   asPhotoReviewId,
   asSkuCode,
   asTicketId,
+  asUserId,
+  asYarnClaimId,
+  asYarnCode,
+  formatCstWeekKey,
   type OrderPackageDoc,
   type PhotoReviewDoc,
   type StyleDoc,
+  type SystemConfigDoc,
   type TicketDoc,
   type UserDoc,
+  type YarnClaimDoc,
 } from "@wxtz/shared";
 import {
   applyShippedWeaverStatsBatch,
   commitDouyinImport,
+  confirmYarnClaimReceived,
   dispatchPoolTick,
+  exportSupplierCsvAndMarkDispatched,
   getBlindReviewCardForReviewer,
   listPendingReviewsForReviewer,
+  redownloadSupplierYarnCsv,
   sealAndSubmitShipment,
   submitFinishedWork,
   submitReviewerDecision,
   sweepPhotoReviewSla,
   upsertReviewerAccount,
+  type DbAdapter,
 } from "../index.ts";
 import {
   T0,
   createHarness,
+  mkAddr,
   mkDyRow,
   mkPkg,
   mkRefundRow,
@@ -445,4 +459,241 @@ test("#33 [P1]: multi-SKU photo review exposes full itemsSummary, zero-candidate
   assert.equal(survivedPkg?.aftersaleState, undefined, "Surviving healthy sibling package must be unfrozen");
   assert.equal(survivedPkg?.itemsSnapshot.length, 1);
   assert.equal(survivedPkg?.itemsSnapshot[0]?.skuCode, "TZ-PAPA-01");
+});
+
+function wrapDbWithFindWhereSpy(inner: DbAdapter) {
+  const calls: Array<{ col: string; filter: Record<string, unknown>; options?: { limit?: number; orderBy?: { field: string; direction: string } } }> = [];
+  const spyDb: DbAdapter = {
+    get: (...args) => inner.get(...args),
+    find: (...args) => inner.find(...args),
+    findWhere: ((col: Parameters<DbAdapter["findWhere"]>[0], filter: Record<string, unknown>, refine?: unknown, options?: { limit?: number; orderBy?: { field: string; direction: string } }) => {
+      calls.push({ col, filter: { ...filter }, ...(options ? { options: { ...options } } : {}) });
+      return inner.findWhere(col as never, filter as never, refine as never, options as never);
+    }) as DbAdapter["findWhere"],
+    insert: (...args) => inner.insert(...args),
+    put: (...args) => inner.put(...args),
+    atomicUpdate: (...args) => inner.atomicUpdate(...args),
+    remove: (...args) => inner.remove(...args),
+    transaction: (...args) => inner.transaction(...args),
+  };
+  const emptyConfigScans = () => calls.filter((c) => c.col === COLLECTIONS.CONFIG && Object.keys(c.filter).length === 0);
+  const reset = () => { calls.length = 0; };
+  return { spyDb, calls, emptyConfigScans, reset };
+}
+
+function mkYarnClaimFixture(id: string, weaverId: string, sendAddrId: string, weekKey: string, o: Partial<YarnClaimDoc> = {}): YarnClaimDoc {
+  return {
+    _id: asYarnClaimId(id),
+    weaverId: asUserId(weaverId),
+    weekKey,
+    sendAddrId: asAddressId(sendAddrId),
+    items: [{ yarnCode: asYarnCode("YARN-WHITE-01"), supplierSkuCode: "JZH-4P-001", qty: 4, unitWeightG: 50, unitCostFen: asFen(400) }],
+    totalQty: 4,
+    materialsCostFen: asFen(1600),
+    shippingFeeFen: asFen(0),
+    poolDebitFen: asFen(2040),
+    status: "confirmed",
+    version: 1,
+    createdAt: T0,
+    ...o,
+  };
+}
+
+test("PR-01c: redownloadSupplierYarnCsv covers direct batchId, dispatched/received weekKey variants, multi-batch latest updatedAt + claimIds order, missing manifest, legacy manifest-only, and NOT_FOUND without empty CONFIG scans on normal paths", async () => {
+  const weekTime = Date.UTC(2026, 11, 15, 2, 0, 0); // 2026-12-15 CST -> 2026W51
+  const weekKey = formatCstWeekKey(weekTime);
+  assert.equal(weekKey, "2026W51");
+
+  const h = createHarness({ now: weekTime });
+  await seedCatalog(h.db, { now: weekTime });
+  const { spyDb, calls, emptyConfigScans, reset } = wrapDbWithFindWhereSpy(h.db);
+
+  const w1 = mkWeaver("usr_w_pr01c_1", { weaverNo: "ZJ26901" });
+  const w2 = mkWeaver("usr_w_pr01c_2", { weaverNo: "ZJ26902" });
+  const w3 = mkWeaver("usr_w_pr01c_3", { weaverNo: "ZJ26903" });
+  const addr1 = mkAddr("addr_pr01c_1", w1._id, "weaver_send", { contactName: "林芳,一线", detail: '西湖区"88号"' });
+  const addr2 = mkAddr("addr_pr01c_2", w2._id, "weaver_send", { contactName: "张梅", detail: "拱墅区12号" });
+  const addr3 = mkAddr("addr_pr01c_3", w3._id, "weaver_send", { contactName: "王敏", detail: "滨江区66号" });
+  const claim1 = mkYarnClaimFixture("yclaim_usr_w_pr01c_1_2026-W51", w1._id, addr1._id, weekKey, { createdAt: weekTime });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w1],
+    [COLLECTIONS.USERS, w2],
+    [COLLECTIONS.USERS, w3],
+    [COLLECTIONS.ADDRESSES, addr1],
+    [COLLECTIONS.ADDRESSES, addr2],
+    [COLLECTIONS.ADDRESSES, addr3],
+    [COLLECTIONS.YARN_CLAIMS, claim1],
+  ]);
+
+  // 1) Export Batch 1 -> manifest gets kind="yarn_export_manifest"; direct batchId redownload matches bytes with 0 CONFIG scans
+  const exp1 = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey: "2026W51", nowUtcMs: weekTime + 1000 });
+  assert.equal(exp1.exportedClaimCount, 1);
+  assert.ok(exp1.csvContent.startsWith("\uFEFF"));
+  assert.ok(exp1.csvContent.includes("\r\n"));
+  assert.ok(exp1.csvContent.includes('"林芳,一线"'));
+  const manifest1 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${exp1.exportBatchId}`);
+  assert.equal(manifest1?.kind, "yarn_export_manifest");
+
+  reset();
+  const byBatch1 = await redownloadSupplierYarnCsv(spyDb, exp1.exportBatchId);
+  assert.equal(byBatch1.exportBatchId, exp1.exportBatchId);
+  assert.equal(byBatch1.exportedClaimCount, 1);
+  assert.equal(byBatch1.csvContent, exp1.csvContent);
+  assert.equal(calls.filter((c) => c.col === COLLECTIONS.CONFIG).length, 0, "Direct batchId lookup must not scan CONFIG");
+
+  // 2) WeekKey redownload while dispatched (all 4 format variants) uses YARN_CLAIMS idx_status_weekKey and 0 empty CONFIG scans
+  for (const variant of ["2026W51", "2026-W51", "2026-w51", "2026w51"]) {
+    reset();
+    const res = await redownloadSupplierYarnCsv(spyDb, variant);
+    assert.equal(res.exportBatchId, exp1.exportBatchId, `variant ${variant} must resolve Batch 1`);
+    assert.equal(res.exportedClaimCount, 1);
+    assert.equal(res.csvContent, exp1.csvContent, `variant ${variant} CSV bytes must match exactly`);
+    assert.equal(emptyConfigScans().length, 0, `variant ${variant} must not run empty-filter CONFIG scan`);
+    assert.ok(
+      calls.some((c) => c.col === COLLECTIONS.YARN_CLAIMS && Boolean(c.filter.status) && Boolean(c.filter.weekKey)),
+      `variant ${variant} must query YARN_CLAIMS via status + weekKey index`,
+    );
+  }
+
+  // 3) Transition claim1 to received -> weekKey redownload still matches exact bytes with 0 empty CONFIG scans
+  await confirmYarnClaimReceived(h.db, { claimId: claim1._id, weaverId: w1._id, nowUtcMs: weekTime + 2000 });
+  reset();
+  const afterReceived = await redownloadSupplierYarnCsv(spyDb, "2026-W51");
+  assert.equal(afterReceived.exportBatchId, exp1.exportBatchId);
+  assert.equal(afterReceived.csvContent, exp1.csvContent);
+  assert.equal(emptyConfigScans().length, 0, "received weekKey lookup must not run empty-filter CONFIG scan");
+
+  // Also verify via cloud router action admin.redownloadSupplierYarnCsv
+  const viaAdminAction = await h.admin<{ exportBatchId: string; exportedClaimCount: number; csvContent: string }>(
+    "admin.redownloadSupplierYarnCsv",
+    { exportBatchId: "2026-W51" },
+    weekTime + 2500,
+  );
+  assert.equal(viaAdminAction.exportBatchId, exp1.exportBatchId);
+  assert.equal(viaAdminAction.csvContent, exp1.csvContent);
+
+  // 4) Same week multi-batch: Batch 2 exported later with 2 claims; verify latest updatedAt + original claimIds order preserved
+  const claim2 = mkYarnClaimFixture("yclaim_usr_w_pr01c_2_2026-W51", w2._id, addr2._id, "2026W51", { createdAt: weekTime + 3000 });
+  const claim3 = mkYarnClaimFixture("yclaim_usr_w_pr01c_3_2026-W51", w3._id, addr3._id, "2026-w51", { createdAt: weekTime + 3100 });
+  await putMany(h.db, [
+    [COLLECTIONS.YARN_CLAIMS, claim2],
+    [COLLECTIONS.YARN_CLAIMS, claim3],
+  ]);
+  const exp2 = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey: "2026-W51", nowUtcMs: weekTime + 5000 });
+  assert.equal(exp2.exportBatchId, `${exp1.exportBatchId}_2`);
+  assert.equal(exp2.exportedClaimCount, 2);
+
+  // Rewrite Batch 2 manifest with non-alphabetical claimIds order [claim3, claim2] to assert original order is preserved
+  const manifest2 = (await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `yarnExport_${exp2.exportBatchId}`))!;
+  const reversedPayload = { ...(manifest2.value as Record<string, unknown>), claimIds: [claim3._id, claim2._id] };
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    ...manifest2,
+    claimIds: [claim3._id, claim2._id],
+    value: reversedPayload,
+    updatedAt: weekTime + 6000,
+  });
+
+  reset();
+  const multiByWeek = await redownloadSupplierYarnCsv(spyDb, "2026W51");
+  assert.equal(multiByWeek.exportBatchId, exp2.exportBatchId, "Multi-batch weekKey lookup must pick latest updatedAt batch");
+  assert.equal(multiByWeek.exportedClaimCount, 2);
+  const multiLines = multiByWeek.csvContent.replace(/^\uFEFF/, "").split("\r\n");
+  assert.equal(multiLines.length, 3);
+  assert.ok(multiLines[1]!.includes(claim3._id), "Row 1 must preserve manifest claimIds[0] (claim3)");
+  assert.ok(multiLines[2]!.includes(claim2._id), "Row 2 must preserve manifest claimIds[1] (claim2)");
+  assert.equal(emptyConfigScans().length, 0, "Multi-batch weekKey lookup must not run empty-filter CONFIG scan");
+
+  // Direct batchId for Batch 1 still returns Batch 1 bytes exactly
+  reset();
+  const stillBatch1 = await redownloadSupplierYarnCsv(spyDb, exp1.exportBatchId);
+  assert.equal(stillBatch1.exportBatchId, exp1.exportBatchId);
+  assert.equal(stillBatch1.csvContent, exp1.csvContent);
+  assert.equal(emptyConfigScans().length, 0);
+
+  // 5) Missing manifest: delete both Batch 1 and Batch 2 manifests while claims still exist
+  await h.db.remove(COLLECTIONS.CONFIG, `yarnExport_${exp1.exportBatchId}`);
+  await h.db.remove(COLLECTIONS.CONFIG, `yarnExport_${exp2.exportBatchId}`);
+
+  // 5a) Missing manifest queried by direct batchId
+  reset();
+  const missingByBatch1 = await redownloadSupplierYarnCsv(spyDb, exp1.exportBatchId);
+  assert.equal(missingByBatch1.exportBatchId, exp1.exportBatchId);
+  assert.equal(missingByBatch1.exportedClaimCount, 1);
+  assert.equal(missingByBatch1.csvContent, exp1.csvContent);
+  assert.equal(emptyConfigScans().length, 0, "Missing manifest by batchId must not run empty-filter CONFIG scan");
+
+  // 5b) Missing manifest queried by weekKey (picks Batch 2 over Batch 1 even though Batch 1 was received, sorted by _id)
+  reset();
+  const missingByWeek = await redownloadSupplierYarnCsv(spyDb, "2026-W51");
+  assert.equal(missingByWeek.exportBatchId, exp2.exportBatchId);
+  assert.equal(missingByWeek.exportedClaimCount, 2);
+  const missingLines = missingByWeek.csvContent.replace(/^\uFEFF/, "").split("\r\n");
+  assert.ok(missingLines[1]!.includes(claim2._id), "Missing manifest fallback must sort claims by _id ascending");
+  assert.ok(missingLines[2]!.includes(claim3._id));
+  assert.equal(emptyConfigScans().length, 0, "Missing manifest by weekKey must not run empty-filter CONFIG scan");
+
+  // 6) Legacy manifest-only compatibility (no dispatched/received claims in YARN_CLAIMS)
+  // 6a) Legacy manifest WITHOUT `kind` (two batches for 2025W40 + unrelated config docs) -> bounded fallback picks latest updatedAt
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "yarnExport_YARN_2025W40_20251001",
+    exportBatchId: "YARN_2025W40_20251001",
+    weekKey: "2025W40",
+    claimIds: [],
+    value: { exportBatchId: "YARN_2025W40_20251001", weekKey: "2025W40", claimIds: [] },
+    updatedAt: weekTime - 20 * DAY_MS,
+  });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "yarnExport_YARN_2025W40_20251002",
+    exportBatchId: "YARN_2025W40_20251002",
+    weekKey: "2025-W40",
+    claimIds: [],
+    value: { exportBatchId: "YARN_2025W40_20251002", weekKey: "2025-W40", claimIds: [] },
+    updatedAt: weekTime - 10 * DAY_MS,
+  });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "unrelated_cfg_newer",
+    value: { flag: true },
+    updatedAt: weekTime + 100_000,
+  });
+
+  reset();
+  const legacyOnly = await redownloadSupplierYarnCsv(spyDb, "2025-W40");
+  assert.equal(legacyOnly.exportBatchId, "YARN_2025W40_20251002");
+  assert.equal(legacyOnly.exportedClaimCount, 0);
+  assert.equal(legacyOnly.csvContent, "\uFEFF批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注");
+  const legacyScans = emptyConfigScans();
+  assert.equal(legacyScans.length, 1, "Legacy manifest without kind uses bounded compatibility fallback");
+  assert.deepEqual(legacyScans[0]?.options, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 1 });
+
+  // 6b) Manifest-only WITH `kind: "yarn_export_manifest"` -> resolves via idx_kind with 0 empty CONFIG scans
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "yarnExport_YARN_2025W41_20251008",
+    kind: "yarn_export_manifest",
+    exportBatchId: "YARN_2025W41_20251008",
+    weekKey: "2025W41",
+    claimIds: [],
+    value: { exportBatchId: "YARN_2025W41_20251008", weekKey: "2025W41", claimIds: [] },
+    updatedAt: weekTime - 5 * DAY_MS,
+  });
+  reset();
+  const taggedOnly = await redownloadSupplierYarnCsv(spyDb, "2025-W41");
+  assert.equal(taggedOnly.exportBatchId, "YARN_2025W41_20251008");
+  assert.equal(taggedOnly.exportedClaimCount, 0);
+  assert.equal(emptyConfigScans().length, 0, "kind-tagged manifest-only lookup must not run empty-filter CONFIG scan");
+
+  // 7) NOT_FOUND & VALIDATION_ERROR semantics (confirmed/cancelled claims must not satisfy weekKey redownload)
+  const confirmedOnlyClaim = mkYarnClaimFixture("yclaim_usr_w_pr01c_1_2026-W52", w1._id, addr1._id, "2026-W52", { status: "confirmed" });
+  await seedDoc(h.db, COLLECTIONS.YARN_CLAIMS, confirmedOnlyClaim);
+  await assert.rejects(
+    () => redownloadSupplierYarnCsv(spyDb, "2026-W52"),
+    (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.NOT_FOUND),
+  );
+  await assert.rejects(
+    () => redownloadSupplierYarnCsv(spyDb, "YARN_2099W01_20990101"),
+    (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.NOT_FOUND),
+  );
+  await assert.rejects(
+    () => redownloadSupplierYarnCsv(spyDb, "   "),
+    (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.VALIDATION_ERROR),
+  );
 });

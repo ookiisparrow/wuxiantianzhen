@@ -292,9 +292,11 @@ test("#45 [P1] admin.resolveDeadLetter cleans/replays alertOutbox (config + noti
     const okCfg = await h.admin<{ status: string }>("admin.resolveDeadLetter", { id: rCfg.dlqId, note: "replay ok" }, T_DEC_SECOND_HALF + 2000);
     assert.equal(okCfg.status, "resolved");
     assert.ok(webhookHits > hitsBefore, "resolveDeadLetter must re-deliver active alertOutbox webhook");
-    const cfgDocAfter = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cfgOutboxKey);
-    assert.equal(cfgDocAfter?.value?.pending, false);
-    assert.equal(cfgDocAfter?.value?.sent, true);
+    const notifCfgAfter = await h.db.get(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(cfgOutboxKey));
+    assert.equal(notifCfgAfter?.status, "sent");
+    assert.equal(notifCfgAfter?.payload?.pending, false);
+    assert.equal(notifCfgAfter?.payload?.sent, true);
+    assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cfgOutboxKey), null, "new outbox writes must not create CONFIG docs");
 
     // 3) Disable webhook channel (no active webhook) -> resolveDeadLetter clears pending notification outbox so watchdog won't resurrect it!
     await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {

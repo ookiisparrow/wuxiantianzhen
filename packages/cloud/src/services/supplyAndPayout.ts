@@ -39,7 +39,64 @@ export function computeRedeemableSkeins(yarnPoolBalanceFen: number, skeinRedeemU
     ? Math.floor(yarnPoolBalanceFen / skeinRedeemUnitFen) : 0;
 }
 const formatFenPlainYuan = (fen: Fen): string => formatYuan(fen).replace("¥", "");
-const yarnExportManifestId = (exportBatchId: string): string => `yarnExport_${exportBatchId}`;
+const YARN_EXPORT_MANIFEST_PREFIX = "yarnExport_";
+const YARN_EXPORT_MANIFEST_KIND = "yarn_export_manifest";
+const EXPORTED_YARN_CLAIM_STATUSES = ["dispatched", "received"] as const;
+const YARN_BATCH_SUFFIX_RE = /_(\d{8})(?:_(\d+))?$/;
+const yarnExportManifestId = (exportBatchId: string): string => `${YARN_EXPORT_MANIFEST_PREFIX}${exportBatchId}`;
+const normalizeWeekKey = (raw: string): string => raw.trim().toUpperCase().replace(/-/g, "");
+function buildWeekKeyVariants(rawTrimmed: string, normalizedWeekKey: string): string[] | null {
+  const wkMatch = /^(\d{4})W(\d{2})$/.exec(normalizedWeekKey);
+  return wkMatch ? [...new Set([normalizedWeekKey, normalizedWeekKey.toLowerCase(), `${wkMatch[1]}-W${wkMatch[2]}`, `${wkMatch[1]}-w${wkMatch[2]}`, rawTrimmed])] : null;
+}
+function compareYarnBatchIdDesc(a: string, b: string): number {
+  const ma = YARN_BATCH_SUFFIX_RE.exec(a), mb = YARN_BATCH_SUFFIX_RE.exec(b);
+  if (ma && mb) {
+    const ymdDiff = Number(mb[1]) - Number(ma[1]);
+    if (ymdDiff !== 0) return ymdDiff;
+    const seqDiff = Number(mb[2] ?? "1") - Number(ma[2] ?? "1");
+    if (seqDiff !== 0) return seqDiff;
+  }
+  return b.localeCompare(a);
+}
+const resolveManifestBatchId = (manifest: SystemConfigDoc): string =>
+  readConfigValue<string>(manifest, "exportBatchId", manifest._id.slice(YARN_EXPORT_MANIFEST_PREFIX.length));
+const isMatchingYarnManifestForWeek = (doc: SystemConfigDoc, normWeek: string): boolean =>
+  doc._id.startsWith(YARN_EXPORT_MANIFEST_PREFIX) && normalizeWeekKey(String(readConfigValue<string>(doc, "weekKey", ""))) === normWeek;
+const pickLatestManifest = (manifests: readonly SystemConfigDoc[]): SystemConfigDoc | null =>
+  manifests.length === 0 ? null : [...manifests].sort((a, b) => ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || compareYarnBatchIdDesc(resolveManifestBatchId(a), resolveManifestBatchId(b)))[0] ?? null;
+function pickLatestMissingManifestBatchId(batchIds: readonly string[], claims: readonly YarnClaimDoc[]): string {
+  const maxTsByBatch = new Map<string, number>();
+  for (const c of claims) {
+    const bid = c.exportBatchId?.trim();
+    if (!bid) continue;
+    const rawUpdated: unknown = Reflect.get(c, "updatedAt");
+    const ts = typeof rawUpdated === "number" && Number.isFinite(rawUpdated) ? rawUpdated : c.createdAt;
+    if (ts > (maxTsByBatch.get(bid) ?? -1)) maxTsByBatch.set(bid, ts);
+  }
+  return [...batchIds].sort((a, b) => {
+    const suffixCmp = compareYarnBatchIdDesc(a, b);
+    if (YARN_BATCH_SUFFIX_RE.test(a) && YARN_BATCH_SUFFIX_RE.test(b) && suffixCmp !== 0) return suffixCmp;
+    const tsDiff = (maxTsByBatch.get(b) ?? 0) - (maxTsByBatch.get(a) ?? 0);
+    return tsDiff !== 0 ? tsDiff : suffixCmp;
+  })[0]!;
+}
+async function findWeekManifestFallback(db: DbAdapter, normWeek: string): Promise<SystemConfigDoc | null> {
+  const tagged = await db.findWhere<SystemConfigDoc>(
+    COLLECTIONS.CONFIG,
+    { kind: YARN_EXPORT_MANIFEST_KIND },
+    (d) => isMatchingYarnManifestForWeek(d, normWeek),
+  );
+  const picked = pickLatestManifest(tagged);
+  if (picked) return picked;
+  const legacy = await db.findWhere<SystemConfigDoc>(
+    COLLECTIONS.CONFIG,
+    {},
+    (d) => isMatchingYarnManifestForWeek(d, normWeek),
+    { orderBy: { field: "updatedAt", direction: "desc" }, limit: 1 },
+  );
+  return pickLatestManifest(legacy);
+}
 const formatBankCardCell = (plainBankCard: string, excelSafe: boolean): string => {
   const clean = String(plainBankCard ?? "").trim();
   return excelSafe && /^\d{16,19}$/.test(clean) ? `\t${clean}` : escapeCsvCell(clean);
@@ -276,13 +333,13 @@ export async function cancelWeeklyYarnClaim(db: DbAdapter, params: { claimId: Ya
 export async function exportSupplierCsvAndMarkDispatched(
   db: DbAdapter, params: { weekKey: string; nowUtcMs?: number },
 ): Promise<SupplierYarnCsvResult & { skippedMissingAddressClaimIds: string[] }> {
-  const now = params.nowUtcMs ?? Date.now(), rawTrimmed = params.weekKey.trim(), normalizedWeekKey = rawTrimmed.toUpperCase().replace(/-/g, "");
+  const now = params.nowUtcMs ?? Date.now(), rawTrimmed = params.weekKey.trim(), normalizedWeekKey = normalizeWeekKey(rawTrimmed);
   if (!normalizedWeekKey) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "weekKey 不能为空");
   const baseBatchId = `YARN_${normalizedWeekKey}_${formatCstCompactYmd(now)}`;
-  const wkMatch = /^(\d{4})W(\d{2})$/.exec(normalizedWeekKey);
-  const claims = wkMatch
-    ? await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed", weekKey: { $in: [...new Set([normalizedWeekKey, normalizedWeekKey.toLowerCase(), `${wkMatch[1]}-W${wkMatch[2]}`, `${wkMatch[1]}-w${wkMatch[2]}`, rawTrimmed])] } })
-    : await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed" }, (c) => c.weekKey.toUpperCase().replace(/-/g, "") === normalizedWeekKey);
+  const weekVariants = buildWeekKeyVariants(rawTrimmed, normalizedWeekKey);
+  const claims = weekVariants
+    ? await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed", weekKey: { $in: weekVariants } })
+    : await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { status: "confirmed" }, (c) => normalizeWeekKey(c.weekKey) === normalizedWeekKey);
   if (claims.length === 0) return { ...buildSupplierYarnCsv(baseBatchId, [], new Map(), new Map()), skippedMissingAddressClaimIds: [] };
   const exportBatchId = await allocateSameDayBatchId(baseBatchId, async (c) => !(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(c))));
   const [addrMap, weaverMap] = await loadClaimAddressAndWeaverMaps(db, claims);
@@ -292,7 +349,7 @@ export async function exportSupplierCsvAndMarkDispatched(
   const movedClaims = eligibleClaims.filter((_, idx) => movedFlags[idx]);
   if (movedClaims.length > 0) {
     const manifestPayload = { exportBatchId, weekKey: normalizedWeekKey, claimIds: movedClaims.map((c) => c._id), skippedMissingAddressClaimIds, createdAt: now };
-    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: yarnExportManifestId(exportBatchId), ...manifestPayload, value: manifestPayload, updatedAt: now });
+    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: yarnExportManifestId(exportBatchId), kind: YARN_EXPORT_MANIFEST_KIND, ...manifestPayload, value: manifestPayload, updatedAt: now });
   }
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
 }
@@ -300,13 +357,42 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
   const cleanInput = exportBatchId.trim();
   if (!cleanInput) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "exportBatchId 不能为空");
   let resolvedBatchId = cleanInput, manifest = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(cleanInput));
+  let preloadedClaims: YarnClaimDoc[] | null = null;
   if (!manifest) {
-    const normWeek = cleanInput.toUpperCase().replace(/-/g, "");
-    const manifests = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => d._id.startsWith("yarnExport_") && String(readConfigValue<string>(d, "weekKey", "")).toUpperCase().replace(/-/g, "") === normWeek);
-    if (manifests.length > 0) {
-      manifests.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-      manifest = manifests[0]!;
-      resolvedBatchId = readConfigValue<string>(manifest, "exportBatchId", manifest._id.slice("yarnExport_".length));
+    const normWeek = normalizeWeekKey(cleanInput);
+    const weekVariants = buildWeekKeyVariants(cleanInput, normWeek);
+    if (weekVariants) {
+      const weekClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
+        status: { $in: [...EXPORTED_YARN_CLAIM_STATUSES] },
+        weekKey: { $in: weekVariants },
+      });
+      const candidateBatchIds = [...new Set(weekClaims.map((c) => c.exportBatchId?.trim() ?? "").filter(Boolean))];
+      if (candidateBatchIds.length > 0) {
+        const manifestMap = await getManyByIds<SystemConfigDoc>(db, COLLECTIONS.CONFIG, candidateBatchIds.map(yarnExportManifestId));
+        manifest = pickLatestManifest([...manifestMap.values()]);
+        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
+        else {
+          const tagged = await db.findWhere<SystemConfigDoc>(
+            COLLECTIONS.CONFIG,
+            { kind: YARN_EXPORT_MANIFEST_KIND },
+            (d) => isMatchingYarnManifestForWeek(d, normWeek),
+          );
+          manifest = pickLatestManifest(tagged);
+          resolvedBatchId = manifest ? resolveManifestBatchId(manifest) : pickLatestMissingManifestBatchId(candidateBatchIds, weekClaims);
+        }
+      } else {
+        manifest = await findWeekManifestFallback(db, normWeek);
+        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
+      }
+    } else {
+      const directClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: cleanInput });
+      if (directClaims.length > 0) {
+        preloadedClaims = directClaims.sort((a, b) => a._id.localeCompare(b._id));
+      } else {
+        manifest = await findWeekManifestFallback(db, normWeek);
+        if (manifest) resolvedBatchId = resolveManifestBatchId(manifest);
+        else preloadedClaims = [];
+      }
     }
   }
   const manifestClaimIds = readConfigValue<unknown>(manifest, "claimIds", undefined);
@@ -315,6 +401,8 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
     const idList = manifestClaimIds.filter((id): id is string => typeof id === "string" && id.length > 0);
     const claimMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, idList.map((id) => asYarnClaimId(id)));
     orderedClaims = idList.map((id) => claimMap.get(id)).filter((c): c is YarnClaimDoc => Boolean(c));
+  } else if (preloadedClaims !== null) {
+    orderedClaims = preloadedClaims;
   } else {
     orderedClaims = (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: resolvedBatchId })).sort((a, b) => a._id.localeCompare(b._id));
   }

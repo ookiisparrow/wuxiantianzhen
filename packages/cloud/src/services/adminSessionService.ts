@@ -8,8 +8,9 @@ import type { DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { styleEnrollmentId } from "../kit/ids.ts";
 import { allowEmptyString, compactObject, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalNonNegativeInt, optionalPositiveInt, optionalString, optionalStringArray, readPlainRecord, requireArray, requireEnum, requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString } from "../kit/parse.ts";
+import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, findAdminDeviceSessionDocs } from "../kit/resilience.ts";
 
-export const DEVICE_SESSION_PREFIX = "admin_device_session:";
+export const DEVICE_SESSION_PREFIX = ADMIN_DEVICE_SESSION_PREFIX;
 export const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
 export const ADMIN_JWT_TTL_MS = 12 * HOUR_MS;
 export const REFRESH_TOKEN_GRACE_MS = 24 * HOUR_MS;
@@ -64,13 +65,19 @@ export const resolveExpectedAdminPasscode = (adminPasscode?: string) => (adminPa
 export function buildAdminSessionClaims(sub: string, exp: number, extra?: { deviceId?: string; passcodeFp?: string }): Claims {
   return compact({ sub, role: "admin", exp, deviceId: extra?.deviceId || undefined, passcodeFp: extra?.passcodeFp || undefined });
 }
-function readDevSess(raw: unknown): DevSess {
-  const r = readObj(raw), str = (k: string) => (typeof r[k] === "string" ? r[k] : undefined), num = (k: string) => (typeof r[k] === "number" ? r[k] : undefined);
+function readDevSessDoc(doc: SystemConfigDoc): DevSess {
+  const top = readObj(doc), val = readObj(doc.value);
+  const pick = (k: string) => (val[k] !== undefined ? val[k] : top[k]);
+  const str = (k: string) => { const v = pick(k); return typeof v === "string" ? v : undefined; };
+  const num = (k: string) => { const v = pick(k); return typeof v === "number" && Number.isFinite(v) ? v : undefined; };
+  const revokedFlag = val.revoked === true || top.revoked === true || Boolean(val.revokedAt) || Boolean(top.revokedAt);
+  const devType = pick("deviceType");
   return compact({
     sub: str("sub"), tokenHash: str("tokenHash"), prevTokenHash: str("prevTokenHash"), prevTokenGraceUntil: num("prevTokenGraceUntil"),
     passcodeFingerprint: str("passcodeFingerprint"), deviceLabel: str("deviceLabel"),
-    deviceType: r.deviceType === "chrome_ext" || r.deviceType === "win11_helper" ? r.deviceType : undefined,
-    tokenPreview: str("tokenPreview"), expiresAt: num("expiresAt"), revoked: typeof r.revoked === "boolean" ? r.revoked : undefined,
+    deviceType: devType === "chrome_ext" || devType === "win11_helper" ? devType : undefined,
+    tokenPreview: str("tokenPreview"), expiresAt: num("expiresAt"),
+    revoked: revokedFlag ? true : (typeof val.revoked === "boolean" ? val.revoked : (typeof top.revoked === "boolean" ? top.revoked : undefined)),
     createdAt: num("createdAt"), lastRefreshedAt: num("lastRefreshedAt"),
   });
 }
@@ -79,7 +86,7 @@ export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub
   const refreshExpiresAt = opts.now + DEVICE_SESSION_TTL_MS, deviceLabel = (opts.deviceLabel ?? "win11-workstation").trim().slice(0, 64) || "win11-workstation";
   const tokenPreview = maskRT(refreshToken), deviceType: DevType = opts.deviceType ?? "win11_helper";
   await db.put<SystemConfigDoc>(C.CONFIG, {
-    _id: `${DEVICE_SESSION_PREFIX}${deviceId}`, kind: "admin_device_session", updatedAt: opts.now,
+    _id: `${DEVICE_SESSION_PREFIX}${deviceId}`, kind: ADMIN_DEVICE_SESSION_KIND, updatedAt: opts.now,
     value: { sub: opts.operatorSub, tokenHash: sha256Hex(refreshToken), ...(opts.passcodeFp ? { passcodeFingerprint: opts.passcodeFp } : {}), deviceLabel, deviceType, tokenPreview, expiresAt: refreshExpiresAt, revoked: false, createdAt: opts.now, lastRefreshedAt: opts.now },
   });
   return { deviceId, deviceLabel, deviceType, tokenPreview, createdAt: opts.now, refreshToken, refreshExpiresAt };
@@ -87,14 +94,14 @@ export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub
 export async function revokeMatchingActiveDeviceSessions(
   db: DbAdapter, opts: { now: number; keepDeviceId?: string; sub?: string; deviceType?: DevType; deviceLabel?: string; revokeAllActive?: boolean; onDeviceRevoked?: (id: string) => void },
 ): Promise<string[]> {
-  const docs = await db.findWhere<SystemConfigDoc>(C.CONFIG, { kind: "admin_device_session" }, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX)), revokedIds: string[] = [];
+  const docs = await findAdminDeviceSessionDocs(db), revokedIds: string[] = [];
   for (const doc of docs) {
-    const val = readDevSess(doc.value);
+    const val = readDevSessDoc(doc);
     if (val.revoked === true || typeof val.expiresAt !== "number" || val.expiresAt <= opts.now) continue;
     const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length);
     if (opts.keepDeviceId && deviceId === opts.keepDeviceId) continue;
     if (!opts.revokeAllActive && (val.sub !== opts.sub || (val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper") !== opts.deviceType || (val.deviceLabel ?? "win11-workstation") !== opts.deviceLabel)) continue;
-    const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, doc._id, (cur) => readDevSess(cur.value).revoked !== true, (cur) => ({ _id: doc._id, kind: "admin_device_session", value: { ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
+    const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, doc._id, (cur) => readDevSessDoc(cur).revoked !== true, (cur) => ({ _id: doc._id, kind: ADMIN_DEVICE_SESSION_KIND, value: { ...readDevSessDoc(cur), ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
     opts.onDeviceRevoked?.(deviceId);
     if (res.updated) revokedIds.push(deviceId);
   }
@@ -145,13 +152,13 @@ export async function revokeDeviceSessionWorkflow(
     return { data: { revoked: revokedDeviceIds.length > 0, revokedCount: revokedDeviceIds.length, revokedDeviceIds, ...(keepDeviceId ? { keptDeviceId: keepDeviceId } : {}) }, targetId: keepDeviceId ?? "all", summary: `批量吊销 ${revokedDeviceIds.length} 台多余授权设备${keepDeviceId ? `（保留 ${keepDeviceId}）` : ""}` };
   }
   const deviceId = sR(opts.p, "deviceId", 64), key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
-  const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, key, () => true, (cur) => ({ _id: key, kind: "admin_device_session", value: { ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
+  const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, key, () => true, (cur) => ({ _id: key, kind: ADMIN_DEVICE_SESSION_KIND, value: { ...readDevSessDoc(cur), ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
   opts.onDeviceRevoked(deviceId);
   return { data: { revoked: res.updated, deviceId }, targetId: deviceId, summary: res.updated ? `已吊销插件设备凭证 ${deviceId}` : `吊销设备凭证 ${deviceId}（未找到）` };
 }
 export async function listSanitizedDeviceSessions(db: DbAdapter, now: number) {
-  return (await db.findWhere<SystemConfigDoc>(C.CONFIG, { kind: "admin_device_session" }, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX))).map((doc) => {
-    const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length), v = readDevSess(doc.value);
+  return (await findAdminDeviceSessionDocs(db)).map((doc) => {
+    const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length), v = readDevSessDoc(doc);
     const issuedAt = typeof v.createdAt === "number" ? v.createdAt : (doc.updatedAt ?? 0), expiresAt = typeof v.expiresAt === "number" ? v.expiresAt : 0, revoked = Boolean(v.revoked);
     return {
       deviceId, name: v.deviceLabel || "win11-workstation", deviceType: v.deviceType === "chrome_ext" ? ("chrome_ext" as const) : ("win11_helper" as const),
@@ -163,7 +170,7 @@ export async function listSanitizedDeviceSessions(db: DbAdapter, now: number) {
 export async function rotateAdminDeviceSession(
   db: DbAdapter, opts: { deviceId: string; refreshToken: string; now: number; expectedPasscodeLength: number; expectedPasscodeFp?: string; hasPasscodeConfig: boolean; isProd: boolean; onFailure: () => void; onSuccess: () => void },
 ) {
-  const incomingHash = sha256Hex(opts.refreshToken), key = `${DEVICE_SESSION_PREFIX}${opts.deviceId}`, doc = await db.get<SystemConfigDoc>(C.CONFIG, key), val = doc ? readDevSess(doc.value) : undefined;
+  const incomingHash = sha256Hex(opts.refreshToken), key = `${DEVICE_SESSION_PREFIX}${opts.deviceId}`, doc = await db.get<SystemConfigDoc>(C.CONFIG, key), val = doc ? readDevSessDoc(doc) : undefined;
   const matchCur = (v: DevSess) => typeof v.tokenHash === "string" && timingSafeHexEqual(incomingHash, v.tokenHash);
   const matchPrev = (v: DevSess) => typeof v.prevTokenHash === "string" && typeof v.prevTokenGraceUntil === "number" && opts.now <= v.prevTokenGraceUntil && timingSafeHexEqual(incomingHash, v.prevTokenHash);
   if (!val || val.revoked || typeof val.expiresAt !== "number" || val.expiresAt <= opts.now || typeof val.tokenHash !== "string") { opts.onFailure(); throw fErr("设备免密续期凭证已过期或已吊销，请重新登录"); }
@@ -177,11 +184,11 @@ export async function rotateAdminDeviceSession(
   }
   const nextRT = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`, nextExp = opts.now + DEVICE_SESSION_TTL_MS, nextHash = sha256Hex(nextRT);
   const rotated = await db.atomicUpdate<SystemConfigDoc>(
-    C.CONFIG, key, (cur) => { const cv = readDevSess(cur.value); return cv.revoked !== true && typeof cv.expiresAt === "number" && cv.expiresAt > opts.now && (matchedCur ? matchCur(cv) : matchPrev(cv)); },
+    C.CONFIG, key, (cur) => { const cv = readDevSessDoc(cur); return cv.revoked !== true && typeof cv.expiresAt === "number" && cv.expiresAt > opts.now && (matchedCur ? matchCur(cv) : matchPrev(cv)); },
     (cur) => {
-      const cv = readDevSess(cur.value);
+      const cv = readDevSessDoc(cur);
       return {
-        _id: key, kind: "admin_device_session", updatedAt: opts.now,
+        _id: key, kind: ADMIN_DEVICE_SESSION_KIND, updatedAt: opts.now,
         value: {
           sub: cv.sub || "usr_admin_01", tokenHash: nextHash, prevTokenHash: matchedCur ? cv.tokenHash : cv.prevTokenHash,
           prevTokenGraceUntil: matchedCur ? opts.now + REFRESH_TOKEN_GRACE_MS : cv.prevTokenGraceUntil,
@@ -194,7 +201,7 @@ export async function rotateAdminDeviceSession(
   );
   if (!rotated.updated || !rotated.doc) { opts.onFailure(); throw fErr("设备凭证已吊销或已被并发刷新，请重新登录"); }
   opts.onSuccess();
-  const finalSub = readDevSess(rotated.doc.value).sub || "usr_admin_01", exp = opts.now + ADMIN_JWT_TTL_MS;
+  const finalSub = readDevSessDoc(rotated.doc).sub || "usr_admin_01", exp = opts.now + ADMIN_JWT_TTL_MS;
   return { claims: buildAdminSessionClaims(finalSub, exp, { deviceId: opts.deviceId, ...(verifiedFp ? { passcodeFp: verifiedFp } : {}) }), expiresAt: exp, sub: finalSub, deviceId: opts.deviceId, refreshToken: nextRT, refreshExpiresAt: nextExp };
 }
 export function expandRegionGatesToActiveRegions(rawGates: unknown): RegionCode[] {

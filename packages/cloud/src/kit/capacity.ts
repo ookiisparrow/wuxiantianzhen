@@ -5,7 +5,6 @@ import {
 } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "./config.ts";
 import type { DbAdapter } from "./db.ts";
-import { resumeExpiredTimedPauses } from "./doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "./eligibility.ts";
 
 export interface WeaverBacklogSummary {
@@ -57,22 +56,48 @@ export function isLiveCapacityEligibleWeaver(w: UserDoc, nowUtcMs: number, shopF
   if ((w.pauseUntil !== undefined && w.pauseUntil > nowUtcMs) || (w.penaltyPauseUntil !== undefined && w.penaltyPauseUntil > nowUtcMs)) return false;
   return (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE && isDoudianDispatchEligibleWeaver(w, shopFilter);
 }
+function isExpiredTimedPauseWeaver(
+  w: Pick<UserDoc, "acceptingOrders" | "pauseUntil" | "exitStatus">,
+  nowUtcMs: number,
+): boolean {
+  return !w.acceptingOrders
+    && typeof w.pauseUntil === "number"
+    && w.pauseUntil <= nowUtcMs
+    && w.exitStatus !== "exiting"
+    && w.exitStatus !== "exited";
+}
+function withEffectiveTimedPauseResumed(w: UserDoc): UserDoc {
+  const next: UserDoc = { ...w, acceptingOrders: true };
+  delete next.pauseUntil;
+  return next;
+}
 export async function computeLiveSafeStockSnapshot(
   db: DbAdapter,
   opts: { nowUtcMs: number; horizonDays: number; shopFilter?: string; shareWeights?: Readonly<Record<string, number>> },
 ) {
-  await resumeExpiredTimedPauses(db, opts.nowUtcMs);
-  const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg] = await Promise.all([
+  const [styles, acceptingLiveWeavers, expiredPausedLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg] = await Promise.all([
     db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: true }),
+    db.findWhere<UserDoc>(
+      COLLECTIONS.USERS,
+      { pool: "live", funnelStage: "approved", acceptingOrders: false },
+      (u) => isExpiredTimedPauseWeaver(u, opts.nowUtcMs),
+    ),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.CAPACITY_ACTIVE_WORKLOAD } }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.UNASSIGNED_BACKLOG } }),
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
     db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
     getTypedConfig(db, "finance"),
   ]);
+  const liveById = new Map<string, UserDoc>();
+  for (const w of acceptingLiveWeavers) liveById.set(w._id, w);
+  for (const w of expiredPausedLiveWeavers) {
+    if (!liveById.has(w._id)) liveById.set(w._id, withEffectiveTimedPauseResumed(w));
+  }
   const todayYmd = formatCstYmd(opts.nowUtcMs);
-  const liveWeavers = rawLiveWeavers.filter((w) => isLiveCapacityEligibleWeaver(w, opts.nowUtcMs, opts.shopFilter));
+  const liveWeavers = [...liveById.values()]
+    .filter((w) => isLiveCapacityEligibleWeaver(w, opts.nowUtcMs, opts.shopFilter))
+    .sort((a, b) => (a._id < b._id ? -1 : a._id > b._id ? 1 : 0));
   const { byWeaver } = indexCertifiedEnrollments(enrollments);
   const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
   const eligibleStockIds = new Set<string>(liveWeavers.filter((w) => !stalledWeavers.has(w._id) && !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));

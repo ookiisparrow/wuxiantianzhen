@@ -1,9 +1,22 @@
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { COLLECTIONS, MINUTE_MS, asNotificationId, type NotificationDoc } from "@wxtz/shared";
-import { drainAlertOutbox } from "../kit/alertExit.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { ALERT_OUTBOX_SCENE, alertOutboxDocId, drainAlertOutbox } from "../kit/alertExit.ts";
+import { computePasscodeFingerprint } from "../runtime/routes/guards.ts";
+import {
+  ADMIN_DEVICE_SESSION_KIND,
+  ADMIN_DEVICE_SESSION_PREFIX,
+  backfillAdminDeviceSessionKinds,
+  findAdminDeviceSessionDocs,
+  isActiveAdminDeviceSession,
+  readDeviceSessionCreatedAt,
+  runSystemHealthCheck,
+  type SystemHealthReport,
+} from "../kit/resilience.ts";
+import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
 import { reconcileStuckRefundingDocs } from "../services/buyerMall.ts";
 import { createHarness, mkOrder, mkPkg, mkRefund, seedDoc } from "./_helpers.ts";
 
@@ -204,4 +217,381 @@ test("Wave 1 [M7-04]: doctor.mjs --prod fails closed when cloud webhook is confi
     cloudAlertWebhook: { enabled: true, hasUrl: true, source: "db" },
   });
   assert.equal(bothConfigured.ok, true);
+});
+
+test("PR-01b: indexed admin_device_session queries never full-scan CONFIG, classify all session variants, and isolate unrelated configs", async () => {
+  const h = createHarness();
+  const now = h.now;
+  const earlyCreatedAt = now - 40 * MINUTE_MS;
+  const lateCreatedAt = now - 10 * MINUTE_MS;
+
+  const unrelatedDocs: SystemConfigDoc[] = [
+    { _id: "finance", value: { legalEntityId: "sole_prop" }, updatedAt: now - 1000 },
+    { _id: "yarn_prepaid_bal:usr_w1", value: { balanceFen: 1200 }, updatedAt: now - 2000 },
+    { _id: "custom_other_cfg", kind: "other_kind", value: { note: "untouched" }, updatedAt: now - 3000 },
+    { _id: "rogue_non_session_id", kind: ADMIN_DEVICE_SESSION_KIND, value: { createdAt: now - 120 * MINUTE_MS, expiresAt: now + DAY_MS, revoked: false }, updatedAt: now - 120 * MINUTE_MS },
+  ];
+  for (const doc of unrelatedDocs) await h.db.put(COLLECTIONS.CONFIG, doc);
+
+  const samples: Array<{ doc: SystemConfigDoc; expectedActive: boolean; expectedCreatedAt: number }> = [
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_active_late`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_01", deviceLabel: "ws-b", deviceType: "win11_helper", createdAt: lateCreatedAt, expiresAt: now + DAY_MS, revoked: false }, updatedAt: lateCreatedAt },
+      expectedActive: true,
+      expectedCreatedAt: lateCreatedAt,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_active_early`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_02", deviceLabel: "chrome-a", deviceType: "chrome_ext", createdAt: earlyCreatedAt, expiresAt: now + 2 * DAY_MS, revoked: false }, updatedAt: earlyCreatedAt + 5000 },
+      expectedActive: true,
+      expectedCreatedAt: earlyCreatedAt,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_expired_exact`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_01", createdAt: now - 90 * MINUTE_MS, expiresAt: now, revoked: false }, updatedAt: now - 90 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 90 * MINUTE_MS,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_expired_past`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_01", createdAt: now - 95 * MINUTE_MS, expiresAt: now - 1, revoked: false }, updatedAt: now - 95 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 95 * MINUTE_MS,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_revoked_bool`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_01", createdAt: now - 100 * MINUTE_MS, expiresAt: now + DAY_MS, revoked: true }, updatedAt: now - 100 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 100 * MINUTE_MS,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_revoked_at`, kind: ADMIN_DEVICE_SESSION_KIND, value: { sub: "usr_admin_01", createdAt: now - 105 * MINUTE_MS, expiresAt: now + DAY_MS, revokedAt: now - 5 * MINUTE_MS }, updatedAt: now - 105 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 105 * MINUTE_MS,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_flat_revoked`, kind: ADMIN_DEVICE_SESSION_KIND, revoked: true, createdAt: now - 110 * MINUTE_MS, expiresAt: now + DAY_MS, value: {}, updatedAt: now - 110 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 110 * MINUTE_MS,
+    },
+    {
+      doc: { _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_flat_expired`, kind: ADMIN_DEVICE_SESSION_KIND, expiresAt: now - 1000, createdAt: now - 115 * MINUTE_MS, value: {}, updatedAt: now - 115 * MINUTE_MS },
+      expectedActive: false,
+      expectedCreatedAt: now - 115 * MINUTE_MS,
+    },
+  ];
+  for (const s of samples) {
+    await h.db.put(COLLECTIONS.CONFIG, s.doc);
+    assert.equal(isActiveAdminDeviceSession(s.doc, now), s.expectedActive, `isActiveAdminDeviceSession mismatch for ${s.doc._id}`);
+    assert.equal(readDeviceSessionCreatedAt(s.doc), s.expectedCreatedAt, `readDeviceSessionCreatedAt mismatch for ${s.doc._id}`);
+  }
+
+  // Spy on CONFIG queries to guarantee device-session lookups always use { kind: "admin_device_session" } and never scan unrelated docs.
+  const configFindWhereCalls: Array<{ filter: Record<string, unknown>; seenIds: string[] }> = [];
+  let configFindCalls = 0;
+  const origFindWhere = h.db.findWhere.bind(h.db);
+  const origFind = h.db.find.bind(h.db);
+  (h.db as unknown as Record<string, unknown>).findWhere = async (col: string, filter: Record<string, unknown>, refine?: (doc: SystemConfigDoc) => boolean, opts?: unknown) => {
+    if (col === COLLECTIONS.CONFIG) {
+      const seenIds: string[] = [];
+      configFindWhereCalls.push({ filter: { ...filter }, seenIds });
+      const wrappedRefine = refine
+        ? (doc: SystemConfigDoc) => {
+          seenIds.push(doc._id);
+          return refine(doc);
+        }
+        : undefined;
+      return origFindWhere(col as never, filter as never, wrappedRefine as never, opts as never);
+    }
+    return origFindWhere(col as never, filter as never, refine as never, opts as never);
+  };
+  (h.db as unknown as Record<string, unknown>).find = async (col: string, pred: (doc: SystemConfigDoc) => boolean) => {
+    if (col === COLLECTIONS.CONFIG) configFindCalls += 1;
+    return origFind(col as never, pred as never);
+  };
+
+  try {
+    const foundDocs = await findAdminDeviceSessionDocs(h.db);
+    assert.equal(foundDocs.length, samples.length, "Rogue non-prefixed doc must be excluded by prefix guard");
+    assert.equal(foundDocs.some((d) => d._id === "rogue_non_session_id"), false);
+
+    const health = await runSystemHealthCheck(h.db, { nowUtcMs: now, currentMonthSalesFen: 0, envStage: "local" });
+    assert.equal(health.checks.workstationHeartbeat.status, "red");
+    assert.equal(health.checks.workstationHeartbeat.metrics.state, "never_seen_stale");
+    assert.equal(health.checks.workstationHeartbeat.metrics.firstExpectedAt, earlyCreatedAt, "Must pick earliest active device createdAt across multi-device samples");
+
+    const listed = await h.admin<Array<{ deviceId: string; active: boolean; revoked: boolean }>>("admin.listDeviceSessions", {}, now);
+    const byId = new Map(listed.map((d) => [d.deviceId, d]));
+    assert.equal(byId.get("dev_active_early")?.active, true);
+    assert.equal(byId.get("dev_active_late")?.active, true);
+    assert.equal(byId.get("dev_expired_exact")?.active, false);
+    assert.equal(byId.get("dev_revoked_bool")?.revoked, true);
+    assert.equal(byId.get("dev_revoked_at")?.revoked, true);
+    assert.equal(byId.get("dev_revoked_at")?.active, false);
+    assert.equal(byId.get("dev_flat_revoked")?.revoked, true);
+    assert.equal(byId.get("dev_flat_expired")?.active, false);
+
+    // findAdminDeviceSessionDocs, runSystemHealthCheck, and admin.listDeviceSessions must make zero empty-filter CONFIG scans.
+    assert.equal(configFindWhereCalls.length, 3);
+    for (const call of configFindWhereCalls) {
+      assert.deepEqual(call.filter, { kind: ADMIN_DEVICE_SESSION_KIND }, `CONFIG findWhere must use indexed { kind } filter, got ${JSON.stringify(call.filter)}`);
+      for (const unrelatedId of ["finance", "yarn_prepaid_bal:usr_w1", "custom_other_cfg"]) {
+        assert.equal(call.seenIds.includes(unrelatedId), false, `Unrelated CONFIG doc ${unrelatedId} must never be scanned`);
+      }
+    }
+
+    const beforeWatchdogCount = configFindWhereCalls.length;
+    const wd = await h.cron<{ workstationHeartbeat: Record<string, unknown> }>("cron.fiveMinuteWatchdog", {}, now);
+    assert.equal(wd.workstationHeartbeat.stale, true);
+    assert.equal(wd.workstationHeartbeat.neverSeen, true);
+
+    const watchdogDeviceCalls = configFindWhereCalls
+      .slice(beforeWatchdogCount)
+      .filter((c) => c.filter.kind === ADMIN_DEVICE_SESSION_KIND);
+    assert.equal(watchdogDeviceCalls.length, 1, "runWorkstationHeartbeatWatchdog must query CONFIG via { kind: 'admin_device_session' }");
+    for (const unrelatedId of ["finance", "yarn_prepaid_bal:usr_w1", "custom_other_cfg"]) {
+      assert.equal(watchdogDeviceCalls[0]!.seenIds.includes(unrelatedId), false, `Watchdog device query must never inspect unrelated CONFIG doc ${unrelatedId}`);
+    }
+    assert.equal(configFindCalls, 0, "Runtime paths must never call db.find on COLLECTIONS.CONFIG");
+  } finally {
+    (h.db as unknown as Record<string, unknown>).findWhere = origFindWhere;
+    (h.db as unknown as Record<string, unknown>).find = origFind;
+  }
+});
+
+test("PR-01b: legacy missing-kind and flat-field device sessions recover via idempotent backfill and refresh self-heal without touching unrelated configs", async () => {
+  const adminPasscode = "LegacyBackfill#2026";
+  const h = createHarness({ extra: { adminPasscode } });
+  const now = h.now;
+  const legacyCreatedAt = now - 45 * MINUTE_MS;
+  const legacyFlatUpdatedAt = now - 50 * MINUTE_MS;
+  const refreshRaw = "wxtzrt_legacy_refresh_token_0123456789abcdef";
+  const refreshHash = crypto.createHash("sha256").update(refreshRaw, "utf8").digest("hex");
+  const passcodeFp = computePasscodeFingerprint(adminPasscode, h.secret);
+
+  const unrelatedBefore: SystemConfigDoc[] = [
+    { _id: "finance", value: { legalEntityId: "sole_prop", taxBrakeFen: 9_500_000 }, updatedAt: now - 10_000 },
+    { _id: "yarn_prepaid_bal:usr_w9", value: { balanceFen: 3400 }, updatedAt: now - 20_000 },
+    { _id: "misc_config_doc", kind: "misc_kind", value: { flag: true }, updatedAt: now - 30_000 },
+  ];
+  for (const doc of unrelatedBefore) await h.db.put(COLLECTIONS.CONFIG, doc);
+
+  // Seed 4 legacy docs missing `kind` + 1 modern indexed doc.
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000001`,
+    value: {
+      sub: "usr_admin_legacy",
+      tokenHash: refreshHash,
+      passcodeFingerprint: passcodeFp,
+      deviceLabel: "legacy-win11",
+      deviceType: "win11_helper",
+      expiresAt: now + DAY_MS,
+      revoked: false,
+      createdAt: legacyCreatedAt,
+      lastRefreshedAt: legacyCreatedAt,
+    },
+    updatedAt: legacyCreatedAt,
+  });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000002`,
+    sub: "usr_admin_flat",
+    deviceLabel: "legacy-flat-no-createdAt",
+    expiresAt: now + DAY_MS,
+    revoked: false,
+    value: {},
+    updatedAt: legacyFlatUpdatedAt,
+  });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000003`,
+    revokedAt: now - 5 * MINUTE_MS,
+    expiresAt: now + DAY_MS,
+    value: { sub: "usr_admin_revoked", createdAt: now - 80 * MINUTE_MS },
+    updatedAt: now - 80 * MINUTE_MS,
+  });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000004`,
+    kind: ADMIN_DEVICE_SESSION_KIND,
+    value: {
+      sub: "usr_admin_modern",
+      deviceLabel: "modern-ws",
+      deviceType: "win11_helper",
+      expiresAt: now + DAY_MS,
+      revoked: false,
+      createdAt: now - 15 * MINUTE_MS,
+      lastRefreshedAt: now - 15 * MINUTE_MS,
+    },
+    updatedAt: now - 15 * MINUTE_MS,
+  });
+
+  // Before backfill: dryRun identifies exactly the 3 legacy docs without mutating anything.
+  const dryRes = await backfillAdminDeviceSessionKinds(h.db, { nowUtcMs: now, dryRun: true });
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.scannedCount, 4);
+  assert.equal(dryRes.alreadyIndexedCount, 1);
+  assert.deepEqual(
+    new Set(dryRes.repairedIds),
+    new Set([
+      `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000001`,
+      `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000002`,
+      `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000003`,
+    ]),
+  );
+  assert.equal((await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000002`))?.kind, undefined);
+
+  // Before backfill: direct point-lookup auth & refresh still work on legacy missing-kind sessions,
+  // legacy revokedAt is rejected, and refresh self-heals `kind`.
+  await assertAdminDeviceSessionActive(h.db, "dev_00000002", now);
+  await assert.rejects(() => assertAdminDeviceSessionActive(h.db, "dev_00000003", now), (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN);
+
+  const rotated = await h.callOk<{ deviceId: string; refreshToken: string }>(
+    "admin.refreshSession",
+    { deviceId: "dev_00000001", refreshToken: refreshRaw },
+    { nowUtcMs: now },
+  );
+  assert.equal(rotated.deviceId, "dev_00000001");
+  assert.equal((await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000001`))?.kind, ADMIN_DEVICE_SESSION_KIND);
+
+  // Before backfill of dev_00000002: health check sees dev_00000001 (createdAt = now - 45m) and dev_00000004 (now - 15m), NOT yet dev_00000002 (now - 50m).
+  const healthBeforeBackfill = await h.admin<SystemHealthReport>("admin.systemHealthCheck", {}, now);
+  assert.equal(healthBeforeBackfill.checks.workstationHeartbeat.metrics.firstExpectedAt, legacyCreatedAt);
+
+  // Run real backfill: repairs remaining 2 legacy docs (dev_00000002 and dev_00000003), preserves updatedAt & rollback fields.
+  const run1 = await backfillAdminDeviceSessionKinds(h.db, { nowUtcMs: now });
+  assert.equal(run1.dryRun, false);
+  assert.equal(run1.scannedCount, 4);
+  assert.equal(run1.alreadyIndexedCount, 2);
+  assert.deepEqual(
+    new Set(run1.repairedIds),
+    new Set([`${ADMIN_DEVICE_SESSION_PREFIX}dev_00000002`, `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000003`]),
+  );
+
+  const repairedFlat = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${ADMIN_DEVICE_SESSION_PREFIX}dev_00000002`);
+  assert.equal(repairedFlat?.kind, ADMIN_DEVICE_SESSION_KIND);
+  assert.equal(repairedFlat?.updatedAt, legacyFlatUpdatedAt, "Backfill must preserve original updatedAt so firstExpectedAt is not shifted");
+  assert.equal(repairedFlat?.value.expiresAt, now + DAY_MS);
+  assert.equal(repairedFlat?.value.revoked, false);
+  assert.equal((repairedFlat as Record<string, unknown>)?.expiresAt, now + DAY_MS, "Backfill preserves legacy top-level fields for rollback compatibility");
+
+  // Second run is a strict idempotent no-op.
+  const run2 = await backfillAdminDeviceSessionKinds(h.db, { nowUtcMs: now + 1000 });
+  assert.deepEqual(run2, { scannedCount: 4, alreadyIndexedCount: 4, repairedIds: [], dryRun: false });
+
+  // After backfill: dev_00000002 (updatedAt = now - 50m) is now recovered by indexed query, while revoked dev_00000003 stays excluded.
+  const healthAfterBackfill = await h.admin<SystemHealthReport>("admin.systemHealthCheck", {}, now);
+  assert.equal(healthAfterBackfill.checks.workstationHeartbeat.status, "red");
+  assert.equal(healthAfterBackfill.checks.workstationHeartbeat.metrics.state, "never_seen_stale");
+  assert.equal(healthAfterBackfill.checks.workstationHeartbeat.metrics.firstExpectedAt, legacyFlatUpdatedAt);
+
+  const wdAfterBackfill = await h.cron<{ workstationHeartbeat: Record<string, unknown> }>("cron.fiveMinuteWatchdog", {}, now);
+  assert.equal(wdAfterBackfill.workstationHeartbeat.stale, true);
+  assert.equal(wdAfterBackfill.workstationHeartbeat.neverSeen, true);
+
+  const sessionsAfterBackfill = await h.admin<Array<{ deviceId: string; active: boolean; revoked: boolean }>>("admin.listDeviceSessions", {}, now);
+  const byId = new Map(sessionsAfterBackfill.map((s) => [s.deviceId, s]));
+  assert.equal(byId.size, 4);
+  assert.equal(byId.get("dev_00000001")?.active, true);
+  assert.equal(byId.get("dev_00000002")?.active, true);
+  assert.equal(byId.get("dev_00000003")?.active, false);
+  assert.equal(byId.get("dev_00000003")?.revoked, true);
+  assert.equal(byId.get("dev_00000004")?.active, true);
+
+  // Unrelated config docs must remain completely untouched (not modified or deleted).
+  for (const expectedDoc of unrelatedBefore) {
+    const actualDoc = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, expectedDoc._id);
+    assert.deepEqual(actualDoc, expectedDoc, `Unrelated CONFIG doc ${expectedDoc._id} must not be modified or deleted`);
+  }
+});
+
+test("PR-01d: concurrent drainAlertOutbox over legacy CONFIG + NOTIFICATIONS dual pending records sends strictly once and respects backoff on restart", async () => {
+  const h = createHarness();
+  await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-concurrent", enabled: true });
+
+  const eventKey = "dailyReconcileWebhook_20261221";
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: eventKey,
+    value: {
+      alertOutbox: true,
+      dedupKey: eventKey,
+      sent: false,
+      pending: true,
+      kind: "daily_reconcile_mismatch",
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "concurrent-dual-alert", message: "race", ts: h.now },
+      attempts: 2,
+      firstFailedAt: h.now - 10 * MINUTE_MS,
+      lastAttemptAt: h.now - 5 * MINUTE_MS,
+      nextRetryAt: h.now,
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - 5 * MINUTE_MS,
+  });
+  await h.db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertOutboxDocId(eventKey),
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_OUTBOX_SCENE,
+    status: "queued",
+    payload: {
+      eventKey,
+      dedupKey: eventKey,
+      sent: false,
+      pending: true,
+      kind: "daily_reconcile_mismatch",
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "concurrent-dual-alert", message: "race", ts: h.now },
+      attempts: 1,
+      firstFailedAt: h.now - 6 * MINUTE_MS,
+      lastAttemptAt: h.now - 5 * MINUTE_MS,
+      nextRetryAt: h.now,
+      retryClaimedAt: 0,
+    },
+    createdAt: h.now - 6 * MINUTE_MS,
+    updatedAt: h.now - 5 * MINUTE_MS,
+  });
+
+  // Also seed a backoff-gated legacy CONFIG record whose nextRetryAt is in the future (must not fire early)
+  const backoffKey = "dailyDueWebhook_20261221";
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: backoffKey,
+    value: {
+      alertOutbox: true,
+      dedupKey: backoffKey,
+      sent: false,
+      pending: true,
+      kind: "tax_redline",
+      payload: { kind: "tax_redline", severity: "critical", title: "backoff-future-alert", message: "wait", ts: h.now },
+      attempts: 2,
+      firstFailedAt: h.now - 10 * MINUTE_MS,
+      lastAttemptAt: h.now - MINUTE_MS,
+      nextRetryAt: h.now + 4 * MINUTE_MS,
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - MINUTE_MS,
+  });
+
+  let webhookHits = 0;
+  const bodies: string[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    webhookHits += 1;
+    bodies.push(String(init?.body ?? ""));
+    await new Promise((r) => setTimeout(r, 20));
+    return new Response(JSON.stringify({ StatusCode: 0 }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    await Promise.all([drainAlertOutbox(h.db, h.now), drainAlertOutbox(h.db, h.now)]);
+    assert.equal(webhookHits, 1, "concurrent drain over dual records must send strictly 1 webhook");
+    assert.ok(bodies[0]?.includes("concurrent-dual-alert"));
+    const deliveredNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(eventKey));
+    assert.equal(deliveredNotif?.status, "sent");
+    assert.equal(deliveredNotif?.payload?.attempts, 3, "attempts must continue from max(2,1)+1=3");
+
+    // Backoff record migrated to NOTIFICATIONS with preserved attempts=2 and still queued until nextRetryAt
+    const backoffNotif = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(backoffKey));
+    assert.equal(backoffNotif?.status, "queued");
+    assert.equal(backoffNotif?.payload?.attempts, 2);
+    assert.equal(backoffNotif?.payload?.nextRetryAt, h.now + 4 * MINUTE_MS);
+
+    // Once backoff elapses, drain delivers it once
+    const afterBackoff = await drainAlertOutbox(h.db, h.now + 5 * MINUTE_MS);
+    assert.equal(afterBackoff.deliveredCount, 1);
+    assert.equal(webhookHits, 2);
+    assert.ok(bodies[1]?.includes("backoff-future-alert"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

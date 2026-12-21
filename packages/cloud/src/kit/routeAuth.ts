@@ -54,10 +54,24 @@ export async function loadActiveReviewerForSession(db: Db, reviewerId: string, t
 }
 export async function assertAdminDeviceSessionActive(db: Db, deviceId: string, nowUtcMs: number) {
   const doc = await db.get(COLLECTIONS.CONFIG, `${ADMIN_DEVICE_SESSION_PREFIX}${deviceId}`);
-  const val = doc?.value;
-  const revoked = val && typeof val === "object" ? Reflect.get(val, "revoked") : undefined;
-  const expiresAt = val && typeof val === "object" ? Reflect.get(val, "expiresAt") : undefined;
-  if (!val || typeof val !== "object" || revoked === true || (typeof expiresAt === "number" && expiresAt <= nowUtcMs)) {
+  const val = doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? doc.value : undefined;
+  const top = doc && typeof doc === "object" ? doc : undefined;
+  const revoked = val ? Reflect.get(val, "revoked") : undefined;
+  const topRevoked = top ? Reflect.get(top, "revoked") : undefined;
+  const revokedAt = val ? Reflect.get(val, "revokedAt") : undefined;
+  const topRevokedAt = top ? Reflect.get(top, "revokedAt") : undefined;
+  const valExp = val ? Reflect.get(val, "expiresAt") : undefined;
+  const topExp = top ? Reflect.get(top, "expiresAt") : undefined;
+  const expiresAt = typeof valExp === "number" ? valExp : (typeof topExp === "number" ? topExp : undefined);
+  if (
+    !doc
+    || (!val && expiresAt === undefined && topRevoked === undefined)
+    || revoked === true
+    || topRevoked === true
+    || Boolean(revokedAt)
+    || Boolean(topRevokedAt)
+    || (expiresAt !== undefined && expiresAt <= nowUtcMs)
+  ) {
     markAdminDeviceRevoked(db, deviceId);
     throw new AppError(ERROR_CODES.FORBIDDEN, "设备管理凭证已吊销或已过期，请重新登录");
   }
