@@ -66,14 +66,33 @@ const buildBankCsvOutputs = (rows: readonly BankPayoutCsvRow[], excelSafe?: bool
   csvContent: buildBankPayoutCsvRows(rows, Boolean(excelSafe)),
   excelSafeCsvContent: buildBankPayoutCsvRows(rows, true),
 });
+const formatPayoutPeriodLabel = (ymd: string): string => {
+  const clean = /^\d{8}$/.test(ymd) ? ymd : formatCstCompactYmd(Date.now());
+  const day = Number(clean.slice(6, 8));
+  return `${clean.slice(0, 6)}${day <= 15 ? "上" : "下"}`;
+};
+const resolveWeaverShortCode = (weaverNo: string | undefined, weaverId: string): string =>
+  weaverNo?.trim() ? weaverNo.trim().toUpperCase() : weaverId;
+function throwOnBankDecryptFailures(decryptFailedWeavers: readonly DecryptFailure[], skippedUnboundWeavers?: readonly string[]): void {
+  if (decryptFailedWeavers.length === 0) return;
+  const failedSummary = decryptFailedWeavers
+    .slice(0, 5)
+    .map((f) => `${f.weaverId}(${f.reason})`)
+    .join("、");
+  throw new AppError(
+    ERROR_CODES.FORBIDDEN,
+    `银行卡解密失败（共 ${decryptFailedWeavers.length} 人：${failedSummary}${decryptFailedWeavers.length > 5 ? " 等" : ""}），已中止生成结款批次，请检查 WXTZ_BANK_CRYPTO_KEY 或通知织女重新绑卡`,
+    { decryptFailedWeavers, ...(skippedUnboundWeavers ? { skippedUnboundWeavers } : {}) },
+  );
+}
 function tryBuildBankPayoutRow(
-  p: { batchId: string; weaverId: string; realName: string; bankName?: string; bankCardEncrypted: string; pkgCount: number; amountFen: Fen; bankCryptoSecret?: string },
+  p: { batchId: string; weaverId: string; weaverShortCode: string; periodLabel: string; realName: string; bankName?: string; bankCardEncrypted: string; pkgCount: number; amountFen: Fen; bankCryptoSecret?: string },
   decryptFailedWeavers: DecryptFailure[],
 ): BankPayoutCsvRow | null {
   try {
     return {
       realName: p.realName, plainBankCard: decryptBankCard(p.bankCardEncrypted, p.bankCryptoSecret), amountFen: p.amountFen,
-      memo: `无限天真委托加工费·${p.batchId}·共${p.pkgCount}包${p.bankName ? `·${p.bankName}` : ""}`,
+      memo: `${p.weaverShortCode}-${p.periodLabel}·无限天真委托加工费·${p.batchId}·共${p.pkgCount}包${p.bankName ? `·${p.bankName}` : ""}`,
     };
   } catch (err: unknown) {
     decryptFailedWeavers.push({ weaverId: p.weaverId, reason: err instanceof Error ? err.message : "银行卡密文解密失败" });
@@ -342,6 +361,77 @@ export async function bindWeaverBankCard(
   }
   return { weaverId: upd.doc._id, realName, bankName, bankCardLast4: last4, bankCardMasked: maskBankCard(last4), verifyLevel: upd.doc.verifyLevel };
 }
+function collectReturnStationPayoutStats(
+  dedupLedgers: ReadonlyMap<string, LedgerEntryDoc>,
+  scopeEntity: string | undefined,
+  opts?: { asOfUtcMs?: number; excludeBatchId?: string },
+): {
+  lastPayoutAtByWeaver: Map<string, number>;
+  returnEntriesByWeaver: Map<string, Array<{ pkgId: PackageId; amountFen: number; createdAt: number }>>;
+} {
+  const lastPayoutAtByWeaver = new Map<string, number>();
+  const returnEntriesByWeaver = new Map<string, Array<{ pkgId: PackageId; amountFen: number; createdAt: number }>>();
+  for (const entry of dedupLedgers.values()) {
+    if (opts?.asOfUtcMs !== undefined && entry.createdAt > opts.asOfUtcMs) continue;
+    if (opts?.excludeBatchId && entry.settlementBatchId === opts.excludeBatchId) continue;
+    const matchesScope = !scopeEntity || matchesLegalEntityScope(entry.legalEntityId, scopeEntity);
+    if (!matchesScope) continue;
+    for (const line of entry.lines) {
+      if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || !line.subAccountId) continue;
+      const delta = (line.creditFen as number) - (line.debitFen as number);
+      if (entry.eventType === "payout" && delta < 0) {
+        const prevMax = lastPayoutAtByWeaver.get(line.subAccountId) ?? -1;
+        if (entry.createdAt > prevMax) lastPayoutAtByWeaver.set(line.subAccountId, entry.createdAt);
+      } else if ((entry.eventType === "return_advance" || entry.eventType === "return_resale_balance") && delta > 0 && entry.bizId) {
+        pushToMapList(returnEntriesByWeaver, line.subAccountId, { pkgId: asPackageId(entry.bizId), amountFen: delta, createdAt: entry.createdAt });
+      }
+    }
+  }
+  return { lastPayoutAtByWeaver, returnEntriesByWeaver };
+}
+function countReturnStationPackagesForPayout(
+  weaverId: string,
+  remainingReturnFen: number,
+  alreadyIncludedPkgIds: readonly PackageId[],
+  lastPayoutAtByWeaver: ReadonlyMap<string, number>,
+  returnEntriesByWeaver: ReadonlyMap<string, ReadonlyArray<{ pkgId: PackageId; amountFen: number; createdAt: number }>>,
+): number {
+  if (remainingReturnFen <= 0) return 0;
+  const countedSet = new Set<string>(alreadyIncludedPkgIds);
+  const lastPayoutAt = lastPayoutAtByWeaver.get(weaverId) ?? -1;
+  const myRetEntries = returnEntriesByWeaver.get(weaverId) ?? [];
+  const aggregateByPkg = (entries: ReadonlyArray<{ pkgId: PackageId; amountFen: number; createdAt: number }>, newestFirst: boolean) => {
+    const byPkg = new Map<PackageId, { amountFen: number; sortAt: number }>();
+    for (const e of entries) {
+      if (countedSet.has(e.pkgId)) continue;
+      const prev = byPkg.get(e.pkgId);
+      byPkg.set(e.pkgId, {
+        amountFen: (prev?.amountFen ?? 0) + e.amountFen,
+        sortAt: prev ? (newestFirst ? Math.max(prev.sortAt, e.createdAt) : Math.min(prev.sortAt, e.createdAt)) : e.createdAt,
+      });
+    }
+    return [...byPkg.entries()].sort((a, b) => (newestFirst ? b[1].sortAt - a[1].sortAt : a[1].sortAt - b[1].sortAt) || a[0].localeCompare(b[0]));
+  };
+  let remaining = remainingReturnFen;
+  let count = 0;
+  for (const [pkgId, info] of aggregateByPkg(myRetEntries.filter((e) => e.createdAt > lastPayoutAt), false)) {
+    if (info.amountFen <= remaining) {
+      countedSet.add(pkgId);
+      remaining -= info.amountFen;
+      count++;
+    }
+  }
+  if (remaining > 0 && lastPayoutAt >= 0) {
+    for (const [pkgId, info] of aggregateByPkg(myRetEntries.filter((e) => e.createdAt <= lastPayoutAt), true)) {
+      if (info.amountFen <= remaining) {
+        countedSet.add(pkgId);
+        remaining -= info.amountFen;
+        count++;
+      }
+    }
+  }
+  return count;
+}
 function getPackageAccruedPayableFen(pkg: OrderPackageDoc, weaverId: string, ledgerMap: ReadonlyMap<string, LedgerEntryDoc>): Fen | null {
   const entry = ledgerMap.get(ledgerKeyAccrue(pkg._id)) ?? ledgerMap.get(ledgerKeyLossComp(pkg._id));
   if (!entry) return null;
@@ -375,23 +465,22 @@ export async function createSettlementBatchAndExportBankCsv(
   ]);
   const entityLedgerNetByWeaver = new Map<string, number>(), hasPayableLedgerByWeaver = new Set<string>();
   const entityNetsByWeaver = new Map<string, Map<string, number>>();
-  {
-    const dedupLedgers = new Map<string, LedgerEntryDoc>([...payeeLedgers, ...subLedgers].map((e) => [e._id, e]));
-    for (const entry of dedupLedgers.values()) {
-      const entKey = entry.legalEntityId?.trim() || "sole_prop";
-      for (const line of entry.lines) {
-        if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || !line.subAccountId) continue;
-        hasPayableLedgerByWeaver.add(line.subAccountId);
-        const delta = (line.creditFen as number) - (line.debitFen as number);
-        let entMap = entityNetsByWeaver.get(line.subAccountId);
-        if (!entMap) { entMap = new Map<string, number>(); entityNetsByWeaver.set(line.subAccountId, entMap); }
-        entMap.set(entKey, (entMap.get(entKey) ?? 0) + delta);
-        if (scopeEntity && matchesLegalEntityScope(entry.legalEntityId, scopeEntity)) {
-          entityLedgerNetByWeaver.set(line.subAccountId, (entityLedgerNetByWeaver.get(line.subAccountId) ?? 0) + delta);
-        }
+  const dedupLedgers = new Map<string, LedgerEntryDoc>([...payeeLedgers, ...subLedgers].map((e) => [e._id, e]));
+  for (const entry of dedupLedgers.values()) {
+    const entKey = entry.legalEntityId?.trim() || "sole_prop";
+    for (const line of entry.lines) {
+      if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || !line.subAccountId) continue;
+      hasPayableLedgerByWeaver.add(line.subAccountId);
+      const delta = (line.creditFen as number) - (line.debitFen as number);
+      let entMap = entityNetsByWeaver.get(line.subAccountId);
+      if (!entMap) { entMap = new Map<string, number>(); entityNetsByWeaver.set(line.subAccountId, entMap); }
+      entMap.set(entKey, (entMap.get(entKey) ?? 0) + delta);
+      if (scopeEntity && matchesLegalEntityScope(entry.legalEntityId, scopeEntity)) {
+        entityLedgerNetByWeaver.set(line.subAccountId, (entityLedgerNetByWeaver.get(line.subAccountId) ?? 0) + delta);
       }
     }
   }
+  const { lastPayoutAtByWeaver, returnEntriesByWeaver } = collectReturnStationPayoutStats(dedupLedgers, scopeEntity);
   const scopedPkgsByWeaver = new Map<string, OrderPackageDoc[]>(), otherEntityCountByWeaver = new Map<string, number>();
   for (const p of allReadyPkgs) {
     if (!p.assignedWeaverId) continue;
@@ -401,6 +490,7 @@ export async function createSettlementBatchAndExportBankCsv(
   for (const p of returnedPkgs) {
     if (p.assignedWeaverId && !matchesLegalEntityScope(p.legalEntityId, scopeEntity)) otherEntityCountByWeaver.set(p.assignedWeaverId, (otherEntityCountByWeaver.get(p.assignedWeaverId) ?? 0) + 1);
   }
+  const periodLabel = formatPayoutPeriodLabel(ymd);
   const csvRows: BankPayoutCsvRow[] = [], items: SettlementBatchItem[] = [], skippedUnboundWeavers: string[] = [], decryptFailedWeavers: DecryptFailure[] = [];
   let totalFen = ZERO_FEN;
   for (const acc of accounts) {
@@ -420,7 +510,18 @@ export async function createSettlementBatchAndExportBankCsv(
       ? (hasPayableLedgerByWeaver.has(acc.userId) ? ledgerScopedCapFen : (otherEntityCountByWeaver.get(acc.userId) ?? 0) > 0 ? includedPkgSum : acc.payableBalanceFen)
       : acc.payableBalanceFen;
     if (payoutAmountFen <= 0) continue;
-    const row = tryBuildBankPayoutRow({ batchId, weaverId: acc.userId, realName: user.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted, pkgCount: includedPkgIds.length, amountFen: payoutAmountFen, bankCryptoSecret }, decryptFailedWeavers);
+    const returnStationPkgCount = countReturnStationPackagesForPayout(
+      acc.userId,
+      Math.max(0, (payoutAmountFen as number) - (includedPkgSum as number)),
+      includedPkgIds,
+      lastPayoutAtByWeaver,
+      returnEntriesByWeaver,
+    );
+    const row = tryBuildBankPayoutRow({
+      batchId, weaverId: acc.userId, weaverShortCode: resolveWeaverShortCode(user.weaverNo, acc.userId), periodLabel,
+      realName: user.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
+      pkgCount: includedPkgIds.length + returnStationPkgCount, amountFen: payoutAmountFen, bankCryptoSecret,
+    }, decryptFailedWeavers);
     if (!row) continue;
     totalFen = addFen(totalFen, payoutAmountFen);
     csvRows.push(row);
@@ -455,6 +556,7 @@ export async function createSettlementBatchAndExportBankCsv(
       ...(soleEntity ? { soleEntity } : {}),
     });
   }
+  throwOnBankDecryptFailures(decryptFailedWeavers, skippedUnboundWeavers);
   await db.transaction(async (tx) => {
     if (await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `结款批次并发冲突：${batchId}`);
     const lock = await tx.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, SETTLEMENT_LOCK_ID);
@@ -476,16 +578,53 @@ export async function redownloadBankPayoutCsv(
   db: DbAdapter, params: { batchId: SettlementBatchId; bankCryptoSecret?: string; excelSafeBankCard?: boolean },
 ): Promise<BankPayoutCsvBase & { status: SettlementBatchDoc["status"] }> {
   const batch = await loadSettlementBatch(db, params.batchId, "结款批次已作废，不可重新下载");
-  const userMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batch.items.map((i) => i.weaverId));
+  const periodLabel = formatPayoutPeriodLabel(/^\d{8}$/.test(batch.batchDate) ? batch.batchDate : formatCstCompactYmd(batch.createdAt));
+  const batchWeaverIds = batch.items.map((i) => i.weaverId);
+  const allItemPkgIds = batch.items.flatMap((i) => i.packageIds);
+  const [userMap, pkgLedgerMap, payeeLedgers, subLedgers] = await Promise.all([
+    getManyByIds<UserDoc>(db, COLLECTIONS.USERS, batchWeaverIds),
+    allItemPkgIds.length > 0
+      ? getManyByIds<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, allItemPkgIds.flatMap((pid) => [ledgerKeyAccrue(pid), ledgerKeyLossComp(pid)]))
+      : Promise.resolve(new Map<string, LedgerEntryDoc>()),
+    batchWeaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "payeeId", batchWeaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
+    batchWeaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "subAccountIds", batchWeaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
+  ]);
+  const dedupLedgers = new Map<string, LedgerEntryDoc>([...payeeLedgers, ...subLedgers].map((e) => [e._id, e]));
+  const { lastPayoutAtByWeaver, returnEntriesByWeaver } = collectReturnStationPayoutStats(dedupLedgers, batch.legalEntityId, {
+    asOfUtcMs: batch.createdAt,
+    excludeBatchId: batch._id,
+  });
   const csvRows: BankPayoutCsvRow[] = [], decryptFailedWeavers: DecryptFailure[] = [];
   let includedTotalFen = ZERO_FEN;
   for (const item of batch.items) {
     const user = userMap.get(item.weaverId);
     if (!user?.bankCardEncrypted) { decryptFailedWeavers.push({ weaverId: item.weaverId, reason: "收款人未找到或未绑定银行卡" }); continue; }
-    const row = tryBuildBankPayoutRow({ batchId: batch._id, weaverId: item.weaverId, realName: item.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted, pkgCount: item.packageIds.length, amountFen: item.amountFen, bankCryptoSecret: params.bankCryptoSecret }, decryptFailedWeavers);
+    let includedPkgSum = 0;
+    for (const pid of item.packageIds) {
+      const entry = pkgLedgerMap.get(ledgerKeyAccrue(pid)) ?? pkgLedgerMap.get(ledgerKeyLossComp(pid));
+      if (!entry) continue;
+      for (const l of entry.lines) {
+        if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE && l.subAccountId === item.weaverId) {
+          includedPkgSum += (l.creditFen as number) - (l.debitFen as number);
+        }
+      }
+    }
+    const returnStationPkgCount = countReturnStationPackagesForPayout(
+      item.weaverId,
+      Math.max(0, (item.amountFen as number) - Math.max(0, includedPkgSum)),
+      item.packageIds,
+      lastPayoutAtByWeaver,
+      returnEntriesByWeaver,
+    );
+    const row = tryBuildBankPayoutRow({
+      batchId: batch._id, weaverId: item.weaverId, weaverShortCode: resolveWeaverShortCode(item.weaverNo ?? user.weaverNo, item.weaverId), periodLabel,
+      realName: item.realName, bankName: user.bankName, bankCardEncrypted: user.bankCardEncrypted,
+      pkgCount: item.packageIds.length + returnStationPkgCount, amountFen: item.amountFen, bankCryptoSecret: params.bankCryptoSecret,
+    }, decryptFailedWeavers);
     if (!row) continue;
     csvRows.push(row); includedTotalFen = addFen(includedTotalFen, item.amountFen);
   }
+  throwOnBankDecryptFailures(decryptFailedWeavers);
   return { batchId: batch._id, status: batch.status, payeeCount: csvRows.length, totalAmountFen: includedTotalFen, ...buildBankCsvOutputs(csvRows, params.excelSafeBankCard), decryptFailedWeavers };
 }
 async function hasPayoutLedgerEntryTx(tx: DbReadWrite, batchId: string, item: SettlementBatchItem): Promise<boolean> {

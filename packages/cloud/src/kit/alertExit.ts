@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import {
+  AppError,
   COLLECTIONS,
   DAY_MS,
+  ERROR_CODES,
   HOUR_MS,
   MINUTE_MS,
   asNotificationId,
@@ -19,7 +21,7 @@ import {
 import { runBounded } from "./concurrency.ts";
 import { extractConfigPayload, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl } from "./config.ts";
 import type { DbAdapter } from "./db.ts";
-import { recordDeadLetter, resolveDeadLetter } from "./resilience.ts";
+import { recordDeadLetter, resolveDeadLetter, type DeadLetterResolveOutcome } from "./resilience.ts";
 
 export const ALERT_REALERT_INTERVAL_MS = 4 * HOUR_MS;
 export const ALERT_REALERT_START_HOUR_CST = 8;
@@ -745,4 +747,172 @@ export async function drainAlertOutbox(
   });
 
   return { checkedCount, retriedCount, deliveredCount, stillPendingCount, expiredCount, backoffSkippedCount, errors };
+}
+
+export function isAlertOutboxDeadLetter(rec: { service: string; operation: string }): boolean {
+  const svc = rec.service.trim();
+  const op = rec.operation.trim();
+  if (svc === "alert_webhook" || svc === "admin_alert" || op === "alertOutbox") return true;
+  return LEGACY_OUTBOX_CONFIG_PREFIXES.some((prefix) => op.startsWith(prefix));
+}
+
+export async function replayOrClearAlertOutboxDeadLetter(
+  db: DbAdapter,
+  p: {
+    dlqId: string;
+    operation: string;
+    targetId?: string;
+    payload?: Record<string, unknown>;
+    resolvedBy: string;
+    note?: string;
+    nowUtcMs: number;
+  },
+): Promise<DeadLetterResolveOutcome> {
+  const now = p.nowUtcMs;
+  const dedupKey = trimmedStr(p.payload?.dedupKey) || trimmedStr(p.targetId) || trimmedStr(p.operation);
+  const candidateKeys = new Set<string>([dedupKey, trimmedStr(p.targetId), trimmedStr(p.operation)].filter(Boolean));
+  const [pendingCfgDocs, queuedNotifDocs] = await Promise.all([
+    db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (doc) => {
+      if (!isOutboxConfigDoc(doc)) return false;
+      const docDlqId = trimmedStr(readConfigValue<unknown>(doc, "dlqId", ""));
+      const docDedup = trimmedStr(readConfigValue<unknown>(doc, "dedupKey", ""));
+      return docDlqId === p.dlqId || candidateKeys.has(doc._id) || (Boolean(docDedup) && candidateKeys.has(docDedup));
+    }),
+    db.findWhere<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      { channel: "system_alert", scene: ALERT_OUTBOX_SCENE, status: "queued" },
+      (doc) => {
+        const pl = (doc.payload ?? {}) as Record<string, unknown>;
+        const docDlqId = trimmedStr(pl.dlqId);
+        const docDedup = trimmedStr(pl.dedupKey);
+        return (
+          docDlqId === p.dlqId
+          || (Boolean(dedupKey) && doc._id === alertOutboxDocId(dedupKey))
+          || (Boolean(docDedup) && candidateKeys.has(docDedup))
+        );
+      },
+      { limit: 50 },
+    ),
+  ]);
+
+  if (pendingCfgDocs.length === 0 && queuedNotifDocs.length === 0) {
+    return { mode: "verified_terminal", detail: "告警发件箱无待重试记录，已核验终态" };
+  }
+
+  const channels = await resolveAlertWebhookChannels(db);
+  let replayedCount = 0;
+  let clearedCount = 0;
+
+  for (const doc of pendingCfgDocs) {
+    const storedPayload = parseStoredAlertWebhookPayload(readConfigValue<unknown>(doc, "payload", null));
+    const prevAttemptsRaw = readConfigValue<unknown>(doc, "attempts", 0);
+    const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
+    if (channels.hasActiveChannel && storedPayload) {
+      const delivery = await dispatchToChannels(db, storedPayload);
+      if (!delivery.sent) {
+        const reason = delivery.reason ?? "WEBHOOK_SEND_FAILED";
+        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `重放告警推送失败（${doc._id}）：${reason}`, { dlqId: p.dlqId, outboxKey: doc._id, reason });
+      }
+      await mergeSystemConfig(
+        db,
+        doc._id,
+        {
+          sent: true,
+          pending: false,
+          sentAt: now,
+          channel: delivery.channel ?? "primary",
+          attempts: prevAttempts + 1,
+          lastAttemptAt: now,
+          nextRetryAt: 0,
+          retryClaimedAt: 0,
+          lastError: null,
+          resolvedBy: p.resolvedBy,
+        },
+        now,
+        undefined,
+        "system_cron",
+      );
+      replayedCount += 1;
+    } else {
+      await mergeSystemConfig(
+        db,
+        doc._id,
+        {
+          pending: false,
+          nextRetryAt: 0,
+          retryClaimedAt: 0,
+          clearedAt: now,
+          clearedBy: p.resolvedBy,
+          clearNote: p.note || "dlq_resolved",
+        },
+        now,
+        undefined,
+        "system_cron",
+      );
+      clearedCount += 1;
+    }
+  }
+
+  for (const doc of queuedNotifDocs) {
+    const pl = (doc.payload ?? {}) as Record<string, unknown>;
+    const storedPayload = parseStoredAlertWebhookPayload(pl.payload);
+    const prevAttempts = typeof pl.attempts === "number" && Number.isSafeInteger(pl.attempts) && pl.attempts >= 0 ? pl.attempts : 0;
+    if (channels.hasActiveChannel && storedPayload) {
+      const delivery = await dispatchToChannels(db, storedPayload);
+      if (!delivery.sent) {
+        const reason = delivery.reason ?? "WEBHOOK_SEND_FAILED";
+        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `重放告警推送失败（${doc._id}）：${reason}`, { dlqId: p.dlqId, outboxId: doc._id, reason });
+      }
+      const upd = await db.atomicUpdate<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        doc._id,
+        () => true,
+        (cur) => ({
+          ...cur,
+          status: "sent",
+          payload: {
+            ...(cur.payload ?? {}),
+            pending: false,
+            sentAt: now,
+            channel: delivery.channel ?? "primary",
+            attempts: prevAttempts + 1,
+            lastAttemptAt: now,
+            nextRetryAt: 0,
+            retryClaimedAt: 0,
+            lastError: null,
+            resolvedBy: p.resolvedBy,
+          },
+          updatedAt: now,
+        }),
+      );
+      if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.dlqReplayNotifMissed", docId: doc._id }));
+      replayedCount += 1;
+    } else {
+      const upd = await db.atomicUpdate<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        doc._id,
+        () => true,
+        (cur) => ({
+          ...cur,
+          status: "sent",
+          payload: {
+            ...(cur.payload ?? {}),
+            pending: false,
+            nextRetryAt: 0,
+            retryClaimedAt: 0,
+            clearedAt: now,
+            clearedBy: p.resolvedBy,
+            clearNote: p.note || "dlq_resolved",
+          },
+          updatedAt: now,
+        }),
+      );
+      if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "alertExit.dlqClearNotifMissed", docId: doc._id }));
+      clearedCount += 1;
+    }
+  }
+
+  return replayedCount > 0
+    ? { mode: "replayed", detail: `已重放告警推送 ${replayedCount} 条${clearedCount > 0 ? `并清理待发记录 ${clearedCount} 条` : ""}` }
+    : { mode: "cleared_outbox", detail: `已清理 alertOutbox 待发记录 ${clearedCount} 条` };
 }

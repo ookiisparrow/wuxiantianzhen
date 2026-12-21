@@ -1,7 +1,7 @@
 import {
   HHMM_RE, STATE, WS_TOKEN_STORAGE_KEY, addLog, callAdmin, callWorkstation, downloadTextFile, encodePairingCode,
-  fenToYuan, loadCatalogStudio, loadRecruitState, loadSettings, loadTickets, loadWeaversAndReviewers, localStorageSet,
-  parseBoundedInt, parseHHMMMinutes, refreshOverview, yuanToFenInt,
+  errMsg, fenToYuan, loadCatalogStudio, loadRecruitState, loadSettings, loadTickets, loadWeaversAndReviewers,
+  localStorageSet, parseBoundedInt, parseHHMMMinutes, refreshOverview, yuanToFenInt,
 } from "../f3b3Core.js";
 import {
   getActivePart, renderAll, renderBagStickerQrModalBody, renderCoolingModalBody, renderPartialRefundChildPicker,
@@ -460,11 +460,54 @@ export function handleRedownloadYarnCsv() {
     `已重下批次 ${exportBatchId} 毛线表`, { refresh: false, log: false });
 }
 
-export const handleExportBankPayout = () => downloadCsvAdmin(
-  "生成打款表", "admin.exportBankPayoutCsv", {}, (r) => `bank_payout_${r.batchId}.csv`,
-  (r) => `已生成批次 ${r.batchId}（${r.payeeCount} 人 · ¥${fenToYuan(r.totalAmountFen || 0)}）`,
-  { log: (r) => `生成 14 天工资打款表：${r.batchId}（¥${fenToYuan(r.totalAmountFen || 0)}）` },
-);
+/** @param {string} msg */
+function setPayoutErrorBanner(msg) {
+  if (typeof document === "undefined") return;
+  document.querySelectorAll("[data-payout-error-banner]").forEach((el) => el.remove());
+  if (!msg) return;
+  const host = $("btnExportBankPayout")?.closest?.(".grouped-list") ?? $("appRoot");
+  if (!host?.parentNode) return;
+  const banner = document.createElement("div");
+  banner.className = "transparent-box c-err";
+  banner.setAttribute("role", "alert");
+  banner.setAttribute("data-payout-error-banner", "1");
+  banner.textContent = msg;
+  host.parentNode.insertBefore(banner, host.nextSibling);
+}
+
+export function handleExportBankPayout() {
+  return runAction(async () => {
+    setPayoutErrorBanner("");
+    /** @type {import("@wxtz/shared").CloudActionOutput<"admin.exportBankPayoutCsv">} */
+    let r;
+    try {
+      r = await callAdmin("admin.exportBankPayoutCsv", {});
+    } catch (err) {
+      const msg = errMsg(err);
+      const alertText = `生成打款表失败（已中止建批）：${msg}`;
+      setPayoutErrorBanner(alertText);
+      addLog(`⚠️ ${alertText}`);
+      showToast(alertText, 8000);
+      return;
+    }
+    const failed = Array.isArray(r?.decryptFailedWeavers) ? r.decryptFailedWeavers : [];
+    if (failed.length > 0) {
+      const summary = failed.slice(0, 5).map((f) => `${f.weaverId}(${f.reason || "解密失败"})`).join("、");
+      const alertText = `银行卡解密失败（共 ${failed.length} 人：${summary}${failed.length > 5 ? " 等" : ""}），已拦截导出，请检查密钥或通知织女重绑银行卡`;
+      setPayoutErrorBanner(alertText);
+      addLog(`⚠️ ${alertText}`);
+      showToast(alertText, 8000);
+      return;
+    }
+    const unbound = Array.isArray(r?.skippedUnboundWeavers) ? r.skippedUnboundWeavers.length : 0;
+    const suffix = unbound > 0 ? `（另有 ${unbound} 人未绑卡暂留余额）` : "";
+    downloadTextFile(`bank_payout_${r.batchId}.csv`, String(r.csvContent || "").replace(/^\uFEFF/, ""));
+    addLog(`生成 14 天工资打款表：${r.batchId}（${r.payeeCount} 人 · ¥${fenToYuan(r.totalAmountFen || 0)}）${suffix}`);
+    showToast(`已生成批次 ${r.batchId}（${r.payeeCount} 人 · ¥${fenToYuan(r.totalAmountFen || 0)}）${suffix}`);
+    await refreshOverview();
+    renderAll();
+  }, "生成打款表");
+}
 
 export function handleSettleConfirm() {
   const batchId = STATE.activeSettleBatchId, failedWeaverIds = [...STATE.settleFailedMap.keys()];

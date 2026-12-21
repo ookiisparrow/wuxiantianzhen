@@ -401,8 +401,13 @@ test("S2/S3/S5/S6 Douyin isolation, concurrent signContract, reviewer funnel out
     ]);
     await postLedgerEntry(h5c.db, { _id: asLedgerEntryId(`accrue:${pid}`), eventType: "pkg_accrue", bizId: pid, memo: "accrue", createdAt: h5c.now - DAY_MS, lines: [{ accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(amt), creditFen: ZERO_FEN }, { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: wid, debitFen: ZERO_FEN, creditFen: asFen(amt) }] });
   }
+  const corruptErr = await h5c.adminErr("admin.exportBankPayoutCsv");
+  assert.equal(corruptErr.code, ERROR_CODES.FORBIDDEN);
+  assert.equal((corruptErr.details as { decryptFailedWeavers?: Array<{ weaverId: string }> } | undefined)?.decryptFailedWeavers?.[0]?.weaverId, "usr_pay_corrupt");
+  assert.equal((await h5c.db.find<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, () => true)).length, 0);
+  await h5c.db.put(COLLECTIONS.USERS, mkWeaver("usr_pay_corrupt", { realName: "孙三", bankCardEncrypted: undefined, bankCardLast4: undefined, weaverNo: "ZJ26103" }));
   const exp1 = await h5c.admin("admin.exportBankPayoutCsv");
-  assert.deepEqual([exp1.payeeCount, exp1.totalAmountFen, exp1.decryptFailedWeavers[0]!.weaverId], [2, 6000, "usr_pay_corrupt"]);
+  assert.deepEqual([exp1.payeeCount, exp1.totalAmountFen, exp1.skippedUnboundWeavers[0]], [2, 6000, "usr_pay_corrupt"]);
   assert.ok((await h5c.admin("admin.overview")).openSettlementBatches.some((b: SettlementBatchDoc) => b._id === exp1.batchId && b.status === "exported"));
   assert.equal((await h5c.admin("admin.redownloadBankPayoutCsv", { batchId: exp1.batchId })).csvContent, exp1.csvContent);
   await h5c.admin("admin.voidSettlementBatch", { batchId: exp1.batchId, reason: "重导" });
