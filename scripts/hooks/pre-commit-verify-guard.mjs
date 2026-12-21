@@ -11,6 +11,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import tty from "node:tty";
 import { isMainModule, resolveGitToplevel } from "../verify-receipt.mjs";
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -980,15 +981,19 @@ export function handleHookPayload(payload) {
   return inspectCommandForHookBypass(commandLine, fallbackCwd);
 }
 
-function readStdinSync() {
-  if (process.stdin.isTTY) return "";
-  return fs.readFileSync(0, "utf8");
+async function readStdinText() {
+  if (tty.isatty(0)) return "";
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-function main() {
+async function main() {
   let decision = { decision: "allow" };
   try {
-    const raw = readStdinSync().trim();
+    const raw = (await readStdinText()).trim();
     if (raw.length > 0) {
       const payload = JSON.parse(raw);
       const result = handleHookPayload(payload);
@@ -1009,5 +1014,5 @@ function main() {
 }
 
 if (isMainModule(import.meta.url)) {
-  main();
+  void main();
 }

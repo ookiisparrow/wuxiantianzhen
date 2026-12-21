@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import tty from "node:tty";
 import { computeWorktreeState, isMainModule, resolveGitToplevel } from "../verify-receipt.mjs";
 
 export const TURN_SNAPSHOT_REL_PATH = path.join("scratch", ".stop-guard-turn.json");
@@ -78,25 +79,29 @@ export function handlePreInvocationPayload(payload) {
   return {};
 }
 
-function readStdinSync() {
-  if (process.stdin.isTTY) return "";
-  return fs.readFileSync(0, "utf8");
+async function readStdinText() {
+  if (tty.isatty(0)) return "";
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-function main() {
-  const raw = readStdinSync().trim();
-  if (raw.length > 0) {
-    try {
+async function main() {
+  try {
+    const raw = (await readStdinText()).trim();
+    if (raw.length > 0) {
       const payload = JSON.parse(raw);
       handlePreInvocationPayload(payload);
-    } catch {
-      // Fail open.
     }
+  } catch {
+    // Fail open.
   }
   process.stdout.write("{}\n");
   process.exit(0);
 }
 
 if (isMainModule(import.meta.url)) {
-  main();
+  void main();
 }
