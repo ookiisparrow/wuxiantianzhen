@@ -135,7 +135,7 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
     const start = m.dispatchStart !== undefined ? assertHHMM(m.dispatchStart, "dispatch.dispatchStart") : undefined;
     const end = m.dispatchEnd !== undefined ? assertHHMM(m.dispatchEnd, "dispatch.dispatchEnd") : undefined;
     if (start && end && parseHHMMToMinutes(start) >= parseHHMMToMinutes(end)) badCfg(`配置项 dispatch.dispatchStart (${start}) 必须早于 dispatch.dispatchEnd (${end})`);
-    checkInts(m, "dispatch", [["reviewSlaHours", 1, 12], ["miniappHorizonDays", 1, 14], ["douyinHorizonDays", 1, 20], ["cancelFreeHours", 1, 48], ["stallPingHours", 6, 72], ["stallReclaimHours", 1, 24], ["stockClearDays", 1, 30], ["offerWindowMin", 15, 60]]);
+    checkInts(m, "dispatch", [["reviewSlaHours", 1, 12], ["miniappHorizonDays", 1, 14], ["douyinHorizonDays", 1, 14], ["cancelFreeHours", 1, 48], ["stallPingHours", 6, 72], ["stallReclaimHours", 1, 24], ["stockClearDays", 1, 30], ["offerWindowMin", 15, 60]]);
   },
   finance: (m) => {
     if (m.legalEntityId !== undefined) assertStr(m.legalEntityId, "finance.legalEntityId", 64);
@@ -182,6 +182,12 @@ export const validateConfigPayload = (key: string, merged: Record<string, unknow
   if (FORBIDDEN_CONFIG_KEYS.has(key) || UNSAFE_CONFIG_KEY_RE.test(key)) badCfg(`配置项 key 非法：${key}`);
   if (Object.hasOwn(CRITICAL_VALIDATORS, key)) CRITICAL_VALIDATORS[key]!(merged);
 };
+export function assertDoudianDriverAllowedForEntity(driver: unknown, legalEntityId: unknown): void {
+  const effEntity = typeof legalEntityId === "string" && legalEntityId.trim() ? legalEntityId.trim() : DEFAULT_SETTINGS_VALUES.finance.legalEntityId;
+  if (driver === "doudian_openapi" && effEntity !== "ltd") {
+    badCfg("个体工商户主体（sole_prop）禁止启用抖店开放平台官方接口（doudian_openapi），仅有限责任公司（ltd）可启用");
+  }
+}
 const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
 const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
@@ -258,6 +264,7 @@ export async function readMaskedCloudAlertWebhook(db: DbAdapter): Promise<Masked
 }
 export async function mergeSystemConfig(
   db: DbAdapter, key: string, patch: Record<string, unknown>, nowUtcMs: number = Date.now(), validator?: ConfigValidator, updatedBy?: string,
+  opts?: { fallbackLegalEntityId?: string },
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) badCfg("配置项 key 与对象 patch 不能为空");
@@ -280,9 +287,18 @@ export async function mergeSystemConfig(
     if (FORBIDDEN_PROTO_KEYS.has(k)) badCfg(`配置项包含非法保留键名：${k}`);
     if (!RESERVED_META_KEYS.has(k) && v !== undefined) cleanPatch[k] = v;
   }
+  const peerFinanceCfg = cleanKey === "doudian" ? await getTypedConfig(db, "finance") : null;
+  const peerDoudianCfg = cleanKey === "finance" ? await getTypedConfig(db, "doudian") : null;
   const buildMergedDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
     const merged: Record<string, unknown> = { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(prevDoc), ...cleanPatch };
     validateConfigPayload(cleanKey, merged);
+    if (cleanKey === "doudian") {
+      const peerEntity = typeof peerFinanceCfg?.legalEntityId === "string" && peerFinanceCfg.legalEntityId.trim()
+        ? peerFinanceCfg.legalEntityId.trim()
+        : opts?.fallbackLegalEntityId?.trim();
+      assertDoudianDriverAllowedForEntity(merged.driver, peerEntity);
+    }
+    if (cleanKey === "finance") assertDoudianDriverAllowedForEntity(peerDoudianCfg?.driver, merged.legalEntityId);
     validator?.(merged);
     const actor = updatedBy ?? prevDoc?.updatedBy;
     return { ...merged, _id: cleanKey, value: merged, ...(actor ? { updatedBy: actor } : {}), updatedAt: nowUtcMs };

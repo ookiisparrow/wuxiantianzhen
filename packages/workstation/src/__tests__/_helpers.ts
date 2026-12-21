@@ -188,7 +188,14 @@ export function makeTransport(overrides: Partial<EgoBrowserTransport> = {}): Ego
     async executeCloneListing({ spec }) {
       return {
         ok: true, mode: "SaveDraft",
-        readback: { title: spec.title, skuCodes: spec.skus.map((s) => s.skuCode), pricesFen: spec.skus.map((s) => s.priceFen), stocks: spec.skus.map((s) => s.initialSafeStock) },
+        readback: {
+          title: spec.title,
+          skuCodes: spec.skus.map((s) => s.skuCode),
+          pricesFen: spec.skus.map((s) => s.priceFen),
+          stocks: spec.skus.map((s) => s.initialSafeStock),
+          shipModeKind: spec.shipMode.kind,
+          ...(spec.shipMode.kind === "presale" ? { presaleDays: spec.shipMode.days } : {}),
+        },
         checkPassed: true, checkMessages: [],
       };
     },

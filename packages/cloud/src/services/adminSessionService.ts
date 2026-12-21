@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asUserId, asYarnCode } from "@wxtz/shared";
 import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, Fen, PatternDoc, PatternModuleId, RegionCode, SkuCode, StyleEnrollmentDoc, SystemConfigDoc, UserId, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, extractConfigPayload, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, assertDoudianDriverAllowedForEntity, extractConfigPayload, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
 import type { WarehouseAddressValue } from "../kit/config.ts";
 import { timingSafeHexEqual } from "../kit/crypto.ts";
 import type { DbAdapter } from "../kit/db.ts";
@@ -248,10 +248,25 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   }
   const keysToLoad = new Set(provided);
   if (keysToLoad.has("finance") || keysToLoad.has("payment")) { keysToLoad.add("finance"); keysToLoad.add("payment"); }
+  if (keysToLoad.has("doudian") || keysToLoad.has("finance")) { keysToLoad.add("doudian"); keysToLoad.add("finance"); }
   const ex: Record<string, Obj> = {};
   await Promise.all([...keysToLoad].map(async (k) => { ex[k] = await getTypedConfig(db, k); }));
   const D = DEFAULT_SETTINGS_VALUES, planned: Array<{ key: string; patch: Obj }> = [];
-  for (const sec of ["doudian", "dispatch", "yarn", "settlementPolicy", "finance", "authMigration", "legal"] as const) {
+  if (keysToLoad.has("doudian") || keysToLoad.has("finance")) {
+    const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) };
+    const mDy = { ...(ex.doudian ?? {}), ...(rawPatches.doudian ?? {}) };
+    const effEntity = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
+    const effDriver = mDy.driver ?? D.doudian.driver;
+    assertDoudianDriverAllowedForEntity(effDriver, effEntity);
+  }
+  const orderedSecs = (() => {
+    const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) };
+    const effEntity = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
+    return effEntity === "ltd"
+      ? (["finance", "doudian", "dispatch", "yarn", "settlementPolicy", "authMigration", "legal"] as const)
+      : (["doudian", "finance", "dispatch", "yarn", "settlementPolicy", "authMigration", "legal"] as const);
+  })();
+  for (const sec of orderedSecs) {
     const patch = rawPatches[sec];
     if (!patch || Object.keys(patch).length === 0) continue;
     const m = { ...(ex[sec] ?? {}), ...patch };
@@ -299,7 +314,10 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   }
   if (planned.length === 0 && !partialWh && !clearPaymentMchPatch) throw vErr("提交的配置分区未包含任何有效变更字段");
   const updatedSections: string[] = [];
-  for (const item of planned) { await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub); updatedSections.push(item.key); }
+  for (const item of planned) {
+    await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub, opts.fallbackLegalEntityId ? { fallbackLegalEntityId: opts.fallbackLegalEntityId } : undefined);
+    updatedSections.push(item.key);
+  }
   if (clearPaymentMchPatch) {
     const buildClearedPaymentDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
       const merged: Obj = { selfShipReimbFen: D.payment.selfShipReimbFen, ...extractConfigPayload(prevDoc), ...clearPaymentMchPatch };
@@ -408,7 +426,11 @@ function parseShipMode(raw: unknown): DoudianShipMode | undefined {
   if (raw === undefined || raw === null) return undefined;
   const sm = reqO(raw, "shipMode");
   if (sm.kind === "spot") { const hours = sm.hours === 24 ? (24 as const) : sm.hours === 48 ? (48 as const) : undefined; if (!hours) throw vErr("参数 shipMode.hours 必须为 24 或 48"); return { kind: "spot", hours }; }
-  if (sm.kind === "presale") return { kind: "presale", days: reqPI(sm.days, "shipMode.days") };
+  if (sm.kind === "presale") {
+    const days = reqPI(sm.days, "shipMode.days");
+    if (days < 2 || days > 14) throw vErr(`参数 shipMode.days 须为 2–14 天的整数（当前：${days}）`);
+    return { kind: "presale", days };
+  }
   throw vErr("参数 shipMode.kind 必须为 spot 或 presale");
 }
 export function parsePublishUnifiedCatalogPayload(raw: Obj) {
@@ -423,11 +445,12 @@ export function parsePublishUnifiedCatalogPayload(raw: Obj) {
     sortOrder: optIntOrFb(raw.sortOrder), trafficCommissionBp, publishAction: eO(raw, "publishAction", ["save_draft", "pause_before_publish", "submit_publish"] as const) satisfies DoudianPublishAction | undefined,
     riskClass: eO(raw, "riskClass", ["core", "trial"] as const),
     productId: rawProdId ? asProductId(rawProdId) : undefined,
-    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64]] as const),
-    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen"] as const),
+    doudianPriceFen: raw.doudianPriceFen !== undefined ? asPositiveFen(reqPI(raw.doudianPriceFen, "doudianPriceFen")) : undefined,
+    ...pickStrs(raw, [["name", 80], ["etaText", 80], ["templateProductId", 64], ["leafCategoryId", 64], ["doudianProductId", 64], ["creatorName", 64], ["applicableAge", 64]] as const),
+    ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "platformOverheadFen", "buyerShipFeeFen", "customEmbroideryExtraFen", "customCraftBonusFen", "royaltyFen", "creatorQcFeeFen"] as const),
     ...pickBools(raw, ["enableCustomEmbroiderySku", "isOnSale", "requiresEnrollment", "autoSyncDoudianStock", "isZeroProfitSku", "isCreatorCollab"] as const),
   });
-  return compact({ horizonDays: optBI(raw.horizonDays, "horizonDays", 1, 90), doudianShopId: sO(raw, "doudianShopId", 32), input });
+  return compact({ horizonDays: optBI(raw.horizonDays, "horizonDays", 1, 14), doudianShopId: sO(raw, "doudianShopId", 32), input });
 }
 export function parseUpsertWeaverProfilePayload(raw: Obj) {
   const addrIn = reqO(raw.sendAddress, "sendAddress");

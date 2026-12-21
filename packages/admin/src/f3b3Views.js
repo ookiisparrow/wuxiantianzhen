@@ -514,7 +514,7 @@ function renderProductStudioView() {
         <div class="fx-b g10" style="padding-top:4px">
           <span class="q-sub" id="prodDraftStatus">${STATE.prodDraftRestored ? html`已恢复本地草稿 ${draftBtn("重置")}` : STATE.prodDraftSavedAt ? html`刚刚已自动存草稿 ${draftBtn("清空草稿")}` : "草稿会自动保存在本地"}</span>
           <div class="fx">
-            <button class="btn btn-ghost tap-btn" id="btnProdDownloadXlsx"${blocked || !STATE.wsOnline ? html` disabled` : ""} type="button"${!STATE.wsOnline ? html` title="需先连接本机电脑助手"` : ""}>下载表格</button>
+            <button class="btn btn-ghost tap-btn" id="btnProdDownloadXlsx"${blocked ? html` disabled` : ""} type="button">下载表格</button>
             <button class="btn btn-card tap-btn" id="btnProdPubMini"${blocked ? html` disabled` : ""} type="button">仅发小程序</button>
             <button class="btn btn-primary tap-btn" id="btnProdPubAll"${blocked ? html` disabled` : ""} type="button">保存并上架</button>
           </div>

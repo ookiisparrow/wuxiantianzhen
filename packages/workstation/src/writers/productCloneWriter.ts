@@ -13,6 +13,7 @@ import { DEFAULT_XLSX_FALLBACK_DIR, generateProductImportXlsx, writeFallbackXlsx
 
 export interface ProductCloneWriterOptions {
   transport: EgoBrowserTransport; locators: DoudianLocatorsConfig; lockToken: BrowserLockToken;
+  cloud?: { invoke(action: "admin.bindStyleDoudianProduct", payload: { skuCode: string; doudianProductId: string }): Promise<unknown> };
   healerUrl?: string; healerApiKey?: string; overridePath?: string; screenshotPath?: string; fallbackOutputDir?: string;
 }
 
@@ -31,7 +32,13 @@ export async function runProductCloneWriter(
     const skuMatched = spec.skus.length > 0 && rb.skuCodes.length === spec.skus.length && spec.skus.every((s, i) => rb.skuCodes[i]?.trim() === s.skuCode.trim());
     const priceMatched = rb.pricesFen.length === spec.skus.length && spec.skus.every((s, i) => rb.pricesFen[i] === s.priceFen);
     const stockMatched = rb.stocks.length === spec.skus.length && spec.skus.every((s, i) => rb.stocks[i] === s.initialSafeStock);
-    return { rb, titleMatched, skuMatched, priceMatched, stockMatched, allOk: Boolean(res.ok && titleMatched && skuMatched && priceMatched && stockMatched) };
+    const shipModeMatched = spec.shipMode.kind === "presale"
+      ? (rb.shipModeKind === "presale" && rb.presaleDays === spec.shipMode.days && spec.shipMode.days >= 2 && spec.shipMode.days <= 14)
+      : (rb.shipModeKind === undefined || rb.shipModeKind === "spot");
+    return {
+      rb, titleMatched, skuMatched, priceMatched, stockMatched, shipModeMatched,
+      allOk: Boolean(res.ok && titleMatched && skuMatched && priceMatched && stockMatched && shipModeMatched),
+    };
   };
 
   let execRes = await opts.transport.executeCloneListing({
@@ -65,7 +72,7 @@ export async function runProductCloneWriter(
   }
 
   if (!check.allOk) {
-    const { rb, titleMatched, skuMatched, priceMatched, stockMatched } = check;
+    const { rb, titleMatched, skuMatched, priceMatched, stockMatched, shipModeMatched } = check;
     const fallback = generateProductImportXlsx([spec]);
     const filePath = writeFallbackXlsxToDisk(fallback, opts.fallbackOutputDir ?? DEFAULT_XLSX_FALLBACK_DIR);
     return {
@@ -73,12 +80,25 @@ export async function runProductCloneWriter(
       fallbackXlsxFileName: fallback.fileName, fallbackXlsxFilePath: filePath,
       warnings: [
         ...precheck.warnings,
-        `读回硬断言未通过（标题:${titleMatched ? "✓" : "✗"} 全规格商家编码:${skuMatched ? "✓" : "✗"} 价格:${priceMatched ? "✓" : "✗"} 库存:${stockMatched ? "✓" : "✗"}），已生成官方 .xlsx 兜底模板 ${fallback.fileName}（${filePath}）`,
+        `读回硬断言未通过（标题:${titleMatched ? "✓" : "✗"} 全规格商家编码:${skuMatched ? "✓" : "✗"} 价格:${priceMatched ? "✓" : "✗"} 库存:${stockMatched ? "✓" : "✗"} 发货模式/预售天数:${shipModeMatched ? "✓" : "✗"}），已生成官方 .xlsx 兜底模板 ${fallback.fileName}（${filePath}）`,
       ],
     };
   }
+  const extraWarnings = [...precheck.warnings];
+  if (execRes.productId && opts.cloud) {
+    const skusToBind = [...new Set([spec.skuCode, ...spec.skus.map((s) => s.skuCode)].map((s) => s.trim()).filter(Boolean))];
+    for (const skuCode of skusToBind) {
+      try {
+        await opts.cloud.invoke("admin.bindStyleDoudianProduct", { skuCode, doudianProductId: execRes.productId });
+      } catch (err) {
+        const msg = `自动绑定款式 ${skuCode} 抖店商品 ID (${execRes.productId}) 失败：${errMsg(err)}`;
+        console.warn(`[productCloneWriter] ${msg}`);
+        extraWarnings.push(msg);
+      }
+    }
+  }
   return {
     ok: true, driver: "ego_cdp", mode: execRes.mode, ...(execRes.productId ? { productId: execRes.productId } : {}),
-    readbackVerified: check.rb, ...(precheck.warnings.length > 0 ? { warnings: precheck.warnings } : {}),
+    readbackVerified: check.rb, ...(extraWarnings.length > 0 ? { warnings: extraWarnings } : {}),
   };
 }

@@ -607,9 +607,20 @@ test("R3 M8-06: all 13 WorkstationExceptionCard kinds render dedicated 1-click a
     assert.equal(dom.spotlightModal.open, true);
     assert.ok(adminCalls.some((c) => c.action === "admin.lookupOrderFulfillmentCard" && c.payload.externalOrderId === "69590001"));
 
-    // 4. data-ws-download-xlsx="stock" downloads stock xlsx
-    await clickButton({ attrs: { "data-ws-download-xlsx": "stock" } });
-    assert.ok(wsCalls.some((c) => c.path === "/api/workstation/xlsx/stock"));
+    // 4. data-ws-download-xlsx="stock" generates and downloads stock xlsx client-side (works offline too)
+    const stockBlobs: Blob[] = [];
+    const prevCreateObj = URL.createObjectURL, prevRevokeObj = URL.revokeObjectURL;
+    URL.createObjectURL = ((b: Blob) => { stockBlobs.push(b); return "blob:stock-xlsx"; }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = () => {};
+    try {
+      await clickButton({ attrs: { "data-ws-download-xlsx": "stock" } });
+      assert.equal(stockBlobs.length, 1);
+      const stockBytes = new Uint8Array(await stockBlobs[0]!.arrayBuffer());
+      assert.equal(stockBytes[0], 0x50); assert.equal(stockBytes[1], 0x4b);
+    } finally {
+      URL.createObjectURL = prevCreateObj;
+      URL.revokeObjectURL = prevRevokeObj;
+    }
 
     // 5. data-ws-run-selfcheck="full" triggers self-check modal & API
     await clickButton({ attrs: { "data-ws-run-selfcheck": "full" } });

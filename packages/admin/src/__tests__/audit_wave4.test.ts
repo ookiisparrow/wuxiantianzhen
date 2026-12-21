@@ -127,51 +127,66 @@ test("[S-09] handleDispatchWave('dispatch_urgent') filters urgent-only weaverIds
   });
 });
 
-test("[A-01 & F-02] Workstation calls & WS carry X-Workstation-Token; product .xlsx uses live tax-brake safe stock, includes -CUST, and blocks on yarn deficit", async () => {
-  let seenWsHdr = "", seenXlsxHdr = "", seenSpec: any = null, mockSafe = 14;
+test("[A-01 & F-02] Workstation calls & WS carry X-Workstation-Token; product .xlsx uses live tax-brake safe stock offline, includes -CUST, and blocks on yarn deficit", async () => {
+  let seenWsHdr = "", mockSafe = 14;
+  const createdBlobs: Blob[] = [];
   await withEnv({
     dom: true,
     fetchImpl: (async (url: any, init?: RequestInit) => {
       const u = String(url), h = (init?.headers ?? {}) as Record<string, string>;
       if (u.endsWith("/api/workstation/status")) { seenWsHdr = h["X-Workstation-Token"] || ""; return jsonResp({ ok: true, data: {} }); }
-      if (u.endsWith("/api/workstation/xlsx/product")) {
-        seenXlsxHdr = h["X-Workstation-Token"] || ""; seenSpec = JSON.parse(String(init?.body ?? "{}")).spec;
-        return { ok: true, status: 200, blob: async () => new Blob(["PK\x03\x04"]) } as unknown as Response;
-      }
       const req = JSON.parse(String(init?.body ?? "{}"));
       return jsonResp({ ok: true, data: req.action === "admin.liveSafeStockPlan" ? { "TZ-MOMO-01": { readyStock: 2, craftCapacity: mockSafe - 2, totalSafeQty: mockSafe } } : {} });
     }) as typeof fetch,
   }, async (dom) => {
-    STATE.workstationToken = "ws_secret_tok_987";
-    await callWorkstation("/api/workstation/status");
-    assert.deepEqual([buildWorkstationWsUrl(), seenWsHdr], ["ws://127.0.0.1:3881?token=ws_secret_tok_987", "ws_secret_tok_987"]);
-    assert.deepEqual([
-      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=3989" }),
-      resolveLoopbackWorkstationPort({ hostname: "localhost", search: "?wsPort=3989" }),
-      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=80" }),
-      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=70000" }),
-      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=abc" }),
-      resolveLoopbackWorkstationPort({ hostname: "evil.example", search: "?wsPort=3989" }),
-      resolveLoopbackWorkstationPort({ hostname: "wxtz.tcloudbaseapp.com", search: "?wsPort=3989" }),
-      resolveLoopbackWorkstationPort(null),
-    ], [3989, 3989, 3881, 3881, 3881, 3881, 3881, 3881]);
-    STATE.studioAssets.yarns = [{ _id: "YARN-WHITE-01", name: "奶白棉", unitWeightG: 50, unitCostFen: 400, status: "active" }];
-    Object.assign(STATE.prod, {
-      skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线小挂件包包挂饰", priceYuan: 58, yarnPoolYuan: 5.0,
-      accessoryYuan: 1.8, wasteRateBp: 1000, enableCustom: true, customExtraYuan: 10, selectedYarns: { "YARN-WHITE-01": 20 },
-    });
-    await handleDownloadProductXlsx();
-    mockSafe = 0;
-    const braked = buildProductXlsxSpec(
-      { skuCode: "TZ-MOMO-01", title: "测试", priceFen: 5800, enableCustomEmbroiderySku: false, shipMode: { kind: "presale", days: 5 }, publishAction: "save_draft" },
-      { "TZ-MOMO-01": { totalSafeQty: 0, taxBrake: { level: "hard_stop" } } },
-    );
-    assert.deepEqual([seenXlsxHdr, seenSpec.skus.map((s: any) => [s.skuCode, s.priceFen, s.initialSafeStock]), braked.skus[0]!.initialSafeStock],
-      ["ws_secret_tok_987", [["TZ-MOMO-01", 5800, 7], ["TZ-MOMO-01-CUST", 6800, 7]], 0]);
-    STATE.prod.yarnPoolYuan = 1.0;
-    await assert.rejects(() => handleDownloadProductXlsx(), /防亏空硬拦截/);
-    STATE.tab = "product"; renderAll();
-    assert.match(dom!.appRoot.innerHTML, /id="btnProdDownloadXlsx"[^>]*disabled/);
+    const prevCreateUrl = URL.createObjectURL, prevRevokeUrl = URL.revokeObjectURL;
+    URL.createObjectURL = ((b: Blob) => { createdBlobs.push(b); return "blob:mock-prod"; }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = () => {};
+    try {
+      STATE.workstationToken = "ws_secret_tok_987";
+      await callWorkstation("/api/workstation/status");
+      assert.deepEqual([buildWorkstationWsUrl(), seenWsHdr], ["ws://127.0.0.1:3881?token=ws_secret_tok_987", "ws_secret_tok_987"]);
+      assert.deepEqual([
+        resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=3989" }),
+        resolveLoopbackWorkstationPort({ hostname: "localhost", search: "?wsPort=3989" }),
+        resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=80" }),
+        resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=70000" }),
+        resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=abc" }),
+        resolveLoopbackWorkstationPort({ hostname: "evil.example", search: "?wsPort=3989" }),
+        resolveLoopbackWorkstationPort({ hostname: "wxtz.tcloudbaseapp.com", search: "?wsPort=3989" }),
+        resolveLoopbackWorkstationPort(null),
+      ], [3989, 3989, 3881, 3881, 3881, 3881, 3881, 3881]);
+      STATE.studioAssets.yarns = [{ _id: "YARN-WHITE-01", name: "奶白棉", unitWeightG: 50, unitCostFen: 400, status: "active" }];
+      Object.assign(STATE.prod, {
+        skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线小挂件包包挂饰", priceYuan: 58, yarnPoolYuan: 5.0,
+        accessoryYuan: 1.8, wasteRateBp: 1000, enableCustom: true, customExtraYuan: 10, selectedYarns: { "YARN-WHITE-01": 20 },
+      });
+      await handleDownloadProductXlsx();
+      assert.equal(createdBlobs.length, 1);
+      const xlsxBytes = new Uint8Array(await createdBlobs[0]!.arrayBuffer());
+      assert.equal(xlsxBytes[0], 0x50); assert.equal(xlsxBytes[1], 0x4b);
+      const xlsxXml = Buffer.from(xlsxBytes).toString("utf8");
+      assert.ok(xlsxXml.includes("TZ-MOMO-01") && xlsxXml.includes("TZ-MOMO-01-CUST"), "product .xlsx must embed base and -CUST SKUs");
+      assert.ok(xlsxXml.includes("<v>7</v>") || xlsxXml.includes(">7<"), "product .xlsx must embed live safe stock qty 7");
+      const liveSpec = buildProductXlsxSpec(
+        { skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线小挂件包包挂饰", priceFen: 5800, enableCustomEmbroiderySku: true, customEmbroideryExtraFen: 1000, shipMode: { kind: "presale", days: 5 }, publishAction: "save_draft" },
+        { "TZ-MOMO-01": { readyStock: 2, craftCapacity: 12, totalSafeQty: 14 } },
+      );
+      mockSafe = 0;
+      const braked = buildProductXlsxSpec(
+        { skuCode: "TZ-MOMO-01", title: "测试", priceFen: 5800, enableCustomEmbroiderySku: false, shipMode: { kind: "presale", days: 5 }, publishAction: "save_draft" },
+        { "TZ-MOMO-01": { totalSafeQty: 0, taxBrake: { level: "hard_stop" } } },
+      );
+      assert.deepEqual([liveSpec.skus.map((s: any) => [s.skuCode, s.priceFen, s.initialSafeStock]), braked.skus[0]!.initialSafeStock],
+        [[["TZ-MOMO-01", 5800, 7], ["TZ-MOMO-01-CUST", 6800, 7]], 0]);
+      STATE.prod.yarnPoolYuan = 1.0;
+      await assert.rejects(() => handleDownloadProductXlsx(), /防亏空硬拦截/);
+      STATE.tab = "product"; renderAll();
+      assert.match(dom!.appRoot.innerHTML, /id="btnProdDownloadXlsx"[^>]*disabled/);
+    } finally {
+      URL.createObjectURL = prevCreateUrl;
+      URL.revokeObjectURL = prevRevokeUrl;
+    }
   });
 });
 

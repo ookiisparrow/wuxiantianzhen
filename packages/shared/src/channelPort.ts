@@ -33,8 +33,12 @@ export interface DoudianListingDraftSpec {
   skuCode: string; templateProductId: string; leafCategoryId: string; title: string;
   mainImagePaths: string[]; detailImagePaths: string[];
   shipMode: DoudianShipMode; skus: DoudianListingSkuSpec[]; publishAction: DoudianPublishAction;
+  applicableAge?: string;
 }
-export interface DoudianListingReadback { title: string; skuCodes: string[]; pricesFen: number[]; stocks: number[] }
+export interface DoudianListingReadback {
+  title: string; skuCodes: string[]; pricesFen: number[]; stocks: number[];
+  shipModeKind?: "spot" | "presale"; presaleDays?: number | null;
+}
 export interface DoudianListingResult {
   ok: boolean; driver: ChannelDriverKind;
   mode: "SaveDraft" | "ReadyForHumanPublish" | "SubmittedForReview" | "XlsxFallback";
@@ -121,10 +125,15 @@ export const DEFAULT_DOUDIAN_GOLDEN_TEMPLATE = Object.freeze({
 });
 export const DOUDIAN_TITLE_MIN_BYTES = 15;
 export const DOUDIAN_TITLE_MAX_BYTES = 60;
+export const MAX_DOUDIAN_PRESALE_DAYS = 14;
+export const REQUIRED_APPLICABLE_AGE = "14岁及以上";
+export const DEFAULT_PLATFORM_TECH_FEE_BP = 500;
+export const ZERO_PROFIT_MAX_MARGIN_FEN = 200;
 
 export const DOUDIAN_FORBIDDEN_TITLE_WORDS: readonly string[] = Object.freeze([
-  "零抽佣", "公益", "慈善", "助残", "儿童玩具", "婴幼儿玩具", "国家级", "世界级", "最高级",
-  "第一品牌", "全网第一", "全网最低", "最便宜", "绝对", "极品", "顶级", "万能", "秒杀全网",
+  "零抽佣", "公益", "慈善", "助残",
+  "宝宝", "婴儿", "婴童", "幼童", "儿童", "少儿", "玩具", "安抚偶", "儿童玩具", "婴幼儿玩具",
+  "国家级", "世界级", "最高级", "第一品牌", "全网第一", "全网最低", "最便宜", "绝对", "极品", "顶级", "万能", "秒杀全网",
 ]);
 
 const SKU_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,39}$/;
@@ -142,9 +151,34 @@ export function findForbiddenTitleWords(title: string): string[] {
 export interface ListingPricingGuardInput {
   craftFeeFen: number; materialCostFen: number; yarnPoolAccrualFen: number;
   weaverShipShareFen?: number; platformOverheadFen?: number;
+  royaltyFen?: number; creatorQcFeeFen?: number; trafficCommissionBp?: number;
+  platformTechFeeBp?: number; isZeroProfitSku?: boolean; customCraftBonusFen?: number;
+  mpPriceFen?: number;
 }
 export interface DoudianListingValidationResult {
   valid: boolean; byteLen: number; forbiddenWords: string[]; errors: string[]; warnings: string[];
+}
+
+export function computeMinBreakEvenPriceFen(
+  guard: Pick<
+    ListingPricingGuardInput,
+    "craftFeeFen" | "yarnPoolAccrualFen" | "weaverShipShareFen" | "platformOverheadFen" | "royaltyFen" | "creatorQcFeeFen" | "trafficCommissionBp" | "platformTechFeeBp"
+  >,
+  opts?: { extraCraftFeeFen?: number },
+): number {
+  const fixedFen =
+    Math.max(0, Number(guard.craftFeeFen) || 0) +
+    Math.max(0, Number(opts?.extraCraftFeeFen) || 0) +
+    Math.max(0, Number(guard.yarnPoolAccrualFen) || 0) +
+    Math.max(0, guard.weaverShipShareFen !== undefined ? Number(guard.weaverShipShareFen) : 300) +
+    Math.max(0, Number(guard.platformOverheadFen) || 0) +
+    Math.max(0, Number(guard.royaltyFen) || 0) +
+    Math.max(0, Number(guard.creatorQcFeeFen) || 0);
+  const techBp = Math.max(0, guard.platformTechFeeBp !== undefined ? Number(guard.platformTechFeeBp) : DEFAULT_PLATFORM_TECH_FEE_BP);
+  const trafficBp = Math.max(0, Number(guard.trafficCommissionBp) || 0);
+  const totalFeeBp = techBp + trafficBp;
+  if (totalFeeBp >= 10_000) return Number.POSITIVE_INFINITY;
+  return Math.ceil((fixedFen * 10_000) / (10_000 - totalFeeBp));
 }
 
 export function validateDoudianListingDraft(
@@ -185,22 +219,40 @@ export function validateDoudianListingDraft(
   }
 
   if (spec.shipMode.kind === "presale") {
-    if (!Number.isSafeInteger(spec.shipMode.days) || spec.shipMode.days < 2 || spec.shipMode.days > 45) {
-      errors.push(`预售发货天数须为 2–45 天的整数（当前：${spec.shipMode.days}）`);
+    if (!Number.isSafeInteger(spec.shipMode.days) || spec.shipMode.days < 2 || spec.shipMode.days > MAX_DOUDIAN_PRESALE_DAYS) {
+      errors.push(`预售发货天数须为 2–${MAX_DOUDIAN_PRESALE_DAYS} 天的整数（抖店 15 天规则内预留 24 小时揽收缓冲，当前：${spec.shipMode.days}）`);
     }
   } else if (spec.shipMode.hours !== 24 && spec.shipMode.hours !== 48) {
     errors.push("现货发货时效仅支持 24 或 48 小时");
   }
 
+  if (spec.applicableAge !== undefined && spec.applicableAge.trim() !== REQUIRED_APPLICABLE_AGE) {
+    errors.push(`适用年龄属性必须为「${REQUIRED_APPLICABLE_AGE}」（防触及儿童玩具 3C 红线，当前：${spec.applicableAge.trim() || "(空)"}）`);
+  }
+
   if (pricingGuard) {
-    const { craftFeeFen, materialCostFen, yarnPoolAccrualFen, weaverShipShareFen = 300, platformOverheadFen = 0 } = pricingGuard;
+    const { materialCostFen, yarnPoolAccrualFen } = pricingGuard;
     if (yarnPoolAccrualFen < materialCostFen) {
       errors.push(`线材池计提（¥${(yarnPoolAccrualFen / 100).toFixed(2)}）低于 BOM 核算材料费（¥${(materialCostFen / 100).toFixed(2)}），严防线材池亏空`);
     }
-    const minPriceFen = craftFeeFen + yarnPoolAccrualFen + weaverShipShareFen + platformOverheadFen;
-    for (const s of spec.skus ?? []) {
-      if (Number.isSafeInteger(s.priceFen) && s.priceFen < minPriceFen) {
-        errors.push(`规格 ${s.skuCode} 售价（¥${(s.priceFen / 100).toFixed(2)}）低于成本底线（工价+线材池+织女运费分摊+平台杂费 = ¥${(minPriceFen / 100).toFixed(2)}）`);
+    const baseMinPriceFen = computeMinBreakEvenPriceFen(pricingGuard);
+    if (!Number.isFinite(baseMinPriceFen)) {
+      errors.push("平台技术服务费与达人分佣比例之和不得达到或超过 100%");
+    } else {
+      for (const s of spec.skus ?? []) {
+        const extraCraftFeeFen = String(s.skuCode ?? "").trim().endsWith("-CUST") ? (pricingGuard.customCraftBonusFen ?? 0) : 0;
+        const minPriceFen = extraCraftFeeFen > 0 ? computeMinBreakEvenPriceFen(pricingGuard, { extraCraftFeeFen }) : baseMinPriceFen;
+        if (Number.isSafeInteger(s.priceFen) && s.priceFen < minPriceFen) {
+          errors.push(`规格 ${s.skuCode} 售价（¥${(s.priceFen / 100).toFixed(2)}）低于成本底线（含版权/审照/分佣/技术服务费保本底线 ¥${(minPriceFen / 100).toFixed(2)}）`);
+        } else if (pricingGuard.isZeroProfitSku === true && Number.isSafeInteger(s.priceFen) && s.priceFen > minPriceFen + ZERO_PROFIT_MAX_MARGIN_FEN) {
+          errors.push(`无利润公开账目专款（isZeroProfitSku）规格 ${s.skuCode} 售价（¥${(s.priceFen / 100).toFixed(2)}）超出保本容差上限（¥${((minPriceFen + ZERO_PROFIT_MAX_MARGIN_FEN) / 100).toFixed(2)}）`);
+        }
+      }
+      if (pricingGuard.mpPriceFen !== undefined) {
+        const baseSku = (spec.skus ?? []).find((s) => String(s.skuCode ?? "").trim() === skuCode) ?? spec.skus?.[0];
+        if (baseSku && Number.isSafeInteger(baseSku.priceFen) && baseSku.priceFen !== pricingGuard.mpPriceFen) {
+          errors.push(`双端同价拦截：抖店售价（¥${(baseSku.priceFen / 100).toFixed(2)}）与小程序售价（¥${(pricingGuard.mpPriceFen / 100).toFixed(2)}）不一致`);
+        }
       }
     }
   }

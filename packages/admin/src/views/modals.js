@@ -77,7 +77,10 @@ export function patchProductDerivedUI() {
   const blocked = eco.yarnPoolDeficit || hasOut || !titleOk;
   for (const id of ["btnProdPubAll", "btnProdPubMini"]) { const b = byId(id); if (b) b.disabled = blocked; }
   const dlXlsx = byId("btnProdDownloadXlsx");
-  if (dlXlsx) dlXlsx.disabled = blocked || !STATE.wsOnline;
+  if (dlXlsx) {
+    dlXlsx.disabled = blocked;
+    if (!blocked) dlXlsx.removeAttribute("title");
+  }
   const mb = byId("marginBarMount");
   if (mb) {
     const warn = (!p.isZeroProfitSku && eco.marginPct < 20) || eco.yarnPoolDeficit;
@@ -137,9 +140,9 @@ export function renderSafeStockModalBody() {
     subBox(html`<div class="kv-line"><strong>${sku}</strong>${badge("b-brand", `推荐可售 ${v.totalSafeQty} 件`)}</div><div class="q-sub">现货余货 ${v.readyStock} + 排产净产能 ${v.craftCapacity}</div>`),
   )}</div>` : html`<div class="q-sub">点击「重新实时演算可售库存」读取实时产能与余货上限。</div>`;
   setHtml(byId("safeStockBody"), html`<div class="form-grid-2">
-      ${dlgFld("inpSsHorizon", "制作窗口天数 H（天）", html`<input id="inpSsHorizon" type="number" min="1" max="30" value="${s.horizonDays}" />`)}
-      ${dlgFld("inpSsWeight", `主款 sasa 工时占比（%，papa 自动 ${100 - s.sasaWeightPct}%）`, html`<input id="inpSsWeight" type="number" min="0" max="100" step="5" value="${s.sasaWeightPct}" />`)}
-    </div><div class="fx">${btn("btn-soft btn-xs", "重新实时演算可售库存", html`id="btnSsCalc"`)}${btn("btn-ghost btn-xs", "下载官方 .xlsx 库存表", wsDis ? html`id="btnSsXlsx" ${wsDis}` : html`id="btnSsXlsx"`)}</div>${planHtml}
+      ${dlgFld("inpSsHorizon", "制作窗口天数 H（天，上限 14 天）", html`<input id="inpSsHorizon" type="number" min="1" max="14" value="${Math.min(14, Math.max(1, Number(s.horizonDays || 5)))}" />`)}
+      ${dlgFld("inpSsWeight", `主款 sasa 工时占比（%，其余款式自动按 ${100 - s.sasaWeightPct}% 浮点平分）`, html`<input id="inpSsWeight" type="number" min="0" max="100" step="5" value="${s.sasaWeightPct}" />`)}
+    </div><div class="fx">${btn("btn-soft btn-xs", "重新实时演算可售库存", html`id="btnSsCalc"`)}${btn("btn-ghost btn-xs", "下载官方 .xlsx 库存表", html`id="btnSsXlsx"`)}</div>${planHtml}
     <div class="${tax.salesYuan >= tax.warnYuan ? "guard-note" : "transparent-box"}">本月已卖 ¥${fmt(tax.salesYuan, 2)} · 提醒线 ¥${fmt(tax.warnYuan)} · 刹车线 ¥${fmt(tax.brakeYuan)}（距刹车还剩 ¥${fmt(rem)}）</div>
     <div class="modal-foot">${btn("btn-ghost btn-sm", "关闭", html`id="btnSsCancel"`)}${btn("btn-primary btn-sm", "通过本机助手同步库存到抖店", wsDis ? html`id="btnSsPush" ${wsDis}` : html`id="btnSsPush"`)}</div>`);
 }

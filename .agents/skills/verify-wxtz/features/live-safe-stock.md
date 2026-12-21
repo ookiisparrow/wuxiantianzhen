@@ -4,8 +4,9 @@ Computes tonight's Douyin livestream sellable ceiling per style from active `liv
 
 ## Sub-features
 
-- `#safeStockModal` computes `readyStock`, `craftCapacity`, and `totalSafeQty` across custom horizon days (`#inpSsHorizon`) and share weights (`#inpSsWeight`), and supports `.xlsx` export (`#btnSsXlsx`) or push (`#btnSsPush`).
-- `admin.liveSafeStockPlan` CLI parity matches the rendered modal numbers.
+- `#safeStockModal` computes `readyStock`, `craftCapacity`, and `totalSafeQty` across custom horizon days (`#inpSsHorizon`, capped at `1..14` days to leave 24h pickup buffer inside Douyin's 15-day presale ceiling) and float share weights (`#inpSsWeight`, distributing the remainder proportionally without `Math.floor` zeroing), supports client-side offline `.xlsx` export (`#btnSsXlsx`, enabled even when workstation is offline `?wsPort=65533`), or live push (`#btnSsPush`, requires online workstation).
+- Product page `#btnProdDownloadXlsx` also generates `.xlsx` directly in the Admin frontend and works when the workstation is offline.
+- `admin.liveSafeStockPlan` CLI parity matches the rendered modal numbers and rejects `horizonDays > 14`.
 
 ## How to get to it (user POV)
 

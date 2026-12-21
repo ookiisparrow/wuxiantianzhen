@@ -294,7 +294,7 @@ test("S-12: OpenAPI driver checks err_no, honors allowAutoIncrease===false, pagi
     statePath: null, queuePath: null, initialConfig: { channelDriver: "doudian_openapi", cloudAdminToken: "tok_open" },
     openApiConfig: { appKey: "k", appSecret: "s", accessToken: "t", shopId: "D1" },
     cloudClient: makeMockCloud({
-      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "doudian_openapi" } }),
+      "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" } }),
       "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
       "admin.overview": () => ({ aftersaleCases: [{ packageId: "pkg_c1", aftersaleState: "cancel_pickup_pending", externalOrderIds: ["69485550099"], trackingNo: "YD999" }] }),
     }),
@@ -490,7 +490,7 @@ test("Q-08: Self-check never caches red reports, bypasses cache on heal, reads d
     statePath: null, queuePath: null, initialConfig: { doudianShopId: "D2", cloudAdminToken: "" },
     openApiConfig: { appKey: "k", appSecret: "s", accessToken: "t", shopId: "D2" },
     cloudClient: makeMockCloud({
-      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "doudian_openapi" } }),
+      "admin.getSettingsSnapshot": () => ({ entity: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi" } }),
       "admin.systemHealthCheck": () => ({ healthy: true, status: "green" }),
       "admin.listDoudianDispatchQueue": (p) => { queueQueryShops.push(typeof p.doudianShopId === "string" ? p.doudianShopId : undefined); return { groups: [] }; },
     }),

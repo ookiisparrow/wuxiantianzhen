@@ -310,8 +310,143 @@ export async function switchTab(nextTab) {
 /** @param {string} id @returns {AdminInboxTask | null} */
 export const findTaskById = (id) => [...STATE.tasks, ...STATE.resolvedToday].find((t) => t.id === id) || null;
 
+const XLSX_XML_HEADER = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`;
+const XLSX_CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, i) => {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  return c >>> 0;
+});
+
+/** @param {Uint8Array} bytes @returns {number} */
+function xlsxCrc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = (XLSX_CRC32_TABLE[(c ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** @param {string} value @returns {string} */
+const escapeXlsxXml = (value) =>
+  String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+/** @param {number} zeroBasedCol @returns {string} */
+function xlsxColLetters(zeroBasedCol) {
+  let n = zeroBasedCol + 1, out = "";
+  while (n > 0) {
+    out = String.fromCharCode(65 + ((n - 1) % 26)) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/** @param {ReadonlyArray<ReadonlyArray<string | number>>} rows @returns {string} */
+function buildXlsxWorksheetXml(rows) {
+  const rowXml = rows.map((cells, rIdx) => {
+    const rNo = rIdx + 1;
+    const cellXml = cells.map((v, cIdx) => {
+      const ref = `${xlsxColLetters(cIdx)}${rNo}`;
+      return typeof v === "number" && Number.isFinite(v)
+        ? `<c r="${ref}"><v>${v}</v></c>`
+        : `<c r="${ref}" t="inlineStr"><is><t>${escapeXlsxXml(String(v ?? ""))}</t></is></c>`;
+    }).join("");
+    return `<row r="${rNo}">${cellXml}</row>`;
+  }).join("");
+  return `${XLSX_XML_HEADER}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`;
+}
+
+/** @param {string} sheetName @param {ReadonlyArray<ReadonlyArray<string | number>>} rows @returns {Uint8Array} */
+export function buildSimpleXlsxBytes(sheetName, rows) {
+  const cleanName = String(sheetName || "Sheet1").replace(/[\\/?*[\]:]/g, "").slice(0, 31) || "Sheet1";
+  const relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const pkgRelNs = "http://schemas.openxmlformats.org/package/2006/relationships";
+  /** @type {Array<[string, string]>} */
+  const entries = [
+    ["[Content_Types].xml", `${XLSX_XML_HEADER}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`],
+    ["_rels/.rels", `${XLSX_XML_HEADER}<Relationships xmlns="${pkgRelNs}"><Relationship Id="rId1" Type="${relNs}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ["xl/workbook.xml", `${XLSX_XML_HEADER}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${relNs}"><sheets><sheet name="${escapeXlsxXml(cleanName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+    ["xl/_rels/workbook.xml.rels", `${XLSX_XML_HEADER}<Relationships xmlns="${pkgRelNs}"><Relationship Id="rId1" Type="${relNs}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`],
+    ["xl/worksheets/sheet1.xml", buildXlsxWorksheetXml(rows)],
+  ];
+  const enc = new TextEncoder();
+  /** @type {Uint8Array[]} */
+  const localParts = [];
+  /** @type {Uint8Array[]} */
+  const centralParts = [];
+  let offset = 0;
+  for (const [name, xml] of entries) {
+    const nameBytes = enc.encode(name), rawBytes = enc.encode(xml), crc = xlsxCrc32(rawBytes);
+    const lh = new Uint8Array(30), lhv = new DataView(lh.buffer);
+    lhv.setUint32(0, 0x04034b50, true); lhv.setUint16(4, 20, true); lhv.setUint16(6, 0x0800, true); lhv.setUint16(8, 0, true);
+    lhv.setUint32(14, crc, true); lhv.setUint32(18, rawBytes.length, true); lhv.setUint32(22, rawBytes.length, true); lhv.setUint16(26, nameBytes.length, true);
+    localParts.push(lh, nameBytes, rawBytes);
+    const ch = new Uint8Array(46), chv = new DataView(ch.buffer);
+    chv.setUint32(0, 0x02014b50, true); chv.setUint16(4, 20, true); chv.setUint16(6, 20, true); chv.setUint16(8, 0x0800, true); chv.setUint16(10, 0, true);
+    chv.setUint32(16, crc, true); chv.setUint32(20, rawBytes.length, true); chv.setUint32(24, rawBytes.length, true); chv.setUint16(28, nameBytes.length, true); chv.setUint32(42, offset, true);
+    centralParts.push(ch, nameBytes);
+    offset += lh.length + nameBytes.length + rawBytes.length;
+  }
+  const cdLen = centralParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, entries.length, true); ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdLen, true); ev.setUint32(16, offset, true);
+  const allParts = [...localParts, ...centralParts, eocd];
+  const out = new Uint8Array(allParts.reduce((s, p) => s + p.length, 0));
+  let pos = 0;
+  for (const p of allParts) { out.set(p, pos); pos += p.length; }
+  return out;
+}
+
+/** @param {ReadonlyArray<{ title: string; leafCategoryId: string; templateProductId: string; shipMode: { kind: "spot"; hours: number } | { kind: "presale"; days: number }; skus: ReadonlyArray<{ specLabel?: string; skuCode: string; priceFen: number; initialSafeStock: number }>; mainImagePaths?: readonly string[]; detailImagePaths?: readonly string[] }>} specs @returns {Uint8Array} */
+export function generateProductImportXlsxBytes(specs) {
+  /** @type {Array<Array<string | number>>} */
+  const rows = [
+    ["商品标题", "叶子类目ID", "母版商品ID", "规格名称", "商家编码", "售价(元)", "初始库存", "发货模式", "主图本地路径", "详情图本地路径"],
+  ];
+  for (const spec of specs) {
+    const shipText = spec.shipMode.kind === "spot" ? `现货(${spec.shipMode.hours}小时)` : `全款预售(${spec.shipMode.days}天)`;
+    for (const sku of spec.skus || []) {
+      rows.push([
+        spec.title, spec.leafCategoryId, spec.templateProductId, sku.specLabel || "默认款", sku.skuCode,
+        Number((Number(sku.priceFen || 0) / 100).toFixed(2)), Math.max(0, Math.floor(Number(sku.initialSafeStock || 0))), shipText,
+        (spec.mainImagePaths || []).join(";"), (spec.detailImagePaths || []).join(";"),
+      ]);
+    }
+  }
+  return buildSimpleXlsxBytes("抖店批量建品", rows);
+}
+
+/** @param {ReadonlyArray<{ productId?: string; skuCode: string; currentShelfStock?: number; targetStock: number; allowAutoIncrease?: boolean }>} targets @returns {Uint8Array} */
+export function generateStockUpdateXlsxBytes(targets) {
+  /** @type {Array<Array<string | number>>} */
+  const rows = [["商品ID", "商家编码", "原在架库存", "改后安全库存"]];
+  for (const t of targets) {
+    if (t.allowAutoIncrease === false && typeof t.currentShelfStock === "number" && t.targetStock >= t.currentShelfStock) continue;
+    rows.push([t.productId ?? "", t.skuCode, t.currentShelfStock ?? "", Math.max(0, Math.floor(Number(t.targetStock || 0)))]);
+  }
+  return buildSimpleXlsxBytes("抖店批量改库存", rows);
+}
+
+/** @param {Uint8Array} bytes @param {string} filename @param {string} toastMsg @param {string} [logMsg] */
+export function downloadClientXlsx(bytes, filename, toastMsg, logMsg = "") {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  downloadBlobFile(filename, new Blob([copy.buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+  if (logMsg) addLog(logMsg);
+  if (toastMsg) showToast(toastMsg);
+}
+
 /** @param {string} route @param {unknown} body @param {string} filename @param {string} errLabel @param {string} toastMsg @param {string} [logMsg] */
 export async function downloadWorkstationXlsx(route, body, filename, errLabel, toastMsg, logMsg = "") {
+  const payload = body && typeof body === "object" ? /** @type {Record<string, unknown>} */ (body) : null;
+  if (route === "/api/workstation/xlsx/product" && payload?.spec && typeof payload.spec === "object") {
+    const spec = /** @type {Parameters<typeof generateProductImportXlsxBytes>[0][number]} */ (payload.spec);
+    downloadClientXlsx(generateProductImportXlsxBytes([spec]), filename, toastMsg, logMsg);
+    return;
+  }
+  if (route === "/api/workstation/xlsx/stock" && Array.isArray(payload?.targets)) {
+    const targets = /** @type {Parameters<typeof generateStockUpdateXlsxBytes>[0]} */ (payload.targets);
+    downloadClientXlsx(generateStockUpdateXlsxBytes(targets), filename, toastMsg, logMsg);
+    return;
+  }
   let res;
   try {
     res = await fetch(`${WORKSTATION_HTTP}${route}`, {

@@ -180,7 +180,7 @@ test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-C
       regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
     });
     const snap0 = await callAdmin("admin.getSettingsSnapshot");
-    const upd = await callAdmin("admin.updateSettings", { doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
+    const upd = await callAdmin("admin.updateSettings", { finance: { legalEntityId: "ltd" }, doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
     assert.deepEqual([snap0.doudian.driver, snap0.bagStickers.lowStockQueue.length, upd.snapshot.doudian.driver, upd.snapshot.dispatch.reviewSlaHours], ["ego_cdp", 1, "doudian_openapi", 3]);
     const dev = await callAdmin("admin.issueDeviceSession", { deviceLabel: "客服伴侣", deviceType: "chrome_ext" });
     const devList = await callAdmin("admin.listDeviceSessions");

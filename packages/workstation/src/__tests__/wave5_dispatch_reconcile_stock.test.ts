@@ -174,6 +174,8 @@ test("Wave 5 [M8-07 & M8-08]: clone listing binds -CUST SKU, allowAutoIncrease=f
           skuCodes: ["TZ-NEW-807", "TZ-NEW-807-CUST"],
           pricesFen: [5800, 6800],
           stocks: [5, 3],
+          shipModeKind: "presale" as const,
+          presaleDays: 7,
         },
       }),
       capturePassiveJson: async () => makeOkCap("https://fxg.jinritemai.com/product/tproduct/list", {

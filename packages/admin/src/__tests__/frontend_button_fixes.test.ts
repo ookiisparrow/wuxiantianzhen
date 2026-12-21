@@ -448,7 +448,7 @@ test("[Bug #6 & #7] revoking issued device clears banner immediately and closing
   }
 });
 
-test("[Bug #8] offline disables xlsx/push buttons and btnSsXlsx reads live horizon/weight + loads studioAssets", async () => {
+test("[Bug #8] offline keeps xlsx enabled while disabling push, caps horizon<=14, and btnSsXlsx reads live horizon/weight + generates client xlsx", async () => {
   const dom = installDom();
   const prevFetch = globalThis.fetch;
   const prevCreateUrl = URL.createObjectURL;
@@ -459,18 +459,19 @@ test("[Bug #8] offline disables xlsx/push buttons and btnSsXlsx reads live horiz
     STATE.studioAssets.yarns = [{ _id: "YARN-WHITE-01", name: "奶白", unitWeightG: 50, unitCostFen: 400, status: "active" }];
     STATE.prod.yarnPoolYuan = 6;
     renderSafeStockModalBody();
-    assert.match(dom.safeStockBody.innerHTML, /id="btnSsXlsx"[^>]*disabled/);
+    assert.doesNotMatch(dom.safeStockBody.innerHTML, /id="btnSsXlsx"[^>]*disabled/);
     assert.match(dom.safeStockBody.innerHTML, /id="btnSsPush"[^>]*disabled/);
-    assert.match(dom.safeStockBody.innerHTML, /id="inpSsHorizon"[^>]*max="30"/);
+    assert.match(dom.safeStockBody.innerHTML, /id="inpSsHorizon"[^>]*max="14"/);
     assert.match(dom.safeStockBody.innerHTML, /点击「重新实时演算可售库存」/);
 
     STATE.tab = "product";
     renderAll();
-    assert.match(dom.appRoot.innerHTML, /id="btnProdDownloadXlsx"[^>]*disabled/);
+    assert.doesNotMatch(dom.appRoot.innerHTML, /id="btnProdDownloadXlsx"[^>]*disabled/);
 
-    URL.createObjectURL = () => "blob:mock";
+    const capturedBlobs: Blob[] = [];
+    URL.createObjectURL = ((b: Blob) => { capturedBlobs.push(b); return "blob:mock"; }) as typeof URL.createObjectURL;
     URL.revokeObjectURL = () => {};
-    STATE.wsOnline = true;
+    STATE.wsOnline = false;
     STATE.studioAssets = { patterns: [], styles: [], products: [], yarns: [] };
     STATE.safeStock = { horizonDays: 5, sasaWeightPct: 70, plan: { "TZ-SASA-01": { totalSafeQty: 3 } }, pushedSummary: "" };
     dom.makeEl("inpSsHorizon").value = "12";
@@ -478,14 +479,8 @@ test("[Bug #8] offline disables xlsx/push buttons and btnSsXlsx reads live horiz
 
     let catalogLoaded = false;
     let planPayload: any = null;
-    let stockTargets: any[] = [];
-    globalThis.fetch = (async (u: any, init?: RequestInit) => {
-      const url = String(u);
+    globalThis.fetch = (async (_u: any, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}"));
-      if (url.endsWith("/api/workstation/xlsx/stock")) {
-        stockTargets = body.targets;
-        return { ok: true, status: 200, blob: async () => new Blob(["PK\x03\x04"]) } as unknown as Response;
-      }
       if (body.action === "admin.listCatalogStudioAssets") {
         catalogLoaded = true;
         return jsonResp({
@@ -509,12 +504,11 @@ test("[Bug #8] offline disables xlsx/push buttons and btnSsXlsx reads live horiz
     assert.equal(catalogLoaded, true);
     assert.equal(planPayload?.horizonDays, 12);
     assert.equal(planPayload?.shareWeights?.["TZ-SASA-01"], 60);
-    assert.deepEqual(stockTargets, [{
-      skuCode: "TZ-SASA-01",
-      targetStock: 20,
-      productId: "dy_prod_sasa",
-      allowAutoIncrease: true,
-    }]);
+    assert.equal(capturedBlobs.length, 1);
+    const bytes = new Uint8Array(await capturedBlobs[0]!.arrayBuffer());
+    assert.equal(bytes[0], 0x50); assert.equal(bytes[1], 0x4b);
+    const text = Buffer.from(bytes).toString("utf8");
+    assert.ok(text.includes("TZ-SASA-01") && text.includes("dy_prod_sasa") && text.includes("20"));
   } finally {
     globalThis.fetch = prevFetch;
     URL.createObjectURL = prevCreateUrl;

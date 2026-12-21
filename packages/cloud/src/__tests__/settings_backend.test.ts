@@ -31,6 +31,7 @@ test("Settings snapshot defaults, atomic updateSettings validation, protected co
     { doudian: { presaleCoolMin: -1 } }, { yarn: { shippingFeeInProvFen: -100 } }, { settlementPolicy: { douyinReturnAdvanceBp: 0 } },
     { finance: { taxBrakeFen: 7_000_000 } }, { finance: { monthlyRevenueTaxAlertFen: 9_600_000, taxBrakeFen: 9_500_000 } },
     { finance: { taxBrakeFen: 11_000_000, solePropMonthlyCeilingFen: 10_000_000 } }, { finance: { monthlyRevenueTaxAlertFen: 10_500_000, solePropMonthlyCeilingFen: 10_000_000 } },
+    { doudian: { driver: "doudian_openapi" }, finance: { legalEntityId: "sole_prop" } },
     { payment: { selfShipReimbFen: -50 } }, { legal: { contractVersion: "   " } },
   ];
   for (const payload of invalidCases) assert.equal((await h.adminErr("admin.updateSettings", payload)).code, ERROR_CODES.VALIDATION_ERROR, `Expected VALIDATION_ERROR for ${JSON.stringify(payload)}`);
@@ -41,8 +42,8 @@ test("Settings snapshot defaults, atomic updateSettings validation, protected co
     dispatch: { dispatchStart: "09:00", dispatchEnd: "20:00", reviewSlaHours: 4, miniappHorizonDays: 2, douyinHorizonDays: 6, cancelFreeHours: 6, stallPingHours: 12, stallReclaimHours: 3, stockClearDays: 5 },
     yarn: { skeinRedeemUnitFen: 400, minShipSkeins: 4, shippingFeeInProvFen: 300, shippingFeeCrossProvFen: 600 },
     settlementPolicy: { douyinReturnAdvanceBp: 6000 },
-    finance: { legalEntityId: "sole_prop", monthlyRevenueTaxAlertFen: 7_500_000, taxBrakeFen: 9_000_000, solePropMonthlyCeilingFen: 10_000_000 },
-    payment: { oldMchId: "1678012345", newMchId: "", selfShipReimbFen: 650 },
+    finance: { legalEntityId: "ltd", monthlyRevenueTaxAlertFen: 7_500_000, taxBrakeFen: 9_000_000, solePropMonthlyCeilingFen: 10_000_000 },
+    payment: { oldMchId: "1678012345", newMchId: "1678012345", selfShipReimbFen: 650 },
     authMigration: { allowOpenidRebind: true, allowUnionidRebind: false },
     warehouse: { returnAddr: "浙江省杭州市余杭区良渚街道收样退货中心 3 栋 201" },
     legal: { contractVersion: "v2026.12-r2", contractTitle: "《织女承揽协议》", contractBody: "主体承继正文" },
