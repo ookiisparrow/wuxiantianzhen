@@ -94,7 +94,7 @@ export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub
 export async function revokeMatchingActiveDeviceSessions(
   db: DbAdapter, opts: { now: number; keepDeviceId?: string; sub?: string; deviceType?: DevType; deviceLabel?: string; revokeAllActive?: boolean; onDeviceRevoked?: (id: string) => void },
 ): Promise<string[]> {
-  if (opts.revokeAllActive) await backfillAdminDeviceSessionKinds(db, { nowUtcMs: opts.now });
+  await backfillAdminDeviceSessionKinds(db, { nowUtcMs: opts.now });
   const docs = await findAdminDeviceSessionDocs(db), revokedIds: string[] = [];
   for (const doc of docs) {
     const val = readDevSessDoc(doc);

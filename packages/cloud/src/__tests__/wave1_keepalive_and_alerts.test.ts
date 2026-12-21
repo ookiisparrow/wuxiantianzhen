@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asNotificationId, type NotificationDoc, type SystemConfigDoc } from "@wxtz/shared";
 import {
   ALERT_OUTBOX_SCENE,
   alertOutboxDocId,
@@ -749,4 +749,133 @@ test("PR-01b review regressions: assertAdminDeviceSessionActive rejects NaN expi
     () => assertAdminDeviceSessionActive(h.db, "dev_legacy_nokind", now + 1000),
     (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
   );
+
+  // 3. Default issueDeviceSession (replaceExisting=true) must also backfill and revoke matching legacy missing-kind sessions
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_legacy_replace`,
+    value: { sub: "usr_admin_test", deviceLabel: "win11-workstation", deviceType: "win11_helper", expiresAt: now + DAY_MS, revoked: false, createdAt: now - MINUTE_MS },
+    updatedAt: now - MINUTE_MS,
+  });
+  const issued = await h.admin<{ deviceId: string; replacedDeviceIds?: string[] }>(
+    "admin.issueDeviceSession",
+    { deviceLabel: "win11-workstation", deviceType: "win11_helper" },
+    now + 2000,
+  );
+  assert.ok(issued.replacedDeviceIds?.includes("dev_legacy_replace"), "default replaceExisting must replace legacy missing-kind session");
+  await assert.rejects(
+    () => assertAdminDeviceSessionActive(h.db, "dev_legacy_replace", now + 3000),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+});
+
+test("PR-01d adversarial regressions: PR#28-stamped sent CONFIG materializes on direct cleanup, and 24h-expired newer sentAttempt keeps DLQ open & replays once", async () => {
+  const h = createHarness();
+  await h.admin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/pr01d-adv", enabled: true });
+
+  // 1. PR #28-stamped sent=true CONFIG (migratedToNotificationId already set, NOTIFICATIONS doc missing) + direct cleanup without manual migrate
+  const stampedKey = "cronFailWebhook_dailySettleAndReconcile_20261219";
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: stampedKey,
+    value: {
+      alertOutbox: true,
+      dedupKey: `${stampedKey}_a2`,
+      sent: true,
+      pending: false,
+      sentAt: h.now - 10 * MINUTE_MS,
+      sentAttempt: 2,
+      channel: "primary",
+      attempts: 2,
+      kind: "cron_job_failed",
+      migratedToNotificationId: alertOutboxDocId(stampedKey),
+      migratedAt: h.now - 5 * MINUTE_MS,
+    },
+    updatedBy: "system_cron",
+    updatedAt: h.now - 5 * MINUTE_MS,
+  });
+
+  const cleaned = await cleanupLegacyConfigAlertOutbox(h.db, h.now);
+  assert.deepEqual(cleaned.deletedKeys, [stampedKey]);
+  assert.equal(await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, stampedKey), null);
+  const materialized = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(stampedKey));
+  assert.equal(materialized?.status, "sent");
+  assert.equal(materialized?.payload?.sent, true);
+  assert.equal(materialized?.payload?.sentAttempt, 2);
+
+  let webhookCalls = 0;
+  let failWebhook = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    webhookCalls += 1;
+    return new Response(JSON.stringify({ StatusCode: 0 }), { status: failWebhook ? 503 : 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    const dupRes = await sendOperatorAlert({
+      db: h.db,
+      nowUtcMs: h.now + 1000,
+      dedupKey: `${stampedKey}_a2`,
+      outboxConfigKey: stampedKey,
+      outboxExtra: { sentAttempt: 2 },
+      persistOutbox: true,
+      payload: { kind: "cron_job_failed", severity: "critical", title: "dup-after-pr28-cleanup", message: "no dup", ts: h.now + 1000 },
+    });
+    assert.equal(dupRes.deduped, true);
+    assert.equal(dupRes.sent, false);
+    assert.equal(webhookCalls, 0);
+
+    // 2. Older legacy sentAttempt=1 + newer attempt 2 expires after 24h -> DLQ stays open across migrate & replays via admin.resolveDeadLetter
+    const expKey = "cronFailWebhook_dailyDueAndStockAlert_20261219";
+    const expDlqId = `dlq_${expKey}`;
+    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: expKey,
+      value: {
+        alertOutbox: true,
+        dedupKey: `${expKey}_a1`,
+        sent: true,
+        pending: false,
+        sentAt: h.now - 10 * MINUTE_MS,
+        sentAttempt: 1,
+        channel: "primary",
+        attempts: 1,
+        kind: "cron_job_failed",
+        dlqId: expDlqId,
+      },
+      updatedBy: "system_cron",
+      updatedAt: h.now - 10 * MINUTE_MS,
+    });
+    failWebhook = true;
+    await sendOperatorAlert({
+      db: h.db,
+      nowUtcMs: h.now + 2000,
+      dedupKey: `${expKey}_a2`,
+      outboxConfigKey: expKey,
+      outboxExtra: { sentAttempt: 2 },
+      persistOutbox: true,
+      payload: { kind: "cron_job_failed", severity: "critical", title: "attempt2-will-expire", message: "m2", ts: h.now + 2000 },
+    });
+    failWebhook = false;
+    const drainExp = await drainAlertOutbox(h.db, h.now + 2000 + DAY_MS + HOUR_MS);
+    assert.equal(drainExp.expiredCount, 1);
+    const dlqAfterExpire = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
+    assert.equal(dlqAfterExpire?.status, "queued", "24h-expired attempt 2 must keep DLQ open");
+
+    await migrateLegacyConfigAlertOutbox(h.db, h.now + 2000 + DAY_MS + HOUR_MS + 1000);
+    const dlqAfterMigrate = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(expDlqId));
+    assert.equal(dlqAfterMigrate?.status, "queued", "legacy sentAttempt=1 must NOT close open DLQ of 24h-expired attempt 2");
+
+    const callsBeforeReplay = webhookCalls;
+    const resolved = await h.admin<{ status: string; resolutionNote?: string }>(
+      "admin.resolveDeadLetter",
+      { id: expDlqId, note: "manual replay" },
+      h.now + 2000 + DAY_MS + 2 * HOUR_MS,
+    );
+    assert.equal(resolved.status, "resolved");
+    assert.match(resolved.resolutionNote ?? "", /\[replayed\]/);
+    assert.equal(webhookCalls - callsBeforeReplay, 1, "admin.resolveDeadLetter must actually replay expired attempt 2 webhook once");
+    const outboxAfterReplay = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(expKey));
+    assert.equal(outboxAfterReplay?.payload?.sent, true);
+    assert.equal(outboxAfterReplay?.payload?.expired, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

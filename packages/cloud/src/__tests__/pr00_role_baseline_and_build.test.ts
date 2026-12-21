@@ -824,8 +824,17 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
     assert.ok(collected instanceof Set);
     assert.deepEqual([...collected].sort(), ["BAR", "CONTRACT_A", "DIRECT_C", "FOO"]);
 
-    // Fail closed on namespace import of either barrel
+    // Fail closed on namespace import, 2nd-arg dynamic import, template dynamic import, and query-string static import
     fs.writeFileSync(cloudConsumer, `import * as contracts from "${sharedRel}/contracts/cloudContracts.mjs";\n`, "utf8");
+    assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
+
+    fs.writeFileSync(cloudConsumer, `export async function f() { return import("${sharedRel}/index.mjs", {}); }\n`, "utf8");
+    assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
+
+    fs.writeFileSync(cloudConsumer, "export async function f() { return import(`" + sharedRel + "/index.mjs`); }\n", "utf8");
+    assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
+
+    fs.writeFileSync(cloudConsumer, `import { FOO } from "${sharedRel}/index.mjs?cache=1";\nexport const x = FOO;\n`, "utf8");
     assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
