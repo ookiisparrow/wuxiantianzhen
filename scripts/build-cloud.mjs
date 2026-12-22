@@ -5,7 +5,14 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, Worker } from "node:worker_threads";
-import { compactJsWhitespace, decodeJsStringLiteral, tokenizeJsTs } from "./audit/js-lexer.mjs";
+import {
+  compactJsWhitespace,
+  decodeJsStringLiteral,
+  findMatchingTokenDelim as findMatchingDelim,
+  scanJsTsModuleSpecifiers,
+  tokenizeJsTs,
+  unwrapParenTokens,
+} from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
@@ -100,35 +107,6 @@ function decodeModuleSpecifierToken(tok, { allowTemplate = false } = {}) {
     hasEscape: rawInner.includes("\\"),
     isTemplate: tok.type === "template",
   };
-}
-
-function findMatchingDelim(tokens, openIdx, openVal, closeVal) {
-  let depth = 0;
-  for (let i = openIdx; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (tok.type !== "punct") continue;
-    if (tok.value === openVal) depth += 1;
-    else if (tok.value === closeVal) {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-function unwrapParenTokens(tokens, startIdx, endIdx) {
-  let s = startIdx;
-  let e = endIdx;
-  while (
-    e - s >= 2 &&
-    tokens[s]?.type === "punct" &&
-    tokens[s].value === "(" &&
-    findMatchingDelim(tokens, s, "(", ")") === e - 1
-  ) {
-    s += 1;
-    e -= 1;
-  }
-  return { startIdx: s, endIdx: e, unwrapped: s > startIdx };
 }
 
 function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
@@ -567,15 +545,34 @@ function walkSourceTs(dir, out = []) {
   return out;
 }
 
-function rewriteImports(jsCode, depthFromOutRoot) {
+export function rewriteImports(jsCode, depthFromOutRoot) {
   const sharedPrefix = depthFromOutRoot === 0 ? "./shared/index.mjs" : `${"../".repeat(depthFromOutRoot)}shared/index.mjs`;
-  return jsCode
-    .replace(/^[ \t]+$/gm, "")
-    .replace(/(from\s+["'])@wxtz\/shared(["'])/g, `$1${sharedPrefix}$2`)
-    .replace(/(import\s*\(\s*(?:\(\s*)*["'])@wxtz\/shared(["'](?:\s*\))*\s*(?:,|\)))/g, `$1${sharedPrefix}$2`)
-    .replace(/(from\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/g, "$1.mjs$2")
-    .replace(/(^\s*import\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/gm, "$1.mjs$2")
-    .replace(/(import\s*\(\s*(?:\(\s*)*["'](?:\.\.?\/[^"']+))\.ts(["'](?:\s*\))*\s*(?:,|\)))/g, "$1.mjs$2");
+  const cleaned = jsCode.replace(/^[ \t]+$/gm, "");
+  const { specifiers } = scanJsTsModuleSpecifiers(cleaned, {
+    includeRequire: false,
+    includeTypeOnly: false,
+    isDivisionAt: v8IsDivisionAt,
+  });
+  const edits = [];
+  for (const s of specifiers) {
+    let nextClean = null;
+    if (s.cleanSpec === "@wxtz/shared") {
+      nextClean = sharedPrefix;
+    } else if ((s.cleanSpec.startsWith("./") || s.cleanSpec.startsWith("../")) && s.cleanSpec.endsWith(".ts")) {
+      nextClean = `${s.cleanSpec.slice(0, -3)}.mjs`;
+    }
+    if (!nextClean) continue;
+    const q = s.rawLiteral[0] === "'" ? "'" : s.rawLiteral[0] === "`" ? "`" : '"';
+    const suffix = s.cookedSpec.slice(s.cleanSpec.length);
+    edits.push({ start: s.tokenStart, end: s.tokenEnd, text: `${q}${nextClean}${suffix}${q}` });
+  }
+  if (edits.length === 0) return cleaned;
+  edits.sort((a, b) => b.start - a.start);
+  let out = cleaned;
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  }
+  return out;
 }
 
 function compileTree(srcDir, outDir, outSubdir) {

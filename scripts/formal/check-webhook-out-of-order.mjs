@@ -15,7 +15,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { lexJsTs } from "../audit/js-lexer.mjs";
+import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/webhook-out-of-order";
@@ -370,18 +370,20 @@ export function collectEffectiveWebhookOutOfOrderCoveredFiles(rootDir = ROOT, ro
       if (f.endsWith(".cfg") || f.endsWith(".tla")) seen.add(`${MODEL_REL_DIR}/mutants/${f}`);
     }
   }
-  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](@wxtz\/shared(?:\/[^"']+)?|\.\.?\/[^"']+)["']|`(@wxtz\/shared(?:\/[^`$]+)?|\.\.?\/[^`$]+)`)/g;
   while (queue.length > 0) {
     const rel = queue.shift();
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
-    importRe.lastIndex = 0;
-    let m;
-    while ((m = importRe.exec(codeNoComments)) !== null) {
-      const spec = m[1] ?? m[2];
-      if (!spec) continue;
+    const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+      includeRequire: true,
+      includeTypeOnly: true,
+    });
+    for (const s of specifiers) {
+      const spec = s.cleanSpec;
+      if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/")) {
+        continue;
+      }
       const resolved = resolveLocalModule(rootDir, abs, spec);
       if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");

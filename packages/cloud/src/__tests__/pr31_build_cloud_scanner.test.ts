@@ -8,6 +8,7 @@ import {
   assertNoUndeclaredBareImports,
   collectBarrelNamedImports,
   pruneUnreachableCloudModules,
+  rewriteImports,
 } from "../../../../scripts/build-cloud.mjs";
 
 test("PR-31 scanner edge cases: interpolated templates, import methods, import attributes, multi-var exports, star-as exports, circular star exports, and undeclared bare imports", async () => {
@@ -328,6 +329,21 @@ test("PR-33 review regressions: import.meta multi-var export, spread/paren dynam
       () => smokeMod.smokeCloudArtifact(smokeBaseDir, { maxColdStartMs: 500 }),
       /dynamic import target missing.*paren_missing\.mjs -> \.\/missing_paren\.mjs/s,
     );
+
+    const rawJs = [
+      'const msg = \'loaded from "./keep-string.ts" and "@wxtz/shared"\';',
+      'do {} while (false) import "./asi_dep.ts";',
+      'export const a = () => import(/* comment */ "./comment_dep.ts");',
+      'export const b = () => import(`./tpl_dep.ts`);',
+      'export const c = () => import(("@wxtz/shared"));',
+      'export { msg };',
+    ].join("\n");
+    const rewritten = rewriteImports(rawJs, 1);
+    assert.ok(rewritten.includes('\'loaded from "./keep-string.ts" and "@wxtz/shared"\''), rewritten);
+    assert.ok(rewritten.includes('import "./asi_dep.mjs";'), rewritten);
+    assert.ok(rewritten.includes('import(/* comment */ "./comment_dep.mjs")'), rewritten);
+    assert.ok(rewritten.includes("import(`./tpl_dep.mjs`)"), rewritten);
+    assert.ok(rewritten.includes(`import(("${sharedRel}/index.mjs"))`), rewritten);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

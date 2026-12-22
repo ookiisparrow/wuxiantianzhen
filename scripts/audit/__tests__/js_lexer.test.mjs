@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, tokenizeJsTs } from "../js-lexer.mjs";
+import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, scanJsTsModuleSpecifiers, tokenizeJsTs } from "../js-lexer.mjs";
 
 test("lexJsTs preserves exact UTF-16 length alignment across comments, regexes, templates, shebangs, and CRLF continuations", () => {
   const samples = [
@@ -192,4 +192,32 @@ test("decodeJsStringLiteral decodes ECMA-262 escapes and rejects invalid or inte
   assert.equal(decodeJsStringLiteral('"\\01"'), null);
   assert.equal(decodeJsStringLiteral('"\\8"'), null);
   assert.equal(decodeJsStringLiteral('"bad\nstr"'), null);
+});
+
+test("scanJsTsModuleSpecifiers extracts static, dynamic, parenthesized, spread, escaped, and require specifiers while ignoring strings and method names", () => {
+  const sample = [
+    'import type { T } from "./type-only.ts";',
+    'import type from "./value-named-type.ts";',
+    'do {} while (false) import "./asi-side\\u002ets";',
+    'const msg = \'loaded from "./not-an-import.ts"\';',
+    'const obj = { import(x) { return x; } };',
+    'const f = () => ({ ...import(("./spread-paren\\u002ets")), r: (require)(("node\\u003afs" as string)) });',
+    'const d = (x) => import("./" + x);',
+    'export { msg, obj, f, d, type };',
+  ].join("\n");
+  const runtimeOnly = scanJsTsModuleSpecifiers(sample, { includeRequire: true, includeTypeOnly: false });
+  assert.deepEqual(
+    runtimeOnly.specifiers.map((s) => `${s.kind}:${s.cleanSpec}`),
+    [
+      "import_from:./value-named-type.ts",
+      "side_effect:./asi-side.ts",
+      "dynamic:./spread-paren.ts",
+      "require:node:fs",
+    ],
+  );
+  assert.equal(runtimeOnly.unresolvableDynamicCount, 1);
+
+  const withTypes = scanJsTsModuleSpecifiers(sample, { includeRequire: true, includeTypeOnly: true });
+  assert.equal(withTypes.specifiers[0]?.cleanSpec, "./type-only.ts");
+  assert.equal(withTypes.specifiers[0]?.isTypeOnly, true);
 });

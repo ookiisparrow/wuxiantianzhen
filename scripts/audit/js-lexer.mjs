@@ -973,3 +973,206 @@ export function splitTopLevelCommasAligned(codeOnly, rawAligned) {
   parts.push({ codeOnly: codeOnly.slice(start), raw: rawAligned.slice(start) });
   return parts;
 }
+
+export function findMatchingTokenDelim(tokens, openIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === openVal) depth += 1;
+    else if (tok.value === closeVal) { depth -= 1; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+export function unwrapParenTokens(tokens, startIdx, endIdx) {
+  let s = startIdx;
+  let e = endIdx;
+  while (e - s >= 2 && tokens[s]?.type === "punct" && tokens[s].value === "(" && findMatchingTokenDelim(tokens, s, "(", ")") === e - 1) {
+    s += 1;
+    e -= 1;
+  }
+  return { startIdx: s, endIdx: e, unwrapped: s > startIdx };
+}
+
+function findTopLevelArgEnd(tokens, startIdx, closeIdx) {
+  let p = 0; let b = 0; let k = 0;
+  for (let i = startIdx; i < closeIdx; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === "(") p += 1; else if (tok.value === ")") p -= 1;
+    else if (tok.value === "{") b += 1; else if (tok.value === "}") b -= 1;
+    else if (tok.value === "[") k += 1; else if (tok.value === "]") k -= 1;
+    else if (tok.value === "," && p === 0 && b === 0 && k === 0) return i;
+  }
+  return closeIdx;
+}
+
+function extractStaticLiteralArgToken(tokens, startIdx, endIdx, { allowTsAssertions = true } = {}) {
+  let s = startIdx; let e = endIdx; let unwrapped = false;
+  while (s < e) {
+    const u = unwrapParenTokens(tokens, s, e);
+    if (u.unwrapped) { s = u.startIdx; e = u.endIdx; unwrapped = true; continue; }
+    if (!allowTsAssertions) break;
+    if (tokens[e - 1]?.type === "punct" && tokens[e - 1].value === "!") { e -= 1; continue; }
+    if (tokens[s]?.type === "punct" && tokens[s].value === "<") {
+      let angleDepth = 0; let gtIdx = -1;
+      for (let i = s; i < e; i += 1) {
+        if (tokens[i].type !== "punct") continue;
+        if (tokens[i].value === "<") angleDepth += 1;
+        else if (tokens[i].value === ">" || tokens[i].value === ">>" || tokens[i].value === ">>>") {
+          angleDepth -= tokens[i].value === ">>>" ? 3 : tokens[i].value === ">>" ? 2 : 1;
+          if (angleDepth <= 0) { gtIdx = i; break; }
+        }
+      }
+      if (gtIdx > s && gtIdx < e - 1) { s = gtIdx + 1; continue; }
+    }
+    let p = 0; let b = 0; let k = 0; let cutIdx = -1;
+    for (let i = s; i < e; i += 1) {
+      const tok = tokens[i];
+      if (tok.type === "punct") {
+        if (tok.value === "(") p += 1; else if (tok.value === ")") p -= 1;
+        else if (tok.value === "{") b += 1; else if (tok.value === "}") b -= 1;
+        else if (tok.value === "[") k += 1; else if (tok.value === "]") k -= 1;
+        continue;
+      }
+      if (p === 0 && b === 0 && k === 0 && i > s && tok.type === "ident" && !tok.isPropertyAccess && (tok.value === "as" || tok.value === "satisfies")) {
+        cutIdx = i; break;
+      }
+    }
+    if (cutIdx > s) { e = cutIdx; continue; }
+    break;
+  }
+  const tok = e - s === 1 ? tokens[s] : null;
+  return { token: tok && (tok.type === "string" || tok.type === "template") ? tok : null, unwrapped };
+}
+
+function isAllTypeClauseTokens(clauseTokens) {
+  if (clauseTokens.length < 2 || clauseTokens[0].type !== "punct" || clauseTokens[0].value !== "{") return false;
+  if (findMatchingTokenDelim(clauseTokens, 0, "{", "}") !== clauseTokens.length - 1) return false;
+  const inner = clauseTokens.slice(1, -1);
+  if (inner.length === 0) return false;
+  const items = []; let cur = [];
+  for (const tok of inner) {
+    if (tok.type === "punct" && tok.value === ",") { if (cur.length > 0) items.push(cur); cur = []; }
+    else cur.push(tok);
+  }
+  if (cur.length > 0) items.push(cur);
+  return items.length > 0 && items.every((item) =>
+    item[0]?.type === "ident" && item[0].value === "type" && item.length >= 2 && !(item[1]?.type === "ident" && item[1].value === "as"),
+  );
+}
+
+export function scanJsTsModuleSpecifiers(src, { includeRequire = false, includeTypeOnly = false, isDivisionAt = null } = {}) {
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(src, { isDivisionAt });
+  const specifiers = [];
+  let unresolvableDynamicCount = 0;
+  let parenDepth = 0; let braceDepth = 0; let bracketDepth = 0;
+  const containerKinds = [];
+
+  const pushSpec = (kind, litTok, { hasOptionsArg = false, unwrappedParens = false, isTypeOnly = false } = {}) => {
+    if (!litTok || (litTok.type !== "string" && litTok.type !== "template")) return false;
+    const cookedSpec = decodeJsStringLiteral(litTok.value);
+    if (cookedSpec === null) return false;
+    const cleanSpec = cookedSpec.replace(/[?#][\s\S]*$/, "");
+    specifiers.push({
+      kind, cookedSpec, cleanSpec, rawLiteral: litTok.value, tokenStart: litTok.start, tokenEnd: litTok.end,
+      hasEscape: litTok.value.slice(1, -1).includes("\\"), hasQueryOrHash: cleanSpec !== cookedSpec,
+      isTemplate: litTok.type === "template", hasOptionsArg, unwrappedParens, isTypeOnly,
+    });
+    return true;
+  };
+
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.type === "punct") {
+      if (tok.value === "(") { parenDepth += 1; containerKinds.push("paren"); }
+      else if (tok.value === ")") { parenDepth = Math.max(0, parenDepth - 1); if (containerKinds[containerKinds.length - 1] === "paren") containerKinds.pop(); }
+      else if (tok.value === "{") { braceDepth += 1; containerKinds.push(tok.braceKind ?? "block"); }
+      else if (tok.value === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (containerKinds.length > 0 && containerKinds[containerKinds.length - 1] !== "paren" && containerKinds[containerKinds.length - 1] !== "bracket") containerKinds.pop();
+      } else if (tok.value === "[") { bracketDepth += 1; containerKinds.push("bracket"); }
+      else if (tok.value === "]") { bracketDepth = Math.max(0, bracketDepth - 1); if (containerKinds[containerKinds.length - 1] === "bracket") containerKinds.pop(); }
+      continue;
+    }
+    if (tok.type !== "ident") continue;
+    const cookedWord = tok.cookedValue ?? tok.value;
+
+    if (!tok.isPropertyAccess && tok.value === "import") {
+      const next = tokens[t + 1];
+      if (next?.type === "punct" && next.value === "(") {
+        const closeIdx = findMatchingTokenDelim(tokens, t + 1, "(", ")");
+        if (closeIdx < 0) { unresolvableDynamicCount += 1; continue; }
+        const firstArgEnd = findTopLevelArgEnd(tokens, t + 2, closeIdx);
+        const { token: litTok, unwrapped } = extractStaticLiteralArgToken(tokens, t + 2, firstArgEnd);
+        const enclosing = containerKinds[containerKinds.length - 1] ?? null;
+        if (litTok === null && (enclosing === "object" || enclosing === "class") && tokens[closeIdx + 1]?.type === "punct" && tokens[closeIdx + 1].value === "{") continue;
+        if (!litTok || !pushSpec("dynamic", litTok, { hasOptionsArg: firstArgEnd < closeIdx, unwrappedParens: unwrapped })) unresolvableDynamicCount += 1;
+        continue;
+      }
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        if (next?.type === "string") { pushSpec("side_effect", next); t += 1; continue; }
+        let fromIdx = -1; let clauseBrace = 0;
+        for (let k = t + 1; k < tokens.length; k += 1) {
+          const cur = tokens[k];
+          if (cur.type === "punct") {
+            if (cur.value === "{") clauseBrace += 1;
+            else if (cur.value === "}") { clauseBrace -= 1; if (clauseBrace < 0) break; }
+            else if (cur.value === ";" && clauseBrace === 0) break;
+            continue;
+          }
+          if (clauseBrace === 0 && cur.type === "ident" && !cur.isPropertyAccess && cur.value === "from" && tokens[k + 1]?.type === "string") { fromIdx = k; break; }
+        }
+        if (fromIdx > t) {
+          const clause = tokens.slice(t + 1, fromIdx);
+          const isTypeOnly = (clause.length >= 2 && clause[0]?.type === "ident" && clause[0].value === "type") || isAllTypeClauseTokens(clause);
+          if (!isTypeOnly || includeTypeOnly) pushSpec("import_from", tokens[fromIdx + 1], { isTypeOnly });
+          t = fromIdx + 1;
+        }
+      }
+      continue;
+    }
+
+    if (!tok.isPropertyAccess && tok.value === "export" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      let off = t + 1; let isTypeOnly = false;
+      if (tokens[off]?.type === "ident" && tokens[off].value === "type" && tokens[off + 1]?.type === "punct" && (tokens[off + 1].value === "*" || tokens[off + 1].value === "{")) {
+        isTypeOnly = true; off += 1;
+      }
+      const next = tokens[off];
+      if (next?.type === "punct" && next.value === "*") {
+        if (tokens[off + 1]?.type === "ident" && tokens[off + 1].value === "from" && tokens[off + 2]?.type === "string") {
+          if (!isTypeOnly || includeTypeOnly) pushSpec("export_star", tokens[off + 2], { isTypeOnly });
+          t = off + 2; continue;
+        }
+        if (tokens[off + 1]?.type === "ident" && tokens[off + 1].value === "as" && tokens[off + 3]?.type === "ident" && tokens[off + 3].value === "from" && tokens[off + 4]?.type === "string") {
+          if (!isTypeOnly || includeTypeOnly) pushSpec("export_ns", tokens[off + 4], { isTypeOnly });
+          t = off + 4; continue;
+        }
+      }
+      if (next?.type === "punct" && next.value === "{") {
+        const closeIdx = findMatchingTokenDelim(tokens, off, "{", "}");
+        if (closeIdx > off && tokens[closeIdx + 1]?.type === "ident" && tokens[closeIdx + 1].value === "from" && tokens[closeIdx + 2]?.type === "string") {
+          const clauseTypeOnly = isTypeOnly || isAllTypeClauseTokens(tokens.slice(off, closeIdx + 1));
+          if (!clauseTypeOnly || includeTypeOnly) pushSpec("export_named_from", tokens[closeIdx + 2], { isTypeOnly: clauseTypeOnly });
+          t = closeIdx + 2;
+        }
+      }
+      continue;
+    }
+
+    if (includeRequire && cookedWord === "require") {
+      let openIdx = t + 1;
+      while (tokens[openIdx]?.type === "punct" && tokens[openIdx].value === ")") openIdx += 1;
+      if (tokens[openIdx]?.type === "punct" && tokens[openIdx].value === "(") {
+        const closeIdx = findMatchingTokenDelim(tokens, openIdx, "(", ")");
+        if (closeIdx > openIdx) {
+          const firstArgEnd = findTopLevelArgEnd(tokens, openIdx + 1, closeIdx);
+          const { token: litTok, unwrapped } = extractStaticLiteralArgToken(tokens, openIdx + 1, firstArgEnd);
+          if (litTok) pushSpec("require", litTok, { hasOptionsArg: firstArgEnd < closeIdx, unwrappedParens: unwrapped });
+        }
+      }
+    }
+  }
+  return { specifiers, unresolvableDynamicCount, hasLexAnomaly };
+}

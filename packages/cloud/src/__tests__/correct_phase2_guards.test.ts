@@ -641,66 +641,97 @@ test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-r
   }
 });
 
-function checkEscapedSpecifierSsot(files: ReadonlyArray<{ relPath: string; content: string }>): string[] {
+function checkModuleSpecifierScannerSsot(files: ReadonlyArray<{ relPath: string; content: string }>): string[] {
   const violations: string[] = [];
   for (const { relPath, content } of files) {
-    if (!/\bimport\s*\{[^}]*\bdecodeJsStringLiteral\b[^}]*\}\s*from\s*["'][^"']*js-lexer\.mjs["']/.test(content)) {
+    if (!/\bscanJsTsModuleSpecifiers\b/.test(content)) {
       violations.push(
-        `${relPath}: must import decodeJsStringLiteral from scripts/audit/js-lexer.mjs as the single specifier escape decoder`,
+        `${relPath}: must use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs as the single module specifier scanner`,
       );
-    }
-    if (!/\bimport\s*\{[^}]*\btokenizeJsTs\b[^}]*\}\s*from\s*["'][^"']*js-lexer\.mjs["']/.test(content)) {
-      violations.push(
-        `${relPath}: must import tokenizeJsTs from scripts/audit/js-lexer.mjs instead of regex-matching dynamic imports`,
-      );
-    }
-    if (!/\bdecodeJsStringLiteral\s*\(/.test(content)) {
-      violations.push(`${relPath}: imports decodeJsStringLiteral but never calls it`);
     }
     if (/out\s*\+=\s*codeNoComments\s*\[\s*i\s*\+\s*1\s*\]/.test(content)) {
       violations.push(
-        `${relPath}: hand-rolled escape concatenation (out += codeNoComments[i + 1]) corrupts \\uXXXX escapes; call decodeJsStringLiteral from scripts/audit/js-lexer.mjs`,
+        `${relPath}: hand-rolled escape concatenation (out += codeNoComments[i + 1]) corrupts \\uXXXX escapes; use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs`,
       );
     }
     if (content.includes("[^.\\w$]")) {
       violations.push(
-        `${relPath}: regex negative class [^.\\w$] before import/require misses spread ...import(...); tokenize via tokenizeJsTs instead`,
+        `${relPath}: regex negative class [^.\\w$] before import/require misses spread ...import(...); use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs`,
       );
+    }
+    for (const banned of [
+      "RELATIVE_IMPORT_RE",
+      "staticImportRe",
+      "dynamicImportRe",
+      "(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*",
+      '.replace(/(from\\s+["\'])',
+      '.replace(/(import\\s*\\(',
+    ]) {
+      if (content.includes(banned)) {
+        violations.push(
+          `${relPath}: ad-hoc import regex "${banned}" is forbidden; use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs instead`,
+        );
+      }
     }
   }
   return violations;
 }
 
-test("Build, smoke, and lint scripts share decodeJsStringLiteral + tokenizeJsTs SSOT and fail closed on escaped bare imports", () => {
+test("All build, smoke, lint, formal-drift, and cycle-guard scanners share scanJsTsModuleSpecifiers SSOT and ban ad-hoc import regexes", async () => {
   const targetRelPaths = [
     "scripts/build-cloud.mjs",
     "scripts/smoke-cloud-artifact.mjs",
     "scripts/lint/wxtz-oxlint-plugin.mjs",
+    "scripts/formal/check-dispatch-reship.mjs",
+    "scripts/formal/check-order-split-stock.mjs",
+    "scripts/formal/check-payout-settlement.mjs",
+    "scripts/formal/check-cron-lease-watchdog.mjs",
+    "scripts/formal/check-webhook-out-of-order.mjs",
+    "scripts/formal/check-blind-qc-sla.mjs",
+    "packages/cloud/src/__tests__/architecture-guards.test.ts",
   ] as const;
   const liveFiles = targetRelPaths.map((relPath) => ({
     relPath,
     content: fs.readFileSync(path.join(ROOT, relPath), "utf8"),
   }));
-  assert.deepEqual(checkEscapedSpecifierSsot(liveFiles), []);
+  assert.deepEqual(checkModuleSpecifierScannerSsot(liveFiles), []);
 
-  const historicalBrokenPlugin = [
-    'import { lexJsTs } from "../audit/js-lexer.mjs";',
-    "function readQuotedLiteralAt(codeNoComments, quoteIdx) {",
-    '  let out = "";',
-    "  out += codeNoComments[i + 1];",
-    "  return out;",
-    "}",
-    "const dynamicOrRequireRe = /(?:^|[^.\\w$])(?:import|require)\\s*\\(/g;",
+  const pastSmokeF5d54cb = [
+    'import { decodeJsStringLiteral, lexJsTs } from "./audit/js-lexer.mjs";',
+    "for (const m of codeOnly.matchAll(/(?:^|[^.\\w$])import\\s*\\(\\s*([\"'`])/g)) {}",
   ].join("\n");
-  const hits = checkEscapedSpecifierSsot([
-    { relPath: "scripts/lint/wxtz-oxlint-plugin.mjs", content: historicalBrokenPlugin },
+  const smokeHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/smoke-cloud-artifact.mjs", content: pastSmokeF5d54cb },
   ]);
-  assert.equal(hits.length, 5);
-  assert.ok(hits.some((m) => m.includes("decodeJsStringLiteral")));
-  assert.ok(hits.some((m) => m.includes("tokenizeJsTs")));
-  assert.ok(hits.some((m) => m.includes("out += codeNoComments[i + 1]")));
-  assert.ok(hits.some((m) => m.includes("[^.\\w$]")));
+  assert.equal(smokeHits.length, 2);
+  assert.ok(smokeHits.some((m) => m.includes("scanJsTsModuleSpecifiers")));
+  assert.ok(smokeHits.some((m) => m.includes("[^.\\w$]")));
 
+  const pastFormal18d1f17 = [
+    'import { lexJsTs } from "../audit/js-lexer.mjs";',
+    'const RELATIVE_IMPORT_RE = /(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\bimport\\s+)(?:["\'](\\.\\.?\\/[^"\']+)["\'])/g;',
+  ].join("\n");
+  const formalHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/formal/check-dispatch-reship.mjs", content: pastFormal18d1f17 },
+  ]);
+  assert.equal(formalHits.length, 3);
+  assert.ok(formalHits.some((m) => m.includes("RELATIVE_IMPORT_RE")));
+
+  const pastRewrite73ff088 = [
+    'import { tokenizeJsTs } from "./audit/js-lexer.mjs";',
+    'return jsCode.replace(/(from\\s+["\'])@wxtz\\/shared(["\'])/g, "$1./shared/index.mjs$2").replace(/(import\\s*\\(\\s*["\'])/g, "$1");',
+  ].join("\n");
+  const rewriteHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/build-cloud.mjs", content: pastRewrite73ff088 },
+  ]);
+  assert.equal(rewriteHits.length, 3);
+  assert.ok(rewriteHits.some((m) => m.includes("scanJsTsModuleSpecifiers")));
+
+  const { checkTier1RelativeSidecars } = (await import(
+    pathToFileURL(path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs")).href
+  )) as {
+    checkTier1RelativeSidecars: (rootDir: string, rootFiles: string[], allowed: Set<string>) => string[];
+  };
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bare-ssot-"));
   try {
     fs.writeFileSync(
@@ -712,6 +743,18 @@ test("Build, smoke, and lint scripts share decodeJsStringLiteral + tokenizeJsTs 
       () => assertNoUndeclaredBareImports(tmpDir, {}),
       /Cloud bundle imports undeclared bare package\(s\).*missing-pkg/s,
     );
+
+    const formalRoot = path.join(tmpDir, "formal-sidecar");
+    fs.mkdirSync(path.join(formalRoot, "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(formalRoot, "pkg/unlistedSidecar.ts"), "export const x = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(formalRoot, "pkg/tier1.ts"),
+      'export const a = () => import(("./unlistedSidecar\\u002ets"));\nexport const b = (p: string) => import("./" + p);\n',
+      "utf8",
+    );
+    const sidecarErrors = checkTier1RelativeSidecars(formalRoot, ["pkg/tier1.ts"], new Set());
+    assert.ok(sidecarErrors.some((e) => e.includes("unlistedSidecar.ts")), JSON.stringify(sidecarErrors));
+    assert.ok(sidecarErrors.some((e) => e.includes("unresolvable dynamic import")), JSON.stringify(sidecarErrors));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
