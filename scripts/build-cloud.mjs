@@ -4,92 +4,447 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
-import { compactJsWhitespace, lexJsTs } from "./audit/js-lexer.mjs";
+import { compactJsWhitespace, tokenizeJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
+const METHOD_DEF_PREV_WORDS = new Set(["async", "static", "get", "set"]);
+const METHOD_DEF_PREV_PUNCTS = new Set(["{", ",", ";", "}", "*"]);
+const LOCAL_EXPORT_START_WORDS = new Set(["default", "const", "let", "var", "function", "async", "class"]);
+const STATEMENT_START_WORDS = new Set([
+  "import",
+  "export",
+  "const",
+  "let",
+  "var",
+  "function",
+  "class",
+  "if",
+  "for",
+  "while",
+  "do",
+  "switch",
+  "try",
+  "return",
+  "throw",
+  "break",
+  "continue",
+  "debugger",
+]);
+
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
 }
 
-function isPrecededBySingleDot(codeOnly, idx) {
-  let j = idx - 1;
-  while (j >= 0 && /\s/.test(codeOnly[j])) j -= 1;
-  if (j < 0 || codeOnly[j] !== ".") return false;
-  return !(j >= 2 && codeOnly[j - 1] === "." && codeOnly[j - 2] === ".");
+function decodeStaticModuleToken(tok, { allowTemplate = false } = {}) {
+  if (!tok) return null;
+  if (tok.type !== "string" && !(allowTemplate && tok.type === "template")) return null;
+  if (tok.value.length < 2) return null;
+  const rawSpec = tok.value.slice(1, -1);
+  if (rawSpec.includes("\\") || rawSpec.includes("\n") || rawSpec.includes("\r")) return null;
+  return {
+    rawSpec,
+    cleanSpec: stripSpecifierQueryHash(rawSpec),
+    isTemplate: tok.type === "template",
+  };
 }
 
-function readCodeOnlyLiteral(codeOnly, codeNoComments, openIdx) {
-  const q = codeOnly[openIdx];
-  if (q !== '"' && q !== "'" && q !== "`") return null;
-  const closeIdx = codeOnly.indexOf(q, openIdx + 1);
-  if (closeIdx < 0) return null;
-  if (q === "`") {
-    const tplExpr = codeOnly.indexOf("${", openIdx + 1);
-    if (tplExpr !== -1 && tplExpr < closeIdx) return null;
+function findMatchingDelim(tokens, openIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === openVal) depth += 1;
+    else if (tok.value === closeVal) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
   }
-  return { rawSpec: codeNoComments.slice(openIdx + 1, closeIdx), endIdx: closeIdx + 1 };
+  return -1;
+}
+
+function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
+  const names = [];
+  let i = 0;
+  while (i < innerTokens.length) {
+    const first = innerTokens[i];
+    if (first.type !== "ident") return null;
+    const second = innerTokens[i + 1];
+    if (!second) {
+      names.push(first.value);
+      i += 1;
+      break;
+    }
+    if (second.type === "punct" && second.value === ",") {
+      names.push(first.value);
+      i += 2;
+      continue;
+    }
+    if (second.type === "ident" && second.value === "as") {
+      const third = innerTokens[i + 2];
+      if (!third || third.type !== "ident") return null;
+      names.push(pickExported ? third.value : first.value);
+      const fourth = innerTokens[i + 3];
+      if (!fourth) {
+        i += 3;
+        break;
+      }
+      if (fourth.type === "punct" && fourth.value === ",") {
+        i += 4;
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+  return names;
+}
+
+function isValidNamedSpecifierListSyntax(innerTokens) {
+  let i = 0;
+  while (i < innerTokens.length) {
+    const first = innerTokens[i];
+    if (first.type !== "ident" && first.type !== "string") return false;
+    const second = innerTokens[i + 1];
+    if (!second) return first.type === "ident";
+    if (second.type === "punct" && second.value === ",") {
+      if (first.type !== "ident") return false;
+      i += 2;
+      continue;
+    }
+    if (second.type === "ident" && second.value === "as") {
+      const third = innerTokens[i + 2];
+      if (!third || third.type !== "ident") return false;
+      const fourth = innerTokens[i + 3];
+      if (!fourth) return true;
+      if (fourth.type === "punct" && fourth.value === ",") {
+        i += 4;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+function validateImportClause(clauseTokens) {
+  if (clauseTokens.length === 0) return { valid: false, namedBindings: null };
+  if (clauseTokens.length === 1 && clauseTokens[0].type === "ident") {
+    return { valid: true, namedBindings: null };
+  }
+  if (
+    clauseTokens.length === 3 &&
+    clauseTokens[0].type === "punct" &&
+    clauseTokens[0].value === "*" &&
+    clauseTokens[1].type === "ident" &&
+    clauseTokens[1].value === "as" &&
+    clauseTokens[2].type === "ident"
+  ) {
+    return { valid: true, namedBindings: null };
+  }
+  if (
+    clauseTokens[0].type === "punct" &&
+    clauseTokens[0].value === "{" &&
+    clauseTokens[clauseTokens.length - 1].type === "punct" &&
+    clauseTokens[clauseTokens.length - 1].value === "}"
+  ) {
+    const closeIdx = findMatchingDelim(clauseTokens, 0, "{", "}");
+    if (closeIdx !== clauseTokens.length - 1) return { valid: false, namedBindings: null };
+    const inner = clauseTokens.slice(1, -1);
+    if (!isValidNamedSpecifierListSyntax(inner)) return { valid: false, namedBindings: null };
+    return { valid: true, namedBindings: parseBraceSpecifierList(inner, { pickExported: false }) };
+  }
+  if (
+    clauseTokens[0].type === "ident" &&
+    clauseTokens[1]?.type === "punct" &&
+    clauseTokens[1].value === ","
+  ) {
+    const rest = clauseTokens.slice(2);
+    if (
+      rest.length === 3 &&
+      rest[0].type === "punct" &&
+      rest[0].value === "*" &&
+      rest[1].type === "ident" &&
+      rest[1].value === "as" &&
+      rest[2].type === "ident"
+    ) {
+      return { valid: true, namedBindings: null };
+    }
+    if (
+      rest.length >= 2 &&
+      rest[0].type === "punct" &&
+      rest[0].value === "{" &&
+      rest[rest.length - 1].type === "punct" &&
+      rest[rest.length - 1].value === "}" &&
+      findMatchingDelim(rest, 0, "{", "}") === rest.length - 1 &&
+      isValidNamedSpecifierListSyntax(rest.slice(1, -1))
+    ) {
+      return { valid: true, namedBindings: null };
+    }
+  }
+  return { valid: false, namedBindings: null };
+}
+
+function hasImportAttributesToken(tok) {
+  return Boolean(
+    tok &&
+      tok.type === "ident" &&
+      !tok.isPropertyAccess &&
+      (tok.value === "with" || tok.value === "assert"),
+  );
+}
+
+function isObjectOrClassMethodNamedImport(tokens, importIdx, closeParenIdx, braceDepth) {
+  if (braceDepth <= 0) return false;
+  if (tokens[closeParenIdx + 1]?.type !== "punct" || tokens[closeParenIdx + 1].value !== "{") {
+    return false;
+  }
+  const prev = tokens[importIdx - 1];
+  if (!prev) return false;
+  if (prev.type === "punct" && METHOD_DEF_PREV_PUNCTS.has(prev.value)) return true;
+  if (prev.type === "ident" && !prev.isPropertyAccess && METHOD_DEF_PREV_WORDS.has(prev.value)) {
+    return true;
+  }
+  return false;
 }
 
 function scanModuleImports(src) {
-  const { codeOnly, codeNoComments } = lexJsTs(src);
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(src);
   const imports = [];
-  let unresolvable = false;
+  let unresolvable = hasLexAnomaly;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
 
-  for (const m of codeOnly.matchAll(/\bfrom\s*(["'])/g)) {
-    const quoteIdx = m.index + m[0].length - 1;
-    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, quoteIdx);
-    if (!lit || lit.rawSpec.includes("\\")) {
-      unresolvable = true;
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.type === "punct") {
+      if (tok.value === "(") parenDepth += 1;
+      else if (tok.value === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (tok.value === "{") braceDepth += 1;
+      else if (tok.value === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (tok.value === "[") bracketDepth += 1;
+      else if (tok.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
       continue;
     }
-    imports.push({
-      kind: "from",
-      rawSpec: lit.rawSpec,
-      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
-      fromIndex: m.index,
-    });
+
+    if (tok.type !== "ident" || tok.isPropertyAccess) continue;
+
+    if (tok.value === "import") {
+      const next = tokens[t + 1];
+      if (next?.type === "punct" && next.value === ".") {
+        const prop = tokens[t + 2];
+        if (!prop || prop.type !== "ident" || prop.value !== "meta") {
+          unresolvable = true;
+        } else if (
+          tokens[t + 3]?.type === "punct" &&
+          tokens[t + 3].value === "." &&
+          tokens[t + 4]?.type === "ident" &&
+          tokens[t + 4].value === "resolve"
+        ) {
+          unresolvable = true;
+        }
+        continue;
+      }
+
+      if (next?.type === "punct" && next.value === "(") {
+        const closeIdx = findMatchingDelim(tokens, t + 1, "(", ")");
+        if (closeIdx < 0) {
+          unresolvable = true;
+          continue;
+        }
+        if (isObjectOrClassMethodNamedImport(tokens, t, closeIdx, braceDepth)) {
+          continue;
+        }
+        let nestedParen = 0;
+        let nestedBrace = 0;
+        let nestedBracket = 0;
+        let commaIdx = -1;
+        for (let k = t + 2; k < closeIdx; k += 1) {
+          const inner = tokens[k];
+          if (inner.type !== "punct") continue;
+          if (inner.value === "(") nestedParen += 1;
+          else if (inner.value === ")") nestedParen -= 1;
+          else if (inner.value === "{") nestedBrace += 1;
+          else if (inner.value === "}") nestedBrace -= 1;
+          else if (inner.value === "[") nestedBracket += 1;
+          else if (inner.value === "]") nestedBracket -= 1;
+          else if (inner.value === "," && nestedParen === 0 && nestedBrace === 0 && nestedBracket === 0) {
+            commaIdx = k;
+            break;
+          }
+        }
+        const firstArgEnd = commaIdx >= 0 ? commaIdx : closeIdx;
+        if (firstArgEnd - (t + 2) !== 1) {
+          unresolvable = true;
+          continue;
+        }
+        const decoded = decodeStaticModuleToken(tokens[t + 2], { allowTemplate: true });
+        if (!decoded) {
+          unresolvable = true;
+          continue;
+        }
+        imports.push({
+          kind: "dynamic",
+          rawSpec: decoded.rawSpec,
+          cleanSpec: decoded.cleanSpec,
+          namedBindings: null,
+        });
+        continue;
+      }
+
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        if (next?.type === "string") {
+          const decoded = decodeStaticModuleToken(next);
+          if (!decoded || hasImportAttributesToken(tokens[t + 2])) {
+            unresolvable = true;
+          } else {
+            imports.push({
+              kind: "side_effect",
+              rawSpec: decoded.rawSpec,
+              cleanSpec: decoded.cleanSpec,
+              namedBindings: null,
+            });
+          }
+          t += 1;
+          continue;
+        }
+
+        let fromIdx = -1;
+        let clauseBrace = 0;
+        for (let k = t + 1; k < tokens.length; k += 1) {
+          const cur = tokens[k];
+          if (cur.type === "punct") {
+            if (cur.value === "{") clauseBrace += 1;
+            else if (cur.value === "}") {
+              clauseBrace -= 1;
+              if (clauseBrace < 0) break;
+            } else if (cur.value === ";" && clauseBrace === 0) {
+              break;
+            }
+            continue;
+          }
+          if (
+            clauseBrace === 0 &&
+            cur.type === "ident" &&
+            cur.value === "from" &&
+            tokens[k + 1]?.type === "string"
+          ) {
+            fromIdx = k;
+            break;
+          }
+        }
+
+        if (fromIdx < 0 || tokens[fromIdx + 1]?.type !== "string") {
+          unresolvable = true;
+          continue;
+        }
+        const clause = validateImportClause(tokens.slice(t + 1, fromIdx));
+        const decoded = decodeStaticModuleToken(tokens[fromIdx + 1]);
+        if (!clause.valid || !decoded || hasImportAttributesToken(tokens[fromIdx + 2])) {
+          unresolvable = true;
+        } else {
+          imports.push({
+            kind: "import_from",
+            rawSpec: decoded.rawSpec,
+            cleanSpec: decoded.cleanSpec,
+            namedBindings: clause.namedBindings,
+          });
+        }
+        t = fromIdx + 1;
+      }
+      continue;
+    }
+
+    if (tok.value === "export" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      const next = tokens[t + 1];
+      if (!next) {
+        unresolvable = true;
+        continue;
+      }
+      if (next.type === "punct" && next.value === "*") {
+        if (
+          tokens[t + 2]?.type === "ident" &&
+          tokens[t + 2].value === "from" &&
+          tokens[t + 3]?.type === "string"
+        ) {
+          const decoded = decodeStaticModuleToken(tokens[t + 3]);
+          if (!decoded || hasImportAttributesToken(tokens[t + 4])) {
+            unresolvable = true;
+          } else {
+            imports.push({
+              kind: "export_star",
+              rawSpec: decoded.rawSpec,
+              cleanSpec: decoded.cleanSpec,
+              namedBindings: null,
+            });
+          }
+          t += 3;
+          continue;
+        }
+        if (
+          tokens[t + 2]?.type === "ident" &&
+          tokens[t + 2].value === "as" &&
+          (tokens[t + 3]?.type === "ident" || tokens[t + 3]?.type === "string") &&
+          tokens[t + 4]?.type === "ident" &&
+          tokens[t + 4].value === "from" &&
+          tokens[t + 5]?.type === "string"
+        ) {
+          const decoded = decodeStaticModuleToken(tokens[t + 5]);
+          if (!decoded || hasImportAttributesToken(tokens[t + 6])) {
+            unresolvable = true;
+          } else {
+            imports.push({
+              kind: "export_ns",
+              rawSpec: decoded.rawSpec,
+              cleanSpec: decoded.cleanSpec,
+              namedBindings: null,
+            });
+          }
+          t += 5;
+          continue;
+        }
+        unresolvable = true;
+        continue;
+      }
+
+      if (next.type === "punct" && next.value === "{") {
+        const closeIdx = findMatchingDelim(tokens, t + 1, "{", "}");
+        if (closeIdx < 0) {
+          unresolvable = true;
+          continue;
+        }
+        if (tokens[closeIdx + 1]?.type === "ident" && tokens[closeIdx + 1].value === "from") {
+          const specTok = tokens[closeIdx + 2];
+          const decoded = decodeStaticModuleToken(specTok);
+          if (!decoded || hasImportAttributesToken(tokens[closeIdx + 3])) {
+            unresolvable = true;
+          } else {
+            const namedBindings = parseBraceSpecifierList(tokens.slice(t + 2, closeIdx), {
+              pickExported: false,
+            });
+            imports.push({
+              kind: "export_named_from",
+              rawSpec: decoded.rawSpec,
+              cleanSpec: decoded.cleanSpec,
+              namedBindings,
+            });
+          }
+          t = specTok ? closeIdx + 2 : closeIdx + 1;
+        } else {
+          t = closeIdx;
+        }
+        continue;
+      }
+
+      if (!(next.type === "ident" && LOCAL_EXPORT_START_WORDS.has(next.value))) {
+        unresolvable = true;
+      }
+    }
   }
 
-  for (const m of codeOnly.matchAll(/(?<![\w$])import\s*(["'])/g)) {
-    if (isPrecededBySingleDot(codeOnly, m.index)) continue;
-    const quoteIdx = m.index + m[0].length - 1;
-    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, quoteIdx);
-    if (!lit || lit.rawSpec.includes("\\")) {
-      unresolvable = true;
-      continue;
-    }
-    imports.push({
-      kind: "side_effect",
-      rawSpec: lit.rawSpec,
-      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
-    });
-  }
-
-  for (const m of codeOnly.matchAll(/(?<![\w$])import\s*\(/g)) {
-    if (isPrecededBySingleDot(codeOnly, m.index)) continue;
-    let argIdx = m.index + m[0].length;
-    while (argIdx < codeOnly.length && /\s/.test(codeOnly[argIdx])) argIdx += 1;
-    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, argIdx);
-    if (!lit || lit.rawSpec.includes("\\")) {
-      unresolvable = true;
-      continue;
-    }
-    let afterIdx = lit.endIdx;
-    while (afterIdx < codeOnly.length && /\s/.test(codeOnly[afterIdx])) afterIdx += 1;
-    const delim = codeOnly[afterIdx];
-    if (delim !== ")" && delim !== ",") {
-      unresolvable = true;
-      continue;
-    }
-    imports.push({
-      kind: "dynamic",
-      rawSpec: lit.rawSpec,
-      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
-    });
-  }
-
-  return { codeOnly, imports, unresolvable };
+  return { imports, unresolvable };
 }
 
 function walkSourceTs(dir, out = []) {
@@ -155,46 +510,203 @@ function collectReachableMjs(outDir, entryFile, scanCache = new Map()) {
   return reachable;
 }
 
+function collectVarDeclarationExports(tokens, startIdx, names) {
+  let i = startIdx;
+  while (i < tokens.length) {
+    const idTok = tokens[i];
+    if (!idTok || idTok.type !== "ident") return { ok: false, nextIdx: i };
+    names.add(idTok.value);
+    i += 1;
+    let p = 0;
+    let b = 0;
+    let k = 0;
+    while (i < tokens.length) {
+      const cur = tokens[i];
+      if (cur.type === "punct") {
+        if (cur.value === "(") p += 1;
+        else if (cur.value === ")") p -= 1;
+        else if (cur.value === "{") b += 1;
+        else if (cur.value === "}") b -= 1;
+        else if (cur.value === "[") k += 1;
+        else if (cur.value === "]") k -= 1;
+        else if (p === 0 && b === 0 && k === 0 && cur.value === ";") {
+          return { ok: true, nextIdx: i };
+        } else if (p === 0 && b === 0 && k === 0 && cur.value === ",") {
+          i += 1;
+          break;
+        }
+        i += 1;
+        continue;
+      }
+      if (
+        p === 0 &&
+        b === 0 &&
+        k === 0 &&
+        cur.afterNewline &&
+        cur.type === "ident" &&
+        !cur.isPropertyAccess &&
+        STATEMENT_START_WORDS.has(cur.value)
+      ) {
+        return { ok: true, nextIdx: i - 1 };
+      }
+      i += 1;
+    }
+    if (i >= tokens.length) return { ok: true, nextIdx: tokens.length - 1 };
+  }
+  return { ok: true, nextIdx: i - 1 };
+}
+
 function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set()) {
   const abs = path.resolve(filePath);
   if (cache.has(abs)) return cache.get(abs);
-  if (visiting.has(abs) || !fs.existsSync(abs)) return new Set();
+  if (visiting.has(abs)) return new Set();
+  if (!fs.existsSync(abs)) return null;
   visiting.add(abs);
-  const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(fs.readFileSync(abs, "utf8"));
+  if (hasLexAnomaly) {
+    visiting.delete(abs);
+    cache.set(abs, null);
+    return null;
+  }
+
   const names = new Set();
-  for (const m of codeNoComments.matchAll(/\bexport\s+(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
-    names.add(m[1]);
-  }
-  for (const m of codeNoComments.matchAll(/\bexport\s*\{([^}]*)\}(?:\s*from\s*["']([^"']+)["'])?/g)) {
-    for (const part of m[1].split(",")) {
-      const p = part.trim();
-      if (!p) continue;
-      const asParts = p.split(/\s+as\s+/);
-      names.add((asParts[1] ?? asParts[0]).trim());
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.type === "punct") {
+      if (tok.value === "(") parenDepth += 1;
+      else if (tok.value === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (tok.value === "{") braceDepth += 1;
+      else if (tok.value === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (tok.value === "[") bracketDepth += 1;
+      else if (tok.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
     }
+    if (
+      tok.type !== "ident" ||
+      tok.isPropertyAccess ||
+      tok.value !== "export" ||
+      parenDepth !== 0 ||
+      braceDepth !== 0 ||
+      bracketDepth !== 0
+    ) {
+      continue;
+    }
+
+    const next = tokens[t + 1];
+    if (!next) {
+      visiting.delete(abs);
+      cache.set(abs, null);
+      return null;
+    }
+    if (next.type === "ident" && next.value === "default") {
+      names.add("default");
+      continue;
+    }
+    if (next.type === "ident" && (next.value === "const" || next.value === "let" || next.value === "var")) {
+      const varRes = collectVarDeclarationExports(tokens, t + 2, names);
+      if (!varRes.ok) {
+        visiting.delete(abs);
+        cache.set(abs, null);
+        return null;
+      }
+      t = varRes.nextIdx;
+      continue;
+    }
+    if (next.type === "ident" && next.value === "class") {
+      const nameTok = tokens[t + 2];
+      if (nameTok?.type !== "ident") {
+        visiting.delete(abs);
+        cache.set(abs, null);
+        return null;
+      }
+      names.add(nameTok.value);
+      continue;
+    }
+    if (next.type === "ident" && (next.value === "function" || (next.value === "async" && tokens[t + 2]?.value === "function"))) {
+      let fnIdx = next.value === "async" ? t + 3 : t + 2;
+      if (tokens[fnIdx]?.type === "punct" && tokens[fnIdx].value === "*") fnIdx += 1;
+      const nameTok = tokens[fnIdx];
+      if (nameTok?.type !== "ident") {
+        visiting.delete(abs);
+        cache.set(abs, null);
+        return null;
+      }
+      names.add(nameTok.value);
+      continue;
+    }
+    if (next.type === "punct" && next.value === "{") {
+      const closeIdx = findMatchingDelim(tokens, t + 1, "{", "}");
+      if (closeIdx < 0) {
+        visiting.delete(abs);
+        cache.set(abs, null);
+        return null;
+      }
+      const exported = parseBraceSpecifierList(tokens.slice(t + 2, closeIdx), { pickExported: true });
+      if (!exported) {
+        visiting.delete(abs);
+        cache.set(abs, null);
+        return null;
+      }
+      for (const sym of exported) names.add(sym);
+      t = closeIdx;
+      continue;
+    }
+    if (next.type === "punct" && next.value === "*") {
+      if (
+        tokens[t + 2]?.type === "ident" &&
+        tokens[t + 2].value === "as" &&
+        tokens[t + 3]?.type === "ident" &&
+        tokens[t + 4]?.type === "ident" &&
+        tokens[t + 4].value === "from" &&
+        tokens[t + 5]?.type === "string"
+      ) {
+        if (!decodeStaticModuleToken(tokens[t + 5])) {
+          visiting.delete(abs);
+          cache.set(abs, null);
+          return null;
+        }
+        names.add(tokens[t + 3].value);
+        t += 5;
+        continue;
+      }
+      if (
+        tokens[t + 2]?.type === "ident" &&
+        tokens[t + 2].value === "from" &&
+        tokens[t + 3]?.type === "string"
+      ) {
+        const decoded = decodeStaticModuleToken(tokens[t + 3]);
+        if (!decoded || !decoded.cleanSpec.startsWith(".")) {
+          visiting.delete(abs);
+          cache.set(abs, null);
+          return null;
+        }
+        const target = path.resolve(path.dirname(abs), decoded.cleanSpec);
+        const childSyms = collectExportedSymbols(target, cache, visiting);
+        if (childSyms === null) {
+          visiting.delete(abs);
+          cache.set(abs, null);
+          return null;
+        }
+        for (const sym of childSyms) names.add(sym);
+        t += 3;
+        continue;
+      }
+      visiting.delete(abs);
+      cache.set(abs, null);
+      return null;
+    }
+
+    visiting.delete(abs);
+    cache.set(abs, null);
+    return null;
   }
-  for (const m of codeNoComments.matchAll(/\bexport\s*\*\s*from\s*["'](\.\.?\/[^"']+)["']/g)) {
-    const target = path.resolve(path.dirname(abs), m[1]);
-    for (const sym of collectExportedSymbols(target, cache, visiting)) names.add(sym);
-  }
+
   visiting.delete(abs);
   cache.set(abs, names);
-  return names;
-}
-
-function parseNamedImportBindings(clause) {
-  const trimmed = clause.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
-  const inner = trimmed.slice(1, -1);
-  if (inner.includes("{") || inner.includes("}")) return null;
-  const names = [];
-  for (const part of inner.split(",")) {
-    const p = part.trim();
-    if (!p) continue;
-    const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+[A-Za-z_$][\w$]*)?$/.exec(p);
-    if (!m) return null;
-    names.push(m[1]);
-  }
   return names;
 }
 
@@ -217,25 +729,16 @@ export function collectBarrelNamedImports(outDir, reachableFiles, scanCache = ne
       if (!imp.cleanSpec.startsWith(".")) continue;
       const targetAbs = path.resolve(path.dirname(absFile), imp.cleanSpec);
       if (!barrelTargets.has(targetAbs)) continue;
-      if (imp.kind !== "from" || imp.cleanSpec !== imp.rawSpec) return null;
+      if (imp.cleanSpec !== imp.rawSpec) return null;
 
-      const prefix = scan.codeOnly.slice(0, imp.fromIndex);
-      let lastKw = null;
-      let lastClauseStart = -1;
-      for (const sm of prefix.matchAll(/(?<![\w$])(import|export)\b/g)) {
-        if (isPrecededBySingleDot(prefix, sm.index)) continue;
-        if (/^\s*:/.test(prefix.slice(sm.index + sm[0].length))) continue;
-        lastKw = sm[1];
-        lastClauseStart = sm.index + sm[0].length;
-      }
-      if (!lastKw || lastClauseStart < 0) return null;
-      const clause = prefix.slice(lastClauseStart).trim();
-      if (lastKw === "export" && clause === "*" && absFile === sharedIndexAbs && targetAbs === cloudContractsAbs) {
+      if (imp.kind === "export_star" && absFile === sharedIndexAbs && targetAbs === cloudContractsAbs) {
         continue;
       }
-      const names = parseNamedImportBindings(clause);
-      if (!names) return null;
-      for (const name of names) imported.add(name);
+      if ((imp.kind === "import_from" || imp.kind === "export_named_from") && imp.namedBindings !== null) {
+        for (const name of imp.namedBindings) imported.add(name);
+        continue;
+      }
+      return null;
     }
   }
   return imported;
@@ -254,6 +757,10 @@ function pruneBarrelStarExports(barrelPath, neededSymbols, exportCache) {
     }
     const target = path.resolve(path.dirname(barrelPath), m[1]);
     const syms = collectExportedSymbols(target, exportCache);
+    if (syms === null) {
+      kept.push(line);
+      continue;
+    }
     let used = false;
     for (const s of syms) {
       if (neededSymbols.has(s)) {
@@ -355,9 +862,9 @@ function assertNoUndeclaredBareImports(outDir, declaredDeps) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) walkMjs(full);
       else if (ent.isFile() && ent.name.endsWith(".mjs")) {
-        const src = fs.readFileSync(full, "utf8");
-        for (const m of src.matchAll(/(?:^|\n)\s*(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) {
-          const spec = m[1] ?? m[2] ?? "";
+        const { imports } = scanModuleImports(fs.readFileSync(full, "utf8"));
+        for (const imp of imports) {
+          const spec = imp.cleanSpec;
           if (!spec || spec.startsWith(".") || spec.startsWith("/") || NODE_BUILTINS.has(spec)) continue;
           const pkgName = packageNameFromSpecifier(spec);
           if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName)) {

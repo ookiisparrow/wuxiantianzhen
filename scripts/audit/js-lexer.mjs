@@ -1,35 +1,97 @@
-/**
- * Zero-dependency JS/TS lexer supporting line/block comments, single/double-quoted
- * strings, nested template literals (`...${...}...`), and regex literals (`/re/flags`).
- *
- * Used by audit guards (`ratchet.mjs`, `test-hygiene.mjs`, architecture guards) so regex
- * literals containing quotes or slash-star sequences never blind downstream scanners.
- */
-
-const REGEX_PREV_KEYWORDS = new Set([
+const EXPR_PREV_KEYWORDS = new Set([
   "return",
-  "case",
   "throw",
+  "case",
   "in",
-  "of",
+  "instanceof",
   "typeof",
   "void",
   "delete",
   "yield",
   "await",
   "new",
-  "else",
-  "do",
-  "export",
-  "default",
 ]);
 
+const STMT_PREFIX_KEYWORDS = new Set(["else", "do"]);
+const JUMP_STATEMENT_KEYWORDS = new Set(["break", "continue", "debugger"]);
+const COND_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const FOR_DECL_KEYWORDS = new Set(["var", "let", "const", "async", "using", "await"]);
+const RESTRICTED_VALUE_KEYWORDS = new Set(["return", "throw", "yield"]);
+
+const FOUR_CHAR_PUNCTS = new Set([">>>="]);
+const THREE_CHAR_PUNCTS = new Set([
+  "...",
+  "**=",
+  "<<=",
+  ">>=",
+  "&&=",
+  "||=",
+  "??=",
+  "===",
+  "!==",
+  ">>>",
+]);
+const TWO_CHAR_PUNCTS = new Set([
+  "=>",
+  "++",
+  "--",
+  "**",
+  "<<",
+  ">>",
+  "<=",
+  ">=",
+  "==",
+  "!=",
+  "&&",
+  "||",
+  "??",
+  "+=",
+  "-=",
+  "*=",
+  "%=",
+  "&=",
+  "|=",
+  "^=",
+]);
+
+function isLineTerminator(ch) {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function isWhitespace(ch) {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\v" ||
+    ch === "\f" ||
+    ch === "\u00a0" ||
+    ch === "\ufeff" ||
+    ch === "\u2028" ||
+    ch === "\u2029" ||
+    (ch.charCodeAt(0) > 127 && /\s/.test(ch))
+  );
+}
+
 function isIdentStart(ch) {
-  return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$";
+  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") {
+    return true;
+  }
+  return ch.charCodeAt(0) > 127 && /[\p{ID_Start}$_]/u.test(ch);
 }
 
 function isIdentPart(ch) {
-  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+  if (
+    (ch >= "A" && ch <= "Z") ||
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "0" && ch <= "9") ||
+    ch === "_" ||
+    ch === "$"
+  ) {
+    return true;
+  }
+  return ch.charCodeAt(0) > 127 && /[\p{ID_Continue}$\u200c\u200d]/u.test(ch);
 }
 
 function isDigit(ch) {
@@ -40,14 +102,14 @@ function blankPreservingNewlines(text) {
   return text.replace(/[^\n]/g, " ");
 }
 
-/**
- * Lexes JS/TS source into segments and produces clean views with exact line preservation:
- * - `codeNoComments`: comments replaced with spaces (strings/templates/regex preserved)
- * - `codeOnly`: comments, string bodies, template text bodies, and regex bodies blanked (preserving quotes/slashes/newlines)
- * - `comments`: array of `{ line, text, kind: "line" | "block" }`
- * - `templateBodies`: array of `{ startLine, raw }` for raw template-literal text chunks (useful for scanning in-page JS)
- */
-function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) {
+function containsLineTerminator(text) {
+  for (let k = 0; k < text.length; k += 1) {
+    if (isLineTerminator(text[k])) return true;
+  }
+  return false;
+}
+
+function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildCompact = false } = {}) {
   const n = src.length;
   let i = 0;
   let line = 1;
@@ -55,25 +117,51 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
   let codeOnly = "";
   const comments = [];
   const templateBodies = [];
+  const tokens = [];
   let compact = "";
   let sawWs = false;
   let sawNewline = false;
+  let sawLineTerm = false;
+  let hasLexAnomaly = false;
 
-  if (buildCompact && src.startsWith("#!")) {
-    const nl = src.indexOf("\n");
-    const end = nl === -1 ? n : nl + 1;
-    compact += src.slice(0, end);
+  if (src.startsWith("#!")) {
+    let end = 2;
+    while (end < n && !isLineTerminator(src[end])) end += 1;
+    const text = src.slice(0, end);
     if (collectMetadata) {
-      codeNoComments += compact;
-      codeOnly += compact;
+      comments.push({ line: 1, text, kind: "line" });
+      const blank = blankPreservingNewlines(text);
+      codeNoComments += blank;
+      codeOnly += blank;
     }
+    if (buildCompact) compact += text;
     i = end;
-    if (nl !== -1) line += 1;
   }
 
   let regexAllowed = true;
-  const templateExprStack = [];
-  let braceDepth = 0;
+  let valueExprPos = false;
+  let prevToken = null;
+  let prevPrevUnDottedWord = null;
+  let sawExport = false;
+  let exportDefaultActive = false;
+  let asyncExprPos = null;
+  let expectJumpLabel = false;
+  let moduleDeclPhase = null;
+  let atModuleDeclEnd = false;
+
+  const containerStack = [{ container: "root", kind: "root", ternaryDepth: 0 }];
+  const pendingDeclStack = [];
+
+  const topFrame = () => containerStack[containerStack.length - 1];
+
+  const prunePendingDecls = () => {
+    while (
+      pendingDeclStack.length > 0 &&
+      pendingDeclStack[pendingDeclStack.length - 1].stackDepth > containerStack.length
+    ) {
+      pendingDeclStack.pop();
+    }
+  };
 
   const flushCompactWs = () => {
     if (!buildCompact || (!sawWs && !sawNewline)) return;
@@ -82,34 +170,58 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
     sawNewline = false;
   };
 
-  const setRegexAfterPunct = (ch, twoChar) => {
-    if (twoChar === "++" || twoChar === "--") {
-      regexAllowed = false;
-      return;
+  const applyPendingLineTerminatorAsi = () => {
+    if (!sawLineTerm) return;
+    if (prevToken && prevToken.type === "ident" && !prevToken.isPropertyAccess) {
+      if (RESTRICTED_VALUE_KEYWORDS.has(prevToken.value)) {
+        valueExprPos = false;
+      } else if (JUMP_STATEMENT_KEYWORDS.has(prevToken.value)) {
+        regexAllowed = true;
+        valueExprPos = false;
+      }
     }
-    if (twoChar === "=>") {
+    if (expectJumpLabel) {
+      expectJumpLabel = false;
       regexAllowed = true;
-      return;
+      valueExprPos = false;
     }
-    if (ch === ")" || ch === "]") {
-      regexAllowed = false;
-      return;
-    }
-    if (ch === "}") {
+    if (atModuleDeclEnd) {
       regexAllowed = true;
-      return;
+      valueExprPos = false;
+      atModuleDeclEnd = false;
+      moduleDeclPhase = null;
     }
-    if ("([{:;,=!?&|+-*%^~<>".includes(ch)) {
-      regexAllowed = true;
-    }
+    asyncExprPos = null;
   };
 
-  const scanTemplateRest = () => {
+  const recordToken = (type, value, start, end, isPropertyAccess = false) => {
+    const tok = { type, value, start, end, afterNewline: sawLineTerm, isPropertyAccess };
+    if (collectTokens) tokens.push(tok);
+    prevPrevUnDottedWord =
+      prevToken && prevToken.type === "ident" && !prevToken.isPropertyAccess ? prevToken.value : null;
+    prevToken = tok;
+    sawLineTerm = false;
+    return tok;
+  };
+
+  const scanTemplateRest = (fromTemplateOpen) => {
+    const segStart = fromTemplateOpen ? i - 1 : i - 1;
     const tplStart = i;
     const tplStartLine = line;
+    const afterNl = sawLineTerm;
     while (i < n) {
       const c = src[i];
       if (c === "\\" && i + 1 < n) {
+        if (src[i + 1] === "\r" && src[i + 2] === "\n") {
+          if (collectMetadata) {
+            codeNoComments += "\\\r\n";
+            codeOnly += "  \n";
+          }
+          if (buildCompact) compact += "\\\r\n";
+          line += 1;
+          i += 3;
+          continue;
+        }
         const esc = src.slice(i, i + 2);
         if (collectMetadata) {
           codeNoComments += esc;
@@ -128,8 +240,15 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
         }
         if (buildCompact) compact += "${";
         i += 2;
-        templateExprStack.push(braceDepth);
+        containerStack.push({ container: "template", kind: "template", ternaryDepth: 0 });
+        sawLineTerm = afterNl;
+        recordToken(fromTemplateOpen ? "template_head" : "template_middle", src.slice(segStart, i), segStart, i);
         regexAllowed = true;
+        valueExprPos = true;
+        sawExport = false;
+        exportDefaultActive = false;
+        asyncExprPos = null;
+        expectJumpLabel = false;
         return;
       }
       if (c === "`") {
@@ -140,7 +259,18 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
         }
         if (buildCompact) compact += "`";
         i += 1;
+        sawLineTerm = afterNl;
+        recordToken(fromTemplateOpen ? "template" : "template_tail", src.slice(segStart, i), segStart, i);
         regexAllowed = false;
+        valueExprPos = false;
+        sawExport = false;
+        exportDefaultActive = false;
+        asyncExprPos = null;
+        expectJumpLabel = false;
+        const top = topFrame();
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = false;
+        }
         return;
       }
       if (collectMetadata) {
@@ -151,30 +281,18 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       if (c === "\n") line += 1;
       i += 1;
     }
+    hasLexAnomaly = true;
   };
 
   while (i < n) {
     const ch = src[i];
     const next = src[i + 1];
 
-    if (ch === "}" && templateExprStack.length > 0 && templateExprStack[templateExprStack.length - 1] === braceDepth) {
-      templateExprStack.pop();
-      flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += "}";
-        codeOnly += "}";
-      }
-      if (buildCompact) compact += "}";
-      i += 1;
-      scanTemplateRest();
-      continue;
-    }
-
     if (ch === "/" && next === "/") {
       const start = i;
       const startLine = line;
       i += 2;
-      while (i < n && src[i] !== "\n") i += 1;
+      while (i < n && !isLineTerminator(src[i])) i += 1;
       const text = src.slice(start, i);
       if (collectMetadata) {
         comments.push({ line: startLine, text, kind: "line" });
@@ -190,11 +308,17 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       const start = i;
       const startLine = line;
       i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
+      let closed = false;
+      while (i < n) {
+        if (src[i] === "*" && src[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
         if (src[i] === "\n") line += 1;
         i += 1;
       }
-      if (i < n) i += 2;
+      if (!closed) hasLexAnomaly = true;
       const text = src.slice(start, i);
       if (collectMetadata) {
         comments.push({ line: startLine, text, kind: "block" });
@@ -204,6 +328,44 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       }
       sawWs = true;
       if (text.includes("\n")) sawNewline = true;
+      if (containsLineTerminator(text)) sawLineTerm = true;
+      continue;
+    }
+
+    if (isWhitespace(ch)) {
+      const isAsciiWs = ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+      if (ch === "\n") {
+        line += 1;
+        sawNewline = true;
+      }
+      if (isLineTerminator(ch)) sawLineTerm = true;
+      if (isAsciiWs) {
+        sawWs = true;
+      } else if (buildCompact) {
+        flushCompactWs();
+        compact += ch;
+      }
+      if (collectMetadata) {
+        codeNoComments += ch;
+        codeOnly += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    applyPendingLineTerminatorAsi();
+
+    if (ch === "}" && topFrame().container === "template") {
+      containerStack.pop();
+      prunePendingDecls();
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += "}";
+        codeOnly += "}";
+      }
+      if (buildCompact) compact += "}";
+      i += 1;
+      scanTemplateRest(false);
       continue;
     }
 
@@ -214,8 +376,9 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       let valid = false;
       while (j < n) {
         const c = src[j];
-        if (c === "\n" || c === "\r") break;
-        if (c === "\\" && j + 1 < n) {
+        if (isLineTerminator(c)) break;
+        if (c === "\\") {
+          if (j + 1 >= n || isLineTerminator(src[j + 1])) break;
           j += 2;
           continue;
         }
@@ -223,7 +386,7 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
         else if (c === "]") inClass = false;
         else if (c === "/" && !inClass) {
           j += 1;
-          while (j < n && /[a-z]/i.test(src[j])) j += 1;
+          while (j < n && isIdentPart(src[j])) j += 1;
           valid = true;
           break;
         }
@@ -238,9 +401,22 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
         }
         if (buildCompact) compact += rawRe;
         i = j;
+        recordToken("regex", rawRe, start, j);
         regexAllowed = false;
+        valueExprPos = false;
+        sawExport = false;
+        exportDefaultActive = false;
+        asyncExprPos = null;
+        expectJumpLabel = false;
+        moduleDeclPhase = null;
+        atModuleDeclEnd = false;
+        const top = topFrame();
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = false;
+        }
         continue;
       }
+      hasLexAnomaly = true;
     }
 
     if (ch === "'" || ch === '"') {
@@ -252,9 +428,19 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
         codeOnly += q;
       }
       i += 1;
+      let closed = false;
       while (i < n) {
         const c = src[i];
         if (c === "\\" && i + 1 < n) {
+          if (src[i + 1] === "\r" && src[i + 2] === "\n") {
+            if (collectMetadata) {
+              codeNoComments += "\\\r\n";
+              codeOnly += "  \n";
+            }
+            line += 1;
+            i += 3;
+            continue;
+          }
           const esc = src.slice(i, i + 2);
           if (collectMetadata) {
             codeNoComments += esc;
@@ -264,18 +450,40 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
           i += 2;
           continue;
         }
+        if (c === "\n" || c === "\r") {
+          break;
+        }
         if (collectMetadata) codeNoComments += c;
         if (c === q) {
           if (collectMetadata) codeOnly += q;
           i += 1;
+          closed = true;
           break;
         }
-        if (collectMetadata) codeOnly += c === "\n" ? "\n" : " ";
-        if (c === "\n") line += 1;
+        if (collectMetadata) codeOnly += " ";
         i += 1;
       }
-      if (buildCompact) compact += src.slice(strStart, i);
+      if (!closed) hasLexAnomaly = true;
+      const rawStr = src.slice(strStart, i);
+      if (buildCompact) compact += rawStr;
+      recordToken("string", rawStr, strStart, i);
       regexAllowed = false;
+      valueExprPos = false;
+      sawExport = false;
+      exportDefaultActive = false;
+      asyncExprPos = null;
+      expectJumpLabel = false;
+      if (containerStack.length === 1 && (moduleDeclPhase === "import_start" || moduleDeclPhase === "expect_spec")) {
+        moduleDeclPhase = "after_spec";
+        atModuleDeclEnd = true;
+      } else {
+        moduleDeclPhase = null;
+        atModuleDeclEnd = false;
+      }
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = false;
+      }
       continue;
     }
 
@@ -287,21 +495,91 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       }
       if (buildCompact) compact += "`";
       i += 1;
-      scanTemplateRest();
+      moduleDeclPhase = null;
+      atModuleDeclEnd = false;
+      scanTemplateRest(true);
       continue;
     }
 
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      if (ch === "\n") {
-        line += 1;
-        sawNewline = true;
-      }
-      sawWs = true;
-      if (collectMetadata) {
-        codeNoComments += ch;
-        codeOnly += ch;
-      }
+    if (ch === "#" && i + 1 < n && (isIdentStart(next) || next === "\\")) {
+      const start = i;
       i += 1;
+      while (i < n && (isIdentPart(src[i]) || src[i] === "\\")) i += 1;
+      const priv = src.slice(start, i);
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += priv;
+        codeOnly += priv;
+      }
+      if (buildCompact) compact += priv;
+      recordToken("private_ident", priv, start, i);
+      regexAllowed = false;
+      valueExprPos = false;
+      sawExport = false;
+      exportDefaultActive = false;
+      asyncExprPos = null;
+      expectJumpLabel = false;
+      moduleDeclPhase = null;
+      atModuleDeclEnd = false;
+      continue;
+    }
+
+    if (isDigit(ch) || (ch === "." && i + 1 < n && isDigit(next))) {
+      const start = i;
+      if (ch === "0" && i + 1 < n && /[xXbBoO]/.test(next)) {
+        const radix = next.toLowerCase();
+        i += 2;
+        if (radix === "x") {
+          while (i < n && /[0-9a-fA-F_]/.test(src[i])) i += 1;
+        } else if (radix === "b") {
+          while (i < n && /[01_]/.test(src[i])) i += 1;
+        } else {
+          while (i < n && /[0-7_]/.test(src[i])) i += 1;
+        }
+        if (i < n && src[i] === "n") i += 1;
+      } else {
+        let sawDot = false;
+        if (ch === ".") {
+          sawDot = true;
+          i += 1;
+        }
+        while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
+        if (!sawDot && i < n && src[i] === ".") {
+          i += 1;
+          while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
+        }
+        if (i < n && (src[i] === "e" || src[i] === "E")) {
+          const afterE = src[i + 1];
+          if (
+            (afterE !== undefined && isDigit(afterE)) ||
+            ((afterE === "+" || afterE === "-") && src[i + 2] !== undefined && isDigit(src[i + 2]))
+          ) {
+            i += afterE === "+" || afterE === "-" ? 2 : 1;
+            while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
+          }
+        }
+        if (i < n && src[i] === "n") i += 1;
+      }
+      const num = src.slice(start, i);
+      flushCompactWs();
+      if (collectMetadata) {
+        codeNoComments += num;
+        codeOnly += num;
+      }
+      if (buildCompact) compact += num;
+      recordToken("number", num, start, i);
+      regexAllowed = false;
+      valueExprPos = false;
+      sawExport = false;
+      exportDefaultActive = false;
+      asyncExprPos = null;
+      expectJumpLabel = false;
+      moduleDeclPhase = null;
+      atModuleDeclEnd = false;
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = false;
+      }
       continue;
     }
 
@@ -310,69 +588,402 @@ function runJsLexer(src, { collectMetadata = true, buildCompact = false } = {}) 
       i += 1;
       while (i < n && isIdentPart(src[i])) i += 1;
       const word = src.slice(start, i);
+      const isPropAccess =
+        prevToken !== null &&
+        prevToken.type === "punct" &&
+        (prevToken.value === "." || prevToken.value === "?.");
+      const inObjectKeyPos =
+        topFrame().container === "brace" &&
+        topFrame().kind === "object" &&
+        prevToken !== null &&
+        prevToken.type === "punct" &&
+        (prevToken.value === "{" || prevToken.value === ",");
+      const prevWasExport = sawExport;
+      const prevExportDefault = exportDefaultActive;
+      const prevAsyncExprPos = asyncExprPos;
+      const wasExpectJumpLabel = expectJumpLabel;
+      const prevModulePhase = moduleDeclPhase;
+
       flushCompactWs();
       if (collectMetadata) {
         codeNoComments += word;
         codeOnly += word;
       }
       if (buildCompact) compact += word;
-      regexAllowed = REGEX_PREV_KEYWORDS.has(word);
-      continue;
-    }
+      recordToken("ident", word, start, i, isPropAccess);
 
-    if (isDigit(ch)) {
-      const start = i;
-      i += 1;
-      while (i < n && /[0-9a-fA-FxXoObBn_.]/.test(src[i])) i += 1;
-      const num = src.slice(start, i);
-      flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += num;
-        codeOnly += num;
+      sawExport = false;
+      exportDefaultActive = false;
+      asyncExprPos = null;
+      expectJumpLabel = false;
+      atModuleDeclEnd = false;
+
+      if (containerStack.length === 1) {
+        if (!isPropAccess && word === "import") {
+          moduleDeclPhase = "import_start";
+        } else if (!isPropAccess && word === "export") {
+          moduleDeclPhase = "export_start";
+        } else if (
+          !isPropAccess &&
+          word === "from" &&
+          (prevModulePhase === "import_clause" ||
+            prevModulePhase === "export_clause" ||
+            prevModulePhase === "expect_spec")
+        ) {
+          moduleDeclPhase = "expect_spec";
+        } else if (prevModulePhase === "import_start") {
+          moduleDeclPhase = "import_clause";
+        } else if (
+          prevModulePhase === "after_spec" &&
+          !isPropAccess &&
+          (word === "with" || word === "assert")
+        ) {
+          moduleDeclPhase = "expect_attr_brace";
+        } else if (prevModulePhase !== "import_clause" && prevModulePhase !== "export_clause") {
+          moduleDeclPhase = null;
+        }
       }
-      if (buildCompact) compact += num;
-      regexAllowed = false;
+
+      const top = topFrame();
+      if (isPropAccess) {
+        regexAllowed = false;
+        valueExprPos = false;
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = true;
+        }
+      } else if (wasExpectJumpLabel) {
+        regexAllowed = true;
+        valueExprPos = false;
+      } else if (EXPR_PREV_KEYWORDS.has(word)) {
+        regexAllowed = true;
+        valueExprPos = true;
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = false;
+        }
+      } else if (STMT_PREFIX_KEYWORDS.has(word)) {
+        regexAllowed = true;
+        valueExprPos = false;
+      } else if (JUMP_STATEMENT_KEYWORDS.has(word)) {
+        regexAllowed = true;
+        valueExprPos = false;
+        if (word === "break" || word === "continue") expectJumpLabel = true;
+      } else if (word === "export") {
+        regexAllowed = true;
+        valueExprPos = false;
+        sawExport = true;
+      } else if (word === "default") {
+        regexAllowed = true;
+        if (prevWasExport) {
+          exportDefaultActive = true;
+          valueExprPos = true;
+        } else {
+          valueExprPos = false;
+        }
+      } else if (
+        word === "of" &&
+        top.container === "paren" &&
+        top.isForHeader &&
+        !top.sawSemicolon &&
+        top.prevWasForOfLhs
+      ) {
+        regexAllowed = true;
+        valueExprPos = true;
+        top.prevWasForOfLhs = false;
+      } else if (word === "async") {
+        asyncExprPos = prevExportDefault ? false : valueExprPos;
+        regexAllowed = false;
+        valueExprPos = false;
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = false;
+        }
+      } else if ((word === "function" || word === "class") && !inObjectKeyPos) {
+        const isExpr =
+          word === "function" && prevAsyncExprPos !== null
+            ? prevAsyncExprPos
+            : prevExportDefault
+              ? false
+              : valueExprPos;
+        pendingDeclStack.push({ kind: word, isExpr, stackDepth: containerStack.length });
+        regexAllowed = false;
+        valueExprPos = false;
+      } else {
+        regexAllowed = false;
+        valueExprPos = false;
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+          top.prevWasForOfLhs = !FOR_DECL_KEYWORDS.has(word);
+        }
+      }
       continue;
     }
 
+    const start = i;
+    let punct = ch;
+    const four = src.slice(i, i + 4);
+    const three = src.slice(i, i + 3);
+    const two = src.slice(i, i + 2);
+    if (FOUR_CHAR_PUNCTS.has(four)) {
+      punct = four;
+    } else if (THREE_CHAR_PUNCTS.has(three)) {
+      punct = three;
+    } else if (two === "?." && (src[i + 2] === undefined || !isDigit(src[i + 2]))) {
+      punct = two;
+    } else if (two === "/=" && !regexAllowed) {
+      punct = two;
+    } else if (TWO_CHAR_PUNCTS.has(two)) {
+      punct = two;
+    }
+
+    const prevTokBeforePunct = prevToken;
+    const prevPrevWordBeforePunct = prevPrevUnDottedWord;
+    const prevModulePhase = moduleDeclPhase;
     flushCompactWs();
-    if (ch === "{") braceDepth += 1;
-    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
-
-    const twoChar = src.slice(i, i + 2);
-    if (twoChar === "=>" || twoChar === "++" || twoChar === "--") {
-      if (collectMetadata) {
-        codeNoComments += twoChar;
-        codeOnly += twoChar;
-      }
-      if (buildCompact) compact += twoChar;
-      setRegexAfterPunct(ch, twoChar);
-      i += 2;
-      continue;
-    }
-
     if (collectMetadata) {
-      codeNoComments += ch;
-      codeOnly += ch;
+      codeNoComments += punct;
+      codeOnly += punct;
     }
-    if (buildCompact) compact += ch;
-    setRegexAfterPunct(ch, "");
-    i += 1;
+    if (buildCompact) compact += punct;
+    i += punct.length;
+    recordToken("punct", punct, start, i);
+
+    sawExport = false;
+    exportDefaultActive = false;
+    asyncExprPos = null;
+    expectJumpLabel = false;
+    atModuleDeclEnd = false;
+
+    if (punct === "(") {
+      const prevWord =
+        prevTokBeforePunct && prevTokBeforePunct.type === "ident" && !prevTokBeforePunct.isPropertyAccess
+          ? prevTokBeforePunct.value
+          : null;
+      const isForAwait = prevWord === "await" && prevPrevWordBeforePunct === "for";
+      const isCond = (prevWord !== null && COND_PAREN_KEYWORDS.has(prevWord)) || isForAwait;
+      const isForHeader = prevWord === "for" || isForAwait;
+      containerStack.push({
+        container: "paren",
+        kind: isCond ? "cond" : "expr",
+        afterCloseRegexAllowed: isCond,
+        isForHeader,
+        sawSemicolon: false,
+        prevWasForOfLhs: false,
+        ternaryDepth: 0,
+      });
+      if (prevModulePhase === "import_start") moduleDeclPhase = null;
+      regexAllowed = true;
+      valueExprPos = true;
+    } else if (punct === ")") {
+      if (topFrame().container === "paren") {
+        const closed = containerStack.pop();
+        prunePendingDecls();
+        regexAllowed = closed.afterCloseRegexAllowed;
+      } else {
+        hasLexAnomaly = true;
+        regexAllowed = false;
+      }
+      valueExprPos = false;
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = true;
+      }
+    } else if (punct === "[") {
+      containerStack.push({ container: "bracket", kind: "bracket", ternaryDepth: 0 });
+      regexAllowed = true;
+      valueExprPos = true;
+    } else if (punct === "]") {
+      if (topFrame().container === "bracket") {
+        containerStack.pop();
+        prunePendingDecls();
+      } else {
+        hasLexAnomaly = true;
+      }
+      regexAllowed = false;
+      valueExprPos = false;
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = true;
+      }
+    } else if (punct === "{") {
+      const pendingDecl =
+        pendingDeclStack.length > 0 &&
+        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length
+          ? pendingDeclStack[pendingDeclStack.length - 1]
+          : null;
+      const isTsReturnTypeBrace =
+        pendingDecl !== null &&
+        prevTokBeforePunct !== null &&
+        prevTokBeforePunct.type === "punct" &&
+        prevTokBeforePunct.value === ":";
+
+      if (prevTokBeforePunct && prevTokBeforePunct.type === "punct" && prevTokBeforePunct.value === "=>") {
+        containerStack.push({
+          container: "brace",
+          kind: "arrow",
+          afterCloseRegexAllowed: true,
+          isModuleWith: false,
+          ternaryDepth: 0,
+        });
+      } else if (pendingDecl && !isTsReturnTypeBrace) {
+        pendingDeclStack.pop();
+        containerStack.push({
+          container: "brace",
+          kind: pendingDecl.kind,
+          afterCloseRegexAllowed: !pendingDecl.isExpr,
+          isModuleWith: false,
+          ternaryDepth: 0,
+        });
+      } else if (
+        containerStack.length === 1 &&
+        (prevModulePhase === "import_start" ||
+          prevModulePhase === "import_clause" ||
+          prevModulePhase === "export_start" ||
+          prevModulePhase === "expect_attr_brace")
+      ) {
+        const isModuleWith = prevModulePhase === "expect_attr_brace";
+        containerStack.push({
+          container: "brace",
+          kind: "module",
+          afterCloseRegexAllowed: true,
+          isModuleWith,
+          ternaryDepth: 0,
+        });
+        if (prevModulePhase === "import_start") moduleDeclPhase = "import_clause";
+        else if (prevModulePhase === "export_start") moduleDeclPhase = "export_clause";
+        else if (isModuleWith) moduleDeclPhase = null;
+      } else if (valueExprPos && !isTsReturnTypeBrace) {
+        containerStack.push({
+          container: "brace",
+          kind: "object",
+          afterCloseRegexAllowed: false,
+          isModuleWith: false,
+          ternaryDepth: 0,
+        });
+      } else {
+        containerStack.push({
+          container: "brace",
+          kind: "block",
+          afterCloseRegexAllowed: true,
+          isModuleWith: false,
+          ternaryDepth: 0,
+        });
+      }
+      regexAllowed = true;
+      valueExprPos = false;
+    } else if (punct === "}") {
+      if (topFrame().container === "brace") {
+        const closed = containerStack.pop();
+        prunePendingDecls();
+        regexAllowed = closed.afterCloseRegexAllowed;
+        if (closed.isModuleWith) {
+          moduleDeclPhase = "after_spec";
+          atModuleDeclEnd = true;
+        }
+      } else {
+        hasLexAnomaly = true;
+        regexAllowed = true;
+      }
+      valueExprPos = false;
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = true;
+      }
+    } else if (punct === ";") {
+      if (
+        pendingDeclStack.length > 0 &&
+        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length
+      ) {
+        pendingDeclStack.pop();
+      }
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader) {
+        top.sawSemicolon = true;
+        top.prevWasForOfLhs = false;
+      }
+      moduleDeclPhase = null;
+      regexAllowed = true;
+      valueExprPos = false;
+    } else if (punct === "?") {
+      topFrame().ternaryDepth += 1;
+      regexAllowed = true;
+      valueExprPos = true;
+    } else if (punct === ":") {
+      const top = topFrame();
+      if (top.ternaryDepth > 0) {
+        top.ternaryDepth -= 1;
+        regexAllowed = true;
+        valueExprPos = true;
+      } else if (top.container === "brace" && top.kind === "object") {
+        regexAllowed = true;
+        valueExprPos = true;
+      } else if (
+        pendingDeclStack.length > 0 &&
+        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length &&
+        prevTokBeforePunct?.type === "punct" &&
+        prevTokBeforePunct.value === ")"
+      ) {
+        regexAllowed = false;
+        valueExprPos = false;
+      } else {
+        regexAllowed = true;
+        valueExprPos = false;
+      }
+    } else if (punct === "." || punct === "?.") {
+      if (prevModulePhase === "import_start") moduleDeclPhase = null;
+      regexAllowed = false;
+      valueExprPos = false;
+    } else if (punct === "++" || punct === "--") {
+      regexAllowed = false;
+      valueExprPos = false;
+    } else {
+      if (punct === "*" && containerStack.length === 1) {
+        if (prevModulePhase === "import_start") moduleDeclPhase = "import_clause";
+        else if (prevModulePhase === "export_start") moduleDeclPhase = "export_clause";
+      } else if (
+        containerStack.length === 1 &&
+        prevModulePhase !== "import_clause" &&
+        prevModulePhase !== "export_clause"
+      ) {
+        moduleDeclPhase = null;
+      }
+      regexAllowed = true;
+      valueExprPos = true;
+      const top = topFrame();
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
+        top.prevWasForOfLhs = false;
+      }
+    }
   }
 
-  return { codeNoComments, codeOnly, comments, templateBodies, compact };
+  if (containerStack.length !== 1) {
+    hasLexAnomaly = true;
+  }
+
+  return { codeNoComments, codeOnly, comments, templateBodies, compact, tokens, hasLexAnomaly };
 }
 
 export function lexJsTs(src) {
   const { codeNoComments, codeOnly, comments, templateBodies } = runJsLexer(src, {
     collectMetadata: true,
+    collectTokens: false,
     buildCompact: false,
   });
   return { codeNoComments, codeOnly, comments, templateBodies };
 }
 
+export function tokenizeJsTs(src) {
+  const { codeNoComments, codeOnly, comments, templateBodies, tokens, hasLexAnomaly } = runJsLexer(src, {
+    collectMetadata: true,
+    collectTokens: true,
+    buildCompact: false,
+  });
+  return { codeNoComments, codeOnly, comments, templateBodies, tokens, hasLexAnomaly };
+}
+
 export function compactJsWhitespace(src) {
-  const { compact } = runJsLexer(src, { collectMetadata: false, buildCompact: true });
+  const { compact } = runJsLexer(src, {
+    collectMetadata: false,
+    collectTokens: false,
+    buildCompact: true,
+  });
   return compact ? `${compact}\n` : "";
 }
 
