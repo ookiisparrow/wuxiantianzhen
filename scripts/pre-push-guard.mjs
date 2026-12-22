@@ -5,6 +5,7 @@
  * and blocks pushing any commit that lacks a valid, clean-worktree verify receipt
  * produced by `npm run verify`.
  */
+import { spawnSync } from "node:child_process";
 import tty from "node:tty";
 import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
@@ -30,6 +31,47 @@ export function parsePrePushLines(stdinText) {
     });
   }
   return refs;
+}
+
+export function checkBaseMergeConflict(rootDir, localSha, opts = {}) {
+  const env = opts.env ?? process.env;
+  const rawBase = String(opts.baseRef ?? env?.WXTZ_PUSH_BASE_REF ?? "").trim();
+  let baseRef = rawBase;
+  let baseSha = null;
+  if (rawBase) {
+    baseSha = resolveCommitSha(rootDir, rawBase);
+    if (!baseSha) {
+      return {
+        conflict: true,
+        status: "invalid_push_base_ref",
+        baseRef: rawBase,
+        baseSha: null,
+        reason: `无法解析 WXTZ_PUSH_BASE_REF 指定的基准分支 "${rawBase}"；请先执行 git fetch origin 并确认基准分支存在`,
+      };
+    }
+  } else {
+    baseSha = resolveCommitSha(rootDir, "refs/remotes/origin/main");
+    if (!baseSha) return { conflict: false, baseRef: null, baseSha: null };
+    baseRef = "refs/remotes/origin/main";
+  }
+  if (baseSha === localSha) return { conflict: false, baseRef, baseSha };
+  const mergeRes = spawnSync("git", ["merge-tree", "--write-tree", baseSha, localSha], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (mergeRes.status === 0) return { conflict: false, baseRef, baseSha };
+  if (mergeRes.status === 1) {
+    const mergeTarget = baseRef === "refs/remotes/origin/main" ? "origin/main" : baseRef;
+    return {
+      conflict: true,
+      status: "base_merge_conflict",
+      baseRef,
+      baseSha,
+      reason: `推送提交与基准分支 ${baseRef} (${baseSha.slice(0, 7)}) 存在合并冲突（GitHub 将标记 PR 为 CONFLICTING 且不会触发 pull_request CI）；请先执行 git fetch origin && git merge ${mergeTarget}（堆叠 PR 可设 WXTZ_PUSH_BASE_REF=origin/<base>）解决冲突并重跑 npm run verify 后再推送`,
+    };
+  }
+  return { conflict: false, baseRef, baseSha };
 }
 
 export function checkPrePushRefs(rootDir, refs, opts = {}) {
@@ -83,6 +125,16 @@ export function checkPrePushRefs(rootDir, refs, opts = {}) {
         status: evalRes.status,
         reason: evalRes.reason,
       });
+    } else if (!String(ref.remoteRef ?? "").startsWith("refs/tags/")) {
+      const conflictRes = checkBaseMergeConflict(rootDir, resolvedCommit, opts);
+      if (conflictRes.conflict) {
+        failures.push({
+          ref: ref.localRef,
+          localSha: resolvedCommit,
+          status: conflictRes.status,
+          reason: conflictRes.reason,
+        });
+      }
     }
   }
 
@@ -118,7 +170,7 @@ async function main() {
     for (const f of result.failures) {
       console.error(`  - ${f.ref} (${String(f.localSha || ZERO_SHA).slice(0, 7)}): ${f.reason}`);
     }
-    if (result.failures.some((f) => f.status !== "protected_branch")) {
+    if (result.failures.some((f) => f.status !== "protected_branch" && f.status !== "base_merge_conflict")) {
       console.error("\n请先提交并保持干净工作区，执行以下两条命令后再推送：");
       console.error("  1) npm run verify");
       console.error("  2) git push\n");

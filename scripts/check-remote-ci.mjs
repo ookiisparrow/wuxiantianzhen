@@ -135,12 +135,24 @@ function pickLatestCheckRunByName(checkRuns) {
   return latest;
 }
 
+export function findConflictingOpenPrs(prs, commitSha) {
+  if (!Array.isArray(prs)) return [];
+  const target = String(commitSha ?? "").trim();
+  return prs.filter((pr) => {
+    if (!pr || typeof pr !== "object") return false;
+    const headOid = typeof pr.headRefOid === "string" ? pr.headRefOid.trim() : "";
+    if (target && headOid && headOid !== target) return false;
+    return pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY";
+  });
+}
+
 export function evaluateRemoteCheckRuns({
   requiredChecks,
   checkRuns,
   commitSha,
   pushedToOrigin = true,
   allowReason = null,
+  conflictingPrs = [],
 }) {
   const normalizedAllow = typeof allowReason === "string" ? allowReason.trim() : "";
   const latestByName = pickLatestCheckRunByName(checkRuns);
@@ -170,7 +182,13 @@ export function evaluateRemoteCheckRuns({
     }
   }
 
-  const allGreen = pushedToOrigin && missing.length === 0 && pending.length === 0 && failed.length === 0;
+  const normalizedConflictingPrs = Array.isArray(conflictingPrs) ? conflictingPrs : [];
+  const allGreen =
+    pushedToOrigin &&
+    normalizedConflictingPrs.length === 0 &&
+    missing.length === 0 &&
+    pending.length === 0 &&
+    failed.length === 0;
   if (allGreen) {
     return {
       ok: true,
@@ -182,12 +200,23 @@ export function evaluateRemoteCheckRuns({
       pending,
       failed,
       missing,
+      conflictingPrs: normalizedConflictingPrs,
       summary: `提交 ${String(commitSha).slice(0, 7)} 的远端 GitHub CI 已全部通过（${passed.length}/${requiredChecks.length}）`,
     };
   }
 
   const reasons = [];
   if (!pushedToOrigin) reasons.push("提交尚未推送到 origin");
+  if (normalizedConflictingPrs.length > 0) {
+    reasons.push(
+      normalizedConflictingPrs
+        .map(
+          (p) =>
+            `PR #${p.number ?? "?"} 与目标分支 ${p.baseRefName ?? "main"} 存在合并冲突 (CONFLICTING)，GitHub 不会触发 pull_request CI；请先执行 git fetch origin && git merge origin/${p.baseRefName ?? "main"} 并重跑 npm run verify`,
+        )
+        .join("；"),
+    );
+  }
   if (missing.length > 0) reasons.push(`缺少必填检查: ${missing.map((x) => x.name).join(", ")}`);
   if (pending.length > 0) reasons.push(`仍在运行中: ${pending.map((x) => `${x.name}(${x.status})`).join(", ")}`);
   if (failed.length > 0) reasons.push(`检查未通过: ${failed.map((x) => `${x.name}(${x.conclusion})`).join(", ")}`);
@@ -204,6 +233,7 @@ export function evaluateRemoteCheckRuns({
       pending,
       failed,
       missing,
+      conflictingPrs: normalizedConflictingPrs,
       summary: `已通过显式应急参数放行（原因：${normalizedAllow}）；未满足项：${failureDetail}`,
     };
   }
@@ -218,6 +248,7 @@ export function evaluateRemoteCheckRuns({
     pending,
     failed,
     missing,
+    conflictingPrs: normalizedConflictingPrs,
     summary: `提交 ${String(commitSha).slice(0, 7)} 远端 GitHub CI 未通过：${failureDetail}`,
   };
 }
@@ -345,12 +376,28 @@ export function checkRemoteCi(rootDir = ROOT, opts = {}) {
     };
   }
 
+  let conflictingPrs = [];
+  const prListRes = tryExec(
+    ghBin,
+    ["pr", "list", "--repo", ownerRepo, "--state", "open", "--json", "number,baseRefName,headRefOid,mergeable,mergeStateStatus"],
+    rootDir,
+  );
+  if (prListRes.ok && prListRes.out) {
+    try {
+      const parsedPrs = JSON.parse(prListRes.out);
+      conflictingPrs = findConflictingOpenPrs(parsedPrs, commitSha);
+    } catch {
+      conflictingPrs = [];
+    }
+  }
+
   const evalRes = evaluateRemoteCheckRuns({
     requiredChecks,
     checkRuns: parsed?.check_runs ?? [],
     commitSha,
     pushedToOrigin: true,
     allowReason,
+    conflictingPrs,
   });
   return finalize({ ...evalRes, ownerRepo });
 }

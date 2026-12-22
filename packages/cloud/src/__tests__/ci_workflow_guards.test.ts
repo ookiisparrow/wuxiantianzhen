@@ -81,12 +81,17 @@ type RemoteCiModule = {
     allowFlagSeen: boolean;
     asJson: boolean;
   };
+  findConflictingOpenPrs: (
+    prs: Array<{ number?: number; baseRefName?: string; headRefOid?: string; mergeable?: string; mergeStateStatus?: string }>,
+    commitSha: string,
+  ) => Array<{ number?: number; baseRefName?: string }>;
   evaluateRemoteCheckRuns: (input: {
     requiredChecks: string[];
     checkRuns: Array<{ id?: number; name: string; status: string; conclusion: string | null; html_url?: string }>;
     commitSha: string;
     pushedToOrigin?: boolean;
     allowReason?: string | null;
+    conflictingPrs?: Array<{ number?: number; baseRefName?: string; headRefOid?: string; mergeable?: string; mergeStateStatus?: string }>;
   }) => {
     ok: boolean;
     bypassed: boolean;
@@ -277,6 +282,23 @@ test("CI guard: verify.yml stays aligned with check-remote-ci required checks an
   });
   assert.equal(unpushedBlocked.ok, false);
   assert.match(unpushedBlocked.summary, /尚未推送/);
+
+  const dirtyPrs = remoteCi.findConflictingOpenPrs(
+    [
+      { number: 33, baseRefName: "main", headRefOid: "abcdef1234567890", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" },
+      { number: 32, baseRefName: "main", headRefOid: "other00000000000", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" },
+    ],
+    "abcdef1234567890",
+  );
+  assert.equal(dirtyPrs.length, 1);
+  const conflictBlocked = remoteCi.evaluateRemoteCheckRuns({
+    requiredChecks: required,
+    commitSha: "abcdef1234567890",
+    checkRuns: [],
+    conflictingPrs: dirtyPrs,
+  });
+  assert.equal(conflictBlocked.ok, false);
+  assert.match(conflictBlocked.summary, /PR #33.*CONFLICTING.*git merge origin\/main/);
 
   const bypassed = remoteCi.evaluateRemoteCheckRuns({
     requiredChecks: required,
