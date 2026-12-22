@@ -1,36 +1,46 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { compactJsWhitespace, tokenizeJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
-const METHOD_DEF_PREV_WORDS = new Set(["async", "static", "get", "set"]);
-const METHOD_DEF_PREV_PUNCTS = new Set(["{", ",", ";", "}", "*"]);
 const LOCAL_EXPORT_START_WORDS = new Set(["default", "const", "let", "var", "function", "async", "class"]);
-const STATEMENT_START_WORDS = new Set([
-  "import",
-  "export",
-  "const",
-  "let",
-  "var",
-  "function",
-  "class",
-  "if",
-  "for",
-  "while",
-  "do",
-  "switch",
-  "try",
-  "return",
-  "throw",
-  "break",
-  "continue",
-  "debugger",
-]);
+
+function canParseV8Module(code) {
+  const res = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+    input: code,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  return res.status === 0;
+}
+
+function canParseEsm(code) {
+  try {
+    stripTypeScriptTypes(code, { mode: "strip" });
+    return true;
+  } catch {
+    return canParseV8Module(code);
+  }
+}
+
+function isSameVarDeclaration(declBodyBeforeComma) {
+  try {
+    stripTypeScriptTypes(`const ${declBodyBeforeComma}, __wxtz_decl_probe__: unknown = 0;`, { mode: "strip" });
+    return true;
+  } catch {
+    if (!canParseV8Module(`let ${declBodyBeforeComma}, __wxtz_dup_probe__;\nlet __wxtz_ok__ = 0;\n`)) {
+      return false;
+    }
+    return !canParseV8Module(`let ${declBodyBeforeComma}, __wxtz_dup_probe__;\nconst __wxtz_dup_probe__ = 0;\n`);
+  }
+}
+
+const swcIsDivisionAt = (src, slashIdx) =>
+  canParseEsm(`${src.slice(0, slashIdx)}%${src.slice(slashIdx + 1)}`);
 
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
@@ -68,7 +78,7 @@ function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
   let i = 0;
   while (i < innerTokens.length) {
     const first = innerTokens[i];
-    if (first.type !== "ident") return null;
+    if (first.type !== "ident" || first.hasUnicodeEscape) return null;
     const second = innerTokens[i + 1];
     if (!second) {
       names.push(first.value);
@@ -82,7 +92,7 @@ function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
     }
     if (second.type === "ident" && second.value === "as") {
       const third = innerTokens[i + 2];
-      if (!third || third.type !== "ident") return null;
+      if (!third || third.type !== "ident" || third.hasUnicodeEscape) return null;
       names.push(pickExported ? third.value : first.value);
       const fourth = innerTokens[i + 3];
       if (!fourth) {
@@ -195,24 +205,23 @@ function hasImportAttributesToken(tok) {
   );
 }
 
-function isObjectOrClassMethodNamedImport(tokens, importIdx, closeParenIdx, braceDepth) {
+function isMethodDefinitionNamedImport(src, syntaxValid, tokens, importIdx, closeParenIdx, braceDepth) {
   if (braceDepth <= 0) return false;
   if (tokens[closeParenIdx + 1]?.type !== "punct" || tokens[closeParenIdx + 1].value !== "{") {
     return false;
   }
-  const prev = tokens[importIdx - 1];
-  if (!prev) return false;
-  if (prev.type === "punct" && METHOD_DEF_PREV_PUNCTS.has(prev.value)) return true;
-  if (prev.type === "ident" && !prev.isPropertyAccess && METHOD_DEF_PREV_WORDS.has(prev.value)) {
-    return true;
-  }
-  return false;
+  if (!syntaxValid) return false;
+  const impTok = tokens[importIdx];
+  return !canParseEsm(`${src.slice(0, impTok.start)}import.meta.fn${src.slice(impTok.end)}`);
 }
 
 function scanModuleImports(src) {
-  const { tokens, hasLexAnomaly } = tokenizeJsTs(src);
+  const syntaxValid = canParseEsm(src);
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(src, {
+    isDivisionAt: syntaxValid ? swcIsDivisionAt : null,
+  });
   const imports = [];
-  let unresolvable = hasLexAnomaly;
+  let unresolvable = !syntaxValid || hasLexAnomaly;
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
@@ -254,7 +263,7 @@ function scanModuleImports(src) {
           unresolvable = true;
           continue;
         }
-        if (isObjectOrClassMethodNamedImport(tokens, t, closeIdx, braceDepth)) {
+        if (isMethodDefinitionNamedImport(src, syntaxValid, tokens, t, closeIdx, braceDepth)) {
           continue;
         }
         let nestedParen = 0;
@@ -444,7 +453,7 @@ function scanModuleImports(src) {
     }
   }
 
-  return { imports, unresolvable };
+  return { imports, unresolvable, syntaxValid, hasLexAnomaly };
 }
 
 function walkSourceTs(dir, out = []) {
@@ -474,7 +483,8 @@ function compileTree(srcDir, outDir, outSubdir) {
     const relFromOutRoot = path.relative(outDir, path.dirname(dest));
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, compactJsWhitespace(rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth)), "utf8");
+    const rewritten = rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth);
+    fs.writeFileSync(dest, compactJsWhitespace(rewritten, { isDivisionAt: swcIsDivisionAt }), "utf8");
   }
 }
 
@@ -510,66 +520,186 @@ function collectReachableMjs(outDir, entryFile, scanCache = new Map()) {
   return reachable;
 }
 
-function collectVarDeclarationExports(tokens, startIdx, names) {
+function skipExpressionUntilTopLevelDelim(tokens, startIdx, endIdx, stopSet) {
+  let p = 0;
+  let b = 0;
+  let k = 0;
   let i = startIdx;
-  while (i < tokens.length) {
-    const idTok = tokens[i];
-    if (!idTok || idTok.type !== "ident") return { ok: false, nextIdx: i };
-    names.add(idTok.value);
+  while (i < endIdx) {
+    const tok = tokens[i];
+    if (tok.type === "punct") {
+      if (tok.value === "(") p += 1;
+      else if (tok.value === ")") p -= 1;
+      else if (tok.value === "{") b += 1;
+      else if (tok.value === "}") b -= 1;
+      else if (tok.value === "[") k += 1;
+      else if (tok.value === "]") k -= 1;
+      else if (p === 0 && b === 0 && k === 0 && stopSet.has(tok.value)) return i;
+      if (p < 0 || b < 0 || k < 0) return -1;
+    }
     i += 1;
-    let p = 0;
-    let b = 0;
-    let k = 0;
-    while (i < tokens.length) {
+  }
+  return p === 0 && b === 0 && k === 0 ? endIdx : -1;
+}
+
+function collectBindingPatternNames(tokens, startIdx, names) {
+  const tok = tokens[startIdx];
+  if (!tok) return { ok: false, nextIdx: startIdx };
+  if (tok.type === "ident" && !tok.hasUnicodeEscape) {
+    names.add(tok.value);
+    return { ok: true, nextIdx: startIdx + 1 };
+  }
+  if (tok.type === "punct" && tok.value === "[") {
+    const closeIdx = findMatchingDelim(tokens, startIdx, "[", "]");
+    if (closeIdx < 0) return { ok: false, nextIdx: startIdx };
+    let i = startIdx + 1;
+    while (i < closeIdx) {
       const cur = tokens[i];
-      if (cur.type === "punct") {
-        if (cur.value === "(") p += 1;
-        else if (cur.value === ")") p -= 1;
-        else if (cur.value === "{") b += 1;
-        else if (cur.value === "}") b -= 1;
-        else if (cur.value === "[") k += 1;
-        else if (cur.value === "]") k -= 1;
-        else if (p === 0 && b === 0 && k === 0 && cur.value === ";") {
-          return { ok: true, nextIdx: i };
-        } else if (p === 0 && b === 0 && k === 0 && cur.value === ",") {
-          i += 1;
-          break;
-        }
+      if (cur.type === "punct" && cur.value === ",") {
         i += 1;
         continue;
       }
-      if (
-        p === 0 &&
-        b === 0 &&
-        k === 0 &&
-        cur.afterNewline &&
-        cur.type === "ident" &&
-        !cur.isPropertyAccess &&
-        STATEMENT_START_WORDS.has(cur.value)
-      ) {
-        return { ok: true, nextIdx: i - 1 };
+      if (cur.type === "punct" && cur.value === "...") {
+        const restRes = collectBindingPatternNames(tokens, i + 1, names);
+        if (!restRes.ok || restRes.nextIdx !== closeIdx) return { ok: false, nextIdx: startIdx };
+        return { ok: true, nextIdx: closeIdx + 1 };
       }
-      i += 1;
+      const elemRes = collectBindingPatternNames(tokens, i, names);
+      if (!elemRes.ok) return { ok: false, nextIdx: startIdx };
+      i = elemRes.nextIdx;
+      if (i < closeIdx && tokens[i].type === "punct" && tokens[i].value === "=") {
+        const nextComma = skipExpressionUntilTopLevelDelim(tokens, i + 1, closeIdx, new Set([","]));
+        if (nextComma < 0) return { ok: false, nextIdx: startIdx };
+        i = nextComma;
+      }
+      if (i < closeIdx) {
+        if (tokens[i].type !== "punct" || tokens[i].value !== ",") return { ok: false, nextIdx: startIdx };
+        i += 1;
+      }
     }
-    if (i >= tokens.length) return { ok: true, nextIdx: tokens.length - 1 };
+    return { ok: true, nextIdx: closeIdx + 1 };
   }
-  return { ok: true, nextIdx: i - 1 };
+  if (tok.type === "punct" && tok.value === "{") {
+    const closeIdx = findMatchingDelim(tokens, startIdx, "{", "}");
+    if (closeIdx < 0) return { ok: false, nextIdx: startIdx };
+    let i = startIdx + 1;
+    while (i < closeIdx) {
+      const cur = tokens[i];
+      if (cur.type === "punct" && cur.value === "...") {
+        const restRes = collectBindingPatternNames(tokens, i + 1, names);
+        if (!restRes.ok || restRes.nextIdx !== closeIdx) return { ok: false, nextIdx: startIdx };
+        return { ok: true, nextIdx: closeIdx + 1 };
+      }
+      if (cur.type === "punct" && cur.value === "[") {
+        const keyClose = findMatchingDelim(tokens, i, "[", "]");
+        if (keyClose < 0 || keyClose >= closeIdx) return { ok: false, nextIdx: startIdx };
+        if (tokens[keyClose + 1]?.type !== "punct" || tokens[keyClose + 1].value !== ":") {
+          return { ok: false, nextIdx: startIdx };
+        }
+        const valRes = collectBindingPatternNames(tokens, keyClose + 2, names);
+        if (!valRes.ok) return { ok: false, nextIdx: startIdx };
+        i = valRes.nextIdx;
+      } else if (
+        (cur.type === "ident" || cur.type === "string" || cur.type === "number") &&
+        tokens[i + 1]?.type === "punct" &&
+        tokens[i + 1].value === ":"
+      ) {
+        const valRes = collectBindingPatternNames(tokens, i + 2, names);
+        if (!valRes.ok) return { ok: false, nextIdx: startIdx };
+        i = valRes.nextIdx;
+      } else if (cur.type === "ident" && !cur.hasUnicodeEscape) {
+        names.add(cur.value);
+        i += 1;
+      } else {
+        return { ok: false, nextIdx: startIdx };
+      }
+      if (i < closeIdx && tokens[i].type === "punct" && tokens[i].value === "=") {
+        const nextComma = skipExpressionUntilTopLevelDelim(tokens, i + 1, closeIdx, new Set([","]));
+        if (nextComma < 0) return { ok: false, nextIdx: startIdx };
+        i = nextComma;
+      }
+      if (i < closeIdx) {
+        if (tokens[i].type !== "punct" || tokens[i].value !== ",") return { ok: false, nextIdx: startIdx };
+        i += 1;
+      }
+    }
+    return { ok: true, nextIdx: closeIdx + 1 };
+  }
+  return { ok: false, nextIdx: startIdx };
 }
 
-function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set()) {
-  const abs = path.resolve(filePath);
-  if (cache.has(abs)) return cache.get(abs);
-  if (visiting.has(abs)) return new Set();
-  if (!fs.existsSync(abs)) return null;
-  visiting.add(abs);
-  const { tokens, hasLexAnomaly } = tokenizeJsTs(fs.readFileSync(abs, "utf8"));
+function collectVarDeclarationExports(src, syntaxValid, tokens, kwIdx, names) {
+  let bindRes = collectBindingPatternNames(tokens, kwIdx + 1, names);
+  if (!bindRes.ok) return { ok: false, resumeIdx: kwIdx + 1 };
+  let resumeIdx = bindRes.nextIdx - 1;
+  let i = bindRes.nextIdx;
+  let p = 0;
+  let b = 0;
+  let k = 0;
+  while (i < tokens.length) {
+    const cur = tokens[i];
+    if (cur.type === "punct") {
+      if (cur.value === "(") p += 1;
+      else if (cur.value === ")") p -= 1;
+      else if (cur.value === "{") b += 1;
+      else if (cur.value === "}") b -= 1;
+      else if (cur.value === "[") k += 1;
+      else if (cur.value === "]") k -= 1;
+      else if (p === 0 && b === 0 && k === 0 && cur.value === ";") {
+        return { ok: true, resumeIdx };
+      } else if (p === 0 && b === 0 && k === 0 && cur.value === ",") {
+        if (!syntaxValid) return { ok: false, resumeIdx };
+        const kwTok = tokens[kwIdx];
+        const sameDecl = isSameVarDeclaration(src.slice(kwTok.end, cur.start));
+        if (!sameDecl) return { ok: true, resumeIdx };
+        bindRes = collectBindingPatternNames(tokens, i + 1, names);
+        if (!bindRes.ok) return { ok: false, resumeIdx };
+        resumeIdx = bindRes.nextIdx - 1;
+        i = bindRes.nextIdx;
+        p = 0;
+        b = 0;
+        k = 0;
+        continue;
+      }
+      if (p < 0 || b < 0 || k < 0) return { ok: false, resumeIdx };
+      i += 1;
+      continue;
+    }
+    if (
+      p === 0 &&
+      b === 0 &&
+      k === 0 &&
+      cur.type === "ident" &&
+      !cur.isPropertyAccess &&
+      (cur.value === "export" || cur.value === "import")
+    ) {
+      return { ok: true, resumeIdx };
+    }
+    i += 1;
+  }
+  return { ok: true, resumeIdx };
+}
+
+function parseDirectModuleExports(absFile, directCache) {
+  if (directCache.has(absFile)) return directCache.get(absFile);
+  if (!fs.existsSync(absFile)) {
+    directCache.set(absFile, null);
+    return null;
+  }
+  const src = fs.readFileSync(absFile, "utf8");
+  const syntaxValid = canParseEsm(src);
+  if (!syntaxValid) {
+    directCache.set(absFile, null);
+    return null;
+  }
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(src, { isDivisionAt: swcIsDivisionAt });
   if (hasLexAnomaly) {
-    visiting.delete(abs);
-    cache.set(abs, null);
+    directCache.set(absFile, null);
     return null;
   }
 
-  const names = new Set();
+  const directNames = new Set();
+  const starTargets = [];
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
@@ -598,60 +728,54 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
 
     const next = tokens[t + 1];
     if (!next) {
-      visiting.delete(abs);
-      cache.set(abs, null);
+      directCache.set(absFile, null);
       return null;
     }
     if (next.type === "ident" && next.value === "default") {
-      names.add("default");
+      directNames.add("default");
       continue;
     }
     if (next.type === "ident" && (next.value === "const" || next.value === "let" || next.value === "var")) {
-      const varRes = collectVarDeclarationExports(tokens, t + 2, names);
+      const varRes = collectVarDeclarationExports(src, syntaxValid, tokens, t + 1, directNames);
       if (!varRes.ok) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
-      t = varRes.nextIdx;
+      t = varRes.resumeIdx;
       continue;
     }
     if (next.type === "ident" && next.value === "class") {
       const nameTok = tokens[t + 2];
-      if (nameTok?.type !== "ident") {
-        visiting.delete(abs);
-        cache.set(abs, null);
+      if (nameTok?.type !== "ident" || nameTok.hasUnicodeEscape) {
+        directCache.set(absFile, null);
         return null;
       }
-      names.add(nameTok.value);
+      directNames.add(nameTok.value);
       continue;
     }
     if (next.type === "ident" && (next.value === "function" || (next.value === "async" && tokens[t + 2]?.value === "function"))) {
       let fnIdx = next.value === "async" ? t + 3 : t + 2;
       if (tokens[fnIdx]?.type === "punct" && tokens[fnIdx].value === "*") fnIdx += 1;
       const nameTok = tokens[fnIdx];
-      if (nameTok?.type !== "ident") {
-        visiting.delete(abs);
-        cache.set(abs, null);
+      if (nameTok?.type !== "ident" || nameTok.hasUnicodeEscape) {
+        directCache.set(absFile, null);
         return null;
       }
-      names.add(nameTok.value);
+      directNames.add(nameTok.value);
       continue;
     }
     if (next.type === "punct" && next.value === "{") {
       const closeIdx = findMatchingDelim(tokens, t + 1, "{", "}");
       if (closeIdx < 0) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
       const exported = parseBraceSpecifierList(tokens.slice(t + 2, closeIdx), { pickExported: true });
       if (!exported) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
-      for (const sym of exported) names.add(sym);
+      for (const sym of exported) directNames.add(sym);
       t = closeIdx;
       continue;
     }
@@ -660,16 +784,16 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
         tokens[t + 2]?.type === "ident" &&
         tokens[t + 2].value === "as" &&
         tokens[t + 3]?.type === "ident" &&
+        !tokens[t + 3].hasUnicodeEscape &&
         tokens[t + 4]?.type === "ident" &&
         tokens[t + 4].value === "from" &&
         tokens[t + 5]?.type === "string"
       ) {
         if (!decodeStaticModuleToken(tokens[t + 5])) {
-          visiting.delete(abs);
-          cache.set(abs, null);
+          directCache.set(absFile, null);
           return null;
         }
-        names.add(tokens[t + 3].value);
+        directNames.add(tokens[t + 3].value);
         t += 5;
         continue;
       }
@@ -680,33 +804,41 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
       ) {
         const decoded = decodeStaticModuleToken(tokens[t + 3]);
         if (!decoded || !decoded.cleanSpec.startsWith(".")) {
-          visiting.delete(abs);
-          cache.set(abs, null);
+          directCache.set(absFile, null);
           return null;
         }
-        const target = path.resolve(path.dirname(abs), decoded.cleanSpec);
-        const childSyms = collectExportedSymbols(target, cache, visiting);
-        if (childSyms === null) {
-          visiting.delete(abs);
-          cache.set(abs, null);
-          return null;
-        }
-        for (const sym of childSyms) names.add(sym);
+        starTargets.push(path.resolve(path.dirname(absFile), decoded.cleanSpec));
         t += 3;
         continue;
       }
-      visiting.delete(abs);
-      cache.set(abs, null);
+      directCache.set(absFile, null);
       return null;
     }
 
-    visiting.delete(abs);
-    cache.set(abs, null);
+    directCache.set(absFile, null);
     return null;
   }
 
-  visiting.delete(abs);
-  cache.set(abs, names);
+  const parsed = { directNames, starTargets };
+  directCache.set(absFile, parsed);
+  return parsed;
+}
+
+function collectExportedSymbols(filePath, directCache = new Map()) {
+  const names = new Set();
+  const seen = new Set();
+  const queue = [path.resolve(filePath)];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const direct = parseDirectModuleExports(cur, directCache);
+    if (direct === null) return null;
+    for (const sym of direct.directNames) names.add(sym);
+    for (const target of direct.starTargets) {
+      if (!seen.has(target)) queue.push(target);
+    }
+  }
   return names;
 }
 

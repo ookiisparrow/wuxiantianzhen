@@ -78,3 +78,29 @@ test("compactJsWhitespace preserves regex literals after control-flow parens and
   const out = compactJsWhitespace('if (true) /[\']/.test("ok"); // strip me\nexport const x = 1;\n');
   assert.equal(out, 'if (true) /[\']/.test("ok");\nexport const x = 1;\n');
 });
+
+test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifiers, and Unicode identifier escapes", () => {
+  const letAsi = tokenizeJsTs('export async function load() { let a\n/\'/.test("s"); const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.X }');
+  assert.equal(letAsi.hasLexAnomaly, false);
+  assert.equal(letAsi.tokens.filter((t) => t.type === "regex").length, 2);
+  assert.ok(letAsi.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
+
+  const varAsi = tokenizeJsTs('var a, b\n/\'/.test("s"); import "./dep.mjs";');
+  assert.equal(varAsi.hasLexAnomaly, false);
+  assert.equal(varAsi.tokens.filter((t) => t.type === "regex").length, 1);
+  assert.ok(varAsi.tokens.some((t) => t.type === "ident" && t.value === "import"));
+
+  const nonBmp = tokenizeJsTs('export async function load() { const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).X / 2 }');
+  assert.equal(nonBmp.hasLexAnomaly, false);
+  assert.equal(nonBmp.tokens.filter((t) => t.type === "regex").length, 0);
+  assert.equal(nonBmp.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 2);
+  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "\u{10400}"));
+  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "import"));
+
+  const escIdent = tokenizeJsTs('const \\u{10400} = 84; const v = \\u{10400} / 2;');
+  assert.equal(escIdent.hasLexAnomaly, false);
+  assert.equal(escIdent.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 1);
+
+  const escKeyword = tokenizeJsTs('im\\u0070ort "./dep.mjs";');
+  assert.equal(escKeyword.hasLexAnomaly, true);
+});

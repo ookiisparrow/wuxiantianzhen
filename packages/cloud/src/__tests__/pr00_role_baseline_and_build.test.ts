@@ -1097,6 +1097,45 @@ test("PR-31 adversarial regression: division after keyword property, trailing nu
     fs.writeFileSync(memberDead, "export const DEAD = 0;\n", "utf8");
     assert.deepEqual(pruneUnreachableCloudModules(memberDir, memberEntry), ["cloud/dead.mjs"]);
     assert.equal(fs.existsSync(memberDead), false);
+
+    for (const [label, code] of [
+      ["dyn-import-newline-block", 'export function load() { import("./" + "dep.mjs")\n{ console.log("block ran"); } return 42; }\n'],
+      ["let-asi-regex-quote", 'export async function load() { let a\n/\'/.test("s"); const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.ONLY * 21; }\n'],
+      ["non-bmp-unicode-div", 'export async function load() { const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).ONLY; }\n'],
+    ] as const) {
+      const caseDir = path.join(tmpDir, label);
+      fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
+      const caseEntry = path.join(caseDir, "entry.mjs");
+      const caseConsumer = path.join(caseDir, "cloud/consumer.mjs");
+      const caseDep = path.join(caseDir, "cloud/dep.mjs");
+      fs.writeFileSync(caseEntry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+      fs.writeFileSync(caseConsumer, code, "utf8");
+      fs.writeFileSync(caseDep, "export const ONLY = 2;\n", "utf8");
+      assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), [], `${label} must fail closed`);
+      assert.equal(fs.existsSync(caseDep), true, `${label} must keep dep.mjs`);
+      const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> | number };
+      assert.equal(await loaded.load(), 42);
+    }
+
+    const methodDir = path.join(tmpDir, "real-method-named-import");
+    fs.mkdirSync(path.join(methodDir, "cloud"), { recursive: true });
+    fs.writeFileSync(path.join(methodDir, "entry.mjs"), 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(methodDir, "cloud/consumer.mjs"), 'const o = { import(x) { return x; } };\nclass C { async import(x) { return x; } }\nexport function load() { return o.import(42) + (new C() ? 0 : 1); }\n', "utf8");
+    fs.writeFileSync(path.join(methodDir, "cloud/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(methodDir, path.join(methodDir, "entry.mjs")), ["cloud/dead.mjs"]);
+
+    const barrelDir = path.join(tmpDir, "barrel-semicolonless-async-fn");
+    fs.mkdirSync(path.join(barrelDir, "cloud"), { recursive: true });
+    fs.mkdirSync(path.join(barrelDir, "shared"), { recursive: true });
+    fs.writeFileSync(path.join(barrelDir, "entry.mjs"), 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(barrelDir, "cloud/consumer.mjs"), `import { B } from "${sharedRel}/index.mjs";\nexport function load() { return B; }\n`, "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/index.mjs"), 'export * from "./example.mjs";\nexport * from "./dead.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/example.mjs"), "export const A = 1\nasync function init() {} export const B = 42;\n", "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(barrelDir, path.join(barrelDir, "entry.mjs")), ["shared/dead.mjs"]);
+    assert.equal(fs.existsSync(path.join(barrelDir, "shared/example.mjs")), true);
+    const barrelMod = (await import(pathToFileURL(path.join(barrelDir, "entry.mjs")).href)) as { load: () => number };
+    assert.equal(barrelMod.load(), 42);
   } finally {
     delete (globalThis as Record<string, unknown>).__pr31SideEffect;
     fs.rmSync(tmpDir, { recursive: true, force: true });
