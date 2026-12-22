@@ -8,22 +8,88 @@ import { compactJsWhitespace, lexJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
-const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'`](\.\.?\/[^"'`${}\\]+)["'`]/g;
-const DYNAMIC_IMPORT_FIRST_ARG_RE = /(?:^|[^.\w$])import\s*\(\s*([^,)]*)/g;
-const STATIC_LITERAL_RE = /^(["'`])([^"'`${}\\]+)\1$/;
-const ESCAPED_STATIC_SPECIFIER_RE = /(?:\bfrom\s*|(?:^|[\n;}])\s*import\s*)(?:"[^"\n]*\\|'[^'\n]*\\)/;
-
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
 }
 
-function hasUnresolvableImportSpecifier(codeNoComments) {
-  if (ESCAPED_STATIC_SPECIFIER_RE.test(codeNoComments)) return true;
-  for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
-    const arg = m[1].trim();
-    if (!STATIC_LITERAL_RE.test(arg)) return true;
+function isPrecededBySingleDot(codeOnly, idx) {
+  let j = idx - 1;
+  while (j >= 0 && /\s/.test(codeOnly[j])) j -= 1;
+  if (j < 0 || codeOnly[j] !== ".") return false;
+  return !(j >= 2 && codeOnly[j - 1] === "." && codeOnly[j - 2] === ".");
+}
+
+function readCodeOnlyLiteral(codeOnly, codeNoComments, openIdx) {
+  const q = codeOnly[openIdx];
+  if (q !== '"' && q !== "'" && q !== "`") return null;
+  const closeIdx = codeOnly.indexOf(q, openIdx + 1);
+  if (closeIdx < 0) return null;
+  if (q === "`") {
+    const tplExpr = codeOnly.indexOf("${", openIdx + 1);
+    if (tplExpr !== -1 && tplExpr < closeIdx) return null;
   }
-  return false;
+  return { rawSpec: codeNoComments.slice(openIdx + 1, closeIdx), endIdx: closeIdx + 1 };
+}
+
+function scanModuleImports(src) {
+  const { codeOnly, codeNoComments } = lexJsTs(src);
+  const imports = [];
+  let unresolvable = false;
+
+  for (const m of codeOnly.matchAll(/\bfrom\s*(["'])/g)) {
+    const quoteIdx = m.index + m[0].length - 1;
+    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, quoteIdx);
+    if (!lit || lit.rawSpec.includes("\\")) {
+      unresolvable = true;
+      continue;
+    }
+    imports.push({
+      kind: "from",
+      rawSpec: lit.rawSpec,
+      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
+      fromIndex: m.index,
+    });
+  }
+
+  for (const m of codeOnly.matchAll(/(?<![\w$])import\s*(["'])/g)) {
+    if (isPrecededBySingleDot(codeOnly, m.index)) continue;
+    const quoteIdx = m.index + m[0].length - 1;
+    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, quoteIdx);
+    if (!lit || lit.rawSpec.includes("\\")) {
+      unresolvable = true;
+      continue;
+    }
+    imports.push({
+      kind: "side_effect",
+      rawSpec: lit.rawSpec,
+      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
+    });
+  }
+
+  for (const m of codeOnly.matchAll(/(?<![\w$])import\s*\(/g)) {
+    if (isPrecededBySingleDot(codeOnly, m.index)) continue;
+    let argIdx = m.index + m[0].length;
+    while (argIdx < codeOnly.length && /\s/.test(codeOnly[argIdx])) argIdx += 1;
+    const lit = readCodeOnlyLiteral(codeOnly, codeNoComments, argIdx);
+    if (!lit || lit.rawSpec.includes("\\")) {
+      unresolvable = true;
+      continue;
+    }
+    let afterIdx = lit.endIdx;
+    while (afterIdx < codeOnly.length && /\s/.test(codeOnly[afterIdx])) afterIdx += 1;
+    const delim = codeOnly[afterIdx];
+    if (delim !== ")" && delim !== ",") {
+      unresolvable = true;
+      continue;
+    }
+    imports.push({
+      kind: "dynamic",
+      rawSpec: lit.rawSpec,
+      cleanSpec: stripSpecifierQueryHash(lit.rawSpec),
+    });
+  }
+
+  return { codeOnly, imports, unresolvable };
 }
 
 function walkSourceTs(dir, out = []) {
@@ -66,16 +132,21 @@ function walkMjsFiles(dir, out = []) {
   return out;
 }
 
-function collectReachableMjs(outDir, entryFile) {
+function collectReachableMjs(outDir, entryFile, scanCache = new Map()) {
   const reachable = new Set();
   const queue = [path.resolve(entryFile)];
   while (queue.length > 0) {
     const cur = queue.pop();
     if (reachable.has(cur) || !fs.existsSync(cur)) continue;
     reachable.add(cur);
-    const { codeNoComments } = lexJsTs(fs.readFileSync(cur, "utf8"));
-    for (const m of codeNoComments.matchAll(REL_IMPORT_RE)) {
-      const target = path.resolve(path.dirname(cur), stripSpecifierQueryHash(m[1]));
+    let scan = scanCache.get(cur);
+    if (!scan) {
+      scan = scanModuleImports(fs.readFileSync(cur, "utf8"));
+      scanCache.set(cur, scan);
+    }
+    for (const imp of scan.imports) {
+      if (!imp.cleanSpec.startsWith(".")) continue;
+      const target = path.resolve(path.dirname(cur), imp.cleanSpec);
       if (fs.existsSync(target) && fs.statSync(target).isFile() && !reachable.has(target)) {
         queue.push(target);
       }
@@ -127,7 +198,7 @@ function parseNamedImportBindings(clause) {
   return names;
 }
 
-export function collectBarrelNamedImports(outDir, reachableFiles) {
+export function collectBarrelNamedImports(outDir, reachableFiles, scanCache = new Map()) {
   const sharedIndexAbs = path.resolve(outDir, "shared/index.mjs");
   const cloudContractsAbs = path.resolve(outDir, "shared/contracts/cloudContracts.mjs");
   const barrelTargets = new Set([sharedIndexAbs, cloudContractsAbs]);
@@ -135,36 +206,27 @@ export function collectBarrelNamedImports(outDir, reachableFiles) {
 
   for (const file of reachableFiles) {
     const absFile = path.resolve(file);
-    const { codeNoComments } = lexJsTs(fs.readFileSync(absFile, "utf8"));
-    if (hasUnresolvableImportSpecifier(codeNoComments)) return null;
-
-    for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
-      const arg = m[1].trim();
-      const lit = STATIC_LITERAL_RE.exec(arg);
-      if (!lit) return null;
-      const cleanSpec = stripSpecifierQueryHash(lit[2]);
-      if (cleanSpec.startsWith(".") && barrelTargets.has(path.resolve(path.dirname(absFile), cleanSpec))) return null;
+    let scan = scanCache.get(absFile);
+    if (!scan) {
+      scan = scanModuleImports(fs.readFileSync(absFile, "utf8"));
+      scanCache.set(absFile, scan);
     }
-    for (const m of codeNoComments.matchAll(/(?:^|[\n;])\s*import\s+["'](\.\.?\/[^"']+)["']/g)) {
-      const cleanSpec = stripSpecifierQueryHash(m[1]);
-      if (barrelTargets.has(path.resolve(path.dirname(absFile), cleanSpec))) return null;
-    }
+    if (scan.unresolvable) return null;
 
-    const fromRe = /\bfrom\s*["'](\.\.?\/[^"']+)["']/g;
-    let m;
-    while ((m = fromRe.exec(codeNoComments)) !== null) {
-      const rawSpec = m[1];
-      const cleanSpec = stripSpecifierQueryHash(rawSpec);
-      const targetAbs = path.resolve(path.dirname(absFile), cleanSpec);
+    for (const imp of scan.imports) {
+      if (!imp.cleanSpec.startsWith(".")) continue;
+      const targetAbs = path.resolve(path.dirname(absFile), imp.cleanSpec);
       if (!barrelTargets.has(targetAbs)) continue;
-      if (cleanSpec !== rawSpec) return null;
+      if (imp.kind !== "from" || imp.cleanSpec !== imp.rawSpec) return null;
 
-      const prefix = codeNoComments.slice(0, m.index);
+      const prefix = scan.codeOnly.slice(0, imp.fromIndex);
       let lastKw = null;
       let lastClauseStart = -1;
-      for (const sm of prefix.matchAll(/(?:^|[\n;])\s*(import|export)\b/g)) {
+      for (const sm of prefix.matchAll(/(?<![\w$])(import|export)\b/g)) {
+        if (isPrecededBySingleDot(prefix, sm.index)) continue;
+        if (/^\s*:/.test(prefix.slice(sm.index + sm[0].length))) continue;
         lastKw = sm[1];
-        lastClauseStart = (sm.index ?? 0) + sm[0].length;
+        lastClauseStart = sm.index + sm[0].length;
       }
       if (!lastKw || lastClauseStart < 0) return null;
       const clause = prefix.slice(lastClauseStart).trim();
@@ -215,18 +277,22 @@ function removeEmptyDirs(dir, rootDir) {
 }
 
 export function pruneUnreachableCloudModules(outDir, entryFile) {
-  const initialReachable = collectReachableMjs(outDir, entryFile);
+  const scanCache = new Map();
+  const initialReachable = collectReachableMjs(outDir, entryFile, scanCache);
   for (const file of initialReachable) {
-    const { codeNoComments } = lexJsTs(fs.readFileSync(file, "utf8"));
-    if (hasUnresolvableImportSpecifier(codeNoComments)) return [];
+    if (scanCache.get(file)?.unresolvable) return [];
   }
-  const sharedNamed = collectBarrelNamedImports(outDir, initialReachable);
+  const sharedNamed = collectBarrelNamedImports(outDir, initialReachable, scanCache);
   if (sharedNamed !== null) {
     const exportCache = new Map();
-    pruneBarrelStarExports(path.join(outDir, "shared/index.mjs"), sharedNamed, exportCache);
-    pruneBarrelStarExports(path.join(outDir, "shared/contracts/cloudContracts.mjs"), sharedNamed, exportCache);
+    const sharedIdxPath = path.join(outDir, "shared/index.mjs");
+    const contractsIdxPath = path.join(outDir, "shared/contracts/cloudContracts.mjs");
+    pruneBarrelStarExports(sharedIdxPath, sharedNamed, exportCache);
+    pruneBarrelStarExports(contractsIdxPath, sharedNamed, exportCache);
+    scanCache.delete(path.resolve(sharedIdxPath));
+    scanCache.delete(path.resolve(contractsIdxPath));
   }
-  const finalReachable = collectReachableMjs(outDir, entryFile);
+  const finalReachable = collectReachableMjs(outDir, entryFile, scanCache);
   const prunedFiles = [];
   for (const file of walkMjsFiles(outDir)) {
     if (!finalReachable.has(path.resolve(file))) {

@@ -841,6 +841,12 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
       ["static-esc", `import { ONLY } from "${sharedRel}/index\\u002emjs";\nexport async function load() { return ONLY; }\n`],
       ["dynamic-esc", `export async function load() { return (await import("${sharedRel}/index\\u002emjs")).ONLY; }\n`],
       ["line-cont-esc", `import { ONLY } from "${sharedRel}/\\\nindex.mjs";\nexport async function load() { return ONLY; }\n`],
+      ["dowhile-asi-esc", `do {} while (false) import "${sharedRel}/index\\u002emjs";\nexport async function load() { return globalThis.__pr31SideEffect ?? 0; }\n`],
+      ["u2028-asi-esc", `export const ok = 1\u2028import "${sharedRel}/index\\u002emjs";\nexport async function load() { return globalThis.__pr31SideEffect ?? 0; }\n`],
+      ["spread-dyn", `export async function load() { const arr = [...[await import("${sharedRel}/index.mjs")]]; const obj = { ...await import("${sharedRel}/index.mjs") }; return obj.ONLY ?? arr[0].ONLY; }\n`],
+      ["spread-direct-dyn", `export async function load() { const p = { ...import("${sharedRel}/index.mjs") }; void p; const deadline = Date.now() + 500; while (globalThis.__pr31SideEffect !== 42 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5)); return globalThis.__pr31SideEffect ?? 0; }\n`],
+      ["spread-esc-dyn", `export async function load() { const p = { ...import("${sharedRel}/index\\u002emjs") }; void p; const deadline = Date.now() + 500; while (globalThis.__pr31SideEffect !== 42 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5)); return globalThis.__pr31SideEffect ?? 0; }\n`],
+      ["concat-dyn", `export async function load() { return (await import("${sharedRel}/" + "index.mjs")).ONLY; }\n`],
     ] as const) {
       const caseDir = path.join(tmpDir, label);
       fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
@@ -852,16 +858,40 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
       fs.writeFileSync(caseEntry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
       fs.writeFileSync(caseConsumer, code, "utf8");
       fs.writeFileSync(caseShared, 'export * from "./only.mjs";\n', "utf8");
-      fs.writeFileSync(caseOnly, "export const ONLY = 42;\n", "utf8");
+      fs.writeFileSync(caseOnly, "globalThis.__pr31SideEffect = 42;\nexport const ONLY = 42;\n", "utf8");
 
-      assert.equal(collectBarrelNamedImports(caseDir, [caseEntry, caseConsumer]), null);
-      assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), []);
+      assert.equal(collectBarrelNamedImports(caseDir, [caseEntry, caseConsumer]), null, `${label} must fail closed in collector`);
+      assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), [], `${label} must prune 0 files`);
       assert.equal(fs.existsSync(caseShared), true);
       assert.equal(fs.existsSync(caseOnly), true);
+      (globalThis as Record<string, unknown>).__pr31SideEffect = 0;
       const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> };
-      assert.equal(await loaded.load(), 42);
+      assert.equal(await loaded.load(), 42, `${label} must still load and execute after pruning`);
     }
+
+    // Negative check: escaped backslashes inside ordinary string literals must NOT disable pruning
+    const strCaseDir = path.join(tmpDir, "string-literal-no-false-positive");
+    fs.mkdirSync(path.join(strCaseDir, "cloud"), { recursive: true });
+    fs.mkdirSync(path.join(strCaseDir, "shared"), { recursive: true });
+    const strEntry = path.join(strCaseDir, "entry.mjs");
+    const strConsumer = path.join(strCaseDir, "cloud/consumer.mjs");
+    const strShared = path.join(strCaseDir, "shared/index.mjs");
+    const strUsed = path.join(strCaseDir, "shared/used.mjs");
+    const strDead = path.join(strCaseDir, "shared/dead.mjs");
+    fs.writeFileSync(strEntry, 'export { msg, USED } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(
+      strConsumer,
+      `import { USED } from "${sharedRel}/index.mjs";\nexport const msg = 'read from "C:\\\\Users\\\\demo\\\\file.txt"';\nexport { USED };\n`,
+      "utf8",
+    );
+    fs.writeFileSync(strShared, 'export * from "./used.mjs";\nexport * from "./dead.mjs";\n', "utf8");
+    fs.writeFileSync(strUsed, "export const USED = 7;\n", "utf8");
+    fs.writeFileSync(strDead, "export const DEAD = 99;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(strCaseDir, strEntry), ["shared/dead.mjs"]);
+    assert.equal(fs.existsSync(strUsed), true);
+    assert.equal(fs.existsSync(strDead), false);
   } finally {
+    delete (globalThis as Record<string, unknown>).__pr31SideEffect;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
