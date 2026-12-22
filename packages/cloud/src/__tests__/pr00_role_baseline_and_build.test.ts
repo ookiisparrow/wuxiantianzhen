@@ -840,6 +840,7 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
     for (const [label, code] of [
       ["static-esc", `import { ONLY } from "${sharedRel}/index\\u002emjs";\nexport async function load() { return ONLY; }\n`],
       ["dynamic-esc", `export async function load() { return (await import("${sharedRel}/index\\u002emjs")).ONLY; }\n`],
+      ["line-cont-esc", `import { ONLY } from "${sharedRel}/\\\nindex.mjs";\nexport async function load() { return ONLY; }\n`],
     ] as const) {
       const caseDir = path.join(tmpDir, label);
       fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });

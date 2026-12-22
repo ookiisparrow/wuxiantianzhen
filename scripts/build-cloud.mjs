@@ -11,7 +11,7 @@ const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
 const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'`](\.\.?\/[^"'`${}\\]+)["'`]/g;
 const DYNAMIC_IMPORT_FIRST_ARG_RE = /(?:^|[^.\w$])import\s*\(\s*([^,)]*)/g;
 const STATIC_LITERAL_RE = /^(["'`])([^"'`${}\\]+)\1$/;
-const ESCAPED_STATIC_SPECIFIER_RE = /(?:\bfrom\s*|(?:^|[\n;])\s*import\s*)(?:"[^"\n]*\\[^"\n]*"|'[^'\n]*\\[^'\n]*')/;
+const ESCAPED_STATIC_SPECIFIER_RE = /(?:\bfrom\s*|(?:^|[\n;}])\s*import\s*)(?:"[^"\n]*\\|'[^'\n]*\\)/;
 
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
