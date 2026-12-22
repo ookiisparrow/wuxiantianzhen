@@ -41,11 +41,30 @@ function decodeStaticModuleToken(tok, { allowTemplate = false } = {}) {
   if (tok.type !== "string" && !(allowTemplate && tok.type === "template")) return null;
   if (tok.value.length < 2) return null;
   const rawSpec = tok.value.slice(1, -1);
-  if (rawSpec.includes("\\") || rawSpec.includes("\n") || rawSpec.includes("\r")) return null;
+  if (
+    rawSpec.includes("\\") ||
+    rawSpec.includes("\n") ||
+    rawSpec.includes("\r") ||
+    (tok.type === "template" && rawSpec.includes("${"))
+  ) {
+    return null;
+  }
   return {
     rawSpec,
     cleanSpec: stripSpecifierQueryHash(rawSpec),
     isTemplate: tok.type === "template",
+  };
+}
+
+function extractRawSpecifierCandidate(tok, { allowTemplate = false } = {}) {
+  if (!tok || tok.value.length < 2) return null;
+  if (tok.type !== "string" && !(allowTemplate && tok.type === "template")) return null;
+  const rawSpec = tok.value.slice(1, -1);
+  if (tok.type === "template" && rawSpec.includes("${")) return null;
+  return {
+    rawSpec,
+    cleanSpec: stripSpecifierQueryHash(rawSpec),
+    hasEscape: rawSpec.includes("\\") || rawSpec.includes("\n") || rawSpec.includes("\r"),
   };
 }
 
@@ -68,7 +87,7 @@ function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
   let i = 0;
   while (i < innerTokens.length) {
     const first = innerTokens[i];
-    if (first.type !== "ident") return null;
+    if (first.type !== "ident" || first.hasUnicodeEscape) return null;
     const second = innerTokens[i + 1];
     if (!second) {
       names.push(first.value);
@@ -82,7 +101,7 @@ function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
     }
     if (second.type === "ident" && second.value === "as") {
       const third = innerTokens[i + 2];
-      if (!third || third.type !== "ident") return null;
+      if (!third || third.type !== "ident" || third.hasUnicodeEscape) return null;
       names.push(pickExported ? third.value : first.value);
       const fourth = innerTokens[i + 3];
       if (!fourth) {
@@ -195,10 +214,16 @@ function hasImportAttributesToken(tok) {
   );
 }
 
-function isObjectOrClassMethodNamedImport(tokens, importIdx, closeParenIdx, braceDepth) {
-  if (braceDepth <= 0) return false;
+function isObjectOrClassMethodNamedImport(tokens, importIdx, closeParenIdx, enclosingKind) {
+  if (enclosingKind !== "object" && enclosingKind !== "class") return false;
   if (tokens[closeParenIdx + 1]?.type !== "punct" || tokens[closeParenIdx + 1].value !== "{") {
     return false;
+  }
+  if (closeParenIdx > importIdx + 2) {
+    const firstArg = tokens[importIdx + 2];
+    if (firstArg?.type === "string" || firstArg?.type === "template" || firstArg?.type === "template_head") {
+      return false;
+    }
   }
   const prev = tokens[importIdx - 1];
   if (!prev) return false;
@@ -212,20 +237,42 @@ function isObjectOrClassMethodNamedImport(tokens, importIdx, closeParenIdx, brac
 function scanModuleImports(src) {
   const { tokens, hasLexAnomaly } = tokenizeJsTs(src);
   const imports = [];
+  const specifierCandidates = [];
   let unresolvable = hasLexAnomaly;
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
+  const containerKinds = [];
+
+  const recordCandidate = (tok, opts) => {
+    const cand = extractRawSpecifierCandidate(tok, opts);
+    if (cand) specifierCandidates.push(cand);
+  };
 
   for (let t = 0; t < tokens.length; t += 1) {
     const tok = tokens[t];
     if (tok.type === "punct") {
-      if (tok.value === "(") parenDepth += 1;
-      else if (tok.value === ")") parenDepth = Math.max(0, parenDepth - 1);
-      else if (tok.value === "{") braceDepth += 1;
-      else if (tok.value === "}") braceDepth = Math.max(0, braceDepth - 1);
-      else if (tok.value === "[") bracketDepth += 1;
-      else if (tok.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      if (tok.value === "(") {
+        parenDepth += 1;
+        containerKinds.push("paren");
+      } else if (tok.value === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        if (containerKinds[containerKinds.length - 1] === "paren") containerKinds.pop();
+      } else if (tok.value === "{") {
+        braceDepth += 1;
+        containerKinds.push(tok.braceKind ?? "block");
+      } else if (tok.value === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (containerKinds.length > 0 && containerKinds[containerKinds.length - 1] !== "paren" && containerKinds[containerKinds.length - 1] !== "bracket") {
+          containerKinds.pop();
+        }
+      } else if (tok.value === "[") {
+        bracketDepth += 1;
+        containerKinds.push("bracket");
+      } else if (tok.value === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+        if (containerKinds[containerKinds.length - 1] === "bracket") containerKinds.pop();
+      }
       continue;
     }
 
@@ -254,7 +301,7 @@ function scanModuleImports(src) {
           unresolvable = true;
           continue;
         }
-        if (isObjectOrClassMethodNamedImport(tokens, t, closeIdx, braceDepth)) {
+        if (isObjectOrClassMethodNamedImport(tokens, t, closeIdx, containerKinds[containerKinds.length - 1] ?? null)) {
           continue;
         }
         let nestedParen = 0;
@@ -280,6 +327,7 @@ function scanModuleImports(src) {
           unresolvable = true;
           continue;
         }
+        recordCandidate(tokens[t + 2], { allowTemplate: true });
         const decoded = decodeStaticModuleToken(tokens[t + 2], { allowTemplate: true });
         if (!decoded) {
           unresolvable = true;
@@ -296,6 +344,7 @@ function scanModuleImports(src) {
 
       if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
         if (next?.type === "string") {
+          recordCandidate(next);
           const decoded = decodeStaticModuleToken(next);
           if (!decoded || hasImportAttributesToken(tokens[t + 2])) {
             unresolvable = true;
@@ -340,6 +389,7 @@ function scanModuleImports(src) {
           unresolvable = true;
           continue;
         }
+        recordCandidate(tokens[fromIdx + 1]);
         const clause = validateImportClause(tokens.slice(t + 1, fromIdx));
         const decoded = decodeStaticModuleToken(tokens[fromIdx + 1]);
         if (!clause.valid || !decoded || hasImportAttributesToken(tokens[fromIdx + 2])) {
@@ -369,6 +419,7 @@ function scanModuleImports(src) {
           tokens[t + 2].value === "from" &&
           tokens[t + 3]?.type === "string"
         ) {
+          recordCandidate(tokens[t + 3]);
           const decoded = decodeStaticModuleToken(tokens[t + 3]);
           if (!decoded || hasImportAttributesToken(tokens[t + 4])) {
             unresolvable = true;
@@ -391,6 +442,7 @@ function scanModuleImports(src) {
           tokens[t + 4].value === "from" &&
           tokens[t + 5]?.type === "string"
         ) {
+          recordCandidate(tokens[t + 5]);
           const decoded = decodeStaticModuleToken(tokens[t + 5]);
           if (!decoded || hasImportAttributesToken(tokens[t + 6])) {
             unresolvable = true;
@@ -417,6 +469,7 @@ function scanModuleImports(src) {
         }
         if (tokens[closeIdx + 1]?.type === "ident" && tokens[closeIdx + 1].value === "from") {
           const specTok = tokens[closeIdx + 2];
+          recordCandidate(specTok);
           const decoded = decodeStaticModuleToken(specTok);
           if (!decoded || hasImportAttributesToken(tokens[closeIdx + 3])) {
             unresolvable = true;
@@ -444,7 +497,7 @@ function scanModuleImports(src) {
     }
   }
 
-  return { imports, unresolvable };
+  return { imports, specifierCandidates, unresolvable };
 }
 
 function walkSourceTs(dir, out = []) {
@@ -514,7 +567,7 @@ function collectVarDeclarationExports(tokens, startIdx, names) {
   let i = startIdx;
   while (i < tokens.length) {
     const idTok = tokens[i];
-    if (!idTok || idTok.type !== "ident") return { ok: false, nextIdx: i };
+    if (!idTok || idTok.type !== "ident" || idTok.hasUnicodeEscape) return { ok: false, nextIdx: i };
     names.add(idTok.value);
     i += 1;
     let p = 0;
@@ -556,20 +609,20 @@ function collectVarDeclarationExports(tokens, startIdx, names) {
   return { ok: true, nextIdx: i - 1 };
 }
 
-function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set()) {
-  const abs = path.resolve(filePath);
-  if (cache.has(abs)) return cache.get(abs);
-  if (visiting.has(abs)) return new Set();
-  if (!fs.existsSync(abs)) return null;
-  visiting.add(abs);
-  const { tokens, hasLexAnomaly } = tokenizeJsTs(fs.readFileSync(abs, "utf8"));
+function parseDirectModuleExports(absFile, directCache) {
+  if (directCache.has(absFile)) return directCache.get(absFile);
+  if (!fs.existsSync(absFile)) {
+    directCache.set(absFile, null);
+    return null;
+  }
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(fs.readFileSync(absFile, "utf8"));
   if (hasLexAnomaly) {
-    visiting.delete(abs);
-    cache.set(abs, null);
+    directCache.set(absFile, null);
     return null;
   }
 
-  const names = new Set();
+  const directNames = new Set();
+  const starTargets = [];
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
@@ -598,19 +651,17 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
 
     const next = tokens[t + 1];
     if (!next) {
-      visiting.delete(abs);
-      cache.set(abs, null);
+      directCache.set(absFile, null);
       return null;
     }
     if (next.type === "ident" && next.value === "default") {
-      names.add("default");
+      directNames.add("default");
       continue;
     }
     if (next.type === "ident" && (next.value === "const" || next.value === "let" || next.value === "var")) {
-      const varRes = collectVarDeclarationExports(tokens, t + 2, names);
+      const varRes = collectVarDeclarationExports(tokens, t + 2, directNames);
       if (!varRes.ok) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
       t = varRes.nextIdx;
@@ -618,40 +669,39 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
     }
     if (next.type === "ident" && next.value === "class") {
       const nameTok = tokens[t + 2];
-      if (nameTok?.type !== "ident") {
-        visiting.delete(abs);
-        cache.set(abs, null);
+      if (nameTok?.type !== "ident" || nameTok.hasUnicodeEscape) {
+        directCache.set(absFile, null);
         return null;
       }
-      names.add(nameTok.value);
+      directNames.add(nameTok.value);
       continue;
     }
-    if (next.type === "ident" && (next.value === "function" || (next.value === "async" && tokens[t + 2]?.value === "function"))) {
+    if (
+      next.type === "ident" &&
+      (next.value === "function" || (next.value === "async" && tokens[t + 2]?.value === "function"))
+    ) {
       let fnIdx = next.value === "async" ? t + 3 : t + 2;
       if (tokens[fnIdx]?.type === "punct" && tokens[fnIdx].value === "*") fnIdx += 1;
       const nameTok = tokens[fnIdx];
-      if (nameTok?.type !== "ident") {
-        visiting.delete(abs);
-        cache.set(abs, null);
+      if (nameTok?.type !== "ident" || nameTok.hasUnicodeEscape) {
+        directCache.set(absFile, null);
         return null;
       }
-      names.add(nameTok.value);
+      directNames.add(nameTok.value);
       continue;
     }
     if (next.type === "punct" && next.value === "{") {
       const closeIdx = findMatchingDelim(tokens, t + 1, "{", "}");
       if (closeIdx < 0) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
       const exported = parseBraceSpecifierList(tokens.slice(t + 2, closeIdx), { pickExported: true });
       if (!exported) {
-        visiting.delete(abs);
-        cache.set(abs, null);
+        directCache.set(absFile, null);
         return null;
       }
-      for (const sym of exported) names.add(sym);
+      for (const sym of exported) directNames.add(sym);
       t = closeIdx;
       continue;
     }
@@ -660,16 +710,16 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
         tokens[t + 2]?.type === "ident" &&
         tokens[t + 2].value === "as" &&
         tokens[t + 3]?.type === "ident" &&
+        !tokens[t + 3].hasUnicodeEscape &&
         tokens[t + 4]?.type === "ident" &&
         tokens[t + 4].value === "from" &&
         tokens[t + 5]?.type === "string"
       ) {
         if (!decodeStaticModuleToken(tokens[t + 5])) {
-          visiting.delete(abs);
-          cache.set(abs, null);
+          directCache.set(absFile, null);
           return null;
         }
-        names.add(tokens[t + 3].value);
+        directNames.add(tokens[t + 3].value);
         t += 5;
         continue;
       }
@@ -680,33 +730,41 @@ function collectExportedSymbols(filePath, cache = new Map(), visiting = new Set(
       ) {
         const decoded = decodeStaticModuleToken(tokens[t + 3]);
         if (!decoded || !decoded.cleanSpec.startsWith(".")) {
-          visiting.delete(abs);
-          cache.set(abs, null);
+          directCache.set(absFile, null);
           return null;
         }
-        const target = path.resolve(path.dirname(abs), decoded.cleanSpec);
-        const childSyms = collectExportedSymbols(target, cache, visiting);
-        if (childSyms === null) {
-          visiting.delete(abs);
-          cache.set(abs, null);
-          return null;
-        }
-        for (const sym of childSyms) names.add(sym);
+        starTargets.push(path.resolve(path.dirname(absFile), decoded.cleanSpec));
         t += 3;
         continue;
       }
-      visiting.delete(abs);
-      cache.set(abs, null);
+      directCache.set(absFile, null);
       return null;
     }
 
-    visiting.delete(abs);
-    cache.set(abs, null);
+    directCache.set(absFile, null);
     return null;
   }
 
-  visiting.delete(abs);
-  cache.set(abs, names);
+  const parsed = { directNames, starTargets };
+  directCache.set(absFile, parsed);
+  return parsed;
+}
+
+function collectExportedSymbols(filePath, directCache = new Map()) {
+  const names = new Set();
+  const seen = new Set();
+  const queue = [path.resolve(filePath)];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const direct = parseDirectModuleExports(cur, directCache);
+    if (direct === null) return null;
+    for (const sym of direct.directNames) names.add(sym);
+    for (const target of direct.starTargets) {
+      if (!seen.has(target)) queue.push(target);
+    }
+  }
   return names;
 }
 
@@ -855,22 +913,33 @@ function packageNameFromSpecifier(spec) {
   return spec.split("/")[0] ?? spec;
 }
 
-function assertNoUndeclaredBareImports(outDir, declaredDeps) {
+export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
   const missing = [];
   const walkMjs = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) walkMjs(full);
       else if (ent.isFile() && ent.name.endsWith(".mjs")) {
-        const { imports } = scanModuleImports(fs.readFileSync(full, "utf8"));
-        for (const imp of imports) {
-          const spec = imp.cleanSpec;
-          if (!spec || spec.startsWith(".") || spec.startsWith("/") || NODE_BUILTINS.has(spec)) continue;
+        const rel = path.relative(outDir, full);
+        const scan = scanModuleImports(fs.readFileSync(full, "utf8"));
+        const seenSpecs = new Set();
+        const checkSpec = (spec, hasEscape = false) => {
+          if (!spec || spec.startsWith(".") || spec.startsWith("/")) return;
+          const key = `${hasEscape ? "esc:" : ""}${spec}`;
+          if (seenSpecs.has(key)) return;
+          seenSpecs.add(key);
+          if (hasEscape) {
+            missing.push(`${rel} -> ${spec} (escaped specifier)`);
+            return;
+          }
+          if (NODE_BUILTINS.has(spec)) return;
           const pkgName = packageNameFromSpecifier(spec);
           if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName)) {
-            missing.push(`${path.relative(outDir, full)} -> ${spec}`);
+            missing.push(`${rel} -> ${spec}`);
           }
-        }
+        };
+        for (const imp of scan.imports) checkSpec(imp.cleanSpec, false);
+        for (const cand of scan.specifierCandidates) checkSpec(cand.cleanSpec, cand.hasEscape);
       }
     }
   };
