@@ -775,3 +775,77 @@ test("All build, smoke, lint, formal-drift, and cycle-guard scanners share scanJ
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function checkBypassRangeWorkStealingArchitecture(bypassRangeSrc: string): string[] {
+  const violations: string[] = [];
+  const p1Start = bypassRangeSrc.indexOf("async function runPhaseP1");
+  const p1End = bypassRangeSrc.indexOf("async function runBatchedTscGroup");
+  const p1Body = p1Start >= 0 && p1End > p1Start ? bypassRangeSrc.slice(p1Start, p1End) : bypassRangeSrc;
+
+  if (!/\bcheckSuppressionGuard\s*\(/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must call checkSuppressionGuard({ rootDir }) in-process instead of spawning scripts/audit/ratchet.mjs",
+    );
+  }
+  if (/["']scripts\/audit\/ratchet\.mjs["']/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must not spawn scripts/audit/ratchet.mjs child processes; call checkSuppressionGuard / checkRatchet in-process instead",
+    );
+  }
+  if (!/\bcheckTestHygiene\s*\(/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must call checkTestHygiene({ rootDir }) in-process instead of spawning scripts/audit/test-hygiene.mjs",
+    );
+  }
+  if (/["']scripts\/audit\/test-hygiene\.mjs["']/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must not spawn scripts/audit/test-hygiene.mjs child processes; call checkTestHygiene in-process instead",
+    );
+  }
+
+  const c2dStart = bypassRangeSrc.indexOf("async function runFullBatchedC2D");
+  const c2dBody = c2dStart >= 0 ? bypassRangeSrc.slice(c2dStart) : bypassRangeSrc;
+  const phasesMatch = c2dBody.match(/const\s+phases\s*=\s*\[([\s\S]*?)\];/);
+  const phaseNames = phasesMatch ? [...phasesMatch[1]!.matchAll(/name\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]!) : [];
+  if (phaseNames.length < 6) {
+    violations.push(
+      `scripts/audit/bypass-range.mjs: runFullBatchedC2D defines only ${phaseNames.length} phase(s) [${phaseNames.join(", ")}]; split long-pole phases into >= 6 work-stealing tasks so 4-vCPU CI runners do not stall behind one monolithic worker`,
+    );
+  }
+  for (const requiredHelper of ["runPhaseP2Clients", "runPhaseP3Guards", "runPhaseP3Runtime"]) {
+    if (!new RegExp(`\\b${requiredHelper}\\s*\\(`).test(c2dBody)) {
+      violations.push(
+        `scripts/audit/bypass-range.mjs: runFullBatchedC2D must schedule ${requiredHelper} as a separate work-stealing phase instead of serializing it inside a coarse P2/P3 worker`,
+      );
+    }
+  }
+  return violations;
+}
+
+test("bypass-range decomposes long-pole phases for 4-vCPU work-stealing and runs P1 suppression/hygiene checks in-process", () => {
+  const liveSrc = fs.readFileSync(path.join(ROOT, "scripts/audit/bypass-range.mjs"), "utf8");
+  assert.deepEqual(checkBypassRangeWorkStealingArchitecture(liveSrc), []);
+
+  const historicalD5cb11eSnippet = [
+    "async function runPhaseP1(sandboxDir, threadCap) {",
+    '  await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });',
+    '  await runNodeAsync(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });',
+    "}",
+    "async function runBatchedTscGroup() {}",
+    "async function runFullBatchedC2D() {",
+    "  const phases = [",
+    '    { name: "P3", fn: (sb) => runPhaseP3(sb) },',
+    '    { name: "P1", fn: (sb) => runPhaseP1(sb) },',
+    '    { name: "P2", fn: (sb) => runPhaseP2(sb) },',
+    '    { name: "P4", fn: (sb) => runPhaseP4(sb) },',
+    "  ];",
+    "  return phases;",
+    "}",
+  ].join("\n");
+  const hits = checkBypassRangeWorkStealingArchitecture(historicalD5cb11eSnippet);
+  assert.equal(hits.length, 8, `Expected all 8 Class-4 work-stealing violations on historical d5cb11e snippet, got: ${hits.join(" | ")}`);
+  assert.ok(hits.some((m) => m.includes("checkSuppressionGuard")));
+  assert.ok(hits.some((m) => m.includes("checkTestHygiene")));
+  assert.ok(hits.some((m) => m.includes(">= 6 work-stealing tasks")));
+  assert.ok(hits.some((m) => m.includes("runPhaseP3Runtime")));
+});
