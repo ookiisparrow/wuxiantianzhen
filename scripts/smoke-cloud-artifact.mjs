@@ -14,13 +14,106 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { decodeJsStringLiteral, lexJsTs } from "./audit/js-lexer.mjs";
+import { decodeJsStringLiteral, tokenizeJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
 
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
+}
+
+function findMatchingDelim(tokens, openIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === openVal) depth += 1;
+    else if (tok.value === closeVal) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function unwrapParenTokens(tokens, startIdx, endIdx) {
+  let s = startIdx;
+  let e = endIdx;
+  while (
+    e - s >= 2 &&
+    tokens[s]?.type === "punct" &&
+    tokens[s].value === "(" &&
+    findMatchingDelim(tokens, s, "(", ")") === e - 1
+  ) {
+    s += 1;
+    e -= 1;
+  }
+  return { startIdx: s, endIdx: e };
+}
+
+function collectDynamicRelativeSpecifiers(src) {
+  const { tokens } = tokenizeJsTs(src);
+  const specs = [];
+  const containerKinds = [];
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.type === "punct") {
+      if (tok.value === "(") containerKinds.push("paren");
+      else if (tok.value === ")") { if (containerKinds[containerKinds.length - 1] === "paren") containerKinds.pop(); }
+      else if (tok.value === "[") containerKinds.push("bracket");
+      else if (tok.value === "]") { if (containerKinds[containerKinds.length - 1] === "bracket") containerKinds.pop(); }
+      else if (tok.value === "{") containerKinds.push(tok.braceKind ?? "block");
+      else if (tok.value === "}") {
+        if (containerKinds.length > 0 && containerKinds[containerKinds.length - 1] !== "paren" && containerKinds[containerKinds.length - 1] !== "bracket") {
+          containerKinds.pop();
+        }
+      }
+      continue;
+    }
+    if (tok.type !== "ident" || tok.isPropertyAccess || tok.value !== "import") continue;
+    if (tokens[t + 1]?.type !== "punct" || tokens[t + 1].value !== "(") continue;
+    const closeIdx = findMatchingDelim(tokens, t + 1, "(", ")");
+    if (closeIdx < 0) continue;
+    let nestedParen = 0;
+    let nestedBrace = 0;
+    let nestedBracket = 0;
+    let commaIdx = -1;
+    for (let k = t + 2; k < closeIdx; k += 1) {
+      const inner = tokens[k];
+      if (inner.type !== "punct") continue;
+      if (inner.value === "(") nestedParen += 1;
+      else if (inner.value === ")") nestedParen -= 1;
+      else if (inner.value === "{") nestedBrace += 1;
+      else if (inner.value === "}") nestedBrace -= 1;
+      else if (inner.value === "[") nestedBracket += 1;
+      else if (inner.value === "]") nestedBracket -= 1;
+      else if (inner.value === "," && nestedParen === 0 && nestedBrace === 0 && nestedBracket === 0) {
+        commaIdx = k;
+        break;
+      }
+    }
+    const firstArgEnd = commaIdx >= 0 ? commaIdx : closeIdx;
+    const { startIdx, endIdx } = unwrapParenTokens(tokens, t + 2, firstArgEnd);
+    const firstTok = endIdx > startIdx ? tokens[startIdx] : null;
+    const enclosing = containerKinds[containerKinds.length - 1] ?? null;
+    if (
+      (enclosing === "object" || enclosing === "class") &&
+      tokens[closeIdx + 1]?.type === "punct" &&
+      tokens[closeIdx + 1].value === "{" &&
+      firstTok?.type !== "string" &&
+      firstTok?.type !== "template" &&
+      firstTok?.type !== "template_head"
+    ) {
+      continue;
+    }
+    if (endIdx - startIdx !== 1 || !firstTok || (firstTok.type !== "string" && firstTok.type !== "template")) continue;
+    const cooked = decodeJsStringLiteral(firstTok.value);
+    if (!cooked) continue;
+    const spec = stripSpecifierQueryHash(cooked);
+    if (spec.startsWith("./") || spec.startsWith("../")) specs.push(spec);
+  }
+  return specs;
 }
 
 function collectMjsFiles(dir, out = []) {
@@ -60,18 +153,7 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
     const missingDynamicTargets = [];
     for (const file of mjsFiles) {
       const src = fs.readFileSync(file, "utf8");
-      const { codeOnly, codeNoComments } = lexJsTs(src);
-      for (const m of codeOnly.matchAll(/(?:^|[^.\w$])import\s*\(\s*(["'`])/g)) {
-        const quoteIdx = (m.index ?? 0) + m[0].length - 1;
-        const quote = codeOnly[quoteIdx];
-        const closeIdx = codeOnly.indexOf(quote, quoteIdx + 1);
-        if (closeIdx < 0) continue;
-        const tail = codeOnly.slice(closeIdx + 1).trimStart();
-        if (!tail.startsWith(")") && !tail.startsWith(",")) continue;
-        const cooked = decodeJsStringLiteral(codeNoComments.slice(quoteIdx, closeIdx + 1));
-        if (!cooked) continue;
-        const spec = stripSpecifierQueryHash(cooked);
-        if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
+      for (const spec of collectDynamicRelativeSpecifiers(src)) {
         const target = path.resolve(path.dirname(file), spec);
         if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
           const rel = path.relative(absOutDir, file).replace(/\\/g, "/");

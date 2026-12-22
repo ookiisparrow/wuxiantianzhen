@@ -1,7 +1,6 @@
 const EXPR_PREV_KEYWORDS = new Set([
   "return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "yield", "await", "new",
 ]);
-
 const STMT_PREFIX_KEYWORDS = new Set(["else", "do"]);
 const JUMP_STATEMENT_KEYWORDS = new Set(["break", "continue", "debugger"]);
 const COND_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
@@ -14,17 +13,19 @@ const RESERVED_KEYWORDS = new Set([
   "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
   "typeof", "var", "void", "while", "with", "yield",
 ]);
+const OBJECT_MEMBER_MODIFIERS = new Set(["async", "get", "set", "readonly"]);
+const CLASS_MEMBER_MODIFIERS = new Set([
+  "static", "async", "get", "set", "accessor", "readonly", "public", "private", "protected", "override", "abstract", "declare",
+]);
 const UNAMBIGUOUS_REGEX_PREV_PUNCTS = new Set([
   "(", "[", "{", ",", ";", "=", "==", "===", "!=", "!==", "<", "<=", "<<", "<<=", ">=", ">>", ">>>",
   ">>=", ">>>=", "+", "+=", "-", "-=", "*", "**", "*=", "**=", "%", "%=", "&", "&&", "&=", "&&=",
   "|", "||", "|=", "||=", "^", "^=", "??", "??=", "?", "~", "=>",
 ]);
-
 const FOUR_CHAR_PUNCTS = new Set([">>>="]);
 const THREE_CHAR_PUNCTS = new Set(["...", "**=", "<<=", ">>=", "&&=", "||=", "??=", "===", "!==", ">>>"]);
 const TWO_CHAR_PUNCTS = new Set([
-  "=>", "++", "--", "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "??",
-  "+=", "-=", "*=", "%=", "&=", "|=", "^=",
+  "=>", "++", "--", "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "??", "+=", "-=", "*=", "%=", "&=", "|=", "^=",
 ]);
 
 function isLineTerminator(ch) {
@@ -63,8 +64,7 @@ function readUnicodeEscape(src, idx) {
     if (/^[0-9a-fA-F]{4}$/.test(lowHex)) {
       const low = parseInt(lowHex, 16);
       if (low >= 0xdc00 && low <= 0xdfff) {
-        const cp = ((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
-        return { ch: String.fromCodePoint(cp), end: idx + 12 };
+        return { ch: String.fromCodePoint(((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000), end: idx + 12 };
       }
     }
   }
@@ -73,17 +73,13 @@ function readUnicodeEscape(src, idx) {
 
 function isIdentStart(ch) {
   if (!ch) return false;
-  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") {
-    return true;
-  }
+  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") return true;
   return (ch.codePointAt(0) ?? 0) > 127 && /[\p{ID_Start}$_]/u.test(ch);
 }
 
 function isIdentPart(ch) {
   if (!ch) return false;
-  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_" || ch === "$") {
-    return true;
-  }
+  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_" || ch === "$") return true;
   return (ch.codePointAt(0) ?? 0) > 127 && /[\p{ID_Continue}$\u200c\u200d]/u.test(ch);
 }
 
@@ -148,11 +144,7 @@ export function decodeJsStringLiteral(rawLiteral) {
     }
     if (isTpl) {
       if (c === "$" && inner[k + 1] === "{") return null;
-      if (c === "\r") {
-        out += "\n";
-        k += inner[k + 1] === "\n" ? 2 : 1;
-        continue;
-      }
+      if (c === "\r") { out += "\n"; k += inner[k + 1] === "\n" ? 2 : 1; continue; }
     } else if (c === "\n" || c === "\r") {
       return null;
     }
@@ -177,10 +169,66 @@ function containsLineTerminator(text) {
   return false;
 }
 
-function runJsLexer(
-  src,
-  { collectMetadata = true, collectTokens = false, buildCompact = false, isDivisionAt = null } = {},
-) {
+function peekNextTokenPreview(src, pos) {
+  const n = src.length;
+  let j = pos;
+  let sawLt = false;
+  while (j < n) {
+    const c = src[j];
+    if (isWhitespace(c)) { if (isLineTerminator(c)) sawLt = true; j += 1; continue; }
+    if (c === "/" && src[j + 1] === "/") { j += 2; while (j < n && !isLineTerminator(src[j])) j += 1; continue; }
+    if (c === "/" && src[j + 1] === "*") {
+      j += 2;
+      while (j < n) {
+        if (src[j] === "*" && src[j + 1] === "/") { j += 2; break; }
+        if (isLineTerminator(src[j])) sawLt = true;
+        j += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  if (j >= n) return { ch: "", word: "", sawLineTerm: sawLt };
+  const ch = src[j];
+  let word = "";
+  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") {
+    let k = j + 1;
+    while (k < n && ((src[k] >= "A" && src[k] <= "Z") || (src[k] >= "a" && src[k] <= "z") || isDigit(src[k]) || src[k] === "_" || src[k] === "$")) k += 1;
+    word = src.slice(j, k);
+  }
+  return { ch, word, sawLineTerm: sawLt };
+}
+
+function isLegalEscapedKeywordPosition(isPropAccess, top, prevToken, prevModulePhase, containerDepth, sawLt, nextPreview) {
+  if (isPropAccess) return true;
+  const prevPunct = prevToken?.type === "punct" ? prevToken.value : null;
+  const prevWord = prevToken?.type === "ident" && !prevToken.isPropertyAccess ? prevToken.value : null;
+  if (top.container === "brace" && (top.kind === "object" || top.kind === "ts_type")) {
+    const validPrev =
+      prevPunct === "{" || prevPunct === "," || prevPunct === "*" ||
+      (top.kind === "ts_type" && prevPunct === ";") ||
+      (prevWord !== null && OBJECT_MEMBER_MODIFIERS.has(prevWord));
+    if (validPrev && (nextPreview.ch === ":" || nextPreview.ch === "(" || nextPreview.ch === "<" || nextPreview.ch === "?")) return true;
+  }
+  if (top.container === "brace" && top.kind === "class") {
+    const validPrev =
+      prevPunct === "{" || prevPunct === ";" || prevPunct === "*" || prevPunct === "}" ||
+      (prevWord !== null && CLASS_MEMBER_MODIFIERS.has(prevWord)) ||
+      (sawLt && prevPunct === null);
+    if (validPrev && (nextPreview.ch === "(" || nextPreview.ch === "=" || nextPreview.ch === ";" || nextPreview.ch === "}" ||
+      nextPreview.ch === ":" || nextPreview.ch === "!" || nextPreview.ch === "?" || nextPreview.ch === "<" || nextPreview.sawLineTerm)) return true;
+  }
+  if (top.container === "brace" && top.kind === "module") {
+    if (prevModulePhase === "import_clause") {
+      if ((prevPunct === "{" || prevPunct === "," || prevWord === "type") && nextPreview.word === "as") return true;
+    } else if (prevModulePhase === "export_clause") {
+      if (prevWord === "as" || ((prevPunct === "{" || prevPunct === "," || prevWord === "type") && nextPreview.word === "as")) return true;
+    }
+  }
+  return containerDepth === 1 && prevModulePhase === "export_clause" && prevWord === "as";
+}
+
+function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildCompact = false, isDivisionAt = null } = {}) {
   const n = src.length;
   let i = 0;
   let line = 1;
@@ -195,16 +243,19 @@ function runJsLexer(
   let sawLineTerm = false;
   let hasLexAnomaly = false;
 
+  const emitMeta = (nc, co = nc) => {
+    if (collectMetadata) { codeNoComments += nc; codeOnly += co; }
+  };
+  const emitBoth = (nc, co = nc, cmp = nc) => {
+    emitMeta(nc, co);
+    if (buildCompact) compact += cmp;
+  };
+
   if (src.startsWith("#!")) {
     let end = 2;
     while (end < n && !isLineTerminator(src[end])) end += 1;
     const text = src.slice(0, end);
-    if (collectMetadata) {
-      comments.push({ line: 1, text, kind: "line" });
-      const blank = blankPreservingNewlines(text);
-      codeNoComments += blank;
-      codeOnly += blank;
-    }
+    emitMeta(blankPreservingNewlines(text));
     if (buildCompact) compact += text;
     i = end;
   }
@@ -222,46 +273,26 @@ function runJsLexer(
 
   const containerStack = [{ container: "root", kind: "root", ternaryDepth: 0, varDeclPhase: "none" }];
   const pendingDeclStack = [];
-
   const topFrame = () => containerStack[containerStack.length - 1];
-
   const prunePendingDecls = () => {
-    while (
-      pendingDeclStack.length > 0 &&
-      pendingDeclStack[pendingDeclStack.length - 1].stackDepth > containerStack.length
-    ) {
+    while (pendingDeclStack.length > 0 && pendingDeclStack[pendingDeclStack.length - 1].stackDepth > containerStack.length) {
       pendingDeclStack.pop();
     }
   };
-
   const flushCompactWs = () => {
     if (!buildCompact || (!sawWs && !sawNewline)) return;
     if (compact.length > 0) compact += sawNewline ? "\n" : " ";
     sawWs = false;
     sawNewline = false;
   };
-
   const applyPendingLineTerminatorAsi = () => {
     if (!sawLineTerm) return;
     if (prevToken && prevToken.type === "ident" && !prevToken.isPropertyAccess) {
-      if (RESTRICTED_VALUE_KEYWORDS.has(prevToken.value)) {
-        valueExprPos = false;
-      } else if (JUMP_STATEMENT_KEYWORDS.has(prevToken.value)) {
-        regexAllowed = true;
-        valueExprPos = false;
-      }
+      if (RESTRICTED_VALUE_KEYWORDS.has(prevToken.value)) valueExprPos = false;
+      else if (JUMP_STATEMENT_KEYWORDS.has(prevToken.value)) { regexAllowed = true; valueExprPos = false; }
     }
-    if (expectJumpLabel) {
-      expectJumpLabel = false;
-      regexAllowed = true;
-      valueExprPos = false;
-    }
-    if (atModuleDeclEnd) {
-      regexAllowed = true;
-      valueExprPos = false;
-      atModuleDeclEnd = false;
-      moduleDeclPhase = null;
-    }
+    if (expectJumpLabel) { expectJumpLabel = false; regexAllowed = true; valueExprPos = false; }
+    if (atModuleDeclEnd) { regexAllowed = true; valueExprPos = false; atModuleDeclEnd = false; moduleDeclPhase = null; }
     const top = topFrame();
     if (top.varDeclPhase === "after_binding") {
       if (src[i] === "/" && src[i + 1] !== "/" && src[i + 1] !== "*") {
@@ -274,7 +305,6 @@ function runJsLexer(
     }
     asyncExprPos = null;
   };
-
   const resetAfterValueToken = (clearModulePhase = true) => {
     regexAllowed = false;
     valueExprPos = false;
@@ -282,12 +312,8 @@ function runJsLexer(
     exportDefaultActive = false;
     asyncExprPos = null;
     expectJumpLabel = false;
-    if (clearModulePhase) {
-      moduleDeclPhase = null;
-      atModuleDeclEnd = false;
-    }
+    if (clearModulePhase) { moduleDeclPhase = null; atModuleDeclEnd = false; }
   };
-
   const recordToken = (type, value, start, end, isPropertyAccess = false, extra = null) => {
     const tok = extra
       ? { type, value, start, end, afterNewline: sawLineTerm, isPropertyAccess, ...extra }
@@ -301,7 +327,7 @@ function runJsLexer(
   };
 
   const scanTemplateRest = (fromTemplateOpen) => {
-    const segStart = fromTemplateOpen ? i - 1 : i - 1;
+    const segStart = i - 1;
     const tplStart = i;
     const tplStartLine = line;
     const afterNl = sawLineTerm;
@@ -309,32 +335,20 @@ function runJsLexer(
       const c = src[i];
       if (c === "\\" && i + 1 < n) {
         if (src[i + 1] === "\r" && src[i + 2] === "\n") {
-          if (collectMetadata) {
-            codeNoComments += "\\\r\n";
-            codeOnly += "  \n";
-          }
-          if (buildCompact) compact += "\\\r\n";
+          emitBoth("\\\r\n", "  \n", "\\\r\n");
           line += 1;
           i += 3;
           continue;
         }
         const esc = src.slice(i, i + 2);
-        if (collectMetadata) {
-          codeNoComments += esc;
-          codeOnly += esc[1] === "\n" ? " \n" : "  ";
-        }
-        if (buildCompact) compact += esc;
+        emitBoth(esc, esc[1] === "\n" ? " \n" : "  ", esc);
         if (esc[1] === "\n") line += 1;
         i += 2;
         continue;
       }
       if (c === "$" && src[i + 1] === "{") {
-        if (collectMetadata) {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "${";
-          codeOnly += "${";
-        }
-        if (buildCompact) compact += "${";
+        if (collectMetadata) templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
+        emitBoth("${");
         i += 2;
         containerStack.push({ container: "template", kind: "template", ternaryDepth: 0, varDeclPhase: "none" });
         sawLineTerm = afterNl;
@@ -348,27 +362,17 @@ function runJsLexer(
         return;
       }
       if (c === "`") {
-        if (collectMetadata) {
-          templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
-          codeNoComments += "`";
-          codeOnly += "`";
-        }
-        if (buildCompact) compact += "`";
+        if (collectMetadata) templateBodies.push({ startLine: tplStartLine, raw: src.slice(tplStart, i) });
+        emitBoth("`");
         i += 1;
         sawLineTerm = afterNl;
         recordToken(fromTemplateOpen ? "template" : "template_tail", src.slice(segStart, i), segStart, i);
         resetAfterValueToken(false);
         const top = topFrame();
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = false;
-        }
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
         return;
       }
-      if (collectMetadata) {
-        codeNoComments += c;
-        codeOnly += c === "\n" ? "\n" : " ";
-      }
-      if (buildCompact) compact += c;
+      emitBoth(c, c === "\n" ? "\n" : " ", c);
       if (c === "\n") line += 1;
       i += 1;
     }
@@ -387,9 +391,7 @@ function runJsLexer(
       const text = src.slice(start, i);
       if (collectMetadata) {
         comments.push({ line: startLine, text, kind: "line" });
-        const blank = blankPreservingNewlines(text);
-        codeNoComments += blank;
-        codeOnly += blank;
+        emitMeta(blankPreservingNewlines(text));
       }
       sawWs = true;
       continue;
@@ -401,11 +403,7 @@ function runJsLexer(
       i += 2;
       let closed = false;
       while (i < n) {
-        if (src[i] === "*" && src[i + 1] === "/") {
-          i += 2;
-          closed = true;
-          break;
-        }
+        if (src[i] === "*" && src[i + 1] === "/") { i += 2; closed = true; break; }
         if (src[i] === "\n") line += 1;
         i += 1;
       }
@@ -413,9 +411,7 @@ function runJsLexer(
       const text = src.slice(start, i);
       if (collectMetadata) {
         comments.push({ line: startLine, text, kind: "block" });
-        const blank = blankPreservingNewlines(text);
-        codeNoComments += blank;
-        codeOnly += blank;
+        emitMeta(blankPreservingNewlines(text));
       }
       sawWs = true;
       if (text.includes("\n")) sawNewline = true;
@@ -425,21 +421,11 @@ function runJsLexer(
 
     if (isWhitespace(ch)) {
       const isAsciiWs = ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
-      if (ch === "\n") {
-        line += 1;
-        sawNewline = true;
-      }
+      if (ch === "\n") { line += 1; sawNewline = true; }
       if (isLineTerminator(ch)) sawLineTerm = true;
-      if (isAsciiWs) {
-        sawWs = true;
-      } else if (buildCompact) {
-        flushCompactWs();
-        compact += ch;
-      }
-      if (collectMetadata) {
-        codeNoComments += ch;
-        codeOnly += ch;
-      }
+      if (isAsciiWs) sawWs = true;
+      else if (buildCompact) { flushCompactWs(); compact += ch; }
+      emitMeta(ch);
       i += 1;
       continue;
     }
@@ -450,11 +436,7 @@ function runJsLexer(
       containerStack.pop();
       prunePendingDecls();
       flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += "}";
-        codeOnly += "}";
-      }
-      if (buildCompact) compact += "}";
+      emitBoth("}");
       i += 1;
       scanTemplateRest(false);
       continue;
@@ -503,18 +485,12 @@ function runJsLexer(
       if (valid) {
         const rawRe = src.slice(start, j);
         flushCompactWs();
-        if (collectMetadata) {
-          codeNoComments += rawRe;
-          codeOnly += `/${" ".repeat(Math.max(0, rawRe.length - 2))}/`;
-        }
-        if (buildCompact) compact += rawRe;
+        emitBoth(rawRe, `/${" ".repeat(Math.max(0, rawRe.length - 2))}/`, rawRe);
         i = j;
         recordToken("regex", rawRe, start, j);
         resetAfterValueToken(true);
         const top = topFrame();
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = false;
-        }
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
         continue;
       }
       hasLexAnomaly = true;
@@ -524,36 +500,25 @@ function runJsLexer(
       const q = ch;
       const strStart = i;
       flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += q;
-        codeOnly += q;
-      }
+      emitMeta(q);
       i += 1;
       let closed = false;
       while (i < n) {
         const c = src[i];
         if (c === "\\" && i + 1 < n) {
           if (src[i + 1] === "\r" && src[i + 2] === "\n") {
-            if (collectMetadata) {
-              codeNoComments += "\\\r\n";
-              codeOnly += "  \n";
-            }
+            emitMeta("\\\r\n", "  \n");
             line += 1;
             i += 3;
             continue;
           }
           const esc = src.slice(i, i + 2);
-          if (collectMetadata) {
-            codeNoComments += esc;
-            codeOnly += esc[1] === "\n" ? " \n" : "  ";
-          }
+          emitMeta(esc, esc[1] === "\n" ? " \n" : "  ");
           if (esc[1] === "\n") line += 1;
           i += 2;
           continue;
         }
-        if (c === "\n" || c === "\r") {
-          break;
-        }
+        if (c === "\n" || c === "\r") break;
         if (collectMetadata) codeNoComments += c;
         if (c === q) {
           if (collectMetadata) codeOnly += q;
@@ -577,19 +542,13 @@ function runJsLexer(
         atModuleDeclEnd = false;
       }
       const top = topFrame();
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = false;
-      }
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
       continue;
     }
 
     if (ch === "`") {
       flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += "`";
-        codeOnly += "`";
-      }
-      if (buildCompact) compact += "`";
+      emitBoth("`");
       i += 1;
       moduleDeclPhase = null;
       atModuleDeclEnd = false;
@@ -602,32 +561,25 @@ function runJsLexer(
       const privStartEsc = src[i + 1] === "\\" ? readUnicodeEscape(src, i + 1) : null;
       if (isIdentStart(privStartCh) || (privStartEsc !== null && isIdentStart(privStartEsc.ch))) {
         const start = i;
-        i = privStartEsc !== null ? privStartEsc.end : i + 1 + privStartCh.length;
+        let cooked = "#";
+        let hasUnicodeEscape = false;
+        if (privStartEsc !== null) { cooked += privStartEsc.ch; hasUnicodeEscape = true; i = privStartEsc.end; }
+        else { cooked += privStartCh; i += 1 + privStartCh.length; }
         while (i < n) {
           if (src[i] === "\\") {
             const esc = readUnicodeEscape(src, i);
-            if (esc && isIdentPart(esc.ch)) {
-              i = esc.end;
-              continue;
-            }
+            if (esc && isIdentPart(esc.ch)) { cooked += esc.ch; hasUnicodeEscape = true; i = esc.end; continue; }
             hasLexAnomaly = true;
             break;
           }
           const partCh = readCodePoint(src, i);
-          if (partCh && isIdentPart(partCh)) {
-            i += partCh.length;
-            continue;
-          }
+          if (partCh && isIdentPart(partCh)) { cooked += partCh; i += partCh.length; continue; }
           break;
         }
         const priv = src.slice(start, i);
         flushCompactWs();
-        if (collectMetadata) {
-          codeNoComments += priv;
-          codeOnly += priv;
-        }
-        if (buildCompact) compact += priv;
-        recordToken("private_ident", priv, start, i);
+        emitBoth(priv);
+        recordToken("private_ident", priv, start, i, false, hasUnicodeEscape ? { cookedValue: cooked, hasUnicodeEscape: true } : null);
         resetAfterValueToken(true);
         continue;
       }
@@ -638,31 +590,18 @@ function runJsLexer(
       if (ch === "0" && i + 1 < n && /[xXbBoO]/.test(next)) {
         const radix = next.toLowerCase();
         i += 2;
-        if (radix === "x") {
-          while (i < n && /[0-9a-fA-F_]/.test(src[i])) i += 1;
-        } else if (radix === "b") {
-          while (i < n && /[01_]/.test(src[i])) i += 1;
-        } else {
-          while (i < n && /[0-7_]/.test(src[i])) i += 1;
-        }
+        if (radix === "x") while (i < n && /[0-9a-fA-F_]/.test(src[i])) i += 1;
+        else if (radix === "b") while (i < n && /[01_]/.test(src[i])) i += 1;
+        else while (i < n && /[0-7_]/.test(src[i])) i += 1;
         if (i < n && src[i] === "n") i += 1;
       } else {
         let sawDot = false;
-        if (ch === ".") {
-          sawDot = true;
-          i += 1;
-        }
+        if (ch === ".") { sawDot = true; i += 1; }
         while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
-        if (!sawDot && i < n && src[i] === ".") {
-          i += 1;
-          while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
-        }
+        if (!sawDot && i < n && src[i] === ".") { i += 1; while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1; }
         if (i < n && (src[i] === "e" || src[i] === "E")) {
           const afterE = src[i + 1];
-          if (
-            (afterE !== undefined && isDigit(afterE)) ||
-            ((afterE === "+" || afterE === "-") && src[i + 2] !== undefined && isDigit(src[i + 2]))
-          ) {
+          if ((afterE !== undefined && isDigit(afterE)) || ((afterE === "+" || afterE === "-") && src[i + 2] !== undefined && isDigit(src[i + 2]))) {
             i += afterE === "+" || afterE === "-" ? 2 : 1;
             while (i < n && (isDigit(src[i]) || src[i] === "_")) i += 1;
           }
@@ -671,17 +610,11 @@ function runJsLexer(
       }
       const num = src.slice(start, i);
       flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += num;
-        codeOnly += num;
-      }
-      if (buildCompact) compact += num;
+      emitBoth(num);
       recordToken("number", num, start, i);
       resetAfterValueToken(true);
       const top = topFrame();
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = false;
-      }
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
       continue;
     }
 
@@ -691,68 +624,40 @@ function runJsLexer(
       const start = i;
       let cooked = "";
       let hasUnicodeEscape = false;
-      if (startEsc !== null) {
-        cooked += startEsc.ch;
-        hasUnicodeEscape = true;
-        i = startEsc.end;
-      } else {
-        cooked += fullCh;
-        i += fullCh.length;
-      }
+      if (startEsc !== null) { cooked += startEsc.ch; hasUnicodeEscape = true; i = startEsc.end; }
+      else { cooked += fullCh; i += fullCh.length; }
       while (i < n) {
         if (src[i] === "\\") {
           const esc = readUnicodeEscape(src, i);
-          if (esc && isIdentPart(esc.ch)) {
-            cooked += esc.ch;
-            hasUnicodeEscape = true;
-            i = esc.end;
-            continue;
-          }
+          if (esc && isIdentPart(esc.ch)) { cooked += esc.ch; hasUnicodeEscape = true; i = esc.end; continue; }
           hasLexAnomaly = true;
           break;
         }
         const partCh = readCodePoint(src, i);
-        if (partCh && isIdentPart(partCh)) {
-          cooked += partCh;
-          i += partCh.length;
-          continue;
-        }
+        if (partCh && isIdentPart(partCh)) { cooked += partCh; i += partCh.length; continue; }
         break;
       }
       const word = src.slice(start, i);
-      const isPropAccess =
-        prevToken !== null &&
-        prevToken.type === "punct" &&
-        (prevToken.value === "." || prevToken.value === "?.");
-      if (hasUnicodeEscape && !isPropAccess && RESERVED_KEYWORDS.has(cooked)) {
+      const isPropAccess = prevToken !== null && prevToken.type === "punct" && (prevToken.value === "." || prevToken.value === "?.");
+      const prevModulePhase = moduleDeclPhase;
+      if (
+        hasUnicodeEscape &&
+        RESERVED_KEYWORDS.has(cooked) &&
+        !isLegalEscapedKeywordPosition(isPropAccess, topFrame(), prevToken, prevModulePhase, containerStack.length, sawLineTerm, peekNextTokenPreview(src, i))
+      ) {
         hasLexAnomaly = true;
       }
       const inObjectKeyPos =
-        topFrame().container === "brace" &&
-        topFrame().kind === "object" &&
-        prevToken !== null &&
-        prevToken.type === "punct" &&
-        (prevToken.value === "{" || prevToken.value === ",");
+        topFrame().container === "brace" && topFrame().kind === "object" &&
+        prevToken !== null && prevToken.type === "punct" && (prevToken.value === "{" || prevToken.value === ",");
       const prevWasExport = sawExport;
       const prevExportDefault = exportDefaultActive;
       const prevAsyncExprPos = asyncExprPos;
       const wasExpectJumpLabel = expectJumpLabel;
-      const prevModulePhase = moduleDeclPhase;
 
       flushCompactWs();
-      if (collectMetadata) {
-        codeNoComments += word;
-        codeOnly += word;
-      }
-      if (buildCompact) compact += word;
-      recordToken(
-        "ident",
-        word,
-        start,
-        i,
-        isPropAccess,
-        hasUnicodeEscape ? { cookedValue: cooked, hasUnicodeEscape: true } : null,
-      );
+      emitBoth(word);
+      recordToken("ident", word, start, i, isPropAccess, hasUnicodeEscape ? { cookedValue: cooked, hasUnicodeEscape: true } : null);
 
       sawExport = false;
       exportDefaultActive = false;
@@ -761,39 +666,16 @@ function runJsLexer(
       atModuleDeclEnd = false;
 
       if (containerStack.length === 1) {
-        if (!isPropAccess && word === "import") {
-          moduleDeclPhase = "import_start";
-        } else if (!isPropAccess && word === "export") {
-          moduleDeclPhase = "export_start";
-        } else if (
-          !isPropAccess &&
-          word === "from" &&
-          (prevModulePhase === "import_clause" ||
-            prevModulePhase === "export_clause" ||
-            prevModulePhase === "expect_spec")
-        ) {
-          moduleDeclPhase = "expect_spec";
-        } else if (prevModulePhase === "import_start") {
-          moduleDeclPhase = "import_clause";
-        } else if (
-          prevModulePhase === "after_spec" &&
-          !isPropAccess &&
-          (word === "with" || word === "assert")
-        ) {
-          moduleDeclPhase = "expect_attr_brace";
-        } else if (prevModulePhase !== "import_clause" && prevModulePhase !== "export_clause") {
-          moduleDeclPhase = null;
-        }
+        if (!isPropAccess && word === "import") moduleDeclPhase = "import_start";
+        else if (!isPropAccess && word === "export") moduleDeclPhase = "export_start";
+        else if (!isPropAccess && word === "from" && (prevModulePhase === "import_clause" || prevModulePhase === "export_clause" || prevModulePhase === "expect_spec")) moduleDeclPhase = "expect_spec";
+        else if (prevModulePhase === "import_start") moduleDeclPhase = "import_clause";
+        else if (prevModulePhase === "after_spec" && !isPropAccess && (word === "with" || word === "assert")) moduleDeclPhase = "expect_attr_brace";
+        else if (prevModulePhase !== "import_clause" && prevModulePhase !== "export_clause") moduleDeclPhase = null;
       }
 
       const top = topFrame();
-      if (
-        !isPropAccess &&
-        !inObjectKeyPos &&
-        VAR_DECL_KEYWORDS.has(word) &&
-        !(top.container === "paren" && top.isForHeader) &&
-        !(top.container === "brace" && top.kind === "object")
-      ) {
+      if (!isPropAccess && !inObjectKeyPos && VAR_DECL_KEYWORDS.has(word) && !(top.container === "paren" && top.isForHeader) && !(top.container === "brace" && top.kind === "object")) {
         top.varDeclPhase = "expect_binding";
       } else if (!isPropAccess && top.varDeclPhase === "expect_binding") {
         top.varDeclPhase = "after_binding";
@@ -801,18 +683,14 @@ function runJsLexer(
       if (isPropAccess) {
         regexAllowed = false;
         valueExprPos = false;
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = true;
-        }
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = true;
       } else if (wasExpectJumpLabel) {
         regexAllowed = true;
         valueExprPos = false;
       } else if (EXPR_PREV_KEYWORDS.has(word)) {
         regexAllowed = true;
         valueExprPos = true;
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = false;
-        }
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
       } else if (STMT_PREFIX_KEYWORDS.has(word)) {
         regexAllowed = true;
         valueExprPos = false;
@@ -826,19 +704,9 @@ function runJsLexer(
         sawExport = true;
       } else if (word === "default") {
         regexAllowed = true;
-        if (prevWasExport) {
-          exportDefaultActive = true;
-          valueExprPos = true;
-        } else {
-          valueExprPos = false;
-        }
-      } else if (
-        word === "of" &&
-        top.container === "paren" &&
-        top.isForHeader &&
-        !top.sawSemicolon &&
-        top.prevWasForOfLhs
-      ) {
+        if (prevWasExport) { exportDefaultActive = true; valueExprPos = true; }
+        else valueExprPos = false;
+      } else if (word === "of" && top.container === "paren" && top.isForHeader && !top.sawSemicolon && top.prevWasForOfLhs) {
         regexAllowed = true;
         valueExprPos = true;
         top.prevWasForOfLhs = false;
@@ -846,25 +714,16 @@ function runJsLexer(
         asyncExprPos = prevExportDefault ? false : valueExprPos;
         regexAllowed = false;
         valueExprPos = false;
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = false;
-        }
-      } else if ((word === "function" || word === "class") && !inObjectKeyPos) {
-        const isExpr =
-          word === "function" && prevAsyncExprPos !== null
-            ? prevAsyncExprPos
-            : prevExportDefault
-              ? false
-              : valueExprPos;
-        pendingDeclStack.push({ kind: word, isExpr, stackDepth: containerStack.length });
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
+      } else if ((word === "function" || word === "class" || word === "interface") && !inObjectKeyPos) {
+        const isExpr = word === "function" && prevAsyncExprPos !== null ? prevAsyncExprPos : prevExportDefault ? false : valueExprPos;
+        pendingDeclStack.push({ kind: word === "interface" ? "ts_type" : word, isExpr, stackDepth: containerStack.length, angleDepth: 0, sawParams: false });
         regexAllowed = false;
         valueExprPos = false;
       } else {
         regexAllowed = false;
         valueExprPos = false;
-        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-          top.prevWasForOfLhs = !FOR_DECL_KEYWORDS.has(word);
-        }
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = !FOR_DECL_KEYWORDS.has(word);
       }
       continue;
     }
@@ -874,29 +733,21 @@ function runJsLexer(
     const four = src.slice(i, i + 4);
     const three = src.slice(i, i + 3);
     const two = src.slice(i, i + 2);
-    if (FOUR_CHAR_PUNCTS.has(four)) {
-      punct = four;
-    } else if (THREE_CHAR_PUNCTS.has(three)) {
-      punct = three;
-    } else if (two === "?." && (src[i + 2] === undefined || !isDigit(src[i + 2]))) {
-      punct = two;
-    } else if (two === "/=" && !canStartRegex) {
-      punct = two;
-    } else if (TWO_CHAR_PUNCTS.has(two)) {
-      punct = two;
-    }
+    if (FOUR_CHAR_PUNCTS.has(four)) punct = four;
+    else if (THREE_CHAR_PUNCTS.has(three)) punct = three;
+    else if (two === "?." && (src[i + 2] === undefined || !isDigit(src[i + 2]))) punct = two;
+    else if (two === "/=" && !canStartRegex) punct = two;
+    else if (TWO_CHAR_PUNCTS.has(two)) punct = two;
 
     const prevTokBeforePunct = prevToken;
     const prevPrevWordBeforePunct = prevPrevUnDottedWord;
     const prevModulePhase = moduleDeclPhase;
+    const wasRegexAllowed = regexAllowed;
     flushCompactWs();
-    if (collectMetadata) {
-      codeNoComments += punct;
-      codeOnly += punct;
-    }
-    if (buildCompact) compact += punct;
+    emitBoth(punct);
     i += punct.length;
-    recordToken("punct", punct, start, i);
+    const punctTok = recordToken("punct", punct, start, i);
+    if (punct === "\\") hasLexAnomaly = true;
 
     sawExport = false;
     exportDefaultActive = false;
@@ -904,23 +755,20 @@ function runJsLexer(
     expectJumpLabel = false;
     atModuleDeclEnd = false;
 
+    const activeDecl =
+      pendingDeclStack.length > 0 && pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length
+        ? pendingDeclStack[pendingDeclStack.length - 1]
+        : null;
+
     if (punct === "(") {
-      const prevWord =
-        prevTokBeforePunct && prevTokBeforePunct.type === "ident" && !prevTokBeforePunct.isPropertyAccess
-          ? prevTokBeforePunct.value
-          : null;
+      const prevWord = prevTokBeforePunct && prevTokBeforePunct.type === "ident" && !prevTokBeforePunct.isPropertyAccess ? prevTokBeforePunct.value : null;
       const isForAwait = prevWord === "await" && prevPrevWordBeforePunct === "for";
       const isCond = (prevWord !== null && COND_PAREN_KEYWORDS.has(prevWord)) || isForAwait;
       const isForHeader = prevWord === "for" || isForAwait;
+      const isFnDeclParams = activeDecl !== null && activeDecl.kind === "function" && activeDecl.angleDepth === 0 && !activeDecl.sawParams;
       containerStack.push({
-        container: "paren",
-        kind: isCond ? "cond" : "expr",
-        afterCloseRegexAllowed: isCond,
-        isForHeader,
-        sawSemicolon: false,
-        prevWasForOfLhs: false,
-        ternaryDepth: 0,
-        varDeclPhase: "none",
+        container: "paren", kind: isCond ? "cond" : "expr", afterCloseRegexAllowed: isCond,
+        isForHeader, isFnDeclParams, sawSemicolon: false, prevWasForOfLhs: false, ternaryDepth: 0, varDeclPhase: "none",
       });
       if (prevModulePhase === "import_start") moduleDeclPhase = null;
       regexAllowed = true;
@@ -929,25 +777,18 @@ function runJsLexer(
       if (topFrame().container === "paren") {
         const closed = containerStack.pop();
         prunePendingDecls();
+        if (closed.isFnDeclParams && pendingDeclStack.length > 0) {
+          const topDecl = pendingDeclStack[pendingDeclStack.length - 1];
+          if (topDecl.stackDepth === containerStack.length && topDecl.kind === "function") topDecl.sawParams = true;
+        }
         regexAllowed = closed.afterCloseRegexAllowed;
-      } else {
-        hasLexAnomaly = true;
-        regexAllowed = false;
-      }
+      } else { hasLexAnomaly = true; regexAllowed = false; }
       valueExprPos = false;
       const top = topFrame();
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = true;
-      }
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = true;
     } else if (punct === "[") {
       const closesVarBinding = topFrame().varDeclPhase === "expect_binding";
-      containerStack.push({
-        container: "bracket",
-        kind: "bracket",
-        ternaryDepth: 0,
-        varDeclPhase: "none",
-        closesVarBinding,
-      });
+      containerStack.push({ container: "bracket", kind: "bracket", ternaryDepth: 0, varDeclPhase: "none", closesVarBinding });
       regexAllowed = true;
       valueExprPos = true;
     } else if (punct === "]") {
@@ -955,57 +796,44 @@ function runJsLexer(
         const closed = containerStack.pop();
         prunePendingDecls();
         if (closed.closesVarBinding) topFrame().varDeclPhase = "after_binding";
-      } else {
-        hasLexAnomaly = true;
-      }
+      } else hasLexAnomaly = true;
       regexAllowed = false;
       valueExprPos = false;
       const top = topFrame();
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = true;
-      }
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = true;
     } else if (punct === "{") {
       const closesVarBinding = topFrame().varDeclPhase === "expect_binding";
-      const pendingDecl =
-        pendingDeclStack.length > 0 &&
-        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length
-          ? pendingDeclStack[pendingDeclStack.length - 1]
-          : null;
-      const isTsReturnTypeBrace =
-        pendingDecl !== null &&
-        prevTokBeforePunct !== null &&
-        prevTokBeforePunct.type === "punct" &&
-        prevTokBeforePunct.value === ":";
-
+      const isTsTypeBrace =
+        activeDecl !== null &&
+        (activeDecl.kind === "ts_type" || activeDecl.angleDepth > 0 || (activeDecl.kind === "function" && !activeDecl.sawParams) ||
+          (prevTokBeforePunct !== null && prevTokBeforePunct.type === "punct" &&
+            (prevTokBeforePunct.value === ":" || prevTokBeforePunct.value === "&" || prevTokBeforePunct.value === "|")));
       const pushBrace = (kind, afterCloseRegexAllowed, isModuleWith, closesVar) => {
-        containerStack.push({
-          container: "brace", kind, afterCloseRegexAllowed, isModuleWith,
-          ternaryDepth: 0, varDeclPhase: "none", closesVarBinding: closesVar,
-        });
+        containerStack.push({ container: "brace", kind, afterCloseRegexAllowed, isModuleWith, ternaryDepth: 0, varDeclPhase: "none", closesVarBinding: closesVar });
       };
-
       if (prevTokBeforePunct && prevTokBeforePunct.type === "punct" && prevTokBeforePunct.value === "=>") {
         pushBrace("arrow", true, false, false);
-      } else if (pendingDecl && !isTsReturnTypeBrace) {
+      } else if (activeDecl && isTsTypeBrace) {
+        if (activeDecl.kind === "ts_type") pendingDeclStack.pop();
+        pushBrace("ts_type", activeDecl.kind === "ts_type", false, false);
+      } else if (activeDecl) {
         pendingDeclStack.pop();
-        pushBrace(pendingDecl.kind, !pendingDecl.isExpr, false, false);
+        pushBrace(activeDecl.kind, !activeDecl.isExpr, false, false);
       } else if (
         containerStack.length === 1 &&
-        (prevModulePhase === "import_start" ||
-          prevModulePhase === "import_clause" ||
-          prevModulePhase === "export_start" ||
-          prevModulePhase === "expect_attr_brace")
+        (prevModulePhase === "import_start" || prevModulePhase === "import_clause" || prevModulePhase === "export_start" || prevModulePhase === "expect_attr_brace")
       ) {
         const isModuleWith = prevModulePhase === "expect_attr_brace";
         pushBrace("module", true, isModuleWith, false);
         if (prevModulePhase === "import_start") moduleDeclPhase = "import_clause";
         else if (prevModulePhase === "export_start") moduleDeclPhase = "export_clause";
         else if (isModuleWith) moduleDeclPhase = null;
-      } else if (valueExprPos && !isTsReturnTypeBrace) {
+      } else if (valueExprPos) {
         pushBrace("object", false, false, closesVarBinding);
       } else {
         pushBrace("block", true, false, closesVarBinding);
       }
+      punctTok.braceKind = topFrame().kind;
       regexAllowed = true;
       valueExprPos = false;
     } else if (punct === "}") {
@@ -1014,32 +842,16 @@ function runJsLexer(
         prunePendingDecls();
         regexAllowed = closed.afterCloseRegexAllowed;
         if (closed.closesVarBinding) topFrame().varDeclPhase = "after_binding";
-        if (closed.isModuleWith) {
-          moduleDeclPhase = "after_spec";
-          atModuleDeclEnd = true;
-        }
-      } else {
-        hasLexAnomaly = true;
-        regexAllowed = true;
-      }
+        if (closed.isModuleWith) { moduleDeclPhase = "after_spec"; atModuleDeclEnd = true; }
+      } else { hasLexAnomaly = true; regexAllowed = true; }
       valueExprPos = false;
       const top = topFrame();
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = true;
-      }
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = true;
     } else if (punct === ";") {
-      if (
-        pendingDeclStack.length > 0 &&
-        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length
-      ) {
-        pendingDeclStack.pop();
-      }
+      if (activeDecl) pendingDeclStack.pop();
       const top = topFrame();
       top.varDeclPhase = "none";
-      if (top.container === "paren" && top.isForHeader) {
-        top.sawSemicolon = true;
-        top.prevWasForOfLhs = false;
-      }
+      if (top.container === "paren" && top.isForHeader) { top.sawSemicolon = true; top.prevWasForOfLhs = false; }
       moduleDeclPhase = null;
       regexAllowed = true;
       valueExprPos = false;
@@ -1049,25 +861,10 @@ function runJsLexer(
       valueExprPos = true;
     } else if (punct === ":") {
       const top = topFrame();
-      if (top.ternaryDepth > 0) {
-        top.ternaryDepth -= 1;
-        regexAllowed = true;
-        valueExprPos = true;
-      } else if (top.container === "brace" && top.kind === "object") {
-        regexAllowed = true;
-        valueExprPos = true;
-      } else if (
-        pendingDeclStack.length > 0 &&
-        pendingDeclStack[pendingDeclStack.length - 1].stackDepth === containerStack.length &&
-        prevTokBeforePunct?.type === "punct" &&
-        prevTokBeforePunct.value === ")"
-      ) {
-        regexAllowed = false;
-        valueExprPos = false;
-      } else {
-        regexAllowed = true;
-        valueExprPos = false;
-      }
+      if (top.ternaryDepth > 0) { top.ternaryDepth -= 1; regexAllowed = true; valueExprPos = true; }
+      else if (top.container === "brace" && top.kind === "object") { regexAllowed = true; valueExprPos = true; }
+      else if (activeDecl && prevTokBeforePunct?.type === "punct" && prevTokBeforePunct.value === ")") { regexAllowed = false; valueExprPos = false; }
+      else { regexAllowed = true; valueExprPos = false; }
     } else if (punct === "." || punct === "?.") {
       if (prevModulePhase === "import_start") moduleDeclPhase = null;
       regexAllowed = false;
@@ -1075,64 +872,59 @@ function runJsLexer(
     } else if (punct === "++" || punct === "--") {
       regexAllowed = false;
       valueExprPos = false;
+    } else if (punct === "!") {
+      if (!wasRegexAllowed && !punctTok.afterNewline) { regexAllowed = false; valueExprPos = false; }
+      else {
+        regexAllowed = true;
+        valueExprPos = true;
+        const top = topFrame();
+        if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
+      }
+    } else if (activeDecl && punct === "<") {
+      activeDecl.angleDepth += 1;
+      regexAllowed = true;
+      valueExprPos = true;
+    } else if (activeDecl && activeDecl.angleDepth > 0 && (punct === ">" || punct === ">>" || punct === ">>>")) {
+      activeDecl.angleDepth = Math.max(0, activeDecl.angleDepth - (punct === ">>>" ? 3 : punct === ">>" ? 2 : 1));
+      regexAllowed = false;
+      valueExprPos = false;
     } else {
       if (punct === "*" && containerStack.length === 1) {
         if (prevModulePhase === "import_start") moduleDeclPhase = "import_clause";
         else if (prevModulePhase === "export_start") moduleDeclPhase = "export_clause";
-      } else if (
-        containerStack.length === 1 &&
-        prevModulePhase !== "import_clause" &&
-        prevModulePhase !== "export_clause"
-      ) {
+      } else if (containerStack.length === 1 && prevModulePhase !== "import_clause" && prevModulePhase !== "export_clause") {
         moduleDeclPhase = null;
       }
       regexAllowed = true;
       valueExprPos = true;
       const top = topFrame();
-      if (punct === "=" && top.varDeclPhase === "after_binding") {
-        top.varDeclPhase = "in_init";
-      } else if (punct === "," && (top.varDeclPhase === "after_binding" || top.varDeclPhase === "in_init")) {
-        top.varDeclPhase = "expect_binding";
-      }
-      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) {
-        top.prevWasForOfLhs = false;
-      }
+      if (punct === "=" && top.varDeclPhase === "after_binding") top.varDeclPhase = "in_init";
+      else if (punct === "," && (top.varDeclPhase === "after_binding" || top.varDeclPhase === "in_init")) top.varDeclPhase = "expect_binding";
+      if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
     }
   }
 
-  if (containerStack.length !== 1) {
-    hasLexAnomaly = true;
-  }
-
+  if (containerStack.length !== 1) hasLexAnomaly = true;
   return { codeNoComments, codeOnly, comments, templateBodies, compact, tokens, hasLexAnomaly };
 }
 
 export function lexJsTs(src, opts = {}) {
   const { codeNoComments, codeOnly, comments, templateBodies } = runJsLexer(src, {
-    collectMetadata: true,
-    collectTokens: false,
-    buildCompact: false,
-    isDivisionAt: opts.isDivisionAt ?? null,
+    collectMetadata: true, collectTokens: false, buildCompact: false, isDivisionAt: opts.isDivisionAt ?? null,
   });
   return { codeNoComments, codeOnly, comments, templateBodies };
 }
 
 export function tokenizeJsTs(src, opts = {}) {
   const { codeNoComments, codeOnly, comments, templateBodies, tokens, hasLexAnomaly } = runJsLexer(src, {
-    collectMetadata: true,
-    collectTokens: true,
-    buildCompact: false,
-    isDivisionAt: opts.isDivisionAt ?? null,
+    collectMetadata: true, collectTokens: true, buildCompact: false, isDivisionAt: opts.isDivisionAt ?? null,
   });
   return { codeNoComments, codeOnly, comments, templateBodies, tokens, hasLexAnomaly };
 }
 
 export function compactJsWhitespace(src, opts = {}) {
   const { compact } = runJsLexer(src, {
-    collectMetadata: false,
-    collectTokens: false,
-    buildCompact: true,
-    isDivisionAt: opts.isDivisionAt ?? null,
+    collectMetadata: false, collectTokens: false, buildCompact: true, isDivisionAt: opts.isDivisionAt ?? null,
   });
   return compact ? `${compact}\n` : "";
 }
@@ -1150,13 +942,7 @@ export function extractBalancedAligned(codeOnly, rawAligned, openIdx, openCh, cl
     if (ch === openCh) depth += 1;
     else if (ch === closeCh) {
       depth -= 1;
-      if (depth === 0) {
-        return {
-          bodyCodeOnly: codeOnly.slice(openIdx + 1, i),
-          bodyRaw: rawAligned.slice(openIdx + 1, i),
-          endIdx: i,
-        };
-      }
+      if (depth === 0) return { bodyCodeOnly: codeOnly.slice(openIdx + 1, i), bodyRaw: rawAligned.slice(openIdx + 1, i), endIdx: i };
     }
   }
   return null;

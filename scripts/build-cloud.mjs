@@ -4,42 +4,81 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
+import { MessageChannel, Worker } from "node:worker_threads";
 import { compactJsWhitespace, decodeJsStringLiteral, tokenizeJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
 const LOCAL_EXPORT_START_WORDS = new Set(["default", "const", "let", "var", "function", "async", "class"]);
+const ESM_PARSE_CACHE = new Map();
+let esmParseWorkerState = null;
 
-function canParseV8Module(code) {
-  const res = spawnSync(process.execPath, ["--input-type=module", "--check"], {
-    input: code,
-    stdio: ["pipe", "ignore", "ignore"],
-  });
+function getEsmParseWorker() {
+  if (esmParseWorkerState !== null) return esmParseWorkerState;
+  try {
+    const sab = new SharedArrayBuffer(8);
+    const ctrl = new Int32Array(sab);
+    const { port1, port2 } = new MessageChannel();
+    const worker = new Worker(
+      'const vm=require("node:vm"),{workerData:{ctrl,port}}=require("node:worker_threads");port.on("message",(c)=>{let o=1;try{new vm.SourceTextModule(c);}catch{o=0;}Atomics.store(ctrl,1,o);Atomics.store(ctrl,0,1);Atomics.notify(ctrl,0);});',
+      {
+        eval: true,
+        execArgv: ["--experimental-vm-modules", "--no-warnings"],
+        workerData: { ctrl, port: port2 },
+        transferList: [port2],
+      },
+    );
+    worker.unref();
+    port1.unref();
+    esmParseWorkerState = { ctrl, port: port1, worker };
+  } catch {
+    esmParseWorkerState = false;
+  }
+  return esmParseWorkerState;
+}
+
+function canParseV8ModuleFallback(code) {
+  const res = spawnSync(
+    process.execPath,
+    [
+      "--experimental-vm-modules",
+      "--no-warnings",
+      "-e",
+      'const fs=require("node:fs"),vm=require("node:vm");new vm.SourceTextModule(fs.readFileSync(0,"utf8"));',
+    ],
+    { input: code, stdio: ["pipe", "ignore", "ignore"] },
+  );
   return res.status === 0;
 }
 
 function canParseEsm(code) {
-  try {
-    stripTypeScriptTypes(code, { mode: "strip" });
-    return true;
-  } catch {
-    return canParseV8Module(code);
+  const cached = ESM_PARSE_CACHE.get(code);
+  if (cached !== undefined) return cached;
+  const ws = getEsmParseWorker();
+  let ok;
+  if (ws) {
+    Atomics.store(ws.ctrl, 0, 0);
+    ws.port.postMessage(code);
+    Atomics.wait(ws.ctrl, 0, 0);
+    ok = Atomics.load(ws.ctrl, 1) === 1;
+  } else {
+    ok = canParseV8ModuleFallback(code);
   }
+  if (ESM_PARSE_CACHE.size >= 512) ESM_PARSE_CACHE.clear();
+  ESM_PARSE_CACHE.set(code, ok);
+  return ok;
 }
 
-function isSameVarDeclaration(declBodyBeforeComma) {
-  try {
-    stripTypeScriptTypes(`const ${declBodyBeforeComma}, __wxtz_decl_probe__: unknown = 0;`, { mode: "strip" });
-    return true;
-  } catch {
-    if (!canParseV8Module(`let ${declBodyBeforeComma}, __wxtz_dup_probe__;\nlet __wxtz_ok__ = 0;\n`)) {
-      return false;
-    }
-    return !canParseV8Module(`let ${declBodyBeforeComma}, __wxtz_dup_probe__;\nconst __wxtz_dup_probe__ = 0;\n`);
-  }
+function isSameExportedVarDeclaration(declKw, declBodyBeforeComma) {
+  const base = `export ${declKw} ${declBodyBeforeComma}, __wxtz_probe__ = 0;`;
+  return (
+    canParseEsm(base) &&
+    !canParseEsm(`${base}\nconst __wxtz_probe__ = 0;`) &&
+    !canParseEsm(`${base}\nexport { __wxtz_probe__ };`)
+  );
 }
 
-const swcIsDivisionAt = (src, slashIdx) =>
+const v8IsDivisionAt = (src, slashIdx) =>
   canParseEsm(`${src.slice(0, slashIdx)}%${src.slice(slashIdx + 1)}`);
 
 function stripSpecifierQueryHash(spec) {
@@ -75,6 +114,21 @@ function findMatchingDelim(tokens, openIdx, openVal, closeVal) {
     }
   }
   return -1;
+}
+
+function unwrapParenTokens(tokens, startIdx, endIdx) {
+  let s = startIdx;
+  let e = endIdx;
+  while (
+    e - s >= 2 &&
+    tokens[s]?.type === "punct" &&
+    tokens[s].value === "(" &&
+    findMatchingDelim(tokens, s, "(", ")") === e - 1
+  ) {
+    s += 1;
+    e -= 1;
+  }
+  return { startIdx: s, endIdx: e, unwrapped: s > startIdx };
 }
 
 function parseBraceSpecifierList(innerTokens, { pickExported = false } = {}) {
@@ -222,7 +276,7 @@ function isMethodDefinitionNamedImport(src, syntaxValid, tokens, importIdx, clos
 function scanModuleImports(src) {
   const syntaxValid = canParseEsm(src);
   const { tokens, hasLexAnomaly } = tokenizeJsTs(src, {
-    isDivisionAt: syntaxValid ? swcIsDivisionAt : null,
+    isDivisionAt: syntaxValid ? v8IsDivisionAt : null,
   });
   const imports = [];
   let unresolvable = !syntaxValid || hasLexAnomaly;
@@ -290,16 +344,17 @@ function scanModuleImports(src) {
         }
         const hasOptionsArg = commaIdx >= 0;
         const firstArgEnd = hasOptionsArg ? commaIdx : closeIdx;
-        if (firstArgEnd - (t + 2) !== 1) {
+        const unwrappedArg = unwrapParenTokens(tokens, t + 2, firstArgEnd);
+        if (unwrappedArg.endIdx - unwrappedArg.startIdx !== 1) {
           unresolvable = true;
           continue;
         }
-        const decoded = decodeModuleSpecifierToken(tokens[t + 2], { allowTemplate: true });
+        const decoded = decodeModuleSpecifierToken(tokens[unwrappedArg.startIdx], { allowTemplate: true });
         if (!decoded) {
           unresolvable = true;
           continue;
         }
-        if (decoded.hasEscape || hasOptionsArg) unresolvable = true;
+        if (decoded.hasEscape || hasOptionsArg || unwrappedArg.unwrapped) unresolvable = true;
         imports.push({
           kind: "dynamic",
           rawSpec: decoded.cookedSpec,
@@ -517,10 +572,10 @@ function rewriteImports(jsCode, depthFromOutRoot) {
   return jsCode
     .replace(/^[ \t]+$/gm, "")
     .replace(/(from\s+["'])@wxtz\/shared(["'])/g, `$1${sharedPrefix}$2`)
-    .replace(/(import\s*\(\s*["'])@wxtz\/shared(["']\s*\))/g, `$1${sharedPrefix}$2`)
+    .replace(/(import\s*\(\s*(?:\(\s*)*["'])@wxtz\/shared(["'](?:\s*\))*\s*(?:,|\)))/g, `$1${sharedPrefix}$2`)
     .replace(/(from\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/g, "$1.mjs$2")
     .replace(/(^\s*import\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/gm, "$1.mjs$2")
-    .replace(/(import\s*\(\s*["'](?:\.\.?\/[^"']+))\.ts(["']\s*\))/g, "$1.mjs$2");
+    .replace(/(import\s*\(\s*(?:\(\s*)*["'](?:\.\.?\/[^"']+))\.ts(["'](?:\s*\))*\s*(?:,|\)))/g, "$1.mjs$2");
 }
 
 function compileTree(srcDir, outDir, outSubdir) {
@@ -530,7 +585,7 @@ function compileTree(srcDir, outDir, outSubdir) {
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const rewritten = rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth);
-    fs.writeFileSync(dest, compactJsWhitespace(rewritten, { isDivisionAt: swcIsDivisionAt }), "utf8");
+    fs.writeFileSync(dest, compactJsWhitespace(rewritten, { isDivisionAt: v8IsDivisionAt }), "utf8");
   }
 }
 
@@ -696,7 +751,7 @@ function collectVarDeclarationExports(src, syntaxValid, tokens, kwIdx, names) {
       } else if (p === 0 && b === 0 && k === 0 && cur.value === ",") {
         if (!syntaxValid) return { ok: false, resumeIdx };
         const kwTok = tokens[kwIdx];
-        const sameDecl = isSameVarDeclaration(src.slice(kwTok.end, cur.start));
+        const sameDecl = isSameExportedVarDeclaration(kwTok.value, src.slice(kwTok.end, cur.start));
         if (!sameDecl) return { ok: true, resumeIdx };
         bindRes = collectBindingPatternNames(tokens, i + 1, names);
         if (!bindRes.ok) return { ok: false, resumeIdx };
@@ -717,7 +772,9 @@ function collectVarDeclarationExports(src, syntaxValid, tokens, kwIdx, names) {
       k === 0 &&
       cur.type === "ident" &&
       !cur.isPropertyAccess &&
-      (cur.value === "export" || cur.value === "import")
+      (cur.value === "export" ||
+        (cur.value === "import" &&
+          !(tokens[i + 1]?.type === "punct" && (tokens[i + 1].value === "." || tokens[i + 1].value === "("))))
     ) {
       return { ok: true, resumeIdx };
     }
@@ -738,7 +795,7 @@ function parseDirectModuleExports(absFile, directCache) {
     directCache.set(absFile, null);
     return null;
   }
-  const { tokens, hasLexAnomaly } = tokenizeJsTs(src, { isDivisionAt: swcIsDivisionAt });
+  const { tokens, hasLexAnomaly } = tokenizeJsTs(src, { isDivisionAt: v8IsDivisionAt });
   if (hasLexAnomaly) {
     directCache.set(absFile, null);
     return null;
@@ -1053,7 +1110,7 @@ export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
           const pkgName = packageNameFromSpecifier(spec);
           if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName) && !seen.has(spec)) {
             seen.add(spec);
-            missing.push(`${rel} -> ${spec}`);
+            missing.push(`${rel} -> ${spec}${imp.hasEscape ? " (escaped specifier)" : ""}`);
           }
         }
       }

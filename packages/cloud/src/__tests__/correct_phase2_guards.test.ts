@@ -375,9 +375,9 @@ test("Verify workflow triggers CI on stacked PRs without pull_request branch fil
 
 function checkBuildCloudOracleArchitecture(src: string): string[] {
   const violations: string[] = [];
-  if (!/\bfunction\s+canParseEsm\s*\(/.test(src) || !/\bstripTypeScriptTypes\s*\(/.test(src)) {
+  if (!/\bfunction\s+canParseEsm\s*\(/.test(src) || !/\bSourceTextModule\b/.test(src)) {
     violations.push(
-      "scripts/build-cloud.mjs must ground syntactic ambiguity checks in canParseEsm (node:module stripTypeScriptTypes) instead of hand-rolled token heuristics.",
+      "scripts/build-cloud.mjs must validate ESM syntax in canParseEsm via V8 vm.SourceTextModule (not stripTypeScriptTypes alone) so duplicate exports and syntax errors are rejected.",
     );
   }
   for (const banned of [
@@ -388,7 +388,7 @@ function checkBuildCloudOracleArchitecture(src: string): string[] {
   ]) {
     if (src.includes(banned)) {
       violations.push(
-        `scripts/build-cloud.mjs must not reintroduce hand-rolled syntax heuristic "${banned}"; use canParseEsm SWC grammar oracle instead.`,
+        `scripts/build-cloud.mjs must not reintroduce hand-rolled syntax heuristic "${banned}"; use canParseEsm V8 grammar oracle instead.`,
       );
     }
   }
@@ -530,7 +530,7 @@ function parseOxcOracle(code: string): OxcOracleSummary {
   return summary;
 }
 
-test("build-cloud grounds syntax disambiguation in SWC canParseEsm oracle and rejects legacy token heuristics", () => {
+test("build-cloud grounds syntax disambiguation in V8 SourceTextModule canParseEsm oracle and rejects legacy token heuristics", () => {
   const liveSrc = fs.readFileSync(path.join(ROOT, "scripts/build-cloud.mjs"), "utf8");
   assert.deepEqual(checkBuildCloudOracleArchitecture(liveSrc), []);
 
@@ -542,9 +542,19 @@ test("build-cloud grounds syntax disambiguation in SWC canParseEsm oracle and re
   ].join("\n");
   const hits = checkBuildCloudOracleArchitecture(historicalCb2c5ceSnippet);
   assert.equal(hits.length, 5);
-  assert.ok(hits.some((m) => m.includes("canParseEsm")));
+  assert.ok(hits.some((m) => m.includes("SourceTextModule")));
   assert.ok(hits.some((m) => m.includes("STATEMENT_START_WORDS")));
   assert.ok(hits.some((m) => m.includes("isObjectOrClassMethodNamedImport")));
+
+  const historicalF5d54cbSnippet = [
+    "function canParseEsm(code) {",
+    '  stripTypeScriptTypes(code, { mode: "strip" });',
+    "  return true;",
+    "}",
+  ].join("\n");
+  const swcOnlyHits = checkBuildCloudOracleArchitecture(historicalF5d54cbSnippet);
+  assert.equal(swcOnlyHits.length, 1);
+  assert.ok(swcOnlyHits[0]?.includes("SourceTextModule"));
 });
 
 test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-reachable deps or OXC-exported barrel symbols", () => {
@@ -553,7 +563,7 @@ test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-r
     const prefixArb = fc.constantFrom(
       'let a\n/\'/.test("s");',
       'var a, b\n/\'/.test("s");',
-      'const \u{10400} = 84; const __r = \u{10400} / 2;',
+      'const \u{10401} = 84; const __r = \u{10401} / 2;',
       'const obj = { import(x) { return x; } };',
       'if (true) /[\']/.test("ok");',
       'function helper() {} /[\']/.test("ok");',
@@ -564,6 +574,7 @@ test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-r
       'const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.X;',
       'const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).X / 2;',
       'const f = () => {}\nimport("./" + "dep.mjs")\n{ void 0; }',
+      'const p = { ...import(("./" + "dep.mjs")) }; return p;',
     );
 
     let caseIdx = 0;
@@ -595,6 +606,8 @@ test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-r
       'export const A = "k" in globalThis, B = 42\nexport const C = 3;\n',
       'export const { X, Y: [B = 42], ...REST } = { X: 1, Y: [42] };\n',
       'export const A = 1\nvoid 0, globalThis.__z = 2\nexport const B = 42;\n',
+      'export const A = import.meta.url, B = 42;\n',
+      'export const A = { \\u0064efault: 1 }, B = 42;\n',
     ];
     for (let i = 0; i < barrelExportSnippets.length; i += 1) {
       const modSrc = barrelExportSnippets[i] ?? "";
@@ -636,6 +649,11 @@ function checkEscapedSpecifierSsot(files: ReadonlyArray<{ relPath: string; conte
         `${relPath}: must import decodeJsStringLiteral from scripts/audit/js-lexer.mjs as the single specifier escape decoder`,
       );
     }
+    if (!/\bimport\s*\{[^}]*\btokenizeJsTs\b[^}]*\}\s*from\s*["'][^"']*js-lexer\.mjs["']/.test(content)) {
+      violations.push(
+        `${relPath}: must import tokenizeJsTs from scripts/audit/js-lexer.mjs instead of regex-matching dynamic imports`,
+      );
+    }
     if (!/\bdecodeJsStringLiteral\s*\(/.test(content)) {
       violations.push(`${relPath}: imports decodeJsStringLiteral but never calls it`);
     }
@@ -644,11 +662,16 @@ function checkEscapedSpecifierSsot(files: ReadonlyArray<{ relPath: string; conte
         `${relPath}: hand-rolled escape concatenation (out += codeNoComments[i + 1]) corrupts \\uXXXX escapes; call decodeJsStringLiteral from scripts/audit/js-lexer.mjs`,
       );
     }
+    if (content.includes("[^.\\w$]")) {
+      violations.push(
+        `${relPath}: regex negative class [^.\\w$] before import/require misses spread ...import(...); tokenize via tokenizeJsTs instead`,
+      );
+    }
   }
   return violations;
 }
 
-test("Build, smoke, and lint scripts share decodeJsStringLiteral SSOT and fail closed on escaped bare imports", () => {
+test("Build, smoke, and lint scripts share decodeJsStringLiteral + tokenizeJsTs SSOT and fail closed on escaped bare imports", () => {
   const targetRelPaths = [
     "scripts/build-cloud.mjs",
     "scripts/smoke-cloud-artifact.mjs",
@@ -667,13 +690,16 @@ test("Build, smoke, and lint scripts share decodeJsStringLiteral SSOT and fail c
     "  out += codeNoComments[i + 1];",
     "  return out;",
     "}",
+    "const dynamicOrRequireRe = /(?:^|[^.\\w$])(?:import|require)\\s*\\(/g;",
   ].join("\n");
   const hits = checkEscapedSpecifierSsot([
     { relPath: "scripts/lint/wxtz-oxlint-plugin.mjs", content: historicalBrokenPlugin },
   ]);
-  assert.equal(hits.length, 3);
+  assert.equal(hits.length, 5);
   assert.ok(hits.some((m) => m.includes("decodeJsStringLiteral")));
+  assert.ok(hits.some((m) => m.includes("tokenizeJsTs")));
   assert.ok(hits.some((m) => m.includes("out += codeNoComments[i + 1]")));
+  assert.ok(hits.some((m) => m.includes("[^.\\w$]")));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bare-ssot-"));
   try {

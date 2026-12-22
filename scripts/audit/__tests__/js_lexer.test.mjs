@@ -74,6 +74,50 @@ test("tokenizeJsTs distinguishes division vs regex, trailing numeric dots, priva
   assert.equal(tokenizeJsTs('/* unclosed comment').hasLexAnomaly, true);
 });
 
+test("tokenizeJsTs handles TypeScript non-null assertions, generic/implements type braces, Unicode-escaped identifiers, and shebang comment count", () => {
+  const nonNullSimple = tokenizeJsTs("const r = map.get(k)! / 2;");
+  assert.equal(nonNullSimple.hasLexAnomaly, false);
+  assert.ok(nonNullSimple.tokens.some((t) => t.type === "punct" && t.value === "/"));
+
+  const nonNullWithImport = tokenizeJsTs('const r = a! / 2 + (await import("./db")).x / 1;');
+  assert.equal(nonNullWithImport.hasLexAnomaly, false);
+  assert.equal(nonNullWithImport.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 2);
+  assert.ok(nonNullWithImport.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
+
+  const prefixNotRegex = tokenizeJsTs('const ok = !/[\']/.test("a");\nconst y = a\n!/[\']/.test("b");');
+  assert.equal(prefixNotRegex.hasLexAnomaly, false);
+  assert.equal(prefixNotRegex.tokens.filter((t) => t.type === "regex").length, 2);
+
+  const escapedIdent = tokenizeJsTs('req\\u0075ire("db"); const x = \\u{61} + 1;');
+  assert.equal(escapedIdent.hasLexAnomaly, false);
+  const reqTok = escapedIdent.tokens.find((t) => t.type === "ident" && t.cookedValue === "require");
+  assert.equal(reqTok?.hasUnicodeEscape, true);
+  assert.equal(reqTok?.value, "req\\u0075ire");
+  assert.equal(escapedIdent.codeOnly.length, 'req\\u0075ire("db"); const x = \\u{61} + 1;'.length);
+
+  assert.equal(tokenizeJsTs('im\\u0070ort "./dep.mjs";').hasLexAnomaly, true);
+  assert.equal(tokenizeJsTs("const a = req\\uZZZZire;").hasLexAnomaly, true);
+
+  const tsGenericClass = tokenizeJsTs(
+    'class A<T extends { k: string }> implements I<{ a: string }> {}\n/[\']/.test("ok"); import { ONLY } from "./dep.mjs";',
+  );
+  assert.equal(tsGenericClass.hasLexAnomaly, false);
+  assert.ok(tsGenericClass.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
+  assert.ok(tsGenericClass.tokens.some((t) => t.type === "ident" && t.value === "import"));
+
+  const tsGenericFn = tokenizeJsTs(
+    'function f<T extends { a: 1 }>(): { b: 2 } | { c: 3 } { return { b: 2 }; }\n/[\']/.test("ok");',
+  );
+  assert.equal(tsGenericFn.hasLexAnomaly, false);
+  assert.ok(tsGenericFn.tokens.some((t) => t.type === "regex" && t.value === "/[']/"));
+
+  const shebangSrc = '#!/usr/bin/env -S node --eval \'1\'\nconst x = 1;\n';
+  const shebangLex = lexJsTs(shebangSrc);
+  assert.equal(shebangLex.comments.length, 0);
+  assert.equal(shebangLex.codeNoComments.length, shebangSrc.length);
+  assert.equal(shebangLex.codeOnly.length, shebangSrc.length);
+});
+
 test("compactJsWhitespace preserves regex literals after control-flow parens and strips subsequent comments", () => {
   const out = compactJsWhitespace('if (true) /[\']/.test("ok"); // strip me\nexport const x = 1;\n');
   assert.equal(out, 'if (true) /[\']/.test("ok");\nexport const x = 1;\n');
@@ -103,6 +147,37 @@ test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifier
 
   const escKeyword = tokenizeJsTs('im\\u0070ort "./dep.mjs";');
   assert.equal(escKeyword.hasLexAnomaly, true);
+
+  for (const validEscapedNameSrc of [
+    "export const a = { \\u0064efault: 42 };",
+    "export const a = { x: 1, async *\\u0064efault() { return 1; } };",
+    "export const a = { get \\u0064efault() { return 1; } };",
+    "export class C { static \\u0064efault = 42; \\u0069f() { return 1; } }",
+    'import { \\u0064efault as d } from "./a.mjs"; export { d };',
+    "const x = 1; export { x as \\u0064efault };",
+    'export * as \\u0064efault from "./a.mjs";',
+    "interface I { \\u0064efault: number; }",
+  ]) {
+    assert.equal(
+      tokenizeJsTs(validEscapedNameSrc).hasLexAnomaly,
+      false,
+      `Valid IdentifierName must not trigger hasLexAnomaly: ${validEscapedNameSrc}`,
+    );
+  }
+
+  for (const invalidEscapedKeywordSrc of [
+    "const \\u0064efault = 42;",
+    "export const a = { \\u0064efault };",
+    "{ \\u0064efault: 42; }",
+    'import { d as \\u0064efault } from "./a.mjs";',
+    '\\u0069mport("./dep.mjs");',
+  ]) {
+    assert.equal(
+      tokenizeJsTs(invalidEscapedKeywordSrc).hasLexAnomaly,
+      true,
+      `Invalid escaped keyword must trigger hasLexAnomaly: ${invalidEscapedKeywordSrc}`,
+    );
+  }
 });
 
 test("decodeJsStringLiteral decodes ECMA-262 escapes and rejects invalid or interpolated literals", () => {

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { decodeJsStringLiteral, lexJsTs } from "../audit/js-lexer.mjs";
+import { decodeJsStringLiteral, tokenizeJsTs } from "../audit/js-lexer.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
   CANONICAL_TEST_DIR_SET,
@@ -425,63 +425,272 @@ function resolveModuleOnDisk(fromAbs, spec, repoRoot) {
   return null;
 }
 
-function readQuotedLiteralAt(codeNoComments, quoteIdx) {
-  const quote = codeNoComments[quoteIdx];
-  if (quote !== "'" && quote !== '"' && quote !== "`") return null;
-  let i = quoteIdx + 1;
-  while (i < codeNoComments.length) {
-    const ch = codeNoComments[i];
-    if (ch === "\\" && i + 1 < codeNoComments.length) {
-      i += codeNoComments[i + 1] === "\r" && codeNoComments[i + 2] === "\n" ? 3 : 2;
-      continue;
+function findMatchingTokenDelim(tokens, openIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === openVal) depth += 1;
+    else if (tok.value === closeVal) {
+      depth -= 1;
+      if (depth === 0) return i;
     }
-    if (quote === "`" && ch === "$" && codeNoComments[i + 1] === "{") return null;
-    if (ch === quote) return decodeJsStringLiteral(codeNoComments.slice(quoteIdx, i + 1));
-    i += 1;
   }
-  return null;
+  return -1;
 }
 
-function isAllTypeClause(clause) {
-  const trimmed = clause.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
-  const items = trimmed
-    .slice(1, -1)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return items.length > 0 && items.every((item) => /^type\s+/.test(item));
+function findTopLevelArgEnd(tokens, startIdx, closeIdx) {
+  let p = 0;
+  let b = 0;
+  let k = 0;
+  for (let i = startIdx; i < closeIdx; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === "(") p += 1;
+    else if (tok.value === ")") p -= 1;
+    else if (tok.value === "{") b += 1;
+    else if (tok.value === "}") b -= 1;
+    else if (tok.value === "[") k += 1;
+    else if (tok.value === "]") k -= 1;
+    else if (tok.value === "," && p === 0 && b === 0 && k === 0) return i;
+  }
+  return closeIdx;
+}
+
+function extractStaticStringArg(tokens, startIdx, endIdx) {
+  let s = startIdx;
+  let e = endIdx;
+  while (s < e) {
+    if (
+      e - s >= 2 &&
+      tokens[s]?.type === "punct" &&
+      tokens[s].value === "(" &&
+      findMatchingTokenDelim(tokens, s, "(", ")") === e - 1
+    ) {
+      s += 1;
+      e -= 1;
+      continue;
+    }
+    if (tokens[e - 1]?.type === "punct" && tokens[e - 1].value === "!") {
+      e -= 1;
+      continue;
+    }
+    if (tokens[s]?.type === "punct" && tokens[s].value === "<") {
+      let angleDepth = 0;
+      let gtIdx = -1;
+      for (let i = s; i < e; i += 1) {
+        if (tokens[i].type !== "punct") continue;
+        if (tokens[i].value === "<") angleDepth += 1;
+        else if (tokens[i].value === ">" || tokens[i].value === ">>" || tokens[i].value === ">>>") {
+          angleDepth -= tokens[i].value === ">>>" ? 3 : tokens[i].value === ">>" ? 2 : 1;
+          if (angleDepth <= 0) { gtIdx = i; break; }
+        }
+      }
+      if (gtIdx > s && gtIdx < e - 1) { s = gtIdx + 1; continue; }
+    }
+    let p = 0;
+    let b = 0;
+    let k = 0;
+    let cutIdx = -1;
+    for (let i = s; i < e; i += 1) {
+      const tok = tokens[i];
+      if (tok.type === "punct") {
+        if (tok.value === "(") p += 1;
+        else if (tok.value === ")") p -= 1;
+        else if (tok.value === "{") b += 1;
+        else if (tok.value === "}") b -= 1;
+        else if (tok.value === "[") k += 1;
+        else if (tok.value === "]") k -= 1;
+        continue;
+      }
+      if (
+        p === 0 &&
+        b === 0 &&
+        k === 0 &&
+        i > s &&
+        tok.type === "ident" &&
+        !tok.isPropertyAccess &&
+        (tok.value === "as" || tok.value === "satisfies")
+      ) {
+        cutIdx = i;
+        break;
+      }
+    }
+    if (cutIdx > s) { e = cutIdx; continue; }
+    break;
+  }
+  if (e - s !== 1) return null;
+  const tok = tokens[s];
+  if (!tok || (tok.type !== "string" && tok.type !== "template")) return null;
+  return decodeJsStringLiteral(tok.value);
+}
+
+function isAllTypeClauseTokens(clauseTokens) {
+  if (clauseTokens.length < 2) return false;
+  if (clauseTokens[0].type !== "punct" || clauseTokens[0].value !== "{") return false;
+  if (findMatchingTokenDelim(clauseTokens, 0, "{", "}") !== clauseTokens.length - 1) return false;
+  const inner = clauseTokens.slice(1, -1);
+  if (inner.length === 0) return false;
+  const items = [];
+  let cur = [];
+  for (const tok of inner) {
+    if (tok.type === "punct" && tok.value === ",") {
+      if (cur.length > 0) items.push(cur);
+      cur = [];
+    } else {
+      cur.push(tok);
+    }
+  }
+  if (cur.length > 0) items.push(cur);
+  return items.length > 0 && items.every((item) =>
+    item[0]?.type === "ident" && item[0].value === "type" && item.length >= 2 && !(item[1]?.type === "ident" && item[1].value === "as"),
+  );
 }
 
 function extractRuntimeModuleSpecifiers(rawSrc) {
-  const { codeOnly, codeNoComments } = lexJsTs(rawSrc);
+  const { tokens } = tokenizeJsTs(rawSrc);
   const specs = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  const containerKinds = [];
 
-  const importFromRe = /(?:^|[;\n}])\s*import\s+(?!type\b(?:\s*[{*A-Za-z_$]))([^;=()]*?)\bfrom\s*(["'])/g;
-  for (const m of codeOnly.matchAll(importFromRe)) {
-    if (isAllTypeClause(m[1] ?? "")) continue;
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.type === "punct") {
+      if (tok.value === "(") { parenDepth += 1; containerKinds.push("paren"); }
+      else if (tok.value === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        if (containerKinds[containerKinds.length - 1] === "paren") containerKinds.pop();
+      } else if (tok.value === "{") { braceDepth += 1; containerKinds.push(tok.braceKind ?? "block"); }
+      else if (tok.value === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (containerKinds.length > 0 && containerKinds[containerKinds.length - 1] !== "paren" && containerKinds[containerKinds.length - 1] !== "bracket") {
+          containerKinds.pop();
+        }
+      } else if (tok.value === "[") { bracketDepth += 1; containerKinds.push("bracket"); }
+      else if (tok.value === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+        if (containerKinds[containerKinds.length - 1] === "bracket") containerKinds.pop();
+      }
+      continue;
+    }
 
-  const exportFromRe =
-    /(?:^|[;\n}])\s*export\s+(?!type\b(?:\s*[{*]))(\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^;=()]*?\})\s*from\s*(["'])/g;
-  for (const m of codeOnly.matchAll(exportFromRe)) {
-    if (isAllTypeClause(m[1] ?? "")) continue;
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
+    if (tok.type !== "ident") continue;
+    const cookedWord = tok.cookedValue ?? tok.value;
 
-  const sideEffectRe = /(?:^|[;\n}])\s*import\s*(["'])/g;
-  for (const m of codeOnly.matchAll(sideEffectRe)) {
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
+    if (!tok.isPropertyAccess && tok.value === "import") {
+      const next = tokens[t + 1];
+      if (next?.type === "punct" && next.value === "(") {
+        const closeIdx = findMatchingTokenDelim(tokens, t + 1, "(", ")");
+        if (closeIdx < 0) continue;
+        const firstArgEnd = findTopLevelArgEnd(tokens, t + 2, closeIdx);
+        const enclosing = containerKinds[containerKinds.length - 1] ?? null;
+        const spec = extractStaticStringArg(tokens, t + 2, firstArgEnd);
+        if (
+          spec === null &&
+          (enclosing === "object" || enclosing === "class") &&
+          tokens[closeIdx + 1]?.type === "punct" &&
+          tokens[closeIdx + 1].value === "{"
+        ) {
+          continue;
+        }
+        if (spec) specs.push(spec);
+        continue;
+      }
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        if (next?.type === "string") {
+          const spec = decodeJsStringLiteral(next.value);
+          if (spec) specs.push(spec);
+          t += 1;
+          continue;
+        }
+        let fromIdx = -1;
+        let clauseBrace = 0;
+        for (let k = t + 1; k < tokens.length; k += 1) {
+          const cur = tokens[k];
+          if (cur.type === "punct") {
+            if (cur.value === "{") clauseBrace += 1;
+            else if (cur.value === "}") { clauseBrace -= 1; if (clauseBrace < 0) break; }
+            else if (cur.value === ";" && clauseBrace === 0) break;
+            continue;
+          }
+          if (clauseBrace === 0 && cur.type === "ident" && !cur.isPropertyAccess && cur.value === "from" && tokens[k + 1]?.type === "string") {
+            fromIdx = k;
+            break;
+          }
+        }
+        if (fromIdx > t) {
+          const clause = tokens.slice(t + 1, fromIdx);
+          const isTypeOnly =
+            (clause.length >= 2 && clause[0]?.type === "ident" && clause[0].value === "type") ||
+            isAllTypeClauseTokens(clause);
+          if (!isTypeOnly) {
+            const spec = decodeJsStringLiteral(tokens[fromIdx + 1].value);
+            if (spec) specs.push(spec);
+          }
+          t = fromIdx + 1;
+        }
+      }
+      continue;
+    }
 
-  const dynamicOrRequireRe = /(?:^|[^.\w$])(?:import|require)\s*\(\s*(["'`])/g;
-  for (const m of codeOnly.matchAll(dynamicOrRequireRe)) {
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
+    if (!tok.isPropertyAccess && tok.value === "export" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      const next = tokens[t + 1];
+      if (next?.type === "ident" && next.value === "type") {
+        t += 1;
+        continue;
+      }
+      if (next?.type === "punct" && next.value === "*") {
+        if (tokens[t + 2]?.type === "ident" && tokens[t + 2].value === "from" && tokens[t + 3]?.type === "string") {
+          const spec = decodeJsStringLiteral(tokens[t + 3].value);
+          if (spec) specs.push(spec);
+          t += 3;
+          continue;
+        }
+        if (
+          tokens[t + 2]?.type === "ident" &&
+          tokens[t + 2].value === "as" &&
+          tokens[t + 4]?.type === "ident" &&
+          tokens[t + 4].value === "from" &&
+          tokens[t + 5]?.type === "string"
+        ) {
+          const spec = decodeJsStringLiteral(tokens[t + 5].value);
+          if (spec) specs.push(spec);
+          t += 5;
+          continue;
+        }
+      }
+      if (next?.type === "punct" && next.value === "{") {
+        const closeIdx = findMatchingTokenDelim(tokens, t + 1, "{", "}");
+        if (
+          closeIdx > t + 1 &&
+          tokens[closeIdx + 1]?.type === "ident" &&
+          tokens[closeIdx + 1].value === "from" &&
+          tokens[closeIdx + 2]?.type === "string"
+        ) {
+          if (!isAllTypeClauseTokens(tokens.slice(t + 1, closeIdx + 1))) {
+            const spec = decodeJsStringLiteral(tokens[closeIdx + 2].value);
+            if (spec) specs.push(spec);
+          }
+          t = closeIdx + 2;
+        }
+      }
+      continue;
+    }
+
+    if (cookedWord === "require") {
+      let openIdx = t + 1;
+      while (tokens[openIdx]?.type === "punct" && tokens[openIdx].value === ")") openIdx += 1;
+      if (tokens[openIdx]?.type === "punct" && tokens[openIdx].value === "(") {
+        const closeIdx = findMatchingTokenDelim(tokens, openIdx, "(", ")");
+        if (closeIdx > openIdx) {
+          const firstArgEnd = findTopLevelArgEnd(tokens, openIdx + 1, closeIdx);
+          const spec = extractStaticStringArg(tokens, openIdx + 1, firstArgEnd);
+          if (spec) specs.push(spec);
+        }
+      }
+    }
   }
 
   return specs;
@@ -1271,29 +1480,36 @@ const packageBoundaryRule = {
         }
       },
       ImportExpression(node) {
-        if (isProdPackage && (!node.source || node.source.type !== "Literal" || typeof node.source.value !== "string")) {
+        const unwrappedSource = unwrapCalleeDown(node.source);
+        const isBareStringLit = Boolean(
+          node.source && node.source.type === "Literal" && typeof node.source.value === "string",
+        );
+        const isUnwrappedStringLit = Boolean(
+          unwrappedSource && unwrappedSource.type === "Literal" && typeof unwrappedSource.value === "string",
+        );
+        if (
+          isWorkstationFile &&
+          !isAllowedBrowserSessionFile &&
+          isUnwrappedStringLit &&
+          /(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/i.test(unwrappedSource.value)
+        ) {
+          context.report({
+            node,
+            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${unwrappedSource.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
+          });
+          return;
+        }
+        if (isUnwrappedStringLit) {
+          checkSpecifier(unwrappedSource);
+          if (isKernelFile) {
+            checkKernelTransitiveImports(unwrappedSource);
+          }
+        }
+        if ((isProdPackage || isKernelFile) && !isBareStringLit) {
           context.report({
             node,
             message: "Package boundary violation: dynamic import(...) must use a static string literal (e.g., import(\"./routes/auth.ts\")) so bundlers and DAG checks can resolve it.",
           });
-          return;
-        }
-        if (
-          isWorkstationFile &&
-          !isAllowedBrowserSessionFile &&
-          node.source?.type === "Literal" &&
-          typeof node.source.value === "string" &&
-          /(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/i.test(node.source.value)
-        ) {
-          context.report({
-            node,
-            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${node.source.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
-          });
-          return;
-        }
-        checkSpecifier(node.source);
-        if (isKernelFile) {
-          checkKernelTransitiveImports(node.source);
         }
       },
       Identifier(node) {
