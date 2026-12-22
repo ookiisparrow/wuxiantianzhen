@@ -8,15 +8,17 @@ import { compactJsWhitespace, lexJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
-const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'`](\.\.?\/[^"'`${}]+)["'`]/g;
+const REL_IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|import\s*\(\s*)["'`](\.\.?\/[^"'`${}\\]+)["'`]/g;
 const DYNAMIC_IMPORT_FIRST_ARG_RE = /(?:^|[^.\w$])import\s*\(\s*([^,)]*)/g;
-const STATIC_LITERAL_RE = /^(["'`])([^"'`${}]+)\1$/;
+const STATIC_LITERAL_RE = /^(["'`])([^"'`${}\\]+)\1$/;
+const ESCAPED_STATIC_SPECIFIER_RE = /(?:\bfrom\s*|(?:^|[\n;])\s*import\s*)(?:"[^"\n]*\\[^"\n]*"|'[^'\n]*\\[^'\n]*')/;
 
 function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
 }
 
-function hasUnresolvableDynamicImport(codeNoComments) {
+function hasUnresolvableImportSpecifier(codeNoComments) {
+  if (ESCAPED_STATIC_SPECIFIER_RE.test(codeNoComments)) return true;
   for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
     const arg = m[1].trim();
     if (!STATIC_LITERAL_RE.test(arg)) return true;
@@ -134,6 +136,7 @@ export function collectBarrelNamedImports(outDir, reachableFiles) {
   for (const file of reachableFiles) {
     const absFile = path.resolve(file);
     const { codeNoComments } = lexJsTs(fs.readFileSync(absFile, "utf8"));
+    if (hasUnresolvableImportSpecifier(codeNoComments)) return null;
 
     for (const m of codeNoComments.matchAll(DYNAMIC_IMPORT_FIRST_ARG_RE)) {
       const arg = m[1].trim();
@@ -211,11 +214,11 @@ function removeEmptyDirs(dir, rootDir) {
   }
 }
 
-function pruneUnreachableCloudModules(outDir, entryFile) {
+export function pruneUnreachableCloudModules(outDir, entryFile) {
   const initialReachable = collectReachableMjs(outDir, entryFile);
   for (const file of initialReachable) {
     const { codeNoComments } = lexJsTs(fs.readFileSync(file, "utf8"));
-    if (hasUnresolvableDynamicImport(codeNoComments)) return [];
+    if (hasUnresolvableImportSpecifier(codeNoComments)) return [];
   }
   const sharedNamed = collectBarrelNamedImports(outDir, initialReachable);
   if (sharedNamed !== null) {

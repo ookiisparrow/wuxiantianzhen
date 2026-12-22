@@ -20,7 +20,7 @@ import {
   type UserDoc,
 } from "@wxtz/shared";
 import { encryptBankCard, signAdminJwt } from "../index.ts";
-import { buildCloudArtifact, collectBarrelNamedImports } from "../../../../scripts/build-cloud.mjs";
+import { buildCloudArtifact, collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
 import {
   TEST_BANK_KEY,
   TEST_SECRET,
@@ -800,7 +800,7 @@ test("PR-00 build & smoke: cloud bundle stays under 1536 KiB, prunes unreachable
   }
 });
 
-test("PR-00 review regression: barrel import collector handles semicolon-less imports, direct cloudContracts/intra-shared imports, and fails closed", () => {
+test("PR-00 review regression: barrel import collector handles semicolon-less imports, direct cloudContracts/intra-shared imports, and fails closed", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr00-barrel-"));
   try {
     fs.mkdirSync(path.join(tmpDir, "cloud"), { recursive: true });
@@ -836,6 +836,30 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
 
     fs.writeFileSync(cloudConsumer, `import { FOO } from "${sharedRel}/index.mjs?cache=1";\nexport const x = FOO;\n`, "utf8");
     assert.equal(collectBarrelNamedImports(tmpDir, [sharedIdx, contractsIdx, cloudConsumer]), null);
+
+    for (const [label, code] of [
+      ["static-esc", `import { ONLY } from "${sharedRel}/index\\u002emjs";\nexport async function load() { return ONLY; }\n`],
+      ["dynamic-esc", `export async function load() { return (await import("${sharedRel}/index\\u002emjs")).ONLY; }\n`],
+    ] as const) {
+      const caseDir = path.join(tmpDir, label);
+      fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
+      fs.mkdirSync(path.join(caseDir, "shared"), { recursive: true });
+      const caseEntry = path.join(caseDir, "entry.mjs");
+      const caseConsumer = path.join(caseDir, "cloud/consumer.mjs");
+      const caseShared = path.join(caseDir, "shared/index.mjs");
+      const caseOnly = path.join(caseDir, "shared/only.mjs");
+      fs.writeFileSync(caseEntry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+      fs.writeFileSync(caseConsumer, code, "utf8");
+      fs.writeFileSync(caseShared, 'export * from "./only.mjs";\n', "utf8");
+      fs.writeFileSync(caseOnly, "export const ONLY = 42;\n", "utf8");
+
+      assert.equal(collectBarrelNamedImports(caseDir, [caseEntry, caseConsumer]), null);
+      assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), []);
+      assert.equal(fs.existsSync(caseShared), true);
+      assert.equal(fs.existsSync(caseOnly), true);
+      const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> };
+      assert.equal(await loaded.load(), 42);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
