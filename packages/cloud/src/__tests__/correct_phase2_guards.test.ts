@@ -6,7 +6,11 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fc from "fast-check";
 import { RuleTester } from "oxlint/plugins-dev";
-import { collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
+import {
+  assertNoUndeclaredBareImports,
+  collectBarrelNamedImports,
+  pruneUnreachableCloudModules,
+} from "../../../../scripts/build-cloud.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -621,5 +625,68 @@ test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-r
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function checkEscapedSpecifierSsot(files: ReadonlyArray<{ relPath: string; content: string }>): string[] {
+  const violations: string[] = [];
+  for (const { relPath, content } of files) {
+    if (!/\bimport\s*\{[^}]*\bdecodeJsStringLiteral\b[^}]*\}\s*from\s*["'][^"']*js-lexer\.mjs["']/.test(content)) {
+      violations.push(
+        `${relPath}: must import decodeJsStringLiteral from scripts/audit/js-lexer.mjs as the single specifier escape decoder`,
+      );
+    }
+    if (!/\bdecodeJsStringLiteral\s*\(/.test(content)) {
+      violations.push(`${relPath}: imports decodeJsStringLiteral but never calls it`);
+    }
+    if (/out\s*\+=\s*codeNoComments\s*\[\s*i\s*\+\s*1\s*\]/.test(content)) {
+      violations.push(
+        `${relPath}: hand-rolled escape concatenation (out += codeNoComments[i + 1]) corrupts \\uXXXX escapes; call decodeJsStringLiteral from scripts/audit/js-lexer.mjs`,
+      );
+    }
+  }
+  return violations;
+}
+
+test("Build, smoke, and lint scripts share decodeJsStringLiteral SSOT and fail closed on escaped bare imports", () => {
+  const targetRelPaths = [
+    "scripts/build-cloud.mjs",
+    "scripts/smoke-cloud-artifact.mjs",
+    "scripts/lint/wxtz-oxlint-plugin.mjs",
+  ] as const;
+  const liveFiles = targetRelPaths.map((relPath) => ({
+    relPath,
+    content: fs.readFileSync(path.join(ROOT, relPath), "utf8"),
+  }));
+  assert.deepEqual(checkEscapedSpecifierSsot(liveFiles), []);
+
+  const historicalBrokenPlugin = [
+    'import { lexJsTs } from "../audit/js-lexer.mjs";',
+    "function readQuotedLiteralAt(codeNoComments, quoteIdx) {",
+    '  let out = "";',
+    "  out += codeNoComments[i + 1];",
+    "  return out;",
+    "}",
+  ].join("\n");
+  const hits = checkEscapedSpecifierSsot([
+    { relPath: "scripts/lint/wxtz-oxlint-plugin.mjs", content: historicalBrokenPlugin },
+  ]);
+  assert.equal(hits.length, 3);
+  assert.ok(hits.some((m) => m.includes("decodeJsStringLiteral")));
+  assert.ok(hits.some((m) => m.includes("out += codeNoComments[i + 1]")));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bare-ssot-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "cloudEntry.mjs"),
+      'export function load() { return import("missing\\u002dpkg"); }\n',
+      "utf8",
+    );
+    assert.throws(
+      () => assertNoUndeclaredBareImports(tmpDir, {}),
+      /Cloud bundle imports undeclared bare package\(s\).*missing-pkg/s,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

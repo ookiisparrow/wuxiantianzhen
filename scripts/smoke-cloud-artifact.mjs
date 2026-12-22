@@ -14,9 +14,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { decodeJsStringLiteral, lexJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
+
+function stripSpecifierQueryHash(spec) {
+  return spec.replace(/[?#][\s\S]*$/, "");
+}
 
 function collectMjsFiles(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -55,8 +60,18 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
     const missingDynamicTargets = [];
     for (const file of mjsFiles) {
       const src = fs.readFileSync(file, "utf8");
-      for (const m of src.matchAll(/\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
-        const spec = m[1];
+      const { codeOnly, codeNoComments } = lexJsTs(src);
+      for (const m of codeOnly.matchAll(/(?:^|[^.\w$])import\s*\(\s*(["'`])/g)) {
+        const quoteIdx = (m.index ?? 0) + m[0].length - 1;
+        const quote = codeOnly[quoteIdx];
+        const closeIdx = codeOnly.indexOf(quote, quoteIdx + 1);
+        if (closeIdx < 0) continue;
+        const tail = codeOnly.slice(closeIdx + 1).trimStart();
+        if (!tail.startsWith(")") && !tail.startsWith(",")) continue;
+        const cooked = decodeJsStringLiteral(codeNoComments.slice(quoteIdx, closeIdx + 1));
+        if (!cooked) continue;
+        const spec = stripSpecifierQueryHash(cooked);
+        if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
         const target = path.resolve(path.dirname(file), spec);
         if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
           const rel = path.relative(absOutDir, file).replace(/\\/g, "/");

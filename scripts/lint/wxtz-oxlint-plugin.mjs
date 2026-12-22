@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { lexJsTs } from "../audit/js-lexer.mjs";
+import { decodeJsStringLiteral, lexJsTs } from "../audit/js-lexer.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
   CANONICAL_TEST_DIR_SET,
@@ -427,18 +427,16 @@ function resolveModuleOnDisk(fromAbs, spec, repoRoot) {
 
 function readQuotedLiteralAt(codeNoComments, quoteIdx) {
   const quote = codeNoComments[quoteIdx];
-  if (quote !== "'" && quote !== '"') return null;
+  if (quote !== "'" && quote !== '"' && quote !== "`") return null;
   let i = quoteIdx + 1;
-  let out = "";
   while (i < codeNoComments.length) {
     const ch = codeNoComments[i];
     if (ch === "\\" && i + 1 < codeNoComments.length) {
-      out += codeNoComments[i + 1];
-      i += 2;
+      i += codeNoComments[i + 1] === "\r" && codeNoComments[i + 2] === "\n" ? 3 : 2;
       continue;
     }
-    if (ch === quote) return out;
-    out += ch;
+    if (quote === "`" && ch === "$" && codeNoComments[i + 1] === "{") return null;
+    if (ch === quote) return decodeJsStringLiteral(codeNoComments.slice(quoteIdx, i + 1));
     i += 1;
   }
   return null;
@@ -480,7 +478,7 @@ function extractRuntimeModuleSpecifiers(rawSrc) {
     if (spec) specs.push(spec);
   }
 
-  const dynamicOrRequireRe = /(?:^|[^.\w$])(?:import|require)\s*\(\s*(["'])/g;
+  const dynamicOrRequireRe = /(?:^|[^.\w$])(?:import|require)\s*\(\s*(["'`])/g;
   for (const m of codeOnly.matchAll(dynamicOrRequireRe)) {
     const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
     if (spec) specs.push(spec);

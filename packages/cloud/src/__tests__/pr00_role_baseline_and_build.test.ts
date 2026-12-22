@@ -20,7 +20,7 @@ import {
   type UserDoc,
 } from "@wxtz/shared";
 import { encryptBankCard, signAdminJwt } from "../index.ts";
-import { buildCloudArtifact, collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
+import { assertNoUndeclaredBareImports, buildCloudArtifact, collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
 import {
   TEST_BANK_KEY,
   TEST_SECRET,
@@ -1136,6 +1136,37 @@ test("PR-31 adversarial regression: division after keyword property, trailing nu
     assert.equal(fs.existsSync(path.join(barrelDir, "shared/example.mjs")), true);
     const barrelMod = (await import(pathToFileURL(path.join(barrelDir, "entry.mjs")).href)) as { load: () => number };
     assert.equal(barrelMod.load(), 42);
+
+    const bareDir = path.join(tmpDir, "bare-escaped-and-template");
+    fs.mkdirSync(path.join(bareDir, "cloud"), { recursive: true });
+    for (const [label, src] of [
+      ["esc-dyn", 'export function load() { return import("missing\\u002dpkg"); }\n'],
+      ["tpl-dyn", "export function load() { return import(`missing-pkg`); }\n"],
+      ["opts-dyn", 'export function load() { return import("missing-pkg", {}); }\n'],
+      ["esc-side", 'import "missing\\u002dpkg";\nexport const x = 1;\n'],
+    ] as const) {
+      const d = path.join(bareDir, label);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "entry.mjs"), src, "utf8");
+      assert.throws(() => assertNoUndeclaredBareImports(d, {}), /missing-pkg/, `${label} must reject undeclared bare pkg`);
+    }
+    const builtinDir = path.join(bareDir, "esc-builtin");
+    fs.mkdirSync(builtinDir, { recursive: true });
+    fs.writeFileSync(path.join(builtinDir, "entry.mjs"), 'export function load() { return import("node\\u003afs"); }\n', "utf8");
+    assert.doesNotThrow(() => assertNoUndeclaredBareImports(builtinDir, {}));
+
+    const smokeMod = (await import(pathToFileURL(path.join(ROOT, "scripts/smoke-cloud-artifact.mjs")).href)) as {
+      smokeCloudArtifact: (outDir?: string, opts?: { maxColdStartMs?: number }) => Promise<{ ok: boolean }>;
+    };
+    const smokeDir = path.join(tmpDir, "smoke-esc-and-comment");
+    fs.mkdirSync(smokeDir, { recursive: true });
+    fs.writeFileSync(path.join(smokeDir, "package.json"), '{"name":"t","private":true}\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "entry.mjs"), 'export const doctor = async () => ({ ok: true });\nexport const main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "index.js"), '"use strict";\nexports.main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "comment_only.mjs"), '// import("./routes/missing.mjs")\nexport const ok = 1;\n', "utf8");
+    assert.equal((await smokeMod.smokeCloudArtifact(smokeDir, { maxColdStartMs: 500 })).ok, true);
+    fs.writeFileSync(path.join(smokeDir, "esc_missing.mjs"), 'export const load = () => import("./routes/does_not_exist\\u002emjs");\n', "utf8");
+    await assert.rejects(() => smokeMod.smokeCloudArtifact(smokeDir, { maxColdStartMs: 500 }), /dynamic import target missing.*does_not_exist\.mjs/s);
   } finally {
     delete (globalThis as Record<string, unknown>).__pr31SideEffect;
     fs.rmSync(tmpDir, { recursive: true, force: true });

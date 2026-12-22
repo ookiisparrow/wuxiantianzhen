@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compactJsWhitespace, lexJsTs, tokenizeJsTs } from "../js-lexer.mjs";
+import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, tokenizeJsTs } from "../js-lexer.mjs";
 
 test("lexJsTs preserves exact UTF-16 length alignment across comments, regexes, templates, shebangs, and CRLF continuations", () => {
   const samples = [
@@ -103,4 +103,18 @@ test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifier
 
   const escKeyword = tokenizeJsTs('im\\u0070ort "./dep.mjs";');
   assert.equal(escKeyword.hasLexAnomaly, true);
+});
+
+test("decodeJsStringLiteral decodes ECMA-262 escapes and rejects invalid or interpolated literals", () => {
+  assert.equal(decodeJsStringLiteral('"missing\\u002dpkg"'), "missing-pkg");
+  assert.equal(decodeJsStringLiteral("'node\\u003afs'"), "node:fs");
+  assert.equal(decodeJsStringLiteral('"\\x2e/dep\\u002emjs"'), "./dep.mjs");
+  assert.equal(decodeJsStringLiteral('"\\u{10400}"'), "\u{10400}");
+  assert.equal(decodeJsStringLiteral('"../shared/\\\r\nindex.mjs"'), "../shared/index.mjs");
+  assert.equal(decodeJsStringLiteral("`a\r\nb`"), "a\nb");
+  assert.equal(decodeJsStringLiteral("`missing\\u002dpkg`"), "missing-pkg");
+  assert.equal(decodeJsStringLiteral("`a${x}b`"), null);
+  assert.equal(decodeJsStringLiteral('"\\01"'), null);
+  assert.equal(decodeJsStringLiteral('"\\8"'), null);
+  assert.equal(decodeJsStringLiteral('"bad\nstr"'), null);
 });

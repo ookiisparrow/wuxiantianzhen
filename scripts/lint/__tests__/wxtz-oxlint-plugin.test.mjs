@@ -844,3 +844,22 @@ test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes 
 
   assert.equal(good.status, 0, good.output);
 });
+
+test("wxtz/package-boundary rejects escaped transitive node:fs specifiers imported by *.kernel.ts", () => {
+  const res = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/escaped.kernel.ts": [
+        'import { helper } from "./escapedHelper.ts";',
+        "export const run = () => helper();",
+      ].join("\n"),
+      "packages/workstation/src/escapedHelper.ts": [
+        'import "node\\u003afs";',
+        "export const helper = () => 1;",
+      ].join("\n"),
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.notEqual(res.status, 0);
+  assert.match(res.output, /escaped\.kernel\.ts:1:.*transitively imports "node:fs"/);
+});

@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
-import { compactJsWhitespace, tokenizeJsTs } from "./audit/js-lexer.mjs";
+import { compactJsWhitespace, decodeJsStringLiteral, tokenizeJsTs } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
@@ -46,15 +46,19 @@ function stripSpecifierQueryHash(spec) {
   return spec.replace(/[?#][\s\S]*$/, "");
 }
 
-function decodeStaticModuleToken(tok, { allowTemplate = false } = {}) {
+function decodeModuleSpecifierToken(tok, { allowTemplate = false } = {}) {
   if (!tok) return null;
   if (tok.type !== "string" && !(allowTemplate && tok.type === "template")) return null;
   if (tok.value.length < 2) return null;
-  const rawSpec = tok.value.slice(1, -1);
-  if (rawSpec.includes("\\") || rawSpec.includes("\n") || rawSpec.includes("\r")) return null;
+  const cookedSpec = decodeJsStringLiteral(tok.value);
+  if (cookedSpec === null) return null;
+  const rawInner = tok.value.slice(1, -1);
+  const cleanSpec = stripSpecifierQueryHash(cookedSpec);
   return {
-    rawSpec,
-    cleanSpec: stripSpecifierQueryHash(rawSpec),
+    cookedSpec,
+    cleanSpec,
+    hasQueryOrHash: cleanSpec !== cookedSpec,
+    hasEscape: rawInner.includes("\\"),
     isTemplate: tok.type === "template",
   };
 }
@@ -284,20 +288,27 @@ function scanModuleImports(src) {
             break;
           }
         }
-        const firstArgEnd = commaIdx >= 0 ? commaIdx : closeIdx;
+        const hasOptionsArg = commaIdx >= 0;
+        const firstArgEnd = hasOptionsArg ? commaIdx : closeIdx;
         if (firstArgEnd - (t + 2) !== 1) {
           unresolvable = true;
           continue;
         }
-        const decoded = decodeStaticModuleToken(tokens[t + 2], { allowTemplate: true });
+        const decoded = decodeModuleSpecifierToken(tokens[t + 2], { allowTemplate: true });
         if (!decoded) {
           unresolvable = true;
           continue;
         }
+        if (decoded.hasEscape || hasOptionsArg) unresolvable = true;
         imports.push({
           kind: "dynamic",
-          rawSpec: decoded.rawSpec,
+          rawSpec: decoded.cookedSpec,
+          cookedSpec: decoded.cookedSpec,
           cleanSpec: decoded.cleanSpec,
+          hasQueryOrHash: decoded.hasQueryOrHash,
+          hasEscape: decoded.hasEscape,
+          isTemplate: decoded.isTemplate,
+          hasAttributes: hasOptionsArg,
           namedBindings: null,
         });
         continue;
@@ -305,14 +316,21 @@ function scanModuleImports(src) {
 
       if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
         if (next?.type === "string") {
-          const decoded = decodeStaticModuleToken(next);
-          if (!decoded || hasImportAttributesToken(tokens[t + 2])) {
+          const decoded = decodeModuleSpecifierToken(next);
+          const hasAttrs = hasImportAttributesToken(tokens[t + 2]);
+          if (!decoded) {
             unresolvable = true;
           } else {
+            if (decoded.hasEscape || hasAttrs) unresolvable = true;
             imports.push({
               kind: "side_effect",
-              rawSpec: decoded.rawSpec,
+              rawSpec: decoded.cookedSpec,
+              cookedSpec: decoded.cookedSpec,
               cleanSpec: decoded.cleanSpec,
+              hasQueryOrHash: decoded.hasQueryOrHash,
+              hasEscape: decoded.hasEscape,
+              isTemplate: false,
+              hasAttributes: hasAttrs,
               namedBindings: null,
             });
           }
@@ -350,15 +368,22 @@ function scanModuleImports(src) {
           continue;
         }
         const clause = validateImportClause(tokens.slice(t + 1, fromIdx));
-        const decoded = decodeStaticModuleToken(tokens[fromIdx + 1]);
-        if (!clause.valid || !decoded || hasImportAttributesToken(tokens[fromIdx + 2])) {
+        const decoded = decodeModuleSpecifierToken(tokens[fromIdx + 1]);
+        const hasAttrs = hasImportAttributesToken(tokens[fromIdx + 2]);
+        if (!decoded) {
           unresolvable = true;
         } else {
+          if (!clause.valid || decoded.hasEscape || hasAttrs) unresolvable = true;
           imports.push({
             kind: "import_from",
-            rawSpec: decoded.rawSpec,
+            rawSpec: decoded.cookedSpec,
+            cookedSpec: decoded.cookedSpec,
             cleanSpec: decoded.cleanSpec,
-            namedBindings: clause.namedBindings,
+            hasQueryOrHash: decoded.hasQueryOrHash,
+            hasEscape: decoded.hasEscape,
+            isTemplate: false,
+            hasAttributes: hasAttrs,
+            namedBindings: clause.valid ? clause.namedBindings : null,
           });
         }
         t = fromIdx + 1;
@@ -378,14 +403,21 @@ function scanModuleImports(src) {
           tokens[t + 2].value === "from" &&
           tokens[t + 3]?.type === "string"
         ) {
-          const decoded = decodeStaticModuleToken(tokens[t + 3]);
-          if (!decoded || hasImportAttributesToken(tokens[t + 4])) {
+          const decoded = decodeModuleSpecifierToken(tokens[t + 3]);
+          const hasAttrs = hasImportAttributesToken(tokens[t + 4]);
+          if (!decoded) {
             unresolvable = true;
           } else {
+            if (decoded.hasEscape || hasAttrs) unresolvable = true;
             imports.push({
               kind: "export_star",
-              rawSpec: decoded.rawSpec,
+              rawSpec: decoded.cookedSpec,
+              cookedSpec: decoded.cookedSpec,
               cleanSpec: decoded.cleanSpec,
+              hasQueryOrHash: decoded.hasQueryOrHash,
+              hasEscape: decoded.hasEscape,
+              isTemplate: false,
+              hasAttributes: hasAttrs,
               namedBindings: null,
             });
           }
@@ -400,14 +432,21 @@ function scanModuleImports(src) {
           tokens[t + 4].value === "from" &&
           tokens[t + 5]?.type === "string"
         ) {
-          const decoded = decodeStaticModuleToken(tokens[t + 5]);
-          if (!decoded || hasImportAttributesToken(tokens[t + 6])) {
+          const decoded = decodeModuleSpecifierToken(tokens[t + 5]);
+          const hasAttrs = hasImportAttributesToken(tokens[t + 6]);
+          if (!decoded) {
             unresolvable = true;
           } else {
+            if (decoded.hasEscape || hasAttrs) unresolvable = true;
             imports.push({
               kind: "export_ns",
-              rawSpec: decoded.rawSpec,
+              rawSpec: decoded.cookedSpec,
+              cookedSpec: decoded.cookedSpec,
               cleanSpec: decoded.cleanSpec,
+              hasQueryOrHash: decoded.hasQueryOrHash,
+              hasEscape: decoded.hasEscape,
+              isTemplate: false,
+              hasAttributes: hasAttrs,
               namedBindings: null,
             });
           }
@@ -426,17 +465,24 @@ function scanModuleImports(src) {
         }
         if (tokens[closeIdx + 1]?.type === "ident" && tokens[closeIdx + 1].value === "from") {
           const specTok = tokens[closeIdx + 2];
-          const decoded = decodeStaticModuleToken(specTok);
-          if (!decoded || hasImportAttributesToken(tokens[closeIdx + 3])) {
+          const decoded = decodeModuleSpecifierToken(specTok);
+          const hasAttrs = hasImportAttributesToken(tokens[closeIdx + 3]);
+          if (!decoded) {
             unresolvable = true;
           } else {
+            if (decoded.hasEscape || hasAttrs) unresolvable = true;
             const namedBindings = parseBraceSpecifierList(tokens.slice(t + 2, closeIdx), {
               pickExported: false,
             });
             imports.push({
               kind: "export_named_from",
-              rawSpec: decoded.rawSpec,
+              rawSpec: decoded.cookedSpec,
+              cookedSpec: decoded.cookedSpec,
               cleanSpec: decoded.cleanSpec,
+              hasQueryOrHash: decoded.hasQueryOrHash,
+              hasEscape: decoded.hasEscape,
+              isTemplate: false,
+              hasAttributes: hasAttrs,
               namedBindings,
             });
           }
@@ -789,7 +835,8 @@ function parseDirectModuleExports(absFile, directCache) {
         tokens[t + 4].value === "from" &&
         tokens[t + 5]?.type === "string"
       ) {
-        if (!decodeStaticModuleToken(tokens[t + 5])) {
+        const decodedNs = decodeModuleSpecifierToken(tokens[t + 5]);
+        if (!decodedNs || decodedNs.hasEscape) {
           directCache.set(absFile, null);
           return null;
         }
@@ -802,8 +849,8 @@ function parseDirectModuleExports(absFile, directCache) {
         tokens[t + 2].value === "from" &&
         tokens[t + 3]?.type === "string"
       ) {
-        const decoded = decodeStaticModuleToken(tokens[t + 3]);
-        if (!decoded || !decoded.cleanSpec.startsWith(".")) {
+        const decoded = decodeModuleSpecifierToken(tokens[t + 3]);
+        if (!decoded || decoded.hasEscape || decoded.hasQueryOrHash || !decoded.cleanSpec.startsWith(".")) {
           directCache.set(absFile, null);
           return null;
         }
@@ -861,7 +908,7 @@ export function collectBarrelNamedImports(outDir, reachableFiles, scanCache = ne
       if (!imp.cleanSpec.startsWith(".")) continue;
       const targetAbs = path.resolve(path.dirname(absFile), imp.cleanSpec);
       if (!barrelTargets.has(targetAbs)) continue;
-      if (imp.cleanSpec !== imp.rawSpec) return null;
+      if (imp.hasQueryOrHash || imp.hasEscape || imp.hasAttributes || imp.isTemplate) return null;
 
       if (imp.kind === "export_star" && absFile === sharedIndexAbs && targetAbs === cloudContractsAbs) {
         continue;
@@ -987,20 +1034,26 @@ function packageNameFromSpecifier(spec) {
   return spec.split("/")[0] ?? spec;
 }
 
-function assertNoUndeclaredBareImports(outDir, declaredDeps) {
+export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
   const missing = [];
   const walkMjs = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) walkMjs(full);
       else if (ent.isFile() && ent.name.endsWith(".mjs")) {
-        const { imports } = scanModuleImports(fs.readFileSync(full, "utf8"));
-        for (const imp of imports) {
+        const rel = path.relative(outDir, full);
+        const scan = scanModuleImports(fs.readFileSync(full, "utf8"));
+        if (!scan.syntaxValid || scan.hasLexAnomaly) {
+          throw new Error(`Cloud bundle contains unparseable ESM module: ${rel}`);
+        }
+        const seen = new Set();
+        for (const imp of scan.imports) {
           const spec = imp.cleanSpec;
           if (!spec || spec.startsWith(".") || spec.startsWith("/") || NODE_BUILTINS.has(spec)) continue;
           const pkgName = packageNameFromSpecifier(spec);
-          if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName)) {
-            missing.push(`${path.relative(outDir, full)} -> ${spec}`);
+          if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName) && !seen.has(spec)) {
+            seen.add(spec);
+            missing.push(`${rel} -> ${spec}`);
           }
         }
       }
