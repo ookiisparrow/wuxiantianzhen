@@ -214,7 +214,7 @@ function isLegalEscapedKeywordPosition(isPropAccess, top, prevToken, prevModuleP
     const validPrev =
       prevPunct === "{" || prevPunct === ";" || prevPunct === "*" || prevPunct === "}" ||
       (prevWord !== null && CLASS_MEMBER_MODIFIERS.has(prevWord)) ||
-      (sawLt && prevPunct === null);
+      (sawLt && prevPunct !== "=" && prevPunct !== ":" && prevPunct !== "(" && prevPunct !== "[" && prevPunct !== ",");
     if (validPrev && (nextPreview.ch === "(" || nextPreview.ch === "=" || nextPreview.ch === ";" || nextPreview.ch === "}" ||
       nextPreview.ch === ":" || nextPreview.ch === "!" || nextPreview.ch === "?" || nextPreview.ch === "<" || nextPreview.sawLineTerm)) return true;
   }

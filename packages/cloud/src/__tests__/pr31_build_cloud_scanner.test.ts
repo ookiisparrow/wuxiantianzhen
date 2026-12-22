@@ -250,7 +250,7 @@ test("PR-33 review regressions: import.meta multi-var export, spread/paren dynam
     fs.writeFileSync(uEntry, 'export { cfg } from "./cloud/mod.mjs";\n', "utf8");
     fs.writeFileSync(
       path.join(unicodeKeyDir, "cloud/mod.mjs"),
-      "export const cfg = { \\u0064efault: 42 };\n",
+      "export const cfg = { \\u0064efault: 42 };\nexport class Box { a = (() => 1)()\n\\u0064efault = 42; }\n",
       "utf8",
     );
     fs.writeFileSync(path.join(unicodeKeyDir, "cloud/dead.mjs"), "export const DEAD = 0;\n", "utf8");
@@ -258,6 +258,10 @@ test("PR-33 review regressions: import.meta multi-var export, spread/paren dynam
     assert.doesNotThrow(() => assertNoUndeclaredBareImports(unicodeKeyDir, {}));
     const uLoaded = (await import(pathToFileURL(uEntry).href)) as { cfg: { default: number } };
     assert.equal(uLoaded.cfg.default, 42);
+    const boxMod = (await import(pathToFileURL(path.join(unicodeKeyDir, "cloud/mod.mjs")).href)) as {
+      Box: new () => { default: number };
+    };
+    assert.equal(new boxMod.Box().default, 42);
 
     const parenBareDir = path.join(tmpDir, "paren-escaped-bare");
     fs.mkdirSync(parenBareDir, { recursive: true });

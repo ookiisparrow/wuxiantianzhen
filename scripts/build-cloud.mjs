@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
-import { MessageChannel, Worker } from "node:worker_threads";
+import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import {
   compactJsWhitespace,
   decodeJsStringLiteral,
@@ -23,11 +23,11 @@ let esmParseWorkerState = null;
 function getEsmParseWorker() {
   if (esmParseWorkerState !== null) return esmParseWorkerState;
   try {
-    const sab = new SharedArrayBuffer(8);
+    const sab = new SharedArrayBuffer(4);
     const ctrl = new Int32Array(sab);
     const { port1, port2 } = new MessageChannel();
     const worker = new Worker(
-      'const vm=require("node:vm"),{workerData:{ctrl,port}}=require("node:worker_threads");port.on("message",(c)=>{let o=1;try{new vm.SourceTextModule(c);}catch{o=0;}Atomics.store(ctrl,1,o);Atomics.store(ctrl,0,1);Atomics.notify(ctrl,0);});',
+      'const vm=require("node:vm"),{workerData:{ctrl,port}}=require("node:worker_threads");port.on("message",(c)=>{let r;try{const m=new vm.SourceTextModule(c);r={ok:true,staticSpecs:m.dependencySpecifiers};}catch{r={ok:false,staticSpecs:[]};}port.postMessage(r);Atomics.store(ctrl,0,1);Atomics.notify(ctrl,0);});',
       {
         eval: true,
         execArgv: ["--experimental-vm-modules", "--no-warnings"],
@@ -44,36 +44,46 @@ function getEsmParseWorker() {
   return esmParseWorkerState;
 }
 
-function canParseV8ModuleFallback(code) {
+function parseV8EsmModuleFallback(code) {
   const res = spawnSync(
     process.execPath,
     [
       "--experimental-vm-modules",
       "--no-warnings",
       "-e",
-      'const fs=require("node:fs"),vm=require("node:vm");new vm.SourceTextModule(fs.readFileSync(0,"utf8"));',
+      'const fs=require("node:fs"),vm=require("node:vm");const m=new vm.SourceTextModule(fs.readFileSync(0,"utf8"));process.stdout.write(JSON.stringify(m.dependencySpecifiers));',
     ],
-    { input: code, stdio: ["pipe", "ignore", "ignore"] },
+    { input: code, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] },
   );
-  return res.status === 0;
+  if (res.status !== 0) return { ok: false, staticSpecs: [] };
+  try {
+    const parsed = JSON.parse(res.stdout || "[]");
+    return { ok: true, staticSpecs: Array.isArray(parsed) ? parsed : [] };
+  } catch {
+    return { ok: true, staticSpecs: [] };
+  }
 }
 
-function canParseEsm(code) {
+function parseV8EsmModule(code) {
   const cached = ESM_PARSE_CACHE.get(code);
   if (cached !== undefined) return cached;
   const ws = getEsmParseWorker();
-  let ok;
+  let result;
   if (ws) {
     Atomics.store(ws.ctrl, 0, 0);
     ws.port.postMessage(code);
     Atomics.wait(ws.ctrl, 0, 0);
-    ok = Atomics.load(ws.ctrl, 1) === 1;
+    result = receiveMessageOnPort(ws.port)?.message ?? { ok: false, staticSpecs: [] };
   } else {
-    ok = canParseV8ModuleFallback(code);
+    result = parseV8EsmModuleFallback(code);
   }
   if (ESM_PARSE_CACHE.size >= 512) ESM_PARSE_CACHE.clear();
-  ESM_PARSE_CACHE.set(code, ok);
-  return ok;
+  ESM_PARSE_CACHE.set(code, result);
+  return result;
+}
+
+function canParseEsm(code) {
+  return parseV8EsmModule(code).ok;
 }
 
 function isSameExportedVarDeclaration(declKw, declBodyBeforeComma) {
@@ -252,7 +262,8 @@ function isMethodDefinitionNamedImport(src, syntaxValid, tokens, importIdx, clos
 }
 
 function scanModuleImports(src) {
-  const syntaxValid = canParseEsm(src);
+  const v8Res = parseV8EsmModule(src);
+  const syntaxValid = v8Res.ok;
   const { tokens, hasLexAnomaly } = tokenizeJsTs(src, {
     isDivisionAt: syntaxValid ? v8IsDivisionAt : null,
   });
@@ -532,6 +543,18 @@ function scanModuleImports(src) {
     }
   }
 
+  if (syntaxValid && v8Res.staticSpecs.length > 0) {
+    const knownSpecs = new Set(imports.map((imp) => imp.cookedSpec));
+    for (const v8Spec of v8Res.staticSpecs) {
+      if (knownSpecs.has(v8Spec)) continue;
+      const cleanSpec = stripSpecifierQueryHash(v8Spec);
+      unresolvable = true;
+      imports.push({
+        kind: "v8_static", rawSpec: v8Spec, cookedSpec: v8Spec, cleanSpec,
+        hasQueryOrHash: cleanSpec !== v8Spec, hasEscape: false, isTemplate: false, hasAttributes: false, namedBindings: null,
+      });
+    }
+  }
   return { imports, unresolvable, syntaxValid, hasLexAnomaly };
 }
 
@@ -1097,7 +1120,7 @@ export function assertNoUndeclaredBareImports(outDir, declaredDeps) {
       else if (ent.isFile() && ent.name.endsWith(".mjs")) {
         const rel = path.relative(outDir, full);
         const scan = scanModuleImports(fs.readFileSync(full, "utf8"));
-        if (!scan.syntaxValid || scan.hasLexAnomaly) {
+        if (!scan.syntaxValid) {
           throw new Error(`Cloud bundle contains unparseable ESM module: ${rel}`);
         }
         const seen = new Set();

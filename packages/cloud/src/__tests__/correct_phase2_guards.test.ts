@@ -380,6 +380,16 @@ function checkBuildCloudOracleArchitecture(src: string): string[] {
       "scripts/build-cloud.mjs must validate ESM syntax in canParseEsm via V8 vm.SourceTextModule (not stripTypeScriptTypes alone) so duplicate exports and syntax errors are rejected.",
     );
   }
+  if (!/\bdependencySpecifiers\b/.test(src)) {
+    violations.push(
+      "scripts/build-cloud.mjs must cross-check static module requests via V8 SourceTextModule.dependencySpecifiers so lexer heuristics can never miss a static dependency.",
+    );
+  }
+  if (/if\s*\(\s*!scan\.syntaxValid\s*\|\|\s*scan\.hasLexAnomaly\s*\)/.test(src)) {
+    violations.push(
+      "scripts/build-cloud.mjs must not reject valid V8 ESM modules solely because heuristic scan.hasLexAnomaly is true; gate build rejection on !scan.syntaxValid and keep hasLexAnomaly fail-closed for pruning only.",
+    );
+  }
   for (const banned of [
     "STATEMENT_START_WORDS",
     "METHOD_DEF_PREV_PUNCTS",
@@ -541,8 +551,9 @@ test("build-cloud grounds syntax disambiguation in V8 SourceTextModule canParseE
     "function isObjectOrClassMethodNamedImport() { return true; }",
   ].join("\n");
   const hits = checkBuildCloudOracleArchitecture(historicalCb2c5ceSnippet);
-  assert.equal(hits.length, 5);
+  assert.equal(hits.length, 6);
   assert.ok(hits.some((m) => m.includes("SourceTextModule")));
+  assert.ok(hits.some((m) => m.includes("dependencySpecifiers")));
   assert.ok(hits.some((m) => m.includes("STATEMENT_START_WORDS")));
   assert.ok(hits.some((m) => m.includes("isObjectOrClassMethodNamedImport")));
 
@@ -551,10 +562,15 @@ test("build-cloud grounds syntax disambiguation in V8 SourceTextModule canParseE
     '  stripTypeScriptTypes(code, { mode: "strip" });',
     "  return true;",
     "}",
+    "if (!scan.syntaxValid || scan.hasLexAnomaly) {",
+    '  throw new Error("Cloud bundle contains unparseable ESM module");',
+    "}",
   ].join("\n");
   const swcOnlyHits = checkBuildCloudOracleArchitecture(historicalF5d54cbSnippet);
-  assert.equal(swcOnlyHits.length, 1);
-  assert.ok(swcOnlyHits[0]?.includes("SourceTextModule"));
+  assert.equal(swcOnlyHits.length, 3);
+  assert.ok(swcOnlyHits.some((m) => m.includes("SourceTextModule")));
+  assert.ok(swcOnlyHits.some((m) => m.includes("dependencySpecifiers")));
+  assert.ok(swcOnlyHits.some((m) => m.includes("hasLexAnomaly")));
 });
 
 test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-reachable deps or OXC-exported barrel symbols", () => {

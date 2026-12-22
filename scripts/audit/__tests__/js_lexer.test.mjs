@@ -153,6 +153,7 @@ test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifier
     "export const a = { x: 1, async *\\u0064efault() { return 1; } };",
     "export const a = { get \\u0064efault() { return 1; } };",
     "export class C { static \\u0064efault = 42; \\u0069f() { return 1; } }",
+    "export class C { a = (() => 1)()\n\\u0064efault = 42; }",
     'import { \\u0064efault as d } from "./a.mjs"; export { d };',
     "const x = 1; export { x as \\u0064efault };",
     'export * as \\u0064efault from "./a.mjs";',
