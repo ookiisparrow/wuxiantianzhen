@@ -601,6 +601,7 @@ test("high-risk paths demand concrete executable repro evidence and runReviewChu
   assert.equal(failMidway.exitCode, 2);
 
   const dupFinding = {
+    scope: "introduced",
     severity: "warning",
     file: "packages/cloud/src/a.ts",
     line: 10,
@@ -630,4 +631,309 @@ test("high-risk paths demand concrete executable repro evidence and runReviewChu
   assert.equal(merged.meta.chunkCount, 2);
   assert.equal(merged.meta.truncatedBytes, 0);
   assert.equal(merged.meta.durationSeconds, 1);
+});
+
+test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk paths and normalizes aliases/effort suffixes", async () => {
+  const mod = await loadAiReview();
+  const prev = {
+    WXTZ_AUTHOR_VENDOR: process.env.WXTZ_AUTHOR_VENDOR,
+    WXTZ_REVIEWER_VENDOR: process.env.WXTZ_REVIEWER_VENDOR,
+    WXTZ_REVIEWER_MODEL: process.env.WXTZ_REVIEWER_MODEL,
+    WXTZ_HIGH_RISK_REVIEWER_MODEL: process.env.WXTZ_HIGH_RISK_REVIEWER_MODEL,
+    AI_REVIEW_MODEL: process.env.AI_REVIEW_MODEL,
+    AI_REVIEW_HIGH_RISK_MODEL: process.env.AI_REVIEW_HIGH_RISK_MODEL,
+    AI_REVIEW_EFFORT: process.env.AI_REVIEW_EFFORT,
+    AI_REVIEW_NO_FALLBACK: process.env.AI_REVIEW_NO_FALLBACK,
+  };
+  try {
+    for (const k of Object.keys(prev)) delete process.env[k];
+
+    for (const relPath of [
+      "docs/guide.md",
+      "CLAUDE.md",
+      ".github/REVIEW_POLICY.md",
+      "packages/mp-weaver/pages/work/index.ts",
+      "packages/cloud/src/services/__tests__/payout.test.ts",
+      "packages/admin/src/__tests__/adminAndClients.test.ts",
+    ]) {
+      assert.equal(mod.isHighRiskFilesSummary(`M\t${relPath}`), false, `expected low risk for ${relPath}`);
+    }
+
+    for (const relPath of [
+      "packages/cloud/src/services/payout.ts",
+      "packages/cloud/src/kit/ledger.ts",
+      "packages/cloud/src/runtime/router.ts",
+      "packages/cloud/src/ports/wxpay.ts",
+      "packages/workstation/src/writers/dispatchWriter.ts",
+      "packages/workstation/src/stateStore.ts",
+      "scripts/ai-review.mjs",
+      "scripts/ci-ai-review.mjs",
+      "scripts/ai-review-gate.mjs",
+      "scripts/ai-review-schema.json",
+      ".github/workflows/ai-review.yml",
+      "scripts/audit/__tests__/ai_review_chunked.test.mjs",
+      "packages/cloud/src/__tests__/architecture-guards.test.ts",
+    ]) {
+      assert.equal(mod.isHighRiskFilesSummary(`M\t${relPath}`), true, `expected high risk for ${relPath}`);
+    }
+
+    const lowRisk = mod.resolveReviewerRouting({ ...mod.parseCliArgs([]), highRisk: false });
+    assert.equal(lowRisk.tier, "standard");
+    assert.equal(lowRisk.modelArg, null);
+    assert.equal(lowRisk.reviewerModel, "default");
+    assert.equal(lowRisk.fallback, null);
+
+    const highRisk = mod.resolveReviewerRouting({ ...mod.parseCliArgs([]), highRisk: true });
+    assert.equal(highRisk.tier, "high-risk");
+    assert.equal(highRisk.modelArg, "claude-opus-5-5");
+    assert.equal(highRisk.reviewerModel, "claude-opus-5-5");
+    assert.equal(highRisk.reviewerVendor, "anthropic");
+    assert.equal(highRisk.effort, "medium");
+    assert.deepEqual(highRisk.fallback, {
+      reviewerVendor: "google",
+      reviewerModel: "default",
+      modelArg: null,
+      effort: "medium",
+    });
+
+    const aliasOpus = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "opus"]));
+    assert.equal(aliasOpus.tier, "explicit");
+    assert.equal(aliasOpus.modelArg, "claude-opus-5-5");
+    assert.equal(aliasOpus.reviewerVendor, "anthropic");
+    assert.equal(aliasOpus.effort, "medium");
+
+    const suffixed = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "claude-opus-5-5-high"]));
+    assert.equal(suffixed.modelArg, "claude-opus-5-5");
+    assert.equal(suffixed.effort, "high");
+
+    const explicitXhighSuffix = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "claude-opus-5-5-xhigh"]));
+    assert.equal(explicitXhighSuffix.modelArg, "claude-opus-5-5");
+    assert.equal(explicitXhighSuffix.effort, "high");
+
+    const explicitXhighFlag = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "opus", "--effort", "xhigh"]));
+    assert.equal(explicitXhighFlag.modelArg, "claude-opus-5-5");
+    assert.equal(explicitXhighFlag.effort, "high");
+
+    const anthropicAuthorHighRisk = mod.resolveReviewerRouting({
+      ...mod.parseCliArgs(["--author-vendor", "anthropic"]),
+      highRisk: true,
+    });
+    assert.equal(anthropicAuthorHighRisk.tier, "standard");
+    assert.equal(anthropicAuthorHighRisk.modelArg, null);
+    assert.equal(anthropicAuthorHighRisk.reviewerVendor, "google");
+    assert.equal(anthropicAuthorHighRisk.crossVendor, true);
+
+    const explicitDefault = mod.resolveReviewerRouting({
+      ...mod.parseCliArgs(["--model", "default"]),
+      highRisk: true,
+    });
+    assert.equal(explicitDefault.tier, "explicit");
+    assert.equal(explicitDefault.modelArg, null);
+    assert.equal(explicitDefault.reviewerModel, "default");
+
+    const disabledHighRisk = mod.resolveReviewerRouting({
+      ...mod.parseCliArgs(["--high-risk-model", "off"]),
+      highRisk: true,
+    });
+    assert.equal(disabledHighRisk.tier, "standard");
+    assert.equal(disabledHighRisk.modelArg, null);
+
+    process.env.AI_REVIEW_EFFORT = "xhigh";
+    const clamped = mod.resolveReviewerRouting({ ...mod.parseCliArgs([]), highRisk: true });
+    assert.equal(clamped.modelArg, "claude-opus-5-5");
+    assert.equal(clamped.effort, "high");
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("mixed-risk diffs route per chunk, fall back to default Gemini on third-party quota errors, and fail closed otherwise", async () => {
+  const mod = await loadAiReview();
+  const repoDir = initTempRepo();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ai-rev-tier-"));
+  try {
+    writeFile(repoDir, "docs/notes.md", `${"d".repeat(260)}\n`);
+    writeFile(repoDir, "packages/cloud/src/services/ledger.ts", `export const ledger = "${"x".repeat(260)}";\n`);
+
+    const healthyLog = path.join(binDir, "healthy.jsonl");
+    const healthyAgy = makeFakeAgy(binDir, healthyLog);
+    const healthyRun = spawnSync(
+      process.execPath,
+      [AI_REVIEW_SCRIPT, "--agy-bin", healthyAgy, "--max-diff-bytes", "520", "--json"],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(healthyRun.status, 0, healthyRun.stderr);
+    const healthyVerdict = JSON.parse(healthyRun.stdout);
+    assert.equal(healthyVerdict.status, "pass");
+    assert.equal(healthyVerdict.meta.tier, "high-risk");
+    assert.equal(healthyVerdict.meta.fallbackUsed, false);
+    const healthyCalls = fs
+      .readFileSync(healthyLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(healthyCalls.length, 2);
+    assert.equal(healthyCalls[0].model, null);
+    assert.equal(healthyCalls[1].model, "claude-opus-5-5");
+    assert.equal(healthyCalls[1].effort, "medium");
+
+    const quotaLog = path.join(binDir, "quota.jsonl");
+    const quotaScript = path.join(binDir, "quota-agy.mjs");
+    const quotaSh = path.join(binDir, "quota-agy.sh");
+    fs.writeFileSync(
+      quotaScript,
+      `import fs from "node:fs";
+const args = process.argv.slice(2);
+const modelIdx = args.indexOf("--model");
+const effortIdx = args.indexOf("--effort");
+const model = modelIdx >= 0 ? args[modelIdx + 1] : null;
+const effort = effortIdx >= 0 ? args[effortIdx + 1] : null;
+fs.appendFileSync(${JSON.stringify(quotaLog)}, JSON.stringify({ model, effort }) + "\\n");
+if (model && model.startsWith("claude-")) {
+  process.stdout.write(JSON.stringify({ status: "ERROR", error: "Third-party quota reached for Claude models" }));
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({
+  status: "SUCCESS",
+  duration_seconds: 0.1,
+  structured_output: { summary: "gemini fallback ok", findings: [] },
+}));
+`,
+      "utf8",
+    );
+    fs.writeFileSync(quotaSh, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(quotaScript)} "$@"\n`, "utf8");
+    fs.chmodSync(quotaSh, 0o755);
+
+    const fallbackRun = spawnSync(
+      process.execPath,
+      [AI_REVIEW_SCRIPT, "--agy-bin", quotaSh, "--max-diff-bytes", "520", "--json"],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(fallbackRun.status, 0, fallbackRun.stderr);
+    const fallbackVerdict = JSON.parse(fallbackRun.stdout);
+    assert.equal(fallbackVerdict.status, "warn");
+    assert.equal(fallbackVerdict.meta.tier, "fallback");
+    assert.equal(fallbackVerdict.meta.fallbackUsed, true);
+    assert.equal(fallbackVerdict.meta.fallbackFrom, "claude-opus-5-5");
+    assert.equal(
+      fallbackVerdict.warnings.some((w) => w.title === "Quota fallback degraded review from claude-opus-5-5 to default Gemini"),
+      true,
+    );
+    assert.match(fallbackRun.stderr, /\[review:ai\] WARN.*claude-opus-5-5/);
+    const quotaCalls = fs
+      .readFileSync(quotaLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      quotaCalls.map((c) => c.model),
+      [null, "claude-opus-5-5", null],
+    );
+    assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "warn");
+
+    const googleAuthorFallbackRun = spawnSync(
+      process.execPath,
+      [AI_REVIEW_SCRIPT, "--agy-bin", quotaSh, "--author-vendor", "google", "--model", "opus", "--max-diff-bytes", "520", "--json"],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(googleAuthorFallbackRun.status, 0, googleAuthorFallbackRun.stderr);
+    const googleAuthorVerdict = JSON.parse(googleAuthorFallbackRun.stdout);
+    assert.equal(googleAuthorVerdict.status, "warn");
+    assert.equal(
+      googleAuthorVerdict.warnings.some((w) => /cross-vendor separation was degraded/.test(w.detail)),
+      true,
+    );
+
+    const noFallbackRun = spawnSync(
+      process.execPath,
+      [AI_REVIEW_SCRIPT, "--agy-bin", quotaSh, "--max-diff-bytes", "520", "--no-fallback", "--json"],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(noFallbackRun.status, 2);
+    const noFallbackVerdict = JSON.parse(noFallbackRun.stdout);
+    assert.equal(noFallbackVerdict.kind, "runner_error");
+
+    const invalidModelContext = {
+      hasChanges: true,
+      scopeLabel: "unit",
+      filesSummary: "M\tpackages/cloud/src/services/a.ts\nM\tpackages/cloud/src/services/b.ts",
+      diffText: "+a",
+      truncated: false,
+      truncatedBytes: 0,
+      totalBytes: 20,
+      chunkCount: 2,
+      chunks: [
+        { index: 1, total: 2, packageKey: "packages/cloud", files: ["packages/cloud/src/services/a.ts"], filesSummary: "M\tpackages/cloud/src/services/a.ts", diffText: "+a", bytes: 2, partIndex: 1, partCount: 1 },
+        { index: 2, total: 2, packageKey: "packages/cloud", files: ["packages/cloud/src/services/b.ts"], filesSummary: "M\tpackages/cloud/src/services/b.ts", diffText: "+b", bytes: 2, partIndex: 1, partCount: 1 },
+      ],
+    };
+    let invalidCalls = 0;
+    const invalidRes = mod.runReviewChunks(invalidModelContext, {
+      routing: mod.resolveReviewerRouting({ highRisk: true }),
+      invokeChunk() {
+        invalidCalls += 1;
+        return {
+          kind: "runner_error",
+          ok: false,
+          exitCode: 2,
+          reason: "agy exited with non-zero status 1",
+          stderr: "invalid model selection: model foo is not recognized",
+        };
+      },
+    });
+    assert.equal(invalidCalls, 1);
+    assert.equal(invalidRes.kind, "runner_error");
+    assert.equal(invalidRes.exitCode, 2);
+
+    const midModels = [];
+    const midFallback = mod.runReviewChunks(
+      {
+        ...invalidModelContext,
+        chunkCount: 3,
+        chunks: [
+          ...invalidModelContext.chunks,
+          { index: 3, total: 3, packageKey: "packages/cloud", files: ["packages/cloud/src/services/c.ts"], filesSummary: "M\tpackages/cloud/src/services/c.ts", diffText: "+c", bytes: 2, partIndex: 1, partCount: 1 },
+        ],
+      },
+      {
+        routing: mod.resolveReviewerRouting({ highRisk: true }),
+        invokeChunk(_prompt, chunk, chunkRouting) {
+          midModels.push(chunkRouting.modelArg);
+          if (chunk.index === 2 && chunkRouting.modelArg === "claude-opus-5-5") {
+            return {
+              kind: "runner_error",
+              ok: false,
+              exitCode: 2,
+              reason: "agy exited with non-zero status 1",
+              stderr: "Out of prepaid AI credits",
+            };
+          }
+          return {
+            kind: "reviewed",
+            ok: true,
+            exitCode: 0,
+            status: "pass",
+            summary: `ok-${chunk.index}`,
+            findings: [],
+            blockers: [],
+            warnings: [],
+            meta: {},
+          };
+        },
+      },
+    );
+    assert.equal(midFallback.status, "warn");
+    assert.deepEqual(midModels, ["claude-opus-5-5", "claude-opus-5-5", null, null]);
+    assert.equal(midFallback.meta.reviewerVendor, "anthropic+google");
+    assert.equal(midFallback.meta.reviewerModel, "claude-opus-5-5+default");
+    assert.equal(midFallback.meta.fallbackUsed, true);
+    assert.equal(midFallback.meta.fallbackFrom, "claude-opus-5-5");
+    assert.equal(midFallback.warnings.length, 1);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });

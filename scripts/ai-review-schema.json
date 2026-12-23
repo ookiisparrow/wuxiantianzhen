@@ -14,8 +14,13 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "file", "category", "title", "detail", "suggestion"],
+        "required": ["scope", "severity", "file", "category", "title", "detail", "suggestion"],
         "properties": {
+          "scope": {
+            "type": "string",
+            "enum": ["introduced", "preexisting"],
+            "description": "Use 'introduced' if this diff creates or worsens the defect (including breaking untouched callers or weakening tests/guards); use 'preexisting' if the defect already existed unchanged before this diff."
+          },
           "severity": {
             "type": "string",
             "enum": ["blocker", "warning"]

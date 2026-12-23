@@ -27,6 +27,7 @@ F02	scripts/ai-review.mjs:210	warning	false-positive	anthropic/claude-sonnet-4-6
 规则要求：
 - 所有 `blocker` 只能取 `fix` 或 `false-positive`；若为 `false-positive`，`evidence` 必须附上可复跑命令或单测证明。
 - 所有 `defer` 必须写明跟踪 PR/Issue 编号与触发条件，不得只写「后续再看」。
+- `scope=preexisting` 的老问题若被模型误标为 `blocker`，会由 `scripts/ai-review-gate.mjs` 自动降级为 `warning`（保留原标注与原因，不卡当前 PR）；如需后续跟进，按 `defer` 记录对应 GitHub Issue 编号。
 - 单元格内禁止出现真实 Tab 或换行符；如需引用多段说明，精简为单行并指向 PR 评论锚点。
 
 ## 2. 脱敏红线
@@ -44,6 +45,7 @@ F02	scripts/ai-review.mjs:210	warning	false-positive	anthropic/claude-sonnet-4-6
 1. 合入 `main` 前，把该 PR 的 `ai-review` 汇总摘要（含 `reviewerVendor`、`reviewerModel`、`effort`、`chunkCount`、`truncatedBytes`）与 `decisions.tsv` 结论贴到 PR 评论区，标题统一为 `## Review Decisions (chunks=N, truncatedBytes=0)`。
 2. 对 `packages/cloud/src/services/`、`packages/workstation/src/drivers/`、`packages/workstation/src/ego/`、`formal/`、`scripts/formal/`、`scripts/audit/`、`.github/workflows/` 等高风险路径，评论里每条决策必须带可复跑命令与结果，不接受纯文字判断。
 3. 回执 `.local-dev/ai-review-receipt.json` 属本机运行产物（已 gitignore），不提交仓库；跨会话审计以 PR 评论和归档 TSV 为准。
+4. 云端 Advisory 自动审查由 `.github/workflows/ai-review.yml` 与 `scripts/ci-ai-review.mjs` 执行（使用仓库 Secret `DEEPSEEK_API_KEY`，不替代 `verify.yml` 必填合入门禁），结果以 `<!-- wxtz-ci-ai-review -->` 标记原地更新到同一条 PR 评论并附带 6 列 `decisions.tsv` 骨架。
 
 ## 4. 跨模型抽查流程
 
