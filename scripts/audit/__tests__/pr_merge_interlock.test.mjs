@@ -240,6 +240,20 @@ test("evaluateDeepseekPrComment accepts only fresh bot DeepSeek PASS/WARN commen
   assert.equal(warnRes.ok, true, JSON.stringify(warnRes));
   assert.equal(warnRes.status, "warn");
 
+  const fallbackDsRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { model: "deepseek-reasoner+deepseek-chat" })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(fallbackDsRes.ok, true, JSON.stringify(fallbackDsRes));
+
+  const mixedNonDsRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { model: "deepseek-reasoner+gpt-4o" })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(mixedNonDsRes.ok, false);
+
   const spoofed = evaluateDeepseekPrComment({
     comments: [makeDeepseekComment(headSha, { user: { login: "ookiisparrow", type: "User" } })],
     headSha,

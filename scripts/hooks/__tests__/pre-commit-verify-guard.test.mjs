@@ -272,6 +272,9 @@ test("pre-commit-verify-guard blocks direct push to main/master, bare gh pr merg
       "gh api -X PUT repos/ookiisparrow/wuxiantianzhen/pulls/6/merge",
       "gh api --method=PUT /repos/ookiisparrow/wuxiantianzhen/pulls/6/merge",
       "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+      "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+      "gh api graphql -F query=@merge.graphql",
+      "gh api graphql --input body.json",
       'sudo -E -u root git push origin main',
       'sudo -u root gh pr merge 6 --admin',
       'sudo -Eu root sh -c "gh pr merge 6 --admin"',
@@ -321,6 +324,7 @@ test("pre-commit-verify-guard blocks direct push to main/master, bare gh pr merg
       "gh pr merge --help",
       "gh pr view 6 --json state",
       "gh api repos/ookiisparrow/wuxiantianzhen/pulls/6",
+      "gh api graphql -f query='{ viewer { login } }'",
       "echo 'gh pr merge 6 --admin'",
     ];
     for (const cmd of allowedOnFeature) {

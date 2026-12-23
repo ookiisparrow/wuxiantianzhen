@@ -106,7 +106,11 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
   const downgraded = Number(metaMatch[7]);
   const commitPrefix = metaMatch[8].toLowerCase();
 
-  if (!/^deepseek-/i.test(model)) {
+  const modelTokens = model
+    .split("+")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (modelTokens.length === 0 || !modelTokens.every((m) => /^deepseek-/i.test(m))) {
     return { ok: false, reason: `远端审查模型不是 DeepSeek（实得：${model}）` };
   }
   if (!Number.isInteger(reviewedChunks) || !Number.isInteger(totalChunks) || reviewedChunks < 1 || reviewedChunks !== totalChunks) {

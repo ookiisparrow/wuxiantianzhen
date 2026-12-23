@@ -804,6 +804,7 @@ function parseGhApiPrMergeSegment(tokens) {
   let method = null;
   let hasWriteBody = false;
   let hasGraphqlMergeMutation = false;
+  let hasExternalGraphqlBody = false;
   const positionals = [];
   for (let i = apiIdx + 1; i < rest.length; i += 1) {
     const tok = rest[i];
@@ -825,8 +826,12 @@ function parseGhApiPrMergeSegment(tokens) {
       continue;
     }
     if ((tok === "-f" || tok === "-F" || tok === "--raw-field" || tok === "--field" || tok === "--input") && i + 1 < rest.length) {
+      const val = rest[i + 1];
       hasWriteBody = true;
-      if (/\bmergePullRequest\b/i.test(rest[i + 1])) {
+      if (tok === "--input" || ((tok === "-F" || tok === "--field") && (val.startsWith("@") || val.includes("=@")))) {
+        hasExternalGraphqlBody = true;
+      }
+      if (/\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b/i.test(val)) {
         hasGraphqlMergeMutation = true;
       }
       i += 1;
@@ -834,7 +839,10 @@ function parseGhApiPrMergeSegment(tokens) {
     }
     if (tok.startsWith("--raw-field=") || tok.startsWith("--field=") || tok.startsWith("--input=")) {
       hasWriteBody = true;
-      if (/\bmergePullRequest\b/i.test(tok)) {
+      if (tok.startsWith("--input=") || (tok.startsWith("--field=") && tok.includes("=@"))) {
+        hasExternalGraphqlBody = true;
+      }
+      if (/\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b/i.test(tok)) {
         hasGraphqlMergeMutation = true;
       }
       continue;
@@ -845,13 +853,13 @@ function parseGhApiPrMergeSegment(tokens) {
     }
     if (tok.startsWith("-")) continue;
     positionals.push(tok);
-    if (/\bmergePullRequest\b/i.test(tok)) {
+    if (/\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b/i.test(tok)) {
       hasGraphqlMergeMutation = true;
     }
   }
 
   const endpoint = positionals[0] ?? "";
-  if (endpoint.toLowerCase() === "graphql" && hasGraphqlMergeMutation) {
+  if (endpoint.toLowerCase() === "graphql" && (hasGraphqlMergeMutation || hasExternalGraphqlBody)) {
     return { kind: "api_merge", hasAdmin: false, repoArg };
   }
   const restMergeMatch = /(?:^|\/)(?:repos\/([^/]+\/[^/]+)\/)?pulls\/\d+\/merge(?:$|\?)/i.exec(endpoint);
