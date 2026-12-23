@@ -14,13 +14,14 @@ Verifies end-to-end cross-role transitions via `POST /wxtz-api`: `mp-buyer` cata
 
 ## Driving it with ego-browser and control-wxtz
 
-1. Call `system.health`, `buyer.listCatalog`, `buyer.checkSellability`, `auth.login` (`--role mp-buyer --openid oid_b_e2e`, payload `{"phoneCode":"wx_phone_13977778888"}`), and `buyer.saveAddress`; verify plaintext `phone` and `--action cron.dispatchTick --allow-error true` both fail with `FORBIDDEN`.
-2. Call `buyer.createOrder` (`productId: "prod_sasa_ready"`, `qty: 1`), verify `buyer.listOrders`, then `--role internal --action webhook.wxpay` and `--action cron.dispatchTick`.
-3. Inspect `orderPackages` for `assignedWeaverId`, call `weaver.dashboard`, `weaver.respondOffer` (`decision: "accept"`), `weaver.getHeadPattern` / `weaver.getPatternSignedUrl`, and `weaver.sealAndSubmit` (`bagStickerCode` + `sealedPhotoFileId`) as that weaver's openid.
-4. Advance `webhook.kuaidi100` (`state: "picked_up"` then `state: "signed"`), or test `buyer.claimPassport`, `buyer.confirmReceipt` / `buyer.requestRefund` / `buyer.subscribeRestock` and `weaver.saveYarnDraft` / `weaver.submitYarnClaim` / `weaver.cancelYarnClaim` / `weaver.confirmYarnReceived`.
+1. Call `system.health` (`--role public`), `buyer.listCatalog`, `buyer.checkSellability` (`{"productId":"prod_sasa_ready","qty":1}`), `auth.login` (`--role mp-buyer --openid oid_b_e2e`, payload `{"phoneCode":"wx_phone_13977778888"}`), and `buyer.saveAddress`; verify plaintext `phone` and `--role mp-buyer --action cron.dispatchTick --allow-error true` (explicit `--role mp-buyer`, since default `--role admin` is allowed) both fail with `FORBIDDEN`.
+2. Call `buyer.createOrder` (`{"productId":"prod_sasa_ready","receiverAddrId":"<ADDR_ID>","qty":1}`), verify `buyer.listOrders`, then `--role internal --action webhook.wxpay --payload '{"orderId":"<ORD_ID>","wxTransactionId":"WX_001"}'` and `--role internal --action cron.dispatchTick` (pass `--now-ms` inside `08:00–21:00 CST` AND strictly `>= pkg.dispatchableAt` — if running after 21:00 CST, use tomorrow's 11:00 CST!).
+3. Inspect `orderPackages` for `assignedWeaverId`, call `weaver.dashboard`, `weaver.respondOffer` (`decision: "accept"` — ready-stock parcels jump directly to `awaiting_seal`), and `weaver.sealAndSubmit` (unused weaver `bagStickerCode` or `EMG-*` + `cloud://` `sealedPhotoFileId`) as that weaver's openid. Verify `weaver.getHeadPattern` / `weaver.getPatternSignedUrl` on a `making` queue-head package (e.g. seeded `pkg_making_demo_01` as `oid_w_live_01` or a `prod_sasa_mto` order; calling them on an `awaiting_seal` ready-stock parcel returns `FORBIDDEN`).
+4. Advance `webhook.kuaidi100` (`state: "picked_up"` then `state: "signed"`), or test `buyer.claimPassport`, `buyer.confirmReceipt` / `buyer.requestRefund` / `buyer.subscribeRestock` and `weaver.saveYarnDraft` / `weaver.submitYarnClaim` / `weaver.cancelYarnClaim` / `weaver.confirmYarnReceived` (on fresh seed, `usr_w_live_01` must cancel seeded `claim_usr_w_live_01_2026W48` before re-submitting `>= 3` skeins, and `admin.exportSupplierYarnCsv` must mark a claim `dispatched` before `weaver.confirmYarnReceived`).
 5. Run `cron.fiveMinuteWatchdog`, `cron.dailyDueAndStockAlert`, `cron.weeklyGovernance`, and `cron.dailySettleAndReconcile` (`mismatches: []`).
 
 ## Gotchas
 
 - `mp-buyer` and `mp-weaver` share unified `users` (`usr_<id>`) by phone; `assertNotSelfOrder` blocks dispatching a weaver's own buyer order, so use a distinct buyer phone.
-- Ready-stock locks commit on `webhook.wxpay` and decrement `availableQty`/`reservedQty` via CAS on `weaver.respondOffer`.
+- Ready-stock locks decrement `availableQty` and increment `reservedQty` on `buyer.createOrder`, mark `reservations[].paid = true` on `webhook.wxpay`, and decrement `reservedQty` (`availableQty` net `0`) via CAS on `weaver.respondOffer`.
+- `cron.dispatchTick` enforces `08:00–21:00 CST` and `pkg.dispatchableAt <= nowUtcMs`; outside daytime CST, pass a future daytime `--now-ms`.
