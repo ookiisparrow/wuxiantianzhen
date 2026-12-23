@@ -1,4 +1,5 @@
 import { DOUDIAN_PAGE_URLS } from "./doudian/urls.ts";
+import { DOUDIAN_FORBIDDEN_TITLE_WORDS, computeDoudianTitleByteLength, findForbiddenTitleWords } from "./doudian/rulesCore.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
 import type { DoudianOutboundOrderId } from "./doudian/orderIdentity.ts";
 import type { OrderFulfillmentCard } from "./doudian/types.ts";
@@ -130,24 +131,9 @@ export const REQUIRED_APPLICABLE_AGE = "14岁及以上";
 export const DEFAULT_PLATFORM_TECH_FEE_BP = 500;
 export const ZERO_PROFIT_MAX_MARGIN_FEN = 200;
 
-export const DOUDIAN_FORBIDDEN_TITLE_WORDS: readonly string[] = Object.freeze([
-  "零抽佣", "公益", "慈善", "助残",
-  "宝宝", "婴儿", "婴童", "幼童", "儿童", "少儿", "玩具", "安抚偶", "儿童玩具", "婴幼儿玩具",
-  "国家级", "世界级", "最高级", "第一品牌", "全网第一", "全网最低", "最便宜", "绝对", "极品", "顶级", "万能", "秒杀全网",
-]);
+export { DOUDIAN_FORBIDDEN_TITLE_WORDS, computeDoudianTitleByteLength, findForbiddenTitleWords };
 
 const SKU_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,39}$/;
-
-export function computeDoudianTitleByteLength(title: string): number {
-  let bytes = 0;
-  for (const ch of String(title ?? "").trim()) bytes += (ch.codePointAt(0) ?? 0) <= 0x7f ? 1 : 2;
-  return bytes;
-}
-
-export function findForbiddenTitleWords(title: string): string[] {
-  const clean = String(title ?? "").trim();
-  return clean ? DOUDIAN_FORBIDDEN_TITLE_WORDS.filter((w) => clean.includes(w)) : [];
-}
 export interface ListingPricingGuardInput {
   craftFeeFen: number; materialCostFen: number; yarnPoolAccrualFen: number;
   weaverShipShareFen?: number; platformOverheadFen?: number;

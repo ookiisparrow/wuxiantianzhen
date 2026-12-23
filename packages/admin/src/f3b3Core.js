@@ -1,5 +1,5 @@
 import { escHtml, setDictEntry } from "./safeHtml.js";
-import { toCstDate } from "./sharedDoudianRules.js";
+import { DOUDIAN_FORBIDDEN_TITLE_WORDS, toCstDate } from "./sharedDoudianRules.js";
 export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
@@ -39,7 +39,7 @@ export const DB_MODE_META = {
   prod: { shortLabel: "线上正式", label: "线上正式库（生产环境）", badgeCls: "b-ok" },
 };
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-export const FORBIDDEN_TITLE_WORDS = "公益|慈善|助残|宝宝|婴儿|婴童|幼童|儿童|少儿|玩具|安抚偶|儿童玩具|婴幼儿玩具|国家级|世界级|最高级|第一品牌|全网第一|全网最低|最便宜|绝对|极品|顶级|万能|秒杀全网".split("|");
+export const FORBIDDEN_TITLE_WORDS = DOUDIAN_FORBIDDEN_TITLE_WORDS;
 export const NAV_TABS = [
   ["inbox", "待处理", true], ["product", "产品管理", true], ["settings", "设置", true],
   ["cs", "买家客服", 0, "inbox"], ["media", "毛线色库", 0, "product"],
