@@ -10,13 +10,15 @@ Computes tonight's Douyin livestream sellable ceiling per style from active `liv
 
 ## How to get to it (user POV)
 
-- Open the authenticated Admin Console (`baseUrl`, auto-bootstrapped via `/__dev/bootstrap`) and open the safe-stock calculator modal (`#safeStockModal`) from the topbar tax/capacity trigger, then adjust `#inpSsHorizon` / `#inpSsWeight` and click `#btnSsCalc`.
+- Open the authenticated Admin Console (`baseUrl`, auto-bootstrapped via `/__dev/bootstrap`) on the `inbox` tab, open `#dispatchCard` -> `#btnManualMenu` (`手动执行 ▾`) -> expand `<details><summary>更多工具 ▾</summary>` -> click `button[data-open-safestock]` (`更新开播库存`) to open `#safeStockModal` (secondary entry exists on a `stock_mismatch` workstation exception card), then adjust `#inpSsHorizon` / `#inpSsWeight` and click `#btnSsCalc`.
 
 ## Driving it with ego-browser and control-wxtz
 
-- **UI check**: Open `#safeStockModal`, set `#inpSsHorizon` to `"5"`, click `#btnSsCalc`, and confirm `#safeStockBody` renders `TZ-SASA-01` (3 ready units + positive craft capacity) and `TZ-PAPA-01`. Save `.verify-artifacts/<RUN_ID>/safe-stock.{snapshot.txt,png}`.
+- **UI check (fresh `inbox` tab, before visiting `product`)**: Click `#btnManualMenu` -> `#manualMenuPopover details summary` -> `#manualMenuPopover button[data-open-safestock]`, verify `#inpSsHorizon`=`"5"` and `#inpSsWeight`=`"70"`, click `#btnSsCalc`, and confirm `#safeStockBody` renders `TZ-SASA-01` (`2` live-pool ready units + `14` craft capacity = `16`, since `mp`-pool weaver stock is excluded), `TZ-PAPA-01` (`1` + `4` = `5`), and `TZ-TEST-01` (`2` + `0` = `2`). Save `.verify-artifacts/<RUN_ID>/safe-stock.{snapshot.txt,png}`.
 - **CLI parity**: Run `control-wxtz.mjs api --run-id <RUN_ID> --role admin --action admin.liveSafeStockPlan --payload '{"horizonDays":5,"shareWeights":{"TZ-SASA-01":70,"TZ-PAPA-01":30}}'` and verify `data["TZ-SASA-01"].totalSafeQty` matches `#safeStockBody`.
 
 ## Gotchas
 
 - `admin.liveSafeStockPlan` requires an authenticated admin session; unauthenticated requests return `FORBIDDEN` and open `#authModal`.
+- `#btnSsPush` is disabled (`!STATE.wsOnline`) until the local workstation bridge is connected, while `#btnSsXlsx` and `#btnProdDownloadXlsx` generate `.xlsx` client-side and stay usable offline.
+- On baseline seed, `TZ-SASA-01` has `2` units on `usr_w_live_01` (`pool: "live"`) and `1` on `usr_w_mp_02` (`pool: "mp"`); only `live`-pool stock counts toward Douyin livestream `readyStock`.
