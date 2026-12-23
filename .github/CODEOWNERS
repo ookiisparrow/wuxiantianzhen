@@ -8,8 +8,10 @@
 /scripts/pre-commit-guard.mjs @ookiisparrow
 /scripts/pre-push-guard.mjs @ookiisparrow
 /.github/workflows/verify.yml @ookiisparrow
+/.github/workflows/ai-review.yml @ookiisparrow
 /.github/CODEOWNERS @ookiisparrow
 /.githooks/ @ookiisparrow
 /.agents/hooks.json @ookiisparrow
 /scripts/ai-review*.mjs @ookiisparrow
+/scripts/ci-ai-review.mjs @ookiisparrow
 /scripts/ai-review-schema.json @ookiisparrow

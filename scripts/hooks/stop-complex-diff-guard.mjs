@@ -84,7 +84,7 @@ const GUARDED_CONFIG_RES = [
   /^\.githooks\/.+$/,
   /^\.agents\/rules\/.+$/,
   /^\.agents\/skills\/.+$/,
-  /^scripts\/ai-review(?:-[a-z0-9-]+)?\.mjs$/,
+  /^scripts\/(?:ci-)?ai-review(?:-[a-z0-9-]+)?\.mjs$/,
 ];
 
 export function isGuardedGateOrConfigPath(relPath) {
