@@ -1,0 +1,94 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ai-review:
+    name: AI PR 自动审查（Advisory）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ !github.event.pull_request.draft }}
+    steps:
+      - name: Check API key configuration
+        id: check-secret
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+        run: |
+          if [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$AI_REVIEW_API_KEY" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "AI PR Review skipped: add DEEPSEEK_API_KEY (or AI_REVIEW_API_KEY) in repository Actions secrets to enable automated PR review." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check-secret.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js (.nvmrc)
+        if: steps.check-secret.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Run AI PR review
+        if: steps.check-secret.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          AI_REVIEW_API_BASE: ${{ vars.AI_REVIEW_API_BASE }}
+          AI_REVIEW_API_MODEL: ${{ vars.AI_REVIEW_API_MODEL }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
+        run: |
+          node scripts/ci-ai-review.mjs --base "$PR_BASE_SHA" --advisory --comment-out "$COMMENT_PATH"
+          if [ -f "$COMMENT_PATH" ]; then
+            cat "$COMMENT_PATH" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update PR comment
+        if: always() && steps.check-secret.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        env:
+          COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
+        with:
+          script: |
+            const fs = require("node:fs");
+            const commentPath = process.env.COMMENT_PATH;
+            if (!commentPath || !fs.existsSync(commentPath)) {
+              core.info("No AI review comment generated; skipping comment step.");
+              return;
+            }
+            const body = fs.readFileSync(commentPath, "utf8");
+            const marker = "<!-- wxtz-ci-ai-review -->";
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => typeof c.body === "string" && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+              core.info(`Updated AI review comment #${existing.id}`);
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+              core.info(`Created AI review comment on PR #${issue_number}`);
+            }

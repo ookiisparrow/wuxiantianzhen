@@ -667,8 +667,10 @@ test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk 
       "packages/workstation/src/writers/dispatchWriter.ts",
       "packages/workstation/src/stateStore.ts",
       "scripts/ai-review.mjs",
+      "scripts/ci-ai-review.mjs",
       "scripts/ai-review-gate.mjs",
       "scripts/ai-review-schema.json",
+      ".github/workflows/ai-review.yml",
       "scripts/audit/__tests__/ai_review_chunked.test.mjs",
       "packages/cloud/src/__tests__/architecture-guards.test.ts",
     ]) {
