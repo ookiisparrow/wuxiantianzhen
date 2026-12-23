@@ -725,17 +725,27 @@ test("PR-01b review regressions: assertAdminDeviceSessionActive rejects NaN expi
   const h = createHarness();
   const now = h.now;
 
-  // 1. Corrupt NaN expiresAt must be rejected instead of bypassing expiry
-  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_nan_exp`,
-    kind: ADMIN_DEVICE_SESSION_KIND,
-    value: { sub: "usr_admin_01", expiresAt: Number.NaN, revoked: false },
-    updatedAt: now - 1000,
-  });
-  await assert.rejects(
-    () => assertAdminDeviceSessionActive(h.db, "dev_nan_exp", now),
-    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
-  );
+  // 1. Corrupt non-finite/non-numeric expiresAt must fail closed in BOTH assertAdminDeviceSessionActive AND isActiveAdminDeviceSession
+  for (const [suffix, badExp] of [
+    ["nan", Number.NaN],
+    ["inf", Number.POSITIVE_INFINITY],
+    ["str", "2099-01-01"],
+    ["null", null],
+  ] as const) {
+    const devId = `dev_${suffix}_exp`;
+    const corruptDoc: SystemConfigDoc = {
+      _id: `${ADMIN_DEVICE_SESSION_PREFIX}${devId}`,
+      kind: ADMIN_DEVICE_SESSION_KIND,
+      value: { sub: "usr_admin_01", expiresAt: badExp, revoked: false },
+      updatedAt: now - 1000,
+    };
+    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, corruptDoc);
+    assert.equal(isActiveAdminDeviceSession(corruptDoc, now), false, `isActiveAdminDeviceSession must reject ${suffix} expiresAt`);
+    await assert.rejects(
+      () => assertAdminDeviceSessionActive(h.db, devId, now),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
 
   // 2. Unbackfilled legacy session without kind must be caught and revoked by revokeAllActive
   await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {

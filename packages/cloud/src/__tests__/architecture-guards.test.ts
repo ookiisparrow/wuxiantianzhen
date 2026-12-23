@@ -1124,3 +1124,31 @@ test("Architecture guard: .github/workflows/verify.yml keeps stable Ruleset job 
     assert.equal(/\d+\s*道门禁/.test(name), false, `Job name "${name}" must not hardcode a mutable gate count`);
   }
 });
+
+test("Architecture guard: admin_device_session prefix stays single-sourced in kit/config.ts and parser in kit/resilience.ts", () => {
+  const ownerRel = "packages/cloud/src/kit/config.ts";
+  const scanFile = (rel: string, src: string): string[] => {
+    if (rel === ownerRel) return [];
+    if (/["'`]admin_device_session:/.test(src)) {
+      return [
+        `${rel}: duplicate "admin_device_session:" prefix literal — import ADMIN_DEVICE_SESSION_PREFIX from kit/config.ts (or kit/resilience.ts) and parseAdminDeviceSessionDoc / isActiveAdminDeviceSession from kit/resilience.ts instead`,
+      ];
+    }
+    return [];
+  };
+
+  // RED proof on real past duplicate from routeAuth.ts before unification
+  assert.equal(
+    scanFile("packages/cloud/src/kit/routeAuth.ts", 'const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";').length,
+    1,
+  );
+  assert.deepEqual(scanFile(ownerRel, 'export const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";'), []);
+
+  const cloudFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const violations: string[] = [];
+  for (const abs of cloudFiles) {
+    const rel = path.relative(ROOT, abs).replace(/\\/g, "/");
+    violations.push(...scanFile(rel, fs.readFileSync(abs, "utf8")));
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});

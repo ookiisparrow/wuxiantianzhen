@@ -6,7 +6,7 @@ import {
   type EnvStage, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc,
   type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
+import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
 import type { DbAdapter, DbReadWrite } from "./db.ts";
 
@@ -204,8 +204,24 @@ export interface SystemHealthReport {
   checks: { ledgerReconcile: HealthCheckItem; cloudCrons: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem; workstationHeartbeat: HealthCheckItem };
 }
 const SEVERITY_RANK: Record<HealthSeverity, number> = { green: 0, yellow: 1, red: 2 };
-export const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";
-export const ADMIN_DEVICE_SESSION_KIND = "admin_device_session";
+export { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX };
+export interface ParsedAdminDeviceSession {
+  sub?: string;
+  tokenHash?: string;
+  prevTokenHash?: string;
+  prevTokenGraceUntil?: number;
+  passcodeFingerprint?: string;
+  deviceLabel?: string;
+  deviceType?: "win11_helper" | "chrome_ext";
+  tokenPreview?: string;
+  expiresAt?: number;
+  hasInvalidExpiresAt: boolean;
+  revoked?: boolean;
+  createdAt?: number;
+  lastRefreshedAt?: number;
+  hasStructuredValue: boolean;
+  hasLegacyAuthFields: boolean;
+}
 const LEGACY_DEVICE_SESSION_FIELDS = [
   "sub", "tokenHash", "prevTokenHash", "prevTokenGraceUntil", "passcodeFingerprint",
   "deviceLabel", "deviceType", "tokenPreview", "expiresAt", "revoked", "revokedAt", "createdAt", "lastRefreshedAt",
@@ -213,16 +229,45 @@ const LEGACY_DEVICE_SESSION_FIELDS = [
 function readSessionValueRecord(doc: SystemConfigDoc): Record<string, unknown> {
   return doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? (doc.value as Record<string, unknown>) : {};
 }
+export function parseAdminDeviceSessionDoc(doc: SystemConfigDoc): ParsedAdminDeviceSession {
+  const raw = doc as unknown as Record<string, unknown>;
+  const hasStructuredValue = Boolean(doc.value && typeof doc.value === "object" && !Array.isArray(doc.value));
+  const val = hasStructuredValue ? (doc.value as Record<string, unknown>) : {};
+  const pick = (k: string) => (val[k] !== undefined ? val[k] : raw[k]);
+  const str = (k: string) => { const v = pick(k); return typeof v === "string" ? v : undefined; };
+  const finNum = (k: string) => { const v = pick(k); return typeof v === "number" && Number.isFinite(v) ? v : undefined; };
+  const rawExp = pick("expiresAt");
+  const hasInvalidExpiresAt = rawExp !== undefined && !(typeof rawExp === "number" && Number.isFinite(rawExp));
+  const expiresAt = typeof rawExp === "number" && Number.isFinite(rawExp) ? rawExp : undefined;
+  const revokedFlag = val.revoked === true || raw.revoked === true || Boolean(val.revokedAt) || Boolean(raw.revokedAt);
+  const revoked = revokedFlag
+    ? true
+    : (typeof val.revoked === "boolean" ? val.revoked : (typeof raw.revoked === "boolean" ? raw.revoked : undefined));
+  const devType = pick("deviceType");
+  return {
+    ...(str("sub") !== undefined ? { sub: str("sub") } : {}),
+    ...(str("tokenHash") !== undefined ? { tokenHash: str("tokenHash") } : {}),
+    ...(str("prevTokenHash") !== undefined ? { prevTokenHash: str("prevTokenHash") } : {}),
+    ...(finNum("prevTokenGraceUntil") !== undefined ? { prevTokenGraceUntil: finNum("prevTokenGraceUntil") } : {}),
+    ...(str("passcodeFingerprint") !== undefined ? { passcodeFingerprint: str("passcodeFingerprint") } : {}),
+    ...(str("deviceLabel") !== undefined ? { deviceLabel: str("deviceLabel") } : {}),
+    ...(devType === "chrome_ext" || devType === "win11_helper" ? { deviceType: devType } : {}),
+    ...(str("tokenPreview") !== undefined ? { tokenPreview: str("tokenPreview") } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    hasInvalidExpiresAt,
+    ...(revoked !== undefined ? { revoked } : {}),
+    ...(finNum("createdAt") !== undefined ? { createdAt: finNum("createdAt") } : {}),
+    ...(finNum("lastRefreshedAt") !== undefined ? { lastRefreshedAt: finNum("lastRefreshedAt") } : {}),
+    hasStructuredValue,
+    hasLegacyAuthFields: expiresAt !== undefined || raw.revoked !== undefined || raw.revokedAt !== undefined,
+  };
+}
 export function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
   if (!doc._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX)) return false;
-  const raw = doc as unknown as Record<string, unknown>;
-  const val = readSessionValueRecord(doc);
-  if (val.revoked === true || raw.revoked === true) return false;
-  if (val.revokedAt || raw.revokedAt) return false;
-  const expiresAt = typeof val.expiresAt === "number" && Number.isFinite(val.expiresAt)
-    ? val.expiresAt
-    : (typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : undefined);
-  if (expiresAt !== undefined && expiresAt <= now) return false;
+  const parsed = parseAdminDeviceSessionDoc(doc);
+  if (!parsed.hasStructuredValue && !parsed.hasLegacyAuthFields) return false;
+  if (parsed.revoked === true || parsed.hasInvalidExpiresAt) return false;
+  if (parsed.expiresAt !== undefined && parsed.expiresAt <= now) return false;
   return true;
 }
 export function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {

@@ -36,6 +36,10 @@ jobs:
           node-version-file: ".nvmrc"
           cache: "pnpm"
 
+      - name: Check PR title and template metadata
+        if: github.event_name == 'pull_request'
+        run: node scripts/check-pr-metadata.mjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

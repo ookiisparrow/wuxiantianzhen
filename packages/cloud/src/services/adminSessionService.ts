@@ -8,7 +8,7 @@ import type { DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { styleEnrollmentId } from "../kit/ids.ts";
 import { allowEmptyString, compactObject, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalNonNegativeInt, optionalPositiveInt, optionalString, optionalStringArray, readPlainRecord, requireArray, requireEnum, requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString } from "../kit/parse.ts";
-import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, backfillAdminDeviceSessionKinds, findAdminDeviceSessionDocs } from "../kit/resilience.ts";
+import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, backfillAdminDeviceSessionKinds, findAdminDeviceSessionDocs, parseAdminDeviceSessionDoc } from "../kit/resilience.ts";
 
 export const DEVICE_SESSION_PREFIX = ADMIN_DEVICE_SESSION_PREFIX;
 export const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
@@ -66,20 +66,8 @@ export function buildAdminSessionClaims(sub: string, exp: number, extra?: { devi
   return compact({ sub, role: "admin", exp, deviceId: extra?.deviceId || undefined, passcodeFp: extra?.passcodeFp || undefined });
 }
 function readDevSessDoc(doc: SystemConfigDoc): DevSess {
-  const top = readObj(doc), val = readObj(doc.value);
-  const pick = (k: string) => (val[k] !== undefined ? val[k] : top[k]);
-  const str = (k: string) => { const v = pick(k); return typeof v === "string" ? v : undefined; };
-  const num = (k: string) => { const v = pick(k); return typeof v === "number" && Number.isFinite(v) ? v : undefined; };
-  const revokedFlag = val.revoked === true || top.revoked === true || Boolean(val.revokedAt) || Boolean(top.revokedAt);
-  const devType = pick("deviceType");
-  return compact({
-    sub: str("sub"), tokenHash: str("tokenHash"), prevTokenHash: str("prevTokenHash"), prevTokenGraceUntil: num("prevTokenGraceUntil"),
-    passcodeFingerprint: str("passcodeFingerprint"), deviceLabel: str("deviceLabel"),
-    deviceType: devType === "chrome_ext" || devType === "win11_helper" ? devType : undefined,
-    tokenPreview: str("tokenPreview"), expiresAt: num("expiresAt"),
-    revoked: revokedFlag ? true : (typeof val.revoked === "boolean" ? val.revoked : (typeof top.revoked === "boolean" ? top.revoked : undefined)),
-    createdAt: num("createdAt"), lastRefreshedAt: num("lastRefreshedAt"),
-  });
+  const { hasInvalidExpiresAt: _inv, hasStructuredValue: _sv, hasLegacyAuthFields: _la, ...fields } = parseAdminDeviceSessionDoc(doc);
+  return fields;
 }
 export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub: string; passcodeFp?: string; now: number; deviceLabel?: string; deviceType?: DevType }) {
   const deviceId = `dev_${crypto.randomBytes(8).toString("hex")}`, refreshToken = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
