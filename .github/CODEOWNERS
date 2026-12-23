@@ -11,3 +11,5 @@
 /.github/CODEOWNERS @ookiisparrow
 /.githooks/ @ookiisparrow
 /.agents/hooks.json @ookiisparrow
+/scripts/ai-review*.mjs @ookiisparrow
+/scripts/ai-review-schema.json @ookiisparrow

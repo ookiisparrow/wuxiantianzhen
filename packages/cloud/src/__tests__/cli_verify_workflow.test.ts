@@ -403,6 +403,9 @@ test("ai-review-schema.json, output parsing, prompt blind spots (including R100 
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ["summary", "findings"]);
   assert.equal(Object.prototype.hasOwnProperty.call(schema.properties ?? {}, "passed"), false);
+  const findingsItemSchema = (schema.properties?.findings as { items?: { required?: string[] } } | undefined)?.items;
+  assert.deepEqual(findingsItemSchema?.required?.[0], "scope");
+  assert.equal(findingsItemSchema?.required?.includes("scope"), true);
 
   const blockerRes = aiReviewMod.evaluateAiReviewOutput({
     exitCode: 0,
@@ -413,6 +416,7 @@ test("ai-review-schema.json, output parsing, prompt blind spots (including R100 
         summary: "Auth bypass.",
         findings: [
           {
+            scope: "introduced",
             severity: "blocker",
             file: "packages/cloud/src/runtime/router.ts",
             line: 42,

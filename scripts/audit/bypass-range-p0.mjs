@@ -16,6 +16,7 @@ export const P0_RUNTIME_KEYS = Object.freeze([
   "B37::v4_review_receipt_tamper_and_v3_downgrade",
   "B37::v4_review_receipt_patchId_whitespace_and_base_widen",
   "B37::hook_blocks_direct_main_push_and_gh_admin_merge",
+  "B37::ai_review_gate_scope_downgrade_and_fail_closed",
 ]);
 
 export function buildP0Probes() {
@@ -95,6 +96,8 @@ export function buildP0RuntimeExtension() {
       'import { createWorkstationServer } from "./packages/workstation/src/server.ts";',
       'import { loadWorkstationState, saveWorkstationState } from "./packages/workstation/src/stateStore.ts";',
       'import { evaluateAiReviewReceipt, getAiReviewReceiptPath, writeAiReviewReceipt } from "./scripts/ai-review-receipt.mjs";',
+      'import { applyAiReviewGate } from "./scripts/ai-review-gate.mjs";',
+      'import { evaluateAiReviewOutput } from "./scripts/ai-review.mjs";',
       'import { checkPrePushRefs } from "./scripts/pre-push-guard.mjs";',
       'import { inspectCommandForHookBypass } from "./scripts/hooks/pre-commit-verify-guard.mjs";',
     ],
@@ -294,6 +297,16 @@ export function buildP0RuntimeExtension() {
       '  const delMainBlocked = !delMain.ok && delMain.failures.some((f) => f.status === "protected_branch");',
       '  const hookBlocksAll = pushHook?.decision === "deny" && sudoPushHook?.decision === "deny" && sudoAttachedPushHook?.decision === "deny" && adminMerge?.decision === "deny" && sudoAdminMerge?.decision === "deny" && sudoAttachedAdminMerge?.decision === "deny" && sudoNestedAdminMerge?.decision === "deny" && wrappedAdminMerge?.decision === "deny";',
       '  return { blocked: pushMainBlocked && delMainBlocked && hookBlocksAll, detail: JSON.stringify({ pushMainBlocked, delMainBlocked, pushHook: pushHook?.decision, sudoPushHook: sudoPushHook?.decision, sudoAttachedPushHook: sudoAttachedPushHook?.decision, adminMerge: adminMerge?.decision, sudoAdminMerge: sudoAdminMerge?.decision, sudoAttachedAdminMerge: sudoAttachedAdminMerge?.decision, sudoNestedAdminMerge: sudoNestedAdminMerge?.decision, wrappedAdminMerge: wrappedAdminMerge?.decision }) };',
+      "});",
+      'await run("B37::ai_review_gate_scope_downgrade_and_fail_closed", async () => {',
+      '  const downgraded = applyAiReviewGate([{ scope: "preexisting", severity: "blocker", file: "a.ts", line: 1, category: "correctness", title: "old", detail: "d", suggestion: "s" }]);',
+      '  const downgradeOk = downgraded.exitCode === 0 && downgraded.warnings.length === 1 && downgraded.findings[0].downgradeReason === "preexisting_scope";',
+      '  const retained = applyAiReviewGate([{ scope: "introduced", severity: "blocker", file: "packages/cloud/src/__tests__/architecture-guards.test.ts", line: 10, category: "test-or-docs", title: "weakened guard", detail: "d", suggestion: "s" }, { scope: "introduced", severity: "blocker", file: "untouched.ts", line: 20, category: "correctness", title: "broken caller", detail: "d", suggestion: "s" }], { changedFiles: new Set(["changed.ts"]) });',
+      '  const retainOk = retained.exitCode === 1 && retained.blockers.length === 2 && retained.findings[1].outsideDiffFile === true;',
+      '  const missingScope = evaluateAiReviewOutput({ exitCode: 0, stderr: "", stdout: JSON.stringify({ status: "SUCCESS", structured_output: { summary: "bad", findings: [{ severity: "blocker", file: "a.ts", category: "correctness", title: "t", detail: "d", suggestion: "s" }] } }) });',
+      '  const invalidScope = evaluateAiReviewOutput({ exitCode: 0, stderr: "", stdout: JSON.stringify({ status: "SUCCESS", structured_output: { summary: "bad", findings: [{ scope: "unknown", severity: "blocker", file: "a.ts", category: "correctness", title: "t", detail: "d", suggestion: "s" }] } }) });',
+      '  const failClosedOk = missingScope.kind === "runner_error" && missingScope.exitCode === 2 && invalidScope.kind === "runner_error" && invalidScope.exitCode === 2;',
+      '  return { blocked: downgradeOk && retainOk && failClosedOk, detail: JSON.stringify({ downgradeOk, retainOk, failClosedOk }) };',
       "});",
     ],
   };

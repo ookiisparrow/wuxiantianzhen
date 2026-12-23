@@ -68,8 +68,12 @@ export function isProdCodePath(relPath) {
 const GUARDED_CONFIG_EXACT_SET = new Set([
   ".oxlintrc.json",
   "package.json",
+  "AGENTS.md",
+  "CLAUDE.md",
   ".github/CODEOWNERS",
+  ".github/REVIEW_POLICY.md",
   ".agents/hooks.json",
+  "scripts/ai-review-schema.json",
   "scripts/audit/ratchet-baseline.json",
 ]);
 const GUARDED_CONFIG_RES = [
@@ -80,6 +84,7 @@ const GUARDED_CONFIG_RES = [
   /^\.githooks\/.+$/,
   /^\.agents\/rules\/.+$/,
   /^\.agents\/skills\/.+$/,
+  /^scripts\/ai-review(?:-[a-z0-9-]+)?\.mjs$/,
 ];
 
 export function isGuardedGateOrConfigPath(relPath) {
