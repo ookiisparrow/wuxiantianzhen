@@ -1,7 +1,8 @@
 import {
   DB_MODE_STORAGE_KEY, STATE, addLog, bootstrapEndpoint, callWorkstation, copyTextSafe, errMsg, getActiveDbMode,
-  isAdminAuthed, isLoopbackOriginPage, loadSettings, loadStyleIntoStudio, loadSystemHealth, loadTabData,
-  loadWeaversAndReviewers, loadWorkstationRiskIncidents, localStorageGet, refreshOverview,
+  hasCustomLoopbackWorkstationPort, isAdminAuthed, isIsolatedLocalDevPage, isLoopbackOriginPage, loadSettings,
+  loadStyleIntoStudio, loadSystemHealth, loadTabData, loadWeaversAndReviewers, loadWorkstationRiskIncidents,
+  localStorageGet, refreshOverview,
 } from "./f3b3Core.js";
 import {
   getActivePart, patchProductDerivedUI, renderAll, renderAuthModalBody, renderBagStickerQrModalBody,
@@ -521,18 +522,25 @@ async function boot() {
   renderAll();
   await bootstrapEndpoint();
   let bootedWsSnap = /** @type {import("./adminTypes.d.ts").WorkstationSnapshot | null} */ (null);
+  const isolatedLocalDev = isIsolatedLocalDevPage();
+  const customWsPort = hasCustomLoopbackWorkstationPort();
   if (isLoopbackOriginPage()) {
     const savedBeforeProbe = localStorageGet(DB_MODE_STORAGE_KEY);
-    bootedWsSnap = await probeLoopbackWorkstationStatus(1800, { markOnline: false });
+    const shouldProbeWorkstation = !isolatedLocalDev || customWsPort || savedBeforeProbe === "prod";
+    if (shouldProbeWorkstation) {
+      bootedWsSnap = await probeLoopbackWorkstationStatus(1800, { markOnline: false });
+    }
     if (bootedWsSnap) {
-      const shouldAlignFreshToProd = !savedBeforeProbe && bootedWsSnap.cloudEnvStage === "prod";
+      const shouldAlignFreshToProd = !isolatedLocalDev && !savedBeforeProbe && bootedWsSnap.cloudEnvStage === "prod";
       const shouldHydrateMissingProd = getActiveDbMode() === "prod" && !isAdminAuthed();
       if (shouldAlignFreshToProd || shouldHydrateMissingProd) {
         await trySilentProdHydrateFromWorkstation({ runSelfCheck: false, ensureAutopilot: false, snapOverride: bootedWsSnap });
       }
     }
   }
-  connectWsBridge();
+  if (!isolatedLocalDev || customWsPort || Boolean(STATE.workstationToken)) {
+    connectWsBridge();
+  }
   if (!isAdminAuthed()) { renderAll(); return openModal("authModal", renderAuthModalBody); }
   await runAction(async () => {
     if ((STATE.tab === "product" || STATE.tab === "media") && !STATE.activeProdKey && !STATE.prodDraftRestored) restoreProductDraftLocally({ onlyUnsavedNew: true });
