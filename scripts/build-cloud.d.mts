@@ -24,3 +24,5 @@ export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
 };
 
 export function collectBarrelNamedImports(outDir: string, reachableFiles: Iterable<string>): Set<string> | null;
+export function pruneUnreachableCloudModules(outDir: string, entryFile: string): string[];
+export function assertNoUndeclaredBareImports(outDir: string, declaredDeps: Record<string, string>): void;
