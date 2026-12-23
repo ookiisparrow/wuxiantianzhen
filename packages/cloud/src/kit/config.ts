@@ -188,8 +188,10 @@ export function assertDoudianDriverAllowedForEntity(driver: unknown, legalEntity
     badCfg("个体工商户主体（sole_prop）禁止启用抖店开放平台官方接口（doudian_openapi），仅有限责任公司（ltd）可启用");
   }
 }
+export const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";
+export const ADMIN_DEVICE_SESSION_KIND = "admin_device_session";
 const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
-const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
+const PROTECTED_PREFIXES = [ADMIN_DEVICE_SESSION_PREFIX, "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
 export interface CloudAlertWebhookConfigValue {
   url: string;
