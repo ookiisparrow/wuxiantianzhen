@@ -7,6 +7,7 @@
 /scripts/verify-receipt.mjs @ookiisparrow
 /scripts/pre-commit-guard.mjs @ookiisparrow
 /scripts/pre-push-guard.mjs @ookiisparrow
+/scripts/pr-merge.mjs @ookiisparrow
 /.github/workflows/verify.yml @ookiisparrow
 /.github/workflows/ai-review.yml @ookiisparrow
 /.github/CODEOWNERS @ookiisparrow

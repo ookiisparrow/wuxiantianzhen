@@ -1,0 +1,544 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const RECEIPT_SCRIPT = path.join(ROOT, "scripts/ai-review-receipt.mjs");
+const PR_MERGE_SCRIPT = path.join(ROOT, "scripts/pr-merge.mjs");
+
+const receiptMod = await import(pathToFileURL(RECEIPT_SCRIPT).href);
+const prMergeMod = await import(pathToFileURL(PR_MERGE_SCRIPT).href);
+
+const {
+  evaluateAiReviewReceiptForCommit,
+  getAiReviewReceiptPath,
+  getArchivedAiReviewReceiptPath,
+  isGenuineClaudePassReceipt,
+  resolveGitCommonDir,
+  writeAiReviewReceipt,
+} = receiptMod;
+
+const {
+  DEEPSEEK_CHECK_RUN_NAME,
+  detectFormalSyncCommitAdvance,
+  evaluateDeepseekPrComment,
+  parsePrMergeArgs,
+  runPrMerge,
+} = prMergeMod;
+
+function runGit(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function initTempRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr-merge-"));
+  runGit(dir, ["init", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Merge Gate Test"]);
+  runGit(dir, ["config", "user.email", "merge-gate@example.com"]);
+  fs.writeFileSync(path.join(dir, ".gitignore"), ".local-dev/\n", "utf8");
+  fs.mkdirSync(path.join(dir, ".github"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".github/PULL_REQUEST_TEMPLATE.md"),
+    fs.readFileSync(path.join(ROOT, ".github/PULL_REQUEST_TEMPLATE.md"), "utf8"),
+    "utf8",
+  );
+  fs.writeFileSync(path.join(dir, "base.txt"), "base\n", "utf8");
+  runGit(dir, ["add", "."]);
+  runGit(dir, ["commit", "--no-gpg-sign", "-m", "base0"]);
+  const base0 = runGit(dir, ["rev-parse", "HEAD"]);
+
+  fs.writeFileSync(path.join(dir, "other.txt"), "other\n", "utf8");
+  runGit(dir, ["add", "other.txt"]);
+  runGit(dir, ["commit", "--no-gpg-sign", "-m", "base1"]);
+  const base1 = runGit(dir, ["rev-parse", "HEAD"]);
+
+  runGit(dir, ["checkout", "-b", "feat/sample"]);
+  fs.writeFileSync(path.join(dir, "app.ts"), "export const v = 1;\n", "utf8");
+  runGit(dir, ["add", "app.ts"]);
+  runGit(dir, ["commit", "--no-gpg-sign", "-m", "feat: add app"]);
+  const featSha = runGit(dir, ["rev-parse", "HEAD"]);
+  const featTree = runGit(dir, ["rev-parse", `${featSha}^{tree}`]);
+  return { dir, base0, base1, featSha, featTree };
+}
+
+function makeValidPrBody() {
+  return [
+    "## Why",
+    "Add dual LLM merge gate.",
+    "- Related issue: N/A",
+    "",
+    "## What changed",
+    "- Added `scripts/pr-merge.mjs`.",
+    "",
+    "## Scope",
+    "- Scripts and docs only.",
+    "",
+    "## Blast Radius",
+    "- Risk level & affected callers/contracts/schemas: low",
+    "- Rollback: `git revert <sha>`",
+    "",
+    "## Verification",
+    "- [x] `./scripts/with-node.sh npm run verify` (all 12 gates green)",
+    "- [x] Evidence / logs: unit tests green.",
+  ].join("\n");
+}
+
+function makeDeepseekComment(headSha, overrides = {}) {
+  const verdict = overrides.verdict ?? "PASS";
+  const model = overrides.model ?? "deepseek-reasoner";
+  const chunks = overrides.chunks ?? "2/2";
+  const truncatedBytes = overrides.truncatedBytes ?? 0;
+  const blockers = overrides.blockers ?? 0;
+  const warnings = overrides.warnings ?? (verdict === "WARN" ? 1 : 0);
+  const downgraded = overrides.downgraded ?? 0;
+  const commit = overrides.commit ?? headSha.slice(0, 7);
+  const extra = overrides.extra ?? "";
+  return {
+    id: overrides.id ?? 101,
+    user: overrides.user ?? { login: "github-actions[bot]", type: "Bot" },
+    body: [
+      "<!-- wxtz-ci-ai-review -->",
+      `### AI PR Review — ${verdict}`,
+      "",
+      `- model=\`${model}\` | chunks=${chunks} | truncatedBytes=${truncatedBytes} | blockers=${blockers} | warnings=${warnings} | downgraded=${downgraded} | commit=\`${commit}\``,
+      extra,
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n"),
+  };
+}
+
+function makeGreenCheckRuns(requiredChecks, overrides = {}) {
+  const runs = requiredChecks.map((name, idx) => ({
+    id: idx + 1,
+    name,
+    status: "completed",
+    conclusion: "success",
+  }));
+  runs.push({
+    id: 99,
+    name: DEEPSEEK_CHECK_RUN_NAME,
+    status: overrides.deepseekStatus ?? "completed",
+    conclusion: overrides.deepseekConclusion ?? "success",
+  });
+  return runs;
+}
+
+test("isGenuineClaudePassReceipt accepts only non-degraded anthropic Claude pass/warn receipts", () => {
+  const base = {
+    status: "pass",
+    blockerCount: 0,
+    warningCount: 0,
+    truncatedBytes: 0,
+    reviewerVendor: "anthropic",
+    reviewerModel: "claude-opus-5-5",
+  };
+  assert.equal(isGenuineClaudePassReceipt(base), true);
+  assert.equal(
+    isGenuineClaudePassReceipt({ ...base, status: "warn", warningCount: 2, reviewerModel: "claude-opus-5-5-high" }),
+    true,
+  );
+  assert.equal(
+    isGenuineClaudePassReceipt({ ...base, reviewerModel: "claude-sonnet-5-5" }),
+    true,
+  );
+  assert.equal(
+    isGenuineClaudePassReceipt({ ...base, reviewerModel: "claude-opus-5-5+claude-sonnet-5-5" }),
+    true,
+  );
+
+  assert.equal(isGenuineClaudePassReceipt(null), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, status: "block", blockerCount: 1 }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, blockerCount: 1 }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, truncatedBytes: 10 }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, reviewerModel: "default" }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, reviewerModel: "default+claude-opus-5-5" }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, reviewerVendor: "google" }), false);
+  assert.equal(isGenuineClaudePassReceipt({ ...base, reviewerVendor: "anthropic+google" }), false);
+  assert.equal(
+    isGenuineClaudePassReceipt({
+      ...base,
+      reviewerVendor: "anthropic+google",
+      reviewerModel: "claude-opus-5-5+default",
+    }),
+    false,
+  );
+});
+
+test("writeAiReviewReceipt archives receipts under git common dir and evaluates across branch switch", () => {
+  const { dir, base0, base1, featSha, featTree } = initTempRepo();
+  try {
+    writeAiReviewReceipt(
+      dir,
+      { status: "pass", blockerCount: 0, warningCount: 0 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-opus-5-5",
+        effort: "medium",
+      },
+    );
+
+    const commonDir = resolveGitCommonDir(dir);
+    assert.ok(commonDir, "expected git common dir");
+    const archivedPath = getArchivedAiReviewReceiptPath(dir, featTree);
+    assert.ok(archivedPath && fs.existsSync(archivedPath), "expected archived receipt under git common dir");
+    assert.equal(archivedPath, path.join(commonDir, "wxtz-ai-review-receipts", `${featTree}.json`));
+
+    fs.rmSync(getAiReviewReceiptPath(dir));
+    runGit(dir, ["checkout", "main"]);
+
+    const okRes = evaluateAiReviewReceiptForCommit(dir, { headCommit: featSha, baseCommit: base1 });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    assert.equal(okRes.status, "pass");
+    assert.equal(okRes.receiptPath, archivedPath);
+
+    const widenedRes = evaluateAiReviewReceiptForCommit(dir, { headCommit: featSha, baseCommit: base0 });
+    assert.equal(widenedRes.ok, false);
+    assert.equal(widenedRes.status, "stale");
+
+    const parsed = JSON.parse(fs.readFileSync(archivedPath, "utf8"));
+    fs.writeFileSync(archivedPath, JSON.stringify({ ...parsed, reviewerVendor: "openai" }), "utf8");
+    const tamperedRes = evaluateAiReviewReceiptForCommit(dir, { headCommit: featSha, baseCommit: base1 });
+    assert.equal(tamperedRes.ok, false);
+    assert.equal(tamperedRes.status, "stale");
+
+    fs.writeFileSync(archivedPath, JSON.stringify(parsed), "utf8");
+    const mismatchRes = evaluateAiReviewReceiptForCommit(dir, { headCommit: base1, baseCommit: base0 });
+    assert.equal(mismatchRes.ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("evaluateDeepseekPrComment accepts only fresh bot DeepSeek PASS/WARN comments with 0 blockers", () => {
+  const headSha = "abcdef1234567890abcdef1234567890abcdef12";
+  const greenChecks = makeGreenCheckRuns([]);
+
+  const passRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { verdict: "PASS", warnings: 0 })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(passRes.ok, true, JSON.stringify(passRes));
+  assert.equal(passRes.status, "pass");
+
+  const warnRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { verdict: "WARN", warnings: 2 })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(warnRes.ok, true, JSON.stringify(warnRes));
+  assert.equal(warnRes.status, "warn");
+
+  const fallbackDsRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { model: "deepseek-reasoner+deepseek-chat" })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(fallbackDsRes.ok, true, JSON.stringify(fallbackDsRes));
+
+  const mixedNonDsRes = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { model: "deepseek-reasoner+gpt-4o" })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(mixedNonDsRes.ok, false);
+
+  const spoofed = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha, { user: { login: "ookiisparrow", type: "User" } })],
+    headSha,
+    checkRuns: greenChecks,
+  });
+  assert.equal(spoofed.ok, false);
+
+  const missingCheck = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha)],
+    headSha,
+    checkRuns: [],
+  });
+  assert.equal(missingCheck.ok, false);
+
+  const pendingCheck = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha)],
+    headSha,
+    checkRuns: makeGreenCheckRuns([], { deepseekStatus: "in_progress", deepseekConclusion: null }),
+  });
+  assert.equal(pendingCheck.ok, false);
+
+  const failedCheck = evaluateDeepseekPrComment({
+    comments: [makeDeepseekComment(headSha)],
+    headSha,
+    checkRuns: makeGreenCheckRuns([], { deepseekStatus: "completed", deepseekConclusion: "failure" }),
+  });
+  assert.equal(failedCheck.ok, false);
+
+  const rejectedVariants = [
+    makeDeepseekComment(headSha, { verdict: "BLOCK", blockers: 1, warnings: 0 }),
+    makeDeepseekComment(headSha, { verdict: "ERROR" }),
+    makeDeepseekComment(headSha, { verdict: "SKIPPED" }),
+    makeDeepseekComment(headSha, { model: "gpt-4o" }),
+    makeDeepseekComment(headSha, { chunks: "1/2" }),
+    makeDeepseekComment(headSha, {
+      extra: "\n> Note: 1 chunk(s) exceeded `--max-chunks` cap and were not reviewed automatically.",
+    }),
+    makeDeepseekComment(headSha, { truncatedBytes: 120 }),
+    makeDeepseekComment(headSha, { blockers: 1 }),
+    makeDeepseekComment(headSha, { commit: "deadbee" }),
+  ];
+  for (const comment of rejectedVariants) {
+    const res = evaluateDeepseekPrComment({ comments: [comment], headSha, checkRuns: greenChecks });
+    assert.equal(res.ok, false, `expected reject for comment:\n${comment.body}`);
+  }
+});
+
+test("detectFormalSyncCommitAdvance identifies SYNC_COMMIT bumps only", () => {
+  const bumpDiff = [
+    "diff --git a/scripts/formal/check-dispatch-reship.mjs b/scripts/formal/check-dispatch-reship.mjs",
+    "@@ -1,3 +1,3 @@",
+    '-export const SYNC_COMMIT = "1111111";',
+    '+export const SYNC_COMMIT = "2222222";',
+  ].join("\n");
+  assert.equal(detectFormalSyncCommitAdvance(bumpDiff), true);
+  assert.equal(detectFormalSyncCommitAdvance("diff --git a/scripts/a.mjs b/scripts/a.mjs\n+export const X = 1;\n"), false);
+});
+
+test("parsePrMergeArgs rejects --admin and --rebase", () => {
+  assert.deepEqual(parsePrMergeArgs(["42", "--dry-run"]).prNumber, 42);
+  assert.equal(parsePrMergeArgs(["42", "--dry-run"]).dryRun, true);
+  assert.throws(() => parsePrMergeArgs(["42", "--admin"]), /--admin/);
+  assert.throws(() => parsePrMergeArgs(["42", "--rebase"]), /--rebase/);
+});
+
+test("runPrMerge enforces all gates, dry-run, SYNC_COMMIT merge strategy, and atomic --match-head-commit", () => {
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a", "check-b"];
+  try {
+    writeAiReviewReceipt(
+      dir,
+      { status: "pass", blockerCount: 0, warningCount: 0 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-opus-5-5",
+        effort: "medium",
+      },
+    );
+
+    const makeMockGh = (overrides = {}) => {
+      const calls = [];
+      const execGh = (args) => {
+        calls.push(args);
+        if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/42") {
+          return JSON.stringify({
+            number: 42,
+            state: overrides.state ?? "open",
+            draft: overrides.draft ?? false,
+            mergeable: overrides.mergeable ?? true,
+            mergeable_state: overrides.mergeableState ?? "clean",
+            title: overrides.title ?? "feat(ci): add merge interlock",
+            body: overrides.body ?? makeValidPrBody(),
+            head: { sha: featSha },
+            base: { sha: base1, ref: "main" },
+          });
+        }
+        if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+          return JSON.stringify({
+            check_runs: overrides.checkRuns ?? makeGreenCheckRuns(requiredChecks),
+          });
+        }
+        if (args[0] === "api" && args[1] === "--paginate") {
+          return JSON.stringify([overrides.comments ?? [makeDeepseekComment(featSha)]]);
+        }
+        if (args[0] === "pr" && args[1] === "merge") {
+          return "Merged PR #42";
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+      return { calls, execGh };
+    };
+
+    const dryMock = makeMockGh();
+    const dryRes = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: true,
+      execGh: dryMock.execGh,
+    });
+    assert.equal(dryRes.ok, true, JSON.stringify(dryRes));
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.mergeMethod, "squash");
+    assert.equal(dryMock.calls.some((c) => c[0] === "pr" && c[1] === "merge"), false);
+
+    const liveMock = makeMockGh();
+    const liveRes = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: false,
+      execGh: liveMock.execGh,
+    });
+    assert.equal(liveRes.ok, true, JSON.stringify(liveRes));
+    const mergeCall = liveMock.calls.find((c) => c[0] === "pr" && c[1] === "merge");
+    assert.deepEqual(mergeCall, [
+      "pr",
+      "merge",
+      "42",
+      "--squash",
+      "--match-head-commit",
+      featSha,
+      "--repo",
+      "ookiisparrow/wuxiantianzhen",
+    ]);
+
+    const blockedDraft = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: makeMockGh({ draft: true }).execGh,
+    });
+    assert.equal(blockedDraft.ok, false);
+    assert.equal(blockedDraft.stage, "pr-state");
+
+    const blockedMeta = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: makeMockGh({ title: "bad title" }).execGh,
+    });
+    assert.equal(blockedMeta.ok, false);
+    assert.equal(blockedMeta.stage, "pr-metadata");
+
+    const blockedCi = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: makeMockGh({ checkRuns: [{ id: 1, name: "check-a", status: "in_progress", conclusion: null }] }).execGh,
+    });
+    assert.equal(blockedCi.ok, false);
+    assert.equal(blockedCi.stage, "remote-ci");
+
+    const blockedDeepseek = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: makeMockGh({ comments: [makeDeepseekComment(featSha, { verdict: "BLOCK", blockers: 1 })] }).execGh,
+    });
+    assert.equal(blockedDeepseek.ok, false);
+    assert.equal(blockedDeepseek.stage, "deepseek-review");
+
+    fs.mkdirSync(path.join(dir, "scripts/formal"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "scripts/formal/check-demo.mjs"),
+      'export const SYNC_COMMIT = "1234567";\n',
+      "utf8",
+    );
+    runGit(dir, ["add", "scripts/formal/check-demo.mjs"]);
+    runGit(dir, ["commit", "--no-gpg-sign", "-m", "chore(formal): bump sync commit"]);
+    const syncHead = runGit(dir, ["rev-parse", "HEAD"]);
+    writeAiReviewReceipt(
+      dir,
+      { status: "pass", blockerCount: 0, warningCount: 0 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-opus-5-5",
+        effort: "medium",
+      },
+    );
+
+    const syncMock = makeMockGh({
+      comments: [makeDeepseekComment(syncHead)],
+    });
+    const execSyncGh = (args) => {
+      if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/42") {
+        return JSON.stringify({
+          number: 42,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          title: "feat(formal): bump sync commit",
+          body: makeValidPrBody(),
+          head: { sha: syncHead },
+          base: { sha: base1, ref: "main" },
+        });
+      }
+      return syncMock.execGh(args);
+    };
+
+    const rejectSquash = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      requestedMethod: "squash",
+      execGh: execSyncGh,
+    });
+    assert.equal(rejectSquash.ok, false);
+    assert.equal(rejectSquash.stage, "merge-method");
+
+    const allowMerge = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: execSyncGh,
+    });
+    assert.equal(allowMerge.ok, true, JSON.stringify(allowMerge));
+    assert.equal(allowMerge.mergeMethod, "merge");
+    assert.equal(allowMerge.advancesSyncCommit, true);
+    const syncMergeCall = syncMock.calls.find((c) => c[0] === "pr" && c[1] === "merge");
+    assert.deepEqual(syncMergeCall, [
+      "pr",
+      "merge",
+      "42",
+      "--merge",
+      "--match-head-commit",
+      syncHead,
+      "--repo",
+      "ookiisparrow/wuxiantianzhen",
+    ]);
+
+    const degradedReceipt = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: execSyncGh,
+      claudeReceiptPath: getAiReviewReceiptPath(dir),
+    });
+    assert.equal(degradedReceipt.ok, true);
+
+    writeAiReviewReceipt(
+      dir,
+      { status: "warn", blockerCount: 0, warningCount: 1 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic+google",
+        reviewerModel: "claude-opus-5-5+default",
+        effort: "medium",
+      },
+    );
+    const blockedClaudeFallback = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: execSyncGh,
+    });
+    assert.equal(blockedClaudeFallback.ok, false);
+    assert.equal(blockedClaudeFallback.stage, "claude-review");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
