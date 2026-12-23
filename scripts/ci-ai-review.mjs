@@ -17,8 +17,40 @@ export const PR_COMMENT_MARKER = "<!-- wxtz-ci-ai-review -->";
 export const DEFAULT_API_BASE = "https://api.deepseek.com/v1";
 export const DEFAULT_API_MODEL = "deepseek-reasoner";
 export const DEFAULT_MAX_TOKENS = 4096;
+export const DEFAULT_REASONER_MAX_TOKENS = 16384;
+export const MAX_REASONER_RETRY_TOKENS = 32768;
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_CHUNKS = 12;
+
+export function isReasoningModelName(model) {
+  return /(?:reasoner|thinking|\br1\b)/i.test(String(model ?? ""));
+}
+
+export function resolveDefaultMaxTokens(model) {
+  return isReasoningModelName(model) ? DEFAULT_REASONER_MAX_TOKENS : DEFAULT_MAX_TOKENS;
+}
+
+function formatResponseDiagnostic({ finishReason, usage, reasoningLen, maxTokens }) {
+  const parts = [];
+  if (finishReason) parts.push(`finish_reason=${finishReason}`);
+  if (Number.isFinite(usage?.completion_tokens)) parts.push(`completion_tokens=${usage.completion_tokens}`);
+  const reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens;
+  if (Number.isFinite(reasoningTokens)) parts.push(`reasoning_tokens=${reasoningTokens}`);
+  else if (reasoningLen > 0) parts.push(`reasoning_chars=${reasoningLen}`);
+  if (Number.isFinite(maxTokens)) parts.push(`max_tokens=${maxTokens}`);
+  return parts.join(", ");
+}
+
+function appendInstructionToLastUserMessage(messages, instruction) {
+  const next = messages.map((m) => ({ ...m }));
+  for (let i = next.length - 1; i >= 0; i -= 1) {
+    if (next[i].role === "user") {
+      next[i].content = `${next[i].content}\n\n${instruction}`;
+      return next;
+    }
+  }
+  return [...next, { role: "user", content: instruction }];
+}
 
 const JSON_SCHEMA_EXAMPLE = JSON.stringify(
   {
@@ -92,6 +124,7 @@ export function parseCiReviewArgs(argv, env = process.env) {
   const envMaxTokens = String(env.AI_REVIEW_API_MAX_TOKENS ?? "").trim();
   const envTimeoutMs = String(env.AI_REVIEW_API_TIMEOUT_MS ?? "").trim();
 
+  let hasExplicitMaxTokens = Boolean(envMaxTokens);
   const opts = {
     base: null,
     apiKey: String(env.AI_REVIEW_API_KEY || env.DEEPSEEK_API_KEY || "").trim(),
@@ -145,9 +178,11 @@ export function parseCiReviewArgs(argv, env = process.env) {
       opts.maxChunks = parsePositiveInt(arg.slice("--max-chunks=".length), "--max-chunks");
     } else if (arg === "--max-tokens") {
       opts.maxTokens = parsePositiveInt(readFlagValue(argv, i, "--max-tokens"), "--max-tokens");
+      hasExplicitMaxTokens = true;
       i += 1;
     } else if (arg.startsWith("--max-tokens=")) {
       opts.maxTokens = parsePositiveInt(arg.slice("--max-tokens=".length), "--max-tokens");
+      hasExplicitMaxTokens = true;
     } else if (arg === "--timeout-ms") {
       opts.timeoutMs = parsePositiveInt(readFlagValue(argv, i, "--timeout-ms"), "--timeout-ms");
       i += 1;
@@ -164,6 +199,9 @@ export function parseCiReviewArgs(argv, env = process.env) {
     }
   }
 
+  if (!hasExplicitMaxTokens) {
+    opts.maxTokens = resolveDefaultMaxTokens(opts.model);
+  }
   return opts;
 }
 
@@ -246,6 +284,7 @@ export async function invokeOpenAiCompatibleChunk(opts) {
   const apiKey = String(opts.apiKey ?? "");
   const url = buildChatCompletionsUrl(opts.apiBase);
   let useResponseFormat = true;
+  let currentMaxTokens = opts.maxTokens ?? resolveDefaultMaxTokens(opts.model);
   let messages = opts.messages;
   let retriedSchema = false;
 
@@ -253,7 +292,7 @@ export async function invokeOpenAiCompatibleChunk(opts) {
     const body = {
       model: opts.model,
       messages,
-      max_tokens: opts.maxTokens,
+      max_tokens: currentMaxTokens,
       ...(useResponseFormat ? { response_format: { type: "json_object" } } : {}),
     };
 
@@ -281,26 +320,55 @@ export async function invokeOpenAiCompatibleChunk(opts) {
       return { ok: false, error: `API returned non-JSON envelope: ${redactSecrets(httpRes.text.slice(0, 200), apiKey)}` };
     }
 
-    const content = envelope?.choices?.[0]?.message?.content;
+    const choice = envelope?.choices?.[0];
+    const content = choice?.message?.content;
+    const reasoningContent = choice?.message?.reasoning_content;
+    const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
+    const usage = envelope?.usage ?? null;
     const parsed = extractJsonFromModelContent(typeof content === "string" ? content : "");
     if (parsed.ok) {
-      return { ok: true, summary: parsed.summary, findings: parsed.findings, usage: envelope?.usage ?? null };
+      return { ok: true, summary: parsed.summary, findings: parsed.findings, usage };
     }
 
     if (!retriedSchema) {
       retriedSchema = true;
-      messages = [
-        ...messages,
-        { role: "assistant", content: typeof content === "string" ? content : "" },
-        {
-          role: "user",
-          content: `Previous output was invalid (${parsed.error}). Return ONLY a single valid json object matching the required schema.`,
-        },
-      ];
+      if (parsed.error === "model returned empty content" && finishReason === "length") {
+        if (isReasoningModelName(opts.model)) {
+          currentMaxTokens = Math.min(Math.max(currentMaxTokens * 2, DEFAULT_REASONER_MAX_TOKENS), MAX_REASONER_RETRY_TOKENS);
+        }
+        messages = appendInstructionToLastUserMessage(
+          opts.messages,
+          "Keep reasoning brief and output ONLY the required valid json object.",
+        );
+      } else if (parsed.error === "model returned empty content") {
+        useResponseFormat = false;
+        messages = appendInstructionToLastUserMessage(
+          opts.messages,
+          "Previous response returned empty content. Output ONLY a single valid json object matching the required schema.",
+        );
+      } else {
+        messages = [
+          ...messages,
+          { role: "assistant", content: typeof content === "string" ? content : "" },
+          {
+            role: "user",
+            content: `Previous output was invalid (${parsed.error}). Return ONLY a single valid json object matching the required schema.`,
+          },
+        ];
+      }
       continue;
     }
 
-    return { ok: false, error: redactSecrets(`Schema validation failed after retry: ${parsed.error}`, apiKey) };
+    const diag = formatResponseDiagnostic({
+      finishReason,
+      usage,
+      reasoningLen: typeof reasoningContent === "string" ? reasoningContent.length : 0,
+      maxTokens: currentMaxTokens,
+    });
+    return {
+      ok: false,
+      error: redactSecrets(`Schema validation failed after retry: ${parsed.error}${diag ? ` (${diag})` : ""}`, apiKey),
+    };
   }
 
   return { ok: false, error: "Exhausted API retry attempts" };
@@ -334,7 +402,7 @@ export async function runCiAiReview(diffContext, opts) {
       apiBase: opts.apiBase,
       apiKey,
       model: opts.model,
-      maxTokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
+      maxTokens: opts.maxTokens ?? resolveDefaultMaxTokens(opts.model),
       timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       messages: buildApiMessages(diffContext, chunk),
       fetchImpl: opts.fetchImpl,
@@ -464,7 +532,7 @@ Options:
   --api-base <url>         OpenAI-compatible base URL (default: ${DEFAULT_API_BASE}, or AI_REVIEW_API_BASE)
   --max-diff-bytes <n>     Max diff bytes per chunk (default: ${DEFAULT_MAX_DIFF_BYTES})
   --max-chunks <n>         Max chunks per run (default: ${DEFAULT_MAX_CHUNKS})
-  --max-tokens <n>         Max completion tokens (default: ${DEFAULT_MAX_TOKENS})
+  --max-tokens <n>         Max completion tokens (default: ${DEFAULT_REASONER_MAX_TOKENS} for reasoning models, ${DEFAULT_MAX_TOKENS} otherwise)
   --timeout-ms <n>         Per-request timeout ms (default: ${DEFAULT_TIMEOUT_MS})
   --comment-out <path>     Write Markdown PR comment to file
   --advisory               Exit 0 on reviewed verdicts (even if blockers exist)

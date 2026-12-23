@@ -52,6 +52,7 @@ jobs:
           AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
           AI_REVIEW_API_BASE: ${{ vars.AI_REVIEW_API_BASE }}
           AI_REVIEW_API_MODEL: ${{ vars.AI_REVIEW_API_MODEL }}
+          AI_REVIEW_API_MAX_TOKENS: ${{ vars.AI_REVIEW_API_MAX_TOKENS }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
