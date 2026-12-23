@@ -32,6 +32,7 @@
     "smoke:cloud": "node scripts/smoke-cloud-artifact.mjs",
     "check:remote-ci": "node scripts/check-remote-ci.mjs",
     "check:pr-metadata": "node scripts/check-pr-metadata.mjs",
+    "pr:merge": "node scripts/pr-merge.mjs",
     "preview:html": "node scripts/preview-html.mjs",
     "testdb:check": "node scripts/testdb-tool.mjs check --target=all",
     "testdb:prepare:local": "node scripts/testdb-tool.mjs prepare --target=local",

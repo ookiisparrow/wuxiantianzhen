@@ -15,7 +15,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "2172ad4";
-export const SYNC_COVERED_SHA256 = "bab651c8317617de8d1398618d30c186bf4946a9689c9d155a4f712d7d75e18e";
+export const SYNC_COVERED_SHA256 = "1269a0d8343fce330c7a24e5b37624898e3f7cf7fe32eea2bbeee5b1a6792dc4";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/systemOpsService.ts",
   "packages/cloud/src/services/dispatch.ts",

@@ -18,9 +18,10 @@ export const DEFAULT_API_BASE = "https://api.deepseek.com/v1";
 export const DEFAULT_API_MODEL = "deepseek-reasoner";
 export const DEFAULT_MAX_TOKENS = 4096;
 export const DEFAULT_REASONER_MAX_TOKENS = 16384;
+export const DEFAULT_REASONER_MAX_DIFF_BYTES = 24000;
 export const MAX_REASONER_RETRY_TOKENS = 32768;
 export const DEFAULT_TIMEOUT_MS = 180_000;
-export const DEFAULT_MAX_CHUNKS = 12;
+export const DEFAULT_MAX_CHUNKS = 16;
 
 export function isReasoningModelName(model) {
   return /(?:reasoner|thinking|\br1\b)/i.test(String(model ?? ""));
@@ -28,6 +29,10 @@ export function isReasoningModelName(model) {
 
 export function resolveDefaultMaxTokens(model) {
   return isReasoningModelName(model) ? DEFAULT_REASONER_MAX_TOKENS : DEFAULT_MAX_TOKENS;
+}
+
+export function resolveDefaultMaxDiffBytes(model) {
+  return isReasoningModelName(model) ? DEFAULT_REASONER_MAX_DIFF_BYTES : DEFAULT_MAX_DIFF_BYTES;
 }
 
 function formatResponseDiagnostic({ finishReason, usage, reasoningLen, maxTokens }) {
@@ -122,15 +127,17 @@ export function parseCiReviewArgs(argv, env = process.env) {
   const envBase = String(env.AI_REVIEW_API_BASE ?? "").trim();
   const envModel = String(env.AI_REVIEW_API_MODEL ?? "").trim();
   const envMaxTokens = String(env.AI_REVIEW_API_MAX_TOKENS ?? "").trim();
+  const envMaxDiffBytes = String(env.AI_REVIEW_API_MAX_DIFF_BYTES ?? "").trim();
   const envTimeoutMs = String(env.AI_REVIEW_API_TIMEOUT_MS ?? "").trim();
 
   let hasExplicitMaxTokens = Boolean(envMaxTokens);
+  let hasExplicitMaxDiffBytes = Boolean(envMaxDiffBytes);
   const opts = {
     base: null,
     apiKey: String(env.AI_REVIEW_API_KEY || env.DEEPSEEK_API_KEY || "").trim(),
     apiBase: envBase ? validateApiBase(envBase) : DEFAULT_API_BASE,
     model: envModel || DEFAULT_API_MODEL,
-    maxDiffBytes: DEFAULT_MAX_DIFF_BYTES,
+    maxDiffBytes: envMaxDiffBytes ? parsePositiveInt(envMaxDiffBytes, "AI_REVIEW_API_MAX_DIFF_BYTES") : DEFAULT_MAX_DIFF_BYTES,
     maxChunks: DEFAULT_MAX_CHUNKS,
     maxTokens: envMaxTokens ? parsePositiveInt(envMaxTokens, "AI_REVIEW_API_MAX_TOKENS") : DEFAULT_MAX_TOKENS,
     timeoutMs: envTimeoutMs ? parsePositiveInt(envTimeoutMs, "AI_REVIEW_API_TIMEOUT_MS") : DEFAULT_TIMEOUT_MS,
@@ -168,9 +175,11 @@ export function parseCiReviewArgs(argv, env = process.env) {
       opts.apiBase = validateApiBase(arg.slice("--api-base=".length));
     } else if (arg === "--max-diff-bytes") {
       opts.maxDiffBytes = parsePositiveInt(readFlagValue(argv, i, "--max-diff-bytes"), "--max-diff-bytes");
+      hasExplicitMaxDiffBytes = true;
       i += 1;
     } else if (arg.startsWith("--max-diff-bytes=")) {
       opts.maxDiffBytes = parsePositiveInt(arg.slice("--max-diff-bytes=".length), "--max-diff-bytes");
+      hasExplicitMaxDiffBytes = true;
     } else if (arg === "--max-chunks") {
       opts.maxChunks = parsePositiveInt(readFlagValue(argv, i, "--max-chunks"), "--max-chunks");
       i += 1;
@@ -202,6 +211,9 @@ export function parseCiReviewArgs(argv, env = process.env) {
   if (!hasExplicitMaxTokens) {
     opts.maxTokens = resolveDefaultMaxTokens(opts.model);
   }
+  if (!hasExplicitMaxDiffBytes) {
+    opts.maxDiffBytes = resolveDefaultMaxDiffBytes(opts.model);
+  }
   return opts;
 }
 
@@ -209,6 +221,7 @@ export function buildApiMessages(diffContext, chunk = null) {
   const system = [
     "You are performing a strict READ-ONLY PR code review following .github/REVIEW_POLICY.md.",
     "Respond ONLY with a single valid json object (no markdown fences, no commentary outside json).",
+    "Keep internal reasoning concise (focus on real introduced defects; skip narrating clean lines) so output never truncates before the json object.",
     "Required fields: `summary` (string) and `findings` (array). Return `findings: []` when no real introduced defect exists.",
     "Each item in `findings` must include `scope` (`introduced` | `preexisting`), `severity` (`blocker` | `warning`), `file`, `category` (`security` | `correctness` | `data-integrity` | `ux-copy` | `test-or-docs` | `other`), `title`, `detail`, `suggestion`, and optional positive integer `line`.",
     "Exact json shape example:",
@@ -395,18 +408,40 @@ export async function runCiAiReview(diffContext, opts) {
   const findings = [];
   const summaries = [];
   const usages = [];
+  const usedModels = [];
+  const pushModel = (m) => {
+    if (m && !usedModels.includes(m)) usedModels.push(m);
+  };
   const invokeChunk = opts.invokeChunk ?? invokeOpenAiCompatibleChunk;
 
   for (const chunk of activeChunks) {
-    const res = await invokeChunk({
+    const messages = buildApiMessages(diffContext, chunk);
+    let chunkModel = opts.model;
+    let res = await invokeChunk({
       apiBase: opts.apiBase,
       apiKey,
-      model: opts.model,
+      model: chunkModel,
       maxTokens: opts.maxTokens ?? resolveDefaultMaxTokens(opts.model),
       timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      messages: buildApiMessages(diffContext, chunk),
+      messages,
       fetchImpl: opts.fetchImpl,
     });
+    if (
+      !res.ok &&
+      /^deepseek-reasoner$/i.test(opts.model) &&
+      /model returned empty content.*finish_reason=length/i.test(String(res.error ?? ""))
+    ) {
+      chunkModel = "deepseek-chat";
+      res = await invokeChunk({
+        apiBase: opts.apiBase,
+        apiKey,
+        model: chunkModel,
+        maxTokens: DEFAULT_MAX_TOKENS,
+        timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        messages,
+        fetchImpl: opts.fetchImpl,
+      });
+    }
     if (!res.ok) {
       return {
         kind: "runner_error",
@@ -415,6 +450,7 @@ export async function runCiAiReview(diffContext, opts) {
         reason: redactSecrets(res.error, apiKey),
       };
     }
+    pushModel(chunkModel);
     if (res.summary) {
       summaries.push(allChunks.length > 1 ? `[chunk ${chunk.index}/${allChunks.length} ${chunk.packageKey}] ${res.summary}` : res.summary);
     }
@@ -440,7 +476,7 @@ export async function runCiAiReview(diffContext, opts) {
     blockers: gated.blockers,
     warnings: gated.warnings,
     meta: {
-      model: opts.model,
+      model: usedModels.length > 0 ? usedModels.join("+") : opts.model,
       apiBase: opts.apiBase,
       chunkCount: allChunks.length,
       reviewedChunkCount: activeChunks.length,

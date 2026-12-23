@@ -338,3 +338,38 @@ test("invokeOpenAiCompatibleChunk drops response_format when stop returns blank 
   assert.equal("response_format" in calls[1], false);
   assert.equal(calls[1].messages.some((m) => m.role === "assistant"), false);
 });
+
+test("parseCiReviewArgs uses smaller default chunk bytes for reasoning models and falls back to deepseek-chat on length truncation", async () => {
+  const mod = await loadCiReview();
+  assert.equal(mod.parseCiReviewArgs([], {}).maxDiffBytes, 24000);
+  assert.equal(mod.parseCiReviewArgs(["--model", "deepseek-chat"], {}).maxDiffBytes, 60000);
+  assert.equal(mod.parseCiReviewArgs(["--max-diff-bytes", "40000"], {}).maxDiffBytes, 40000);
+
+  const calls = [];
+  const verdict = await mod.runCiAiReview(makeDiffContext(2), {
+    apiKey: "sk-fallback-test-444",
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    async invokeChunk(chunkOpts) {
+      calls.push({ model: chunkOpts.model, maxTokens: chunkOpts.maxTokens });
+      if (calls.length === 1) {
+        return { ok: true, summary: "chunk1 ok", findings: [] };
+      }
+      if (calls.length === 2) {
+        return {
+          ok: false,
+          error: "Schema validation failed after retry: model returned empty content (finish_reason=length, completion_tokens=32768, reasoning_tokens=32768, max_tokens=32768)",
+        };
+      }
+      return { ok: true, summary: "chunk2 fallback ok", findings: [] };
+    },
+  });
+  assert.equal(verdict.kind, "reviewed");
+  assert.equal(verdict.status, "pass");
+  assert.equal(verdict.meta.model, "deepseek-reasoner+deepseek-chat");
+  assert.deepEqual(calls, [
+    { model: "deepseek-reasoner", maxTokens: 16384 },
+    { model: "deepseek-reasoner", maxTokens: 16384 },
+    { model: "deepseek-chat", maxTokens: 4096 },
+  ]);
+});

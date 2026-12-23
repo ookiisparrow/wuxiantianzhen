@@ -1,5 +1,5 @@
 import { escHtml, setDictEntry } from "./safeHtml.js";
-import { toCstDate } from "./sharedDoudianRules.js";
+import { DOUDIAN_FORBIDDEN_TITLE_WORDS, toCstDate } from "./sharedDoudianRules.js";
 export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
@@ -39,7 +39,7 @@ export const DB_MODE_META = {
   prod: { shortLabel: "线上正式", label: "线上正式库（生产环境）", badgeCls: "b-ok" },
 };
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-export const FORBIDDEN_TITLE_WORDS = "公益|慈善|助残|宝宝|婴儿|婴童|幼童|儿童|少儿|玩具|安抚偶|儿童玩具|婴幼儿玩具|国家级|世界级|最高级|第一品牌|全网第一|全网最低|最便宜|绝对|极品|顶级|万能|秒杀全网".split("|");
+export const FORBIDDEN_TITLE_WORDS = DOUDIAN_FORBIDDEN_TITLE_WORDS;
 export const NAV_TABS = [
   ["inbox", "待处理", true], ["product", "产品管理", true], ["settings", "设置", true],
   ["cs", "买家客服", 0, "inbox"], ["media", "毛线色库", 0, "product"],
@@ -966,6 +966,32 @@ export const loadCatalogStudio = () => authedLoad(() => callAdmin("admin.listCat
   const firstStyle = STATE.studioAssets.styles[0];
   if (!STATE.activeProdKey && !STATE.prodDraftRestored && firstStyle) loadStyleIntoStudio(firstStyle._id);
 }, null);
+/** @param {ReadonlyArray<{ _id?: string; status?: string }> | null | undefined} styles @param {unknown} rawSasaPct */
+export function computeSafeStockShareAllocation(styles, rawSasaPct) {
+  const parsed = rawSasaPct === "" || rawSasaPct === null || rawSasaPct === undefined ? NaN : Number(rawSasaPct);
+  const sasaPct = Number.isFinite(parsed) ? Math.min(100, Math.max(0, Math.round(parsed))) : 70;
+  const restPct = Math.max(0, 100 - sasaPct);
+  const activeStyles = [...new Set(
+    (Array.isArray(styles) ? styles : [])
+      .filter((s) => !s?.status || s.status === "active")
+      .map((s) => String(s?._id || "").trim())
+      .filter(Boolean),
+  )];
+  const otherStyles = activeStyles.filter((c) => c !== "TZ-SASA-01");
+  /** @type {Record<string, number>} */
+  const shareWeights = { "TZ-SASA-01": sasaPct };
+  const eachPct = otherStyles.length > 0 && restPct > 0 ? Number((restPct / otherStyles.length).toFixed(4)) : 0;
+  for (const code of otherStyles) setDictEntry(shareWeights, code, eachPct);
+  const fmtPct = (/** @type {number} */ n) => String(Number(n.toFixed(2)));
+  const label = activeStyles.length === 0
+    ? `主款 TZ-SASA-01 工时占比（%，其余在售款平分剩余 ${fmtPct(restPct)}%）`
+    : otherStyles.length === 0
+      ? "主款 TZ-SASA-01 工时占比（%，当前仅此 1 款在售）"
+      : otherStyles.length <= 4
+        ? `主款 TZ-SASA-01 工时占比（%，其余 ${otherStyles.length} 款平分 ${fmtPct(restPct)}%：${otherStyles.map((c) => `${c} ${fmtPct(eachPct)}%`).join("、")}）`
+        : `主款 TZ-SASA-01 工时占比（%，${otherStyles.slice(0, 3).join("、")} 等 ${otherStyles.length} 款各 ${fmtPct(eachPct)}%）`;
+  return { sasaPct, restPct, activeStyles, otherStyles, eachPct, shareWeights, label };
+}
 export function loadStyleIntoStudio(/** @type {string} */ skuCode) {
   const st = (STATE.studioAssets.styles || []).find((s) => s._id === skuCode);
   if (!st) return;
