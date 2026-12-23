@@ -20,7 +20,7 @@ import {
   type UserDoc,
 } from "@wxtz/shared";
 import { encryptBankCard, signAdminJwt } from "../index.ts";
-import { buildCloudArtifact, collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
+import { assertNoUndeclaredBareImports, buildCloudArtifact, collectBarrelNamedImports, pruneUnreachableCloudModules } from "../../../../scripts/build-cloud.mjs";
 import {
   TEST_BANK_KEY,
   TEST_SECRET,
@@ -864,22 +864,7 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
       assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), [], `${label} must prune 0 files`);
       assert.equal(fs.existsSync(caseShared), true);
       assert.equal(fs.existsSync(caseOnly), true);
-      const g = globalThis as Record<string, unknown>;
-      g.__pr31SideEffect = 0;
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      g.__pr31Ready = new Promise<number>((resolve, reject) => {
-        timerId = setTimeout(() => reject(new Error(`${label} dynamic import side effect timed out`)), 5000);
-        g.__pr31Resolve = (v: number) => {
-          if (timerId) clearTimeout(timerId);
-          resolve(v);
-        };
-      });
-      try {
-        const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> };
-        assert.equal(await loaded.load(), 42, `${label} must still load and execute after pruning`);
-      } finally {
-        if (timerId) clearTimeout(timerId);
-      }
+      assert.equal(await loadWithPr31Ready(caseEntry, label), 42, `${label} must still load and execute after pruning`);
     }
 
     const strCaseDir = path.join(tmpDir, "string-literal-no-false-positive");
@@ -912,6 +897,25 @@ test("PR-00 review regression: barrel import collector handles semicolon-less im
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+async function loadWithPr31Ready(entryPath: string, label: string): Promise<number> {
+  const g = globalThis as Record<string, unknown>;
+  g.__pr31SideEffect = 0;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  g.__pr31Ready = new Promise<number>((resolve, reject) => {
+    timerId = setTimeout(() => reject(new Error(`${label} dynamic import side effect timed out`)), 5000);
+    g.__pr31Resolve = (v: number) => {
+      if (timerId) clearTimeout(timerId);
+      resolve(v);
+    };
+  });
+  try {
+    const loaded = (await import(pathToFileURL(entryPath).href)) as { load: () => Promise<number> };
+    return await loaded.load();
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
+}
 
 test("PR-31 adversarial regression: division after keyword property, trailing numeric dot, and control-flow regex literals never prune live dependencies", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr31-lex-"));
@@ -1066,22 +1070,7 @@ test("PR-31 adversarial regression: division after keyword property, trailing nu
 
       assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), expectPruned, `${label} unexpected prune list`);
       assert.equal(fs.existsSync(caseDep), true, `${label} must keep dep.mjs`);
-      const g = globalThis as Record<string, unknown>;
-      g.__pr31SideEffect = 0;
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      g.__pr31Ready = new Promise<number>((resolve, reject) => {
-        timerId = setTimeout(() => reject(new Error(`${label} dynamic import side effect timed out`)), 5000);
-        g.__pr31Resolve = (v: number) => {
-          if (timerId) clearTimeout(timerId);
-          resolve(v);
-        };
-      });
-      try {
-        const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> };
-        assert.equal(await loaded.load(), 42, `${label} runtime load must succeed`);
-      } finally {
-        if (timerId) clearTimeout(timerId);
-      }
+      assert.equal(await loadWithPr31Ready(caseEntry, label), 42, `${label} runtime load must succeed`);
     }
 
     for (const [label, code] of [
@@ -1130,6 +1119,76 @@ test("PR-31 adversarial regression: division after keyword property, trailing nu
     assert.equal(fs.existsSync(memberDead), false);
     const memberLoaded = (await import(pathToFileURL(memberEntry).href)) as { v: string };
     assert.equal(memberLoaded.v, "./dead.mjs");
+
+    for (const [label, code] of [
+      ["dyn-import-newline-block", 'export function load() { import("./" + "dep.mjs")\n{ console.log("block ran"); } return 42; }\n'],
+      ["let-asi-regex-quote", 'export async function load() { let a\n/\'/.test("s"); const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.ONLY * 21; }\n'],
+      ["non-bmp-unicode-div", 'export async function load() { const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).ONLY; }\n'],
+    ] as const) {
+      const caseDir = path.join(tmpDir, label);
+      fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
+      const caseEntry = path.join(caseDir, "entry.mjs");
+      const caseConsumer = path.join(caseDir, "cloud/consumer.mjs");
+      const caseDep = path.join(caseDir, "cloud/dep.mjs");
+      fs.writeFileSync(caseEntry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+      fs.writeFileSync(caseConsumer, code, "utf8");
+      fs.writeFileSync(caseDep, "export const ONLY = 2;\n", "utf8");
+      assert.deepEqual(pruneUnreachableCloudModules(caseDir, caseEntry), [], `${label} must fail closed`);
+      assert.equal(fs.existsSync(caseDep), true, `${label} must keep dep.mjs`);
+      const loaded = (await import(pathToFileURL(caseEntry).href)) as { load: () => Promise<number> | number };
+      assert.equal(await loaded.load(), 42);
+    }
+
+    const methodDir = path.join(tmpDir, "real-method-named-import");
+    fs.mkdirSync(path.join(methodDir, "cloud"), { recursive: true });
+    fs.writeFileSync(path.join(methodDir, "entry.mjs"), 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(methodDir, "cloud/consumer.mjs"), 'const o = { import(x) { return x; } };\nclass C { async import(x) { return x; } }\nexport function load() { return o.import(42) + (new C() ? 0 : 1); }\n', "utf8");
+    fs.writeFileSync(path.join(methodDir, "cloud/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(methodDir, path.join(methodDir, "entry.mjs")), ["cloud/dead.mjs"]);
+
+    const barrelDir = path.join(tmpDir, "barrel-semicolonless-async-fn");
+    fs.mkdirSync(path.join(barrelDir, "cloud"), { recursive: true });
+    fs.mkdirSync(path.join(barrelDir, "shared"), { recursive: true });
+    fs.writeFileSync(path.join(barrelDir, "entry.mjs"), 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(barrelDir, "cloud/consumer.mjs"), `import { B } from "${sharedRel}/index.mjs";\nexport function load() { return B; }\n`, "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/index.mjs"), 'export * from "./example.mjs";\nexport * from "./dead.mjs";\n', "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/example.mjs"), "export const A = 1\nasync function init() {} export const B = 42;\n", "utf8");
+    fs.writeFileSync(path.join(barrelDir, "shared/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(barrelDir, path.join(barrelDir, "entry.mjs")), ["shared/dead.mjs"]);
+    assert.equal(fs.existsSync(path.join(barrelDir, "shared/example.mjs")), true);
+    const barrelMod = (await import(pathToFileURL(path.join(barrelDir, "entry.mjs")).href)) as { load: () => number };
+    assert.equal(barrelMod.load(), 42);
+
+    const bareDir = path.join(tmpDir, "bare-escaped-and-template");
+    fs.mkdirSync(path.join(bareDir, "cloud"), { recursive: true });
+    for (const [label, src] of [
+      ["esc-dyn", 'export function load() { return import("missing\\u002dpkg"); }\n'],
+      ["tpl-dyn", "export function load() { return import(`missing-pkg`); }\n"],
+      ["opts-dyn", 'export function load() { return import("missing-pkg", {}); }\n'],
+      ["esc-side", 'import "missing\\u002dpkg";\nexport const x = 1;\n'],
+    ] as const) {
+      const d = path.join(bareDir, label);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "entry.mjs"), src, "utf8");
+      assert.throws(() => assertNoUndeclaredBareImports(d, {}), /missing-pkg/, `${label} must reject undeclared bare pkg`);
+    }
+    const builtinDir = path.join(bareDir, "esc-builtin");
+    fs.mkdirSync(builtinDir, { recursive: true });
+    fs.writeFileSync(path.join(builtinDir, "entry.mjs"), 'export function load() { return import("node\\u003afs"); }\n', "utf8");
+    assert.doesNotThrow(() => assertNoUndeclaredBareImports(builtinDir, {}));
+
+    const smokeMod = (await import(pathToFileURL(path.join(ROOT, "scripts/smoke-cloud-artifact.mjs")).href)) as {
+      smokeCloudArtifact: (outDir?: string, opts?: { maxColdStartMs?: number }) => Promise<{ ok: boolean }>;
+    };
+    const smokeDir = path.join(tmpDir, "smoke-esc-and-comment");
+    fs.mkdirSync(smokeDir, { recursive: true });
+    fs.writeFileSync(path.join(smokeDir, "package.json"), '{"name":"t","private":true}\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "entry.mjs"), 'export const doctor = async () => ({ ok: true });\nexport const main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "index.js"), '"use strict";\nexports.main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n', "utf8");
+    fs.writeFileSync(path.join(smokeDir, "comment_only.mjs"), '// import("./routes/missing.mjs")\nexport const ok = 1;\n', "utf8");
+    assert.equal((await smokeMod.smokeCloudArtifact(smokeDir, { maxColdStartMs: 500 })).ok, true);
+    fs.writeFileSync(path.join(smokeDir, "esc_missing.mjs"), 'export const load = () => import("./routes/does_not_exist\\u002emjs");\n', "utf8");
+    await assert.rejects(() => smokeMod.smokeCloudArtifact(smokeDir, { maxColdStartMs: 500 }), /dynamic import target missing.*does_not_exist\.mjs/s);
   } finally {
     delete (globalThis as Record<string, unknown>).__pr31SideEffect;
     delete (globalThis as Record<string, unknown>).__pr31Ready;

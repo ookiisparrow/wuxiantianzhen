@@ -8,6 +8,7 @@ import {
   assertNoUndeclaredBareImports,
   collectBarrelNamedImports,
   pruneUnreachableCloudModules,
+  rewriteImports,
 } from "../../../../scripts/build-cloud.mjs";
 
 test("PR-31 scanner edge cases: interpolated templates, import methods, import attributes, multi-var exports, star-as exports, circular star exports, and undeclared bare imports", async () => {
@@ -199,6 +200,154 @@ test("PR-31 scanner edge cases: interpolated templates, import methods, import a
       "utf8",
     );
     assert.doesNotThrow(() => assertNoUndeclaredBareImports(bareDir, { "declared-pkg": "^1.0.0" }));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PR-33 review regressions: import.meta multi-var export, spread/paren dynamic smoke check, escaped Unicode property keys, parenthesized escaped bare imports, and exact V8 ESM validation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr33-regressions-"));
+  const sharedRel = ["..", "shared"].join("/");
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
+  try {
+    const metaDir = path.join(tmpDir, "import-meta-comma-export");
+    fs.mkdirSync(path.join(metaDir, "cloud"), { recursive: true });
+    fs.mkdirSync(path.join(metaDir, "shared"), { recursive: true });
+    const metaEntry = path.join(metaDir, "entry.mjs");
+    fs.writeFileSync(metaEntry, 'export { val } from "./cloud/consumer.mjs";\n', "utf8");
+    fs.writeFileSync(
+      path.join(metaDir, "cloud/consumer.mjs"),
+      `import { B } from "${sharedRel}/index.mjs";\nexport const val = B;\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(metaDir, "shared/index.mjs"),
+      'export * from "./metaMod.mjs";\nexport * from "./localAfterAsi.mjs";\nexport * from "./dead.mjs";\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(metaDir, "shared/metaMod.mjs"),
+      "export const A = import.meta.url, B = 42;\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(metaDir, "shared/localAfterAsi.mjs"),
+      "export const X = 1\nconst LOCAL_ONLY = 2, NOT_EXPORTED = 3\nexport const Y = 4;\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(metaDir, "shared/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(metaDir, metaEntry), [
+      "shared/dead.mjs",
+      "shared/localAfterAsi.mjs",
+    ]);
+    assert.equal(fs.existsSync(path.join(metaDir, "shared/metaMod.mjs")), true);
+    const metaLoaded = (await import(pathToFileURL(metaEntry).href)) as { val: number };
+    assert.equal(metaLoaded.val, 42);
+
+    const unicodeKeyDir = path.join(tmpDir, "unicode-escaped-prop-key");
+    fs.mkdirSync(path.join(unicodeKeyDir, "cloud"), { recursive: true });
+    const uEntry = path.join(unicodeKeyDir, "entry.mjs");
+    fs.writeFileSync(uEntry, 'export { cfg } from "./cloud/mod.mjs";\n', "utf8");
+    fs.writeFileSync(
+      path.join(unicodeKeyDir, "cloud/mod.mjs"),
+      "export const cfg = { \\u0064efault: 42 };\nexport class Box { a = (() => 1)()\n\\u0064efault = 42; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(unicodeKeyDir, "cloud/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+    assert.deepEqual(pruneUnreachableCloudModules(unicodeKeyDir, uEntry), ["cloud/dead.mjs"]);
+    assert.doesNotThrow(() => assertNoUndeclaredBareImports(unicodeKeyDir, {}));
+    const uLoaded = (await import(pathToFileURL(uEntry).href)) as { cfg: { default: number } };
+    assert.equal(uLoaded.cfg.default, 42);
+    const boxMod = (await import(pathToFileURL(path.join(unicodeKeyDir, "cloud/mod.mjs")).href)) as {
+      Box: new () => { default: number };
+    };
+    assert.equal(new boxMod.Box().default, 42);
+
+    const parenBareDir = path.join(tmpDir, "paren-escaped-bare");
+    fs.mkdirSync(parenBareDir, { recursive: true });
+    for (const [label, src] of [
+      ["paren-esc", 'export const f = () => import(("missing\\u002dpkg"));\n'],
+      ["double-paren-esc-opts", 'export const f = () => import((("missing\\u002dpkg")), {});\n'],
+    ] as const) {
+      const d = path.join(parenBareDir, label);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "mod.mjs"), src, "utf8");
+      assert.throws(
+        () => assertNoUndeclaredBareImports(d, {}),
+        /missing-pkg \(escaped specifier\)/,
+        `${label} must reject parenthesized escaped bare package`,
+      );
+    }
+
+    const invalidEsmDir = path.join(tmpDir, "invalid-esm-v8-check");
+    fs.mkdirSync(invalidEsmDir, { recursive: true });
+    for (const [label, src] of [
+      ["dup-named-export", "export const x = 1;\nexport const x = 2;\n"],
+      ["dup-default-export", "export default 1;\nexport default 2;\n"],
+      ["undeclared-local-export", "export { doesNotExist };\n"],
+    ] as const) {
+      const d = path.join(invalidEsmDir, label);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "bad.mjs"), src, "utf8");
+      assert.throws(
+        () => assertNoUndeclaredBareImports(d, {}),
+        /Cloud bundle contains unparseable ESM module: bad\.mjs/,
+        `${label} must be rejected by V8 SourceTextModule`,
+      );
+    }
+
+    const smokeMod = (await import(pathToFileURL(path.join(rootDir, "scripts/smoke-cloud-artifact.mjs")).href)) as {
+      smokeCloudArtifact: (outDir?: string, opts?: { maxColdStartMs?: number }) => Promise<{ ok: boolean }>;
+    };
+    const smokeBaseDir = path.join(tmpDir, "smoke-spread-and-paren");
+    fs.mkdirSync(smokeBaseDir, { recursive: true });
+    fs.writeFileSync(path.join(smokeBaseDir, "package.json"), '{"name":"t","private":true}\n', "utf8");
+    fs.writeFileSync(
+      path.join(smokeBaseDir, "entry.mjs"),
+      'export const doctor = async () => ({ ok: true });\nexport const main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(smokeBaseDir, "index.js"),
+      '"use strict";\nexports.main = async () => ({ ok: true, data: { ok: true, collections: 1 } });\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(smokeBaseDir, "ok_method.mjs"),
+      "export const o = { import(x) { return x; } };\nexport const cfg = { \\u0064efault: 42 };\n",
+      "utf8",
+    );
+    assert.equal((await smokeMod.smokeCloudArtifact(smokeBaseDir, { maxColdStartMs: 500 })).ok, true);
+
+    const spreadFile = path.join(smokeBaseDir, "spread_missing.mjs");
+    fs.writeFileSync(spreadFile, 'export const load = () => ({ ...import("./missing.mjs") });\n', "utf8");
+    await assert.rejects(
+      () => smokeMod.smokeCloudArtifact(smokeBaseDir, { maxColdStartMs: 500 }),
+      /dynamic import target missing.*spread_missing\.mjs -> \.\/missing\.mjs/s,
+    );
+    fs.rmSync(spreadFile);
+
+    const parenFile = path.join(smokeBaseDir, "paren_missing.mjs");
+    fs.writeFileSync(parenFile, 'export const load = () => import(("./missing_paren\\u002emjs"));\n', "utf8");
+    await assert.rejects(
+      () => smokeMod.smokeCloudArtifact(smokeBaseDir, { maxColdStartMs: 500 }),
+      /dynamic import target missing.*paren_missing\.mjs -> \.\/missing_paren\.mjs/s,
+    );
+
+    const rawJs = [
+      'const msg = \'loaded from "./keep-string.ts" and "@wxtz/shared"\';',
+      'do {} while (false) import "./asi_dep.ts";',
+      'export const a = () => import(/* comment */ "./comment_dep.ts");',
+      'export const b = () => import(`./tpl_dep.ts`);',
+      'export const c = () => import(("@wxtz/shared"));',
+      'export { msg };',
+    ].join("\n");
+    const rewritten = rewriteImports(rawJs, 1);
+    assert.ok(rewritten.includes('\'loaded from "./keep-string.ts" and "@wxtz/shared"\''), rewritten);
+    assert.ok(rewritten.includes('import "./asi_dep.mjs";'), rewritten);
+    assert.ok(rewritten.includes('import(/* comment */ "./comment_dep.mjs")'), rewritten);
+    assert.ok(rewritten.includes("import(`./tpl_dep.mjs`)"), rewritten);
+    assert.ok(rewritten.includes(`import(("${sharedRel}/index.mjs"))`), rewritten);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

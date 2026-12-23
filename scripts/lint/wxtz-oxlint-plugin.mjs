@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { lexJsTs } from "../audit/js-lexer.mjs";
+import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
   CANONICAL_TEST_DIR_SET,
@@ -425,68 +425,10 @@ function resolveModuleOnDisk(fromAbs, spec, repoRoot) {
   return null;
 }
 
-function readQuotedLiteralAt(codeNoComments, quoteIdx) {
-  const quote = codeNoComments[quoteIdx];
-  if (quote !== "'" && quote !== '"') return null;
-  let i = quoteIdx + 1;
-  let out = "";
-  while (i < codeNoComments.length) {
-    const ch = codeNoComments[i];
-    if (ch === "\\" && i + 1 < codeNoComments.length) {
-      out += codeNoComments[i + 1];
-      i += 2;
-      continue;
-    }
-    if (ch === quote) return out;
-    out += ch;
-    i += 1;
-  }
-  return null;
-}
-
-function isAllTypeClause(clause) {
-  const trimmed = clause.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
-  const items = trimmed
-    .slice(1, -1)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return items.length > 0 && items.every((item) => /^type\s+/.test(item));
-}
-
 function extractRuntimeModuleSpecifiers(rawSrc) {
-  const { codeOnly, codeNoComments } = lexJsTs(rawSrc);
-  const specs = [];
-
-  const importFromRe = /(?:^|[;\n}])\s*import\s+(?!type\b(?:\s*[{*A-Za-z_$]))([^;=()]*?)\bfrom\s*(["'])/g;
-  for (const m of codeOnly.matchAll(importFromRe)) {
-    if (isAllTypeClause(m[1] ?? "")) continue;
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
-
-  const exportFromRe =
-    /(?:^|[;\n}])\s*export\s+(?!type\b(?:\s*[{*]))(\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^;=()]*?\})\s*from\s*(["'])/g;
-  for (const m of codeOnly.matchAll(exportFromRe)) {
-    if (isAllTypeClause(m[1] ?? "")) continue;
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
-
-  const sideEffectRe = /(?:^|[;\n}])\s*import\s*(["'])/g;
-  for (const m of codeOnly.matchAll(sideEffectRe)) {
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
-
-  const dynamicOrRequireRe = /(?:^|[^.\w$])(?:import|require)\s*\(\s*(["'])/g;
-  for (const m of codeOnly.matchAll(dynamicOrRequireRe)) {
-    const spec = readQuotedLiteralAt(codeNoComments, m.index + m[0].length - 1);
-    if (spec) specs.push(spec);
-  }
-
-  return specs;
+  return scanJsTsModuleSpecifiers(rawSrc, { includeRequire: true, includeTypeOnly: false }).specifiers.map(
+    (s) => s.cookedSpec,
+  );
 }
 
 function isTypeOnlyImportDeclaration(node) {
@@ -1273,29 +1215,36 @@ const packageBoundaryRule = {
         }
       },
       ImportExpression(node) {
-        if (isProdPackage && (!node.source || node.source.type !== "Literal" || typeof node.source.value !== "string")) {
+        const unwrappedSource = unwrapCalleeDown(node.source);
+        const isBareStringLit = Boolean(
+          node.source && node.source.type === "Literal" && typeof node.source.value === "string",
+        );
+        const isUnwrappedStringLit = Boolean(
+          unwrappedSource && unwrappedSource.type === "Literal" && typeof unwrappedSource.value === "string",
+        );
+        if (
+          isWorkstationFile &&
+          !isAllowedBrowserSessionFile &&
+          isUnwrappedStringLit &&
+          /(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/i.test(unwrappedSource.value)
+        ) {
+          context.report({
+            node,
+            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${unwrappedSource.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
+          });
+          return;
+        }
+        if (isUnwrappedStringLit) {
+          checkSpecifier(unwrappedSource);
+          if (isKernelFile) {
+            checkKernelTransitiveImports(unwrappedSource);
+          }
+        }
+        if ((isProdPackage || isKernelFile) && !isBareStringLit) {
           context.report({
             node,
             message: "Package boundary violation: dynamic import(...) must use a static string literal (e.g., import(\"./routes/auth.ts\")) so bundlers and DAG checks can resolve it.",
           });
-          return;
-        }
-        if (
-          isWorkstationFile &&
-          !isAllowedBrowserSessionFile &&
-          node.source?.type === "Literal" &&
-          typeof node.source.value === "string" &&
-          /(?:^|\/)browserSession(?:\.[cm]?[jt]s)?$/i.test(node.source.value)
-        ) {
-          context.report({
-            node,
-            message: `Sub-layer boundary violation: "${relPath}" cannot dynamically import "${node.source.value}". Use \`import type { BrowserSession }\` or \`assertBrowserLockToken\` from packages/workstation/src/browserSession.ts.`,
-          });
-          return;
-        }
-        checkSpecifier(node.source);
-        if (isKernelFile) {
-          checkKernelTransitiveImports(node.source);
         }
       },
       Identifier(node) {

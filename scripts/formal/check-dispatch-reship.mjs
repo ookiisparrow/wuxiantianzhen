@@ -14,7 +14,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { lexJsTs } from "../audit/js-lexer.mjs";
+import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_DIR = path.join(ROOT, "formal/dispatch-reship");
@@ -536,9 +536,6 @@ function resolveLocalModule(fromAbs, spec) {
   return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
 }
 
-// Matches static `from "..."`, side-effect `import "..."`, and dynamic `import("...")` or ``import(`...`)`` (multiline safe)
-const RELATIVE_IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
-
 export function collectEffectiveCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
 
@@ -565,12 +562,16 @@ export function checkTier1RelativeSidecars(
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
-    RELATIVE_IMPORT_RE.lastIndex = 0;
-    let m;
-    while ((m = RELATIVE_IMPORT_RE.exec(codeNoComments)) !== null) {
-      const spec = m[1] ?? m[2];
-      if (!spec) continue;
+    const scan = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+      includeRequire: true,
+      includeTypeOnly: true,
+    });
+    if (scan.unresolvableDynamicCount > 0) {
+      errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
+    }
+    for (const s of scan.specifiers) {
+      const spec = s.cleanSpec;
+      if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
       const resolved = resolveLocalModule(abs, spec);
       if (!resolved) {
         errors.push(`Tier-1 file ${rel} has unresolved relative import "${spec}" (fail-closed)`);

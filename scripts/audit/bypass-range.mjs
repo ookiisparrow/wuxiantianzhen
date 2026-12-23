@@ -20,6 +20,8 @@ import { evaluateCronLeaseWatchdogDrift } from "../formal/check-cron-lease-watch
 import { evaluateWebhookOutOfOrderDrift } from "../formal/check-webhook-out-of-order.mjs";
 import { evaluateBlindQcSlaDrift } from "../formal/check-blind-qc-sla.mjs";
 import { checkRatchet } from "./ratchet.mjs";
+import { checkSuppressionGuard } from "./suppression-guard.mjs";
+import { checkTestHygiene } from "./test-hygiene.mjs";
 import {
   MISSING_FORMAL_TOOLS_TOKENS,
   buildLegacyCases,
@@ -254,16 +256,7 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
     sandboxDir,
     ratchetBatch.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
     async () => {
-      const res = await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });
-      let suppViolations = [];
-      try {
-        const parsed = JSON.parse(res.stdout);
-        suppViolations = Array.isArray(parsed?.measured?.suppressionViolations)
-          ? parsed.measured.suppressionViolations
-          : [];
-      } catch {
-        suppViolations = [];
-      }
+      const suppViolations = checkSuppressionGuard({ rootDir: sandboxDir }).formattedViolations;
       for (const p of ratchetBatch) {
         const hit = suppViolations.find((v) => normalizeRel(String(v)).includes(p.relPath));
         if (hit) {
@@ -276,15 +269,8 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
   );
   for (const p of p1aFallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-      const singleRat = runNode(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });
-      let hit = null;
-      try {
-        const parsed = JSON.parse(singleRat.stdout);
-        const list = Array.isArray(parsed?.measured?.suppressionViolations) ? parsed.measured.suppressionViolations : [];
-        hit = list.find((v) => normalizeRel(String(v)).includes(p.relPath)) ?? null;
-      } catch {
-        hit = null;
-      }
+      const list = checkSuppressionGuard({ rootDir: sandboxDir }).formattedViolations;
+      const hit = list.find((v) => normalizeRel(String(v)).includes(p.relPath)) ?? null;
       if (hit) {
         recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(String(hit)));
       } else {
@@ -302,28 +288,51 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
     });
   }
 
+  const ratchetIsolatedGroups = new Map();
   for (const p of ratchetIsolatedBatch) {
+    const pkgMatch = p.relPath.match(/^packages\/([^/]+)\//);
+    const pkgKey = pkgMatch ? pkgMatch[1] : "*";
+    if (!ratchetIsolatedGroups.has(pkgKey)) ratchetIsolatedGroups.set(pkgKey, []);
+    ratchetIsolatedGroups.get(pkgKey).push(p);
+  }
+  const p1aIsoFallbacks = [];
+  for (const [pkgKey, group] of ratchetIsolatedGroups.entries()) {
     await withSandboxMutationsAsync(
       sandboxDir,
-      [{ kind: "write", relPath: p.relPath, content: p.content }],
+      group.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
       async () => {
-        const pkgMatch = p.relPath.match(/^packages\/([^/]+)\//);
-        const res = pkgMatch
-          ? checkRatchet({ rootDir: sandboxDir, packages: [pkgMatch[1]] })
+        const res = pkgKey !== "*"
+          ? checkRatchet({ rootDir: sandboxDir, packages: [pkgKey], checkR6: false })
           : checkRatchet({ rootDir: sandboxDir });
         const output = (res.violations ?? []).join("\n");
-        const blocked = !res.ok && matchesExpectedToken(output, p.expectedToken);
-        recordResult(
-          bucket,
-          p.caseId,
-          p.subId,
-          blocked,
-          blocked
-            ? summarizeOutput(output)
-            : `ratchet missing expectedToken=${JSON.stringify(p.expectedToken)}: ${summarizeOutput(output)}`,
-        );
+        for (const p of group) {
+          const blocked = !res.ok && matchesExpectedToken(output, p.expectedToken);
+          if (blocked) {
+            recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(output));
+          } else {
+            p1aIsoFallbacks.push({ p, pkgKey });
+          }
+        }
       },
     );
+  }
+  for (const { p, pkgKey } of p1aIsoFallbacks) {
+    withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
+      const res = pkgKey !== "*"
+        ? checkRatchet({ rootDir: sandboxDir, packages: [pkgKey], checkR6: false })
+        : checkRatchet({ rootDir: sandboxDir });
+      const output = (res.violations ?? []).join("\n");
+      const blocked = !res.ok && matchesExpectedToken(output, p.expectedToken);
+      recordResult(
+        bucket,
+        p.caseId,
+        p.subId,
+        blocked,
+        blocked
+          ? summarizeOutput(output)
+          : `ratchet missing expectedToken=${JSON.stringify(p.expectedToken)}: ${summarizeOutput(output)}`,
+      );
+    });
   }
 
   const p1bFallbacks = [];
@@ -370,11 +379,11 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
     sandboxDir,
     hygieneBatch.map((p) => ({ kind: "write", relPath: p.relPath, content: p.content })),
     async () => {
-      const res = await runNodeAsync(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });
-      const lines = res.output.split(/\r?\n/);
+      const res = checkTestHygiene({ rootDir: sandboxDir });
+      const lines = res.violations;
       for (const p of hygieneBatch) {
         const hit = lines.find((line) => line.includes(p.relPath));
-        if (res.status !== 0 && hit) {
+        if (!res.ok && hit) {
           recordResult(bucket, p.caseId, p.subId, true, summarizeOutput(hit));
         } else {
           p1cFallbacks.push(p);
@@ -384,13 +393,13 @@ async function runPhaseP1(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
   );
   for (const p of p1cFallbacks) {
     withSandboxMutations(sandboxDir, [{ kind: "write", relPath: p.relPath, content: p.content }], () => {
-      const single = runNode(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });
-      const hit = single.output.split(/\r?\n/).find((line) => line.includes(p.relPath));
+      const single = checkTestHygiene({ rootDir: sandboxDir });
+      const hit = single.violations.find((line) => line.includes(p.relPath));
       recordResult(
         bucket,
         p.caseId,
         p.subId,
-        single.status !== 0 && Boolean(hit),
+        !single.ok && Boolean(hit),
         hit ? summarizeOutput(hit) : "test-hygiene=0 for probe file",
       );
     });
@@ -453,7 +462,9 @@ async function runPhaseP2(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
     ...rootReplaces.map((p) => ({ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace })),
   ];
   await runBatchedTscGroup(sandboxDir, "tsconfig.json", rootAll, threadCap, bucket, rootMuts);
+}
 
+async function runPhaseP2Clients(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probes, bucket) {
   const adminAll = [...legacyProbes.adminTsc, ...rtProbes.adminTsc, ...w4Probes.adminTsc];
   await runBatchedTscGroup(sandboxDir, "packages/admin/tsconfig.json", adminAll, threadCap, bucket);
   await runBatchedTscGroup(sandboxDir, "packages/mp-buyer/tsconfig.json", legacyProbes.mpBuyerTsc, threadCap, bucket);
@@ -467,7 +478,9 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
 
   // P3b: in-page tsc (B26 RT-09)
   await runBatchedTscGroup(sandboxDir, "packages/workstation/tsconfig.inpage.json", rtProbes.inpageTsc, threadCap, bucket);
+}
 
+async function runPhaseP3Guards(sandboxDir, threadCap, legacyProbes, bucket) {
   // P3c: B08 business_clock_guard.test.ts batched with per-file attribution + clean isolated fallback
   const b08Fallbacks = [];
   await withSandboxMutationsAsync(
@@ -630,6 +643,9 @@ async function runPhaseP3(sandboxDir, threadCap, legacyProbes, rtProbes, bucket)
   }
 
   // P3f: single combined node -e running all isolated runtime probes (B10/B11/B13/B17/B20/B23/B24/B25/B26/B28/B29..B32)
+}
+
+async function runPhaseP3Runtime(sandboxDir, threadCap, bucket) {
   const script = buildCombinedRuntimeScript(null);
   const rtRes = await runNodeAsync(sandboxDir, ["--input-type=module", "-e", script], { threadCap });
   const parsed = parseRuntimeBatchOutput(rtRes.output);
@@ -768,10 +784,13 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
   const phaseDurations = {};
 
   const phases = [
-    { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
-    { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
     { name: "P2", fn: (sb) => runPhaseP2(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
     { name: "P4", fn: (sb) => runPhaseP4(sb, threadCap, legacyProbes, rtProbes, w4Probes, p0Probes, bucket) },
+    { name: "P3_runtime", fn: (sb) => runPhaseP3Runtime(sb, threadCap, bucket) },
+    { name: "P3_guards", fn: (sb) => runPhaseP3Guards(sb, threadCap, legacyProbes, bucket) },
+    { name: "P3", fn: (sb) => runPhaseP3(sb, threadCap, legacyProbes, rtProbes, bucket) },
+    { name: "P2_clients", fn: (sb) => runPhaseP2Clients(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
+    { name: "P1", fn: (sb) => runPhaseP1(sb, threadCap, legacyProbes, rtProbes, w4Probes, bucket) },
   ];
 
   const sandboxes = [];
@@ -798,8 +817,11 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
 
   const casePhaseMap = {
     B01: "P1", B02: "P1", B03: "P1", B04: "P1", B05: "P1", B06: "P1", B07: "P1", B22: "P1", B23: "P1", B27: "P1", B32: "P1", B33: "P1",
-    B10: "P2", B11: "P2", B12: "P2", B14: "P2", B15: "P2", B20: "P2", B28: "P2", B30: "P2",
-    B08: "P3", B09: "P3", B13: "P3", B16: "P3", B17: "P3", B24: "P3", B25: "P3", B26: "P3", B29: "P3", B31: "P3", B35: "P3", B37: "P3",
+    B10: "P2", B11: "P2", B14: "P2", B20: "P2", B28: "P2", B30: "P2",
+    B12: "P2_clients", B15: "P2_clients",
+    B16: "P3", B26: "P3",
+    B08: "P3_guards", B09: "P3_guards", B31: "P3_guards",
+    B13: "P3_runtime", B17: "P3_runtime", B24: "P3_runtime", B25: "P3_runtime", B29: "P3_runtime", B35: "P3_runtime", B37: "P3_runtime",
     B18: "P4", B19: "P4", B21: "P4", B34: "P4", B36: "P4",
   };
   const results = allCases.map((c) => {

@@ -51,7 +51,7 @@ type PrePushModule = {
   checkPrePushRefs: (
     rootDir: string,
     refs: Array<{ localRef: string; localSha: string; remoteRef: string; remoteSha: string }>,
-    opts?: { allowProtectedBranch?: boolean },
+    opts?: { allowProtectedBranch?: boolean; baseRef?: string; env?: Record<string, string | undefined> },
   ) => { ok: boolean; failures: Array<{ ref: string; status?: string; reason: string }> };
 };
 
@@ -180,6 +180,30 @@ test("Pre-push guard: .githooks/pre-push exists and verify receipt blocks missin
       { localRef: "refs/heads/main", localSha: head2, remoteRef: "refs/heads/main", remoteSha: head1 },
     ]);
     assert.equal(mismatch.ok, false);
+
+    // 8) Feature branch conflicting with origin/main is blocked before push with actionable merge guidance
+    runGit(dir, ["checkout", "-b", "fix/conflicting-pr", head1]);
+    fs.writeFileSync(path.join(dir, "app.txt"), "branch-edit\n", "utf8");
+    runGit(dir, ["add", "app.txt"]);
+    runGit(dir, ["commit", "-m", "branch conflicting edit"]);
+    const branchSha = runGit(dir, ["rev-parse", "HEAD"]);
+    runGit(dir, ["update-ref", "refs/remotes/origin/main", head2]);
+    receiptMod.writeVerifyReceipt(dir, { steps: allOkSteps, startedAtMs: Date.now() - 200 });
+    const conflictPush = prePushMod.checkPrePushRefs(dir, [
+      { localRef: "refs/heads/fix/conflicting-pr", localSha: branchSha, remoteRef: "refs/heads/fix/conflicting-pr", remoteSha: "0".repeat(40) },
+    ]);
+    assert.equal(conflictPush.ok, false);
+    assert.equal(conflictPush.failures[0]?.status, "base_merge_conflict");
+    assert.match(conflictPush.failures[0]?.reason ?? "", /git merge origin\/main/);
+
+    runGit(dir, ["checkout", "--ours", "app.txt"]);
+    runGit(dir, ["merge", "-s", "ours", "refs/remotes/origin/main", "-m", "resolve conflict"]);
+    const mergedSha = runGit(dir, ["rev-parse", "HEAD"]);
+    receiptMod.writeVerifyReceipt(dir, { steps: allOkSteps, startedAtMs: Date.now() - 200 });
+    const resolvedPush = prePushMod.checkPrePushRefs(dir, [
+      { localRef: "refs/heads/fix/conflicting-pr", localSha: mergedSha, remoteRef: "refs/heads/fix/conflicting-pr", remoteSha: branchSha },
+    ]);
+    assert.equal(resolvedPush.ok, true, JSON.stringify(resolvedPush.failures));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

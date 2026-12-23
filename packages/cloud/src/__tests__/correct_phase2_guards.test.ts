@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import fc from "fast-check";
+import { RuleTester } from "oxlint/plugins-dev";
+import {
+  assertNoUndeclaredBareImports,
+  collectBarrelNamedImports,
+  pruneUnreachableCloudModules,
+} from "../../../../scripts/build-cloud.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -365,4 +373,481 @@ test("Verify workflow triggers CI on stacked PRs without pull_request branch fil
   const hits = checkVerifyWorkflowStackedPrTrigger(historicalBrokenYaml);
   assert.equal(hits.length, 1);
   assert.match(hits[0] ?? "", /\.github\/workflows\/verify\.yml.*branches:/);
+});
+
+function checkBuildCloudOracleArchitecture(src: string): string[] {
+  const violations: string[] = [];
+  if (!/\bfunction\s+canParseEsm\s*\(/.test(src) || !/\bSourceTextModule\b/.test(src)) {
+    violations.push(
+      "scripts/build-cloud.mjs must validate ESM syntax in canParseEsm via V8 vm.SourceTextModule (not stripTypeScriptTypes alone) so duplicate exports and syntax errors are rejected.",
+    );
+  }
+  if (!/\bdependencySpecifiers\b/.test(src)) {
+    violations.push(
+      "scripts/build-cloud.mjs must cross-check static module requests via V8 SourceTextModule.dependencySpecifiers so lexer heuristics can never miss a static dependency.",
+    );
+  }
+  if (/if\s*\(\s*!scan\.syntaxValid\s*\|\|\s*scan\.hasLexAnomaly\s*\)/.test(src)) {
+    violations.push(
+      "scripts/build-cloud.mjs must not reject valid V8 ESM modules solely because heuristic scan.hasLexAnomaly is true; gate build rejection on !scan.syntaxValid and keep hasLexAnomaly fail-closed for pruning only.",
+    );
+  }
+  for (const banned of [
+    "STATEMENT_START_WORDS",
+    "METHOD_DEF_PREV_PUNCTS",
+    "METHOD_DEF_PREV_WORDS",
+    "isObjectOrClassMethodNamedImport",
+  ]) {
+    if (src.includes(banned)) {
+      violations.push(
+        `scripts/build-cloud.mjs must not reintroduce hand-rolled syntax heuristic "${banned}"; use canParseEsm V8 grammar oracle instead.`,
+      );
+    }
+  }
+  return violations;
+}
+
+type OxcOracleSummary = {
+  staticImportSpecs: string[];
+  hasDynamicNonLiteralImport: boolean;
+  exportedNames: Set<string>;
+};
+
+function collectEstreePatternIds(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== "object") return;
+  const rec = node as Record<string, unknown>;
+  switch (rec.type) {
+    case "Identifier":
+      if (typeof rec.name === "string") out.add(rec.name);
+      return;
+    case "AssignmentPattern":
+      collectEstreePatternIds(rec.left, out);
+      return;
+    case "RestElement":
+      collectEstreePatternIds(rec.argument, out);
+      return;
+    case "ArrayPattern":
+      if (Array.isArray(rec.elements)) {
+        for (const el of rec.elements) collectEstreePatternIds(el, out);
+      }
+      return;
+    case "ObjectPattern":
+      if (Array.isArray(rec.properties)) {
+        for (const prop of rec.properties) {
+          if (!prop || typeof prop !== "object") continue;
+          const p = prop as Record<string, unknown>;
+          if (p.type === "RestElement") collectEstreePatternIds(p.argument, out);
+          else if (p.type === "Property") collectEstreePatternIds(p.value, out);
+        }
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+function parseOxcOracle(code: string): OxcOracleSummary {
+  const summary: OxcOracleSummary = {
+    staticImportSpecs: [],
+    hasDynamicNonLiteralImport: false,
+    exportedNames: new Set<string>(),
+  };
+  const tester = new RuleTester({ languageOptions: { sourceType: "module" } });
+  const prevDesc = RuleTester.describe;
+  const prevIt = RuleTester.it;
+  RuleTester.describe = (_t, fn) => {
+    fn();
+  };
+  RuleTester.it = (_t, fn) => {
+    fn();
+  };
+  try {
+    tester.run(
+      "oxc-oracle",
+      {
+        create() {
+          return {
+            ImportDeclaration(node) {
+              const src = (node as { source?: { value?: unknown } }).source;
+              if (typeof src?.value === "string") summary.staticImportSpecs.push(src.value);
+            },
+            ImportExpression(node) {
+              const n = node as { source?: { type?: string; value?: unknown; expressions?: unknown[]; quasis?: Array<{ value?: { cooked?: string | null } }> }; options?: unknown };
+              if (n.options) {
+                summary.hasDynamicNonLiteralImport = true;
+                return;
+              }
+              if (n.source?.type === "Literal" && typeof n.source.value === "string") {
+                summary.staticImportSpecs.push(n.source.value);
+                return;
+              }
+              if (
+                n.source?.type === "TemplateLiteral" &&
+                Array.isArray(n.source.expressions) &&
+                n.source.expressions.length === 0 &&
+                typeof n.source.quasis?.[0]?.value?.cooked === "string"
+              ) {
+                summary.staticImportSpecs.push(n.source.quasis[0].value.cooked);
+                return;
+              }
+              summary.hasDynamicNonLiteralImport = true;
+            },
+            ExportNamedDeclaration(node) {
+              const n = node as {
+                source?: { value?: unknown } | null;
+                declaration?: {
+                  type?: string;
+                  id?: { name?: string } | null;
+                  declarations?: Array<{ id?: unknown }>;
+                } | null;
+                specifiers?: Array<{ exported?: { type?: string; name?: string; value?: unknown } }>;
+              };
+              if (typeof n.source?.value === "string") summary.staticImportSpecs.push(n.source.value);
+              if (n.declaration) {
+                if ((n.declaration.type === "FunctionDeclaration" || n.declaration.type === "ClassDeclaration") && typeof n.declaration.id?.name === "string") {
+                  summary.exportedNames.add(n.declaration.id.name);
+                } else if (n.declaration.type === "VariableDeclaration" && Array.isArray(n.declaration.declarations)) {
+                  for (const d of n.declaration.declarations) collectEstreePatternIds(d.id, summary.exportedNames);
+                }
+              }
+              for (const spec of n.specifiers ?? []) {
+                if (spec.exported?.type === "Identifier" && typeof spec.exported.name === "string") {
+                  summary.exportedNames.add(spec.exported.name);
+                } else if (spec.exported?.type === "Literal" && typeof spec.exported.value === "string") {
+                  summary.exportedNames.add(spec.exported.value);
+                }
+              }
+            },
+            ExportDefaultDeclaration() {
+              summary.exportedNames.add("default");
+            },
+            ExportAllDeclaration(node) {
+              const n = node as { source?: { value?: unknown }; exported?: { type?: string; name?: string; value?: unknown } | null };
+              if (typeof n.source?.value === "string") summary.staticImportSpecs.push(n.source.value);
+              if (n.exported?.type === "Identifier" && typeof n.exported.name === "string") {
+                summary.exportedNames.add(n.exported.name);
+              } else if (n.exported?.type === "Literal" && typeof n.exported.value === "string") {
+                summary.exportedNames.add(n.exported.value);
+              }
+            },
+          };
+        },
+      },
+      { valid: [{ filename: "oracle.mjs", code }], invalid: [] },
+    );
+  } finally {
+    RuleTester.describe = prevDesc;
+    RuleTester.it = prevIt;
+  }
+  return summary;
+}
+
+test("build-cloud grounds syntax disambiguation in V8 SourceTextModule canParseEsm oracle and rejects legacy token heuristics", () => {
+  const liveSrc = fs.readFileSync(path.join(ROOT, "scripts/build-cloud.mjs"), "utf8");
+  assert.deepEqual(checkBuildCloudOracleArchitecture(liveSrc), []);
+
+  const historicalCb2c5ceSnippet = [
+    'const METHOD_DEF_PREV_WORDS = new Set(["async", "static"]);',
+    'const METHOD_DEF_PREV_PUNCTS = new Set(["{", ","]);',
+    'const STATEMENT_START_WORDS = new Set(["import", "export"]);',
+    "function isObjectOrClassMethodNamedImport() { return true; }",
+  ].join("\n");
+  const hits = checkBuildCloudOracleArchitecture(historicalCb2c5ceSnippet);
+  assert.equal(hits.length, 6);
+  assert.ok(hits.some((m) => m.includes("SourceTextModule")));
+  assert.ok(hits.some((m) => m.includes("dependencySpecifiers")));
+  assert.ok(hits.some((m) => m.includes("STATEMENT_START_WORDS")));
+  assert.ok(hits.some((m) => m.includes("isObjectOrClassMethodNamedImport")));
+
+  const historicalF5d54cbSnippet = [
+    "function canParseEsm(code) {",
+    '  stripTypeScriptTypes(code, { mode: "strip" });',
+    "  return true;",
+    "}",
+    "if (!scan.syntaxValid || scan.hasLexAnomaly) {",
+    '  throw new Error("Cloud bundle contains unparseable ESM module");',
+    "}",
+  ].join("\n");
+  const swcOnlyHits = checkBuildCloudOracleArchitecture(historicalF5d54cbSnippet);
+  assert.equal(swcOnlyHits.length, 3);
+  assert.ok(swcOnlyHits.some((m) => m.includes("SourceTextModule")));
+  assert.ok(swcOnlyHits.some((m) => m.includes("dependencySpecifiers")));
+  assert.ok(swcOnlyHits.some((m) => m.includes("hasLexAnomaly")));
+});
+
+test("Differential OXC AST oracle fuzzing: build-cloud pruning never drops OXC-reachable deps or OXC-exported barrel symbols", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-oxc-oracle-"));
+  try {
+    const prefixArb = fc.constantFrom(
+      'let a\n/\'/.test("s");',
+      'var a, b\n/\'/.test("s");',
+      'const \u{10401} = 84; const __r = \u{10401} / 2;',
+      'const obj = { import(x) { return x; } };',
+      'if (true) /[\']/.test("ok");',
+      'function helper() {} /[\']/.test("ok");',
+      'const arrow = () => {}\n/[\']/.test("ok");',
+    );
+    const importFormArb = fc.constantFrom(
+      'import("./" + "dep.mjs")\n{ void 0; }',
+      'const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.X;',
+      'const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).X / 2;',
+      'const f = () => {}\nimport("./" + "dep.mjs")\n{ void 0; }',
+      'const p = { ...import(("./" + "dep.mjs")) }; return p;',
+    );
+
+    let caseIdx = 0;
+    fc.assert(
+      fc.property(prefixArb, importFormArb, (prefix, body) => {
+        caseIdx += 1;
+        const code = `export async function load() {\n${prefix}\n${body}\n}\n`;
+        const oracle = parseOxcOracle(code);
+        assert.equal(oracle.hasDynamicNonLiteralImport, true);
+
+        const caseDir = path.join(tmpRoot, `dyn_${caseIdx}`);
+        fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
+        const entry = path.join(caseDir, "entry.mjs");
+        const consumer = path.join(caseDir, "cloud/consumer.mjs");
+        const dep = path.join(caseDir, "cloud/dep.mjs");
+        fs.writeFileSync(entry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+        fs.writeFileSync(consumer, code, "utf8");
+        fs.writeFileSync(dep, "export const X = 2;\n", "utf8");
+
+        assert.equal(collectBarrelNamedImports(caseDir, [entry, consumer]), null);
+        assert.deepEqual(pruneUnreachableCloudModules(caseDir, entry), []);
+        assert.equal(fs.existsSync(dep), true);
+      }),
+      { numRuns: 24, seed: 20261222 },
+    );
+
+    const barrelExportSnippets = [
+      'export const A = 1\nasync function init() {} export const B = 42;\n',
+      'export const A = "k" in globalThis, B = 42\nexport const C = 3;\n',
+      'export const { X, Y: [B = 42], ...REST } = { X: 1, Y: [42] };\n',
+      'export const A = 1\nvoid 0, globalThis.__z = 2\nexport const B = 42;\n',
+      'export const A = import.meta.url, B = 42;\n',
+      'export const A = { \\u0064efault: 1 }, B = 42;\n',
+    ];
+    for (let i = 0; i < barrelExportSnippets.length; i += 1) {
+      const modSrc = barrelExportSnippets[i] ?? "";
+      const oracle = parseOxcOracle(modSrc);
+      assert.equal(oracle.exportedNames.has("B"), true);
+
+      const caseDir = path.join(tmpRoot, `barrel_${i}`);
+      fs.mkdirSync(path.join(caseDir, "cloud"), { recursive: true });
+      fs.mkdirSync(path.join(caseDir, "shared"), { recursive: true });
+      const entry = path.join(caseDir, "entry.mjs");
+      fs.writeFileSync(entry, 'export { load } from "./cloud/consumer.mjs";\n', "utf8");
+      const sharedRel = ["..", "shared"].join("/");
+      fs.writeFileSync(
+        path.join(caseDir, "cloud/consumer.mjs"),
+        `import { B } from "${sharedRel}/index.mjs";\nexport function load() { return B; }\n`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(caseDir, "shared/index.mjs"),
+        'export * from "./example.mjs";\nexport * from "./dead.mjs";\n',
+        "utf8",
+      );
+      fs.writeFileSync(path.join(caseDir, "shared/example.mjs"), modSrc, "utf8");
+      fs.writeFileSync(path.join(caseDir, "shared/dead.mjs"), "export const DEAD = 0;\n", "utf8");
+
+      assert.deepEqual(pruneUnreachableCloudModules(caseDir, entry), ["shared/dead.mjs"]);
+      assert.equal(fs.existsSync(path.join(caseDir, "shared/example.mjs")), true);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function checkModuleSpecifierScannerSsot(files: ReadonlyArray<{ relPath: string; content: string }>): string[] {
+  const violations: string[] = [];
+  for (const { relPath, content } of files) {
+    if (!/\bscanJsTsModuleSpecifiers\b/.test(content)) {
+      violations.push(
+        `${relPath}: must use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs as the single module specifier scanner`,
+      );
+    }
+    if (/out\s*\+=\s*codeNoComments\s*\[\s*i\s*\+\s*1\s*\]/.test(content)) {
+      violations.push(
+        `${relPath}: hand-rolled escape concatenation (out += codeNoComments[i + 1]) corrupts \\uXXXX escapes; use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs`,
+      );
+    }
+    if (content.includes("[^.\\w$]")) {
+      violations.push(
+        `${relPath}: regex negative class [^.\\w$] before import/require misses spread ...import(...); use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs`,
+      );
+    }
+    for (const banned of [
+      "RELATIVE_IMPORT_RE",
+      "staticImportRe",
+      "dynamicImportRe",
+      "(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*",
+      '.replace(/(from\\s+["\'])',
+      '.replace(/(import\\s*\\(',
+    ]) {
+      if (content.includes(banned)) {
+        violations.push(
+          `${relPath}: ad-hoc import regex "${banned}" is forbidden; use scanJsTsModuleSpecifiers from scripts/audit/js-lexer.mjs instead`,
+        );
+      }
+    }
+  }
+  return violations;
+}
+
+test("All build, smoke, lint, formal-drift, and cycle-guard scanners share scanJsTsModuleSpecifiers SSOT and ban ad-hoc import regexes", async () => {
+  const targetRelPaths = [
+    "scripts/build-cloud.mjs",
+    "scripts/smoke-cloud-artifact.mjs",
+    "scripts/lint/wxtz-oxlint-plugin.mjs",
+    "scripts/formal/check-dispatch-reship.mjs",
+    "scripts/formal/check-order-split-stock.mjs",
+    "scripts/formal/check-payout-settlement.mjs",
+    "scripts/formal/check-cron-lease-watchdog.mjs",
+    "scripts/formal/check-webhook-out-of-order.mjs",
+    "scripts/formal/check-blind-qc-sla.mjs",
+    "packages/cloud/src/__tests__/architecture-guards.test.ts",
+  ] as const;
+  const liveFiles = targetRelPaths.map((relPath) => ({
+    relPath,
+    content: fs.readFileSync(path.join(ROOT, relPath), "utf8"),
+  }));
+  assert.deepEqual(checkModuleSpecifierScannerSsot(liveFiles), []);
+
+  const pastSmokeF5d54cb = [
+    'import { decodeJsStringLiteral, lexJsTs } from "./audit/js-lexer.mjs";',
+    "for (const m of codeOnly.matchAll(/(?:^|[^.\\w$])import\\s*\\(\\s*([\"'`])/g)) {}",
+  ].join("\n");
+  const smokeHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/smoke-cloud-artifact.mjs", content: pastSmokeF5d54cb },
+  ]);
+  assert.equal(smokeHits.length, 2);
+  assert.ok(smokeHits.some((m) => m.includes("scanJsTsModuleSpecifiers")));
+  assert.ok(smokeHits.some((m) => m.includes("[^.\\w$]")));
+
+  const pastFormal18d1f17 = [
+    'import { lexJsTs } from "../audit/js-lexer.mjs";',
+    'const RELATIVE_IMPORT_RE = /(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\bimport\\s+)(?:["\'](\\.\\.?\\/[^"\']+)["\'])/g;',
+  ].join("\n");
+  const formalHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/formal/check-dispatch-reship.mjs", content: pastFormal18d1f17 },
+  ]);
+  assert.equal(formalHits.length, 3);
+  assert.ok(formalHits.some((m) => m.includes("RELATIVE_IMPORT_RE")));
+
+  const pastRewrite73ff088 = [
+    'import { tokenizeJsTs } from "./audit/js-lexer.mjs";',
+    'return jsCode.replace(/(from\\s+["\'])@wxtz\\/shared(["\'])/g, "$1./shared/index.mjs$2").replace(/(import\\s*\\(\\s*["\'])/g, "$1");',
+  ].join("\n");
+  const rewriteHits = checkModuleSpecifierScannerSsot([
+    { relPath: "scripts/build-cloud.mjs", content: pastRewrite73ff088 },
+  ]);
+  assert.equal(rewriteHits.length, 3);
+  assert.ok(rewriteHits.some((m) => m.includes("scanJsTsModuleSpecifiers")));
+
+  const { checkTier1RelativeSidecars } = (await import(
+    pathToFileURL(path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs")).href
+  )) as {
+    checkTier1RelativeSidecars: (rootDir: string, rootFiles: string[], allowed: Set<string>) => string[];
+  };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bare-ssot-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "cloudEntry.mjs"),
+      'export function load() { return import("missing\\u002dpkg"); }\n',
+      "utf8",
+    );
+    assert.throws(
+      () => assertNoUndeclaredBareImports(tmpDir, {}),
+      /Cloud bundle imports undeclared bare package\(s\).*missing-pkg/s,
+    );
+
+    const formalRoot = path.join(tmpDir, "formal-sidecar");
+    fs.mkdirSync(path.join(formalRoot, "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(formalRoot, "pkg/unlistedSidecar.ts"), "export const x = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(formalRoot, "pkg/tier1.ts"),
+      'export const a = () => import(("./unlistedSidecar\\u002ets"));\nexport const b = (p: string) => import("./" + p);\n',
+      "utf8",
+    );
+    const sidecarErrors = checkTier1RelativeSidecars(formalRoot, ["pkg/tier1.ts"], new Set());
+    assert.ok(sidecarErrors.some((e) => e.includes("unlistedSidecar.ts")), JSON.stringify(sidecarErrors));
+    assert.ok(sidecarErrors.some((e) => e.includes("unresolvable dynamic import")), JSON.stringify(sidecarErrors));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function checkBypassRangeWorkStealingArchitecture(bypassRangeSrc: string): string[] {
+  const violations: string[] = [];
+  const p1Start = bypassRangeSrc.indexOf("async function runPhaseP1");
+  const p1End = bypassRangeSrc.indexOf("async function runBatchedTscGroup");
+  const p1Body = p1Start >= 0 && p1End > p1Start ? bypassRangeSrc.slice(p1Start, p1End) : bypassRangeSrc;
+
+  if (!/\bcheckSuppressionGuard\s*\(/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must call checkSuppressionGuard({ rootDir }) in-process instead of spawning scripts/audit/ratchet.mjs",
+    );
+  }
+  if (/["']scripts\/audit\/ratchet\.mjs["']/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must not spawn scripts/audit/ratchet.mjs child processes; call checkSuppressionGuard / checkRatchet in-process instead",
+    );
+  }
+  if (!/\bcheckTestHygiene\s*\(/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must call checkTestHygiene({ rootDir }) in-process instead of spawning scripts/audit/test-hygiene.mjs",
+    );
+  }
+  if (/["']scripts\/audit\/test-hygiene\.mjs["']/.test(p1Body)) {
+    violations.push(
+      "scripts/audit/bypass-range.mjs: runPhaseP1 must not spawn scripts/audit/test-hygiene.mjs child processes; call checkTestHygiene in-process instead",
+    );
+  }
+
+  const c2dStart = bypassRangeSrc.indexOf("async function runFullBatchedC2D");
+  const c2dBody = c2dStart >= 0 ? bypassRangeSrc.slice(c2dStart) : bypassRangeSrc;
+  const phasesMatch = c2dBody.match(/const\s+phases\s*=\s*\[([\s\S]*?)\];/);
+  const phaseNames = phasesMatch ? [...phasesMatch[1]!.matchAll(/name\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]!) : [];
+  if (phaseNames.length < 6) {
+    violations.push(
+      `scripts/audit/bypass-range.mjs: runFullBatchedC2D defines only ${phaseNames.length} phase(s) [${phaseNames.join(", ")}]; split long-pole phases into >= 6 work-stealing tasks so 4-vCPU CI runners do not stall behind one monolithic worker`,
+    );
+  }
+  for (const requiredHelper of ["runPhaseP2Clients", "runPhaseP3Guards", "runPhaseP3Runtime"]) {
+    if (!new RegExp(`\\b${requiredHelper}\\s*\\(`).test(c2dBody)) {
+      violations.push(
+        `scripts/audit/bypass-range.mjs: runFullBatchedC2D must schedule ${requiredHelper} as a separate work-stealing phase instead of serializing it inside a coarse P2/P3 worker`,
+      );
+    }
+  }
+  return violations;
+}
+
+test("bypass-range decomposes long-pole phases for 4-vCPU work-stealing and runs P1 suppression/hygiene checks in-process", () => {
+  const liveSrc = fs.readFileSync(path.join(ROOT, "scripts/audit/bypass-range.mjs"), "utf8");
+  assert.deepEqual(checkBypassRangeWorkStealingArchitecture(liveSrc), []);
+
+  const historicalD5cb11eSnippet = [
+    "async function runPhaseP1(sandboxDir, threadCap) {",
+    '  await runNodeAsync(sandboxDir, ["scripts/audit/ratchet.mjs", "--json"], { threadCap });',
+    '  await runNodeAsync(sandboxDir, ["scripts/audit/test-hygiene.mjs"], { threadCap });',
+    "}",
+    "async function runBatchedTscGroup() {}",
+    "async function runFullBatchedC2D() {",
+    "  const phases = [",
+    '    { name: "P3", fn: (sb) => runPhaseP3(sb) },',
+    '    { name: "P1", fn: (sb) => runPhaseP1(sb) },',
+    '    { name: "P2", fn: (sb) => runPhaseP2(sb) },',
+    '    { name: "P4", fn: (sb) => runPhaseP4(sb) },',
+    "  ];",
+    "  return phases;",
+    "}",
+  ].join("\n");
+  const hits = checkBypassRangeWorkStealingArchitecture(historicalD5cb11eSnippet);
+  assert.equal(hits.length, 8, `Expected all 8 Class-4 work-stealing violations on historical d5cb11e snippet, got: ${hits.join(" | ")}`);
+  assert.ok(hits.some((m) => m.includes("checkSuppressionGuard")));
+  assert.ok(hits.some((m) => m.includes("checkTestHygiene")));
+  assert.ok(hits.some((m) => m.includes(">= 6 work-stealing tasks")));
+  assert.ok(hits.some((m) => m.includes("runPhaseP3Runtime")));
 });

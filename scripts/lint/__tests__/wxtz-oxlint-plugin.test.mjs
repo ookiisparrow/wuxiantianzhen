@@ -844,3 +844,44 @@ test("wxtz/no-route-type-assertion rejects non-const as and <T> casts in routes 
 
   assert.equal(good.status, 0, good.output);
 });
+
+test("wxtz/package-boundary rejects escaped, parenthesized, and spread transitive node:fs specifiers imported by *.kernel.ts", () => {
+  const res = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/escaped.kernel.ts": [
+        'import { helper } from "./escapedHelper.ts";',
+        'import { parenHelper } from "./parenHelper.ts";',
+        'import { spreadHelper } from "./spreadHelper.ts";',
+        'import { reqHelper } from "./reqHelper.ts";',
+        'export const directParen = () => import(("node\\u003afs"));',
+        "export const run = () => [helper(), parenHelper(), spreadHelper(), reqHelper()];",
+      ].join("\n"),
+      "packages/workstation/src/escapedHelper.ts": [
+        'import "node\\u003afs";',
+        "export const helper = () => 1;",
+      ].join("\n"),
+      "packages/workstation/src/parenHelper.ts": [
+        'export const parenHelper = () => import(("node\\u003afs"));',
+      ].join("\n"),
+      "packages/workstation/src/spreadHelper.ts": [
+        'export const spreadHelper = () => ({ ...import("node\\u003afs") });',
+      ].join("\n"),
+      "packages/workstation/src/reqHelper.ts": [
+        'export const reqHelper = () => (require)(("node\\u003afs"));',
+      ].join("\n"),
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.notEqual(res.status, 0);
+  for (const line of [1, 2, 3, 4]) {
+    assert.ok(
+      res.output.includes(`escaped.kernel.ts:${line}:`) && res.output.includes('transitively imports "node:fs"'),
+      `Expected transitive node:fs violation on escaped.kernel.ts:${line}:\n${res.output}`,
+    );
+  }
+  assert.ok(
+    res.output.includes("escaped.kernel.ts:5:") && res.output.includes('cannot import "node:fs"'),
+    `Expected direct parenthesized import(("node:fs")) violation on escaped.kernel.ts:5:\n${res.output}`,
+  );
+});

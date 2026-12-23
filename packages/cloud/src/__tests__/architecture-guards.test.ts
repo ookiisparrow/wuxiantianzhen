@@ -10,9 +10,21 @@ import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
-async function loadJsLexer(): Promise<{ lexJsTs: (src: string) => { codeNoComments: string } }> {
+async function loadJsLexer(): Promise<{
+  lexJsTs: (src: string) => { codeNoComments: string };
+  scanJsTsModuleSpecifiers: (
+    src: string,
+    opts?: { includeRequire?: boolean; includeTypeOnly?: boolean },
+  ) => { specifiers: Array<{ cleanSpec: string; cookedSpec: string; kind: string }> };
+}> {
   const url = pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href;
-  return (await import(url)) as { lexJsTs: (src: string) => { codeNoComments: string } };
+  return (await import(url)) as {
+    lexJsTs: (src: string) => { codeNoComments: string };
+    scanJsTsModuleSpecifiers: (
+      src: string,
+      opts?: { includeRequire?: boolean; includeTypeOnly?: boolean },
+    ) => { specifiers: Array<{ cleanSpec: string; cookedSpec: string; kind: string }> };
+  };
 }
 
 function walkFiles(dir: string, exts: ReadonlySet<string>, excludeDirs = new Set(["node_modules", "dist", ".git"])): string[] {
@@ -493,7 +505,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
 });
 
 test("Architecture guard: zero static or dynamic import() dependency cycles across all 6 packages", async () => {
-  const { lexJsTs } = await loadJsLexer();
+  const { scanJsTsModuleSpecifiers } = await loadJsLexer();
   const scanDirs = [
     path.join(ROOT, "packages/shared/src"),
     path.join(ROOT, "packages/cloud/src"),
@@ -510,24 +522,16 @@ test("Architecture guard: zero static or dynamic import() dependency cycles acro
       files.push(...walkFiles(d, exts, new Set(["node_modules", "dist", ".git", "__tests__", "__repro__"])));
     }
     const edges = new Map<string, string[]>();
-    const staticImportRe = /(?:^|[;\n])\s*(import|export)\s+(?!type\b)([^;]*?)\bfrom\s*["'](\.\.?\/[^"']+)["']|(?:^|[;\n])\s*import\s*["'](\.\.?\/[^"']+)["']/gm;
-    const dynamicImportRe = /\bimport\s*\(\s*["'`](\.\.?\/[^"'`$]+)["'`]\s*\)/g;
-    const isAllTypeSpecifiers = (clause: string) => {
-      const clean = clause.trim();
-      if (!clean.startsWith("{") || !clean.endsWith("}")) return false;
-      const items = clean.slice(1, -1).split(",").map((s) => s.trim()).filter(Boolean);
-      return items.length > 0 && items.every((item) => /^type\s+/.test(item));
-    };
     for (const abs of files) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
-      const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+      const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+        includeRequire: true,
+        includeTypeOnly: false,
+      });
       const deps: string[] = [];
-      const specs: string[] = [];
-      for (const m of codeNoComments.matchAll(staticImportRe)) {
-        if (m[4]) { specs.push(m[4]); continue; }
-        if (m[3] && !isAllTypeSpecifiers(m[2] ?? "")) specs.push(m[3]);
-      }
-      for (const m of codeNoComments.matchAll(dynamicImportRe)) if (m[1]) specs.push(m[1]);
+      const specs = specifiers
+        .map((s) => s.cleanSpec)
+        .filter((spec) => spec.startsWith("./") || spec.startsWith("../"));
       for (const spec of specs) {
         const base = path.resolve(path.dirname(abs), spec);
         const strippedJs = base.endsWith(".js") ? base.slice(0, -3) : base.endsWith(".mjs") ? base.slice(0, -4) : null;

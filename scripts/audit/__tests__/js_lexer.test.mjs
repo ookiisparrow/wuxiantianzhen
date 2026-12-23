@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compactJsWhitespace, lexJsTs, tokenizeJsTs } from "../js-lexer.mjs";
+import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, scanJsTsModuleSpecifiers, tokenizeJsTs } from "../js-lexer.mjs";
 
 test("lexJsTs preserves exact UTF-16 length alignment across comments, regexes, templates, shebangs, and CRLF continuations", () => {
   const samples = [
@@ -121,4 +121,104 @@ test("tokenizeJsTs handles TypeScript non-null assertions, generic/implements ty
 test("compactJsWhitespace preserves regex literals after control-flow parens and strips subsequent comments", () => {
   const out = compactJsWhitespace('if (true) /[\']/.test("ok"); // strip me\nexport const x = 1;\n');
   assert.equal(out, 'if (true) /[\']/.test("ok");\nexport const x = 1;\n');
+});
+
+test("tokenizeJsTs handles uninitialized var/let ASI regexes, non-BMP identifiers, and Unicode identifier escapes", () => {
+  const letAsi = tokenizeJsTs('export async function load() { let a\n/\'/.test("s"); const v = await import("./" + "dep.mjs"); /\'/.test("s"); return v.X }');
+  assert.equal(letAsi.hasLexAnomaly, false);
+  assert.equal(letAsi.tokens.filter((t) => t.type === "regex").length, 2);
+  assert.ok(letAsi.tokens.some((t) => t.type === "ident" && t.value === "import" && !t.isPropertyAccess));
+
+  const varAsi = tokenizeJsTs('var a, b\n/\'/.test("s"); import "./dep.mjs";');
+  assert.equal(varAsi.hasLexAnomaly, false);
+  assert.equal(varAsi.tokens.filter((t) => t.type === "regex").length, 1);
+  assert.ok(varAsi.tokens.some((t) => t.type === "ident" && t.value === "import"));
+
+  const nonBmp = tokenizeJsTs('export async function load() { const \u{10400} = 84; const name = "./dep.mjs"; return \u{10400} / (await import(name)).X / 2 }');
+  assert.equal(nonBmp.hasLexAnomaly, false);
+  assert.equal(nonBmp.tokens.filter((t) => t.type === "regex").length, 0);
+  assert.equal(nonBmp.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 2);
+  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "\u{10400}"));
+  assert.ok(nonBmp.tokens.some((t) => t.type === "ident" && t.value === "import"));
+
+  const escIdent = tokenizeJsTs('const \\u{10400} = 84; const v = \\u{10400} / 2;');
+  assert.equal(escIdent.hasLexAnomaly, false);
+  assert.equal(escIdent.tokens.filter((t) => t.type === "punct" && t.value === "/").length, 1);
+
+  const escKeyword = tokenizeJsTs('im\\u0070ort "./dep.mjs";');
+  assert.equal(escKeyword.hasLexAnomaly, true);
+
+  for (const validEscapedNameSrc of [
+    "export const a = { \\u0064efault: 42 };",
+    "export const a = { x: 1, async *\\u0064efault() { return 1; } };",
+    "export const a = { get \\u0064efault() { return 1; } };",
+    "export class C { static \\u0064efault = 42; \\u0069f() { return 1; } }",
+    "export class C { a = (() => 1)()\n\\u0064efault = 42; }",
+    'import { \\u0064efault as d } from "./a.mjs"; export { d };',
+    "const x = 1; export { x as \\u0064efault };",
+    'export * as \\u0064efault from "./a.mjs";',
+    "interface I { \\u0064efault: number; }",
+  ]) {
+    assert.equal(
+      tokenizeJsTs(validEscapedNameSrc).hasLexAnomaly,
+      false,
+      `Valid IdentifierName must not trigger hasLexAnomaly: ${validEscapedNameSrc}`,
+    );
+  }
+
+  for (const invalidEscapedKeywordSrc of [
+    "const \\u0064efault = 42;",
+    "export const a = { \\u0064efault };",
+    "{ \\u0064efault: 42; }",
+    'import { d as \\u0064efault } from "./a.mjs";',
+    '\\u0069mport("./dep.mjs");',
+  ]) {
+    assert.equal(
+      tokenizeJsTs(invalidEscapedKeywordSrc).hasLexAnomaly,
+      true,
+      `Invalid escaped keyword must trigger hasLexAnomaly: ${invalidEscapedKeywordSrc}`,
+    );
+  }
+});
+
+test("decodeJsStringLiteral decodes ECMA-262 escapes and rejects invalid or interpolated literals", () => {
+  assert.equal(decodeJsStringLiteral('"missing\\u002dpkg"'), "missing-pkg");
+  assert.equal(decodeJsStringLiteral("'node\\u003afs'"), "node:fs");
+  assert.equal(decodeJsStringLiteral('"\\x2e/dep\\u002emjs"'), "./dep.mjs");
+  assert.equal(decodeJsStringLiteral('"\\u{10400}"'), "\u{10400}");
+  assert.equal(decodeJsStringLiteral('"../shared/\\\r\nindex.mjs"'), "../shared/index.mjs");
+  assert.equal(decodeJsStringLiteral("`a\r\nb`"), "a\nb");
+  assert.equal(decodeJsStringLiteral("`missing\\u002dpkg`"), "missing-pkg");
+  assert.equal(decodeJsStringLiteral("`a${x}b`"), null);
+  assert.equal(decodeJsStringLiteral('"\\01"'), null);
+  assert.equal(decodeJsStringLiteral('"\\8"'), null);
+  assert.equal(decodeJsStringLiteral('"bad\nstr"'), null);
+});
+
+test("scanJsTsModuleSpecifiers extracts static, dynamic, parenthesized, spread, escaped, and require specifiers while ignoring strings and method names", () => {
+  const sample = [
+    'import type { T } from "./type-only.ts";',
+    'import type from "./value-named-type.ts";',
+    'do {} while (false) import "./asi-side\\u002ets";',
+    'const msg = \'loaded from "./not-an-import.ts"\';',
+    'const obj = { import(x) { return x; } };',
+    'const f = () => ({ ...import(("./spread-paren\\u002ets")), r: (require)(("node\\u003afs" as string)) });',
+    'const d = (x) => import("./" + x);',
+    'export { msg, obj, f, d, type };',
+  ].join("\n");
+  const runtimeOnly = scanJsTsModuleSpecifiers(sample, { includeRequire: true, includeTypeOnly: false });
+  assert.deepEqual(
+    runtimeOnly.specifiers.map((s) => `${s.kind}:${s.cleanSpec}`),
+    [
+      "import_from:./value-named-type.ts",
+      "side_effect:./asi-side.ts",
+      "dynamic:./spread-paren.ts",
+      "require:node:fs",
+    ],
+  );
+  assert.equal(runtimeOnly.unresolvableDynamicCount, 1);
+
+  const withTypes = scanJsTsModuleSpecifiers(sample, { includeRequire: true, includeTypeOnly: true });
+  assert.equal(withTypes.specifiers[0]?.cleanSpec, "./type-only.ts");
+  assert.equal(withTypes.specifiers[0]?.isTypeOnly, true);
 });
