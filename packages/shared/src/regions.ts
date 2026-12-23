@@ -58,6 +58,29 @@ export function formatDoudianAddressAlias(params: { shopId?: string; weaverNo: s
   if (carrier) parts.push(carrier);
   return parts.join("-");
 }
+const PROVINCE_BY_SHORT_CODE: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(PROVINCE_SHORT_CODES).map(([prov, code]) => [code, prov]),
+);
+export interface DoubleBlindWeaverProjection {
+  weaverProvince?: string;
+  weaverShortCode?: string;
+  weaverDisplayLabel?: string;
+}
+export function projectDoubleBlindWeaverIdentity(
+  weaver: Pick<UserDoc, "weaverNo" | "cityQuotaKey"> | undefined,
+): DoubleBlindWeaverProjection {
+  if (!weaver) return {};
+  const weaverShortCode = weaver.weaverNo?.trim().toUpperCase() || undefined;
+  const fromQuota = normalizeProvinceBase(weaver.cityQuotaKey?.split("-")[0] ?? "");
+  const fromCode = weaverShortCode && weaverShortCode.length >= 2 ? PROVINCE_BY_SHORT_CODE[weaverShortCode.slice(0, 2)] : undefined;
+  const weaverProvince = fromQuota || fromCode || undefined;
+  const weaverDisplayLabel = weaverProvince && weaverShortCode ? `${weaverProvince} · ${weaverShortCode}` : (weaverShortCode ?? weaverProvince);
+  return {
+    ...(weaverProvince ? { weaverProvince } : {}),
+    ...(weaverShortCode ? { weaverShortCode } : {}),
+    ...(weaverDisplayLabel ? { weaverDisplayLabel } : {}),
+  };
+}
 export const normalizeDoudianShopId = (shopId?: string): string => (typeof shopId === "string" ? shopId.trim() : "") || "D1";
 export function isDoudianDispatchEligibleWeaver(
   w: Pick<UserDoc, "pool" | "funnelStage" | "acceptingOrders" | "shippingMode" | "doudianAddrSyncState" | "doudianShopId">,

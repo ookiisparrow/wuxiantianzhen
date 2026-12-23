@@ -26,7 +26,7 @@ export interface DoudianAddressTodoItem {
 
 export interface OrderFulfillmentCard {
   found: boolean; externalOrderId: string; matchedExternalOrderId?: string; matchedBy?: "direct" | "parent";
-  packageId?: string; packageStatus?: string; weaverNo?: string;
+  packageId?: string; packageStatus?: string; weaverNo?: string; weaverRegion?: string; safeProofText?: string;
   startedMakingAt?: number; isMakingOrPast?: boolean; skuSummary?: string; bagQrCode?: string;
   trackingNo?: string; carrierCode?: string; shipmentStatus?: string; pickedUpAt?: number; signedAt?: number;
   sealedPhotoFileId?: string; qcPhotos?: { frontOnScaleCard: string; sidePlumpness: string }; anomalyTypes?: string[];

@@ -244,10 +244,7 @@ export type AdminTicket = Partial<Omit<TicketDoc, "_id" | "status" | "type" | "r
   messages?: Array<{ text?: string }>;
 };
 
-export type LookupOrderCard = OrderFulfillmentCard & {
-  weaverRegion?: string;
-  safeProofText?: string;
-};
+export type LookupOrderCard = OrderFulfillmentCard;
 
 export interface SelfCheckItem {
   layer: string;

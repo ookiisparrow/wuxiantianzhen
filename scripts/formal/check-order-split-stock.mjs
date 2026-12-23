@@ -24,7 +24,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-order-split-stock-formal/SKILL.md
 export const SYNC_COMMIT = "f89b648";
-export const SYNC_COVERED_SHA256 = "556b88e8a12dd6bcf7781ce28b4cce86c6cbf0bf2549e175e6920fbc7ca7f3bf";
+export const SYNC_COVERED_SHA256 = "185e10815f93324616332eda3542aab1a73678389e664603f310e109ea246566";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
