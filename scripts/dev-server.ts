@@ -23,7 +23,7 @@ import {
   type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
 } from "@wxtz/cloud";
 import { seedDevBaseline } from "./dev/seed.ts";
-import { resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
+import { MAIN_WORKTREE_PORTS, resolveWorktreeEnv, writeWorktreeEnvManifest } from "./worktree-env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -199,14 +199,67 @@ export function isAllowedDevOrigin(
   }
 }
 
-function readLocalWorkstationToken(): string {
-  const envTok = process.env.WXTZ_WORKSTATION_TOKEN?.trim();
+export function isIsolatedDevInstance(opts: {
+  port: number;
+  runId: string;
+  mockPorts: boolean;
+  isLinkedWorktree?: boolean;
+  dataDir?: string;
+  repoRoot?: string;
+  defaultDevPort?: number;
+}): boolean {
+  const defaultPort = opts.defaultDevPort ?? MAIN_WORKTREE_PORTS.devPort;
+  const normalizedRunId = String(opts.runId || "").trim();
+  const hasCustomDataDir = Boolean(
+    opts.dataDir
+    && opts.repoRoot
+    && path.resolve(opts.dataDir) !== path.resolve(opts.repoRoot, ".local-dev"),
+  );
+  return Boolean(
+    opts.mockPorts
+    || opts.isLinkedWorktree
+    || hasCustomDataDir
+    || (normalizedRunId !== "" && normalizedRunId !== "local")
+    || (Number.isInteger(opts.port) && opts.port > 0 && opts.port !== defaultPort),
+  );
+}
+
+function currentDevInstanceIsolated(): boolean {
+  return isIsolatedDevInstance({
+    port: ARGS.port,
+    runId: ARGS.runId,
+    mockPorts: ARGS.mockPorts,
+    isLinkedWorktree: ARGS.worktreeEnv.isLinkedWorktree,
+    dataDir: ARGS.dataDir,
+    repoRoot: ARGS.worktreeEnv.repoRoot,
+  });
+}
+
+export function readLocalWorkstationToken(opts: {
+  isolated?: boolean;
+  requestedWsPort?: number | null;
+  expectedWsPort?: number;
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string {
+  const envTok = (opts.env ?? process.env).WXTZ_WORKSTATION_TOKEN?.trim();
   if (envTok) return envTok;
-  for (const file of [
-    path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
-    path.join(os.homedir(), ".wuxiantianzhen", "workstation-state.json"),
-    path.join(REPO_ROOT, ".local-dev", "workstation-state.json"),
-  ]) {
+  const expectedWsPort = opts.expectedWsPort ?? MAIN_WORKTREE_PORTS.workstationPort;
+  if (
+    typeof opts.requestedWsPort === "number"
+    && Number.isInteger(opts.requestedWsPort)
+    && opts.requestedWsPort !== expectedWsPort
+  ) {
+    return "";
+  }
+  const files = opts.isolated
+    ? (opts.dataDir ? [path.join(opts.dataDir, "workstation-state.json")] : [])
+    : [
+      path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
+      path.join(os.homedir(), ".wuxiantianzhen", "workstation-state.json"),
+      path.join(REPO_ROOT, ".local-dev", "workstation-state.json"),
+    ];
+  for (const file of files) {
     try {
       if (!fs.existsSync(file)) continue;
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -671,7 +724,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       loopback: "工作站令牌仅允许本机回环获取", origin: "工作站令牌仅允许本机同源获取",
       crossSite: "禁止跨站读取工作站令牌", auth: "需要有效的管理员 Bearer JWT 才能获取工作站令牌",
     }))) return;
-    return sendJson(res, 200, { ok: true, token: readLocalWorkstationToken() });
+    const rawWsPort = url.searchParams.get("wsPort") || "";
+    const parsedWsPort = /^\d+$/.test(rawWsPort) ? Number(rawWsPort) : NaN;
+    const requestedWsPort = Number.isInteger(parsedWsPort) && parsedWsPort >= 1024 && parsedWsPort <= 65535
+      ? parsedWsPort
+      : null;
+    return sendJson(res, 200, {
+      ok: true,
+      token: readLocalWorkstationToken({
+        isolated: currentDevInstanceIsolated(),
+        requestedWsPort,
+        expectedWsPort: ARGS.worktreeEnv.workstationPort,
+        dataDir: ARGS.dataDir,
+      }),
+    });
   }
 
   if (req.method === "POST" && p === "/__dev/restart-workstation") {
@@ -706,7 +772,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
     const reqHost = req.headers.host || `127.0.0.1:${ARGS.port}`;
     const origin = /^localhost(:\d+)?$/i.test(reqHost) ? `http://localhost:${ARGS.port}` : /^127\.0\.0\.1(:\d+)?$/.test(reqHost) ? `http://127.0.0.1:${ARGS.port}` : `http://${reqHost}`;
     return sendJson(res, 200, {
-      ok: true, mode: "local-dev", envStage: "local", apiUrl: `${origin}/wxtz-api`,
+      ok: true, mode: "local-dev", envStage: "local", runId: ARGS.runId, mockPorts: ARGS.mockPorts,
+      isolated: currentDevInstanceIsolated(), apiUrl: `${origin}/wxtz-api`,
       stagingApiUrl, prodApiUrl: prodApiUrl || null, cloudApiUrl: stagingApiUrl,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
       devPanelUrl: `${origin}/dev`, adminToken: freshToken, ports: portModes(), counts,

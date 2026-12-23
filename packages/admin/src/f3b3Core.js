@@ -3,14 +3,20 @@ import { toCstDate } from "./sharedDoudianRules.js";
 export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
+export const DEFAULT_LOCAL_DEV_PORT = 3880;
+export const DEFAULT_WORKSTATION_PORT = 3881;
 /** @param {Location | { hostname?: string; search?: string } | null} [loc] */
 export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
   try {
-    if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return 3881;
+    if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return DEFAULT_WORKSTATION_PORT;
     const raw = new URLSearchParams(String(loc.search || "")).get("wsPort") || "";
     const p = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : 3881;
-  } catch (err) { console.warn("[admin] resolveLoopbackWorkstationPort failed:", errMsg(err)); return 3881; }
+    return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : DEFAULT_WORKSTATION_PORT;
+  } catch (err) { console.warn("[admin] resolveLoopbackWorkstationPort failed:", errMsg(err)); return DEFAULT_WORKSTATION_PORT; }
+}
+/** @param {Location | { hostname?: string; search?: string } | null} [loc] */
+export function hasCustomLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
+  return resolveLoopbackWorkstationPort(loc) !== DEFAULT_WORKSTATION_PORT;
 }
 const _WS_PORT = resolveLoopbackWorkstationPort();
 export const WORKSTATION_HTTP = `http://127.0.0.1:${_WS_PORT}`;
@@ -331,7 +337,7 @@ function initialAuthedState() {
 export const STATE = {
   ...initialAuthedState(),
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY), adminToken: storageGet(JWT_SESSION_KEY),
-  localDevApiUrl: "", localDevAdminToken: "", stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: DEFAULT_PROD_API_URL, cloudApiUrl: DEFAULT_PROD_API_URL,
+  localDevApiUrl: "", localDevAdminToken: "", localDevIsolated: false, stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: DEFAULT_PROD_API_URL, cloudApiUrl: DEFAULT_PROD_API_URL,
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY), authEpoch: 0, tab: "inbox", busy: false,
   wsOnline: false, wsSnapshot: null, selfCheckRunning: false, selfCheckReport: null, selfCheckError: "",
   autoSelfCheckTriggered: false, showWeaverRows: false, mode: "confirm", inboxFilter: "all",
@@ -423,8 +429,35 @@ export const formatWorkstationError = (/** @type {unknown} */ err) => {
   const raw = errMsg(err);
   return /Failed to fetch|NetworkError|Load failed|ECONNREFUSED|fetch failed/i.test(raw) ? "本机电脑助手未启动（请在终端运行 npm run workstation）" : raw;
 };
-export const isLoopbackOriginPage = () =>
-  typeof location !== "undefined" && location.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
+/** @param {Location | { protocol?: string; hostname?: string } | null} [loc] */
+export const isLoopbackOriginPage = (loc = typeof location !== "undefined" ? location : null) =>
+  Boolean(loc && loc.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(String(loc.hostname || "")));
+
+/** @param {Location | { protocol?: string; hostname?: string; port?: string; origin?: string; href?: string } | null} loc */
+function resolveLoopbackPagePort(loc) {
+  if (!loc) return null;
+  const rawExplicit = String(loc.port || "").trim();
+  if (/^\d+$/.test(rawExplicit)) return Number(rawExplicit);
+  const rawUrl = String(loc.origin || loc.href || "").trim();
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port && /^\d+$/.test(parsed.port)) return Number(parsed.port);
+    return parsed.protocol === "http:" ? 80 : null;
+  } catch (err) {
+    console.warn("[admin] resolveLoopbackPagePort failed:", errMsg(err));
+    return null;
+  }
+}
+
+/** @param {Location | { protocol?: string; hostname?: string; port?: string; origin?: string; href?: string; search?: string } | null} [loc] */
+export function isIsolatedLocalDevPage(loc = typeof location !== "undefined" ? location : null) {
+  if (STATE.localDevIsolated) return true;
+  if (!isLoopbackOriginPage(loc)) return false;
+  if (hasCustomLoopbackWorkstationPort(loc)) return true;
+  const pagePort = resolveLoopbackPagePort(loc);
+  return pagePort !== null && pagePort !== DEFAULT_LOCAL_DEV_PORT;
+}
 
 function isEquivalentLoopbackApi(/** @type {string} */ configuredUrl, /** @type {string} */ sameOriginApi) {
   if (!configuredUrl || configuredUrl === sameOriginApi) return true;
@@ -568,9 +601,22 @@ export function computeDualEnvState() {
 export async function refreshLoopbackWorkstationToken(force = false) {
   const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
   if (!isLoopbackOriginPage() || !bearer) return "";
-  if (!force && STATE.workstationToken) return STATE.workstationToken;
+  const customWsPort = hasCustomLoopbackWorkstationPort();
+  const isolatedLocalDev = isIsolatedLocalDevPage();
+  const existing = String(STATE.workstationToken || localStorageGet(WS_TOKEN_STORAGE_KEY) || "").trim();
+  if ((customWsPort || isolatedLocalDev) && existing) {
+    STATE.workstationToken = existing;
+    return existing;
+  }
+  if (!force && existing) {
+    STATE.workstationToken = existing;
+    return existing;
+  }
   try {
-    const res = await fetch("/__dev/workstation-token", { headers: { Authorization: `Bearer ${bearer}` } });
+    const tokenUrl = customWsPort
+      ? `/__dev/workstation-token?wsPort=${resolveLoopbackWorkstationPort()}`
+      : "/__dev/workstation-token";
+    const res = await fetch(tokenUrl, { headers: { Authorization: `Bearer ${bearer}` } });
     const info = res.ok ? await res.json() : null;
     if (typeof info?.token === "string" && info.token.trim()) {
       STATE.workstationToken = info.token.trim(); localStorageSet(WS_TOKEN_STORAGE_KEY, STATE.workstationToken);
@@ -579,6 +625,11 @@ export async function refreshLoopbackWorkstationToken(force = false) {
   } catch (err) { console.warn("[admin] refreshLoopbackWorkstationToken failed:", errMsg(err)); }
   return "";
 }
+
+const canAutoRefreshWsToken = () =>
+  isLoopbackOriginPage()
+  && isAdminAuthed()
+  && (!(hasCustomLoopbackWorkstationPort() || isIsolatedLocalDevPage()) || !STATE.workstationToken);
 
 /** @param {number | undefined} [weaverCount] */
 export function computeDispatchWaveTimeoutMs(weaverCount = 1) {
@@ -596,7 +647,7 @@ export async function callWorkstation(/** @type {string} */ route, /** @type {un
   let json;
   try { json = await parseJsonResponse(res); }
   catch (parseErr) {
-    if ((res.status === 401 || res.status === 403) && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
+    if ((res.status === 401 || res.status === 403) && !reqOpts._retried && canAutoRefreshWsToken()) {
       STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
       if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
     }
@@ -607,7 +658,7 @@ export async function callWorkstation(/** @type {string} */ route, /** @type {un
     && errCode !== "PROD_AUTH_REQUIRED"
     && errCode !== "PROD_ENDPOINT_LOCKED"
     && (!errCode || errCode === "UNAUTHORIZED" || errCode === "FORBIDDEN");
-  if (isWsAuthErr && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
+  if (isWsAuthErr && !reqOpts._retried && canAutoRefreshWsToken()) {
     STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
     if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
   }
@@ -713,11 +764,17 @@ export async function bootstrapEndpoint() {
     }
     return syncAdminUserFromToken();
   }
+  STATE.localDevIsolated = false;
   if (location.protocol === "http:") {
     try {
       const res = await fetch("/__dev/bootstrap"), info = res.ok ? await res.json() : null;
       if (info?.mode === "local-dev" && info.apiUrl) {
         STATE.localDevApiUrl = info.apiUrl;
+        STATE.localDevIsolated = Boolean(
+          info.isolated === true
+          || info.mockPorts === true
+          || (typeof info.runId === "string" && info.runId.trim() !== "" && info.runId.trim() !== "local"),
+        );
         if (info.adminToken) STATE.localDevAdminToken = info.adminToken;
         if (typeof info.prodApiUrl === "string" && isValidHttpUrl(info.prodApiUrl)) {
           STATE.prodApiUrl = info.prodApiUrl;
@@ -751,7 +808,13 @@ export async function bootstrapEndpoint() {
   } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && (isLoop || (savedMode === "prod" && !STATE.prodApiUrl))) {
     applyCreds(STATE.localDevApiUrl, STATE.localDevAdminToken);
   }
-  if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) await refreshLoopbackWorkstationToken(true);
+  if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) {
+    const customWsPort = hasCustomLoopbackWorkstationPort();
+    const isolatedLocalDev = isIsolatedLocalDevPage();
+    if (customWsPort || !isolatedLocalDev) {
+      await refreshLoopbackWorkstationToken(!customWsPort && !isolatedLocalDev);
+    }
+  }
 }
 
 /** @typedef {import("./adminTypes.d.ts").AdminInboxTaskRaw & { photoUrls?: unknown; photoSlots?: { frontOnScaleCard?: unknown; sidePlumpness?: unknown } | null; photoFileIds?: unknown[]; aftersaleNote?: string; safeProofText?: string; courierName?: string; courierPhone?: string; stationPhone?: string; aftersaleReturnTrackingNo?: string; sampleTrackingNo?: string; sampleShippingMode?: string; smartAddr?: string; scene?: string; targetId?: string; skuName?: string; skuCode?: string; duplicateFlag?: boolean }} InboxRawExt */

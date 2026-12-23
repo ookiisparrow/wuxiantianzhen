@@ -574,6 +574,7 @@ export interface AdminState {
   endpointUrl: string;
   localDevApiUrl: string;
   localDevAdminToken: string;
+  localDevIsolated: boolean;
   stagingApiUrl: string;
   prodApiUrl: string;
   cloudApiUrl: string;
