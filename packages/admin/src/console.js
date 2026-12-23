@@ -1,13 +1,13 @@
 import {
-  DB_MODE_STORAGE_KEY, STATE, addLog, bootstrapEndpoint, callWorkstation, copyTextSafe, errMsg, getActiveDbMode,
-  hasCustomLoopbackWorkstationPort, isAdminAuthed, isIsolatedLocalDevPage, isLoopbackOriginPage, loadSettings,
-  loadStyleIntoStudio, loadSystemHealth, loadTabData, loadWeaversAndReviewers, loadWorkstationRiskIncidents,
-  localStorageGet, refreshOverview,
+  DB_MODE_STORAGE_KEY, STATE, addLog, bootstrapEndpoint, callWorkstation, computeSafeStockShareAllocation,
+  copyTextSafe, errMsg, getActiveDbMode, hasCustomLoopbackWorkstationPort, isAdminAuthed,
+  isIsolatedLocalDevPage, isLoopbackOriginPage, loadSettings, loadStyleIntoStudio, loadSystemHealth,
+  loadTabData, loadWeaversAndReviewers, loadWorkstationRiskIncidents, localStorageGet, refreshOverview,
 } from "./f3b3Core.js";
 import {
   getActivePart, patchProductDerivedUI, renderAll, renderAuthModalBody, renderBagStickerQrModalBody,
   renderCoolingModalBody, renderLightboxContent, renderPhonePreviewModalBody, renderReviewerModalBody,
-  renderSafeStockModalBody, renderSelfCheckModalBody, renderSettlementModalBody, renderSpotlightBody,
+  renderSelfCheckModalBody, renderSettlementModalBody, renderSpotlightBody,
   renderVideoPickerModalBody, renderWorkstationRailOnly, renderYarnModalBody, syncPartialRefundConfirmButton,
 } from "./f3b3Views.js";
 import { setDictEntry } from "./safeHtml.js";
@@ -25,6 +25,7 @@ import {
 import {
   commitCsvStep12, commitCsvStep3, commitCsvStep4, handleCsvFileSelection, handleCsvOp, handleDownloadProductXlsx,
   handlePublishProduct, handleSafeStockCalc, handleSafeStockPush, handleSafeStockXlsx, handleWsDownloadXlsx,
+  openSafeStockModal,
 } from "./controllers/csvImportController.js";
 import {
   connectWsBridge, grantWorkstation30d, handleAdminLoginSubmit, handleClearAlertWebhook, handleConfirmReadyWave,
@@ -71,7 +72,6 @@ const MODAL_BY_ID = /** @type {Record<string, [string, () => void]>} */ ({
 });
 const MODAL_BY_ATTR = /** @type {Record<string, [string, () => void]>} */ ({
   "data-open-cooling": ["coolingModal", renderCoolingModalBody],
-  "data-open-safestock": ["safeStockModal", renderSafeStockModalBody],
 });
 const TOGGLE_STATE_ID = /** @type {Record<string, "showAllLowBagQueue" | "showLegalEditor">} */ ({
   btnToggleLowBagQueue: "showAllLowBagQueue",
@@ -155,6 +155,7 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-as-confirm-refund": (id) => handleConfirmPendingAftersaleRefund(id),
   "data-spot-lookup": lookupSpotlightOrder,
   "data-open-weaver-drawer": async (v) => { if (!(STATE.weavers || []).some((x) => x.userId === v)) await runAction(loadWeaversAndReviewers, "加载织女"); openDrawer(v); },
+  "data-open-safestock": () => openSafeStockModal(),
   "data-say": (v) => showToast(v),
   "data-switch-db": handleSwitchDbMode, "data-tab": switchTab, "data-ws-action": handleWsAction,
   "data-toggle-env-popover": () => { STATE.envPopoverOpen = !STATE.envPopoverOpen; renderAll(); },
@@ -370,6 +371,16 @@ export function handleGlobalInput(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)) return;
   if (el.id === "spotlightInput") { STATE.spotlightQuery = el.value; STATE.spotlightLookupCard = null; return renderSpotlightBody(); }
+  if (el.id === "inpSsWeight") {
+    const raw = el.value.trim();
+    const num = raw === "" ? NaN : Number(raw);
+    if (Number.isFinite(num) && num >= 0 && num <= 100) {
+      STATE.safeStock.sasaWeightPct = Math.round(num);
+      const lbl = document.querySelector('#safeStockBody label[for="inpSsWeight"]');
+      if (lbl) lbl.textContent = computeSafeStockShareAllocation(STATE.studioAssets?.styles, STATE.safeStock.sasaWeightPct).label;
+    }
+    return;
+  }
   if (el.id === "inpAuthPasscode" && STATE.authInlineError) {
     STATE.authInlineError = "";
     const errEl = $("authInlineError");

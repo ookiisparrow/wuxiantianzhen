@@ -1,7 +1,7 @@
 import { mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseSpreadsheetBytes } from "../sharedDoudianCsvParse.js";
 import {
-  STATE, addLog, calcProductEconomics, callAdmin, callWorkstation, loadCatalogStudio, loadStyleIntoStudio,
-  parseBoundedInt, refreshOverview,
+  STATE, addLog, calcProductEconomics, callAdmin, callWorkstation, computeSafeStockShareAllocation,
+  isAdminAuthed, loadCatalogStudio, loadStyleIntoStudio, parseBoundedInt, refreshOverview,
 } from "../f3b3Core.js";
 import { renderAll, renderSafeStockModalBody } from "../f3b3Views.js";
 import { getSelectedCsvShopId, setSelectedCsvShopId } from "../views/settingsViews.js";
@@ -13,7 +13,7 @@ import {
 import { buildProductXlsxSpec, buildStockXlsxTargets, buildUnifiedCatalogPayload, clearProductDraftLocally } from "./productDraft.js";
 import {
   $, closeDialog, downloadClientXlsx, generateProductImportXlsxBytes, generateStockUpdateXlsxBytes,
-  runAction, safeRenderAll, showToast,
+  handleActionError, openModal, runAction, safeRenderAll, showToast,
 } from "./uiFeedback.js";
 
 let csvShopListenerBound = false;
@@ -349,27 +349,26 @@ export async function handleDownloadProductXlsx() {
   );
 }
 
+export async function openSafeStockModal() {
+  openModal("safeStockModal", renderSafeStockModalBody);
+  if (!isAdminAuthed()) return;
+  try {
+    await loadCatalogStudio();
+    if ($("safeStockModal")?.open) renderSafeStockModalBody();
+  } catch (err) {
+    handleActionError(err, "加载在售款式");
+  }
+}
+
 function safeStockPayload() {
   const horizonDays = parseBoundedInt($("inpSsHorizon")?.value, "制作窗口天数", 1, 14);
   const sasaPct = parseBoundedInt($("inpSsWeight")?.value, "主款占比", 0, 100);
-  const activeStyles = (STATE.studioAssets?.styles || [])
-    .filter((s) => !s?.status || s.status === "active")
-    .map((s) => String(s._id || "").trim())
-    .filter(Boolean);
-  const otherStyles = activeStyles.filter((code) => code !== "TZ-SASA-01");
-  /** @type {Record<string, number>} */
-  const shareWeights = { "TZ-SASA-01": sasaPct };
-  const restPct = Math.max(0, 100 - sasaPct);
-  if (otherStyles.length > 0) {
-    const each = restPct > 0 ? Number((restPct / otherStyles.length).toFixed(4)) : 0;
-    for (const code of otherStyles) setDictEntry(shareWeights, code, each);
-  } else {
-    setDictEntry(shareWeights, "TZ-PAPA-01", restPct);
-  }
+  const { shareWeights } = computeSafeStockShareAllocation(STATE.studioAssets?.styles, sasaPct);
   return { horizonDays, sasaPct, payload: { horizonDays, shareWeights } };
 }
 
 export const handleSafeStockCalc = () => runAction(async () => {
+  if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
   const { horizonDays, sasaPct, payload } = safeStockPayload();
   STATE.safeStock.horizonDays = horizonDays;
   STATE.safeStock.sasaWeightPct = sasaPct;
@@ -382,6 +381,7 @@ export const handleSafeStockCalc = () => runAction(async () => {
 }, "安全库存演算");
 
 export const handleSafeStockPush = () => runAction(async () => {
+  if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
   const { horizonDays, payload } = safeStockPayload();
   await callWorkstation("/api/workstation/sync-stock", payload);
   addLog(`已通过助手推送安全库存至抖店（H=${horizonDays}天）`);

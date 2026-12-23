@@ -14,8 +14,8 @@ Computes tonight's Douyin livestream sellable ceiling per style from active `liv
 
 ## Driving it with ego-browser and control-wxtz
 
-- **UI check (fresh `inbox` tab, before visiting `product`)**: Click `#btnManualMenu` -> `#manualMenuPopover details summary` -> `#manualMenuPopover button[data-open-safestock]`, verify `#inpSsHorizon`=`"5"` and `#inpSsWeight`=`"70"`, click `#btnSsCalc`, and confirm `#safeStockBody` renders `TZ-SASA-01` (`2` live-pool ready units + `14` craft capacity = `16`, since `mp`-pool weaver stock is excluded), `TZ-PAPA-01` (`1` + `4` = `5`), and `TZ-TEST-01` (`2` + `0` = `2`). Save `.verify-artifacts/<RUN_ID>/safe-stock.{snapshot.txt,png}`.
-- **CLI parity**: Run `control-wxtz.mjs api --run-id <RUN_ID> --role admin --action admin.liveSafeStockPlan --payload '{"horizonDays":5,"shareWeights":{"TZ-SASA-01":70,"TZ-PAPA-01":30}}'` and verify `data["TZ-SASA-01"].totalSafeQty` matches `#safeStockBody`.
+- **UI check (path-independent, both fresh `inbox` before visiting `product` and after visiting `product`)**: Click `#btnManualMenu` -> `#manualMenuPopover details summary` -> `#manualMenuPopover button[data-open-safestock]`, verify `#inpSsHorizon`=`"5"`, `#inpSsWeight`=`"70"`, and `label[for="inpSsWeight"]` shows `主款 TZ-SASA-01 工时占比（%，其余 2 款平分 30%：TZ-PAPA-01 15%、TZ-TEST-01 15%）`. Click `#btnSsCalc`, and confirm `#safeStockBody` renders identical numbers both before and after visiting `product`: `TZ-SASA-01` (`2` live-pool ready units + `14` craft capacity = `16`, since `mp`-pool weaver stock is excluded), `TZ-PAPA-01` (`1` + `2` = `3`), and `TZ-TEST-01` (`2` + `5` = `7`). Save `.verify-artifacts/<RUN_ID>/safe-stock.{snapshot.txt,png}`.
+- **CLI parity**: Run `control-wxtz.mjs api --run-id <RUN_ID> --role admin --action admin.liveSafeStockPlan --payload '{"horizonDays":5,"shareWeights":{"TZ-SASA-01":70,"TZ-PAPA-01":15,"TZ-TEST-01":15}}'` and verify `data["TZ-SASA-01"].totalSafeQty` (`16`), `data["TZ-PAPA-01"].totalSafeQty` (`3`), and `data["TZ-TEST-01"].totalSafeQty` (`7`) match `#safeStockBody`.
 
 ## Gotchas
 
