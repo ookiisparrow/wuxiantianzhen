@@ -59,6 +59,23 @@ export const DOUDIAN_PENDING_ORDER_STATUS_CODE = 2;
 export const DOUDIAN_PENDING_ORDER_STATUS_RE = /备货中|待发货/;
 export const DOUDIAN_ORDER_CLOSED_STATUS_RE = /已关闭|已取消|退款成功/;
 
+export const DOUDIAN_FORBIDDEN_TITLE_WORDS: readonly string[] = Object.freeze([
+  "零抽佣", "公益", "慈善", "助残",
+  "宝宝", "婴儿", "婴童", "幼童", "儿童", "少儿", "玩具", "安抚偶", "儿童玩具", "婴幼儿玩具",
+  "国家级", "世界级", "最高级", "第一品牌", "全网第一", "全网最低", "最便宜", "绝对", "极品", "顶级", "万能", "秒杀全网",
+]);
+
+export function computeDoudianTitleByteLength(title: string): number {
+  let bytes = 0;
+  for (const ch of String(title ?? "").trim()) bytes += (ch.codePointAt(0) ?? 0) <= 0x7f ? 1 : 2;
+  return bytes;
+}
+
+export function findForbiddenTitleWords(title: string): string[] {
+  const clean = String(title ?? "").trim();
+  return clean ? DOUDIAN_FORBIDDEN_TITLE_WORDS.filter((w) => clean.includes(w)) : [];
+}
+
 export type DoudianOrderStatusDecision = "pending" | "closed" | "non_pending";
 
 export function classifyDoudianOrderStatus(statusCode?: unknown, statusText?: unknown): DoudianOrderStatusDecision {
