@@ -1,8 +1,8 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, PROVINCE_SHORT_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, SHIPMENT_STATUS_SPEC, ZERO_FEN,
   addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRecruitFunnelId, asRefundId, asUserId,
-  buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, normalizeProvinceBase,
-  type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
+  buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, projectDoubleBlindWeaverIdentity,
+  type DoubleBlindWeaverProjection, type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
@@ -457,29 +457,7 @@ export async function selectReturnedPackageOrderIds(
   return matched.size > 0 ? existingOrderIds.filter((oid) => matched.has(oid)) : existingOrderIds;
 }
 
-const PROVINCE_BY_SHORT_CODE: Readonly<Record<string, string>> = Object.fromEntries(
-  Object.entries(PROVINCE_SHORT_CODES).map(([prov, code]) => [code, prov]),
-);
-
-export interface DoubleBlindWeaverProjection {
-  weaverProvince?: string;
-  weaverShortCode?: string;
-  weaverDisplayLabel?: string;
-}
-
-export function projectDoubleBlindWeaverIdentity(weaver: UserDoc | undefined): DoubleBlindWeaverProjection {
-  if (!weaver) return {};
-  const weaverShortCode = weaver.weaverNo?.trim().toUpperCase() || undefined;
-  const fromQuota = normalizeProvinceBase(weaver.cityQuotaKey?.split("-")[0] ?? "");
-  const fromCode = weaverShortCode && weaverShortCode.length >= 2 ? PROVINCE_BY_SHORT_CODE[weaverShortCode.slice(0, 2)] : undefined;
-  const weaverProvince = fromQuota || fromCode || undefined;
-  const weaverDisplayLabel = weaverProvince && weaverShortCode ? `${weaverProvince} · ${weaverShortCode}` : (weaverShortCode ?? weaverProvince);
-  return {
-    ...(weaverProvince ? { weaverProvince } : {}),
-    ...(weaverShortCode ? { weaverShortCode } : {}),
-    ...(weaverDisplayLabel ? { weaverDisplayLabel } : {}),
-  };
-}
+export { projectDoubleBlindWeaverIdentity, type DoubleBlindWeaverProjection };
 
 export interface BuyerOrderHistoryItem {
   order: OrderDoc; packageId?: string; packageStatus?: OrderPackageDoc["status"]; dueAt?: number; shippedAt?: number; signedAt?: number;

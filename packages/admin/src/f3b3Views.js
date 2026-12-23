@@ -391,7 +391,7 @@ function renderCsView() {
       <div class="sec-lbl"><span>抖店订单 X 光履约透视</span>${badge("b-muted", "只读无敏")}</div>
       <div class="filter-bar"><input id="inpCsLookupOrder" class="f1" value="${STATE.csLookupQuery || ""}" placeholder="输入抖店订单号查询…" />${btn("btn-soft btn-xs", "透视", html`id="btnCsLookupOrder"`)}</div>
       ${card ? html`${csRow("查询结果", html`<strong>${card.found ? (card.externalOrderId || "命中") : "未找到对应订单"}</strong>`)}${card.found ? html`${csRow("包裹状态", html`<strong class="c-brand">${card.packageStatus || "-"}</strong>`)}
-          ${csRow("匿名手艺人（无敏）", html`<strong>${card.weaverRegion || "江浙沪"} · ${card.weaverNo || "待派"}</strong>`)}
+          ${csRow("匿名手艺人（无敏）", html`<strong>${[card.weaverRegion, card.weaverNo].filter(Boolean).join(" · ") || "待派单"}</strong>`)}
           ${btn("btn-soft btn-sm", "一键复制无敏举证", html`data-copy-txt="${card.safeProofText || `订单 ${card.externalOrderId || ""} 当前状态：${card.packageStatus || ""}`}" data-copy-lbl="无敏举证话术"`)}
           ${isPackageEligibleForManualHold(card) ? btn("btn-warn btn-sm", "暂挂防自动发件", html`data-hold-pkg="${card.packageId || ""}"`) : ""}
           ${card.packageStatus === "manual_hold" ? html`<div class="fx g6">${btn("btn-primary btn-xs tap-btn", "解除暂挂", html`data-release-hold-pkg="${card.packageId || ""}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", html`data-reassign-hold-pkg="${card.packageId || ""}"`)}</div>` : ""}` : ""}`

@@ -1,9 +1,10 @@
 import {
   ACTIVE_PRE_SHIP, AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
-  AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES, asPackageId,
-  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, isSyntheticChildOfParent, normalizeDoudianShopId,
+  AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, REGION_LABELS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES, asPackageId,
+  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, isSyntheticChildOfParent,
+  normalizeDoudianShopId, normalizeProvinceBase, projectDoubleBlindWeaverIdentity,
   type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type ExternalOrderIndexDoc,
-  type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type ShipmentDoc, type UserDoc, type UserId,
+  type OrderFulfillmentCard, type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type ShipmentDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { runBounded } from "../../kit/concurrency.ts";
@@ -240,7 +241,58 @@ export async function recordSyncedDoudianFlags(db: DbAdapter, params: { items: R
   return { updatedCount };
 }
 
-export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: { externalOrderId: string }) {
+function buildOrderFulfillmentSafeProofText(input: {
+  externalOrderId: string;
+  packageStatus: OrderPackageDoc["status"];
+  skuSummary: string;
+  weaverRegion?: string;
+  weaverNo?: string;
+  trackingNo?: string;
+}): string {
+  const itemPart = input.skuSummary ? `（${input.skuSummary}）` : "";
+  const weaverLabel = [input.weaverRegion, input.weaverNo].filter(Boolean).join(" · ");
+  const weaverPart = weaverLabel ? `，承接手艺人 ${weaverLabel}` : "";
+  const trackPart = input.trackingNo ? `，运单号 ${input.trackingNo}` : "";
+  switch (input.packageStatus) {
+    case "confirming":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已收到，目前正在核对订单信息并安排排期，很快会为您分配专属手艺人。`;
+    case "waiting_dispatch":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}正在为您匹配档期合适的专属手艺人，派单后将第一时间投入手工钩织。`;
+    case "offered":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已派发给手艺人确认档期${weaverPart}，确认后将立即开始手工钩织。`;
+    case "making":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已由专属手艺人投入手工钩织制作${weaverPart}，完成后将进入质检与封袋发货环节。`;
+    case "photo_review":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已钩织完成${weaverPart}，目前正在进行成品照片质检审核，审核通过后即安排封袋发出。`;
+    case "awaiting_seal":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已通过成品审核${weaverPart}，目前正在贴码封袋打包，即将预约快递发出。`;
+    case "ready_to_ship":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已完成钩织、质检并封袋就绪${weaverPart}${trackPart}，正在安排快递上门揽收发出。`;
+    case "shipped":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已由手艺人发出${weaverPart}${trackPart}，快递正在派送途中，请留意物流动态。`;
+    case "signed":
+    case "settled_ready":
+    case "settled":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}已签收完成${weaverPart}${trackPart}，如有任何售后问题欢迎随时联系我们。`;
+    case "manual_hold":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}当前处于人工核查与排期协调中${weaverPart}，我们正在优先跟进，确认后立即推进履约。`;
+    case "lost_compensated":
+      return `您好，您的手工定制订单 ${input.externalOrderId}${itemPart}${trackPart}因物流异常已纳入平台兜底赔付处理，请留意退款或售后通知。`;
+    case "cancelled_full":
+    case "cancelled_made":
+      return `您好，您的订单 ${input.externalOrderId}${itemPart}已按取消流程处理完成，如有疑问欢迎随时联系我们。`;
+    case "returned":
+      return `您好，您的订单 ${input.externalOrderId}${itemPart}${trackPart}已进入退货完成状态，相关售后款项请留意平台通知。`;
+    case "quality_refunded":
+      return `您好，您的订单 ${input.externalOrderId}${itemPart}已按品质售后退款处理完成，请留意平台退款通知。`;
+    default: {
+      const _exhaustive: never = input.packageStatus;
+      return _exhaustive;
+    }
+  }
+}
+
+export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: { externalOrderId: string }): Promise<OrderFulfillmentCard> {
   const extId = safeTrimStr(params.externalOrderId);
   if (!extId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "externalOrderId 不能为空");
   const directIdx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId));
@@ -264,7 +316,7 @@ export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: {
     }
   }
   const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
-  if (!pkg || !idx) return { found: false as const, externalOrderId: extId };
+  if (!pkg || !idx) return { found: false, externalOrderId: extId };
   const matchedExternalOrderId = idx._id.replace(/^douyin_online:/, "");
   const [ship, weaver, reviews] = await Promise.all([
     db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
@@ -272,11 +324,26 @@ export async function lookupDoudianOrderFulfillmentCard(db: DbAdapter, params: {
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc" }),
   ]);
   reviews.sort((a, b) => b.createdAt - a.createdAt);
+  const proj = projectDoubleBlindWeaverIdentity(weaver ?? undefined);
+  let weaverRegion = proj.weaverProvince;
+  if (!weaverRegion && weaver) {
+    const sendAddr = await resolveDefaultWeaverSendAddress(db, weaver);
+    weaverRegion = normalizeProvinceBase(sendAddr?.province ?? "") || (weaver.regionCode ? REGION_LABELS[weaver.regionCode] : undefined);
+  }
+  const skuSummary = pkg.itemsSnapshot.map((i) => `${i.skuName || i.skuCode} ×${i.qty}`).join(" / ");
+  const safeProofText = buildOrderFulfillmentSafeProofText({
+    externalOrderId: extId,
+    packageStatus: pkg.status,
+    skuSummary,
+    weaverRegion,
+    weaverNo: weaver?.weaverNo,
+    trackingNo: ship?.trackingNo,
+  });
   return {
-    found: true as const, externalOrderId: extId, matchedExternalOrderId, matchedBy, packageId: pkg._id, packageStatus: pkg.status, weaverNo: weaver?.weaverNo,
+    found: true, externalOrderId: extId, matchedExternalOrderId, matchedBy, packageId: pkg._id, packageStatus: pkg.status,
+    weaverNo: weaver?.weaverNo, ...(weaverRegion ? { weaverRegion } : {}), safeProofText,
     startedMakingAt: pkg.acceptedAt, isMakingOrPast: !["confirming", "waiting_dispatch", "offered", "cancelled_full"].includes(pkg.status),
-    skuSummary: pkg.itemsSnapshot.map((i) => `${i.skuName || i.skuCode} ×${i.qty}`).join(" / "),
-    bagQrCode: pkg.bagQrCode, trackingNo: ship?.trackingNo, carrierCode: ship?.carrierCode, shipmentStatus: ship?.status,
+    skuSummary, bagQrCode: pkg.bagQrCode, trackingNo: ship?.trackingNo, carrierCode: ship?.carrierCode, shipmentStatus: ship?.status,
     pickedUpAt: ship?.pickedUpAt, signedAt: pkg.signedAt, sealedPhotoFileId: ship?.sealedPhotoFileId, qcPhotos: reviews[0]?.photoSlots, anomalyTypes: ship?.anomalyTypes,
   };
 }

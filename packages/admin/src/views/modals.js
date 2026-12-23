@@ -332,7 +332,7 @@ export function renderSpotlightBody() {
         ? html`${btn("btn-primary btn-xs tap-btn", "解除暂挂", html`data-release-hold-pkg="${c.packageId || ""}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", html`data-reassign-hold-pkg="${c.packageId || ""}"`)}`
         : "";
     rows.push(html`<div class="sub-panel" style="margin:6px"><div class="kv-line"><strong>订单查询：${c.externalOrderId || q}</strong>${cBadge}</div>
-      ${c.found ? html`<div class="q-sub">手艺人：${c.weaverRegion || "江浙沪"} · ${c.weaverNo || "待派单"}</div><div class="fx g6">${cProof}${cHold}</div>` : ""}</div>`);
+      ${c.found ? html`<div class="q-sub">手艺人：${[c.weaverRegion, c.weaverNo].filter(Boolean).join(" · ") || "待派单"}</div><div class="fx g6">${cProof}${cHold}</div>` : ""}</div>`);
   }
   /** @param {SafeHtml} attr @param {HtmlInterpolant} title @param {HtmlInterpolant} sub @param {HtmlInterpolant} right @returns {SafeHtml} */
   const sRow = (attr, title, sub, right) => html`<button class="spotlight-row" ${attr} type="button"><span>${title}<div class="q-sub">${sub}</div></span>${right}</button>`;
