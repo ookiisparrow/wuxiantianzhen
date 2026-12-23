@@ -32,6 +32,11 @@ function isLineTerminator(ch) {
   return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
 }
 
+function isLineCountBreak(src, idx) {
+  const ch = src[idx];
+  return ch === "\n" || ch === "\u2028" || ch === "\u2029" || (ch === "\r" && src[idx + 1] !== "\n");
+}
+
 function isWhitespace(ch) {
   return (
     ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\v" || ch === "\f" ||
@@ -159,7 +164,7 @@ function isDigit(ch) {
 }
 
 function blankPreservingNewlines(text) {
-  return text.replace(/[^\n]/g, " ");
+  return text.replace(/[^\n\r\u2028\u2029]/g, " ");
 }
 
 function containsLineTerminator(text) {
@@ -341,8 +346,8 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
           continue;
         }
         const esc = src.slice(i, i + 2);
-        emitBoth(esc, esc[1] === "\n" ? " \n" : "  ", esc);
-        if (esc[1] === "\n") line += 1;
+        emitBoth(esc, isLineTerminator(esc[1]) ? ` ${esc[1]}` : "  ", esc);
+        if (isLineCountBreak(src, i + 1)) line += 1;
         i += 2;
         continue;
       }
@@ -372,8 +377,8 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
         if (top.container === "paren" && top.isForHeader && !top.sawSemicolon) top.prevWasForOfLhs = false;
         return;
       }
-      emitBoth(c, c === "\n" ? "\n" : " ", c);
-      if (c === "\n") line += 1;
+      emitBoth(c, isLineTerminator(c) ? c : " ", c);
+      if (isLineCountBreak(src, i)) line += 1;
       i += 1;
     }
     hasLexAnomaly = true;
@@ -404,7 +409,7 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
       let closed = false;
       while (i < n) {
         if (src[i] === "*" && src[i + 1] === "/") { i += 2; closed = true; break; }
-        if (src[i] === "\n") line += 1;
+        if (isLineCountBreak(src, i)) line += 1;
         i += 1;
       }
       if (!closed) hasLexAnomaly = true;
@@ -414,16 +419,16 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
         emitMeta(blankPreservingNewlines(text));
       }
       sawWs = true;
-      if (text.includes("\n")) sawNewline = true;
-      if (containsLineTerminator(text)) sawLineTerm = true;
+      if (containsLineTerminator(text)) { sawNewline = true; sawLineTerm = true; }
       continue;
     }
 
     if (isWhitespace(ch)) {
-      const isAsciiWs = ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
-      if (ch === "\n") { line += 1; sawNewline = true; }
-      if (isLineTerminator(ch)) sawLineTerm = true;
-      if (isAsciiWs) sawWs = true;
+      const isLt = isLineTerminator(ch);
+      const isCollapsibleWs = ch === " " || ch === "\t" || isLt;
+      if (isLineCountBreak(src, i)) line += 1;
+      if (isLt) { sawNewline = true; sawLineTerm = true; }
+      if (isCollapsibleWs) sawWs = true;
       else if (buildCompact) { flushCompactWs(); compact += ch; }
       emitMeta(ch);
       i += 1;
@@ -513,8 +518,8 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
             continue;
           }
           const esc = src.slice(i, i + 2);
-          emitMeta(esc, esc[1] === "\n" ? " \n" : "  ");
-          if (esc[1] === "\n") line += 1;
+          emitMeta(esc, isLineTerminator(esc[1]) ? ` ${esc[1]}` : "  ");
+          if (isLineCountBreak(src, i + 1)) line += 1;
           i += 2;
           continue;
         }
@@ -526,7 +531,8 @@ function runJsLexer(src, { collectMetadata = true, collectTokens = false, buildC
           closed = true;
           break;
         }
-        if (collectMetadata) codeOnly += " ";
+        if (collectMetadata) codeOnly += isLineTerminator(c) ? c : " ";
+        if (isLineCountBreak(src, i)) line += 1;
         i += 1;
       }
       if (!closed) hasLexAnomaly = true;
