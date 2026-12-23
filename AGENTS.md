@@ -7,9 +7,11 @@
 - **事实源**：Schema、状态机、账本科目、路由与门禁以源码为准；业务底线见 [01-项目意图.md](docs/01-项目意图.md)、[02-调研记录.md](docs/02-调研记录.md)、[07-技术架构与全量Schema终稿.md](docs/07-技术架构与全量Schema终稿.md)。
 - **端形态**：仅做微信小程序、运营 Web 总控台与本机工作站，不做原生 iOS/Android 客户端。
 
-## 2. 验证与取证
+## 2. GitHub 协作、验证与取证
 
-- **合入与发版**：合入 `main` 走 PR 过 CI（[verify.yml](.github/workflows/verify.yml)）；发版前跑 `npm run check:remote-ci`。
+- **分支与提交**：从最新 `main` 拉特性分支（`<type>/<short-kebab>`，单 PR 只做一件事、保持最小 diff）；commit 与 PR 标题遵循 Conventional Commits（`feat:`/`fix:`/`refactor:`/`docs:`/`test:`/`chore:`）；发现无关老问题不静默修改，记入 PR 说明或另提 Issue。
+- **PR 与合入（单人 + 大模型）**：按 [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) 填写并关联 Issue（`Closes #N` / `Refs #N`）；未过全量检查先开 Draft PR，检查全绿再转 Ready，合入 `main` 走 PR 过 CI（[verify.yml](.github/workflows/verify.yml)）。推进 TLA+ `SYNC_COMMIT` 的 PR **必须用 Merge commit**（禁 Squash/Rebase，避免破坏 `git merge-base --is-ancestor` 校验）；其余普通 PR 推荐 Squash and merge（沿用 PR 标题）。本地 `npm run review:ai` 与外部大模型审 PR 统一遵循 [REVIEW_POLICY.md](.github/REVIEW_POLICY.md)。
+- **审批与安全边界**：触及 [CODEOWNERS](.github/CODEOWNERS) 或未获明确指令时，模型只推送并更新 PR，**不自行合并/关闭 PR、不删远端分支、不发 Tag/Release、不改 GitHub 仓库/Ruleset 设置**，也禁止对已有评审评论的分支强推重写历史；发版前跑 `npm run check:remote-ci`。
 - **E2E 取证**：改 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，按 [verify-wxtz](.agents/skills/verify-wxtz/SKILL.md) 实操取证；接口或选择器变动同步更新 `.agents/skills/verify-wxtz/features/`。
 
 ## 3. 本机环境与 HTML 预览
@@ -42,7 +44,7 @@
 | 12 道门禁全绿回执、禁 `--no-verify`、禁直推 `main` 与禁 `gh pr merge --admin` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)（[pre-push-guard.mjs](scripts/pre-push-guard.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
 | 堆叠 PR 自动触发全量远端 CI | [verify.yml](.github/workflows/verify.yml)、[correct_phase2_guards.test.ts](packages/cloud/src/__tests__/correct_phase2_guards.test.ts) |
 | 正式部署联锁与禁裸 `tcb deploy` | `npm run release:deploy`（[release-deploy.mjs](scripts/release-deploy.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
-| 复杂改动停止前复核 | [stop-complex-diff-guard.mjs](scripts/hooks/stop-complex-diff-guard.mjs) |
+| 复杂改动停止前复核与 AI 审查防死循环闸 | [stop-complex-diff-guard.mjs](scripts/hooks/stop-complex-diff-guard.mjs)、`npm run review:ai`（[ai-review-gate.mjs](scripts/ai-review-gate.mjs)、[REVIEW_POLICY.md](.github/REVIEW_POLICY.md)） |
 | 发件 WAL × 撤件 × 自动换快递模型同步 | `npm run check:formal-drift`、`npm run formal:dispatch-reship`（[check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs)、[verify-dispatch-reship-formal](.agents/skills/verify-dispatch-reship-formal/SKILL.md)） |
 | 毒丸隔离 × 合包拆单 × 现货库存模型同步 | `npm run check:formal-drift`、`npm run formal:order-split-stock`（[check-order-split-stock.mjs](scripts/formal/check-order-split-stock.mjs)、[verify-order-split-stock-formal](.agents/skills/verify-order-split-stock-formal/SKILL.md)） |
 | 14 天网银结款 × 5 分钟核销租约 × 退票复式账本模型同步 | `npm run check:formal-drift`、`npm run formal:payout-settlement`（[check-payout-settlement.mjs](scripts/formal/check-payout-settlement.mjs)、[verify-payout-settlement-formal](.agents/skills/verify-payout-settlement-formal/SKILL.md)） |

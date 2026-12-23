@@ -4,6 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  applyAiReviewGate,
+  extractChangedFilesFromSummary,
+  validateGateFinding,
+} from "./ai-review-gate.mjs";
+import {
   AI_REVIEW_RECEIPT_REL_PATH,
   AI_REVIEW_RECEIPT_SCHEMA_VERSION,
   DEFAULT_EFFORT,
@@ -26,6 +31,7 @@ export {
   AI_REVIEW_RECEIPT_REL_PATH,
   AI_REVIEW_RECEIPT_SCHEMA_VERSION,
   DEFAULT_EFFORT,
+  applyAiReviewGate,
   computeAiReviewReceiptDigest,
   computeDiffPatchId,
   evaluateAiReviewReceipt,
@@ -35,29 +41,19 @@ export {
 
 export const DEFAULT_TIMEOUT = "180s";
 export const DEFAULT_MAX_DIFF_BYTES = 60000;
+export const DEFAULT_HIGH_RISK_MODEL = "claude-opus-5-5";
 
-const VENDOR_ALIASES = new Map([
-  ["anthropic", "anthropic"],
-  ["claude", "anthropic"],
-  ["google", "google"],
-  ["gemini", "google"],
-  ["openai", "openai"],
-  ["gpt", "openai"],
-  ["codex", "openai"],
-]);
+const VENDOR_ALIASES = new Map([["anthropic", "anthropic"], ["claude", "anthropic"], ["google", "google"], ["gemini", "google"], ["openai", "openai"], ["gpt", "openai"], ["codex", "openai"]]);
+const MODEL_ALIASES = new Map([["opus", "claude-opus-5-5"], ["claude-opus", "claude-opus-5-5"], ["sonnet", "claude-sonnet-5-5"], ["claude-sonnet", "claude-sonnet-5-5"]]);
+const AGY_EFFORT_SUFFIX_RE = /^(claude-(?:opus|sonnet)-5-5|gemini-(?:4-(?:neon|carbon|hydrogen)|helium))-(low|medium|high|xhigh)$/i;
+const CLAUDE_5_5_MODEL_RE = /^claude-(?:opus|sonnet)-5-5$/i;
+const DISABLE_HIGH_RISK_TOKENS = new Set(["default", "auto", "off", "none"]);
 const CROSS_VENDOR_PRIORITY = Object.freeze(["anthropic", "google", "openai"]);
-const HIGH_RISK_PATH_RE =
-  /(?:^|[\t\n])(?:packages\/cloud\/src\/services\/|packages\/workstation\/src\/(?:drivers|ego)\/|formal\/|scripts\/(?:formal|audit)\/|\.github\/workflows\/)/m;
-
-const VALID_SEVERITIES = new Set(["blocker", "warning"]);
-const VALID_CATEGORIES = new Set([
-  "security",
-  "correctness",
-  "data-integrity",
-  "ux-copy",
-  "test-or-docs",
-  "other",
-]);
+const NON_PROD_TEST_FILE_RE = /(?:^|\/)(?:__tests__|__repro__)\/|\.test\.(?:[cm]?[tj]s|[tj]sx)$/;
+const HIGH_RISK_GUARD_TEST_RE = /^(?:scripts\/(?:audit|hooks|lint|formal)\/__tests__\/|packages\/[^/]+\/src\/__tests__\/[^/]*(?:guard|bypass|ratchet|hygiene)[^/]*\.test\.(?:[cm]?[tj]s|[tj]sx)$)/;
+const HIGH_RISK_FILE_RE = /^(?:packages\/cloud\/src\/(?:services|kit|runtime|ports)\/|packages\/workstation\/src\/(?:drivers|ego|writers|kernel)\/|packages\/workstation\/src\/stateStore\.ts$|formal\/|scripts\/(?:formal|audit|hooks)\/|scripts\/(?:ai-review(?:-[a-z0-9-]+)?|pre-push-guard|release-deploy)\.mjs$|scripts\/ai-review-schema\.json$|\.githooks\/|\.github\/workflows\/)/;
+const NON_FALLBACK_ERROR_RE = /invalid model selection|not recognized as a known model|conflicts with --effort|Invalid structured_output|Failed to spawn/i;
+const QUOTA_OR_CAPACITY_ERROR_RE = /third-party quota|quota (?:reached|exceeded|exhausted|limit)|out of (?:quota|prepaid ai credits)|insufficient (?:quota|credits)|credit balance|spending limit reached|pay-as-you-go usage not enabled|third-party models? (?:are |is )?(?:unavailable|disabled|not enabled)|resource_exhausted|rate[ _-]limit(?:ed)?|too many requests|\bhttp 429\b|\bstatus(?:\s+code)?\s*[:=]?\s*429\b|model capacity|overloaded/i;
 
 function readFlagValue(argv, index, flagName) {
   const value = argv[index + 1];
@@ -86,7 +82,7 @@ export function inferVendorFromModel(model) {
   if (typeof model !== "string") return null;
   const m = model.trim().toLowerCase();
   if (!m || m === "default") return null;
-  if (m.includes("claude") || m.includes("anthropic")) return "anthropic";
+  if (m === "opus" || m === "sonnet" || m.includes("claude") || m.includes("anthropic")) return "anthropic";
   if (m.includes("gemini") || m.includes("google")) return "google";
   if (m.startsWith("gpt-") || /^o[134](?:-|$)/.test(m) || m.includes("codex") || m.includes("openai")) {
     return "openai";
@@ -94,52 +90,83 @@ export function inferVendorFromModel(model) {
   return null;
 }
 
+function normalizeModelSpec(rawModel) {
+  const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!trimmed) return { isExplicitDefault: false, modelArg: null, embeddedEffort: null };
+  const lower = trimmed.toLowerCase();
+  if (lower === "default" || lower === "auto") return { isExplicitDefault: true, modelArg: null, embeddedEffort: null };
+  if (MODEL_ALIASES.has(lower)) return { isExplicitDefault: false, modelArg: MODEL_ALIASES.get(lower), embeddedEffort: null };
+  const suffixed = AGY_EFFORT_SUFFIX_RE.exec(trimmed);
+  if (suffixed) return { isExplicitDefault: false, modelArg: suffixed[1].toLowerCase(), embeddedEffort: suffixed[2].toLowerCase() };
+  return { isExplicitDefault: false, modelArg: trimmed, embeddedEffort: null };
+}
+
+function clampClaudeEffort(modelArg, effort) {
+  if (!modelArg || !CLAUDE_5_5_MODEL_RE.test(modelArg)) return effort;
+  if (effort === "xhigh" || effort === "max") return "high";
+  if (effort === "none") return "low";
+  return effort;
+}
+
 export function resolveReviewerRouting(opts = {}) {
   const authorVendor = normalizeVendorName(opts.authorVendor ?? process.env.WXTZ_AUTHOR_VENDOR ?? null);
   const explicitReviewerVendor = normalizeVendorName(opts.reviewerVendor ?? process.env.WXTZ_REVIEWER_VENDOR ?? null);
-  const rawModel =
-    opts.reviewerModel ??
-    opts.model ??
-    process.env.WXTZ_REVIEWER_MODEL ??
-    process.env.AI_REVIEW_MODEL ??
-    null;
-  const modelArg = typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : null;
-  const inferredVendor = inferVendorFromModel(modelArg);
+  const rawExplicitModel = opts.reviewerModel ?? opts.model ?? process.env.WXTZ_REVIEWER_MODEL ?? process.env.AI_REVIEW_MODEL ?? null;
+  const explicitTrimmed = typeof rawExplicitModel === "string" ? rawExplicitModel.trim() : "";
+  const envEffort = process.env.AI_REVIEW_EFFORT?.trim() || "";
+  const optEffort = typeof opts.effort === "string" ? opts.effort.trim() : "";
+  const hasExplicitEffort = typeof opts.explicitEffort === "boolean" ? opts.explicitEffort : Boolean(optEffort || envEffort);
+  const rawEffort = optEffort || envEffort || DEFAULT_EFFORT;
 
+  let tier = "standard";
+  let modelArg = null;
+  let effort = rawEffort;
+
+  if (explicitTrimmed.length > 0) {
+    const spec = normalizeModelSpec(explicitTrimmed);
+    tier = "explicit";
+    modelArg = spec.isExplicitDefault ? null : spec.modelArg;
+    effort = clampClaudeEffort(modelArg, !hasExplicitEffort && spec.embeddedEffort ? spec.embeddedEffort : rawEffort);
+  } else if (opts.highRisk) {
+    const rawHr = opts.highRiskModel ?? process.env.WXTZ_HIGH_RISK_REVIEWER_MODEL ?? process.env.AI_REVIEW_HIGH_RISK_MODEL ?? DEFAULT_HIGH_RISK_MODEL;
+    const hrTrimmed = typeof rawHr === "string" ? rawHr.trim() : "";
+    if (hrTrimmed.length > 0 && !DISABLE_HIGH_RISK_TOKENS.has(hrTrimmed.toLowerCase())) {
+      const spec = normalizeModelSpec(hrTrimmed);
+      const hrVendor = inferVendorFromModel(spec.modelArg);
+      const matchesExplicitVendor = !explicitReviewerVendor || !hrVendor || hrVendor === explicitReviewerVendor;
+      const avoidsSelfReview = !authorVendor || !hrVendor || hrVendor !== authorVendor;
+      if (!spec.isExplicitDefault && spec.modelArg && matchesExplicitVendor && avoidsSelfReview) {
+        tier = "high-risk";
+        modelArg = spec.modelArg;
+        effort = clampClaudeEffort(modelArg, !hasExplicitEffort && spec.embeddedEffort ? spec.embeddedEffort : rawEffort);
+      }
+    }
+  }
+
+  const inferredVendor = inferVendorFromModel(modelArg);
   let reviewerVendor = explicitReviewerVendor ?? inferredVendor;
-  if (!reviewerVendor && authorVendor) {
-    reviewerVendor = CROSS_VENDOR_PRIORITY.find((v) => v !== authorVendor) ?? "cross-default";
-  }
-  if (!reviewerVendor) {
-    reviewerVendor = "auto";
-  }
+  if (!reviewerVendor && authorVendor) reviewerVendor = CROSS_VENDOR_PRIORITY.find((v) => v !== authorVendor) ?? "cross-default";
+  if (!reviewerVendor) reviewerVendor = "auto";
 
   const reviewerModel = modelArg ?? "default";
-  const crossVendor = Boolean(
-    authorVendor && reviewerVendor && reviewerVendor !== "auto" && authorVendor !== reviewerVendor,
-  );
-  const effort =
-    typeof opts.effort === "string" && opts.effort.trim().length > 0
-      ? opts.effort.trim()
-      : process.env.AI_REVIEW_EFFORT?.trim() || DEFAULT_EFFORT;
+  const crossVendor = Boolean(authorVendor && reviewerVendor && reviewerVendor !== "auto" && authorVendor !== reviewerVendor);
+  const fallbackEnabled = opts.fallbackOnQuota !== false && process.env.AI_REVIEW_NO_FALLBACK !== "1";
+  const isThirdParty = Boolean(modelArg && (inferredVendor === "anthropic" || inferredVendor === "openai"));
+  const fallback = isThirdParty && fallbackEnabled
+    ? { reviewerVendor: "google", reviewerModel: "default", modelArg: null, effort: clampClaudeEffort(DEFAULT_HIGH_RISK_MODEL, effort) }
+    : null;
 
-  return {
-    authorVendor,
-    reviewerVendor,
-    reviewerModel,
-    modelArg,
-    effort,
-    crossVendor,
-  };
+  return { authorVendor, reviewerVendor, reviewerModel, modelArg, effort, crossVendor, tier, fallback };
 }
 
 const VALUE_FLAG_HANDLERS = new Map([
   ["--base", (opts, value) => { opts.base = value; }],
   ["--model", (opts, value) => { opts.model = value; opts.reviewerModel = value; }],
   ["--reviewer-model", (opts, value) => { opts.model = value; opts.reviewerModel = value; }],
+  ["--high-risk-model", (opts, value) => { opts.highRiskModel = value; }],
   ["--author-vendor", (opts, value) => { opts.authorVendor = value; }],
   ["--reviewer-vendor", (opts, value) => { opts.reviewerVendor = value; }],
-  ["--effort", (opts, value) => { opts.effort = value; }],
+  ["--effort", (opts, value) => { opts.effort = value; opts.explicitEffort = true; }],
   ["--timeout", (opts, value) => { opts.timeout = value; }],
   ["--agy-bin", (opts, value) => { opts.agyBin = value; }],
   [
@@ -156,14 +183,18 @@ const VALUE_FLAG_HANDLERS = new Map([
 
 export function parseCliArgs(argv) {
   const explicitModel = process.env.WXTZ_REVIEWER_MODEL || process.env.AI_REVIEW_MODEL || null;
+  const envEffort = process.env.AI_REVIEW_EFFORT?.trim() || "";
   const opts = {
     cached: false,
     base: null,
     model: explicitModel,
     reviewerModel: explicitModel,
+    highRiskModel: process.env.WXTZ_HIGH_RISK_REVIEWER_MODEL || process.env.AI_REVIEW_HIGH_RISK_MODEL || null,
     authorVendor: process.env.WXTZ_AUTHOR_VENDOR || null,
     reviewerVendor: process.env.WXTZ_REVIEWER_VENDOR || null,
-    effort: process.env.AI_REVIEW_EFFORT || DEFAULT_EFFORT,
+    effort: envEffort || DEFAULT_EFFORT,
+    explicitEffort: envEffort.length > 0,
+    fallbackOnQuota: process.env.AI_REVIEW_NO_FALLBACK !== "1",
     timeout: DEFAULT_TIMEOUT,
     maxDiffBytes: DEFAULT_MAX_DIFF_BYTES,
     json: false,
@@ -175,6 +206,8 @@ export function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === "--cached" || arg === "--staged") {
       opts.cached = true;
+    } else if (arg === "--no-fallback") {
+      opts.fallbackOnQuota = false;
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "-h" || arg === "--help") {
@@ -242,12 +275,17 @@ function collectUntrackedContext(rootDir) {
       continue;
     }
 
+    if (buf.length === 0) {
+      diffChunks.push(`diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n`);
+      continue;
+    }
+
     const text = buf.toString("utf8");
-    const prefixed = text
-      .split("\n")
-      .map((line) => `+${line}`)
-      .join("\n");
-    diffChunks.push(`diff --git a/${relPath} b/${relPath}\nnew file\n--- /dev/null\n+++ b/${relPath}\n${prefixed}\n`);
+    const rawLines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+    const prefixed = rawLines.map((line) => `+${line}`).join("\n");
+    diffChunks.push(
+      `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${rawLines.length} @@\n${prefixed}\n`,
+    );
   }
 
   return { summaryLines, diffChunks };
@@ -581,7 +619,23 @@ export function collectDiffContext(rootDir, opts = {}) {
 }
 
 export function isHighRiskFilesSummary(filesSummary) {
-  return HIGH_RISK_PATH_RE.test(String(filesSummary ?? ""));
+  for (const rawLine of String(filesSummary ?? "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const cols = line.split("\t");
+    const candidates = cols.length > 1 ? cols.slice(1) : [cols[0]];
+    for (const rawPath of candidates) {
+      const cleaned = rawPath
+        .replace(/ \(untracked\)$/, "")
+        .replace(/\\/g, "/")
+        .replace(/^\.\//, "");
+      if (!cleaned) continue;
+      if (HIGH_RISK_GUARD_TEST_RE.test(cleaned)) return true;
+      if (NON_PROD_TEST_FILE_RE.test(cleaned)) continue;
+      if (HIGH_RISK_FILE_RE.test(cleaned)) return true;
+    }
+  }
+  return false;
 }
 
 export function buildReviewPrompt(diffContext, chunk = null) {
@@ -630,13 +684,17 @@ export function buildReviewPrompt(diffContext, chunk = null) {
     : [];
 
   return [
-    "You are performing a strict READ-ONLY single-turn code review for the wuxiantianzhen repository.",
+    "You are performing a strict READ-ONLY single-turn code review for the wuxiantianzhen repository (follow .github/REVIEW_POLICY.md).",
     "RULES:",
     "- Do NOT call any tools, do NOT read extra files, do NOT modify any files, and do NOT run any commands.",
     "- Base your review strictly on the CHANGED FILES and GIT DIFF provided below, and return ONLY JSON conforming to the provided JSON Schema in a single turn.",
+    "- Convergence goal: approve when the diff leaves the codebase healthier with no unacceptable new risk. Returning `findings: []` is the best outcome when no real introduced defect exists; do not invent or pad findings.",
     "- Do NOT report formatting, lint, style, or TypeScript compile nits (those are already enforced by `npm run verify`).",
-    "- Use `blocker` ONLY for real bugs, security/auth bypasses, secret leaks, data loss/corruption, broken state-machine/ledger/dispatch-reship invariants, or hard business redlines.",
-    "- Use `warning` for non-blocking edge cases, missing tests, or docs/skill drift.",
+    "- Classify `scope` FIRST for every finding: use `introduced` if this diff creates or worsens the issue (including breaking untouched callers or weakening tests/guards); use `preexisting` if the defect already existed unchanged before this diff.",
+    "- Never mark `scope: \"preexisting\"` as `blocker` (`AGENTS.md` §2 forbids unrelated old-code edits in feature PRs). Preexisting findings are always preserved as `warning` (never dropped) for follow-up Issue creation.",
+    "- Architecture boundary: `packages/cloud/src/routes/*.ts` and `kit/parse.ts` enforce boundary auth and input validation. Do NOT speculate about missing auth or validation inside internal `services/*` functions when callers sit outside this `-U3` diff.",
+    "- Use `blocker` ONLY for introduced real bugs, security/auth bypasses, secret leaks, data loss/corruption, broken state-machine/ledger/dispatch-reship invariants, build/CI/deploy breakage, or hard business redlines.",
+    "- Use `warning` for preexisting debt, non-blocking edge cases, missing tests, or docs/skill drift.",
     ...highRiskRules,
     "",
     "REPO BLIND SPOTS TO FOCUS ON:",
@@ -666,34 +724,30 @@ function makeRunnerError(reason, stderr) {
   };
 }
 
-function validateFinding(item, index) {
-  if (!item || typeof item !== "object" || Array.isArray(item)) {
-    return { ok: false, error: `findings[${index}] must be an object` };
+function extractEnvelopeError(stdout) {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed.startsWith("{")) return "";
+  try {
+    const parsed = JSON.parse(trimmed);
+    return typeof parsed?.error === "string" ? parsed.error.trim() : "";
+  } catch {
+    return "";
   }
-  if (!VALID_SEVERITIES.has(item.severity)) {
-    return { ok: false, error: `findings[${index}].severity invalid: ${String(item.severity)}` };
-  }
-  if (typeof item.file !== "string" || item.file.length === 0) {
-    return { ok: false, error: `findings[${index}].file must be a non-empty string` };
-  }
-  if (!VALID_CATEGORIES.has(item.category)) {
-    return { ok: false, error: `findings[${index}].category invalid: ${String(item.category)}` };
-  }
-  for (const field of ["title", "detail", "suggestion"]) {
-    if (typeof item[field] !== "string") {
-      return { ok: false, error: `findings[${index}].${field} must be a string` };
-    }
-  }
-  if (item.line !== undefined && (!Number.isInteger(item.line) || item.line < 1)) {
-    return { ok: false, error: `findings[${index}].line must be a positive integer when present` };
-  }
+}
 
-  const normalized = {
-    severity: item.severity, file: item.file, category: item.category,
-    title: item.title, detail: item.detail, suggestion: item.suggestion,
-    ...(item.line !== undefined ? { line: item.line } : {}),
-  };
-  return { ok: true, finding: normalized };
+function mergeErrorText(stderr, envelopeError) {
+  const base = String(stderr ?? "").trim();
+  const extra = String(envelopeError ?? "").trim();
+  if (!extra) return String(stderr ?? "");
+  if (!base) return extra;
+  return base.includes(extra) ? String(stderr ?? "") : `${base}\n${extra}`;
+}
+
+export function isThirdPartyQuotaError(verdict) {
+  if (!verdict || verdict.kind !== "runner_error") return false;
+  const haystack = `${verdict.reason ?? ""}\n${verdict.stderr ?? ""}`;
+  if (NON_FALLBACK_ERROR_RE.test(haystack)) return false;
+  return QUOTA_OR_CAPACITY_ERROR_RE.test(haystack);
 }
 
 export function evaluateAiReviewOutput(raw) {
@@ -702,7 +756,7 @@ export function evaluateAiReviewOutput(raw) {
   const stderr = String(raw?.stderr ?? "");
 
   if (exitCode !== 0) {
-    return makeRunnerError(`agy exited with non-zero status ${exitCode}`, stderr);
+    return makeRunnerError(`agy exited with non-zero status ${exitCode}`, mergeErrorText(stderr, extractEnvelopeError(stdout)));
   }
 
   const trimmed = stdout.trim();
@@ -718,7 +772,12 @@ export function evaluateAiReviewOutput(raw) {
   }
 
   if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return makeRunnerError("agy JSON envelope must be an object", stderr);
-  if (envelope.status !== "SUCCESS") return makeRunnerError(`agy envelope status was not SUCCESS (got ${String(envelope.status)})`, stderr);
+  if (envelope.status !== "SUCCESS") {
+    return makeRunnerError(
+      `agy envelope status was not SUCCESS (got ${String(envelope.status)})`,
+      mergeErrorText(stderr, typeof envelope.error === "string" ? envelope.error : ""),
+    );
+  }
 
   let payload = envelope.structured_output;
   if (payload === undefined || payload === null) {
@@ -734,30 +793,26 @@ export function evaluateAiReviewOutput(raw) {
   if (typeof payload.summary !== "string") return makeRunnerError("structured_output.summary must be a string", stderr);
   if (!Array.isArray(payload.findings)) return makeRunnerError("structured_output.findings must be an array", stderr);
 
-  const findings = [];
+  const validatedFindings = [];
   for (let i = 0; i < payload.findings.length; i += 1) {
-    const check = validateFinding(payload.findings[i], i);
+    const check = validateGateFinding(payload.findings[i], i);
     if (!check.ok) {
       return makeRunnerError(`Invalid structured_output schema: ${check.error}`, stderr);
     }
-    findings.push(check.finding);
+    validatedFindings.push(check.finding);
   }
 
-  const blockers = findings.filter((f) => f.severity === "blocker");
-  const warnings = findings.filter((f) => f.severity === "warning");
-  const status = blockers.length > 0 ? "block" : warnings.length > 0 ? "warn" : "pass";
-  const ok = blockers.length === 0;
-  const verdictExitCode = blockers.length > 0 ? 1 : 0;
+  const gated = applyAiReviewGate(validatedFindings);
 
   return {
     kind: "reviewed",
-    ok,
-    exitCode: verdictExitCode,
-    status,
+    ok: gated.ok,
+    exitCode: gated.exitCode,
+    status: gated.status,
     summary: payload.summary,
-    findings,
-    blockers,
-    warnings,
+    findings: gated.findings,
+    blockers: gated.blockers,
+    warnings: gated.warnings,
     meta: {
       durationSeconds:
         typeof envelope.duration_seconds === "number" && Number.isFinite(envelope.duration_seconds)
@@ -765,93 +820,142 @@ export function evaluateAiReviewOutput(raw) {
           : null,
       usage: envelope.usage ?? null,
       model: typeof envelope.model === "string" && envelope.model.trim().length > 0 ? envelope.model.trim() : null,
+      downgradedCount: gated.downgradedCount,
     },
   };
 }
 
 export function runReviewChunks(diffContext, opts = {}) {
-  const routing = opts.routing ?? resolveReviewerRouting(opts);
-  const chunks =
-    Array.isArray(diffContext.chunks) && diffContext.chunks.length > 0
-      ? diffContext.chunks
-      : [
-          {
-            index: 1,
-            total: 1,
-            packageKey: "all",
-            files: [],
-            filesSummary: diffContext.filesSummary ?? "",
-            diffText: diffContext.diffText ?? "",
-            bytes: Buffer.byteLength(diffContext.diffText ?? "", "utf8"),
-            partIndex: 1,
-            partCount: 1,
-          },
-        ];
+  const overallHighRisk = isHighRiskFilesSummary(diffContext.filesSummary);
+  const primaryRouting = opts.routing ?? resolveReviewerRouting({ ...opts, highRisk: overallHighRisk });
+  const standardRouting = primaryRouting.tier === "high-risk"
+    ? resolveReviewerRouting({ ...opts, reviewerModel: null, model: null, highRisk: false })
+    : primaryRouting;
+  const chunks = Array.isArray(diffContext.chunks) && diffContext.chunks.length > 0
+    ? diffContext.chunks
+    : [{ index: 1, total: 1, packageKey: "all", files: [], filesSummary: diffContext.filesSummary ?? "", diffText: diffContext.diffText ?? "", bytes: Buffer.byteLength(diffContext.diffText ?? "", "utf8"), partIndex: 1, partCount: 1 }];
   const chunkCount = chunks.length;
   const truncatedBytes = Number(diffContext.truncatedBytes ?? 0);
   const invokeChunk = opts.invokeChunk;
-
   const seenFindings = new Set();
   const findings = [];
   const summaries = [];
   const chunkUsages = [];
+  const usedVendors = [];
+  const usedModels = [];
+  const pushUnique = (arr, val) => { if (val && !arr.includes(val)) arr.push(val); };
   let totalDurationSeconds = 0;
   let hasDuration = false;
   let detectedModel = null;
+  let highRiskFallbackRouting = null;
+  let fallbackUsed = false;
+  let fallbackFrom = null;
+  let fallbackNoticeText = null;
+  let anyCrossVendor = false;
 
   for (const chunk of chunks) {
     const prompt = buildReviewPrompt(diffContext, chunk);
-    const chunkVerdict = invokeChunk(prompt, chunk, routing);
+    const chunkIsHighRisk = chunk.filesSummary ? isHighRiskFilesSummary(chunk.filesSummary) : overallHighRisk;
+    let chunkRouting = primaryRouting.tier === "high-risk"
+      ? (chunkIsHighRisk ? (highRiskFallbackRouting ?? primaryRouting) : standardRouting)
+      : (highRiskFallbackRouting ?? primaryRouting);
+    let chunkVerdict = invokeChunk(prompt, chunk, chunkRouting);
+    if ((!chunkVerdict || chunkVerdict.kind !== "reviewed") && !highRiskFallbackRouting && chunkRouting.fallback && isThirdPartyQuotaError(chunkVerdict)) {
+      fallbackUsed = true;
+      fallbackFrom = chunkRouting.reviewerModel;
+      const reasonLine = String(chunkVerdict.stderr || chunkVerdict.reason || "quota exhausted").split("\n")[0].trim().slice(0, 160);
+      const notice = `第三方模型 ${fallbackFrom} 配额不足或暂不可用（${reasonLine}），已自动回退至默认 Gemini 模型继续审查。`;
+      fallbackNoticeText = notice;
+      if (typeof opts.onFallback === "function") {
+        opts.onFallback({ chunkIndex: chunk.index, chunkTotal: chunk.total, fromModel: fallbackFrom, toModel: chunkRouting.fallback.reviewerModel, reason: reasonLine, notice });
+      }
+      highRiskFallbackRouting = {
+        ...chunkRouting,
+        ...chunkRouting.fallback,
+        tier: "fallback",
+        fallback: null,
+        crossVendor: Boolean(chunkRouting.authorVendor && chunkRouting.fallback.reviewerVendor !== "auto" && chunkRouting.authorVendor !== chunkRouting.fallback.reviewerVendor),
+      };
+      chunkRouting = highRiskFallbackRouting;
+      chunkVerdict = invokeChunk(prompt, chunk, chunkRouting);
+    }
     if (!chunkVerdict || chunkVerdict.kind !== "reviewed") {
       return chunkVerdict ?? makeRunnerError(`Chunk ${chunk.index}/${chunk.total} returned invalid verdict`, "");
     }
     if (chunkVerdict.summary) {
-      summaries.push(
-        chunkCount > 1 ? `[chunk ${chunk.index}/${chunk.total} ${chunk.packageKey}] ${chunkVerdict.summary}` : chunkVerdict.summary,
-      );
+      summaries.push(chunkCount > 1 ? `[chunk ${chunk.index}/${chunk.total} ${chunk.packageKey}] ${chunkVerdict.summary}` : chunkVerdict.summary);
     }
     for (const f of chunkVerdict.findings ?? []) {
-      const key = `${f.severity}|${f.file}|${f.line ?? ""}|${f.category}|${f.title}`;
+      const key = `${f.scope}|${f.severity}|${f.file}|${f.line ?? ""}|${f.category}|${f.title}`;
       if (seenFindings.has(key)) continue;
       seenFindings.add(key);
       findings.push(f);
     }
-    if (typeof chunkVerdict.meta?.durationSeconds === "number") {
-      totalDurationSeconds += chunkVerdict.meta.durationSeconds;
-      hasDuration = true;
-    }
-    if (chunkVerdict.meta?.usage !== null && chunkVerdict.meta?.usage !== undefined) {
-      chunkUsages.push(chunkVerdict.meta.usage);
-    }
-    if (!detectedModel && typeof chunkVerdict.meta?.model === "string" && chunkVerdict.meta.model.length > 0) {
-      detectedModel = chunkVerdict.meta.model;
-    }
+    if (typeof chunkVerdict.meta?.durationSeconds === "number") { totalDurationSeconds += chunkVerdict.meta.durationSeconds; hasDuration = true; }
+    if (chunkVerdict.meta?.usage !== null && chunkVerdict.meta?.usage !== undefined) chunkUsages.push(chunkVerdict.meta.usage);
+    const chunkDetected = typeof chunkVerdict.meta?.model === "string" && chunkVerdict.meta.model.length > 0 ? chunkVerdict.meta.model : null;
+    if (!detectedModel && chunkDetected) detectedModel = chunkDetected;
+    const effModel = chunkRouting.modelArg ?? chunkDetected ?? chunkRouting.reviewerModel;
+    const effVendor = fallbackUsed && chunkRouting === highRiskFallbackRouting
+      ? (inferVendorFromModel(chunkDetected) ?? chunkRouting.reviewerVendor)
+      : chunkRouting.reviewerVendor;
+    pushUnique(usedModels, effModel);
+    pushUnique(usedVendors, effVendor);
+    if (chunkRouting.crossVendor) anyCrossVendor = true;
   }
 
-  const blockers = findings.filter((f) => f.severity === "blocker");
-  const warnings = findings.filter((f) => f.severity === "warning");
-  const status = blockers.length > 0 ? "block" : warnings.length > 0 ? "warn" : "pass";
-  const reviewerModel = routing.modelArg ?? detectedModel ?? routing.reviewerModel;
+  if (fallbackUsed) {
+    const targetFile = chunks.find((c) => Array.isArray(c.files) && c.files.length > 0)?.files[0] || "scripts/ai-review.mjs";
+    const selfReviewNote = primaryRouting.authorVendor && !anyCrossVendor
+      ? ` Author vendor (${primaryRouting.authorVendor}) matches fallback vendor, so cross-vendor separation was degraded.`
+      : "";
+    findings.push({
+      scope: "introduced",
+      severity: "warning",
+      file: targetFile,
+      category: "other",
+      title: `Quota fallback degraded review from ${fallbackFrom} to default Gemini`,
+      detail: `${fallbackNoticeText ?? `Third-party quota exhausted on ${fallbackFrom}.`}${selfReviewNote}`,
+      suggestion: "Re-run npm run review:ai after third-party quota resets (or pass --no-fallback) when strict cross-vendor sign-off is required.",
+    });
+  }
+
+  const changedFiles = diffContext.filesSummary
+    ? extractChangedFilesFromSummary(diffContext.filesSummary)
+    : null;
+  const gated = applyAiReviewGate(findings, { changedFiles });
+  const singlePrimary = usedModels.length <= 1 && !fallbackUsed;
+  const reviewerVendor = singlePrimary ? primaryRouting.reviewerVendor : usedVendors.join("+") || primaryRouting.reviewerVendor;
+  const reviewerModel = singlePrimary
+    ? (primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel)
+    : usedModels.join("+") || (primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel);
+  const crossVendor = singlePrimary ? primaryRouting.crossVendor : anyCrossVendor;
+  const effort = singlePrimary ? primaryRouting.effort : (highRiskFallbackRouting ?? primaryRouting).effort;
 
   return {
     kind: "reviewed",
-    ok: blockers.length === 0,
-    exitCode: blockers.length > 0 ? 1 : 0,
-    status,
+    ok: gated.ok,
+    exitCode: gated.exitCode,
+    status: gated.status,
     summary: summaries.join(" | "),
-    findings,
-    blockers,
-    warnings,
+    findings: gated.findings,
+    blockers: gated.blockers,
+    warnings: gated.warnings,
     meta: {
       durationSeconds: hasDuration ? totalDurationSeconds : null,
       usage: chunkCount === 1 ? (chunkUsages[0] ?? null) : chunkUsages.length > 0 ? chunkUsages : null,
-      authorVendor: routing.authorVendor,
-      reviewerVendor: routing.reviewerVendor,
+      authorVendor: primaryRouting.authorVendor,
+      reviewerVendor,
       reviewerModel,
-      crossVendor: routing.crossVendor,
-      effort: routing.effort,
+      crossVendor,
+      effort,
+      tier: fallbackUsed ? "fallback" : primaryRouting.tier,
+      fallbackUsed,
+      fallbackFrom,
       chunkCount,
       truncatedBytes,
+      downgradedCount: gated.downgradedCount,
+      outsideDiffFileCount: gated.outsideDiffFileCount,
     },
   };
 }
@@ -866,12 +970,18 @@ function formatHumanReport(verdict, diffContext) {
   }
 
   const meta = verdict.meta ?? {};
-  const metaLabel = `vendor=${meta.reviewerVendor ?? "auto"} model=${meta.reviewerModel ?? "default"} effort=${meta.effort ?? DEFAULT_EFFORT} chunks=${meta.chunkCount ?? diffContext.chunkCount ?? 1} truncated=${meta.truncatedBytes ?? diffContext.truncatedBytes ?? 0}B`;
+  const tierPart = meta.tier ? ` tier=${meta.tier}` : "";
+  const fallbackPart = meta.fallbackFrom ? ` fallback=${meta.fallbackFrom}->${meta.reviewerModel ?? "default"}` : "";
+  const metaLabel = `vendor=${meta.reviewerVendor ?? "auto"} model=${meta.reviewerModel ?? "default"}${tierPart}${fallbackPart} effort=${meta.effort ?? DEFAULT_EFFORT} chunks=${meta.chunkCount ?? diffContext.chunkCount ?? 1} truncated=${meta.truncatedBytes ?? diffContext.truncatedBytes ?? 0}B`;
   const header = `[review:ai] ${verdict.status.toUpperCase()} — ${verdict.blockers.length} blocker(s), ${verdict.warnings.length} warning(s) | ${metaLabel} (${diffContext.scopeLabel})`;
   const lines = [header, `Summary: ${verdict.summary}`];
   for (const f of verdict.findings) {
     const loc = f.line ? `${f.file}:${f.line}` : f.file;
-    lines.push(`- [${f.severity.toUpperCase()}][${f.category}] ${loc} — ${f.title}`);
+    const sevLabel = f.downgradeReason
+      ? `WARNING (downgraded from BLOCKER: ${f.downgradeReason})`
+      : f.severity.toUpperCase();
+    const outsideTag = f.outsideDiffFile ? " [outside-diff-file]" : "";
+    lines.push(`- [${sevLabel}][${f.scope}][${f.category}] ${loc}${outsideTag} — ${f.title}`);
     lines.push(`  Detail: ${f.detail}`);
     lines.push(`  Suggestion: ${f.suggestion}`);
   }
@@ -888,6 +998,8 @@ Options:
   --reviewer-vendor <name>   Reviewer vendor override (or WXTZ_REVIEWER_VENDOR)
   --reviewer-model <name>    Reviewer model override (or WXTZ_REVIEWER_MODEL / AI_REVIEW_MODEL)
   --model <name>             Alias for --reviewer-model (or AI_REVIEW_MODEL env var)
+  --high-risk-model <name>   Auto model for high-risk paths (default: ${DEFAULT_HIGH_RISK_MODEL}; off/default disables)
+  --no-fallback              Disable automatic Gemini fallback when third-party quota is exhausted
   --effort <level>           Set reasoning effort level (default: ${DEFAULT_EFFORT}, or AI_REVIEW_EFFORT)
   --timeout <dur>            Set agy --print-timeout (default: ${DEFAULT_TIMEOUT})
   --max-diff-bytes <n>       Max diff bytes per review chunk (default: ${DEFAULT_MAX_DIFF_BYTES})
@@ -956,10 +1068,14 @@ function main() {
   }
 
   const absSchemaPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ai-review-schema.json");
-  const routing = resolveReviewerRouting(opts);
+  const routing = resolveReviewerRouting({ ...opts, highRisk: isHighRiskFilesSummary(diffContext.filesSummary) });
   const verdict = runReviewChunks(diffContext, {
+    ...opts,
     routing,
-    invokeChunk(prompt) {
+    onFallback({ notice }) {
+      console.error(`[review:ai] WARN — ${notice}`);
+    },
+    invokeChunk(prompt, _chunk, chunkRouting = routing) {
       const agyArgs = [
         "--sandbox",
         "--disable-slash-commands",
@@ -970,8 +1086,8 @@ function main() {
         "--print-timeout",
         opts.timeout,
       ];
-      if (routing.modelArg) agyArgs.push("--model", routing.modelArg);
-      if (routing.effort) agyArgs.push("--effort", routing.effort);
+      if (chunkRouting.modelArg) agyArgs.push("--model", chunkRouting.modelArg);
+      if (chunkRouting.effort) agyArgs.push("--effort", chunkRouting.effort);
       agyArgs.push("-p", prompt);
 
       const proc = spawnSync(opts.agyBin, agyArgs, {

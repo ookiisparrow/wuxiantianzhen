@@ -288,6 +288,8 @@ test("Formal TLA+ 6-way registration parity guard passes on live repo and fails 
 test("Agent docs forbid recommended bare tcb deploy commands while allowing explicit prohibitions", () => {
   const docPaths = [
     path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "CLAUDE.md"),
+    path.join(ROOT, ".github/REVIEW_POLICY.md"),
     ...walkMarkdownFiles(path.join(ROOT, ".agents")),
   ].filter((p) => fs.existsSync(p));
   assert.ok(docPaths.length >= 5, "Expected AGENTS.md and .agents markdown docs");

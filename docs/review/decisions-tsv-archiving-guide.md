@@ -27,6 +27,7 @@ F02	scripts/ai-review.mjs:210	warning	false-positive	anthropic/claude-sonnet-4-6
 规则要求：
 - 所有 `blocker` 只能取 `fix` 或 `false-positive`；若为 `false-positive`，`evidence` 必须附上可复跑命令或单测证明。
 - 所有 `defer` 必须写明跟踪 PR/Issue 编号与触发条件，不得只写「后续再看」。
+- `scope=preexisting` 的老问题若被模型误标为 `blocker`，会由 `scripts/ai-review-gate.mjs` 自动降级为 `warning`（保留原标注与原因，不卡当前 PR）；如需后续跟进，按 `defer` 记录对应 GitHub Issue 编号。
 - 单元格内禁止出现真实 Tab 或换行符；如需引用多段说明，精简为单行并指向 PR 评论锚点。
 
 ## 2. 脱敏红线

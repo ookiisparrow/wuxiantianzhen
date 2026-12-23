@@ -1,0 +1,25 @@
+name: 需求 / 任务单
+description: 记录新功能、改造或技术债务任务（单人与大模型协作）
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与背景
+      placeholder: 要解决什么问题、为什么要做
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围与边界（含不做项）
+      placeholder: 本次要改的模块/端，以及明确不纳入本次范围的内容
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      placeholder: 完成定义（功能表现、需通过的校验/E2E/形式化检查）
+    validations:
+      required: true

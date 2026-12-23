@@ -1,0 +1,30 @@
+name: Bug 报告
+description: 记录缺陷或回归问题（方便后续直接派给大模型定位与修复）
+labels: ["bug"]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: 现象与复现步骤
+      placeholder: 做了什么操作、实际出现了什么现象、报错日志或截图
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      placeholder: 正常应该发生什么
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 影响范围 / 相关文件（选填）
+      placeholder: 涉及的端（admin / cloud / workstation / mp-weaver / mp-buyer）或已知文件路径
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      placeholder: 怎样算修好（例如：单测覆盖、实操页面验证某行为）
+    validations:
+      required: true

@@ -20,6 +20,7 @@ dist/
 .deps-wm/
 .workbuddy/
 .interrogate/
+.review-tmp/
 
 # testing
 /coverage

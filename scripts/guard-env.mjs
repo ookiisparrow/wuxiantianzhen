@@ -21,7 +21,7 @@ const TRACKED_SENSITIVE_FILES = [
 const EXPECTED_PROD_WEAVER_APPID = "wx54503a5b14130683";
 const EXPECTED_PROD_CLOUDBASE_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 
-const SCAN_DIRS = ["packages", "scripts", ".agents", "AGENTS.md", "README.md", "package.json", "cloudbaserc.json", "cloudbaserc.prod.json"];
+const SCAN_DIRS = ["packages", "scripts", ".agents", ".github", "AGENTS.md", "CLAUDE.md", "README.md", "package.json", "cloudbaserc.json", "cloudbaserc.prod.json"];
 const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", "docs", "archive"]);
 
 const hits = [];

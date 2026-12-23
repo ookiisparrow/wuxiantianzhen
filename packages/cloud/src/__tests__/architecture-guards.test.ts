@@ -118,8 +118,11 @@ test("Doc guard: every DOM #id, data-tab, and cloud action in verify-wxtz exists
 test("Doc guard: all local markdown links in agent-facing docs and docs/ resolve to existing files without machine-local file:// URLs", () => {
   const docs = [
     path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "CLAUDE.md"),
     path.join(ROOT, "README.md"),
     path.join(ROOT, "design/DESIGN.md"),
+    path.join(ROOT, ".github/REVIEW_POLICY.md"),
+    path.join(ROOT, ".github/PULL_REQUEST_TEMPLATE.md"),
     ...walkFiles(path.join(ROOT, ".agents"), new Set([".md"])),
     ...walkFiles(path.join(ROOT, "docs"), new Set([".md"])),
     ...walkFiles(path.join(ROOT, "packages"), new Set([".md"]), new Set(["node_modules", "dist"])),
@@ -170,6 +173,24 @@ test("Doc guard: all local markdown links in agent-facing docs and docs/ resolve
     violations.push(...scanDocLinks(docPath, fs.readFileSync(docPath, "utf8")));
   }
   assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Doc guard: CLAUDE.md and AGENTS.md point to .github/REVIEW_POLICY.md and gate count matches REQUIRED_VERIFY_STEPS", async () => {
+  const receiptMod = (await import(pathToFileURL(path.join(ROOT, "scripts/verify-receipt.mjs")).href)) as {
+    REQUIRED_VERIFY_STEPS: readonly string[];
+  };
+  const claudeMd = fs.readFileSync(path.join(ROOT, "CLAUDE.md"), "utf8");
+  const agentsMd = fs.readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  const policyMd = fs.readFileSync(path.join(ROOT, ".github/REVIEW_POLICY.md"), "utf8");
+
+  assert.match(claudeMd, /\.github\/REVIEW_POLICY\.md/);
+  assert.match(agentsMd, /\.github\/REVIEW_POLICY\.md/);
+  const countMatch = policyMd.match(/enforces (\d+) automated gates/);
+  assert.ok(countMatch, ".github/REVIEW_POLICY.md must state exact automated gate count");
+  assert.equal(Number(countMatch[1]), receiptMod.REQUIRED_VERIFY_STEPS.length);
+  for (const step of receiptMod.REQUIRED_VERIFY_STEPS) {
+    assert.ok(policyMd.includes(`\`${step}\``), `.github/REVIEW_POLICY.md missing REQUIRED_VERIFY_STEPS entry: ${step}`);
+  }
 });
 
 test("Architecture guard: single-source Doudian rules stay in sync across shared, admin browser JS, and workstation in-page JS", async () => {
