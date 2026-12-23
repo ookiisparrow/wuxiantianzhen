@@ -1,0 +1,438 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  evaluateAiReviewReceiptForCommit,
+  isGenuineClaudePassReceipt,
+} from "./ai-review-receipt.mjs";
+import { validatePrMetadata } from "./check-pr-metadata.mjs";
+import {
+  evaluateRemoteCheckRuns,
+  loadRequiredCiChecks,
+  parseGithubOwnerRepo,
+  resolveGhBinary,
+} from "./check-remote-ci.mjs";
+import { PR_COMMENT_MARKER } from "./ci-ai-review.mjs";
+import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-receipt.mjs";
+
+export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const FORMAL_SYNC_COMMIT_DIFF_RE = /^[+-]\s*export\s+const\s+SYNC_COMMIT\s*=/m;
+const DEEPSEEK_HEADING_RE = /^### AI PR Review — (PASS|WARN)\s*$/m;
+const DEEPSEEK_META_RE =
+  /^- model=`([^`]+)` \| chunks=(\d+)\/(\d+) \| truncatedBytes=(\d+) \| blockers=(\d+) \| warnings=(\d+) \| downgraded=(\d+) \| commit=`([0-9a-f]{7,40})`\s*$/m;
+const DEEPSEEK_CAPPED_NOTE_RE = /exceeded `--max-chunks` cap/i;
+
+export function detectFormalSyncCommitAdvance(diffText) {
+  return FORMAL_SYNC_COMMIT_DIFF_RE.test(String(diffText ?? ""));
+}
+
+function pickLatestById(items) {
+  let chosen = null;
+  for (const item of items) {
+    if (!chosen) {
+      chosen = item;
+      continue;
+    }
+    const curId = Number(item?.id ?? 0);
+    const prevId = Number(chosen?.id ?? -1);
+    if (curId >= prevId) {
+      chosen = item;
+    }
+  }
+  return chosen;
+}
+
+export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
+  const normalizedHead = String(headSha ?? "").trim().toLowerCase();
+  if (!FULL_SHA_RE.test(normalizedHead)) {
+    return { ok: false, reason: `非法 PR HEAD SHA：${String(headSha)}` };
+  }
+
+  const dsRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter(
+    (run) => run && run.name === DEEPSEEK_CHECK_RUN_NAME,
+  );
+  const latestDsRun = pickLatestById(dsRuns);
+  if (!latestDsRun) {
+    return { ok: false, reason: `缺少远端 DeepSeek 审查任务 "${DEEPSEEK_CHECK_RUN_NAME}"` };
+  }
+  if (latestDsRun.status !== "completed") {
+    return { ok: false, reason: `远端 DeepSeek 审查任务仍在运行中 (${String(latestDsRun.status)})` };
+  }
+  if (latestDsRun.conclusion !== "success") {
+    return { ok: false, reason: `远端 DeepSeek 审查任务未成功 (${String(latestDsRun.conclusion)})` };
+  }
+
+  const botComments = (Array.isArray(comments) ? comments : []).filter(
+    (c) =>
+      c &&
+      typeof c.body === "string" &&
+      c.body.includes(PR_COMMENT_MARKER) &&
+      c.user?.login === "github-actions[bot]" &&
+      c.user?.type === "Bot",
+  );
+  const latestComment = pickLatestById(botComments);
+  if (!latestComment) {
+    return {
+      ok: false,
+      reason: "未找到 github-actions[bot] 发布的 DeepSeek AI PR Review 评论（拒绝非 Bot 伪造评论）",
+    };
+  }
+
+  const body = latestComment.body;
+  if (DEEPSEEK_CAPPED_NOTE_RE.test(body)) {
+    return { ok: false, reason: "DeepSeek 审查存在超过 --max-chunks 上限未审的分片" };
+  }
+
+  const headingMatch = DEEPSEEK_HEADING_RE.exec(body);
+  if (!headingMatch) {
+    return { ok: false, reason: "DeepSeek 审查结果不是 PASS 或 WARN（阻断、报错或跳过）" };
+  }
+  const verdict = headingMatch[1];
+
+  const metaMatch = DEEPSEEK_META_RE.exec(body);
+  if (!metaMatch) {
+    return { ok: false, reason: "DeepSeek 审查评论缺少合法的模型/分片/commit 元数据行" };
+  }
+
+  const model = metaMatch[1];
+  const reviewedChunks = Number(metaMatch[2]);
+  const totalChunks = Number(metaMatch[3]);
+  const truncatedBytes = Number(metaMatch[4]);
+  const blockers = Number(metaMatch[5]);
+  const warnings = Number(metaMatch[6]);
+  const downgraded = Number(metaMatch[7]);
+  const commitPrefix = metaMatch[8].toLowerCase();
+
+  if (!/^deepseek-/i.test(model)) {
+    return { ok: false, reason: `远端审查模型不是 DeepSeek（实得：${model}）` };
+  }
+  if (!Number.isInteger(reviewedChunks) || !Number.isInteger(totalChunks) || reviewedChunks < 1 || reviewedChunks !== totalChunks) {
+    return { ok: false, reason: `DeepSeek 审查分片不完整（chunks=${String(metaMatch[2])}/${String(metaMatch[3])}）` };
+  }
+  if (truncatedBytes !== 0) {
+    return { ok: false, reason: `DeepSeek 审查 diff 被截断（truncatedBytes=${truncatedBytes}）` };
+  }
+  if (blockers !== 0) {
+    return { ok: false, reason: `DeepSeek 审查存在 ${blockers} 个 blocker` };
+  }
+  const consistentCounts = (verdict === "PASS" && warnings === 0) || (verdict === "WARN" && warnings > 0);
+  if (!consistentCounts) {
+    return { ok: false, reason: `DeepSeek 审查结论 ${verdict} 与 warnings=${warnings} 不一致` };
+  }
+  if (!normalizedHead.startsWith(commitPrefix)) {
+    return {
+      ok: false,
+      reason: `DeepSeek 审查评论对应提交 ${commitPrefix} 与当前 PR HEAD ${normalizedHead.slice(0, 7)} 不一致`,
+    };
+  }
+
+  return {
+    ok: true,
+    status: verdict.toLowerCase(),
+    model,
+    reviewedChunks,
+    totalChunks,
+    warnings,
+    downgraded,
+    commitPrefix,
+    commentId: latestComment.id ?? null,
+  };
+}
+
+export function parsePrMergeArgs(argv) {
+  const opts = {
+    prNumber: null,
+    dryRun: false,
+    json: false,
+    requestedMethod: null,
+    claudeReceiptPath: null,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      opts.help = true;
+    } else if (arg === "--admin" || arg.startsWith("--admin=")) {
+      throw new Error("禁止使用 --admin 参数；请等待必填 CI 与双第三方大模型审查全部通过。");
+    } else if (arg === "--rebase") {
+      throw new Error("本仓库规则不支持 --rebase 合入；推进 SYNC_COMMIT 用 --merge，其余用 --squash。");
+    } else if (arg === "--dry-run") {
+      opts.dryRun = true;
+    } else if (arg === "--json") {
+      opts.json = true;
+    } else if (arg === "--merge") {
+      opts.requestedMethod = "merge";
+    } else if (arg === "--squash") {
+      opts.requestedMethod = "squash";
+    } else if (arg === "--pr" && argv[i + 1]) {
+      const n = Number(argv[i + 1]);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`Invalid PR number: ${argv[i + 1]}`);
+      opts.prNumber = n;
+      i += 1;
+    } else if (arg.startsWith("--pr=")) {
+      const raw = arg.slice("--pr=".length);
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`Invalid PR number: ${raw}`);
+      opts.prNumber = n;
+    } else if (arg === "--claude-receipt" && argv[i + 1]) {
+      opts.claudeReceiptPath = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith("--claude-receipt=")) {
+      const val = arg.slice("--claude-receipt=".length).trim();
+      if (!val) throw new Error("Invalid value for --claude-receipt");
+      opts.claudeReceiptPath = val;
+    } else if (!arg.startsWith("-") && opts.prNumber === null) {
+      const n = Number(arg);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`Invalid PR number: ${arg}`);
+      opts.prNumber = n;
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function defaultExec(cmd, args, cwd) {
+  return execFileSync(cmd, args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function parseJsonOrFail(raw, label) {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`${label} 返回非合法 JSON：${String(err)}`);
+  }
+}
+
+export function runPrMerge(rootDir, opts = {}) {
+  const prNumber = Number(opts.prNumber);
+  if (!Number.isInteger(prNumber) || prNumber < 1) {
+    return { ok: false, stage: "args", summary: `非法 PR 编号：${String(opts.prNumber)}` };
+  }
+
+  const ghBin = resolveGhBinary(opts.env ?? process.env);
+  const execGh = opts.execGh ?? ((args) => defaultExec(ghBin, args, rootDir));
+  const execGit = opts.execGit ?? ((args) => defaultExec("git", ["-c", "core.quotepath=false", ...args], rootDir));
+
+  let ownerRepo = opts.ownerRepo ?? null;
+  if (!ownerRepo) {
+    try {
+      ownerRepo = parseGithubOwnerRepo(execGit(["remote", "get-url", "origin"]));
+    } catch (err) {
+      return { ok: false, stage: "repo", summary: `无法读取 origin 远端地址：${String(err)}` };
+    }
+  }
+  if (!ownerRepo) {
+    return { ok: false, stage: "repo", summary: "无法从 origin 解析 GitHub owner/repo" };
+  }
+
+  let pr;
+  try {
+    pr = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${prNumber}`]), "PR metadata");
+  } catch (err) {
+    return { ok: false, stage: "pr-fetch", summary: `读取 PR #${prNumber} 信息失败：${String(err)}` };
+  }
+
+  if (pr?.state !== "open") {
+    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 不是 open 状态（实得：${String(pr?.state)}）` };
+  }
+  if (pr?.draft) {
+    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 仍是 Draft 状态，禁止合并` };
+  }
+  if (pr?.mergeable === false || pr?.mergeable_state === "dirty") {
+    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 与目标分支存在合并冲突` };
+  }
+
+  const headSha = String(pr?.head?.sha ?? "").trim();
+  const baseSha = String(pr?.base?.sha ?? "").trim();
+  const baseRef = String(pr?.base?.ref ?? "main").trim() || "main";
+  if (!FULL_SHA_RE.test(headSha) || !FULL_SHA_RE.test(baseSha)) {
+    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 缺少有效的 head/base commit SHA` };
+  }
+
+  const templatePath = path.join(rootDir, ".github/PULL_REQUEST_TEMPLATE.md");
+  const templateText = fs.existsSync(templatePath) ? fs.readFileSync(templatePath, "utf8") : undefined;
+  const metaRes = validatePrMetadata({ title: pr.title ?? "", body: pr.body ?? "", templateText });
+  if (!metaRes.ok) {
+    return { ok: false, stage: "pr-metadata", summary: metaRes.errors.join("；") };
+  }
+
+  if (!resolveCommitSha(rootDir, headSha) || !resolveCommitSha(rootDir, baseSha)) {
+    try {
+      execGit(["fetch", "--no-tags", "origin", baseRef, `pull/${prNumber}/head`]);
+    } catch (err) {
+      return { ok: false, stage: "git-fetch", summary: `拉取 PR #${prNumber} 提交对象失败：${String(err)}` };
+    }
+  }
+
+  let checkRuns = [];
+  try {
+    const checkJson = parseJsonOrFail(
+      execGh(["api", `repos/${ownerRepo}/commits/${headSha}/check-runs?per_page=100`]),
+      "check-runs",
+    );
+    checkRuns = Array.isArray(checkJson?.check_runs) ? checkJson.check_runs : [];
+  } catch (err) {
+    return { ok: false, stage: "remote-ci", summary: `读取 PR #${prNumber} check-runs 失败：${String(err)}` };
+  }
+
+  const requiredChecks = opts.requiredChecks ?? loadRequiredCiChecks(rootDir);
+  const ciRes = evaluateRemoteCheckRuns({
+    requiredChecks,
+    checkRuns,
+    commitSha: headSha,
+    pushedToOrigin: true,
+    allowReason: null,
+  });
+  if (!ciRes.ok || ciRes.bypassed) {
+    return { ok: false, stage: "remote-ci", summary: ciRes.summary };
+  }
+
+  const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
+    headCommit: headSha,
+    baseCommit: baseSha,
+    receiptPath: opts.claudeReceiptPath ?? null,
+  });
+  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model claude-opus-5-5 --no-fallback`;
+  if (!claudeEval.ok) {
+    return {
+      ok: false,
+      stage: "claude-review",
+      summary: `${claudeEval.reason}（${claudeEval.status}）。${remediation}`,
+    };
+  }
+  if (!isGenuineClaudePassReceipt(claudeEval.receipt)) {
+    const r = claudeEval.receipt;
+    return {
+      ok: false,
+      stage: "claude-review",
+      summary: `本地审查回执未满足 Claude 零 blocker 直合要求（status=${r?.status}, blockers=${r?.blockerCount}, vendor=${r?.reviewerVendor}, model=${r?.reviewerModel}）。${remediation}`,
+    };
+  }
+
+  let comments = [];
+  try {
+    const rawComments = parseJsonOrFail(
+      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${prNumber}/comments`]),
+      "PR comments",
+    );
+    comments = Array.isArray(rawComments) && Array.isArray(rawComments[0]) ? rawComments.flat() : rawComments;
+  } catch (err) {
+    return { ok: false, stage: "deepseek-review", summary: `读取 PR #${prNumber} 评论失败：${String(err)}` };
+  }
+
+  const deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns });
+  if (!deepseekRes.ok) {
+    return { ok: false, stage: "deepseek-review", summary: deepseekRes.reason };
+  }
+
+  let formalDiff = "";
+  try {
+    formalDiff = execGit(["diff", `${baseSha}...${headSha}`, "--", "scripts/formal/"]);
+  } catch (err) {
+    return { ok: false, stage: "merge-method", summary: `检查 SYNC_COMMIT diff 失败：${String(err)}` };
+  }
+  const advancesSyncCommit = detectFormalSyncCommitAdvance(formalDiff);
+  if (advancesSyncCommit && opts.requestedMethod === "squash") {
+    return {
+      ok: false,
+      stage: "merge-method",
+      summary: "推进 TLA+ SYNC_COMMIT 的 PR 禁止 Squash，必须使用 --merge 以保留 git merge-base --is-ancestor 祖先链",
+    };
+  }
+  const mergeMethod = advancesSyncCommit ? "merge" : (opts.requestedMethod ?? "squash");
+
+  const payload = {
+    ok: true,
+    dryRun: Boolean(opts.dryRun),
+    merged: false,
+    prNumber,
+    ownerRepo,
+    headSha,
+    baseRef,
+    mergeMethod,
+    advancesSyncCommit,
+    claude: {
+      status: claudeEval.receipt.status,
+      vendor: claudeEval.receipt.reviewerVendor,
+      model: claudeEval.receipt.reviewerModel,
+      warnings: claudeEval.receipt.warningCount,
+      receiptPath: claudeEval.receiptPath,
+    },
+    deepseek: deepseekRes,
+  };
+
+  if (opts.dryRun) {
+    return {
+      ...payload,
+      summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、Claude ${claudeEval.receipt.reviewerModel} ${claudeEval.receipt.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}），将使用 --${mergeMethod} 合入`,
+    };
+  }
+
+  try {
+    execGh(["pr", "merge", String(prNumber), `--${mergeMethod}`, "--match-head-commit", headSha, "--repo", ownerRepo]);
+  } catch (err) {
+    return { ok: false, stage: "merge-exec", summary: `执行 gh pr merge 失败：${String(err)}` };
+  }
+
+  return {
+    ...payload,
+    merged: true,
+    summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过双第三方大模型审查与远端 CI，并完成 --${mergeMethod} 合入`,
+  };
+}
+
+function printHelp() {
+  console.log(`Usage: npm run pr:merge -- <pr-number> [options]
+
+Options:
+  --dry-run                Validate all gates without merging
+  --merge                  Merge with merge commit (forced automatically for SYNC_COMMIT PRs)
+  --squash                 Merge with squash commit (default for non-SYNC_COMMIT PRs)
+  --claude-receipt <path>  Explicit local Claude v4 receipt path
+  --json                   Output JSON result
+  -h, --help               Show this help message
+`);
+}
+
+function main() {
+  let opts;
+  try {
+    opts = parsePrMergeArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`[pr:merge] BLOCKED (args) — ${String(err)}`);
+    process.exit(2);
+  }
+  if (opts.help) {
+    printHelp();
+    process.exit(0);
+  }
+  if (opts.prNumber === null) {
+    printHelp();
+    process.exit(2);
+  }
+
+  const rootDir = resolveGitToplevel(process.cwd()) ?? process.cwd();
+  const res = runPrMerge(rootDir, opts);
+  if (opts.json) {
+    console.log(JSON.stringify(res, null, 2));
+  } else if (res.ok) {
+    console.log(`[pr:merge] OK${res.dryRun ? " (DRY-RUN)" : ""} — ${res.summary}`);
+  } else {
+    console.error(`[pr:merge] BLOCKED (${res.stage}) — ${res.summary}`);
+  }
+  process.exit(res.ok ? 0 : 1);
+}
+
+if (isMainModule(import.meta.url)) {
+  main();
+}

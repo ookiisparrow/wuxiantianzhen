@@ -706,7 +706,7 @@ function parseBareTcbDeploySegment(tokens) {
   return null;
 }
 
-function parseGhAdminMergeSegment(tokens) {
+function parseBareGhPrMergeSegment(tokens) {
   let { idx } = consumeWrapperPrefix(tokens);
   if (idx >= tokens.length) return null;
   if (path.basename(tokens[idx]).toLowerCase() !== "gh") return null;
@@ -714,6 +714,7 @@ function parseGhAdminMergeSegment(tokens) {
   let repoArg = null;
   const positionals = [];
   let hasAdmin = false;
+  let hasHelp = false;
   let afterDoubleDash = false;
   for (let i = idx + 1; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -722,6 +723,10 @@ function parseGhAdminMergeSegment(tokens) {
       continue;
     }
     if (!afterDoubleDash) {
+      if (tok === "--help" || tok === "-h") {
+        hasHelp = true;
+        continue;
+      }
       if (tok === "--admin" || tok.startsWith("--admin=")) {
         hasAdmin = true;
         continue;
@@ -747,8 +752,111 @@ function parseGhAdminMergeSegment(tokens) {
     positionals.push(tok.toLowerCase());
   }
 
-  if (hasAdmin && positionals[0] === "pr" && positionals[1] === "merge") {
-    return { repoArg };
+  if (!hasHelp && positionals[0] === "pr" && positionals[1] === "merge") {
+    return { kind: "pr_merge", hasAdmin, repoArg };
+  }
+  return null;
+}
+
+const GH_API_VALUE_FLAGS = new Set([
+  "-H",
+  "--header",
+  "-q",
+  "--jq",
+  "-t",
+  "--template",
+  "--cache",
+  "--preview",
+  "--hostname",
+]);
+
+function parseGhApiPrMergeSegment(tokens) {
+  let { idx } = consumeWrapperPrefix(tokens);
+  if (idx >= tokens.length) return null;
+  if (path.basename(tokens[idx]).toLowerCase() !== "gh") return null;
+
+  const rest = tokens.slice(idx + 1);
+  let apiIdx = -1;
+  let repoArg = null;
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (GH_GLOBAL_VALUE_FLAGS.has(tok) && i + 1 < rest.length) {
+      if (tok === "-R" || tok === "--repo") repoArg = rest[i + 1];
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--repo=")) {
+      repoArg = tok.slice("--repo=".length);
+      continue;
+    }
+    if (tok.startsWith("-R") && tok.length > 2) {
+      repoArg = tok.slice(2);
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    if (tok.toLowerCase() === "api") {
+      apiIdx = i;
+    }
+    break;
+  }
+  if (apiIdx < 0) return null;
+
+  let method = null;
+  let hasWriteBody = false;
+  let hasGraphqlMergeMutation = false;
+  const positionals = [];
+  for (let i = apiIdx + 1; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === "--") {
+      positionals.push(...rest.slice(i + 1));
+      break;
+    }
+    if ((tok === "-X" || tok === "--method") && i + 1 < rest.length) {
+      method = rest[i + 1].toUpperCase();
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--method=")) {
+      method = tok.slice("--method=".length).toUpperCase();
+      continue;
+    }
+    if (tok.startsWith("-X") && tok.length > 2) {
+      method = tok.slice(2).toUpperCase();
+      continue;
+    }
+    if ((tok === "-f" || tok === "-F" || tok === "--raw-field" || tok === "--field" || tok === "--input") && i + 1 < rest.length) {
+      hasWriteBody = true;
+      if (/\bmergePullRequest\b/i.test(rest[i + 1])) {
+        hasGraphqlMergeMutation = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--raw-field=") || tok.startsWith("--field=") || tok.startsWith("--input=")) {
+      hasWriteBody = true;
+      if (/\bmergePullRequest\b/i.test(tok)) {
+        hasGraphqlMergeMutation = true;
+      }
+      continue;
+    }
+    if (GH_API_VALUE_FLAGS.has(tok) && i + 1 < rest.length) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    positionals.push(tok);
+    if (/\bmergePullRequest\b/i.test(tok)) {
+      hasGraphqlMergeMutation = true;
+    }
+  }
+
+  const endpoint = positionals[0] ?? "";
+  if (endpoint.toLowerCase() === "graphql" && hasGraphqlMergeMutation) {
+    return { kind: "api_merge", hasAdmin: false, repoArg };
+  }
+  const restMergeMatch = /(?:^|\/)(?:repos\/([^/]+\/[^/]+)\/)?pulls\/\d+\/merge(?:$|\?)/i.exec(endpoint);
+  if (restMergeMatch && (method === "PUT" || (method === null && hasWriteBody))) {
+    return { kind: "api_merge", hasAdmin: false, repoArg: repoArg ?? restMergeMatch[1] ?? null };
   }
   return null;
 }
@@ -871,17 +979,29 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
       continue;
     }
 
-    const ghAdminMerge = parseGhAdminMergeSegment(seg);
-    if (ghAdminMerge) {
+    const ghMerge = parseBareGhPrMergeSegment(seg) ?? parseGhApiPrMergeSegment(seg);
+    if (ghMerge) {
       const cwdRepo = resolveGitToplevel(trackedCwd);
       const inGuardedRepo = Boolean(cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs")));
       const targetsThisRepo =
-        typeof ghAdminMerge.repoArg === "string" &&
-        /(?:^|[/:])wuxiantianzhen(?:\.git)?\/?$/i.test(ghAdminMerge.repoArg.trim());
+        typeof ghMerge.repoArg === "string" &&
+        /(?:^|[/:])wuxiantianzhen(?:\.git)?\/?$/i.test(ghMerge.repoArg.trim());
       if (inGuardedRepo || targetsThisRepo) {
+        if (ghMerge.hasAdmin) {
+          return {
+            decision: "deny",
+            reason: "禁止使用 `gh pr merge --admin`（及任何裸 `gh pr merge`）绕过分支保护、双第三方大模型审查或必填 CI，请统一通过 `./scripts/with-node.sh npm run pr:merge -- <pr>` 联锁合入。",
+          };
+        }
+        if (ghMerge.kind === "api_merge") {
+          return {
+            decision: "deny",
+            reason: "禁止通过 `gh api` 直接调用 PR merge 接口绕过双第三方大模型审查门禁，请统一通过 `./scripts/with-node.sh npm run pr:merge -- <pr>` 联锁合入。",
+          };
+        }
         return {
           decision: "deny",
-          reason: "禁止使用 `gh pr merge --admin` 绕过分支保护或必填 CI，请先通过 `npm run check:remote-ci` 确认远端 CI 全绿后使用 `gh pr merge <pr> --merge`。",
+          reason: "禁止直接执行裸 `gh pr merge`，请统一通过 `./scripts/with-node.sh npm run pr:merge -- <pr>` 校验双第三方大模型（Claude + DeepSeek）过审与远端 CI 全绿后合入。",
         };
       }
       continue;

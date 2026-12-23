@@ -240,7 +240,7 @@ test("pre-commit-verify-guard blocks bare tcb/cloudbase deploy commands and poin
   }
 });
 
-test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge --admin", () => {
+test("pre-commit-verify-guard blocks direct push to main/master, bare gh pr merge, and gh api PR merge", () => {
   const onMain = initGuardedRepo({ branch: "main" });
   const onMaster = initGuardedRepo({ branch: "master" });
   const onFeature = initGuardedRepo({ branch: "feat/hardening" });
@@ -260,11 +260,18 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
       "gh pr merge 6 --admin",
       "gh pr merge 6 --squash --admin",
       "gh pr merge 6 --merge --admin=true",
+      "gh pr merge 6 --merge",
+      "gh pr merge 6 --squash",
+      "./scripts/with-node.sh gh pr merge 6 --merge",
       "./scripts/with-node.sh gh pr merge 6 --merge --admin",
       "env GH_TOKEN=x gh pr merge 6 --admin",
       "exec gh pr merge 6 --admin",
+      "sh -c 'gh pr merge 6'",
       "sh -c 'gh pr merge 6 --admin'",
       "gh -R ookiisparrow/wuxiantianzhen pr merge 6 --admin",
+      "gh api -X PUT repos/ookiisparrow/wuxiantianzhen/pulls/6/merge",
+      "gh api --method=PUT /repos/ookiisparrow/wuxiantianzhen/pulls/6/merge",
+      "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
       'sudo -E -u root git push origin main',
       'sudo -u root gh pr merge 6 --admin',
       'sudo -Eu root sh -c "gh pr merge 6 --admin"',
@@ -275,6 +282,9 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
     for (const cmd of deniedOnMain) {
       const dec = inspectCommandForHookBypass(cmd, onMain);
       assert.equal(dec.decision, "deny", `expected deny on main for "${cmd}"`);
+      if (cmd.includes("gh ")) {
+        assert.match(String(dec.reason), /npm run pr:merge/);
+      }
     }
 
     assert.equal(inspectCommandForHookBypass("git push", onMaster).decision, "deny");
@@ -290,7 +300,11 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
       "deny",
     );
     assert.equal(
-      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen/ pr merge 6 --admin", unrelated).decision,
+      inspectCommandForHookBypass("gh -R https://github.com/ookiisparrow/wuxiantianzhen/ pr merge 6 --merge", unrelated).decision,
+      "deny",
+    );
+    assert.equal(
+      inspectCommandForHookBypass("gh api -X PUT repos/ookiisparrow/wuxiantianzhen/pulls/6/merge", unrelated).decision,
       "deny",
     );
 
@@ -302,10 +316,11 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
       "git push -u origin feat/hardening",
       "git push origin --delete feat/old-branch",
       "git push origin :feat/old-branch",
-      "gh pr merge 6 --merge",
-      "gh pr merge 6 --squash",
-      "./scripts/with-node.sh gh pr merge 6 --merge",
+      "npm run pr:merge -- 6",
+      "./scripts/with-node.sh npm run pr:merge -- 6 --dry-run",
+      "gh pr merge --help",
       "gh pr view 6 --json state",
+      "gh api repos/ookiisparrow/wuxiantianzhen/pulls/6",
       "echo 'gh pr merge 6 --admin'",
     ];
     for (const cmd of allowedOnFeature) {
@@ -315,6 +330,7 @@ test("pre-commit-verify-guard blocks direct push to main/master and gh pr merge 
 
     assert.equal(inspectCommandForHookBypass("git push origin main", unrelated).decision, "allow");
     assert.equal(inspectCommandForHookBypass("gh pr merge 6 --admin", unrelated).decision, "allow");
+    assert.equal(inspectCommandForHookBypass("gh pr merge 6 --merge", unrelated).decision, "allow");
   } finally {
     fs.rmSync(onMain, { recursive: true, force: true });
     fs.rmSync(onMaster, { recursive: true, force: true });
