@@ -36,3 +36,14 @@ Do not emit formatting, lint, or TypeScript compile blockers that these gates al
 - Follow-up reviews verify whether prior blockers are fixed and whether new fix lines introduced regressions. Do not move the goalposts on untouched code with new style or preference blockers.
 - When a single-turn diff causes a false positive, do not add dead defensive code to appease the reviewer. Record `false-positive` with `file:line` or runnable test evidence per `docs/review/decisions-tsv-archiving-guide.md` (`decisions.tsv`).
 - Defer preexisting warnings with `defer` and a GitHub Issue number.
+
+## 6. Dual Third-Party LLM Direct-Merge Gate (`npm run pr:merge`)
+
+A PR may be merged directly into `main` (including paths in `.github/CODEOWNERS`, unless the user explicitly instructed not to merge) only through `npm run pr:merge -- <pr>` (`scripts/pr-merge.mjs`), which requires all checks below on the PR's current `HEAD`:
+
+1. PR is open, non-draft, non-conflicting, and passes `scripts/check-pr-metadata.mjs`.
+2. All 3 remote `Verify` jobs in `.github/workflows/verify.yml` completed with `conclusion = "success"`.
+3. Local **Claude** v4 review receipt (`npm run review:ai -- --base origin/main --model claude-opus-5-5 --no-fallback`) matches the PR `HEAD` tree (or canonical `mergeBase..HEAD` patch without base widening), with `status` in `{"pass", "warn"}`, `blockerCount = 0`, `truncatedBytes = 0`, all vendor tokens equal to `"anthropic"` (no Gemini quota fallback), and all model tokens matching Claude (`claude-*`, `opus`, or `sonnet`).
+4. Remote **DeepSeek** review check (`AI PR 自动审查（Advisory）`) completed with `conclusion = "success"` and its `github-actions[bot]` comment (`<!-- wxtz-ci-ai-review -->`) reports `PASS` or `WARN`, `model = deepseek-*`, all chunks reviewed without capping, `truncatedBytes = 0`, `blockers = 0`, and a `commit` prefix matching `HEAD`.
+
+`scripts/pr-merge.mjs` enforces `--merge` when `scripts/formal/` advances `SYNC_COMMIT`, defaults to `--squash` otherwise, always passes `--match-head-commit <headSha>`, and never uses `--admin`. Direct `gh pr merge` and `gh api` PR merge calls are blocked by `scripts/hooks/pre-commit-verify-guard.mjs`.
