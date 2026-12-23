@@ -213,9 +213,128 @@ test("ai-review.yml workflow uses pull_request safely, skips cleanly without sec
   assert.match(yaml, /contents:\s*read/);
   assert.match(yaml, /pull-requests:\s*write/);
   assert.match(yaml, /DEEPSEEK_API_KEY/);
+  assert.match(yaml, /AI_REVIEW_API_MAX_TOKENS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_TOKENS\s*\}\}/);
   assert.match(yaml, /skip=true/);
   assert.match(yaml, /<!-- wxtz-ci-ai-review -->/);
   assert.match(yaml, /--advisory/);
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
   assert.doesNotMatch(yaml, /printenv\s+.*API_KEY/);
+});
+
+test("parseCiReviewArgs and runCiAiReview pick model-aware max_tokens defaults and honor explicit overrides", async () => {
+  const mod = await loadCiReview();
+  assert.equal(mod.parseCiReviewArgs([], {}).maxTokens, 16384);
+  assert.equal(mod.parseCiReviewArgs(["--model", "deepseek-chat"], {}).maxTokens, 4096);
+  assert.equal(mod.parseCiReviewArgs([], { AI_REVIEW_API_MODEL: "deepseek-chat" }).maxTokens, 4096);
+  assert.equal(mod.parseCiReviewArgs(["--max-tokens", "8192"], {}).maxTokens, 8192);
+  assert.equal(mod.parseCiReviewArgs([], { AI_REVIEW_API_MAX_TOKENS: "24576" }).maxTokens, 24576);
+
+  const bodies = [];
+  const verdict = await mod.runCiAiReview(makeDiffContext(1), {
+    apiKey: "sk-default-tok-12345",
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    async fetchImpl(_url, init) {
+      bodies.push(JSON.parse(init.body));
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ summary: "ok", findings: [] }) } }] }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(verdict.kind, "reviewed");
+  assert.equal(bodies[0].max_tokens, 16384);
+});
+
+test("invokeOpenAiCompatibleChunk bumps max_tokens on length-truncated empty reasoner reply and reports diagnostics", async () => {
+  const mod = await loadCiReview();
+  const calls = [];
+  const recovered = await mod.invokeOpenAiCompatibleChunk({
+    apiBase: "https://api.deepseek.com/v1",
+    apiKey: "sk-reasoner-retry-111",
+    model: "deepseek-reasoner",
+    maxTokens: 16384,
+    timeoutMs: 5000,
+    messages: mod.buildApiMessages(makeDiffContext(1)),
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: "length", message: { reasoning_content: "long thinking...", content: "" } }],
+            usage: { prompt_tokens: 500, completion_tokens: 16384, completion_tokens_details: { reasoning_tokens: 16384 } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ summary: "recovered", findings: [] }) } }],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].max_tokens, 16384);
+  assert.equal(calls[1].max_tokens, 32768);
+  assert.equal(calls[1].messages.some((m) => m.role === "assistant" && m.content === ""), false);
+  assert.equal(calls[1].messages.map((m) => m.role).join(","), "system,user");
+
+  const failed = await mod.invokeOpenAiCompatibleChunk({
+    apiBase: "https://api.deepseek.com/v1",
+    apiKey: "sk-reasoner-fail-222",
+    model: "deepseek-reasoner",
+    maxTokens: 16384,
+    timeoutMs: 5000,
+    messages: mod.buildApiMessages(makeDiffContext(1)),
+    async fetchImpl() {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: "length", message: { reasoning_content: "still thinking", content: "" } }],
+          usage: { prompt_tokens: 500, completion_tokens: 32768, completion_tokens_details: { reasoning_tokens: 32768 } },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /finish_reason=length/);
+  assert.match(failed.error, /completion_tokens=32768/);
+  assert.match(failed.error, /reasoning_tokens=32768/);
+  assert.match(failed.error, /max_tokens=32768/);
+});
+
+test("invokeOpenAiCompatibleChunk drops response_format when stop returns blank content", async () => {
+  const mod = await loadCiReview();
+  const calls = [];
+  const res = await mod.invokeOpenAiCompatibleChunk({
+    apiBase: "https://api.deepseek.com/v1",
+    apiKey: "sk-stop-blank-333",
+    model: "deepseek-reasoner",
+    maxTokens: 16384,
+    timeoutMs: 5000,
+    messages: mod.buildApiMessages(makeDiffContext(1)),
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "   " } }] }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ summary: "ok", findings: [] }) } }] }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal("response_format" in calls[0], true);
+  assert.equal("response_format" in calls[1], false);
+  assert.equal(calls[1].messages.some((m) => m.role === "assistant"), false);
 });
