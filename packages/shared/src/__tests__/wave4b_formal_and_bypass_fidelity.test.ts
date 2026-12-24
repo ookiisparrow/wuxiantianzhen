@@ -30,6 +30,8 @@ type OrderSplitDriftReport = {
   ok: boolean;
   hasDrift: boolean;
   actualCoveredSha256: string;
+  tier2CheckedFiles: string[];
+  tier2Failures: string[];
 };
 
 type OrderSplitModule = {
@@ -301,14 +303,15 @@ test("T16.1 (F-07a): check-dispatch-reship.mjs Tier-2 lexical anchors reject pre
   }
 });
 
-test("T16.2 (F-07b): check-order-split-stock.mjs includes packages/cloud/src/services/catalogAdmin.ts in effective covered files and detects drift on mutation", async () => {
+test("T16.2 (F-07b): check-order-split-stock.mjs guards packages/cloud/src/services/catalogAdmin.ts as Tier-2 shell (zero false drift on benign edit, fail-closed on decision/bypass/arg/tx-order tamper)", async () => {
   const mod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const targetRel = "packages/cloud/src/services/catalogAdmin.ts";
 
   const covered = mod.collectEffectiveOrderSplitCoveredFiles(ROOT);
-  assert.ok(
+  assert.equal(
     covered.includes(targetRel),
-    `Expected collectEffectiveOrderSplitCoveredFiles(ROOT) to include ${targetRel}`,
+    false,
+    `Expected ${targetRel} to be moved from Tier-1 hash to Tier-2 lexical shell guard`,
   );
 
   const tmpRoot = createTempOrderSplitRepoCopy();
@@ -316,19 +319,76 @@ test("T16.2 (F-07b): check-order-split-stock.mjs includes packages/cloud/src/ser
     const baseHash = mod.computeCoveredFilesHash(tmpRoot);
     const baseDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
     assert.equal(baseDrift.ok, true, `Expected baseline OrderSplitStock drift ok=true, got ${JSON.stringify(baseDrift)}`);
+    assert.ok(baseDrift.tier2CheckedFiles.includes(targetRel), `Expected ${targetRel} in tier2CheckedFiles`);
 
     const catalogAdminAbs = path.join(tmpRoot, targetRel);
-    fs.appendFileSync(catalogAdminAbs, "\nexport const __f07CatalogAdminProbe = 1;\n", "utf8");
+    const origCatalogAdmin = fs.readFileSync(catalogAdminAbs, "utf8");
 
-    const mutatedHash = mod.computeCoveredFilesHash(tmpRoot);
-    assert.notEqual(mutatedHash, baseHash, "Mutating catalogAdmin.ts must change OrderSplitStock covered SHA-256");
+    try {
+      fs.writeFileSync(catalogAdminAbs, `${origCatalogAdmin}\nexport const __f07CatalogAdminBenignProbe = 1;\n`, "utf8");
+      assert.equal(mod.computeCoveredFilesHash(tmpRoot), baseHash);
+      const benignDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+      assert.equal(benignDrift.ok, true, "Benign unrelated edit in catalogAdmin.ts must produce 0 false drift");
+    } finally {
+      fs.writeFileSync(catalogAdminAbs, origCatalogAdmin, "utf8");
+    }
 
-    const mutatedDrift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
-    assert.equal(
-      mutatedDrift.ok,
-      false,
-      "Mutating packages/cloud/src/services/catalogAdmin.ts must fail evaluateOrderSplitStockDrift",
-    );
+    const mutations: ReadonlyArray<readonly [string, string, string, string]> = [
+      [
+        "decision tamper: drop aftersale freeze guard in reassignManualHoldPackage",
+        'if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");',
+        "void freshPkg;",
+        "reassign_manual_hold_blocks_aftersale_freeze",
+      ],
+      [
+        "bypass call: skip releaseReservationsByDocIdsTx in reassignManualHoldPackage",
+        "const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
+        "const releaseRes = { releasedUnits: 0, touchedDocs: 0 };",
+        "reassign_manual_hold_tx_order_cancel_and_release_stock",
+      ],
+      [
+        "wrong arg: drop isRestockablePackageItem filter in restockFilteredItemsTx",
+        "await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, restockStyleMap.get(it.skuCode)), now);",
+        "await restockFilteredItemsTx(tx, pkg, () => true, now);",
+        "reassign_manual_hold_tx_order_cancel_and_release_stock",
+      ],
+      [
+        "reversed tx order: release reservations before cancelPackageShipmentAndStickerTx",
+        [
+          "    const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);",
+          "    cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;",
+          "    const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
+        ].join("\n"),
+        [
+          "    const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
+          "    const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);",
+          "    cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;",
+        ].join("\n"),
+        "reassign_manual_hold_tx_order_cancel_and_release_stock",
+      ],
+      [
+        "bypass call: skip releaseReservationsByDocIdsTx in holdPackageByAdmin",
+        "await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);",
+        "void stockDocIds;",
+        "hold_package_by_admin_releases_offered_stock",
+      ],
+    ];
+
+    for (const [label, search, replace, expectedInvariant] of mutations) {
+      const mutated = origCatalogAdmin.replace(search, replace);
+      assert.notEqual(mutated, origCatalogAdmin, `Expected target snippet for [${label}]`);
+      try {
+        fs.writeFileSync(catalogAdminAbs, mutated, "utf8");
+        const drift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(drift.ok, false, `Tier-2 must reject [${label}]`);
+        assert.ok(
+          drift.tier2Failures.some((f) => f.includes(expectedInvariant)),
+          `Expected tier2Failures to include ${expectedInvariant} for [${label}], got ${JSON.stringify(drift.tier2Failures)}`,
+        );
+      } finally {
+        fs.writeFileSync(catalogAdminAbs, origCatalogAdmin, "utf8");
+      }
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

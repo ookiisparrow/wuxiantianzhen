@@ -481,15 +481,67 @@ export function buildW4Probes() {
         subId: "f07b_orderSplit_catalogAdmin_drift",
         which: "order-split",
         expectExitZero: false,
-        expectedToken: "Covered files SHA-256 mismatch",
+        expectedToken: "reassign_manual_hold_tx_order_cancel_and_release_stock",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/catalogAdmin.ts",
+            search: "const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);",
+            replace: "const releaseRes = { releasedUnits: 0, touchedDocs: 0 };",
+          },
+        ],
+        leakMsg: "OrderSplitStock Tier-2 missed catalogAdmin.ts releaseReservationsByDocIdsTx bypass",
+      },
+      {
+        caseId: "B34",
+        subId: "f07b_orderSplit_dispatch_tx_order_drift",
+        which: "order-split",
+        expectExitZero: false,
+        expectedToken: "dispatch_offer_tx_releases_stale_and_commits_strict_stock",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/dispatch.ts",
+            search: 'if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();',
+            replace: "void primaryOrderId;",
+          },
+        ],
+        leakMsg: "OrderSplitStock Tier-2 missed dispatch.ts commitPaidStockReservationStrict bypass",
+      },
+      {
+        caseId: "B34",
+        subId: "f07b_orderSplit_unlisted_sidecar_drift",
+        which: "order-split",
+        expectExitZero: false,
+        expectedToken: "unlisted local sidecar",
+        mutations: [
+          {
+            kind: "write",
+            relPath: "packages/cloud/src/kit/__b34RogueSidecar.ts",
+            content: "export const __b34Rogue = 1;\n",
+          },
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/kit/stockLock.ts",
+            search: 'import { weaverStockId } from "./ids.ts";',
+            replace: 'import { weaverStockId } from "./ids.ts";\nimport { __b34Rogue } from "./__b34RogueSidecar.ts";\nvoid __b34Rogue;',
+          },
+        ],
+        leakMsg: "OrderSplitStock Tier-1 sidecar guard missed unlisted local import in stockLock.ts",
+      },
+      {
+        caseId: "B34",
+        subId: "f07b_orderSplit_benign_catalogAdmin_no_false_drift",
+        which: "order-split",
+        expectExitZero: true,
         mutations: [
           {
             kind: "append",
             relPath: "packages/cloud/src/services/catalogAdmin.ts",
-            content: "\nexport const __b34CatalogAdminDrift = 1;\n",
+            content: "\n// benign unrelated catalogAdmin comment\nexport const __b34BenignCatalogAdminNoDrift = 1;\n",
           },
         ],
-        leakMsg: "OrderSplitStock --drift-only missed packages/cloud/src/services/catalogAdmin.ts edit",
+        leakMsg: "OrderSplitStock --drift-only reported false drift on benign catalogAdmin.ts edit",
       },
     ],
   };

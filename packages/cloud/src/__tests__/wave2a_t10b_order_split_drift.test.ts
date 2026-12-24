@@ -18,6 +18,9 @@ type OrderSplitDriftReport = {
   coveredHashMatched: boolean;
   coveredHashMismatch: string | null;
   effectiveCoveredFiles: string[];
+  sidecarMismatches: string[];
+  tier2CheckedFiles: string[];
+  tier2Failures: string[];
   gitError: string | null;
 };
 
@@ -42,11 +45,33 @@ type JsLexerModule = {
   lexJsTs: (src: string) => { codeNoComments: string };
 };
 
-const REQUIRED_NEWLY_COVERED_FILES = [
-  "packages/cloud/src/services/fulfillment/keptStock.ts",
+const REQUIRED_TIER1_FILES = [
   "packages/shared/src/status.ts",
-  "packages/shared/src/schemas.ts",
+  "packages/shared/src/outcome.ts",
   "packages/shared/src/doudian/orderIdentity.ts",
+  "packages/shared/src/doudian/packageAftersale.ts",
+  "packages/cloud/src/kit/stockLock.ts",
+  "packages/cloud/src/kit/orderLifecycle.ts",
+  "packages/cloud/src/services/douyinCsv.ts",
+  "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
+  "packages/cloud/src/services/buyerMall.ts",
+  "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
+  "packages/cloud/src/services/buyerMall/sweeps.ts",
+  "packages/cloud/src/services/buyerPortalService.ts",
+  "packages/cloud/src/services/fulfillment/keptStock.ts",
+  "formal/order-split-stock/OrderSplitStock.tla",
+  "formal/order-split-stock/OrderSplitStock.cfg",
+] as const;
+
+const REQUIRED_TIER2_SHELLS = [
+  "packages/cloud/src/services/catalogAdmin.ts",
+  "packages/cloud/src/services/dispatch.ts",
+  "packages/cloud/src/services/systemOpsService.ts",
+  "packages/cloud/src/runtime/routes/system.ts",
+  "packages/cloud/src/runtime/routes/buyer.ts",
+  "packages/cloud/src/services/buyerMall/helpers.ts",
+  "packages/cloud/src/services/fulfillment.ts",
+  "packages/cloud/src/services/douyinCsv/shared.ts",
 ] as const;
 
 async function loadOrderSplitModule(): Promise<OrderSplitModule> {
@@ -73,7 +98,7 @@ function createTempOrderSplitRepo(): string {
   return tmpRoot;
 }
 
-test("T10b.1: check-order-split-stock.mjs does not exclude keptStock.ts and covers keptStock.ts, status.ts, schemas.ts, and orderIdentity.ts", async () => {
+test("T10b.1: check-order-split-stock.mjs removes UNRELATED_HUB_IMPORTS, hashes <= 20 Tier-1 files, and guards all 8 Tier-2 shells", async () => {
   const mod = await loadOrderSplitModule();
   const { lexJsTs } = await loadLexerModule();
   const scriptSrc = fs.readFileSync(ORDER_SPLIT_SCRIPT_PATH, "utf8");
@@ -81,27 +106,18 @@ test("T10b.1: check-order-split-stock.mjs does not exclude keptStock.ts and cove
 
   const exportedDenylist = mod.UNRELATED_HUB_IMPORTS;
   if (exportedDenylist instanceof Set) {
-    assert.equal(
-      exportedDenylist.has("packages/cloud/src/services/fulfillment/keptStock.ts"),
-      false,
-      "UNRELATED_HUB_IMPORTS Set must not exclude packages/cloud/src/services/fulfillment/keptStock.ts",
-    );
+    assert.equal(exportedDenylist.size, 0, `Expected empty UNRELATED_HUB_IMPORTS Set, got ${exportedDenylist.size}`);
   } else if (Array.isArray(exportedDenylist)) {
-    assert.equal(
-      exportedDenylist.includes("packages/cloud/src/services/fulfillment/keptStock.ts"),
-      false,
-      "UNRELATED_HUB_IMPORTS array must not exclude packages/cloud/src/services/fulfillment/keptStock.ts",
-    );
+    assert.equal(exportedDenylist.length, 0, `Expected empty UNRELATED_HUB_IMPORTS array, got ${exportedDenylist.length}`);
   }
 
   for (const m of codeNoComments.matchAll(
     /UNRELATED_HUB_IMPORTS\s*=\s*(?:Object\.freeze\s*\(\s*)?(?:new\s+Set\s*\(\s*)?\[\s*([\s\S]*?)\]/g,
   )) {
-    const body = m[1] ?? "";
     assert.equal(
-      body.includes("packages/cloud/src/services/fulfillment/keptStock.ts"),
-      false,
-      "check-order-split-stock.mjs UNRELATED_HUB_IMPORTS must not exclude packages/cloud/src/services/fulfillment/keptStock.ts",
+      (m[1] ?? "").trim(),
+      "",
+      `check-order-split-stock.mjs UNRELATED_HUB_IMPORTS must be removed or empty, found: ${(m[1] ?? "").trim().slice(0, 120)}`,
     );
   }
 
@@ -109,11 +125,31 @@ test("T10b.1: check-order-split-stock.mjs does not exclude keptStock.ts and cove
   assert.equal(live.ok, true, `Expected clean ROOT OrderSplitStock drift check, got: ${JSON.stringify(live)}`);
 
   const effectiveCovered = mod.collectEffectiveOrderSplitCoveredFiles(ROOT);
-  for (const reqFile of REQUIRED_NEWLY_COVERED_FILES) {
+  assert.ok(
+    effectiveCovered.length <= 20,
+    `Expected <= 20 Tier-1 effective covered files, got ${effectiveCovered.length}: ${effectiveCovered.join(", ")}`,
+  );
+  for (const reqFile of REQUIRED_TIER1_FILES) {
     assert.ok(
       effectiveCovered.includes(reqFile),
       `Expected collectEffectiveOrderSplitCoveredFiles() to include ${reqFile}`,
     );
+  }
+  for (const dropped of [
+    "packages/shared/src/schemas.ts",
+    "packages/shared/src/index.ts",
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/cloud/src/kit/alertExit.ts",
+    "packages/cloud/src/services/catalogAdmin.ts",
+    "packages/cloud/src/services/dispatch.ts",
+    "packages/cloud/src/services/systemOpsService.ts",
+    "packages/cloud/src/runtime/routes/system.ts",
+    "packages/cloud/src/runtime/routes/buyer.ts",
+  ]) {
+    assert.equal(effectiveCovered.includes(dropped), false, `Removed hub/shell ${dropped} must not be in Tier-1 hashed files`);
+  }
+  for (const shellRel of REQUIRED_TIER2_SHELLS) {
+    assert.ok(live.tier2CheckedFiles.includes(shellRel), `Missing required Tier-2 shell guard for ${shellRel}`);
   }
 });
 
@@ -156,7 +192,7 @@ test("T10b.2: RT-08 mutating packages/shared/src/status.ts or packages/cloud/src
   }
 });
 
-test("T10b.3: editing unrelated RPC contract files does not trigger false OrderSplitStock drift while stockLock.ts still fails closed", async () => {
+test("T10b.3: editing unrelated RPC contract and removed hub files does not trigger false OrderSplitStock drift while stockLock.ts still fails closed", async () => {
   const mod = await loadOrderSplitModule();
   const tmpRoot = createTempOrderSplitRepo();
   try {
@@ -167,11 +203,14 @@ test("T10b.3: editing unrelated RPC contract files does not trigger false OrderS
     for (const unrelatedRel of [
       "packages/shared/src/contracts/adminContracts.ts",
       "packages/shared/src/contracts/metaContracts.ts",
+      "packages/shared/src/schemas.ts",
+      "packages/cloud/src/kit/resilience.ts",
+      "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
     ] as const) {
       const abs = path.join(tmpRoot, unrelatedRel);
       const orig = fs.readFileSync(abs, "utf8");
       try {
-        fs.writeFileSync(abs, `${orig}\nexport type __UnrelatedAdminContractProbe = { ok: boolean };\n`, "utf8");
+        fs.writeFileSync(abs, `${orig}\nexport type __UnrelatedProbe = { ok: boolean };\n`, "utf8");
         assert.equal(mod.computeCoveredFilesHash(tmpRoot), baseHash);
         const drift = mod.evaluateOrderSplitStockDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
         assert.equal(drift.ok, true, `Editing ${unrelatedRel} must not trigger false OrderSplitStock drift`);
