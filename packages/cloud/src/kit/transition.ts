@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AppError, BAG_STICKER_STATUS_SPEC, COLLECTIONS, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC,
   ORDER_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
@@ -9,6 +10,15 @@ import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type
 import { dispatchOfferId } from "./ids.ts";
 
 const TRANSITION_CAP = claimTransitionCapability("transition");
+export type PackageCancelStatus = "cancelled_full" | "cancelled_made";
+const PACKAGE_CANCEL_TARGETS: ReadonlySet<OrderPackageDoc["status"]> = new Set(["cancelled_full", "cancelled_made"]);
+const authorizedPackageCancel = new AsyncLocalStorage<{ tx: TxDbAdapter; packageId: string; toStatus: PackageCancelStatus }>();
+export interface PackageReversalCapability { readonly __packageReversalCap: unique symbol }
+let claimedPackageReversalCap: PackageReversalCapability | null = null;
+export function claimPackageReversalCapability(): PackageReversalCapability {
+  if (claimedPackageReversalCap) throw new AppError(ERROR_CODES.FORBIDDEN, "PackageReversalCapability 已被认领");
+  return (claimedPackageReversalCap = Object.freeze({}) as PackageReversalCapability);
+}
 function transitionDispatchOfferTx(
   tx: TxDbAdapter,
   offerId: AcceptEntityId<"DispatchOfferId">,
@@ -30,6 +40,8 @@ export interface StatusCollectionDocMap {
 }
 export type StatusCollectionName = keyof StatusCollectionDocMap;
 export type GenericStatusCollectionName = Exclude<StatusCollectionName, typeof COLLECTIONS.DISPATCH_OFFERS>;
+export type DirectTransitionTarget<C extends GenericStatusCollectionName> =
+  C extends typeof COLLECTIONS.ORDER_PACKAGES ? Exclude<OrderPackageDoc["status"], PackageCancelStatus> : StatusCollectionDocMap[C]["status"];
 export interface TransitionResult<T> { moved: boolean; doc: T | null }
 type StatusSpecMap = { readonly [K in StatusCollectionName]: StateSpec<StatusCollectionDocMap[K]["status"]> };
 export const SPEC_BY_COLLECTION: StatusSpecMap & { readonly recruitFunnel: typeof RECRUIT_FUNNEL_SPEC } = {
@@ -42,12 +54,18 @@ export type StatusPatchInput<C extends StatusCollectionName> =
   | ((current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>);
 export async function transitionStatus<C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
-  from: StatusCollectionDocMap[C]["status"], to: StatusCollectionDocMap[C]["status"], expectedVersion: number,
+  from: StatusCollectionDocMap[C]["status"], to: DirectTransitionTarget<C>, expectedVersion: number,
   patch?: (current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
   if ((col as string) === COLLECTIONS.DISPATCH_OFFERS) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "DISPATCH_OFFERS 状态流转必须经 kit/transition.ts 专用事务入口", { col, id, from, to });
+  }
+  if ((col as string) === COLLECTIONS.ORDER_PACKAGES && PACKAGE_CANCEL_TARGETS.has(to as OrderPackageDoc["status"])) {
+    const auth = authorizedPackageCancel.getStore();
+    if (!db.isTransaction || !auth || auth.tx !== db || auth.packageId !== id || auth.toStatus !== to) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "ORDER_PACKAGES 取消状态流转必须经 kit/orderLifecycle.ts 事务逆向入口", { col, id, from, to });
+    }
   }
   if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${from} -> ${to}`, { col, id, from, to });
   const res = await atomicTransitionStateDoc(
@@ -233,6 +251,9 @@ export async function atomicSpecValidatedTransition<C extends StatusCollectionNa
   return atomicTransitionStateDoc(TRANSITION_CAP, db, col, id, (cur) => guard(cur as StatusCollectionDocMap[C]), (cur) => {
     const typed = cur as StatusCollectionDocMap[C];
     const next = mutate(typed);
+    if ((col as string) === COLLECTIONS.ORDER_PACKAGES && next.status !== typed.status && PACKAGE_CANCEL_TARGETS.has(next.status as OrderPackageDoc["status"])) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "ORDER_PACKAGES 取消状态流转必须经 kit/orderLifecycle.ts 事务逆向入口", { col, id, from: typed.status, to: next.status });
+    }
     if (next.status !== typed.status && !canTransition(spec, typed.status, next.status)) {
       throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${typed.status} -> ${next.status}`, { col, id, from: typed.status, to: next.status });
     }
@@ -294,14 +315,24 @@ export async function reopenCancelledYarnClaimTx(
     () => nextDoc,
   );
 }
+export async function transitionPackageCancellationTx(
+  cap: PackageReversalCapability, tx: TxDbAdapter, pkg: Pick<OrderPackageDoc, "_id" | "status" | "version">,
+  to: PackageCancelStatus, patch?: StatusPatchInput<typeof COLLECTIONS.ORDER_PACKAGES>, nowUtcMs: number = Date.now(),
+): Promise<TransitionResult<OrderPackageDoc>> {
+  if (!claimedPackageReversalCap || cap !== claimedPackageReversalCap) throw new AppError(ERROR_CODES.FORBIDDEN, "未授权的包裹取消状态流转能力令牌");
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "ORDER_PACKAGES 取消状态流转必须在事务内执行");
+  return authorizedPackageCancel.run({ tx, packageId: pkg._id, toStatus: to }, () =>
+    transitionStatus(tx, COLLECTIONS.ORDER_PACKAGES, pkg._id, ORDER_PACKAGE_STATUS_SPEC, pkg.status, to as DirectTransitionTarget<typeof COLLECTIONS.ORDER_PACKAGES>, pkg.version, patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch, nowUtcMs),
+  );
+}
 export const transitionDoc = <C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
-  to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number,
+  to: DirectTransitionTarget<C>, patch?: StatusPatchInput<C>, nowUtcMs?: number,
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> =>
   transitionStatus(db, col, doc._id as AcceptEntityId<CollectionIdBrandMap[C]>, SPEC_BY_COLLECTION[col] as StateSpec<StatusCollectionDocMap[C]["status"]>, doc.status, to, doc.version, patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch, nowUtcMs);
 export async function mustTransitionDoc<C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
-  to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number, conflictMsg?: string,
+  to: DirectTransitionTarget<C>, patch?: StatusPatchInput<C>, nowUtcMs?: number, conflictMsg?: string,
 ): Promise<StatusCollectionDocMap[C]> {
   const tr = await transitionDoc(db, col, doc, to, patch, nowUtcMs);
   if (!tr.moved || !tr.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg ?? `状态流转并发冲突 (${col}/${doc._id})`, { col, id: doc._id, from: doc.status, to });

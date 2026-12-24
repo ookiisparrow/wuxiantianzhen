@@ -10,7 +10,7 @@ import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, ty
 import { externalOrderIndexId, ledgerKeyLossComp, ledgerKeyQualityRefund, paymentId, refundId, shipmentId } from "../../kit/ids.ts";
 import { accrueSettledPackage, postLedgerPair, refundWeaverDeposit } from "../../kit/ledger.ts";
 import {
-  cancelPackageShipmentAndStickerTx, closeOpenQcReviewsTx, detachOrderFromItems, markPackageOrdersRefundedTx, sumItemsMin, sumPackageCraftAndYarn,
+  detachOrderFromItems, markPackageOrdersRefundedTx, reversePackageInTx, sumItemsMin, sumPackageCraftAndYarn,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { isRestockablePackageItem, releaseStockReservationForOrderOrPackage, restockFilteredItemsTx } from "../../kit/stockLock.ts";
@@ -31,17 +31,17 @@ export interface PartialReturnPartition {
 }
 
 export const IN_MAKING_STATUSES: readonly OrderPackageDoc["status"][] = ["making", "photo_review", "awaiting_seal", "ready_to_ship"];
-export const REFUND_TRIGGER_RULES: Record<Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">, { allowedFrom: readonly OrderPackageDoc["status"][]; toStatus: OrderPackageDoc["status"] }> = {
+export const REFUND_TRIGGER_RULES = {
   quality_defect: { allowedFrom: ["signed"], toStatus: "quality_refunded" },
   logistics_loss: { allowedFrom: ["shipped"], toStatus: "lost_compensated" },
   in_transit_intercept: { allowedFrom: ["shipped"], toStatus: "cancelled_made" },
   buyer_in_making: { allowedFrom: [...IN_MAKING_STATUSES, "manual_hold"], toStatus: "cancelled_made" },
   buyer_return_7d: { allowedFrom: ["signed"], toStatus: "returned" },
-};
+} as const satisfies Record<Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">, { allowedFrom: readonly OrderPackageDoc["status"][]; toStatus: OrderPackageDoc["status"] }>;
 
 export function assertRefundTriggerAllowed(trigger: RefundDoc["trigger"], pkgStatus: OrderPackageDoc["status"]): void {
   const rule = trigger === "buyer_pre_dispatch" || trigger === "pilot_deposit" ? undefined : REFUND_TRIGGER_RULES[trigger];
-  if (!rule || !rule.allowedFrom.includes(pkgStatus)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkgStatus}) 不支持退款类型 (${trigger})`);
+  if (!rule || !(rule.allowedFrom as readonly OrderPackageDoc["status"][]).includes(pkgStatus)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkgStatus}) 不支持退款类型 (${trigger})`);
 }
 
 export async function loadPackageChecked(
@@ -270,12 +270,16 @@ export async function resolvePendingRefundByAdmin(
             const qcPassedInTx = freshPkg.status === "awaiting_seal" || freshPkg.status === "ready_to_ship" || freshPkg.isReadyStockReuse || (freshPkg.status === "manual_hold" && Boolean(freshPkg.bagQrCode || existingShipPre || hadApprovedQcReview));
             const hasRestockable = ref.trigger === "buyer_in_making" && freshPkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
             const needsPendingStockQc = ref.trigger === "buyer_in_making" && !qcPassedInTx && hasRestockable && Boolean(freshPkg.assignedWeaverId) && freshRef.weaverCraftPolicy === "keep_as_stock";
-            await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, rule.toStatus, ref.trigger === "buyer_in_making" ? { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved", ...(needsPendingStockQc ? { pendingStockQcAt: now } : {}) } : { aftersaleState: "resolved" }, now, "包裹状态竞争冲突");
-            if (ref.trigger === "logistics_loss") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "lost_or_damaged", now);
-            else if (ref.trigger === "in_transit_intercept") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "cancelled", now);
-            else if (ref.trigger === "buyer_in_making") {
-              await cancelPackageShipmentAndStickerTx(tx, freshPkg, now);
-              await closeOpenQcReviewsTx(tx, openQcReviewIds, { decidedBy: params.adminUserId, rejectReason: "买家退款取消订单", nowUtcMs: now });
+            if (rule.toStatus === "cancelled_made") {
+              await reversePackageInTx(tx, freshPkg, {
+                toStatus: "cancelled_made", ...(needsPendingStockQc ? { patch: { pendingStockQcAt: now } } : {}),
+                ...(ref.trigger === "buyer_in_making" ? { cancelShipmentAndSticker: true, closeQcReviews: { reviewIds: openQcReviewIds, decidedBy: params.adminUserId, rejectReason: "买家退款取消订单" } } : {}),
+                nowUtcMs: now, conflictMsg: "包裹状态竞争冲突",
+              });
+              if (ref.trigger === "in_transit_intercept") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "cancelled", now);
+            } else {
+              await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, rule.toStatus, { aftersaleState: "resolved" }, now, "包裹状态竞争冲突");
+              if (ref.trigger === "logistics_loss") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "lost_or_damaged", now);
             }
           }
           return { doc: await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, freshRef, "refunding", { operatorId: params.adminUserId }, now, "退款单状态竞争冲突"), prevStatus: localPrevStatus };

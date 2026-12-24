@@ -742,8 +742,8 @@ test("W2C-10 (S1-3/S1-10): CSV hot-folder post-ingest helper alerts making refun
   const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", oidMaking));
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx!.packageId);
   assert.ok(pkg);
-  const makingPath: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making"];
-  const makingStart = makingPath.indexOf(pkg.status);
+  const makingPath = ["confirming", "waiting_dispatch", "offered", "making"] as const;
+  const makingStart = (makingPath as readonly OrderPackageDoc["status"][]).indexOf(pkg.status);
   assert.ok(makingStart >= 0, `Unexpected package status ${pkg.status}`);
   let curPkg = pkg;
   for (let i = makingStart + 1; i < makingPath.length; i++) {

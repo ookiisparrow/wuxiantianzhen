@@ -22,8 +22,8 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "9f9e833";
-export const SYNC_COVERED_SHA256 = "ff57d4fcddc64e5d75cfacb6e05e4dec3e7d02b8541c77162e140f27f4f68438";
+export const SYNC_COMMIT = "d3ef6b3";
+export const SYNC_COVERED_SHA256 = "05885a9f25debc05650ab8e44aa2d9261befcb1a793962e016186ab4d590b1b8";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",
@@ -261,8 +261,9 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "resolvePendingRefundByAdmin cancels shipment on buyer_in_making, releases stock on buyer_pre_dispatch, and restocks QC-passed items",
       (c) => inOrder(c, [
         "export async function resolvePendingRefundByAdmin(",
-        'else if (ref.trigger === "buyer_in_making") {',
-        "await cancelPackageShipmentAndStickerTx(tx, freshPkg, now);",
+        'if (rule.toStatus === "cancelled_made") {',
+        "await reversePackageInTx(tx, freshPkg, {",
+        'ref.trigger === "buyer_in_making" ? { cancelShipmentAndSticker: true,',
         'if (ref.trigger === "buyer_pre_dispatch") await releaseStockReservationForOrderOrPackage(db, { orderIds: [ref.orderId], packageId: ref.packageId, nowUtcMs: now });',
         'if (ref.trigger === "buyer_in_making" && qcPassedForStock) await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);',
       ]),

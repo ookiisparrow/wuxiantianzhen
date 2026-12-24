@@ -15,15 +15,16 @@ import { runBounded } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
 import {
-  addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
-  casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
-  hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersRefundedTx,
-  mustCasPatchDoc, pushToMapList, type CasPatchInput,
+  addToMapSet, buildPackageItemSnapshot,
+  casPatchDoc, detachOrderFromItems,
+  hasActiveAftersaleFreeze, markPackageOrdersRefundedTx,
+  mustCasPatchDoc, pushToMapList, reversePackageInTx,
+  splitPackageForPartialReturnTx, type CasPatchInput,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
-import { isRestockablePackageItem, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { atomicSpecValidatedTransition, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
+import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
+import { atomicSpecValidatedTransition } from "../kit/transition.ts";
 import {
   MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
   isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
@@ -432,16 +433,10 @@ export async function commitDouyinImport(
         pkg, mutateMap: (m) => { for (const id of synthIds) m[id] = "pending_review"; }, forcedState: "pending_review", shipStatus: sh?.status, now, note,
       });
       if ((pkg.status === "confirming" || pkg.status === "waiting_dispatch" || pkg.status === "offered") && canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) {
-        const holdPatch = pkg.status === "offered"
-          ? { ...afterPatch, assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined }
-          : afterPatch;
-        const moved = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", holdPatch, now);
-        if (!moved.moved) return { held: false };
-        if (pkg.status === "offered") {
-          if (pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount });
-          await releasePackageStockReservationsTx(tx, pkg, now);
-        }
-        return { held: true, pkgStatus: "manual_hold", weaverId: pkg.assignedWeaverId };
+        const rev = await reversePackageInTx(tx, pkg, {
+          toStatus: "manual_hold", patch: afterPatch, ...(pkg.status === "offered" ? { revokeOffer: {}, releaseStock: true } : {}), nowUtcMs: now,
+        });
+        return rev.moved ? { held: true, pkgStatus: "manual_hold", weaverId: pkg.assignedWeaverId } : { held: false };
       }
       await mustTransitionOrPatchAftersaleTx(tx, pkg, afterPatch, now);
       return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId };
@@ -570,58 +565,36 @@ export async function commitDouyinImport(
       const passedQc = pkg.status === "awaiting_seal" || pkg.status === "ready_to_ship" || pkg.isReadyStockReuse || Boolean(pkg.bagQrCode) || approvedQcPkgIds.has(pkg._id);
       if (pkg.orderIds.length > 1 && ord) {
         if (!pkg.orderIds.includes(ord._id)) return { kind: "none" };
-        const { nextItems, detachedItems, nextMin, detachedMin } = detachOrderFromItems(pkg.itemsSnapshot, ord.skuCode, ord.qty);
+        const { nextItems, detachedItems } = detachOrderFromItems(pkg.itemsSnapshot, ord.skuCode, ord.qty);
         const breaksSealedBag = pkg.status === "ready_to_ship" || Boolean(pkg.bagQrCode);
         const nextOrderIds = pkg.orderIds.filter((id) => id !== ord._id);
         const nextExtIds = pkg.externalOrderIds.filter((id) => id !== childExtId);
         const survivingKeys = new Set([...nextOrderIds, ...nextExtIds]);
         const normalizedAftersale = buildNormalizedPackageAftersalePatch({
-          pkg,
-          mutateMap: (m) => {
-            delete m[childExtId];
-            delete m[requestedExtId];
-            delete m[ord._id];
-          },
-          survivingKeys,
-          now,
+          pkg, mutateMap: (m) => { delete m[childExtId]; delete m[requestedExtId]; delete m[ord._id]; }, survivingKeys, now,
         });
-        const splitBasePatch = {
-          ...(breaksSealedBag ? { bagQrCode: undefined, ...(pkg.assignedWeaverId ? { preHoldStatus: "awaiting_seal" as const } : {}) } : {}),
-          orderIds: nextOrderIds,
-          externalOrderIds: nextExtIds,
-          itemsSnapshot: nextItems,
-          totalMin: nextMin,
-          ...normalizedAftersale,
-        };
-        const updatedSurviving = breaksSealedBag && canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")
-          ? (await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", splitBasePatch, now)).moved
-          : (await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, splitBasePatch, now, (cur) => cur.status === pkg.status && cur.orderIds.includes(ord._id))).updated;
-        if (!updatedSurviving) return { kind: "none" };
-        if (breaksSealedBag) await cancelPackageShipmentAndStickerTx(tx, pkg, now);
-        if (isPreMake && pkg.reservedStockDocId) {
-          await releaseReservationsByDocIdsTx(tx, [pkg.reservedStockDocId], (r) => r.orderId === ord._id, now);
-        }
         const splitPendingQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && detachedItems.some(isRestockableItem);
-        const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", ...(splitPendingQc ? { pendingStockQcAt: now } : {}), now });
-        await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
-        await markPackageOrdersRefundedTx(tx, [ord._id], now);
-        if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);
+        const splitRes = await splitPackageForPartialReturnTx(tx, pkg, {
+          returnedOrderIds: [ord._id], survivingOrderIds: nextOrderIds, returnedExternalIds: [childExtId], survivingExternalIds: nextExtIds, returnedItems: detachedItems, survivingItems: nextItems,
+        }, {
+          splitStatus: isPreMake ? "cancelled_full" : "cancelled_made", ...(breaksSealedBag ? { survivingStatus: "manual_hold" as const } : {}),
+          survivingPatch: { ...(breaksSealedBag ? { bagQrCode: undefined, ...(pkg.assignedWeaverId ? { preHoldStatus: "awaiting_seal" as const } : {}) } : {}), ...normalizedAftersale },
+          ...(splitPendingQc ? { splitPendingStockQcAt: now } : {}), cancelShipmentAndSticker: breaksSealedBag, releaseDetachedStock: isPreMake, markDetachedOrdersRefunded: true, nowUtcMs: now,
+        });
+        if (!splitRes.split || !splitRes.splitPkg) return { kind: "none" };
+        if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitRes.splitPkg, isRestockableItem, now);
         return { kind: isPreMake ? "pre" : "post", weaverId: pkg.assignedWeaverId, ...(breaksSealedBag ? { splitSealedHoldPkgId: pkg._id } : {}) };
       }
       const needsKeptStockQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && pkg.itemsSnapshot.some(isRestockableItem);
-      const pkgPatch = isPreMake
-        ? { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, aftersaleState: "resolved" as const }
-        : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const, ...(needsKeptStockQc ? { pendingStockQcAt: now } : {}) };
-      if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, isPreMake ? "cancelled_full" : "cancelled_made", pkgPatch, now)).moved) return { kind: "none" };
-      if (isPreMake) {
-        if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount, includeAccepted: pkg.status === "manual_hold" });
-        await releasePackageStockReservationsTx(tx, pkg, now);
-      } else {
-        await cancelPackageShipmentAndStickerTx(tx, pkg, now);
-        if (pkg.status === "photo_review" && preOpenRevIds.length > 0) await closeOpenQcReviewsTx(tx, preOpenRevIds, { decidedBy: "system_douyin_refund", rejectReason: "抖店退单取消", nowUtcMs: now });
-        if (pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, pkg, isRestockableItem, now);
-      }
-      if (ord) await markPackageOrdersRefundedTx(tx, [ord._id], now);
+      const rev = await reversePackageInTx(tx, pkg, {
+        toStatus: isPreMake ? "cancelled_full" : "cancelled_made", ...(needsKeptStockQc ? { patch: { pendingStockQcAt: now } } : {}),
+        ...(isPreMake && (pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0 ? { revokeOffer: { includeAccepted: pkg.status === "manual_hold" } } : {}),
+        releaseStock: isPreMake, cancelShipmentAndSticker: !isPreMake,
+        ...(!isPreMake && pkg.status === "photo_review" && preOpenRevIds.length > 0 ? { closeQcReviews: { reviewIds: preOpenRevIds, decidedBy: "system_douyin_refund", rejectReason: "抖店退单取消" } } : {}),
+        ...(ord ? { refundOrderIds: [ord._id] } : {}), nowUtcMs: now,
+      });
+      if (!rev.moved) return { kind: "none" };
+      if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, pkg, isRestockableItem, now);
       return { kind: isPreMake ? "pre" : "post", compactWeaverId: isPreMake ? undefined : pkg.assignedWeaverId };
     });
     if (refundOutcome.kind === "pre") cancelledPreMake++;
@@ -790,16 +763,11 @@ export async function commitDouyinImport(
                     return (await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, metaPatch, now)).doc ?? null;
                   }
                 }
-                const holdPatch = fresh.status === "offered"
-                  ? { ...metaPatch, preHoldStatus: fresh.status, assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined }
-                  : { ...metaPatch, preHoldStatus: fresh.status };
-                const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "manual_hold", holdPatch, now);
-                if (!tr.moved || !tr.doc) return null;
-                if (fresh.status === "offered") {
-                  if (fresh.attemptCount > 0) await revokePackageActiveOfferTx(tx, fresh._id, "cancelled", now, { expectedAttemptNo: fresh.attemptCount });
-                  await releasePackageStockReservationsTx(tx, fresh, now);
-                }
-                return tr.doc;
+                const rev = await reversePackageInTx(tx, fresh, {
+                  toStatus: "manual_hold", patch: { ...metaPatch, preHoldStatus: fresh.status },
+                  ...(fresh.status === "offered" ? { revokeOffer: {}, releaseStock: true } : {}), nowUtcMs: now,
+                });
+                return rev.moved ? rev.doc : null;
               });
               if (heldRes) { updatedPkg = heldRes; if (heldRes.status === "manual_hold") heldForRiskReview++; }
             } else {

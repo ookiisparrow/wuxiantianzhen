@@ -14,8 +14,9 @@ import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockRemi
 import { refundWeaverDeposit } from "../kit/ledger.ts";
 import { sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, optionalFiniteNumber, optionalString, requireArray, requireEnum, requireString } from "../kit/parse.ts";
-import { clearWeaverAvailableStockOnExitTx, releasePackageStockReservationsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
+import { reversePackageInTx } from "../kit/orderLifecycle.ts";
+import { clearWeaverAvailableStockOnExitTx } from "../kit/stockLock.ts";
+import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { NotificationPort, PaymentPort } from "../ports/index.ts";
 
 const VALID_TICKET_TYPES: ReadonlySet<TicketDoc["type"]> = new Set(["order_issue", "after_sale", "yarn_issue", "pattern_bug", "other"]);
@@ -120,10 +121,9 @@ export async function setWeaverOrderAcceptance(
       await db.transaction(async (tx) => {
         const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, offeredPkg._id);
         if (!fresh || fresh.status !== "offered" || fresh.assignedWeaverId !== params.weaverId) return;
-        const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "waiting_dispatch", { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined }, now);
-        if (!tr.moved) return;
-        if (fresh.attemptCount > 0) await revokePackageActiveOfferTx(tx, fresh._id, "cancelled", now, { expectedAttemptNo: fresh.attemptCount, expectedWeaverId: params.weaverId });
-        await releasePackageStockReservationsTx(tx, fresh, now, asUserId(params.weaverId));
+        await reversePackageInTx(tx, fresh, {
+          toStatus: "waiting_dispatch", revokeOffer: { expectedWeaverId: params.weaverId }, releaseStock: { weaverIdOverride: asUserId(params.weaverId) }, nowUtcMs: now,
+        });
       });
     }
   }

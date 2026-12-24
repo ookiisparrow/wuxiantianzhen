@@ -1139,6 +1139,51 @@ test("Architecture guard: DISPATCH_OFFERS state transitions and inserts are conf
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await revokeActiveDispatchOfferTx(tx, id, 'cancelled', now);" }]).length, 1);
 });
 
+test("Architecture guard: ORDER_PACKAGES cancellation transitions and partial-split insertion are confined to kit/orderLifecycle.ts (PR-13)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const LIFECYCLE_OWNER = "packages/cloud/src/kit/orderLifecycle.ts";
+  const TRANSITION_OWNER = "packages/cloud/src/kit/transition.ts";
+  const PKG_TOK = `(?:(?:COLLECTIONS|C)\\.ORDER_PACKAGES|["'\`]orderPackages["'\`])`;
+  const DIRECT_CANCEL_RE = new RegExp(
+    `\\b(?:transitionDoc|mustTransitionDoc|transitionStatus)\\s*(?:<[^>]*>)?\\s*\\([^;]{0,220}${PKG_TOK}[^;]{0,180}["'\`](?:cancelled_full|cancelled_made)["'\`]`,
+  );
+  const REVERSAL_CAP_RE = /\b(?:claimPackageReversalCapability|transitionPackageCancellationTx)\b/;
+  const LEGACY_SPLIT_INSERT_RE = /\binsertSplitCancelledPackageTx\b/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const isAllowedOwner = rel === LIFECYCLE_OWNER || rel === TRANSITION_OWNER;
+      if (!isAllowedOwner && DIRECT_CANCEL_RE.test(clean)) {
+        out.push(`${rel}: direct ORDER_PACKAGES cancellation transition outside ${LIFECYCLE_OWNER}`);
+      }
+      if (!isAllowedOwner && REVERSAL_CAP_RE.test(clean)) {
+        out.push(`${rel}: package reversal capability/transition primitive referenced outside ${LIFECYCLE_OWNER}/${TRANSITION_OWNER}`);
+      }
+      if (LEGACY_SPLIT_INSERT_RE.test(clean)) {
+        out.push(`${rel}: legacy insertSplitCancelledPackageTx reference forbidden (use splitPackageForPartialReturnTx)`);
+      }
+    }
+    return out;
+  };
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const realViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(realViolations, [], realViolations.join("\n"));
+
+  // GREEN self-tests
+  assert.equal(scan([{ rel: LIFECYCLE_OWNER, content: "const cap = claimPackageReversalCapability(); await transitionPackageCancellationTx(cap, tx, pkg, 'cancelled_full', {}, now);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/douyinCsv.ts", content: "await reversePackageInTx(tx, pkg, { toStatus: 'cancelled_full', nowUtcMs: now }); await splitPackageForPartialReturnTx(tx, pkg, slice, { splitStatus: 'cancelled_made', nowUtcMs: now });" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment.ts", content: "await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, 'shipped', {}, now);" }]).length, 0);
+
+  // RED self-tests
+  assert.equal(scan([{ rel: "packages/cloud/src/services/douyinCsv.ts", content: "await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, 'cancelled_full', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/buyerMall.ts", content: "await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, 'cancelled_made', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "const cap = claimPackageReversalCapability();" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await insertSplitCancelledPackageTx(tx, pkg, p);" }]).length, 1);
+});
+
 test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {
   const { lexJsTs } = await loadJsLexer();
   const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;

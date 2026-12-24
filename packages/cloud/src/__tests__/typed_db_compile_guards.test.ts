@@ -33,6 +33,7 @@ import {
   acceptPackageDispatchOfferTx,
   acquireConfigLease,
   atomicMutateWeaverStockDoc,
+  cancelPackageShipmentAndStickerTx,
   cancelStalePendingOfferTx,
   casPatchDoc,
   claimStockLockCapability,
@@ -43,7 +44,9 @@ import {
   mustTransitionDoc,
   postLedgerEntry,
   postLedgerPair,
+  reversePackageInTx,
   revokePackageActiveOfferTx,
+  splitPackageForPartialReturnTx,
   transitionDoc,
   transitionStatus,
   weaverAccountId,
@@ -233,6 +236,25 @@ async function _compileTimeNegativeProofs(
   await acceptPackageDispatchOfferTx(db, pkg, user._id, T0);
   // @ts-expect-error cancelStalePendingOfferTx requires TxDbAdapter (rejects non-tx DbAdapter)
   await cancelStalePendingOfferTx(db, offer._id, T0);
+
+  // 11. ORDER_PACKAGES cancellation requires kit/orderLifecycle.ts transactional entry (PR-13)
+  // @ts-expect-error ORDER_PACKAGES forbids direct transitionDoc to cancelled_full
+  await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_full");
+  // @ts-expect-error ORDER_PACKAGES forbids direct mustTransitionDoc to cancelled_made
+  await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_made");
+  // @ts-expect-error ORDER_PACKAGES forbids direct transitionStatus to cancelled_full
+  await transitionStatus(tx, COLLECTIONS.ORDER_PACKAGES, pkg._id, ORDER_PACKAGE_STATUS_SPEC, "making", "cancelled_made", 1);
+  // @ts-expect-error reversePackageInTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await reversePackageInTx(db, pkg, { toStatus: "cancelled_full", nowUtcMs: T0 });
+  // @ts-expect-error splitPackageForPartialReturnTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await splitPackageForPartialReturnTx(db, pkg, { returnedOrderIds: [], survivingOrderIds: [], returnedExternalIds: [], survivingExternalIds: [], returnedItems: [], survivingItems: [] }, { splitStatus: "cancelled_full", nowUtcMs: T0 });
+  // @ts-expect-error cancelPackageShipmentAndStickerTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await cancelPackageShipmentAndStickerTx(db, pkg, T0);
+
+  // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
+  await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");
+  await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned");
+  await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold");
 
   // Positive proofs: valid subtypes, config lock docs, readable cronJob_*, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _stockRead: WeaverStockDoc | null = await db.get(COLLECTIONS.WEAVER_STOCK, stock._id);
