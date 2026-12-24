@@ -695,13 +695,15 @@ test("W2B-12 (S6-12): pre-dispatch queryAftersalesByOrderIds commits refunds to 
     },
   });
 
-  const driver = new DoudianEgoCdpDriver({ transport, cloud, waybillRetryDelaysMs: [0] });
-  const res = await driver.executeDispatchWave({ mode: "full_auto" });
-  assert.deepEqual(committedRefundIds.sort(), [o1, o2]);
-  assert.equal(queueFetchCount, 2);
-  assert.deepEqual(submittedWeavers, ["usr_w3"]);
-  assert.equal(res.dispatchedWeavers, 1);
-  assert.equal(res.haltedEarly, undefined);
+  await withTempDir("wxtz-w2b12-", async (tmpDir) => {
+    const driver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json"), waybillRetryDelaysMs: [0] });
+    const res = await driver.executeDispatchWave({ mode: "full_auto" });
+    assert.deepEqual(committedRefundIds.sort(), [o1, o2]);
+    assert.equal(queueFetchCount, 2);
+    assert.deepEqual(submittedWeavers, ["usr_w3"]);
+    assert.equal(res.dispatchedWeavers, 1);
+    assert.equal(res.haltedEarly, undefined);
+  });
 });
 
 test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentExternalOrderId and freeze watermark when parcelsNotFound > 0", async (t) => {

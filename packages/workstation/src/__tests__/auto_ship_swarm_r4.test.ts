@@ -131,10 +131,12 @@ test("R4-M4 & M8-11: processRpcBookingResult verifyRes non-overwrite, OpenAPI st
       return { ok: false, firstSnapshot: snap, secondSnapshot: snap, submitted: false, capturedTrackingNos: [], error: "运费超限" };
     },
   });
-  const driver = new DoudianEgoCdpDriver({ transport, cloud });
-  const rRes = await driver.executeAutoReshipTasks();
-  assert.equal(rRes.failed, 1);
-  assert.ok(cloudActions.includes("admin.recordAutoReshipCancelOnly"));
+  await withTempDir("wxtz-r4-reship-", async (dir) => {
+    const driver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: path.join(dir, "dispatch-wal.json") });
+    const rRes = await driver.executeAutoReshipTasks();
+    assert.equal(rRes.failed, 1);
+    assert.ok(cloudActions.includes("admin.recordAutoReshipCancelOnly"));
+  });
 
   // M8-11: multi-SKU stockDrawerWriter with allowAutoIncrease=true does NOT skip sold-out SKU using aggregate stockNum
   let drawerUpdated = 0;

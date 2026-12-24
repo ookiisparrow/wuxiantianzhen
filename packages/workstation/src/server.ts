@@ -70,7 +70,10 @@ import {
 import { DEFAULT_HOT_FOLDER_STABILITY_MS } from "./engine/cruiseAndStockOps.ts";
 import {
   DEFAULT_PROD_CLOUD_ENDPOINT_URL,
+  DispatchWalStuckError,
+  loadDispatchCheckpoints,
   loadWorkstationStateWithBackup,
+  normalizeDispatchWalPath,
   saveWorkstationState,
   type EnvRuntimeSlotKey,
   type PersistedEnvRuntimeSlot,
@@ -441,7 +444,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   });
 
   const resolvedDispatchWalPath =
-    opts.dispatchCheckpointPath !== undefined ? opts.dispatchCheckpointPath : resolvedStatePath ? `${resolvedStatePath}.dispatch-wal.json` : null;
+    opts.dispatchCheckpointPath !== undefined
+      ? normalizeDispatchWalPath(opts.dispatchCheckpointPath)
+      : resolvedStatePath
+        ? `${resolvedStatePath}.dispatch-wal.json`
+        : null;
 
   const egoDriver = new DoudianEgoCdpDriver({ transport, cloud, browserSession,
     doudianShopId: mergedInit.doudianShopId ?? "D1",
@@ -665,6 +672,15 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       `10 分钟内已连续启动 ${restartStormCheck.recentBootCount} 次（阈值 5 次），疑似崩溃循环，请立即排查日志与运行环境。`,
       { kind: "restart_storm", severity: "critical", entityKey: "restart_storm" },
     );
+  }
+  if (resolvedDispatchWalPath) {
+    try {
+      loadDispatchCheckpoints(resolvedDispatchWalPath);
+    } catch (walErr) {
+      if (walErr instanceof DispatchWalStuckError) {
+        engine.recordDispatchWalStuck(walErr.entries, walErr.message);
+      }
+    }
   }
 
   const resolvedQueuePath = opts.queuePath !== undefined ? opts.queuePath : resolvedStatePath ? `${resolvedStatePath}.queue.json` : null;

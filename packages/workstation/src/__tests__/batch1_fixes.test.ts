@@ -286,17 +286,20 @@ test("[Batch1-2] executeAutoReshipTasks waybill backfill enforces capture health
         };
       },
     });
-    const driver = new DoudianEgoCdpDriver({
-      transport,
-      cloud,
-      waybillRetryDelaysMs: [0, 0, 0],
+    await withTempDir("wxtz-batch1-2-", async (dir) => {
+      const driver = new DoudianEgoCdpDriver({
+        transport,
+        cloud,
+        dispatchCheckpointPath: path.join(dir, "dispatch-wal.json"),
+        waybillRetryDelaysMs: [0, 0, 0],
+      });
+      await assert.rejects(
+        () => driver.executeAutoReshipTasks(),
+        riskMode === "auth" ? /AUTH_EXPIRED/ : /CAPTCHA_REQUIRED/,
+        `reship backfill must throw immediately on ${riskMode} instead of skipping health check`,
+      );
+      assert.equal(parcelCaptures, 1, `reship backfill must stop on first ${riskMode} failure, not retry 3 times`);
     });
-    await assert.rejects(
-      () => driver.executeAutoReshipTasks(),
-      riskMode === "auth" ? /AUTH_EXPIRED/ : /CAPTCHA_REQUIRED/,
-      `reship backfill must throw immediately on ${riskMode} instead of skipping health check`,
-    );
-    assert.equal(parcelCaptures, 1, `reship backfill must stop on first ${riskMode} failure, not retry 3 times`);
   }
 });
 
@@ -364,8 +367,10 @@ test("[Batch1-3] executeAutoReshipTasks blocks & syncs parent-order / synthetic-
         steps: [],
       }),
     });
-    const driver = new DoudianEgoCdpDriver({ transport, cloud, waybillRetryDelaysMs: [0] });
-    const res = await driver.executeAutoReshipTasks();
+    const res = await withTempDir("wxtz-batch1-3-", async (dir) => {
+      const driver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: path.join(dir, "dispatch-wal.json"), waybillRetryDelaysMs: [0] });
+      return driver.executeAutoReshipTasks();
+    });
     return { res, cancelCalls, syncedRefundOrderIds };
   };
 

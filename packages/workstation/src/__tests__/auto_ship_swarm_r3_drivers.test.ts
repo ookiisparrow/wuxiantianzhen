@@ -655,32 +655,34 @@ test("[M4-02][M5-05] cancelScheduledPickup threads weaverNo and executeAutoReshi
       });
     },
   });
-  const driver = new DoudianEgoCdpDriver({ transport, cloud });
-  const res = await driver.executeAutoReshipTasks();
-  assert.equal(res.attempted, 4);
-  assert.equal(res.reshipped, 1);
-  assert.equal(res.alreadyPickedUp, 1);
-  assert.equal(res.failed, 2);
-  assert.equal(cancelCalls.length, 4);
-  assert.equal(cancelCalls[0]!.weaverNo, "ZJ26101");
-  assert.deepEqual(res.details.map((d) => [d.packageId, d.outcome]), [
-    ["pkg_reship_ok", "reshipped"],
-    ["pkg_reship_picked", "already_picked_up"],
-    ["pkg_reship_cancel_fail", "cancel_failed"],
-    ["pkg_reship_rebook_fail", "rebook_failed"],
-  ]);
-  assert.equal(res.details[0]!.newTrackingNo, "ZT999888777666");
-  assert.equal(res.details[0]!.newCarrierCode, "zhongtong");
-  const recordCall = reshipCloudCalls.find((c) => c.action === "admin.recordAutoReship");
-  assert.ok(recordCall, "must invoke admin.recordAutoReship on successful rebook");
-  assert.equal(recordCall.payload.newTrackingNo, "ZT999888777666");
-  assert.equal(recordCall.payload.newCarrierCode, "zhongtong");
-  const pickedCall = reshipCloudCalls.find((c) => c.action === "admin.importDouyinLogistics");
-  assert.ok(pickedCall, "must notify cloud via admin.importDouyinLogistics when already_picked_up");
+  await withTempDir("wxtz-r3-reship-", async (tmpDir) => {
+    const driver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json") });
+    const res = await driver.executeAutoReshipTasks();
+    assert.equal(res.attempted, 4);
+    assert.equal(res.reshipped, 1);
+    assert.equal(res.alreadyPickedUp, 1);
+    assert.equal(res.failed, 2);
+    assert.equal(cancelCalls.length, 4);
+    assert.equal(cancelCalls[0]!.weaverNo, "ZJ26101");
+    assert.deepEqual(res.details.map((d) => [d.packageId, d.outcome]), [
+      ["pkg_reship_ok", "reshipped"],
+      ["pkg_reship_picked", "already_picked_up"],
+      ["pkg_reship_cancel_fail", "cancel_failed"],
+      ["pkg_reship_rebook_fail", "rebook_failed"],
+    ]);
+    assert.equal(res.details[0]!.newTrackingNo, "ZT999888777666");
+    assert.equal(res.details[0]!.newCarrierCode, "zhongtong");
+    const recordCall = reshipCloudCalls.find((c) => c.action === "admin.recordAutoReship");
+    assert.ok(recordCall, "must invoke admin.recordAutoReship on successful rebook");
+    assert.equal(recordCall.payload.newTrackingNo, "ZT999888777666");
+    assert.equal(recordCall.payload.newCarrierCode, "zhongtong");
+    const pickedCall = reshipCloudCalls.find((c) => c.action === "admin.importDouyinLogistics");
+    assert.ok(pickedCall, "must notify cloud via admin.importDouyinLogistics when already_picked_up");
 
-  // shouldAbort stops immediately before attempting any task
-  const aborted = await driver.executeAutoReshipTasks({ shouldAbort: () => true });
-  assert.equal(aborted.attempted, 0);
+    // shouldAbort stops immediately before attempting any task
+    const aborted = await driver.executeAutoReshipTasks({ shouldAbort: () => true });
+    assert.equal(aborted.attempted, 0);
+  });
 });
 
 test("[M4-02][M5-05] cancelOnlinePostPickup generated script strips synthetic _\\d+, expands CANCELLED, avoids false already_picked_up, and fixes DOM poll", async () => {
@@ -952,11 +954,13 @@ test("[M5-03] child refund C2 does not strip sibling C1 from closedOrderIds, com
       });
     },
   });
-  const driver = new DoudianEgoCdpDriver({ transport: dispatchTransport, cloud: dispatchCloud });
-  const wRes = await driver.executeDispatchWave({ mode: "full_auto" });
-  assert.deepEqual(submittedOrderIds, [c1], "sibling C1 must still be dispatched when only child C2 is refunded");
-  assert.equal(wRes.dispatchedWeavers, 1);
-  assert.equal(wRes.blockedExceptions, 1);
+  await withTempDir("wxtz-r3-m503-", async (tmpDir) => {
+    const driver = new DoudianEgoCdpDriver({ transport: dispatchTransport, cloud: dispatchCloud, dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json") });
+    const wRes = await driver.executeDispatchWave({ mode: "full_auto" });
+    assert.deepEqual(submittedOrderIds, [c1], "sibling C1 must still be dispatched when only child C2 is refunded");
+    assert.equal(wRes.dispatchedWeavers, 1);
+    assert.equal(wRes.blockedExceptions, 1);
+  });
 });
 
 // ---------------------------------------------------------------------------

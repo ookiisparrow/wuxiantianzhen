@@ -110,25 +110,28 @@ test("S-07: Canonical Node 5-gate accepts jtexpress consistently and dispatchWri
   assert.equal(verifyOnlinePostSnapshotsBeforeSubmit({ ...input, blockedCarriers: ["jtexpress"] }, snap, snap).passed, false);
 
   const uploaded: Array<{ externalOrderId: string; trackingNo: string }> = [];
-  const driver = new DoudianEgoCdpDriver({
-    cloud: makeMockCloud({
-      "admin.listDoudianDispatchQueue": () => ({ groups: [makeDispatchGroup()] }),
-      "admin.importDouyinLogistics": (p) => { uploaded.push(...(p.rows as Array<{ externalOrderId: string; trackingNo: string }>)); return { pickupScheduledUpdated: 1 }; },
-    }),
-    transport: makeTransport({
-      async executeOnlinePostGroup({ input: inp }) {
-        const warnSnap = makeGoodSnap(inp.targetOrderIds, inp.weaverNo, "顺丰速运", { estimatedFreightFen: 750, perPackageFreightFen: [750] });
-        return { ok: true, firstSnapshot: warnSnap, secondSnapshot: warnSnap, submitted: true, capturedTrackingNos: ["JT555000111222"], error: "发后提示：轻微延迟" };
-      },
-    }),
+  await withTempDir("wxtz-s07-", async (tmpDir) => {
+    const driver = new DoudianEgoCdpDriver({
+      dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json"),
+      cloud: makeMockCloud({
+        "admin.listDoudianDispatchQueue": () => ({ groups: [makeDispatchGroup()] }),
+        "admin.importDouyinLogistics": (p) => { uploaded.push(...(p.rows as Array<{ externalOrderId: string; trackingNo: string }>)); return { pickupScheduledUpdated: 1 }; },
+      }),
+      transport: makeTransport({
+        async executeOnlinePostGroup({ input: inp }) {
+          const warnSnap = makeGoodSnap(inp.targetOrderIds, inp.weaverNo, "顺丰速运", { estimatedFreightFen: 750, perPackageFreightFen: [750] });
+          return { ok: true, firstSnapshot: warnSnap, secondSnapshot: warnSnap, submitted: true, capturedTrackingNos: ["JT555000111222"], error: "发后提示：轻微延迟" };
+        },
+      }),
+    });
+    const wave = await driver.executeDispatchWave({ mode: "full_auto" });
+    assert.equal(wave.dispatchedWeavers, 1);
+    assert.equal(wave.capturedWaybills, 1);
+    assert.equal(wave.details?.[0]?.outcome, "submitted");
+    assert.deepEqual(wave.details?.[0]?.trackingNos, ["JT555000111222"]);
+    assert.match(wave.details?.[0]?.reason ?? "", /发后校验告警|轻微延迟/);
+    assert.deepEqual(uploaded, [{ externalOrderId: "6948123456789012345", trackingNo: "JT555000111222" }]);
   });
-  const wave = await driver.executeDispatchWave({ mode: "full_auto" });
-  assert.equal(wave.dispatchedWeavers, 1);
-  assert.equal(wave.capturedWaybills, 1);
-  assert.equal(wave.details?.[0]?.outcome, "submitted");
-  assert.deepEqual(wave.details?.[0]?.trackingNos, ["JT555000111222"]);
-  assert.match(wave.details?.[0]?.reason ?? "", /发后校验告警|轻微延迟/);
-  assert.deepEqual(uploaded, [{ externalOrderId: "6948123456789012345", trackingNo: "JT555000111222" }]);
 });
 
 test("S-08: Per-weaver atomic WAL checkpoint flushes waybill immediately before weaver 2 crashes and crash recovery reconciles before re-shipping", async () => {
@@ -193,36 +196,39 @@ test("S-09: stop() halts mid-wave dispatch & stock sync immediately, and urgentO
   ];
 
   const dispatchedIds: string[] = [];
-  await withWorkstationServer({
-    cloudClient: makeMockCloud({ "admin.listDoudianDispatchQueue": () => ({ groups }) }),
-    transport: makeTransport({
-      async executeOnlinePostGroup({ input }) { dispatchedIds.push(input.weaverId); return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`YD_${input.weaverNo}`]); },
-    }),
-  }, async ({ req }) => {
-    assert.equal((await req("/api/workstation/dispatch", { body: { mode: "full_auto", urgentOnly: true } })).status, 200);
-    assert.deepEqual(dispatchedIds, ["usr_urgent"]);
-    dispatchedIds.length = 0;
-    assert.equal((await req("/api/workstation/dispatch", { body: { mode: "full_auto", weaverIds: ["usr_normal"] } })).status, 200);
-    assert.deepEqual(dispatchedIds, ["usr_normal"]);
-  });
+  await withTempDir("wxtz-s09-", async (tmpDir) => {
+    await withWorkstationServer({
+      dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal-1.json"),
+      cloudClient: makeMockCloud({ "admin.listDoudianDispatchQueue": () => ({ groups }) }),
+      transport: makeTransport({
+        async executeOnlinePostGroup({ input }) { dispatchedIds.push(input.weaverId); return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`YD_${input.weaverNo}`]); },
+      }),
+    }, async ({ req }) => {
+      assert.equal((await req("/api/workstation/dispatch", { body: { mode: "full_auto", urgentOnly: true } })).status, 200);
+      assert.deepEqual(dispatchedIds, ["usr_urgent"]);
+      dispatchedIds.length = 0;
+      assert.equal((await req("/api/workstation/dispatch", { body: { mode: "full_auto", weaverIds: ["usr_normal"] } })).status, 200);
+      assert.deepEqual(dispatchedIds, ["usr_normal"]);
+    });
 
-  const uploaded: string[] = [];
-  let stopFn: (() => void) | undefined;
-  const wsAbort = createWorkstationServer({
-    statePath: null, queuePath: null,
-    cloudClient: makeMockCloud({
-      "admin.listDoudianDispatchQueue": () => ({ groups }),
-      "admin.importDouyinLogistics": (p) => { for (const r of p.rows as Array<{ trackingNo: string }>) uploaded.push(r.trackingNo); return {}; },
-    }),
-    transport: makeTransport({
-      async executeOnlinePostGroup({ input }) { if (input.weaverId === "usr_urgent") stopFn?.(); return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`YD_${input.weaverNo}`]); },
-    }),
+    const uploaded: string[] = [];
+    let stopFn: (() => void) | undefined;
+    const wsAbort = createWorkstationServer({
+      statePath: null, queuePath: null, dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal-2.json"),
+      cloudClient: makeMockCloud({
+        "admin.listDoudianDispatchQueue": () => ({ groups }),
+        "admin.importDouyinLogistics": (p) => { for (const r of p.rows as Array<{ trackingNo: string }>) uploaded.push(r.trackingNo); return {}; },
+      }),
+      transport: makeTransport({
+        async executeOnlinePostGroup({ input }) { if (input.weaverId === "usr_urgent") stopFn?.(); return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`YD_${input.weaverNo}`]); },
+      }),
+    });
+    stopFn = () => wsAbort.engine.stop();
+    try {
+      assert.equal((await wsAbort.engine.executeDispatchWave({ mode: "full_auto" })).dispatchedWeavers, 1);
+      assert.deepEqual(uploaded, ["YD_ZJ26201"]);
+    } finally { await wsAbort.closeTransport(); wsAbort.wsHub.closeAll(); }
   });
-  stopFn = () => wsAbort.engine.stop();
-  try {
-    assert.equal((await wsAbort.engine.executeDispatchWave({ mode: "full_auto" })).dispatchedWeavers, 1);
-    assert.deepEqual(uploaded, ["YD_ZJ26201"]);
-  } finally { await wsAbort.closeTransport(); wsAbort.wsHub.closeAll(); }
 
   let abortStock = false;
   const touchedSkus: string[] = [];

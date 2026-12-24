@@ -484,11 +484,31 @@ export function saveWorkstationState(
   return ok;
 }
 
+export function normalizeDispatchWalPath(walPath?: string | null): string | null {
+  if (typeof walPath !== "string") return null;
+  const trimmed = walPath.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function assertPersistentDispatchWalPath(
+  walPath: string | null | undefined,
+  contextLabel = "执行真实发件",
+): string {
+  const cleanPath = normalizeDispatchWalPath(walPath);
+  if (!cleanPath) {
+    throw new Error(
+      `DISPATCH_WAL_PATH_REQUIRED: ${contextLabel}必须配置独立的持久化发件 WAL 路径，已按 Fail-Closed 拦截以防崩溃后重复发件`,
+    );
+  }
+  return cleanPath;
+}
+
 export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaverCheckpoint[] {
-  if (!walPath) return [];
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return [];
   let raw: string;
   try {
-    raw = fs.readFileSync(walPath, "utf8");
+    raw = fs.readFileSync(cleanWalPath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return [];
     throw new DispatchWalStuckError(
@@ -579,10 +599,11 @@ export function findPendingDispatchCheckpoint(
   weaverId: string,
   opts?: { checkpointKey?: string; orderIds?: readonly string[] },
 ): DispatchWeaverCheckpoint | undefined {
-  if (!walPath) return undefined;
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return undefined;
   const cleanId = String(weaverId ?? "").trim();
   if (!cleanId) return undefined;
-  const pending = loadDispatchCheckpoints(walPath).filter(
+  const pending = loadDispatchCheckpoints(cleanWalPath).filter(
     (c) => c.weaverId === cleanId && isPendingDispatchCheckpoint(c),
   );
   if (pending.length === 0) return undefined;
@@ -613,11 +634,12 @@ export function findPendingDispatchCheckpoint(
 }
 
 export function clearSubmittedAuditCheckpoints(walPath?: string | null): number {
-  if (!walPath) return 0;
-  const existing = loadDispatchCheckpoints(walPath);
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return 0;
+  const existing = loadDispatchCheckpoints(cleanWalPath);
   const kept = existing.filter((c) => !isAuditDispatchCheckpoint(c));
   const removed = existing.length - kept.length;
-  if (removed > 0) saveDispatchCheckpoints(walPath, kept);
+  if (removed > 0) saveDispatchCheckpoints(cleanWalPath, kept);
   return removed;
 }
 
@@ -646,8 +668,9 @@ export class DispatchWalStuckError extends Error {
 }
 
 export function saveDispatchCheckpoints(walPath: string | null | undefined, entries: readonly DispatchWeaverCheckpoint[]): void {
-  if (!walPath) return;
-  writeFileAtomic0600(walPath, JSON.stringify(entries, null, 2), { throwOnError: true });
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return;
+  writeFileAtomic0600(cleanWalPath, JSON.stringify(entries, null, 2), { throwOnError: true });
 }
 
 export function removeDispatchCheckpoint(
@@ -655,26 +678,27 @@ export function removeDispatchCheckpoint(
   weaverId: string,
   opts?: { checkpointKey?: string; orderIds?: readonly string[] },
 ): boolean {
-  if (!walPath) return false;
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return false;
   const cleanId = String(weaverId ?? "").trim();
   if (!cleanId) return false;
   const hasKeyFilter = opts?.checkpointKey !== undefined;
   const hasOrderIdsFilter = !hasKeyFilter && opts?.orderIds !== undefined;
   let existing: DispatchWeaverCheckpoint[];
   try {
-    existing = loadDispatchCheckpoints(walPath);
+    existing = loadDispatchCheckpoints(cleanWalPath);
   } catch (err) {
-    if (err instanceof DispatchWalStuckError && cleanId === "wal_corrupt" && fs.existsSync(walPath)) {
-      const backupPath = `${walPath}.corrupt-${Date.now()}`;
+    if (err instanceof DispatchWalStuckError && cleanId === "wal_corrupt" && fs.existsSync(cleanWalPath)) {
+      const backupPath = `${cleanWalPath}.corrupt-${Date.now()}`;
       try {
-        fs.copyFileSync(walPath, backupPath);
+        fs.copyFileSync(cleanWalPath, backupPath);
         try { fs.chmodSync(backupPath, 0o600); } catch (chmodErr) {
           console.warn("[workstation] chmod corrupt WAL backup failed:", errMsg(chmodErr));
         }
       } catch (backupErr) {
         console.warn("[workstation] backup corrupt WAL file failed:", errMsg(backupErr));
       }
-      saveDispatchCheckpoints(walPath, []);
+      saveDispatchCheckpoints(cleanWalPath, []);
       return true;
     }
     throw err;
@@ -688,7 +712,7 @@ export function removeDispatchCheckpoint(
       return !(e.checkpointKey === cleanKey || deriveDispatchCheckpointKey(e) === cleanKey);
     });
     if (next.length === existing.length) return false;
-    saveDispatchCheckpoints(walPath, next);
+    saveDispatchCheckpoints(cleanWalPath, next);
     return true;
   }
   if (hasOrderIdsFilter) {
@@ -711,7 +735,7 @@ export function removeDispatchCheckpoint(
     }
     const targetIdx = matchedIndices[0]!;
     const next = existing.filter((_, idx) => idx !== targetIdx);
-    saveDispatchCheckpoints(walPath, next);
+    saveDispatchCheckpoints(cleanWalPath, next);
     return true;
   }
   const next = existing.filter((e) => {
@@ -720,7 +744,7 @@ export function removeDispatchCheckpoint(
     return false;
   });
   if (next.length === existing.length) return false;
-  saveDispatchCheckpoints(walPath, next);
+  saveDispatchCheckpoints(cleanWalPath, next);
   return true;
 }
 

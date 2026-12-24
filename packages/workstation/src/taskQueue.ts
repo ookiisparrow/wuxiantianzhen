@@ -78,7 +78,7 @@ export function isWorkstationBusyError(err: unknown): boolean {
 }
 
 export function classifyTaskError(err: unknown): "auth" | "captcha" | "busy" | "fatal" | "aborted" | "transient" {
-  if (err instanceof DispatchWalStuckError || /DISPATCH_WAL_STUCK/.test(errMsg(err))) {
+  if (err instanceof DispatchWalStuckError || /DISPATCH_WAL_STUCK|DISPATCH_WAL_PATH_REQUIRED/.test(errMsg(err))) {
     return "fatal";
   }
   const { code } = classifyWorkstationFault(err);

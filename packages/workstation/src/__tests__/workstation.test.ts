@@ -181,61 +181,63 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
     },
   });
 
-  const driver = new DoudianEgoCdpDriver({ transport: fakeTransport, cloud });
-  for (const [label, setup, checkReason] of [
-    ["refund", () => {}, undefined],
-    ["dupAddr", () => { refundReadyOrder = false; dupAddr = true; }, undefined],
-    ["drift", () => { dupAddr = false; driftSecondSnapshot = true; }, undefined],
-    ["ambiguous", () => { driftSecondSnapshot = false; ambiguousSubmit = true; }, /余额不足/],
-  ] as const) {
-    setup();
-    const res = await driver.executeDispatchWave({ mode: "full_auto" });
-    assert.equal(res.dispatchedWeavers, 0, label);
-    assert.equal(res.blockedExceptions, 1, label);
-    if (checkReason) assert.match(res.details?.[0]?.reason ?? "", checkReason);
-  }
-  ambiguousSubmit = false;
+  await withTempDir("wxtz-m3-", async (tmpDir) => {
+    const driver = new DoudianEgoCdpDriver({ transport: fakeTransport, cloud, dispatchCheckpointPath: path.join(tmpDir, "driver-wal.json") });
+    for (const [label, setup, checkReason] of [
+      ["refund", () => {}, undefined],
+      ["dupAddr", () => { refundReadyOrder = false; dupAddr = true; }, undefined],
+      ["drift", () => { dupAddr = false; driftSecondSnapshot = true; }, undefined],
+      ["ambiguous", () => { driftSecondSnapshot = false; ambiguousSubmit = true; }, /余额不足/],
+    ] as const) {
+      setup();
+      const res = await driver.executeDispatchWave({ mode: "full_auto" });
+      assert.equal(res.dispatchedWeavers, 0, label);
+      assert.equal(res.blockedExceptions, 1, label);
+      if (checkReason) assert.match(res.details?.[0]?.reason ?? "", checkReason);
+    }
+    ambiguousSubmit = false;
 
-  await withWorkstationServer({ transport: fakeTransport, cloudClient: cloud }, async ({ ws, req }) => {
-    const confirmRes = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
-    assert.ok(confirmRes.awaitingConfirmWeaverId);
-    assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
-    await ws.engine.reconcileParcelsAndBills();
-    assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
+    await withWorkstationServer({ dispatchCheckpointPath: path.join(tmpDir, "server-wal.json"), transport: fakeTransport, cloudClient: cloud }, async ({ ws, req }) => {
+      const confirmRes = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
+      assert.ok(confirmRes.awaitingConfirmWeaverId);
+      assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
+      await ws.engine.reconcileParcelsAndBills();
+      assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
 
-    const okWave = await ws.engine.executeDispatchWave({ mode: "full_auto" });
-    assert.equal(okWave.dispatchedWeavers, 1);
-    assert.equal(okWave.capturedWaybills, 1);
-    assert.ok(!ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
+      const okWave = await ws.engine.executeDispatchWave({ mode: "full_auto" });
+      assert.equal(okWave.dispatchedWeavers, 1);
+      assert.equal(okWave.capturedWaybills, 1);
+      assert.ok(!ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
 
-    const stockRes = await driver.syncProductSafeStocks([{ skuCode: "TZ-SASA-01", targetStock: 8 }, { skuCode: "TZ-PAPA-01", targetStock: 6 }]);
-    assert.equal(stockRes.updated, 1);
-    assert.equal(stockRes.skippedAligned, 1);
+      const stockRes = await driver.syncProductSafeStocks([{ skuCode: "TZ-SASA-01", targetStock: 8 }, { skuCode: "TZ-PAPA-01", targetStock: 6 }]);
+      assert.equal(stockRes.updated, 1);
+      assert.equal(stockRes.skippedAligned, 1);
 
-    const redacted = sanitizeAriaSnapshot("手机号 13812345678 订单 6948123456789012345 浙江省杭州市西湖区文三路99号");
-    assert.ok(!redacted.includes("13812345678") && !redacted.includes("6948123456789012345"));
-    const tmpOverride = path.join(os.tmpdir(), `wxtz-locators-override-${Date.now()}.json`);
-    try {
-      const healed = await attemptAriaSelectorHeal({
-        healerUrl: "https://healer.example.com/propose", overridePath: tmpOverride, section: "productClone", fieldKey: "titleInput",
-        failedSelector: "#old-title", ariaSnapshot: "textbox 标题", verifyCandidate: async (sel) => sel === "#pg-title-input-v2",
-        fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ selector: "#pg-title-input-v2" }) })) as unknown as typeof fetch,
-      });
-      assert.equal(healed.healed, true);
-      assert.equal(loadEffectiveLocators(tmpOverride).writers.productClone.titleInput, "#pg-title-input-v2");
-    } finally { fs.rmSync(tmpOverride, { force: true }); }
+      const redacted = sanitizeAriaSnapshot("手机号 13812345678 订单 6948123456789012345 浙江省杭州市西湖区文三路99号");
+      assert.ok(!redacted.includes("13812345678") && !redacted.includes("6948123456789012345"));
+      const tmpOverride = path.join(os.tmpdir(), `wxtz-locators-override-${Date.now()}.json`);
+      try {
+        const healed = await attemptAriaSelectorHeal({
+          healerUrl: "https://healer.example.com/propose", overridePath: tmpOverride, section: "productClone", fieldKey: "titleInput",
+          failedSelector: "#old-title", ariaSnapshot: "textbox 标题", verifyCandidate: async (sel) => sel === "#pg-title-input-v2",
+          fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ selector: "#pg-title-input-v2" }) })) as unknown as typeof fetch,
+        });
+        assert.equal(healed.healed, true);
+        assert.equal(loadEffectiveLocators(tmpOverride).writers.productClone.titleInput, "#pg-title-input-v2");
+      } finally { fs.rmSync(tmpOverride, { force: true }); }
 
-    const statusRes = await req("/api/workstation/status");
-    assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { ok: boolean; service: string };
-    assert.equal(statusJson.ok, true);
-    assert.equal(statusJson.service, "wxtz-workstation");
+      const statusRes = await req("/api/workstation/status");
+      assert.equal(statusRes.status, 200);
+      const statusJson = (await statusRes.json()) as { ok: boolean; service: string };
+      assert.equal(statusJson.ok, true);
+      assert.equal(statusJson.service, "wxtz-workstation");
 
-    const xlsxRes = await req("/api/workstation/xlsx/stock", { body: { targets: [{ skuCode: "TZ-SASA-01", targetStock: 5 }] } });
-    assert.equal(xlsxRes.status, 200);
-    const buf = Buffer.from(await xlsxRes.arrayBuffer());
-    assert.equal(buf[0], 0x50);
-    assert.equal(buf[1], 0x4b);
+      const xlsxRes = await req("/api/workstation/xlsx/stock", { body: { targets: [{ skuCode: "TZ-SASA-01", targetStock: 5 }] } });
+      assert.equal(xlsxRes.status, 200);
+      const buf = Buffer.from(await xlsxRes.arrayBuffer());
+      assert.equal(buf[0], 0x50);
+      assert.equal(buf[1], 0x4b);
+    });
   });
 });
 
@@ -801,32 +803,34 @@ test("Fix1: confirm_once with humanConfirmed submits all clean groups, unconfirm
     "admin.importDouyinLogistics": () => ({ pickupScheduledUpdated: 1 }),
   });
 
-  await withWorkstationServer({ transport, cloudClient: cloud, initialConfig: { autopilotEnabled: true, autopilotMode: "confirm_once", autoReconcileDaily: false } }, async ({ ws, req }) => {
-    const t1531 = Date.parse("2026-12-11T15:31:00+08:00");
-    assert.equal((await ws.engine.tickDailySchedule(t1531)).triggered, "dispatch");
-    assert.equal(seenModes.length, 0);
-    assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
+  await withTempDir("wxtz-fix1-", async (tmpDir) => {
+    await withWorkstationServer({ dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json"), transport, cloudClient: cloud, initialConfig: { autopilotEnabled: true, autopilotMode: "confirm_once", autoReconcileDaily: false } }, async ({ ws, req }) => {
+      const t1531 = Date.parse("2026-12-11T15:31:00+08:00");
+      assert.equal((await ws.engine.tickDailySchedule(t1531)).triggered, "dispatch");
+      assert.equal(seenModes.length, 0);
+      assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
 
-    // Second tick on the same day must not duplicate dispatch_ready or run the driver.
-    assert.equal((await ws.engine.tickDailySchedule(t1531 + 60_000)).triggered, "none");
-    assert.equal(seenModes.length, 0);
-    assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
+      // Second tick on the same day must not duplicate dispatch_ready or run the driver.
+      assert.equal((await ws.engine.tickDailySchedule(t1531 + 60_000)).triggered, "none");
+      assert.equal(seenModes.length, 0);
+      assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
 
-    // Confirming via HTTP with humanConfirmed=true submits all clean weavers and clears dispatch_ready.
-    const confirmedHttp = await req("/api/workstation/dispatch", { body: { mode: "confirm_once", humanConfirmed: true } });
-    assert.equal(confirmedHttp.status, 200);
-    const confirmedJson = (await confirmedHttp.json()) as { data: { dispatchedWeavers: number; awaitingConfirmWeaverId?: string } };
-    assert.equal(confirmedJson.data.dispatchedWeavers, 2);
-    assert.equal(confirmedJson.data.awaitingConfirmWeaverId, undefined);
-    assert.deepEqual(seenModes, ["full_auto", "full_auto"]);
-    assert.equal(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"), false);
+      // Confirming via HTTP with humanConfirmed=true submits all clean weavers and clears dispatch_ready.
+      const confirmedHttp = await req("/api/workstation/dispatch", { body: { mode: "confirm_once", humanConfirmed: true } });
+      assert.equal(confirmedHttp.status, 200);
+      const confirmedJson = (await confirmedHttp.json()) as { data: { dispatchedWeavers: number; awaitingConfirmWeaverId?: string } };
+      assert.equal(confirmedJson.data.dispatchedWeavers, 2);
+      assert.equal(confirmedJson.data.awaitingConfirmWeaverId, undefined);
+      assert.deepEqual(seenModes, ["full_auto", "full_auto"]);
+      assert.equal(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"), false);
 
-    // Unconfirmed confirm_once continues across all weavers and accumulates awaitingConfirmWeaverIds.
-    seenModes.length = 0;
-    const unconfirmed = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
-    assert.equal(unconfirmed.awaitingConfirmWeaverId, "usr_w1");
-    assert.deepEqual(unconfirmed.awaitingConfirmWeaverIds, ["usr_w1", "usr_w2"]);
-    assert.deepEqual(seenModes, ["confirm_once", "confirm_once"]);
+      // Unconfirmed confirm_once continues across all weavers and accumulates awaitingConfirmWeaverIds.
+      seenModes.length = 0;
+      const unconfirmed = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
+      assert.equal(unconfirmed.awaitingConfirmWeaverId, "usr_w1");
+      assert.deepEqual(unconfirmed.awaitingConfirmWeaverIds, ["usr_w1", "usr_w2"]);
+      assert.deepEqual(seenModes, ["confirm_once", "confirm_once"]);
+    });
   });
 });
 

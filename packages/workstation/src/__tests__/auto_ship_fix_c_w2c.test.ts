@@ -401,33 +401,36 @@ test("W2C-3 (S4-3): confirm_once and assist_fill keep dailySuccessDateKeys clean
       return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: false, capturedTrackingNos: [] };
     },
   });
-  await withEngine(
-    {
-      cloud,
-      transport,
-      alertNotifier: notifier,
-      notifyDesktop: (a) => desktopAlerts.push(a),
-      initialDailySchedule: { lastReconcileDateKey: "2026-12-11" },
-      initialConfig: {
-        autopilotEnabled: true,
-        autopilotMode: "assist_fill",
-        dispatchTimeCst: "15:30",
-        alertWebhookUrl: "https://hooks.example.com/alert",
-        alertWebhookEnabled: true,
+  await withTempDir("wxtz-w2c3-", async (tmpDir) => {
+    const walPath = path.join(tmpDir, "dispatch-wal.json");
+    await withEngine(
+      {
+        cloud,
+        egoDriver: new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: walPath }),
+        alertNotifier: notifier,
+        notifyDesktop: (a) => desktopAlerts.push(a),
+        initialDailySchedule: { lastReconcileDateKey: "2026-12-11" },
+        initialConfig: {
+          autopilotEnabled: true,
+          autopilotMode: "assist_fill",
+          dispatchTimeCst: "15:30",
+          alertWebhookUrl: "https://hooks.example.com/alert",
+          alertWebhookEnabled: true,
+        },
       },
-    },
-    async ({ engine }) => {
-      assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:30:00+08:00"))).triggered, "dispatch");
-      await new Promise((r) => setImmediate(r));
-      assert.ok(engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"));
-      assert.ok(alerts.length > 0 && desktopAlerts.length > 0);
-      assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:31:00+08:00"))).triggered, "none");
+      async ({ engine }) => {
+        assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:30:00+08:00"))).triggered, "dispatch");
+        await new Promise((r) => setImmediate(r));
+        assert.ok(engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"));
+        assert.ok(alerts.length > 0 && desktopAlerts.length > 0);
+        assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:31:00+08:00"))).triggered, "none");
 
-      engine.updateConfig({ autopilotMode: "full_auto" });
-      assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:33:00+08:00"))).triggered, "dispatch");
-      assert.equal(submittedInFullAuto, 1);
-    },
-  );
+        engine.updateConfig({ autopilotMode: "full_auto" });
+        assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:33:00+08:00"))).triggered, "dispatch");
+        assert.equal(submittedInFullAuto, 1);
+      },
+    );
+  });
 });
 
 test("W2C-4 (S4-4/S5-7): taskQueue error classification and reconcileBeforeDispatch on all non-busy dispatch failures", async () => {

@@ -90,51 +90,55 @@ test("Wave 2 [M4-03b]: executeAutoReshipTasks passes expectedTrackingNo when fal
     },
   });
 
-  await withEngine(
-    {
-      cloud,
-      transport: makeTransport({
-        async capturePassiveJson() {
-          return {
-            pageUrl: "https://fxg.jinritemai.com/ffa/morder/aftersale/list",
-            finalUrl: "https://fxg.jinritemai.com/ffa/morder/aftersale/list",
-            responses: [{ url: "/after_sale/pc/list", status: 200, body: { code: 0, data: { list: [], total: 0 } } }],
-            pagesCaptured: 1,
-            truncated: false,
-            authRedirected: false,
-            captchaDetected: false,
-            captureMethod: "passive_cdp",
-            stopReason: "completed" as const,
-          };
-        },
-        async cancelOnlinePostPickup() {
-          return { ok: true, outcome: "cancelled", detail: "已取消原单" };
-        },
-        async executeOnlinePostGroup({ input }) {
-          const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
-          return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
-        },
-      }),
-      initialConfig: { cloudAdminToken: "tok_ok", autopilotEnabled: false },
-    },
-    async ({ egoDriver }) => {
-      await assert.rejects(
-        () =>
-          egoDriver.executeAutoReshipTasks({
-            assertWriteAllowed: (op) => {
-              if (op === "dispatch_submit") throw new Error("WRITE_FIREWALL_BLOCKED: test halt before rebook");
-            },
-          }),
-        /WRITE_FIREWALL_BLOCKED/,
-      );
-      assert.equal(cancelOnlyPayloads.length, 1);
-      assert.equal(
-        cancelOnlyPayloads[0]!.expectedTrackingNo,
-        "T1_EXACT",
-        "recordAutoReshipCancelOnly must carry expectedTrackingNo CAS guard",
-      );
-    },
-  );
+  await withTempDir("wxtz-wave2-m403b-", async (tmpDir) => {
+    const walPath = path.join(tmpDir, "wal.json");
+    const transport = makeTransport({
+      async capturePassiveJson() {
+        return {
+          pageUrl: "https://fxg.jinritemai.com/ffa/morder/aftersale/list",
+          finalUrl: "https://fxg.jinritemai.com/ffa/morder/aftersale/list",
+          responses: [{ url: "/after_sale/pc/list", status: 200, body: { code: 0, data: { list: [], total: 0 } } }],
+          pagesCaptured: 1,
+          truncated: false,
+          authRedirected: false,
+          captchaDetected: false,
+          captureMethod: "passive_cdp",
+          stopReason: "completed" as const,
+        };
+      },
+      async cancelOnlinePostPickup() {
+        return { ok: true, outcome: "cancelled", detail: "已取消原单" };
+      },
+      async executeOnlinePostGroup({ input }) {
+        const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+        return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+      },
+    });
+    await withEngine(
+      {
+        cloud,
+        egoDriver: new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: walPath }),
+        initialConfig: { cloudAdminToken: "tok_ok", autopilotEnabled: false },
+      },
+      async ({ egoDriver }) => {
+        await assert.rejects(
+          () =>
+            egoDriver.executeAutoReshipTasks({
+              assertWriteAllowed: (op) => {
+                if (op === "dispatch_submit") throw new Error("WRITE_FIREWALL_BLOCKED: test halt before rebook");
+              },
+            }),
+          /WRITE_FIREWALL_BLOCKED/,
+        );
+        assert.equal(cancelOnlyPayloads.length, 1);
+        assert.equal(
+          cancelOnlyPayloads[0]!.expectedTrackingNo,
+          "T1_EXACT",
+          "recordAutoReshipCancelOnly must carry expectedTrackingNo CAS guard",
+        );
+      },
+    );
+  });
 });
 
 test("Wave 2 [M5-05 & M4-02]: pullOrdersAndAftersales and processPendingAutoCancels reconcile WAL first, and clearing disk WAL auto-clears in-memory dispatch_wal_stuck card", async () => {

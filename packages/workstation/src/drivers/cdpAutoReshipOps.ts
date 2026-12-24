@@ -42,7 +42,9 @@ import {
 import { failedOutcome, okOutcome, unknownOutcome } from "../outcome.ts";
 import { rethrowIfDoudianRiskError } from "../rules/doudianRiskRules.ts";
 import {
+  assertPersistentDispatchWalPath,
   hasSubmittingDispatchCheckpoint,
+  normalizeDispatchWalPath,
   removeDispatchCheckpoint,
   upsertDispatchCheckpoint,
 } from "../stateStore.ts";
@@ -266,6 +268,9 @@ export async function executeAutoReshipTasksOp(
       }
     }
 
+    const reshipPersistentWalPath = task.cancelOnly
+      ? normalizeDispatchWalPath(deps.walPath)
+      : assertPersistentDispatchWalPath(deps.walPath, "自动换发重约");
     opts?.assertWriteAllowed?.("cancel_pickup", weaverNo);
     const cancelTargetOrderId: DoudianOutboundOrderId = toOutboundDoudianOrderId(
       taskParentMap[targetOrderIds[0]!] ?? targetOrderIds[0]!,
@@ -361,30 +366,38 @@ export async function executeAutoReshipTasksOp(
       throw err;
     }
 
-    const exec = await deps.transport.executeOnlinePostGroup({
-      input: reshipInput!,
-      locators: deps.getLocators().writers.onlinePost,
-      lockToken,
-      shouldAbort,
-      ...(deps.walPath
-        ? {
-            beforeSubmitClick: async () => {
-              upsertDispatchCheckpoint(deps.walPath, {
-                checkpointKey: reshipCpKey,
-                status: "submitting",
-                ...walScopeFields,
-                weaverId: task.weaverId,
-                weaverNo,
-                targetOrderIds: [...targetOrderIds],
-                ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
-                packageId: task.packageId,
-                ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-                updatedAt: nowFn(),
-              });
-            },
-          }
-        : {}),
-    });
+    let reshipWalWriteAttempted = false;
+    let reshipWalWritten = false;
+    let exec: Awaited<ReturnType<EgoBrowserTransport["executeOnlinePostGroup"]>>;
+    try {
+      exec = await deps.transport.executeOnlinePostGroup({
+        input: reshipInput!,
+        locators: deps.getLocators().writers.onlinePost,
+        lockToken,
+        shouldAbort,
+        beforeSubmitClick: async () => {
+          reshipWalWriteAttempted = true;
+          upsertDispatchCheckpoint(reshipPersistentWalPath, {
+            checkpointKey: reshipCpKey,
+            status: "submitting",
+            ...walScopeFields,
+            weaverId: task.weaverId,
+            weaverNo,
+            targetOrderIds: [...targetOrderIds],
+            ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
+            packageId: task.packageId,
+            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            updatedAt: nowFn(),
+          });
+          reshipWalWritten = true;
+        },
+      });
+    } catch (rebookErr) {
+      if (reshipWalWriteAttempted && !reshipWalWritten) {
+        await recordCancelOnly(`换发重约写发件 WAL 失败，原运单已取消：${errMsg(rebookErr)}`);
+      }
+      throw rebookErr;
+    }
 
     const execOutcome = toDispatchExecutionOutcome(exec);
     const isAmbiguousExec = Boolean(exec.ambiguous) || execOutcome.status === "unknown";

@@ -22,6 +22,7 @@ import {
 import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from "./alertNotifier.ts";
 import { BrowserSession, type BrowserLockToken } from "./browserSession.ts";
 import type { CsvHotFolderScanResult } from "./csvHotFolder.ts";
+import { buildWalStuckExceptionPayloads } from "./drivers/dispatchWalReconciler.ts";
 import type { ReadonlyAuditSummary, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { isLoopbackHttpUrl, redactSensitiveText, resolveStagingUrlsFromEnv } from "./ego/riskForensics.ts";
 import { createAddressAutoSyncState } from "./engine/addressAutoSync.ts";
@@ -103,7 +104,7 @@ import { errMsg } from "./fsUtils.ts";
 import { collectExpiredCooldownKeys } from "./kernel/dispatchReship.kernel.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import type { SelfCheckMode, SelfCheckReport } from "./selfCheck.ts";
-import { DispatchWalStuckError, sanitizeCloudSettings, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
+import { DispatchWalStuckError, sanitizeCloudSettings, type DispatchWalStuckEntry, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 
@@ -592,6 +593,21 @@ export class WorkstationAutopilotEngine {
     this.pushException({ kind: "system_error", severity: "critical", title, detail: `${detail}（${filePath}）` });
     this.log("error", `${title}：${detail}`);
     this.notifyHumanAlert(source, `无限天真 · ${title}`, detail, "critical", source);
+    this.emit();
+  }
+
+  recordDispatchWalStuck(entries: readonly DispatchWalStuckEntry[], reason?: string): void {
+    const cards = buildWalStuckExceptionPayloads(entries);
+    for (const card of cards) this.pushException(card);
+    const detail = reason || cards.map((c) => c.detail).join("；") || "发件 WAL 检查点异常，已按 Fail-Closed 阻断";
+    this.log("error", detail);
+    this.notifyHumanAlert(
+      "dispatch_wal_stuck",
+      "无限天真 · 发件 WAL 卡单阻断",
+      detail,
+      "critical",
+      entries.map((e) => e.checkpointKey || `${e.weaverId}:${e.orderIds.join(",")}`).sort().join("|") || "wal_corrupt",
+    );
     this.emit();
   }
 
