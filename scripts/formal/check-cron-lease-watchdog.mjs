@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/cron-lease-watchdog";
@@ -14,16 +14,244 @@ const MAIN_CFG_FILENAME = "CronLeaseWatchdog.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "eca1575";
-export const SYNC_COVERED_SHA256 = "174bcbb7508e4be01e02c4016be04ca39f51f137a3d87ea143968bc3075cd3f1";
+export const SYNC_COMMIT = "077b169";
+export const SYNC_COVERED_SHA256 = "6519008221aa677a3a91d0b07291df2ffd1046547ee3874736a9c89e9a77c53e";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/systemOpsService.ts",
-  "packages/cloud/src/services/dispatch.ts",
-  "packages/cloud/src/runtime/routes/system.ts",
-  "packages/cloud/src/kit/resilience.ts",
   "packages/cloud/src/runtime/wxCloudAdapter.ts",
   "formal/cron-lease-watchdog/CronLeaseWatchdog.tla",
   "formal/cron-lease-watchdog/CronLeaseWatchdog.cfg",
+]);
+
+export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
+  new Set([
+    "packages/cloud/src/kit/alertExit.ts",
+    "packages/cloud/src/kit/alerts.ts",
+    "packages/cloud/src/kit/analytics.ts",
+    "packages/cloud/src/kit/concurrency.ts",
+    "packages/cloud/src/kit/config.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/ids.ts",
+    "packages/cloud/src/kit/ledger.ts",
+    "packages/cloud/src/kit/parse.ts",
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/cloud/src/kit/stateWatch.ts",
+    "packages/cloud/src/kit/stockLock.ts",
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/ports/index.ts",
+  ]),
+);
+
+function inOrder(code, markers) {
+  let pos = 0;
+  for (const m of markers) {
+    if (typeof m === "string") {
+      const idx = code.indexOf(m, pos);
+      if (idx < 0) return false;
+      pos = idx + m.length;
+    } else {
+      const slice = code.slice(pos);
+      const match = m.exec(slice);
+      if (!match) return false;
+      pos += match.index + Math.max(1, match[0].length);
+    }
+  }
+  return true;
+}
+
+function sliceBetween(code, startMarker, endMarker) {
+  const start = code.indexOf(startMarker);
+  if (start < 0) return "";
+  const end = endMarker ? code.indexOf(endMarker, start + startMarker.length) : -1;
+  return end > start ? code.slice(start, end) : code.slice(start);
+}
+
+const tier2Rule = (id, description, check) => Object.freeze({ id, description, check });
+const tier2Shell = (file, invariants) => Object.freeze({ file, invariants: Object.freeze(invariants) });
+
+export const TIER2_SHELL_GUARDS = Object.freeze([
+  tier2Shell("packages/cloud/src/services/dispatch.ts", [
+    tier2Rule(
+      "dispatch_tick_lock_ttl_3min",
+      "dispatchTickLock keeps canonical lock key and 3-minute TTL (180_000ms) aligned with LeaseTTL",
+      (c) =>
+        /const\s+DISPATCH_TICK_LOCK_ID\s*=\s*["']dispatchTickLock["']\s*;/.test(c)
+        && /const\s+DISPATCH_TICK_LOCK_TTL_MS\s*=\s*180_000\s*;/.test(c),
+    ),
+    tier2Rule(
+      "acquire_dispatch_tick_lock_cas_and_ttl_reclaim",
+      "acquireDispatchTickLock enforces TTL expiry check (exp <= now) and atomicUpdate -> insert -> retry atomicUpdate CAS sequence",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "async function acquireDispatchTickLock(", "async function releaseDispatchTickLock("),
+          [
+            "const expiresAt = now + DISPATCH_TICK_LOCK_TTL_MS;",
+            /return\s+!Number\.isFinite\s*\(\s*exp\s*\)\s*\|\|\s*exp\s*<=\s*now\s*;/,
+            "db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc)",
+            "if (upd.updated) return true;",
+            "if (!upd.doc) {",
+            "db.insert<DispatchTickLockDoc>(COLLECTIONS.CONFIG, lockDoc)",
+            "db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc)",
+            "return false;",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "release_dispatch_tick_lock_fenced_by_holder",
+      "releaseDispatchTickLock fences release via holderId match in atomicUpdate and clears holderId/expiresAt",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "async function releaseDispatchTickLock(", "const EMPTY_ORDER_IDS_HOLD_REASON"),
+          [
+            "db.atomicUpdate<DispatchTickLockDoc>(",
+            "COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,",
+            "(cur) => cur.holderId === holderId || cur.value?.holderId === holderId,",
+            'holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }',
+          ],
+        ),
+    ),
+    tier2Rule(
+      "dispatch_pool_tick_acquires_lock_and_releases_in_finally",
+      "dispatchPoolTick acquires dispatchTickLock before dispatchPoolTickLocked and releases it in finally",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function dispatchPoolTick(", "async function dispatchPoolTickLocked("),
+          [
+            "if (!(await acquireDispatchTickLock(db, lockHolderId, now))) {",
+            "lockContended: true",
+            "try {",
+            "return await dispatchPoolTickLocked(db, params, now);",
+            "} finally {",
+            "await releaseDispatchTickLock(db, lockHolderId, now);",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/runtime/routes/system.ts", [
+    tier2Rule(
+      "cron_route_enforces_assert_cron_caller",
+      "cronRoute verifies assertCronCaller before executing any scheduled cron handler",
+      (c) => inOrder(c, ["const cronRoute =", "await assertCronCaller(rc.ctx, rc.now);", "return fn(rc, p);"]),
+    ),
+    tier2Rule(
+      "cron_dispatch_tick_wired_via_run_dispatch_tick_cron",
+      "cron.dispatchTick routes through cronRoute -> systemOps.runDispatchTickCron -> dispatch.dispatchPoolTick",
+      (c) =>
+        inOrder(c, [
+          '"cron.dispatchTick": cronRoute(',
+          "systemOps.runDispatchTickCron(ctx.db, { now,",
+          "dispatchTick: (params) => dispatch.dispatchPoolTick(ctx.db, params)",
+        ]),
+    ),
+    tier2Rule(
+      "cron_five_minute_watchdog_wired_with_dispatch_tick_catchup",
+      "cron.fiveMinuteWatchdog routes through cronRoute -> systemOps.runFiveMinuteWatchdog with envStage and runDispatchTick catchup",
+      (c) =>
+        inOrder(c, [
+          '"cron.fiveMinuteWatchdog": cronRoute(',
+          "systemOps.runFiveMinuteWatchdog(ctx.db, {",
+          "now, requestId, envStage: ctx.envStage,",
+          "runDispatchTick: (dc, dispatchWindow) => dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now,",
+          "dispatchWindow })",
+        ]),
+    ),
+    tier2Rule(
+      "scheduled_crons_wired_via_run_tracked_cron_job",
+      "dailySettleAndReconcile, dailyDueAndStockAlert, and weeklyGovernance all route through cronRoute -> systemOps.runTrackedCronJob",
+      (c) =>
+        inOrder(c, [
+          '"cron.dailySettleAndReconcile": cronRoute(',
+          "systemOps.runTrackedCronJob(ctx.db, {",
+          'jobKey: "dailySettleAndReconcile"',
+          '"cron.dailyDueAndStockAlert": cronRoute(',
+          "systemOps.runTrackedCronJob(ctx.db, {",
+          'jobKey: "dailyDueAndStockAlert"',
+          '"cron.weeklyGovernance": cronRoute(',
+          "systemOps.runTrackedCronJob(ctx.db, {",
+          'jobKey: "weeklyGovernance"',
+        ]),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/resilience.ts", [
+    tier2Rule(
+      "cron_health_stale_thresholds_preserved",
+      "Watchdog and dispatchTick stale health thresholds stay pinned at 20m / 90m / 14h",
+      (c) =>
+        /export\s+const\s+FIVE_MINUTE_WATCHDOG_STALE_MS\s*=\s*20\s*\*\s*MINUTE_MS\s*;/.test(c)
+        && /export\s+const\s+DISPATCH_TICK_STALE_MS\s*=\s*90\s*\*\s*MINUTE_MS\s*;/.test(c)
+        && /export\s+const\s+DISPATCH_TICK_OFFHOURS_STALE_MS\s*=\s*14\s*\*\s*HOUR_MS\s*;/.test(c),
+    ),
+    tier2Rule(
+      "health_check_reads_cron_lease_docs_and_escalates_stale_or_failed",
+      "runSystemHealthCheck inspects cronJob_dispatchTick & cronJob_fiveMinuteWatchdog and escalates stale/failed/exhausted runs",
+      (c) =>
+        inOrder(c, [
+          "export async function runSystemHealthCheck(",
+          'db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick")',
+          'db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog")',
+          "now - wdLastOkAt > FIVE_MINUTE_WATCHDOG_STALE_MS",
+          'if (cronDispatchInfo?.status === "failed") {',
+          'escalateCloudCrons(failCount >= 3 ? "red" : "yellow",',
+          'const dtFailed = cronDispatchInfo.status === "failed";',
+          'const dtStaleRunning = cronDispatchInfo.status === "running" && cronDispatchInfo.startedAt !== null && now - cronDispatchInfo.startedAt > 10 * MINUTE_MS;',
+          'escalateCloudCrons(failCount >= 3 ? "red" : "yellow",',
+          "const dtStaleThreshold = inDispatchWindow ? DISPATCH_TICK_STALE_MS : DISPATCH_TICK_OFFHOURS_STALE_MS;",
+          "if (now - effectiveDtLastOk > dtStaleThreshold)",
+        ]),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/config.ts", [
+    tier2Rule(
+      "dispatch_tick_lock_hard_protected",
+      "dispatchTickLock stays in PROTECTED_EXACT and enforced by isHardProtectedConfigKey",
+      (c) =>
+        /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']dispatchTickLock["'][^\]]*\]\s*\)\s*;/.test(c)
+        && /export\s+const\s+isHardProtectedConfigKey\s*=[^;]*PROTECTED_EXACT\.has\s*\(\s*k\s*\)/.test(c),
+    ),
+    tier2Rule(
+      "merge_system_config_blocks_non_cron_lease_and_alert_writes",
+      "mergeSystemConfig blocks non-system_cron overwrites of dispatchTickLock, cronJob_*, cronFailWebhook_*, and cronExhaustedWebhook_*",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function mergeSystemConfig(", "export async function getDefaultSampleWarehouseAddress("),
+          [
+            "isHardProtectedConfigKey(cleanKey)",
+            '(cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron")',
+            'cleanKey.startsWith("cronFailWebhook_")',
+            'cleanKey.startsWith("cronExhaustedWebhook_")',
+            'updatedBy !== "system_cron"',
+            "throw new AppError(ERROR_CODES.FORBIDDEN,",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/db.ts", [
+    tier2Rule(
+      "retryable_tx_conflict_classifier_preserved",
+      "isRetryableTxConflictError preserves CloudBase/SQL conflict classification for atomicUpdate retries",
+      (c) =>
+        inOrder(c, [
+          "export const isRetryableTxConflictError =",
+          "TRANSACTION_CONFLICT|DATABASE_TRANSACTION_CONFLICT",
+        ]),
+    ),
+    tier2Rule(
+      "in_memory_db_atomic_update_and_insert_cas_semantics",
+      "MemoryDocBase insertDoc enforces duplicate rejection and atomicUpdateDoc freezes and evaluates guard before mutate",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
+          [
+            "protected async insertDoc<",
+            "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
+            "protected async atomicUpdateDoc<",
+            "if (!existing) return { updated: false, doc: null };",
+            "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+            "const next = mutate(structuredClone(existing));",
+          ],
+        ),
+    ),
+  ]),
 ]);
 
 export const REQUIRED_MAIN_INVARIANTS = Object.freeze([
@@ -302,58 +530,9 @@ function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label, mutantTlaPath
   }
 }
 
-const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
-  "packages/cloud/src/",
-  "packages/shared/src/",
-]);
-
-const UNRELATED_HUB_IMPORTS = new Set([
-  "packages/cloud/src/services/adminConsoleService.ts",
-  "packages/cloud/src/services/governance.ts",
-  "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
-  "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
-  "packages/cloud/src/ports/wxpay.ts",
-  "packages/cloud/src/ports/kuaidi100.ts",
-  "packages/cloud/src/ports/wechat.ts",
-  "packages/cloud/src/ports/http.ts",
-  "packages/cloud/src/ports/index.ts",
-  "packages/cloud/src/ports/webhooks.ts",
-  "packages/cloud/src/runtime/adminJwt.ts",
-  "packages/cloud/src/runtime/routes/guards.ts",
-  "packages/cloud/src/runtime/routes/types.ts",
-  "packages/cloud/src/kit/auth.ts",
-  "packages/cloud/src/kit/crypto.ts",
-  "packages/cloud/src/kit/routeAuth.ts",
-  "packages/cloud/src/kit/config.ts",
-  "packages/cloud/src/kit/address.ts",
-  "packages/cloud/src/kit/parse.ts",
-  "packages/cloud/src/kit/ids.ts",
-  "packages/cloud/src/kit/ledger.ts",
-  "packages/cloud/src/kit/capacity.ts",
-  "packages/cloud/src/kit/speed.ts",
-  "packages/cloud/src/kit/funnelTransition.ts",
-  "packages/cloud/src/kit/eligibility.ts",
-  "packages/shared/src/regions.ts",
-  "packages/shared/src/money.ts",
-  "packages/shared/src/errors.ts",
-  "packages/shared/src/ids.ts",
-  "packages/shared/src/cst.ts",
-  "packages/shared/src/businessClock.ts",
-  "packages/shared/src/collections.ts",
-  "packages/shared/src/clientPrimitives.ts",
-  "packages/shared/src/contracts/cloudContracts.ts",
-  "packages/shared/src/contracts/adminContracts.ts",
-  "packages/shared/src/contracts/buyerContracts.ts",
-  "packages/shared/src/contracts/metaContracts.ts",
-  "packages/shared/src/contracts/sharedContractTypes.ts",
-  "packages/shared/src/contracts/weaverContracts.ts",
-]);
-
 function resolveLocalModule(rootDir, fromAbs, spec) {
   let base;
-  if (spec === "@wxtz/shared") {
-    base = path.join(rootDir, "packages/shared/src/index.ts");
-  } else if (spec.startsWith("@wxtz/shared/")) {
+  if (spec.startsWith("@wxtz/shared/")) {
     base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
   } else {
     base = path.resolve(path.dirname(fromAbs), spec);
@@ -383,7 +562,6 @@ function resolveLocalModule(rootDir, fromAbs, spec) {
 
 export function collectEffectiveCronLeaseCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
-  const queue = [...rootFiles];
   const mutantsDir = path.join(rootDir, MODEL_REL_DIR, "mutants");
   if (fs.existsSync(mutantsDir)) {
     for (const f of fs.readdirSync(mutantsDir).sort()) {
@@ -392,34 +570,62 @@ export function collectEffectiveCronLeaseCoveredFiles(rootDir = ROOT, rootFiles 
       }
     }
   }
+  return [...seen].sort();
+}
 
-  while (queue.length > 0) {
-    const rel = queue.shift();
+export function checkTier1RelativeSidecars(
+  rootDir = ROOT,
+  rootFiles = COVERED_FILES,
+  allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
+) {
+  const errors = [];
+  const tier1Set = new Set(rootFiles);
+  for (const rel of [...rootFiles].sort()) {
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+    const scan = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
       includeRequire: true,
       includeTypeOnly: true,
     });
-    for (const s of specifiers) {
+    if (scan.unresolvableDynamicCount > 0) {
+      errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
+    }
+    for (const s of scan.specifiers) {
       const spec = s.cleanSpec;
-      if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/")) {
+      if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
+      const resolved = resolveLocalModule(rootDir, abs, spec);
+      if (!resolved) {
+        errors.push(`Tier-1 file ${rel} has unresolved relative import "${spec}" (fail-closed)`);
         continue;
       }
-      const resolved = resolveLocalModule(rootDir, abs, spec);
-      if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
-      if (seen.has(targetRel)) continue;
-      if (targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
-      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
-      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
-        seen.add(targetRel);
-        queue.push(targetRel);
+      if (tier1Set.has(targetRel) || allowedImports.has(targetRel)) continue;
+      errors.push(
+        `Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`,
+      );
+    }
+  }
+  return [...new Set(errors)];
+}
+
+export function checkTier2ShellGuards(rootDir = ROOT) {
+  const checkedFiles = TIER2_SHELL_GUARDS.map((entry) => entry.file).sort();
+  const failures = [];
+  for (const entry of TIER2_SHELL_GUARDS) {
+    const abs = path.join(rootDir, entry.file);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      failures.push(`${entry.file}: missing Tier-2 shell file`);
+      continue;
+    }
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    for (const inv of entry.invariants) {
+      if (!inv.check(codeNoComments)) {
+        failures.push(`${entry.file} [${inv.id}]: ${inv.description}`);
       }
     }
   }
-  return [...seen].sort();
+  return { ok: failures.length === 0, checkedFiles, failures };
 }
 
 export function computeCoveredFilesHash(
@@ -563,6 +769,11 @@ export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, o
       errors.push(`COVERED_FILES entry missing from ${skillRel}: \`${rel}\``);
     }
   }
+  for (const entry of TIER2_SHELL_GUARDS) {
+    if (!src.includes(`\`${entry.file}\``)) {
+      errors.push(`TIER2_SHELL_GUARDS entry missing from ${skillRel}: \`${entry.file}\``);
+    }
+  }
   return errors;
 }
 
@@ -574,6 +785,8 @@ export function evaluateCronLeaseWatchdogDrift(opts = {}) {
   const effectiveCoveredFiles = collectEffectiveCronLeaseCoveredFiles(rootDir, rootFiles);
   const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
   const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
+  const sidecarMismatches = checkTier1RelativeSidecars(rootDir, rootFiles);
+  const tier2Report = checkTier2ShellGuards(rootDir);
   const cfgValidation = validateCronLeaseWatchdogConfigs(rootDir);
   const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, {
     skipGit: opts.skipGit,
@@ -626,6 +839,8 @@ export function evaluateCronLeaseWatchdogDrift(opts = {}) {
     coveredHashMatched
     && staleSyncCommits.length === 0
     && !gitError
+    && sidecarMismatches.length === 0
+    && tier2Report.ok
     && cfgValidation.ok
     && skillMismatches.length === 0
     && sany.ok,
@@ -641,6 +856,9 @@ export function evaluateCronLeaseWatchdogDrift(opts = {}) {
     staleSyncCommits,
     staleSyncMismatch,
     effectiveCoveredFiles,
+    sidecarMismatches,
+    tier2CheckedFiles: tier2Report.checkedFiles,
+    tier2Failures: tier2Report.failures,
     committedDiff,
     workingDiff,
     cfgValidation,
@@ -655,6 +873,8 @@ function collectDriftErrors(drift) {
   if (drift.coveredHashMismatch) errs.push(drift.coveredHashMismatch);
   if (drift.staleSyncMismatch) errs.push(drift.staleSyncMismatch);
   if (drift.gitError) errs.push(`git ancestry/diff check failed: ${drift.gitError}`);
+  errs.push(...drift.sidecarMismatches);
+  errs.push(...drift.tier2Failures);
   errs.push(...drift.skillMismatches);
   errs.push(...drift.cfgValidation.errors);
   errs.push(...drift.sany.errors);
@@ -664,18 +884,20 @@ function collectDriftErrors(drift) {
 function printCronLeaseDriftReport(opts = {}) {
   const report = evaluateCronLeaseWatchdogDrift(opts);
   console.log(
-    `\n=== CronLeaseWatchdog Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`,
+    `\n=== CronLeaseWatchdog Dual-Tier Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, tier1Sha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} Tier-1 files, ${report.tier2CheckedFiles.length} Tier-2 shells) ===`,
   );
   if (report.coveredHashMismatch) console.error(`[DRIFT] ${report.coveredHashMismatch}`);
   if (report.staleSyncMismatch) console.error(`[DRIFT] ${report.staleSyncMismatch}`);
   if (report.committedDiff) {
-    console.error("[DRIFT] Committed changes in covered files since SYNC_COMMIT:");
+    console.error("[DRIFT] Committed changes in Tier-1 covered files since SYNC_COMMIT:");
     console.error(report.committedDiff);
   }
   if (report.workingDiff) {
-    console.error("[DRIFT] Uncommitted working-tree changes in covered files:");
+    console.error("[DRIFT] Uncommitted working-tree changes in Tier-1 covered files:");
     console.error(report.workingDiff);
   }
+  for (const e of report.sidecarMismatches) console.error(`[SIDECAR] ${e}`);
+  for (const e of report.tier2Failures) console.error(`[TIER2] ${e}`);
   for (const e of report.skillMismatches) console.error(`[PARITY] ${e}`);
   for (const e of report.cfgValidation.errors) console.error(`[CONFIG] ${e}`);
   for (const e of report.sany.errors) console.error(`[SANY] ${e}`);
@@ -684,9 +906,25 @@ function printCronLeaseDriftReport(opts = {}) {
     console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
   }
   if (report.ok) {
-    console.log("Clean: zero drift in covered files, config/SKILL parity ok, and SANY syntax check passed.");
+    console.log("Clean: zero drift in Tier-1 covered files (non-transitive SHA-256 + fail-closed relative-sidecar guard), all Tier-2 shell invariants passed, config/SKILL parity ok, and SANY syntax check passed.");
   }
   return report;
+}
+
+function makeCheckResult(overrides) {
+  return {
+    ok: false,
+    cfgOnly: false,
+    driftOnly: false,
+    bootstrapOnly: false,
+    drift: null,
+    validation: null,
+    mainPassed: false,
+    main: null,
+    mutants: [],
+    errors: [],
+    ...overrides,
+  };
 }
 
 export function runCronLeaseWatchdogCheck(opts = {}) {
@@ -699,12 +937,8 @@ export function runCronLeaseWatchdogCheck(opts = {}) {
   const onlyMutant = opts.onlyMutant ?? null;
   const showTrace = Boolean(opts.showTrace);
   const silent = Boolean(opts.silent);
-  const log = (...m) => {
-    if (!silent) console.log(...m);
-  };
-  const logErr = (...m) => {
-    if (!silent) console.error(...m);
-  };
+  const log = (...m) => { if (!silent) console.log(...m); };
+  const logErr = (...m) => { if (!silent) console.error(...m); };
 
   if (bootstrapOnly) {
     const toolchain = findToolchain(rootDir);
@@ -715,33 +949,11 @@ export function runCronLeaseWatchdogCheck(opts = {}) {
           ? `Missing ${path.join(rootDir, ".tools/formal/tla2tools.jar")}. Run \`npm run formal:dispatch-reship -- --bootstrap-only\` first.`
           : `tla2tools.jar SHA-256 mismatch (expected ${TLA_SHA256}, actual ${toolchain.jarSha256}).`;
       logErr(`[toolchain] ${errMsg}`);
-      return {
-        ok: false,
-        cfgOnly: false,
-        driftOnly: false,
-        bootstrapOnly: true,
-        drift: null,
-        validation: null,
-        mainPassed: false,
-        main: null,
-        mutants: [],
-        errors: [errMsg],
-      };
+      return makeCheckResult({ bootstrapOnly: true, errors: [errMsg] });
     }
     log(`[bootstrap-only] Java: ${toolchain.javaSource}`);
     log(`[bootstrap-only] TLC:  ${TLA_RELEASE_TAG} (sha256:${toolchain.jarSha256.slice(0, 12)}...)`);
-    return {
-      ok: true,
-      cfgOnly: false,
-      driftOnly: false,
-      bootstrapOnly: true,
-      drift: null,
-      validation: null,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: [],
-    };
+    return makeCheckResult({ ok: true, bootstrapOnly: true });
   }
 
   if (driftOnly) {
@@ -752,50 +964,20 @@ export function runCronLeaseWatchdogCheck(opts = {}) {
         "\n[FAIL] Formal cron-lease-watchdog drift/syntax check failed. Update formal/cron-lease-watchdog/CronLeaseWatchdog.tla if needed, run `node scripts/formal/check-cron-lease-watchdog.mjs --allow-drift`, and sync SYNC_COMMIT & SYNC_COVERED_SHA256 in both scripts/formal/check-cron-lease-watchdog.mjs and .agents/skills/verify-cron-lease-watchdog-formal/SKILL.md.",
       );
     }
-    return {
-      ok: drift.ok,
-      cfgOnly: false,
-      driftOnly: true,
-      drift,
-      validation: drift.cfgValidation,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: driftErrors,
-    };
+    return makeCheckResult({ ok: drift.ok, driftOnly: true, drift, validation: drift.cfgValidation, errors: driftErrors });
   }
 
   const validation = validateCronLeaseWatchdogConfigs(rootDir);
   if (!validation.ok) {
     for (const e of validation.errors) logErr(`[CONFIG] ${e}`);
-    return {
-      ok: false,
-      cfgOnly,
-      driftOnly: false,
-      drift: null,
-      validation,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: [...validation.errors],
-    };
+    return makeCheckResult({ cfgOnly, validation, errors: [...validation.errors] });
   }
 
   if (cfgOnly) {
     log(
       `[cfg-only] Validated ${SPEC_FILENAME}, ${MAIN_CFG_FILENAME} (${validation.mainInvariants.length} invariants), and ${validation.mutantFiles.length} mutant configs.`,
     );
-    return {
-      ok: true,
-      cfgOnly: true,
-      driftOnly: false,
-      drift: null,
-      validation,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: [],
-    };
+    return makeCheckResult({ ok: true, cfgOnly: true, validation });
   }
 
   const toolchain = findToolchain(rootDir);
@@ -806,17 +988,7 @@ export function runCronLeaseWatchdogCheck(opts = {}) {
         ? `Missing ${path.join(rootDir, ".tools/formal/tla2tools.jar")}. Run \`npm run formal:dispatch-reship -- --bootstrap-only\` first.`
         : `tla2tools.jar SHA-256 mismatch (expected ${TLA_SHA256}, actual ${toolchain.jarSha256}).`;
     logErr(`[toolchain] ${errMsg}`);
-    return {
-      ok: false,
-      cfgOnly: false,
-      driftOnly: false,
-      drift: null,
-      validation,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: [errMsg],
-    };
+    return makeCheckResult({ validation, errors: [errMsg] });
   }
 
   log(`[toolchain] Java: ${toolchain.javaSource}`);
@@ -825,17 +997,7 @@ export function runCronLeaseWatchdogCheck(opts = {}) {
   const drift = silent ? evaluateCronLeaseWatchdogDrift({ rootDir }) : printCronLeaseDriftReport({ rootDir });
   const errors = [];
   if (!drift.sany.ok) {
-    return {
-      ok: false,
-      cfgOnly: false,
-      driftOnly: false,
-      drift,
-      validation,
-      mainPassed: false,
-      main: null,
-      mutants: [],
-      errors: [...drift.sany.errors],
-    };
+    return makeCheckResult({ drift, validation, errors: [...drift.sany.errors] });
   }
   if (!drift.ok) {
     if (allowDrift) {

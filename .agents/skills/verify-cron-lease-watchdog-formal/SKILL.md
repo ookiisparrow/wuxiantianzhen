@@ -7,26 +7,32 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 
 本技能用 **TLA+ / TLC** 穷举两个并发 `dispatchTick` 工作实例与 5 分钟巡检（`runScheduledCronCatchupWatchdog`）在共享租约（原子 CAS 抢占、3 分钟 TTL 到期、过期接管、令牌校验释放、执行中途崩溃与连续失败耗尽告警）下的全部可达状态。
 
-- **SYNC_COMMIT**：`eca1575`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`174bcbb7508e4be01e02c4016be04ca39f51f137a3d87ea143968bc3075cd3f1`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`077b169`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`6519008221aa677a3a91d0b07291df2ffd1046547ee3874736a9c89e9a77c53e`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
 
 ## 1. 触发范围与一键命令
 
-传递漂移校验、SANY 语法校验与 `SKILL.md` 一致性（`SYNC_COMMIT`、`SYNC_COVERED_SHA256` 与 7 个 `COVERED_FILES` 根文件）由 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 作为唯一代码真源：
+双层漂移校验（Dual-Tier）、SANY 语法校验与 `SKILL.md` 一致性（`SYNC_COMMIT`、`SYNC_COVERED_SHA256`、4 个 Tier-1 根文件与 5 个 Tier-2 壳文件）由 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 作为唯一代码真源并已接入 `npm run verify`（`--drift-only`）：
 
-**根覆盖文件（`COVERED_FILES`，连同传递导入与 `mutants/*.cfg` 共 61 个受哈希文件）**：
+**Tier-1（4 个根文件 + 5 个 `mutants/*.cfg` = 9 文件非传递 SHA-256 + fail-closed 相对 sidecar 白名单 `TIER1_ALLOWED_SUPPORT_IMPORTS`）**：
 - `packages/cloud/src/services/systemOpsService.ts`
-- `packages/cloud/src/services/dispatch.ts`
-- `packages/cloud/src/runtime/routes/system.ts`
-- `packages/cloud/src/kit/resilience.ts`
 - `packages/cloud/src/runtime/wxCloudAdapter.ts`
 - `formal/cron-lease-watchdog/CronLeaseWatchdog.tla`
 - `formal/cron-lease-watchdog/CronLeaseWatchdog.cfg`
 
-`--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md` 避免改规范自循环）：即使 `SYNC_COVERED_SHA256` 已匹配，只要受覆盖源码存在新于 `SYNC_COMMIT` 的提交仍会 fail-closed 报错并输出 `committedDiff`。
+任何 Tier-1 文件新增未列出的本地相对 import（含 `.js -> .ts`、`@wxtz/shared/*` 子路径或不可解析的动态 `import()`）都会立即触发 fail-closed 漂移阻断。
+
+**Tier-2（5 个命令式壳文件 / 14 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：
+- `packages/cloud/src/services/dispatch.ts`（`dispatchTickLock` 3 分钟 TTL、`acquireDispatchTickLock` 的 TTL 到期回收与 `atomicUpdate -> insert -> retry` CAS、`releaseDispatchTickLock` 的 `holderId` 条件释放、`dispatchPoolTick` 先抢锁后执行并在 `finally` 释放）
+- `packages/cloud/src/runtime/routes/system.ts`（`cronRoute` 强制 `assertCronCaller`、`cron.dispatchTick` 经 `runDispatchTickCron` 接入 `dispatchPoolTick`、`cron.fiveMinuteWatchdog` 透传 `envStage` 与 `runDispatchTick` 补跑、`dailySettleAndReconcile`/`dailyDueAndStockAlert`/`weeklyGovernance` 经 `runTrackedCronJob` 租约保护）
+- `packages/cloud/src/kit/resilience.ts`（巡检与派单停滞健康阈值 20m / 90m / 14h、`runSystemHealthCheck` 读取 `cronJob_dispatchTick` / `cronJob_fiveMinuteWatchdog` 并对失败/卡滞/耗尽升级告警）
+- `packages/cloud/src/kit/config.ts`（`dispatchTickLock` 硬保护键、`mergeSystemConfig` 阻断非 `system_cron` 覆写 `cronJob_*` / `cronFailWebhook_*` / `cronExhaustedWebhook_*`）
+- `packages/cloud/src/kit/db.ts`（`isRetryableTxConflictError` 事务冲突分类、`MemoryDocBase` 的 `insertDoc` 防重与 `atomicUpdateDoc` 冻结守卫前置校验）
+
+`--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md` 避免改规范自循环）：即使 `SYNC_COVERED_SHA256` 已匹配，只要受覆盖 Tier-1 源码存在新于 `SYNC_COMMIT` 的提交仍会 fail-closed 报错并输出 `committedDiff`。
 
 凡触发漂移检查或改动上述租约与巡检恢复逻辑时，运行完整模型检验与状态图检查：
 
@@ -36,7 +42,7 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 ```
 
 常用调试参数：
-- `node scripts/formal/check-cron-lease-watchdog.mjs --drift-only`：仅跑传递文件哈希、配置/突变体完整性、`SKILL.md` 一致性、`SYNC_COMMIT` 新鲜度与 SANY 语法检查。
+- `node scripts/formal/check-cron-lease-watchdog.mjs --drift-only`：仅跑 Tier-1 哈希与相对 sidecar 白名单守卫、Tier-2 词法壳不变式、配置/突变体完整性、`SKILL.md` 一致性、`SYNC_COMMIT` 新鲜度与 SANY 语法检查。
 - `node scripts/formal/check-cron-lease-watchdog.mjs --cfg-only`：仅校验 `CronLeaseWatchdog.cfg` 与 `mutants/*.cfg`。
 - `node scripts/formal/check-cron-lease-watchdog.mjs --bootstrap-only`：校验 `.tools/formal/` 下 JDK >= 11 与 `tla2tools.jar` SHA-256。
 - `node scripts/formal/check-cron-lease-watchdog.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移（默认 fail-closed，任何漂移必退出 1）。

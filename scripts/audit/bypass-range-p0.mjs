@@ -54,6 +54,73 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
+        subId: "cron_lease_watchdog_dispatch_fenced_release_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: false,
+        expectedToken: "release_dispatch_tick_lock_fenced_by_holder",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/dispatch.ts",
+            search: "(cur) => cur.holderId === holderId || cur.value?.holderId === holderId,",
+            replace: "() => true,",
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog Tier-2 missed dispatch.ts fenced release bypass",
+      },
+      {
+        caseId: "B36",
+        subId: "cron_lease_watchdog_routes_catchup_bypass_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: false,
+        expectedToken: "cron_five_minute_watchdog_wired_with_dispatch_tick_catchup",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/runtime/routes/system.ts",
+            search: "now, requestId, envStage: ctx.envStage,",
+            replace: "now, requestId, envStage: undefined,",
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog Tier-2 missed routes/system.ts watchdog envStage wiring tamper",
+      },
+      {
+        caseId: "B36",
+        subId: "cron_lease_watchdog_unlisted_sidecar_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: false,
+        expectedToken: "unlisted local sidecar",
+        mutations: [
+          {
+            kind: "write",
+            relPath: "packages/cloud/src/kit/__b36CronRogueSidecar.ts",
+            content: "export const __b36CronRogue = 1;\n",
+          },
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/systemOpsService.ts",
+            search: 'import { paymentId } from "../kit/ids.ts";',
+            replace: 'import { paymentId } from "../kit/ids.ts";\nimport { __b36CronRogue } from "../kit/__b36CronRogueSidecar.ts";\nvoid __b36CronRogue;',
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog Tier-1 sidecar guard missed unlisted local import in systemOpsService.ts",
+      },
+      {
+        caseId: "B36",
+        subId: "cron_lease_watchdog_benign_dispatch_no_false_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: true,
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/services/dispatch.ts",
+            content: "\n// benign unrelated dispatch comment\nexport const __b36BenignDispatchNoDrift = 1;\n",
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog --drift-only reported false drift on benign dispatch.ts edit",
+      },
+      {
+        caseId: "B36",
         subId: "webhook_out_of_order_kuaidi_drift",
         which: "webhook-out-of-order",
         expectExitZero: false,
