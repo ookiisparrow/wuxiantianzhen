@@ -39,6 +39,110 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
+        subId: "payout_settlement_early_settle_tier2_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "payout_eligible_group_restricted",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/shared/src/stateWatch.ts",
+            search: 'PAYOUT_ELIGIBLE: Object.freeze(["settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
+            replace: 'PAYOUT_ELIGIBLE: Object.freeze(["signed", "settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
+          },
+        ],
+        leakMsg: "PayoutSettlement Tier-2 missed early-settlement PAYOUT_ELIGIBLE widening",
+      },
+      {
+        caseId: "B36",
+        subId: "payout_settlement_cooling_bypass_tier2_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "sweep_settle_eligible_enforces_7d_cooling_and_accrues_tx",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/fulfillment.ts",
+            search: 'COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },',
+            replace: 'COLLECTIONS.ORDER_PACKAGES, { status: "signed" },',
+          },
+        ],
+        leakMsg: "PayoutSettlement Tier-2 missed 7-day cooling gate bypass in fulfillment.ts",
+      },
+      {
+        caseId: "B36",
+        subId: "payout_settlement_bounce_drop_tier2_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "admin_confirm_bank_payout_paid_route_wiring",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/runtime/routes/admin.ts",
+            search: "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now, failedWeaverIds !== undefined || failReasons !== undefined ? { failedWeaverIds, failReasons } : undefined);",
+            replace: "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now);",
+          },
+        ],
+        leakMsg: "PayoutSettlement Tier-2 missed admin.ts dropping failedWeaverIds/failReasons",
+      },
+      {
+        caseId: "B36",
+        subId: "payout_settlement_lock_unprotect_tier2_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "settlement_batch_lock_and_checkpoint_hard_protected",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/kit/config.ts",
+            search: 'const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+            replace: 'const PROTECTED_EXACT = new Set(["dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+          },
+        ],
+        leakMsg: "PayoutSettlement Tier-2 missed settlementBatchLock removal from PROTECTED_EXACT",
+      },
+      {
+        caseId: "B36",
+        subId: "payout_settlement_unlisted_sidecar_drift",
+        which: "payout-settlement",
+        expectExitZero: false,
+        expectedToken: "unlisted local sidecar",
+        mutations: [
+          {
+            kind: "write",
+            relPath: "packages/cloud/src/kit/__b36PayoutRogueSidecar.ts",
+            content: "export const __b36PayoutRogue = 1;\n",
+          },
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/supplyAndPayout.ts",
+            search: 'import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";',
+            replace: 'import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";\nimport { __b36PayoutRogue } from "../kit/__b36PayoutRogueSidecar.ts";\nvoid __b36PayoutRogue;',
+          },
+        ],
+        leakMsg: "PayoutSettlement Tier-1 sidecar guard missed unlisted local import in supplyAndPayout.ts",
+      },
+      {
+        caseId: "B36",
+        subId: "payout_settlement_benign_db_and_config_no_false_drift",
+        which: "payout-settlement",
+        expectExitZero: true,
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/kit/db.ts",
+            content: "\n// benign unrelated db comment\nexport const __b36PayoutBenignDbNoDrift = 1;\n",
+          },
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/kit/config.ts",
+            content: "\n// benign unrelated config comment\nexport const __b36PayoutBenignConfigNoDrift = 1;\n",
+          },
+        ],
+        leakMsg: "PayoutSettlement --drift-only reported false drift on benign kit/db.ts + kit/config.ts edits",
+      },
+      {
+        caseId: "B36",
         subId: "cron_lease_watchdog_ops_drift",
         which: "cron-lease-watchdog",
         expectExitZero: false,

@@ -15,31 +15,321 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/payout-settlement";
 const SPEC_FILENAME = "PayoutSettlement.tla";
 const MAIN_CFG_FILENAME = "PayoutSettlement.cfg";
+const SKILL_REL = ".agents/skills/verify-payout-settlement-formal/SKILL.md";
 const JDK_VERSION_TAG = "jdk-21.0.5+11";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-payout-settlement-formal/SKILL.md
-export const SYNC_COMMIT = "eca1575";
-export const SYNC_COVERED_SHA256 = "0822abd86ba11cc5c7964442d9dccf3a234f015b75690d5a8b2e83dea7a01019";
+export const SYNC_COMMIT = "2ba7c61";
+export const SYNC_COVERED_SHA256 = "3ae2b2a53331377dc45a55136502e21c8628e65280cd7f8787ff63007e59a5b4";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/supplyAndPayout.ts",
   "packages/cloud/src/kit/ledger.ts",
   "formal/payout-settlement/PayoutSettlement.tla",
   "formal/payout-settlement/PayoutSettlement.cfg",
-  "formal/payout-settlement/mutants/allow_bounce_after_payout.cfg",
-  "formal/payout-settlement/mutants/no_balanced_bounce_ledger.cfg",
-  "formal/payout-settlement/mutants/no_idempotent_payout_key.cfg",
-  "formal/payout-settlement/mutants/no_lease_fence_on_commit.cfg",
-  "formal/payout-settlement/mutants/no_void_payout_guard.cfg",
-  "formal/payout-settlement/mutants/no_void_payout_guard.tla",
+]);
+
+export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
+  new Set([
+    "packages/cloud/src/kit/address.ts",
+    "packages/cloud/src/kit/concurrency.ts",
+    "packages/cloud/src/kit/config.ts",
+    "packages/cloud/src/kit/crypto.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/doudian.ts",
+    "packages/cloud/src/kit/ids.ts",
+    "packages/cloud/src/kit/orderLifecycle.ts",
+    "packages/cloud/src/kit/transition.ts",
+  ]),
+);
+
+function inOrder(code, markers) {
+  let pos = 0;
+  for (const m of markers) {
+    if (typeof m === "string") {
+      const idx = code.indexOf(m, pos);
+      if (idx < 0) return false;
+      pos = idx + m.length;
+    } else {
+      const slice = code.slice(pos);
+      const match = m.exec(slice);
+      if (!match) return false;
+      pos += match.index + Math.max(1, match[0].length);
+    }
+  }
+  return true;
+}
+
+function sliceBetween(code, startMarker, endMarker) {
+  const start = code.indexOf(startMarker);
+  if (start < 0) return "";
+  const end = endMarker ? code.indexOf(endMarker, start + startMarker.length) : -1;
+  return end > start ? code.slice(start, end) : code.slice(start);
+}
+
+const tier2Rule = (id, description, check) => Object.freeze({ id, description, check });
+const tier2Shell = (file, invariants) => Object.freeze({ file, invariants: Object.freeze(invariants) });
+
+export const TIER2_SHELL_GUARDS = Object.freeze([
+  tier2Shell("packages/cloud/src/kit/ids.ts", [
+    tier2Rule(
+      "ledger_key_payout_deterministic",
+      "ledgerKeyPayout deterministically keys payout ledger entries by payout:${batchId}:${payeeId}",
+      (c) =>
+        /export\s+const\s+ledgerKeyPayout\s*=\s*\(\s*batchId\s*:[^,]+,\s*payeeId\s*:[^)]+\)\s*:\s*LedgerEntryId\s*=>\s*asLedgerEntryId\s*\(\s*`payout:\$\{batchId\}:\$\{payeeId\}`\s*\)\s*;/.test(
+          c,
+        ),
+    ),
+    tier2Rule(
+      "ledger_key_accrue_and_loss_comp_deterministic",
+      "ledgerKeyAccrue and ledgerKeyLossComp stay deterministic per packageId",
+      (c) =>
+        /export\s+const\s+ledgerKeyAccrue\s*=\s*\(\s*pkgId\s*:[^)]+\)\s*:\s*LedgerEntryId\s*=>\s*asLedgerEntryId\s*\(\s*`accrue:\$\{pkgId\}`\s*\)\s*;/.test(
+          c,
+        )
+        && /export\s+const\s+ledgerKeyLossComp\s*=\s*\(\s*pkgId\s*:[^)]+\)\s*:\s*LedgerEntryId\s*=>\s*asLedgerEntryId\s*\(\s*`loss_comp:\$\{pkgId\}`\s*\)\s*;/.test(
+          c,
+        ),
+    ),
+  ]),
+  tier2Shell("packages/shared/src/status.ts", [
+    tier2Rule(
+      "package_status_payout_and_settled_terminal",
+      "ORDER_PACKAGE_STATUS_SPEC blocks direct signed->settled early payout, restricts settled_ready/lost_compensated->settled, and keeps settled terminal",
+      (c) => {
+        const spec = sliceBetween(c, "export const ORDER_PACKAGE_STATUS_SPEC =", "export type OrderPackageStatus");
+        const signedMatch = /\bsigned\s*:\s*\[([^\]]*)\]/.exec(spec);
+        return Boolean(signedMatch)
+          && /["']settled_ready["']/.test(signedMatch[1])
+          && !/["']settled["']/.test(signedMatch[1])
+          && /\bsettled_ready\s*:\s*\[\s*["']settled["']\s*,?\s*\]/.test(spec)
+          && /\blost_compensated\s*:\s*\[\s*["']settled["']\s*,?\s*\]/.test(spec)
+          && /\bsettled\s*:\s*\[\s*\]/.test(spec);
+      },
+    ),
+  ]),
+  tier2Shell("packages/shared/src/stateWatch.ts", [
+    tier2Rule(
+      "payout_eligible_group_restricted",
+      "PACKAGE_STATUS_GROUPS.PAYOUT_ELIGIBLE allows only settled_ready and lost_compensated",
+      (c) =>
+        /PAYOUT_ELIGIBLE\s*:\s*Object\.freeze\s*\(\s*\[\s*["']settled_ready["']\s*,\s*["']lost_compensated["']\s*,?\s*\]/.test(
+          c,
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/fulfillment.ts", [
+    tier2Rule(
+      "confirm_package_signed_sets_7d_cooling",
+      "confirmPackageSigned requires shipped status and sets settleEligibleAt = signedAt + 7 * DAY_MS",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function confirmPackageSigned(", "export async function sweepSettleEligiblePackages("),
+          [
+            "const settleEligibleAt = signedAt + 7 * DAY_MS;",
+            'if (pkg.status !== "shipped") throw new AppError(',
+            'mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "signed", { signedAt, settleEligibleAt,',
+          ],
+        ),
+    ),
+    tier2Rule(
+      "sweep_settle_eligible_enforces_7d_cooling_and_accrues_tx",
+      "sweepSettleEligiblePackages filters signed packages with settleEligibleAt <= nowUtcMs, skips open refunds/aftersale freeze, transitions to settled_ready, and accrues in same tx",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function sweepSettleEligiblePackages(", "export async function weaverReportTrackingNo("),
+          [
+            'COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "refunding"] } }',
+            'COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },',
+            "if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p))",
+            'if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg) || !(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;',
+            "await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!,",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/transition.ts", [
+    tier2Rule(
+      "transition_status_enforces_spec_and_cas",
+      "transitionStatus enforces canTransition(spec, from, to) and status+version CAS",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function transitionStatus<", "export async function transitionOrderStatus("),
+          [
+            "if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION,",
+            "atomicTransitionStateDoc(",
+            "(cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/config.ts", [
+    tier2Rule(
+      "settlement_batch_lock_and_checkpoint_hard_protected",
+      "settlementBatchLock and ledgerReconcileCheckpoint stay in PROTECTED_EXACT enforced by isHardProtectedConfigKey",
+      (c) =>
+        /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']settlementBatchLock["'][^\]]*\]\s*\)\s*;/.test(c)
+        && /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']ledgerReconcileCheckpoint["'][^\]]*\]\s*\)\s*;/.test(c)
+        && /export\s+const\s+isHardProtectedConfigKey\s*=[^;]*PROTECTED_EXACT\.has\s*\(\s*k\s*\)/.test(c),
+    ),
+    tier2Rule(
+      "merge_system_config_blocks_protected_settlement_keys",
+      "mergeSystemConfig rejects normal config writes to hard-protected settlement keys",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function mergeSystemConfig(", "export async function getDefaultSampleWarehouseAddress("),
+          [
+            "isHardProtectedConfigKey(cleanKey)",
+            "throw new AppError(ERROR_CODES.FORBIDDEN,",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/runtime/routes/admin.ts", [
+    tier2Rule(
+      "admin_export_bank_payout_route_wiring",
+      "admin.exportBankPayoutCsv routes through auditedCall to createSettlementBatchAndExportBankCsv with legalEntityId scoping",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"admin.exportBankPayoutCsv":', '"admin.redownloadBankPayoutCsv":'),
+          [
+            'auditedCall("exportBankPayoutCsv",',
+            "supply.createSettlementBatchAndExportBankCsv(ctx.db, now, bankCryptoSecret,",
+            'getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId)',
+          ],
+        ),
+    ),
+    tier2Rule(
+      "admin_void_settlement_batch_route_wiring",
+      "admin.voidSettlementBatch routes through auditedCall to supply.voidSettlementBatch",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"admin.voidSettlementBatch":', '"admin.confirmBankPayoutPaid":'),
+          [
+            'auditedCall("voidSettlementBatch",',
+            'supply.voidSettlementBatch(ctx.db, { batchId: asSettlementBatchId(reqS(p, "batchId")), reason: reqS(p, "reason", 500), now })',
+          ],
+        ),
+    ),
+    tier2Rule(
+      "admin_confirm_bank_payout_paid_route_wiring",
+      "admin.confirmBankPayoutPaid parses and forwards failedWeaverIds and failReasons to supply.confirmSettlementBatchPaid",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"admin.confirmBankPayoutPaid":', '"admin.resolveRefund":'),
+          [
+            'auditedAdmin("confirmBankPayoutPaid",',
+            "const { batchId, failedWeaverIds, failReasons } = adminConsole.parseConfirmBankPayoutPaidArgs(p);",
+            "supply.confirmSettlementBatchPaid(ctx.db, batchId, now, failedWeaverIds !== undefined || failReasons !== undefined ? { failedWeaverIds, failReasons } : undefined)",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/adminConsoleService.ts", [
+    tier2Rule(
+      "parse_confirm_bank_payout_paid_args_preserves_failed_weavers",
+      "parseConfirmBankPayoutPaidArgs preserves batchId, failedWeaverIds, and failReasons",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export function parseConfirmBankPayoutPaidArgs(", "export function parseGenerateBagStickersArgs("),
+          [
+            'const batchId = asSettlementBatchId(reqS(p.batchId, "batchId", 80)),',
+            'failedWeaverIds = p.failedWeaverIds !== undefined ? optSA(p.failedWeaverIds, "failedWeaverIds", 500, 80)?.map((id) => asUserId(id)) : undefined;',
+            "const failReasons =",
+            "return compact({ batchId, failedWeaverIds, failReasons });",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/runtime/routes/system.ts", [
+    tier2Rule(
+      "daily_settle_helper_wires_sweep_settle",
+      "runDailySettle wires executeDailySettleAndReconcile to fulfillment.sweepSettleEligiblePackages",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "const runDailySettle =", "const runDailyDue ="),
+          [
+            "systemOps.executeDailySettleAndReconcile(ctx.db, {",
+            "sweepSettle: () => fulfillment.sweepSettleEligiblePackages(ctx.db, now)",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "cron_daily_settle_route_wires_tracked_job",
+      "cron.dailySettleAndReconcile runs under cronRoute + runTrackedCronJob and escalates settle failures or ledger mismatches",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"cron.dailySettleAndReconcile":', '"cron.dailyDueAndStockAlert":'),
+          [
+            "cronRoute(",
+            "systemOps.runTrackedCronJob(ctx.db, {",
+            'jobKey: "dailySettleAndReconcile"',
+            "r.failedCount > 0 ?",
+            "r.mismatches.length > 0 ?",
+            "() => runDailySettle(ctx, now, p.forceFullScan === true)",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/systemOpsService.ts", [
+    tier2Rule(
+      "execute_daily_settle_runs_sweep_and_ledger_reconcile",
+      "executeDailySettleAndReconcile sweeps 7d-eligible packages, runs reconcileAllWeaverAccounts, and alerts on mismatches or failures",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function executeDailySettleAndReconcile<", "export async function executeDailyDueAndStockAlert<"),
+          [
+            "settle = await opts.sweepSettle();",
+            "const rec = await reconcileAllWeaverAccounts(db, undefined, { incremental: true, nowUtcMs: now, forceFullScan: opts.forceFullScan });",
+            "const hasRec = !rec.ok || rec.mismatches.length > 0, hasSettleFail = settle.failedCount > 0;",
+            "if (hasRec || hasSettleFail) {",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/worldInvariants.ts", [
+    tier2Rule(
+      "law1_checks_double_entry_replay_and_active_batch_uniqueness",
+      "checkLaw1LedgerAndSettlements enforces balanced ledger lines, snapshot==replay, and unique active settlement batch per package",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "function checkLaw1LedgerAndSettlements(", "function checkLaw2ReadyStock("),
+          [
+            "if (!lineInvalid && (!Number.isSafeInteger(totalDebit) || !Number.isSafeInteger(totalCredit) || totalDebit !== totalCredit || totalDebit <= 0))",
+            "if (snapYarn !== calc.yarn || snapPayable !== calc.payable || snapDeposit !== calc.deposit || snapPrepaidYarn !== calc.prepaidYarn)",
+            'if (batch.status === "voided") continue;',
+            'if (item.status === "failed") continue;',
+            "if (prev !== undefined) {",
+            "violations.push(`Law1: package ${pkgId} appears in multiple active settlement batches",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/db.ts", [
+    tier2Rule(
+      "in_memory_db_insert_and_atomic_update_cas",
+      "MemoryDocBase insertDoc rejects duplicates and atomicUpdateDoc evaluates guard on frozen snapshot before mutate",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
+          [
+            "protected async insertDoc<",
+            "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
+            "protected async atomicUpdateDoc<",
+            "if (!existing) return { updated: false, doc: null };",
+            "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+            "const next = mutate(structuredClone(existing));",
+          ],
+        ),
+    ),
+  ]),
 ]);
 
 export const REQUIRED_MAIN_INVARIANTS = Object.freeze([
@@ -57,53 +347,6 @@ export const MUTANT_EXPECTATIONS = Object.freeze({
   allow_bounce_after_payout: ["PartialBouncePreservesUnpaidObligation"],
   no_void_payout_guard: ["NoSupersededLeaseOrVoidedConfirm"],
 });
-
-const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
-  "packages/cloud/src/",
-  "packages/shared/src/",
-]);
-
-const UNRELATED_HUB_IMPORTS = new Set([
-  "packages/cloud/src/services/adminConsoleService.ts",
-  "packages/cloud/src/services/governance.ts",
-  "packages/cloud/src/services/douyinCsv.ts",
-  "packages/cloud/src/services/buyerMall.ts",
-  "packages/cloud/src/ports/wxpay.ts",
-  "packages/cloud/src/ports/kuaidi100.ts",
-  "packages/cloud/src/ports/wechat.ts",
-  "packages/cloud/src/ports/http.ts",
-  "packages/cloud/src/ports/index.ts",
-  "packages/cloud/src/ports/webhooks.ts",
-  "packages/cloud/src/kit/address.ts",
-  "packages/cloud/src/kit/alerts.ts",
-  "packages/cloud/src/kit/auth.ts",
-  "packages/cloud/src/kit/capacity.ts",
-  "packages/cloud/src/kit/concurrency.ts",
-  "packages/cloud/src/kit/config.ts",
-  "packages/cloud/src/kit/crypto.ts",
-  "packages/cloud/src/kit/doudian.ts",
-  "packages/cloud/src/kit/eligibility.ts",
-  "packages/cloud/src/kit/funnelTransition.ts",
-  "packages/cloud/src/kit/ids.ts",
-  "packages/cloud/src/kit/orderLifecycle.ts",
-  "packages/cloud/src/kit/parse.ts",
-  "packages/cloud/src/kit/routeAuth.ts",
-  "packages/cloud/src/kit/speed.ts",
-  "packages/shared/src/regions.ts",
-  "packages/shared/src/money.ts",
-  "packages/shared/src/errors.ts",
-  "packages/shared/src/ids.ts",
-  "packages/shared/src/cst.ts",
-  "packages/shared/src/businessClock.ts",
-  "packages/shared/src/collections.ts",
-  "packages/shared/src/clientPrimitives.ts",
-  "packages/shared/src/contracts/cloudContracts.ts",
-  "packages/shared/src/contracts/adminContracts.ts",
-  "packages/shared/src/contracts/buyerContracts.ts",
-  "packages/shared/src/contracts/metaContracts.ts",
-  "packages/shared/src/contracts/sharedContractTypes.ts",
-  "packages/shared/src/contracts/weaverContracts.ts",
-]);
 
 function stripTlaComments(src) {
   return src.replace(/\(\*[\s\S]*?\*\)/g, " ").replace(/\\\*[^\n]*/g, "");
@@ -344,8 +587,7 @@ function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label, mutantTlaPath
 
 function resolveLocalModule(rootDir, fromAbs, spec) {
   let base;
-  if (spec === "@wxtz/shared") base = path.join(rootDir, "packages/shared/src/index.ts");
-  else if (spec.startsWith("@wxtz/shared/")) base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
+  if (spec.startsWith("@wxtz/shared/")) base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
   else base = path.resolve(path.dirname(fromAbs), spec);
   const candidates = [base];
   if (/\.[cm]?js$/.test(base)) {
@@ -357,39 +599,68 @@ function resolveLocalModule(rootDir, fromAbs, spec) {
 
 export function collectEffectivePayoutSettlementCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
-  const queue = [...rootFiles];
   const mutantsDir = path.join(rootDir, MODEL_REL_DIR, "mutants");
   if (fs.existsSync(mutantsDir)) {
     for (const f of fs.readdirSync(mutantsDir).sort()) {
       if (f.endsWith(".cfg") || f.endsWith(".tla")) seen.add(`${MODEL_REL_DIR}/mutants/${f}`);
     }
   }
-  while (queue.length > 0) {
-    const rel = queue.shift();
+  return [...seen].sort();
+}
+
+export function checkTier1RelativeSidecars(
+  rootDir = ROOT,
+  rootFiles = COVERED_FILES,
+  allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
+) {
+  const errors = [];
+  const tier1Set = new Set(rootFiles);
+  for (const rel of [...rootFiles].sort()) {
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+    const scan = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
       includeRequire: true,
       includeTypeOnly: true,
     });
-    for (const s of specifiers) {
+    if (scan.unresolvableDynamicCount > 0) {
+      errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
+    }
+    for (const s of scan.specifiers) {
       const spec = s.cleanSpec;
-      if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/")) {
+      if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
+      const resolved = resolveLocalModule(rootDir, abs, spec);
+      if (!resolved) {
+        errors.push(`Tier-1 file ${rel} has unresolved relative import "${spec}" (fail-closed)`);
         continue;
       }
-      const resolved = resolveLocalModule(rootDir, abs, spec);
-      if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
-      if (seen.has(targetRel) || targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
-      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
-      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
-        seen.add(targetRel);
-        queue.push(targetRel);
+      if (tier1Set.has(targetRel) || allowedImports.has(targetRel)) continue;
+      errors.push(
+        `Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`,
+      );
+    }
+  }
+  return [...new Set(errors)];
+}
+
+export function checkTier2ShellGuards(rootDir = ROOT) {
+  const checkedFiles = TIER2_SHELL_GUARDS.map((entry) => entry.file).sort();
+  const failures = [];
+  for (const entry of TIER2_SHELL_GUARDS) {
+    const abs = path.join(rootDir, entry.file);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      failures.push(`${entry.file}: missing Tier-2 shell file`);
+      continue;
+    }
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    for (const inv of entry.invariants) {
+      if (!inv.check(codeNoComments)) {
+        failures.push(`${entry.file} [${inv.id}]: ${inv.description}`);
       }
     }
   }
-  return [...seen].sort();
+  return { ok: failures.length === 0, checkedFiles, failures };
 }
 
 export function computeCoveredFilesHash(rootDir = ROOT, effectiveCoveredFiles = collectEffectivePayoutSettlementCoveredFiles(rootDir)) {
@@ -446,14 +717,13 @@ function filterSourceCoveredFiles(files) {
 }
 
 export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, opts = {}) {
-  const skillRel = ".agents/skills/verify-payout-settlement-formal/SKILL.md";
-  const skillPath = path.join(rootDir, skillRel);
-  if (!fs.existsSync(skillPath)) return [`Missing ${skillRel}`];
+  const skillPath = path.join(rootDir, SKILL_REL);
+  if (!fs.existsSync(skillPath)) return [`Missing ${SKILL_REL}`];
   const src = fs.readFileSync(skillPath, "utf8");
   const errors = [];
   const m = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COMMIT\*\*[:：]\s*`([0-9a-f]{7,40})`/m);
   if (!m) {
-    errors.push(`Could not parse anchored \`- **SYNC_COMMIT**：\\\`<hash>\\\`\` from ${skillRel}`);
+    errors.push(`Could not parse anchored \`- **SYNC_COMMIT**：\\\`<hash>\\\`\` from ${SKILL_REL}`);
   } else {
     const skillHash = m[1];
     if (opts.skipGit) {
@@ -473,11 +743,14 @@ export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, o
     errors.push(`SYNC_COVERED_SHA256 is missing or invalid ("${String(syncCoveredSha256 ?? "")}") — refusing fail-open`);
   } else {
     const hm = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`([0-9a-f]{64})`/m);
-    if (!hm) errors.push(`Could not parse anchored \`- **SYNC_COVERED_SHA256**：\\\`<sha256>\\\`\` from ${skillRel}`);
+    if (!hm) errors.push(`Could not parse anchored \`- **SYNC_COVERED_SHA256**：\\\`<sha256>\\\`\` from ${SKILL_REL}`);
     else if (hm[1] !== syncCoveredSha256) errors.push(`SYNC_COVERED_SHA256 mismatch: check-payout-settlement.mjs="${syncCoveredSha256.slice(0, 12)}" vs SKILL.md="${hm[1].slice(0, 12)}"`);
   }
   for (const rel of opts.coveredFiles ?? COVERED_FILES) {
-    if (!src.includes(`\`${rel}\``)) errors.push(`COVERED_FILES entry missing from ${skillRel}: \`${rel}\``);
+    if (!src.includes(`\`${rel}\``)) errors.push(`COVERED_FILES entry missing from ${SKILL_REL}: \`${rel}\``);
+  }
+  for (const entry of TIER2_SHELL_GUARDS) {
+    if (!src.includes(`\`${entry.file}\``)) errors.push(`TIER2_SHELL_GUARDS entry missing from ${SKILL_REL}: \`${entry.file}\``);
   }
   return errors;
 }
@@ -490,6 +763,8 @@ export function evaluatePayoutSettlementDrift(opts = {}) {
   const effectiveCoveredFiles = collectEffectivePayoutSettlementCoveredFiles(rootDir, rootFiles);
   const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
   const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
+  const sidecarMismatches = checkTier1RelativeSidecars(rootDir, rootFiles);
+  const tier2Report = checkTier2ShellGuards(rootDir);
   const cfgValidation = validatePayoutSettlementConfigs(rootDir);
   const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, { skipGit: opts.skipGit, syncCoveredSha256, coveredFiles: rootFiles });
   const sany = opts.skipSany ? { ok: true, skipped: true, errors: [], output: "" } : runSanySyntaxCheck(rootDir, { specPath: cfgValidation.specPath, toolchainRootDir: opts.toolchainRootDir });
@@ -513,8 +788,37 @@ export function evaluatePayoutSettlementDrift(opts = {}) {
   }
   const coveredHashMismatch = coveredHashMatched ? null : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;
   const staleSyncMismatch = staleSyncCommits.length === 0 ? null : `SYNC_COMMIT ${syncCommit} is stale: ${staleSyncCommits.length} commit(s) modified covered source files since SYNC_COMMIT (${staleSyncCommits.join("; ")})`;
-  const ok = Boolean(coveredHashMatched && staleSyncCommits.length === 0 && !gitError && cfgValidation.ok && skillMismatches.length === 0 && sany.ok);
-  return { ok, hasDrift: !ok, syncCommit, syncCoveredSha256, actualCoveredSha256, coveredHashMatched, coveredHashMismatch, staleSyncCommits, staleSyncMismatch, effectiveCoveredFiles, committedDiff, workingDiff, cfgValidation, skillMismatches, sany, gitError };
+  const ok = Boolean(
+    coveredHashMatched
+    && staleSyncCommits.length === 0
+    && !gitError
+    && sidecarMismatches.length === 0
+    && tier2Report.ok
+    && cfgValidation.ok
+    && skillMismatches.length === 0
+    && sany.ok,
+  );
+  return {
+    ok,
+    hasDrift: !ok,
+    syncCommit,
+    syncCoveredSha256,
+    actualCoveredSha256,
+    coveredHashMatched,
+    coveredHashMismatch,
+    staleSyncCommits,
+    staleSyncMismatch,
+    effectiveCoveredFiles,
+    sidecarMismatches,
+    tier2CheckedFiles: tier2Report.checkedFiles,
+    tier2Failures: tier2Report.failures,
+    committedDiff,
+    workingDiff,
+    cfgValidation,
+    skillMismatches,
+    sany,
+    gitError,
+  };
 }
 
 function collectDriftErrors(drift) {
@@ -522,23 +826,27 @@ function collectDriftErrors(drift) {
   if (drift.coveredHashMismatch) errs.push(drift.coveredHashMismatch);
   if (drift.staleSyncMismatch) errs.push(drift.staleSyncMismatch);
   if (drift.gitError) errs.push(`git ancestry/diff check failed: ${drift.gitError}`);
-  errs.push(...drift.skillMismatches, ...drift.cfgValidation.errors, ...drift.sany.errors);
+  errs.push(...drift.sidecarMismatches, ...drift.tier2Failures, ...drift.skillMismatches, ...drift.cfgValidation.errors, ...drift.sany.errors);
   return errs;
 }
 
 function printDriftReport(opts = {}) {
   const report = evaluatePayoutSettlementDrift(opts);
-  console.log(`\n=== PayoutSettlement Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  console.log(
+    `\n=== PayoutSettlement Dual-Tier Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, tier1Sha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} Tier-1 files, ${report.tier2CheckedFiles.length} Tier-2 shells) ===`,
+  );
   if (report.coveredHashMismatch) console.error(`[DRIFT] ${report.coveredHashMismatch}`);
   if (report.staleSyncMismatch) console.error(`[DRIFT] ${report.staleSyncMismatch}`);
-  if (report.committedDiff) console.error(`[DRIFT] Committed changes since SYNC_COMMIT:\n${report.committedDiff}`);
-  if (report.workingDiff) console.error(`[DRIFT] Uncommitted working-tree changes:\n${report.workingDiff}`);
+  if (report.committedDiff) console.error(`[DRIFT] Committed changes in Tier-1 covered files since SYNC_COMMIT:\n${report.committedDiff}`);
+  if (report.workingDiff) console.error(`[DRIFT] Uncommitted working-tree changes in Tier-1 covered files:\n${report.workingDiff}`);
+  for (const e of report.sidecarMismatches) console.error(`[SIDECAR] ${e}`);
+  for (const e of report.tier2Failures) console.error(`[TIER2] ${e}`);
   for (const e of report.skillMismatches) console.error(`[PARITY] ${e}`);
   for (const e of report.cfgValidation.errors) console.error(`[CONFIG] ${e}`);
   for (const e of report.sany.errors) console.error(`[SANY] ${e}`);
   if (!report.sany.ok && report.sany.output) console.error(report.sany.output);
   if (report.gitError) console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
-  if (report.ok) console.log("Clean: zero drift in covered files, config/SKILL parity ok, and SANY syntax check passed.");
+  if (report.ok) console.log("Clean: zero drift in Tier-1 covered files (non-transitive SHA-256 + fail-closed relative-sidecar guard), all Tier-2 shell invariants passed, config/SKILL parity ok, and SANY syntax check passed.");
   return report;
 }
 

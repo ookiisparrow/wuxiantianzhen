@@ -11,7 +11,12 @@ import {
   REQUIRED_MAIN_INVARIANTS,
   SYNC_COMMIT,
   SYNC_COVERED_SHA256,
+  TIER1_ALLOWED_SUPPORT_IMPORTS,
+  TIER2_SHELL_GUARDS,
   checkSkillSyncParity,
+  checkTier1RelativeSidecars,
+  checkTier2ShellGuards,
+  collectEffectivePayoutSettlementCoveredFiles,
   computeCoveredFilesHash,
   evaluatePayoutSettlementDrift,
   readInvariantsFromCfg,
@@ -109,6 +114,22 @@ function makeTempModelCopy() {
   return dir;
 }
 
+function createTempPayoutRepoCopy() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-payout-dual-tier-"));
+  for (const relDir of [
+    "packages/cloud/src",
+    "packages/shared/src",
+    "formal/payout-settlement",
+    ".agents/skills/verify-payout-settlement-formal",
+  ]) {
+    fs.cpSync(path.join(ROOT, relDir), path.join(tmpRoot, relDir), {
+      recursive: true,
+      filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
+    });
+  }
+  return tmpRoot;
+}
+
 test("PayoutSettlement mutant registration covers >= 3 mutants and all 4 safety invariants", () => {
   const names = Object.keys(MUTANT_EXPECTATIONS);
   assert.ok(names.length >= 3, `Expected >= 3 mutants, got ${names.length}`);
@@ -119,9 +140,301 @@ test("PayoutSettlement mutant registration covers >= 3 mutants and all 4 safety 
   }
   assert.ok(COVERED_FILES.includes("packages/cloud/src/services/supplyAndPayout.ts"));
   assert.ok(COVERED_FILES.includes("packages/cloud/src/kit/ledger.ts"));
+  const effectiveCovered = collectEffectivePayoutSettlementCoveredFiles(ROOT);
   for (const name of names) {
-    assert.ok(COVERED_FILES.includes(`${MODEL_DIR}/mutants/${name}.cfg`), `Missing ${name}.cfg in COVERED_FILES`);
+    assert.ok(effectiveCovered.includes(`${MODEL_DIR}/mutants/${name}.cfg`), `Missing ${name}.cfg in effective covered files`);
   }
+  assert.equal(effectiveCovered.length, 10);
+  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 9);
+  assert.equal(TIER2_SHELL_GUARDS.length, 12);
+  for (const dropped of [
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/config.ts",
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/kit/worldInvariants.ts",
+    "packages/shared/src/schemas.ts",
+    "packages/shared/src/status.ts",
+    "packages/shared/src/stateWatch.ts",
+    "packages/shared/src/crochetValidator.ts",
+  ]) {
+    assert.equal(effectiveCovered.includes(dropped), false, `Expected ${dropped} excluded from non-transitive Tier-1 hash`);
+  }
+});
+
+test("PayoutSettlement dual-tier guards: zero false drift on benign/peripheral edits and fail-closed on Tier-1, sidecar, and Tier-2 mutations", () => {
+  const tmpRoot = createTempPayoutRepoCopy();
+  try {
+    const baseHash = computeCoveredFilesHash(tmpRoot);
+    const baseDrift = evaluatePayoutSettlementDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+    assert.equal(baseDrift.ok, true, JSON.stringify(baseDrift));
+
+    const benignTargets = [
+      ...TIER2_SHELL_GUARDS.map((g) => g.file),
+      "packages/shared/src/schemas.ts",
+      "packages/shared/src/crochetValidator.ts",
+      "packages/shared/src/doudian/orderIdentity.ts",
+    ];
+    for (const rel of benignTargets) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      try {
+        fs.writeFileSync(abs, `${orig}\n// benign unrelated edit\nexport const __payoutBenignProbe = 1;\n`, "utf8");
+        assert.equal(computeCoveredFilesHash(tmpRoot), baseHash);
+        const benignDrift = evaluatePayoutSettlementDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(benignDrift.ok, true, `Benign edit in ${rel} must produce 0 false drift`);
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const tier1Mutations = [
+      [
+        "supplyAndPayout.ts drop confirm lease fence on Phase 2 commit",
+        "packages/cloud/src/services/supplyAndPayout.ts",
+        'if (!curBatch || curBatch.status !== "confirming" || curBatch.confirmLeaseOwner !== leaseOwner) {',
+        'if (!curBatch) {',
+      ],
+      [
+        "supplyAndPayout.ts drop voided batch guard in confirmSettlementBatchPaid",
+        "packages/cloud/src/services/supplyAndPayout.ts",
+        'const cur = await loadSettlementBatch(tx, cleanBatchId, "结款批次已作废，不可确认打款");',
+        "const cur = await loadSettlementBatch(tx, cleanBatchId);",
+      ],
+      [
+        "supplyAndPayout.ts drop hasPayoutLedgerEntryTx bounce check",
+        "packages/cloud/src/services/supplyAndPayout.ts",
+        'if (item.status === "paid" || (await hasPayoutLedgerEntryTx(tx, cleanBatchId, item))) {',
+        'if (item.status === "paid") {',
+      ],
+      [
+        "ledger.ts skip assertBalancedLines in postLedgerEntry",
+        "packages/cloud/src/kit/ledger.ts",
+        "assertBalancedLines(entry.lines);",
+        "void entry.lines;",
+      ],
+      [
+        "ledger.ts drop idempotent tx.get dedup in postLedgerEntry",
+        "packages/cloud/src/kit/ledger.ts",
+        "if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };",
+        "void entryToInsert._id;",
+      ],
+    ];
+    for (const [label, rel, search, replace] of tier1Mutations) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      const mutated = orig.replace(search, replace);
+      assert.notEqual(mutated, orig, `Expected target for [${label}]`);
+      try {
+        fs.writeFileSync(abs, mutated, "utf8");
+        const drift = evaluatePayoutSettlementDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(drift.ok, false, `Tier-1 must reject [${label}]`);
+        assert.match(drift.coveredHashMismatch ?? "", /SHA-256 mismatch/);
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const tier2Mutations = [
+      [
+        "ids.ts non-deterministic ledgerKeyPayout",
+        "packages/cloud/src/kit/ids.ts",
+        'export const ledgerKeyPayout = (batchId: EntityIdBuilderInput<"SettlementBatchId">, payeeId: EntityIdBuilderInput<"UserId">): LedgerEntryId => asLedgerEntryId(`payout:${batchId}:${payeeId}`);',
+        'export const ledgerKeyPayout = (batchId: EntityIdBuilderInput<"SettlementBatchId">, payeeId: EntityIdBuilderInput<"UserId">): LedgerEntryId => asLedgerEntryId(`payout:${batchId}:${payeeId}:${Date.now()}`);',
+        "ledger_key_payout_deterministic",
+      ],
+      [
+        "ids.ts non-deterministic ledgerKeyAccrue",
+        "packages/cloud/src/kit/ids.ts",
+        'export const ledgerKeyAccrue = (pkgId: EntityIdBuilderInput<"PackageId">): LedgerEntryId => asLedgerEntryId(`accrue:${pkgId}`);',
+        'export const ledgerKeyAccrue = (pkgId: EntityIdBuilderInput<"PackageId">): LedgerEntryId => asLedgerEntryId(`accrue:${pkgId}:${Date.now()}`);',
+        "ledger_key_accrue_and_loss_comp_deterministic",
+      ],
+      [
+        "status.ts allow direct signed -> settled early payout",
+        "packages/shared/src/status.ts",
+        'signed: ["settled_ready", "returned", "quality_refunded"],',
+        'signed: ["settled_ready", "settled", "returned", "quality_refunded"],',
+        "package_status_payout_and_settled_terminal",
+      ],
+      [
+        "status.ts allow settled regression",
+        "packages/shared/src/status.ts",
+        "settled: [], cancelled_full: [],",
+        'settled: ["settled_ready"], cancelled_full: [],',
+        "package_status_payout_and_settled_terminal",
+      ],
+      [
+        "stateWatch.ts widen PAYOUT_ELIGIBLE with signed",
+        "packages/shared/src/stateWatch.ts",
+        'PAYOUT_ELIGIBLE: Object.freeze(["settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
+        'PAYOUT_ELIGIBLE: Object.freeze(["signed", "settled_ready", "lost_compensated"] as const satisfies readonly OrderPackageStatus[]),',
+        "payout_eligible_group_restricted",
+      ],
+      [
+        "fulfillment.ts shorten 7-day cooling in confirmPackageSigned",
+        "packages/cloud/src/services/fulfillment.ts",
+        "const settleEligibleAt = signedAt + 7 * DAY_MS;",
+        "const settleEligibleAt = signedAt;",
+        "confirm_package_signed_sets_7d_cooling",
+      ],
+      [
+        "fulfillment.ts bypass settleEligibleAt filter in sweepSettleEligiblePackages",
+        "packages/cloud/src/services/fulfillment.ts",
+        'COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },',
+        'COLLECTIONS.ORDER_PACKAGES, { status: "signed" },',
+        "sweep_settle_eligible_enforces_7d_cooling_and_accrues_tx",
+      ],
+      [
+        "transition.ts bypass canTransition in transitionStatus",
+        "packages/cloud/src/kit/transition.ts",
+        "if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION,",
+        "if (false && !canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION,",
+        "transition_status_enforces_spec_and_cas",
+      ],
+      [
+        "config.ts drop settlementBatchLock from PROTECTED_EXACT",
+        "packages/cloud/src/kit/config.ts",
+        'const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+        'const PROTECTED_EXACT = new Set(["dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+        "settlement_batch_lock_and_checkpoint_hard_protected",
+      ],
+      [
+        "config.ts drop isHardProtectedConfigKey guard in mergeSystemConfig",
+        "packages/cloud/src/kit/config.ts",
+        "isHardProtectedConfigKey(cleanKey) ||",
+        "false ||",
+        "merge_system_config_blocks_protected_settlement_keys",
+      ],
+      [
+        "routes/admin.ts drop legalEntityId in admin.exportBankPayoutCsv",
+        "packages/cloud/src/runtime/routes/admin.ts",
+        'await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId)',
+        "undefined",
+        "admin_export_bank_payout_route_wiring",
+      ],
+      [
+        "routes/admin.ts bypass supply.voidSettlementBatch",
+        "packages/cloud/src/runtime/routes/admin.ts",
+        'supply.voidSettlementBatch(ctx.db, { batchId: asSettlementBatchId(reqS(p, "batchId")), reason: reqS(p, "reason", 500), now })',
+        'supply.voidSettlementBatch(ctx.db, { batchId: asSettlementBatchId(reqS(p, "batchId")), reason: "bypass", now })',
+        "admin_void_settlement_batch_route_wiring",
+      ],
+      [
+        "routes/admin.ts drop failedWeaverIds in admin.confirmBankPayoutPaid",
+        "packages/cloud/src/runtime/routes/admin.ts",
+        "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now, failedWeaverIds !== undefined || failReasons !== undefined ? { failedWeaverIds, failReasons } : undefined);",
+        "const res = await supply.confirmSettlementBatchPaid(ctx.db, batchId, now);",
+        "admin_confirm_bank_payout_paid_route_wiring",
+      ],
+      [
+        "adminConsoleService.ts drop failedWeaverIds from parseConfirmBankPayoutPaidArgs",
+        "packages/cloud/src/services/adminConsoleService.ts",
+        "return compact({ batchId, failedWeaverIds, failReasons });",
+        "return compact({ batchId });",
+        "parse_confirm_bank_payout_paid_args_preserves_failed_weavers",
+      ],
+      [
+        "routes/system.ts bypass sweepSettleEligiblePackages in runDailySettle",
+        "packages/cloud/src/runtime/routes/system.ts",
+        "sweepSettle: () => fulfillment.sweepSettleEligiblePackages(ctx.db, now)",
+        "sweepSettle: async () => ({ settledReadyCount: 0, failedCount: 0, failedPackages: [], skippedOpenRefundCount: 0 })",
+        "daily_settle_helper_wires_sweep_settle",
+      ],
+      [
+        "routes/system.ts drop mismatches partialFailureReason in cron.dailySettleAndReconcile",
+        "packages/cloud/src/runtime/routes/system.ts",
+        "r.mismatches.length > 0 ? `reconcile_mismatch:${r.mismatches.length}` :",
+        "",
+        "cron_daily_settle_route_wires_tracked_job",
+      ],
+      [
+        "systemOpsService.ts skip reconcileAllWeaverAccounts in executeDailySettleAndReconcile",
+        "packages/cloud/src/services/systemOpsService.ts",
+        "const rec = await reconcileAllWeaverAccounts(db, undefined, { incremental: true, nowUtcMs: now, forceFullScan: opts.forceFullScan });",
+        "const rec = { ok: true, reconciledWeavers: 0, mismatches: [] as string[], details: {} };",
+        "execute_daily_settle_runs_sweep_and_ledger_reconcile",
+      ],
+      [
+        "worldInvariants.ts drop Law1 balance check",
+        "packages/cloud/src/kit/worldInvariants.ts",
+        "if (!lineInvalid && (!Number.isSafeInteger(totalDebit) || !Number.isSafeInteger(totalCredit) || totalDebit !== totalCredit || totalDebit <= 0)) {",
+        "if (false) {",
+        "law1_checks_double_entry_replay_and_active_batch_uniqueness",
+      ],
+      [
+        "db.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
+        "packages/cloud/src/kit/db.ts",
+        "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+        "void guard;",
+        "in_memory_db_insert_and_atomic_update_cas",
+      ],
+    ];
+    for (const [label, rel, search, replace, expectedRule] of tier2Mutations) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      const mutated = orig.replace(search, replace);
+      assert.notEqual(mutated, orig, `Expected target for [${label}]`);
+      try {
+        fs.writeFileSync(abs, mutated, "utf8");
+        const tier2 = checkTier2ShellGuards(tmpRoot);
+        assert.equal(tier2.ok, false, `Tier-2 must reject [${label}]`);
+        assert.ok(
+          tier2.failures.some((f) => f.includes(expectedRule)),
+          `Expected failure [${expectedRule}] for [${label}], got ${JSON.stringify(tier2.failures)}`,
+        );
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const supplyAbs = path.join(tmpRoot, "packages/cloud/src/services/supplyAndPayout.ts");
+    const origSupply = fs.readFileSync(supplyAbs, "utf8");
+    const rogueAbs = path.join(tmpRoot, "packages/cloud/src/kit/__roguePayoutSidecar.ts");
+    try {
+      fs.writeFileSync(rogueAbs, "export const rogue = 1;\n", "utf8");
+      fs.writeFileSync(supplyAbs, `import { rogue } from "../kit/__roguePayoutSidecar.ts";\nvoid rogue;\n${origSupply}`, "utf8");
+      const sidecarErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(sidecarErrs.some((e) => e.includes("__roguePayoutSidecar.ts") && e.includes("unlisted local sidecar")));
+
+      fs.writeFileSync(supplyAbs, `export async function __dyn(p: string) { return import(p); }\n${origSupply}`, "utf8");
+      const dynErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(dynErrs.some((e) => e.includes("unresolvable dynamic import")));
+
+      fs.writeFileSync(supplyAbs, `import { x } from "../kit/__nonexistent_payout_dep.ts";\nvoid x;\n${origSupply}`, "utf8");
+      const missingErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(missingErrs.some((e) => e.includes("unresolved relative import")));
+    } finally {
+      fs.writeFileSync(supplyAbs, origSupply, "utf8");
+      fs.rmSync(rogueAbs, { force: true });
+    }
+
+    const ledgerAbs = path.join(tmpRoot, "packages/cloud/src/kit/ledger.ts");
+    const origLedger = fs.readFileSync(ledgerAbs, "utf8");
+    try {
+      fs.writeFileSync(ledgerAbs, `import { validatePatternJson } from "@wxtz/shared/crochetValidator.ts";\nvoid validatePatternJson;\n${origLedger}`, "utf8");
+      const subpathErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(subpathErrs.some((e) => e.includes("crochetValidator.ts") && e.includes("unlisted local sidecar")));
+    } finally {
+      fs.writeFileSync(ledgerAbs, origLedger, "utf8");
+    }
+
+    const skillAbs = path.join(tmpRoot, SKILL_REL);
+    const origSkill = fs.readFileSync(skillAbs, "utf8");
+    try {
+      fs.writeFileSync(skillAbs, origSkill.replace("`packages/cloud/src/services/fulfillment.ts`", "`packages/cloud/src/services/redacted.ts`"), "utf8");
+      const parityErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
+      assert.ok(parityErrs.some((e) => e.includes("TIER2_SHELL_GUARDS") && e.includes("packages/cloud/src/services/fulfillment.ts")));
+    } finally {
+      fs.writeFileSync(skillAbs, origSkill, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  const stale = evaluatePayoutSettlementDrift({ rootDir: ROOT, syncCommit: "ef4e1fa", skipSany: true });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.coveredHashMatched, true);
+  assert.ok(stale.staleSyncCommits.length > 0);
 });
 
 test("PayoutSettlement drift, SKILL parity, config check, and cfgOnly/driftOnly runners pass", () => {
