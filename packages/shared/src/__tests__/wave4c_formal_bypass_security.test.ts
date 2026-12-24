@@ -10,6 +10,7 @@ const DISPATCH_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-dispatch-resh
 const ORDER_SPLIT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-order-split-stock.mjs");
 const CRON_LEASE_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-cron-lease-watchdog.mjs");
 const WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-webhook-out-of-order.mjs");
+const PAYOUT_SETTLEMENT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-payout-settlement.mjs");
 const BYPASS_RANGE_SCRIPT = path.join(ROOT, "scripts/audit/bypass-range.mjs");
 const AUDIT_DIR = path.join(ROOT, "scripts/audit");
 const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
@@ -67,6 +68,17 @@ type WebhookOutOfOrderModule = {
   collectEffectiveWebhookOutOfOrderCoveredFiles: (rootDir?: string) => string[];
   computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateWebhookOutOfOrderDrift: (opts?: {
+    rootDir?: string;
+    syncCommit?: string;
+    skipGit?: boolean;
+    skipSany?: boolean;
+  }) => OrderSplitDriftReport;
+};
+
+type PayoutSettlementModule = {
+  collectEffectivePayoutSettlementCoveredFiles: (rootDir?: string) => string[];
+  computeCoveredFilesHash: (rootDir?: string) => string;
+  evaluatePayoutSettlementDrift: (opts?: {
     rootDir?: string;
     syncCommit?: string;
     skipGit?: boolean;
@@ -449,11 +461,12 @@ test("T17d.2 (R2B-05): B32 probes uncoupled new DOMParser() without .parseFromSt
   );
 });
 
-test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, CronLeaseWatchdog, and WebhookOutOfOrder", async () => {
+test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, CronLeaseWatchdog, WebhookOutOfOrder, and PayoutSettlement", async () => {
   const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const cronLeaseMod = (await import(pathToFileURL(CRON_LEASE_SCRIPT_PATH).href)) as CronLeaseModule;
   const webhookMod = (await import(pathToFileURL(WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH).href)) as WebhookOutOfOrderModule;
+  const payoutMod = (await import(pathToFileURL(PAYOUT_SETTLEMENT_SCRIPT_PATH).href)) as PayoutSettlementModule;
 
   const staleDispatch = dispatchMod.evaluateFormalDrift({ rootDir: ROOT, syncCommit: "ef4e1fa" });
   assert.equal(staleDispatch.ok, false);
@@ -501,4 +514,23 @@ test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for Dispat
   assert.equal(webhookEffective.includes("packages/cloud/src/kit/db.ts"), false);
   assert.equal(webhookEffective.includes("packages/cloud/src/kit/ledger.ts"), false);
   assert.equal(webhookEffective.includes("packages/shared/src/crochetValidator.ts"), false);
+
+  const stalePayout = payoutMod.evaluatePayoutSettlementDrift({
+    rootDir: ROOT,
+    syncCommit: "ef4e1fa",
+    skipSany: true,
+  });
+  assert.equal(stalePayout.ok, false);
+  assert.equal(stalePayout.coveredHashMatched, true);
+  assert.ok(stalePayout.staleSyncCommits.length > 0);
+  assert.ok(stalePayout.committedDiff.length > 0);
+
+  const payoutEffective = payoutMod.collectEffectivePayoutSettlementCoveredFiles(ROOT);
+  assert.equal(payoutEffective.length, 10);
+  assert.equal(payoutEffective.includes("packages/cloud/src/kit/db.ts"), false);
+  assert.equal(payoutEffective.includes("packages/cloud/src/kit/config.ts"), false);
+  assert.equal(payoutEffective.includes("packages/cloud/src/kit/transition.ts"), false);
+  assert.equal(payoutEffective.includes("packages/cloud/src/kit/worldInvariants.ts"), false);
+  assert.equal(payoutEffective.includes("packages/shared/src/schemas.ts"), false);
+  assert.equal(payoutEffective.includes("packages/shared/src/crochetValidator.ts"), false);
 });
