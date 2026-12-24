@@ -12,11 +12,11 @@ import { isWithinDispatchWindowCst } from "../kit/config.ts";
 import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, releaseConfigLease, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
-import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
+import { dispatchOfferId, newNotificationId } from "../kit/ids.ts";
 import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { resolveEffectiveQcTier } from "../kit/speed.ts";
-import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
+import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
 import { mustTransitionDoc, revokeActiveDispatchOfferTx, transitionDoc } from "../kit/transition.ts";
 import { PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC, type MediaUrlBatchResolver, type MediaUrlResolver, type NotificationPort } from "../ports/index.ts";
 
@@ -152,13 +152,7 @@ async function revertOfferedPackageToWaiting(
     if (strictPkgConflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, strictPkgConflictMsg);
     throw new TxAbortSentinel();
   }
-  const stockDocIds = new Set<string>();
-  if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
-  if (pkg.isReadyStockReuse && pkg.itemsSnapshot.length === 1) stockDocIds.add(weaverStockId(offer.weaverId, pkg.itemsSnapshot[0]!.skuCode));
-  if (stockDocIds.size > 0) {
-    const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
-    await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);
-  }
+  await releasePackageStockReservationsTx(tx, pkg, now, offer.weaverId);
   return pTr.doc;
 }
 async function notifyWeaverEvent(

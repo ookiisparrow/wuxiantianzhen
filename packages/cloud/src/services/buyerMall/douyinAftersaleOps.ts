@@ -19,7 +19,7 @@ import {
   insertSplitCancelledPackageTx, markPackageOrdersRefundedTx, mustCasPatchDoc, sumItemsMin, sumPackageCraftAndYarn,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
-import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
+import { isRestockablePackageItem, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
 import { mustTransitionDoc, transitionOrderStatus } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../../ports/index.ts";
 import {
@@ -134,10 +134,7 @@ export async function completeReturnStationResale(
                 assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined,
                 aftersaleState: "resolved", aftersaleNote: `该订单 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），自动关闭重复待派包裹防重做重付`,
               }, now, "关联重复包裹状态竞争冲突，请刷新重试");
-              if (dupPkg.reservedStockDocId) {
-                const orderSet = new Set<string>([...dupPkg.orderIds, dupPkg._id]);
-                await releaseReservationsByDocIdsTx(tx, [dupPkg.reservedStockDocId], (r) => orderSet.has(r.orderId) || r.packageId === dupPkg._id, now);
-              }
+              await releasePackageStockReservationsTx(tx, dupPkg, now);
             } else if (dupOrd && dupPkg.orderIds.includes(dupOrd._id)) {
               const { nextItems, nextMin } = detachOrderFromItems(dupPkg.itemsSnapshot, dupOrd.skuCode, dupOrd.qty);
               await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, {

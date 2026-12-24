@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asLedgerEntryId, asOrderId, asPackageId, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc, type WeaverStockDoc, asSkuCode, asTrackingNo, asYarnCode } from "@wxtz/shared";
-import { CircuitBreaker, InMemoryDb, buildCustomerMergeKey, buildDoudianAddressTodos, buildDoudianAddressTodosDetailed, buildDoudianDispatchQueue, commitDouyinImport, compactWeaverQueue, confirmDouyinPickupCancelled, confirmPackageSigned, createMockExternalPorts, dispatchCloudAction, dispatchPoolTick, externalOrderIndexId, getDoudianCopilotStateSnapshot, getHeadPatternForWeaver, getTypedConfig, handleKuaidi100Webhook, importDouyinLogisticsCsv, ledgerKeyShipFee, mergeSystemConfig, previewDouyinImport, reconcileDouyinShippingBills, recordAutoReshipOutcome, releaseMakingOrderVoluntarily, reserveReadyStock, respondDispatchOffer, scheduleMpPickupForShipment, shipmentId, signAdminJwt, submitFinishedWork, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, weaverStockId, type DbAdapter, type WeChatShippingPort } from "../index.ts";
+import { CircuitBreaker, InMemoryDb, buildCustomerMergeKey, buildDoudianAddressTodos, buildDoudianAddressTodosDetailed, buildDoudianDispatchQueue, commitDouyinImport, commitPaidStockReservationStrict, compactWeaverQueue, confirmDouyinPickupCancelled, confirmPackageSigned, createMockExternalPorts, dispatchCloudAction, dispatchPoolTick, externalOrderIndexId, getDoudianCopilotStateSnapshot, getHeadPatternForWeaver, getTypedConfig, handleKuaidi100Webhook, importDouyinLogisticsCsv, ledgerKeyShipFee, mergeSystemConfig, previewDouyinImport, reconcileDouyinShippingBills, recordAutoReshipOutcome, releaseMakingOrderVoluntarily, reserveReadyStock, respondDispatchOffer, scheduleMpPickupForShipment, shipmentId, signAdminJwt, submitFinishedWork, sweepOffersAndStalledPackages, sweepPendingWeChatShippingUploads, sweepSettleEligiblePackages, weaverStockId, type DbAdapter, type WeChatShippingPort } from "../index.ts";
 import { T0, mkAddr, mkDyRow, mkOrder, mkPayment, mkPkg, mkRefund, mkReview, mkShipment, mkSnap, mkStock, mkStyle, mkWeaver, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("S-01 & C-01: parentExternalOrderId index fallback (refund/unfreeze/logistics) and corrupted Excel order IDs", async () => {
@@ -250,7 +250,8 @@ test("F-08: dispatchPoolTick atomically reserves ready stock on offer, releases 
   await db.seedBatch(async () => {
     const stkId = weaverStockId(w._id, "TZ-SASA-01");
     await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_f08_mh", { status: "paid", reservedStockDocId: stkId }));
-    await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_f08_mh"), qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: asPackageId("pkg_f08_mh") }] }));
+    await reserveReadyStock(db, { weaverId: w._id, skuCode: asSkuCode("TZ-SASA-01"), orderId: asOrderId("ord_f08_mh"), qty: 1, nowUtcMs: T0 });
+    await commitPaidStockReservationStrict(db, { orderId: asOrderId("ord_f08_mh"), packageId: asPackageId("pkg_f08_mh"), stockDocId: stkId, qty: 1, nowUtcMs: T0 });
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_f08_mh", { orderIds: ["ord_f08_mh"], status: "waiting_dispatch", attemptCount: 5, dispatchableAt: T0 }));
   });
   assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 + 2000, maxDispatchAttempts: 5 })).movedToManualHold, 2);

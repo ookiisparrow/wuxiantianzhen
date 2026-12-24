@@ -22,8 +22,8 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "cc34457";
-export const SYNC_COVERED_SHA256 = "12959a3e733a0d2fd87e344eb657590aabd0ea53063e1d5c1adededd73280134";
+export const SYNC_COMMIT = "b428278";
+export const SYNC_COVERED_SHA256 = "ccf74aace88a368e9c33e1d0d4dd6a4bf58823a721234fb3875e68150c1f7320";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",
@@ -146,7 +146,7 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "Offer revoke transitions package back to waiting_dispatch before releasing reserved stock in tx",
       (c) => inOrder(c, [
         'transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", UNASSIGN_OFFERED_PATCH, now)',
-        "await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);",
+        "await releasePackageStockReservationsTx(tx, pkg, now, offer.weaverId);",
       ]),
     ),
     tier2Rule(

@@ -481,7 +481,7 @@ type DiskSnapshot = { collections?: { [K in CollectionName]?: CollectionDocMap[K
 
 const PUTTABLE_COLLECTION_KEYS: Record<PuttableCollectionName, true> = {
   users: true, addresses: true, reviewers: true, styles: true, products: true, patterns: true,
-  patternModules: true, weaverStock: true, externalOrderIndex: true, reviewDecisions: true,
+  patternModules: true, externalOrderIndex: true, reviewDecisions: true,
   payments: true, yarnCatalog: true, ledgerAccounts: true, weaverAccounts: true,
   styleEnrollments: true, settlementBatches: true, notifications: true, config: true,
 };
@@ -490,6 +490,7 @@ const ORDERED_INSERT_COLLECTION_LIST: readonly CollectionName[] = [
   COLLECTIONS.ORDERS,
   COLLECTIONS.ORDER_PACKAGES,
   COLLECTIONS.SHIPMENTS,
+  COLLECTIONS.WEAVER_STOCK,
   ...STATE_MACHINE_COLLECTION_LIST.filter(
     (c) => c !== COLLECTIONS.ORDERS && c !== COLLECTIONS.ORDER_PACKAGES && c !== COLLECTIONS.SHIPMENTS,
   ),

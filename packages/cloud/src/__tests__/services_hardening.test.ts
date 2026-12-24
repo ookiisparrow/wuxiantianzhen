@@ -193,7 +193,7 @@ test("Funnel, Governance & SupplyAndPayout P0/P1: reset block, quiz reject sync,
 test("S2/S4/S5 Order lifecycle: prepay failure releases lock, late wxpay -> manual_hold, stuck refunding recovery, ready_to_ship cancel, logistics_loss guard, self_ship confirm & listOrders", async () => {
   const h = createHarness();
   await seedCatalog(h.db, { now: h.now, products: true });
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_rs", "TZ-SASA-01"));
+  await h.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_rs", "TZ-SASA-01"));
   const bA = (await loginOrMergeUser(h.db, { app: "mp-buyer", openid: "oid_b_a", phone: "13911110001", nowUtcMs: h.now })).user;
   const bB = (await loginOrMergeUser(h.db, { app: "mp-buyer", openid: "oid_b_b", phone: "13911110002", nowUtcMs: h.now })).user;
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_b_a", bA._id, "buyer_recv"));

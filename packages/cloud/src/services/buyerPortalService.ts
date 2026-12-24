@@ -92,7 +92,7 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
       const orderRec = res.order as { _id: string; reservedStockDocId?: string };
       const stockDocIds = orderRec.reservedStockDocId ? [orderRec.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, res.order._id);
       const { payClosed } = await db.transaction(async (tx) => {
-        const closedOrder = await transitionOrderStatus(tx, asOrderId(res.order._id), "closed", (c) => c.status === "unpaid", undefined, now);
+        const closedOrder = await transitionOrderStatus(tx, asOrderId(res.order._id), "closed", (c) => c.status === "unpaid", () => ({ reservedStockDocId: undefined }), now);
         const payRes = await tx.atomicUpdate(COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
         if (closedOrder.updated && stockDocIds.length > 0) {
           await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === res.order._id, now);

@@ -228,7 +228,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 8 * HOUR_MS + 1000)).offers.promptedStalls, 1);
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 10 * HOUR_MS + 2000)).offers.reclaimedStalls, 1);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_stall_cfg")))?.status, "waiting_dispatch");
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w1Id, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: tNextMorning - 4 * DAY_MS }));
+  await h.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(w1Id, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: tNextMorning - 4 * DAY_MS }));
   assert.equal((await h.cron("cron.dailyDueAndStockAlert", {}, tNextMorning)).staleStockDocIds.length, 1);
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_zj_1", w1Id, "weaver_send", { province: "浙江省", city: "杭州市" }));
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_gd_1", w2Id, "weaver_send", { province: "广东省", city: "深圳市" }));
