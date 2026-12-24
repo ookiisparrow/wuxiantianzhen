@@ -3,17 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPhotoReviewId, asSettlementBatchId, asUserId, formatCstCompactYmd, formatCstYmd,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asPhotoReviewId, asSettlementBatchId, asUserId, formatCstCompactYmd, formatCstYmd,
   type DispatchOfferDoc, type LedgerEntryDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
-  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc, asSkuCode,
+  type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverAccountDoc, type WeaverStockDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, accrueSettledPackage, acquireConfigLease, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
+  InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, acquireConfigLease, bagStickerId, checkWorldInvariants, commitDouyinImport, createSettlementBatchAndExportBankCsv,
   dispatchOfferId, dispatchPoolTick, encryptBankCardV2, getHeadPatternForWeaver, ledgerKeyAccrue,
-  paymentId, recordPackageLogisticsLoss, releaseConfigLease, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
-  upsertReviewerAccount, weaverResolveEarlyRefundChoice, weaverStockId,
+  paymentId, postLedgerEntry, postLedgerPair, reconcileWeaverAccount, recordPackageLogisticsLoss, releaseConfigLease, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
+  upsertReviewerAccount, weaverAccountId, weaverResolveEarlyRefundChoice, weaverStockId, type WxCloudDatabase,
 } from "../index.ts";
-import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0, seedDoc } from "./_helpers.ts";
+import { createHarness, makeMockWxDb, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0, seedDoc } from "./_helpers.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 
@@ -310,4 +310,215 @@ test("Wave 9 [D5c & P0-8/P0-9 #1]: configurable offerWindowMin, queue unlocks on
   const ensureSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts/ensure-indexes.mjs"), "utf8");
   assert.match(ensureSrc, /includeSparseUnique\s*!==\s*false/, "applyIndexesToCloudBase must default includeSparseUnique to true");
   assert.match(ensureSrc, /--no-sparse-unique/, "CLI must default sparse unique enabled with --no-sparse-unique opt-out");
+});
+
+test("PR-09a unified ledger entry: idempotent replay, single-tx account+entry atomicity, zero-change rollback on step-2 failure, and bypass rejection", async () => {
+  const db = new InMemoryDb();
+  const weaverId = "usr_pr09a_w1";
+  const key1 = asLedgerEntryId("accrue:pkg_pr09a_1");
+
+  // 1) Same business key sequential + concurrent replay never double-books
+  const concurrent = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      postLedgerEntry(db, {
+        _id: key1,
+        eventType: "pkg_accrue",
+        bizId: "pkg_pr09a_1",
+        payeeId: weaverId,
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(2400), creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, debitFen: asFen(600), creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: weaverId, debitFen: ZERO_FEN, creditFen: asFen(2400) },
+          { accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, subAccountId: weaverId, debitFen: ZERO_FEN, creditFen: asFen(600) },
+        ],
+        memo: "PR-09a 并发重放测试",
+        createdAt: T0,
+      }),
+    ),
+  );
+  assert.equal(concurrent.filter((r) => r.posted).length, 1);
+  assert.equal(concurrent.filter((r) => r.alreadyExists).length, 3);
+  const seqReplay = await postLedgerPair(db, {
+    _id: key1,
+    eventType: "pkg_accrue",
+    bizId: "pkg_pr09a_1",
+    payeeId: weaverId,
+    debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+    creditSubAccountId: weaverId,
+    amountFen: asFen(2400),
+    memo: "PR-09a 顺序重放测试",
+    createdAt: T0 + 10,
+  });
+  assert.deepEqual(seqReplay, { posted: false, alreadyExists: true });
+  const accAfterReplay = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId));
+  assert.deepEqual(
+    [accAfterReplay?.payableBalanceFen, accAfterReplay?.yarnPoolBalanceFen, (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length],
+    [asFen(2400), asFen(600), 1],
+  );
+  assert.equal((await reconcileWeaverAccount(db, weaverId)).ok, true);
+  assert.deepEqual(await checkWorldInvariants(db), []);
+
+  // 2) Account update and ledger insert execute inside ONE CloudBase transaction
+  const innerWx = makeMockWxDb(new InMemoryDb());
+  let wxRunTxCalls = 0;
+  const countedWx: WxCloudDatabase = {
+    collection: (n) => innerWx.collection(n),
+    async runTransaction<T>(fn: (tx: WxCloudDatabase) => Promise<T>): Promise<T> {
+      wxRunTxCalls++;
+      return innerWx.runTransaction(() => fn(countedWx));
+    },
+  };
+  const wxAdapter = new WxCloudDbAdapter(countedWx);
+  const wxPost = await postLedgerPair(wxAdapter, {
+    _id: asLedgerEntryId("accrue:pkg_pr09a_wx"),
+    eventType: "pkg_accrue",
+    bizId: "pkg_pr09a_wx",
+    payeeId: "usr_pr09a_wx",
+    debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+    creditSubAccountId: "usr_pr09a_wx",
+    amountFen: asFen(1800),
+    memo: "PR-09a 单事务验证",
+    createdAt: T0,
+  });
+  assert.deepEqual(wxPost, { posted: true, alreadyExists: false });
+  assert.equal(wxRunTxCalls, 1, "postLedgerPair must update WEAVER_ACCOUNTS and insert LEDGER_ENTRIES in one transaction");
+  assert.equal((await wxAdapter.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_pr09a_wx")))?.payableBalanceFen, asFen(1800));
+  assert.ok(await wxAdapter.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId("accrue:pkg_pr09a_wx")));
+
+  // 3) Intentionally fail step 2 (LEDGER_ENTRIES insert) -> ZERO changes to BOTH WEAVER_ACCOUNTS and LEDGER_ENTRIES
+  const wrapStep2Fail = (target: InMemoryDb, msg: string): InMemoryDb =>
+    new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (prop === "transaction") {
+          return <T>(fn: (tx: any) => Promise<T>) =>
+            obj.transaction((tx) =>
+              fn(
+                new Proxy(tx, {
+                  get(txObj, txProp, txRecv) {
+                    if (txProp === "insert") {
+                      return async (col: string, doc: any) => {
+                        if (col === COLLECTIONS.LEDGER_ENTRIES) throw new Error(msg);
+                        return txObj.insert(col as any, doc);
+                      };
+                    }
+                    const v = Reflect.get(txObj, txProp, txRecv);
+                    return typeof v === "function" ? v.bind(txObj) : v;
+                  },
+                }),
+              ),
+            );
+        }
+        const v = Reflect.get(obj, prop, receiver);
+        return typeof v === "function" ? v.bind(obj) : v;
+      },
+    });
+
+  // 3a) Brand-new weaver (no pre-existing WEAVER_ACCOUNTS doc): step-2 failure must NOT leave a stray account doc
+  const freshDb = new InMemoryDb();
+  const brandNewWeaver = "usr_pr09a_brand_new";
+  await assert.rejects(
+    () =>
+      postLedgerPair(wrapStep2Fail(freshDb, "SIM_STEP2_FAIL_NEW"), {
+        _id: asLedgerEntryId("accrue:pkg_pr09a_fail_new"),
+        eventType: "pkg_accrue",
+        bizId: "pkg_pr09a_fail_new",
+        payeeId: brandNewWeaver,
+        debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+        creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+        creditSubAccountId: brandNewWeaver,
+        amountFen: asFen(1500),
+        memo: "第二步失败回滚（新织女）",
+        createdAt: T0,
+      }),
+    /SIM_STEP2_FAIL_NEW/,
+  );
+  assert.equal(await freshDb.get(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(brandNewWeaver)), null, "step-2 failure must not leave any created WEAVER_ACCOUNTS row");
+  assert.equal((await freshDb.find(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, 0);
+
+  // 3b) Existing weaver account: step-2 failure leaves balance, version, updatedAt, and ledger count completely unchanged
+  const snapBefore = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId));
+  const entriesBefore = (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length;
+  await assert.rejects(
+    () =>
+      postLedgerPair(wrapStep2Fail(db, "SIM_STEP2_FAIL_EXISTING"), {
+        _id: asLedgerEntryId("accrue:pkg_pr09a_fail_existing"),
+        eventType: "pkg_accrue",
+        bizId: "pkg_pr09a_fail_existing",
+        payeeId: weaverId,
+        debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+        creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+        creditSubAccountId: weaverId,
+        amountFen: asFen(900),
+        memo: "第二步失败回滚（已有账户）",
+        createdAt: T0 + 500,
+      }),
+    /SIM_STEP2_FAIL_EXISTING/,
+  );
+  assert.deepEqual(await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId)), snapBefore);
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, entriesBefore);
+  assert.deepEqual(await checkWorldInvariants(db), []);
+
+  // 4) Runtime rejection of skipAccountDelta bypasses, missing weaver subAccountId, and history mutation/delete
+  for (const [tag, badOpt] of [["bool", true], ["obj", { skipAccountDelta: true }]] as const) {
+    await assert.rejects(
+      () =>
+        (postLedgerEntry as any)(
+          db,
+          {
+            _id: asLedgerEntryId(`bypass_${tag}`),
+            eventType: "adjustment",
+            bizId: "bypass",
+            payeeId: weaverId,
+            lines: [
+              { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(100), creditFen: ZERO_FEN },
+              { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, subAccountId: weaverId, debitFen: ZERO_FEN, creditFen: asFen(100) },
+            ],
+            memo: "bypass attempt",
+            createdAt: T0 + 600,
+          },
+          badOpt,
+        ),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () =>
+        (postLedgerPair as any)(db, {
+          _id: asLedgerEntryId(`bypass_pair_${tag}`),
+          eventType: "adjustment",
+          bizId: "bypass",
+          payeeId: weaverId,
+          debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST,
+          creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+          creditSubAccountId: weaverId,
+          amountFen: asFen(100),
+          memo: "bypass pair attempt",
+          createdAt: T0 + 610,
+          options: badOpt,
+        }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+  const savedEntry = (await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, key1))!;
+  await assert.rejects(() => (db as any).put(COLLECTIONS.LEDGER_ENTRIES, { ...savedEntry, memo: "tampered" }), (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => (db as any).atomicUpdate(COLLECTIONS.LEDGER_ENTRIES, key1, () => true, (d: any) => ({ ...d, memo: "tampered" })), (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => (db as any).remove(COLLECTIONS.LEDGER_ENTRIES, key1), (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(
+    () =>
+      postLedgerEntry(db, {
+        _id: asLedgerEntryId("missing_sub_pr09a"),
+        eventType: "adjustment",
+        bizId: "missing_sub",
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: asFen(100), creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitFen: ZERO_FEN, creditFen: asFen(100) },
+        ],
+        memo: "missing subAccountId",
+        createdAt: T0 + 700,
+      }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.deepEqual(await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId)), snapBefore);
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, entriesBefore);
 });

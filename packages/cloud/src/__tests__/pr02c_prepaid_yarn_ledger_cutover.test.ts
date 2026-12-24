@@ -319,13 +319,32 @@ test("PR-02c [4/4]: legacy WeaverAccountDoc defaults prepaidYarnBalanceFen to 0,
   const violations = await checkWorldInvariants(rawDb);
   assert.ok(violations.some((v) => v.includes("prepaidYarn=100") && v.includes("prepaidYarn=510")));
 
-  // Forward correction via balanced adjustment entry (never mutating history) restores zero drift
-  await postLedgerPair(rawDb, {
-    _id: asLedgerEntryId("adj:prepaid_fix:usr_w_drift"), eventType: "adjustment", bizId: "usr_w_drift", payeeId: "usr_w_drift",
-    debitAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
-    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, creditSubAccountId: "usr_w_drift",
-    amountFen: asFen(410), memo: "前向纠正分录对齐预付毛线余额", createdAt: T0 + 500,
-    options: { skipAccountDelta: true },
+  // Attempting skipAccountDelta bypass on weaver sub-account entry is forbidden (PR-09a)
+  await assert.rejects(
+    () => (postLedgerPair as any)(rawDb, {
+      _id: asLedgerEntryId("adj:prepaid_fix:usr_w_drift"), eventType: "adjustment", bizId: "usr_w_drift", payeeId: "usr_w_drift",
+      debitAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+      creditAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, creditSubAccountId: "usr_w_drift",
+      amountFen: asFen(410), memo: "禁止绕过织女账户同事务更新", createdAt: T0 + 500,
+      options: { skipAccountDelta: true },
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+
+  // Forward correction via balanced adjustment entry updates both ledger and account atomically without mutating history
+  const fixDb = new InMemoryDb();
+  await postLedgerPair(fixDb, {
+    _id: ledgerKeyPrepaidYarnReturn("pkg_fix_base"), eventType: "yarn_prepaid_return", bizId: "pkg_fix_base", payeeId: "usr_w_fix",
+    debitAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, debitSubAccountId: "usr_w_fix",
+    creditAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+    amountFen: asFen(510), memo: "预付毛线入账", createdAt: T0,
   });
-  assert.deepEqual(await checkWorldInvariants(rawDb), []);
+  await postLedgerPair(fixDb, {
+    _id: asLedgerEntryId("adj:prepaid_fix:usr_w_fix"), eventType: "adjustment", bizId: "usr_w_fix", payeeId: "usr_w_fix",
+    debitAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, creditSubAccountId: "usr_w_fix",
+    amountFen: asFen(410), memo: "前向纠正分录对齐预付毛线余额", createdAt: T0 + 500,
+  });
+  assert.equal((await fixDb.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_fix")))?.prepaidYarnBalanceFen, asFen(100));
+  assert.deepEqual(await checkWorldInvariants(fixDb), []);
 });

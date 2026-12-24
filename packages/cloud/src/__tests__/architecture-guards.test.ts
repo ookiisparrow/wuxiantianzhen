@@ -955,18 +955,38 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   }
 });
 
-test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", async () => {
+test("Architecture guard: LEDGER_ENTRIES is append-only and WEAVER_ACCOUNTS/LEDGER_ACCOUNTS writes are confined to kit/ledger.ts (PR-09a)", async () => {
   const { lexJsTs } = await loadJsLexer();
-  const MUTATE_RE = /\b(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc)\s*(?:<[^>]*>)?\s*\(\s*(?:[^,\n)]+,\s*)?(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
-  const INSERT_RE = /\binsert\s*(?:<[^>]*>)?\s*\(\s*(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
+  const LEDGER_OWNER = "packages/cloud/src/kit/ledger.ts";
+  const LEDGER_ENTRIES_TOK = `(?:(?:COLLECTIONS|C)\\.LEDGER_ENTRIES|["'\`]ledgerEntries["'\`])`;
+  const WEAVER_ACCOUNTS_TOK = `(?:(?:COLLECTIONS|C)\\.WEAVER_ACCOUNTS|["'\`]weaverAccounts["'\`])`;
+  const LEDGER_ACCOUNTS_TOK = `(?:(?:COLLECTIONS|C)\\.LEDGER_ACCOUNTS|["'\`]ledgerAccounts["'\`])`;
+  const ALL_MUTATE_OPS = `(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|atomicPatchStateDoc|atomicTransitionStateDoc)`;
+  const ANY_WRITE_OPS = `(?:insert|${ALL_MUTATE_OPS})`;
+  const WEAVER_FORBIDDEN_IN_OWNER_OPS = `(?:put|update|remove|delete|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|atomicPatchStateDoc|atomicTransitionStateDoc)`;
+
+  const LEDGER_MUTATE_RE = new RegExp(`\\b${ALL_MUTATE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${LEDGER_ENTRIES_TOK}`);
+  const LEDGER_INSERT_RE = new RegExp(`\\binsert\\s*(?:<[^>]*>)?\\s*\\(\\s*${LEDGER_ENTRIES_TOK}`);
+  const WEAVER_WRITE_OUTSIDE_RE = new RegExp(`\\b${ANY_WRITE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${WEAVER_ACCOUNTS_TOK}`);
+  const WEAVER_MUTATE_IN_OWNER_RE = new RegExp(`\\b${WEAVER_FORBIDDEN_IN_OWNER_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${WEAVER_ACCOUNTS_TOK}`);
+  const LEDGER_ACC_WRITE_OUTSIDE_RE = new RegExp(`\\b${ANY_WRITE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${LEDGER_ACCOUNTS_TOK}`);
+  const LEDGER_ACC_DELETE_RE = new RegExp(`\\b(?:remove|delete)\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${LEDGER_ACCOUNTS_TOK}`);
+  const RAW_SDK_LEDGER_WRITE_RE = new RegExp(`\\.collection\\s*\\(\\s*(?:${LEDGER_ENTRIES_TOK}|${WEAVER_ACCOUNTS_TOK}|${LEDGER_ACCOUNTS_TOK})\\s*\\)[\\s\\S]{0,120}\\.(?:add|set|update|remove)\\s*\\(`);
+  const SKIP_DELTA_RE = /\bskipAccountDelta\b/;
+
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
       const clean = lexJsTs(content).codeNoComments;
-      if (MUTATE_RE.test(clean)) out.push(`${rel}: forbidden mutation/delete on COLLECTIONS.LEDGER_ENTRIES (ledger is strictly append-only)`);
-      if (rel !== "packages/cloud/src/kit/ledger.ts" && INSERT_RE.test(clean)) {
-        out.push(`${rel}: direct insert into COLLECTIONS.LEDGER_ENTRIES outside packages/cloud/src/kit/ledger.ts`);
-      }
+      const isOwner = rel === LEDGER_OWNER;
+      if (LEDGER_MUTATE_RE.test(clean)) out.push(`${rel}: forbidden mutation/delete on COLLECTIONS.LEDGER_ENTRIES (ledger is strictly append-only)`);
+      if (!isOwner && LEDGER_INSERT_RE.test(clean)) out.push(`${rel}: direct insert into COLLECTIONS.LEDGER_ENTRIES outside ${LEDGER_OWNER}`);
+      if (!isOwner && WEAVER_WRITE_OUTSIDE_RE.test(clean)) out.push(`${rel}: direct write/delete on COLLECTIONS.WEAVER_ACCOUNTS outside ${LEDGER_OWNER}`);
+      if (isOwner && WEAVER_MUTATE_IN_OWNER_RE.test(clean)) out.push(`${rel}: forbidden put/remove/non-CAS mutation on COLLECTIONS.WEAVER_ACCOUNTS inside ${LEDGER_OWNER}`);
+      if (!isOwner && LEDGER_ACC_WRITE_OUTSIDE_RE.test(clean)) out.push(`${rel}: direct write/delete on COLLECTIONS.LEDGER_ACCOUNTS outside ${LEDGER_OWNER}`);
+      if (LEDGER_ACC_DELETE_RE.test(clean)) out.push(`${rel}: forbidden delete on COLLECTIONS.LEDGER_ACCOUNTS`);
+      if (RAW_SDK_LEDGER_WRITE_RE.test(clean)) out.push(`${rel}: forbidden raw collection write on ledger/weaver account collections`);
+      if (!isOwner && SKIP_DELTA_RE.test(clean)) out.push(`${rel}: forbidden skipAccountDelta bypass reference outside ${LEDGER_OWNER}`);
     }
     return out;
   };
@@ -975,13 +995,28 @@ test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CA
   const realViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(realViolations, [], realViolations.join("\n"));
 
-  // Self-test against real violation shapes
-  assert.equal(scan([{ rel: "packages/cloud/src/kit/ledger.ts", content: "await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 0);
+  // GREEN self-tests: legal owner writes and read-only lookups outside owner
+  assert.equal(scan([{ rel: LEDGER_OWNER, content: "await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, e); await tx.insert(COLLECTIONS.WEAVER_ACCOUNTS, acc); await tx.atomicUpdate<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id, () => true, (d) => d);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/governance.ts", content: "await db.get(COLLECTIONS.WEAVER_ACCOUNTS, id); await db.findWhere(COLLECTIONS.LEDGER_ENTRIES, { payeeId: u }); await db.get(COLLECTIONS.LEDGER_ACCOUNTS, code);" }]).length, 0);
+
+  // RED self-tests: LEDGER_ENTRIES mutate/delete/outside-insert, WEAVER_ACCOUNTS & LEDGER_ACCOUNTS outside write/delete, owner WEAVER_ACCOUNTS put/remove, raw SDK, skipAccountDelta
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.put(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.remove(COLLECTIONS.LEDGER_ENTRIES, id);" }]).length, 1);
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.atomicUpdate<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, id, () => true, (d) => d);" }]).length, 1);
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await casPatchDoc(db, COLLECTIONS.LEDGER_ENTRIES, id, 1, {});" }]).length, 1);
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
+  assert.equal(scan([{ rel: LEDGER_OWNER, content: "await tx.put(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.put(COLLECTIONS.WEAVER_ACCOUNTS, acc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.WEAVER_ACCOUNTS, acc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.atomicUpdate(COLLECTIONS.WEAVER_ACCOUNTS, id, () => true, (c) => c);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("weaverAccounts", id);' }]).length, 1);
+  assert.equal(scan([{ rel: LEDGER_OWNER, content: "await tx.put(COLLECTIONS.WEAVER_ACCOUNTS, acc);" }]).length, 1);
+  assert.equal(scan([{ rel: LEDGER_OWNER, content: "await tx.remove(COLLECTIONS.WEAVER_ACCOUNTS, id);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.put(COLLECTIONS.LEDGER_ACCOUNTS, doc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.insert(C.LEDGER_ACCOUNTS, doc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.remove(COLLECTIONS.LEDGER_ACCOUNTS, id);" }]).length >= 1, true);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("weaverAccounts").doc(id).set({ data: {} });' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await postLedgerEntry(tx, e, { skipAccountDelta: true });" }]).length, 1);
 });
 
 test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {

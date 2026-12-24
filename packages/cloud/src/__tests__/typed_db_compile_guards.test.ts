@@ -31,6 +31,8 @@ import {
   findFirst,
   findWhereChunked,
   mergeSystemConfig,
+  postLedgerEntry,
+  postLedgerPair,
   weaverAccountId,
   type AlertTicketDoc,
   type AuditLogDoc,
@@ -174,6 +176,16 @@ async function _compileTimeNegativeProofs(
   await db.remove(COLLECTIONS.CONFIG, "dispatchTickLock");
   // @ts-expect-error cronJob_fiveMinuteWatchdog status doc cannot be acquired via mutex lease helper
   await acquireConfigLease(db, { key: "cronJob_fiveMinuteWatchdog", holderId: "h", ttlMs: 1000, nowUtcMs: T0, buildDoc: () => ({ _id: "cronJob_fiveMinuteWatchdog", value: {}, updatedAt: T0 }) });
+
+  // 8. Ledger entry posting forbids skipAccountDelta / boolean bypass at compile time (PR-09a)
+  // @ts-expect-error boolean skipAccountDelta bypass removed from postLedgerEntry
+  await postLedgerEntry(db, entry, true);
+  // @ts-expect-error skipAccountDelta option removed from PostLedgerEntryOptions
+  await postLedgerEntry(db, entry, { skipAccountDelta: true });
+  // @ts-expect-error boolean skipAccountDelta bypass removed from postLedgerPair
+  await postLedgerPair(db, { _id: entry._id, eventType: "adjustment", bizId: "b", debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: "usr_1", amountFen: asFen(100), memo: "m", options: true });
+  // @ts-expect-error skipAccountDelta option removed from postLedgerPair
+  await postLedgerPair(db, { _id: entry._id, eventType: "adjustment", bizId: "b", debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: "usr_1", amountFen: asFen(100), memo: "m", options: { skipAccountDelta: true } });
 
   // Positive proofs: valid subtypes, config lock docs, readable cronJob_*, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _isTx: true = tx.isTransaction;
