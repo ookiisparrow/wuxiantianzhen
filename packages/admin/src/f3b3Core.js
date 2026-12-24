@@ -1,33 +1,25 @@
 import { escHtml, setDictEntry } from "./safeHtml.js";
 import { DOUDIAN_FORBIDDEN_TITLE_WORDS, toCstDate } from "./sharedDoudianRules.js";
-export { escHtml };
+import {
+  DEFAULT_WORKSTATION_PORT, WORKSTATION_HTTP, WORKSTATION_WS, WS_TOKEN_STORAGE_KEY,
+  buildWorkstationHttpUrl, computeDispatchWaveTimeoutMs, createWorkstationClient,
+  formatWorkstationError, getWorkstationHttpBase, getWorkstationWsBase,
+  hasCustomLoopbackWorkstationPort, parseJsonResponse, resolveLoopbackWorkstationPort,
+} from "./workstationClient.js";
+export {
+  DEFAULT_WORKSTATION_PORT, WORKSTATION_HTTP, WORKSTATION_WS, WS_TOKEN_STORAGE_KEY,
+  buildWorkstationHttpUrl, computeDispatchWaveTimeoutMs, escHtml, formatWorkstationError,
+  getWorkstationHttpBase, getWorkstationWsBase, hasCustomLoopbackWorkstationPort, resolveLoopbackWorkstationPort,
+};
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
 export const DEFAULT_LOCAL_DEV_PORT = 3880;
-export const DEFAULT_WORKSTATION_PORT = 3881;
-/** @param {Location | { hostname?: string; search?: string } | null} [loc] */
-export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
-  try {
-    if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return DEFAULT_WORKSTATION_PORT;
-    const raw = new URLSearchParams(String(loc.search || "")).get("wsPort") || "";
-    const p = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : DEFAULT_WORKSTATION_PORT;
-  } catch (err) { console.warn("[admin] resolveLoopbackWorkstationPort failed:", errMsg(err)); return DEFAULT_WORKSTATION_PORT; }
-}
-/** @param {Location | { hostname?: string; search?: string } | null} [loc] */
-export function hasCustomLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
-  return resolveLoopbackWorkstationPort(loc) !== DEFAULT_WORKSTATION_PORT;
-}
-const _WS_PORT = resolveLoopbackWorkstationPort();
-export const WORKSTATION_HTTP = `http://127.0.0.1:${_WS_PORT}`;
-export const WORKSTATION_WS = `ws://127.0.0.1:${_WS_PORT}`;
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";
 export const STAGING_JWT_SESSION_KEY = "wxtz_admin_staging_jwt_v2";
 export const PROD_JWT_SESSION_KEY = "wxtz_admin_prod_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
 export const DB_MODE_STORAGE_KEY = "wxtz_admin_db_mode_v1";
-export const WS_TOKEN_STORAGE_KEY = "wxtz_ws_token";
 export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 export const DEFAULT_PROD_API_URL = `https://${DEFAULT_PROD_ENV_ID}-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api`;
 export const DEFAULT_STAGING_ENV_ID = "wxtz-staging-disabled";
@@ -360,7 +352,7 @@ export const isAdminAuthed = () => isValidHttpUrl(STATE.endpointUrl) && looksLik
 export function syncAdminUserFromToken() { STATE.adminUser = isAdminAuthed() ? (decodeJwtSubject(STATE.adminToken) || "admin") : ""; }
 
 export function resetSensitiveAdminState() {
-  lastSyncedCredentialKey = ""; pendingVisibilitySync = false;
+  wsClient.resetSyncState();
   const next = initialAuthedState();
   STATE.adminToken = next.adminToken; STATE.adminUser = next.adminUser; STATE.serverEnvStage = next.serverEnvStage;
   STATE.overview = next.overview; STATE.settings = next.settings; STATE.health = next.health; STATE.deadLetters = next.deadLetters;
@@ -387,22 +379,22 @@ export const isAuthFailureResponse = (/** @type {{ code?: unknown; message?: unk
   const code = String(json?.code || "");
   return AUTH_FAILURE_CODES.has(code) || (code === "FORBIDDEN" && AUTH_FAILURE_MSG_RE.test(String(json?.message || "")));
 };
-export const workstationHeaders = (/** @type {Record<string, string>} */ extra = {}) => {
-  const tok = String(STATE.workstationToken || "").trim();
-  return { ...(tok ? { "X-Workstation-Token": tok } : {}), ...extra };
-};
-export const buildWorkstationWsUrl = () => {
-  const tok = String(STATE.workstationToken || "").trim();
-  return tok ? `${WORKSTATION_WS}?token=${encodeURIComponent(tok)}` : WORKSTATION_WS;
-};
+export function captureEnvGuard() {
+  const authEpoch = STATE.authEpoch;
+  const endpoint = normalizeComparableEndpoint(STATE.endpointUrl);
+  const dbMode = getActiveDbMode();
+  return {
+    authEpoch,
+    endpoint,
+    dbMode,
+    isCurrent: () =>
+      STATE.authEpoch === authEpoch
+      && normalizeComparableEndpoint(STATE.endpointUrl) === endpoint
+      && getActiveDbMode() === dbMode,
+  };
+}
 const timeoutSignal = (/** @type {number} */ ms, /** @type {AbortSignal | undefined} */ explicit) =>
   explicit ?? (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ms) : undefined);
-
-async function parseJsonResponse(/** @type {Response} */ res) {
-  const raw = await res.text();
-  try { return raw ? JSON.parse(raw) : {}; }
-  catch { throw new Error(`[HTTP_${res.status}] 后台返回非 JSON 响应：${raw.slice(0, 140)}`); }
-}
 
 /** @type {import("./adminTypes.d.ts").CallAdminFn} */
 export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ (async function callAdmin(/** @type {string} */ action, /** @type {Record<string, unknown>} */ payload = {}, /** @type {import("./adminTypes.d.ts").CallAdminOptions} */ opts = {}) {
@@ -425,10 +417,6 @@ export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ 
   }
   return json.data;
 });
-export const formatWorkstationError = (/** @type {unknown} */ err) => {
-  const raw = errMsg(err);
-  return /Failed to fetch|NetworkError|Load failed|ECONNREFUSED|fetch failed/i.test(raw) ? "本机电脑助手未启动（请在终端运行 npm run workstation）" : raw;
-};
 /** @param {Location | { protocol?: string; hostname?: string } | null} [loc] */
 export const isLoopbackOriginPage = (loc = typeof location !== "undefined" ? location : null) =>
   Boolean(loc && loc.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(String(loc.hostname || "")));
@@ -598,162 +586,32 @@ export function computeDualEnvState() {
   };
 }
 
-export async function refreshLoopbackWorkstationToken(force = false) {
-  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
-  if (!isLoopbackOriginPage() || !bearer) return "";
-  const customWsPort = hasCustomLoopbackWorkstationPort();
-  const isolatedLocalDev = isIsolatedLocalDevPage();
-  const existing = String(STATE.workstationToken || localStorageGet(WS_TOKEN_STORAGE_KEY) || "").trim();
-  if ((customWsPort || isolatedLocalDev) && existing) {
-    STATE.workstationToken = existing;
-    return existing;
-  }
-  if (!force && existing) {
-    STATE.workstationToken = existing;
-    return existing;
-  }
-  try {
-    const tokenUrl = customWsPort
-      ? `/__dev/workstation-token?wsPort=${resolveLoopbackWorkstationPort()}`
-      : "/__dev/workstation-token";
-    const res = await fetch(tokenUrl, { headers: { Authorization: `Bearer ${bearer}` } });
-    const info = res.ok ? await res.json() : null;
-    if (typeof info?.token === "string" && info.token.trim()) {
-      STATE.workstationToken = info.token.trim(); localStorageSet(WS_TOKEN_STORAGE_KEY, STATE.workstationToken);
-      return STATE.workstationToken;
-    }
-  } catch (err) { console.warn("[admin] refreshLoopbackWorkstationToken failed:", errMsg(err)); }
-  return "";
-}
+const wsClient = createWorkstationClient({
+  state: STATE,
+  addLog,
+  captureEnvGuard,
+  isAdminAuthed,
+  isLoopbackOriginPage,
+  isIsolatedLocalDevPage,
+  isWorkstationProdLockedAgainstLocal,
+  localStorageGet,
+  localStorageSet,
+  timeoutSignal,
+});
 
-const canAutoRefreshWsToken = () =>
-  isLoopbackOriginPage()
-  && isAdminAuthed()
-  && (!(hasCustomLoopbackWorkstationPort() || isIsolatedLocalDevPage()) || !STATE.workstationToken);
-
-/** @param {number | undefined} [weaverCount] */
-export function computeDispatchWaveTimeoutMs(weaverCount = 1) {
-  const n = Math.max(1, Math.floor(Number(weaverCount) || 1));
-  return Math.max(120_000, Math.min(2_400_000, 60_000 + n * 35_000));
-}
-
-export async function callWorkstation(/** @type {string} */ route, /** @type {unknown} */ body = undefined, /** @type {{ timeoutMs?: number; signal?: AbortSignal; _retried?: boolean }} */ reqOpts = {}) {
-  const headers = workstationHeaders(body !== undefined ? { "Content-Type": "application/json" } : {});
-  const signal = timeoutSignal(reqOpts.timeoutMs ?? 15_000, reqOpts.signal);
-  const opts = { method: body !== undefined ? "POST" : "GET", headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) };
-  let res;
-  try { res = await fetch(`${WORKSTATION_HTTP}${route}`, opts); }
-  catch (err) { throw new Error(formatWorkstationError(err)); }
-  let json;
-  try { json = await parseJsonResponse(res); }
-  catch (parseErr) {
-    if ((res.status === 401 || res.status === 403) && !reqOpts._retried && canAutoRefreshWsToken()) {
-      STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
-      if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
-    }
-    throw parseErr;
-  }
-  const errCode = typeof json?.code === "string" ? json.code : "";
-  const isWsAuthErr = (res.status === 401 || res.status === 403)
-    && errCode !== "PROD_AUTH_REQUIRED"
-    && errCode !== "PROD_ENDPOINT_LOCKED"
-    && (!errCode || errCode === "UNAUTHORIZED" || errCode === "FORBIDDEN");
-  if (isWsAuthErr && !reqOpts._retried && canAutoRefreshWsToken()) {
-    STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
-    if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
-  }
-  if (!json.ok) {
-    /** @type {Error & { code?: string, status?: number }} */
-    const err = new Error(json.message || "本机工作站调用失败");
-    if (errCode) err.code = errCode;
-    err.status = res.status;
-    throw err;
-  }
-  return json.data;
-}
-let lastSyncedCredentialKey = "", pendingVisibilitySync = false, visibilityListenerBound = false;
-function ensureVisibilitySyncListener() {
-  if (visibilityListenerBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
-  visibilityListenerBound = true;
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && pendingVisibilitySync && STATE.wsOnline && isAdminAuthed()) { pendingVisibilitySync = false; void syncCredentialsToWorkstation(); }
-  });
-}
-
-/** @param {boolean | { force?: boolean; deviceId?: string; deviceRefreshToken?: string }} [force] */
-export async function syncCredentialsToWorkstation(force = false) {
-  if (!STATE.wsOnline || !isAdminAuthed()) return false;
-  if (isWorkstationProdLockedAgainstLocal()) return false;
-  const opts = typeof force === "object" && force ? force : {};
-  const credKey = `${STATE.endpointUrl}|${STATE.adminToken}|${opts.deviceId || ""}`;
-  const isForced = force === true || Boolean(opts.force);
-  if (!isForced && credKey === lastSyncedCredentialKey) return false;
-  pendingVisibilitySync = false;
-  try {
-    await callWorkstation("/api/workstation/config", {
-      cloudEndpointUrl: STATE.endpointUrl,
-      cloudAdminToken: STATE.adminToken,
-      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
-      ...(opts.deviceRefreshToken ? { deviceRefreshToken: opts.deviceRefreshToken } : {}),
-    });
-    lastSyncedCredentialKey = credKey; STATE.wsSyncWarning = "";
-    return true;
-  } catch (err) {
-    STATE.wsSyncWarning = errMsg(err); console.warn("[admin] syncCredentialsToWorkstation failed:", STATE.wsSyncWarning);
-    return false;
-  }
-}
-const WS_BACKOFF_MS = [4000, 8000, 15000];
-/** @type {Record<string, import("./adminTypes.d.ts").AutopilotUiMode>} */
-const MODE_FROM_WS = { assist_fill: "assist", full_auto: "full", confirm_once: "confirm" };
-let wsConn = /** @type {WebSocket | null} */ (null), wsReconnectTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null), wsReconnectStep = 0;
-
-export function connectWorkstationWs(/** @type {(() => void) | undefined} */ onUpdate, /** @type {{ forceReconnect?: boolean }} */ opts = {}) {
-  if (typeof WebSocket === "undefined") return { started: false, reason: "unsupported" };
-  if (opts?.forceReconnect) {
-    if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectStep = 0;
-    lastSyncedCredentialKey = "";
-    if (wsConn) { const prev = wsConn; wsConn = null; STATE.wsOnline = false; try { prev.close(); } catch (err) { console.warn("[admin] ws close failed:", errMsg(err)); } }
-  } else if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
-    return { started: true, reason: wsConn.readyState === WebSocket.OPEN ? "already_open" : "connecting" };
-  }
-  try {
-    const ws = (wsConn = new WebSocket(buildWorkstationWsUrl()));
-    ws.addEventListener("open", () => {
-      if (wsConn !== ws) return;
-      wsReconnectStep = 0; STATE.wsOnline = true; addLog("本机电脑助手 WebSocket 已连接在线");
-      if (typeof document !== "undefined" && document.hidden === true) { pendingVisibilitySync = true; ensureVisibilitySyncListener(); }
-      else { pendingVisibilitySync = false; void syncCredentialsToWorkstation(); }
-      onUpdate?.();
-    });
-    ws.addEventListener("message", (ev) => {
-      if (wsConn !== ws) return;
-      try {
-        const msg = JSON.parse(String(ev.data || "{}"));
-        if (msg.type !== "workstation_state" || !msg.data) return;
-        STATE.wsSnapshot = msg.data;
-        if (msg.data.lastSelfCheck) STATE.selfCheckReport = msg.data.lastSelfCheck;
-        const modeKey = typeof msg.data.config?.autopilotMode === "string" ? msg.data.config.autopilotMode : "";
-        if (modeKey && MODE_FROM_WS[modeKey]) STATE.mode = MODE_FROM_WS[modeKey];
-        onUpdate?.();
-      } catch (err) { console.warn("[admin] ws message parse failed:", errMsg(err)); }
-    });
-    ws.addEventListener("close", () => {
-      if (wsConn !== ws) return;
-      wsConn = null;
-      lastSyncedCredentialKey = "";
-      const was = STATE.wsOnline; STATE.wsOnline = false;
-      if (was) { addLog("本机电脑助手连接已断开，自动切入离线兜底态"); onUpdate?.(); }
-      if (!wsReconnectTimer) {
-        const base = WS_BACKOFF_MS[Math.min(wsReconnectStep, 2)] ?? 3000; wsReconnectStep = Math.min(wsReconnectStep + 1, 2);
-        wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; connectWorkstationWs(onUpdate); }, base + Math.floor(Math.random() * Math.round(base * 0.25)));
-      }
-    });
-    let errClosing = false;
-    ws.addEventListener("error", () => { if (errClosing) return; errClosing = true; try { ws.close(); } catch (err) { console.warn("[admin] ws error close failed:", errMsg(err)); } });
-    return { started: true, reason: "connecting" };
-  } catch (err) { STATE.wsOnline = false; return { started: false, reason: location.protocol === "https:" ? "mixed_content" : "error", error: errMsg(err) }; }
-}
+export const {
+  workstationHeaders,
+  buildWorkstationWsUrl,
+  setWorkstationToken,
+  refreshLoopbackWorkstationToken,
+  callWorkstation,
+  callWorkstationBlob,
+  syncCredentialsToWorkstation,
+  disconnectWorkstationWs,
+  connectWorkstationWs,
+  loadWorkstationRiskIncidents,
+  runWorkstationSelfCheckApi,
+} = wsClient;
 
 export async function bootstrapEndpoint() {
   syncAdminUserFromToken();
@@ -1039,30 +897,6 @@ export const loadTickets = () => authedLoad(() => callAdmin("admin.listTickets",
   STATE.tickets = Array.isArray(r) ? r : [];
   if (!STATE.tickets.some((t) => t._id === STATE.csSelectedId)) STATE.csSelectedId = STATE.tickets[0]?._id || "";
 });
-export async function loadWorkstationRiskIncidents(limit = 15) {
-  if (!STATE.wsOnline) { STATE.wsRiskIncidents = []; STATE.wsRiskIncidentsLoading = false; return []; }
-  STATE.wsRiskIncidentsLoading = true;
-  try {
-    const data = await callWorkstation(`/api/workstation/risk-incidents?limit=${Math.max(1, Math.min(50, Math.floor(Number(limit) || 15)))}`);
-    return (STATE.wsRiskIncidents = STATE.wsOnline && Array.isArray(data?.incidents) ? data.incidents : []);
-  } catch { return STATE.wsRiskIncidents; }
-  finally { STATE.wsRiskIncidentsLoading = false; }
-}
-export async function runWorkstationSelfCheckApi({ mode = "light", force = false } = {}) {
-  if (!STATE.wsOnline) throw new Error("本机电脑助手未连接，请先启动 npm run workstation");
-  STATE.selfCheckRunning = true; STATE.selfCheckError = "";
-  try {
-    const skipCredPush = isWorkstationProdLockedAgainstLocal();
-    const report = await callWorkstation("/api/workstation/self-check", {
-      mode, force,
-      ...(!skipCredPush && STATE.endpointUrl ? { cloudEndpointUrl: STATE.endpointUrl } : {}),
-      ...(!skipCredPush && STATE.adminToken ? { cloudAdminToken: STATE.adminToken } : {}),
-    });
-    if (report) STATE.selfCheckReport = report;
-    return report;
-  } catch (err) { STATE.selfCheckError = errMsg(err); throw err; }
-  finally { STATE.selfCheckRunning = false; }
-}
 export const loadSystemHealth = () => authedLoad(async () => {
   /** @type {string[]} */
   const errors = [], catchErr = (/** @type {unknown} */ e) => (errors.push(errMsg(e)), null);
