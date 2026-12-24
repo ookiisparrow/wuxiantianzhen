@@ -44,6 +44,7 @@ import {
   recordPackageLogisticsLoss,
   recruitFunnelId,
   releaseAftersaleHold,
+  releaseStockReservationForOrderOrPackage,
   requestMpBuyerRefund,
   requestWeaverExit,
   resolvePendingRefundByAdmin,
@@ -504,10 +505,7 @@ test("L4-06: buyer.createOrder caches prepayId on PaymentDoc, reuses without clo
   assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, wsId))?.reservedQty, 1);
 
   // Fresh order hitting ambiguous prepay timeout MUST NOT close order or release stock
-  await h.db.transaction(async (tx) => {
-    await atomicPatchStateDoc(tx, COLLECTIONS.ORDERS, first.order._id, () => true, () => ({ reservedStockDocId: undefined }));
-    await tx.put(COLLECTIONS.WEAVER_STOCK, { _id: wsId, weaverId: asUserId("usr_w1"), skuCode: asSkuCode("TZ-SASA-01"), availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "premade_quota", createdAt: T0 }], oldestCreatedAt: T0, version: 10, updatedAt: T0 });
-  });
+  await releaseStockReservationForOrderOrPackage(h.db, { orderIds: [first.order._id], nowUtcMs: T0 + 2500 });
   await h.buyerErr("oid_b1", "buyer.createOrder", { idempotencyKey: "idem_a1_ambig", receiverAddrId: "addr_b1", productId: "prod_rs_01", qty: 1 }, T0 + 3000);
   const ambigOrds = (await h.db.find<OrderDoc>(COLLECTIONS.ORDERS, (o) => o._id !== first.order._id));
   assert.equal(ambigOrds[0]?.status, "unpaid");

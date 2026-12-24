@@ -22,12 +22,15 @@ import {
   type SystemConfigDoc,
   type UserDoc,
   type WeaverAccountDoc,
+  type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
   WxCloudDbAdapter,
   acquireConfigLease,
+  atomicMutateWeaverStockDoc,
   casPatchDoc,
+  claimStockLockCapability,
   findFirst,
   findWhereChunked,
   mergeSystemConfig,
@@ -41,7 +44,7 @@ import {
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
-import { T0, makeMockWxDb, mkOrder, mkPkg, mkWeaver } from "./_helpers.ts";
+import { T0, makeMockWxDb, mkOrder, mkPkg, mkStock, mkWeaver } from "./_helpers.ts";
 
 // Exhaustive 30-collection compile-time proof for CollectionDocMap
 type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
@@ -66,6 +69,7 @@ async function _compileTimeNegativeProofs(
   ord: OrderDoc,
   ship: ShipmentDoc,
   funnel: RecruitFunnelDoc,
+  stock: WeaverStockDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -187,7 +191,25 @@ async function _compileTimeNegativeProofs(
   // @ts-expect-error skipAccountDelta option removed from postLedgerPair
   await postLedgerPair(db, { _id: entry._id, eventType: "adjustment", bizId: "b", debitAccount: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, creditAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, creditSubAccountId: "usr_1", amountFen: asFen(100), memo: "m", options: { skipAccountDelta: true } });
 
+  // 9. WEAVER_STOCK rejects direct put / atomicUpdate / remove at compile time while staying readable (PR-10a)
+  // @ts-expect-error WEAVER_STOCK forbids direct put outside kit/stockLock.ts
+  await db.put(COLLECTIONS.WEAVER_STOCK, stock);
+  // @ts-expect-error WEAVER_STOCK forbids direct put even with explicit <WeaverStockDoc>
+  await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock);
+  // @ts-expect-error WEAVER_STOCK forbids direct atomicUpdate outside kit/stockLock.ts
+  await db.atomicUpdate(COLLECTIONS.WEAVER_STOCK, stock._id, () => true, (c) => c);
+  // @ts-expect-error WEAVER_STOCK forbids direct remove outside kit/stockLock.ts
+  await db.remove(COLLECTIONS.WEAVER_STOCK, stock._id);
+  // @ts-expect-error WEAVER_STOCK forbids direct tx.put
+  await tx.put(COLLECTIONS.WEAVER_STOCK, stock);
+  // @ts-expect-error WEAVER_STOCK forbids direct tx.atomicUpdate
+  await tx.atomicUpdate(COLLECTIONS.WEAVER_STOCK, stock._id, () => true, (c) => c);
+  // @ts-expect-error WEAVER_STOCK forbids direct tx.remove
+  await tx.remove(COLLECTIONS.WEAVER_STOCK, stock._id);
+
   // Positive proofs: valid subtypes, config lock docs, readable cronJob_*, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
+  const _stockRead: WeaverStockDoc | null = await db.get(COLLECTIONS.WEAVER_STOCK, stock._id);
+  const _txStockRead: WeaverStockDoc | null = await tx.get(COLLECTIONS.WEAVER_STOCK, stock._id);
   const _isTx: true = tx.isTransaction;
   const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_1"));
   const _cfg: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch");
@@ -199,7 +221,7 @@ async function _compileTimeNegativeProofs(
   const _ordered = await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "createdAt", direction: "desc" } });
   await db.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
   await db.insert(COLLECTIONS.AUDIT_LOG, audit);
-  void [_isTx, _alert, _cfg, _cronRead, _txCronRead, _lock, _typedOrder, _ordered];
+  void [_isTx, _alert, _cfg, _cronRead, _txCronRead, _lock, _typedOrder, _ordered, _stockRead, _txStockRead];
 }
 void _compileTimeNegativeProofs;
 
@@ -412,4 +434,50 @@ test("Runtime PR-05 lease guard rejects direct insert/put/atomicUpdate/remove on
       (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
     );
   }
+});
+
+test("Runtime PR-10a WEAVER_STOCK guard rejects direct put/atomicUpdate/remove and forged/duplicate stock capability across InMemoryDb, tx, and WxCloudDbAdapter", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const stock = mkStock("usr_rt_stock_1", "TZ-SASA-01", { availableQty: 1 });
+  await mem.insert(COLLECTIONS.WEAVER_STOCK, stock);
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(
+      () => (adapter as any).put(COLLECTIONS.WEAVER_STOCK, stock),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).atomicUpdate(COLLECTIONS.WEAVER_STOCK, stock._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (adapter as any).remove(COLLECTIONS.WEAVER_STOCK, stock._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+
+  await mem.transaction(async (tx) => {
+    await assert.rejects(
+      () => (tx as any).put(COLLECTIONS.WEAVER_STOCK, stock),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).atomicUpdate(COLLECTIONS.WEAVER_STOCK, stock._id, () => true, (d: any) => d),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => (tx as any).remove(COLLECTIONS.WEAVER_STOCK, stock._id),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  });
+
+  assert.throws(
+    () => claimStockLockCapability(),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => atomicMutateWeaverStockDoc({} as any, mem, stock._id, () => true, (c) => c),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
 });

@@ -2,9 +2,9 @@ import { COLLECTIONS, PACKAGE_STATUS_GROUPS, formatDoudianAddressAlias, normaliz
 import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
-import { shipmentId, weaverStockId } from "./ids.ts";
+import { shipmentId } from "./ids.ts";
 import { cancelPendingDispatchOfferTx } from "./orderLifecycle.ts";
-import { releaseReservationsByDocIdsTx } from "./stockLock.ts";
+import { releasePackageStockReservationsTx } from "./stockLock.ts";
 import { transitionDoc } from "./transition.ts";
 
 export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
@@ -55,15 +55,7 @@ export async function revertPendingOffersAndAlertDirtyAddress(
       );
       if (!tr.moved) return false;
       if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, nowUtcMs, fresh.attemptCount);
-      if (fresh.reservedStockDocId || fresh.isReadyStockReuse) {
-        const stockDocIds = new Set<string>();
-        if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
-        if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(weaverId, item.skuCode));
-        if (stockDocIds.size > 0) {
-          const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
-          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, nowUtcMs);
-        }
-      }
+      await releasePackageStockReservationsTx(tx, fresh, nowUtcMs, weaverId);
       return true;
     });
     if (reverted) revertedOfferCount++;

@@ -13,7 +13,7 @@ import { emitAdminSystemAlert } from "../kit/alerts.ts";
 import { buildDouyinBuyerAntiSelfTokens } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
-import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
+import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
 import {
   addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
   cancelPendingDispatchOfferTx, casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
@@ -22,7 +22,7 @@ import {
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
-import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
+import { isRestockablePackageItem, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { atomicSpecValidatedTransition, transitionDoc } from "../kit/transition.ts";
 import {
   MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
@@ -439,15 +439,7 @@ export async function commitDouyinImport(
         if (!moved.moved) return { held: false };
         if (pkg.status === "offered") {
           if (pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
-          if (pkg.reservedStockDocId || pkg.isReadyStockReuse) {
-            const stockDocIds = new Set<string>();
-            if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
-            if (pkg.isReadyStockReuse && pkg.assignedWeaverId) for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
-            if (stockDocIds.size > 0) {
-              const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
-              await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === pkg._id, now);
-            }
-          }
+          await releasePackageStockReservationsTx(tx, pkg, now);
         }
         return { held: true, pkgStatus: "manual_hold", weaverId: pkg.assignedWeaverId };
       }
@@ -623,17 +615,7 @@ export async function commitDouyinImport(
       if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, isPreMake ? "cancelled_full" : "cancelled_made", pkgPatch, now)).moved) return { kind: "none" };
       if (isPreMake) {
         if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
-        if (pkg.reservedStockDocId || pkg.isReadyStockReuse) {
-          const stockDocIds = new Set<string>();
-          if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
-          if (pkg.isReadyStockReuse && pkg.assignedWeaverId) {
-            for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
-          }
-          if (stockDocIds.size > 0) {
-            const orderSet = new Set<string>([...pkg.orderIds, pkg._id]);
-            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);
-          }
-        }
+        await releasePackageStockReservationsTx(tx, pkg, now);
       } else {
         await cancelPackageShipmentAndStickerTx(tx, pkg, now);
         if (pkg.status === "photo_review" && preOpenRevIds.length > 0) await closeOpenQcReviewsTx(tx, preOpenRevIds, { decidedBy: "system_douyin_refund", rejectReason: "抖店退单取消", nowUtcMs: now });
@@ -815,17 +797,7 @@ export async function commitDouyinImport(
                 if (!tr.moved || !tr.doc) return null;
                 if (fresh.status === "offered") {
                   if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, now, fresh.attemptCount);
-                  if (fresh.reservedStockDocId || fresh.isReadyStockReuse) {
-                    const stockDocIds = new Set<string>();
-                    if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
-                    if (fresh.isReadyStockReuse && fresh.assignedWeaverId) {
-                      for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(fresh.assignedWeaverId, item.skuCode));
-                    }
-                    if (stockDocIds.size > 0) {
-                      const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
-                      await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, now);
-                    }
-                  }
+                  await releasePackageStockReservationsTx(tx, fresh, now);
                 }
                 return tr.doc;
               });

@@ -107,7 +107,7 @@ export const STATE_MACHINE_COLLECTIONS: ReadonlySet<CollectionName> = new Set(ST
 export type AppendOnlyCollectionName = (typeof APPEND_ONLY_COLLECTION_LIST)[number];
 export type WritableCollectionName = Exclude<CollectionName, AppendOnlyCollectionName>;
 export type StateMachineCollectionName = (typeof STATE_MACHINE_COLLECTION_LIST)[number];
-export type PuttableCollectionName = Exclude<WritableCollectionName, StateMachineCollectionName>;
+export type PuttableCollectionName = Exclude<WritableCollectionName, StateMachineCollectionName | typeof COLLECTIONS.WEAVER_STOCK>;
 export type DbPrimitive = string | number | boolean;
 export interface DbRangeCondition { readonly $gt?: number; readonly $gte?: number; readonly $lt?: number; readonly $lte?: number }
 export type DbFilterCondition = DbPrimitive | { readonly $in: readonly DbPrimitive[] } | DbRangeCondition;
@@ -357,6 +357,12 @@ function getOrCreateMap<K, V>(outer: Map<CollectionName, Map<K, V>>, col: Collec
 }
 const authorizedStateTransitionCol = new AsyncLocalStorage<CollectionName>();
 const authorizedConfigLeaseKey = new AsyncLocalStorage<ConfigLeaseKey>();
+const authorizedStockWrite = new AsyncLocalStorage<boolean>();
+export function assertWeaverStockWriteAllowed(col: CollectionName, op: "put" | "remove" | "atomicUpdate"): void {
+  if (col !== COLLECTIONS.WEAVER_STOCK) return;
+  if (op === "atomicUpdate" && authorizedStockWrite.getStore() === true) return;
+  throw new AppError(ERROR_CODES.FORBIDDEN, `Stock collection "${col}" forbids direct ${op}; use kit/stockLock.ts`, { col, op });
+}
 export function assertConfigLeaseWriteAllowed(col: CollectionName, id: string): void {
   if (col !== COLLECTIONS.CONFIG || !isConfigLeaseKey(id)) return;
   if (authorizedConfigLeaseKey.getStore() === id) return;
@@ -587,6 +593,27 @@ export function atomicTransitionStateDoc<C extends StateMachineCollectionName>(
     (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<CollectionDocMap[C]>(col, id, guard, mutate),
   );
 }
+const STOCK_CAP_BRAND: unique symbol = Symbol("wxtz.stockCap");
+export interface StockLockCapability { readonly [STOCK_CAP_BRAND]: "stockLock" }
+let issuedStockCap: StockLockCapability | null = null;
+export function claimStockLockCapability(): StockLockCapability {
+  if (issuedStockCap) throw new AppError(ERROR_CODES.FORBIDDEN, "Stock lock capability already claimed");
+  return (issuedStockCap = Object.freeze({ [STOCK_CAP_BRAND]: "stockLock" }) as StockLockCapability);
+}
+export function atomicMutateWeaverStockDoc(
+  cap: StockLockCapability,
+  db: DbReadWrite,
+  id: AcceptEntityId<CollectionIdBrandMap["weaverStock"]>,
+  guard: (current: WeaverStockDoc) => boolean,
+  mutate: (current: WeaverStockDoc) => WeaverStockDoc,
+): Promise<{ updated: boolean; doc: WeaverStockDoc | null }> {
+  if (!issuedStockCap || cap !== issuedStockCap) {
+    return Promise.reject(new AppError(ERROR_CODES.FORBIDDEN, "Unauthorized atomicMutateWeaverStockDoc call", { id }));
+  }
+  return authorizedStockWrite.run(true, () =>
+    (db as unknown as RawAtomicUpdateAdapter).atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id, guard, mutate),
+  );
+}
 export function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc, prev?: BaseDoc | null): void {
   if (col === COLLECTIONS.ORDER_PACKAGES) {
     const pkg = doc as OrderPackageDoc;
@@ -710,12 +737,14 @@ class MemoryDocBase {
   protected async putDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
+    assertWeaverStockWriteAllowed(col, "put");
     assertSafeDocId(doc._id, col);
     assertConfigLeaseWriteAllowed(col, doc._id);
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
   }
   protected async atomicUpdateDoc<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
+    assertWeaverStockWriteAllowed(col, "atomicUpdate");
     assertSafeDocId(id, col);
     assertConfigLeaseWriteAllowed(col, id);
     const existing = this.ops.read(col, id) as T | null;
@@ -731,6 +760,7 @@ class MemoryDocBase {
   protected async removeDoc(col: CollectionName, id: string): Promise<boolean> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
+    assertWeaverStockWriteAllowed(col, "remove");
     assertSafeDocId(id, col);
     assertConfigLeaseWriteAllowed(col, id);
     return this.ops.del(col, id);

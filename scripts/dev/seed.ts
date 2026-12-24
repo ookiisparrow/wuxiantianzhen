@@ -14,7 +14,7 @@ import {
 import {
   accrueSettledPackage, advanceFunnelStageTx, assertWorldInvariants, atomicPatchStateDoc,
   atomicSpecValidatedTransition, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
-  hashReviewerPassword, recruitFunnelId, reviewDecisionId, shipmentId, submitWeeklyYarnClaim,
+  hashReviewerPassword, recruitFunnelId, reviewDecisionId, setWeaverPremadeStockTx, shipmentId, submitWeeklyYarnClaim,
   transitionOrderStatus, weaverStockId,
   type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateDocNonStatusPatch,
   type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName,
@@ -362,7 +362,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     depositStatus: "abolished", version: 4, updatedAt: now,
   });
 
-  await putAll(COLLECTIONS.WEAVER_STOCK, ([
+  for (const doc of ([
     [SEED.weaverLive.userId, "TZ-SASA-01", [2, 1]],
     [SEED.weaverMp.userId, "TZ-SASA-01", [1]],
     [SEED.weaverLive.userId, "TZ-PAPA-01", [1]],
@@ -372,7 +372,11 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     availableQty: ages.length, reservedQty: 0, reservations: [],
     items: ages.map((d) => ({ sourceType: "cancelled_order", createdAt: now - d * DAY_MS })),
     oldestCreatedAt: now - Math.max(...ages) * DAY_MS, version: 1, updatedAt: now,
-  })));
+  }))) {
+    if (!(await db.insert(COLLECTIONS.WEAVER_STOCK, doc)).inserted) {
+      await db.transaction((tx) => setWeaverPremadeStockTx(tx, { weaverId: doc.weaverId, skuCode: doc.skuCode, qty: doc.availableQty, nowUtcMs: now }));
+    }
+  }
 
   await upsertStateAll(COLLECTIONS.BAG_STICKERS, [
     ...SEED.weaverLive.bags.map((code) => ({ code, weaverId: SEED.weaverLive.userId, batchId: "BATCH_DEV_01" })),

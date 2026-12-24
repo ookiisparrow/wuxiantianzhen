@@ -10,11 +10,11 @@ import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, evaluateLiveRecruitGate, mergeSystemConfig, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
-import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
+import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
 import { cancelPendingDispatchOfferTx, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, optionalFiniteNumber, optionalString, requireArray, requireEnum, requireString } from "../kit/parse.ts";
-import { releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
+import { clearWeaverAvailableStockOnExitTx, releasePackageStockReservationsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { NotificationPort, PaymentPort } from "../ports/index.ts";
 
@@ -123,15 +123,7 @@ export async function setWeaverOrderAcceptance(
         const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "waiting_dispatch", { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined }, now);
         if (!tr.moved) return;
         if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, now, fresh.attemptCount);
-        if (fresh.reservedStockDocId || fresh.isReadyStockReuse) {
-          const stockDocIds = new Set<string>();
-          if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
-          if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(params.weaverId, item.skuCode));
-          if (stockDocIds.size > 0) {
-            const orderSet = new Set<string>([...fresh.orderIds, fresh._id]);
-            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id, now);
-          }
-        }
+        await releasePackageStockReservationsTx(tx, fresh, now, asUserId(params.weaverId));
       });
     }
   }
@@ -295,11 +287,7 @@ export async function requestWeaverExit(
         if (!liveUser) throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
         if (liveUser.exitStatus === "exited") return;
         if (liveAcc && liveAcc.payableBalanceFen > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
-        for (const st of verified.availableStocks) {
-          if (!(await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, st._id, (cur) => cur.reservedQty === 0, (cur) => ({ ...cur, availableQty: 0, items: cur.items.map((it) => (it.clearedAt ? it : { ...it, clearedAt: now })), version: cur.version + 1, updatedAt: now }))).updated) {
-            throw new AppError(ERROR_CODES.CAS_CONFLICT, "退出期间有买家刚刚锁定了在售余货，请刷新状态后重试");
-          }
-        }
+        await clearWeaverAvailableStockOnExitTx(tx, verified.availableStocks.map((st) => st._id), now);
         const userExitUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => ({
           ...u, acceptingOrders: false, funnelStage: "none", exitStatus: "exited", ...(u.pool === "live" ? { doudianAddrSyncState: "retired" as const } : {}), updatedAt: now,
         }));

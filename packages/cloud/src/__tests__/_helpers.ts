@@ -269,7 +269,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
         }
       }
     }
-    if (APPEND_ONLY_COLLECTIONS.has(col)) {
+    if (APPEND_ONLY_COLLECTIONS.has(col) || col === COLLECTIONS.WEAVER_STOCK) {
       await db.insert<any>(col, doc);
       return;
     }

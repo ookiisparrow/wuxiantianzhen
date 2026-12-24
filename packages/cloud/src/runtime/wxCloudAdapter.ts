@@ -2,7 +2,7 @@ import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, ass
 import { shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
   APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertConfigLeaseWriteAllowed, assertIndexedFindWhere,
-  assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, compareByOrderField,
+  assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, assertWeaverStockWriteAllowed, compareByOrderField,
   deepFreeze, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
   type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive,
   type DbRangeCondition, type DbWriteDoc, type DbWriteId, type ExactTypedDbFilter, type PuttableCollectionForDoc, type PuttableCollectionName,
@@ -390,6 +390,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(doc._id, col);
     assertConfigLeaseWriteAllowed(col, doc._id);
+    assertWeaverStockWriteAllowed(col, "put");
     assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
@@ -407,6 +408,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     assertSafeDocId(id, col);
     assertConfigLeaseWriteAllowed(col, id);
+    assertWeaverStockWriteAllowed(col, "atomicUpdate");
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
       try { current = extractSingleDoc<T>(await txDb.collection(col).doc(id).get(), id); } catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
@@ -447,6 +449,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
     assertSafeDocId(id, col);
     assertConfigLeaseWriteAllowed(col, id);
+    assertWeaverStockWriteAllowed(col, "remove");
     return this.serializeIfTx(async () => {
       try {
         const res = await this.db.collection(col).doc(id).remove();

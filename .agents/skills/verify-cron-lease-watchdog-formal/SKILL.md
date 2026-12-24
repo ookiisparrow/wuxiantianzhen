@@ -8,7 +8,7 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 本技能用 **TLA+ / TLC** 穷举两个并发 `dispatchTick` 工作实例与 5 分钟巡检（`runScheduledCronCatchupWatchdog`）在共享租约（原子 CAS 抢占、3 分钟 TTL 到期、过期接管、令牌校验释放、执行中途崩溃与连续失败耗尽告警）下的全部可达状态。
 
 - **SYNC_COMMIT**：`b737c25`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`638a5667b7751bced6f0cd92c462bfd92148f0a26b7ca450725f2fdcfa4aca7b`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COVERED_SHA256**：`5cb898cf5e0a586d4992e2b86f1f507a5cb18f3087b5f1b9c48dbe1dc8ce42a5`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---

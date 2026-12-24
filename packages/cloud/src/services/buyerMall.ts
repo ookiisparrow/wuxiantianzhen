@@ -176,7 +176,7 @@ export async function createMpBuyerOrder(
     };
     if (reopeningClosedOrder) {
       const { _id: _omitId, status: _omitStatus, ...reopenFields } = nextOrderDoc;
-      const reopened = await transitionOrderStatus(tx, ordId, "unpaid", (cur) => cur.status === "closed" && cur.buyerUserId === params.buyerUserId, () => reopenFields, now);
+      const reopened = await transitionOrderStatus(tx, ordId, "unpaid", (cur) => cur.status === "closed" && cur.buyerUserId === params.buyerUserId, () => ({ ...reopenFields, reservedStockDocId: nextOrderDoc.reservedStockDocId }), now);
       if (!reopened.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "原超时关闭订单状态已变化，请重试");
       await tx.put(COLLECTIONS.PAYMENTS, paymentDoc);
     } else {
@@ -212,7 +212,7 @@ export async function handleWxPaySuccessWebhook(
     const ord = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
     if (!ord) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
     const isLateClosedRecovery = ord.status === "closed";
-    if (!(await transitionOrderStatus(tx, ord._id, "paid", (cur) => cur.status === "unpaid" || cur.status === "closed", () => ({ paidAt: now }), now)).updated) {
+    if (!(await transitionOrderStatus(tx, ord._id, "paid", (cur) => cur.status === "unpaid" || cur.status === "closed", () => (isLateClosedRecovery ? { paidAt: now, reservedStockDocId: undefined } : { paidAt: now }), now)).updated) {
       const existingByDet = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
       return existingByDet ? { packageId: existingByDet._id, alreadyProcessed: true } : null;
     }
@@ -297,7 +297,7 @@ export async function requestMpBuyerRefund(
   const rId = refundId(ord._id, existingRefunds.length + 1);
   if (pkg.status === "waiting_dispatch" || pkg.status === "offered" || (pkg.status === "manual_hold" && !pkg.assignedWeaverId)) {
     const claimedRef = await db.transaction(async (tx) => {
-      await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_full", { assignedWeaverId: undefined, aftersaleState: "resolved" }, now, "包裹状态已变化（可能已被手艺人接单），请刷新后走开工后售后流程");
+      await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_full", { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, aftersaleState: "resolved" }, now, "包裹状态已变化（可能已被手艺人接单），请刷新后走开工后售后流程");
       if (pkg.status === "offered" && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
       const initRefDoc: RefundDoc = { _id: rId, orderId: ord._id, packageId: pkg._id, channel: "mp_wechat", trigger: "buyer_pre_dispatch", autoApproved: true, amountFen: ord.totalPaidFen, weaverCraftPolicy: "none", status: "refunding", reason: params.reason, version: 1, createdAt: now };
       if (!(await tx.insert(COLLECTIONS.REFUNDS, initRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "退款单已存在");

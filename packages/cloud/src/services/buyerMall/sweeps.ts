@@ -105,7 +105,7 @@ export async function sweepExpiredUnpaidOrdersCore(
           ord._id,
           "closed",
           (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff,
-          undefined,
+          () => ({ reservedStockDocId: undefined }),
           nowUtcMs,
         );
         if (!closed.updated) return { closed: false, releasedUnits: 0 };

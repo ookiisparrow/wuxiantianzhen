@@ -19,7 +19,7 @@ import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, s
 import { cancelPackageShipmentAndStickerTx, cancelPendingDispatchOfferTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
-import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
+import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, setWeaverPremadeStockTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, revokeActiveDispatchOfferTx } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
@@ -879,22 +879,10 @@ export async function upsertWeaverProfileService(
     if (!userUpd.updated) await tx.put(COLLECTIONS.USERS, userDoc);
     let txStockCount = 0;
     if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
-      const mkPremade = (n: number) => Array.from({ length: n }, (_, i) => ({ sourceType: "premade_quota" as const, createdAt: now - (i + 1) * DAY_MS }));
       for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
         const skuCodeRaw = rawSku.trim(), qty = Number(rawQty);
         if (!skuCodeRaw || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
-        const skuCode = asSkuCode(skuCodeRaw);
-        const sid = weaverStockId(userId, skuCode);
-        const stkUpd = await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (cur) => {
-          const rCnt = Math.max(0, cur.reservedQty), keptRes = cur.items.slice(0, rCnt);
-          while (keptRes.length < rCnt) keptRes.push({ sourceType: "premade_quota" as const, createdAt: now });
-          const keptAvail = cur.items.slice(rCnt, rCnt + qty), merged = [...keptRes, ...keptAvail, ...mkPremade(Math.max(0, qty - keptAvail.length))];
-          return { ...cur, availableQty: qty, items: merged, oldestCreatedAt: merged.length > 0 ? merged.reduce((m, it) => (it.createdAt < m ? it.createdAt : m), merged[0]!.createdAt) : now, version: cur.version + 1, updatedAt: now };
-        });
-        if (!stkUpd.updated) {
-          const items = mkPremade(qty);
-          await tx.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { _id: sid, weaverId: userId, skuCode, availableQty: qty, reservedQty: 0, reservations: [], items, oldestCreatedAt: items.length > 0 ? items[items.length - 1]!.createdAt : now, version: 1, updatedAt: now });
-        }
+        await setWeaverPremadeStockTx(tx, { weaverId: userId, skuCode: asSkuCode(skuCodeRaw), qty, nowUtcMs: now });
         txStockCount += qty;
       }
     }

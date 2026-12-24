@@ -1019,6 +1019,61 @@ test("Architecture guard: LEDGER_ENTRIES is append-only and WEAVER_ACCOUNTS/LEDG
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await postLedgerEntry(tx, e, { skipAccountDelta: true });" }]).length, 1);
 });
 
+test("Architecture guard: WEAVER_STOCK writes/deletes and stock capability are confined to kit/stockLock.ts (PR-10a)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const STOCK_OWNER = "packages/cloud/src/kit/stockLock.ts";
+  const DB_OWNER = "packages/cloud/src/kit/db.ts";
+  const STOCK_TOK = `(?:(?:COLLECTIONS|C)\\.WEAVER_STOCK|["'\`]weaverStock["'\`])`;
+  const ALL_MUTATE_OPS = `(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|atomicPatchStateDoc|atomicTransitionStateDoc)`;
+  const ANY_WRITE_OPS = `(?:insert|${ALL_MUTATE_OPS})`;
+
+  const STOCK_WRITE_OUTSIDE_RE = new RegExp(`\\b${ANY_WRITE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${STOCK_TOK}`);
+  const STOCK_MUTATE_IN_OWNER_RE = new RegExp(`\\b${ALL_MUTATE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${STOCK_TOK}`);
+  const RAW_SDK_STOCK_WRITE_RE = new RegExp(`\\.collection\\s*\\(\\s*${STOCK_TOK}\\s*\\)[\\s\\S]{0,120}\\.(?:add|set|update|remove)\\s*\\(`);
+  const STOCK_CAP_CALL_RE = /\b(?:claimStockLockCapability|atomicMutateWeaverStockDoc)\s*\(/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const isOwner = rel === STOCK_OWNER;
+      const isDbOwner = rel === DB_OWNER;
+      if (!isOwner && !isDbOwner && STOCK_WRITE_OUTSIDE_RE.test(clean)) {
+        out.push(`${rel}: direct write/delete on COLLECTIONS.WEAVER_STOCK outside ${STOCK_OWNER}`);
+      }
+      if (isOwner && STOCK_MUTATE_IN_OWNER_RE.test(clean)) {
+        out.push(`${rel}: forbidden put/remove/raw atomicUpdate on COLLECTIONS.WEAVER_STOCK inside ${STOCK_OWNER} (use atomicMutateWeaverStockDoc)`);
+      }
+      if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_STOCK_WRITE_RE.test(clean)) {
+        out.push(`${rel}: forbidden raw collection write on COLLECTIONS.WEAVER_STOCK`);
+      }
+      if (!isOwner && !isDbOwner && STOCK_CAP_CALL_RE.test(clean)) {
+        out.push(`${rel}: forbidden stock capability call outside ${STOCK_OWNER}`);
+      }
+    }
+    return out;
+  };
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const realViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(realViolations, [], realViolations.join("\n"));
+
+  // GREEN self-tests: legal owner insert/capability mutation and read-only lookups outside owner
+  assert.equal(scan([{ rel: STOCK_OWNER, content: "const cap = claimStockLockCapability(); await tx.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, s); await atomicMutateWeaverStockDoc(cap, tx, id, () => true, (d) => d);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/governance.ts", content: "await db.get(COLLECTIONS.WEAVER_STOCK, id); await db.findWhere(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } });" }]).length, 0);
+
+  // RED self-tests: outside insert/put/atomicUpdate/remove, owner put/remove/raw atomicUpdate, raw SDK write, outside capability call
+  assert.equal(scan([{ rel: "packages/cloud/src/services/catalogAdmin.ts", content: "await tx.put(COLLECTIONS.WEAVER_STOCK, s);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/governance.ts", content: "await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id, () => true, (c) => c);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.insert(COLLECTIONS.WEAVER_STOCK, s);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("weaverStock", id);' }]).length, 1);
+  assert.equal(scan([{ rel: STOCK_OWNER, content: "await tx.put(COLLECTIONS.WEAVER_STOCK, s);" }]).length, 1);
+  assert.equal(scan([{ rel: STOCK_OWNER, content: "await tx.remove(COLLECTIONS.WEAVER_STOCK, id);" }]).length, 1);
+  assert.equal(scan([{ rel: STOCK_OWNER, content: "await tx.atomicUpdate(COLLECTIONS.WEAVER_STOCK, id, () => true, (c) => c);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("weaverStock").doc(id).set({ data: {} });' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "const cap = claimStockLockCapability(); await atomicMutateWeaverStockDoc(cap, tx, id, () => true, (c) => c);" }]).length, 1);
+});
+
 test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {
   const { lexJsTs } = await loadJsLexer();
   const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;

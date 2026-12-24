@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, ZERO_FEN, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asSkuCode, asUserId, formatCstYmd, type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { InMemoryDb, accrueSettledPackage, adminManageWeaverStatus, bagStickerId, commitDouyinImport, confirmSettlementBatchPaid, createCloudMainHandler, createMockExternalPorts, createSettlementBatchAndExportBankCsv, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, getDefaultSampleWarehouseAddress, handleWxPaySuccessWebhook, ledgerKeyPay, paymentId, postLedgerPair, reassignManualHoldPackage, reconcileAllWeaverAccounts, recordDouyinReturnAtStation, recordPackageLogisticsLoss, releaseAftersaleHold, requestContextStorage, requestMpBuyerRefund, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId, signAdminJwt, submitFinishedWork, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepRestockWatchNotifications, sweepSettleEligiblePackages, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverReportTrackingNo, weaverStockId, type CloudBaseSdkLike, type TcbSdkLike } from "../index.ts";
+import { InMemoryDb, accrueSettledPackage, adminManageWeaverStatus, bagStickerId, commitDouyinImport, commitPaidStockReservationStrict, confirmSettlementBatchPaid, createCloudMainHandler, createMockExternalPorts, createSettlementBatchAndExportBankCsv, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, getDefaultSampleWarehouseAddress, handleWxPaySuccessWebhook, ledgerKeyPay, paymentId, postLedgerPair, reassignManualHoldPackage, reconcileAllWeaverAccounts, recordDouyinReturnAtStation, recordPackageLogisticsLoss, releaseAftersaleHold, requestContextStorage, requestMpBuyerRefund, reserveReadyStock, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId, signAdminJwt, submitFinishedWork, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepRestockWatchNotifications, sweepSettleEligiblePackages, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverReportTrackingNo, weaverStockId, type CloudBaseSdkLike, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkDyRow, mkOrder, mkPayment, mkPkg, mkProduct, mkRefund, mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("A-02: Shared CloudBase FROM_OPENID / WX_FROM_OPENID priority, forced mp_client isolation, and prod app non-spoofing", async () => {
@@ -69,7 +69,7 @@ test("F-01, F-02 & F-03: -CUST StyleDoc sync, liveSafeStockPlan weaver filter + 
     ["usr_w_live_off", { pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", acceptingOrders: false }, 5],
   ] as Array<[string, Partial<UserDoc>, number]>) {
     await h.db.put(COLLECTIONS.USERS, mkWeaver(id, { shippingMode: "auto_pickup", acceptingOrders: true, dailyCapacityMin: 240, ...uo }));
-    await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock(id, "TZ-SASA-01", { availableQty: qty }));
+    await h.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(id, "TZ-SASA-01", { availableQty: qty }));
   }
   const planNormal = await h.admin("admin.liveSafeStockPlan", { horizonDays: 5, doudianShopId: "D1" });
   assert.equal(planNormal["TZ-SASA-01"].readyStock, 2); assert.ok(planNormal["TZ-SASA-01"].craftCapacity > 0); assert.equal(planNormal["TZ-SASA-01"].taxBrake.brakeLevel, "normal");
@@ -221,7 +221,7 @@ test("F-08: Sellability weaver filter (resting/inactive/low-credit) and upsertWe
   const sellOut = await h.callOk("buyer.checkSellability", { productId: "prod_rs_01", qty: 1 });
   assert.equal(sellOut.sellable, false); assert.equal(sellOut.availableReadyUnits, 0);
   await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_good_mp"));
-  await h.db.put(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_good_mp", "TZ-SASA-01", { availableQty: 1 }));
+  await h.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_good_mp", "TZ-SASA-01", { availableQty: 1 }));
   const sellOk = await h.callOk("buyer.checkSellability", { productId: "prod_rs_01", qty: 1 });
   assert.equal(sellOk.sellable, true); assert.equal(sellOk.availableReadyUnits, 1);
   const baseProf = { userId: asUserId("usr_prof_f08"), realName: "周织女", weaverNo: "ZJ26808", pool: "live" as const, doudianShopId: "D1", doudianAddrSyncState: "synced" as const, sendAddress: { contactPhone: "+86 138 0099 8877", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚 1 号" } };
@@ -230,7 +230,8 @@ test("F-08: Sellability weaver filter (resting/inactive/low-credit) and upsertWe
   const sid = weaverStockId("usr_prof_f08", "TZ-SASA-01");
   await h.db.seedBatch(async () => {
     await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_res_keep", { status: "paid", reservedStockDocId: sid }));
-    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid, () => true, (c) => ({ ...c, availableQty: 1, reservedQty: 1, reservations: [{ orderId: asOrderId("ord_res_keep"), qty: 1, expireAt: h.now + 15 * MINUTE_MS, paid: true }] }));
+    await reserveReadyStock(h.db, { weaverId: asUserId("usr_prof_f08"), skuCode: asSkuCode("TZ-SASA-01"), orderId: asOrderId("ord_res_keep"), qty: 1, nowUtcMs: h.now });
+    await commitPaidStockReservationStrict(h.db, { orderId: asOrderId("ord_res_keep"), packageId: asPackageId("pkg_res_keep"), stockDocId: sid, qty: 1, nowUtcMs: h.now });
   });
   await upsertWeaverProfileService(h.db, { ...baseProf, phone: "13800998877", stockBySku: { "TZ-SASA-01": 3 } }, { now: h.now + 100 });
   const stkAfter = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, sid);
@@ -297,8 +298,8 @@ test("Q-04 & Q-06: Starvation fixes (restock watch, cancel_pickup_pending, month
   const catH = createHarness();
   await seedCatalog(catH.db, { now: catH.now, products: false });
   await catH.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_cat"));
-  for (let i = 0; i < 510; i++) await catH.db.put(COLLECTIONS.WEAVER_STOCK, mkStock(`usr_w_dead_${i}`, `SKU_DEAD_${i}`));
-  await catH.db.put(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_cat", "TZ-SASA-01", { availableQty: 3 }));
+  for (let i = 0; i < 510; i++) await catH.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock(`usr_w_dead_${i}`, `SKU_DEAD_${i}`));
+  await catH.db.insert(COLLECTIONS.WEAVER_STOCK, mkStock("usr_w_cat", "TZ-SASA-01", { availableQty: 3 }));
   for (let i = 0; i < 205; i++) await catH.db.put<ProductDoc>(COLLECTIONS.PRODUCTS, mkProduct(`prod_bulk_${i}`, { title: `挂件 ${i}`, coverFileIds: [], detailFileIds: [], etaText: "3天", sortOrder: 300 - i, updatedAt: catH.now }));
   const cat1 = await catH.callOk("buyer.listCatalog", { includeSellability: true }, { nowUtcMs: catH.now });
   assert.equal(cat1.products.length, 205); assert.equal(cat1.products[0]._id, "prod_bulk_204"); assert.equal(cat1.readyStockBySku["TZ-SASA-01"], 3);
