@@ -1000,31 +1000,33 @@ test("[C-1] executeDispatchWave throws on CAPTCHA_REQUIRED/AUTH_EXPIRED so runEx
       groups: [makeDispatchGroup({ weaverId: "w1", weaverNo: "WV-01", orderIds: ["6948100000000001001"] })],
     }),
   });
-  const egoDriver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: null });
-  const engine = new WorkstationAutopilotEngine({
-    adapter: new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver }),
-    egoDriver,
-    cloud,
-    doudianOrigin: TWIN_DOUDIAN,
-    initialConfig: { cloudEndpointUrl: LOCAL_DB, cloudAdminToken: "tok", autopilotMode: "full_auto" },
-  });
-  const queue = new WorkstationTaskQueue({
-    queuePath: null,
-    executor: () => engine.executeDispatchWave({ mode: "full_auto" }),
-  });
+  await withTempDir("wxtz-c1-captcha-", async (tmpDir) => {
+    const egoDriver = new DoudianEgoCdpDriver({ transport, cloud, dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json") });
+    const engine = new WorkstationAutopilotEngine({
+      adapter: new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver }),
+      egoDriver,
+      cloud,
+      doudianOrigin: TWIN_DOUDIAN,
+      initialConfig: { cloudEndpointUrl: LOCAL_DB, cloudAdminToken: "tok", autopilotMode: "full_auto" },
+    });
+    const queue = new WorkstationTaskQueue({
+      queuePath: null,
+      executor: () => engine.executeDispatchWave({ mode: "full_auto" }),
+    });
 
-  try {
-    queue.enqueue({ kind: "dispatch", payload: { mode: "full_auto" }, idempotencyKey: "k1" });
-    const drainRes = await queue.drain();
-    const snap = engine.getSnapshot();
-    const qSnap = queue.getSnapshot();
-    assert.equal(snap.riskPaused?.kind, "captcha");
-    assert.equal(drainRes.breakerState, "paused_captcha");
-    assert.equal(qSnap.counts.paused_captcha, 1);
-  } finally {
-    queue.dispose();
-    engine.dispose();
-  }
+    try {
+      queue.enqueue({ kind: "dispatch", payload: { mode: "full_auto" }, idempotencyKey: "k1" });
+      const drainRes = await queue.drain();
+      const snap = engine.getSnapshot();
+      const qSnap = queue.getSnapshot();
+      assert.equal(snap.riskPaused?.kind, "captcha");
+      assert.equal(drainRes.breakerState, "paused_captcha");
+      assert.equal(qSnap.counts.paused_captcha, 1);
+    } finally {
+      queue.dispose();
+      engine.dispose();
+    }
+  });
 });
 
 test("[C-2] doubleSnapshotFailReason on CAPTCHA or AUTH_EXPIRED throws and halts wave without attempting next weaver", async () => {

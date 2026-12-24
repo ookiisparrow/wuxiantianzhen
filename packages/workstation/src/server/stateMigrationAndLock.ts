@@ -11,10 +11,11 @@ import {
   resolveStagingUrlsFromEnv,
 } from "../ego/riskForensics.ts";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
-import type {
-  EnvRuntimeSlotKey,
-  PersistedEnvRuntimeSlot,
-  PersistedProdCloudProfile,
+import {
+  DispatchWalStuckError,
+  type EnvRuntimeSlotKey,
+  type PersistedEnvRuntimeSlot,
+  type PersistedProdCloudProfile,
 } from "../stateStore.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -54,11 +55,46 @@ function warnIfNotEnoent(err: unknown, context: string): void {
 function atomicCopyFile0600(srcPath: string, dstPath: string, transformText?: (raw: string) => string): boolean {
   if (!fs.existsSync(srcPath) || fs.existsSync(dstPath)) return false;
   fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: 0o700 });
-  const raw = fs.readFileSync(srcPath, "utf8");
-  const out = transformText ? transformText(raw) : raw;
-  const tmpPath = `${dstPath}.migrating-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmpPath, out, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmpPath, dstPath);
+  const raw = transformText ? transformText(fs.readFileSync(srcPath, "utf8")) : fs.readFileSync(srcPath);
+  writeFileAtomic0600(dstPath, raw, { throwOnError: true });
+  return true;
+}
+
+function reconcileLegacyWalMigration(legacyWalPath: string, targetWalPath: string): boolean {
+  if (!fs.existsSync(legacyWalPath)) return false;
+  let legacyBuf: Buffer;
+  try {
+    legacyBuf = fs.readFileSync(legacyWalPath);
+  } catch (err) {
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移不可读", orderIds: [] }],
+      `旧路径发件 WAL 不可读（${errMsg(err)}），已停写保留原文件防丢单`,
+    );
+  }
+  if (fs.existsSync(targetWalPath)) {
+    let targetBuf: Buffer;
+    try {
+      targetBuf = fs.readFileSync(targetWalPath);
+    } catch (err) {
+      throw new DispatchWalStuckError(
+        [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移冲突", orderIds: [] }],
+        `目标发件 WAL 不可读且旧路径仍存在未清理 WAL（${errMsg(err)}），已按 Fail-Closed 停写`,
+      );
+    }
+    if (!legacyBuf.equals(targetBuf)) {
+      throw new DispatchWalStuckError(
+        [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移冲突", orderIds: [] }],
+        "旧路径与目标路径同时存在内容不一致的发件 WAL，已保留两份检查点并停写，请先人工核查合并",
+      );
+    }
+    fs.unlinkSync(legacyWalPath);
+    return true;
+  }
+  fs.mkdirSync(path.dirname(targetWalPath), { recursive: true, mode: 0o700 });
+  writeFileAtomic0600(targetWalPath, legacyBuf, { throwOnError: true });
+  if (fs.existsSync(targetWalPath)) {
+    fs.unlinkSync(legacyWalPath);
+  }
   return true;
 }
 
@@ -77,7 +113,15 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
   const targetHotFolderDir = params?.targetHotFolderDir ?? DEFAULT_HOT_FOLDER_DIR;
   const legacyHotFolderDir = params?.legacyHotFolderDir ?? LEGACY_LOCAL_DEV_HOT_FOLDER_DIR;
   if (path.resolve(targetStatePath) === path.resolve(legacyStatePath)) return { migrated: false };
-  if (fs.existsSync(targetStatePath) || !fs.existsSync(legacyStatePath)) return { migrated: false };
+
+  const migratedWal = reconcileLegacyWalMigration(
+    `${legacyStatePath}.dispatch-wal.json`,
+    `${targetStatePath}.dispatch-wal.json`,
+  );
+
+  if (fs.existsSync(targetStatePath) || !fs.existsSync(legacyStatePath)) {
+    return { migrated: migratedWal };
+  }
 
   const migratedState = atomicCopyFile0600(legacyStatePath, targetStatePath, (raw) => {
     try {
@@ -90,11 +134,10 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
     }
     return raw;
   });
-  if (!migratedState || !fs.existsSync(targetStatePath)) return { migrated: false };
+  if (!migratedState || !fs.existsSync(targetStatePath)) return { migrated: migratedWal };
 
   const companionPairs: Array<[string, string]> = [
     [`${legacyStatePath}.queue.json`, `${targetStatePath}.queue.json`],
-    [`${legacyStatePath}.dispatch-wal.json`, `${targetStatePath}.dispatch-wal.json`],
     [`${legacyStatePath}.ext.json`, `${targetStatePath}.ext.json`],
     [legacyOverridePath, targetOverridePath],
   ];

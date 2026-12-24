@@ -26,8 +26,10 @@ import {
   type ParsedAftersaleRow,
 } from "../jsonParsers.ts";
 import {
+  assertPersistentDispatchWalPath,
   deriveDispatchCheckpointKey,
   findPendingDispatchCheckpoint,
+  normalizeDispatchWalPath,
   removeDispatchCheckpoint,
   upsertDispatchCheckpoint,
   type SyncCursorsState,
@@ -208,7 +210,8 @@ export async function executeDispatchWaveOp(
   opts: WorkstationDispatchWaveOptions & { preferDirectRpc?: boolean },
   lockToken: BrowserLockToken,
 ): Promise<DispatchWaveResult> {
-  const { walPath, nowFn, cloud } = deps;
+  const { nowFn, cloud } = deps;
+  const walPath = normalizeDispatchWalPath(deps.walPath);
   const nowSec = Math.floor(nowFn() / 1000);
 
   await deps.reconcilePendingDispatchWal(Boolean(opts.reconcileBeforeDispatch));
@@ -389,8 +392,9 @@ export async function executeDispatchWaveOp(
       maxFreightFen: cfg.maxFreightFen,
       shouldAbort: opts.shouldAbort ?? deps.getShouldAbort(),
       onBeforeWeaverSubmit: ({ weaverId, weaverNo, targetOrderIds, parentOrderIdByTarget }) => {
+        const persistentWalPath = assertPersistentDispatchWalPath(walPath, "执行真实发件提交");
         const checkpointKey = deriveDispatchCheckpointKey({ weaverId, targetOrderIds });
-        upsertDispatchCheckpoint(walPath, {
+        upsertDispatchCheckpoint(persistentWalPath, {
           checkpointKey,
           ...walScopeFields,
           weaverId, weaverNo, targetOrderIds,

@@ -1,3 +1,4 @@
+import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -13,6 +14,7 @@ import {
   makeMockCloud,
   makeTransport,
   withEngine,
+  withTempDir,
   withWorkstationServer,
 } from "./_helpers.ts";
 
@@ -95,9 +97,10 @@ test("[PR-04 #12] wave-level confirm_once leaves collision_high_risk awaiting_co
     "admin.importDouyinLogistics": () => ({ pickupScheduledUpdated: 1 }),
   });
 
-  await withWorkstationServer(
-    { transport, cloudClient: cloud, waybillRetryDelaysMs: [0], initialConfig: { autopilotEnabled: true, autopilotMode: "confirm_once", autoReconcileDaily: false } },
-    async ({ ws, req }) => {
+  await withTempDir("wxtz-pr04-12-", async (tmpDir) => {
+    await withWorkstationServer(
+      { dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json"), transport, cloudClient: cloud, waybillRetryDelaysMs: [0], initialConfig: { autopilotEnabled: true, autopilotMode: "confirm_once", autoReconcileDaily: false } },
+      async ({ ws, req }) => {
       // 1) Wave-level confirm (no singleWeaverId): normal weaver & clean order submit, colliding orders stay awaiting_confirm
       const waveResp = await req("/api/workstation/dispatch", { body: { mode: "confirm_once", humanConfirmed: true } });
       assert.equal(waveResp.status, 200);
@@ -131,7 +134,8 @@ test("[PR-04 #12] wave-level confirm_once leaves collision_high_risk awaiting_co
         false,
       );
     },
-  );
+    );
+  });
 });
 
 test("[PR-04 #12] assist_fill locks backend & dispatchWriter against full_auto / humanConfirmed escalation, and Admin UI hides auto-submit", async () => {

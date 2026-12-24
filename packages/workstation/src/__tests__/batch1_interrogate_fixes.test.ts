@@ -425,106 +425,110 @@ test("[014fa68-Fix3] egoCdpDriver stops immediately via unified risk rules on di
   assert.equal(cancelCalls, 1, "cancel loop must abort after 1st task when detail indicates 登录已过期");
 
   // 3c. reship waybill backfill throws WorkstationFaultError(DOUDIAN_RATE_LIMITED, "http_429") -> must rethrow on 1st attempt
-  let reshipParcelCalls = 0;
-  const reshipBackfillDriver = new DoudianEgoCdpDriver({
-    cloud: makeMockCloud({
-      "admin.getCopilotStateSnapshot": () => ({
-        autoReshipTasks: [{
-          packageId: "pkg_v4",
-          externalOrderIds: ["6948200000000000001"],
-          parentExternalOrderIds: ["6948200000000000001"],
-          weaverId: "usr_w1",
-          weaverNo: "ZJ26101",
-          doudianAddressAlias: "D1-ZJ26101-林姨",
-          trackingNo: "YD_OLD",
-          failedCarrierCode: "yunda",
-          excludedCarriers: ["yunda"],
-          blockedCarriers: [],
-        }],
-      }),
-      "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
-    }),
-    waybillRetryDelaysMs: [0, 0, 0],
-    transport: makeTransport({
-      queryAftersalesByOrderIds: async () =>
-        makeCapture("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list", [{
-          url: "https://fxg.jinritemai.com/after_sale/pc/list",
-          status: 200,
-          body: { code: 0, data: { items: [], total: 0 } },
-        }]),
-      cancelOnlinePostPickup: async () => ({ outcome: "cancelled", trackingNo: "YD_OLD", detail: "cancelled" }),
-      executeOnlinePostGroup: async ({ input }) => ({
-        ok: true,
-        firstSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递"),
-        secondSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递"),
-        submitted: !input.dryRunReset,
-        resetDone: Boolean(input.dryRunReset),
-        capturedTrackingNos: [],
-        steps: [],
-      }),
-      capturePassiveJson: async () => {
-        reshipParcelCalls++;
-        throw new WorkstationFaultError("DOUDIAN_RATE_LIMITED", "http_429");
-      },
-    }),
-  });
-  await assert.rejects(() => reshipBackfillDriver.executeAutoReshipTasks(), (err: unknown) => classifyWorkstationFault(err).code === "DOUDIAN_RATE_LIMITED");
-  assert.equal(reshipParcelCalls, 1, "reship backfill must stop on 1st rate-limit error instead of retrying 3 times");
-
-  // 3d. dispatch wave waybill backfill throws WorkstationFaultError(DOUDIAN_RATE_LIMITED, "http_429") -> must rethrow on 1st attempt
-  let dispatchParcelCalls = 0;
-  const dispatchBackfillDriver = new DoudianEgoCdpDriver({
-    cloud: makeMockCloud({
-      "admin.listDoudianDispatchQueue": () => ({
-        groups: [{
-          weaverId: "usr_w1",
-          weaverNo: "ZJ26101",
-          doudianShopId: "shop_1",
-          doudianAddressAlias: "D1-ZJ26101-林姨",
-          doudianAddrSyncState: "synced",
-          packageCount: 1,
-          pickupScheduledCount: 0,
-          unscheduledPackageCount: 1,
-          riskLevel: "single",
-          commaOrderIds: "6948200000000000099",
-          unscheduledCommaOrderIds: "6948200000000000099",
-          packages: [{
-            packageId: "pkg_d1",
-            externalOrderIds: ["6948200000000000099"],
-            parentExternalOrderIds: ["6948200000000000099"],
-            skuSummary: "小熊 ×1",
-            buyerCity: "杭州",
+  await withTempDir("wxtz-fix3-reship-backfill-", async (tmpDir) => {
+    let reshipParcelCalls = 0;
+    const reshipBackfillDriver = new DoudianEgoCdpDriver({
+      dispatchCheckpointPath: path.join(tmpDir, "reship-wal.json"),
+      cloud: makeMockCloud({
+        "admin.getCopilotStateSnapshot": () => ({
+          autoReshipTasks: [{
+            packageId: "pkg_v4",
+            externalOrderIds: ["6948200000000000001"],
+            parentExternalOrderIds: ["6948200000000000001"],
+            weaverId: "usr_w1",
+            weaverNo: "ZJ26101",
+            doudianAddressAlias: "D1-ZJ26101-林姨",
+            trackingNo: "YD_OLD",
+            failedCarrierCode: "yunda",
+            excludedCarriers: ["yunda"],
+            blockedCarriers: [],
           }],
-        }],
+        }),
+        "admin.listDoudianDispatchQueue": () => ({ groups: [] }),
       }),
-    }),
-    waybillRetryDelaysMs: [0, 0, 0],
-    transport: makeTransport({
-      queryAftersalesByOrderIds: async () =>
-        makeCapture("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list", [{
-          url: "https://fxg.jinritemai.com/after_sale/pc/list",
-          status: 200,
-          body: { code: 0, data: { items: [], total: 0 } },
-        }]),
-      executeOnlinePostGroup: async ({ input }) => ({
-        ok: true,
-        firstSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递"),
-        secondSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递"),
-        submitted: true,
-        capturedTrackingNos: [],
-        steps: [],
+      waybillRetryDelaysMs: [0, 0, 0],
+      transport: makeTransport({
+        queryAftersalesByOrderIds: async () =>
+          makeCapture("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list", [{
+            url: "https://fxg.jinritemai.com/after_sale/pc/list",
+            status: 200,
+            body: { code: 0, data: { items: [], total: 0 } },
+          }]),
+        cancelOnlinePostPickup: async () => ({ outcome: "cancelled", trackingNo: "YD_OLD", detail: "cancelled" }),
+        executeOnlinePostGroup: async ({ input }) => ({
+          ok: true,
+          firstSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递"),
+          secondSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递"),
+          submitted: !input.dryRunReset,
+          resetDone: Boolean(input.dryRunReset),
+          capturedTrackingNos: [],
+          steps: [],
+        }),
+        capturePassiveJson: async () => {
+          reshipParcelCalls++;
+          throw new WorkstationFaultError("DOUDIAN_RATE_LIMITED", "http_429");
+        },
       }),
-      capturePassiveJson: async () => {
-        dispatchParcelCalls++;
-        throw new WorkstationFaultError("DOUDIAN_RATE_LIMITED", "http_429");
-      },
-    }),
+    });
+    await assert.rejects(() => reshipBackfillDriver.executeAutoReshipTasks(), (err: unknown) => classifyWorkstationFault(err).code === "DOUDIAN_RATE_LIMITED");
+    assert.equal(reshipParcelCalls, 1, "reship backfill must stop on 1st rate-limit error instead of retrying 3 times");
+
+    // 3d. dispatch wave waybill backfill throws WorkstationFaultError(DOUDIAN_RATE_LIMITED, "http_429") -> must rethrow on 1st attempt
+    let dispatchParcelCalls = 0;
+    const dispatchBackfillDriver = new DoudianEgoCdpDriver({
+      dispatchCheckpointPath: path.join(tmpDir, "dispatch-wal.json"),
+      cloud: makeMockCloud({
+        "admin.listDoudianDispatchQueue": () => ({
+          groups: [{
+            weaverId: "usr_w1",
+            weaverNo: "ZJ26101",
+            doudianShopId: "shop_1",
+            doudianAddressAlias: "D1-ZJ26101-林姨",
+            doudianAddrSyncState: "synced",
+            packageCount: 1,
+            pickupScheduledCount: 0,
+            unscheduledPackageCount: 1,
+            riskLevel: "single",
+            commaOrderIds: "6948200000000000099",
+            unscheduledCommaOrderIds: "6948200000000000099",
+            packages: [{
+              packageId: "pkg_d1",
+              externalOrderIds: ["6948200000000000099"],
+              parentExternalOrderIds: ["6948200000000000099"],
+              skuSummary: "小熊 ×1",
+              buyerCity: "杭州",
+            }],
+          }],
+        }),
+      }),
+      waybillRetryDelaysMs: [0, 0, 0],
+      transport: makeTransport({
+        queryAftersalesByOrderIds: async () =>
+          makeCapture("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list", [{
+            url: "https://fxg.jinritemai.com/after_sale/pc/list",
+            status: 200,
+            body: { code: 0, data: { items: [], total: 0 } },
+          }]),
+        executeOnlinePostGroup: async ({ input }) => ({
+          ok: true,
+          firstSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递"),
+          secondSnapshot: makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递"),
+          submitted: true,
+          capturedTrackingNos: [],
+          steps: [],
+        }),
+        capturePassiveJson: async () => {
+          dispatchParcelCalls++;
+          throw new WorkstationFaultError("DOUDIAN_RATE_LIMITED", "http_429");
+        },
+      }),
+    });
+    await assert.rejects(
+      () => dispatchBackfillDriver.executeDispatchWave({ mode: "full_auto" }),
+      (err: unknown) => classifyWorkstationFault(err).code === "DOUDIAN_RATE_LIMITED",
+    );
+    assert.equal(dispatchParcelCalls, 1, "dispatch wave backfill must stop on 1st rate-limit error instead of retrying 3 times");
   });
-  await assert.rejects(
-    () => dispatchBackfillDriver.executeDispatchWave({ mode: "full_auto" }),
-    (err: unknown) => classifyWorkstationFault(err).code === "DOUDIAN_RATE_LIMITED",
-  );
-  assert.equal(dispatchParcelCalls, 1, "dispatch wave backfill must stop on 1st rate-limit error instead of retrying 3 times");
 });
 
 test("[014fa68-Fix4] Track A & Track B keep paginating multi-child parent orders when total=0 and server caps pageSize <= searchIds.length", async () => {

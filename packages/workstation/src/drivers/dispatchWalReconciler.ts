@@ -23,6 +23,7 @@ import {
   isPendingDispatchCheckpoint,
   loadDispatchCheckpoints,
   loadPendingDispatchCheckpoints,
+  normalizeDispatchWalPath,
   saveDispatchCheckpoints,
   type DispatchWalStuckEntry,
   type DispatchWeaverCheckpoint,
@@ -404,9 +405,11 @@ export async function reconcileWalAfterParcelsImport(params: {
   currentEnvStage?: EnvStage;
 }): Promise<void> {
   const { walPath, logisticsRows, failedLogisticsOrderIds, cloud } = params;
-  if (!walPath || logisticsRows.length === 0) return;
+  const cleanWalPath = normalizeDispatchWalPath(walPath);
+  if (!cleanWalPath) return;
 
-  const existingCps = loadDispatchCheckpoints(walPath);
+  const existingCps = loadDispatchCheckpoints(cleanWalPath);
+  if (logisticsRows.length === 0) return;
   const scopedExistingCps = existingCps.filter(
     (cp) => !isPendingDispatchCheckpoint(cp) || !isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
   );
