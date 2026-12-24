@@ -656,7 +656,7 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       );
     }
 
-    // 4c. Half-way legacy migration recovery: targetStatePath already exists, legacy .dispatch-wal.json was left behind
+    // 4c. Half-way legacy migration recovery: targetStatePath was copied before crash (legacyStatePath still exists), legacy .dispatch-wal.json was left behind
     {
       const legacyDir = path.join(dir, "mig-half-legacy");
       const targetDir = path.join(dir, "mig-half-target");
@@ -665,6 +665,7 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       fs.mkdirSync(legacyDir, { recursive: true });
       fs.mkdirSync(targetDir, { recursive: true });
 
+      saveWorkstationState(legacyState, { workstationToken: "tok_legacy_halfway" });
       saveWorkstationState(targetState, { workstationToken: "tok_target_already_migrated" });
       const pendingWalPayload = [
         {
@@ -767,7 +768,7 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       assert.equal(loadDispatchCheckpoints(`${targetState}.dispatch-wal.json`)[0]?.weaverId, "usr_w2");
     }
 
-    // 4f. Identical legacy & target WAL (crash between rename and unlink) cleans up legacy idempotently
+    // 4f. Identical legacy & target WAL (crash between rename and unlink while legacyState still exists) cleans up legacy WAL idempotently
     {
       const legacyDir = path.join(dir, "mig-dup-legacy");
       const targetDir = path.join(dir, "mig-dup-target");
@@ -779,6 +780,7 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       const samePayload = [
         { weaverId: "usr_w1", weaverNo: "ZJ26101", targetOrderIds: ["6948220000000000048"], status: "submitting" as const, updatedAt: 10 },
       ];
+      saveWorkstationState(legacyState, { workstationToken: "tok_legacy_dup" });
       saveWorkstationState(targetState, { workstationToken: "tok_target" });
       saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, samePayload);
       saveDispatchCheckpoints(`${targetState}.dispatch-wal.json`, samePayload);
@@ -797,7 +799,8 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
     }
 
     // 4g. Already-migrated live install (targetState + active targetWal exist; stale legacy WAL differs, with or without legacyState)
-    //     must NOT throw false-positive DispatchWalStuckError and must keep target WAL authoritative and legacy WAL untouched
+    //     must NOT throw false-positive DispatchWalStuckError, keeps target WAL authoritative, and quarantines stale legacy WAL
+    //     so even if targetWal is later deleted, stale legacy checkpoints are NEVER resurrected
     for (const withLegacyState of [true, false]) {
       const legacyDir = path.join(dir, `mig-live-${withLegacyState ? "with-ls" : "no-ls"}-legacy`);
       const targetDir = path.join(dir, `mig-live-${withLegacyState ? "with-ls" : "no-ls"}-target`);
@@ -808,26 +811,41 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
 
       if (withLegacyState) saveWorkstationState(legacyState, { workstationToken: "tok_old_leftover" });
       saveWorkstationState(targetState, { workstationToken: "tok_live_authoritative" });
-      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, []);
+      const staleLegacyWal = [
+        { weaverId: "usr_stale", weaverNo: "ZJ26100", targetOrderIds: ["6948220000000000098"], status: "submitting" as const, updatedAt: 5 },
+      ];
+      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, staleLegacyWal);
       const liveTargetWal = [
         { weaverId: "usr_live", weaverNo: "ZJ26199", targetOrderIds: ["6948220000000000099"], status: "submitting" as const, updatedAt: 20 },
       ];
       saveDispatchCheckpoints(`${targetState}.dispatch-wal.json`, liveTargetWal);
 
-      const res = migrateLegacyWorkstationStateIfNeeded({
+      const migParams = {
         targetStatePath: targetState,
         legacyStatePath: legacyState,
         targetOverridePath: path.join(targetDir, "locators.override.json"),
         legacyOverridePath: path.join(legacyDir, "locators.override.json"),
         targetHotFolderDir: path.join(targetDir, "csv-hotfolder"),
         legacyHotFolderDir: path.join(legacyDir, "csv-hotfolder"),
-      });
+      };
+      const res = migrateLegacyWorkstationStateIfNeeded(migParams);
       assert.equal(res.migrated, false, `withLegacyState=${withLegacyState}: already-migrated install must not re-migrate or throw`);
       assert.deepEqual(loadDispatchCheckpoints(`${targetState}.dispatch-wal.json`), liveTargetWal, "live target WAL must remain authoritative");
-      assert.deepEqual(loadDispatchCheckpoints(`${legacyState}.dispatch-wal.json`), [], "stale legacy WAL must remain preserved untouched");
+      if (withLegacyState) {
+        assert.equal(fs.existsSync(`${legacyState}.dispatch-wal.json`), false, "stale legacy WAL must be quarantined off adoption path");
+        const backups = fs.readdirSync(legacyDir).filter((f) => f.includes(".dispatch-wal.json.stale-") && f.endsWith(".bak"));
+        assert.equal(backups.length, 1, "quarantined backup of stale legacy WAL must be preserved on disk");
+        assert.deepEqual(loadDispatchCheckpoints(path.join(legacyDir, backups[0]!)), staleLegacyWal);
+      }
+
+      // Even if operator later deletes target WAL to recover, next boot must NEVER resurrect the stale legacy WAL
+      fs.unlinkSync(`${targetState}.dispatch-wal.json`);
+      const resAfterClear = migrateLegacyWorkstationStateIfNeeded(migParams);
+      assert.equal(resAfterClear.migrated, false, `withLegacyState=${withLegacyState}: cleared target WAL must never resurrect stale legacy WAL`);
+      assert.equal(fs.existsSync(`${targetState}.dispatch-wal.json`), false);
     }
 
-    // 4h. Orphan legacy WAL when neither legacyState nor targetState exists is ignored (no false-positive migration)
+    // 4h. Completed migration (targetState exists, legacyState already removed, targetWal absent) ignores any leftover orphan legacy WAL
     {
       const legacyDir = path.join(dir, "mig-orphan-legacy");
       const targetDir = path.join(dir, "mig-orphan-target");
@@ -835,7 +853,10 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       const targetState = path.join(targetDir, "workstation-state.json");
       fs.mkdirSync(legacyDir, { recursive: true });
       fs.mkdirSync(targetDir, { recursive: true });
-      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, []);
+      saveWorkstationState(targetState, { workstationToken: "tok_target_only" });
+      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, [
+        { weaverId: "usr_orphan", weaverNo: "ZJ26100", targetOrderIds: ["6948220000000000097"], status: "submitting", updatedAt: 1 },
+      ]);
 
       const res = migrateLegacyWorkstationStateIfNeeded({
         targetStatePath: targetState,

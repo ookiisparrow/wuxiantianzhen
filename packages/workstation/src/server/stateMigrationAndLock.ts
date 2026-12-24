@@ -60,6 +60,17 @@ function atomicCopyFile0600(srcPath: string, dstPath: string, transformText?: (r
   return true;
 }
 
+function quarantineStaleLegacyWal(legacyWalPath: string): string | null {
+  const backupPath = `${legacyWalPath}.stale-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.bak`;
+  try {
+    fs.renameSync(legacyWalPath, backupPath);
+    return backupPath;
+  } catch (err) {
+    warnIfNotEnoent(err, `quarantine stale legacy WAL ${legacyWalPath} failed`);
+    return null;
+  }
+}
+
 function reconcileLegacyWalMigration(
   legacyWalPath: string,
   targetWalPath: string,
@@ -98,8 +109,9 @@ function reconcileLegacyWalMigration(
     }
     if (!legacyBuf.equals(targetBuf)) {
       if (!opts.activeStateMigration) {
+        const quarantinedPath = quarantineStaleLegacyWal(legacyWalPath);
         console.warn(
-          `[workstation] target WAL ${targetWalPath} already active and differs from stale legacy WAL ${legacyWalPath}; keeping target authoritative`,
+          `[workstation] target WAL ${targetWalPath} already active and differs from stale legacy WAL ${legacyWalPath}; keeping target authoritative${quarantinedPath ? ` and quarantined legacy WAL to ${quarantinedPath}` : ""}`,
         );
         return { migrated: false, pendingLegacyUnlink: false };
       }
@@ -150,13 +162,13 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
   const legacyHotFolderDir = params?.legacyHotFolderDir ?? LEGACY_LOCAL_DEV_HOT_FOLDER_DIR;
   if (path.resolve(targetStatePath) === path.resolve(legacyStatePath)) return { migrated: false };
 
-  const targetStateExists = fs.existsSync(targetStatePath);
   const legacyStateExists = fs.existsSync(legacyStatePath);
-  if (!targetStateExists && !legacyStateExists) {
+  if (!legacyStateExists) {
     return { migrated: false };
   }
 
-  const activeStateMigration = !targetStateExists && legacyStateExists;
+  const targetStateExists = fs.existsSync(targetStatePath);
+  const activeStateMigration = !targetStateExists;
   const legacyWalPath = `${legacyStatePath}.dispatch-wal.json`;
   const targetWalPath = `${targetStatePath}.dispatch-wal.json`;
 
