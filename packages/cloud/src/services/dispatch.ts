@@ -9,7 +9,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
-import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
+import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, releaseConfigLease, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
@@ -85,33 +85,29 @@ interface ScoredCandidate {
 }
 const isCasAbort = (err: unknown): boolean => err instanceof TxAbortSentinel || (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT);
 async function acquireDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<boolean> {
-  const expiresAt = now + DISPATCH_TICK_LOCK_TTL_MS;
-  const lockDoc: DispatchTickLockDoc = { _id: DISPATCH_TICK_LOCK_ID, holderId, expiresAt, value: { holderId, expiresAt }, updatedBy: "dispatch_tick", updatedAt: now };
-  const isExpired = (cur: DispatchTickLockDoc): boolean => {
-    const exp = typeof cur.expiresAt === "number" ? cur.expiresAt : Number(cur.value?.expiresAt ?? 0);
-    return !Number.isFinite(exp) || exp <= now;
-  };
-  const upd = await db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc);
-  if (upd.updated) return true;
-  if (!upd.doc) {
-    if ((await db.insert<DispatchTickLockDoc>(COLLECTIONS.CONFIG, lockDoc)).inserted) return true;
-    return (await db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc)).updated;
-  }
-  return false;
+  const res = await acquireConfigLease<DispatchTickLockDoc>(db, {
+    key: DISPATCH_TICK_LOCK_ID,
+    holderId,
+    ttlMs: DISPATCH_TICK_LOCK_TTL_MS,
+    nowUtcMs: now,
+    buildDoc: (_prev, { holderId: h, expiresAt }) => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: h, expiresAt, value: { holderId: h, expiresAt }, updatedBy: "dispatch_tick", updatedAt: now }),
+  });
+  return res.acquired;
 }
 async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<void> {
-  let rel: { updated: boolean; doc: DispatchTickLockDoc | null } = { updated: false, doc: null };
+  let released = false;
   let releaseErr: string | undefined;
   try {
-    rel = await db.atomicUpdate<DispatchTickLockDoc>(
-      COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,
-      (cur) => cur.holderId === holderId || cur.value?.holderId === holderId,
-      () => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: now }),
-    );
+    released = (await releaseConfigLease<DispatchTickLockDoc>(db, {
+      key: DISPATCH_TICK_LOCK_ID,
+      holderId,
+      nowUtcMs: now,
+      buildDoc: () => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: now }),
+    })).released;
   } catch (err: unknown) {
     releaseErr = err instanceof Error ? err.message : String(err);
   }
-  if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId, ...(releaseErr ? { error: releaseErr } : {}) }));
+  if (!released) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId, ...(releaseErr ? { error: releaseErr } : {}) }));
 }
 const EMPTY_ORDER_IDS_HOLD_REASON = "包裹关联子订单列表为空（orderIds 为空），已拦截自动派单并转人工核查";
 const hasEmptyOrderIds = (pkg: OrderPackageDoc): boolean => !Array.isArray(pkg.orderIds) || pkg.orderIds.length === 0;

@@ -1,11 +1,11 @@
 import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type WeaverStockDoc, type AcceptEntityId } from "@wxtz/shared";
 import { shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
-  APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertIndexedFindWhere,
+  APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertConfigLeaseWriteAllowed, assertIndexedFindWhere,
   assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, compareByOrderField,
   deepFreeze, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
-  type DbAdapter, type DbDocInput, type DbFilter, type DbFindWhereOptions, type DbPrimitive,
-  type DbRangeCondition, type ExactTypedDbFilter, type PuttableCollectionForDoc, type PuttableCollectionName,
+  type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive,
+  type DbRangeCondition, type DbWriteDoc, type DbWriteId, type ExactTypedDbFilter, type PuttableCollectionForDoc, type PuttableCollectionName,
   type TxDbAdapter, type TypedDbFilter
 } from "../kit/db.ts";
 
@@ -357,6 +357,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   private async insertRaw(col: CollectionName, doc: BaseDoc): Promise<{ inserted: boolean }> {
     assertSafeDocId(doc._id, col);
+    assertConfigLeaseWriteAllowed(col, doc._id);
     assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
     if (!this.isTransaction) {
@@ -378,9 +379,9 @@ export class WxCloudDbAdapter implements DbAdapter {
       catch (err: unknown) { if (isDuplicateKeyError(err)) return { inserted: false }; throw err; }
     });
   }
-  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<{ inserted: boolean }> {
     return this.insertRaw(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
@@ -388,6 +389,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(doc._id, col);
+    assertConfigLeaseWriteAllowed(col, doc._id);
     assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
     return this.serializeIfTx(async () => {
@@ -395,15 +397,16 @@ export class WxCloudDbAdapter implements DbAdapter {
       this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
     });
   }
-  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<void> {
     return this.putRaw(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
   private async atomicUpdateRaw<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     assertSafeDocId(id, col);
+    assertConfigLeaseWriteAllowed(col, id);
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
       try { current = extractSingleDoc<T>(await txDb.collection(col).doc(id).get(), id); } catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
@@ -431,9 +434,9 @@ export class WxCloudDbAdapter implements DbAdapter {
     };
     return this.isTransaction ? this.serializeIfTx(() => exec(this.db)) : this.runTransactionWithRetry(exec);
   }
-  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    id: DbWriteId<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, Id>,
     guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }> {
@@ -443,6 +446,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
     assertSafeDocId(id, col);
+    assertConfigLeaseWriteAllowed(col, id);
     return this.serializeIfTx(async () => {
       try {
         const res = await this.db.collection(col).doc(id).remove();
@@ -453,9 +457,9 @@ export class WxCloudDbAdapter implements DbAdapter {
       catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
     });
   }
-  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+  remove<C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: C,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+    id: DbWriteId<NoInfer<C>, Id>,
   ): Promise<boolean> {
     return this.removeRaw(col, id);
   }

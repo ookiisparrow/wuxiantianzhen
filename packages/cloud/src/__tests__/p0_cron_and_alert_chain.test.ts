@@ -28,6 +28,7 @@ import {
   ALERT_OUTBOX_LEGACY_STATE_DOC_ID,
   ALERT_OUTBOX_SCENE,
   InMemoryDb,
+  acquireConfigLease,
   alertClaimDocId,
   alertOutboxDocId,
   cleanupLegacyConfigAlertOutbox,
@@ -38,6 +39,9 @@ import {
   mergeSystemConfig,
   migrateLegacyConfigAlertOutbox,
   readMaskedCloudAlertWebhook,
+  recordCronWatchdogStatus,
+  releaseConfigLease,
+  renewConfigLease,
   replayOrClearAlertOutboxDeadLetter,
   resolveCloudAlertWebhookUrl,
   restoreLegacyConfigAlertOutboxSnapshot,
@@ -235,9 +239,31 @@ test("P0-1.3: cronJob_* writes running pre-marker, records failed + alert + webh
     assert.deepEqual(wdProdAgain.scheduledCronCatchup.caughtUp, []);
 
     // 3. Exhausted job (attempts >= 3) emits cron_job_exhausted alert + webhook + SMS and escalates health to red
-    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: "cronJob_dailySettleAndReconcile",
-      value: {
+    const exSeedHolder = `seed_ex_${cst0230}`;
+    await acquireConfigLease(h.db, {
+      key: "cronJob_dailySettleAndReconcile",
+      holderId: exSeedHolder,
+      ttlMs: 3 * MINUTE_MS,
+      nowUtcMs: cst0230,
+      buildDoc: (_prev, { holderId, expiresAt }) => ({
+        _id: "cronJob_dailySettleAndReconcile",
+        jobKey: "dailySettleAndReconcile",
+        periodKey: ymd,
+        status: "running",
+        holderId,
+        leaseExpiresAt: expiresAt,
+        startedAt: cst0230,
+        value: { jobKey: "dailySettleAndReconcile", periodKey: ymd, status: "running", holderId, leaseExpiresAt: expiresAt, startedAt: cst0230 },
+        updatedBy: "system_cron",
+        updatedAt: cst0230,
+      }),
+    });
+    await releaseConfigLease(h.db, {
+      key: "cronJob_dailySettleAndReconcile",
+      holderId: exSeedHolder,
+      nowUtcMs: cst0230,
+      buildDoc: () => ({
+        _id: "cronJob_dailySettleAndReconcile",
         jobKey: "dailySettleAndReconcile",
         periodKey: ymd,
         status: "failed",
@@ -245,9 +271,22 @@ test("P0-1.3: cronJob_* writes running pre-marker, records failed + alert + webh
         failedAt: cst0230,
         attempts: 3,
         lastError: "PERSISTENT_DB_ERROR",
-      },
-      updatedBy: "system_cron",
-      updatedAt: cst0230,
+        holderId: null,
+        leaseExpiresAt: 0,
+        value: {
+          jobKey: "dailySettleAndReconcile",
+          periodKey: ymd,
+          status: "failed",
+          startedAt: cst0230,
+          failedAt: cst0230,
+          attempts: 3,
+          lastError: "PERSISTENT_DB_ERROR",
+          holderId: null,
+          leaseExpiresAt: 0,
+        },
+        updatedBy: "system_cron",
+        updatedAt: cst0230,
+      }),
     });
     const hcRed = await h.admin<SystemHealthReport>("admin.systemHealthCheck", {}, cst0230 + 10 * MINUTE_MS);
     assert.equal(hcRed.checks.ledgerReconcile.status, "red");
@@ -538,20 +577,34 @@ test("P0-3.1: runTrackedCronJob serializes concurrent invocations via CAS lease,
   // Verify scheduledCronCatchup ignores CAS_CONFLICT when it races into runTrackedCronJob against an active lease from a prior period
   const hRace = createHarness({ extra: { envStage: "prod" } });
   const prevYmd = formatCstCompactYmd(cst0230 - DAY_MS);
-  await hRace.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: "cronJob_dailySettleAndReconcile",
-    value: {
+  await acquireConfigLease(hRace.db, {
+    key: "cronJob_dailySettleAndReconcile",
+    holderId: "lease_other_instance",
+    ttlMs: 3 * MINUTE_MS,
+    nowUtcMs: cst0230 - MINUTE_MS,
+    buildDoc: (_prev, { holderId, expiresAt }) => ({
+      _id: "cronJob_dailySettleAndReconcile",
       jobKey: "dailySettleAndReconcile",
       periodKey: prevYmd,
       status: "running",
-      holderId: "lease_other_instance",
-      leaseExpiresAt: cst0230 + 2 * MINUTE_MS,
+      holderId,
+      leaseExpiresAt: expiresAt,
       startedAt: cst0230 - MINUTE_MS,
       attempts: 1,
       lastError: null,
-    },
-    updatedBy: "system_cron",
-    updatedAt: cst0230 - MINUTE_MS,
+      value: {
+        jobKey: "dailySettleAndReconcile",
+        periodKey: prevYmd,
+        status: "running",
+        holderId,
+        leaseExpiresAt: expiresAt,
+        startedAt: cst0230 - MINUTE_MS,
+        attempts: 1,
+        lastError: null,
+      },
+      updatedBy: "system_cron",
+      updatedAt: cst0230 - MINUTE_MS,
+    }),
   });
   const wdRace = await hRace.cron("cron.fiveMinuteWatchdog", {}, cst0230);
   assert.equal(wdRace.scheduledCronCatchup.failed, undefined);
@@ -1163,4 +1216,172 @@ test("PR-01d: legacy CONFIG-only, dual records, already-sent, DLQ replay, mid-fl
     if (prevSimOnly === undefined) delete process.env.WXTZ_SIM_ONLY;
     else process.env.WXTZ_SIM_ONLY = prevSimOnly;
   }
+});
+
+test("PR-05: sole lease write entry enforces single holder concurrency, active renewal, expiry reclaim, stale holder fencing, and watchdog-vs-dispatchTick non-duplication", async () => {
+  const db = new InMemoryDb();
+  const base = Date.parse("2026-12-16T10:00:00+08:00");
+  const ttlMs = 3 * MINUTE_MS;
+
+  const mkCronLeaseDoc = (holderId: string, expiresAt: number, at: number): SystemConfigDoc => ({
+    _id: "cronJob_dispatchTick",
+    jobKey: "dispatchTick",
+    periodKey: "20261216H10M00",
+    status: "running",
+    holderId,
+    leaseExpiresAt: expiresAt,
+    startedAt: at,
+    attempts: 1,
+    consecutiveFailures: 0,
+    lastError: null,
+    value: { jobKey: "dispatchTick", periodKey: "20261216H10M00", status: "running", holderId, leaseExpiresAt: expiresAt, startedAt: at, attempts: 1, consecutiveFailures: 0, lastError: null },
+    updatedBy: "system_cron",
+    updatedAt: at,
+  });
+
+  // 1. Concurrent acquire on cronJob_dispatchTick yields exactly one winner
+  const racers = await Promise.all([
+    acquireConfigLease(db, { key: "cronJob_dispatchTick", holderId: "h_a", ttlMs, nowUtcMs: base, buildDoc: (_p, l) => mkCronLeaseDoc(l.holderId, l.expiresAt, base) }),
+    acquireConfigLease(db, { key: "cronJob_dispatchTick", holderId: "h_b", ttlMs, nowUtcMs: base, buildDoc: (_p, l) => mkCronLeaseDoc(l.holderId, l.expiresAt, base) }),
+    acquireConfigLease(db, { key: "cronJob_dispatchTick", holderId: "h_c", ttlMs, nowUtcMs: base, buildDoc: (_p, l) => mkCronLeaseDoc(l.holderId, l.expiresAt, base) }),
+  ]);
+  const winners = racers.filter((r) => r.acquired);
+  assert.equal(winners.length, 1, "only one concurrent acquirer may hold cronJob_dispatchTick");
+  const winnerHolder = String(winners[0]?.doc?.value?.holderId ?? "");
+  const loserHolder = winnerHolder === "h_a" ? "h_b" : "h_a";
+
+  // 2. Active renewal extends TTL only for current holder; wrong holder rejected; contender still blocked
+  const badRenew = await renewConfigLease(db, { key: "cronJob_dispatchTick", holderId: loserHolder, ttlMs, nowUtcMs: base + 2 * MINUTE_MS });
+  assert.equal(badRenew.renewed, false);
+
+  const okRenew = await renewConfigLease(db, { key: "cronJob_dispatchTick", holderId: winnerHolder, ttlMs, nowUtcMs: base + 2 * MINUTE_MS });
+  assert.equal(okRenew.renewed, true);
+  assert.equal(okRenew.doc?.value?.leaseExpiresAt, base + 5 * MINUTE_MS);
+
+  const blockedDuringRenewed = await acquireConfigLease(db, {
+    key: "cronJob_dispatchTick",
+    holderId: "h_contender",
+    ttlMs,
+    nowUtcMs: base + 4 * MINUTE_MS,
+    buildDoc: (_p, l) => mkCronLeaseDoc(l.holderId, l.expiresAt, base + 4 * MINUTE_MS),
+  });
+  assert.equal(blockedDuringRenewed.acquired, false);
+
+  // 3. After renewed expiry, expired holder cannot renew; new holder reclaims; stale holder cannot release or overwrite new lease
+  const expiredRenew = await renewConfigLease(db, { key: "cronJob_dispatchTick", holderId: winnerHolder, ttlMs, nowUtcMs: base + 5 * MINUTE_MS });
+  assert.equal(expiredRenew.renewed, false, "expired lease cannot be revived via renewConfigLease");
+
+  const reclaimed = await acquireConfigLease(db, {
+    key: "cronJob_dispatchTick",
+    holderId: "h_reclaimer",
+    ttlMs,
+    nowUtcMs: base + 5 * MINUTE_MS,
+    buildDoc: (_p, l) => mkCronLeaseDoc(l.holderId, l.expiresAt, base + 5 * MINUTE_MS),
+  });
+  assert.equal(reclaimed.acquired, true);
+  assert.equal(reclaimed.doc?.value?.holderId, "h_reclaimer");
+
+  const staleRelease = await releaseConfigLease(db, {
+    key: "cronJob_dispatchTick",
+    holderId: winnerHolder,
+    nowUtcMs: base + 5 * MINUTE_MS + 1000,
+    buildDoc: () => ({ _id: "cronJob_dispatchTick", status: "succeeded", holderId: null, leaseExpiresAt: 0, value: { status: "succeeded", holderId: null, leaseExpiresAt: 0 }, updatedBy: "system_cron", updatedAt: base + 5 * MINUTE_MS + 1000 }),
+  });
+  assert.equal(staleRelease.released, false, "stale holder must not release reclaimed lease");
+  const stillHeld = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  assert.equal(stillHeld?.value?.holderId, "h_reclaimer");
+  assert.equal(stillHeld?.value?.status, "running");
+
+  // 4. Malformed acquire/release doc shapes are rejected by lease write boundary
+  await assert.rejects(
+    () => releaseConfigLease(db, {
+      key: "cronJob_dispatchTick",
+      holderId: "h_reclaimer",
+      nowUtcMs: base + 6 * MINUTE_MS,
+      buildDoc: (cur) => ({ ...cur, status: "running", holderId: null, leaseExpiresAt: 0, value: { ...cur.value, status: "running", holderId: null, leaseExpiresAt: 0 } }),
+    }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  const validRelease = await releaseConfigLease(db, {
+    key: "cronJob_dispatchTick",
+    holderId: "h_reclaimer",
+    nowUtcMs: base + 6 * MINUTE_MS,
+    buildDoc: (cur) => ({ ...cur, status: "succeeded", holderId: null, leaseExpiresAt: 0, value: { ...cur.value, status: "succeeded", holderId: null, leaseExpiresAt: 0 }, updatedAt: base + 6 * MINUTE_MS }),
+  });
+  assert.equal(validRelease.released, true);
+
+  // 5. dispatchTickLock shares the exact same acquire/renew/release lease boundary
+  const dtl1 = await acquireConfigLease(db, {
+    key: "dispatchTickLock",
+    holderId: "dtl_1",
+    ttlMs: 180_000,
+    nowUtcMs: base,
+    buildDoc: (_p, l) => ({ _id: "dispatchTickLock", holderId: l.holderId, expiresAt: l.expiresAt, value: { holderId: l.holderId, expiresAt: l.expiresAt }, updatedBy: "dispatch_tick", updatedAt: base }),
+  });
+  assert.equal(dtl1.acquired, true);
+  const dtlRenew = await renewConfigLease(db, { key: "dispatchTickLock", holderId: "dtl_1", ttlMs: 180_000, nowUtcMs: base + 120_000 });
+  assert.equal(dtlRenew.renewed, true);
+  assert.equal(dtlRenew.doc?.value?.expiresAt, base + 300_000);
+  const dtlWrongRelease = await releaseConfigLease(db, {
+    key: "dispatchTickLock",
+    holderId: "dtl_wrong",
+    nowUtcMs: base + 130_000,
+    buildDoc: () => ({ _id: "dispatchTickLock", holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: base + 130_000 }),
+  });
+  assert.equal(dtlWrongRelease.released, false);
+
+  // 6. recordCronWatchdogStatus preserves lastSucceededAt across subsequent failure
+  await recordCronWatchdogStatus(db, { jobKey: "fiveMinuteWatchdog", status: "succeeded", lastSucceededAt: base, finishedAt: base, lastError: null }, base);
+  await recordCronWatchdogStatus(db, { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: base + 5 * MINUTE_MS, lastError: "SUBTASK_ERR" }, base + 5 * MINUTE_MS);
+  const wdStatus = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog");
+  assert.equal(wdStatus?.value?.status, "failed");
+  assert.equal(wdStatus?.value?.lastSucceededAt, base);
+  assert.equal(wdStatus?.value?.lastError, "SUBTASK_ERR");
+
+  // 7. dispatchTick x fiveMinuteWatchdog race: watchdog does not duplicate running dispatchTick, reclaims after expiry, and fences stale worker
+  const h = createHarness({ extra: { envStage: "prod" } });
+  const tDispatch = Date.parse("2026-12-16T10:00:00+08:00");
+  await h.cron("cron.dispatchTick", {}, tDispatch - 15 * MINUTE_MS);
+
+  let dispatchBodyRuns = 0;
+  let holdDispatch = true;
+  let onEntered!: () => void;
+  let releaseDispatch!: () => void;
+  const entered = new Promise<void>((r) => { onEntered = r; });
+  const gate = new Promise<void>((r) => { releaseDispatch = r; });
+  const origFindWhere = h.db.findWhere.bind(h.db);
+  h.db.findWhere = (async (col: any, filter: any, refine: any, opts: any) => {
+    if (col === COLLECTIONS.ORDER_PACKAGES && filter?.status === "confirming") {
+      dispatchBodyRuns += 1;
+      if (holdDispatch) {
+        holdDispatch = false;
+        onEntered();
+        await gate;
+      }
+    }
+    return origFindWhere(col, filter, refine, opts);
+  }) as typeof h.db.findWhere;
+
+  const slowDispatch = h.call("cron.dispatchTick", {}, { invocationSource: "timer", nowUtcMs: tDispatch });
+  await entered;
+
+  // Watchdog runs while dispatchTick lease is still active (within 3m) -> must NOT duplicate dispatchTick
+  const wdActive = await h.cron("cron.fiveMinuteWatchdog", {}, tDispatch + MINUTE_MS);
+  assert.equal(wdActive.scheduledCronCatchup.failed, undefined);
+  assert.ok(!wdActive.scheduledCronCatchup.caughtUp.includes("dispatchTick"));
+  assert.equal(dispatchBodyRuns, 1);
+
+  // Watchdog runs after 3m lease expiry -> reclaims expired lease and succeeds
+  const tWdReclaim = tDispatch + 4 * MINUTE_MS;
+  const wdReclaim = await h.cron("cron.fiveMinuteWatchdog", {}, tWdReclaim);
+  assert.ok(wdReclaim.scheduledCronCatchup.caughtUp.includes("dispatchTick"));
+  assert.equal(dispatchBodyRuns, 2);
+
+  // Stale slow worker finishes -> fenced release must NOT overwrite watchdog's lastSucceededAt
+  releaseDispatch();
+  await slowDispatch;
+  const finalDt = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  assert.equal(finalDt?.value?.status, "succeeded");
+  assert.equal(finalDt?.value?.lastSucceededAt, tWdReclaim);
+  assert.equal(finalDt?.value?.holderId, null);
 });

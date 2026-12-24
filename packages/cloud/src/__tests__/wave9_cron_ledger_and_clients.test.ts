@@ -8,9 +8,9 @@ import {
   type ProductDoc, type SettlementBatchDoc, type SystemConfigDoc, type WeaverStockDoc, asSkuCode,
 } from "@wxtz/shared";
 import {
-  InMemoryDb, accrueSettledPackage, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
+  InMemoryDb, accrueSettledPackage, acquireConfigLease, bagStickerId, commitDouyinImport, createSettlementBatchAndExportBankCsv,
   dispatchOfferId, dispatchPoolTick, encryptBankCardV2, getHeadPatternForWeaver, ledgerKeyAccrue,
-  paymentId, recordPackageLogisticsLoss, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
+  paymentId, recordPackageLogisticsLoss, releaseConfigLease, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
   upsertReviewerAccount, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
 import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0, seedDoc } from "./_helpers.ts";
@@ -82,22 +82,47 @@ test("Wave 9 [M2-08 & M2-09]: dispatchTickLock TTL >= 180s with lockContended fl
   ]);
 
   // Verify lockContended when lock already held
-  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: "dispatchTickLock", value: { holderId: "other", expiresAt: now + 180_000 }, holderId: "other", expiresAt: now + 180_000, updatedBy: "test", updatedAt: now,
-  } as any);
+  await acquireConfigLease(db, {
+    key: "dispatchTickLock",
+    holderId: "other",
+    ttlMs: 180_000,
+    nowUtcMs: now,
+    buildDoc: (_prev, { holderId, expiresAt }) => ({
+      _id: "dispatchTickLock",
+      holderId,
+      expiresAt,
+      value: { holderId, expiresAt },
+      updatedBy: "test",
+      updatedAt: now,
+    }),
+  });
   const contended = await dispatchPoolTick(db, { nowUtcMs: now });
   assert.equal(contended.lockContended, true, "dispatchPoolTick must expose lockContended=true when lock is busy");
-  await db.remove(COLLECTIONS.CONFIG, "dispatchTickLock");
+  await releaseConfigLease(db, {
+    key: "dispatchTickLock",
+    holderId: "other",
+    nowUtcMs: now,
+    buildDoc: () => ({
+      _id: "dispatchTickLock",
+      holderId: "",
+      expiresAt: 0,
+      value: { holderId: "", expiresAt: 0 },
+      updatedBy: "test",
+      updatedAt: now,
+    }),
+  });
 
   // Verify lock TTL >= 180s during execution (spy atomicUpdate)
   let observedLockTtlMs = 0;
-  const origInsert = db.insert.bind(db);
-  db.insert = (async (col: any, doc: any) => {
-    if (col === COLLECTIONS.CONFIG && doc?._id === "dispatchTickLock") {
-      observedLockTtlMs = Number(doc.expiresAt ?? doc.value?.expiresAt ?? 0) - now;
+  const origAtomicUpdate = db.atomicUpdate.bind(db);
+  db.atomicUpdate = (async (col: any, id: any, guard: any, mutate: any) => {
+    const res = await origAtomicUpdate(col, id, guard, mutate);
+    if (col === COLLECTIONS.CONFIG && id === "dispatchTickLock" && res.updated && res.doc) {
+      const exp = Number((res.doc as any).expiresAt ?? (res.doc as any).value?.expiresAt ?? 0);
+      if (exp > 0) observedLockTtlMs = Math.max(observedLockTtlMs, exp - now);
     }
-    return origInsert(col, doc);
-  }) as typeof db.insert;
+    return res;
+  }) as typeof db.atomicUpdate;
 
   // M2-09: spot order must NOT offer to resting stock weaver AND must NOT downgrade to MTO weaver
   const res = await dispatchPoolTick(db, { nowUtcMs: now });

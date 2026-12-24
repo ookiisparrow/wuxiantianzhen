@@ -10,7 +10,7 @@ import {
   DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, extractConfigPayload, getTypedConfig,
   isWithinDispatchWindowCst, mergeSystemConfig, readConfigValue, resolveDispatchWindow, type KnownSystemConfigMap,
 } from "../kit/config.ts";
-import { atomicPatchStateDoc, type DbAdapter } from "../kit/db.ts";
+import { acquireConfigLease, atomicPatchStateDoc, recordCronWatchdogStatus, releaseConfigLease, type DbAdapter, type ManagedConfigLeaseKey } from "../kit/db.ts";
 import { paymentId } from "../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { readPlainRecord, requirePlainObject, requireString } from "../kit/parse.ts";
@@ -101,34 +101,34 @@ async function sendCronEscalationAlerts(
 export async function runTrackedCronJob<T>(
   db: DbAdapter, opts: { now: number; notifyPort: SmsPort; jobKey: TrackedCronJobKey; periodKey: string; partialFailureReason?: (res: T) => string | undefined }, fn: () => Promise<T>,
 ): Promise<T> {
-  const { now, jobKey, periodKey } = opts, ledgerKey = `cronJob_${jobKey}`, leaseId = `lease_${now}_${Math.random().toString(36).slice(2, 10)}`;
-  const canAcquire = (cur: SystemConfigDoc | null): boolean => {
-    if (cfgStr(cur, "status") !== "running") return true;
-    const leaseExp = cfgFinNum(cur, "leaseExpiresAt"), startedAt = cfgFinNum(cur, "startedAt");
-    return (leaseExp && leaseExp > 0 ? leaseExp : startedAt !== undefined ? startedAt + CRON_LEASE_MS : 0) <= now;
-  };
+  const { now, jobKey, periodKey } = opts;
+  const ledgerKey: ManagedConfigLeaseKey = `cronJob_${jobKey}`;
+  const leaseId = `lease_${now}_${Math.random().toString(36).slice(2, 10)}`;
   const winKey = (pk: string) => (jobKey === "dispatchTick" ? pk.slice(0, 8) : pk), alertPk = jobKey === "dispatchTick" ? periodKey.slice(0, 11) : periodKey;
-  let acqAttempts = 1, prevFails = 0;
-  const buildRunDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
-    const prevPeriod = cfgStr(prevDoc, "periodKey"), prevAtt = cfgNonNegInt(prevDoc, "attempts") ?? 0, prevFailN = cfgNonNegInt(prevDoc, "consecutiveFailures");
-    const sameWin = Boolean(prevPeriod) && winKey(prevPeriod) === winKey(periodKey);
-    prevFails = !sameWin ? 0 : prevFailN ?? (cfgStr(prevDoc, "status") === "failed" ? prevAtt : 0);
-    acqAttempts = prevPeriod === periodKey ? prevAtt + 1 : 1;
-    return mkCfgDoc(ledgerKey, { ...extractConfigPayload(prevDoc), jobKey, periodKey, status: "running", holderId: leaseId, leaseExpiresAt: now + CRON_LEASE_MS, startedAt: now, attempts: acqAttempts, consecutiveFailures: prevFails, lastError: null }, now);
-  };
-  let acquired = false, acquiredDoc: SystemConfigDoc | null = null;
-  const upd = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, ledgerKey, canAcquire, buildRunDoc);
-  if (upd.updated) { acquired = true; acquiredDoc = upd.doc; }
-  else if (!(await db.get<SystemConfigDoc>(C.CONFIG, ledgerKey))) {
-    const fresh = buildRunDoc(null), ins = await db.insert<SystemConfigDoc>(C.CONFIG, fresh);
-    if (ins.inserted) { acquired = true; acquiredDoc = fresh; }
-    else { const retry = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, ledgerKey, canAcquire, buildRunDoc); acquired = retry.updated; acquiredDoc = retry.doc; }
-  }
-  if (!acquired) throw new AppError(ERROR_CODES.CAS_CONFLICT, `定时任务 ${jobKey} 正在执行中（租约未到期），拒绝并发重入`);
-  const attempts = readConfigValue<number>(acquiredDoc, "attempts", acqAttempts);
+  const acq = await acquireConfigLease<SystemConfigDoc>(db, {
+    key: ledgerKey,
+    holderId: leaseId,
+    ttlMs: CRON_LEASE_MS,
+    nowUtcMs: now,
+    buildDoc: (prevDoc, { holderId, expiresAt }) => {
+      const prevPeriod = cfgStr(prevDoc, "periodKey"), prevAtt = cfgNonNegInt(prevDoc, "attempts") ?? 0, prevFailN = cfgNonNegInt(prevDoc, "consecutiveFailures");
+      const sameWin = Boolean(prevPeriod) && winKey(prevPeriod) === winKey(periodKey);
+      const prevFails = !sameWin ? 0 : prevFailN ?? (cfgStr(prevDoc, "status") === "failed" ? prevAtt : 0);
+      const nextAttempts = prevPeriod === periodKey ? prevAtt + 1 : 1;
+      return mkCfgDoc(ledgerKey, { ...extractConfigPayload(prevDoc), jobKey, periodKey, status: "running", holderId, leaseExpiresAt: expiresAt, startedAt: now, attempts: nextAttempts, consecutiveFailures: prevFails, lastError: null }, now);
+    },
+  });
+  if (!acq.acquired || !acq.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `定时任务 ${jobKey} 正在执行中（租约未到期），拒绝并发重入`);
+  const attempts = cfgNonNegInt(acq.doc, "attempts") ?? 1;
+  const prevFails = cfgNonNegInt(acq.doc, "consecutiveFailures") ?? 0;
   const finalize = async (patch: Record<string, unknown>) => {
-    const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, ledgerKey, (c) => cfgStr(c, "holderId") === leaseId, (c) => mkCfgDoc(ledgerKey, { ...extractConfigPayload(c), ...patch, holderId: null, leaseExpiresAt: 0 }, now));
-    if (!res.updated) warnLog("cron.finalizeLeaseMissed", { ledgerKey, leaseId });
+    const res = await releaseConfigLease<SystemConfigDoc>(db, {
+      key: ledgerKey,
+      holderId: leaseId,
+      nowUtcMs: now,
+      buildDoc: (c) => mkCfgDoc(ledgerKey, { ...extractConfigPayload(c), ...patch, holderId: null, leaseExpiresAt: 0 }, now),
+    });
+    if (!res.released) warnLog("cron.finalizeLeaseMissed", { ledgerKey, leaseId });
   };
   try {
     const result = await fn(), partial = opts.partialFailureReason?.(result);
@@ -567,7 +567,7 @@ export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrd
   }
   const errors: Record<string, string> = { ...subErrs, ...alertErrs };
   try {
-    await mergeSystemConfig(db, "cronJob_fiveMinuteWatchdog", Object.keys(errors).length === 0 ? { jobKey: "fiveMinuteWatchdog", status: "succeeded", lastSucceededAt: now, finishedAt: now, lastError: null } : { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: now, lastError: JSON.stringify(errors).slice(0, 500) }, now, undefined, "system_cron");
+    await recordCronWatchdogStatus(db, Object.keys(errors).length === 0 ? { jobKey: "fiveMinuteWatchdog", status: "succeeded", lastSucceededAt: now, finishedAt: now, lastError: null } : { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: now, lastError: JSON.stringify(errors).slice(0, 500) }, now);
   } catch (e: unknown) { logSystemError("cron.fiveMinuteWatchdog", "persistWatchdogTimestamp", e, { requestId }); errors.persistWatchdogTimestamp = errMsgOf(e); }
   return {
     offers, stock, sla, unpaidOrders, smsReminders, pickupRetries, overdueMpPickups, selfShipAutoConfirm, wxShippingRetries, stuckRefunds,
