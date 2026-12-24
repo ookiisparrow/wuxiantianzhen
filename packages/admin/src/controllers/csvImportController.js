@@ -309,8 +309,11 @@ export async function handlePublishProduct(alsoPushDoudian) {
   else {
     const guard = captureEnvGuard();
     const cloneRes = await createWorkstationProduct(res.doudianDraftSpec);
-    if (!guard.isCurrent()) return;
     const pid = String(cloneRes?.productId ?? "").trim();
+    if (!guard.isCurrent()) {
+      if (cloneRes?.ok && pid) showToast(`环境已切换，抖店商品 ${pid} 已创建但未回绑，请切回原环境手动核对`, 5500);
+      return;
+    }
     /** @type {string[]} */
     const bindFailures = [];
     if (cloneRes?.ok && pid) {

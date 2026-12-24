@@ -405,6 +405,7 @@ test("PR-23 (3): Duplicate clicks and concurrent identical writes trigger only a
 
     const stopGate = deferred<Response>();
     let stopCount = 0;
+    STATE.busy = true;
     globalThis.fetch = (async (u: any) => {
       if (String(u).endsWith("/api/workstation/stop")) {
         stopCount++;
@@ -416,9 +417,10 @@ test("PR-23 (3): Duplicate clicks and concurrent identical writes trigger only a
     const s1 = stopWorkstationNow();
     const s2 = stopWorkstationNow();
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(stopCount, 1, "Double-clicking stopWorkstationNow must trigger only one POST /api/workstation/stop");
+    assert.equal(stopCount, 1, "Emergency stop must still fire while STATE.busy is true and double-click must trigger only one POST /api/workstation/stop");
     stopGate.resolve(jsonResp({ ok: true, data: { running: false, config: { autopilotEnabled: false } } }));
     await Promise.all([s1, s2]);
+    STATE.busy = false;
 
     const restartGate = deferred<Response>();
     let restartCount = 0;

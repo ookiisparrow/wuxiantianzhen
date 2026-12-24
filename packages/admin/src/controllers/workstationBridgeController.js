@@ -20,6 +20,7 @@ import {
 export const MODE_TO_WS = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
 
 let manualStopSeq = 0;
+let stopInFlight = false;
 let envSwitchSeq = 0;
 let inFlightWakePromise = /** @type {Promise<boolean> | null} */ (null);
 let inFlightRestartPromise = /** @type {Promise<{ ok: boolean; message?: string }> | null} */ (null);
@@ -755,15 +756,23 @@ export function reconnectWsWithToast() {
   else showToast("正在尝试连接本机电脑助手…");
 }
 
-export const stopWorkstationNow = () => runAction(async () => {
+export async function stopWorkstationNow() {
+  if (stopInFlight) return;
+  stopInFlight = true;
   const guard = captureEnvGuard();
-  manualStopSeq++;
-  await callWsSnap("/api/workstation/stop", {});
-  if (!guard.isCurrent()) return;
-  addLog("已停止当前任务，并暂停自动运行");
-  showToast("已停止当前任务，并暂停了自动运行。需要时点「恢复自动」。", 5000);
-  renderWorkstationRailOnly();
-}, "停止任务");
+  try {
+    manualStopSeq++;
+    await callWsSnap("/api/workstation/stop", {});
+    if (!guard.isCurrent()) return;
+    addLog("已停止当前任务，并暂停自动运行");
+    showToast("已停止当前任务，并暂停了自动运行。需要时点「恢复自动」。", 5000);
+    renderWorkstationRailOnly();
+  } catch (err) {
+    if (guard.isCurrent()) handleActionError(err, "停止任务");
+  } finally {
+    stopInFlight = false;
+  }
+}
 
 export const grantWorkstation30d = () => runAction(async () => {
   if (!STATE.wsOnline) throw new Error("请先连接本机电脑助手再授权");
