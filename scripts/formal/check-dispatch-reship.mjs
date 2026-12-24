@@ -27,7 +27,7 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES (Tier-1) in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "2172ad4";
+export const SYNC_COMMIT = "eca1575";
 export const SYNC_COVERED_SHA256 = "ce0c11903729ec3f6fdf9adbb144717eec0b8a3d025dfd89286534f98a3d419d";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
