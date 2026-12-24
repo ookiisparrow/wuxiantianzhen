@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const DISPATCH_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs");
 const ORDER_SPLIT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-order-split-stock.mjs");
+const CRON_LEASE_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-cron-lease-watchdog.mjs");
 const BYPASS_RANGE_SCRIPT = path.join(ROOT, "scripts/audit/bypass-range.mjs");
 const AUDIT_DIR = path.join(ROOT, "scripts/audit");
 const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
@@ -43,6 +44,17 @@ type OrderSplitModule = Record<string, unknown> & {
   collectEffectiveOrderSplitCoveredFiles: (rootDir?: string) => string[];
   computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateOrderSplitStockDrift: (opts?: {
+    rootDir?: string;
+    syncCommit?: string;
+    skipGit?: boolean;
+    skipSany?: boolean;
+  }) => OrderSplitDriftReport;
+};
+
+type CronLeaseModule = {
+  collectEffectiveCronLeaseCoveredFiles: (rootDir?: string) => string[];
+  computeCoveredFilesHash: (rootDir?: string) => string;
+  evaluateCronLeaseWatchdogDrift: (opts?: {
     rootDir?: string;
     syncCommit?: string;
     skipGit?: boolean;
@@ -425,9 +437,10 @@ test("T17d.2 (R2B-05): B32 probes uncoupled new DOMParser() without .parseFromSt
   );
 });
 
-test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for both DispatchReship and OrderSplitStock", async () => {
+test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, and CronLeaseWatchdog", async () => {
   const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
+  const cronLeaseMod = (await import(pathToFileURL(CRON_LEASE_SCRIPT_PATH).href)) as CronLeaseModule;
 
   const staleDispatch = dispatchMod.evaluateFormalDrift({ rootDir: ROOT, syncCommit: "ef4e1fa" });
   assert.equal(staleDispatch.ok, false);
@@ -444,4 +457,19 @@ test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for both D
   assert.equal(staleOrderSplit.coveredHashMatched, true);
   assert.ok(staleOrderSplit.staleSyncCommits.length > 0);
   assert.ok(staleOrderSplit.committedDiff.length > 0);
+
+  const staleCronLease = cronLeaseMod.evaluateCronLeaseWatchdogDrift({
+    rootDir: ROOT,
+    syncCommit: "ef4e1fa",
+    skipSany: true,
+  });
+  assert.equal(staleCronLease.ok, false);
+  assert.equal(staleCronLease.coveredHashMatched, true);
+  assert.ok(staleCronLease.staleSyncCommits.length > 0);
+  assert.ok(staleCronLease.committedDiff.length > 0);
+
+  const cronEffective = cronLeaseMod.collectEffectiveCronLeaseCoveredFiles(ROOT);
+  assert.equal(cronEffective.length, 9);
+  assert.equal(cronEffective.includes("packages/cloud/src/services/dispatch.ts"), false);
+  assert.equal(cronEffective.includes("packages/cloud/src/services/buyerMall.ts"), false);
 });

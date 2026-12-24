@@ -11,7 +11,13 @@ import {
   REQUIRED_MAIN_INVARIANTS,
   SYNC_COMMIT,
   SYNC_COVERED_SHA256,
+  TIER1_ALLOWED_SUPPORT_IMPORTS,
+  TIER2_SHELL_GUARDS,
   checkSkillSyncParity,
+  checkTier1RelativeSidecars,
+  checkTier2ShellGuards,
+  collectEffectiveCronLeaseCoveredFiles,
+  computeCoveredFilesHash,
   evaluateCronLeaseWatchdogDrift,
   runCronLeaseWatchdogCheck,
   validateCronLeaseWatchdogConfigs,
@@ -139,10 +145,261 @@ test("CronLeaseWatchdog configs, mutant registration, and SKILL parity pass", ()
   assert.equal(drift.ok, true, JSON.stringify({
     coveredHashMismatch: drift.coveredHashMismatch,
     staleSyncMismatch: drift.staleSyncMismatch,
+    sidecarMismatches: drift.sidecarMismatches,
+    tier2Failures: drift.tier2Failures,
     skillMismatches: drift.skillMismatches,
     cfgErrors: drift.cfgValidation.errors,
     gitError: drift.gitError,
   }));
+  assert.equal(drift.effectiveCoveredFiles.length, 9);
+  assert.equal(drift.tier2CheckedFiles.length, TIER2_SHELL_GUARDS.length);
+  assert.ok(TIER1_ALLOWED_SUPPORT_IMPORTS.size >= 14);
+  for (const dropped of [
+    "packages/cloud/src/services/buyerMall.ts",
+    "packages/cloud/src/services/fulfillment.ts",
+    "packages/cloud/src/services/dispatch.ts",
+    "packages/cloud/src/runtime/routes/system.ts",
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/shared/src/crochetValidator.ts",
+  ]) {
+    assert.equal(
+      drift.effectiveCoveredFiles.includes(dropped),
+      false,
+      `Expected ${dropped} to be excluded from non-transitive Tier-1 hash`,
+    );
+  }
+});
+
+function createTempCronRepoCopy() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-cron-dual-tier-"));
+  for (const relDir of [
+    "packages/cloud/src",
+    "packages/shared/src",
+    "formal/cron-lease-watchdog",
+    ".agents/skills/verify-cron-lease-watchdog-formal",
+  ]) {
+    fs.cpSync(path.join(ROOT, relDir), path.join(tmpRoot, relDir), {
+      recursive: true,
+      filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
+    });
+  }
+  return tmpRoot;
+}
+
+test("CronLeaseWatchdog dual-tier guards: zero false drift on benign/peripheral edits and fail-closed on Tier-1, sidecar, and Tier-2 mutations", () => {
+  const tmpRoot = createTempCronRepoCopy();
+  try {
+    const baseHash = computeCoveredFilesHash(tmpRoot);
+    const baseDrift = evaluateCronLeaseWatchdogDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+    assert.equal(baseDrift.ok, true, JSON.stringify(baseDrift));
+
+    const benignTargets = [
+      ...TIER2_SHELL_GUARDS.map((g) => g.file),
+      "packages/cloud/src/services/buyerMall.ts",
+      "packages/cloud/src/services/fulfillment.ts",
+      "packages/cloud/src/kit/alerts.ts",
+    ];
+    for (const rel of benignTargets) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      try {
+        fs.writeFileSync(abs, `${orig}\n// benign unrelated edit\nexport const __cronBenignProbe = 1;\n`, "utf8");
+        assert.equal(computeCoveredFilesHash(tmpRoot), baseHash);
+        const benignDrift = evaluateCronLeaseWatchdogDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(benignDrift.ok, true, `Benign edit in ${rel} must produce 0 false drift`);
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const tier1Mutations = [
+      [
+        "systemOpsService.ts stale lease wrong release (drop holderId fence)",
+        "packages/cloud/src/services/systemOpsService.ts",
+        '(c) => cfgStr(c, "holderId") === leaseId,',
+        "() => true,",
+      ],
+      [
+        "systemOpsService.ts watchdog overlaps active unexpired lease",
+        "packages/cloud/src/services/systemOpsService.ts",
+        'if (docPk === spec.periodKey && docSt === "running" && (runExp === undefined || runExp > now)) continue;',
+        "void runExp;",
+      ],
+      [
+        "wxCloudAdapter.ts CAS guard bypass in atomicUpdateRaw",
+        "packages/cloud/src/runtime/wxCloudAdapter.ts",
+        "if (!guard(frozenCurrent)) return { updated: false, doc: structuredClone(current) };",
+        "void guard(frozenCurrent);",
+      ],
+    ];
+    for (const [label, rel, search, replace] of tier1Mutations) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      const mutated = orig.replace(search, replace);
+      assert.notEqual(mutated, orig, `Expected target for [${label}]`);
+      try {
+        fs.writeFileSync(abs, mutated, "utf8");
+        const drift = evaluateCronLeaseWatchdogDrift({ rootDir: tmpRoot, skipGit: true, skipSany: true });
+        assert.equal(drift.ok, false, `Tier-1 must reject [${label}]`);
+        assert.match(drift.coveredHashMismatch ?? "", /SHA-256 mismatch/);
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const tier2Mutations = [
+      [
+        "dispatch.ts TTL changed from 180_000",
+        "packages/cloud/src/services/dispatch.ts",
+        "const DISPATCH_TICK_LOCK_TTL_MS = 180_000;",
+        "const DISPATCH_TICK_LOCK_TTL_MS = 60_000;",
+        "dispatch_tick_lock_ttl_3min",
+      ],
+      [
+        "dispatch.ts isExpired polarity flip",
+        "packages/cloud/src/services/dispatch.ts",
+        "return !Number.isFinite(exp) || exp <= now;",
+        "return !Number.isFinite(exp) || exp > now;",
+        "acquire_dispatch_tick_lock_cas_and_ttl_reclaim",
+      ],
+      [
+        "dispatch.ts fenced release bypass",
+        "packages/cloud/src/services/dispatch.ts",
+        "(cur) => cur.holderId === holderId || cur.value?.holderId === holderId,",
+        "() => true,",
+        "release_dispatch_tick_lock_fenced_by_holder",
+      ],
+      [
+        "dispatch.ts skip releaseDispatchTickLock in finally",
+        "packages/cloud/src/services/dispatch.ts",
+        "await releaseDispatchTickLock(db, lockHolderId, now);",
+        "void lockHolderId;",
+        "dispatch_pool_tick_acquires_lock_and_releases_in_finally",
+      ],
+      [
+        "routes/system.ts drop assertCronCaller",
+        "packages/cloud/src/runtime/routes/system.ts",
+        "await assertCronCaller(rc.ctx, rc.now);",
+        "void rc.now;",
+        "cron_route_enforces_assert_cron_caller",
+      ],
+      [
+        "routes/system.ts bypass runDispatchTickCron",
+        "packages/cloud/src/runtime/routes/system.ts",
+        "systemOps.runDispatchTickCron(ctx.db, { now, maxWaitingPerTick: optionalBoundedInt(p.maxWaitingPerTick, \"maxWaitingPerTick\", 1, 500), notifyPort: ctx.ports.notify, dispatchTick: (params) => dispatch.dispatchPoolTick(ctx.db, params) })",
+        "dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now })",
+        "cron_dispatch_tick_wired_via_run_dispatch_tick_cron",
+      ],
+      [
+        "routes/system.ts drop envStage from fiveMinuteWatchdog",
+        "packages/cloud/src/runtime/routes/system.ts",
+        "now, requestId, envStage: ctx.envStage,",
+        "now, requestId, envStage: undefined,",
+        "cron_five_minute_watchdog_wired_with_dispatch_tick_catchup",
+      ],
+      [
+        "resilience.ts lower FIVE_MINUTE_WATCHDOG_STALE_MS",
+        "packages/cloud/src/kit/resilience.ts",
+        "export const FIVE_MINUTE_WATCHDOG_STALE_MS = 20 * MINUTE_MS;",
+        "export const FIVE_MINUTE_WATCHDOG_STALE_MS = 120 * MINUTE_MS;",
+        "cron_health_stale_thresholds_preserved",
+      ],
+      [
+        "resilience.ts remove failCount >= 3 red escalation",
+        "packages/cloud/src/kit/resilience.ts",
+        'escalateCloudCrons(failCount >= 3 ? "red" : "yellow", `整点派单定时任务失败（连续第 ${failCount} 次）：${cronDispatchInfo.lastError || "未知错误"}`);',
+        'escalateCloudCrons("yellow", `整点派单定时任务失败（连续第 ${failCount} 次）：${cronDispatchInfo.lastError || "未知错误"}`);',
+        "health_check_reads_cron_lease_docs_and_escalates_stale_or_failed",
+      ],
+      [
+        "config.ts drop dispatchTickLock from PROTECTED_EXACT",
+        "packages/cloud/src/kit/config.ts",
+        'const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+        'const PROTECTED_EXACT = new Set(["settlementBatchLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+        "dispatch_tick_lock_hard_protected",
+      ],
+      [
+        "config.ts drop cronJob_ write guard in mergeSystemConfig",
+        "packages/cloud/src/kit/config.ts",
+        '(cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron") ||',
+        "false ||",
+        "merge_system_config_blocks_non_cron_lease_and_alert_writes",
+      ],
+      [
+        "db.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
+        "packages/cloud/src/kit/db.ts",
+        "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+        "void guard;",
+        "in_memory_db_atomic_update_and_insert_cas_semantics",
+      ],
+    ];
+    for (const [label, rel, search, replace, expectedRule] of tier2Mutations) {
+      const abs = path.join(tmpRoot, rel);
+      const orig = fs.readFileSync(abs, "utf8");
+      const mutated = orig.replace(search, replace);
+      assert.notEqual(mutated, orig, `Expected target for [${label}]`);
+      try {
+        fs.writeFileSync(abs, mutated, "utf8");
+        const tier2 = checkTier2ShellGuards(tmpRoot);
+        assert.equal(tier2.ok, false, `Tier-2 must reject [${label}]`);
+        assert.ok(
+          tier2.failures.some((f) => f.includes(expectedRule)),
+          `Expected failure [${expectedRule}] for [${label}], got ${JSON.stringify(tier2.failures)}`,
+        );
+      } finally {
+        fs.writeFileSync(abs, orig, "utf8");
+      }
+    }
+
+    const sysOpsAbs = path.join(tmpRoot, "packages/cloud/src/services/systemOpsService.ts");
+    const origSysOps = fs.readFileSync(sysOpsAbs, "utf8");
+    const rogueAbs = path.join(tmpRoot, "packages/cloud/src/kit/__rogueCronSidecar.ts");
+    try {
+      fs.writeFileSync(rogueAbs, "export const rogue = 1;\n", "utf8");
+      fs.writeFileSync(sysOpsAbs, `import { rogue } from "../kit/__rogueCronSidecar.ts";\nvoid rogue;\n${origSysOps}`, "utf8");
+      const sidecarErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(sidecarErrs.some((e) => e.includes("__rogueCronSidecar.ts") && e.includes("unlisted local sidecar")));
+
+      fs.writeFileSync(sysOpsAbs, `export async function __dyn(p: string) { return import(p); }\n${origSysOps}`, "utf8");
+      const dynErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(dynErrs.some((e) => e.includes("unresolvable dynamic import")));
+
+      fs.writeFileSync(sysOpsAbs, `import { x } from "../kit/__nonexistent_cron_dep.ts";\nvoid x;\n${origSysOps}`, "utf8");
+      const missingErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(missingErrs.some((e) => e.includes("unresolved relative import")));
+    } finally {
+      fs.writeFileSync(sysOpsAbs, origSysOps, "utf8");
+      fs.rmSync(rogueAbs, { force: true });
+    }
+
+    const wxAbs = path.join(tmpRoot, "packages/cloud/src/runtime/wxCloudAdapter.ts");
+    const origWx = fs.readFileSync(wxAbs, "utf8");
+    try {
+      fs.writeFileSync(wxAbs, `import { validatePatternJson } from "@wxtz/shared/crochetValidator.ts";\nvoid validatePatternJson;\n${origWx}`, "utf8");
+      const subpathErrs = checkTier1RelativeSidecars(tmpRoot);
+      assert.ok(subpathErrs.some((e) => e.includes("crochetValidator.ts") && e.includes("unlisted local sidecar")));
+    } finally {
+      fs.writeFileSync(wxAbs, origWx, "utf8");
+    }
+
+    const skillAbs = path.join(tmpRoot, ".agents/skills/verify-cron-lease-watchdog-formal/SKILL.md");
+    const origSkill = fs.readFileSync(skillAbs, "utf8");
+    try {
+      fs.writeFileSync(skillAbs, origSkill.replace("`packages/cloud/src/kit/config.ts`", "`packages/cloud/src/kit/redacted.ts`"), "utf8");
+      const parityErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
+      assert.ok(parityErrs.some((e) => e.includes("TIER2_SHELL_GUARDS") && e.includes("packages/cloud/src/kit/config.ts")));
+    } finally {
+      fs.writeFileSync(skillAbs, origSkill, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  assert.equal(collectEffectiveCronLeaseCoveredFiles(ROOT).length, 9);
+  const stale = evaluateCronLeaseWatchdogDrift({ rootDir: ROOT, syncCommit: "ef4e1fa", skipSany: true });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.coveredHashMatched, true);
+  assert.ok(stale.staleSyncCommits.length > 0);
 });
 
 test("CronLeaseWatchdog drift and config validators fail closed on tampering", () => {
