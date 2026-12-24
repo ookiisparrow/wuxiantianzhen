@@ -222,36 +222,118 @@ test("PR-22a.1 (3 path configs): explicit path, default derived path, and no per
 
 test("PR-22a.2 (Matrix #1 write failure): WAL write failure blocks real dispatch (direct & pipelined) and rolls back reship accounting cleanly", async () => {
   await withTempDir("wxtz-pr22a-write-fail-", async (dir) => {
-    // 2a. Unconditional write-failure path (parent path is a regular file -> ENOTDIR on any OS / user, incl. root)
+    // 2a. Unconditional write-failure path (parent path becomes a regular file -> ENOTDIR on any OS / user, incl. root)
+    //     Covers direct dispatch, pipelined dispatch, AND auto-reship cancel-only rollback even under uid=0.
     const blockerFile = path.join(dir, "not-a-dir");
     fs.writeFileSync(blockerFile, "blocker", "utf8");
     const invalidWalPath = path.join(blockerFile, "dispatch-wal.json");
-    let invalidPathSubmits = 0;
-    const invalidPathDriver = new DoudianEgoCdpDriver({
-      dispatchCheckpointPath: invalidWalPath,
-      doudianShopId: "D1",
-      getCloudEnvStage: () => "local",
-      cloud: makeIdleCloud({
-        "admin.listDoudianDispatchQueue": () => ({
-          groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948220000000000009"] })],
-        }),
-      }),
-      transport: makeTransport({
-        capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } } }),
-        async executeOnlinePostGroup({ input }) {
-          invalidPathSubmits++;
-          return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD22A_NEVER"]);
-        },
-      }),
-    });
-    await assert.rejects(
-      () => invalidPathDriver.executeDispatchWave({ mode: "full_auto" }),
-      /ENOTDIR|EACCES|EPERM|DISPATCH_WAL/,
-      "unwritable parent path must fail closed before real dispatch",
-    );
-    assert.equal(invalidPathSubmits, 0, "0 external submits when WAL parent path is unwritable");
+    const assertWriteFailureBlocksDispatchAndReship = async (
+      failingWalPath: string,
+      label: string,
+      opts?: { corruptWalParentOnCancel?: string },
+    ) => {
+      for (const pipelined of [false, true]) {
+        let submitClicked = 0;
+        const driver = new DoudianEgoCdpDriver({
+          dispatchCheckpointPath: failingWalPath,
+          doudianShopId: "D1",
+          getCloudEnvStage: () => "local",
+          cloud: makeIdleCloud({
+            "admin.listDoudianDispatchQueue": () => ({
+              groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948220000000000010"] })],
+            }),
+          }),
+          transport: makeTransport({
+            supportsPipelinedSubmitHook: pipelined,
+            capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } } }),
+            async executeOnlinePostGroup({ input, beforeSubmitClick }) {
+              if (pipelined) await beforeSubmitClick?.();
+              submitClicked++;
+              return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD22A_NEVER"]);
+            },
+          }),
+        });
 
-    // 2b. Read-only directory write failure (direct & pipelined dispatch + auto-reship rollback)
+        await assert.rejects(
+          () => driver.executeDispatchWave({ mode: "full_auto" }),
+          /ENOTDIR|EACCES|EPERM|EROFS|DISPATCH_WAL/,
+          `${label} (pipelined=${pipelined}): WAL write failure must block real dispatch`,
+        );
+        assert.equal(submitClicked, 0, `${label} (pipelined=${pipelined}): external submit must NOT fire when WAL write fails`);
+      }
+
+      // Auto-reship: if WAL write fails inside beforeSubmitClick right after cancel, recordAutoReshipCancelOnly is reported and booking never fires
+      const reshipWalDir = opts?.corruptWalParentOnCancel ?? null;
+      const reshipWalPath = reshipWalDir ? path.join(reshipWalDir, "dispatch-wal.json") : failingWalPath;
+      if (reshipWalDir) {
+        fs.mkdirSync(reshipWalDir, { recursive: true, mode: 0o700 });
+        saveDispatchCheckpoints(reshipWalPath, []);
+      }
+      let reshipSubmitClicked = 0;
+      const cancelOnlyCalls: Array<Record<string, unknown>> = [];
+      const reshipDriver = new DoudianEgoCdpDriver({
+        dispatchCheckpointPath: reshipWalPath,
+        doudianShopId: "D1",
+        getCloudEnvStage: () => "local",
+        cloud: makeIdleCloud({
+          "admin.getCopilotStateSnapshot": () => ({
+            autoReshipTasks: [
+              {
+                packageId: "pkg_reship_wfail",
+                externalOrderIds: ["6948220000000000011"],
+                weaverId: "usr_w1",
+                weaverNo: "ZJ26101",
+                doudianAddressAlias: "D1-ZJ26101-林姨",
+                trackingNo: "YD_OLD_WFAIL",
+                failedCarrierCode: "yunda",
+              },
+            ],
+          }),
+          "admin.recordAutoReshipCancelOnly": (p) => {
+            cancelOnlyCalls.push(p);
+            return { ok: true };
+          },
+        }),
+        transport: makeTransport({
+          capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } } }),
+          async cancelOnlinePostPickup({ trackingNo }) {
+            if (reshipWalDir) {
+              fs.rmSync(reshipWalDir, { recursive: true, force: true });
+              fs.writeFileSync(reshipWalDir, "enotdir-blocker", "utf8");
+            }
+            return { outcome: "cancelled", trackingNo, detail: "cancelled" };
+          },
+          async executeOnlinePostGroup({ input, beforeSubmitClick }) {
+            if (input.dryRunReset) {
+              const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+              return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+            }
+            await beforeSubmitClick?.();
+            reshipSubmitClicked++;
+            return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["ZT_NEVER"], "中通快递");
+          },
+        }),
+      });
+
+      await assert.rejects(
+        () => reshipDriver.executeAutoReshipTasks(),
+        /ENOTDIR|EACCES|EPERM|EROFS|DISPATCH_WAL/,
+        `${label}: auto-reship must fail closed when WAL write fails`,
+      );
+      assert.equal(reshipSubmitClicked, 0, `${label}: auto-reship must NOT click submit when WAL write fails`);
+      assert.equal(
+        cancelOnlyCalls.length,
+        1,
+        `${label}: cloud must be notified via recordAutoReshipCancelOnly when rebook aborts after cancel due to WAL write failure`,
+      );
+      assert.equal(cancelOnlyCalls[0]?.expectedTrackingNo, "YD_OLD_WFAIL");
+    };
+
+    await assertWriteFailureBlocksDispatchAndReship(invalidWalPath, "ENOTDIR parent", {
+      corruptWalParentOnCancel: path.join(dir, "reship-enotdir-parent"),
+    });
+
+    // 2b. Read-only directory write failure (additional check when non-root so chmod 0500 enforces EACCES)
     const roDir = path.join(dir, "readonly-wal-dir");
     fs.mkdirSync(roDir, { recursive: true, mode: 0o700 });
     const walPath = path.join(roDir, "dispatch-wal.json");
@@ -261,87 +343,7 @@ test("PR-22a.2 (Matrix #1 write failure): WAL write failure blocks real dispatch
     if (!isRoot) {
       fs.chmodSync(roDir, 0o500);
       try {
-        for (const pipelined of [false, true]) {
-          let submitClicked = 0;
-          const driver = new DoudianEgoCdpDriver({
-            dispatchCheckpointPath: walPath,
-            doudianShopId: "D1",
-            getCloudEnvStage: () => "local",
-            cloud: makeIdleCloud({
-              "admin.listDoudianDispatchQueue": () => ({
-                groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948220000000000010"] })],
-              }),
-            }),
-            transport: makeTransport({
-              supportsPipelinedSubmitHook: pipelined,
-              capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } } }),
-              async executeOnlinePostGroup({ input, beforeSubmitClick }) {
-                if (pipelined) await beforeSubmitClick?.();
-                submitClicked++;
-                return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD22A_NEVER"]);
-              },
-            }),
-          });
-
-          await assert.rejects(
-            () => driver.executeDispatchWave({ mode: "full_auto" }),
-            /EACCES|EPERM|EROFS|DISPATCH_WAL/,
-            `pipelined=${pipelined}: WAL write failure must block real dispatch`,
-          );
-          assert.equal(submitClicked, 0, `pipelined=${pipelined}: external submit must NOT fire when WAL write fails`);
-        }
-
-        // 2b. Auto-reship: if WAL write fails inside beforeSubmitClick right after cancel, recordAutoReshipCancelOnly is reported and booking never fires
-        let reshipSubmitClicked = 0;
-        const cancelOnlyCalls: Array<Record<string, unknown>> = [];
-        const reshipDriver = new DoudianEgoCdpDriver({
-          dispatchCheckpointPath: walPath,
-          doudianShopId: "D1",
-          getCloudEnvStage: () => "local",
-          cloud: makeIdleCloud({
-            "admin.getCopilotStateSnapshot": () => ({
-              autoReshipTasks: [
-                {
-                  packageId: "pkg_reship_wfail",
-                  externalOrderIds: ["6948220000000000011"],
-                  weaverId: "usr_w1",
-                  weaverNo: "ZJ26101",
-                  doudianAddressAlias: "D1-ZJ26101-林姨",
-                  trackingNo: "YD_OLD_WFAIL",
-                  failedCarrierCode: "yunda",
-                },
-              ],
-            }),
-            "admin.recordAutoReshipCancelOnly": (p) => {
-              cancelOnlyCalls.push(p);
-              return { ok: true };
-            },
-          }),
-          transport: makeTransport({
-            capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } } }),
-            async cancelOnlinePostPickup({ trackingNo }) {
-              return { outcome: "cancelled", trackingNo, detail: "cancelled" };
-            },
-            async executeOnlinePostGroup({ input, beforeSubmitClick }) {
-              if (input.dryRunReset) {
-                const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
-                return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: false, resetDone: true, capturedTrackingNos: [] };
-              }
-              await beforeSubmitClick?.();
-              reshipSubmitClicked++;
-              return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["ZT_NEVER"], "中通快递");
-            },
-          }),
-        });
-
-        await assert.rejects(
-          () => reshipDriver.executeAutoReshipTasks(),
-          /EACCES|EPERM|EROFS|DISPATCH_WAL/,
-          "auto-reship must fail closed when WAL write fails",
-        );
-        assert.equal(reshipSubmitClicked, 0, "auto-reship must NOT click submit when WAL write fails");
-        assert.equal(cancelOnlyCalls.length, 1, "cloud must be notified via recordAutoReshipCancelOnly when rebook aborts after cancel due to WAL write failure");
-        assert.equal(cancelOnlyCalls[0]?.expectedTrackingNo, "YD_OLD_WFAIL");
+        await assertWriteFailureBlocksDispatchAndReship(walPath, "chmod 0500 dir");
       } finally {
         fs.chmodSync(roDir, 0o700);
       }
@@ -473,9 +475,15 @@ test("PR-22a.3 (Matrix #2 & #3): intent-recorded unknown outcome reconciles by b
     let m3BookingCalls = 0;
     let m3CancelCalls = 0;
 
+    const m3DispatchKey = deriveDispatchCheckpointKey({ weaverId: "usr_w1", targetOrderIds: [m3OrderId] });
+    const m3ReshipKey = deriveDispatchCheckpointKey({
+      checkpointKey: "reship:pkg_m3_reship",
+      weaverId: "usr_w2",
+      targetOrderIds: ["6948220000000000031"],
+    });
     saveDispatchCheckpoints(walPath, [
       {
-        checkpointKey: `dispatch:usr_w1:${m3OrderId}`,
+        checkpointKey: m3DispatchKey,
         doudianShopId: "D1",
         cloudEnvStage: "local",
         weaverId: "usr_w1",
@@ -487,7 +495,7 @@ test("PR-22a.3 (Matrix #2 & #3): intent-recorded unknown outcome reconciles by b
         updatedAt: Date.now() - 3_000,
       },
       {
-        checkpointKey: "reship:pkg_m3_reship",
+        checkpointKey: m3ReshipKey,
         packageId: "pkg_m3_reship",
         doudianShopId: "D1",
         cloudEnvStage: "local",
@@ -723,7 +731,8 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       assert.equal(fs.existsSync(`${targetState}.dispatch-wal.json`), false, "target WAL must not be initialized empty");
     }
 
-    // 4e. Split-brain conflict (legacy WAL and target WAL both exist with DIFFERENT bytes) fails closed and preserves both files
+    // 4e. Active-migration split-brain (!targetState && legacyState, yet BOTH legacy WAL and target WAL exist with DIFFERENT bytes)
+    //     fails closed, preserves both WAL files, and does NOT migrate state
     {
       const legacyDir = path.join(dir, "mig-split-legacy");
       const targetDir = path.join(dir, "mig-split-target");
@@ -732,7 +741,7 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       fs.mkdirSync(legacyDir, { recursive: true });
       fs.mkdirSync(targetDir, { recursive: true });
 
-      saveWorkstationState(targetState, { workstationToken: "tok_target" });
+      saveWorkstationState(legacyState, { workstationToken: "tok_legacy_pending_mig" });
       saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, [
         { weaverId: "usr_w1", weaverNo: "ZJ26101", targetOrderIds: ["6948220000000000046"], status: "submitting", updatedAt: 1 },
       ]);
@@ -751,8 +760,9 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
             legacyHotFolderDir: path.join(legacyDir, "csv-hotfolder"),
           }),
         DispatchWalStuckError,
-        "divergent legacy & target WAL files must fail closed with DispatchWalStuckError",
+        "divergent legacy & target WAL files during active migration must fail closed with DispatchWalStuckError",
       );
+      assert.equal(fs.existsSync(targetState), false, "target state must not be written when WAL split-brain aborts migration");
       assert.equal(loadDispatchCheckpoints(`${legacyState}.dispatch-wal.json`)[0]?.weaverId, "usr_w1");
       assert.equal(loadDispatchCheckpoints(`${targetState}.dispatch-wal.json`)[0]?.weaverId, "usr_w2");
     }
@@ -784,6 +794,59 @@ test("PR-22a.4 (Matrix #4): half-way migration, disk full / write error, and cor
       assert.equal(res.migrated, true);
       assert.equal(fs.existsSync(`${legacyState}.dispatch-wal.json`), false);
       assert.deepEqual(loadDispatchCheckpoints(`${targetState}.dispatch-wal.json`), samePayload);
+    }
+
+    // 4g. Already-migrated live install (targetState + active targetWal exist; stale legacy WAL differs, with or without legacyState)
+    //     must NOT throw false-positive DispatchWalStuckError and must keep target WAL authoritative and legacy WAL untouched
+    for (const withLegacyState of [true, false]) {
+      const legacyDir = path.join(dir, `mig-live-${withLegacyState ? "with-ls" : "no-ls"}-legacy`);
+      const targetDir = path.join(dir, `mig-live-${withLegacyState ? "with-ls" : "no-ls"}-target`);
+      const legacyState = path.join(legacyDir, "workstation-state.json");
+      const targetState = path.join(targetDir, "workstation-state.json");
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      if (withLegacyState) saveWorkstationState(legacyState, { workstationToken: "tok_old_leftover" });
+      saveWorkstationState(targetState, { workstationToken: "tok_live_authoritative" });
+      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, []);
+      const liveTargetWal = [
+        { weaverId: "usr_live", weaverNo: "ZJ26199", targetOrderIds: ["6948220000000000099"], status: "submitting" as const, updatedAt: 20 },
+      ];
+      saveDispatchCheckpoints(`${targetState}.dispatch-wal.json`, liveTargetWal);
+
+      const res = migrateLegacyWorkstationStateIfNeeded({
+        targetStatePath: targetState,
+        legacyStatePath: legacyState,
+        targetOverridePath: path.join(targetDir, "locators.override.json"),
+        legacyOverridePath: path.join(legacyDir, "locators.override.json"),
+        targetHotFolderDir: path.join(targetDir, "csv-hotfolder"),
+        legacyHotFolderDir: path.join(legacyDir, "csv-hotfolder"),
+      });
+      assert.equal(res.migrated, false, `withLegacyState=${withLegacyState}: already-migrated install must not re-migrate or throw`);
+      assert.deepEqual(loadDispatchCheckpoints(`${targetState}.dispatch-wal.json`), liveTargetWal, "live target WAL must remain authoritative");
+      assert.deepEqual(loadDispatchCheckpoints(`${legacyState}.dispatch-wal.json`), [], "stale legacy WAL must remain preserved untouched");
+    }
+
+    // 4h. Orphan legacy WAL when neither legacyState nor targetState exists is ignored (no false-positive migration)
+    {
+      const legacyDir = path.join(dir, "mig-orphan-legacy");
+      const targetDir = path.join(dir, "mig-orphan-target");
+      const legacyState = path.join(legacyDir, "workstation-state.json");
+      const targetState = path.join(targetDir, "workstation-state.json");
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.mkdirSync(targetDir, { recursive: true });
+      saveDispatchCheckpoints(`${legacyState}.dispatch-wal.json`, []);
+
+      const res = migrateLegacyWorkstationStateIfNeeded({
+        targetStatePath: targetState,
+        legacyStatePath: legacyState,
+        targetOverridePath: path.join(targetDir, "locators.override.json"),
+        legacyOverridePath: path.join(legacyDir, "locators.override.json"),
+        targetHotFolderDir: path.join(targetDir, "csv-hotfolder"),
+        legacyHotFolderDir: path.join(legacyDir, "csv-hotfolder"),
+      });
+      assert.equal(res.migrated, false);
+      assert.equal(fs.existsSync(`${targetState}.dispatch-wal.json`), false);
     }
   });
 });

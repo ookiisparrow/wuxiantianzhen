@@ -60,42 +60,78 @@ function atomicCopyFile0600(srcPath: string, dstPath: string, transformText?: (r
   return true;
 }
 
-function reconcileLegacyWalMigration(legacyWalPath: string, targetWalPath: string): boolean {
-  if (!fs.existsSync(legacyWalPath)) return false;
+function reconcileLegacyWalMigration(
+  legacyWalPath: string,
+  targetWalPath: string,
+  opts: { activeStateMigration: boolean; deferLegacyUnlink?: boolean },
+): { migrated: boolean; pendingLegacyUnlink: boolean } {
+  if (!fs.existsSync(legacyWalPath)) return { migrated: false, pendingLegacyUnlink: false };
+  const targetWalExists = fs.existsSync(targetWalPath);
+
   let legacyBuf: Buffer;
   try {
     legacyBuf = fs.readFileSync(legacyWalPath);
   } catch (err) {
+    if (!opts.activeStateMigration && targetWalExists) {
+      console.warn(`[workstation] legacy WAL ${legacyWalPath} unreadable while target WAL is active:`, errMsg(err));
+      return { migrated: false, pendingLegacyUnlink: false };
+    }
     throw new DispatchWalStuckError(
       [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移不可读", orderIds: [] }],
       `旧路径发件 WAL 不可读（${errMsg(err)}），已停写保留原文件防丢单`,
     );
   }
-  if (fs.existsSync(targetWalPath)) {
+
+  if (targetWalExists) {
     let targetBuf: Buffer;
     try {
       targetBuf = fs.readFileSync(targetWalPath);
     } catch (err) {
+      if (!opts.activeStateMigration) {
+        console.warn(`[workstation] target WAL ${targetWalPath} unreadable during legacy WAL check:`, errMsg(err));
+        return { migrated: false, pendingLegacyUnlink: false };
+      }
       throw new DispatchWalStuckError(
         [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移冲突", orderIds: [] }],
         `目标发件 WAL 不可读且旧路径仍存在未清理 WAL（${errMsg(err)}），已按 Fail-Closed 停写`,
       );
     }
     if (!legacyBuf.equals(targetBuf)) {
+      if (!opts.activeStateMigration) {
+        console.warn(
+          `[workstation] target WAL ${targetWalPath} already active and differs from stale legacy WAL ${legacyWalPath}; keeping target authoritative`,
+        );
+        return { migrated: false, pendingLegacyUnlink: false };
+      }
       throw new DispatchWalStuckError(
         [{ weaverId: "wal_corrupt", weaverNo: "WAL迁移冲突", orderIds: [] }],
         "旧路径与目标路径同时存在内容不一致的发件 WAL，已保留两份检查点并停写，请先人工核查合并",
       );
     }
-    fs.unlinkSync(legacyWalPath);
-    return true;
+    if (opts.deferLegacyUnlink) {
+      return { migrated: false, pendingLegacyUnlink: true };
+    }
+    try {
+      fs.unlinkSync(legacyWalPath);
+    } catch (err) {
+      warnIfNotEnoent(err, `remove duplicate legacy WAL ${legacyWalPath} failed`);
+    }
+    return { migrated: true, pendingLegacyUnlink: false };
   }
+
   fs.mkdirSync(path.dirname(targetWalPath), { recursive: true, mode: 0o700 });
   writeFileAtomic0600(targetWalPath, legacyBuf, { throwOnError: true });
-  if (fs.existsSync(targetWalPath)) {
-    fs.unlinkSync(legacyWalPath);
+  if (opts.deferLegacyUnlink) {
+    return { migrated: true, pendingLegacyUnlink: true };
   }
-  return true;
+  if (fs.existsSync(targetWalPath)) {
+    try {
+      fs.unlinkSync(legacyWalPath);
+    } catch (err) {
+      warnIfNotEnoent(err, `remove legacy WAL ${legacyWalPath} failed`);
+    }
+  }
+  return { migrated: true, pendingLegacyUnlink: false };
 }
 
 export function migrateLegacyWorkstationStateIfNeeded(params?: {
@@ -114,13 +150,23 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
   const legacyHotFolderDir = params?.legacyHotFolderDir ?? LEGACY_LOCAL_DEV_HOT_FOLDER_DIR;
   if (path.resolve(targetStatePath) === path.resolve(legacyStatePath)) return { migrated: false };
 
-  const migratedWal = reconcileLegacyWalMigration(
-    `${legacyStatePath}.dispatch-wal.json`,
-    `${targetStatePath}.dispatch-wal.json`,
-  );
+  const targetStateExists = fs.existsSync(targetStatePath);
+  const legacyStateExists = fs.existsSync(legacyStatePath);
+  if (!targetStateExists && !legacyStateExists) {
+    return { migrated: false };
+  }
 
-  if (fs.existsSync(targetStatePath) || !fs.existsSync(legacyStatePath)) {
-    return { migrated: migratedWal };
+  const activeStateMigration = !targetStateExists && legacyStateExists;
+  const legacyWalPath = `${legacyStatePath}.dispatch-wal.json`;
+  const targetWalPath = `${targetStatePath}.dispatch-wal.json`;
+
+  const walOutcome = reconcileLegacyWalMigration(legacyWalPath, targetWalPath, {
+    activeStateMigration,
+    deferLegacyUnlink: activeStateMigration,
+  });
+
+  if (!activeStateMigration) {
+    return { migrated: walOutcome.migrated };
   }
 
   const migratedState = atomicCopyFile0600(legacyStatePath, targetStatePath, (raw) => {
@@ -134,7 +180,7 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
     }
     return raw;
   });
-  if (!migratedState || !fs.existsSync(targetStatePath)) return { migrated: migratedWal };
+  if (!migratedState || !fs.existsSync(targetStatePath)) return { migrated: walOutcome.migrated };
 
   const companionPairs: Array<[string, string]> = [
     [`${legacyStatePath}.queue.json`, `${targetStatePath}.queue.json`],
@@ -146,6 +192,13 @@ export function migrateLegacyWorkstationStateIfNeeded(params?: {
       if (atomicCopyFile0600(src, dst) && fs.existsSync(dst)) fs.unlinkSync(src);
     } catch (err) {
       console.warn(`[workstation] migrate companion file ${src} failed:`, errMsg(err));
+    }
+  }
+  if (walOutcome.pendingLegacyUnlink && fs.existsSync(targetWalPath)) {
+    try {
+      fs.unlinkSync(legacyWalPath);
+    } catch (err) {
+      warnIfNotEnoent(err, `remove legacy WAL ${legacyWalPath} failed`);
     }
   }
   try {

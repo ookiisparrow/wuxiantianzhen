@@ -138,8 +138,17 @@ function sendMacDesktopNotification(alert: { title: string; message: string }): 
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const overridePath = opts.overridePath ?? (process.env.WXTZ_OVERRIDE_PATH?.trim() || DEFAULT_OVERRIDE_PATH);
   const resolvedStatePath = resolveWorkstationStatePath(opts);
+  let bootMigrationWalError: DispatchWalStuckError | null = null;
   if (resolvedStatePath && path.resolve(resolvedStatePath) === path.resolve(DEFAULT_STATE_PATH)) {
-    migrateLegacyWorkstationStateIfNeeded({ targetStatePath: resolvedStatePath, targetOverridePath: overridePath });
+    try {
+      migrateLegacyWorkstationStateIfNeeded({ targetStatePath: resolvedStatePath, targetOverridePath: overridePath });
+    } catch (migErr) {
+      if (migErr instanceof DispatchWalStuckError) {
+        bootMigrationWalError = migErr;
+      } else {
+        throw migErr;
+      }
+    }
   }
   const { state: persisted, corruptBackupPath } = loadWorkstationStateWithBackup(resolvedStatePath);
   const extPersisted = loadWorkstationExtState(resolvedStatePath);
@@ -673,7 +682,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       { kind: "restart_storm", severity: "critical", entityKey: "restart_storm" },
     );
   }
-  if (resolvedDispatchWalPath) {
+  if (bootMigrationWalError) {
+    engine.recordDispatchWalStuck(bootMigrationWalError.entries, bootMigrationWalError.message);
+  } else if (resolvedDispatchWalPath) {
     try {
       loadDispatchCheckpoints(resolvedDispatchWalPath);
     } catch (walErr) {
