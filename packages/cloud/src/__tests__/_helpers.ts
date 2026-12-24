@@ -232,7 +232,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
       const acc = doc as unknown as WeaverAccountDoc;
       if (acc.userId) {
         const existingEntries = await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true);
-        let y = 0, p = 0, d = 0;
+        let y = 0, p = 0, d = 0, pr = 0;
         for (const e of existingEntries) {
           for (const l of e.lines) {
             if (l.subAccountId !== acc.userId) continue;
@@ -240,6 +240,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
             if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) y += net;
             else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) p += net;
             else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) d += net;
+            else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN) pr -= net;
           }
         }
         const adjLines: LedgerLine[] = [];
@@ -252,6 +253,7 @@ export const seedDoc = async <C extends WritableCollectionName>(
         pushLiab(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, (acc.yarnPoolBalanceFen as number) - y);
         pushLiab(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, (acc.payableBalanceFen as number) - p);
         pushLiab(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT, (acc.depositFen as number) - d);
+        pushLiab(LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, pr - ((acc.prepaidYarnBalanceFen as number | undefined) ?? 0));
         if (adjLines.length > 0 && cashDebit !== 0) {
           adjLines.unshift({ accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: cashDebit > 0 ? asFen(cashDebit) : ZERO_FEN, creditFen: cashDebit < 0 ? asFen(-cashDebit) : ZERO_FEN });
           await db.insert(COLLECTIONS.LEDGER_ENTRIES, {

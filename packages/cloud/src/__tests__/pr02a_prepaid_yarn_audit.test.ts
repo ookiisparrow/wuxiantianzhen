@@ -176,30 +176,10 @@ test("PR-02a [2/4 zero balance with historical offset]: fully offset balance=0 s
   await db.transaction((tx) =>
     accrueYarnOnShippedTx(tx, { packageId: "pkg_hist0_1", weaverId: "usr_w_hist0", yarnPoolAccrualFen: asFen(510), nowUtcMs: T0 }),
   );
-  await resolveInTransitReturn(db, {
-    packageId: "pkg_hist0_1",
-    adminUserId: "usr_admin",
-    outcome: "return_to_weaver_stock",
-    nowUtcMs: T0 + 1000,
-  });
-  const reuseShip = await db.transaction((tx) =>
-    accrueYarnOnShippedTx(tx, {
-      packageId: "pkg_hist0_2",
-      weaverId: "usr_w_hist0",
-      yarnPoolAccrualFen: asFen(510),
-      isReadyStockReuse: true,
-      nowUtcMs: T0 + 2000,
-    }),
-  );
-  assert.equal(reuseShip.posted, false);
-  await accrueSettledPackage(db, {
-    packageId: "pkg_hist0_2",
-    weaverId: "usr_w_hist0",
-    craftFeeFen: asFen(2800),
-    yarnPoolAccrualFen: asFen(510),
-    isReadyStockReuse: true,
-    nowUtcMs: T0 + 8 * DAY_MS,
-  });
+  // Seed historical legacy CONFIG keys (pre-PR-02c snapshot) for audit script verification
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_ret:pkg_hist0_1", value: { packageId: "pkg_hist0_1", weaverId: "usr_w_hist0", amountFen: 510 }, updatedAt: T0 + 1000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_used:pkg_hist0_2", value: { packageId: "pkg_hist0_2", weaverId: "usr_w_hist0", usedFen: 510 }, updatedAt: T0 + 2000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_hist0", value: { weaverId: "usr_w_hist0", balanceFen: 0 }, updatedAt: T0 + 2000 });
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
   const ro = makeStrictReadOnlyDbProxy(db);
@@ -285,41 +265,30 @@ test("PR-02a [3/4 partial offset then re-return]: reconciles priorLedger + prior
   await db.transaction((tx) =>
     accrueYarnOnShippedTx(tx, { packageId: "pkg_part_1", weaverId: "usr_w_part", yarnPoolAccrualFen: asFen(510), nowUtcMs: T0 }),
   );
-  await resolveInTransitReturn(db, {
-    packageId: "pkg_part_1",
-    adminUserId: "usr_admin",
-    outcome: "return_to_weaver_stock",
-    nowUtcMs: T0 + 1000,
-  });
-
-  const partialReuseShip = await db.transaction((tx) =>
-    accrueYarnOnShippedTx(tx, {
-      packageId: "pkg_part_2",
-      weaverId: "usr_w_part",
-      yarnPoolAccrualFen: asFen(800),
-      isReadyStockReuse: true,
-      nowUtcMs: T0 + 2000,
-    }),
+  await db.transaction((tx) =>
+    accrueYarnOnShippedTx(tx, { packageId: "pkg_part_2", weaverId: "usr_w_part", yarnPoolAccrualFen: asFen(290), nowUtcMs: T0 + 2000 }),
   );
-  assert.equal(partialReuseShip.posted, true);
-
-  await resolveInTransitReturn(db, {
-    packageId: "pkg_part_2",
-    adminUserId: "usr_admin",
-    outcome: "return_to_weaver_stock",
-    nowUtcMs: T0 + 3000,
+  await db.insert(COLLECTIONS.REFUNDS, {
+    _id: "ref_part_2" as never,
+    orderId: asOrderId("ord_part_2"),
+    packageId: asPackageId("pkg_part_2"),
+    channel: "douyin_online",
+    trigger: "in_transit_intercept",
+    autoApproved: false,
+    amountFen: asFen(8800),
+    weaverCraftPolicy: "keep_as_stock",
+    status: "succeeded",
+    operatorId: "usr_admin",
+    reason: "legacy partial re-return",
+    version: 1,
+    createdAt: T0 + 3000,
+    completedAt: T0 + 3000,
   });
-
-  const thirdShip = await db.transaction((tx) =>
-    accrueYarnOnShippedTx(tx, {
-      packageId: "pkg_part_3",
-      weaverId: "usr_w_part",
-      yarnPoolAccrualFen: asFen(510),
-      isReadyStockReuse: true,
-      nowUtcMs: T0 + 4000,
-    }),
-  );
-  assert.equal(thirdShip.posted, false);
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_ret:pkg_part_1", value: { packageId: "pkg_part_1", weaverId: "usr_w_part", amountFen: 510 }, updatedAt: T0 + 1000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_used:pkg_part_2", value: { packageId: "pkg_part_2", weaverId: "usr_w_part", usedFen: 510 }, updatedAt: T0 + 2000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_ret:pkg_part_2", value: { packageId: "pkg_part_2", weaverId: "usr_w_part", amountFen: 800 }, updatedAt: T0 + 3000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_used:pkg_part_3", value: { packageId: "pkg_part_3", weaverId: "usr_w_part", usedFen: 510 }, updatedAt: T0 + 4000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_part", value: { weaverId: "usr_w_part", balanceFen: 290 }, updatedAt: T0 + 4000 });
 
   const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_part"));
   assert.equal(acc?.yarnPoolBalanceFen, asFen(800));
@@ -393,6 +362,9 @@ test("PR-02a [4/4 merged package split]: resolves split return target back to pa
     outcome: "return_to_weaver_stock",
     nowUtcMs: T0 + 1000,
   });
+  const splitChildDoc = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p._id !== "pkg_merged_parent"))[0]!;
+  await db.put(COLLECTIONS.CONFIG, { _id: `yarn_prepaid_ret:${splitChildDoc._id}`, value: { packageId: splitChildDoc._id, weaverId: "usr_w_split", amountFen: 510 }, updatedAt: T0 + 1000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_split", value: { weaverId: "usr_w_split", balanceFen: 510 }, updatedAt: T0 + 1000 });
 
   const ro1 = makeStrictReadOnlyDbProxy(db);
   const report1 = auditPrepaidYarnSnapshot(await collectPrepaidYarnSnapshotFromReadOnlyDb(ro1.db), { maskSalt: "salt_split" });
@@ -417,6 +389,8 @@ test("PR-02a [4/4 merged package split]: resolves split return target back to pa
     outcome: "return_to_weaver_stock",
     nowUtcMs: T0 + 2000,
   });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_ret:pkg_merged_parent", value: { packageId: "pkg_merged_parent", weaverId: "usr_w_split", amountFen: 300 }, updatedAt: T0 + 2000 });
+  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_split", value: { weaverId: "usr_w_split", balanceFen: 810 }, updatedAt: T0 + 2000 });
   const ro2 = makeStrictReadOnlyDbProxy(db);
   const report2 = auditPrepaidYarnSnapshot(await collectPrepaidYarnSnapshotFromReadOnlyDb(ro2.db), { maskSalt: "salt_split" });
   assert.equal(report2.emptyTableCutover.totalAnomalyCount, 0);
@@ -497,6 +471,11 @@ test("PR-02a [4/4 merged package split]: resolves split return target back to pa
     outcome: "return_to_weaver_stock",
     nowUtcMs: T0 + 6000,
   });
+  const rsSplitChild = (await dbReuseSplit.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p._id !== "pkg_rs_0" && p._id !== "pkg_rs_merged"))[0]!;
+  await dbReuseSplit.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_ret:pkg_rs_0", value: { packageId: "pkg_rs_0", weaverId: "usr_w_rs", amountFen: 510 }, updatedAt: T0 + 1000 });
+  await dbReuseSplit.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_used:pkg_rs_merged", value: { packageId: "pkg_rs_merged", weaverId: "usr_w_rs", usedFen: 510 }, updatedAt: T0 + 5000 });
+  await dbReuseSplit.put(COLLECTIONS.CONFIG, { _id: `yarn_prepaid_ret:${rsSplitChild._id}`, value: { packageId: rsSplitChild._id, weaverId: "usr_w_rs", amountFen: 510 }, updatedAt: T0 + 6000 });
+  await dbReuseSplit.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_rs", value: { weaverId: "usr_w_rs", balanceFen: 510 }, updatedAt: T0 + 6000 });
   const reportRs = auditPrepaidYarnSnapshot(await collectPrepaidYarnSnapshotFromReadOnlyDb(makeStrictReadOnlyDbProxy(dbReuseSplit).db), { maskSalt: "salt_rs" });
   assert.equal(reportRs.emptyTableCutover.totalAnomalyCount, 0);
   assert.equal(reportRs.inventory.totalRetFen, 1020);

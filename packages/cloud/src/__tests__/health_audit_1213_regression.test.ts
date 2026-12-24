@@ -156,42 +156,59 @@ test("[L-F6] In-transit return to weaver stock prevents double yarn accrual on r
   await resolveInTransitReturn(db, {
     packageId: "pkg_ret_1", adminUserId: "usr_admin", outcome: "return_to_weaver_stock", nowUtcMs: T0 + 1000,
   });
+  assert.equal((await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_ret")))?.prepaidYarnBalanceFen, asFen(510));
+  assert.equal((await db.find(COLLECTIONS.CONFIG, (d) => d._id.startsWith("yarn_prepaid_"))).length, 0);
 
   const reuseShip = await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_reuse_2", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 2000,
   }));
-  assert.equal(reuseShip.posted, false);
+  assert.equal(reuseShip.posted, true);
 
   await accrueSettledPackage(db, {
     packageId: "pkg_reuse_2", weaverId: "usr_w_ret", craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 8 * DAY_MS,
   });
   const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_ret"));
   assert.equal(acc?.yarnPoolBalanceFen, asFen(510));
+  assert.equal(acc?.prepaidYarnBalanceFen, ZERO_FEN);
   assert.equal(acc?.payableBalanceFen, asFen(2800));
   assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
 
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_seed", { totalPaidFen: asFen(5800) }));
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_ret_2", { totalPaidFen: asFen(5800) }));
   await db.seedBatch(async () => {
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_seed", {
+      channel: "douyin_online", orderIds: ["ord_ret_seed"], assignedWeaverId: "usr_w_ret", status: "shipped",
+      itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
+    }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_seed", { status: "in_transit" }));
     await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_2", {
       channel: "douyin_online", orderIds: ["ord_ret_2"], assignedWeaverId: "usr_w_ret", status: "shipped", isReadyStockReuse: true,
       itemsSnapshot: [mkSnap({ skuCode: asSkuCode("TZ-SASA-01"), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(510) })],
     }));
     await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_2", { status: "in_transit" }));
   });
-  await db.put(COLLECTIONS.CONFIG, { _id: "yarn_prepaid_bal:usr_w_ret", value: { weaverId: "usr_w_ret", balanceFen: 510 }, updatedAt: T0 + 9 * DAY_MS });
+  await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
+    packageId: "pkg_ret_seed", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), nowUtcMs: T0 + 9 * DAY_MS,
+  }));
+  await resolveInTransitReturn(db, {
+    packageId: "pkg_ret_seed", adminUserId: "usr_admin", outcome: "return_to_weaver_stock", nowUtcMs: T0 + 9 * DAY_MS + 50,
+  });
   const secondReuseShip = await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_ret_2", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 9 * DAY_MS + 100,
   }));
-  assert.equal(secondReuseShip.posted, false);
+  assert.equal(secondReuseShip.posted, true);
   await resolveInTransitReturn(db, {
     packageId: "pkg_ret_2", adminUserId: "usr_admin", outcome: "return_to_weaver_stock", nowUtcMs: T0 + 9 * DAY_MS + 200,
   });
   const thirdReuseShip = await db.transaction((tx) => accrueYarnOnShippedTx(tx, {
     packageId: "pkg_reuse_3", weaverId: "usr_w_ret", yarnPoolAccrualFen: asFen(510), isReadyStockReuse: true, nowUtcMs: T0 + 9 * DAY_MS + 300,
   }));
-  assert.equal(thirdReuseShip.posted, false);
+  assert.equal(thirdReuseShip.posted, true);
   const accAfterRepeat = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_w_ret"));
-  assert.equal(accAfterRepeat?.yarnPoolBalanceFen, asFen(510));
+  assert.equal(accAfterRepeat?.yarnPoolBalanceFen, asFen(1020));
+  assert.equal(accAfterRepeat?.prepaidYarnBalanceFen, ZERO_FEN);
+  assert.equal((await reconcileAllWeaverAccounts(db)).ok, true);
+  assert.equal((await db.find(COLLECTIONS.CONFIG, (d) => d._id.startsWith("yarn_prepaid_"))).length, 0);
 });
 
 test("[L-F3 crash-recovery] Split-entity payout entries block voidSettlementBatch and failedWeaverIds hijack after stale confirming crash", async () => {

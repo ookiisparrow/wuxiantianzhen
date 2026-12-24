@@ -43,6 +43,7 @@ export const restockReminderId = (userId: EntityIdBuilderInput<"UserId">, skuCod
 export const ledgerKeyPay = (orderId: EntityIdBuilderInput<"OrderId">): LedgerEntryId => asLedgerEntryId(`pay:${orderId}`);
 export const ledgerKeyAccrue = (pkgId: EntityIdBuilderInput<"PackageId">): LedgerEntryId => asLedgerEntryId(`accrue:${pkgId}`);
 export const ledgerKeyAccrueYarn = (pkgId: EntityIdBuilderInput<"PackageId">): LedgerEntryId => asLedgerEntryId(`accrue_yarn:${pkgId}`);
+export const ledgerKeyPrepaidYarnReturn = (pkgId: EntityIdBuilderInput<"PackageId">): LedgerEntryId => asLedgerEntryId(`yarn_prepaid_ret:${pkgId}`);
 export const ledgerKeyYarnOut = (claimId: EntityIdBuilderInput<"YarnClaimId">): LedgerEntryId => asLedgerEntryId(`yarn_out:${claimId}`);
 export const ledgerKeyYarnRefund = (claimId: EntityIdBuilderInput<"YarnClaimId">): LedgerEntryId => asLedgerEntryId(`yarn_refund:${claimId}`);
 export const ledgerKeyDepositIn = (userId: EntityIdBuilderInput<"UserId">, cycle = 1): LedgerEntryId =>
