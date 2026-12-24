@@ -696,6 +696,22 @@ test("PR-02a loaders, TCB read-only guardrail, CLI args, and LIAB_YARN_PREPAID_R
       }),
     /hit maxPages=1/i,
   );
+  assert.throws(
+    () =>
+      loadPrepaidYarnSnapshotFromTcb({
+        envId: "cloud1-test-env",
+        execQuery: () => JSON.stringify({ unexpectedField: { ok: true } }),
+      }),
+    /Unrecognized read-only TCB output shape/i,
+  );
+  assert.throws(
+    () =>
+      loadPrepaidYarnSnapshotFromTcb({
+        envId: "cloud1-test-env",
+        execQuery: () => JSON.stringify({ Response: { Error: { Code: "AuthFailure", Message: "denied" } } }),
+      }),
+    /error envelope/i,
+  );
 
   // db.json and export-dir (.json array + CloudBase NDJSON in .json + .jsonl) loaders
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr02a-"));
@@ -738,6 +754,9 @@ test("PR-02a loaders, TCB read-only guardrail, CLI args, and LIAB_YARN_PREPAID_R
 
     const cliAnom = spawnSync(process.execPath, [scriptPath, "--export-dir", exportDir, "--fail-on-anomaly", "--salt", "cli_salt"], { encoding: "utf8" });
     assert.equal(cliAnom.status, 2, "bal_without_history anomaly must exit 2 when --fail-on-anomaly is set");
+    const cliAnomReport = JSON.parse(cliAnom.stdout) as { emptyTableCutover: { recommendation: string; totalAnomalyCount: number } };
+    assert.equal(cliAnomReport.emptyTableCutover.recommendation, "blocked_resolve_anomalies_first");
+    assert.ok(cliAnomReport.emptyTableCutover.totalAnomalyCount >= 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

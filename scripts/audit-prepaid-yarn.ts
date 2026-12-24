@@ -1096,6 +1096,14 @@ export function assertReadOnlyTcbCommands(commands: readonly TcbMgoQueryCommand[
 
 function extractDocsFromTcbOutput(rawOut: string): Array<Record<string, unknown>> {
   const parsed: unknown = JSON.parse(rawOut);
+  if (isPlainRecord(parsed)) {
+    if ("Error" in parsed || "error" in parsed) {
+      throw new Error(`Read-only TCB query returned error envelope: ${rawOut.slice(0, 200)}`);
+    }
+    if (isPlainRecord(parsed.Response) && "Error" in parsed.Response) {
+      throw new Error(`Read-only TCB query returned Response.Error envelope: ${rawOut.slice(0, 200)}`);
+    }
+  }
   const scan = (node: unknown): Array<Record<string, unknown>> | null => {
     if (Array.isArray(node)) {
       if (node.length === 0) return [];
@@ -1106,7 +1114,8 @@ function extractDocsFromTcbOutput(rawOut: string): Array<Record<string, unknown>
         const docs: Array<Record<string, unknown>> = [];
         for (const s of node) {
           const obj: unknown = JSON.parse(s);
-          if (isPlainRecord(obj)) docs.push(obj);
+          if (!isPlainRecord(obj)) return null;
+          docs.push(obj);
         }
         return docs;
       }
@@ -1117,7 +1126,7 @@ function extractDocsFromTcbOutput(rawOut: string): Array<Record<string, unknown>
       return null;
     }
     if (isPlainRecord(node)) {
-      for (const field of ["Data", "data", "Documents", "documents", "Result", "result", "Results", "results"]) {
+      for (const field of ["Data", "data", "Documents", "documents", "Result", "result", "Results", "results", "Response"]) {
         if (Object.prototype.hasOwnProperty.call(node, field)) {
           const val = node[field];
           if (typeof val === "string") {
@@ -1133,7 +1142,11 @@ function extractDocsFromTcbOutput(rawOut: string): Array<Record<string, unknown>
     }
     return null;
   };
-  return scan(parsed) ?? [];
+  const docs = scan(parsed);
+  if (docs === null) {
+    throw new Error(`Unrecognized read-only TCB output shape; refusing to treat as empty collection: ${rawOut.slice(0, 200)}`);
+  }
+  return docs;
 }
 
 export function loadPrepaidYarnSnapshotFromTcb(opts: {
@@ -1311,7 +1324,7 @@ function main(): void {
 
   console.log(args.format === "markdown" ? formatPrepaidYarnAuditMarkdown(report) : JSON.stringify(report, null, 2));
   if (args.failOnAnomaly && report.emptyTableCutover.totalAnomalyCount > 0) {
-    process.exit(2);
+    process.exitCode = 2;
   }
 }
 
