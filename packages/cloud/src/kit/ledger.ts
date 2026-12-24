@@ -4,11 +4,11 @@ import {
   type AcceptEntityId, type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
 } from "@wxtz/shared";
 import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbDocInput, type DbReadWrite } from "./db.ts";
-import { ledgerKeyAccrue, ledgerKeyAccrueYarn, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyShipFee, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
+import { ledgerKeyAccrue, ledgerKeyAccrueYarn, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyPrepaidYarnReturn, ledgerKeyShipFee, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
 
 const VALID_LEDGER_ACCOUNT_CODES: ReadonlySet<string> = new Set(Object.values(LEDGER_ACCOUNT_CODES));
 type DepositCashAccount = typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH;
-interface LiabilityDelta { yarn: number; payable: number; deposit: number }
+interface LiabilityDelta { yarn: number; payable: number; deposit: number; prepaidYarn: number }
 export interface PostLedgerEntryOptions { skipAccountDelta?: boolean; allowNegativeYarnFloorFen?: number }
 export interface PostLedgerPairParams {
   _id: AcceptEntityId<"LedgerEntryId">; eventType: LedgerEntryDoc["eventType"]; bizId: string; legalEntityId?: string; payeeId?: string;
@@ -16,7 +16,7 @@ export interface PostLedgerPairParams {
   creditAccount: LedgerLine["accountCode"]; creditSubAccountId?: string; amountFen: Fen; memo: string;
   createdAt?: number; options?: boolean | PostLedgerEntryOptions;
 }
-export interface WeaverAccountBalanceTriple { yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen }
+export interface WeaverAccountBalanceTriple { yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen; prepaidYarnBalanceFen: Fen }
 export interface WeaverReconciliationResult { ok: boolean; snapshot: WeaverAccountBalanceTriple; computed: WeaverAccountBalanceTriple }
 export interface BatchReconciliationSummary {
   ok: boolean; reconciledWeavers: number; mismatches: string[]; details: Record<string, WeaverReconciliationResult>;
@@ -32,7 +32,7 @@ export function computeLedgerCheckpointDigest(cp: Omit<LedgerReconcileCheckpoint
     boundaryEntryIds: [...cp.boundaryEntryIds].sort(),
     balancesByUser: Object.entries(cp.balancesByUser)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([uid, d]) => [uid, d.yarn, d.payable, d.deposit]),
+      .map(([uid, d]) => [uid, d.yarn, d.payable, d.deposit, d.prepaidYarn ?? 0]),
     totalEntriesVerified: cp.totalEntriesVerified,
   };
   return crypto.createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
@@ -58,7 +58,7 @@ export function assertBalancedLines(lines: readonly LedgerLine[]): Fen {
 export async function ensureWeaverAccount(db: DbReadWrite, userId: string, nowUtcMs: number = Date.now()): Promise<WeaverAccountDoc> {
   const id = weaverAccountId(userId), existing = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
   if (existing) return existing;
-  const fresh: WeaverAccountDoc = { _id: id, userId: asUserId(userId), yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
+  const fresh: WeaverAccountDoc = { _id: id, userId: asUserId(userId), yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, prepaidYarnBalanceFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
   if ((await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh)).inserted) return fresh;
   const after = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
   if (!after) throw new AppError(ERROR_CODES.CAS_CONFLICT, `Concurrent creation conflict on weaver account ${userId}`);
@@ -70,21 +70,22 @@ function accumulateLiabilityDeltas(map: Map<string, LiabilityDelta>, lines: read
     if (!subId || (filterSubId && subId !== filterSubId)) continue;
     const net = (l.creditFen as number) - (l.debitFen as number);
     let rec = map.get(subId);
-    if (!rec) map.set(subId, (rec = { yarn: 0, payable: 0, deposit: 0 }));
+    if (!rec) map.set(subId, (rec = { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 }));
     if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) rec.yarn += net;
     else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) rec.payable += net;
     else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) rec.deposit += net;
+    else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN) rec.prepaidYarn -= net;
   }
 }
 function collectSortedAccountDeltas(lines: readonly LedgerLine[]): Array<[string, LiabilityDelta]> {
   const map = new Map<string, LiabilityDelta>();
   accumulateLiabilityDeltas(map, lines);
-  return [...map.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return [...map.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0 || d.prepaidYarn !== 0).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 function compareAccountSnapshot(acc: WeaverAccountDoc | null | undefined, agg: LiabilityDelta | undefined): WeaverReconciliationResult {
-  const computed: WeaverAccountBalanceTriple = { yarnPoolBalanceFen: asFen(agg?.yarn ?? 0), payableBalanceFen: asFen(agg?.payable ?? 0), depositFen: asFen(agg?.deposit ?? 0) };
-  const snapshot: WeaverAccountBalanceTriple = { yarnPoolBalanceFen: acc?.yarnPoolBalanceFen ?? ZERO_FEN, payableBalanceFen: acc?.payableBalanceFen ?? ZERO_FEN, depositFen: acc?.depositFen ?? ZERO_FEN };
-  return { ok: snapshot.yarnPoolBalanceFen === computed.yarnPoolBalanceFen && snapshot.payableBalanceFen === computed.payableBalanceFen && snapshot.depositFen === computed.depositFen, snapshot, computed };
+  const computed: WeaverAccountBalanceTriple = { yarnPoolBalanceFen: asFen(agg?.yarn ?? 0), payableBalanceFen: asFen(agg?.payable ?? 0), depositFen: asFen(agg?.deposit ?? 0), prepaidYarnBalanceFen: asFen(agg?.prepaidYarn ?? 0) };
+  const snapshot: WeaverAccountBalanceTriple = { yarnPoolBalanceFen: acc?.yarnPoolBalanceFen ?? ZERO_FEN, payableBalanceFen: acc?.payableBalanceFen ?? ZERO_FEN, depositFen: acc?.depositFen ?? ZERO_FEN, prepaidYarnBalanceFen: acc?.prepaidYarnBalanceFen ?? ZERO_FEN };
+  return { ok: snapshot.yarnPoolBalanceFen === computed.yarnPoolBalanceFen && snapshot.payableBalanceFen === computed.payableBalanceFen && snapshot.depositFen === computed.depositFen && snapshot.prepaidYarnBalanceFen === computed.prepaidYarnBalanceFen, snapshot, computed };
 }
 async function applyWeaverAccountDeltas(tx: DbReadWrite, sortedDeltas: ReadonlyArray<readonly [string, LiabilityDelta]>, nowUtcMs: number, yarnFloorFen = 0): Promise<void> {
   for (const [userId, d] of sortedDeltas) {
@@ -93,15 +94,19 @@ async function applyWeaverAccountDeltas(tx: DbReadWrite, sortedDeltas: ReadonlyA
       COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId),
       (cur) => {
         const nextYarn = (cur.yarnPoolBalanceFen as number) + d.yarn;
+        const nextPrepaid = ((cur.prepaidYarnBalanceFen as number | undefined) ?? 0) + d.prepaidYarn;
         return (d.yarn >= 0 ? Number.isSafeInteger(nextYarn) : nextYarn >= yarnFloorFen) &&
+          (d.prepaidYarn >= 0 ? Number.isSafeInteger(nextPrepaid) : nextPrepaid >= 0) &&
           (cur.payableBalanceFen as number) + d.payable >= 0 && (cur.depositFen as number) + d.deposit >= 0;
       },
       (cur) => {
         const nextYarn = (cur.yarnPoolBalanceFen as number) + d.yarn;
+        const nextPrepaid = ((cur.prepaidYarnBalanceFen as number | undefined) ?? 0) + d.prepaidYarn;
         return {
           ...cur, yarnPoolBalanceFen: d.yarn < 0 && yarnFloorFen >= 0 ? asNonNegativeFen(nextYarn) : asFen(nextYarn),
           payableBalanceFen: asNonNegativeFen((cur.payableBalanceFen as number) + d.payable),
-          depositFen: asNonNegativeFen((cur.depositFen as number) + d.deposit), version: cur.version + 1, updatedAt: nowUtcMs,
+          depositFen: asNonNegativeFen((cur.depositFen as number) + d.deposit),
+          prepaidYarnBalanceFen: asNonNegativeFen(nextPrepaid), version: cur.version + 1, updatedAt: nowUtcMs,
         };
       },
     );
@@ -110,6 +115,17 @@ async function applyWeaverAccountDeltas(tx: DbReadWrite, sortedDeltas: ReadonlyA
       throw new AppError(yarnShort ? ERROR_CODES.INSUFFICIENT_YARN_POOL : ERROR_CODES.INSUFFICIENT_ACCOUNT_BALANCE,
         yarnShort ? `Insufficient yarn pool balance for weaver ${userId} (need ${-d.yarn} Fen)` : `Weaver account ${userId} rejected negative balance delta`, { userId, deltas: d });
     }
+  }
+}
+async function runAtomicLedgerTx(
+  db: DbReadWrite,
+  fn: (tx: DbReadWrite) => Promise<{ posted: boolean; alreadyExists: boolean }>,
+): Promise<{ posted: boolean; alreadyExists: boolean }> {
+  if (db.isTransaction) return fn(db);
+  try { return await db.transaction(fn); }
+  catch (err: unknown) {
+    if (err instanceof AppError && err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY) return { posted: false, alreadyExists: true };
+    throw err;
   }
 }
 export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerEntryDoc>, optionsOrSkip: boolean | PostLedgerEntryOptions = false): Promise<{ posted: boolean; alreadyExists: boolean }> {
@@ -127,18 +143,12 @@ export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerE
   };
   const sortedDeltas = skipAccountDelta ? [] : collectSortedAccountDeltas(entryToInsert.lines);
   if (!db.isTransaction) for (const [userId] of sortedDeltas) await ensureWeaverAccount(db, userId, entryToInsert.createdAt);
-  const execTx = () => db.transaction(async (tx) => {
+  return runAtomicLedgerTx(db, async (tx) => {
     if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };
     if (!skipAccountDelta && sortedDeltas.length > 0) await applyWeaverAccountDeltas(tx, sortedDeltas, entryToInsert.createdAt, yarnFloorFen);
     if (!(await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `Duplicate ledger entry ${entryToInsert._id}`);
     return { posted: true, alreadyExists: false };
   });
-  if (db.isTransaction) return execTx();
-  try { return await execTx(); }
-  catch (err: unknown) {
-    if (err instanceof AppError && err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY) return { posted: false, alreadyExists: true };
-    throw err;
-  }
 }
 export function postLedgerPair(db: DbReadWrite, p: PostLedgerPairParams): Promise<{ posted: boolean; alreadyExists: boolean }> {
   const amt = asPositiveFen(p.amountFen);
@@ -227,57 +237,59 @@ export async function syncShipFeeLedgerTx(
   });
   return { nextSeq, nextNetFen: asNonNegativeFen(target), posted: res.posted };
 }
-async function consumePrepaidYarnCreditTx(
-  db: DbReadWrite,
-  params: { packageId: string; weaverId: string; yarnAccrual: Fen; isReadyStockReuse?: boolean; nowUtcMs: number },
-): Promise<Fen> {
-  if (!params.isReadyStockReuse || params.yarnAccrual <= 0) return params.yarnAccrual;
-  const usedKey = `yarn_prepaid_used:${params.packageId}`;
-  const existingUsed = await db.get<{ _id: string; value?: { usedFen?: number } }>(COLLECTIONS.CONFIG, usedKey);
-  if (existingUsed) {
-    const alreadyUsed = Math.max(0, Math.floor(Number(existingUsed.value?.usedFen ?? 0)));
-    return asNonNegativeFen(Math.max(0, (params.yarnAccrual as number) - alreadyUsed));
-  }
-  const balKey = `yarn_prepaid_bal:${params.weaverId}`;
-  const balDoc = await db.get<{ _id: string; value?: { balanceFen?: number } }>(COLLECTIONS.CONFIG, balKey);
-  const balFen = Math.max(0, Math.floor(Number(balDoc?.value?.balanceFen ?? 0)));
-  if (balFen <= 0) return params.yarnAccrual;
-  const usedFen = Math.min(params.yarnAccrual as number, balFen);
-  await db.put(COLLECTIONS.CONFIG, {
-    _id: usedKey,
-    value: { packageId: params.packageId, weaverId: params.weaverId, usedFen },
-    updatedAt: params.nowUtcMs,
-  });
-  await db.put(COLLECTIONS.CONFIG, {
-    _id: balKey,
-    value: { weaverId: params.weaverId, balanceFen: balFen - usedFen },
-    updatedAt: params.nowUtcMs,
-  });
-  return asNonNegativeFen((params.yarnAccrual as number) - usedFen);
+function buildYarnAccrualLines(weaverId: string, yarnAccrualFen: Fen, prepaidBalanceFen: Fen): LedgerLine[] {
+  if (yarnAccrualFen <= 0) return [];
+  const usedFen = Math.min(yarnAccrualFen as number, prepaidBalanceFen as number);
+  const netYarnFen = (yarnAccrualFen as number) - usedFen;
+  return [
+    mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrualFen, ZERO_FEN),
+    ...(usedFen > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, ZERO_FEN, asPositiveFen(usedFen), weaverId)] : []),
+    ...(netYarnFen > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, asPositiveFen(netYarnFen), weaverId)] : []),
+  ];
 }
-
+async function readPrepaidBalanceTx(tx: DbReadWrite, weaverId: string, isReadyStockReuse?: boolean): Promise<Fen> {
+  if (!isReadyStockReuse) return ZERO_FEN;
+  const acc = await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaverId));
+  return asNonNegativeFen(acc?.prepaidYarnBalanceFen ?? ZERO_FEN);
+}
+export async function recordPrepaidYarnReturnTx(tx: DbReadWrite, params: {
+  sourcePackageId: string; targetPackageId: string; weaverId: string; legalEntityId?: string; restockYarnCapFen: Fen; nowUtcMs: number;
+}): Promise<{ posted: boolean; alreadyExists: boolean; amountFen: Fen }> {
+  const capFen = asNonNegativeFen(params.restockYarnCapFen);
+  if (capFen <= 0) return { posted: false, alreadyExists: false, amountFen: ZERO_FEN };
+  const entryId = ledgerKeyPrepaidYarnReturn(params.targetPackageId);
+  if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) return { posted: false, alreadyExists: true, amountFen: ZERO_FEN };
+  const priorYarnEntry = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.sourcePackageId));
+  const priorShipYarnFen = (priorYarnEntry?.lines ?? []).reduce(
+    (sum, line) => (line.subAccountId === params.weaverId && (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL || line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN)
+      ? sum + (line.creditFen as number) - (line.debitFen as number) : sum),
+    0,
+  );
+  const returnFen = Math.min(Math.max(0, priorShipYarnFen), capFen as number);
+  if (returnFen <= 0) return { posted: false, alreadyExists: false, amountFen: ZERO_FEN };
+  const amt = asPositiveFen(returnFen);
+  const res = await postLedgerPair(tx, {
+    _id: entryId, eventType: "yarn_prepaid_return", bizId: params.targetPackageId, legalEntityId: params.legalEntityId, payeeId: params.weaverId,
+    debitAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, debitSubAccountId: params.weaverId, creditAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+    amountFen: amt, memo: `在途拦截退回织女现货 ${params.targetPackageId} 结转预付毛线抵扣权`, createdAt: params.nowUtcMs,
+  });
+  return { ...res, amountFen: amt };
+}
 export async function accrueYarnOnShippedTx(tx: DbReadWrite, params: {
   packageId: string; weaverId: string; legalEntityId?: string; yarnPoolAccrualFen: Fen; isReadyStockReuse?: boolean; nowUtcMs?: number;
 }): Promise<{ posted: boolean; alreadyExists: boolean }> {
-  const now = params.nowUtcMs ?? Date.now();
-  const rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
+  const now = params.nowUtcMs ?? Date.now(), rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
   if (rawYarnAccrual <= 0) return { posted: false, alreadyExists: false };
-  const yarnAccrual = await consumePrepaidYarnCreditTx(tx, {
-    packageId: params.packageId, weaverId: params.weaverId, yarnAccrual: rawYarnAccrual, isReadyStockReuse: params.isReadyStockReuse, nowUtcMs: now,
-  });
-  if (yarnAccrual <= 0) return { posted: false, alreadyExists: false };
-  return postLedgerPair(tx, {
-    _id: ledgerKeyAccrueYarn(params.packageId),
-    eventType: "yarn_accrue_ship",
-    bizId: params.packageId,
-    legalEntityId: params.legalEntityId,
-    payeeId: params.weaverId,
-    debitAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
-    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
-    creditSubAccountId: params.weaverId,
-    amountFen: asPositiveFen(yarnAccrual),
-    memo: `订单包 ${params.packageId} 发货即刻计提独立线材池额度`,
-    createdAt: now,
+  const entryId = ledgerKeyAccrueYarn(params.packageId);
+  if (!tx.isTransaction) await ensureWeaverAccount(tx, params.weaverId, now);
+  return runAtomicLedgerTx(tx, async (innerTx) => {
+    if (await innerTx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) return { posted: false, alreadyExists: true };
+    const lines = buildYarnAccrualLines(params.weaverId, rawYarnAccrual, await readPrepaidBalanceTx(innerTx, params.weaverId, params.isReadyStockReuse));
+    return postLedgerEntry(innerTx, {
+      _id: entryId, eventType: "yarn_accrue_ship", bizId: params.packageId,
+      ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), payeeId: params.weaverId, lines,
+      memo: `订单包 ${params.packageId} 发货即刻计提独立线材池额度`, createdAt: now,
+    });
   });
 }
 export async function accrueSettledPackage(db: DbReadWrite, params: {
@@ -286,25 +298,26 @@ export async function accrueSettledPackage(db: DbReadWrite, params: {
 }): Promise<{ posted: boolean; alreadyExists: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
   const craftFee = asPositiveFen(params.craftFeeFen), rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen), selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
-  const yarnAlreadyAccrued = rawYarnAccrual > 0 && Boolean(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
-  const yarnAccrual = yarnAlreadyAccrued
-    ? ZERO_FEN
-    : await consumePrepaidYarnCreditTx(db, {
-        packageId: params.packageId, weaverId: params.weaverId, yarnAccrual: rawYarnAccrual, isReadyStockReuse: params.isReadyStockReuse, nowUtcMs: now,
-      });
-  const lines: LedgerLine[] = [
-    mkLine(LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, craftFee, ZERO_FEN),
-    ...(selfShipReimb > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, selfShipReimb, ZERO_FEN)] : []),
-    mkLine(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, ZERO_FEN, addFen(craftFee, selfShipReimb), params.weaverId),
-    ...(yarnAccrual > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrual, ZERO_FEN), mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, yarnAccrual, params.weaverId)] : []),
-  ];
-  return postLedgerEntry(db, {
-    _id: ledgerKeyAccrue(params.packageId), eventType: "pkg_accrue", bizId: params.packageId,
-    ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), payeeId: params.weaverId, lines,
-    memo: yarnAlreadyAccrued || yarnAccrual <= 0
-      ? `订单包 ${params.packageId} 满7天全额计提净到手纯工价（线材池已于发货时计提或已由回库预付抵扣）`
-      : `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
-    createdAt: now,
+  const entryId = ledgerKeyAccrue(params.packageId);
+  if (!db.isTransaction) await ensureWeaverAccount(db, params.weaverId, now);
+  return runAtomicLedgerTx(db, async (tx) => {
+    if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) return { posted: false, alreadyExists: true };
+    const yarnAlreadyAccrued = rawYarnAccrual > 0 && Boolean(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
+    const yarnLines = !yarnAlreadyAccrued && rawYarnAccrual > 0 ? buildYarnAccrualLines(params.weaverId, rawYarnAccrual, await readPrepaidBalanceTx(tx, params.weaverId, params.isReadyStockReuse)) : [];
+    const lines: LedgerLine[] = [
+      mkLine(LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, craftFee, ZERO_FEN),
+      ...(selfShipReimb > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, selfShipReimb, ZERO_FEN)] : []),
+      mkLine(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, ZERO_FEN, addFen(craftFee, selfShipReimb), params.weaverId),
+      ...yarnLines,
+    ];
+    return postLedgerEntry(tx, {
+      _id: entryId, eventType: "pkg_accrue", bizId: params.packageId,
+      ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), payeeId: params.weaverId, lines,
+      memo: yarnLines.length === 0
+        ? `订单包 ${params.packageId} 满7天全额计提净到手纯工价（线材池已于发货时计提或已由回库预付抵扣）`
+        : `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
+      createdAt: now,
+    });
   });
 }
 export async function debitYarnPoolAtomic(db: DbReadWrite, params: {
@@ -387,7 +400,7 @@ export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: read
     db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, () => true),
   ]);
   const computedMap = new Map<string, LiabilityDelta>();
-  if (checkpoint) for (const [uid, bal] of Object.entries(checkpoint.balancesByUser)) computedMap.set(uid, { ...bal });
+  if (checkpoint) for (const [uid, bal] of Object.entries(checkpoint.balancesByUser)) computedMap.set(uid, { yarn: bal.yarn, payable: bal.payable, deposit: bal.deposit, prepaidYarn: bal.prepaidYarn ?? 0 });
   const seenBoundary = new Set<string>(checkpoint?.boundaryEntryIds ?? []);
   let maxCreatedAt = checkpoint?.upToCreatedAt ?? 0, newEntriesApplied = 0;
   for (const e of entriesToScan) {
@@ -410,7 +423,7 @@ export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: read
     const rechecked = await reconcileWeaverAccount(db, uid);
     details[uid] = rechecked;
     if (rechecked.ok) {
-      computedMap.set(uid, { yarn: rechecked.computed.yarnPoolBalanceFen as number, payable: rechecked.computed.payableBalanceFen as number, deposit: rechecked.computed.depositFen as number });
+      computedMap.set(uid, { yarn: rechecked.computed.yarnPoolBalanceFen as number, payable: rechecked.computed.payableBalanceFen as number, deposit: rechecked.computed.depositFen as number, prepaidYarn: rechecked.computed.prepaidYarnBalanceFen as number });
       selfHealedCount++;
     } else mismatches.push(uid);
   }
@@ -426,11 +439,11 @@ export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: read
           if (e.createdAt !== maxCreatedAt || (checkpoint && e.createdAt === checkpoint.upToCreatedAt && seenBoundary.has(e._id))) continue;
           accumulateLiabilityDeltas(neg, e.lines); excluded++;
         }
-        for (const [uid, d] of neg) { const c = cpMap.get(uid); if (c) { c.yarn -= d.yarn; c.payable -= d.payable; c.deposit -= d.deposit; } }
+        for (const [uid, d] of neg) { const c = cpMap.get(uid); if (c) { c.yarn -= d.yarn; c.payable -= d.payable; c.deposit -= d.deposit; c.prepaidYarn -= d.prepaidYarn; } }
       }
       const nextCpCore = {
         upToCreatedAt: maxCreatedAt, boundaryEntryIds: overflow ? [] : boundaryIds,
-        balancesByUser: Object.fromEntries([...cpMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0)),
+        balancesByUser: Object.fromEntries([...cpMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0 || d.prepaidYarn !== 0)),
         totalEntriesVerified: Math.max(0, (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied - excluded),
       };
       const nextCp: LedgerReconcileCheckpointValue = {

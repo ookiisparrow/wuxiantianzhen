@@ -51,6 +51,7 @@ interface LiabilityTotals {
   yarn: number;
   payable: number;
   deposit: number;
+  prepaidYarn: number;
 }
 
 function checkLaw1LedgerAndSettlements(
@@ -87,6 +88,7 @@ function checkLaw1LedgerAndSettlements(
       totalCredit += c;
       const isWeaverLiab =
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN ||
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE ||
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT;
       if (isWeaverLiab && (typeof line.subAccountId !== "string" || line.subAccountId.trim().length === 0)) {
@@ -94,13 +96,14 @@ function checkLaw1LedgerAndSettlements(
       } else if (line.subAccountId) {
         let rec = replayed.get(line.subAccountId);
         if (!rec) {
-          rec = { yarn: 0, payable: 0, deposit: 0 };
+          rec = { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
           replayed.set(line.subAccountId, rec);
         }
         const net = c - d;
         if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) rec.yarn += net;
         else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) rec.payable += net;
         else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) rec.deposit += net;
+        else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN) rec.prepaidYarn += d - c;
       }
     }
     if (!lineInvalid && (!Number.isSafeInteger(totalDebit) || !Number.isSafeInteger(totalCredit) || totalDebit !== totalCredit || totalDebit <= 0)) {
@@ -127,6 +130,9 @@ function checkLaw1LedgerAndSettlements(
     if (!Number.isSafeInteger(deposit) || deposit < 0) {
       violations.push(`Law1: weaver account ${acc._id} (${acc.userId}) has invalid depositFen=${String(acc.depositFen)}`);
     }
+    if (acc.prepaidYarnBalanceFen !== undefined && (!Number.isSafeInteger(acc.prepaidYarnBalanceFen as number) || (acc.prepaidYarnBalanceFen as number) < 0)) {
+      violations.push(`Law1: weaver account ${acc._id} (${acc.userId}) has invalid prepaidYarnBalanceFen=${String(acc.prepaidYarnBalanceFen)}`);
+    }
   }
 
   if (!skipLedgerReplay) {
@@ -137,13 +143,14 @@ function checkLaw1LedgerAndSettlements(
     const allUserIds = new Set<string>([...accountByUser.keys(), ...replayed.keys()]);
     for (const userId of allUserIds) {
       const acc = accountByUser.get(userId);
-      const calc = replayed.get(userId) ?? { yarn: 0, payable: 0, deposit: 0 };
+      const calc = replayed.get(userId) ?? { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
       const snapYarn = (acc?.yarnPoolBalanceFen as number | undefined) ?? 0;
       const snapPayable = (acc?.payableBalanceFen as number | undefined) ?? 0;
       const snapDeposit = (acc?.depositFen as number | undefined) ?? 0;
-      if (snapYarn !== calc.yarn || snapPayable !== calc.payable || snapDeposit !== calc.deposit) {
+      const snapPrepaidYarn = (acc?.prepaidYarnBalanceFen as number | undefined) ?? 0;
+      if (snapYarn !== calc.yarn || snapPayable !== calc.payable || snapDeposit !== calc.deposit || snapPrepaidYarn !== calc.prepaidYarn) {
         violations.push(
-          `Law1: weaver account ${userId} snapshot (yarn=${snapYarn}, payable=${snapPayable}, deposit=${snapDeposit}) != ledger replay (yarn=${calc.yarn}, payable=${calc.payable}, deposit=${calc.deposit})`,
+          `Law1: weaver account ${userId} snapshot (yarn=${snapYarn}, payable=${snapPayable}, deposit=${snapDeposit}, prepaidYarn=${snapPrepaidYarn}) != ledger replay (yarn=${calc.yarn}, payable=${calc.payable}, deposit=${calc.deposit}, prepaidYarn=${calc.prepaidYarn})`,
         );
       }
     }

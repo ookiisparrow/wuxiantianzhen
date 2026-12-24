@@ -291,7 +291,7 @@ export function verifyPersistedDoubleEntryLedger(dbFilePath: string): {
   const entries = (snap.collections.ledgerEntries ?? []) as unknown as LedgerEntryDoc[];
   const accounts = (snap.collections.weaverAccounts ?? []) as unknown as WeaverAccountDoc[];
   const unbalancedEntryIds: string[] = [];
-  const computedByUser = new Map<string, { yarn: number; payable: number; deposit: number }>();
+  const computedByUser = new Map<string, { yarn: number; payable: number; deposit: number; prepaidYarn: number }>();
   let totalDebitFen = 0, totalCreditFen = 0;
 
   for (const e of entries) {
@@ -304,11 +304,12 @@ export function verifyPersistedDoubleEntryLedger(dbFilePath: string): {
       }
       debitSum += d; creditSum += c;
       if (l.subAccountId) {
-        const cur = computedByUser.get(l.subAccountId) ?? { yarn: 0, payable: 0, deposit: 0 };
+        const cur = computedByUser.get(l.subAccountId) ?? { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
         const net = c - d;
         if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) cur.yarn += net;
         else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) cur.payable += net;
         else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) cur.deposit += net;
+        else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN) cur.prepaidYarn += d - c;
         computedByUser.set(l.subAccountId, cur);
       }
     }
@@ -322,15 +323,17 @@ export function verifyPersistedDoubleEntryLedger(dbFilePath: string): {
   let negativeWalletCount = 0;
   for (const uid of allUsers) {
     const acc = accountByUser.get(uid);
-    const comp = computedByUser.get(uid) ?? { yarn: 0, payable: 0, deposit: 0 };
+    const comp = computedByUser.get(uid) ?? { yarn: 0, payable: 0, deposit: 0, prepaidYarn: 0 };
     const snapYarn = Number(acc?.yarnPoolBalanceFen ?? 0);
     const snapPayable = Number(acc?.payableBalanceFen ?? 0);
     const snapDeposit = Number(acc?.depositFen ?? 0);
-    if (snapYarn < 0 || snapPayable < 0 || snapDeposit < 0) negativeWalletCount++;
+    const snapPrepaidYarn = Number(acc?.prepaidYarnBalanceFen ?? 0);
+    if (snapYarn < 0 || snapPayable < 0 || snapDeposit < 0 || snapPrepaidYarn < 0) negativeWalletCount++;
     const checks: Array<[string, number, number]> = [
       ["yarnPoolBalanceFen", snapYarn, comp.yarn],
       ["payableBalanceFen", snapPayable, comp.payable],
       ["depositFen", snapDeposit, comp.deposit],
+      ["prepaidYarnBalanceFen", snapPrepaidYarn, comp.prepaidYarn],
     ];
     for (const [field, snapshot, computed] of checks) {
       if (snapshot !== computed) accountDrifts.push({ userId: uid, field, snapshot, computed });

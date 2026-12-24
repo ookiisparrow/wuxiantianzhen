@@ -242,6 +242,7 @@ export const LEDGER_ACCOUNT_CODES = {
   ASSET_WXPAY_CASH: "ASSET_WXPAY_CASH", ASSET_DOUYIN_AR: "ASSET_DOUYIN_AR",
   ASSET_BANK_CASH: "ASSET_BANK_CASH", ASSET_KD100_PREPAID: "ASSET_KD100_PREPAID",
   LIAB_WEAVER_PAYABLE: "LIAB_WEAVER_PAYABLE", LIAB_YARN_POOL: "LIAB_YARN_POOL",
+  LIAB_YARN_PREPAID_RETURN: "LIAB_YARN_PREPAID_RETURN",
   LIAB_WEAVER_DEPOSIT: "LIAB_WEAVER_DEPOSIT", LIAB_CREATOR_PAYABLE: "LIAB_CREATOR_PAYABLE",
   LIAB_SUPPLIER_PAYABLE: "LIAB_SUPPLIER_PAYABLE", REV_PRODUCT_SALES: "REV_PRODUCT_SALES",
   EXP_CRAFT_COST: "EXP_CRAFT_COST", EXP_MATERIAL_COST: "EXP_MATERIAL_COST",
@@ -255,13 +256,13 @@ export interface LedgerAccountDoc {
 export interface LedgerLine { accountCode: LedgerAccountCode; subAccountId?: string; debitFen: Fen; creditFen: Fen }
 export interface LedgerEntryDoc {
   _id: LedgerEntryId;
-  eventType: "mp_pay" | "pay_fee" | "pkg_accrue" | "yarn_accrue_ship" | "yarn_out" | "yarn_refund" | "deposit_in" | "deposit_out" | "quality_refund" | "loss_comp" | "return_advance" | "return_resale_balance" | "courier_claim" | "payout" | "ship_fee" | "adjustment";
+  eventType: "mp_pay" | "pay_fee" | "pkg_accrue" | "yarn_accrue_ship" | "yarn_prepaid_return" | "yarn_out" | "yarn_refund" | "deposit_in" | "deposit_out" | "quality_refund" | "loss_comp" | "return_advance" | "return_resale_balance" | "courier_claim" | "payout" | "ship_fee" | "adjustment";
   bizId: string; legalEntityId?: string; payeeId?: string; subAccountIds?: string[]; settlementBatchId?: string;
   lines: LedgerLine[]; memo: string; createdAt: number;
 }
 export interface WeaverAccountDoc {
   _id: WeaverAccountId; userId: UserId; yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen;
-  version: number; updatedAt: number;
+  prepaidYarnBalanceFen?: Fen; version: number; updatedAt: number;
 }
 export interface StyleEnrollmentDoc {
   _id: StyleEnrollmentId; skuCode: SkuCode; weaverId: UserId; creatorUserId: string;

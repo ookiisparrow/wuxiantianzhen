@@ -458,6 +458,9 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
     if (!Number.isSafeInteger(deposit) || deposit < 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverAccountDoc ${acc._id} has invalid depositFen: ${String(acc.depositFen)}`);
     }
+    if (acc.prepaidYarnBalanceFen !== undefined && (!Number.isSafeInteger(acc.prepaidYarnBalanceFen as number) || (acc.prepaidYarnBalanceFen as number) < 0)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverAccountDoc ${acc._id} has invalid prepaidYarnBalanceFen: ${String(acc.prepaidYarnBalanceFen)}`);
+    }
     return;
   }
   if (col === COLLECTIONS.WEAVER_STOCK) {
@@ -505,6 +508,7 @@ export function assertUniversalSingleDocInvariant(col: CollectionName, doc: Base
       }
       const isWeaverLiab =
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL ||
+        line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN ||
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE ||
         line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT;
       if (isWeaverLiab && (typeof line.subAccountId !== "string" || line.subAccountId.trim().length === 0)) {
