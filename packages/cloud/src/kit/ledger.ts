@@ -7,14 +7,15 @@ import { TX_QUERY_FORBIDDEN_MSG, type DbAdapter, type DbDocInput, type DbReadWri
 import { ledgerKeyAccrue, ledgerKeyAccrueYarn, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyPrepaidYarnReturn, ledgerKeyShipFee, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
 
 const VALID_LEDGER_ACCOUNT_CODES: ReadonlySet<string> = new Set(Object.values(LEDGER_ACCOUNT_CODES));
+const WEAVER_LIAB_ACCOUNTS: ReadonlySet<string> = new Set([LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, LEDGER_ACCOUNT_CODES.LIAB_YARN_PREPAID_RETURN, LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT]);
 type DepositCashAccount = typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH;
 interface LiabilityDelta { yarn: number; payable: number; deposit: number; prepaidYarn: number }
-export interface PostLedgerEntryOptions { skipAccountDelta?: boolean; allowNegativeYarnFloorFen?: number }
+export interface PostLedgerEntryOptions { allowNegativeYarnFloorFen?: number }
 export interface PostLedgerPairParams {
   _id: AcceptEntityId<"LedgerEntryId">; eventType: LedgerEntryDoc["eventType"]; bizId: string; legalEntityId?: string; payeeId?: string;
   settlementBatchId?: string; debitAccount: LedgerLine["accountCode"]; debitSubAccountId?: string;
   creditAccount: LedgerLine["accountCode"]; creditSubAccountId?: string; amountFen: Fen; memo: string;
-  createdAt?: number; options?: boolean | PostLedgerEntryOptions;
+  createdAt?: number; options?: PostLedgerEntryOptions;
 }
 export interface WeaverAccountBalanceTriple { yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen; prepaidYarnBalanceFen: Fen }
 export interface WeaverReconciliationResult { ok: boolean; snapshot: WeaverAccountBalanceTriple; computed: WeaverAccountBalanceTriple }
@@ -45,6 +46,7 @@ export function assertBalancedLines(lines: readonly LedgerLine[]): Fen {
   let totalDebit: Fen = ZERO_FEN, totalCredit: Fen = ZERO_FEN;
   for (const l of lines) {
     if (!VALID_LEDGER_ACCOUNT_CODES.has(l.accountCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid ledger accountCode: ${String(l.accountCode)}`);
+    if (WEAVER_LIAB_ACCOUNTS.has(l.accountCode) && (typeof l.subAccountId !== "string" || l.subAccountId.trim().length === 0)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Ledger line for ${l.accountCode} requires non-empty subAccountId`);
     const d = asNonNegativeFen(l.debitFen), c = asNonNegativeFen(l.creditFen);
     if (d > 0 && c > 0) throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `Ledger line for ${l.accountCode} cannot have both debit and credit > 0`);
     if (d === 0 && c === 0) throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `Ledger line for ${l.accountCode} has both debit and credit === 0`);
@@ -54,15 +56,6 @@ export function assertBalancedLines(lines: readonly LedgerLine[]): Fen {
     throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `Ledger unbalanced: debit=${totalDebit} Fen, credit=${totalCredit} Fen`, { totalDebit, totalCredit });
   }
   return asPositiveFen(totalDebit);
-}
-export async function ensureWeaverAccount(db: DbReadWrite, userId: string, nowUtcMs: number = Date.now()): Promise<WeaverAccountDoc> {
-  const id = weaverAccountId(userId), existing = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
-  if (existing) return existing;
-  const fresh: WeaverAccountDoc = { _id: id, userId: asUserId(userId), yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, prepaidYarnBalanceFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
-  if ((await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh)).inserted) return fresh;
-  const after = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
-  if (!after) throw new AppError(ERROR_CODES.CAS_CONFLICT, `Concurrent creation conflict on weaver account ${userId}`);
-  return after;
 }
 function accumulateLiabilityDeltas(map: Map<string, LiabilityDelta>, lines: readonly LedgerLine[], filterSubId?: string): void {
   for (const l of lines) {
@@ -89,9 +82,15 @@ function compareAccountSnapshot(acc: WeaverAccountDoc | null | undefined, agg: L
 }
 async function applyWeaverAccountDeltas(tx: DbReadWrite, sortedDeltas: ReadonlyArray<readonly [string, LiabilityDelta]>, nowUtcMs: number, yarnFloorFen = 0): Promise<void> {
   for (const [userId, d] of sortedDeltas) {
-    await ensureWeaverAccount(tx, userId, nowUtcMs);
+    const id = weaverAccountId(userId);
+    if (!(await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id))) {
+      const fresh: WeaverAccountDoc = { _id: id, userId: asUserId(userId), yarnPoolBalanceFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, prepaidYarnBalanceFen: ZERO_FEN, version: 1, updatedAt: nowUtcMs };
+      if (!(await tx.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh)).inserted && !(await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id))) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, `Concurrent creation conflict on weaver account ${userId}`);
+      }
+    }
     const res = await tx.atomicUpdate<WeaverAccountDoc>(
-      COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId),
+      COLLECTIONS.WEAVER_ACCOUNTS, id,
       (cur) => {
         const nextYarn = (cur.yarnPoolBalanceFen as number) + d.yarn;
         const nextPrepaid = ((cur.prepaidYarnBalanceFen as number | undefined) ?? 0) + d.prepaidYarn;
@@ -128,10 +127,10 @@ async function runAtomicLedgerTx(
     throw err;
   }
 }
-export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerEntryDoc>, optionsOrSkip: boolean | PostLedgerEntryOptions = false): Promise<{ posted: boolean; alreadyExists: boolean }> {
+export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerEntryDoc>, options: PostLedgerEntryOptions = {}): Promise<{ posted: boolean; alreadyExists: boolean }> {
+  if (typeof options !== "object" || options === null || ("skipAccountDelta" in options && Boolean((options as { skipAccountDelta?: unknown }).skipAccountDelta))) throw new AppError(ERROR_CODES.FORBIDDEN, "skipAccountDelta bypass is forbidden; weaver accounts and ledger entries must update atomically");
   assertBalancedLines(entry.lines);
-  const skipAccountDelta = typeof optionsOrSkip === "boolean" ? optionsOrSkip : Boolean(optionsOrSkip.skipAccountDelta);
-  const yarnFloorFen = typeof optionsOrSkip === "object" && optionsOrSkip.allowNegativeYarnFloorFen !== undefined ? optionsOrSkip.allowNegativeYarnFloorFen : 0;
+  const yarnFloorFen = options.allowNegativeYarnFloorFen ?? 0;
   if (!Number.isSafeInteger(yarnFloorFen) || yarnFloorFen > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `allowNegativeYarnFloorFen must be a non-positive safe integer, got: ${yarnFloorFen}`);
   const subs = [...new Set(entry.lines.map((l) => l.subAccountId).filter((s): s is string => Boolean(s)))];
   const brandedId = asLedgerEntryId(entry._id);
@@ -141,11 +140,10 @@ export async function postLedgerEntry(db: DbReadWrite, entry: DbDocInput<LedgerE
     ...(!entry.payeeId && subs.length === 1 ? { payeeId: subs[0] } : {}),
     ...(subs.length > 0 && !entry.subAccountIds ? { subAccountIds: subs } : {}),
   };
-  const sortedDeltas = skipAccountDelta ? [] : collectSortedAccountDeltas(entryToInsert.lines);
-  if (!db.isTransaction) for (const [userId] of sortedDeltas) await ensureWeaverAccount(db, userId, entryToInsert.createdAt);
+  const sortedDeltas = collectSortedAccountDeltas(entryToInsert.lines);
   return runAtomicLedgerTx(db, async (tx) => {
     if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };
-    if (!skipAccountDelta && sortedDeltas.length > 0) await applyWeaverAccountDeltas(tx, sortedDeltas, entryToInsert.createdAt, yarnFloorFen);
+    if (sortedDeltas.length > 0) await applyWeaverAccountDeltas(tx, sortedDeltas, entryToInsert.createdAt, yarnFloorFen);
     if (!(await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `Duplicate ledger entry ${entryToInsert._id}`);
     return { posted: true, alreadyExists: false };
   });
@@ -233,7 +231,6 @@ export async function syncShipFeeLedgerTx(
     amountFen: asPositiveFen(Math.abs(delta)),
     memo: useBaseKey ? `${p.memoBase}（${p.packageId}）` : `${p.memoBase}调账（${p.packageId}，调整至 ${target} 分）`,
     createdAt: p.nowUtcMs,
-    options: true,
   });
   return { nextSeq, nextNetFen: asNonNegativeFen(target), posted: res.posted };
 }
@@ -281,7 +278,6 @@ export async function accrueYarnOnShippedTx(tx: DbReadWrite, params: {
   const now = params.nowUtcMs ?? Date.now(), rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
   if (rawYarnAccrual <= 0) return { posted: false, alreadyExists: false };
   const entryId = ledgerKeyAccrueYarn(params.packageId);
-  if (!tx.isTransaction) await ensureWeaverAccount(tx, params.weaverId, now);
   return runAtomicLedgerTx(tx, async (innerTx) => {
     if (await innerTx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) return { posted: false, alreadyExists: true };
     const lines = buildYarnAccrualLines(params.weaverId, rawYarnAccrual, await readPrepaidBalanceTx(innerTx, params.weaverId, params.isReadyStockReuse));
@@ -299,7 +295,6 @@ export async function accrueSettledPackage(db: DbReadWrite, params: {
   const now = params.nowUtcMs ?? Date.now();
   const craftFee = asPositiveFen(params.craftFeeFen), rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen), selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
   const entryId = ledgerKeyAccrue(params.packageId);
-  if (!db.isTransaction) await ensureWeaverAccount(db, params.weaverId, now);
   return runAtomicLedgerTx(db, async (tx) => {
     if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) return { posted: false, alreadyExists: true };
     const yarnAlreadyAccrued = rawYarnAccrual > 0 && Boolean(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
