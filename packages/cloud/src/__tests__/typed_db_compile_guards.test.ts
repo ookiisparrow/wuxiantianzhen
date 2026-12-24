@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   AppError,
   COLLECTIONS,
+  DISPATCH_OFFER_STATUS_SPEC,
   ERROR_CODES,
+  HOUR_MS,
   LEDGER_ACCOUNT_CODES,
   ORDER_PACKAGE_STATUS_SPEC,
   PACKAGE_STATUS_GROUPS,
@@ -14,6 +16,7 @@ import {
   asUserId,
   type AuditLogId,
   type CollectionName,
+  type DispatchOfferDoc,
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
@@ -27,15 +30,22 @@ import {
 import {
   InMemoryDb,
   WxCloudDbAdapter,
+  acceptPackageDispatchOfferTx,
   acquireConfigLease,
   atomicMutateWeaverStockDoc,
+  cancelStalePendingOfferTx,
   casPatchDoc,
   claimStockLockCapability,
+  dispatchOfferId,
   findFirst,
   findWhereChunked,
   mergeSystemConfig,
+  mustTransitionDoc,
   postLedgerEntry,
   postLedgerPair,
+  revokePackageActiveOfferTx,
+  transitionDoc,
+  transitionStatus,
   weaverAccountId,
   type AlertTicketDoc,
   type AuditLogDoc,
@@ -44,7 +54,7 @@ import {
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
-import { T0, makeMockWxDb, mkOrder, mkPkg, mkStock, mkWeaver } from "./_helpers.ts";
+import { T0, makeMockWxDb, mkOffer, mkOrder, mkPkg, mkStock, mkWeaver } from "./_helpers.ts";
 
 // Exhaustive 30-collection compile-time proof for CollectionDocMap
 type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
@@ -70,6 +80,7 @@ async function _compileTimeNegativeProofs(
   ship: ShipmentDoc,
   funnel: RecruitFunnelDoc,
   stock: WeaverStockDoc,
+  offer: DispatchOfferDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -206,6 +217,22 @@ async function _compileTimeNegativeProofs(
   await tx.atomicUpdate(COLLECTIONS.WEAVER_STOCK, stock._id, () => true, (c) => c);
   // @ts-expect-error WEAVER_STOCK forbids direct tx.remove
   await tx.remove(COLLECTIONS.WEAVER_STOCK, stock._id);
+
+  // 10. DISPATCH_OFFERS rejects generic transition helpers and non-tx offer lifecycle calls (PR-10b)
+  // @ts-expect-error DISPATCH_OFFERS forbids generic transitionDoc
+  await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, "cancelled");
+  // @ts-expect-error DISPATCH_OFFERS forbids generic mustTransitionDoc
+  await mustTransitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, "accepted");
+  // @ts-expect-error DISPATCH_OFFERS forbids generic transitionStatus
+  await transitionStatus(tx, COLLECTIONS.DISPATCH_OFFERS, offer._id, DISPATCH_OFFER_STATUS_SPEC, "pending", "cancelled", 1);
+  // @ts-expect-error revokePackageActiveOfferTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await revokePackageActiveOfferTx(db, pkg._id, "cancelled", T0);
+  // @ts-expect-error revokePackageActiveOfferTx forbids transitioning to accepted
+  await revokePackageActiveOfferTx(tx, pkg._id, "accepted", T0);
+  // @ts-expect-error acceptPackageDispatchOfferTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await acceptPackageDispatchOfferTx(db, pkg, user._id, T0);
+  // @ts-expect-error cancelStalePendingOfferTx requires TxDbAdapter (rejects non-tx DbAdapter)
+  await cancelStalePendingOfferTx(db, offer._id, T0);
 
   // Positive proofs: valid subtypes, config lock docs, readable cronJob_*, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _stockRead: WeaverStockDoc | null = await db.get(COLLECTIONS.WEAVER_STOCK, stock._id);
@@ -480,4 +507,46 @@ test("Runtime PR-10a WEAVER_STOCK guard rejects direct put/atomicUpdate/remove a
     () => atomicMutateWeaverStockDoc({} as any, mem, stock._id, () => true, (c) => c),
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
   );
+});
+
+test("Runtime PR-10b DISPATCH_OFFERS guard rejects generic transitionStatus bypass, non-tx calls, stale-round revocation, and live-offer stale cancel", async () => {
+  const mem = new InMemoryDb();
+  const w1 = mkWeaver("usr_rt_off_1", { phone: "13955551001" });
+  const w2 = mkWeaver("usr_rt_off_2", { phone: "13955551002" });
+  const ord = mkOrder("ord_rt_off_1");
+  const pkg = mkPkg("pkg_rt_off_1", { orderIds: [ord._id], status: "offered", assignedWeaverId: w2._id, attemptCount: 2 });
+  const off1 = mkOffer(dispatchOfferId(pkg._id, 1), pkg._id, w1._id, { attemptNo: 1, status: "rejected", respondedAt: T0 - 1000 });
+  const off2 = mkOffer(dispatchOfferId(pkg._id, 2), pkg._id, w2._id, { attemptNo: 2, status: "pending", expireAt: T0 + HOUR_MS });
+  await mem.insert(COLLECTIONS.USERS, w1);
+  await mem.insert(COLLECTIONS.USERS, w2);
+  await mem.insert(COLLECTIONS.ORDERS, ord);
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await mem.insert(COLLECTIONS.DISPATCH_OFFERS, off1);
+  await mem.insert(COLLECTIONS.DISPATCH_OFFERS, off2);
+
+  await assert.rejects(
+    () => (transitionStatus as any)(mem, COLLECTIONS.DISPATCH_OFFERS, off2._id, DISPATCH_OFFER_STATUS_SPEC, "pending", "cancelled", 1, undefined, T0),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => revokePackageActiveOfferTx(mem as unknown as TxDbAdapter, pkg._id, "cancelled", T0),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => acceptPackageDispatchOfferTx(mem as unknown as TxDbAdapter, pkg, w2._id, T0),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => cancelStalePendingOfferTx(mem as unknown as TxDbAdapter, off2._id, T0),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+
+  await mem.transaction(async (tx) => {
+    const staleRevoke = await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", T0, { expectedAttemptNo: 1 });
+    assert.equal(staleRevoke.revoked, false);
+    const liveStaleCancel = await cancelStalePendingOfferTx(tx, off2._id, T0);
+    assert.equal(liveStaleCancel.cancelled, false);
+  });
+  assert.equal((await mem.get(COLLECTIONS.DISPATCH_OFFERS, off2._id))?.status, "pending");
+  assert.equal((await mem.get(COLLECTIONS.DISPATCH_OFFERS, off1._id))?.status, "rejected");
 });

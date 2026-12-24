@@ -16,11 +16,10 @@ import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
-import { cancelPackageShipmentAndStickerTx, cancelPendingDispatchOfferTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
-import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
+import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES, cancelPackageShipmentAndStickerTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, setWeaverPremadeStockTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, revokeActiveDispatchOfferTx } from "../kit/transition.ts";
+import { mustTransitionDoc, revokePackageActiveOfferTx } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 495, MAX_STICKER_BATCH_SIZE = 1000, STICKER_CONCURRENCY = 16, BAG_REPLENISH_RAPID_DEDUP_MS = 30_000;
@@ -488,12 +487,11 @@ export async function reassignManualHoldPackage(
   }
   const uniquePkgSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))];
   const orderSet = new Set<string>(pkg.orderIds), matchesReservation = (r: WeaverStockDoc["reservations"][number]) => orderSet.has(r.orderId) || r.packageId === pkg._id;
-  const [matchingStockDocs, existingShip, approvedQcReviews, restockStyleMap, priorActiveOffers] = await Promise.all([
+  const [matchingStockDocs, existingShip, approvedQcReviews, restockStyleMap] = await Promise.all([
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matchesReservation)),
     pkg.assignedWeaverId ? db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)) : Promise.resolve(null),
     pkg.assignedWeaverId ? db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc", status: { $in: ["approved", "archived_skip"] } }, undefined, { limit: 1 }) : Promise.resolve([] as PhotoReviewDoc[]),
     uniquePkgSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniquePkgSkus.map((s) => asSkuCode(s))) : Promise.resolve(new Map<string, StyleDoc>()),
-    db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted" || o.status === "pending"),
   ]);
   const stockDocIdsToRelease = [...new Set([...(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []), ...matchingStockDocs.map((d) => d._id)])];
   const hasFinishedPhysicalItem = Boolean(pkg.assignedWeaverId && (pkg.isReadyStockReuse || pkg.bagQrCode || existingShip || approvedQcReviews.length > 0));
@@ -502,10 +500,7 @@ export async function reassignManualHoldPackage(
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || freshPkg.status !== "manual_hold") throw new AppError(ERROR_CODES.CAS_CONFLICT, "订单包状态并发冲突");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
-    for (const prevOff of priorActiveOffers) {
-      const prevOffUpd = await revokeActiveDispatchOfferTx(tx, prevOff._id, "cancelled", now, { allowPending: true });
-      if (!prevOffUpd.updated && (prevOffUpd.doc?.status === "accepted" || prevOffUpd.doc?.status === "pending")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "历史派单邀约取消冲突");
-    }
+    await revokePackageActiveOfferTx(tx, freshPkg._id, "cancelled", now, { expectedAttemptNo: freshPkg.attemptCount, includeAccepted: true, strictConflictMsg: "历史派单邀约取消冲突" });
     const resetPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", {
       ...(!targetWeaver ? { lastManualResetAttempt: freshPkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, preHoldStatus: undefined, pendingRiskHoldReason: undefined, dispatchableAt: now,
     }, now, "订单包状态并发冲突");
@@ -516,8 +511,8 @@ export async function reassignManualHoldPackage(
       await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, restockStyleMap.get(it.skuCode)), now);
     }
     if (!targetWeaver) return { package: resetPkg };
-    const nextAttempt = pkg.attemptCount + 1;
-    const offerDoc: DispatchOfferDoc = { _id: dispatchOfferId(pkg._id, nextAttempt), packageId: pkg._id, attemptNo: nextAttempt, weaverId: targetWeaver._id, matchTier: "national", status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1 };
+    const nextAttempt = freshPkg.attemptCount + 1;
+    const offerDoc: DispatchOfferDoc = { _id: dispatchOfferId(freshPkg._id, nextAttempt), packageId: freshPkg._id, attemptNo: nextAttempt, weaverId: targetWeaver._id, matchTier: "national", status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1 };
     if (!(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "改派邀约编号冲突，请刷新重试");
     const resolvedReviewMode: OrderPackageDoc["reviewMode"] = targetWeaver.qcTier ?? (targetWeaver.creditScore >= 120 ? "skip" : "required");
     return {
@@ -917,7 +912,7 @@ export async function holdPackageByAdmin(
       : { preHoldStatus: pkg.status, queueSeq: undefined, aftersaleNote: cleanReason };
     const nextPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", extraPatch, now, "包裹状态并发变更，请刷新后重试");
     if (pkg.status === "offered") {
-      if (pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+      if (pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount });
       if (pkg.reservedStockDocId || pkg.isReadyStockReuse) {
         const stockDocIds = new Set<string>();
         if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
