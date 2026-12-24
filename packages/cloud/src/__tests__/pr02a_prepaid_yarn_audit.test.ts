@@ -156,9 +156,11 @@ test("parsePrecheckCliArgs rejects unknown flags fail-closed and CLI respects --
   assert.equal(input.configDocs.length, 0);
   assert.equal(seenFilters.length, 2);
   assert.equal(seenFilters[0]?.find, COLLECTIONS.CONFIG);
-  assert.deepEqual(seenFilters[1]?.filter, {
-    $or: [{ isReadyStockReuse: true }, { aftersaleState: "in_transit_intercept" }],
-  });
+  const pkgOr = ((seenFilters[1]?.filter as { $or?: unknown[] } | undefined)?.$or ?? []) as Record<string, unknown>[];
+  assert.equal(pkgOr.length, 2);
+  assert.equal(pkgOr[0]?.isReadyStockReuse, true);
+  assert.ok(Array.isArray((pkgOr[0]?.status as { $in?: unknown[] } | undefined)?.$in));
+  assert.deepEqual(pkgOr[1], { aftersaleState: "in_transit_intercept" });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr02a-slim-"));
   try {

@@ -245,7 +245,10 @@ export function loadPrepaidYarnPrecheckFromTcb(opts: {
   return {
     configDocs: queryScoped(COLLECTIONS.CONFIG, { _id: { $gte: PREPAID_YARN_KEY_PREFIX, $lt: "yarn_prepaid`" } }),
     orderPackages: queryScoped(COLLECTIONS.ORDER_PACKAGES, {
-      $or: [{ isReadyStockReuse: true }, { aftersaleState: "in_transit_intercept" }],
+      $or: [
+        { isReadyStockReuse: true, status: { $in: [...IN_FLIGHT_REUSE_STATUSES] } },
+        { aftersaleState: "in_transit_intercept" },
+      ],
     }) as Pick<Partial<OrderPackageDoc>, "isReadyStockReuse" | "status" | "aftersaleState">[],
   };
 }

@@ -260,6 +260,15 @@ export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, ex
   }
   try {
     runGit(["fetch", "--no-tags", "origin", cleanBase]);
+    runGit(["merge-base", "--is-ancestor", `refs/heads/${cleanBase}`, `origin/${cleanBase}`]);
+  } catch (err) {
+    return {
+      synced: false,
+      skippedReason: `本地 ${cleanBase} 无法快进到 origin/${cleanBase}（可能存在未推送分叉），已保持在 ${cleanHead}：${String(err)}`,
+      deletedBranch: null,
+    };
+  }
+  try {
     runGit(["checkout", cleanBase]);
     runGit(["merge", "--ff-only", `origin/${cleanBase}`]);
   } catch (err) {
