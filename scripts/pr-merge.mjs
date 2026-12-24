@@ -29,6 +29,16 @@ export function detectFormalSyncCommitAdvance(diffText) {
   return FORMAL_SYNC_COMMIT_DIFF_RE.test(String(diffText ?? ""));
 }
 
+export function buildWarningTriageHint({ claudeWarnings = 0, deepseekWarnings = 0 } = {}) {
+  const claudeCount = Number.isFinite(Number(claudeWarnings)) ? Math.max(0, Math.trunc(Number(claudeWarnings))) : 0;
+  const deepseekCount = Number.isFinite(Number(deepseekWarnings)) ? Math.max(0, Math.trunc(Number(deepseekWarnings))) : 0;
+  if (claudeCount === 0 && deepseekCount === 0) return null;
+  const parts = [];
+  if (claudeCount > 0) parts.push(`Claude=${claudeCount}`);
+  if (deepseekCount > 0) parts.push(`DeepSeek=${deepseekCount}`);
+  return `非阻断提醒：双审含 warning（${parts.join("、")}）；请逐条核实，真实遗留查重后建 GitHub Issue 跟踪，分片误报与纯风格 Nit 不建 Issue。`;
+}
+
 function pickLatestById(items) {
   let chosen = null;
   for (const item of items) {
@@ -355,6 +365,11 @@ export function runPrMerge(rootDir, opts = {}) {
   }
   const mergeMethod = advancesSyncCommit ? "merge" : (opts.requestedMethod ?? "squash");
 
+  const warningTriageHint = buildWarningTriageHint({
+    claudeWarnings: claudeEval.receipt.warningCount,
+    deepseekWarnings: deepseekRes.warnings,
+  });
+
   const payload = {
     ok: true,
     dryRun: Boolean(opts.dryRun),
@@ -365,6 +380,7 @@ export function runPrMerge(rootDir, opts = {}) {
     baseRef,
     mergeMethod,
     advancesSyncCommit,
+    warningTriageHint,
     claude: {
       status: claudeEval.receipt.status,
       vendor: claudeEval.receipt.reviewerVendor,
@@ -431,6 +447,9 @@ function main() {
     console.log(JSON.stringify(res, null, 2));
   } else if (res.ok) {
     console.log(`[pr:merge] OK${res.dryRun ? " (DRY-RUN)" : ""} — ${res.summary}`);
+    if (res.warningTriageHint) {
+      console.log(`[pr:merge] NOTE — ${res.warningTriageHint}`);
+    }
   } else {
     console.error(`[pr:merge] BLOCKED (${res.stage}) — ${res.summary}`);
   }

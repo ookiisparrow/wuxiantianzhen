@@ -24,6 +24,7 @@ const {
 
 const {
   DEEPSEEK_CHECK_RUN_NAME,
+  buildWarningTriageHint,
   detectFormalSyncCommitAdvance,
   evaluateDeepseekPrComment,
   parsePrMergeArgs,
@@ -538,6 +539,100 @@ test("runPrMerge enforces all gates, dry-run, SYNC_COMMIT merge strategy, and at
     });
     assert.equal(blockedClaudeFallback.ok, false);
     assert.equal(blockedClaudeFallback.stage, "claude-review");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildWarningTriageHint and runPrMerge surface non-blocking warning reminder without blocking merge", () => {
+  assert.equal(buildWarningTriageHint({ claudeWarnings: 0, deepseekWarnings: 0 }), null);
+  const bothHint = buildWarningTriageHint({ claudeWarnings: 1, deepseekWarnings: 2 });
+  assert.match(bothHint ?? "", /Claude=1.*DeepSeek=2/);
+  assert.match(bothHint ?? "", /GitHub Issue/);
+
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a"];
+  try {
+    const makeMockGh = (comments) => (args) => {
+      if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/45") {
+        return JSON.stringify({
+          number: 45,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          title: "chore(ci): add non-blocking warning hint",
+          body: makeValidPrBody(),
+          head: { sha: featSha },
+          base: { sha: base1, ref: "main" },
+        });
+      }
+      if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+        return JSON.stringify({ check_runs: makeGreenCheckRuns(requiredChecks) });
+      }
+      if (args[0] === "api" && args[1] === "--paginate") {
+        return JSON.stringify([comments]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Merged PR #45";
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    writeAiReviewReceipt(
+      dir,
+      { status: "warn", blockerCount: 0, warningCount: 1 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-opus-5-5",
+        effort: "medium",
+      },
+    );
+    const warnGh = makeMockGh([makeDeepseekComment(featSha, { verdict: "WARN", warnings: 2 })]);
+
+    const dryWarn = runPrMerge(dir, {
+      prNumber: 45,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      dryRun: true,
+      requiredChecks,
+      execGh: warnGh,
+    });
+    assert.equal(dryWarn.ok, true, JSON.stringify(dryWarn));
+    assert.match(dryWarn.warningTriageHint ?? "", /Claude=1.*DeepSeek=2/);
+
+    const mergedWarn = runPrMerge(dir, {
+      prNumber: 45,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      execGh: warnGh,
+    });
+    assert.equal(mergedWarn.ok, true, JSON.stringify(mergedWarn));
+    assert.equal(mergedWarn.merged, true);
+    assert.match(mergedWarn.warningTriageHint ?? "", /Claude=1.*DeepSeek=2/);
+
+    writeAiReviewReceipt(
+      dir,
+      { status: "pass", blockerCount: 0, warningCount: 0 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-opus-5-5",
+        effort: "medium",
+      },
+    );
+    const passGh = makeMockGh([makeDeepseekComment(featSha, { verdict: "PASS", warnings: 0 })]);
+    const dryClean = runPrMerge(dir, {
+      prNumber: 45,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      dryRun: true,
+      requiredChecks,
+      execGh: passGh,
+    });
+    assert.equal(dryClean.ok, true, JSON.stringify(dryClean));
+    assert.equal(dryClean.warningTriageHint, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

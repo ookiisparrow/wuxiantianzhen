@@ -9,9 +9,10 @@
 
 ## 2. GitHub 协作、验证与取证
 
-- **分支与提交**：从最新 `main` 拉特性分支（`<type>/<short-kebab>`，单 PR 只做一件事、保持最小 diff）；commit 与 PR 标题遵循 Conventional Commits（`feat:`/`fix:`/`refactor:`/`docs:`/`test:`/`chore:`）；发现无关老问题不静默修改，记入 PR 说明或另提 Issue。
+- **分支与提交**：从最新 `main` 拉特性分支（`<type>/<short-kebab>`，单 PR 只做一件事、保持最小 diff）；commit 与 PR 标题遵循 Conventional Commits（`feat:`/`fix:`/`refactor:`/`docs:`/`test:`/`chore:`）；发现无关老问题不静默修改，查重后建跟踪 Issue 并记入 PR 说明。
 - **PR 与合入（单人 + 大模型）**：按 [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) 填写并关联 Issue（`Closes #N` / `Refs #N`）；未过全量检查先开 Draft PR，检查全绿再转 Ready，合入 `main` 走 PR 过 CI（[verify.yml](.github/workflows/verify.yml)）并统一经 `npm run pr:merge -- <pr>`（[pr-merge.mjs](scripts/pr-merge.mjs)）执行。推进 TLA+ `SYNC_COMMIT` 的 PR **必须用 Merge commit**（禁 Squash/Rebase，避免破坏 `git merge-base --is-ancestor` 校验）；其余普通 PR 默认 Squash and merge（沿用 PR 标题）。本地 `npm run review:ai` 与外部大模型审 PR 统一遵循 [REVIEW_POLICY.md](.github/REVIEW_POLICY.md)。
 - **审批与安全边界**：PR 通过全部 3 项远端 `Verify` 检查、且双第三方大模型审查（本地 `claude-*` 无 Gemini 回退 + 远端 `github-actions[bot]` `deepseek-*` 评论）对当前 `HEAD` 均达 0 introduced blocker（`PASS` 或 `WARN`）时，模型可直接运行 `npm run pr:merge -- <pr>` 合入（覆盖 [CODEOWNERS](.github/CODEOWNERS) 路径，除非用户明确交代不合并）；未满足双审或被明确要求暂缓时只推送并更新 PR。**不自行关闭 PR、不删远端分支、不发 Tag/Release、不改 GitHub 仓库/Ruleset 设置**，也禁止对已有评审评论的分支强推重写历史；发版前跑 `npm run check:remote-ci`。
+- **非阻断问题与 Issue 建单边界**：验证中发现的真实无关老问题（如测试/仿真漂移）及双审中核实为真的非阻断 `warning`（非误报、非纯风格 Nit），模型可直接先查 Open Issue 去重再创建 GitHub Issue 跟踪，并把 `#编号` 记入 PR 说明/评论或交付汇报（与 [REVIEW_POLICY.md](.github/REVIEW_POLICY.md)、[decisions-tsv-archiving-guide.md](docs/review/decisions-tsv-archiving-guide.md) 对齐）；分片误报与纯风格建议不建 Issue。
 - **E2E 取证**：改 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，按 [verify-wxtz](.agents/skills/verify-wxtz/SKILL.md) 实操取证；接口或选择器变动同步更新 `.agents/skills/verify-wxtz/features/`。
 
 ## 3. 本机环境与 HTML 预览
