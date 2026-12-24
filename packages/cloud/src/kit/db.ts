@@ -218,6 +218,21 @@ export function compareByOrderField(a: Record<string, unknown>, b: Record<string
   const cmp = typeof va === "number" && typeof vb === "number" ? va - vb : String(va) < String(vb) ? -1 : String(va) > String(vb) ? 1 : 0;
   return orderBy.direction === "desc" ? -cmp : cmp;
 }
+export const CRON_JOB_LEASE_PREFIX = "cronJob_" as const;
+export const DISPATCH_TICK_LOCK_KEY = "dispatchTickLock" as const;
+export const CRON_WATCHDOG_STATUS_KEY = "cronJob_fiveMinuteWatchdog" as const;
+export type CronJobLeaseKey = `${typeof CRON_JOB_LEASE_PREFIX}${string}`;
+export type ConfigLeaseKey = CronJobLeaseKey | typeof DISPATCH_TICK_LOCK_KEY;
+export type ManagedConfigLeaseKey<K extends ConfigLeaseKey = ConfigLeaseKey> =
+  K extends typeof CRON_WATCHDOG_STATUS_KEY ? never : K;
+export const isConfigLeaseKey = (id: string): id is ConfigLeaseKey =>
+  id.startsWith(CRON_JOB_LEASE_PREFIX) || id === DISPATCH_TICK_LOCK_KEY;
+type RejectConfigLeaseId<C extends CollectionName, Id extends string> =
+  Id extends ConfigLeaseKey ? (C extends "config" ? never : Id) : Id;
+export type DbWriteId<C extends CollectionName, Id extends string> =
+  AcceptEntityId<CollectionIdBrandMap[C]> & RejectConfigLeaseId<C, Id>;
+export type DbWriteDoc<C extends CollectionName, Doc extends BaseDoc, Id extends string> =
+  DbDocInput<Doc> & { readonly _id: Id & RejectConfigLeaseId<C, Id> };
 export interface DbAdapter {
   readonly isTransaction?: boolean;
   get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
@@ -238,23 +253,23 @@ export interface DbAdapter {
     refine?: (doc: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     options?: DbFindWhereOptions<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>>,
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T)[]>;
-  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<{ inserted: boolean }>;
-  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<void>;
-  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    id: DbWriteId<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, Id>,
     guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }>;
-  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+  remove<C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: C,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+    id: DbWriteId<NoInfer<C>, Id>,
   ): Promise<boolean>;
   transaction<T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T>;
 }
@@ -341,6 +356,16 @@ function getOrCreateMap<K, V>(outer: Map<CollectionName, Map<K, V>>, col: Collec
   return inner;
 }
 const authorizedStateTransitionCol = new AsyncLocalStorage<CollectionName>();
+const authorizedConfigLeaseKey = new AsyncLocalStorage<ConfigLeaseKey>();
+export function assertConfigLeaseWriteAllowed(col: CollectionName, id: string): void {
+  if (col !== COLLECTIONS.CONFIG || !isConfigLeaseKey(id)) return;
+  if (authorizedConfigLeaseKey.getStore() === id) return;
+  throw new AppError(
+    ERROR_CODES.FORBIDDEN,
+    `Config lease key "${id}" forbids direct writes; use config lease helpers in kit/db.ts`,
+    { col, id },
+  );
+}
 export function assertStateMachineAtomicUpdateAllowed(col: CollectionName, current: BaseDoc, next: BaseDoc): void {
   if (!STATE_MACHINE_COLLECTIONS.has(col)) return;
   const curRec = current as unknown as { status?: unknown; stage?: unknown };
@@ -354,6 +379,7 @@ export function assertStateMachineAtomicUpdateAllowed(col: CollectionName, curre
   );
 }
 type RawAtomicUpdateAdapter = {
+  insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }>;
   atomicUpdate<T extends BaseDoc>(
     col: CollectionName,
     id: string,
@@ -361,6 +387,149 @@ type RawAtomicUpdateAdapter = {
     mutate: (current: T) => T,
   ): Promise<{ updated: boolean; doc: T | null }>;
 };
+function readLeaseField(doc: BaseDoc | null | undefined, field: string): unknown {
+  if (!doc || typeof doc !== "object") return undefined;
+  const rec = doc as unknown as Record<string, unknown>;
+  if (rec[field] !== undefined) return rec[field];
+  const val = rec.value;
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>)[field] : undefined;
+}
+const readLeaseHolder = (doc: BaseDoc | null | undefined): string => {
+  const raw = readLeaseField(doc, "holderId");
+  return typeof raw === "string" ? raw.trim() : "";
+};
+function readLeaseExpiry(doc: BaseDoc | null | undefined, fallbackTtlMs?: number): number {
+  const rawExp = readLeaseField(doc, "leaseExpiresAt") ?? readLeaseField(doc, "expiresAt");
+  if (typeof rawExp === "number" && Number.isFinite(rawExp) && rawExp > 0) return rawExp;
+  const startedAt = readLeaseField(doc, "startedAt");
+  return fallbackTtlMs !== undefined && typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt + fallbackTtlMs : 0;
+}
+function isLeaseExpiredOrFree(doc: BaseDoc, now: number, fallbackTtlMs?: number): boolean {
+  const status = readLeaseField(doc, "status");
+  return (typeof status === "string" && status !== "running") || readLeaseExpiry(doc, fallbackTtlMs) <= now;
+}
+function validateManagedLeaseArgs(key: string, holderId: string, nowUtcMs: number, ttlMs?: number): string {
+  if (!isConfigLeaseKey(key) || key === CRON_WATCHDOG_STATUS_KEY) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, `Invalid managed config lease key: "${key}"`, { key });
+  }
+  const cleanHolder = typeof holderId === "string" ? holderId.trim() : "";
+  if (!cleanHolder) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Config lease holderId must be non-empty");
+  if (!Number.isFinite(nowUtcMs)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Config lease nowUtcMs must be finite");
+  if (ttlMs !== undefined && (!Number.isFinite(ttlMs) || ttlMs <= 0)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Config lease ttlMs must be positive");
+  }
+  return cleanHolder;
+}
+async function upsertConfigLeaseCas<T extends BaseDoc>(
+  db: DbReadWrite,
+  key: ConfigLeaseKey,
+  guard: (cur: T) => boolean,
+  buildDoc: (prev: T | null) => T,
+): Promise<{ updated: boolean; doc: T | null }> {
+  const raw = db as unknown as RawAtomicUpdateAdapter;
+  return authorizedConfigLeaseKey.run(key, async () => {
+    const upd = await raw.atomicUpdate<T>(COLLECTIONS.CONFIG, key, guard, buildDoc);
+    if (upd.updated || upd.doc) return upd;
+    const fresh = buildDoc(null);
+    if ((await raw.insert<T>(COLLECTIONS.CONFIG, fresh)).inserted) return { updated: true, doc: fresh };
+    return raw.atomicUpdate<T>(COLLECTIONS.CONFIG, key, guard, buildDoc);
+  });
+}
+export async function acquireConfigLease<T extends BaseDoc = SystemConfigDoc, K extends ConfigLeaseKey = ConfigLeaseKey>(
+  db: DbReadWrite,
+  opts: { key: K & ManagedConfigLeaseKey<K>; holderId: string; ttlMs: number; nowUtcMs: number; buildDoc: (prev: T | null, lease: { holderId: string; expiresAt: number }) => T },
+): Promise<{ acquired: boolean; doc: T | null }> {
+  const holderId = validateManagedLeaseArgs(opts.key, opts.holderId, opts.nowUtcMs, opts.ttlMs);
+  const expiresAt = opts.nowUtcMs + opts.ttlMs;
+  const buildChecked = (prev: T | null): T => {
+    const next = opts.buildDoc(prev, { holderId, expiresAt });
+    if (next._id !== opts.key || readLeaseHolder(next) !== holderId || readLeaseExpiry(next) !== expiresAt) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Config lease "${opts.key}" acquire doc missing matching _id/holderId/expiresAt`);
+    }
+    return next;
+  };
+  const res = await upsertConfigLeaseCas<T>(db, opts.key, (cur) => isLeaseExpiredOrFree(cur, opts.nowUtcMs, opts.ttlMs), buildChecked);
+  return { acquired: res.updated, doc: res.doc };
+}
+export async function renewConfigLease<T extends BaseDoc = SystemConfigDoc, K extends ConfigLeaseKey = ConfigLeaseKey>(
+  db: DbReadWrite,
+  opts: { key: K & ManagedConfigLeaseKey<K>; holderId: string; ttlMs: number; nowUtcMs: number },
+): Promise<{ renewed: boolean; doc: T | null }> {
+  const holderId = validateManagedLeaseArgs(opts.key, opts.holderId, opts.nowUtcMs, opts.ttlMs);
+  const expiryField = opts.key === DISPATCH_TICK_LOCK_KEY ? "expiresAt" : "leaseExpiresAt";
+  const raw = db as unknown as RawAtomicUpdateAdapter;
+  const res = await authorizedConfigLeaseKey.run(opts.key, () =>
+    raw.atomicUpdate<T>(
+      COLLECTIONS.CONFIG,
+      opts.key,
+      (cur) => readLeaseHolder(cur) === holderId && !isLeaseExpiredOrFree(cur, opts.nowUtcMs, opts.ttlMs),
+      (cur) => {
+        const nextExp = Math.max(readLeaseExpiry(cur, opts.ttlMs), opts.nowUtcMs + opts.ttlMs);
+        const rec = cur as unknown as Record<string, unknown>;
+        const curVal = rec.value && typeof rec.value === "object" && !Array.isArray(rec.value) ? (rec.value as Record<string, unknown>) : null;
+        return {
+          ...rec,
+          [expiryField]: nextExp,
+          ...(curVal ? { value: { ...curVal, [expiryField]: nextExp } } : {}),
+          updatedAt: opts.nowUtcMs,
+        } as unknown as T;
+      },
+    ),
+  );
+  return { renewed: res.updated, doc: res.doc };
+}
+export async function releaseConfigLease<T extends BaseDoc = SystemConfigDoc, K extends ConfigLeaseKey = ConfigLeaseKey>(
+  db: DbReadWrite,
+  opts: { key: K & ManagedConfigLeaseKey<K>; holderId: string; nowUtcMs: number; buildDoc: (current: T) => T },
+): Promise<{ released: boolean; doc: T | null }> {
+  const holderId = validateManagedLeaseArgs(opts.key, opts.holderId, opts.nowUtcMs);
+  const raw = db as unknown as RawAtomicUpdateAdapter;
+  const res = await authorizedConfigLeaseKey.run(opts.key, () =>
+    raw.atomicUpdate<T>(
+      COLLECTIONS.CONFIG,
+      opts.key,
+      (cur) => readLeaseHolder(cur) === holderId,
+      (cur) => {
+        const next = opts.buildDoc(cur);
+        if (
+          next._id !== opts.key ||
+          readLeaseHolder(next) !== "" ||
+          readLeaseExpiry(next) !== 0 ||
+          (opts.key.startsWith(CRON_JOB_LEASE_PREFIX) && readLeaseField(next, "status") === "running")
+        ) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Config lease "${opts.key}" release doc must clear holderId/expiresAt and exit running`);
+        }
+        return next;
+      },
+    ),
+  );
+  return { released: res.updated, doc: res.doc };
+}
+const LEASE_STATUS_META_KEYS = new Set(["_id", "value", "updatedBy", "updatedAt", "__proto__", "constructor", "prototype"]);
+export async function recordCronWatchdogStatus(
+  db: DbReadWrite,
+  patch: Record<string, unknown>,
+  nowUtcMs: number,
+): Promise<SystemConfigDoc> {
+  if (!Number.isFinite(nowUtcMs)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Watchdog status nowUtcMs must be finite");
+  const res = await upsertConfigLeaseCas<SystemConfigDoc>(
+    db,
+    CRON_WATCHDOG_STATUS_KEY,
+    () => true,
+    (prev) => {
+      const merged: Record<string, unknown> = {};
+      const prevVal = prev && typeof prev.value === "object" && prev.value !== null && !Array.isArray(prev.value) ? prev.value : {};
+      for (const src of [prevVal, prev ?? {}, patch]) {
+        for (const [k, v] of Object.entries(src)) {
+          if (v !== undefined && !LEASE_STATUS_META_KEYS.has(k)) merged[k] = v;
+        }
+      }
+      return { ...merged, _id: CRON_WATCHDOG_STATUS_KEY, value: merged, updatedBy: "system_cron", updatedAt: nowUtcMs };
+    },
+  );
+  if (!res.updated || !res.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `系统配置 ${CRON_WATCHDOG_STATUS_KEY} 并发更新失败，请重试`);
+  return res.doc;
+}
 export type StateDocNonStatusPatch<C extends StateMachineCollectionName> =
   Partial<Omit<CollectionDocMap[C], "_id" | "status" | "stage">> & { readonly status?: never; readonly stage?: never };
 export function atomicPatchStateDoc<C extends StateMachineCollectionName>(
@@ -533,6 +702,7 @@ class MemoryDocBase {
   }
   protected async insertDoc<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
     assertSafeDocId(doc._id, col);
+    assertConfigLeaseWriteAllowed(col, doc._id);
     if (this.ops.read(col, doc._id) !== null) return { inserted: false };
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
     return { inserted: true };
@@ -541,11 +711,13 @@ class MemoryDocBase {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids put`, { col });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids put`, { col });
     assertSafeDocId(doc._id, col);
+    assertConfigLeaseWriteAllowed(col, doc._id);
     this.ops.write(col, doc._id, cloneAndStripUndefined(doc));
   }
   protected async atomicUpdateDoc<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids atomicUpdate`, { col, id });
     assertSafeDocId(id, col);
+    assertConfigLeaseWriteAllowed(col, id);
     const existing = this.ops.read(col, id) as T | null;
     if (!existing) return { updated: false, doc: null };
     if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };
@@ -560,6 +732,7 @@ class MemoryDocBase {
     if (APPEND_ONLY_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `Append-only collection "${col}" forbids remove`, { col, id });
     if (STATE_MACHINE_COLLECTIONS.has(col)) throw new AppError(ERROR_CODES.FORBIDDEN, `State-machine collection "${col}" forbids remove`, { col, id });
     assertSafeDocId(id, col);
+    assertConfigLeaseWriteAllowed(col, id);
     return this.ops.del(col, id);
   }
 }
@@ -669,29 +842,29 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
     return this.getDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id);
   }
-  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<{ inserted: boolean }> {
     return this.insertDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
-  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<void> {
     return this.putDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
-  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    id: DbWriteId<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, Id>,
     guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }> {
     return this.atomicUpdateDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id, guard, mutate);
   }
-  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+  remove<C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: C,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+    id: DbWriteId<NoInfer<C>, Id>,
   ): Promise<boolean> {
     return this.removeDoc(col, id);
   }
@@ -815,29 +988,29 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
   ): Promise<([T] extends [never] ? CollectionDocMap[C] : T) | null> {
     return this.getDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id);
   }
-  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
+  insert<T extends BaseDoc = never, C extends CollectionName = CollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : CollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : CollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<{ inserted: boolean }> {
     return this.insertDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
-  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    doc: DbDocInput<NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>>,
+    doc: DbWriteDoc<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>, Id>,
   ): Promise<void> {
     return this.putDoc(col, doc as [T] extends [never] ? CollectionDocMap[C] : T);
   }
-  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName>(
+  atomicUpdate<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: [T] extends [never] ? C : PuttableCollectionForDoc<T>,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>]>,
+    id: DbWriteId<NoInfer<[T] extends [never] ? C : PuttableCollectionForDoc<T>>, Id>,
     guard: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => boolean,
     mutate: (current: NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>) => NoInfer<[T] extends [never] ? CollectionDocMap[C] : T>,
   ): Promise<{ updated: boolean; doc: ([T] extends [never] ? CollectionDocMap[C] : T) | null }> {
     return this.atomicUpdateDoc<[T] extends [never] ? CollectionDocMap[C] : T>(col, id, guard, mutate);
   }
-  remove<C extends PuttableCollectionName = PuttableCollectionName>(
+  remove<C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
     col: C,
-    id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>,
+    id: DbWriteId<NoInfer<C>, Id>,
   ): Promise<boolean> {
     return this.removeDoc(col, id);
   }

@@ -166,11 +166,27 @@ export function buildP0Probes() {
           {
             kind: "replace",
             relPath: "packages/cloud/src/services/dispatch.ts",
-            search: "(cur) => cur.holderId === holderId || cur.value?.holderId === holderId,",
+            search: 'holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }',
+            replace: 'holderId, expiresAt: now + 1000, value: { holderId, expiresAt: now + 1000 }',
+          },
+        ],
+        leakMsg: "CronLeaseWatchdog Tier-2 missed dispatch.ts release clear tamper",
+      },
+      {
+        caseId: "B36",
+        subId: "cron_lease_watchdog_db_fenced_release_drift",
+        which: "cron-lease-watchdog",
+        expectExitZero: false,
+        expectedToken: "config_lease_sole_entry_cas_ttl_and_holder_fence",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/kit/db.ts",
+            search: "(cur) => readLeaseHolder(cur) === holderId,",
             replace: "() => true,",
           },
         ],
-        leakMsg: "CronLeaseWatchdog Tier-2 missed dispatch.ts fenced release bypass",
+        leakMsg: "CronLeaseWatchdog Tier-2 missed kit/db.ts releaseConfigLease holderId fence bypass",
       },
       {
         caseId: "B36",

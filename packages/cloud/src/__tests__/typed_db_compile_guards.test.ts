@@ -26,13 +26,16 @@ import {
 import {
   InMemoryDb,
   WxCloudDbAdapter,
+  acquireConfigLease,
   casPatchDoc,
   findFirst,
   findWhereChunked,
+  mergeSystemConfig,
   weaverAccountId,
   type AlertTicketDoc,
   type AuditLogDoc,
   type CollectionDocMap,
+  type CronJobLeaseKey,
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
@@ -143,16 +146,48 @@ async function _compileTimeNegativeProofs(
   // @ts-expect-error PackageId must not be passed in COLLECTIONS.ORDERS _id filter
   await db.findWhere(COLLECTIONS.ORDERS, { _id: pkg._id });
 
-  // Positive proofs: valid subtypes, config lock docs, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
+  // 7. Config lease keys (cronJob_* & dispatchTickLock) reject direct writes at compile time while staying readable (PR-05)
+  const cronKey: CronJobLeaseKey = "cronJob_dispatchTick";
+  // @ts-expect-error direct put to cronJob_* is forbidden outside kit/db lease helpers
+  await db.put(COLLECTIONS.CONFIG, { _id: "cronJob_dispatchTick", value: { status: "succeeded" }, updatedAt: T0 });
+  // @ts-expect-error direct insert to cronJob_* is forbidden outside kit/db lease helpers
+  await db.insert(COLLECTIONS.CONFIG, { _id: "cronJob_dailySettleAndReconcile", value: { status: "running" }, updatedAt: T0 });
+  // @ts-expect-error direct atomicUpdate to cronJob_* is forbidden outside kit/db lease helpers
+  await db.atomicUpdate(COLLECTIONS.CONFIG, "cronJob_dispatchTick", () => true, (cur) => cur);
+  // @ts-expect-error direct remove of cronJob_* is forbidden outside kit/db lease helpers
+  await db.remove(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  // @ts-expect-error template-typed CronJobLeaseKey is rejected by atomicUpdate
+  await db.atomicUpdate(COLLECTIONS.CONFIG, cronKey, () => true, (cur) => cur);
+  // @ts-expect-error template-typed CronJobLeaseKey is rejected by remove
+  await db.remove(COLLECTIONS.CONFIG, cronKey);
+  // @ts-expect-error direct tx.put to cronJob_* is forbidden
+  await tx.put(COLLECTIONS.CONFIG, { _id: "cronJob_dispatchTick", value: {}, updatedAt: T0 });
+  // @ts-expect-error direct tx.insert to cronJob_* is forbidden
+  await tx.insert(COLLECTIONS.CONFIG, { _id: "cronJob_dispatchTick", value: {}, updatedAt: T0 });
+  // @ts-expect-error direct tx.atomicUpdate to cronJob_* is forbidden
+  await tx.atomicUpdate(COLLECTIONS.CONFIG, "cronJob_dispatchTick", () => true, (cur) => cur);
+  // @ts-expect-error direct tx.remove of cronJob_* is forbidden
+  await tx.remove(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  // @ts-expect-error direct put to dispatchTickLock is forbidden outside kit/db lease helpers
+  await db.put(COLLECTIONS.CONFIG, { _id: "dispatchTickLock", value: { holderId: "x" }, updatedAt: T0 });
+  // @ts-expect-error direct remove of dispatchTickLock is forbidden outside kit/db lease helpers
+  await db.remove(COLLECTIONS.CONFIG, "dispatchTickLock");
+  // @ts-expect-error cronJob_fiveMinuteWatchdog status doc cannot be acquired via mutex lease helper
+  await acquireConfigLease(db, { key: "cronJob_fiveMinuteWatchdog", holderId: "h", ttlMs: 1000, nowUtcMs: T0, buildDoc: () => ({ _id: "cronJob_fiveMinuteWatchdog", value: {}, updatedAt: T0 }) });
+
+  // Positive proofs: valid subtypes, config lock docs, readable cronJob_*, append-only insert, indexed orderBy, branded get, and TxDbAdapter literal
   const _isTx: true = tx.isTransaction;
   const _alert: AlertTicketDoc | null = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_1"));
   const _cfg: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch");
+  const _cronRead: SystemConfigDoc | null = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  const _txCronRead: SystemConfigDoc | null = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+  await db.put(COLLECTIONS.CONFIG, { _id: "dispatch", value: { offerWindowMin: 60 }, updatedAt: T0 });
   const _lock: { _id: string; activeBatchId?: string } | null = await db.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, "settlementLock");
   const _typedOrder: OrderDoc | null = await db.get(COLLECTIONS.ORDERS, ord._id);
   const _ordered = await db.findWhere(COLLECTIONS.ORDERS, { status: "paid" }, undefined, { orderBy: { field: "createdAt", direction: "desc" } });
   await db.insert(COLLECTIONS.LEDGER_ENTRIES, entry);
   await db.insert(COLLECTIONS.AUDIT_LOG, audit);
-  void [_isTx, _alert, _cfg, _lock, _typedOrder, _ordered];
+  void [_isTx, _alert, _cfg, _cronRead, _txCronRead, _lock, _typedOrder, _ordered];
 }
 void _compileTimeNegativeProofs;
 
@@ -315,4 +350,54 @@ test("Runtime B10/B11/B13 guards enforce state-table put/remove ban, index-only 
     () => (emptyMem as any).findWhere(COLLECTIONS.ORDERS, { status: "paid", unindexedField: 1 }),
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
   );
+});
+
+test("Runtime PR-05 lease guard rejects direct insert/put/atomicUpdate/remove on cronJob_* and dispatchTickLock across InMemoryDb, tx, WxCloudDbAdapter, and mergeSystemConfig", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const guardedKeys = ["cronJob_dispatchTick", "cronJob_fiveMinuteWatchdog", "dispatchTickLock"] as const;
+
+  for (const key of guardedKeys) {
+    const fakeDoc: SystemConfigDoc = { _id: key, value: { status: "succeeded" }, updatedBy: "system_cron", updatedAt: T0 };
+    for (const adapter of [mem, wx] as const) {
+      await assert.rejects(
+        () => (adapter as any).insert(COLLECTIONS.CONFIG, fakeDoc),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (adapter as any).put(COLLECTIONS.CONFIG, fakeDoc),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (adapter as any).atomicUpdate(COLLECTIONS.CONFIG, key, () => true, (d: any) => d),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (adapter as any).remove(COLLECTIONS.CONFIG, key),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+    }
+    await mem.transaction(async (tx) => {
+      await assert.rejects(
+        () => (tx as any).insert(COLLECTIONS.CONFIG, fakeDoc),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (tx as any).put(COLLECTIONS.CONFIG, fakeDoc),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (tx as any).atomicUpdate(COLLECTIONS.CONFIG, key, () => true, (d: any) => d),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+      await assert.rejects(
+        () => (tx as any).remove(COLLECTIONS.CONFIG, key),
+        (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+      );
+    });
+    await assert.rejects(
+      () => mergeSystemConfig(mem, key, { status: "succeeded" }, T0, undefined, "system_cron"),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
 });

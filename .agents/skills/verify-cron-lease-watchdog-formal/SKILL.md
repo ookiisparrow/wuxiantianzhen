@@ -7,8 +7,8 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 
 本技能用 **TLA+ / TLC** 穷举两个并发 `dispatchTick` 工作实例与 5 分钟巡检（`runScheduledCronCatchupWatchdog`）在共享租约（原子 CAS 抢占、3 分钟 TTL 到期、过期接管、令牌校验释放、执行中途崩溃与连续失败耗尽告警）下的全部可达状态。
 
-- **SYNC_COMMIT**：`077b169`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`6519008221aa677a3a91d0b07291df2ffd1046547ee3874736a9c89e9a77c53e`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`b737c25`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`638a5667b7751bced6f0cd92c462bfd92148f0a26b7ca450725f2fdcfa4aca7b`（仅在确认 `formal/cron-lease-watchdog/CronLeaseWatchdog.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-cron-lease-watchdog.mjs](../../../scripts/formal/check-cron-lease-watchdog.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
@@ -25,12 +25,12 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 
 任何 Tier-1 文件新增未列出的本地相对 import（含 `.js -> .ts`、`@wxtz/shared/*` 子路径或不可解析的动态 `import()`）都会立即触发 fail-closed 漂移阻断。
 
-**Tier-2（5 个命令式壳文件 / 14 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：
-- `packages/cloud/src/services/dispatch.ts`（`dispatchTickLock` 3 分钟 TTL、`acquireDispatchTickLock` 的 TTL 到期回收与 `atomicUpdate -> insert -> retry` CAS、`releaseDispatchTickLock` 的 `holderId` 条件释放、`dispatchPoolTick` 先抢锁后执行并在 `finally` 释放）
+**Tier-2（5 个命令式壳文件 / 15 条 `lexJsTs` 词法不变式 `TIER2_SHELL_GUARDS`）**：
+- `packages/cloud/src/services/dispatch.ts`（`dispatchTickLock` 3 分钟 TTL、`acquireDispatchTickLock` 与 `releaseDispatchTickLock` 委托 `kit/db.ts` 唯一租约入口 `acquireConfigLease` / `releaseConfigLease`、`dispatchPoolTick` 先抢锁后执行并在 `finally` 释放）
 - `packages/cloud/src/runtime/routes/system.ts`（`cronRoute` 强制 `assertCronCaller`、`cron.dispatchTick` 经 `runDispatchTickCron` 接入 `dispatchPoolTick`、`cron.fiveMinuteWatchdog` 透传 `envStage` 与 `runDispatchTick` 补跑、`dailySettleAndReconcile`/`dailyDueAndStockAlert`/`weeklyGovernance` 经 `runTrackedCronJob` 租约保护）
 - `packages/cloud/src/kit/resilience.ts`（巡检与派单停滞健康阈值 20m / 90m / 14h、`runSystemHealthCheck` 读取 `cronJob_dispatchTick` / `cronJob_fiveMinuteWatchdog` 并对失败/卡滞/耗尽升级告警）
 - `packages/cloud/src/kit/config.ts`（`dispatchTickLock` 硬保护键、`mergeSystemConfig` 阻断非 `system_cron` 覆写 `cronJob_*` / `cronFailWebhook_*` / `cronExhaustedWebhook_*`）
-- `packages/cloud/src/kit/db.ts`（`isRetryableTxConflictError` 事务冲突分类、`MemoryDocBase` 的 `insertDoc` 防重与 `atomicUpdateDoc` 冻结守卫前置校验）
+- `packages/cloud/src/kit/db.ts`（`isRetryableTxConflictError` 事务冲突分类、`MemoryDocBase` 的 `insertDoc` 防重与 `atomicUpdateDoc` 冻结守卫前置校验、`assertConfigLeaseWriteAllowed` 拒绝入口外直写 `cronJob_*` / `dispatchTickLock`、唯一租约入口 `acquireConfigLease` / `renewConfigLease` / `releaseConfigLease` 的 TTL 到期回收 + `atomicUpdate -> insert -> retry` CAS + `holderId` 条件释放）
 
 `--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md` 避免改规范自循环）：即使 `SYNC_COVERED_SHA256` 已匹配，只要受覆盖 Tier-1 源码存在新于 `SYNC_COMMIT` 的提交仍会 fail-closed 报错并输出 `committedDiff`。
 

@@ -1152,3 +1152,30 @@ test("Architecture guard: admin_device_session prefix stays single-sourced in ki
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+test("Architecture guard: cronJob_* and dispatchTickLock writes are confined to kit/db.ts lease helpers (PR-05)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const DIRECT_LEASE_WRITE_RE =
+    /\b(?:put|insert|atomicUpdate|remove)\s*(?:<[^>]*>)?\s*\(\s*(?:COLLECTIONS|C)\.CONFIG\s*,\s*(?:\{[\s\S]{0,160}_id\s*:\s*)?(?:["'`]cronJob_|["'`]dispatchTickLock["'`]|DISPATCH_TICK_LOCK_ID\b)/;
+  const MERGE_LEASE_RE = /\bmergeSystemConfig\s*\(\s*[^,]+,\s*(?:["'`]cronJob_|["'`]dispatchTickLock["'`]|DISPATCH_TICK_LOCK_ID\b)/;
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      if (rel === "packages/cloud/src/kit/db.ts") continue;
+      const clean = lexJsTs(content).codeNoComments;
+      if (DIRECT_LEASE_WRITE_RE.test(clean) || MERGE_LEASE_RE.test(clean)) {
+        out.push(`${rel}: forbidden direct write to cronJob_* / dispatchTickLock outside packages/cloud/src/kit/db.ts`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.put(COLLECTIONS.CONFIG, { _id: "cronJob_dispatchTick", value: {}, updatedAt: 1 });' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.atomicUpdate(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, () => true, (d) => d);' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await mergeSystemConfig(db, "cronJob_fiveMinuteWatchdog", {}, 1, undefined, "system_cron");' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/kit/db.ts", content: 'await raw.atomicUpdate(COLLECTIONS.CONFIG, "dispatchTickLock", () => true, (d) => d);' }]).length, 0);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

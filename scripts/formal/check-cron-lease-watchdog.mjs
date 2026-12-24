@@ -14,8 +14,8 @@ const MAIN_CFG_FILENAME = "CronLeaseWatchdog.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "077b169";
-export const SYNC_COVERED_SHA256 = "6519008221aa677a3a91d0b07291df2ffd1046547ee3874736a9c89e9a77c53e";
+export const SYNC_COMMIT = "b737c25";
+export const SYNC_COVERED_SHA256 = "638a5667b7751bced6f0cd92c462bfd92148f0a26b7ca450725f2fdcfa4aca7b";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/systemOpsService.ts",
   "packages/cloud/src/runtime/wxCloudAdapter.ts",
@@ -80,32 +80,31 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
     ),
     tier2Rule(
       "acquire_dispatch_tick_lock_cas_and_ttl_reclaim",
-      "acquireDispatchTickLock enforces TTL expiry check (exp <= now) and atomicUpdate -> insert -> retry atomicUpdate CAS sequence",
+      "acquireDispatchTickLock delegates dispatchTickLock acquire to kit/db.ts acquireConfigLease with 3-minute TTL",
       (c) =>
         inOrder(
           sliceBetween(c, "async function acquireDispatchTickLock(", "async function releaseDispatchTickLock("),
           [
-            "const expiresAt = now + DISPATCH_TICK_LOCK_TTL_MS;",
-            /return\s+!Number\.isFinite\s*\(\s*exp\s*\)\s*\|\|\s*exp\s*<=\s*now\s*;/,
-            "db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc)",
-            "if (upd.updated) return true;",
-            "if (!upd.doc) {",
-            "db.insert<DispatchTickLockDoc>(COLLECTIONS.CONFIG, lockDoc)",
-            "db.atomicUpdate<DispatchTickLockDoc>(COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID, isExpired, () => lockDoc)",
-            "return false;",
+            "acquireConfigLease<DispatchTickLockDoc>(db, {",
+            "key: DISPATCH_TICK_LOCK_ID,",
+            "holderId,",
+            "ttlMs: DISPATCH_TICK_LOCK_TTL_MS,",
+            "nowUtcMs: now,",
+            "return res.acquired;",
           ],
         ),
     ),
     tier2Rule(
       "release_dispatch_tick_lock_fenced_by_holder",
-      "releaseDispatchTickLock fences release via holderId match in atomicUpdate and clears holderId/expiresAt",
+      "releaseDispatchTickLock delegates holder-fenced release to kit/db.ts releaseConfigLease and clears holderId/expiresAt",
       (c) =>
         inOrder(
           sliceBetween(c, "async function releaseDispatchTickLock(", "const EMPTY_ORDER_IDS_HOLD_REASON"),
           [
-            "db.atomicUpdate<DispatchTickLockDoc>(",
-            "COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,",
-            "(cur) => cur.holderId === holderId || cur.value?.holderId === holderId,",
+            "releaseConfigLease<DispatchTickLockDoc>(db, {",
+            "key: DISPATCH_TICK_LOCK_ID,",
+            "holderId,",
+            "nowUtcMs: now,",
             'holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }',
           ],
         ),
@@ -243,11 +242,40 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
           sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
           [
             "protected async insertDoc<",
+            "assertConfigLeaseWriteAllowed(col, doc._id);",
             "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
+            "protected async putDoc<",
+            "assertConfigLeaseWriteAllowed(col, doc._id);",
             "protected async atomicUpdateDoc<",
+            "assertConfigLeaseWriteAllowed(col, id);",
             "if (!existing) return { updated: false, doc: null };",
             "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
             "const next = mutate(structuredClone(existing));",
+            "protected async removeDoc(",
+            "assertConfigLeaseWriteAllowed(col, id);",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "config_lease_sole_entry_cas_ttl_and_holder_fence",
+      "kit/db.ts sole config lease entry enforces TTL expiry check (<= now), atomicUpdate -> insert -> retry CAS, active renewal, holder-fenced release, and direct-write rejection",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export function assertConfigLeaseWriteAllowed(", "export type StateDocNonStatusPatch<"),
+          [
+            "if (authorizedConfigLeaseKey.getStore() === id) return;",
+            "throw new AppError(",
+            "ERROR_CODES.FORBIDDEN,",
+            "readLeaseExpiry(doc, fallbackTtlMs) <= now;",
+            "async function upsertConfigLeaseCas<",
+            "raw.atomicUpdate<T>(COLLECTIONS.CONFIG, key, guard, buildDoc)",
+            "if ((await raw.insert<T>(COLLECTIONS.CONFIG, fresh)).inserted) return { updated: true, doc: fresh };",
+            "return raw.atomicUpdate<T>(COLLECTIONS.CONFIG, key, guard, buildDoc);",
+            "export async function acquireConfigLease<",
+            "export async function renewConfigLease<",
+            "(cur) => readLeaseHolder(cur) === holderId && !isLeaseExpiredOrFree(cur, opts.nowUtcMs, opts.ttlMs),",
+            "export async function releaseConfigLease<",
+            "(cur) => readLeaseHolder(cur) === holderId,",
           ],
         ),
     ),

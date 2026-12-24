@@ -14,10 +14,10 @@ import {
   type CollectionName, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
 } from "@wxtz/shared";
 import {
-  APPEND_ONLY_COLLECTION_LIST, InMemoryDb, STATE_MACHINE_COLLECTION_LIST, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
-  createWxPayV3PaymentPort, dispatchCloudAction, formatKuaidi100Ack, formatWxPayV3Ack,
+  APPEND_ONLY_COLLECTION_LIST, CRON_WATCHDOG_STATUS_KEY, InMemoryDb, STATE_MACHINE_COLLECTION_LIST, acquireConfigLease, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
+  createWxPayV3PaymentPort, dispatchCloudAction, extractConfigPayload, formatKuaidi100Ack, formatWxPayV3Ack, isConfigLeaseKey,
   loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
-  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody,
+  loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, recordCronWatchdogStatus, releaseConfigLease,
   requireAdminSession, signAdminJwt,
   type ApiResponse, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type PuttableCollectionName,
   type WebhookSecretsConfig, type WxPayWebhookVerifierKey,
@@ -505,7 +505,35 @@ async function hydrateDbFromDisk(): Promise<boolean> {
     const nextDb = new InMemoryDb();
     const targetDb: DbAdapter = nextDb;
     const putCol = async <C extends PuttableCollectionName>(col: C): Promise<void> => {
-      for (const doc of cols[col] ?? []) if (doc && typeof doc._id === "string") await targetDb.put<never, C>(col, doc);
+      for (const doc of cols[col] ?? []) {
+        if (!doc || typeof doc._id !== "string") continue;
+        if (col === COLLECTIONS.CONFIG && isConfigLeaseKey(doc._id)) {
+          const cfgDoc = doc as unknown as { _id: string; value?: Record<string, unknown>; updatedAt?: number };
+          const payload = extractConfigPayload(cfgDoc);
+          const ts = typeof cfgDoc.updatedAt === "number" && Number.isFinite(cfgDoc.updatedAt) ? cfgDoc.updatedAt : Date.now();
+          if (doc._id === CRON_WATCHDOG_STATUS_KEY) {
+            await recordCronWatchdogStatus(targetDb, payload, ts);
+          } else if (doc._id.startsWith("cronJob_") && payload.status !== "running") {
+            const leaseKey = doc._id;
+            const seedHolder = `hydrate_${ts}`;
+            await acquireConfigLease(targetDb, {
+              key: leaseKey,
+              holderId: seedHolder,
+              ttlMs: 60_000,
+              nowUtcMs: ts,
+              buildDoc: (_prev, { holderId, expiresAt }) => ({ ...payload, _id: leaseKey, status: "running", holderId, leaseExpiresAt: expiresAt, value: { ...payload, status: "running", holderId, leaseExpiresAt: expiresAt }, updatedBy: "system_cron", updatedAt: ts }),
+            });
+            await releaseConfigLease(targetDb, {
+              key: leaseKey,
+              holderId: seedHolder,
+              nowUtcMs: ts,
+              buildDoc: () => ({ ...payload, _id: leaseKey, holderId: null, leaseExpiresAt: 0, value: { ...payload, holderId: null, leaseExpiresAt: 0 }, updatedBy: "system_cron", updatedAt: ts }),
+            });
+          }
+          continue;
+        }
+        await targetDb.put<never, C>(col, doc);
+      }
     };
     const insertCol = async <C extends CollectionName>(col: C): Promise<void> => {
       for (const doc of cols[col] ?? []) if (doc && typeof doc._id === "string") await targetDb.insert<never, C>(col, doc);

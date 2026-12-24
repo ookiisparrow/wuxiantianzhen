@@ -17,16 +17,19 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  acquireConfigLease,
   alertOutboxDocId,
   createMockExternalPorts,
   dispatchCloudAction,
   listOpenDeadLetters,
   recordDeadLetter,
+  releaseConfigLease,
   runSystemHealthCheck,
   saveCloudAlertWebhookConfig,
   signAdminJwt,
   type CloudRequestContext,
   type DbAdapter,
+  type ManagedConfigLeaseKey,
 } from "../index.ts";
 import { mkShipment, putMany } from "./_helpers.ts";
 
@@ -353,25 +356,55 @@ test("L3-11: health evaluates dailyDue/weeklyGovernance failures, alerts restock
   const now = Date.parse("2026-12-14T09:30:00+08:00");
   await saveCloudAlertWebhookConfig(db, { url: "https://open.feishu.cn/open-apis/bot/v2/hook/a3-l3-11", enabled: true }, now);
 
+  const seedCronLeaseState = async (
+    targetDb: InMemoryDb,
+    key: ManagedConfigLeaseKey,
+    value: Record<string, unknown>,
+    at: number,
+  ) => {
+    const hId = `seed_${key}_${at}`;
+    await acquireConfigLease(targetDb, {
+      key,
+      holderId: hId,
+      ttlMs: 3 * MINUTE_MS,
+      nowUtcMs: at,
+      buildDoc: (_prev, { holderId, expiresAt }) => ({
+        _id: key,
+        status: "running",
+        holderId,
+        leaseExpiresAt: expiresAt,
+        value: { ...value, status: "running", holderId, leaseExpiresAt: expiresAt },
+        updatedBy: "system_cron",
+        updatedAt: at,
+      }),
+    });
+    await releaseConfigLease(targetDb, {
+      key,
+      holderId: hId,
+      nowUtcMs: at,
+      buildDoc: () => ({
+        ...value,
+        _id: key,
+        holderId: null,
+        leaseExpiresAt: 0,
+        value: { ...value, holderId: null, leaseExpiresAt: 0 },
+        updatedBy: "system_cron",
+        updatedAt: at,
+      }),
+    });
+  };
+
   // 1. dailyDueAndStockAlert & weeklyGovernance exhausted failures must turn runSystemHealthCheck red
-  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: "cronJob_dailyDueAndStockAlert",
-    value: { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "failed", attempts: 3, lastError: "DUE_FAIL" },
-    updatedAt: now,
-  });
+  await seedCronLeaseState(db, "cronJob_dailyDueAndStockAlert", { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "failed", attempts: 3, lastError: "DUE_FAIL" }, now);
   const hDue = await runSystemHealthCheck(db, { nowUtcMs: now, currentMonthSalesFen: 0, envStage: "local" });
   assert.equal(hDue.checks.ledgerReconcile.status, "red", "dailyDueAndStockAlert 3x failure must escalate health to red");
   assert.equal(hDue.healthy, false);
 
-  await db.remove(COLLECTIONS.CONFIG, "cronJob_dailyDueAndStockAlert");
-  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: "cronJob_weeklyGovernance",
-    value: { jobKey: "weeklyGovernance", periodKey: "20261214", status: "failed", attempts: 3, lastError: "WEEKLY_FAIL" },
-    updatedAt: now,
-  });
+  await seedCronLeaseState(db, "cronJob_dailyDueAndStockAlert", { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "succeeded", lastSucceededPeriodKey: "20261214", lastSucceededAt: now, attempts: 1, lastError: null }, now);
+  await seedCronLeaseState(db, "cronJob_weeklyGovernance", { jobKey: "weeklyGovernance", periodKey: "20261214", status: "failed", attempts: 3, lastError: "WEEKLY_FAIL" }, now);
   const hWeekly = await runSystemHealthCheck(db, { nowUtcMs: now, currentMonthSalesFen: 0, envStage: "local" });
   assert.equal(hWeekly.checks.ledgerReconcile.status, "red", "weeklyGovernance 3x failure must escalate health to red");
-  await db.remove(COLLECTIONS.CONFIG, "cronJob_weeklyGovernance");
+  await seedCronLeaseState(db, "cronJob_weeklyGovernance", { jobKey: "weeklyGovernance", periodKey: "20261214", status: "succeeded", lastSucceededPeriodKey: "20261214", lastSucceededAt: now, attempts: 1, lastError: null }, now);
 
   const webhookBodies: string[] = [];
   const loggedErrors: string[] = [];
@@ -453,10 +486,39 @@ test("L3-12: cronFailWebhook_* and cronExhaustedWebhook_* persist to outbox on f
     assert.equal(failDoc?.payload?.pending, true, "cronFailWebhook_* must be persisted as pending in outbox");
 
     // 2. Seed exhausted dailyDueAndStockAlert -> watchdog triggers cronExhaustedWebhook_* while webhook is down
-    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: "cronJob_dailyDueAndStockAlert",
-      value: { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "failed", attempts: 3, lastError: "EXHAUSTED_L3_12" },
-      updatedAt: now,
+    const exSeedHolder = `seed_ex_${now}`;
+    await acquireConfigLease(db, {
+      key: "cronJob_dailyDueAndStockAlert",
+      holderId: exSeedHolder,
+      ttlMs: 3 * MINUTE_MS,
+      nowUtcMs: now,
+      buildDoc: (_prev, { holderId, expiresAt }) => ({
+        _id: "cronJob_dailyDueAndStockAlert",
+        status: "running",
+        holderId,
+        leaseExpiresAt: expiresAt,
+        value: { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "running", holderId, leaseExpiresAt: expiresAt },
+        updatedBy: "system_cron",
+        updatedAt: now,
+      }),
+    });
+    await releaseConfigLease(db, {
+      key: "cronJob_dailyDueAndStockAlert",
+      holderId: exSeedHolder,
+      nowUtcMs: now,
+      buildDoc: () => ({
+        _id: "cronJob_dailyDueAndStockAlert",
+        jobKey: "dailyDueAndStockAlert",
+        periodKey: "20261214",
+        status: "failed",
+        attempts: 3,
+        lastError: "EXHAUSTED_L3_12",
+        holderId: null,
+        leaseExpiresAt: 0,
+        value: { jobKey: "dailyDueAndStockAlert", periodKey: "20261214", status: "failed", attempts: 3, lastError: "EXHAUSTED_L3_12", holderId: null, leaseExpiresAt: 0 },
+        updatedBy: "system_cron",
+        updatedAt: now,
+      }),
     });
     await dispatchCloudAction(makeCloudCtx(db, now + MINUTE_MS, { envStage: "local" }), "cron.fiveMinuteWatchdog", {});
     const exKey = "cronExhaustedWebhook_dailyDueAndStockAlert_20261214";
