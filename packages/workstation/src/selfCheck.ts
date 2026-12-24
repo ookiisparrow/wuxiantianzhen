@@ -159,6 +159,13 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   await runCheck("workstation_queue", "L1", "本地 WAL 队列与异常态", () => {
     const q = input.queueSnapshot;
     const blockedCount = (q?.counts.paused_auth ?? 0) + (q?.counts.paused_captcha ?? 0) + (q?.counts.dead_letter ?? 0);
+    if (input.egoDriver?.hasPendingDispatchCheckpoint?.()) {
+      return {
+        status: "fail",
+        summary: "磁盘存在未核销、损坏或不可读发件 WAL 检查点，已阻断新发件",
+        hint: "请先执行「现在对账」查证抖店包裹并自动恢复，或确认实际发货状态后在异常卡片人工核销。",
+      };
+    }
     if (q && (q.breakerState !== "closed" || blockedCount > 0)) {
       return { status: "warn", summary: `队列存在阻断项（${q.breakerState} · 暂停/死信 ${blockedCount} 条）`, hint: "排查登录、验证码或失败原因后，可在待处理异常卡片点「恢复队列 / 重试失败任务」继续执行积压任务。" };
     }
@@ -228,20 +235,21 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           probe = await input.egoDriver.probeSessionAndAddressBook();
         } catch (firstErr) {
           if (!isBrowserNetworkHangError(firstErr)) throw firstErr;
-          const rec1 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
+          const recLockOpt = input.lockToken ? { lockToken: input.lockToken } : {};
+          const rec1 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false, ...recLockOpt });
           if (rec1?.recovered) {
             try {
               probe = await input.egoDriver.probeSessionAndAddressBook();
               healedNote = rec1.detail;
             } catch (secondErr) {
               if (!isBrowserNetworkHangError(secondErr)) throw secondErr;
-              const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+              const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true, ...recLockOpt });
               if (!rec2?.recovered) throw secondErr;
               probe = await input.egoDriver.probeSessionAndAddressBook();
               healedNote = rec2.detail;
             }
           } else {
-            const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+            const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true, ...recLockOpt });
             if (!rec2?.recovered) throw firstErr;
             probe = await input.egoDriver.probeSessionAndAddressBook();
             healedNote = rec2.detail;

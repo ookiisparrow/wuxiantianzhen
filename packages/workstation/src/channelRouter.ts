@@ -118,9 +118,19 @@ export class SalesChannelAdapter implements SalesChannelPort {
     }
   }
 
-  pullOrdersAndAftersales(): Promise<OrdersPullResult> { return this.current().pullOrdersAndAftersales(); }
+  pullOrdersAndAftersales(opts?: { lockToken?: BrowserLockToken }): Promise<OrdersPullResult> {
+    const cur = this.current() as SalesChannelPort & {
+      pullOrdersAndAftersales(o?: { lockToken?: BrowserLockToken }): Promise<OrdersPullResult>;
+    };
+    return cur.pullOrdersAndAftersales(opts);
+  }
   executeDispatchWave(opts?: DispatchWaveOptions): Promise<DispatchWaveResult> { return this.current().executeDispatchWave(opts); }
-  reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> { return this.current().reconcileParcelsAndBills(); }
+  reconcileParcelsAndBills(opts?: { lockToken?: BrowserLockToken }): Promise<ParcelsReconcileResult> {
+    const cur = this.current() as SalesChannelPort & {
+      reconcileParcelsAndBills(o?: { lockToken?: BrowserLockToken }): Promise<ParcelsReconcileResult>;
+    };
+    return cur.reconcileParcelsAndBills(opts);
+  }
   prepareWeaverAddressSync(action: WeaverAddressSyncAction, opts?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult> {
     const cur = this.current() as SalesChannelPort & {
       prepareWeaverAddressSync(a: WeaverAddressSyncAction, o?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult>;

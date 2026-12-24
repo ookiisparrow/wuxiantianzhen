@@ -434,7 +434,11 @@ export async function runAutoReshipIfEligibleOp(
   try {
     await ctx.ensureCloudEnvStageResolved();
     const srcEndpoint = st.config.cloudEndpointUrl.trim(), srcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
-    const checkSameCloudEnv = () => st.config.cloudEndpointUrl.trim() === srcEndpoint && ctx.getCloudEnvStage() === srcStage;
+    const srcShopId = normalizeDoudianShopId(st.config.doudianShopId);
+    const checkSameCloudEnv = () =>
+      st.config.cloudEndpointUrl.trim() === srcEndpoint &&
+      ctx.getCloudEnvStage() === srcStage &&
+      normalizeDoudianShopId(st.config.doudianShopId) === srcShopId;
     const res = await driver.executeAutoReshipTasks({
       shouldAbort: () => ctx.isAborting() || !checkSameCloudEnv(), checkSameCloudEnv, ...(lockToken ? { lockToken } : {}),
       assertWriteAllowed: (action, weaverNo) => {
@@ -445,6 +449,8 @@ export async function runAutoReshipIfEligibleOp(
     if (res.pendingWalEntries?.length) {
       for (const card of buildWalStuckExceptionPayloads(res.pendingWalEntries)) ctx.pushException(card);
       ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动换发 WAL 卡单阻断", `自动换发遗留 ${res.pendingWalEntries.length} 条未落库 WAL 检查点，已 Fail-Closed 锁止发件`, "critical");
+    } else {
+      ctx.clearResolvedDispatchWalCardsIfDiskClean();
     }
     if (res.failed > 0) {
       const failedItems = (res.details ?? []).filter((d) => d.outcome === "cancel_failed" || d.outcome === "rebook_failed");
@@ -557,9 +563,9 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
           }
         }
         if (hitRisk) break;
-        if (st.config.cloudEndpointUrl.trim() !== srcEndpoint || ctx.getCloudEnvStage() !== srcStage) {
+        if (st.config.cloudEndpointUrl.trim() !== srcEndpoint || ctx.getCloudEnvStage() !== srcStage || normalizeDoudianShopId(st.config.doudianShopId) !== targetShopId) {
           anyRemainingOrFailed = true;
-          ctx.log("warn", `自动撤件回执写入已拦截（${displayOid}）：执行期间后台库地址或环境发生切换`);
+          ctx.log("warn", `自动撤件回执写入已拦截（${displayOid}）：执行期间后台库地址、环境或店铺发生切换`);
           break;
         }
         const combinedDetail = details.join("；");
@@ -598,7 +604,11 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
   } catch (err) {
     st.hasPendingAutoCancelRetry = true;
     const msg = errMsg(err), rk = classifyRiskOrAuthError(err);
-    if (rk) ctx.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
+    if (err instanceof DispatchWalStuckError) {
+      for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
+      ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动撤件前发件 WAL 卡单阻断", err.message, "critical");
+      ctx.emit();
+    } else if (rk) ctx.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
     else {
       ctx.log("warn", `自动取消未揽收寄件单巡检异常（待处理项仍在后台收件箱）：${msg}`);
       ctx.notifyHumanAlert("auto_cancel_cruise_error", "无限天真 · 自动撤件巡检异常", `自动取消未揽收寄件单巡检异常（${msg.slice(0, 120)}），待处理项仍在后台收件箱，请尽快核查`, "critical");
@@ -771,9 +781,10 @@ export async function runOrdersAndStockCruiseOp(
             skipPrePullWalReconcile: preWalOk,
             skipAftersalePull: true,
             onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
+            lockToken: token,
           });
         } else {
-          orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales();
+          orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales({ lockToken: token });
         }
         for (const id of orderPullFromPage?.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
       }
@@ -823,8 +834,9 @@ export async function runOrdersAndStockCruiseOp(
             forceFull: opts?.forceFull, priorDeltaProbe: st.lastSyncedDeltaProbe, skipPrePullWalReconcile: preWalOk,
             onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
             onSyncedDeltaProbe: (s) => { st.lastSyncedDeltaProbe = s; ctx.saveDeltaProbe(s); },
+            lockToken: token,
           });
-        } else res = await deps.opts.adapter.pullOrdersAndAftersales();
+        } else res = await deps.opts.adapter.pullOrdersAndAftersales({ lockToken: token });
       } catch (err) {
         if ((st.config.syncMode ?? "auto") === "auto" && /truncated|截断/i.test(errMsg(err))) {
           st.lastOverflowAt = deps.nowFn();

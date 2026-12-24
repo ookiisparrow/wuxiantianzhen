@@ -2,6 +2,7 @@ import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
   inferEnvStageFromUrl,
   maskAlertWebhookUrl,
+  normalizeDoudianShopId,
   parseEnvStage,
   type AlertWebhookSeverity,
   type DispatchWaveResult,
@@ -288,6 +289,7 @@ export class WorkstationAutopilotEngine {
     setEngineKnownStagingUrls(this.st, resolveStagingUrlsFromEnv(process.env));
     const shouldAbort = () => this.isAborting();
     opts.egoDriver.setShouldAbort(shouldAbort);
+    opts.egoDriver.setCloudEnvStageProvider?.(() => this.getCloudEnvStage());
     if (typeof opts.adapter.setOpenApiShouldAbort === "function") opts.adapter.setOpenApiShouldAbort(shouldAbort);
     if (!opts.deferAutostart) this.restartScheduleIfNeeded();
   }
@@ -471,6 +473,17 @@ export class WorkstationAutopilotEngine {
     const effMorning = (nextPatch.morningDispatchTimeCst ?? st.config.morningDispatchTimeCst) ?? DEFAULT_MORNING_DISPATCH_TIME_CST;
     const effMain = (nextPatch.dispatchTimeCst ?? st.config.dispatchTimeCst) ?? DEFAULT_DISPATCH_TIME_CST;
     if (effMorning >= effMain) throw new Error(`早班发件时间（${effMorning}）必须早于主发件时间（${effMain}）`);
+    if (
+      typeof nextPatch.doudianShopId === "string" &&
+      normalizeDoudianShopId(nextPatch.doudianShopId) !== normalizeDoudianShopId(st.config.doudianShopId)
+    ) {
+      if (this.isRunning()) {
+        throw new Error("WORKSTATION_BUSY: 工作站正在执行任务，禁止运行期间切换抖店店铺防串单");
+      }
+      if (this.opts.egoDriver?.hasPendingDispatchCheckpoint?.()) {
+        throw new Error("DISPATCH_WAL_STUCK: 当前店铺存在未核销或异常的发件 WAL 检查点，请先在原店铺查证恢复后再切换店铺");
+      }
+    }
     const wasAutopilot = st.config.autopilotEnabled;
     const prevMode = st.config.autopilotMode;
     if (nextPatch.channelDriver && nextPatch.channelDriver !== st.config.channelDriver) this.opts.adapter.setActiveDriver(nextPatch.channelDriver);
@@ -618,7 +631,9 @@ export class WorkstationAutopilotEngine {
       if (targetOrders.length > 0) return !((!cleanId || e.weaverId === cleanId) && matchesOrders(e.orderIds));
       return !(!cleanId || e.weaverId === cleanId);
     });
-    const hasRemainingWalStuck = st.exceptions.some((e) => e.kind === "dispatch_wal_stuck");
+    const hasRemainingWalStuck =
+      Boolean(this.opts.egoDriver?.hasPendingDispatchCheckpoint?.()) ||
+      st.exceptions.some((e) => e.kind === "dispatch_wal_stuck");
     if (!hasRemainingWalStuck) {
       const hadDispatchFailures = Boolean(st.dailySlotFailures.morning_dispatch || st.dailySlotFailures.dispatch);
       delete st.dailySlotFailures.morning_dispatch;
@@ -881,6 +896,7 @@ export class WorkstationAutopilotEngine {
     st.lastRunAborted = false;
     st.activeRunCloudEndpointUrl = st.config.cloudEndpointUrl.trim();
     st.activeRunEnvStage = this.getCloudEnvStage();
+    st.activeRunDoudianShopId = normalizeDoudianShopId(st.config.doudianShopId);
     st.phase = phase;
     st.currentTaskText = taskText;
     this.emit();
@@ -921,6 +937,7 @@ export class WorkstationAutopilotEngine {
       st.abortRequested = false;
       st.activeRunCloudEndpointUrl = undefined;
       st.activeRunEnvStage = undefined;
+      st.activeRunDoudianShopId = undefined;
       if (st.activeRunPromise === runMarker) st.activeRunPromise = undefined;
       resolveDone();
       st.phase = "idle";

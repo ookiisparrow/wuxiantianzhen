@@ -271,7 +271,7 @@ export interface WorkstationAutopilotEngineOptions {
 export interface EngineMutableState {
   config: WorkstationConfig; cloud?: WorkstationCloudClient;
   running: boolean; abortRequested: boolean; manualStopped: boolean; lastRunAborted: boolean; disposed: boolean;
-  activeRunCloudEndpointUrl?: string; activeRunEnvStage?: EnvStage; resolvedCloudEnvStage?: EnvStage; activeCancelPickupWeaverNo?: string;
+  activeRunCloudEndpointUrl?: string; activeRunEnvStage?: EnvStage; activeRunDoudianShopId?: string; resolvedCloudEnvStage?: EnvStage; activeCancelPickupWeaverNo?: string;
   riskProbeInFlight: boolean; pendingCloudTokenRecovery: boolean; riskRecoveryAutoProbes: number; riskProbeExhaustedAlerted: boolean;
   frontierPollInFlight: boolean; frontierPollPromise?: Promise<void>; hotFolderScanPromise?: Promise<CsvHotFolderScanResult>; lastOverflowAt: number;
   activeRunPromise?: Promise<unknown>; browserRecoveryPromise?: Promise<unknown>;

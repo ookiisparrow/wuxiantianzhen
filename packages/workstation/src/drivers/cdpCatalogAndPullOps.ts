@@ -4,6 +4,7 @@ import {
   evaluatePageCaptureOverflow,
   resolveRefundFulfillmentCard,
   type DoudianDeltaProbeSnapshot,
+  type EnvStage,
   type OrderFulfillmentCard,
   type OrdersPullResult,
   type ParcelsReconcileResult,
@@ -45,6 +46,7 @@ import {
 import {
   extractFailedLogisticsImportIds,
   reconcileWalAfterParcelsImport,
+  type WalReshipCancelPickupFn,
 } from "./dispatchWalReconciler.ts";
 
 function isSkuLocked(skuLockInfos: Record<string, unknown>, skuId: string): boolean {
@@ -618,12 +620,15 @@ export async function pullOrdersAndAftersalesOp(
 export async function reconcileParcelsAndBillsOp(deps: {
   cloud?: WorkstationCloudClient;
   walPath: string | null | undefined;
+  nowFn?: () => number;
   getCurrentShopId: () => string | undefined;
+  getCloudEnvStage?: () => EnvStage | undefined;
   getShouldAbort: () => (() => boolean) | undefined;
   getSyncCursors: () => SyncCursorsState;
   updateSyncCursors: (patch: SyncCursorsState) => void;
   cutoffSec: (nowSec: number, lookbackDays: number, watermark?: number) => number;
   captureEndpoint: CaptureEndpointFn;
+  cancelScheduledPickup?: WalReshipCancelPickupFn;
 }): Promise<ParcelsReconcileResult> {
   const nowSec = Math.floor(Date.now() / 1000);
   const checkAbort = () => { if (deps.getShouldAbort()?.()) throw new Error("ABORTED: 收到停止指令，已中止包裹与运费对账"); };
@@ -659,7 +664,16 @@ export async function reconcileParcelsAndBillsOp(deps: {
     }
     if (sawS) newlyPickedUp = sumS;
     if (sawSg) newlySigned = sumSg;
-    await reconcileWalAfterParcelsImport({ walPath: deps.walPath, logisticsRows: parcelMerged.logisticsRows, failedLogisticsOrderIds, cloud: deps.cloud });
+    await reconcileWalAfterParcelsImport({
+      walPath: deps.walPath,
+      logisticsRows: parcelMerged.logisticsRows,
+      failedLogisticsOrderIds,
+      cloud: deps.cloud,
+      ...(deps.cancelScheduledPickup ? { cancelScheduledPickup: deps.cancelScheduledPickup } : {}),
+      ...(deps.nowFn ? { nowFn: deps.nowFn } : {}),
+      currentShopId: deps.getCurrentShopId(),
+      currentEnvStage: deps.getCloudEnvStage?.(),
+    });
     for (const chunk of chunkArray(parcelMerged.anomalyItems, 200)) {
       if (chunk.length === 0) continue;
       const r = await deps.cloud.invoke("admin.reportDoudianAnomalies", { items: chunk });

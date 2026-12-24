@@ -5,10 +5,12 @@ import {
   doesAftersaleRowMatchTargetOrder,
   formatOutboundDoudianOrderIds,
   normalizeCarrierCode,
+  normalizeDoudianShopId,
   parseDoudianExternalOrderId,
   stripSyntheticChildSuffix,
   toOutboundDoudianOrderId,
   type DoudianOutboundOrderId,
+  type EnvStage,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { BrowserLockToken } from "../browserSession.ts";
@@ -95,6 +97,7 @@ export async function executeAutoReshipTasksOp(
     waybillRetryDelaysMs: readonly number[];
     getLocators: () => DoudianLocatorsConfig;
     getDispatchConfig: () => CdpDispatchConfig;
+    getCloudEnvStage?: () => EnvStage | undefined;
     getShouldAbort: () => (() => boolean) | undefined;
     captureEndpoint: CaptureEndpointFn;
     hasPendingDispatchCheckpoint: () => boolean;
@@ -135,6 +138,10 @@ export async function executeAutoReshipTasksOp(
     await deps.reconcilePendingDispatchWal(false);
   }
   const cfg = deps.getDispatchConfig();
+  const walScopeFields = {
+    ...(cfg.doudianShopId ? { doudianShopId: normalizeDoudianShopId(cfg.doudianShopId) } : {}),
+    ...(deps.getCloudEnvStage?.() ? { cloudEnvStage: deps.getCloudEnvStage() } : {}),
+  };
   const snap = await deps.cloud.invoke("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
   const tasks = Array.isArray(snap?.autoReshipTasks) ? snap.autoReshipTasks : [];
   if (tasks.length === 0) return finishReship();
@@ -364,13 +371,14 @@ export async function executeAutoReshipTasksOp(
             beforeSubmitClick: async () => {
               upsertDispatchCheckpoint(deps.walPath, {
                 checkpointKey: reshipCpKey,
+                status: "submitting",
+                ...walScopeFields,
                 weaverId: task.weaverId,
                 weaverNo,
                 targetOrderIds: [...targetOrderIds],
                 ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
                 packageId: task.packageId,
                 ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-                status: "submitting",
                 updatedAt: nowFn(),
               });
             },
@@ -434,7 +442,7 @@ export async function executeAutoReshipTasksOp(
       const confirmedCarrier = postBook.newCarrierCode;
       if (deps.walPath) {
         upsertDispatchCheckpoint(deps.walPath, {
-          checkpointKey: reshipCpKey, weaverId: task.weaverId, weaverNo, targetOrderIds: [...targetOrderIds],
+          checkpointKey: reshipCpKey, ...walScopeFields, weaverId: task.weaverId, weaverNo, targetOrderIds: [...targetOrderIds],
           ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
           packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
           status: "pending_waybill_upload", trackingNos: [confirmedTrack],

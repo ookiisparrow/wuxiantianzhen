@@ -3,6 +3,7 @@ import {
   type CloudActionOutput,
   type CloudCallArgs,
   type DoudianDispatchGroupItem,
+  type EnvStage,
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
@@ -65,6 +66,7 @@ export interface EgoCdpDriverOptions {
   maxBlindPreviewProbes?: number;
   nowFn?: () => number;
   browserSession?: BrowserSession;
+  getCloudEnvStage?: () => EnvStage | undefined;
 }
 
 export interface ReadonlyAuditSummary {

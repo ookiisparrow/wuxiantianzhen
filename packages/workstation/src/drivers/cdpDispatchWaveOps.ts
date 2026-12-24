@@ -2,10 +2,12 @@ import {
   DOUDIAN_API_ENDPOINTS,
   formatOutboundDoudianOrderIds,
   inferCarrierCodeFromTrackingNo,
+  normalizeDoudianShopId,
   stripSyntheticChildSuffix,
   type DispatchWaveResult,
   type DoudianDispatchGroupItem,
   type DoudianOutboundOrderId,
+  type EnvStage,
   type OrderFulfillmentCard,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
@@ -191,6 +193,7 @@ export interface DispatchWaveOpDeps {
   waybillRetryDelaysMs: readonly number[];
   getLocators: () => DoudianLocatorsConfig;
   getDispatchConfig: () => CdpDispatchConfig;
+  getCloudEnvStage?: () => EnvStage | undefined;
   getShouldAbort: () => (() => boolean) | undefined;
   captureEndpoint: CaptureEndpointFn;
   updateSyncCursors: (patch: SyncCursorsState) => void;
@@ -211,6 +214,10 @@ export async function executeDispatchWaveOp(
   await deps.reconcilePendingDispatchWal(Boolean(opts.reconcileBeforeDispatch));
 
   const cfg = deps.getDispatchConfig();
+  const walScopeFields = {
+    ...(cfg.doudianShopId ? { doudianShopId: normalizeDoudianShopId(cfg.doudianShopId) } : {}),
+    ...(deps.getCloudEnvStage?.() ? { cloudEnvStage: deps.getCloudEnvStage() } : {}),
+  };
   const preferDirectRpc = opts.preferDirectRpc ?? cfg.onlinePostDirectRpc;
   const afterStart30dSec = nowSec - 30 * 86400;
   const onlyEligibleNow = !opts.singleWeaverId && !opts.urgentOnly;
@@ -385,6 +392,7 @@ export async function executeDispatchWaveOp(
         const checkpointKey = deriveDispatchCheckpointKey({ weaverId, targetOrderIds });
         upsertDispatchCheckpoint(walPath, {
           checkpointKey,
+          ...walScopeFields,
           weaverId, weaverNo, targetOrderIds,
           ...(parentOrderIdByTarget && Object.keys(parentOrderIdByTarget).length > 0 ? { parentOrderIdByTarget } : {}),
           status: "submitting", updatedAt: Date.now(),
@@ -473,6 +481,7 @@ export async function executeDispatchWaveOp(
           const allConfirmed = !parsed.hasAnyCasConflict && effectiveTargetOrderIds.length > 0 && effectiveTargetOrderIds.every((oid) => okSet.has(oid));
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: effCpKey,
+            ...walScopeFields,
             weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
             status: allConfirmed ? "submitted" : "pending_waybill_upload",
             trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
@@ -483,6 +492,7 @@ export async function executeDispatchWaveOp(
           await flushPending();
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: effCpKey,
+            ...walScopeFields,
             weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
             status: "pending_waybill_upload", trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
           });
@@ -496,6 +506,7 @@ export async function executeDispatchWaveOp(
         await flushPending();
         upsertDispatchCheckpoint(walPath, {
           checkpointKey: effCpKey,
+          ...walScopeFields,
           weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
           status: "pending_waybill_upload",
           trackingNos: immediateTracks, ...(exactRows.length > 0 ? { waybills: exactRows } : {}), updatedAt: Date.now(),
@@ -615,12 +626,14 @@ export async function executeDispatchWaveOp(
         if (allRecovered) {
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: cpKey,
+            ...walScopeFields,
             weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "submitted",
             trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
           });
         } else if (anyRecovered) {
           upsertDispatchCheckpoint(walPath, {
             checkpointKey: cpKey,
+            ...walScopeFields,
             weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "pending_waybill_upload",
             trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
           });

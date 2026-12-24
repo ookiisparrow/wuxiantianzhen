@@ -1,4 +1,4 @@
-import { classifyWorkstationFault } from "@wxtz/shared";
+import { classifyWorkstationFault, normalizeDoudianShopId, type EnvStage } from "@wxtz/shared";
 import type { PassiveCaptureResult } from "../egoDriver.ts";
 import { chunkArray } from "../fsUtils.ts";
 import { mergeDoudianParcelResponses } from "../jsonParsers.ts";
@@ -190,6 +190,22 @@ async function resolveReshipInvalidStateViaCancelOrPlanFallback(params: {
   };
 }
 
+function isWalScopeMismatched(
+  cp: Pick<DispatchWeaverCheckpoint, "doudianShopId" | "cloudEnvStage">,
+  currentShopId?: string,
+  currentEnvStage?: EnvStage,
+): boolean {
+  const cpShop = cp.doudianShopId?.trim();
+  const curShop = currentShopId?.trim();
+  if (cpShop && curShop && normalizeDoudianShopId(cpShop) !== normalizeDoudianShopId(curShop)) {
+    return true;
+  }
+  if (cp.cloudEnvStage && currentEnvStage && cp.cloudEnvStage !== currentEnvStage) {
+    return true;
+  }
+  return false;
+}
+
 export async function reconcilePendingDispatchWalCore(deps: {
   walPath: string | null | undefined;
   forceReconcile: boolean;
@@ -198,11 +214,26 @@ export async function reconcilePendingDispatchWalCore(deps: {
   captureParcelCenter: (stopBeforeEpochSec: number) => Promise<PassiveCaptureResult>;
   assertMatchedParcelJson: (cap: PassiveCaptureResult) => PassiveCaptureResult["responses"];
   cancelScheduledPickup?: WalReshipCancelPickupFn;
+  currentShopId?: string;
+  currentEnvStage?: EnvStage;
 }): Promise<void> {
   const { walPath, forceReconcile, nowFn, cloud } = deps;
   if (!forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)) return;
   const loadedCps = walPath ? loadDispatchCheckpoints(walPath) : [];
   const pendingCps = loadedCps.filter(isPendingDispatchCheckpoint);
+  const scopeMismatched = pendingCps.filter((cp) => isWalScopeMismatched(cp, deps.currentShopId, deps.currentEnvStage));
+  if (scopeMismatched.length > 0) {
+    const scopeLabels = [...new Set(scopeMismatched.map((cp) => `${cp.doudianShopId ?? "*"}/${cp.cloudEnvStage ?? "*"}`))].join("、");
+    throw new DispatchWalStuckError(
+      scopeMismatched.map((cp) => ({
+        checkpointKey: deriveDispatchCheckpointKey(cp),
+        weaverId: cp.weaverId,
+        weaverNo: cp.weaverNo,
+        orderIds: [...cp.targetOrderIds],
+      })),
+      `WAL_SCOPE_MISMATCH: 发件 WAL 检查点归属（${scopeLabels}）与当前运行上下文（${deps.currentShopId ?? "*"}/${deps.currentEnvStage ?? "*"}）不一致，已按 Fail-Closed 阻断防串单，请切回原店铺与环境查证恢复`,
+    );
+  }
   const plan = buildWalReconciliationPlan({
     allCheckpoints: loadedCps,
     forceReconcile,
@@ -369,13 +400,21 @@ export async function reconcileWalAfterParcelsImport(params: {
   cloud: WorkstationCloudClient;
   cancelScheduledPickup?: WalReshipCancelPickupFn;
   nowFn?: () => number;
+  currentShopId?: string;
+  currentEnvStage?: EnvStage;
 }): Promise<void> {
   const { walPath, logisticsRows, failedLogisticsOrderIds, cloud } = params;
   if (!walPath || logisticsRows.length === 0) return;
 
   const existingCps = loadDispatchCheckpoints(walPath);
+  const scopedExistingCps = existingCps.filter(
+    (cp) => !isPendingDispatchCheckpoint(cp) || !isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
+  );
+  const mismatchedPendingCps = existingCps.filter(
+    (cp) => isPendingDispatchCheckpoint(cp) && isWalScopeMismatched(cp, params.currentShopId, params.currentEnvStage),
+  );
   const walPlan = planPostParcelsImportWalUpdate({
-    existingCheckpoints: existingCps,
+    existingCheckpoints: scopedExistingCps,
     logisticsRows,
     failedLogisticsOrderIds,
   });
@@ -383,7 +422,7 @@ export async function reconcileWalAfterParcelsImport(params: {
 
   const walParentByTarget: Record<string, string> = {};
   const weaverNoByCheckpointKey = new Map<string, string>();
-  for (const cp of existingCps) {
+  for (const cp of scopedExistingCps) {
     const wNo = cp.weaverNo?.trim();
     if (wNo) weaverNoByCheckpointKey.set(deriveDispatchCheckpointKey(cp), wNo);
     for (const [childId, parentId] of Object.entries(cp.parentOrderIdByTarget ?? {})) {
@@ -432,11 +471,12 @@ export async function reconcileWalAfterParcelsImport(params: {
     }
   }
 
-  const remainingCps = filterRemainingWalAfterParcelsImport({
-    existingCheckpoints: existingCps,
+  const remainingScopedCps = filterRemainingWalAfterParcelsImport({
+    existingCheckpoints: scopedExistingCps,
     confirmedOrderIds: walPlan.confirmedOrderIds,
     replayedReshipKeys,
   });
+  const remainingCps = mismatchedPendingCps.length > 0 ? [...remainingScopedCps, ...mismatchedPendingCps] : remainingScopedCps;
   if (remainingCps.length !== existingCps.length) {
     saveDispatchCheckpoints(walPath, remainingCps);
   }
