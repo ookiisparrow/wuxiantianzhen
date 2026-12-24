@@ -1,17 +1,39 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLECTIONS, HOUR_MS, asOrderId, asPackageId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import {
+  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, asOrderId, asPackageId, asPhotoReviewId, asSkuCode,
+  type BagStickerDoc, type DispatchOfferDoc, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc,
+  type PhotoReviewDoc, type ShipmentDoc, type WeaverStockDoc,
+} from "@wxtz/shared";
+import {
+  InMemoryDb,
+  atomicSpecValidatedTransition,
+  bagStickerId,
+  cancelPackageShipmentAndStickerTx,
+  claimPackageReversalCapability,
+  closeOpenQcReviewsTx,
   commitDouyinImport,
+  dispatchOfferId,
   externalOrderIndexId,
+  markPackageOrdersRefundedTx,
+  mustTransitionDoc,
   previewDouyinImport,
   recordAutoReshipCancelOnly,
   recordDouyinReturnAtStation,
   resolveInTransitReturn,
+  reversePackageInTx,
   shipmentId,
+  splitPackageForPartialReturnTx,
   submitFinishedWork,
+  sumItemsMin,
+  sumPackageCraftAndYarn,
+  transitionDoc,
+  transitionPackageCancellationTx,
+  transitionStatus,
+  weaverStockId,
+  type TxDbAdapter,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkStock, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 2 [M4-03]: recordAutoReshipCancelOnly rejects stale expectedTrackingNo with CAS_CONFLICT without wiping live T2", async () => {
   const h = createHarness();
@@ -250,4 +272,333 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   const intB = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_int_b"));
   assert.equal(intA?.status, "refunded");
   assert.equal(intB?.status, "paid", "Healthy sibling order must NOT be marked refunded on in-transit intercept");
+});
+
+test("PR-13.1: partial return split only affects target items/orders/stock and conserves quantities, minutes, and financial totals", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now });
+  const weaver = mkWeaver("usr_pr13_w1", { pool: "live", creditScore: 130, qcTier: "skip" });
+  const ord1 = mkOrder("ord_pr13_1", { channel: "douyin_online", externalOrderId: "697000000001", skuCode: "SKU-A", qty: 2, status: "paid", reservedStockDocId: weaverStockId(weaver._id, "SKU-A") });
+  const ord2 = mkOrder("ord_pr13_2", { channel: "douyin_online", externalOrderId: "697000000002", skuCode: "SKU-B", qty: 1, status: "paid", reservedStockDocId: weaverStockId(weaver._id, "SKU-B") });
+  const item1 = { ...mkPkg("tmp1").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-A"), qty: 2, standardMin: 40, craftFeeFen: 1500 as any, yarnPoolAccrualFen: 400 as any, materialCostFen: 600 as any, weaverShipShareFen: 200 as any };
+  const item2 = { ...mkPkg("tmp2").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-B"), qty: 1, standardMin: 60, craftFeeFen: 2200 as any, yarnPoolAccrualFen: 500 as any, materialCostFen: 700 as any, weaverShipShareFen: 300 as any };
+  const stockA = mkStock(weaver._id, "SKU-A", {
+    availableQty: 0, reservedQty: 2,
+    items: [{ sourceType: "cancelled_order", createdAt: h.now }, { sourceType: "cancelled_order", createdAt: h.now }],
+    reservations: [{ orderId: ord1._id, packageId: asPackageId("pkg_pr13_pre"), qty: 2, expireAt: h.now + HOUR_MS }],
+  });
+  const stockB = mkStock(weaver._id, "SKU-B", {
+    availableQty: 0, reservedQty: 1,
+    items: [{ sourceType: "cancelled_order", createdAt: h.now }],
+    reservations: [{ orderId: ord2._id, packageId: asPackageId("pkg_pr13_pre"), qty: 1, expireAt: h.now + HOUR_MS }],
+  });
+  const prePkg = mkPkg("pkg_pr13_pre", {
+    channel: "douyin_online", status: "offered", assignedWeaverId: weaver._id, isReadyStockReuse: true, reservedStockDocId: stockA._id,
+    orderIds: [ord1._id, ord2._id], externalOrderIds: ["697000000001", "697000000002"],
+    itemsSnapshot: [item1, item2], totalMin: 140,
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.ORDERS, ord1],
+    [COLLECTIONS.ORDERS, ord2],
+    [COLLECTIONS.WEAVER_STOCK, stockA],
+    [COLLECTIONS.WEAVER_STOCK, stockB],
+    [COLLECTIONS.ORDER_PACKAGES, prePkg],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "697000000001"), orderId: ord1._id, packageId: prePkg._id, createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "697000000002"), orderId: ord2._id, packageId: prePkg._id, createdAt: h.now }],
+  ]);
+
+  const beforeFin = sumPackageCraftAndYarn(prePkg);
+  const beforeMin = sumItemsMin(prePkg.itemsSnapshot);
+
+  // Tampered split (unconserved qty or craftFee) must fail closed without mutating DB
+  await assert.rejects(
+    () => h.db.transaction((tx) => splitPackageForPartialReturnTx(tx, prePkg, {
+      returnedOrderIds: [ord1._id], survivingOrderIds: [ord2._id],
+      returnedExternalIds: ["697000000001"], survivingExternalIds: ["697000000002"],
+      returnedItems: [{ ...item1, qty: 1 }], survivingItems: [item2],
+    }, { splitStatus: "cancelled_full", releaseDetachedStock: true, markDetachedOrdersRefunded: true, nowUtcMs: h.now })),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, prePkg._id))?.version, 1);
+
+  const splitRes = await h.db.transaction((tx) => splitPackageForPartialReturnTx(tx, prePkg, {
+    returnedOrderIds: [ord1._id], survivingOrderIds: [ord2._id],
+    returnedExternalIds: ["697000000001"], survivingExternalIds: ["697000000002"],
+    returnedItems: [item1], survivingItems: [item2],
+  }, { splitStatus: "cancelled_full", releaseDetachedStock: true, markDetachedOrdersRefunded: true, nowUtcMs: h.now + 1000, conflictMsg: "conflict" }));
+
+  assert.equal(splitRes.split, true);
+  assert.ok(splitRes.survivingPkg && splitRes.splitPkg);
+  assert.equal(splitRes.stockReleasedUnits, 2);
+
+  // Conservation across surviving + split packages
+  const survFin = sumPackageCraftAndYarn(splitRes.survivingPkg);
+  const detFin = sumPackageCraftAndYarn(splitRes.splitPkg);
+  assert.equal(survFin.totalQty + detFin.totalQty, beforeFin.totalQty);
+  assert.equal(survFin.craftTotal + detFin.craftTotal, beforeFin.craftTotal);
+  assert.equal(survFin.yarnAccrualTotal + detFin.yarnAccrualTotal, beforeFin.yarnAccrualTotal);
+  assert.equal(survFin.materialTotal + detFin.materialTotal, beforeFin.materialTotal);
+  assert.equal(survFin.weaverShipShareTotal + detFin.weaverShipShareTotal, beforeFin.weaverShipShareTotal);
+  assert.equal(splitRes.survivingPkg.totalMin + splitRes.splitPkg.totalMin, beforeMin);
+
+  // Only detached order/index/stock affected; surviving order/index/stock untouched
+  const afterOrd1 = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, ord1._id);
+  const afterOrd2 = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, ord2._id);
+  assert.equal(afterOrd1?.status, "refunded");
+  assert.equal(afterOrd1?.reservedStockDocId, undefined);
+  assert.equal(afterOrd2?.status, "paid");
+  assert.equal(afterOrd2?.reservedStockDocId, stockB._id);
+
+  const afterStockA = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockA._id);
+  const afterStockB = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockB._id);
+  assert.equal(afterStockA?.availableQty, 2);
+  assert.equal(afterStockA?.reservedQty, 0);
+  assert.equal(afterStockB?.availableQty, 0);
+  assert.equal(afterStockB?.reservedQty, 1);
+
+  const idx1 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "697000000001"));
+  const idx2 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "697000000002"));
+  assert.equal(idx1?.packageId, splitRes.splitPkg._id);
+  assert.equal(idx2?.packageId, prePkg._id);
+});
+
+test("PR-13.2: step-by-step injected failure in reversePackageInTx and splitPackageForPartialReturnTx rolls back atomically", async () => {
+  const wrapFailOnStep = (tx: TxDbAdapter, failStep: number): { proxy: TxDbAdapter; writes: number } => {
+    const state = { writes: 0 };
+    const bump = () => {
+      state.writes++;
+      if (state.writes === failStep) throw new Error(`INJECTED_STEP_FAILURE_${failStep}`);
+    };
+    const proxy: TxDbAdapter = {
+      isTransaction: true,
+      get: (col, id) => tx.get(col as never, id as never),
+      insert: (col, doc) => { bump(); return tx.insert(col as never, doc as never); },
+      put: (col, doc) => { bump(); return tx.put(col as never, doc as never); },
+      atomicUpdate: (col, id, guard, mutate) => { bump(); return tx.atomicUpdate(col as never, id as never, guard as never, mutate as never); },
+      remove: (col, id) => { bump(); return tx.remove(col as never, id as never); },
+      transaction: (fn) => fn(proxy),
+    };
+    return { proxy, get writes() { return state.writes; } };
+  };
+
+  // A) reversePackageInTx (transition + offer revoke + stock release + shipment cancel + sticker void + QC close + order refund)
+  for (let failStep = 1; failStep <= 7; failStep++) {
+    const db = new InMemoryDb({ enforceWorldInvariants: false });
+    const now = Date.UTC(2026, 6, 1);
+    const weaver = mkWeaver("usr_rb_w1");
+    const ord = mkOrder("ord_rb_1", { status: "paid", reservedStockDocId: weaverStockId(weaver._id, "SKU-1") });
+    const stock = mkStock(weaver._id, "SKU-1", {
+      availableQty: 0, reservedQty: 1, items: [{ sourceType: "cancelled_order", createdAt: now }],
+      reservations: [{ orderId: ord._id, packageId: asPackageId("pkg_rb_1"), qty: 1, expireAt: now + HOUR_MS }],
+    });
+    const pkg = mkPkg("pkg_rb_1", {
+      status: "photo_review", assignedWeaverId: weaver._id, attemptCount: 1, bagQrCode: "BAG-RB-1",
+      orderIds: [ord._id], isReadyStockReuse: true, reservedStockDocId: stock._id,
+    });
+    const offer = mkOffer(dispatchOfferId(pkg._id, 1), pkg._id, weaver._id, { attemptNo: 1, status: "accepted" });
+    const ship = mkShipment(pkg._id, { status: "ready_to_ship" });
+    const sticker = mkSticker("BAG-RB-1", weaver._id, { status: "bound", boundPackageId: pkg._id });
+    const rev: PhotoReviewDoc = {
+      _id: asPhotoReviewId("rev_rb_1"), scene: "shipment_qc", targetId: pkg._id, weaverId: weaver._id,
+      photoFileIds: ["f1"], imageHashes: ["h1"], duplicateFlag: false, isCalibrationSample: false,
+      requiredVotes: 1, slaDeadlineAt: now + HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: now,
+    };
+    await putMany(db, [
+      [COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, ord], [COLLECTIONS.WEAVER_STOCK, stock],
+      [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.DISPATCH_OFFERS, offer], [COLLECTIONS.SHIPMENTS, ship],
+      [COLLECTIONS.BAG_STICKERS, sticker], [COLLECTIONS.PHOTO_REVIEWS, rev],
+    ]);
+
+    await assert.rejects(
+      () => db.transaction((tx) => reversePackageInTx(wrapFailOnStep(tx, failStep).proxy, pkg, {
+        toStatus: "cancelled_made",
+        revokeOffer: { includeAccepted: true, expectedWeaverId: weaver._id },
+        releaseStock: true,
+        cancelShipmentAndSticker: true,
+        closeQcReviews: { reviewIds: [rev._id], decidedBy: "admin", rejectReason: "cancel" },
+        refundOrderIds: [ord._id],
+        nowUtcMs: now + 1000,
+        conflictMsg: "conflict",
+      })),
+      new RegExp(`INJECTED_STEP_FAILURE_${failStep}`),
+    );
+
+    assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, "photo_review", `step ${failStep} must roll back pkg`);
+    assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offer._id))?.status, "accepted", `step ${failStep} must roll back offer`);
+    assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))?.reservedQty, 1, `step ${failStep} must roll back stock`);
+    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))?.status, "ready_to_ship", `step ${failStep} must roll back shipment`);
+    assert.equal((await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, sticker._id))?.status, "bound", `step ${failStep} must roll back sticker`);
+    assert.equal((await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, rev._id))?.status, "pending", `step ${failStep} must roll back qc review`);
+    assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, ord._id))?.status, "paid", `step ${failStep} must roll back order`);
+  }
+
+  // B) splitPackageForPartialReturnTx (surviving update + ship cancel + sticker void + stock release + split insert + extIndex repoint + order refund)
+  for (let failStep = 1; failStep <= 7; failStep++) {
+    const db = new InMemoryDb({ enforceWorldInvariants: false });
+    const now = Date.UTC(2026, 6, 1);
+    const weaver = mkWeaver("usr_srb_w1");
+    const ord1 = mkOrder("ord_srb_1", { channel: "douyin_online", externalOrderId: "697100000001", skuCode: "SKU-A", qty: 1, status: "paid", reservedStockDocId: weaverStockId(weaver._id, "SKU-A") });
+    const ord2 = mkOrder("ord_srb_2", { channel: "douyin_online", externalOrderId: "697100000002", skuCode: "SKU-B", qty: 1, status: "paid" });
+    const it1 = { ...mkPkg("t1").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-A"), qty: 1 };
+    const it2 = { ...mkPkg("t2").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-B"), qty: 1 };
+    const stock = mkStock(weaver._id, "SKU-A", {
+      availableQty: 0, reservedQty: 1, items: [{ sourceType: "cancelled_order", createdAt: now }],
+      reservations: [{ orderId: ord1._id, packageId: asPackageId("pkg_srb_1"), qty: 1, expireAt: now + HOUR_MS }],
+    });
+    const pkg = mkPkg("pkg_srb_1", {
+      channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: weaver._id, bagQrCode: "BAG-SRB-1",
+      orderIds: [ord1._id, ord2._id], externalOrderIds: ["697100000001", "697100000002"],
+      itemsSnapshot: [it1, it2], totalMin: sumItemsMin([it1, it2]), reservedStockDocId: stock._id,
+    });
+    const ship = mkShipment(pkg._id, { status: "ready_to_ship" });
+    const sticker = mkSticker("BAG-SRB-1", weaver._id, { status: "bound", boundPackageId: pkg._id });
+    const idx1: ExternalOrderIndexDoc = { _id: externalOrderIndexId("douyin_online", "697100000001"), orderId: ord1._id, packageId: pkg._id, createdAt: now };
+    const idx2: ExternalOrderIndexDoc = { _id: externalOrderIndexId("douyin_online", "697100000002"), orderId: ord2._id, packageId: pkg._id, createdAt: now };
+    await putMany(db, [
+      [COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, ord1], [COLLECTIONS.ORDERS, ord2], [COLLECTIONS.WEAVER_STOCK, stock],
+      [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.SHIPMENTS, ship], [COLLECTIONS.BAG_STICKERS, sticker],
+      [COLLECTIONS.EXTERNAL_ORDER_INDEX, idx1], [COLLECTIONS.EXTERNAL_ORDER_INDEX, idx2],
+    ]);
+
+    await assert.rejects(
+      () => db.transaction((tx) => splitPackageForPartialReturnTx(wrapFailOnStep(tx, failStep).proxy, pkg, {
+        returnedOrderIds: [ord1._id], survivingOrderIds: [ord2._id],
+        returnedExternalIds: ["697100000001"], survivingExternalIds: ["697100000002"],
+        returnedItems: [it1], survivingItems: [it2],
+      }, {
+        splitStatus: "cancelled_made", survivingStatus: "manual_hold", survivingPatch: { bagQrCode: undefined },
+        cancelShipmentAndSticker: true, releaseDetachedStock: true, markDetachedOrdersRefunded: true, nowUtcMs: now + 1000, conflictMsg: "conflict",
+      })),
+      new RegExp(`INJECTED_STEP_FAILURE_${failStep}`),
+    );
+
+    const allPkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true);
+    assert.equal(allPkgs.length, 1, `split step ${failStep} must not leave orphan split package`);
+    assert.equal(allPkgs[0]?.status, "ready_to_ship", `split step ${failStep} must roll back surviving pkg`);
+    assert.deepEqual(allPkgs[0]?.orderIds, [ord1._id, ord2._id]);
+    assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))?.status, "ready_to_ship");
+    assert.equal((await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, sticker._id))?.status, "bound");
+    assert.equal((await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))?.reservedQty, 1);
+    assert.equal((await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idx1._id))?.packageId, pkg._id);
+    assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, ord1._id))?.status, "paid");
+  }
+});
+
+test("PR-13.3: cross-tx, wrong-package, wrong-order, forged-cap, non-tx, and duplicate-cancel are rejected while other legal transitions keep working", async () => {
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
+  const now = Date.UTC(2026, 6, 1);
+  const ordA1 = mkOrder("ord_sec_a1", { channel: "douyin_online", externalOrderId: "697200000001", status: "paid" });
+  const ordA2 = mkOrder("ord_sec_a2", { channel: "douyin_online", externalOrderId: "697200000002", status: "paid" });
+  const ordB = mkOrder("ord_sec_b1", { channel: "douyin_online", externalOrderId: "697200000003", status: "paid" });
+  const itA1 = { ...mkPkg("ta1").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-A"), qty: 1 };
+  const itA2 = { ...mkPkg("ta2").itemsSnapshot[0]!, skuCode: asSkuCode("SKU-B"), qty: 1 };
+  const pkgA = mkPkg("pkg_sec_a", {
+    channel: "douyin_online", status: "waiting_dispatch",
+    orderIds: [ordA1._id, ordA2._id], externalOrderIds: ["697200000001", "697200000002"],
+    itemsSnapshot: [itA1, itA2], totalMin: sumItemsMin([itA1, itA2]),
+  });
+  const pkgB = mkPkg("pkg_sec_b", {
+    channel: "douyin_online", status: "waiting_dispatch",
+    orderIds: [ordB._id], externalOrderIds: ["697200000003"],
+  });
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, ordA1], [COLLECTIONS.ORDERS, ordA2], [COLLECTIONS.ORDERS, ordB],
+    [COLLECTIONS.ORDER_PACKAGES, pkgA], [COLLECTIONS.ORDER_PACKAGES, pkgB],
+    // Intentionally corrupt idx for 697200000001 to belong to pkgB to test cross-package index protection
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "697200000001"), orderId: ordA1._id, packageId: pkgB._id, createdAt: now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "697200000002"), orderId: ordA2._id, packageId: pkgA._id, createdAt: now }],
+  ]);
+
+  // 1) Non-tx adapter rejected across all reversal/split helpers
+  await assert.rejects(() => reversePackageInTx(db as unknown as TxDbAdapter, pkgB, { toStatus: "cancelled_full", nowUtcMs: now }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => splitPackageForPartialReturnTx(db as unknown as TxDbAdapter, pkgA, { returnedOrderIds: [ordA1._id], survivingOrderIds: [ordA2._id], returnedExternalIds: ["697200000001"], survivingExternalIds: ["697200000002"], returnedItems: [itA1], survivingItems: [itA2] }, { splitStatus: "cancelled_full", nowUtcMs: now }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => cancelPackageShipmentAndStickerTx(db as unknown as TxDbAdapter, pkgB, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => closeOpenQcReviewsTx(db as unknown as TxDbAdapter, [], { decidedBy: "a", rejectReason: "r", nowUtcMs: now }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await assert.rejects(() => markPackageOrdersRefundedTx(db as unknown as TxDbAdapter, [ordB._id], now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+
+  // 2) Direct cancel transition & atomicSpecValidatedTransition bypass & forged/re-claimed capability rejected
+  assert.throws(() => claimPackageReversalCapability(), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await db.transaction(async (tx) => {
+    await assert.rejects(() => (transitionDoc as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkgB, "cancelled_full", undefined, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (transitionStatus as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkgB._id, ORDER_PACKAGE_STATUS_SPEC, "waiting_dispatch", "cancelled_full", 1, undefined, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => atomicSpecValidatedTransition(tx, COLLECTIONS.ORDER_PACKAGES, pkgB._id, () => true, (c) => ({ ...c, status: "cancelled_full", version: c.version + 1 })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => transitionPackageCancellationTx({} as any, tx, pkgB, "cancelled_full", undefined, now), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  });
+
+  // 3) Cross-tx, wrong-package, and wrong-target-status attempts INSIDE a live reversal AsyncLocalStorage scope are all rejected
+  const otherDb = new InMemoryDb({ enforceWorldInvariants: false });
+  await otherDb.insert(COLLECTIONS.ORDER_PACKAGES, pkgB);
+  await otherDb.transaction(async (otherTx) => {
+    await db.transaction(async (tx) => {
+      let crossTxErr: unknown;
+      let wrongPkgErr: unknown;
+      let wrongStatusErr: unknown;
+      await reversePackageInTx(tx, pkgB, {
+        toStatus: "cancelled_full",
+        nowUtcMs: now,
+        patch: () => {
+          // Inside authorizedPackageCancel scope for (tx, pkgB._id, "cancelled_full"):
+          // Synchronous guard checks run before any await inside transitionStatus!
+          (transitionDoc as any)(otherTx, COLLECTIONS.ORDER_PACKAGES, pkgB, "cancelled_full", undefined, now).catch((e: unknown) => { crossTxErr = e; });
+          (transitionDoc as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkgA, "cancelled_full", undefined, now).catch((e: unknown) => { wrongPkgErr = e; });
+          (transitionDoc as any)(tx, COLLECTIONS.ORDER_PACKAGES, pkgB, "cancelled_made", undefined, now).catch((e: unknown) => { wrongStatusErr = e; });
+          return { aftersaleNote: "ok" };
+        },
+      });
+      await new Promise((r) => setImmediate(r));
+      assert.ok(crossTxErr instanceof AppError && crossTxErr.code === ERROR_CODES.FORBIDDEN, "cross-tx cancel must throw FORBIDDEN");
+      assert.ok(wrongPkgErr instanceof AppError && wrongPkgErr.code === ERROR_CODES.FORBIDDEN, "wrong-package cancel must throw FORBIDDEN");
+      assert.ok(wrongStatusErr instanceof AppError && wrongStatusErr.code === ERROR_CODES.FORBIDDEN, "wrong-status cancel must throw FORBIDDEN");
+    });
+  });
+  assert.equal((await otherDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgB._id))?.status, "waiting_dispatch", "otherTx package must stay untouched");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgA._id))?.status, "waiting_dispatch", "wrong package pkgA must stay untouched");
+  const cancelledB = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgB._id))!;
+  assert.equal(cancelledB.status, "cancelled_full");
+
+  // 4) Duplicate cancel on already-cancelled package (both fresh terminal doc & stale snapshot) rejected
+  await db.transaction(async (tx) => {
+    await assert.rejects(
+      () => reversePackageInTx(tx, cancelledB, { toStatus: "cancelled_full", nowUtcMs: now + 1000, conflictMsg: "dup" }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+    await assert.rejects(
+      () => reversePackageInTx(tx, pkgB, { toStatus: "cancelled_full", nowUtcMs: now + 1000, conflictMsg: "stale_dup" }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT,
+    );
+    await assert.rejects(
+      () => splitPackageForPartialReturnTx(tx, cancelledB, { returnedOrderIds: [ordB._id], survivingOrderIds: [ordA2._id], returnedExternalIds: [], survivingExternalIds: [], returnedItems: [itA1], survivingItems: [itA2] }, { splitStatus: "cancelled_full", nowUtcMs: now + 1000 }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+  });
+
+  // 5) Wrong order key in reversePackageInTx & cross-package EXTERNAL_ORDER_INDEX mismatch in splitPackageForPartialReturnTx rejected
+  await db.transaction(async (tx) => {
+    await assert.rejects(
+      () => reversePackageInTx(tx, pkgA, { toStatus: "cancelled_full", refundOrderIds: [ordB._id], nowUtcMs: now + 2000 }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    );
+  });
+  await assert.rejects(
+    () => db.transaction((tx) => splitPackageForPartialReturnTx(tx, pkgA, {
+      returnedOrderIds: [ordA1._id], survivingOrderIds: [ordA2._id],
+      returnedExternalIds: ["697200000001"], survivingExternalIds: ["697200000002"],
+      returnedItems: [itA1], survivingItems: [itA2],
+    }, { splitStatus: "cancelled_full", markDetachedOrdersRefunded: true, nowUtcMs: now + 2000 })),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgA._id))?.version, 1, "cross-package index failure must roll back pkgA");
+  assert.equal((await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "697200000001")))?.packageId, pkgB._id);
+
+  // 6) Other legal state transitions on ORDER_PACKAGES still work normally
+  let cur = mkPkg("pkg_legal_flow", { status: "confirming" });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, cur);
+  for (const nextStatus of ["waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed", "settled_ready", "settled"] as const) {
+    cur = await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, cur, nextStatus, undefined, now + 3000);
+    assert.equal(cur.status, nextStatus);
+  }
+  const retPkg = mkPkg("pkg_legal_ret", { status: "signed" });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, retPkg);
+  assert.equal((await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, retPkg, "returned", undefined, now + 3000)).status, "returned");
 });

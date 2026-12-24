@@ -13,7 +13,7 @@ import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId } from "../kit/ids.ts";
-import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/orderLifecycle.ts";
+import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList, reversePackageInTx } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
@@ -772,8 +772,12 @@ export async function releaseMakingOrderVoluntarily(
     const conflictMsg = isEarly ? "包裹状态已变更，无法重复退单释放" : "包裹状态已变更，无法重复转单";
     if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
     if (!isEarly && hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
-    await revokePackageActiveOfferTx(tx, freshPkg._id, "cancelled", now, { expectedAttemptNo: freshPkg.attemptCount, includeAccepted: true, expectedWeaverId: params.weaverId, strictConflictMsg: "派单邀约关闭并发冲突" });
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, isEarly ? "cancelled_full" : "waiting_dispatch", isEarly ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const } : RECLAIM_MAKING_PATCH, now, conflictMsg);
+    await reversePackageInTx(tx, freshPkg, {
+      toStatus: isEarly ? "cancelled_full" : "waiting_dispatch",
+      patch: isEarly ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const } : RECLAIM_MAKING_PATCH,
+      revokeOffer: { includeAccepted: true, expectedWeaverId: params.weaverId, strictConflictMsg: "派单邀约关闭并发冲突" },
+      nowUtcMs: now, conflictMsg,
+    });
   });
   await compactWeaverQueue(db, params.weaverId, now);
   return { penaltyApplied: 0 };
@@ -884,13 +888,17 @@ export async function sweepOffersAndStalledPackages(
       let moved = false;
       try {
         moved = await db.transaction(async (tx) => {
-          const pTr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, pkg.earlyRefundPendingAt ? "cancelled_full" : "waiting_dispatch", patch, nowUtcMs);
+          if (pkg.earlyRefundPendingAt) {
+            return (await reversePackageInTx(tx, pkg, {
+              toStatus: "cancelled_full", patch,
+              ...(weaverId ? { revokeOffer: { includeAccepted: true, expectedWeaverId: weaverId } } : {}), nowUtcMs,
+            })).moved;
+          }
+          const pTr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", patch, nowUtcMs);
           if (!pTr.moved) return false;
           if (weaverId) {
-            const rev = await revokePackageActiveOfferTx(tx, pkg._id, pkg.earlyRefundPendingAt ? "cancelled" : "timeout", nowUtcMs, {
-              expectedAttemptNo: pkg.earlyRefundPendingAt ? pkg.attemptCount : effectiveAttempt, includeAccepted: true, expectedWeaverId: weaverId,
-            });
-            if (!pkg.earlyRefundPendingAt && !rev.revoked && !rev.doc) {
+            const rev = await revokePackageActiveOfferTx(tx, pkg._id, "timeout", nowUtcMs, { expectedAttemptNo: effectiveAttempt, includeAccepted: true, expectedWeaverId: weaverId });
+            if (!rev.revoked && !rev.doc) {
               await tx.insert<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
                 _id: dispatchOfferId(pkg._id, effectiveAttempt), packageId: pkg._id, attemptNo: effectiveAttempt, weaverId, matchTier: "national",
                 status: "timeout", offeredAt: pkg.acceptedAt ?? nowUtcMs, expireAt: nowUtcMs, respondedAt: nowUtcMs, yarnAvailabilityConfirmed: false, version: 1,

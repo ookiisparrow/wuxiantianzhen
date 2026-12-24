@@ -12,13 +12,13 @@ import { bagStickerId, newReviewId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import {
   advanceShipmentToSignedTx, casPatchDoc, escalateAftersaleOnLogisticsAdvance, hasActiveAftersaleFreeze,
-  markPackageOrdersFulfilledTx, mustCasPatchDoc, sumPackageCraftAndYarn,
+  markPackageOrdersFulfilledTx, mustCasPatchDoc, reversePackageInTx, sumPackageCraftAndYarn,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, replaceShipmentOnResealTx, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, replaceShipmentOnResealTx, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
 import { submitKeptStockQcWork } from "./fulfillment/keptStock.ts";
 import { handleKuaidi100Webhook } from "./fulfillment/kuaidi100Webhook.ts";
@@ -583,10 +583,12 @@ export async function weaverResolveEarlyRefundChoice(
   let stockRegistered = false;
   await db.transaction(async (tx) => {
     const keptQcPatch = targetStatus === "cancelled_made" && approvedQcReviews.length === 0 && hasRestockable ? { pendingStockQcAt: now } : {};
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const, ...keptQcPatch }, now, "订单状态已变更，请刷新");
-    if (targetStatus === "cancelled_full") {
-      await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount, includeAccepted: true, expectedWeaverId: params.weaverId });
-    }
+    await reversePackageInTx(tx, pkg, {
+      toStatus: targetStatus,
+      patch: { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const, ...keptQcPatch },
+      ...(targetStatus === "cancelled_full" ? { revokeOffer: { includeAccepted: true, expectedWeaverId: params.weaverId } } : {}),
+      nowUtcMs: now, conflictMsg: "订单状态已变更，请刷新",
+    });
     if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
   });
   await compactWeaverQueue(db, params.weaverId, now);

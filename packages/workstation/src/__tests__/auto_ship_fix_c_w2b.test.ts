@@ -177,8 +177,8 @@ async function stepPkgToReadyToShip(
   now: number,
   patch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> = {},
 ): Promise<OrderPackageDoc> {
-  const path: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
-  const start = path.indexOf(pkg.status);
+  const path = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"] as const;
+  const start = (path as readonly OrderPackageDoc["status"][]).indexOf(pkg.status);
   assert.ok(start >= 0, `Unexpected package status ${pkg.status}`);
   let cur = pkg;
   for (let i = start + 1; i < path.length; i++) {

@@ -3,8 +3,7 @@ import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
 import { shipmentId } from "./ids.ts";
-import { releasePackageStockReservationsTx } from "./stockLock.ts";
-import { revokePackageActiveOfferTx, transitionDoc } from "./transition.ts";
+import { reversePackageInTx } from "./orderLifecycle.ts";
 
 export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
 export async function resumeExpiredTimedPauses(db: DbAdapter, nowUtcMs: number): Promise<number> {
@@ -44,18 +43,9 @@ export async function revertPendingOffersAndAlertDirtyAddress(
     const reverted = await db.transaction(async (tx) => {
       const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, offeredPkg._id);
       if (!fresh || fresh.status !== "offered" || fresh.assignedWeaverId !== weaverId) return false;
-      const tr = await transitionDoc(
-        tx,
-        COLLECTIONS.ORDER_PACKAGES,
-        fresh,
-        "waiting_dispatch",
-        { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined },
-        nowUtcMs,
-      );
-      if (!tr.moved) return false;
-      if (fresh.attemptCount > 0) await revokePackageActiveOfferTx(tx, fresh._id, "cancelled", nowUtcMs, { expectedAttemptNo: fresh.attemptCount, expectedWeaverId: weaverId });
-      await releasePackageStockReservationsTx(tx, fresh, nowUtcMs, weaverId);
-      return true;
+      return (await reversePackageInTx(tx, fresh, {
+        toStatus: "waiting_dispatch", revokeOffer: { expectedWeaverId: weaverId }, releaseStock: { weaverIdOverride: weaverId }, nowUtcMs,
+      })).moved;
     });
     if (reverted) revertedOfferCount++;
   }

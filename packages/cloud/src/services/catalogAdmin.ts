@@ -19,7 +19,7 @@ import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, s
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES, cancelPackageShipmentAndStickerTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, setWeaverPremadeStockTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, revokePackageActiveOfferTx } from "../kit/transition.ts";
+import { mustTransitionDoc, revokePackageActiveOfferTx, type DirectTransitionTarget } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 495, MAX_STICKER_BATCH_SIZE = 1000, STICKER_CONCURRENCY = 16, BAG_REPLENISH_RAPID_DEDUP_MS = 30_000;
@@ -552,8 +552,8 @@ export async function releaseManualHoldPackage(
     ]);
     const hasOpenQc = liveReviews.some((r) => r !== null && (r.status === "pending" || r.status === "needs_admin"));
     const hasApprovedQc = liveReviews.some((r) => r !== null && (r.status === "approved" || r.status === "archived_skip"));
-    let targetStatus: OrderPackageDoc["status"];
-    if (pkg.preHoldStatus && canTransition(ORDER_PACKAGE_STATUS_SPEC, "manual_hold", pkg.preHoldStatus)) {
+    let targetStatus: DirectTransitionTarget<typeof COLLECTIONS.ORDER_PACKAGES>;
+    if (pkg.preHoldStatus && pkg.preHoldStatus !== "cancelled_full" && pkg.preHoldStatus !== "cancelled_made" && canTransition(ORDER_PACKAGE_STATUS_SPEC, "manual_hold", pkg.preHoldStatus)) {
       if (pkg.preHoldStatus === "ready_to_ship" && (!pkg.assignedWeaverId || !pkg.bagQrCode || ship?.status === "cancelled")) {
         targetStatus = pkg.assignedWeaverId ? "awaiting_seal" : "waiting_dispatch";
       } else if (pkg.preHoldStatus === "photo_review") {

@@ -458,8 +458,8 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
     assert.equal(stockRes.details.find((d) => d.skuCode === "SKU-LEG-01")?.action, "skipped_aligned");
 
     const targetPkg = (await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001")))[0]!;
-    const readyPath: OrderPackageDoc["status"][] = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"];
-    const readyStart = readyPath.indexOf(targetPkg.status);
+    const readyPath = ["confirming", "waiting_dispatch", "offered", "making", "ready_to_ship"] as const;
+    const readyStart = (readyPath as readonly OrderPackageDoc["status"][]).indexOf(targetPkg.status);
     assert.ok(readyStart >= 0, `Unexpected package status ${targetPkg.status}`);
     let curTarget = targetPkg;
     for (let i = readyStart + 1; i < readyPath.length; i++) {

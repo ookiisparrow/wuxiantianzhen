@@ -1,6 +1,6 @@
 import {
   COLLECTIONS, DAY_MS, AppError, ERROR_CODES, ZERO_FEN, asLedgerEntryId, asNonNegativeFen, asOrderId, asPackageId, asPositiveFen, asRefundId,
-  buildNormalizedPackageAftersalePatch, mulFen, subFen,
+  buildNormalizedPackageAftersalePatch, subFen,
   SHIPMENT_STATUS_SPEC, LEDGER_ACCOUNT_CODES, canTransition,
   type ExternalOrderIndexDoc, type Fen, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderId,
   type OrderPackageDoc, type PackageItemSnapshot, type RefundDoc, type ShipmentDoc, type StyleDoc, type SystemConfigDoc,
@@ -16,10 +16,11 @@ import { accrueYarnOnShippedTx, postLedgerEntry, postLedgerPair, recordPrepaidYa
 import {
   CLEAR_AFTERSALE_PATCH, TERMINAL_PACKAGE_STATUSES, advanceShipmentToSignedTx,
   cancelPackageShipmentAndStickerTx, detachOrderFromItems, hasActiveAftersaleFreeze,
-  insertSplitCancelledPackageTx, markPackageOrdersRefundedTx, mustCasPatchDoc, sumItemsMin, sumPackageCraftAndYarn,
+  markPackageOrdersRefundedTx, mustCasPatchDoc, reversePackageInTx,
+  splitPackageForPartialReturnTx, sumPackageCraftAndYarn,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
-import { isRestockablePackageItem, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
+import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
 import { mustTransitionDoc, transitionOrderStatus } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../../ports/index.ts";
 import {
@@ -68,19 +69,22 @@ export async function recordDouyinReturnAtStation(
   await db.transaction(async (tx) => {
     let targetPkgId = pkg._id;
     if (part.isSplit) {
-      const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: part.returnedOrderIds, externalOrderIds: part.returnedExternalIds, itemsSnapshot: part.returnedItems, totalMin: part.returnedMin, status: "returned", aftersaleNote: params.reason?.trim() || "合单部分退货拆分至平台退货站点并先付预付工价", now });
+      const splitPkg = (await splitPackageForPartialReturnTx(tx, pkg, part, {
+        splitStatus: "returned", markDetachedOrdersRefunded: true, nowUtcMs: now, conflictMsg: "包裹状态已变更，退货登记冲突",
+        survivingPatch: { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: `合单部分退货已拆分 ${part.returnedOrderIds.length} 单，留存单正常结算` },
+        splitAftersaleNote: params.reason?.trim() || "合单部分退货拆分至平台退货站点并先付预付工价",
+      })).splitPkg!;
       targetPkgId = splitPkg._id;
       refDoc = { ...refDoc, packageId: targetPkgId };
-      await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { ...CLEAR_AFTERSALE_PATCH, orderIds: part.survivingOrderIds, externalOrderIds: part.survivingExternalIds, itemsSnapshot: part.survivingItems, totalMin: part.survivingMin, aftersaleNote: `合单部分退货已拆分 ${part.returnedOrderIds.length} 单，留存单正常结算` }, now, "包裹状态已变更，退货登记冲突");
-      for (const extId of part.returnedExternalIds) { const idxKey = externalOrderIndexId("douyin_online", extId), idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey); if (idx) await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: targetPkgId }); }
-    } else if (isCancelledIntercept) {
-      await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "并发在途退单已退回平台退货站点并先付预付工价" }, now, "包裹状态已变更，退货登记冲突");
-      await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", now);
     } else {
-      await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已退回平台退货站点并先付预付工价" }, now, "包裹状态已变更，退货登记冲突");
-      if (pkg.status === "shipped") await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", now);
+      if (isCancelledIntercept) {
+        await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "并发在途退单已退回平台退货站点并先付预付工价" }, now, "包裹状态已变更，退货登记冲突");
+      } else {
+        await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已退回平台退货站点并先付预付工价" }, now, "包裹状态已变更，退货登记冲突");
+      }
+      if (isCancelledIntercept || pkg.status === "shipped") await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", now);
+      await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
     }
-    await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
     if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在退货单：${rId}`);
     const yarnAlreadyAccrued = yarnAccrualTotal > 0 && Boolean(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(pkg._id)));
     const lines: LedgerLine[] = [
@@ -130,11 +134,10 @@ export async function completeReturnStationResale(
         if (dupPkg && dupPkg._id !== pkg._id) {
           if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
             if (dupPkg.orderIds.length <= 1) {
-              await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, "cancelled_full", {
-                assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined,
-                aftersaleState: "resolved", aftersaleNote: `该订单 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），自动关闭重复待派包裹防重做重付`,
-              }, now, "关联重复包裹状态竞争冲突，请刷新重试");
-              await releasePackageStockReservationsTx(tx, dupPkg, now);
+              await reversePackageInTx(tx, dupPkg, {
+                toStatus: "cancelled_full", releaseStock: true, nowUtcMs: now, conflictMsg: "关联重复包裹状态竞争冲突，请刷新重试",
+                patch: { aftersaleNote: `该订单 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），自动关闭重复待派包裹防重做重付` },
+              });
             } else if (dupOrd && dupPkg.orderIds.includes(dupOrd._id)) {
               const { nextItems, nextMin } = detachOrderFromItems(dupPkg.itemsSnapshot, dupOrd.skuCode, dupOrd.qty);
               await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, {
@@ -363,63 +366,33 @@ export async function confirmDouyinPickupCancelled(
     if (aftersaleExtSet.size > 0 && refundedOrderIds.length === 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "无法匹配本次确认退单对应的子订单，已中止取消收口以防误删正常订单");
     }
-    if (refundedOrderIds.length > 0 && survivingOrderIds.length > 0) {
-      const refundedOrderSet = new Set(refundedOrderIds), refundedExtIds: string[] = [], survivingExtIds: string[] = [];
-      for (const extId of fresh.externalOrderIds) {
-        const idx = extIdxMap.get(externalOrderIndexId("douyin_online", extId));
-        ((idx && refundedOrderSet.has(idx.orderId)) || aftersaleExtSet.has(extId) || Boolean(idx?.parentExternalOrderId && aftersaleExtSet.has(idx.parentExternalOrderId)) ? refundedExtIds : survivingExtIds).push(extId);
-      }
-      let nextItems: PackageItemSnapshot[] = fresh.itemsSnapshot;
-      const detachedItems: PackageItemSnapshot[] = [];
-      for (const oid of refundedOrderIds) { const ord = orderMap.get(oid); if (ord) { const det = detachOrderFromItems(nextItems, ord.skuCode, ord.qty); nextItems = det.nextItems; detachedItems.push(...det.detachedItems); } }
-      const survivingKeys = new Set([...survivingOrderIds, ...survivingExtIds]);
+    const part = partitionPackageForPartialReturn(fresh, refundedOrderIds, orderMap);
+    if (part.isSplit) {
+      const survivingKeys = new Set([...part.survivingOrderIds, ...part.survivingExternalIds]);
       const normalizedSurviving = buildNormalizedPackageAftersalePatch({
-        pkg: fresh,
-        mutateMap: (m) => {
-          for (const k of Object.keys(m)) {
-            if (m[k] === "confirmed" || !survivingKeys.has(k)) delete m[k];
-          }
-        },
-        survivingKeys,
-        now,
+        pkg: fresh, mutateMap: (m) => { for (const k of Object.keys(m)) if (m[k] === "confirmed" || !survivingKeys.has(k)) delete m[k]; }, survivingKeys, now,
       });
-      const survivingAftersalePatch = normalizedSurviving.aftersaleState
-        ? {
-            ...normalizedSurviving,
-            aftersaleState: "pending_review" as const,
-            confirmedRefundOrderIds: undefined,
-            aftersaleNote: params.reason?.trim() || "合并包裹已拆出退单，留存子单仍有待审核退款（保留冻结）",
-          }
-        : {
-            ...CLEAR_AFTERSALE_PATCH,
-            aftersaleNote: params.reason?.trim() || "合并包裹部分订单已取消寄件并拆单退款，余单已转人工处理",
-          };
       const survivingPatch = {
-        orderIds: survivingOrderIds, externalOrderIds: survivingExtIds, itemsSnapshot: nextItems, totalMin: sumItemsMin(nextItems), bagQrCode: undefined,
-        ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
-        ...survivingAftersalePatch,
+        bagQrCode: undefined, ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
+        ...(normalizedSurviving.aftersaleState
+          ? { ...normalizedSurviving, aftersaleState: "pending_review" as const, confirmedRefundOrderIds: undefined, aftersaleNote: params.reason?.trim() || "合并包裹已拆出退单，留存子单仍有待审核退款（保留冻结）" }
+          : { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: params.reason?.trim() || "合并包裹部分订单已取消寄件并拆单退款，余单已转人工处理" }),
       };
-      const survivingPkg = fresh.status === "manual_hold"
-        ? await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, survivingPatch, now, "包裹状态竞争冲突")
-        : await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "manual_hold", survivingPatch, now, "包裹状态竞争冲突");
-      splitManualHoldPkgId = survivingPkg._id;
-      await cancelPackageShipmentAndStickerTx(tx, fresh, now);
-      const splitPkg = await insertSplitCancelledPackageTx(tx, fresh, {
-        orderIds: refundedOrderIds, externalOrderIds: refundedExtIds, itemsSnapshot: detachedItems, totalMin: sumItemsMin(detachedItems), status: "cancelled_made",
-        aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，拆出退款成品已转入织女现货余货池", now,
+      const splitRes = await splitPackageForPartialReturnTx(tx, fresh, part, {
+        splitStatus: "cancelled_made", survivingStatus: "manual_hold", survivingPatch,
+        splitAftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，拆出退款成品已转入织女现货余货池",
+        cancelShipmentAndSticker: true, markDetachedOrdersRefunded: true, nowUtcMs: now, conflictMsg: "包裹状态竞争冲突",
       });
-      for (const extId of refundedExtIds) { const idx = extIdxMap.get(externalOrderIndexId("douyin_online", extId)); if (idx) await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id }); }
-      if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);
-      await markPackageOrdersRefundedTx(tx, refundedOrderIds.filter((oid) => orderMap.has(oid)), now);
-      return survivingPkg;
+      splitManualHoldPkgId = splitRes.survivingPkg!._id;
+      if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, splitRes.splitPkg!, isRestockableItem, now);
+      return splitRes.survivingPkg!;
     }
-    const moved = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "cancelled_made", {
-      queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved", orderAftersaleMap: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，成品已转入织女现货余货池",
-    }, now, "包裹状态竞争冲突");
-    await cancelPackageShipmentAndStickerTx(tx, fresh, now);
-    if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, moved, isRestockableItem, now);
-    await markPackageOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
-    return moved;
+    const rev = await reversePackageInTx(tx, fresh, {
+      toStatus: "cancelled_made", cancelShipmentAndSticker: true, refundOrderIds: fresh.orderIds.filter((oid) => orderMap.has(oid)), nowUtcMs: now, conflictMsg: "包裹状态竞争冲突",
+      patch: { orderAftersaleMap: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，成品已转入织女现货余货池" },
+    });
+    if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, rev.doc!, isRestockableItem, now);
+    return rev.doc!;
   });
   if (splitManualHoldPkgId) {
     await ensureIdempotentAlertTicket(db, {
@@ -493,26 +466,30 @@ export async function resolveInTransitReturn(
     const patch = { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const, ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}), ...(interceptFeeFen > 0 ? { aftersaleInterceptFeeFen: interceptFeeFen } : {}), aftersaleNote: refDoc.reason };
     let restockTargetPkg: OrderPackageDoc;
     if (part.isSplit && !isMpChannel) {
-      const splitPkg = await insertSplitCancelledPackageTx(tx, fresh, { orderIds: part.returnedOrderIds, externalOrderIds: part.returnedExternalIds, itemsSnapshot: part.returnedItems, totalMin: part.returnedMin, status: "cancelled_made", aftersaleNote: refDoc.reason, now });
-      refDoc = { ...refDoc, packageId: splitPkg._id }; restockTargetPkg = splitPkg;
-      await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, { ...CLEAR_AFTERSALE_PATCH, orderIds: part.survivingOrderIds, externalOrderIds: part.survivingExternalIds, itemsSnapshot: part.survivingItems, totalMin: part.survivingMin, ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}), ...(interceptFeeFen > 0 ? { aftersaleInterceptFeeFen: interceptFeeFen } : {}), aftersaleNote: `合单在途部分退货已拆分 ${part.returnedOrderIds.length} 单，留存单继续履约` }, now, "包裹状态竞争冲突");
-      for (const extId of part.returnedExternalIds) { const idxKey = externalOrderIndexId("douyin_online", extId), idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey); if (idx) await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id }); }
+      restockTargetPkg = (await splitPackageForPartialReturnTx(tx, fresh, part, {
+        splitStatus: "cancelled_made", markDetachedOrdersRefunded: true, nowUtcMs: now, conflictMsg: "包裹状态竞争冲突",
+        survivingPatch: { ...CLEAR_AFTERSALE_PATCH, ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}), ...(interceptFeeFen > 0 ? { aftersaleInterceptFeeFen: interceptFeeFen } : {}), aftersaleNote: `合单在途部分退货已拆分 ${part.returnedOrderIds.length} 单，留存单继续履约` },
+        splitAftersaleNote: refDoc.reason,
+      })).splitPkg!;
+      refDoc = { ...refDoc, packageId: restockTargetPkg._id };
     } else {
-      restockTargetPkg = fresh.status === "shipped" ? await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "cancelled_made", patch, now, "包裹状态竞争冲突") : await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, patch, now, "包裹状态竞争冲突");
+      restockTargetPkg = fresh.status === "shipped"
+        ? (await reversePackageInTx(tx, fresh, { toStatus: "cancelled_made", patch, nowUtcMs: now, conflictMsg: "包裹状态竞争冲突" })).doc!
+        : await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, patch, now, "包裹状态竞争冲突");
       await transitionShipmentIfAllowedTx(tx, fresh._id, "cancelled", now);
+      if (!isMpChannel) await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
     }
     if (fresh.assignedWeaverId) {
       const restockItems = restockTargetPkg.itemsSnapshot.filter((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
       if (restockItems.length > 0) {
         await restoreClawedBackWeaverStockTx(tx, { ...restockTargetPkg, itemsSnapshot: restockItems }, now);
-        const restockYarnCapFen = asNonNegativeFen(restockItems.reduce((sum, it) => sum + (mulFen(it.yarnPoolAccrualFen, it.qty) as number), 0));
+        const restockYarnCapFen = sumPackageCraftAndYarn({ itemsSnapshot: restockItems }).yarnAccrualTotal;
         await recordPrepaidYarnReturnTx(tx, {
           sourcePackageId: fresh._id, targetPackageId: restockTargetPkg._id, weaverId: fresh.assignedWeaverId,
           legalEntityId: fresh.legalEntityId, restockYarnCapFen, nowUtcMs: now,
         });
       }
     }
-    if (!isMpChannel) await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
     const openRef = openMpRefId ? await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, openMpRefId) : null;
     if (isMpChannel) {
       if (openRef && (openRef.status === "pending_review" || openRef.status === "failed")) {

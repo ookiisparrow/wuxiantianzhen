@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, ZERO_FEN, AppError, asAddressId, asBagStickerBatchId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asShipmentId, asSkuCode, asTicketId, asUserId, asWeaverStockId, asYarnClaimId, asYarnCode, canTransition, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StateSpec, type StyleDoc, type TicketDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, type YarnClaimDoc } from "@wxtz/shared";
-import { APPEND_ONLY_COLLECTIONS, InMemoryDb, SPEC_BY_COLLECTION, STATE_MACHINE_COLLECTIONS, advanceFunnelStageTx, atomicPatchStateDoc, atomicSpecValidatedTransition, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, transitionOrderStatus, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
+import { APPEND_ONLY_COLLECTIONS, InMemoryDb, SPEC_BY_COLLECTION, STATE_MACHINE_COLLECTIONS, advanceFunnelStageTx, atomicPatchStateDoc, atomicSpecValidatedTransition, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, reversePackageInTx, shipmentId, signAdminJwt, transitionOrderStatus, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
@@ -105,6 +105,14 @@ async function applyStateDocUpdateForTest(
       const current = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, bid);
       if (!current) return { updated: false, doc: null };
       const target = computeNext(structuredClone(current)) as OrderPackageDoc;
+      if (target.status !== current.status && (target.status === "cancelled_full" || target.status === "cancelled_made")) {
+        const res = await db.transaction((tx) => reversePackageInTx(tx, current, {
+          toStatus: target.status as "cancelled_full" | "cancelled_made",
+          patch: stripStatusFields(target) as Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">>,
+          nowUtcMs: target.updatedAt ?? T0,
+        }));
+        return { updated: res.moved, doc: res.doc };
+      }
       return runStatusTransition(SPEC_BY_COLLECTION.orderPackages as StateSpec<string>, current, target,
         (f) => atomicPatchStateDoc(db, COLLECTIONS.ORDER_PACKAGES, bid, () => true, () => f as Partial<Omit<OrderPackageDoc, "_id" | "status" | "stage">>),
         (m) => atomicSpecValidatedTransition(db, COLLECTIONS.ORDER_PACKAGES, bid, () => true, m));
