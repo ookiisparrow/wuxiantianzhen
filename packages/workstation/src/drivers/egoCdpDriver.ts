@@ -3,6 +3,7 @@ import {
   DOUDIAN_API_ENDPOINTS,
   classifyWorkstationFault,
   parseDoudianExternalOrderId,
+  toOutboundDoudianOrderId,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
@@ -11,6 +12,7 @@ import {
   type DoudianListingResult,
   type DoudianOutboundOrderId,
   type DispatchWaveResult,
+  type EnvStage,
   type FrontierPushEvent,
   type OrdersPullResult,
   type ParcelsReconcileResult,
@@ -48,7 +50,13 @@ import {
   type ParsedDoudianProduct,
 } from "../jsonParsers.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "../rules/shipDefaults.ts";
-import { hasSubmittingDispatchCheckpoint, type SyncCursorsState } from "../stateStore.ts";
+import {
+  DispatchWalStuckError,
+  deriveDispatchCheckpointKey,
+  hasSubmittingDispatchCheckpoint,
+  loadPendingDispatchCheckpoints,
+  type SyncCursorsState,
+} from "../stateStore.ts";
 import { runWeaverAddressSyncWriter } from "../writers/addressPrefillWriter.ts";
 import { type WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
@@ -98,6 +106,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   private lastObservedShopId: string | undefined;
   private forensics?: RiskForensicsStore;
   private onShopBindingsChange?: (bindings: Record<string, string>) => void;
+  private cloudEnvStageProvider?: () => EnvStage | undefined;
 
   constructor(opts: EgoCdpDriverOptions) {
     this.opts = opts;
@@ -125,6 +134,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     if (providedToken) {
       this.browserSession.assertOwnedLockToken(providedToken, opName);
       return fn(providedToken);
+    }
+    const ambientToken = this.browserSession.getCurrentLockToken();
+    if (ambientToken) {
+      return fn(ambientToken);
     }
     return this.browserSession.runExclusive(opName, fn);
   }
@@ -199,7 +212,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   setForensics(forensics?: RiskForensicsStore): void {
     this.forensics = forensics;
   }
+  setCloudEnvStageProvider(fn?: () => EnvStage | undefined): void {
+    this.cloudEnvStageProvider = fn;
+  }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveConfig?.()?.doudianShopId?.trim() || this.opts.doudianShopId?.trim() || undefined; }
+  private getCurrentEnvStage(): EnvStage | undefined { return this.opts.getCloudEnvStage?.() ?? this.cloudEnvStageProvider?.(); }
 
   private extractObservedShopIdFromCapture(cap: PassiveCaptureResult): string | undefined {
     const fromUrl = extractPlatformShopIdFromUrl(cap.finalUrl) ?? extractPlatformShopIdFromUrl(cap.pageUrl);
@@ -236,7 +253,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     this.verifyObservedShopId(this.extractObservedShopIdFromCapture(cap), contextLabel);
   }
 
-  private async ensureActiveShopIdentity(contextLabel: string): Promise<void> {
+  private async ensureActiveShopIdentity(contextLabel: string, lockToken?: BrowserLockToken): Promise<void> {
     const freshObserved = this.forensics?.getRecentObservedShopId();
     if (freshObserved) {
       this.verifyObservedShopId(freshObserved, contextLabel);
@@ -247,7 +264,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       ([k, v]) => normalizeLogicalShopSlot(k) === slot && Boolean(normalizePlatformShopId(v)),
     );
     if (hasConfiguredBinding && typeof this.opts.transport.runDeltaProbe === "function") {
-      const snap = await this.runDeltaProbe();
+      const snap = await this.runDeltaProbe(lockToken ? { lockToken } : undefined);
       if (snap && typeof snap.errorDetail === "string" && /SHOP_MISMATCH/.test(snap.errorDetail)) {
         throw new Error(snap.errorDetail);
       }
@@ -352,36 +369,42 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return cap;
   }
 
-  async runDeltaProbe(opts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot | null> {
-    const snap = await this.opts.transport.runDeltaProbe?.(opts);
-    if (!snap) return null;
-    const observed =
-      (isRecord(snap) && typeof snap.observedShopId === "string" ? snap.observedShopId : undefined) ??
-      this.forensics?.getRecentObservedShopId();
-    try {
-      this.verifyObservedShopId(observed, "抖店轻探针");
-    } catch (err) {
-      return { ...snap, ok: false, errorDetail: errMsg(err) };
-    }
-    return snap;
+  async runDeltaProbe(opts?: DeltaProbeOptions & { lockToken?: BrowserLockToken }): Promise<DoudianDeltaProbeSnapshot | null> {
+    return this.withBrowserLock("delta_probe", opts?.lockToken, async () => {
+      const snap = await this.opts.transport.runDeltaProbe?.(opts);
+      if (!snap) return null;
+      const observed =
+        (isRecord(snap) && typeof snap.observedShopId === "string" ? snap.observedShopId : undefined) ??
+        this.forensics?.getRecentObservedShopId();
+      try {
+        this.verifyObservedShopId(observed, "抖店轻探针");
+      } catch (err) {
+        return { ...snap, ok: false, errorDetail: errMsg(err) };
+      }
+      return snap;
+    });
   }
   async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> { return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] }; }
   async triggerExportReport(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; lockToken?: BrowserLockToken }): Promise<DoudianExportTriggerResult> {
     if (!this.opts.transport.triggerExportReport) return { ok: false, reportKind: params.reportKind, status: "failed", reason: "当前传输层未启用抖店导出中心直连能力" };
-    await this.ensureActiveShopIdentity("抖店导出中心");
-    const res = await this.withBrowserLock("trigger_export_report", params.lockToken, (lockToken) => this.opts.transport.triggerExportReport!({ ...params, lockToken }));
-    this.verifyActiveShopIdentity("抖店导出中心");
-    return res;
+    return this.withBrowserLock("trigger_export_report", params.lockToken, async (lockToken) => {
+      await this.ensureActiveShopIdentity("抖店导出中心", lockToken);
+      const res = await this.opts.transport.triggerExportReport!({ ...params, lockToken });
+      this.verifyActiveShopIdentity("抖店导出中心");
+      return res;
+    });
   }
 
-  async runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> {
-    return runReadonlySixPageSweepOp({
-      transport: this.opts.transport,
-      getLocators: () => this.getLocators(),
-      getShouldAbort: () => this.shouldAbortFn,
-      captureEndpoint: (key, label, opts) => this.captureEndpoint(key, label, opts),
-      rememberSkuProductIds: (map) => this.rememberSkuProductIds(map),
-    });
+  async runReadonlySixPageSweep(opts?: { lockToken?: BrowserLockToken }): Promise<ReadonlyAuditSummary> {
+    return this.withBrowserLock("readonly_sweep", opts?.lockToken, () =>
+      runReadonlySixPageSweepOp({
+        transport: this.opts.transport,
+        getLocators: () => this.getLocators(),
+        getShouldAbort: () => this.shouldAbortFn,
+        captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
+        rememberSkuProductIds: (map) => this.rememberSkuProductIds(map),
+      }),
+    );
   }
 
   async fetchCurrentShelfProducts(): Promise<ParsedDoudianProduct[]> {
@@ -389,8 +412,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult> {
-    await this.ensureActiveShopIdentity("商品模板新建");
     return this.withBrowserLock("creating_product", opts?.lockToken, async (lockToken) => {
+      await this.ensureActiveShopIdentity("商品模板新建", lockToken);
       const res = await runProductCloneWriter(spec, { transport: this.opts.transport, locators: this.getLocators(), lockToken, healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath });
       if (res.productId) {
         const bindMap: Record<string, string> = {};
@@ -432,43 +455,75 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     priorDeltaProbe?: DoudianDeltaProbeSnapshot;
     onDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
     onSyncedDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
+    lockToken?: BrowserLockToken;
   }): Promise<OrdersPullResult> {
-    return pullOrdersAndAftersalesOp(
-      {
-        transport: this.opts.transport,
-        cloud: this.opts.cloud,
-        getCurrentShopId: () => this.getCurrentShopId(),
-        getShouldAbort: () => this.shouldAbortFn,
-        getSyncCursors: () => this.syncCursors,
-        updateSyncCursors: (patch) => this.updateSyncCursors(patch),
-        hasCompletedInitialAftersalePull: () => this.completedInitialAftersalePull,
-        markCompletedInitialAftersalePull: () => { this.completedInitialAftersalePull = true; },
-        hasPendingDispatchCheckpoint: () => this.hasPendingDispatchCheckpoint(),
-        reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force),
-        captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
-        rememberSkuProductIds: (map) => this.rememberSkuProductIds(map),
-        verifyObservedShopId: (observedShopId, label) => this.verifyObservedShopId(observedShopId, label),
-        verifyActiveShopIdentity: (label) => this.verifyActiveShopIdentity(label),
-      },
-      opts,
+    return this.withBrowserLock("pull_orders", opts?.lockToken, (lockToken) =>
+      pullOrdersAndAftersalesOp(
+        {
+          transport: this.opts.transport,
+          cloud: this.opts.cloud,
+          getCurrentShopId: () => this.getCurrentShopId(),
+          getShouldAbort: () => this.shouldAbortFn,
+          getSyncCursors: () => this.syncCursors,
+          updateSyncCursors: (patch) => this.updateSyncCursors(patch),
+          hasCompletedInitialAftersalePull: () => this.completedInitialAftersalePull,
+          markCompletedInitialAftersalePull: () => { this.completedInitialAftersalePull = true; },
+          hasPendingDispatchCheckpoint: () => this.hasPendingDispatchCheckpoint(),
+          reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force, { lockToken }),
+          captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
+          rememberSkuProductIds: (map) => this.rememberSkuProductIds(map),
+          verifyObservedShopId: (observedShopId, label) => this.verifyObservedShopId(observedShopId, label),
+          verifyActiveShopIdentity: (label) => this.verifyActiveShopIdentity(label),
+        },
+        opts,
+      ),
     );
   }
 
-  async reconcilePendingDispatchWal(forceReconcile = false): Promise<void> {
-    if (!this.opts.cloud) return;
-    await reconcilePendingDispatchWalCore({
-      walPath: this.opts.dispatchCheckpointPath, forceReconcile, nowFn: this.opts.nowFn ?? Date.now, cloud: this.opts.cloud,
-      captureParcelCenter: (stopBeforeEpochSec) => this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec }),
-      assertMatchedParcelJson: (cap) => assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
+  async reconcilePendingDispatchWal(forceReconcile = false, opts?: { lockToken?: BrowserLockToken }): Promise<void> {
+    return this.withBrowserLock("reconcile_dispatch_wal", opts?.lockToken, async (lockToken) => {
+      if (!this.opts.cloud) {
+        if (hasSubmittingDispatchCheckpoint(this.opts.dispatchCheckpointPath)) {
+          const pending = loadPendingDispatchCheckpoints(this.opts.dispatchCheckpointPath);
+          throw new DispatchWalStuckError(
+            pending.map((cp) => ({
+              checkpointKey: deriveDispatchCheckpointKey(cp),
+              weaverId: cp.weaverId,
+              weaverNo: cp.weaverNo,
+              orderIds: [...cp.targetOrderIds],
+            })),
+            "未连接云端后台，无法核销发件 WAL 检查点，按 Fail-Closed 阻断",
+          );
+        }
+        return;
+      }
+      await reconcilePendingDispatchWalCore({
+        walPath: this.opts.dispatchCheckpointPath, forceReconcile, nowFn: this.opts.nowFn ?? Date.now, cloud: this.opts.cloud,
+        currentShopId: this.getCurrentShopId(),
+        currentEnvStage: this.getCurrentEnvStage(),
+        captureParcelCenter: (stopBeforeEpochSec) => this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec }),
+        assertMatchedParcelJson: (cap) => assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.parcelPackageList, "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
+        ...(this.opts.transport.cancelOnlinePostPickup
+          ? {
+              cancelScheduledPickup: (p) =>
+                this.cancelScheduledPickup({
+                  externalOrderId: toOutboundDoudianOrderId(p.externalOrderId),
+                  trackingNo: p.trackingNo,
+                  ...(p.weaverNo ? { weaverNo: p.weaverNo } : {}),
+                  lockToken,
+                }),
+            }
+          : {}),
+      });
     });
   }
 
   async executeDispatchWave(opts: WorkstationDispatchWaveOptions & { preferDirectRpc?: boolean } = {}): Promise<DispatchWaveResult> {
     if (!this.opts.cloud) throw new Error("执行 5 锁发件前必须连接云端后台接口");
-    await this.ensureActiveShopIdentity("执行发件波次");
     const cloud = this.opts.cloud;
-    return this.withBrowserLock("dispatch_wave", opts.lockToken, (lockToken) =>
-      executeDispatchWaveOp(
+    return this.withBrowserLock("dispatch_wave", opts.lockToken, async (lockToken) => {
+      await this.ensureActiveShopIdentity("执行发件波次", lockToken);
+      return executeDispatchWaveOp(
         {
           transport: this.opts.transport,
           cloud,
@@ -477,31 +532,47 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           waybillRetryDelaysMs: this.opts.waybillRetryDelaysMs ?? [2500, 4000, 6000],
           getLocators: () => this.getLocators(),
           getDispatchConfig: () => this.getDispatchConfig(),
+          getCloudEnvStage: () => this.getCurrentEnvStage(),
           getShouldAbort: () => this.shouldAbortFn,
           captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
           updateSyncCursors: (patch) => this.updateSyncCursors(patch),
-          reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force),
+          reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force, { lockToken }),
           assertValidAftersaleCapture,
           verifyCaptureShopIdentity: (cap, label) => this.verifyCaptureShopIdentity(cap, label),
           verifyActiveShopIdentity: (label) => this.verifyActiveShopIdentity(label),
         },
         opts,
         lockToken,
-      ),
-    );
+      );
+    });
   }
 
-  async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
-    return reconcileParcelsAndBillsOp({
-      cloud: this.opts.cloud,
-      walPath: this.opts.dispatchCheckpointPath,
-      getCurrentShopId: () => this.getCurrentShopId(),
-      getShouldAbort: () => this.shouldAbortFn,
-      getSyncCursors: () => this.syncCursors,
-      updateSyncCursors: (patch) => this.updateSyncCursors(patch),
-      cutoffSec: (nowSec, lookbackDays, watermark) => this.cutoffSec(nowSec, lookbackDays, watermark),
-      captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
-    });
+  async reconcileParcelsAndBills(opts?: { lockToken?: BrowserLockToken }): Promise<ParcelsReconcileResult> {
+    return this.withBrowserLock("reconcile_parcels", opts?.lockToken, (lockToken) =>
+      reconcileParcelsAndBillsOp({
+        cloud: this.opts.cloud,
+        walPath: this.opts.dispatchCheckpointPath,
+        nowFn: this.opts.nowFn ?? Date.now,
+        getCurrentShopId: () => this.getCurrentShopId(),
+        getCloudEnvStage: () => this.getCurrentEnvStage(),
+        getShouldAbort: () => this.shouldAbortFn,
+        getSyncCursors: () => this.syncCursors,
+        updateSyncCursors: (patch) => this.updateSyncCursors(patch),
+        cutoffSec: (nowSec, lookbackDays, watermark) => this.cutoffSec(nowSec, lookbackDays, watermark),
+        captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
+        ...(this.opts.transport.cancelOnlinePostPickup
+          ? {
+              cancelScheduledPickup: (p) =>
+                this.cancelScheduledPickup({
+                  externalOrderId: toOutboundDoudianOrderId(p.externalOrderId),
+                  trackingNo: p.trackingNo,
+                  ...(p.weaverNo ? { weaverNo: p.weaverNo } : {}),
+                  lockToken,
+                }),
+            }
+          : {}),
+      }),
+    );
   }
 
   async prepareWeaverAddressSync(action: WeaverAddressSyncAction, opts?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult> {
@@ -584,8 +655,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return this.opts.transport.probeOnlinePostDom?.({ locators: this.getLocators().writers.onlinePost }) ?? null;
   }
 
-  async recoverBrowserNetwork(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult | null> {
-    return this.opts.transport.recoverBrowserNetwork?.(opts) ?? null;
+  async recoverBrowserNetwork(opts?: { allowAppRestart?: boolean; lockToken?: BrowserLockToken }): Promise<BrowserRecoveryResult | null> {
+    return this.withBrowserLock("browser_recovery", opts?.lockToken, async () =>
+      this.opts.transport.recoverBrowserNetwork?.(opts) ?? null,
+    );
   }
 
   async cancelScheduledPickup(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<CancelPickupExecutionResult> {
@@ -602,9 +675,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     checkSameCloudEnv?: () => boolean;
     lockToken?: BrowserLockToken;
   }): Promise<AutoReshipResult> {
-    await this.ensureActiveShopIdentity("自动换快递");
-    return this.withBrowserLock("auto_reship", opts?.lockToken, (lockToken) =>
-      executeAutoReshipTasksOp(
+    return this.withBrowserLock("auto_reship", opts?.lockToken, async (lockToken) => {
+      await this.ensureActiveShopIdentity("自动换快递", lockToken);
+      return executeAutoReshipTasksOp(
         {
           transport: this.opts.transport,
           cloud: this.opts.cloud,
@@ -613,16 +686,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           waybillRetryDelaysMs: this.opts.waybillRetryDelaysMs ?? [0, 1200, 2500],
           getLocators: () => this.getLocators(),
           getDispatchConfig: () => this.getDispatchConfig(),
+          getCloudEnvStage: () => this.getCurrentEnvStage(),
           getShouldAbort: () => this.shouldAbortFn,
           captureEndpoint: (key, label, epOpts) => this.captureEndpoint(key, label, epOpts),
           hasPendingDispatchCheckpoint: () => this.hasPendingDispatchCheckpoint(),
-          reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force),
+          reconcilePendingDispatchWal: (force) => this.reconcilePendingDispatchWal(force, { lockToken }),
           cancelScheduledPickup: (params) => this.cancelScheduledPickup(params),
         },
         opts,
         lockToken,
-      ),
-    );
+      );
+    });
   }
 
   async dryRunOnlinePostSingleOrder(params: {
@@ -631,9 +705,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     liveRefundedOrderIds: readonly string[];
     lockToken?: BrowserLockToken;
   }): Promise<DryRunOnlinePostResult> {
-    await this.ensureActiveShopIdentity("在线寄件演练");
-    return this.withBrowserLock("dry_run_online_post", params.lockToken, (lockToken) =>
-      dryRunOnlinePostSingleOrderOp(
+    return this.withBrowserLock("dry_run_online_post", params.lockToken, async (lockToken) => {
+      await this.ensureActiveShopIdentity("在线寄件演练", lockToken);
+      return dryRunOnlinePostSingleOrderOp(
         {
           transport: this.opts.transport,
           getLocators: () => this.getLocators(),
@@ -641,7 +715,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         },
         params,
         lockToken,
-      ),
-    );
+      );
+    });
   }
 }

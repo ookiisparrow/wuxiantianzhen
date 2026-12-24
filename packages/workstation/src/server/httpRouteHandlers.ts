@@ -2,6 +2,7 @@ import type http from "node:http";
 import {
   inferEnvStageFromUrl,
   isAllowedExternalEndpointUrl,
+  normalizeDoudianShopId,
   validateDoudianListingDraft,
   type DoudianExportReportKind,
   type DoudianListingDraftSpec,
@@ -302,6 +303,35 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     })) {
       return errJson(res, 409, "PROD_ENDPOINT_LOCKED", "生产防劫持锁已开启，禁止直接清空运行中工作站的正式云端凭证");
     }
+    const shopChanged =
+      typeof body.doudianShopId === "string" &&
+      body.doudianShopId.trim() !== "" &&
+      normalizeDoudianShopId(body.doudianShopId) !== normalizeDoudianShopId(liveBefore.doudianShopId);
+    if (shopChanged) {
+      if (switchEnvInFlight) {
+        return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再切换抖店店铺");
+      }
+      const queueCounts = taskQueue.getSnapshot().counts;
+      if (engine.isRunning() || queueCounts.running > 0) {
+        return errJson(res, 409, "WORKSTATION_BUSY", "工作站正在执行任务，请等待当前任务完成后再切换抖店店铺");
+      }
+      const pendingCrossShopCount = queueCounts.queued + queueCounts.retrying + queueCounts.paused_auth + queueCounts.paused_captcha;
+      if (pendingCrossShopCount > 0) {
+        return errJson(res, 409, "WORKSTATION_BUSY", `当前店铺队列仍有 ${pendingCrossShopCount} 条待处理任务，请先执行完或清空队列后再切换抖店店铺`);
+      }
+      if (deps.resolvedDispatchWalPath) {
+        let hasUnresolvedWal = false;
+        try {
+          hasUnresolvedWal = loadPendingDispatchCheckpoints(deps.resolvedDispatchWalPath).length > 0;
+        } catch (err) {
+          console.warn("[workstation] loadPendingDispatchCheckpoints failed during shop switch:", errMsg(err));
+          hasUnresolvedWal = true;
+        }
+        if (hasUnresolvedWal) {
+          return errJson(res, 409, "DISPATCH_WAL_STUCK", "当前店铺存在未核销、损坏或不可读的发件 WAL 检查点，请先在原店铺查证恢复后再切换店铺");
+        }
+      }
+    }
     const preserveProdProfileCreds = body.cloudAdminToken === undefined && body.deviceRefreshToken === undefined && body.deviceId === undefined;
     let snap: ReturnType<WorkstationAutopilotEngine["updateConfig"]>;
     deps.setPreserveProdProfileCreds(preserveProdProfileCreds);
@@ -309,6 +339,9 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       snap = engine.updateConfig(body as Partial<WorkstationConfig>);
     } finally {
       deps.setPreserveProdProfileCreds(false);
+    }
+    if (shopChanged) {
+      clearAuditCheckpointsSafe(`shop:${normalizeDoudianShopId(String(body.doudianShopId))}`);
     }
     const liveAfter = engine.getConfig();
     const nextEndpoint = liveAfter.cloudEndpointUrl.trim();

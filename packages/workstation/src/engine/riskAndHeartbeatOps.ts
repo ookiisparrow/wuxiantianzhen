@@ -141,8 +141,12 @@ export function recordBrowserFailureOp(ctx: EngineContext): void {
     return;
   }
   ctx.log("warn", `浏览器已连续 ${st.consecutiveBrowserFailures} 次连接失败，触发自动网络自愈与浏览器重启恢复`);
+  const priorRun = st.activeRunPromise;
   const run = Promise.resolve()
-    .then(() => deps.opts.egoDriver.recoverBrowserNetwork({ allowAppRestart: true }))
+    .then(async () => {
+      if (priorRun) await priorRun.catch((err) => { ctx.log("warn", `等待前序任务收尾后启动浏览器恢复：${errMsg(err)}`); });
+      return deps.opts.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+    })
     .then((recRes) => {
       if (recRes?.recovered) {
         st.consecutiveBrowserFailures = 0;
@@ -182,11 +186,26 @@ export async function sendCloudHeartbeatOp(ctx: EngineContext): Promise<boolean>
   if (!st.cloud || !ctx.hasCloudCredentials() || st.riskPaused?.source === "cloud") return false;
   const filteredEx = filterActiveExceptionsAfterMaintenance(st.exceptions, deps.nowFn());
   if (filteredEx.length !== st.exceptions.length) { st.exceptions = filteredEx; ctx.emit(); }
+  const diskWalPending = Boolean(deps.opts.egoDriver?.hasPendingDispatchCheckpoint?.());
+  const heartbeatExceptions: readonly WorkstationExceptionCard[] =
+    diskWalPending && !st.exceptions.some((e) => e.kind === "dispatch_wal_stuck")
+      ? [
+          ...st.exceptions,
+          {
+            id: "disk_wal_pending_halt",
+            kind: "dispatch_wal_stuck",
+            severity: "critical",
+            title: "磁盘存在未核销或异常发件 WAL 检查点，已阻断新发件",
+            detail: "磁盘发件 WAL 未清空（界面告警已被清空或挤出），仍按 Fail-Closed 阻断发件。",
+            createdAt: deps.nowFn(),
+          },
+        ]
+      : st.exceptions;
   const hbBuilt = buildCloudHeartbeatPayload({
     shopId: st.config.doudianShopId, autopilotEnabled: st.config.autopilotEnabled, running: ctx.isRunning(),
     phase: st.phase, riskPaused: st.riskPaused,
     hasAlertWebhook: Boolean((st.config.alertWebhookUrl ?? "").trim() && st.config.alertWebhookEnabled !== false),
-    exceptions: st.exceptions, lastHeartbeatHadCriticalHalt: st.lastHeartbeatHadCriticalHalt,
+    exceptions: heartbeatExceptions, lastHeartbeatHadCriticalHalt: st.lastHeartbeatHadCriticalHalt,
     lastHeartbeatHadPendingHumanConfirm: st.lastHeartbeatHadPendingHumanConfirm,
     lastHeartbeatHadAlertDeliveryFailure: st.lastHeartbeatHadAlertDeliveryFailure,
     lastAlertDelivery: st.lastAlertDelivery,
@@ -287,8 +306,8 @@ export async function probeRiskRecoveryOp(ctx: EngineContext, opts?: { humanConf
     if (st.frontierPollPromise) {
       await st.frontierPollPromise.catch((err) => { ctx.log("warn", `风控复检前等待 Frontier 轮询结束异常：${errMsg(err)}`); });
     }
-    const snap = await deps.browserSession.runExclusive("risk_recovery_probe", async (_token) =>
-      deps.opts.egoDriver.runDeltaProbe(opts?.humanConfirmed ? { forceRevalidateAuth: true } : undefined),
+    const snap = await deps.browserSession.runExclusive("risk_recovery_probe", async (token) =>
+      deps.opts.egoDriver.runDeltaProbe({ ...(opts?.humanConfirmed ? { forceRevalidateAuth: true } : {}), lockToken: token }),
     );
     if (snap?.ok && !snap.authRedirected && !snap.captchaDetected) {
       ctx.resetBrowserFailures();
@@ -506,7 +525,7 @@ export async function runDeltaProbeOp(ctx: EngineContext) {
     if (st.frontierPollPromise) {
       await st.frontierPollPromise.catch((err) => { ctx.log("warn", `轻探针前等待 Frontier 轮询结束异常：${errMsg(err)}`); });
     }
-    snap = await deps.browserSession.runExclusive("delta_probe", async (_token) => deps.opts.egoDriver.runDeltaProbe());
+    snap = await deps.browserSession.runExclusive("delta_probe", async (token) => deps.opts.egoDriver.runDeltaProbe({ lockToken: token }));
   } catch (err) {
     if (isBrowserDisconnectError(err)) ctx.recordBrowserFailure();
     throw err;
@@ -526,8 +545,8 @@ export async function runDeltaProbeOp(ctx: EngineContext) {
 export async function runReadonlySixPageSweepOp(ctx: EngineContext): Promise<ReadonlyAuditSummary> {
   const { st, deps } = ctx;
   if (!st.running && !st.riskProbeInFlight) ctx.assertNotRiskPaused("readonly_sweep");
-  return ctx.runExclusive("readonly_sweep", "正在旁路只读巡检抖店 6 大核心页 JSON...", async () => {
-    const summary = await deps.opts.egoDriver.runReadonlySixPageSweep();
+  return ctx.runExclusive("readonly_sweep", "正在旁路只读巡检抖店 6 大核心页 JSON...", async (token) => {
+    const summary = await deps.opts.egoDriver.runReadonlySixPageSweep({ lockToken: token });
     ctx.resetBrowserFailures();
     st.lastReadonlySweep = summary;
     st.lastReadonlySweepAt = Date.now();

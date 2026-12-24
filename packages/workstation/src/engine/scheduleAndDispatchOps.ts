@@ -1,5 +1,5 @@
 import {
-  classifyWorkstationFault, extractWeaverShortCode, formatCstHm, formatCstYmd,
+  classifyWorkstationFault, extractWeaverShortCode, formatCstHm, formatCstYmd, normalizeDoudianShopId,
   type DispatchWaveResult, type DoudianDispatchGroupItem, type DoudianListingDraftSpec,
   type DoudianListingResult, type ParcelsReconcileResult,
   type WeaverAddressSyncAction, type WeaverAddressSyncResult,
@@ -470,7 +470,11 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
     let res: DispatchWaveResult;
     try {
       const adapterOpts: WorkstationDispatchWaveOptions = {
-        shouldAbort: () => ctx.isAborting() || (Boolean(st.activeRunCloudEndpointUrl) && st.config.cloudEndpointUrl.trim() !== st.activeRunCloudEndpointUrl) || (Boolean(st.activeRunEnvStage) && ctx.getCloudEnvStage() !== st.activeRunEnvStage),
+        shouldAbort: () =>
+          ctx.isAborting() ||
+          (Boolean(st.activeRunCloudEndpointUrl) && st.config.cloudEndpointUrl.trim() !== st.activeRunCloudEndpointUrl) ||
+          (Boolean(st.activeRunEnvStage) && ctx.getCloudEnvStage() !== st.activeRunEnvStage) ||
+          (Boolean(st.activeRunDoudianShopId) && normalizeDoudianShopId(st.config.doudianShopId) !== st.activeRunDoudianShopId),
         ...opts,
         mode: submitMode,
         lockToken: token,
@@ -492,6 +496,7 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       throw err;
     }
     st.lastDispatch = res;
+    ctx.clearResolvedDispatchWalCardsIfDiskClean();
     if (!opts?.dryRunReset) {
       const submittedWeaverIds = new Set<string>(), submittedWeaverNos = new Set<string>();
       for (const d of res.details ?? []) { if (d.outcome === "submitted") { if (d.weaverId) submittedWeaverIds.add(d.weaverId); if (d.weaverNo) submittedWeaverNos.add(d.weaverNo); } }
@@ -581,8 +586,17 @@ export async function reconcileParcelsAndBillsOp(ctx: EngineContext): Promise<Pa
   const { st, deps } = ctx;
   await ensureOpenApiAllowedForEntity(ctx);
   if (!st.running && !st.riskProbeInFlight) ctx.assertNotRiskPaused("reconcile");
-  return ctx.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async () => {
-    const res = await deps.opts.adapter.reconcileParcelsAndBills();
+  return ctx.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async (token) => {
+    let res: ParcelsReconcileResult;
+    try {
+      res = await deps.opts.adapter.reconcileParcelsAndBills({ lockToken: token });
+    } catch (err) {
+      if (err instanceof DispatchWalStuckError) {
+        for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
+        ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 对账期间发件 WAL 异常阻断", err.message, "critical", err.entries.map((e) => e.checkpointKey || `${e.weaverId}:${e.orderIds.join(",")}`).sort().join("|"));
+      }
+      throw err;
+    }
     st.lastReconcile = res;
     ctx.clearResolvedDispatchWalCardsIfDiskClean();
     if (Number(res.billCasConflictCount ?? 0) === 0 && Number(res.parcelCasConflictCount ?? 0) === 0 && !st.abortRequested && !st.riskPaused) {

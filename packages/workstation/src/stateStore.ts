@@ -1,5 +1,13 @@
 import fs from "node:fs";
-import { DEFAULT_PROD_API_URL, inferEnvStageFromUrl, type DoudianDeltaProbeSnapshot, type DoudianExportReportKind } from "@wxtz/shared";
+import {
+  DEFAULT_PROD_API_URL,
+  inferEnvStageFromUrl,
+  normalizeDoudianShopId,
+  parseEnvStage,
+  type DoudianDeltaProbeSnapshot,
+  type DoudianExportReportKind,
+  type EnvStage,
+} from "@wxtz/shared";
 import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
 import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
 import { sanitizeBootTimestamps } from "./engine/processGuards.ts";
@@ -97,6 +105,8 @@ export interface PersistedWorkstationState {
 
 export interface DispatchWeaverCheckpoint {
   checkpointKey?: string;
+  doudianShopId?: string;
+  cloudEnvStage?: EnvStage;
   weaverId: string;
   weaverNo: string;
   targetOrderIds: string[];
@@ -475,10 +485,20 @@ export function saveWorkstationState(
 }
 
 export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaverCheckpoint[] {
-  if (!walPath || !fs.existsSync(walPath)) return [];
+  if (!walPath) return [];
+  let raw: string;
+  try {
+    raw = fs.readFileSync(walPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return [];
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL不可读", orderIds: [] }],
+      `发件 WAL 检查点文件不可读（${errMsg(err)}），按 Fail-Closed 拦截防重复打单，请先检查文件权限并人工核销`,
+    );
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(fs.readFileSync(walPath, "utf8")) as unknown;
+    parsed = JSON.parse(raw) as unknown;
   } catch (err) {
     throw new DispatchWalStuckError(
       [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
@@ -491,13 +511,25 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
       "发件 WAL 检查点文件结构损坏（非数组），按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销",
     );
   }
-  const valid = parsed.filter(
-    (item): item is DispatchWeaverCheckpoint =>
-      isRecord(item) &&
-      typeof item.weaverId === "string" &&
-      Array.isArray(item.targetOrderIds) &&
-      (item.status === "submitting" || item.status === "pending_waybill_upload" || item.status === "submitted"),
-  );
+  const valid = parsed.filter((item): item is DispatchWeaverCheckpoint => {
+    if (!isRecord(item)) return false;
+    if (typeof item.weaverId !== "string" || !item.weaverId.trim()) return false;
+    if (!Array.isArray(item.targetOrderIds)) return false;
+    if (!item.targetOrderIds.every((id) => typeof id === "string" && id.trim().length > 0)) return false;
+    if (item.status !== "submitting" && item.status !== "pending_waybill_upload" && item.status !== "submitted") {
+      return false;
+    }
+    if ((item.status === "submitting" || item.status === "pending_waybill_upload") && item.targetOrderIds.length === 0) {
+      return false;
+    }
+    if (item.doudianShopId !== undefined && (typeof item.doudianShopId !== "string" || !item.doudianShopId.trim())) {
+      return false;
+    }
+    if (item.cloudEnvStage !== undefined && !parseEnvStage(item.cloudEnvStage)) {
+      return false;
+    }
+    return true;
+  });
   if (valid.length !== parsed.length) {
     throw new DispatchWalStuckError(
       [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
@@ -506,14 +538,18 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
   }
   return valid.map((item) => {
     const cleanKey = optTrimmed(item.checkpointKey, 256);
+    const cleanShop = item.doudianShopId !== undefined ? normalizeDoudianShopId(item.doudianShopId) : undefined;
+    const cleanStage = item.cloudEnvStage !== undefined ? parseEnvStage(item.cloudEnvStage) : undefined;
+    let next = item;
     if (cleanKey) {
-      return item.checkpointKey === cleanKey ? item : { ...item, checkpointKey: cleanKey };
+      if (next.checkpointKey !== cleanKey) next = { ...next, checkpointKey: cleanKey };
+    } else if ("checkpointKey" in next) {
+      const { checkpointKey: _omit, ...rest } = next;
+      next = rest;
     }
-    if ("checkpointKey" in item) {
-      const { checkpointKey: _omit, ...rest } = item;
-      return rest;
-    }
-    return item;
+    if (cleanShop && next.doudianShopId !== cleanShop) next = { ...next, doudianShopId: cleanShop };
+    if (cleanStage && next.cloudEnvStage !== cleanStage) next = { ...next, cloudEnvStage: cleanStage };
+    return next;
   });
 }
 
@@ -543,7 +579,7 @@ export function findPendingDispatchCheckpoint(
   weaverId: string,
   opts?: { checkpointKey?: string; orderIds?: readonly string[] },
 ): DispatchWeaverCheckpoint | undefined {
-  if (!walPath || !fs.existsSync(walPath)) return undefined;
+  if (!walPath) return undefined;
   const cleanId = String(weaverId ?? "").trim();
   if (!cleanId) return undefined;
   const pending = loadDispatchCheckpoints(walPath).filter(
@@ -577,7 +613,7 @@ export function findPendingDispatchCheckpoint(
 }
 
 export function clearSubmittedAuditCheckpoints(walPath?: string | null): number {
-  if (!walPath || !fs.existsSync(walPath)) return 0;
+  if (!walPath) return 0;
   const existing = loadDispatchCheckpoints(walPath);
   const kept = existing.filter((c) => !isAuditDispatchCheckpoint(c));
   const removed = existing.length - kept.length;

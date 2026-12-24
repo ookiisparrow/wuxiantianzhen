@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 declare const BROWSER_LOCK_BRAND: unique symbol;
 
 export interface BrowserLockToken {
@@ -86,6 +88,7 @@ export function createBrowserLockOwnerGuard(
 
 export class BrowserSession {
   private readonly nowFn: () => number;
+  private readonly activeLockContext = new AsyncLocalStorage<BrowserLockToken>();
   private locked = false;
   private currentOp?: string;
 
@@ -100,6 +103,11 @@ export class BrowserSession {
 
   getCurrentOp(): string | undefined {
     return this.currentOp;
+  }
+
+  getCurrentLockToken(): BrowserLockToken | undefined {
+    const token = this.activeLockContext.getStore();
+    return token && this.isOwnedLockToken(token) ? token : undefined;
   }
 
   isOwnedLockToken(token: unknown): token is BrowserLockToken {
@@ -133,7 +141,7 @@ export class BrowserSession {
     ACTIVE_LOCK_OWNERS.set(token, this);
     ACTIVE_LOCKED_SESSIONS.add(this);
     try {
-      return await fn(token);
+      return await this.activeLockContext.run(token, () => fn(token));
     } finally {
       ACTIVE_LOCK_OWNERS.delete(token);
       ACTIVE_LOCKED_SESSIONS.delete(this);

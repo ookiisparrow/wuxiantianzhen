@@ -460,6 +460,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     initialSyncCursors: state.syncCursors,
     onSyncCursors: (c) => patchState("syncCursors", { ...c }),
     dispatchCheckpointPath: resolvedDispatchWalPath,
+    getCloudEnvStage: () => engineRef?.getCloudEnvStage(),
     ...(opts.waybillRetryDelaysMs ? { waybillRetryDelaysMs: opts.waybillRetryDelaysMs } : {}),
   });
   egoDriver.setForensics(forensics);
