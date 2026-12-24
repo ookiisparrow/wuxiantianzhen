@@ -9,6 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.
 const DISPATCH_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs");
 const ORDER_SPLIT_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-order-split-stock.mjs");
 const CRON_LEASE_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-cron-lease-watchdog.mjs");
+const WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-webhook-out-of-order.mjs");
 const BYPASS_RANGE_SCRIPT = path.join(ROOT, "scripts/audit/bypass-range.mjs");
 const AUDIT_DIR = path.join(ROOT, "scripts/audit");
 const LEXER_SCRIPT_PATH = path.join(ROOT, "scripts/audit/js-lexer.mjs");
@@ -55,6 +56,17 @@ type CronLeaseModule = {
   collectEffectiveCronLeaseCoveredFiles: (rootDir?: string) => string[];
   computeCoveredFilesHash: (rootDir?: string) => string;
   evaluateCronLeaseWatchdogDrift: (opts?: {
+    rootDir?: string;
+    syncCommit?: string;
+    skipGit?: boolean;
+    skipSany?: boolean;
+  }) => OrderSplitDriftReport;
+};
+
+type WebhookOutOfOrderModule = {
+  collectEffectiveWebhookOutOfOrderCoveredFiles: (rootDir?: string) => string[];
+  computeCoveredFilesHash: (rootDir?: string) => string;
+  evaluateWebhookOutOfOrderDrift: (opts?: {
     rootDir?: string;
     syncCommit?: string;
     skipGit?: boolean;
@@ -437,10 +449,11 @@ test("T17d.2 (R2B-05): B32 probes uncoupled new DOMParser() without .parseFromSt
   );
 });
 
-test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, and CronLeaseWatchdog", async () => {
+test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for DispatchReship, OrderSplitStock, CronLeaseWatchdog, and WebhookOutOfOrder", async () => {
   const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule;
   const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
   const cronLeaseMod = (await import(pathToFileURL(CRON_LEASE_SCRIPT_PATH).href)) as CronLeaseModule;
+  const webhookMod = (await import(pathToFileURL(WEBHOOK_OUT_OF_ORDER_SCRIPT_PATH).href)) as WebhookOutOfOrderModule;
 
   const staleDispatch = dispatchMod.evaluateFormalDrift({ rootDir: ROOT, syncCommit: "ef4e1fa" });
   assert.equal(staleDispatch.ok, false);
@@ -472,4 +485,20 @@ test("Stale SYNC_COMMIT fails drift even when covered SHA-256 matches for Dispat
   assert.equal(cronEffective.length, 9);
   assert.equal(cronEffective.includes("packages/cloud/src/services/dispatch.ts"), false);
   assert.equal(cronEffective.includes("packages/cloud/src/services/buyerMall.ts"), false);
+
+  const staleWebhook = webhookMod.evaluateWebhookOutOfOrderDrift({
+    rootDir: ROOT,
+    syncCommit: "ef4e1fa",
+    skipSany: true,
+  });
+  assert.equal(staleWebhook.ok, false);
+  assert.equal(staleWebhook.coveredHashMatched, true);
+  assert.ok(staleWebhook.staleSyncCommits.length > 0);
+  assert.ok(staleWebhook.committedDiff.length > 0);
+
+  const webhookEffective = webhookMod.collectEffectiveWebhookOutOfOrderCoveredFiles(ROOT);
+  assert.equal(webhookEffective.length, 13);
+  assert.equal(webhookEffective.includes("packages/cloud/src/kit/db.ts"), false);
+  assert.equal(webhookEffective.includes("packages/cloud/src/kit/ledger.ts"), false);
+  assert.equal(webhookEffective.includes("packages/shared/src/crochetValidator.ts"), false);
 });

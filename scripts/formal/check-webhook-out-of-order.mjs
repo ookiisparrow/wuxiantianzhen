@@ -15,7 +15,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/webhook-out-of-order";
@@ -27,9 +27,8 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-webhook-out-of-order-formal/SKILL.md
-export const SYNC_COMMIT = "eca1575";
-export const SYNC_COVERED_SHA256 = "75380a450474017fff30583ee3843ba8e45fe92a9d7a88c4847129f0a74e517c";
+export const SYNC_COMMIT = "9f21426";
+export const SYNC_COVERED_SHA256 = "0cecc344a5172bf880ec64c0d8d312d88a35d2d4846df7f0d1b2029da1d2d8a7";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
@@ -38,12 +37,349 @@ export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/orderLifecycle.ts",
   "formal/webhook-out-of-order/WebhookOutOfOrder.tla",
   "formal/webhook-out-of-order/WebhookOutOfOrder.cfg",
-  "formal/webhook-out-of-order/mutants/allow_signed_regress.cfg",
-  "formal/webhook-out-of-order/mutants/no_gen_guard.cfg",
-  "formal/webhook-out-of-order/mutants/no_late_pay_manual_hold.cfg",
-  "formal/webhook-out-of-order/mutants/no_pay_ledger_idempotency.cfg",
-  "formal/webhook-out-of-order/mutants/no_task_id_guard.cfg",
-  "formal/webhook-out-of-order/mutants/no_tx_recheck_toctou.cfg",
+]);
+
+export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
+  new Set([
+    "packages/cloud/src/kit/address.ts",
+    "packages/cloud/src/kit/alerts.ts",
+    "packages/cloud/src/kit/auth.ts",
+    "packages/cloud/src/kit/capacity.ts",
+    "packages/cloud/src/kit/concurrency.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/eligibility.ts",
+    "packages/cloud/src/kit/ids.ts",
+    "packages/cloud/src/kit/ledger.ts",
+    "packages/cloud/src/kit/queue.ts",
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/cloud/src/kit/speed.ts",
+    "packages/cloud/src/kit/stockLock.ts",
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/ports/index.ts",
+    "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
+    "packages/cloud/src/services/buyerMall/helpers.ts",
+    "packages/cloud/src/services/fulfillment/sharedHelpers.ts",
+  ]),
+);
+
+function inOrder(code, markers) {
+  let pos = 0;
+  for (const m of markers) {
+    if (typeof m === "string") {
+      const idx = code.indexOf(m, pos);
+      if (idx < 0) return false;
+      pos = idx + m.length;
+    } else {
+      const slice = code.slice(pos);
+      const match = m.exec(slice);
+      if (!match) return false;
+      pos += match.index + Math.max(1, match[0].length);
+    }
+  }
+  return true;
+}
+
+function sliceBetween(code, startMarker, endMarker) {
+  const start = code.indexOf(startMarker);
+  if (start < 0) return "";
+  const end = endMarker ? code.indexOf(endMarker, start + startMarker.length) : -1;
+  return end > start ? code.slice(start, end) : code.slice(start);
+}
+
+const tier2Rule = (id, description, check) => Object.freeze({ id, description, check });
+const tier2Shell = (file, invariants) => Object.freeze({ file, invariants: Object.freeze(invariants) });
+
+export const TIER2_SHELL_GUARDS = Object.freeze([
+  tier2Shell("packages/cloud/src/kit/ids.ts", [
+    tier2Rule(
+      "ledger_key_pay_deterministic",
+      "ledgerKeyPay deterministically keys mp_pay ledger entries by pay:${orderId}",
+      (c) =>
+        /export\s+const\s+ledgerKeyPay\s*=\s*\(\s*orderId\s*:[^)]+\)\s*:\s*LedgerEntryId\s*=>\s*asLedgerEntryId\s*\(\s*`pay:\$\{orderId\}`\s*\)\s*;/.test(
+          c,
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/ledger.ts", [
+    tier2Rule(
+      "post_ledger_entry_idempotent_dedup",
+      "postLedgerEntry deduplicates existing entry._id inside tx and translates DUPLICATE_IDEMPOTENCY_KEY to alreadyExists",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "async function runAtomicLedgerTx(", "export async function postLedgerEntry("),
+          [
+            "if (err instanceof AppError && err.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY) return { posted: false, alreadyExists: true };",
+          ],
+        )
+        && inOrder(
+          sliceBetween(c, "export async function postLedgerEntry(", "export function postLedgerPair("),
+          [
+            "return runAtomicLedgerTx(db, async (tx) => {",
+            "if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };",
+            "if (!skipAccountDelta && sortedDeltas.length > 0) await applyWeaverAccountDeltas(tx, sortedDeltas, entryToInsert.createdAt, yarnFloorFen);",
+            "if (!(await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "post_ledger_pair_preserves_idempotency_key",
+      "postLedgerPair forwards caller _id directly to postLedgerEntry",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export function postLedgerPair(", "export async function syncShipFeeLedgerTx("),
+          [
+            "return postLedgerEntry(db, {",
+            "_id: p._id, eventType: p.eventType, bizId: p.bizId,",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/shared/src/status.ts", [
+    tier2Rule(
+      "shipment_status_terminal_monotonic",
+      "SHIPMENT_STATUS_SPEC keeps signed, lost_or_damaged, and cancelled strictly terminal",
+      (c) => {
+        const spec = sliceBetween(c, "export const SHIPMENT_STATUS_SPEC =", "export type ShipmentStatus");
+        return /\bsigned\s*:\s*\[\s*\]/.test(spec)
+          && /\blost_or_damaged\s*:\s*\[\s*\]/.test(spec)
+          && /\bcancelled\s*:\s*\[\s*\]/.test(spec);
+      },
+    ),
+    tier2Rule(
+      "order_status_late_pay_and_refunded_terminal",
+      "ORDER_STATUS_SPEC preserves closed->paid late-pay recovery and keeps refunded terminal",
+      (c) => {
+        const spec = sliceBetween(c, "export const ORDER_STATUS_SPEC =", "export type OrderStatus");
+        return /\bunpaid\s*:\s*\[\s*["']paid["']\s*,\s*["']closed["']\s*\]/.test(spec)
+          && /\bclosed\s*:\s*\[\s*["']unpaid["']\s*,\s*["']paid["']\s*\]/.test(spec)
+          && /\brefunded\s*:\s*\[\s*\]/.test(spec);
+      },
+    ),
+    tier2Rule(
+      "refund_status_retry_and_succeeded_terminal",
+      "REFUND_STATUS_SPEC preserves refunding<->failed retry cycle and keeps succeeded terminal",
+      (c) => {
+        const spec = sliceBetween(c, "export const REFUND_STATUS_SPEC =", "export type RefundStatus");
+        return /\brefunding\s*:\s*\[\s*["']succeeded["']\s*,\s*["']failed["']\s*\]/.test(spec)
+          && /\bfailed\s*:\s*\[\s*["']refunding["']\s*\]/.test(spec)
+          && /\bsucceeded\s*:\s*\[\s*\]/.test(spec);
+      },
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/transition.ts", [
+    tier2Rule(
+      "transition_status_enforces_spec_and_cas",
+      "transitionStatus enforces canTransition(spec, from, to) and status+version CAS",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function transitionStatus<", "export async function transitionOrderStatus("),
+          [
+            "if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION,",
+            "atomicTransitionStateDoc(",
+            "(cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "transition_order_status_enforces_spec_and_guard",
+      "transitionOrderStatus checks guard(cur) and canTransition(ORDER_STATUS_SPEC, cur.status, to)",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function transitionOrderStatus(", "export async function revokeActiveDispatchOfferTx("),
+          [
+            "if (!guard(cur)) return false;",
+            "if (!canTransition(ORDER_STATUS_SPEC, cur.status, to)) {",
+            "throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION,",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "reconcile_cancelled_shipment_strict_source_and_target",
+      "reconcileCancelledShipmentPickupTx only allows cancelled source and pickup_scheduled/in_transit/signed target",
+      (c) =>
+        /const\s+RECONCILE_CANCELLED_TARGET_STATUSES\s*:\s*ReadonlySet<ShipmentDoc\["status"\]>\s*=\s*new\s+Set\s*\(\s*\[\s*["']pickup_scheduled["']\s*,\s*["']in_transit["']\s*,\s*["']signed["']\s*,?\s*\]\s*\)\s*;/.test(
+          c,
+        )
+        && inOrder(
+          sliceBetween(c, "export async function reconcileCancelledShipmentPickupTx(", "export async function reopenCancelledYarnClaimTx("),
+          [
+            "if (!RECONCILE_CANCELLED_TARGET_STATUSES.has(toStatus)) {",
+            "throw new AppError(",
+            'if (cur.status !== "cancelled") {',
+            "throw new AppError(",
+            "return guard(cur);",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/stockLock.ts", [
+    tier2Rule(
+      "commit_paid_stock_strict_returns_exhausted_when_reclaimed",
+      "commitPaidStockReservationStrict returns exhausted when stock lock was reclaimed and clears stale order stock ref",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function commitPaidStockReservationStrict(", "export async function commitPaidStockReservation("),
+          [
+            'if ("stockDocId" in params && params.stockDocId === undefined) return { status: "exhausted" };',
+            'if (!targetId) return { status: "exhausted" };',
+            "if (cur.reservations.some((r) => r.orderId === params.orderId)) return true;",
+            "if (fallbackQty === undefined) return false;",
+            "return cur.availableQty + netGain >= fallbackQty;",
+            "if (!res.updated && !res.doc?.reservations.some((r) => r.orderId === params.orderId)) {",
+            "await clearOrderReservedStockRefsTx(tx, targetStockId, [params.orderId]);",
+            'return !res.updated || !res.doc ? { status: "exhausted", stockDocId: targetId } : { status: state.outcome, stockDocId: targetId, weaverId: res.doc.weaverId };',
+          ],
+        ),
+    ),
+    tier2Rule(
+      "release_reservations_clears_order_stock_refs",
+      "releaseReservationsByDocIdsTx releases matched reservations and clears order reservedStockDocId refs",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function releaseReservationsByDocIdsTx(", "async function releaseReservationsMatching("),
+          [
+            "partitionReservations(cur.reservations, matches)",
+            "if (removedOrderIds.length > 0) await clearOrderReservedStockRefsTx(tx, stockId, removedOrderIds);",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/fulfillment/sharedHelpers.ts", [
+    tier2Rule(
+      "clear_pickup_task_patch_clears_generation_fields",
+      "CLEAR_PICKUP_TASK_PATCH clears taskId, orderId, pickupSchedulingLockAt, and trackingNo on generation reset",
+      (c) => {
+        const block = sliceBetween(c, "export const CLEAR_PICKUP_TASK_PATCH =", "export async function syncWeChatShippingInfoBestEffort(");
+        return /\bkuaidi100TaskId\s*:\s*undefined\b/.test(block)
+          && /\bkuaidi100OrderId\s*:\s*undefined\b/.test(block)
+          && /\bpickupSchedulingLockAt\s*:\s*undefined\b/.test(block)
+          && /\btrackingNo\s*:\s*undefined\b/.test(block);
+      },
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/buyerMall/helpers.ts", [
+    tier2Rule(
+      "execute_wx_refund_with_revert_transitions_failed",
+      "executeWxRefundWithRevert moves refunding->failed on definitive gateway failure and raises alert",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function executeWxRefundWithRevert<", "export async function transitionShipmentIfAllowedTx("),
+          [
+            'if (classifyGatewayError(gwErr) === "failed") {',
+            'if (latest.status === "refunding") {',
+            'transitionDoc(db, COLLECTIONS.REFUNDS, latest, "failed",',
+            "await raiseRefundFailedAlert(db, latest,",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "resolve_pending_refund_reconciles_refunding_and_failed",
+      "resolvePendingRefundByAdmin reconciles stuck refunding/failed docs via queryRefund, idempotent ledger, order refunded, and succeeded transition",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function resolvePendingRefundByAdmin(", "export function partitionPackageForPartialReturn("),
+          [
+            'const isRetryFromFailed = ref?.status === "failed", isRecoverFromRefunding = ref?.status === "refunding";',
+            "if (isRecoverFromRefunding && params.paymentPort!.queryRefund) {",
+            "const [ord, pkg] = await Promise.all(",
+            "if (isRecoverFromRefunding && params.paymentPort!.queryRefund) {",
+            "await postLedgerPair(tx, { _id: asLedgerEntryId(ledgerSpec._id),",
+            "if (ord) await markPackageOrdersRefundedTx(tx, [ord._id], now);",
+            'return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, tr1Doc, "succeeded",',
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/runtime/routes/system.ts", [
+    tier2Rule(
+      "wxpay_webhook_route_wires_success_and_refund",
+      "webhook.wxpay blocks mini-program clients and wires handleWxPayWebhookRoute to handleWxPaySuccessWebhook & resolvePendingRefundByAdmin",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"webhook.wxpay":', '"webhook.kuaidi100":'),
+          [
+            "assertNotMiniProgramClient(ctx);",
+            "return systemOps.handleWxPayWebhookRoute(ctx.db, {",
+            "resolvePendingRefund: ({ refundId, wxRefundIdHint }) => mall.resolvePendingRefundByAdmin(ctx.db,",
+            "handleWxPaySuccess: ({ orderId, wxTransactionId }) => mall.handleWxPaySuccessWebhook(ctx.db, { orderId, wxTransactionId, nowUtcMs: now }),",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "kuaidi100_webhook_route_verifies_and_wires_handler",
+      "webhook.kuaidi100 blocks mini-program clients, verifies signature/payload, and invokes handleKuaidi100Webhook",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"webhook.kuaidi100":', '"cron.dispatchTick":'),
+          [
+            "assertNotMiniProgramClient(ctx);",
+            "const n = systemOps.verifyAndNormalizeKuaidi100Webhook({",
+            "return fulfillment.handleKuaidi100Webhook(ctx.db, { ...n, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now });",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "watchdog_route_wires_unpaid_and_stuck_refunds",
+      "cron.fiveMinuteWatchdog wires sweepExpiredUnpaidOrders with paymentPort and runStuckRefundDrain",
+      (c) =>
+        inOrder(
+          sliceBetween(c, '"cron.fiveMinuteWatchdog":', '"cron.dailySettleAndReconcile":'),
+          [
+            "runUnpaidOrders: () => mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment }),",
+            "runStuckRefunds: () => runStuckRefundDrain(ctx, now, 25_000),",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/services/systemOpsService.ts", [
+    tier2Rule(
+      "wxpay_webhook_verifies_amount_and_forwards_success_and_refund",
+      "handleWxPayWebhookRoute verifies signature/envelope/amount/mchId and forwards REFUND/TRANSACTION.SUCCESS events",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export async function handleWxPayWebhookRoute<", "export function verifyAndNormalizeKuaidi100Webhook("),
+          [
+            "verifyAndDecryptWxPayV3EnvelopeWithKeys(",
+            'if (eventType?.startsWith("REFUND.")) {',
+            "await opts.resolvePendingRefund({ refundId: refDoc._id,",
+            'if (eventType && eventType !== "TRANSACTION.SUCCESS") return { ignoredEventType: eventType };',
+            'if (tradeState !== "SUCCESS") return { ignoredTradeState: tradeState ?? "UNKNOWN" };',
+            "if (paidTotal !== payDoc.amountFen) throw fErr(",
+            "return opts.handleWxPaySuccess({ orderId, wxTransactionId });",
+          ],
+        ),
+    ),
+    tier2Rule(
+      "kuaidi100_webhook_verifies_signature_and_normalizes",
+      "verifyAndNormalizeKuaidi100Webhook verifies salt signature before normalizing payload",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "export function verifyAndNormalizeKuaidi100Webhook(", "export async function runDispatchTickCron<"),
+          [
+            "verifyKuaidi100Signature({ paramRaw,",
+            "return normalizeKuaidi100WebhookPayload(effective);",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/db.ts", [
+    tier2Rule(
+      "in_memory_db_insert_and_atomic_update_cas",
+      "MemoryDocBase insertDoc rejects duplicates and atomicUpdateDoc evaluates guard on frozen snapshot before mutate",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
+          [
+            "protected async insertDoc<",
+            "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
+            "protected async atomicUpdateDoc<",
+            "if (!existing) return { updated: false, doc: null };",
+            "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+            "const next = mutate(structuredClone(existing));",
+          ],
+        ),
+    ),
+  ]),
 ]);
 
 export const REQUIRED_MAIN_INVARIANTS = Object.freeze([
@@ -62,54 +398,6 @@ export const MUTANT_EXPECTATIONS = Object.freeze({
   no_task_id_guard: ["StaleCourierGenerationIgnored"],
   no_tx_recheck_toctou: ["StaleCourierGenerationIgnored"],
 });
-
-const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
-  "packages/cloud/src/",
-  "packages/shared/src/",
-]);
-
-const UNRELATED_HUB_IMPORTS = new Set([
-  "packages/cloud/src/services/adminConsoleService.ts",
-  "packages/cloud/src/services/governance.ts",
-  "packages/cloud/src/services/douyinCsv.ts",
-  "packages/cloud/src/services/supplyAndPayout.ts",
-  "packages/cloud/src/ports/wxpay.ts",
-  "packages/cloud/src/ports/kuaidi100.ts",
-  "packages/cloud/src/ports/wechat.ts",
-  "packages/cloud/src/ports/http.ts",
-  "packages/cloud/src/ports/index.ts",
-  "packages/cloud/src/ports/webhooks.ts",
-  "packages/cloud/src/kit/address.ts",
-  "packages/cloud/src/kit/alerts.ts",
-  "packages/cloud/src/kit/auth.ts",
-  "packages/cloud/src/kit/capacity.ts",
-  "packages/cloud/src/kit/concurrency.ts",
-  "packages/cloud/src/kit/config.ts",
-  "packages/cloud/src/kit/crypto.ts",
-  "packages/cloud/src/kit/doudian.ts",
-  "packages/cloud/src/kit/eligibility.ts",
-  "packages/cloud/src/kit/funnelTransition.ts",
-  "packages/cloud/src/kit/ids.ts",
-  "packages/cloud/src/kit/parse.ts",
-  "packages/cloud/src/kit/queue.ts",
-  "packages/cloud/src/kit/resilience.ts",
-  "packages/cloud/src/kit/routeAuth.ts",
-  "packages/cloud/src/kit/speed.ts",
-  "packages/shared/src/regions.ts",
-  "packages/shared/src/money.ts",
-  "packages/shared/src/errors.ts",
-  "packages/shared/src/ids.ts",
-  "packages/shared/src/cst.ts",
-  "packages/shared/src/businessClock.ts",
-  "packages/shared/src/collections.ts",
-  "packages/shared/src/clientPrimitives.ts",
-  "packages/shared/src/contracts/cloudContracts.ts",
-  "packages/shared/src/contracts/adminContracts.ts",
-  "packages/shared/src/contracts/buyerContracts.ts",
-  "packages/shared/src/contracts/metaContracts.ts",
-  "packages/shared/src/contracts/sharedContractTypes.ts",
-  "packages/shared/src/contracts/weaverContracts.ts",
-]);
 
 function stripTlaComments(src) {
   return src.replace(/\(\*[\s\S]*?\*\)/g, " ").replace(/\\\*[^\n]*/g, "");
@@ -350,8 +638,7 @@ function runTlcIsolated(javaBin, tlaJar, specPath, cfgPath, label, mutantTlaPath
 
 function resolveLocalModule(rootDir, fromAbs, spec) {
   let base;
-  if (spec === "@wxtz/shared") base = path.join(rootDir, "packages/shared/src/index.ts");
-  else if (spec.startsWith("@wxtz/shared/")) base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
+  if (spec.startsWith("@wxtz/shared/")) base = path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length));
   else base = path.resolve(path.dirname(fromAbs), spec);
   const candidates = [base];
   if (/\.[cm]?js$/.test(base)) {
@@ -363,39 +650,68 @@ function resolveLocalModule(rootDir, fromAbs, spec) {
 
 export function collectEffectiveWebhookOutOfOrderCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
-  const queue = [...rootFiles];
   const mutantsDir = path.join(rootDir, MODEL_REL_DIR, "mutants");
   if (fs.existsSync(mutantsDir)) {
     for (const f of fs.readdirSync(mutantsDir).sort()) {
       if (f.endsWith(".cfg") || f.endsWith(".tla")) seen.add(`${MODEL_REL_DIR}/mutants/${f}`);
     }
   }
-  while (queue.length > 0) {
-    const rel = queue.shift();
+  return [...seen].sort();
+}
+
+export function checkTier1RelativeSidecars(
+  rootDir = ROOT,
+  rootFiles = COVERED_FILES,
+  allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
+) {
+  const errors = [];
+  const tier1Set = new Set(rootFiles);
+  for (const rel of [...rootFiles].sort()) {
     if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const { specifiers } = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
+    const scan = scanJsTsModuleSpecifiers(fs.readFileSync(abs, "utf8"), {
       includeRequire: true,
       includeTypeOnly: true,
     });
-    for (const s of specifiers) {
+    if (scan.unresolvableDynamicCount > 0) {
+      errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
+    }
+    for (const s of scan.specifiers) {
       const spec = s.cleanSpec;
-      if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/")) {
+      if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
+      const resolved = resolveLocalModule(rootDir, abs, spec);
+      if (!resolved) {
+        errors.push(`Tier-1 file ${rel} has unresolved relative import "${spec}" (fail-closed)`);
         continue;
       }
-      const resolved = resolveLocalModule(rootDir, abs, spec);
-      if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
-      if (seen.has(targetRel) || targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
-      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
-      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
-        seen.add(targetRel);
-        queue.push(targetRel);
+      if (tier1Set.has(targetRel) || allowedImports.has(targetRel)) continue;
+      errors.push(
+        `Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`,
+      );
+    }
+  }
+  return [...new Set(errors)];
+}
+
+export function checkTier2ShellGuards(rootDir = ROOT) {
+  const checkedFiles = TIER2_SHELL_GUARDS.map((entry) => entry.file).sort();
+  const failures = [];
+  for (const entry of TIER2_SHELL_GUARDS) {
+    const abs = path.join(rootDir, entry.file);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      failures.push(`${entry.file}: missing Tier-2 shell file`);
+      continue;
+    }
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    for (const inv of entry.invariants) {
+      if (!inv.check(codeNoComments)) {
+        failures.push(`${entry.file} [${inv.id}]: ${inv.description}`);
       }
     }
   }
-  return [...seen].sort();
+  return { ok: failures.length === 0, checkedFiles, failures };
 }
 
 export function computeCoveredFilesHash(rootDir = ROOT, effectiveCoveredFiles = collectEffectiveWebhookOutOfOrderCoveredFiles(rootDir)) {
@@ -484,6 +800,9 @@ export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, o
   for (const rel of opts.coveredFiles ?? COVERED_FILES) {
     if (!src.includes(`\`${rel}\``)) errors.push(`COVERED_FILES entry missing from ${SKILL_REL}: \`${rel}\``);
   }
+  for (const entry of TIER2_SHELL_GUARDS) {
+    if (!src.includes(`\`${entry.file}\``)) errors.push(`TIER2_SHELL_GUARDS entry missing from ${SKILL_REL}: \`${entry.file}\``);
+  }
   return errors;
 }
 
@@ -495,6 +814,8 @@ export function evaluateWebhookOutOfOrderDrift(opts = {}) {
   const effectiveCoveredFiles = collectEffectiveWebhookOutOfOrderCoveredFiles(rootDir, rootFiles);
   const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
   const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
+  const sidecarMismatches = checkTier1RelativeSidecars(rootDir, rootFiles);
+  const tier2Report = checkTier2ShellGuards(rootDir);
   const cfgValidation = validateWebhookOutOfOrderConfigs(rootDir);
   const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, { skipGit: opts.skipGit, syncCoveredSha256, coveredFiles: rootFiles });
   const sany = opts.skipSany ? { ok: true, skipped: true, errors: [], output: "" } : runSanySyntaxCheck(rootDir, { specPath: cfgValidation.specPath, toolchainRootDir: opts.toolchainRootDir });
@@ -518,8 +839,37 @@ export function evaluateWebhookOutOfOrderDrift(opts = {}) {
   }
   const coveredHashMismatch = coveredHashMatched ? null : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;
   const staleSyncMismatch = staleSyncCommits.length === 0 ? null : `SYNC_COMMIT ${syncCommit} is stale: ${staleSyncCommits.length} commit(s) modified covered source files since SYNC_COMMIT (${staleSyncCommits.join("; ")})`;
-  const ok = Boolean(coveredHashMatched && staleSyncCommits.length === 0 && !gitError && cfgValidation.ok && skillMismatches.length === 0 && sany.ok);
-  return { ok, hasDrift: !ok, syncCommit, syncCoveredSha256, actualCoveredSha256, coveredHashMatched, coveredHashMismatch, staleSyncCommits, staleSyncMismatch, effectiveCoveredFiles, committedDiff, workingDiff, cfgValidation, skillMismatches, sany, gitError };
+  const ok = Boolean(
+    coveredHashMatched
+    && staleSyncCommits.length === 0
+    && !gitError
+    && sidecarMismatches.length === 0
+    && tier2Report.ok
+    && cfgValidation.ok
+    && skillMismatches.length === 0
+    && sany.ok,
+  );
+  return {
+    ok,
+    hasDrift: !ok,
+    syncCommit,
+    syncCoveredSha256,
+    actualCoveredSha256,
+    coveredHashMatched,
+    coveredHashMismatch,
+    staleSyncCommits,
+    staleSyncMismatch,
+    effectiveCoveredFiles,
+    sidecarMismatches,
+    tier2CheckedFiles: tier2Report.checkedFiles,
+    tier2Failures: tier2Report.failures,
+    committedDiff,
+    workingDiff,
+    cfgValidation,
+    skillMismatches,
+    sany,
+    gitError,
+  };
 }
 
 function collectDriftErrors(drift) {
@@ -527,23 +877,27 @@ function collectDriftErrors(drift) {
   if (drift.coveredHashMismatch) errs.push(drift.coveredHashMismatch);
   if (drift.staleSyncMismatch) errs.push(drift.staleSyncMismatch);
   if (drift.gitError) errs.push(`git ancestry/diff check failed: ${drift.gitError}`);
-  errs.push(...drift.skillMismatches, ...drift.cfgValidation.errors, ...drift.sany.errors);
+  errs.push(...drift.sidecarMismatches, ...drift.tier2Failures, ...drift.skillMismatches, ...drift.cfgValidation.errors, ...drift.sany.errors);
   return errs;
 }
 
 function printDriftReport(opts = {}) {
   const report = evaluateWebhookOutOfOrderDrift(opts);
-  console.log(`\n=== WebhookOutOfOrder Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  console.log(
+    `\n=== WebhookOutOfOrder Dual-Tier Drift & Syntax Check (SYNC_COMMIT=${report.syncCommit}, tier1Sha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} Tier-1 files, ${report.tier2CheckedFiles.length} Tier-2 shells) ===`,
+  );
   if (report.coveredHashMismatch) console.error(`[DRIFT] ${report.coveredHashMismatch}`);
   if (report.staleSyncMismatch) console.error(`[DRIFT] ${report.staleSyncMismatch}`);
-  if (report.committedDiff) console.error(`[DRIFT] Committed changes since SYNC_COMMIT:\n${report.committedDiff}`);
-  if (report.workingDiff) console.error(`[DRIFT] Uncommitted working-tree changes:\n${report.workingDiff}`);
+  if (report.committedDiff) console.error(`[DRIFT] Committed changes in Tier-1 covered files since SYNC_COMMIT:\n${report.committedDiff}`);
+  if (report.workingDiff) console.error(`[DRIFT] Uncommitted working-tree changes in Tier-1 covered files:\n${report.workingDiff}`);
+  for (const e of report.sidecarMismatches) console.error(`[SIDECAR] ${e}`);
+  for (const e of report.tier2Failures) console.error(`[TIER2] ${e}`);
   for (const e of report.skillMismatches) console.error(`[PARITY] ${e}`);
   for (const e of report.cfgValidation.errors) console.error(`[CONFIG] ${e}`);
   for (const e of report.sany.errors) console.error(`[SANY] ${e}`);
   if (!report.sany.ok && report.sany.output) console.error(report.sany.output);
   if (report.gitError) console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
-  if (report.ok) console.log("Clean: zero drift in covered files, config/SKILL parity ok, and SANY syntax check passed.");
+  if (report.ok) console.log("Clean: zero drift in Tier-1 covered files (non-transitive SHA-256 + fail-closed relative-sidecar guard), all Tier-2 shell invariants passed, config/SKILL parity ok, and SANY syntax check passed.");
   return report;
 }
 
