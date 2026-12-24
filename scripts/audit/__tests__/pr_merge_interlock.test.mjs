@@ -540,6 +540,7 @@ test("runPrMerge enforces all gates, dry-run, SYNC_COMMIT merge strategy, and at
     });
     assert.equal(blockedClaudeFallback.ok, false);
     assert.equal(blockedClaudeFallback.stage, "claude-review");
+    assert.match(blockedClaudeFallback.summary, /--model claude-sonnet-5-5/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

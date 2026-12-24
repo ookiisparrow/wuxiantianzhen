@@ -11,6 +11,7 @@ import {
 import {
   AI_REVIEW_RECEIPT_REL_PATH,
   AI_REVIEW_RECEIPT_SCHEMA_VERSION,
+  DEFAULT_CLAUDE_REVIEW_MODEL,
   DEFAULT_EFFORT,
   computeAiReviewReceiptDigest,
   computeDiffPatchId,
@@ -41,7 +42,7 @@ export {
 
 export const DEFAULT_TIMEOUT = "180s";
 export const DEFAULT_MAX_DIFF_BYTES = 60000;
-export const DEFAULT_HIGH_RISK_MODEL = "claude-opus-5-5";
+export const DEFAULT_HIGH_RISK_MODEL = DEFAULT_CLAUDE_REVIEW_MODEL;
 
 const VENDOR_ALIASES = new Map([["anthropic", "anthropic"], ["claude", "anthropic"], ["google", "google"], ["gemini", "google"], ["openai", "openai"], ["gpt", "openai"], ["codex", "openai"]]);
 const MODEL_ALIASES = new Map([["opus", "claude-opus-5-5"], ["claude-opus", "claude-opus-5-5"], ["sonnet", "claude-sonnet-5-5"], ["claude-sonnet", "claude-sonnet-5-5"]]);
