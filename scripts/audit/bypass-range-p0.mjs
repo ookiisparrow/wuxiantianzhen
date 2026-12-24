@@ -136,6 +136,94 @@ export function buildP0Probes() {
       },
       {
         caseId: "B36",
+        subId: "webhook_out_of_order_signed_regress_tier2_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: false,
+        expectedToken: "shipment_status_terminal_monotonic",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/shared/src/status.ts",
+            search: "signed: [], lost_or_damaged: [], cancelled: [],",
+            replace: 'signed: ["in_transit"], lost_or_damaged: [], cancelled: [],',
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder Tier-2 missed SHIPMENT_STATUS_SPEC signed regression",
+      },
+      {
+        caseId: "B36",
+        subId: "webhook_out_of_order_pay_ledger_idempotency_tier2_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: false,
+        expectedToken: "post_ledger_entry_idempotent_dedup",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/kit/ledger.ts",
+            search: "if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id)) return { posted: false, alreadyExists: true };",
+            replace: "void entryToInsert._id;",
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder Tier-2 missed ledger.ts postLedgerEntry idempotency bypass",
+      },
+      {
+        caseId: "B36",
+        subId: "webhook_out_of_order_reconcile_source_tier2_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: false,
+        expectedToken: "reconcile_cancelled_shipment_strict_source_and_target",
+        mutations: [
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/kit/transition.ts",
+            search: 'if (cur.status !== "cancelled") {',
+            replace: "if (false) {",
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder Tier-2 missed transition.ts cancelled-only reconcile guard bypass",
+      },
+      {
+        caseId: "B36",
+        subId: "webhook_out_of_order_unlisted_sidecar_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: false,
+        expectedToken: "unlisted local sidecar",
+        mutations: [
+          {
+            kind: "write",
+            relPath: "packages/cloud/src/kit/__b36WebhookRogueSidecar.ts",
+            content: "export const __b36WebhookRogue = 1;\n",
+          },
+          {
+            kind: "replace",
+            relPath: "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+            search: 'import { shipmentId } from "../../kit/ids.ts";',
+            replace: 'import { shipmentId } from "../../kit/ids.ts";\nimport { __b36WebhookRogue } from "../../kit/__b36WebhookRogueSidecar.ts";\nvoid __b36WebhookRogue;',
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder Tier-1 sidecar guard missed unlisted local import in kuaidi100Webhook.ts",
+      },
+      {
+        caseId: "B36",
+        subId: "webhook_out_of_order_benign_db_and_ledger_no_false_drift",
+        which: "webhook-out-of-order",
+        expectExitZero: true,
+        mutations: [
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/kit/db.ts",
+            content: "\n// benign unrelated db comment\nexport const __b36BenignDbNoDrift = 1;\n",
+          },
+          {
+            kind: "append",
+            relPath: "packages/cloud/src/kit/ledger.ts",
+            content: "\n// benign unrelated ledger comment\nexport const __b36BenignLedgerNoDrift = 1;\n",
+          },
+        ],
+        leakMsg: "WebhookOutOfOrder --drift-only reported false drift on benign kit/db.ts + kit/ledger.ts edits",
+      },
+      {
+        caseId: "B36",
         subId: "blind_qc_sla_review_drift",
         which: "blind-qc-sla",
         expectExitZero: false,
