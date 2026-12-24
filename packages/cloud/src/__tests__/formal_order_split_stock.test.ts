@@ -47,6 +47,9 @@ type OrderSplitStockDrift = {
   staleSyncMismatch: string | null;
   committedDiff: string;
   effectiveCoveredFiles: string[];
+  sidecarMismatches: string[];
+  tier2CheckedFiles: string[];
+  tier2Failures: string[];
   cfgValidation: OrderSplitStockValidation;
   skillMismatches: string[];
   sany: { ok: boolean; skipped: boolean; errors: string[]; output: string };
@@ -83,6 +86,7 @@ type OrderSplitStockModule = {
   evaluateOrderSplitStockDrift: (opts?: {
     rootDir?: string;
     syncCommit?: string;
+    syncCoveredSha256?: string;
     skipGit?: boolean;
     skipSany?: boolean;
     toolchainRootDir?: string;
@@ -196,20 +200,22 @@ test("OrderSplitStock formal configs: fail closed on missing invariant, commente
   }
 });
 
-function copyCoveredFilesToTempRoot(coveredFiles: readonly string[]): string {
+function copyDualTierRepoToTempRoot(coveredFiles: readonly string[], tier2Files: readonly string[]): string {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-order-split-drift-test-"));
-  for (const rel of coveredFiles) {
-    const src = path.join(ROOT, rel);
-    const dst = path.join(tmpRoot, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
+  for (const relDir of [
+    "packages/cloud/src",
+    "packages/shared/src",
+    "formal/order-split-stock",
+    ".agents/skills/verify-order-split-stock-formal",
+  ]) {
+    fs.cpSync(path.join(ROOT, relDir), path.join(tmpRoot, relDir), {
+      recursive: true,
+      filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
+    });
   }
-  const mutantsSrc = path.join(ROOT, "formal/order-split-stock/mutants");
-  const mutantsDst = path.join(tmpRoot, "formal/order-split-stock/mutants");
-  fs.cpSync(mutantsSrc, mutantsDst, { recursive: true });
-  const skillSrc = path.join(ROOT, ".agents/skills/verify-order-split-stock-formal");
-  const skillDst = path.join(tmpRoot, ".agents/skills/verify-order-split-stock-formal");
-  fs.cpSync(skillSrc, skillDst, { recursive: true });
+  for (const rel of [...coveredFiles, ...tier2Files]) {
+    assert.ok(fs.existsSync(path.join(tmpRoot, rel)), `Expected copied file ${rel}`);
+  }
   return tmpRoot;
 }
 
@@ -243,65 +249,102 @@ test("OrderSplitStock SKILL.md parity & stale SYNC_COMMIT fail closed", async ()
   assert.ok(stale.committedDiff.length > 0, "Expected committedDiff to remain populated even when hash matches");
 });
 
-test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, TLA corruption fails", async () => {
+test("OrderSplitStock dual-tier drift & SANY: clean passes, stockLock drift fails, unlisted sidecar fails, Tier-2 tamper fails, benign support edit passes, TLA corruption fails", async () => {
   const mod = await loadModule();
   const rootDrift = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT });
-  assert.equal(rootDrift.ok, true, `Expected clean drift check on ROOT, errors: ${[rootDrift.coveredHashMismatch, rootDrift.gitError, ...rootDrift.cfgValidation.errors, ...rootDrift.sany.errors].filter(Boolean).join("; ")}`);
+  assert.equal(rootDrift.ok, true, `Expected clean drift check on ROOT, errors: ${[rootDrift.coveredHashMismatch, rootDrift.gitError, ...rootDrift.sidecarMismatches, ...rootDrift.tier2Failures, ...rootDrift.cfgValidation.errors, ...rootDrift.sany.errors].filter(Boolean).join("; ")}`);
 
-  const cleanTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
+  const cleanTmp = copyDualTierRepoToTempRoot(rootDrift.effectiveCoveredFiles, rootDrift.tier2CheckedFiles);
   try {
     const cleanRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, toolchainRootDir: ROOT });
     assert.equal(cleanRes.ok, true);
     assert.equal(cleanRes.coveredHashMatched, true);
+    assert.deepEqual(cleanRes.sidecarMismatches, []);
+    assert.deepEqual(cleanRes.tier2Failures, []);
     assert.equal(cleanRes.sany.ok, true);
+
+    const mergeBudgetPath = path.join(cleanTmp, "packages/cloud/src/services/douyinCsv/mergeBudget.ts");
+    const origMergeBudget = fs.readFileSync(mergeBudgetPath, "utf8");
+    try {
+      fs.writeFileSync(mergeBudgetPath, `${origMergeBudget}\n// benign support edit\n`, "utf8");
+      const benignRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, skipSany: true });
+      assert.equal(benignRes.ok, true, "Benign edit to allowlisted mergeBudget.ts must not cause false drift");
+      assert.equal(benignRes.coveredHashMatched, true);
+    } finally {
+      fs.writeFileSync(mergeBudgetPath, origMergeBudget, "utf8");
+    }
+
+    const stockPath = path.join(cleanTmp, "packages/cloud/src/kit/stockLock.ts");
+    const origStock = fs.readFileSync(stockPath, "utf8");
+    try {
+      fs.writeFileSync(stockPath, `${origStock}\nexport const __driftTest = 1;\n`, "utf8");
+      const stockRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, skipSany: true });
+      assert.equal(stockRes.ok, false);
+      assert.equal(stockRes.coveredHashMatched, false);
+    } finally {
+      fs.writeFileSync(stockPath, origStock, "utf8");
+    }
+
+    const rogueSidecarPath = path.join(cleanTmp, "packages/cloud/src/kit/rogueUnlistedSidecar.ts");
+    try {
+      fs.writeFileSync(rogueSidecarPath, "export const rogueVal = 1;\n", "utf8");
+      fs.writeFileSync(
+        stockPath,
+        `import { rogueVal } from "./rogueUnlistedSidecar.ts";\nvoid rogueVal;\n${origStock}`,
+        "utf8",
+      );
+      const pinnedSha = mod.computeCoveredFilesHash(cleanTmp);
+      const skillPath = path.join(cleanTmp, ".agents/skills/verify-order-split-stock-formal/SKILL.md");
+      const origSkill = fs.readFileSync(skillPath, "utf8");
+      try {
+        fs.writeFileSync(
+          skillPath,
+          origSkill.replace(/(^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`)[0-9a-f]{64}(`)/m, `$1${pinnedSha}$2`),
+          "utf8",
+        );
+        const sidecarRes = mod.evaluateOrderSplitStockDrift({
+          rootDir: cleanTmp,
+          skipGit: true,
+          skipSany: true,
+          syncCoveredSha256: pinnedSha,
+        });
+        assert.equal(sidecarRes.ok, false, "Unlisted relative sidecar in Tier-1 must fail closed");
+        assert.equal(sidecarRes.coveredHashMatched, true);
+        assert.ok(sidecarRes.sidecarMismatches.some((m) => m.includes("rogueUnlistedSidecar.ts")));
+      } finally {
+        fs.writeFileSync(skillPath, origSkill, "utf8");
+      }
+    } finally {
+      fs.writeFileSync(stockPath, origStock, "utf8");
+      fs.rmSync(rogueSidecarPath, { force: true });
+    }
+
+    try {
+      fs.writeFileSync(stockPath, `${origStock}\nexport const __dyn = (p: string) => import(p);\n`, "utf8");
+      const dynRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, skipSany: true });
+      assert.equal(dynRes.ok, false);
+      assert.ok(dynRes.sidecarMismatches.some((m) => m.includes("unresolvable dynamic import")));
+    } finally {
+      fs.writeFileSync(stockPath, origStock, "utf8");
+    }
+
+    const tlaPath = path.join(cleanTmp, "formal/order-split-stock/OrderSplitStock.tla");
+    const origTla = fs.readFileSync(tlaPath, "utf8");
+    try {
+      fs.writeFileSync(tlaPath, `${origTla}\n@@@\n`, "utf8");
+      const trailingRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, toolchainRootDir: ROOT });
+      assert.equal(trailingRes.ok, false);
+      assert.equal(trailingRes.sany.ok, false);
+
+      fs.writeFileSync(tlaPath, origTla.replace("====", "@@@\n===="), "utf8");
+      const innerRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, toolchainRootDir: ROOT });
+      assert.equal(innerRes.ok, false);
+      assert.equal(innerRes.sany.ok, false);
+    } finally {
+      fs.writeFileSync(tlaPath, origTla, "utf8");
+    }
   } finally {
     fs.rmSync(cleanTmp, { recursive: true, force: true });
-  }
-
-  const stockDriftTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
-  try {
-    fs.appendFileSync(path.join(stockDriftTmp, "packages/cloud/src/kit/stockLock.ts"), "\nexport const __driftTest = 1;\n");
-    const stockRes = mod.evaluateOrderSplitStockDrift({ rootDir: stockDriftTmp, skipGit: true, toolchainRootDir: ROOT });
-    assert.equal(stockRes.ok, false);
-    assert.equal(stockRes.coveredHashMatched, false);
-  } finally {
-    fs.rmSync(stockDriftTmp, { recursive: true, force: true });
-  }
-
-  const sidecarDriftTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
-  try {
-    assert.ok(
-      rootDrift.effectiveCoveredFiles.includes("packages/cloud/src/services/douyinCsv/mergeBudget.ts"),
-      "Transitive walker must cover douyinCsv/mergeBudget.ts",
-    );
-    fs.appendFileSync(path.join(sidecarDriftTmp, "packages/cloud/src/services/douyinCsv/mergeBudget.ts"), "\n// drift probe\n");
-    const sidecarRes = mod.evaluateOrderSplitStockDrift({ rootDir: sidecarDriftTmp, skipGit: true, toolchainRootDir: ROOT });
-    assert.equal(sidecarRes.ok, false);
-    assert.equal(sidecarRes.coveredHashMatched, false);
-  } finally {
-    fs.rmSync(sidecarDriftTmp, { recursive: true, force: true });
-  }
-
-  const trailingTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
-  try {
-    fs.appendFileSync(path.join(trailingTmp, "formal/order-split-stock/OrderSplitStock.tla"), "\n@@@\n");
-    const trailingRes = mod.evaluateOrderSplitStockDrift({ rootDir: trailingTmp, skipGit: true, toolchainRootDir: ROOT });
-    assert.equal(trailingRes.ok, false);
-    assert.equal(trailingRes.sany.ok, false);
-  } finally {
-    fs.rmSync(trailingTmp, { recursive: true, force: true });
-  }
-
-  const innerSyntaxTmp = copyCoveredFilesToTempRoot(rootDrift.effectiveCoveredFiles);
-  try {
-    const tlaPath = path.join(innerSyntaxTmp, "formal/order-split-stock/OrderSplitStock.tla");
-    const raw = fs.readFileSync(tlaPath, "utf8").replace("====", "@@@\n====");
-    fs.writeFileSync(tlaPath, raw, "utf8");
-    const innerRes = mod.evaluateOrderSplitStockDrift({ rootDir: innerSyntaxTmp, skipGit: true, toolchainRootDir: ROOT });
-    assert.equal(innerRes.ok, false);
-    assert.equal(innerRes.sany.ok, false);
-  } finally {
-    fs.rmSync(innerSyntaxTmp, { recursive: true, force: true });
   }
 });
 

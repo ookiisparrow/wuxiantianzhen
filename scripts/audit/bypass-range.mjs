@@ -700,6 +700,8 @@ function formatInProcessDriftReport(which, report) {
   }
   const errs = [
     report.coveredHashMismatch,
+    ...(report.sidecarMismatches ?? []),
+    ...(report.tier2Failures ?? []),
     ...(report.skillMismatches ?? []),
     ...report.cfgValidation.errors,
     ...report.sany.errors,
@@ -921,7 +923,10 @@ async function main() {
   });
 
   if (opts.asJson) {
-    console.log(JSON.stringify(report, null, 2));
+    const payload = `${JSON.stringify(report, null, 2)}\n`;
+    await new Promise((resolve, reject) => {
+      process.stdout.write(payload, (err) => (err ? reject(err) : resolve()));
+    });
   } else {
     const modeNote = report.workers ? ` [C2-D w=${report.workers} cap=${report.threadCap}]` : "";
     console.log(
