@@ -781,3 +781,65 @@ test("PR-21a.6: switching shop or env blocks cross-contamination (409 on active 
     );
   });
 });
+
+test("PR-21a.7: dead_letter queue tasks block both shop switch and switch-env (#46)", async () => {
+  await withTempDir("wxtz-pr21a-dead-letter-guard-", async (dir) => {
+    const queuePath = path.join(dir, "workstation-state.json.queue.json");
+    const walPath = path.join(dir, "dispatch-wal.json");
+    saveDispatchCheckpoints(walPath, []);
+    fs.writeFileSync(
+      queuePath,
+      JSON.stringify({
+        version: 1,
+        breakerState: "closed",
+        tasks: [
+          {
+            id: "tsk_dlq_shop_d1",
+            kind: "dispatch",
+            idempotencyKey: "dispatch:dlq_d1",
+            payload: { mode: "full_auto" },
+            status: "dead_letter",
+            attempts: 3,
+            maxAttempts: 3,
+            createdAt: Date.now() - 10_000,
+            updatedAt: Date.now() - 5_000,
+            lastError: "fatal failure on D1",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const cloud = makeMockCloud({
+      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" } }),
+      "admin.workstationHeartbeat": () => ({ ok: true }),
+    });
+    const transport = makeTransport({});
+
+    await withWorkstationServer(
+      {
+        statePath: null,
+        queuePath,
+        dispatchCheckpointPath: walPath,
+        transport,
+        cloudClient: cloud,
+        initialConfig: { cloudEndpointUrl: PROD_DB, cloudAdminToken: "tok_prod", doudianShopId: "D1", autopilotEnabled: false },
+      },
+      async ({ ws, req }) => {
+        assert.equal(ws.taskQueue.getSnapshot().counts.dead_letter, 1);
+
+        const shopRes = await req("/api/workstation/config", { body: { doudianShopId: "D2" } });
+        assert.equal(shopRes.status, 409);
+        assert.equal(((await shopRes.json()) as { code: string }).code, "WORKSTATION_BUSY");
+        assert.equal(ws.engine.getConfig().doudianShopId, "D1");
+
+        const envRes = await req("/api/workstation/switch-env", {
+          body: { target: "local", cloudEndpointUrl: LOCAL_DB, cloudAdminToken: "tok_local" },
+        });
+        assert.equal(envRes.status, 409);
+        assert.equal(((await envRes.json()) as { code: string }).code, "WORKSTATION_BUSY");
+        assert.equal(ws.engine.getConfig().cloudEndpointUrl, PROD_DB);
+      },
+    );
+  });
+});

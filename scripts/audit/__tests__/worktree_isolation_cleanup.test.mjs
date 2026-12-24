@@ -410,6 +410,43 @@ test("clean-merged-branches recognizes *-fork-* branches, blocks live PID locks,
     assert.equal(toctouBlocked.errors.length, 1);
     assert.match(toctouBlocked.errors[0], new RegExp(String(process.pid)));
     assert.equal(fs.existsSync(liveWt), true);
+
+    const detachedWt = path.join(wtRoot, "detached-clean");
+    runGit(dir, ["worktree", "add", "--detach", detachedWt, "main"]);
+    runGit(dir, ["checkout", "-b", "fix/squash-merged-pr"]);
+    fs.writeFileSync(path.join(dir, "sq.txt"), "squash\n", "utf8");
+    runGit(dir, ["add", "sq.txt"]);
+    runGit(dir, ["commit", "-m", "squash candidate"]);
+    const squashOid = runGit(dir, ["rev-parse", "HEAD"]);
+    runGit(dir, ["checkout", "-b", "fix/reused-with-new-commit"]);
+    fs.writeFileSync(path.join(dir, "extra.txt"), "keep local commit\n", "utf8");
+    runGit(dir, ["add", "extra.txt"]);
+    runGit(dir, ["commit", "-m", "unmerged local commit after PR"]);
+    runGit(dir, ["checkout", "main"]);
+    runGit(dir, ["branch", "wip/never-delete"]);
+
+    const mergedPrHeads = new Map([
+      ["fix/squash-merged-pr", new Set([squashOid])],
+      ["fix/reused-with-new-commit", new Set([squashOid])],
+      ["wip/never-delete", new Set([squashOid])],
+    ]);
+    const extPlan = planBranchCleanup(dir, { mergedPrHeads });
+    assert.equal(extPlan.detachedWorktreeClean.length, 1);
+    assert.deepEqual(extPlan.standaloneMerged.map((b) => b.name), ["fix/squash-merged-pr"]);
+    assert.ok(extPlan.skippedUnmerged.some((b) => b.name === "fix/reused-with-new-commit"));
+    assert.ok(extPlan.outsideScope.some((b) => b.name === "wip/never-delete"));
+
+    const extApplied = executeBranchCleanup(dir, {
+      apply: true,
+      withWorktrees: true,
+      mergedPrHeads,
+    });
+    assert.equal(extApplied.applied, true);
+    assert.deepEqual(extApplied.errors, []);
+    assert.deepEqual(extApplied.deletedBranches, ["fix/squash-merged-pr"]);
+    assert.equal(fs.existsSync(detachedWt), false);
+    assert.match(runGit(dir, ["branch", "--list", "fix/reused-with-new-commit"]), /fix\/reused-with-new-commit/);
+    assert.match(runGit(dir, ["branch", "--list", "wip/never-delete"]), /wip\/never-delete/);
   } finally {
     fs.rmSync(wtRoot, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });

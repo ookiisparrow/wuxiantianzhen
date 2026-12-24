@@ -200,6 +200,12 @@ function logDrainError(err: unknown): void {
   console.warn("[workstation] taskQueue.drain failed:", errMsg(err));
 }
 
+export function countCrossScopeBlockingTasks(
+  counts: ReturnType<WorkstationTaskQueue["getSnapshot"]>["counts"],
+): number {
+  return counts.queued + counts.retrying + counts.paused_auth + counts.paused_captcha + counts.dead_letter;
+}
+
 export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record<string, RouteHandler> {
   const { engine, taskQueue, wsHub, forensics, cloud } = deps;
   const inferStage = (rawUrl: string) => {
@@ -315,9 +321,9 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       if (engine.isRunning() || queueCounts.running > 0) {
         return errJson(res, 409, "WORKSTATION_BUSY", "工作站正在执行任务，请等待当前任务完成后再切换抖店店铺");
       }
-      const pendingCrossShopCount = queueCounts.queued + queueCounts.retrying + queueCounts.paused_auth + queueCounts.paused_captcha;
+      const pendingCrossShopCount = countCrossScopeBlockingTasks(queueCounts);
       if (pendingCrossShopCount > 0) {
-        return errJson(res, 409, "WORKSTATION_BUSY", `当前店铺队列仍有 ${pendingCrossShopCount} 条待处理任务，请先执行完或清空队列后再切换抖店店铺`);
+        return errJson(res, 409, "WORKSTATION_BUSY", `当前店铺队列仍有 ${pendingCrossShopCount} 条未清空任务（含待处理/暂停/死信），请先执行完或清空队列后再切换抖店店铺`);
       }
       if (deps.resolvedDispatchWalPath) {
         let hasUnresolvedWal = false;
@@ -454,9 +460,9 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
         return true;
       }
       if (target !== prevStage) {
-        const pendingCrossEnvCount = queueCounts.queued + queueCounts.retrying + queueCounts.paused_auth + queueCounts.paused_captcha;
+        const pendingCrossEnvCount = countCrossScopeBlockingTasks(queueCounts);
         if (pendingCrossEnvCount > 0) {
-          errJson(res, 409, "WORKSTATION_BUSY", `当前环境队列仍有 ${pendingCrossEnvCount} 条待处理任务，请先执行完或清空队列后再切换云端环境`);
+          errJson(res, 409, "WORKSTATION_BUSY", `当前环境队列仍有 ${pendingCrossEnvCount} 条未清空任务（含待处理/暂停/死信），请先执行完或清空队列后再切换云端环境`);
           return true;
         }
         if (deps.resolvedDispatchWalPath) {

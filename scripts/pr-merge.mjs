@@ -227,6 +227,81 @@ function parseJsonOrFail(raw, label) {
   }
 }
 
+export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit } = {}) {
+  const runGit = execGit ?? ((args) => defaultExec("git", ["-c", "core.quotepath=false", ...args], rootDir));
+  const cleanBase = String(baseRef ?? "").trim();
+  const cleanHead = String(headRef ?? "").trim();
+  const expectedHeadSha = String(headSha ?? "").trim().toLowerCase();
+  if (!cleanBase || !cleanHead || cleanHead === cleanBase) {
+    return { synced: false, skippedReason: "no_distinct_head_branch", deletedBranch: null };
+  }
+  let currentBranch = "";
+  try {
+    currentBranch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]);
+  } catch (err) {
+    return { synced: false, skippedReason: `无法读取当前分支：${String(err)}`, deletedBranch: null };
+  }
+  if (currentBranch !== cleanHead) {
+    return { synced: false, skippedReason: `当前工作区位于 ${currentBranch}（非 ${cleanHead}），跳过自动切换`, deletedBranch: null };
+  }
+  try {
+    const dirty = runGit(["status", "--porcelain=v1", "-uall"]);
+    if (dirty) {
+      return { synced: false, skippedReason: "工作区存在未提交改动，跳过自动切换与删分支", deletedBranch: null };
+    }
+  } catch (err) {
+    return { synced: false, skippedReason: `读取工作区状态失败：${String(err)}`, deletedBranch: null };
+  }
+  let localHeadSha = "";
+  try {
+    localHeadSha = runGit(["rev-parse", `refs/heads/${cleanHead}`]).toLowerCase();
+  } catch (err) {
+    return { synced: false, skippedReason: `无法解析本地分支 ${cleanHead}：${String(err)}`, deletedBranch: null };
+  }
+  try {
+    runGit(["fetch", "--no-tags", "origin", cleanBase]);
+    runGit(["merge-base", "--is-ancestor", `refs/heads/${cleanBase}`, `origin/${cleanBase}`]);
+  } catch (err) {
+    return {
+      synced: false,
+      skippedReason: `本地 ${cleanBase} 无法快进到 origin/${cleanBase}（可能存在未推送分叉），已保持在 ${cleanHead}：${String(err)}`,
+      deletedBranch: null,
+    };
+  }
+  try {
+    runGit(["checkout", cleanBase]);
+    runGit(["merge", "--ff-only", `origin/${cleanBase}`]);
+  } catch (err) {
+    return { synced: false, skippedReason: `同步本地 ${cleanBase} 失败：${String(err)}`, deletedBranch: null };
+  }
+
+  let deletedBranch = null;
+  let deleteNote = null;
+  try {
+    const wtList = runGit(["worktree", "list", "--porcelain"]);
+    const inOtherWorktree = wtList.includes(`branch refs/heads/${cleanHead}`);
+    let isBaseAncestor = false;
+    try {
+      runGit(["merge-base", "--is-ancestor", localHeadSha, `origin/${cleanBase}`]);
+      isBaseAncestor = true;
+    } catch {
+      isBaseAncestor = false;
+    }
+    const matchesMergedHead = Boolean(expectedHeadSha && localHeadSha === expectedHeadSha);
+    if (inOtherWorktree) {
+      deleteNote = `分支 ${cleanHead} 仍绑定在其他 worktree，已保留`;
+    } else if (!matchesMergedHead && !isBaseAncestor) {
+      deleteNote = `本地分支 ${cleanHead} (${localHeadSha.slice(0, 7)}) 与已合入提交 (${expectedHeadSha.slice(0, 7) || "unknown"}) 不一致且非 origin/${cleanBase} 祖先，已保留防丢未推送提交`;
+    } else {
+      runGit(["branch", "-D", cleanHead]);
+      deletedBranch = cleanHead;
+    }
+  } catch (err) {
+    deleteNote = `删除旧分支 ${cleanHead} 失败：${String(err)}`;
+  }
+  return { synced: true, baseRef: cleanBase, deletedBranch, ...(deleteNote ? { skippedReason: deleteNote } : {}) };
+}
+
 export function runPrMerge(rootDir, opts = {}) {
   const prNumber = Number(opts.prNumber);
   if (!Number.isInteger(prNumber) || prNumber < 1) {
@@ -267,6 +342,7 @@ export function runPrMerge(rootDir, opts = {}) {
   }
 
   const headSha = String(pr?.head?.sha ?? "").trim();
+  const headRef = String(pr?.head?.ref ?? "").trim();
   const baseSha = String(pr?.base?.sha ?? "").trim();
   const baseRef = String(pr?.base?.ref ?? "main").trim() || "main";
   if (!FULL_SHA_RE.test(headSha) || !FULL_SHA_RE.test(baseSha)) {
@@ -404,9 +480,11 @@ export function runPrMerge(rootDir, opts = {}) {
     return { ok: false, stage: "merge-exec", summary: `执行 gh pr merge 失败：${String(err)}` };
   }
 
+  const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
   return {
     ...payload,
     merged: true,
+    localSync,
     summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过双第三方大模型审查与远端 CI，并完成 --${mergeMethod} 合入`,
   };
 }
@@ -447,6 +525,14 @@ function main() {
     console.log(JSON.stringify(res, null, 2));
   } else if (res.ok) {
     console.log(`[pr:merge] OK${res.dryRun ? " (DRY-RUN)" : ""} — ${res.summary}`);
+    if (res.localSync?.synced) {
+      const brNote = res.localSync.deletedBranch
+        ? `并已删除旧分支 ${res.localSync.deletedBranch}`
+        : (res.localSync.skippedReason ?? "旧分支保留");
+      console.log(`[pr:merge] SYNC — 已切回并快进 ${res.localSync.baseRef}，${brNote}`);
+    } else if (res.localSync?.skippedReason && res.localSync.skippedReason !== "no_distinct_head_branch") {
+      console.log(`[pr:merge] SYNC — 已跳过本地收尾（${res.localSync.skippedReason}）`);
+    }
     if (res.warningTriageHint) {
       console.log(`[pr:merge] NOTE — ${res.warningTriageHint}`);
     }
