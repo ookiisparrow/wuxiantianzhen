@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  DEFAULT_CLAUDE_REVIEW_MODEL,
   evaluateAiReviewReceiptForCommit,
   isGenuineClaudePassReceipt,
 } from "./ai-review-receipt.mjs";
@@ -392,7 +393,7 @@ export function runPrMerge(rootDir, opts = {}) {
     baseCommit: baseSha,
     receiptPath: opts.claudeReceiptPath ?? null,
   });
-  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model claude-opus-5-5 --no-fallback`;
+  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
   if (!claudeEval.ok) {
     return {
       ok: false,

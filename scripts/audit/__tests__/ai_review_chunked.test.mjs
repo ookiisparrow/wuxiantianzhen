@@ -633,7 +633,7 @@ test("high-risk paths demand concrete executable repro evidence and runReviewChu
   assert.equal(merged.meta.durationSeconds, 1);
 });
 
-test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk paths and normalizes aliases/effort suffixes", async () => {
+test("two-tier routing auto-selects claude-sonnet-5-5 only for non-test high-risk paths and normalizes aliases/effort suffixes", async () => {
   const mod = await loadAiReview();
   const prev = {
     WXTZ_AUTHOR_VENDOR: process.env.WXTZ_AUTHOR_VENDOR,
@@ -685,8 +685,8 @@ test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk 
 
     const highRisk = mod.resolveReviewerRouting({ ...mod.parseCliArgs([]), highRisk: true });
     assert.equal(highRisk.tier, "high-risk");
-    assert.equal(highRisk.modelArg, "claude-opus-5-5");
-    assert.equal(highRisk.reviewerModel, "claude-opus-5-5");
+    assert.equal(highRisk.modelArg, "claude-sonnet-5-5");
+    assert.equal(highRisk.reviewerModel, "claude-sonnet-5-5");
     assert.equal(highRisk.reviewerVendor, "anthropic");
     assert.equal(highRisk.effort, "medium");
     assert.deepEqual(highRisk.fallback, {
@@ -702,6 +702,12 @@ test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk 
     assert.equal(aliasOpus.reviewerVendor, "anthropic");
     assert.equal(aliasOpus.effort, "medium");
 
+    const aliasSonnet = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "sonnet"]));
+    assert.equal(aliasSonnet.tier, "explicit");
+    assert.equal(aliasSonnet.modelArg, "claude-sonnet-5-5");
+    assert.equal(aliasSonnet.reviewerVendor, "anthropic");
+    assert.equal(aliasSonnet.effort, "medium");
+
     const suffixed = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "claude-opus-5-5-high"]));
     assert.equal(suffixed.modelArg, "claude-opus-5-5");
     assert.equal(suffixed.effort, "high");
@@ -709,6 +715,10 @@ test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk 
     const explicitXhighSuffix = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "claude-opus-5-5-xhigh"]));
     assert.equal(explicitXhighSuffix.modelArg, "claude-opus-5-5");
     assert.equal(explicitXhighSuffix.effort, "high");
+
+    const explicitSonnetXhighSuffix = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "claude-sonnet-5-5-xhigh"]));
+    assert.equal(explicitSonnetXhighSuffix.modelArg, "claude-sonnet-5-5");
+    assert.equal(explicitSonnetXhighSuffix.effort, "high");
 
     const explicitXhighFlag = mod.resolveReviewerRouting(mod.parseCliArgs(["--model", "opus", "--effort", "xhigh"]));
     assert.equal(explicitXhighFlag.modelArg, "claude-opus-5-5");
@@ -740,7 +750,7 @@ test("two-tier routing auto-selects claude-opus-5-5 only for non-test high-risk 
 
     process.env.AI_REVIEW_EFFORT = "xhigh";
     const clamped = mod.resolveReviewerRouting({ ...mod.parseCliArgs([]), highRisk: true });
-    assert.equal(clamped.modelArg, "claude-opus-5-5");
+    assert.equal(clamped.modelArg, "claude-sonnet-5-5");
     assert.equal(clamped.effort, "high");
   } finally {
     for (const [k, v] of Object.entries(prev)) {
@@ -777,7 +787,7 @@ test("mixed-risk diffs route per chunk, fall back to default Gemini on third-par
       .map((line) => JSON.parse(line));
     assert.equal(healthyCalls.length, 2);
     assert.equal(healthyCalls[0].model, null);
-    assert.equal(healthyCalls[1].model, "claude-opus-5-5");
+    assert.equal(healthyCalls[1].model, "claude-sonnet-5-5");
     assert.equal(healthyCalls[1].effort, "medium");
 
     const quotaLog = path.join(binDir, "quota.jsonl");
@@ -817,12 +827,12 @@ process.stdout.write(JSON.stringify({
     assert.equal(fallbackVerdict.status, "warn");
     assert.equal(fallbackVerdict.meta.tier, "fallback");
     assert.equal(fallbackVerdict.meta.fallbackUsed, true);
-    assert.equal(fallbackVerdict.meta.fallbackFrom, "claude-opus-5-5");
+    assert.equal(fallbackVerdict.meta.fallbackFrom, "claude-sonnet-5-5");
     assert.equal(
-      fallbackVerdict.warnings.some((w) => w.title === "Quota fallback degraded review from claude-opus-5-5 to default Gemini"),
+      fallbackVerdict.warnings.some((w) => w.title === "Quota fallback degraded review from claude-sonnet-5-5 to default Gemini"),
       true,
     );
-    assert.match(fallbackRun.stderr, /\[review:ai\] WARN.*claude-opus-5-5/);
+    assert.match(fallbackRun.stderr, /\[review:ai\] WARN.*claude-sonnet-5-5/);
     const quotaCalls = fs
       .readFileSync(quotaLog, "utf8")
       .trim()
@@ -830,7 +840,7 @@ process.stdout.write(JSON.stringify({
       .map((line) => JSON.parse(line));
     assert.deepEqual(
       quotaCalls.map((c) => c.model),
-      [null, "claude-opus-5-5", null],
+      [null, "claude-sonnet-5-5", null],
     );
     assert.equal(mod.evaluateAiReviewReceipt(repoDir).status, "warn");
 
@@ -902,7 +912,7 @@ process.stdout.write(JSON.stringify({
         routing: mod.resolveReviewerRouting({ highRisk: true }),
         invokeChunk(_prompt, chunk, chunkRouting) {
           midModels.push(chunkRouting.modelArg);
-          if (chunk.index === 2 && chunkRouting.modelArg === "claude-opus-5-5") {
+          if (chunk.index === 2 && chunkRouting.modelArg === "claude-sonnet-5-5") {
             return {
               kind: "runner_error",
               ok: false,
@@ -926,11 +936,11 @@ process.stdout.write(JSON.stringify({
       },
     );
     assert.equal(midFallback.status, "warn");
-    assert.deepEqual(midModels, ["claude-opus-5-5", "claude-opus-5-5", null, null]);
+    assert.deepEqual(midModels, ["claude-sonnet-5-5", "claude-sonnet-5-5", null, null]);
     assert.equal(midFallback.meta.reviewerVendor, "anthropic+google");
-    assert.equal(midFallback.meta.reviewerModel, "claude-opus-5-5+default");
+    assert.equal(midFallback.meta.reviewerModel, "claude-sonnet-5-5+default");
     assert.equal(midFallback.meta.fallbackUsed, true);
-    assert.equal(midFallback.meta.fallbackFrom, "claude-opus-5-5");
+    assert.equal(midFallback.meta.fallbackFrom, "claude-sonnet-5-5");
     assert.equal(midFallback.warnings.length, 1);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });

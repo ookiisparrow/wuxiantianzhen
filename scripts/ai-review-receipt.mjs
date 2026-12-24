@@ -6,6 +6,7 @@ import { computeWorktreeState, resolveCommitSha, resolveCommitTreeHash } from ".
 
 export const AI_REVIEW_RECEIPT_REL_PATH = ".local-dev/ai-review-receipt.json";
 export const AI_REVIEW_RECEIPT_SCHEMA_VERSION = 4;
+export const DEFAULT_CLAUDE_REVIEW_MODEL = "claude-sonnet-5-5";
 export const DEFAULT_EFFORT = "medium";
 
 export const VALID_REVIEW_STATUSES = new Set(["pass", "warn", "block"]);
