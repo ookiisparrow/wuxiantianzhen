@@ -9,7 +9,9 @@ import {
   assertReadOnlyTcbCommands,
   evaluatePrepaidYarnZeroInventory,
   extractDocsFromTcbOutput,
+  loadPrepaidYarnPrecheckFromDbJson,
   loadPrepaidYarnPrecheckFromTcb,
+  parsePrecheckCliArgs,
 } from "../../../../scripts/audit-prepaid-yarn.ts";
 
 test("PR-02a slim pre-release verifier reports eligible when legacy keys and in-flight packages are zero", () => {
@@ -17,8 +19,8 @@ test("PR-02a slim pre-release verifier reports eligible when legacy keys and in-
     {
       configDocs: [{ _id: "system_settings" }],
       orderPackages: [
-        { sourceType: "made_to_order", status: "shipped" },
-        { sourceType: "ready_stock", status: "signed" },
+        { isReadyStockReuse: false, status: "shipped" },
+        { isReadyStockReuse: true, status: "signed" },
       ],
     },
     "unit:clean",
@@ -36,8 +38,8 @@ test("PR-02a slim pre-release verifier flags legacy yarn_prepaid_* keys and in-f
     {
       configDocs: [{ _id: "yarn_prepaid_bal:w1" }, { _id: "yarn_prepaid_used:pkg1" }],
       orderPackages: [
-        { sourceType: "ready_stock", status: "dispatched" },
-        { sourceType: "made_to_order", status: "shipped", aftersaleState: "in_transit_intercept" },
+        { isReadyStockReuse: true, status: "waiting_dispatch" },
+        { isReadyStockReuse: false, status: "shipped", aftersaleState: "in_transit_intercept" },
       ],
     },
     "unit:dirty",
@@ -49,10 +51,14 @@ test("PR-02a slim pre-release verifier flags legacy yarn_prepaid_* keys and in-f
   assert.equal(report.eligibleForReleaseCutover, false);
 });
 
-test("assertReadOnlyTcbCommands rejects non-QUERY and write operators fail-closed", () => {
+test("assertReadOnlyTcbCommands enforces strict find-key allowlist and QUERY-only fail-closed", () => {
   assert.doesNotThrow(() => {
     assertReadOnlyTcbCommands([
-      { TableName: COLLECTIONS.CONFIG, CommandType: "QUERY", Command: JSON.stringify({ find: COLLECTIONS.CONFIG }) },
+      {
+        TableName: COLLECTIONS.CONFIG,
+        CommandType: "QUERY",
+        Command: JSON.stringify({ find: COLLECTIONS.CONFIG, filter: {}, sort: { _id: 1 }, skip: 0, limit: 100 }),
+      },
     ]);
   });
   assert.throws(
@@ -68,17 +74,28 @@ test("assertReadOnlyTcbCommands rejects non-QUERY and write operators fail-close
         {
           TableName: COLLECTIONS.CONFIG,
           CommandType: "QUERY",
-          Command: JSON.stringify({ find: COLLECTIONS.CONFIG, delete: true }),
+          Command: JSON.stringify({ find: COLLECTIONS.CONFIG, aggregate: [] }),
         },
       ]),
-    /write operator/i,
+    /disallowed key/i,
   );
 });
 
-test("extractDocsFromTcbOutput ignores plain-text Result fields and omits raw payload snippets on errors", () => {
-  const docs = extractDocsFromTcbOutput(JSON.stringify({ Result: "ok", Data: [{ _id: "yarn_prepaid_bal:w1" }] }));
-  assert.deepEqual(docs, [{ _id: "yarn_prepaid_bal:w1" }]);
+test("extractDocsFromTcbOutput decodes stringified docs, rejects error envelopes and malformed docs, and omits raw secrets", () => {
+  const stringifiedDocs = extractDocsFromTcbOutput(
+    JSON.stringify({ Result: "ok", Data: [JSON.stringify({ _id: "yarn_prepaid_bal:w1", value: { balanceFen: 500 } })] }),
+  );
+  assert.equal(stringifiedDocs.length, 1);
+  assert.equal(stringifiedDocs[0]?._id, "yarn_prepaid_bal:w1");
 
+  assert.throws(
+    () => extractDocsFromTcbOutput(JSON.stringify({ Response: { Error: { Code: "AuthFailure" } } })),
+    /error envelope/i,
+  );
+  assert.throws(
+    () => extractDocsFromTcbOutput(JSON.stringify({ Data: [{ missingId: true }] })),
+    /missing required string _id/i,
+  );
   assert.throws(
     () => extractDocsFromTcbOutput(JSON.stringify({ secretWeaverId: "SUPER_SECRET_ID_123" })),
     (err: unknown) => {
@@ -90,7 +107,42 @@ test("extractDocsFromTcbOutput ignores plain-text Result fields and omits raw pa
   );
 });
 
-test("loadPrepaidYarnPrecheckFromTcb issues scoped read-only queries and CLI respects --fail-on-anomaly without mutating db file", () => {
+test("loadPrepaidYarnPrecheckFromDbJson supports collections wrapper and rejects missing config collection", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr02a-wrap-"));
+  try {
+    const wrappedPath = path.join(tmpDir, "wrapped.json");
+    fs.writeFileSync(
+      wrappedPath,
+      JSON.stringify({
+        collections: {
+          [COLLECTIONS.CONFIG]: [{ _id: "yarn_prepaid_bal:w1" }],
+          [COLLECTIONS.ORDER_PACKAGES]: [{ _id: "pkg_1", isReadyStockReuse: true, status: "making" }],
+        },
+      }),
+      "utf8",
+    );
+    const loaded = loadPrepaidYarnPrecheckFromDbJson(wrappedPath);
+    assert.equal(loaded.configDocs.length, 1);
+    assert.equal(loaded.orderPackages.length, 1);
+    assert.equal(evaluatePrepaidYarnZeroInventory(loaded).eligibleForReleaseCutover, false);
+
+    const missingCfgPath = path.join(tmpDir, "missing.json");
+    fs.writeFileSync(missingCfgPath, JSON.stringify({ collections: {} }), "utf8");
+    assert.throws(() => loadPrepaidYarnPrecheckFromDbJson(missingCfgPath), /missing required/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parsePrecheckCliArgs rejects unknown flags fail-closed and CLI respects --fail-on-anomaly without mutating db file", () => {
+  assert.throws(() => parsePrecheckCliArgs(["--export-dir", "./snap"]), /Unknown argument/i);
+  assert.throws(() => parsePrecheckCliArgs(["--db-file", "a.json", "--tcb-env-id", "env1"]), /at most one/i);
+  assert.deepEqual(parsePrecheckCliArgs(["--tcb-env-id", "cloud1-test", "--fail-on-anomaly"]), {
+    tcbEnvId: "cloud1-test",
+    failOnAnomaly: true,
+    help: false,
+  });
+
   const seenFilters: Record<string, unknown>[] = [];
   const input = loadPrepaidYarnPrecheckFromTcb({
     envId: "cloud1-test",
@@ -102,11 +154,11 @@ test("loadPrepaidYarnPrecheckFromTcb issues scoped read-only queries and CLI res
     },
   });
   assert.equal(input.configDocs.length, 0);
-  assert.equal(input.orderPackages.length, 0);
   assert.equal(seenFilters.length, 2);
   assert.equal(seenFilters[0]?.find, COLLECTIONS.CONFIG);
-  assert.equal(seenFilters[1]?.find, COLLECTIONS.ORDER_PACKAGES);
-  assert.ok("$or" in ((seenFilters[1]?.filter as Record<string, unknown>) ?? {}));
+  assert.deepEqual(seenFilters[1]?.filter, {
+    $or: [{ isReadyStockReuse: true }, { aftersaleState: "in_transit_intercept" }],
+  });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr02a-slim-"));
   try {

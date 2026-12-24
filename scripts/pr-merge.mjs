@@ -227,10 +227,11 @@ function parseJsonOrFail(raw, label) {
   }
 }
 
-export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, execGit } = {}) {
+export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit } = {}) {
   const runGit = execGit ?? ((args) => defaultExec("git", ["-c", "core.quotepath=false", ...args], rootDir));
   const cleanBase = String(baseRef ?? "").trim();
   const cleanHead = String(headRef ?? "").trim();
+  const expectedHeadSha = String(headSha ?? "").trim().toLowerCase();
   if (!cleanBase || !cleanHead || cleanHead === cleanBase) {
     return { synced: false, skippedReason: "no_distinct_head_branch", deletedBranch: null };
   }
@@ -251,6 +252,12 @@ export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, execGit } =
   } catch (err) {
     return { synced: false, skippedReason: `读取工作区状态失败：${String(err)}`, deletedBranch: null };
   }
+  let localHeadSha = "";
+  try {
+    localHeadSha = runGit(["rev-parse", `refs/heads/${cleanHead}`]).toLowerCase();
+  } catch (err) {
+    return { synced: false, skippedReason: `无法解析本地分支 ${cleanHead}：${String(err)}`, deletedBranch: null };
+  }
   try {
     runGit(["fetch", "--no-tags", "origin", cleanBase]);
     runGit(["checkout", cleanBase]);
@@ -264,8 +271,18 @@ export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, execGit } =
   try {
     const wtList = runGit(["worktree", "list", "--porcelain"]);
     const inOtherWorktree = wtList.includes(`branch refs/heads/${cleanHead}`);
+    let isBaseAncestor = false;
+    try {
+      runGit(["merge-base", "--is-ancestor", localHeadSha, `origin/${cleanBase}`]);
+      isBaseAncestor = true;
+    } catch {
+      isBaseAncestor = false;
+    }
+    const matchesMergedHead = Boolean(expectedHeadSha && localHeadSha === expectedHeadSha);
     if (inOtherWorktree) {
       deleteNote = `分支 ${cleanHead} 仍绑定在其他 worktree，已保留`;
+    } else if (!matchesMergedHead && !isBaseAncestor) {
+      deleteNote = `本地分支 ${cleanHead} (${localHeadSha.slice(0, 7)}) 与已合入提交 (${expectedHeadSha.slice(0, 7) || "unknown"}) 不一致且非 origin/${cleanBase} 祖先，已保留防丢未推送提交`;
     } else {
       runGit(["branch", "-D", cleanHead]);
       deletedBranch = cleanHead;
@@ -454,7 +471,7 @@ export function runPrMerge(rootDir, opts = {}) {
     return { ok: false, stage: "merge-exec", summary: `执行 gh pr merge 失败：${String(err)}` };
   }
 
-  const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, execGit });
+  const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
   return {
     ...payload,
     merged: true,

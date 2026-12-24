@@ -22,23 +22,27 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const TEMP_BRANCH_RE = /^(?:subagent-|swarm\/|[^/]+-fork-\d{8}-\d{4}-[0-9a-fA-F]+$)/;
 export const FEATURE_BRANCH_RE = /^(?:feat|fix|chore|docs|refactor|perf|test)\//;
 
-export function fetchMergedPrBranches(rootDir = ROOT) {
+export function fetchMergedPrHeads(rootDir = ROOT) {
   try {
-    const raw = execFileSync("gh", ["pr", "list", "--state", "merged", "--limit", "100", "--json", "headRefName"], {
+    const raw = execFileSync("gh", ["pr", "list", "--state", "merged", "--limit", "100", "--json", "headRefName,headRefOid"], {
       cwd: rootDir,
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const rows = JSON.parse(raw);
-    return new Set(
-      (Array.isArray(rows) ? rows : [])
-        .map((r) => (typeof r?.headRefName === "string" ? r.headRefName.trim() : ""))
-        .filter(Boolean),
-    );
+    const map = new Map();
+    for (const r of Array.isArray(rows) ? rows : []) {
+      const name = typeof r?.headRefName === "string" ? r.headRefName.trim() : "";
+      const oid = typeof r?.headRefOid === "string" ? r.headRefOid.trim().toLowerCase() : "";
+      if (!name || !/^[0-9a-f]{40}$/.test(oid)) continue;
+      if (!map.has(name)) map.set(name, new Set());
+      map.get(name).add(oid);
+    }
+    return map;
   } catch (err) {
     console.warn(`[branches:clean] 读取已合入 PR 列表失败（跳过 --include-merged-prs）：${String(err)}`);
-    return new Set();
+    return new Map();
   }
 }
 
@@ -96,7 +100,7 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
 
   const refsRes = tryGit(rootDir, [
     "for-each-ref",
-    "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short)",
+    "--format=%(refname:short)\t%(objectname)\t%(objectname:short)\t%(committerdate:short)",
     "refs/heads",
   ]);
   const allBranches = refsRes.ok && refsRes.out
@@ -104,8 +108,8 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
         .split(/\r?\n/)
         .filter(Boolean)
         .map((line) => {
-          const [name, sha, date] = line.split("\t");
-          return { name, sha, date };
+          const [name, fullSha, sha, date] = line.split("\t");
+          return { name, fullSha: (fullSha ?? "").toLowerCase(), sha, date };
         })
     : [];
 
@@ -129,25 +133,36 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
   const skippedUnmerged = [];
   const outsideScope = [];
   const isPidAliveFn = opts.isPidAlive ?? isPidAlive;
-  const mergedPrBranches = opts.mergedPrBranches instanceof Set
-    ? opts.mergedPrBranches
+  const mergedPrHeads = opts.mergedPrHeads instanceof Map
+    ? opts.mergedPrHeads
     : opts.includeMergedPrs
-      ? fetchMergedPrBranches(rootDir)
+      ? fetchMergedPrHeads(rootDir)
       : null;
 
   for (const b of allBranches) {
     if (b.name === baseBranch || b.name === currentBranch) continue;
     const isTempBranch = TEMP_BRANCH_RE.test(b.name);
-    const isMergedPrFeature = Boolean(mergedPrBranches && FEATURE_BRANCH_RE.test(b.name) && mergedPrBranches.has(b.name));
-    if (!isTempBranch && !isMergedPrFeature) {
+    const prOids = mergedPrHeads && FEATURE_BRANCH_RE.test(b.name) ? mergedPrHeads.get(b.name) : null;
+    if (!isTempBranch && !prOids) {
       outsideScope.push(b);
       continue;
     }
 
     const isAncestor = tryGit(rootDir, ["merge-base", "--is-ancestor", `refs/heads/${b.name}`, `refs/heads/${baseBranch}`]).ok;
-    const isMerged = isAncestor || isMergedPrFeature;
+    let matchesMergedPrHead = false;
+    if (!isAncestor && prOids) {
+      for (const oid of prOids) {
+        const cleanOid = String(oid).trim().toLowerCase();
+        if (!cleanOid) continue;
+        if (b.fullSha === cleanOid || tryGit(rootDir, ["merge-base", "--is-ancestor", `refs/heads/${b.name}`, cleanOid]).ok) {
+          matchesMergedPrHead = true;
+          break;
+        }
+      }
+    }
+    const isMerged = isAncestor || matchesMergedPrHead;
     const wt = worktreeByBranch.get(b.name) ?? null;
-    const entry = { ...b, forceDelete: !isAncestor && isMergedPrFeature };
+    const entry = { ...b, forceDelete: !isAncestor && matchesMergedPrHead };
 
     if (!isMerged) {
       skippedUnmerged.push({ ...entry, worktreePath: wt?.path ?? null });
