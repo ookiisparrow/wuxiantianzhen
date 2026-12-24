@@ -29,6 +29,7 @@ const {
   evaluateDeepseekPrComment,
   parsePrMergeArgs,
   runPrMerge,
+  syncLocalMainAfterMerge,
 } = prMergeMod;
 
 function runGit(cwd, args) {
@@ -635,5 +636,39 @@ test("buildWarningTriageHint and runPrMerge surface non-blocking warning reminde
     assert.equal(dryClean.warningTriageHint, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("syncLocalMainAfterMerge switches clean checkout back to main, fast-forwards, and deletes merged source branch while skipping dirty/other checkouts", () => {
+  const { dir, featSha } = initTempRepo();
+  const bareOrigin = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr-origin-"));
+  try {
+    runGit(bareOrigin, ["init", "--bare", "-b", "main"]);
+    runGit(dir, ["remote", "add", "origin", bareOrigin]);
+    runGit(dir, ["push", "origin", "main"]);
+    runGit(dir, ["push", "origin", "feat/sample"]);
+
+    fs.writeFileSync(path.join(dir, "untracked.tmp"), "dirty\n", "utf8");
+    const dirtySkip = syncLocalMainAfterMerge(dir, { baseRef: "main", headRef: "feat/sample" });
+    assert.equal(dirtySkip.synced, false);
+    assert.match(dirtySkip.skippedReason ?? "", /未提交改动/);
+    assert.equal(runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"]), "feat/sample");
+    fs.unlinkSync(path.join(dir, "untracked.tmp"));
+
+    // Advance origin/main to simulate GitHub merge
+    runGit(dir, ["push", "origin", `${featSha}:refs/heads/main`]);
+    const synced = syncLocalMainAfterMerge(dir, { baseRef: "main", headRef: "feat/sample" });
+    assert.equal(synced.synced, true, JSON.stringify(synced));
+    assert.equal(synced.deletedBranch, "feat/sample");
+    assert.equal(runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert.equal(runGit(dir, ["rev-parse", "HEAD"]), featSha);
+    assert.equal(runGit(dir, ["branch", "--list", "feat/sample"]), "");
+
+    const alreadyOnMain = syncLocalMainAfterMerge(dir, { baseRef: "main", headRef: "feat/other" });
+    assert.equal(alreadyOnMain.synced, false);
+    assert.match(alreadyOnMain.skippedReason ?? "", /当前工作区位于 main/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(bareOrigin, { recursive: true, force: true });
   }
 });

@@ -7,9 +7,10 @@
  * refuses to remove any linked worktree that contains uncommitted files or live lock PIDs.
  *
  * Usage:
- *   npm run branches:clean                             # dry-run listing only
- *   npm run branches:clean -- --apply                  # delete standalone merged temp branches
- *   npm run branches:clean -- --apply --with-worktrees # also remove clean merged worktrees, then delete branches
+ *   npm run branches:clean                                                # dry-run listing only
+ *   npm run branches:clean -- --apply                                     # delete standalone merged temp branches
+ *   npm run branches:clean -- --apply --with-worktrees                    # also remove clean merged worktrees (incl. detached), then delete branches
+ *   npm run branches:clean -- --include-merged-prs --apply                # also delete local feature branches confirmed merged on GitHub (incl. squash)
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -19,6 +20,27 @@ import { inspectWorktreeActivePids, isPidAlive } from "./worktree-env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const TEMP_BRANCH_RE = /^(?:subagent-|swarm\/|[^/]+-fork-\d{8}-\d{4}-[0-9a-fA-F]+$)/;
+export const FEATURE_BRANCH_RE = /^(?:feat|fix|chore|docs|refactor|perf|test)\//;
+
+export function fetchMergedPrBranches(rootDir = ROOT) {
+  try {
+    const raw = execFileSync("gh", ["pr", "list", "--state", "merged", "--limit", "100", "--json", "headRefName"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const rows = JSON.parse(raw);
+    return new Set(
+      (Array.isArray(rows) ? rows : [])
+        .map((r) => (typeof r?.headRefName === "string" ? r.headRefName.trim() : ""))
+        .filter(Boolean),
+    );
+  } catch (err) {
+    console.warn(`[branches:clean] 读取已合入 PR 列表失败（跳过 --include-merged-prs）：${String(err)}`);
+    return new Set();
+  }
+}
 
 function tryGit(rootDir, args) {
   try {
@@ -47,9 +69,13 @@ function parseWorktrees(porcelainText) {
     }
     if (line.startsWith("worktree ")) {
       if (current) worktrees.push(current);
-      current = { path: line.slice("worktree ".length).trim(), branch: null, prunable: false };
+      current = { path: line.slice("worktree ".length).trim(), head: null, branch: null, detached: false, prunable: false };
+    } else if (current && line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim();
     } else if (current && line.startsWith("branch refs/heads/")) {
       current.branch = line.slice("branch refs/heads/".length).trim();
+    } else if (current && line === "detached") {
+      current.detached = true;
     } else if (current && line.startsWith("prunable")) {
       current.prunable = true;
     }
@@ -97,35 +123,45 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
 
   const standaloneMerged = [];
   const worktreeMergedClean = [];
+  const detachedWorktreeClean = [];
   const skippedActiveWorktree = [];
   const skippedDirtyWorktree = [];
   const skippedUnmerged = [];
   const outsideScope = [];
   const isPidAliveFn = opts.isPidAlive ?? isPidAlive;
+  const mergedPrBranches = opts.mergedPrBranches instanceof Set
+    ? opts.mergedPrBranches
+    : opts.includeMergedPrs
+      ? fetchMergedPrBranches(rootDir)
+      : null;
 
   for (const b of allBranches) {
     if (b.name === baseBranch || b.name === currentBranch) continue;
-    if (!TEMP_BRANCH_RE.test(b.name)) {
+    const isTempBranch = TEMP_BRANCH_RE.test(b.name);
+    const isMergedPrFeature = Boolean(mergedPrBranches && FEATURE_BRANCH_RE.test(b.name) && mergedPrBranches.has(b.name));
+    if (!isTempBranch && !isMergedPrFeature) {
       outsideScope.push(b);
       continue;
     }
 
-    const isMerged = tryGit(rootDir, ["merge-base", "--is-ancestor", `refs/heads/${b.name}`, `refs/heads/${baseBranch}`]).ok;
+    const isAncestor = tryGit(rootDir, ["merge-base", "--is-ancestor", `refs/heads/${b.name}`, `refs/heads/${baseBranch}`]).ok;
+    const isMerged = isAncestor || isMergedPrFeature;
     const wt = worktreeByBranch.get(b.name) ?? null;
+    const entry = { ...b, forceDelete: !isAncestor && isMergedPrFeature };
 
     if (!isMerged) {
-      skippedUnmerged.push({ ...b, worktreePath: wt?.path ?? null });
+      skippedUnmerged.push({ ...entry, worktreePath: wt?.path ?? null });
       continue;
     }
 
     if (!wt) {
-      standaloneMerged.push(b);
+      standaloneMerged.push(entry);
       continue;
     }
 
     const existsOnDisk = fs.existsSync(wt.path);
     if (!existsOnDisk || wt.prunable) {
-      worktreeMergedClean.push({ ...b, worktreePath: wt.path, worktreeState: "missing_or_prunable" });
+      worktreeMergedClean.push({ ...entry, worktreePath: wt.path, worktreeState: "missing_or_prunable" });
       continue;
     }
 
@@ -133,7 +169,7 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
     if (activePids.length > 0) {
       const pidSummary = activePids.map((h) => `${h.pid} (${h.file})`).join(", ");
       skippedActiveWorktree.push({
-        ...b,
+        ...entry,
         worktreePath: wt.path,
         activePids,
         reason: `存在存活进程持有锁: ${pidSummary}`,
@@ -143,18 +179,50 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
 
     const wtStatus = tryGit(wt.path, ["status", "--porcelain=v1", "-uall"]);
     if (!wtStatus.ok) {
-      skippedDirtyWorktree.push({ ...b, worktreePath: wt.path, reason: `无法读取 worktree 状态: ${wtStatus.error}` });
+      skippedDirtyWorktree.push({ ...entry, worktreePath: wt.path, reason: `无法读取 worktree 状态: ${wtStatus.error}` });
       continue;
     }
     const dirtyLines = wtStatus.out ? wtStatus.out.split(/\r?\n/).filter(Boolean) : [];
     if (dirtyLines.length > 0) {
       skippedDirtyWorktree.push({
-        ...b,
+        ...entry,
         worktreePath: wt.path,
         reason: `存在 ${dirtyLines.length} 处未提交文件`,
       });
     } else {
-      worktreeMergedClean.push({ ...b, worktreePath: wt.path, worktreeState: "clean" });
+      worktreeMergedClean.push({ ...entry, worktreePath: wt.path, worktreeState: "clean" });
+    }
+  }
+
+  for (const wt of worktrees) {
+    if (!wt.detached || wt.branch) continue;
+    const isMainWorktree = fs.existsSync(wt.path) && fs.realpathSync(wt.path) === rootReal;
+    if (isMainWorktree) continue;
+    const sha = (wt.head ?? "").slice(0, 7);
+    const isAncestor = wt.head ? tryGit(rootDir, ["merge-base", "--is-ancestor", wt.head, `refs/heads/${baseBranch}`]).ok : false;
+    if (!isAncestor) continue;
+    const existsOnDisk = fs.existsSync(wt.path);
+    if (!existsOnDisk || wt.prunable) {
+      detachedWorktreeClean.push({ name: `(detached:${sha})`, sha, worktreePath: wt.path, worktreeState: "missing_or_prunable" });
+      continue;
+    }
+    const activePids = inspectWorktreeActivePids(wt.path, isPidAliveFn);
+    if (activePids.length > 0) {
+      const pidSummary = activePids.map((h) => `${h.pid} (${h.file})`).join(", ");
+      skippedActiveWorktree.push({ name: `(detached:${sha})`, sha, worktreePath: wt.path, activePids, reason: `存在存活进程持有锁: ${pidSummary}` });
+      continue;
+    }
+    const wtStatus = tryGit(wt.path, ["status", "--porcelain=v1", "-uall"]);
+    const dirtyLines = wtStatus.ok && wtStatus.out ? wtStatus.out.split(/\r?\n/).filter(Boolean) : [];
+    if (!wtStatus.ok || dirtyLines.length > 0) {
+      skippedDirtyWorktree.push({
+        name: `(detached:${sha})`,
+        sha,
+        worktreePath: wt.path,
+        reason: wtStatus.ok ? `存在 ${dirtyLines.length} 处未提交文件` : `无法读取 worktree 状态: ${wtStatus.error}`,
+      });
+    } else {
+      detachedWorktreeClean.push({ name: `(detached:${sha})`, sha, worktreePath: wt.path, worktreeState: "clean" });
     }
   }
 
@@ -163,6 +231,7 @@ export function planBranchCleanup(rootDir = ROOT, opts = {}) {
     currentBranch,
     standaloneMerged,
     worktreeMergedClean,
+    detachedWorktreeClean,
     skippedActiveWorktree,
     skippedDirtyWorktree,
     skippedUnmerged,
@@ -192,7 +261,7 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
   }
 
   for (const item of plan.standaloneMerged) {
-    const res = tryGit(rootDir, ["branch", "-d", item.name]);
+    const res = tryGit(rootDir, ["branch", item.forceDelete ? "-D" : "-d", item.name]);
     if (res.ok) deletedBranches.push(item.name);
     else errors.push(`删除独立分支 ${item.name} 失败：${res.error}`);
   }
@@ -201,10 +270,11 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
     let needsPrune = false;
     const readyToDeleteBranches = [];
     const isPidAliveFn = opts.isPidAlive ?? isPidAlive;
-    for (const item of plan.worktreeMergedClean) {
+    for (const item of [...plan.worktreeMergedClean, ...(plan.detachedWorktreeClean ?? [])]) {
+      const isDetached = !item.date && String(item.name).startsWith("(detached:");
       if (item.worktreeState === "missing_or_prunable") {
         needsPrune = true;
-        readyToDeleteBranches.push(item);
+        if (!isDetached) readyToDeleteBranches.push(item);
       } else {
         const activePids = inspectWorktreeActivePids(item.worktreePath, isPidAliveFn);
         if (activePids.length > 0) {
@@ -218,7 +288,7 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
           continue;
         }
         removedWorktrees.push(item.worktreePath);
-        readyToDeleteBranches.push(item);
+        if (!isDetached) readyToDeleteBranches.push(item);
       }
     }
     if (needsPrune) {
@@ -226,7 +296,7 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
       if (!pruneRes.ok) errors.push(`git worktree prune 失败：${pruneRes.error}`);
     }
     for (const item of readyToDeleteBranches) {
-      const res = tryGit(rootDir, ["branch", "-d", item.name]);
+      const res = tryGit(rootDir, ["branch", item.forceDelete ? "-D" : "-d", item.name]);
       if (res.ok) deletedBranches.push(item.name);
       else errors.push(`删除已卸 worktree 分支 ${item.name} 失败：${res.error}`);
     }
@@ -254,9 +324,13 @@ export function formatCleanupReport(result, opts = {}) {
     lines.push(`   - ${b.name} (${b.sha}, ${b.date})`);
   }
 
-  lines.push(`\n2) 已合并进 ${plan.baseBranch} 且挂在干净/已失效旧 worktree 上：${plan.worktreeMergedClean.length} 条`);
+  const detachedClean = plan.detachedWorktreeClean ?? [];
+  lines.push(`\n2) 已合并进 ${plan.baseBranch} 且挂在干净/已失效旧 worktree 上：${plan.worktreeMergedClean.length + detachedClean.length} 条`);
   for (const b of plan.worktreeMergedClean) {
     lines.push(`   - ${b.name} (${b.sha}, ${b.date}) [${b.worktreeState}]`);
+  }
+  for (const d of detachedClean) {
+    lines.push(`   - ${d.name} [${d.worktreeState}] -> ${d.worktreePath}`);
   }
 
   const skippedActiveWorktree = plan.skippedActiveWorktree ?? [];
@@ -303,8 +377,9 @@ const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileUR
 if (isEntrypoint) {
   const apply = process.argv.includes("--apply");
   const withWorktrees = process.argv.includes("--with-worktrees");
+  const includeMergedPrs = process.argv.includes("--include-merged-prs");
   const asJson = process.argv.includes("--json");
-  const result = executeBranchCleanup(ROOT, { apply, withWorktrees });
+  const result = executeBranchCleanup(ROOT, { apply, withWorktrees, includeMergedPrs });
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));
   } else {

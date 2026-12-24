@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { DEFAULT_HOT_FOLDER_STABILITY_MS } from "../../packages/workstation/src/engine/cruiseAndStockOps.ts";
 import { sleep, waitForCondition } from "./_lib/cloudSim.ts";
 import {
   SIM_STYLES,
@@ -57,7 +58,7 @@ async function main(): Promise<void> {
     await stack.seedWeavers(weavers, { dailyCapacityMin: 480, stickerQty: 8 });
     await stack.spawnWorkstationProcess();
 
-    const { cloudInvoke, cleanupCloudOrders, wsApi, wsStatus, chaosReset, chaosSeed, chaosConfig, chaosCaptchaSolve, chaosWsPush, chaosState, runScenario, hotFolderDir, wsWalPath } = stack;
+    const { cloudInvoke, cleanupCloudOrders, wsApi, wsStatus, chaosReset, chaosSeed, chaosConfig, chaosCaptchaSolve, chaosWsPush, chaosState, runScenario, wsWalPath } = stack;
     const mkReady = (targetWeaver: (typeof weavers)[number], externalOrderId: string) =>
       stack.createReadyToShipPackageForWeaver(weavers, { targetWeaver, externalOrderId });
 
@@ -391,10 +392,16 @@ async function main(): Promise<void> {
       });
       await chaosSeed({ products: baseProducts, addresses: baseAddresses, orders: a6Orders, aftersales: [], parcels: [makeTwinParcel({ orderId: makeOrderId(6, 1), trackingNo: "YD770060001001", pickedUp: true })], shippingBills: [] });
 
-      const processedDir = path.join(hotFolderDir, "processed");
-      const resolveExported = (savedPath: string) => (fs.existsSync(savedPath) ? savedPath : path.join(processedDir, path.basename(savedPath)));
+      const backdatePastStability = (filePath: string) => {
+        if (!fs.existsSync(filePath)) return;
+        const past = new Date(Date.now() - DEFAULT_HOT_FOLDER_STABILITY_MS - 1_000);
+        fs.utimesSync(filePath, past, past);
+      };
       const expOrders = (await wsApi<{ status: string; savedPath?: string }>("POST", "/api/workstation/export/trigger", { reportKind: "orders", lookbackDays: 7 })).json.data;
       assert(expOrders?.status === "downloaded" && expOrders.savedPath);
+      const scopedHotDir = path.dirname(expOrders.savedPath);
+      const processedDir = path.join(scopedHotDir, "processed");
+      const resolveExported = (savedPath: string) => (fs.existsSync(savedPath) ? savedPath : path.join(processedDir, path.basename(savedPath)));
       const ordersBytes = fs.readFileSync(resolveExported(expOrders.savedPath));
       assert(ordersBytes.length > 0);
 
@@ -404,17 +411,25 @@ async function main(): Promise<void> {
       const isDeflateXlsx = parcelsBytes.length >= 4 && parcelsBytes[0] === 0x50 && parcelsBytes[1] === 0x4b && parcelsBytes[2] === 0x03 && parcelsBytes[3] === 0x04;
       assert(isDeflateXlsx, "Expected PK header on parcels .xlsx");
 
-      const pairCsvPath = path.join(hotFolderDir, "aftersales_pair_a6.csv");
+      const pairCsvPath = path.join(scopedHotDir, "aftersales_pair_a6.csv");
       const pairCsvContent = `\uFEFF售后单号,子订单编号,售后状态,退款原因\nAS_A6_PAIR_01,${makeOrderId(6, 999)},售后关闭,配对核验\n`;
       fs.writeFileSync(pairCsvPath, pairCsvContent, "utf8");
-      const scan1 = (await wsApi<{ committedOrders: number; errors: string[] }>("POST", "/api/workstation/csv-hotfolder/scan")).json.data;
-      assert(scan1 && scan1.errors.length === 0 && scan1.committedOrders >= 6);
+      backdatePastStability(expOrders.savedPath);
+      backdatePastStability(expParcels.savedPath);
+      backdatePastStability(pairCsvPath);
+      const scan1 = (await wsApi<{ committedOrders: number; committedLogistics: number; errors: string[] }>("POST", "/api/workstation/csv-hotfolder/scan")).json.data;
+      assert(scan1 && scan1.errors.length === 0 && scan1.committedOrders >= 6, `A6 scan1 unexpected: ${JSON.stringify(scan1)}`);
 
-      fs.writeFileSync(path.join(hotFolderDir, path.basename(expOrders.savedPath)), ordersBytes);
+      const dupOrdersPath = path.join(scopedHotDir, path.basename(expOrders.savedPath));
+      const dupParcelsPath = path.join(scopedHotDir, path.basename(expParcels.savedPath));
+      fs.writeFileSync(dupOrdersPath, ordersBytes);
       fs.writeFileSync(pairCsvPath, pairCsvContent, "utf8");
-      fs.writeFileSync(path.join(hotFolderDir, path.basename(expParcels.savedPath)), parcelsBytes);
+      fs.writeFileSync(dupParcelsPath, parcelsBytes);
+      backdatePastStability(dupOrdersPath);
+      backdatePastStability(pairCsvPath);
+      backdatePastStability(dupParcelsPath);
       const scan2 = (await wsApi<{ skippedDuplicateFiles: number; committedOrders: number; committedLogistics: number }>("POST", "/api/workstation/csv-hotfolder/scan")).json.data;
-      assert(scan2 && scan2.skippedDuplicateFiles >= 3 && scan2.committedOrders === 0 && scan2.committedLogistics === 0);
+      assert(scan2 && scan2.skippedDuplicateFiles >= 3 && scan2.committedOrders === 0 && scan2.committedLogistics === 0, `A6 scan2 unexpected: ${JSON.stringify(scan2)}`);
 
       await chaosConfig({ exportGate: { reportKind: "aftersales", verifyType: "sms", message: "需要短信验证" } });
       const auditBeforeSms = (await chaosState()).auditLog.length;

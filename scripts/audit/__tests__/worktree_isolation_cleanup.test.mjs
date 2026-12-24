@@ -410,6 +410,31 @@ test("clean-merged-branches recognizes *-fork-* branches, blocks live PID locks,
     assert.equal(toctouBlocked.errors.length, 1);
     assert.match(toctouBlocked.errors[0], new RegExp(String(process.pid)));
     assert.equal(fs.existsSync(liveWt), true);
+
+    const detachedWt = path.join(wtRoot, "detached-clean");
+    runGit(dir, ["worktree", "add", "--detach", detachedWt, "main"]);
+    runGit(dir, ["checkout", "-b", "fix/squash-merged-pr"]);
+    fs.writeFileSync(path.join(dir, "sq.txt"), "squash\n", "utf8");
+    runGit(dir, ["add", "sq.txt"]);
+    runGit(dir, ["commit", "-m", "squash candidate"]);
+    runGit(dir, ["checkout", "main"]);
+    runGit(dir, ["branch", "wip/never-delete"]);
+
+    const extPlan = planBranchCleanup(dir, { mergedPrBranches: new Set(["fix/squash-merged-pr", "wip/never-delete"]) });
+    assert.equal(extPlan.detachedWorktreeClean.length, 1);
+    assert.deepEqual(extPlan.standaloneMerged.map((b) => b.name), ["fix/squash-merged-pr"]);
+    assert.ok(extPlan.outsideScope.some((b) => b.name === "wip/never-delete"));
+
+    const extApplied = executeBranchCleanup(dir, {
+      apply: true,
+      withWorktrees: true,
+      mergedPrBranches: new Set(["fix/squash-merged-pr", "wip/never-delete"]),
+    });
+    assert.equal(extApplied.applied, true);
+    assert.deepEqual(extApplied.errors, []);
+    assert.deepEqual(extApplied.deletedBranches, ["fix/squash-merged-pr"]);
+    assert.equal(fs.existsSync(detachedWt), false);
+    assert.match(runGit(dir, ["branch", "--list", "wip/never-delete"]), /wip\/never-delete/);
   } finally {
     fs.rmSync(wtRoot, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
