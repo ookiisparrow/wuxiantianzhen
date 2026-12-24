@@ -2,12 +2,26 @@ import {
   AppError, BAG_STICKER_STATUS_SPEC, COLLECTIONS, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC,
   ORDER_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
   TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type AcceptEntityId, type BagStickerDoc,
-  type CollectionIdBrandMap, type DispatchOfferDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  type CollectionIdBrandMap, type DispatchOfferDoc, type DispatchOfferId, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
-import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type CollectionDocMap, type DbReadWrite } from "./db.ts";
+import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type CollectionDocMap, type DbReadWrite, type TxDbAdapter } from "./db.ts";
+import { dispatchOfferId } from "./ids.ts";
 
 const TRANSITION_CAP = claimTransitionCapability("transition");
+function transitionDispatchOfferTx(
+  tx: TxDbAdapter,
+  offerId: AcceptEntityId<"DispatchOfferId">,
+  toStatus: DispatchOfferDoc["status"],
+  nowUtcMs: number,
+  guard: (cur: DispatchOfferDoc) => boolean,
+  extra?: Partial<Omit<DispatchOfferDoc, "_id" | "status" | "version" | "respondedAt">>,
+): Promise<{ updated: boolean; doc: DispatchOfferDoc | null }> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "DISPATCH_OFFERS 状态流转必须在事务内执行");
+  return atomicTransitionStateDoc(TRANSITION_CAP, tx, COLLECTIONS.DISPATCH_OFFERS, offerId, guard, (cur) => ({
+    ...cur, ...extra, status: toStatus, respondedAt: nowUtcMs, version: cur.version + 1,
+  }));
+}
 
 export interface VersionedStatusDoc<S extends string> extends BaseDoc { status: S; version: number; updatedAt?: number }
 export interface StatusCollectionDocMap {
@@ -15,6 +29,7 @@ export interface StatusCollectionDocMap {
   refunds: RefundDoc; tickets: TicketDoc; yarnClaims: YarnClaimDoc; bagStickers: BagStickerDoc;
 }
 export type StatusCollectionName = keyof StatusCollectionDocMap;
+export type GenericStatusCollectionName = Exclude<StatusCollectionName, typeof COLLECTIONS.DISPATCH_OFFERS>;
 export interface TransitionResult<T> { moved: boolean; doc: T | null }
 type StatusSpecMap = { readonly [K in StatusCollectionName]: StateSpec<StatusCollectionDocMap[K]["status"]> };
 export const SPEC_BY_COLLECTION: StatusSpecMap & { readonly recruitFunnel: typeof RECRUIT_FUNNEL_SPEC } = {
@@ -25,12 +40,15 @@ export const SPEC_BY_COLLECTION: StatusSpecMap & { readonly recruitFunnel: typeo
 export type StatusPatchInput<C extends StatusCollectionName> =
   | Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>
   | ((current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>);
-export async function transitionStatus<C extends StatusCollectionName>(
+export async function transitionStatus<C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
   from: StatusCollectionDocMap[C]["status"], to: StatusCollectionDocMap[C]["status"], expectedVersion: number,
   patch?: (current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
+  if ((col as string) === COLLECTIONS.DISPATCH_OFFERS) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "DISPATCH_OFFERS 状态流转必须经 kit/transition.ts 专用事务入口", { col, id, from, to });
+  }
   if (!canTransition(spec, from, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${from} -> ${to}`, { col, id, from, to });
   const res = await atomicTransitionStateDoc(
     TRANSITION_CAP, db, col, id, (cur) => (cur as StatusCollectionDocMap[C]).status === from && (cur as StatusCollectionDocMap[C]).version === expectedVersion,
@@ -64,23 +82,61 @@ export async function transitionOrderStatus(
     (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to, updatedAt: nowUtcMs }),
   );
 }
-export async function revokeActiveDispatchOfferTx(
-  db: DbReadWrite,
-  id: AcceptEntityId<"DispatchOfferId">,
-  toStatus: "cancelled" | "timeout",
-  nowUtcMs: number,
-  opts?: { allowPending?: boolean; expectedWeaverId?: string },
-): Promise<{ updated: boolean; doc: DispatchOfferDoc | null }> {
-  return atomicTransitionStateDoc(
-    TRANSITION_CAP,
-    db,
-    COLLECTIONS.DISPATCH_OFFERS,
-    id,
-    (cur) =>
-      (cur.status === "accepted" || (opts?.allowPending === true && cur.status === "pending")) &&
-      (opts?.expectedWeaverId === undefined || cur.weaverId === opts.expectedWeaverId),
-    (cur) => ({ ...cur, status: toStatus, respondedAt: nowUtcMs, version: cur.version + 1 }),
+export interface RevokePackageOfferOptions {
+  expectedAttemptNo?: number; includeAccepted?: boolean; expectedWeaverId?: string; expectedVersion?: number; strictConflictMsg?: string;
+}
+export async function revokePackageActiveOfferTx(
+  tx: TxDbAdapter, pkgId: AcceptEntityId<"PackageId">, toStatus: "cancelled" | "timeout" | "rejected", nowUtcMs: number, opts?: RevokePackageOfferOptions,
+): Promise<{ revoked: boolean; doc: DispatchOfferDoc | null; offerId?: DispatchOfferId }> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "revokePackageActiveOfferTx 必须在事务内执行");
+  const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+  if (!curPkg || curPkg.attemptCount <= 0) return { revoked: false, doc: null };
+  if (opts?.expectedAttemptNo !== undefined && curPkg.attemptCount !== opts.expectedAttemptNo) {
+    if (opts.strictConflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, opts.strictConflictMsg);
+    return { revoked: false, doc: null };
+  }
+  const offerId = dispatchOfferId(curPkg._id, curPkg.attemptCount);
+  const isRevocable = (cur: DispatchOfferDoc): boolean =>
+    cur.status === "pending" || (opts?.includeAccepted === true && toStatus !== "rejected" && cur.status === "accepted");
+  const res = await transitionDispatchOfferTx(tx, offerId, toStatus, nowUtcMs, (cur) =>
+    cur.packageId === curPkg._id && cur.attemptNo === curPkg.attemptCount && isRevocable(cur) &&
+    (opts?.expectedWeaverId === undefined || cur.weaverId === opts.expectedWeaverId) &&
+    (opts?.expectedVersion === undefined || cur.version === opts.expectedVersion),
   );
+  if (!res.updated && opts?.strictConflictMsg && res.doc && isRevocable(res.doc)) throw new AppError(ERROR_CODES.CAS_CONFLICT, opts.strictConflictMsg);
+  return res.updated ? { revoked: true, doc: res.doc, offerId } : { revoked: false, doc: res.doc };
+}
+export async function acceptPackageDispatchOfferTx(
+  tx: TxDbAdapter, pkg: Pick<OrderPackageDoc, "_id" | "status" | "assignedWeaverId" | "attemptCount">,
+  weaverId: AcceptEntityId<"UserId">, nowUtcMs: number, opts?: { expectedVersion?: number },
+): Promise<DispatchOfferDoc> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "acceptPackageDispatchOfferTx 必须在事务内执行");
+  if (pkg.status !== "offered" || pkg.assignedWeaverId !== weaverId || pkg.attemptCount <= 0) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化，无法接单");
+  }
+  const res = await transitionDispatchOfferTx(tx, dispatchOfferId(pkg._id, pkg.attemptCount), "accepted", nowUtcMs, (cur) => {
+    if (cur.packageId !== pkg._id || cur.attemptNo !== pkg.attemptCount || cur.weaverId !== weaverId || cur.status !== "pending") return false;
+    if (opts?.expectedVersion !== undefined && cur.version !== opts.expectedVersion) return false;
+    if (nowUtcMs > cur.expireAt) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已超时失效，无法操作");
+    return true;
+  }, { yarnAvailabilityConfirmed: true });
+  if (!res.updated || !res.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+  return res.doc;
+}
+export async function cancelStalePendingOfferTx(
+  tx: TxDbAdapter, offerId: AcceptEntityId<"DispatchOfferId">, nowUtcMs: number,
+): Promise<{ cancelled: boolean; doc: DispatchOfferDoc | null }> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "cancelStalePendingOfferTx 必须在事务内执行");
+  const offer = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offerId);
+  if (!offer || offer.status !== "pending") return { cancelled: false, doc: offer };
+  const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, offer.packageId);
+  if (curPkg && curPkg.status === "offered" && curPkg.assignedWeaverId === offer.weaverId && curPkg.attemptCount === offer.attemptNo) {
+    return { cancelled: false, doc: offer };
+  }
+  const res = await transitionDispatchOfferTx(tx, offerId, "cancelled", nowUtcMs, (cur) =>
+    cur.status === "pending" && cur.version === offer.version && cur.packageId === offer.packageId && cur.attemptNo === offer.attemptNo,
+  );
+  return { cancelled: res.updated, doc: res.doc };
 }
 const RESEAL_SOURCE_STATUSES: ReadonlySet<ShipmentDoc["status"]> = new Set([
   "awaiting_seal",
@@ -238,12 +294,12 @@ export async function reopenCancelledYarnClaimTx(
     () => nextDoc,
   );
 }
-export const transitionDoc = <C extends StatusCollectionName>(
+export const transitionDoc = <C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
   to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number,
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> =>
   transitionStatus(db, col, doc._id as AcceptEntityId<CollectionIdBrandMap[C]>, SPEC_BY_COLLECTION[col] as StateSpec<StatusCollectionDocMap[C]["status"]>, doc.status, to, doc.version, patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch, nowUtcMs);
-export async function mustTransitionDoc<C extends StatusCollectionName>(
+export async function mustTransitionDoc<C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, doc: Pick<StatusCollectionDocMap[C], "_id" | "status" | "version">,
   to: StatusCollectionDocMap[C]["status"], patch?: StatusPatchInput<C>, nowUtcMs?: number, conflictMsg?: string,
 ): Promise<StatusCollectionDocMap[C]> {

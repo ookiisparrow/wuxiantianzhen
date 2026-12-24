@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asUserId, asYarnClaimId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, encryptBankCard, handleWxPaySuccessWebhook, loginOrMergeUser, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, submitWeeklyYarnClaim, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, loginOrMergeUser, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
@@ -237,4 +237,170 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   await assert.rejects(() => confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 400, { failedWeaverIds: [asUserId("usr_rec_1")] }), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
   assert.deepEqual(await confirmSettlementBatchPaid(h.db, exp3.batchId, T0 + 500), { paidPayees: 1, failedPayees: 1, settledPackages: 1 });
   assert.deepEqual([(await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp3.batchId)))?.status, (await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_rec_2")))?.payableBalanceFen, (await reconcileAllWeaverAccounts(h.db)).ok], ["paid", asFen(3200), true]);
+});
+
+test("PR-10b race: accept vs timeout vs cancel/hold/pause produces a unique legal winner with zero Law-5 drift", async () => {
+  // 1) accept vs sweep timeout at exact boundary now === expireAt
+  const db1 = new InMemoryDb();
+  const w1 = mkWeaver("usr_pr10b_r1", { phone: "13961000001", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  const ord1 = mkOrder("ord_pr10b_r1");
+  const pkg1 = mkPkg("pkg_pr10b_r1", { orderIds: [ord1._id], status: "offered", assignedWeaverId: w1._id, attemptCount: 1 });
+  const off1 = mkOffer(dispatchOfferId(pkg1._id, 1), pkg1._id, w1._id, { attemptNo: 1, expireAt: T0 + HOUR_MS });
+  await putMany(db1, [[COLLECTIONS.USERS, w1], [COLLECTIONS.ORDERS, ord1], [COLLECTIONS.ORDER_PACKAGES, pkg1], [COLLECTIONS.DISPATCH_OFFERS, off1]]);
+  const [accRes, swRes] = await Promise.allSettled([
+    respondDispatchOffer(db1, { packageId: pkg1._id, weaverId: w1._id, action: "accept", nowUtcMs: T0 + HOUR_MS }),
+    sweepOffersAndStalledPackages(db1, T0 + HOUR_MS),
+  ]);
+  const finalPkg1 = (await db1.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg1._id))!;
+  const finalOff1 = (await db1.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off1._id))!;
+  const finalW1 = (await db1.get<UserDoc>(COLLECTIONS.USERS, w1._id))!;
+  if (finalOff1.status === "accepted") {
+    assert.deepEqual([accRes.status, finalPkg1.status, finalW1.consecutiveTimeouts], ["fulfilled", "making", 0]);
+    assert.equal((swRes as PromiseFulfilledResult<{ timedOutOffers: number }>).value.timedOutOffers, 0);
+  } else {
+    assert.deepEqual([finalOff1.status, finalPkg1.status, finalW1.consecutiveTimeouts, accRes.status], ["timeout", "waiting_dispatch", 1, "rejected"]);
+    assert.equal((accRes as PromiseRejectedResult).reason?.code, ERROR_CODES.CAS_CONFLICT);
+  }
+
+  // 2) accept vs holdPackageByAdmin vs setWeaverOrderAcceptance(false)
+  const db2 = new InMemoryDb();
+  const w2 = mkWeaver("usr_pr10b_r2", { phone: "13961000002", pool: "mp", acceptingOrders: true });
+  const ord2 = mkOrder("ord_pr10b_r2");
+  const pkg2 = mkPkg("pkg_pr10b_r2", { orderIds: [ord2._id], status: "offered", assignedWeaverId: w2._id, attemptCount: 1 });
+  const off2 = mkOffer(dispatchOfferId(pkg2._id, 1), pkg2._id, w2._id, { attemptNo: 1, expireAt: T0 + HOUR_MS });
+  await putMany(db2, [[COLLECTIONS.USERS, w2], [COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.DISPATCH_OFFERS, off2]]);
+  await Promise.allSettled([
+    respondDispatchOffer(db2, { packageId: pkg2._id, weaverId: w2._id, action: "accept", nowUtcMs: T0 + 100 }),
+    holdPackageByAdmin(db2, { packageId: pkg2._id, reason: "风控暂挂", nowUtcMs: T0 + 100 }),
+    setWeaverOrderAcceptance(db2, { weaverId: w2._id, acceptingOrders: false, nowUtcMs: T0 + 100 }),
+  ]);
+  const finalPkg2 = (await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg2._id))!;
+  const finalOff2 = (await db2.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off2._id))!;
+  if (finalOff2.status === "accepted") assert.equal(finalPkg2.status, "making");
+  else {
+    assert.equal(finalOff2.status, "cancelled");
+    assert.ok(finalPkg2.status === "manual_hold" || finalPkg2.status === "waiting_dispatch");
+  }
+
+  // 3) reject vs sweep timeout at exact boundary now === expireAt
+  const db3 = new InMemoryDb();
+  const w3 = mkWeaver("usr_pr10b_r3", { phone: "13961000003", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  const ord3 = mkOrder("ord_pr10b_r3");
+  const pkg3 = mkPkg("pkg_pr10b_r3", { orderIds: [ord3._id], status: "offered", assignedWeaverId: w3._id, attemptCount: 1 });
+  const off3 = mkOffer(dispatchOfferId(pkg3._id, 1), pkg3._id, w3._id, { attemptNo: 1, expireAt: T0 + HOUR_MS });
+  await putMany(db3, [[COLLECTIONS.USERS, w3], [COLLECTIONS.ORDERS, ord3], [COLLECTIONS.ORDER_PACKAGES, pkg3], [COLLECTIONS.DISPATCH_OFFERS, off3]]);
+  await Promise.allSettled([
+    respondDispatchOffer(db3, { packageId: pkg3._id, weaverId: w3._id, action: "reject", nowUtcMs: T0 + HOUR_MS }),
+    sweepOffersAndStalledPackages(db3, T0 + HOUR_MS),
+  ]);
+  const finalPkg3 = (await db3.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg3._id))!;
+  const finalOff3 = (await db3.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off3._id))!;
+  const finalW3 = (await db3.get<UserDoc>(COLLECTIONS.USERS, w3._id))!;
+  assert.equal(finalPkg3.status, "waiting_dispatch");
+  assert.ok(finalOff3.status === "rejected" || finalOff3.status === "timeout");
+  assert.equal(finalW3.consecutiveTimeouts, finalOff3.status === "timeout" ? 1 : 0);
+});
+
+test("PR-10b rollback & stale-round isolation: mid-tx failure leaves zero half-closed offers and old round never revokes new round", async () => {
+  const wrapFailOnCol = (inner: InMemoryDb, failCol: string, op: "atomicUpdate" | "insert"): DbAdapter => ({
+    get: inner.get.bind(inner), find: inner.find.bind(inner), findWhere: inner.findWhere.bind(inner),
+    insert: inner.insert.bind(inner), put: inner.put.bind(inner), atomicUpdate: inner.atomicUpdate.bind(inner), remove: inner.remove.bind(inner),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => inner.transaction(async (realTx) => {
+      const faultyTx: TxDbAdapter = {
+        isTransaction: true,
+        get: realTx.get.bind(realTx),
+        put: realTx.put.bind(realTx),
+        remove: realTx.remove.bind(realTx),
+        transaction: async (cb) => cb(faultyTx),
+        insert: async (col, doc) => {
+          if (op === "insert" && col === failCol) throw new Error(`INJECTED_${failCol}_INSERT_FAIL`);
+          return realTx.insert(col, doc);
+        },
+        atomicUpdate: async (col, id, guard, mutate) => {
+          if (op === "atomicUpdate" && col === failCol) throw new Error(`INJECTED_${failCol}_UPDATE_FAIL`);
+          return realTx.atomicUpdate(col, id, guard, mutate);
+        },
+      };
+      return fn(faultyTx);
+    }),
+  });
+
+  // 1) Mid-tx failure during respondDispatchOffer(reject) and accept: ORDER_PACKAGES update fails AFTER DISPATCH_OFFERS update -> full rollback
+  const db = new InMemoryDb();
+  const w1 = mkWeaver("usr_pr10b_rb1", { phone: "13961000011", pool: "mp", acceptingOrders: true });
+  const w2 = mkWeaver("usr_pr10b_rb2", { phone: "13961000012", pool: "mp", acceptingOrders: true });
+  const buyer = mkWeaver("usr_pr10b_buy", { phone: "13961000013", roles: ["buyer"] });
+  const ord = mkOrder("ord_pr10b_rb", { buyerUserId: buyer._id });
+  const pkg = mkPkg("pkg_pr10b_rb", { orderIds: [ord._id], buyerUserId: buyer._id, status: "offered", assignedWeaverId: w2._id, attemptCount: 2 });
+  const offHist = mkOffer(dispatchOfferId(pkg._id, 1), pkg._id, w1._id, { attemptNo: 1, status: "rejected", respondedAt: T0 - 5000 });
+  const offCur = mkOffer(dispatchOfferId(pkg._id, 2), pkg._id, w2._id, { attemptNo: 2, status: "pending", expireAt: T0 + HOUR_MS });
+  await putMany(db, [
+    [COLLECTIONS.USERS, w1], [COLLECTIONS.USERS, w2], [COLLECTIONS.USERS, buyer], [COLLECTIONS.ORDERS, ord],
+    [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.DISPATCH_OFFERS, offHist], [COLLECTIONS.DISPATCH_OFFERS, offCur],
+  ]);
+
+  await assert.rejects(() => respondDispatchOffer(wrapFailOnCol(db, COLLECTIONS.ORDER_PACKAGES, "atomicUpdate"), { packageId: pkg._id, weaverId: w2._id, action: "reject", nowUtcMs: T0 + 100 }), /INJECTED_orderPackages_UPDATE_FAIL/);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status], ["offered", "pending"]);
+
+  await assert.rejects(() => respondDispatchOffer(wrapFailOnCol(db, COLLECTIONS.ORDER_PACKAGES, "atomicUpdate"), { packageId: pkg._id, weaverId: w2._id, action: "accept", nowUtcMs: T0 + 100 }), /INJECTED_orderPackages_UPDATE_FAIL/);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status], ["offered", "pending"]);
+
+  // 2) Mid-tx failure during requestMpBuyerRefund: REFUNDS insert fails AFTER ORDER_PACKAGES + DISPATCH_OFFERS -> full rollback
+  await assert.rejects(() => requestMpBuyerRefund(wrapFailOnCol(db, COLLECTIONS.REFUNDS, "insert"), { orderId: ord._id, buyerUserId: buyer._id, reason: "撤单测试", nowUtcMs: T0 + 100 }), /INJECTED_refunds_INSERT_FAIL/);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status], ["offered", "pending"]);
+
+  // 3) Mid-tx failure during sweepOffersAndStalledPackages: USERS update fails AFTER offer+pkg -> full rollback
+  await assert.rejects(() => sweepOffersAndStalledPackages(wrapFailOnCol(db, COLLECTIONS.USERS, "atomicUpdate"), T0 + HOUR_MS + 1000), /INJECTED_users_UPDATE_FAIL/);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status], ["offered", "pending"]);
+
+  // 4) Stale round expectedAttemptNo=1 cannot touch active round 2; voluntary release & reassign preserve historical round 1
+  await db.transaction(async (tx) => {
+    const res = await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", T0 + 200, { expectedAttemptNo: 1 });
+    assert.equal(res.revoked, false);
+  });
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status, "pending");
+
+  await respondDispatchOffer(db, { packageId: pkg._id, weaverId: w2._id, action: "accept", nowUtcMs: T0 + 300 });
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status, "accepted");
+  await assert.rejects(() => releaseMakingOrderVoluntarily(wrapFailOnCol(db, COLLECTIONS.ORDER_PACKAGES, "atomicUpdate"), { packageId: pkg._id, weaverId: w2._id, nowUtcMs: T0 + 400 }), /INJECTED_orderPackages_UPDATE_FAIL/);
+  assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status, (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status], ["making", "accepted"]);
+
+  await releaseMakingOrderVoluntarily(db, { packageId: pkg._id, weaverId: w2._id, nowUtcMs: T0 + 500 });
+  assert.deepEqual([
+    (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status,
+    (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offHist._id))?.status,
+    (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offCur._id))?.status,
+  ], ["waiting_dispatch", "rejected", "cancelled"]);
+
+  // 5) Reassign manual_hold and weaverResolveEarlyRefundChoice both revoke only current round while preserving history
+  const dbRe = new InMemoryDb();
+  const wA = mkWeaver("usr_pr10b_a", { phone: "13961000021", pool: "mp", acceptingOrders: true });
+  const wB = mkWeaver("usr_pr10b_b", { phone: "13961000022", pool: "mp", acceptingOrders: true });
+  const ordA = mkOrder("ord_pr10b_a");
+  const pkgHold = mkPkg("pkg_pr10b_hold", { orderIds: [ordA._id], status: "manual_hold", assignedWeaverId: wA._id, attemptCount: 2 });
+  const offHold1 = mkOffer(dispatchOfferId(pkgHold._id, 1), pkgHold._id, wB._id, { attemptNo: 1, status: "timeout", respondedAt: T0 - 5000 });
+  const offHold2 = mkOffer(dispatchOfferId(pkgHold._id, 2), pkgHold._id, wA._id, { attemptNo: 2, status: "accepted", respondedAt: T0 - 2000 });
+  const ordE = mkOrder("ord_pr10b_e");
+  const pkgEarly = mkPkg("pkg_pr10b_early", { orderIds: [ordE._id], status: "making", assignedWeaverId: wA._id, attemptCount: 2, earlyRefundPendingAt: T0 });
+  const offEarly1 = mkOffer(dispatchOfferId(pkgEarly._id, 1), pkgEarly._id, wB._id, { attemptNo: 1, status: "rejected", respondedAt: T0 - 5000 });
+  const offEarly2 = mkOffer(dispatchOfferId(pkgEarly._id, 2), pkgEarly._id, wA._id, { attemptNo: 2, status: "accepted", respondedAt: T0 - 2000 });
+  await putMany(dbRe, [
+    [COLLECTIONS.USERS, wA], [COLLECTIONS.USERS, wB], [COLLECTIONS.ORDERS, ordA], [COLLECTIONS.ORDERS, ordE],
+    [COLLECTIONS.ORDER_PACKAGES, pkgHold], [COLLECTIONS.DISPATCH_OFFERS, offHold1], [COLLECTIONS.DISPATCH_OFFERS, offHold2],
+    [COLLECTIONS.ORDER_PACKAGES, pkgEarly], [COLLECTIONS.DISPATCH_OFFERS, offEarly1], [COLLECTIONS.DISPATCH_OFFERS, offEarly2],
+  ]);
+  const reRes = await reassignManualHoldPackage(dbRe, { packageId: pkgHold._id, targetWeaverId: wB._id, nowUtcMs: T0 + 1000 });
+  assert.deepEqual([
+    reRes.package.attemptCount,
+    reRes.offer?._id,
+    (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offHold1._id))?.status,
+    (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offHold2._id))?.status,
+    (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkgHold._id, 3)))?.status,
+  ], [3, dispatchOfferId(pkgHold._id, 3), "timeout", "cancelled", "pending"]);
+  await weaverResolveEarlyRefundChoice(dbRe, { packageId: pkgEarly._id, weaverId: wA._id, choice: "release_new", nowUtcMs: T0 + 1000 });
+  assert.deepEqual([
+    (await dbRe.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgEarly._id))?.status,
+    (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offEarly1._id))?.status,
+    (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offEarly2._id))?.status,
+  ], ["cancelled_full", "rejected", "cancelled"]);
 });

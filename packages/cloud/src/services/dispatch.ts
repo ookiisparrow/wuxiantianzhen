@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, asDispatchOfferId, asPackageId, asSkuCode, asUserId, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES, addAwakeHoursCst, asPackageId, asSkuCode, asUserId, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type AddressDoc, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId
 } from "@wxtz/shared";
@@ -9,7 +9,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
-import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, releaseConfigLease, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
+import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds, releaseConfigLease, type DbAdapter, type TxDbAdapter } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId } from "../kit/ids.ts";
@@ -17,7 +17,7 @@ import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/ord
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
-import { mustTransitionDoc, revokeActiveDispatchOfferTx, transitionDoc } from "../kit/transition.ts";
+import { acceptPackageDispatchOfferTx, cancelStalePendingOfferTx, mustTransitionDoc, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
 import { PATTERN_MEDIA_TEMP_URL_MAX_AGE_SEC, type MediaUrlBatchResolver, type MediaUrlResolver, type NotificationPort } from "../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
@@ -141,9 +141,9 @@ const isStaleOffer = (pkg: OrderPackageDoc | null | undefined, off: DispatchOffe
 const sumReservedForPkg = (st: WeaverStockDoc, orderSet: ReadonlySet<string>, pkgId: string): number =>
   st.reservations.reduce((s, r) => s + (orderSet.has(r.orderId) || r.packageId === pkgId ? r.qty : 0), 0);
 async function revertOfferedPackageToWaiting(
-  tx: DbReadWrite, offer: DispatchOfferDoc, pkg: OrderPackageDoc, offerTo: "rejected" | "cancelled" | "timeout", now: number, strictPkgConflictMsg?: string,
+  tx: TxDbAdapter, offer: DispatchOfferDoc, pkg: OrderPackageDoc, offerTo: "rejected" | "cancelled" | "timeout", now: number, strictPkgConflictMsg?: string,
 ): Promise<OrderPackageDoc | null> {
-  if (!(await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, offerTo, { respondedAt: now }, now)).moved) {
+  if (!(await revokePackageActiveOfferTx(tx, pkg._id, offerTo, now, { expectedAttemptNo: pkg.attemptCount, expectedWeaverId: offer.weaverId, expectedVersion: offer.version })).revoked) {
     if (strictPkgConflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
     return null;
   }
@@ -636,42 +636,45 @@ export async function respondDispatchOffer(
   const now = params.nowUtcMs ?? Date.now(), pkgId = asPackageId(params.packageId), weaverId = asUserId(params.weaverId);
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
   if (!pkg || pkg.status !== "offered" || pkg.assignedWeaverId !== weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "Offer is not currently assigned to this weaver");
-  const offer = await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkg._id, pkg.attemptCount));
-  if (!offer || offer.status !== "pending") throw new AppError(ERROR_CODES.CAS_CONFLICT, "Dispatch offer is no longer pending");
-  if (now > offer.expireAt) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已超时失效，无法操作");
-  if (params.action === "reject") {
-    return db.transaction(async (tx) => ({ status: (await revertOfferedPackageToWaiting(tx, offer, pkg, "rejected", now, "包裹状态已变化，无法拒单"))!.status }));
-  }
-  if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可接单");
-  const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
-  if (!weaver || weaver.funnelStage !== "approved") throw new AppError(ERROR_CODES.FORBIDDEN, "当前织女账号未处于正式接单状态，无法接单");
-  if (weaver.exitStatus === "exiting" || weaver.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, "退出中或已退出账号无法接单");
-  if (pkg.channel === "douyin_online" && !isDoudianDispatchEligibleWeaver(weaver, normalizeDoudianShopId(pkg.doudianShopId), { ignoreAcceptingOrders: true })) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "抖店发货地址未同步、地址变更待重登或店铺归属不匹配，暂不可接此单");
-  }
-  const nextSeq = pkg.isReadyStockReuse ? 1 : (await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "making" })).reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0) + 1;
-  const result = await db.transaction(async (tx) => {
+  const loadFreshOfferTx = async (tx: TxDbAdapter, conflictMsg: string) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || freshPkg.status !== "offered" || freshPkg.assignedWeaverId !== weaverId || freshPkg.attemptCount !== pkg.attemptCount) {
-      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
     }
-    if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可接单");
-    const freshWeaver = await tx.get<UserDoc>(COLLECTIONS.USERS, weaverId);
-    if (!freshWeaver || freshWeaver.funnelStage !== "approved" || freshWeaver.exitStatus === "exiting" || freshWeaver.exitStatus === "exited") {
-      throw new AppError(ERROR_CODES.FORBIDDEN, "当前织女账号状态已变更，暂不可接单");
+    const freshOffer = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(freshPkg._id, freshPkg.attemptCount));
+    if (!freshOffer || freshOffer.status !== "pending" || freshOffer.weaverId !== weaverId) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+    if (now > freshOffer.expireAt) throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已超时失效，无法操作");
+    return { freshPkg, freshOffer };
+  };
+  if (params.action === "reject") {
+    return db.transaction(async (tx) => {
+      const { freshPkg, freshOffer } = await loadFreshOfferTx(tx, "包裹状态已变化，无法拒单");
+      return { status: (await revertOfferedPackageToWaiting(tx, freshOffer, freshPkg, "rejected", now, "包裹状态已变化，无法拒单"))!.status };
+    });
+  }
+  const assertCanAccept = (w: UserDoc | null, p: OrderPackageDoc, inTx: boolean) => {
+    if (hasActiveAftersaleFreeze(p)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可接单");
+    if (!w || w.funnelStage !== "approved" || w.exitStatus === "exiting" || w.exitStatus === "exited") {
+      throw new AppError(ERROR_CODES.FORBIDDEN, inTx ? "当前织女账号状态已变更，暂不可接单" : w?.funnelStage === "approved" ? "退出中或已退出账号无法接单" : "当前织女账号未处于正式接单状态，无法接单");
     }
-    if (freshPkg.channel === "douyin_online" && !isDoudianDispatchEligibleWeaver(freshWeaver, normalizeDoudianShopId(freshPkg.doudianShopId), { ignoreAcceptingOrders: true })) {
+    if (p.channel === "douyin_online" && !isDoudianDispatchEligibleWeaver(w, normalizeDoudianShopId(p.doudianShopId), { ignoreAcceptingOrders: true })) {
       throw new AppError(ERROR_CODES.FORBIDDEN, "抖店发货地址未同步、地址变更待重登或店铺归属不匹配，暂不可接此单");
     }
+  };
+  assertCanAccept(await db.get<UserDoc>(COLLECTIONS.USERS, weaverId), pkg, false);
+  const nextSeq = pkg.isReadyStockReuse ? 1 : (await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "making" })).reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0) + 1;
+  const result = await db.transaction(async (tx) => {
+    const { freshPkg, freshOffer } = await loadFreshOfferTx(tx, "包裹状态已变化（可能已被买家取消），无法接单");
+    assertCanAccept(await tx.get<UserDoc>(COLLECTIONS.USERS, weaverId), freshPkg, true);
     if (freshPkg.isReadyStockReuse) {
       const only = freshPkg.itemsSnapshot[0];
       const stockRes = only ? await consumeReadyStockForAcceptedOffer(tx, { weaverId, skuCode: only.skuCode, qty: only.qty, orderIds: freshPkg.orderIds, packageId: freshPkg._id, nowUtcMs: now }) : { consumed: false };
       if (!stockRes.consumed) {
-        await revertOfferedPackageToWaiting(tx, offer, freshPkg, "cancelled", now, "包裹状态已变化（可能已被买家取消），无法接单");
+        await revertOfferedPackageToWaiting(tx, freshOffer, freshPkg, "cancelled", now, "包裹状态已变化（可能已被买家取消），无法接单");
         return { status: "waiting_dispatch" as OrderPackageDoc["status"] };
       }
     }
-    await mustTransitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, "accepted", { respondedAt: now, yarnAvailabilityConfirmed: true }, now, "派单邀约已被处理或取消");
+    await acceptPackageDispatchOfferTx(tx, freshPkg, weaverId, now, { expectedVersion: freshOffer.version });
     const pkgTr = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, freshPkg.isReadyStockReuse ? "awaiting_seal" : "making", freshPkg.isReadyStockReuse ? { acceptedAt: now, lastProgressAt: now } : { queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }, now, "包裹状态已变化（可能已被买家取消），无法接单");
     const weaverUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }));
     if (!weaverUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `织女账号不存在：${weaverId}`);
@@ -760,34 +763,17 @@ export async function releaseMakingOrderVoluntarily(
   const now = params.nowUtcMs ?? Date.now();
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(params.packageId));
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") throw new AppError(ERROR_CODES.FORBIDDEN, "Cannot release package");
-  const priorAcceptedOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted");
-  const closeAcceptedOffersTx = async (tx: DbReadWrite, curPkg: OrderPackageDoc) => {
-    const offerIds = new Set<string>(priorAcceptedOffers.map((o) => o._id));
-    if (curPkg.attemptCount >= 1) offerIds.add(dispatchOfferId(curPkg._id, curPkg.attemptCount));
-    for (const offId of offerIds) {
-      const offUpd = await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(offId), "cancelled", now);
-      if (!offUpd.updated && offUpd.doc?.status === "accepted") throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约关闭并发冲突");
-    }
-  };
-  if (pkg.earlyRefundPendingAt) {
-    await db.transaction(async (tx) => {
-      const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-      if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复退单释放");
-      await closeAcceptedOffersTx(tx, freshPkg);
-      await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "cancelled_full", { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }, now, "包裹状态已变更，无法重复退单释放");
-    });
-    await compactWeaverQueue(db, params.weaverId, now);
-    return { penaltyApplied: 0 };
-  }
-  if (hasActiveAftersaleFreeze(pkg)) {
+  if (!pkg.earlyRefundPendingAt && hasActiveAftersaleFreeze(pkg)) {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
   }
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-    if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复转单");
-    if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
-    await closeAcceptedOffersTx(tx, freshPkg);
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", RECLAIM_MAKING_PATCH, now, "包裹状态已变更，无法重复转单");
+    const isEarly = Boolean(freshPkg?.earlyRefundPendingAt);
+    const conflictMsg = isEarly ? "包裹状态已变更，无法重复退单释放" : "包裹状态已变更，无法重复转单";
+    if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+    if (!isEarly && hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
+    await revokePackageActiveOfferTx(tx, freshPkg._id, "cancelled", now, { expectedAttemptNo: freshPkg.attemptCount, includeAccepted: true, expectedWeaverId: params.weaverId, strictConflictMsg: "派单邀约关闭并发冲突" });
+    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, isEarly ? "cancelled_full" : "waiting_dispatch", isEarly ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const } : RECLAIM_MAKING_PATCH, now, conflictMsg);
   });
   await compactWeaverQueue(db, params.weaverId, now);
   return { penaltyApplied: 0 };
@@ -824,52 +810,48 @@ export async function sweepOffersAndStalledPackages(
   for (const p of freshHeadMaking) stallCandidatesById.set(p._id, p);
   for (const p of earlyRefundMaking) stallCandidatesById.set(p._id, p);
   const stallCandidates = [...stallCandidatesById.values()];
-  if (expiredOffers.length > 0) {
-    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, expiredOffers.map((o) => o.packageId));
-    for (const off of expiredOffers) {
-      if (isStaleOffer(pkgMap.get(off.packageId), off)) {
-        const { moved: staleOfferCancelled } = await transitionDoc(db, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
-        if (!staleOfferCancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.staleCancelMissed", offerId: off._id }));
-        continue;
-      }
-      try {
-        const timedOut = await db.transaction(async (tx) => {
-          const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
-          if (isStaleOffer(curPkg, off)) {
-            const { moved: staleOfferCancelled } = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
-            if (!staleOfferCancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.txStaleCancelMissed", offerId: off._id }));
-            return false;
-          }
-          const frozen = hasActiveAftersaleFreeze(curPkg!);
-          const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, off.weaverId);
-          const addrBlockedDouyin = Boolean(
-            curPkg!.channel === "douyin_online" &&
-            weaverDoc &&
-            !isDoudianDispatchEligibleWeaver(weaverDoc, normalizeDoudianShopId(curPkg!.doudianShopId), { ignoreAcceptingOrders: true }),
-          );
-          const skipPenalty = frozen || addrBlockedDouyin;
-          if (!(await revertOfferedPackageToWaiting(tx, off, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
-          if (!skipPenalty) {
-            let hitTimeoutStreak = false;
-            const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
-              const nextTo = u.consecutiveTimeouts + 1;
-              if (nextTo >= 3) hitTimeoutStreak = true;
-              return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
+  for (const off of expiredOffers) {
+    try {
+      const timedOut = await db.transaction(async (tx) => {
+        const [curPkg, freshOff] = await Promise.all([
+          tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId),
+          tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id),
+        ]);
+        if (!freshOff || freshOff.status !== "pending" || freshOff.expireAt > nowUtcMs) return false;
+        if (isStaleOffer(curPkg, freshOff)) {
+          const { cancelled } = await cancelStalePendingOfferTx(tx, freshOff._id, nowUtcMs);
+          if (!cancelled) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sweepOffers.txStaleCancelMissed", offerId: freshOff._id }));
+          return false;
+        }
+        const frozen = hasActiveAftersaleFreeze(curPkg!);
+        const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId);
+        const addrBlockedDouyin = Boolean(
+          curPkg!.channel === "douyin_online" &&
+          weaverDoc &&
+          !isDoudianDispatchEligibleWeaver(weaverDoc, normalizeDoudianShopId(curPkg!.doudianShopId), { ignoreAcceptingOrders: true }),
+        );
+        const skipPenalty = frozen || addrBlockedDouyin;
+        if (!(await revertOfferedPackageToWaiting(tx, freshOff, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
+        if (!skipPenalty) {
+          let hitTimeoutStreak = false;
+          const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, freshOff.weaverId, () => true, (u) => {
+            const nextTo = u.consecutiveTimeouts + 1;
+            if (nextTo >= 3) hitTimeoutStreak = true;
+            return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
+          });
+          if (userUpd.updated && hitTimeoutStreak) {
+            await emitAdminSystemAlert(tx, {
+              alertId: `alert_weaver_timeout_streak_${freshOff.weaverId}_${nowUtcMs}`,
+              scene: "weaver_consecutive_timeouts",
+              payload: { weaverId: freshOff.weaverId, packageId: freshOff.packageId },
+              nowUtcMs,
             });
-            if (userUpd.updated && hitTimeoutStreak) {
-              await emitAdminSystemAlert(tx, {
-                alertId: `alert_weaver_timeout_streak_${off.weaverId}_${nowUtcMs}`,
-                scene: "weaver_consecutive_timeouts",
-                payload: { weaverId: off.weaverId, packageId: off.packageId },
-                nowUtcMs,
-              });
-            }
           }
-          return true;
-        });
-        if (timedOut) timedOutOffers++;
-      } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
-    }
+        }
+        return true;
+      });
+      if (timedOut) timedOutOffers++;
+    } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
   }
   const stallWeaverMap = opts?.notifyPort && stallCandidates.length > 0
     ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, stallCandidates.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))
@@ -899,35 +881,20 @@ export async function sweepOffersAndStalledPackages(
       const patch = pkg.earlyRefundPendingAt
         ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }
         : { ...RECLAIM_MAKING_PATCH, ...(pkg.attemptCount < 1 ? { attemptCount: effectiveAttempt } : {}) };
-      const activeOfferIds = weaverId
-        ? (await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted" || o.status === "pending")).map((o) => o._id)
-        : [];
       let moved = false;
       try {
         moved = await db.transaction(async (tx) => {
           const pTr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, pkg.earlyRefundPendingAt ? "cancelled_full" : "waiting_dispatch", patch, nowUtcMs);
           if (!pTr.moved) return false;
           if (weaverId) {
-            if (pkg.earlyRefundPendingAt) {
-              const offerIds = new Set<string>(activeOfferIds);
-              if (pkg.attemptCount >= 1) offerIds.add(dispatchOfferId(pkg._id, pkg.attemptCount));
-              for (const offId of offerIds) {
-                await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(offId), "cancelled", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
-              }
-            } else {
-              const offId = dispatchOfferId(pkg._id, effectiveAttempt);
-              const upd = await revokeActiveDispatchOfferTx(tx, offId, "timeout", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
-              if (!upd.updated && !upd.doc) {
-                await tx.insert<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
-                  _id: offId, packageId: pkg._id, attemptNo: effectiveAttempt, weaverId, matchTier: "national",
-                  status: "timeout", offeredAt: pkg.acceptedAt ?? nowUtcMs, expireAt: nowUtcMs, respondedAt: nowUtcMs,
-                  yarnAvailabilityConfirmed: false, version: 1,
-                });
-              }
-              for (const extraOffId of activeOfferIds) {
-                if (extraOffId === offId) continue;
-                await revokeActiveDispatchOfferTx(tx, asDispatchOfferId(extraOffId), "timeout", nowUtcMs, { allowPending: true, expectedWeaverId: weaverId });
-              }
+            const rev = await revokePackageActiveOfferTx(tx, pkg._id, pkg.earlyRefundPendingAt ? "cancelled" : "timeout", nowUtcMs, {
+              expectedAttemptNo: pkg.earlyRefundPendingAt ? pkg.attemptCount : effectiveAttempt, includeAccepted: true, expectedWeaverId: weaverId,
+            });
+            if (!pkg.earlyRefundPendingAt && !rev.revoked && !rev.doc) {
+              await tx.insert<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
+                _id: dispatchOfferId(pkg._id, effectiveAttempt), packageId: pkg._id, attemptNo: effectiveAttempt, weaverId, matchTier: "national",
+                status: "timeout", offeredAt: pkg.acceptedAt ?? nowUtcMs, expireAt: nowUtcMs, respondedAt: nowUtcMs, yarnAvailabilityConfirmed: false, version: 1,
+              });
             }
           }
           return true;

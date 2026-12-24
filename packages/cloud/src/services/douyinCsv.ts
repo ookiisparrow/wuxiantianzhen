@@ -16,14 +16,14 @@ import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
 import {
   addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
-  cancelPendingDispatchOfferTx, casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
+  casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
   hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersRefundedTx,
   mustCasPatchDoc, pushToMapList, type CasPatchInput,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { atomicSpecValidatedTransition, transitionDoc } from "../kit/transition.ts";
+import { atomicSpecValidatedTransition, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
 import {
   MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
   isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
@@ -438,7 +438,7 @@ export async function commitDouyinImport(
         const moved = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", holdPatch, now);
         if (!moved.moved) return { held: false };
         if (pkg.status === "offered") {
-          if (pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+          if (pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount });
           await releasePackageStockReservationsTx(tx, pkg, now);
         }
         return { held: true, pkgStatus: "manual_hold", weaverId: pkg.assignedWeaverId };
@@ -614,7 +614,7 @@ export async function commitDouyinImport(
         : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const, ...(needsKeptStockQc ? { pendingStockQcAt: now } : {}) };
       if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, isPreMake ? "cancelled_full" : "cancelled_made", pkgPatch, now)).moved) return { kind: "none" };
       if (isPreMake) {
-        if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+        if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount, includeAccepted: pkg.status === "manual_hold" });
         await releasePackageStockReservationsTx(tx, pkg, now);
       } else {
         await cancelPackageShipmentAndStickerTx(tx, pkg, now);
@@ -796,7 +796,7 @@ export async function commitDouyinImport(
                 const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "manual_hold", holdPatch, now);
                 if (!tr.moved || !tr.doc) return null;
                 if (fresh.status === "offered") {
-                  if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, now, fresh.attemptCount);
+                  if (fresh.attemptCount > 0) await revokePackageActiveOfferTx(tx, fresh._id, "cancelled", now, { expectedAttemptNo: fresh.attemptCount });
                   await releasePackageStockReservationsTx(tx, fresh, now);
                 }
                 return tr.doc;

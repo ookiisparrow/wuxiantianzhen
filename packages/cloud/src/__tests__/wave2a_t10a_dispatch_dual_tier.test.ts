@@ -4,6 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { COLLECTIONS, ERROR_CODES, HOUR_MS, type DispatchOfferDoc, type OrderPackageDoc } from "@wxtz/shared";
+import { InMemoryDb, dispatchOfferId, respondDispatchOffer, sweepOffersAndStalledPackages, type DbAdapter, type TxDbAdapter } from "../index.ts";
+import { T0, mkOffer, mkOrder, mkPkg, mkWeaver, putMany } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const DISPATCH_SCRIPT_PATH = path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs");
@@ -352,5 +355,77 @@ test("T10a.4: Dual-Tier verification catches M6, M7 (RT-03), and M8 while E1/E2/
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("PR-10b: stale expired old-round offer only closes itself in tx without revoking new attemptCount round or penalizing weaver", async () => {
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
+  const wOld = mkWeaver("usr_t10b_old", { phone: "13962000001", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  const wNew = mkWeaver("usr_t10b_new", { phone: "13962000002", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  const ord = mkOrder("ord_t10b_stale");
+  const pkg = mkPkg("pkg_t10b_stale", { orderIds: [ord._id], status: "offered", assignedWeaverId: wNew._id, attemptCount: 2 });
+  const staleOldOffer = mkOffer(dispatchOfferId(pkg._id, 1), pkg._id, wOld._id, { attemptNo: 1, status: "pending", expireAt: T0 - 1000 });
+  const liveNewOffer = mkOffer(dispatchOfferId(pkg._id, 2), pkg._id, wNew._id, { attemptNo: 2, status: "pending", expireAt: T0 + HOUR_MS });
+  await putMany(db, [
+    [COLLECTIONS.USERS, wOld], [COLLECTIONS.USERS, wNew], [COLLECTIONS.ORDERS, ord],
+    [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.DISPATCH_OFFERS, staleOldOffer], [COLLECTIONS.DISPATCH_OFFERS, liveNewOffer],
+  ]);
+
+  const sweepRes = await sweepOffersAndStalledPackages(db, T0);
+  assert.equal(sweepRes.timedOutOffers, 0);
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, staleOldOffer._id))?.status, "cancelled");
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, liveNewOffer._id))?.status, "pending");
+  const pkgAfter = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+  assert.deepEqual([pkgAfter.status, pkgAfter.assignedWeaverId, pkgAfter.attemptCount], ["offered", wNew._id, 2]);
+  assert.equal((await db.get(COLLECTIONS.USERS, wOld._id))?.consecutiveTimeouts, 0);
+  assert.equal((await db.get(COLLECTIONS.USERS, wNew._id))?.consecutiveTimeouts, 0);
+
+  // New-round weaver can still accept cleanly after stale old-round offer cleanup
+  const acc = await respondDispatchOffer(db, { packageId: pkg._id, weaverId: wNew._id, action: "accept", nowUtcMs: T0 + 100 });
+  assert.equal(acc.status, "making");
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, liveNewOffer._id))?.status, "accepted");
+  assert.equal((await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, staleOldOffer._id))?.status, "cancelled");
+});
+
+test("PR-10b: accept vs sweep timeout race and mid-tx rollback leave zero half-closed dispatch offers", async () => {
+  const db = new InMemoryDb();
+  const w = mkWeaver("usr_t10b_race", { phone: "13962000003", pool: "mp", acceptingOrders: true, consecutiveTimeouts: 0 });
+  const ord = mkOrder("ord_t10b_race");
+  const pkg = mkPkg("pkg_t10b_race", { orderIds: [ord._id], status: "offered", assignedWeaverId: w._id, attemptCount: 1 });
+  const off = mkOffer(dispatchOfferId(pkg._id, 1), pkg._id, w._id, { attemptNo: 1, status: "pending", expireAt: T0 + HOUR_MS });
+  await putMany(db, [[COLLECTIONS.USERS, w], [COLLECTIONS.ORDERS, ord], [COLLECTIONS.ORDER_PACKAGES, pkg], [COLLECTIONS.DISPATCH_OFFERS, off]]);
+
+  const failPkgUpdateDb: DbAdapter = {
+    get: db.get.bind(db), find: db.find.bind(db), findWhere: db.findWhere.bind(db),
+    insert: db.insert.bind(db), put: db.put.bind(db), atomicUpdate: db.atomicUpdate.bind(db), remove: db.remove.bind(db),
+    transaction: <T>(fn: (tx: TxDbAdapter) => Promise<T>) => db.transaction(async (realTx) => {
+      const faulty: TxDbAdapter = {
+        isTransaction: true, get: realTx.get.bind(realTx), insert: realTx.insert.bind(realTx), put: realTx.put.bind(realTx), remove: realTx.remove.bind(realTx),
+        transaction: async (cb) => cb(faulty),
+        atomicUpdate: async (col, id, guard, mutate) => {
+          if (col === COLLECTIONS.ORDER_PACKAGES) throw new Error("SIMULATED_PKG_WRITE_CRASH");
+          return realTx.atomicUpdate(col, id, guard, mutate);
+        },
+      };
+      return fn(faulty);
+    }),
+  };
+
+  await assert.rejects(() => sweepOffersAndStalledPackages(failPkgUpdateDb, T0 + HOUR_MS), /SIMULATED_PKG_WRITE_CRASH/);
+  assert.deepEqual([
+    (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))?.status,
+    (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id))?.status,
+  ], ["offered", "pending"]);
+
+  const [acc, sw] = await Promise.allSettled([
+    respondDispatchOffer(db, { packageId: pkg._id, weaverId: w._id, action: "accept", nowUtcMs: T0 + HOUR_MS }),
+    sweepOffersAndStalledPackages(db, T0 + HOUR_MS),
+  ]);
+  const pkgEnd = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+  const offEnd = (await db.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id))!;
+  if (offEnd.status === "accepted") {
+    assert.deepEqual([acc.status, pkgEnd.status, (sw as PromiseFulfilledResult<{ timedOutOffers: number }>).value.timedOutOffers], ["fulfilled", "making", 0]);
+  } else {
+    assert.deepEqual([offEnd.status, pkgEnd.status, acc.status, (acc as PromiseRejectedResult).reason?.code], ["timeout", "waiting_dispatch", "rejected", ERROR_CODES.CAS_CONFLICT]);
   }
 });

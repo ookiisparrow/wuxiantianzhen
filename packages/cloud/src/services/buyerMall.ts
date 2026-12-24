@@ -14,16 +14,14 @@ import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetry
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
 import { postLedgerPair } from "../kit/ledger.ts";
-import {
-  buildPackageItemSnapshot, cancelPendingDispatchOfferTx, markPackageOrdersRefundedTx,
-} from "../kit/orderLifecycle.ts";
+import { buildPackageItemSnapshot, markPackageOrdersRefundedTx } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import {
   STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation,
   releaseStockReservationForOrderOrPackage, reserveReadyStock,
 } from "../kit/stockLock.ts";
-import { mustTransitionDoc, transitionOrderStatus } from "../kit/transition.ts";
+import { mustTransitionDoc, revokePackageActiveOfferTx, transitionOrderStatus } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, callWxInitiateRefund, cancelScheduledMpPickupForRefund,
@@ -298,7 +296,7 @@ export async function requestMpBuyerRefund(
   if (pkg.status === "waiting_dispatch" || pkg.status === "offered" || (pkg.status === "manual_hold" && !pkg.assignedWeaverId)) {
     const claimedRef = await db.transaction(async (tx) => {
       await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_full", { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, aftersaleState: "resolved" }, now, "包裹状态已变化（可能已被手艺人接单），请刷新后走开工后售后流程");
-      if (pkg.status === "offered" && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+      if (pkg.status === "offered" && pkg.attemptCount > 0) await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount });
       const initRefDoc: RefundDoc = { _id: rId, orderId: ord._id, packageId: pkg._id, channel: "mp_wechat", trigger: "buyer_pre_dispatch", autoApproved: true, amountFen: ord.totalPaidFen, weaverCraftPolicy: "none", status: "refunding", reason: params.reason, version: 1, createdAt: now };
       if (!(await tx.insert(COLLECTIONS.REFUNDS, initRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "退款单已存在");
       return initRefDoc;

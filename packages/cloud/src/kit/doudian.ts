@@ -3,9 +3,8 @@ import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
 import { shipmentId } from "./ids.ts";
-import { cancelPendingDispatchOfferTx } from "./orderLifecycle.ts";
 import { releasePackageStockReservationsTx } from "./stockLock.ts";
-import { transitionDoc } from "./transition.ts";
+import { revokePackageActiveOfferTx, transitionDoc } from "./transition.ts";
 
 export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
 export async function resumeExpiredTimedPauses(db: DbAdapter, nowUtcMs: number): Promise<number> {
@@ -54,7 +53,7 @@ export async function revertPendingOffersAndAlertDirtyAddress(
         nowUtcMs,
       );
       if (!tr.moved) return false;
-      if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, nowUtcMs, fresh.attemptCount);
+      if (fresh.attemptCount > 0) await revokePackageActiveOfferTx(tx, fresh._id, "cancelled", nowUtcMs, { expectedAttemptNo: fresh.attemptCount, expectedWeaverId: weaverId });
       await releasePackageStockReservationsTx(tx, fresh, nowUtcMs, weaverId);
       return true;
     });

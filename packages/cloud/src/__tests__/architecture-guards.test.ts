@@ -1074,6 +1074,71 @@ test("Architecture guard: WEAVER_STOCK writes/deletes and stock capability are c
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "const cap = claimStockLockCapability(); await atomicMutateWeaverStockDoc(cap, tx, id, () => true, (c) => c);" }]).length, 1);
 });
 
+test("Architecture guard: DISPATCH_OFFERS state transitions and inserts are confined to sanctioned transactional entries (PR-10b)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const TRANSITION_OWNER = "packages/cloud/src/kit/transition.ts";
+  const DB_OWNER = "packages/cloud/src/kit/db.ts";
+  const INSERT_OWNERS = new Set(["packages/cloud/src/services/dispatch.ts", "packages/cloud/src/services/catalogAdmin.ts"]);
+  const PATCH_OWNER = "packages/cloud/src/services/governance.ts";
+  const OFFER_TOK = `(?:(?:COLLECTIONS|C)\\.DISPATCH_OFFERS|["'\`]dispatchOffers["'\`])`;
+  const MUTATE_OPS = `(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionStatus|transitionDoc|mustTransitionDoc|atomicSpecValidatedTransition|atomicTransitionStateDoc)`;
+
+  const OFFER_MUTATE_OUTSIDE_RE = new RegExp(`\\b${MUTATE_OPS}\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:[^,\\n)]+,\\s*)?${OFFER_TOK}`);
+  const OFFER_PATCH_RE = new RegExp(`\\batomicPatchStateDoc\\s*(?:<[^>]*>)?\\s*\\(\\s*[^,\\n)]+,\\s*${OFFER_TOK}`);
+  const OFFER_INSERT_RE = new RegExp(`\\b([A-Za-z_$][\\w$]*)\\s*\\.\\s*insert\\s*(?:<[^>]*>)?\\s*\\(\\s*${OFFER_TOK}`, "g");
+  const RAW_SDK_OFFER_WRITE_RE = new RegExp(`\\.collection\\s*\\(\\s*${OFFER_TOK}\\s*\\)[\\s\\S]{0,120}\\.(?:add|set|update|remove)\\s*\\(`);
+  const LEGACY_OFFER_HELPER_RE = /\b(?:cancelPendingDispatchOfferTx|revokeActiveDispatchOfferTx)\b/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const isTransitionOwner = rel === TRANSITION_OWNER;
+      const isDbOwner = rel === DB_OWNER;
+      if (!isTransitionOwner && !isDbOwner && OFFER_MUTATE_OUTSIDE_RE.test(clean)) {
+        out.push(`${rel}: direct status/write mutation on COLLECTIONS.DISPATCH_OFFERS outside ${TRANSITION_OWNER}`);
+      }
+      if (rel !== PATCH_OWNER && OFFER_PATCH_RE.test(clean)) {
+        out.push(`${rel}: atomicPatchStateDoc on COLLECTIONS.DISPATCH_OFFERS outside ${PATCH_OWNER}`);
+      }
+      for (const m of clean.matchAll(OFFER_INSERT_RE)) {
+        const receiver = m[1];
+        if (!INSERT_OWNERS.has(rel) || receiver !== "tx") {
+          out.push(`${rel}: forbidden ${receiver}.insert on COLLECTIONS.DISPATCH_OFFERS (tx.insert allowed only in dispatch.ts/catalogAdmin.ts)`);
+        }
+      }
+      if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_OFFER_WRITE_RE.test(clean)) {
+        out.push(`${rel}: forbidden raw collection write on COLLECTIONS.DISPATCH_OFFERS`);
+      }
+      if (LEGACY_OFFER_HELPER_RE.test(clean)) {
+        out.push(`${rel}: legacy cancelPendingDispatchOfferTx/revokeActiveDispatchOfferTx reference forbidden`);
+      }
+    }
+    return out;
+  };
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const realViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(realViolations, [], realViolations.join("\n"));
+
+  // GREEN self-tests
+  assert.equal(scan([{ rel: TRANSITION_OWNER, content: "await atomicTransitionStateDoc(TRANSITION_CAP, tx, COLLECTIONS.DISPATCH_OFFERS, id, () => true, (d) => d);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/dispatch.ts", content: "await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc); await revokePackageActiveOfferTx(tx, pkg._id, 'cancelled', now);" }]).length, 0);
+  assert.equal(scan([{ rel: PATCH_OWNER, content: "await atomicPatchStateDoc(db, COLLECTIONS.DISPATCH_OFFERS, id, () => true, (c) => ({ smsReminderSentAt: now, version: c.version + 1 }));" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/weaverPortalService.ts", content: "await getManyByIds(db, COLLECTIONS.DISPATCH_OFFERS, ids);" }]).length, 0);
+
+  // RED self-tests
+  assert.equal(scan([{ rel: "packages/cloud/src/services/dispatch.ts", content: "await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, 'cancelled', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/dispatch.ts", content: "await mustTransitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, 'accepted', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/dispatch.ts", content: "await db.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await atomicPatchStateDoc(db, COLLECTIONS.DISPATCH_OFFERS, id, () => true, () => ({}));" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("dispatchOffers", id);' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("dispatchOffers").doc(id).update({ data: {} });' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await cancelPendingDispatchOfferTx(tx, pkg._id, now, 1);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await revokeActiveDispatchOfferTx(tx, id, 'cancelled', now);" }]).length, 1);
+});
+
 test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {
   const { lexJsTs } = await loadJsLexer();
   const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;

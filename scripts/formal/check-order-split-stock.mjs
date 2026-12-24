@@ -22,8 +22,8 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "b428278";
-export const SYNC_COVERED_SHA256 = "ccf74aace88a368e9c33e1d0d4dd6a4bf58823a721234fb3875e68150c1f7320";
+export const SYNC_COMMIT = "9f9e833";
+export const SYNC_COVERED_SHA256 = "ff57d4fcddc64e5d75cfacb6e05e4dec3e7d02b8541c77162e140f27f4f68438";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",
@@ -135,7 +135,7 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         'ship.status === "pickup_scheduled" || ship.status === "in_transit" || ship.status === "signed"',
         'mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", extraPatch, now',
         'if (pkg.status === "offered") {',
-        "await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);",
+        'await revokePackageActiveOfferTx(tx, pkg._id, "cancelled", now, { expectedAttemptNo: pkg.attemptCount });',
         "await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id, now);",
       ]),
     ),

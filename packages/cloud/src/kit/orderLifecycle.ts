@@ -1,10 +1,10 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type AcceptEntityId, type BagStickerDoc,
-  type DispatchOfferDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
+  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
+  type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc
 } from "@wxtz/shared";
 import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type WritableCollectionName } from "./db.ts";
-import { bagStickerId, dispatchOfferId, newPackageId, shipmentId } from "./ids.ts";
+import { bagStickerId, newPackageId, shipmentId } from "./ids.ts";
 import { transitionDoc, transitionOrderStatus } from "./transition.ts";
 
 export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
@@ -96,14 +96,6 @@ export function sumPackageCraftAndYarn(pkg: Pick<OrderPackageDoc, "itemsSnapshot
     if (!Number.isSafeInteger(totalQty)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Package total quantity overflowed safe integer");
   }
   return { craftTotal, yarnAccrualTotal, materialTotal, weaverShipShareTotal, totalQty };
-}
-export async function cancelPendingDispatchOfferTx(tx: DbReadWrite, pkgId: AcceptEntityId<"PackageId">, nowUtcMs: number, attemptNoHint?: number): Promise<{ cancelled: boolean; offerId?: string }> {
-  const attemptNo = attemptNoHint ?? (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.attemptCount ?? 0;
-  if (attemptNo <= 0) return { cancelled: false };
-  const off = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkgId, attemptNo));
-  if (!off || off.status !== "pending") return { cancelled: false };
-  const tr = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
-  return tr.moved ? { cancelled: true, offerId: off._id } : { cancelled: false };
 }
 export interface CancelShipmentAndStickerResult {
   shipmentCancelled: boolean; stickerVoided: boolean; cancelledTaskId?: string; cancelledOrderId?: string; fulfillMode?: ShipmentDoc["fulfillMode"];
