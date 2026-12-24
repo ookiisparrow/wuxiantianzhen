@@ -1,7 +1,7 @@
 import {
-  HHMM_RE, STATE, WS_TOKEN_STORAGE_KEY, addLog, callAdmin, callWorkstation, downloadTextFile, encodePairingCode,
+  HHMM_RE, STATE, addLog, callAdmin, captureEnvGuard, downloadTextFile, encodePairingCode,
   errMsg, fenToYuan, loadCatalogStudio, loadRecruitState, loadSettings, loadTickets, loadWeaversAndReviewers,
-  localStorageSet, parseBoundedInt, parseHHMMMinutes, refreshOverview, yuanToFenInt,
+  parseBoundedInt, parseHHMMMinutes, refreshOverview, yuanToFenInt,
 } from "../f3b3Core.js";
 import {
   getActivePart, renderAll, renderBagStickerQrModalBody, renderCoolingModalBody, renderPartialRefundChildPicker,
@@ -11,11 +11,14 @@ import { setDictEntry } from "../safeHtml.js";
 import { buildCourierClaimPayload } from "./csvChunking.js";
 import { clearProductDraftLocally, initFreshProductDraft, restoreProductDraftLocally, saveProductDraftLocally } from "./productDraft.js";
 import {
-  $, applySettingsPatch, callWsSnap, closeDialog, commitProd, downloadCsvAdmin, handleActionError, omitKey,
+  $, applySettingsPatch, closeDialog, commitProd, downloadCsvAdmin, handleActionError, omitKey,
   openConfirmDialog, openModal, refreshDrawerIfOpen, refreshOpenLookupCardsForPackage, runAction, runAdminAction,
-  safeRenderAll, saveSettingsPatch, showToast, switchTab, syncUrlFromState, syncWsSettingsIfOnline, val,
+  safeRenderAll, saveSettingsPatch, showToast, switchTab, syncUrlFromState, val,
 } from "./uiFeedback.js";
-import { connectWsBridge, maybeAutoRetryBlockedWeaver } from "./workstationBridgeController.js";
+import {
+  callWsSnap, maybeAutoRetryBlockedWeaver, syncWorkstationAddress, syncWsSettingsIfOnline,
+  updateWorkstationTokenAndReconnect,
+} from "./workstationBridgeController.js";
 
 /** @typedef {import("../adminTypes.d.ts").AdminInboxTask} AdminInboxTask */
 
@@ -264,7 +267,9 @@ export async function handleSaveWsAutoSettings() {
   if (!STATE.wsOnline) throw new Error("本机电脑助手未连接，无法保存本机快递与钟点配置");
   const patch = readWsAutoConfigPatch();
   if (Object.keys(patch).length === 0) throw new Error("未检测到可保存的快递或钟点字段");
+  const guard = captureEnvGuard();
   await callWsSnap("/api/workstation/config", patch);
+  if (!guard.isCurrent()) return;
   addLog(`已更新本机快递与钟点：${patch.primaryCarrier || "-"}/${patch.fallbackCarrier || "-"} · 上限 ¥${fenToYuan(patch.maxFreightFen ?? 600)} · ${patch.reconcileTimeCst || ""}/${patch.morningDispatchTimeCst || ""}/${patch.dispatchTimeCst || ""}`);
   showToast("快递规则与自动钟点已保存");
   renderAll();
@@ -400,11 +405,9 @@ export const handleIssueDevice = () => runAction(async () => {
 /** @param {string} inputId @param {string} setLog @param {string} clrLog @param {string} setToast @param {string} clrToast @param {boolean} [shouldRender] */
 export function applyWorkstationTokenInput(inputId, setLog, clrLog, setToast, clrToast, shouldRender = false) {
   const tok = val(inputId);
-  STATE.workstationToken = tok;
-  localStorageSet(WS_TOKEN_STORAGE_KEY, tok);
   addLog(tok ? setLog : clrLog);
   showToast(tok ? setToast : clrToast);
-  connectWsBridge({ forceReconnect: true });
+  updateWorkstationTokenAndReconnect(tok);
   if (shouldRender) renderAll();
 }
 
@@ -554,7 +557,7 @@ export function handleInboxAutofillAddr(uid) {
   return t && runAction(async () => {
     if (!STATE.wsOnline) throw new Error("本机助手未在线，无法自动打开抖店填表");
     const w = t.raw, a = w.address || {};
-    const res = await callWorkstation("/api/workstation/address-sync", {
+    const res = await syncWorkstationAddress({
       kind: "prefill_new",
       weaverId: w.userId,
       weaverNo: w.weaverNo,
@@ -784,7 +787,9 @@ export function handlePreflightDel(v) {
   const dirtyFlag = w?.doudianAddrSyncState === "dirty_addr_changed" ? { allowDirtyAddressReplace: true } : {};
   return runAction(async () => {
     if (STATE.wsOnline) {
-      const res = await callWorkstation("/api/workstation/address-sync", { kind: "verify_delete_3locks", weaverId: userId, weaverNo, senderAlias: w?.doudianAddressAlias || weaverNo, ...dirtyFlag });
+      const guard = captureEnvGuard();
+      const res = await syncWorkstationAddress({ kind: "verify_delete_3locks", weaverId: userId, weaverNo, senderAlias: w?.doudianAddressAlias || weaverNo, ...dirtyFlag });
+      if (!guard.isCurrent()) return;
       const locks = Array.isArray(res?.locks) ? res.locks.map((/** @type {{ passed?: boolean; label?: string }} */ l) => `${l.passed ? "✅" : "⛔"} ${l.label}`).join(" · ") : "";
       const summary = res?.blockReason || locks || (res?.safeToDelete ? "检查通过，可安全删址" : "存在阻塞项，暂不能删址");
       STATE.lastDeletePreflight = { weaverNo, ok: Boolean(res?.safeToDelete), summary };

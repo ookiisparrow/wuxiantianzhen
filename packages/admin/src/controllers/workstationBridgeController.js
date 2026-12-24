@@ -1,24 +1,29 @@
 import {
   CLOUD_JWT_SESSION_KEY, DB_MODE_META, DB_MODE_STORAGE_KEY, DEFAULT_STAGING_API_URL, ENDPOINT_SESSION_KEY,
   JWT_SESSION_KEY, PROD_JWT_SESSION_KEY, STAGING_JWT_SESSION_KEY, STATE, addLog, callAdmin, callWorkstation,
-  computeDispatchWaveTimeoutMs, computeDualEnvState, connectWorkstationWs, errMsg, formatWorkstationError,
-  getActiveDbMode, getStoredStageJwt, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl, loadSettings,
-  loadTabData, localStorageSet, refreshLoopbackWorkstationToken, refreshOverview, resetSensitiveAdminState,
-  runWorkstationSelfCheckApi, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation,
+  captureEnvGuard, computeDispatchWaveTimeoutMs, computeDualEnvState, connectWorkstationWs, errMsg,
+  formatWorkstationError, getActiveDbMode, getStoredStageJwt, getWorkstationWsBase, isAdminAuthed,
+  isLoopbackOriginPage, isValidHttpUrl, loadSettings, loadTabData, loadWorkstationRiskIncidents, localStorageSet,
+  refreshLoopbackWorkstationToken, refreshOverview, resetSensitiveAdminState, runWorkstationSelfCheckApi,
+  setWorkstationToken, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation,
 } from "../f3b3Core.js";
 import {
   readyStats, renderAll, renderAuthModalBody, renderOfflineShipModalBody, renderSafeStockModalBody,
   renderSelfCheckModalBody, renderWorkstationRailOnly,
 } from "../f3b3Views.js";
 import {
-  $, bumpAuthSessionEpoch, callWsSnap, closeDialog, handleActionError, openConfirmDialog, openModal,
-  runAction, safeRenderAll, showToast, val, warnCatch, wsCfgPatch,
+  $, bumpAuthSessionEpoch, closeDialog, handleActionError, openConfirmDialog, openModal,
+  runAction, safeRenderAll, showToast, val, warnCatch,
 } from "./uiFeedback.js";
 
 /** @type {Record<string, "assist_fill" | "confirm_once" | "full_auto">} */
 export const MODE_TO_WS = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
 
 let manualStopSeq = 0;
+let stopInFlight = false;
+let envSwitchSeq = 0;
+let inFlightWakePromise = /** @type {Promise<boolean> | null} */ (null);
+let inFlightRestartPromise = /** @type {Promise<{ ok: boolean; message?: string }> | null} */ (null);
 let lastWsExcSig = "";
 let lastWsOnline = /** @type {boolean | null} */ (null);
 let lastWsCfgSig = "";
@@ -31,14 +36,73 @@ export function resetWsUpdateTracking() {
   lastWsDualSig = "";
 }
 
+/** @param {string} route @param {unknown} [body] @param {{ timeoutMs?: number; signal?: AbortSignal; dedupeKey?: string }} [opts] */
+export async function callWsSnap(route, body = undefined, opts = {}) {
+  const guard = captureEnvGuard();
+  const res = await callWorkstation(route, body, opts);
+  const snap = res?.snapshot && typeof res.snapshot === "object" ? res.snapshot : (res && typeof res === "object" && "running" in res ? res : null);
+  if (snap && guard.isCurrent()) STATE.wsSnapshot = snap;
+  return res;
+}
+
+/** @param {Record<string, unknown>} patch @param {string} log @param {string} toast @param {boolean} [railOnly] @param {number | undefined} [ms] */
+async function applyWsConfigPatch(patch, log, toast, railOnly = false, ms = undefined) {
+  const guard = captureEnvGuard();
+  await callWsSnap("/api/workstation/config", patch);
+  if (!guard.isCurrent()) return;
+  if (log) addLog(log);
+  if (toast) showToast(toast, ms);
+  (railOnly ? renderWorkstationRailOnly : renderAll)();
+}
+
+/** @param {string} label @param {Record<string, unknown>} patch @param {string} log @param {string} toast @param {boolean} [railOnly] @param {number | undefined} [ms] */
+export const wsCfgPatch = (label, patch, log, toast, railOnly = false, ms = undefined) =>
+  runAction(() => applyWsConfigPatch(patch, log, toast, railOnly, ms), label);
+
+export const syncWsSettingsIfOnline = () =>
+  (STATE.wsOnline ? callWorkstation("/api/workstation/sync-settings", {}).catch(warnCatch("syncWsSettings")) : null);
+
+/** @param {unknown} spec */
+export const createWorkstationProduct = (spec) =>
+  callWorkstation("/api/workstation/create-product", { spec }, { timeoutMs: 120_000 });
+
+/** @param {Record<string, unknown>} payload */
+export const pushWorkstationSafeStock = (payload) =>
+  callWorkstation("/api/workstation/sync-stock", payload);
+
+/** @param {Record<string, unknown>} payload @param {{ timeoutMs?: number; signal?: AbortSignal }} [opts] */
+export const syncWorkstationAddress = (payload, opts = undefined) =>
+  callWorkstation("/api/workstation/address-sync", payload, opts);
+
+/** @param {"doudian_openapi" | "ego_cdp"} driver */
+export const syncWorkstationChannelDriver = (driver) =>
+  (STATE.wsOnline ? callWorkstation("/api/workstation/config", { channelDriver: driver }).catch(warnCatch("channelDriver")) : null);
+
+/** @param {number} [limit] */
+export const refreshWorkstationRiskIncidents = (limit = 15) => loadWorkstationRiskIncidents(limit);
+
+/** @param {string} token */
+export function updateWorkstationTokenAndReconnect(token) {
+  setWorkstationToken(token);
+  connectWsBridge({ forceReconnect: true });
+}
+
 /** @param {string | undefined} userId @param {string | undefined} weaverNo */
 export function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
   if (!STATE.wsOnline || STATE.wsSnapshot?.config?.autoResumeAfterVerify === false) return;
   const ds = STATE.wsSnapshot?.lastDispatch?.details;
   if (!Array.isArray(ds) || !ds.some((d) => d.outcome === "blocked" && (d.weaverId === userId || (weaverNo && d.weaverNo === weaverNo)))) return;
+  const guard = captureEnvGuard();
   showToast(`地址已同步，正在自动重发 ${weaverNo || userId} 的待发包…`, 4500);
-  void callWorkstation("/api/workstation/dispatch", { singleWeaverId: userId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true }, { timeoutMs: 120_000 })
-    .then(async () => { await refreshOverview(); safeRenderAll(); }).catch(warnCatch("autoRetryBlockedWeaver"));
+  void callWorkstation(
+    "/api/workstation/dispatch",
+    { singleWeaverId: userId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true },
+    { timeoutMs: 120_000, dedupeKey: `dispatch:autoRetry:${userId || weaverNo || ""}` },
+  ).then(async () => {
+    if (!guard.isCurrent()) return;
+    await refreshOverview();
+    if (guard.isCurrent()) safeRenderAll();
+  }).catch(warnCatch("autoRetryBlockedWeaver"));
 }
 
 /** @param {string} waveKind @param {string | undefined} [singleWeaverId] @param {string[] | undefined} [explicitWeaverIds] */
@@ -87,10 +151,12 @@ export async function handleDispatchWave(waveKind, singleWeaverId = undefined, e
   const targetWeavers = singleWeaverId ? 1 : isUrgent ? urgentIds.length : isRetry ? retryIds.length : rs.weavers;
   const dispatchT = { timeoutMs: computeDispatchWaveTimeoutMs(targetWeavers) };
   const runNow = async (humanConfirmed = false) => {
-    const stopSeqAtStart = manualStopSeq;
+    const stopSeqAtStart = manualStopSeq, guard = captureEnvGuard();
     const payload = humanConfirmed ? { ...basePayload, humanConfirmed: true } : basePayload;
     const res = await callWorkstation("/api/workstation/dispatch", payload, dispatchT);
+    if (!guard.isCurrent()) return;
     await refreshOverview();
+    if (!guard.isCurrent()) return;
     if (manualStopSeq !== stopSeqAtStart) return safeRenderAll();
     const blk = Number(res?.blockedExceptions || 0), done = Number(res?.dispatchedWeavers || 0), wb = Number(res?.capturedWaybills || 0);
     const reason = res?.details?.find((/** @type {{ outcome?: string; reason?: string }} */ d) => d.outcome === "blocked")?.reason;
@@ -114,23 +180,28 @@ export async function handleDispatchWave(waveKind, singleWeaverId = undefined, e
 
 /** @param {{ excId: string; payload: Record<string, unknown>; toastMsg: string }} opts */
 async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
+  const guard = captureEnvGuard();
   const timeoutMs = payload?.singleWeaverId ? 120_000 : computeDispatchWaveTimeoutMs(readyStats().weavers);
   const res = await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs });
+  if (!guard.isCurrent()) return;
   const dispatched = Number(res?.dispatchedWeavers || 0);
   const blocked = Number(res?.blockedExceptions || 0);
   if (dispatched > 0 && blocked === 0) {
     if (excId) {
       await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
-      if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+      if (guard.isCurrent() && Array.isArray(STATE.wsSnapshot?.exceptions)) {
         STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
       }
     }
+    if (!guard.isCurrent()) return;
     await refreshOverview();
+    if (!guard.isCurrent()) return;
     safeRenderAll();
     showToast(toastMsg);
     return;
   }
   await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
+  if (!guard.isCurrent()) return;
   const details = Array.isArray(res?.details) ? /** @type {Array<{ outcome?: string; reason?: string; weaverId?: string; suggestedFreightFen?: number }>} */ (res.details) : [];
   const detail = details.find((d) => d?.outcome === "blocked") || details.find((d) => d?.reason) || details[0] || null;
   if (excId && detail && Array.isArray(STATE.wsSnapshot?.exceptions)) {
@@ -143,6 +214,7 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
     }
   }
   await refreshOverview();
+  if (!guard.isCurrent()) return;
   safeRenderAll();
   const reason = detail?.reason || (blocked > 0 ? `仍有 ${blocked} 项拦截未放行，已保留异常卡片` : "未能发出包裹，已保留异常卡片，请核对最新状态");
   addLog(`放行发件未完成：${reason}`);
@@ -150,6 +222,7 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
 }
 
 export async function performAdminLogout() {
+  envSwitchSeq++;
   bumpAuthSessionEpoch();
   storageSet(JWT_SESSION_KEY, "");
   storageSet(CLOUD_JWT_SESSION_KEY, "");
@@ -189,14 +262,45 @@ function buildProdRecoveredBannerText(res) {
   return `已切回线上正式云端并开启生产防劫持锁${parts.length ? `（${parts.join(" · ")}）` : ""}`;
 }
 
+async function fetchLoopbackDevBootstrap() {
+  const r = await fetch("/__dev/bootstrap");
+  const i = r.ok ? await r.json() : null;
+  if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
+  if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
+  if (typeof i?.stagingApiUrl === "string" && isValidHttpUrl(i.stagingApiUrl)) { STATE.stagingApiUrl = i.stagingApiUrl; STATE.cloudApiUrl = i.stagingApiUrl; }
+  if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
+  return i;
+}
+
+async function requestLoopbackWorkstationRestart() {
+  if (inFlightRestartPromise) return inFlightRestartPromise;
+  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
+  const req = (async () => {
+    const res = await fetch("/__dev/restart-workstation", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
+      body: "{}",
+    });
+    const json = await res.json().catch((err) => { console.warn("[admin] restart json parse failed:", errMsg(err)); return {}; });
+    return { ok: Boolean(res.ok && json?.ok), message: typeof json?.message === "string" ? json.message : "" };
+  })().finally(() => {
+    if (inFlightRestartPromise === req) inFlightRestartPromise = null;
+  });
+  inFlightRestartPromise = req;
+  return req;
+}
+
 /** @param {number} [timeoutMs] @param {{ markOnline?: boolean }} [opts] */
 export async function probeLoopbackWorkstationStatus(timeoutMs = 1800, { markOnline = true } = {}) {
   if (!isLoopbackOriginPage()) return null;
+  const guard = captureEnvGuard(), switchSeq = envSwitchSeq;
   if (!STATE.workstationToken && (STATE.localDevAdminToken || isAdminAuthed())) {
     await refreshLoopbackWorkstationToken(true);
+    if (!guard.isCurrent() || switchSeq !== envSwitchSeq) return null;
   }
   try {
     const snap = await callWorkstation("/api/workstation/status", undefined, { timeoutMs });
+    if (!guard.isCurrent() || switchSeq !== envSwitchSeq) return null;
     if (snap && typeof snap === "object" && "running" in snap && snap.config && typeof snap.config === "object") {
       if (markOnline) STATE.wsOnline = true;
       STATE.wsSnapshot = snap;
@@ -215,41 +319,36 @@ export async function probeLoopbackWorkstationStatus(timeoutMs = 1800, { markOnl
 async function ensureLoopbackWorkstationOnline() {
   if (STATE.wsOnline) return true;
   if (!isLoopbackOriginPage()) return false;
-  if (!STATE.localDevAdminToken) {
-    try {
-      const r = await fetch("/__dev/bootstrap");
-      const i = r.ok ? await r.json() : null;
-      if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
-      if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
-      if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
-    } catch (err) {
-      console.warn("[admin] ensureLoopbackWorkstationOnline bootstrap failed:", errMsg(err));
+  if (inFlightWakePromise) return inFlightWakePromise;
+  const wake = (async () => {
+    if (!STATE.localDevAdminToken) {
+      try { await fetchLoopbackDevBootstrap(); }
+      catch (err) { console.warn("[admin] ensureLoopbackWorkstationOnline bootstrap failed:", errMsg(err)); }
     }
-  }
-  if (await probeLoopbackWorkstationStatus(2000, { markOnline: true })) {
-    connectWorkstationWs(handleWorkstationWsUpdate);
-    return true;
-  }
-  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
-  try {
-    const res = await fetch("/__dev/restart-workstation", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
-      body: "{}",
-    });
-    const json = await res.json().catch((err) => { console.warn("[admin] restart json parse failed:", errMsg(err)); return {}; });
-    if (!res.ok || !json?.ok) return false;
-  } catch (err) {
-    console.warn("[admin] restart-workstation failed:", errMsg(err));
-    return false;
-  }
-  await refreshLoopbackWorkstationToken(true);
-  connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
-  return Boolean(await probeLoopbackWorkstationStatus(5000, { markOnline: true }));
+    if (await probeLoopbackWorkstationStatus(2000, { markOnline: true })) {
+      connectWorkstationWs(handleWorkstationWsUpdate);
+      return true;
+    }
+    try {
+      const restarted = await requestLoopbackWorkstationRestart();
+      if (!restarted.ok) return false;
+    } catch (err) {
+      console.warn("[admin] restart-workstation failed:", errMsg(err));
+      return false;
+    }
+    await refreshLoopbackWorkstationToken(true);
+    connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
+    return Boolean(await probeLoopbackWorkstationStatus(5000, { markOnline: true }));
+  })().finally(() => {
+    if (inFlightWakePromise === wake) inFlightWakePromise = null;
+  });
+  inFlightWakePromise = wake;
+  return wake;
 }
 
 /** @param {{ endpointUrl?: string; token: string; stageForToken?: "staging" | "prod" | ""; dbModeToPersist?: string; snapshot?: unknown; selfCheck?: unknown }} opts */
 function applyStageSession({ endpointUrl, token, stageForToken = "", dbModeToPersist = "", snapshot = null, selfCheck = null }) {
+  envSwitchSeq++;
   bumpAuthSessionEpoch();
   if (dbModeToPersist) localStorageSet(DB_MODE_STORAGE_KEY, dbModeToPersist);
   resetSensitiveAdminState();
@@ -278,6 +377,7 @@ export async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false
     || (snap.cloudEnvStage === "prod" && snap.config?.hasCloudToken),
   );
   if (!hasProdCreds) return false;
+  const switchSeq = envSwitchSeq;
   try {
     if (ignoreStoredJwt) storageSet(PROD_JWT_SESSION_KEY, "");
     const storedProdJwt = ignoreStoredJwt ? "" : getStoredStageJwt("prod");
@@ -289,6 +389,7 @@ export async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false
       runSelfCheck,
       ...(ensureAutopilot ? { ensureAutopilot: true } : {}),
     }, { timeoutMs: 20_000 });
+    if (switchSeq !== envSwitchSeq) return false;
     const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
     const nextTok = res?.cloudAdminToken || storedProdJwt || "";
     if (!isValidHttpUrl(nextUrl) || !nextTok) return false;
@@ -302,17 +403,23 @@ export async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false
 
 /** @returns {Promise<void>} */
 export async function handleOneClickSwitchToProd() {
+  if (STATE.envSwitching || STATE.busy) return;
   if (!STATE.prodApiUrl) {
     return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
   }
+  const switchSeq = envSwitchSeq;
   if (!STATE.wsOnline && isLoopbackOriginPage()) {
     STATE.envSwitching = true;
     STATE.envPopoverOpen = false;
     STATE.envSwitchStepText = "正在自动唤醒本机电脑助手…";
     renderAll();
-    await ensureLoopbackWorkstationOnline();
-    STATE.envSwitching = false;
-    STATE.envSwitchStepText = "";
+    try {
+      await ensureLoopbackWorkstationOnline();
+    } finally {
+      STATE.envSwitching = false;
+      STATE.envSwitchStepText = "";
+    }
+    if (switchSeq !== envSwitchSeq) return;
   }
   if (!STATE.wsOnline) {
     STATE.envPopoverOpen = false;
@@ -338,10 +445,11 @@ export async function handleOneClickSwitchToProd() {
         ensureAutopilot: true,
         runSelfCheck: true,
       }, { timeoutMs: 45_000 });
-      const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
-      const nextTok = res?.cloudAdminToken || storedProdJwt || (getActiveDbMode() === "prod" ? STATE.adminToken : "");
       STATE.envSwitching = false;
       STATE.envSwitchStepText = "";
+      if (switchSeq !== envSwitchSeq) return;
+      const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
+      const nextTok = res?.cloudAdminToken || storedProdJwt || (getActiveDbMode() === "prod" ? STATE.adminToken : "");
       STATE.pendingProdSwitchAfterLogin = false;
       STATE.authInlineError = "";
       applyStageSession({ endpointUrl: nextUrl, token: nextTok, stageForToken: "prod", dbModeToPersist: "prod", snapshot: res?.snapshot, selfCheck: res?.selfCheck });
@@ -354,6 +462,7 @@ export async function handleOneClickSwitchToProd() {
     } catch (err) {
       STATE.envSwitching = false;
       STATE.envSwitchStepText = "";
+      if (switchSeq !== envSwitchSeq) return;
       if (err && typeof err === "object" && "code" in err && err.code === "PROD_AUTH_REQUIRED") {
         applyStageSession({ endpointUrl: STATE.prodApiUrl, token: "", stageForToken: "prod" });
         STATE.pendingProdSwitchAfterLogin = true;
@@ -372,14 +481,19 @@ export async function handleOneClickSwitchToProd() {
 
 /** @param {string} targetMode @returns {Promise<void>} */
 export async function handleSwitchDbMode(targetMode) {
+  if (STATE.envSwitching || STATE.busy) return;
   STATE.envPopoverOpen = false;
   const nextMode = targetMode === "cloud" ? "staging" : targetMode;
   if (nextMode !== "local" && nextMode !== "staging" && nextMode !== "prod") return;
   if (nextMode === "prod" && !STATE.prodApiUrl) {
     return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
   }
+  const switchSeq = envSwitchSeq;
   if (!STATE.wsOnline && isLoopbackOriginPage() && (nextMode === "prod" || nextMode === "staging" || nextMode === "local")) {
-    await ensureLoopbackWorkstationOnline();
+    STATE.envSwitching = true;
+    try { await ensureLoopbackWorkstationOnline(); }
+    finally { STATE.envSwitching = false; }
+    if (switchSeq !== envSwitchSeq) return;
   }
   if (nextMode === "prod" && STATE.wsOnline) {
     return handleOneClickSwitchToProd();
@@ -397,11 +511,8 @@ export async function handleSwitchDbMode(targetMode) {
   }
   await runAction(async () => {
     if (nextMode === "local" && (!STATE.localDevApiUrl || !STATE.localDevAdminToken)) {
-      const r = await fetch("/__dev/bootstrap"), i = r.ok ? await r.json() : null;
-      if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
-      if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
-      if (typeof i?.stagingApiUrl === "string" && isValidHttpUrl(i.stagingApiUrl)) { STATE.stagingApiUrl = i.stagingApiUrl; STATE.cloudApiUrl = i.stagingApiUrl; }
-      if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
+      await fetchLoopbackDevBootstrap();
+      if (switchSeq !== envSwitchSeq) return;
     }
     const nextUrl = nextMode === "prod"
       ? STATE.prodApiUrl
@@ -413,6 +524,7 @@ export async function handleSwitchDbMode(targetMode) {
     let stagingAuthRequired = false;
     let nextWsSnapshot = null;
     if ((nextMode === "local" || nextMode === "staging") && STATE.wsOnline) {
+      STATE.envSwitching = true;
       try {
         const swRes = await callWorkstation(
           "/api/workstation/switch-env",
@@ -435,7 +547,10 @@ export async function handleSwitchDbMode(targetMode) {
         stagingAuthRequired = true;
         storageSet(STAGING_JWT_SESSION_KEY, "");
         nextTok = "";
+      } finally {
+        STATE.envSwitching = false;
       }
+      if (switchSeq !== envSwitchSeq) return;
     }
     if (curMode === "staging" && STATE.adminToken && !stagingAuthRequired) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
     if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
@@ -494,6 +609,7 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
     dbModeToPersist: isLoopbackOriginPage() ? activeMode : "",
   });
   const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
+  const loginSwitchSeq = envSwitchSeq;
   STATE.pendingProdSwitchAfterLogin = false;
   closeDialog("authModal");
   if (shouldSwitchWsProd) {
@@ -510,11 +626,12 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
         lockProdEndpoint: true,
         runSelfCheck: true,
       }, { timeoutMs: 45_000 });
+      STATE.envSwitching = false;
+      STATE.envSwitchStepText = "";
+      if (loginSwitchSeq !== envSwitchSeq) return;
       if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
       if (swRes?.selfCheck) STATE.selfCheckReport = swRes.selfCheck;
       STATE.envRecoveredBannerText = buildProdRecoveredBannerText(swRes);
-      STATE.envSwitching = false;
-      STATE.envSwitchStepText = "";
       await finishAuthedSession(
         `运营口令登录并切回正式云端成功（${STATE.adminUser}）`,
         `欢迎回来，${STATE.adminUser} · 已切回正式云端`,
@@ -524,6 +641,7 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
     } catch (swErr) {
       STATE.envSwitching = false;
       STATE.envSwitchStepText = "";
+      if (loginSwitchSeq !== envSwitchSeq) return;
       addLog(`登录后同步切回助手失败：${errMsg(swErr)}`);
       if (shouldWriteWsSession && data.deviceId && data.refreshToken) {
         await syncCredentialsToWorkstation({ force: true, deviceId: data.deviceId, deviceRefreshToken: data.refreshToken });
@@ -539,14 +657,17 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
         ...(data.deviceId ? { deviceId: data.deviceId } : {}),
         ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}),
       }, { timeoutMs: 25_000 });
+      if (loginSwitchSeq !== envSwitchSeq) return;
       if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
       await finishAuthedSession(`运营口令登录并切换至线上测试成功（${STATE.adminUser}）`, `欢迎回来，${STATE.adminUser} · 已切至线上测试`, { skipWsSync: true });
       return;
     } catch (swErr) {
+      if (loginSwitchSeq !== envSwitchSeq) return;
       addLog(`登录后同步切换助手至线上测试失败：${errMsg(swErr)}`);
       showToast(`网页已登录，但切换助手至线上测试失败：${errMsg(swErr)}`, 5000);
     }
   }
+  if (loginSwitchSeq !== envSwitchSeq) return;
   await finishAuthedSession(`运营口令登录成功（${STATE.adminUser} · ${modeLabel}）`, `欢迎回来，${STATE.adminUser}`);
 }, "登录");
 
@@ -560,9 +681,12 @@ export function handleWsAction(wsAction, btn) {
   /** @type {Record<string, [string, () => Promise<void>]>} */
   const acts = {
     "resume-risk-pause": ["检测并恢复自动运行", async () => {
+      const guard = captureEnvGuard();
       const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
       if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation(true).catch(warnCatch("syncCredentials"));
+      if (!guard.isCurrent()) return;
       const res = await callWsSnap("/api/workstation/risk-pause/probe", { humanConfirmed: true }, { timeoutMs: 60_000 });
+      if (!guard.isCurrent()) return;
       if (res?.recovered) {
         addLog(isCloud ? "后台登录已恢复，自动运行已恢复" : "抖店验证已通过，自动运行已恢复");
         showToast("已确认通过，自动运行已恢复");
@@ -575,9 +699,11 @@ export function handleWsAction(wsAction, btn) {
       renderWorkstationRailOnly();
     }],
     "trigger-export": ["触发抖店导表", async () => {
+      const guard = captureEnvGuard();
       const raw = String(btn.getAttribute("data-report-kind") || "orders").trim();
       const reportKind = ["orders", "aftersales", "parcels", "shipping_bills"].includes(raw) ? raw : "orders";
       const res = await callWorkstation("/api/workstation/export/trigger", { reportKind }, { timeoutMs: 120_000 }), st = res?.status || "queued";
+      if (!guard.isCurrent()) return;
       const msg = st === "needs_human_verify" ? `触发导表需要人工验证：${res?.reason || res?.verifyType || "请前往抖店导出中心"}`
         : st === "cooldown" ? `抖店导出冷却中：${res?.reason || "请稍后再试"}`
           : `已触发抖店导表（${reportKind} · ${st}${res?.fileName ? ` · ${res.fileName}` : ""}）`;
@@ -586,26 +712,32 @@ export function handleWsAction(wsAction, btn) {
       renderWorkstationRailOnly();
     }],
     "scan-hotfolder": ["扫描热文件夹", async () => {
+      const guard = captureEnvGuard();
       const res = await callWorkstation("/api/workstation/csv-hotfolder/scan", {}, { timeoutMs: 120_000 });
+      if (!guard.isCurrent()) return;
       const ing = Array.isArray(res?.ingestedFiles) ? res.ingestedFiles.length : 0;
       const def = Array.isArray(res?.deferredUnpairedOrders) ? res.deferredUnpairedOrders.length : 0;
       const msg = `热文件夹扫描完成：入库 ${ing} 份（订单 ${res?.committedOrders ?? 0} / 售后 ${res?.committedRefunds ?? 0} / 物流 ${res?.committedLogistics ?? 0} / 运费 ${res?.committedBills ?? 0}）${def ? ` · 暂缓未配对订单表 ${def} 份` : ""}`;
       addLog(msg);
       showToast(msg, 4500);
       await refreshOverview();
-      safeRenderAll();
+      if (guard.isCurrent()) safeRenderAll();
     }],
     "resume-queue": ["恢复队列", async () => {
+      const guard = captureEnvGuard();
       const excId = btn.getAttribute("data-ws-exc-id") || "";
       const res = await callWorkstation("/api/workstation/queue/resume", { includeDeadLetter: true }, { timeoutMs: 30_000 });
+      if (!guard.isCurrent()) return;
       if (res?.queue && STATE.wsSnapshot && typeof STATE.wsSnapshot === "object") STATE.wsSnapshot.queue = res.queue;
       if (excId) {
         await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(warnCatch("resolveException"));
-        if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+        if (guard.isCurrent() && Array.isArray(STATE.wsSnapshot?.exceptions)) {
           STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
         }
       }
+      if (!guard.isCurrent()) return;
       await callWsSnap("/api/workstation/status").catch(warnCatch("wsStatus"));
+      if (!guard.isCurrent()) return;
       const resumed = Number(res?.resumedCount || 0);
       const msg = resumed > 0 ? `队列已恢复，正在重试 ${resumed} 条任务` : "队列已恢复运行";
       addLog(msg);
@@ -620,19 +752,25 @@ export function handleWsAction(wsAction, btn) {
 export function reconnectWsWithToast() {
   const res = connectWorkstationWs(handleWorkstationWsUpdate);
   if (STATE.wsOnline) showToast("本机电脑助手当前在线");
-  else if (res?.reason === "mixed_content") showToast("当前浏览器在 HTTPS 下拦截了本地 ws://127.0.0.1:3881，请使用本机统一入口 http://127.0.0.1:3880", 5000);
+  else if (res?.reason === "mixed_content") showToast(`当前浏览器在 HTTPS 下拦截了本地 ${getWorkstationWsBase()}，请使用本机统一入口 http://127.0.0.1:3880`, 5000);
   else showToast("正在尝试连接本机电脑助手…");
 }
 
 export async function stopWorkstationNow() {
+  if (stopInFlight) return;
+  stopInFlight = true;
+  const guard = captureEnvGuard();
   try {
     manualStopSeq++;
     await callWsSnap("/api/workstation/stop", {});
+    if (!guard.isCurrent()) return;
     addLog("已停止当前任务，并暂停自动运行");
     showToast("已停止当前任务，并暂停了自动运行。需要时点「恢复自动」。", 5000);
     renderWorkstationRailOnly();
   } catch (err) {
-    handleActionError(err, "停止任务");
+    if (guard.isCurrent()) handleActionError(err, "停止任务");
+  } finally {
+    stopInFlight = false;
   }
 }
 
@@ -648,10 +786,8 @@ export const grantWorkstation30d = () => runAction(async () => {
 }, "授权 30 天值守");
 
 export const restartLocalDaemon = () => isLoopbackOriginPage() && runAction(async () => {
-  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
-  const res = await fetch("/__dev/restart-workstation", { method: "POST", headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) }, body: "{}" });
-  const json = await res.json().catch((err) => { console.warn("[admin] restart json parse failed:", errMsg(err)); return {}; });
-  if (!res.ok || !json.ok) throw new Error(json.message || "重启本机助手失败");
+  const restarted = await requestLoopbackWorkstationRestart();
+  if (!restarted.ok) throw new Error(restarted.message || "重启本机助手失败");
   showToast("本机助手已重启，正在重新连接…");
   await refreshLoopbackWorkstationToken(true);
   STATE.autoSelfCheckTriggered = true;
@@ -726,25 +862,29 @@ export function handleWsBoolToggle(k, btn) {
 }
 
 /** @param {string} m */
-export async function handleModeSwitch(m) {
+export function handleModeSwitch(m) {
   if (m === "pause") {
+    return runAction(async () => {
+      if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
+      if (!STATE.wsOnline) return showToast("本机电脑助手未连接");
+      await applyWsConfigPatch({ autopilotEnabled: false }, "已暂停自动处理", "已暂停自动运行");
+    }, "暂停自动运行");
+  }
+  return runAction(async () => {
+    const lbl = /** @type {Record<string, string>} */ ({ assist: "只填单", confirm: "确认后发", full: "全自动" })[m] || m;
+    STATE.mode = m;
+    renderAll();
     if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
-    if (!STATE.wsOnline) return showToast("本机电脑助手未连接");
-    return wsCfgPatch("暂停自动运行", { autopilotEnabled: false }, "已暂停自动处理", "已暂停自动运行");
-  }
-  const lbl = /** @type {Record<string, string>} */ ({ assist: "只填单", confirm: "确认后发", full: "全自动" })[m] || m;
-  STATE.mode = m;
-  renderAll();
-  if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
-  if (STATE.wsOnline) {
-    const wasPaused = STATE.wsSnapshot?.config?.autopilotEnabled === false;
-    const shouldWake = wasPaused && getActiveDbMode() !== "local";
-    const patch = { autopilotMode: MODE_TO_WS[m] || "confirm_once", ...(shouldWake ? { autopilotEnabled: true } : {}) };
-    const toast = shouldWake
-      ? `已启动自动运行并切至：${lbl}`
-      : (wasPaused && getActiveDbMode() === "local" ? `已切换发件档位：${lbl}（本机测试期间暂停抓真店订单）` : `已切换自动发件档位：${lbl}`);
-    return wsCfgPatch("同步档位", patch, "", toast);
-  }
+    if (STATE.wsOnline) {
+      const wasPaused = STATE.wsSnapshot?.config?.autopilotEnabled === false;
+      const shouldWake = wasPaused && getActiveDbMode() !== "local";
+      const patch = { autopilotMode: MODE_TO_WS[m] || "confirm_once", ...(shouldWake ? { autopilotEnabled: true } : {}) };
+      const toast = shouldWake
+        ? `已启动自动运行并切至：${lbl}`
+        : (wasPaused && getActiveDbMode() === "local" ? `已切换发件档位：${lbl}（本机测试期间暂停抓真店订单）` : `已切换自动发件档位：${lbl}`);
+      await applyWsConfigPatch(patch, "", toast);
+    }
+  }, "同步档位");
 }
 
 /** @param {string} id */
@@ -832,22 +972,27 @@ export function handleWsWalResolve(weaverId, btn) {
 /** @param {string} [mode] @param {boolean} [force] */
 export async function triggerSelfCheck(mode = "light", force = false) {
   if (!STATE.wsOnline || STATE.selfCheckRunning) return;
+  const guard = captureEnvGuard();
   renderWorkstationRailOnly();
   if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
   try {
     const r = await runWorkstationSelfCheckApi({ mode, force });
+    if (!guard.isCurrent()) return;
     if (r) {
       addLog(`寄件自检（${mode === "full" ? "全量" : "轻量"}）：${r.summaryText}`);
       if (mode === "full") showToast(`寄件自检完成：${r.summaryText}`, r.status === "red" ? 5000 : 3200);
       else if (r.status === "red") showToast(`开屏寄件自检发现异常：${r.summaryText}（点右侧「详情」查看）`, 5000);
     }
   } catch (err) {
+    if (!guard.isCurrent()) return;
     const msg = formatWorkstationError(err);
     addLog(`寄件自检失败：${msg}`);
     if (mode === "full") showToast(`寄件自检失败：${msg}`, 5000);
   } finally {
-    renderWorkstationRailOnly();
-    if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+    if (guard.isCurrent()) {
+      renderWorkstationRailOnly();
+      if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+    }
   }
 }
 

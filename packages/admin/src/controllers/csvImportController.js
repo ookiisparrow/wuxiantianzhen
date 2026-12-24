@@ -1,6 +1,6 @@
 import { mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, mapDouyinShippingBillRows, parseSpreadsheetBytes } from "../sharedDoudianCsvParse.js";
 import {
-  STATE, addLog, calcProductEconomics, callAdmin, callWorkstation, computeSafeStockShareAllocation,
+  STATE, addLog, calcProductEconomics, callAdmin, captureEnvGuard, computeSafeStockShareAllocation,
   isAdminAuthed, loadCatalogStudio, loadStyleIntoStudio, parseBoundedInt, refreshOverview,
 } from "../f3b3Core.js";
 import { renderAll, renderSafeStockModalBody } from "../f3b3Views.js";
@@ -15,6 +15,7 @@ import {
   $, closeDialog, downloadClientXlsx, generateProductImportXlsxBytes, generateStockUpdateXlsxBytes,
   handleActionError, openModal, runAction, safeRenderAll, showToast,
 } from "./uiFeedback.js";
+import { createWorkstationProduct, pushWorkstationSafeStock } from "./workstationBridgeController.js";
 
 let csvShopListenerBound = false;
 function ensureCsvShopChangeListener() {
@@ -306,8 +307,13 @@ export async function handlePublishProduct(alsoPushDoudian) {
   if (!alsoPushDoudian) showToast(`云端图解/款式/小程序商品已发布（安全库存 ${stock} 件）`);
   else if (!STATE.wsOnline) showToast("云端与小程序已发布！本机助手离线，请启动 npm run workstation 或下载 .xlsx 上架抖店", 5000);
   else {
-    const cloneRes = await callWorkstation("/api/workstation/create-product", { spec: res.doudianDraftSpec }, { timeoutMs: 120_000 });
+    const guard = captureEnvGuard();
+    const cloneRes = await createWorkstationProduct(res.doudianDraftSpec);
     const pid = String(cloneRes?.productId ?? "").trim();
+    if (!guard.isCurrent()) {
+      if (cloneRes?.ok && pid) showToast(`环境已切换，抖店商品 ${pid} 已创建但未回绑，请切回原环境手动核对`, 5500);
+      return;
+    }
     /** @type {string[]} */
     const bindFailures = [];
     if (cloneRes?.ok && pid) {
@@ -381,9 +387,12 @@ export const handleSafeStockCalc = () => runAction(async () => {
 }, "安全库存演算");
 
 export const handleSafeStockPush = () => runAction(async () => {
+  const guard = captureEnvGuard();
   if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
+  if (!guard.isCurrent()) return;
   const { horizonDays, payload } = safeStockPayload();
-  await callWorkstation("/api/workstation/sync-stock", payload);
+  await pushWorkstationSafeStock(payload);
+  if (!guard.isCurrent()) return;
   addLog(`已通过助手推送安全库存至抖店（H=${horizonDays}天）`);
   showToast("安全库存已通过本机助手同步至抖店");
   closeDialog("safeStockModal");

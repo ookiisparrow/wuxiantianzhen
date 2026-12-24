@@ -1,9 +1,9 @@
 import {
-  NAV_TABS, STATE, WORKSTATION_HTTP, addLog, callAdmin, callWorkstation, downloadBlobFile, downloadTextFile,
-  errMsg, formatWorkstationError, isAdminAuthed, loadSettings, loadTabData, refreshOverview, workstationHeaders,
+  NAV_TABS, STATE, addLog, callAdmin, callWorkstationBlob, downloadBlobFile, downloadTextFile,
+  errMsg, isAdminAuthed, loadSettings, loadTabData, refreshOverview,
 } from "../f3b3Core.js";
 import {
-  renderAll, renderAuthModalBody, renderSpotlightBody, renderWeaverDrawerBody, renderWorkstationRailOnly,
+  renderAll, renderAuthModalBody, renderSpotlightBody, renderWeaverDrawerBody,
 } from "../f3b3Views.js";
 import { html, setHtml } from "../safeHtml.js";
 import { saveProductDraftLocally, restoreProductDraftLocally } from "./productDraft.js";
@@ -251,24 +251,6 @@ export async function applySettingsPatch(patch, log, toast, opts = {}) {
 export const saveSettingsPatch = (label, patch, log, toast, opts = {}) =>
   runAction(() => applySettingsPatch(patch, log, toast, opts), label);
 
-/** @param {string} route @param {unknown} [body] @param {{ timeoutMs?: number; signal?: AbortSignal }} [opts] */
-export async function callWsSnap(route, body = undefined, opts = {}) {
-  const res = await callWorkstation(route, body, opts);
-  const snap = res?.snapshot && typeof res.snapshot === "object" ? res.snapshot : (res && typeof res === "object" && "running" in res ? res : null);
-  if (snap) STATE.wsSnapshot = snap;
-  return res;
-}
-
-/** @param {string} label @param {Record<string, unknown>} patch @param {string} log @param {string} toast @param {boolean} [railOnly] @param {number | undefined} [ms] */
-export const wsCfgPatch = (label, patch, log, toast, railOnly = false, ms = undefined) => runAction(async () => {
-  await callWsSnap("/api/workstation/config", patch);
-  if (log) addLog(log);
-  if (toast) showToast(toast, ms);
-  (railOnly ? renderWorkstationRailOnly : renderAll)();
-}, label);
-
-export const syncWsSettingsIfOnline = () => (STATE.wsOnline ? callWorkstation("/api/workstation/sync-settings", {}).catch(warnCatch("syncWsSettings")) : null);
-
 /** @param {string} id */
 export async function fetchSpotlightCard(id) {
   const ext = String(id || "").trim();
@@ -447,18 +429,8 @@ export async function downloadWorkstationXlsx(route, body, filename, errLabel, t
     downloadClientXlsx(generateStockUpdateXlsxBytes(targets), filename, toastMsg, logMsg);
     return;
   }
-  let res;
-  try {
-    res = await fetch(`${WORKSTATION_HTTP}${route}`, {
-      method: "POST",
-      headers: workstationHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    throw new Error(formatWorkstationError(err));
-  }
-  if (!res.ok) throw new Error(`${errLabel} (HTTP ${res.status})`);
-  downloadBlobFile(filename, await res.blob());
+  const blob = await callWorkstationBlob(route, body, errLabel);
+  downloadBlobFile(filename, blob);
   if (logMsg) addLog(logMsg);
   if (toastMsg) showToast(toastMsg);
 }

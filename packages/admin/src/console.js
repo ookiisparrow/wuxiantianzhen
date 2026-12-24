@@ -1,8 +1,8 @@
 import {
-  DB_MODE_STORAGE_KEY, STATE, addLog, bootstrapEndpoint, callWorkstation, computeSafeStockShareAllocation,
-  copyTextSafe, errMsg, getActiveDbMode, hasCustomLoopbackWorkstationPort, isAdminAuthed,
+  DB_MODE_STORAGE_KEY, STATE, addLog, bootstrapEndpoint, computeSafeStockShareAllocation,
+  copyTextSafe, getActiveDbMode, hasCustomLoopbackWorkstationPort, isAdminAuthed,
   isIsolatedLocalDevPage, isLoopbackOriginPage, loadSettings, loadStyleIntoStudio, loadSystemHealth,
-  loadTabData, loadWeaversAndReviewers, loadWorkstationRiskIncidents, localStorageGet, refreshOverview,
+  loadTabData, loadWeaversAndReviewers, localStorageGet, refreshOverview,
 } from "./f3b3Core.js";
 import {
   getActivePart, patchProductDerivedUI, renderAll, renderAuthModalBody, renderBagStickerQrModalBody,
@@ -19,8 +19,8 @@ import {
   $, closeConfirm, closeDialog, commitProd, downloadCsvAdmin, findTaskById, handleActionError, hideToast,
   lookupSpotlightOrder, omitKey, openConfirmDialog, openDrawer, openModal, openSpotlight, pauseToastTimer,
   readInitialUrlState, refreshOpenLookupCardsForPackage, resumeToastTimer, runAction, runAdminAction,
-  runPendingConfirmAction, saveSettingsPatch, showToast, switchTab, syncUrlFromState, syncWsSettingsIfOnline,
-  undoLastAction, val, wsCfgPatch,
+  runPendingConfirmAction, saveSettingsPatch, showToast, switchTab, syncUrlFromState,
+  undoLastAction, val,
 } from "./controllers/uiFeedback.js";
 import {
   commitCsvStep12, commitCsvStep3, commitCsvStep4, handleCsvFileSelection, handleCsvOp, handleDownloadProductXlsx,
@@ -32,8 +32,9 @@ import {
   handleDispatchWave, handleModeSwitch, handleOneClickSwitchToProd, handleResolveWsExc, handleSaveAlertWebhook,
   handleSwitchDbMode, handleTestAlertWebhook, handleWsAction, handleWsBoolToggle,
   handleWsConfirmWeaver, handleWsFreightWeaver, handleWsRetryWeaver, handleWsWalResolve, maybeRunAutoLightSelfCheck,
-  performAdminLogout, probeLoopbackWorkstationStatus, reconnectWsWithToast, resetWsUpdateTracking, restartLocalDaemon,
-  runFullSelfCheck, stopWorkstationNow, triggerSelfCheck, trySilentProdHydrateFromWorkstation,
+  performAdminLogout, probeLoopbackWorkstationStatus, reconnectWsWithToast, refreshWorkstationRiskIncidents,
+  resetWsUpdateTracking, restartLocalDaemon, runFullSelfCheck, stopWorkstationNow, syncWorkstationChannelDriver,
+  syncWsSettingsIfOnline, triggerSelfCheck, trySilentProdHydrateFromWorkstation, wsCfgPatch,
 } from "./controllers/workstationBridgeController.js";
 import {
   applyWorkstationTokenInput, confirmVoidBatch, executeInboxPrimary, executeInboxSecondary, handleBagReplenish,
@@ -188,11 +189,11 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
     syncUrlFromState();
     renderAll();
     if (isAdminAuthed()) await runAction(async () => { await loadTabData("settings"); renderAll(); }, "加载设置");
-    else if (STATE.settingsSection === "device" && STATE.wsOnline) { await loadWorkstationRiskIncidents(); renderAll(); }
+    else if (STATE.settingsSection === "device" && STATE.wsOnline) { await refreshWorkstationRiskIncidents(); renderAll(); }
   },
   "data-refresh-risk-incidents": async () => {
     if (!STATE.wsOnline) return showToast("连接本地电脑助手后可查看历史验证记录");
-    const p = loadWorkstationRiskIncidents();
+    const p = refreshWorkstationRiskIncidents();
     renderAll();
     await p;
     renderAll();
@@ -292,7 +293,7 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-driver": (rawDriver) => {
     const driver = rawDriver === "doudian_openapi" ? "doudian_openapi" : rawDriver === "ego_cdp" ? "ego_cdp" : null;
     if (!driver) return;
-    return saveSettingsPatch("切换驱动", { doudian: { driver } }, `切换抖店通道驱动：${driver}`, `抖店自动化通道已切换为 ${driver}`, { extra: () => (STATE.wsOnline ? callWorkstation("/api/workstation/config", { channelDriver: driver }).catch((err) => { console.warn("[admin] channelDriver:", errMsg(err)); }) : null) });
+    return saveSettingsPatch("切换驱动", { doudian: { driver } }, `切换抖店通道驱动：${driver}`, `抖店自动化通道已切换为 ${driver}`, { extra: () => syncWorkstationChannelDriver(driver) });
   },
   "data-revoke-dev": (deviceId) => openConfirmDialog({
     title: `吊销设备凭证 ${deviceId}`,
