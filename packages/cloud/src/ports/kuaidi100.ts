@@ -42,40 +42,40 @@ function formatFullAddress(addr: Pick<AddressDoc, "province" | "city" | "distric
   return prefix && detail.startsWith(prefix) ? detail : `${prefix}${detail}`;
 }
 export function loadKuaidi100ConfigFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): Kuaidi100Config | null {
-  const g = (k: string) => env[k]?.trim() ?? "";
+  const k = (s: string) => `WXTZ_KD100_${s}`, g = (s: string) => env[k(s)]?.trim() ?? "";
   const [key, secret, callbackUrl, webhookSalt, defaultCarrierCode, rawCargo, rawWeightKg, rawBorderUrl, rawCorderUrl, rawTimeout] = [
-    g("WXTZ_KD100_KEY"), g("WXTZ_KD100_SECRET"), g("WXTZ_KD100_CALLBACK_URL"), g("WXTZ_KD100_SALT"),
-    g("WXTZ_KD100_DEFAULT_COM") || undefined, g("WXTZ_KD100_CARGO"), g("WXTZ_KD100_DEFAULT_WEIGHT_KG"),
-    g("WXTZ_KD100_BORDER_URL"), g("WXTZ_KD100_CORDER_URL"), g("WXTZ_KD100_TIMEOUT_MS"),
+    g("KEY"), g("SECRET"), g("CALLBACK_URL"), g("SALT"), g("DEFAULT_COM") || undefined,
+    g("CARGO"), g("DEFAULT_WEIGHT_KG"), g("BORDER_URL"), g("CORDER_URL"), g("TIMEOUT_MS"),
   ];
   if (!(key || secret || callbackUrl || defaultCarrierCode || rawCargo || rawWeightKg || rawBorderUrl || rawCorderUrl || rawTimeout)) return null;
-  assertRequiredEnvs([["WXTZ_KD100_KEY", key], ["WXTZ_KD100_SECRET", secret], ["WXTZ_KD100_CALLBACK_URL", callbackUrl], ["WXTZ_KD100_SALT", webhookSalt]], "快递100配置不完整，缺少环境变量");
-  parseHttpUrl(callbackUrl, "WXTZ_KD100_CALLBACK_URL");
+  assertRequiredEnvs([[k("KEY"), key], [k("SECRET"), secret], [k("CALLBACK_URL"), callbackUrl], [k("SALT"), webhookSalt]], "快递100配置不完整，缺少环境变量");
+  parseHttpUrl(callbackUrl, k("CALLBACK_URL"));
   assertKuaidi100CallbackUrlByteLimit(callbackUrl);
   return {
     key, secret, callbackUrl, webhookSalt, defaultCarrierCode,
     defaultCargo: rawCargo || KUAIDI100_DEFAULT_CARGO, defaultWeightKg: rawWeightKg || KUAIDI100_DEFAULT_WEIGHT_KG,
-    borderUrl: parseHttpUrl(rawBorderUrl || KUAIDI100_DEFAULT_BORDER_URL, "WXTZ_KD100_BORDER_URL"),
-    corderUrl: parseHttpUrl(rawCorderUrl || KUAIDI100_DEFAULT_CORDER_URL, "WXTZ_KD100_CORDER_URL"),
-    timeoutMs: parseTimeoutEnv(rawTimeout, "WXTZ_KD100_TIMEOUT_MS", KUAIDI100_DEFAULT_TIMEOUT_MS),
+    borderUrl: parseHttpUrl(rawBorderUrl || KUAIDI100_DEFAULT_BORDER_URL, k("BORDER_URL")),
+    corderUrl: parseHttpUrl(rawCorderUrl || KUAIDI100_DEFAULT_CORDER_URL, k("CORDER_URL")),
+    timeoutMs: parseTimeoutEnv(rawTimeout, k("TIMEOUT_MS"), KUAIDI100_DEFAULT_TIMEOUT_MS),
   };
 }
 export const computeKuaidi100ApiSign = (paramJson: string, t: string, key: string, secret: string): string =>
   crypto.createHash("md5").update(`${paramJson}${t}${key}${secret}`, "utf8").digest("hex").toUpperCase();
 export function parseYuanStringToFen(raw: unknown, opts?: { allowSubFenRounding?: boolean }): Fen | undefined {
   if (raw === undefined || raw === null) return undefined;
+  const badFee = (detail: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `快递100运费金额${detail}`);
   let text: string;
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `快递100运费金额非法: ${String(raw)}`);
+    if (!Number.isFinite(raw) || raw < 0) throw badFee(`非法: ${String(raw)}`);
     text = raw.toFixed(2);
   } else if (typeof raw === "string") { text = raw.trim(); if (!text) return undefined; }
-  else throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递100运费金额类型非法");
+  else throw badFee("类型非法");
   const m = /^(\d+)(?:\.(\d+))?$/.exec(text);
-  if (!m) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `快递100运费金额格式非法: ${text}`);
+  if (!m) throw badFee(`格式非法: ${text}`);
   const fracRaw = m[2] ?? "", rem = fracRaw.slice(2);
   let carry = 0;
   if (rem.length > 0 && /[1-9]/.test(rem)) {
-    if (!opts?.allowSubFenRounding) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `快递100运费金额格式非法: ${text}`);
+    if (!opts?.allowSubFenRounding) throw badFee(`格式非法: ${text}`);
     if (Number(rem[0]!) >= 5) carry = 1;
   }
   return asNonNegativeFen(Number.parseInt(m[1]!, 10) * 100 + Number.parseInt(fracRaw.slice(0, 2).padEnd(2, "0"), 10) + carry);
@@ -103,28 +103,22 @@ export function parsePickupWindow(windowText?: string, nowUtcMs?: number): { day
     if (out.dayType === "今天") {
       const cst = toCstDate(nowUtcMs);
       const nowMin = cst.getUTCHours() * 60 + cst.getUTCMinutes();
-      if (endMin <= nowMin + 30 || nowMin >= 17 * 60) {
-        out.dayType = "明天";
-        out.pickupStartTime = "09:00";
-        out.pickupEndTime = "11:00";
-      } else if (startMin <= nowMin + 15) {
+      let rollTomorrow = endMin <= nowMin + 30 || nowMin >= 17 * 60;
+      if (!rollTomorrow && startMin <= nowMin + 15) {
         const nextStartH = Math.min(16, cst.getUTCHours() + 1);
         const nextEndH = Math.min(18, nextStartH + 2);
         if (nextEndH > nextStartH && nextStartH * 60 >= nowMin + 15) {
           out.pickupStartTime = `${String(nextStartH).padStart(2, "0")}:00`;
           out.pickupEndTime = `${String(nextEndH).padStart(2, "0")}:00`;
-        } else {
-          out.dayType = "明天";
-          out.pickupStartTime = "09:00";
-          out.pickupEndTime = "11:00";
-        }
+        } else rollTomorrow = true;
       }
+      if (rollTomorrow) Object.assign(out, { dayType: "明天", pickupStartTime: "09:00", pickupEndTime: "11:00" });
     }
   }
   return out;
 }
 export function parseKuaidi100FormBody(rawBody: string): { paramRaw: string; sign: string } {
-  const params = new URLSearchParams(rawBody.startsWith("?") ? rawBody.slice(1) : rawBody);
+  const params = new URLSearchParams(rawBody);
   return { paramRaw: params.get("param") ?? "", sign: params.get("sign") ?? "" };
 }
 export const formatKuaidi100Ack = (ok: boolean, message?: string, returnCode?: string): Kuaidi100AckResponse =>
@@ -166,13 +160,10 @@ export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): 
     shippingCostFen = asNonNegativeFen(raw.shippingCostFen);
   } else {
     const rawFreight = dataObj?.freight ?? raw.freight ?? dataObj?.totalFreight ?? raw.totalFreight ?? dataObj?.fee ?? raw.fee;
-    if (FREIGHT_BEARING_STATES.has(state)) shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true });
-    else {
-      try { shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true }); }
-      catch (err: unknown) {
-        console.warn("[cloud:kuaidi100] ignoring non-freight-bearing fee parse error:", err instanceof Error ? err.message : String(err));
-        shippingCostFen = undefined;
-      }
+    try { shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true }); }
+    catch (err: unknown) {
+      if (FREIGHT_BEARING_STATES.has(state)) throw err;
+      console.warn("[cloud:kuaidi100] ignoring non-freight-bearing fee parse error:", err instanceof Error ? err.message : String(err));
     }
   }
   const thirdOrderId = pickNonEmptyString(dataObj?.thirdOrderId, raw.thirdOrderId, dataObj?.orderNum, raw.orderNum);
@@ -197,7 +188,7 @@ interface Kuaidi100ApiEnvelope {
   data?: { taskId?: string; orderId?: string; kuaidinum?: string | null; nu?: string | null; kuaidicom?: string | null; com?: string | null; pickupCode?: string | null };
 }
 export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { fetchImpl?: typeof fetch; nowUtcMs?: () => number }): LogisticsPort {
-  if (!config.key?.trim() || !config.secret?.trim() || !config.callbackUrl?.trim() || !config.webhookSalt?.trim()) {
+  if ([config.key, config.secret, config.callbackUrl, config.webhookSalt].some((v) => !v?.trim())) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递100适配器缺少 key/secret/callbackUrl/webhookSalt");
   }
   assertKuaidi100CallbackUrlByteLimit(config.callbackUrl.trim());
@@ -210,19 +201,19 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
     const t = String(nowUtcMs()), paramJson = JSON.stringify(paramObj);
     const form = new URLSearchParams({ method, key: config.key, sign: computeKuaidi100ApiSign(paramJson, t, config.key, config.secret), t, param: paramJson });
     const env = (await fetchJsonChecked(fetchImpl, endpointUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: form.toString() }, { provider: "kuaidi100", label: method, errorPrefix: "快递100接口", detailKey: "method", timeoutMs, idempotent })) as Kuaidi100ApiEnvelope;
-    const returnCode = env.returnCode !== undefined ? String(env.returnCode) : "200";
+    const rawCode = typeof env.returnCode === "string" || typeof env.returnCode === "number" ? String(env.returnCode).trim() : "";
+    const returnCode = rawCode || (env.result === true && env.returnCode === undefined ? "200" : "");
     if (env.result !== true || returnCode !== "200") {
-      if (opts?.allowAlreadyCancelled && typeof env.message === "string" && ALREADY_CANCELLED_RE.test(env.message)) {
-        return env;
-      }
-      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100业务受理失败 (${method}, code=${returnCode}): ${env.message ?? "未知错误"}`, { provider: "kuaidi100", method, returnCode });
+      if (opts?.allowAlreadyCancelled && typeof env.message === "string" && ALREADY_CANCELLED_RE.test(env.message)) return env;
+      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100业务受理失败 (${method}, code=${returnCode || "unknown"}): ${env.message ?? "未知错误"}`, { provider: "kuaidi100", method, ...(env.result === false && returnCode ? { returnCode } : { parseError: true }) });
     }
     return env;
   }
   return {
     async scheduleDoorstepPickup(params) {
       const sendAddr = formatFullAddress(params.sender), recAddr = formatFullAddress(params.receiver);
-      if (!params.sender.contactName.trim() || !params.sender.contactPhone.trim() || !sendAddr || !params.receiver.contactName.trim() || !params.receiver.contactPhone.trim() || !recAddr) {
+      const [sName, sPhone, rName, rPhone] = [params.sender.contactName, params.sender.contactPhone, params.receiver.contactName, params.receiver.contactPhone].map((v) => v.trim());
+      if (!sName || !sPhone || !sendAddr || !rName || !rPhone || !recAddr) {
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件缺少完整的寄件或收件地址信息");
       }
       const isPrepaid = (params.billingMode ?? "platform_prepaid") === "platform_prepaid", method = isPrepaid ? "bOrder" : "cOrder";
@@ -247,8 +238,8 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
       const win = parsePickupWindow(params.pickupWindow, nowUtcMs());
       const thirdOrderId = params.thirdOrderId?.trim() || params.packageId.trim();
       const env = await postSignedForm(isPrepaid ? borderUrl : corderUrl, method, {
-        recManName: params.receiver.contactName.trim(), recManMobile: params.receiver.contactPhone.trim(), recManPrintAddr: recAddr,
-        sendManName: params.sender.contactName.trim(), sendManMobile: params.sender.contactPhone.trim(), sendManPrintAddr: sendAddr,
+        recManName: rName, recManMobile: rPhone, recManPrintAddr: recAddr,
+        sendManName: sName, sendManMobile: sPhone, sendManPrintAddr: sendAddr,
         cargo: params.cargoName?.trim() || defaultCargo, weight: params.weightKg?.trim() || defaultWeightKg,
         callBackUrl: config.callbackUrl, salt: config.webhookSalt, remark: `订单包 ${params.packageId}`,
         ...(thirdOrderId ? { thirdOrderId } : {}), ...(params.privacyWaybill === true ? { privacyNumber: "1", needDesensitization: true } : {}),
@@ -258,7 +249,7 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
         ...(params.insuredValueFen && params.insuredValueFen > 0 ? { valinsPay: formatFenToYuanString(params.insuredValueFen) } : {}),
       }, false);
       const taskId = pickNonEmptyString(env.data?.taskId);
-      if (!taskId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100下单成功但响应缺少 taskId (${method})`, { provider: "kuaidi100", method });
+      if (!taskId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100下单成功但响应缺少 taskId (${method})`, { provider: "kuaidi100", method, parseError: true });
       return {
         taskId, orderId: pickNonEmptyString(env.data?.orderId),
         carrierCode: pickNonEmptyString(env.data?.kuaidicom, env.data?.com, carrier) ?? "auto",

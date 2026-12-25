@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, asAddressId, asFen, asOrderId, asPackageId, asSkuCode, asTicketId, asTrackingNo, asUserId,
-  type LedgerEntryDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc,
+  COLLECTIONS, asAddressId, asFen, asNotificationId, asOrderId, asPackageId, asSkuCode, asTicketId, asTrackingNo, asUserId,
+  type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc,
 } from "@wxtz/shared";
 import { InMemoryDb } from "../kit/db.ts";
 import { shipmentId } from "../kit/ids.ts";
+import { casPatchDoc } from "../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { transitionDoc } from "../kit/transition.ts";
+import { createKuaidi100LogisticsPort } from "../ports/kuaidi100.ts";
 import { handleKuaidi100Webhook, isStaleCourierCallback } from "../services/fulfillment/kuaidi100Webhook.ts";
-import { mkWeaver } from "./_helpers.ts";
+import { scheduleMpPickupForShipment } from "../services/fulfillment/pickupOps.ts";
+import { makeJsonResponse, mkAddr, mkWeaver } from "./_helpers.ts";
 
 const T0 = 1_766_000_000_000;
 
@@ -373,4 +376,103 @@ test("PR-11b (kuaidi100): pickup_failed/cancel preserves voidedTrackingNos, reje
   const exhaustShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_11b_exhaust"));
   assert.equal(exhaustShip?.trackingNo, undefined);
   assert.deepEqual(exhaustShip?.voidedTrackingNos, ["KD_EXHAUST_R2"]);
+});
+
+test("PR-06: pickup_failed rebook unknown outcome, fast webhook race, aftersale freeze orphan failure, and lock retention during orphan cancel", async (t) => {
+  const db = new InMemoryDb();
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_s", "u_w", "weaver_send"));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_r", "u_b", "buyer_recv"));
+
+  await t.test("pickup_failed immediate rebook tracks unknown outcomes on _r1 without minting _r2", async () => {
+    await seedPickupPkg(db, "pkg_pr06_rebook");
+    const sentIds: string[] = [];
+    let step = 0;
+    const kdPort = createKuaidi100LogisticsPort(
+      { key: "K_RB", secret: "S_RB", callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_RB" },
+      {
+        fetchImpl: async (_u, init) => {
+          const param = JSON.parse(new URLSearchParams(String(init?.body ?? "")).get("param") ?? "{}");
+          sentIds.push(param.thirdOrderId ?? "");
+          step++;
+          if (step === 1) return makeJsonResponse({ result: false, returnCode: "503", message: "上游繁忙" });
+          return makeJsonResponse({ result: false, returnCode: "400", message: "重复 thirdOrderId" });
+        },
+      },
+    );
+    const whFail = await handleKuaidi100Webhook(db, {
+      packageId: "pkg_pr06_rebook", thirdOrderId: "pkg_pr06_rebook_r0", taskId: "t0", orderId: "o0",
+      state: "pickup_failed", logisticsPort: kdPort, nowUtcMs: T0 + 100,
+    });
+    const afterUnk = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_rebook"));
+    assert.deepEqual([whFail.shipmentStatus, whFail.movedToManualHold, afterUnk?.pickupRetryCount, afterUnk?.pickupAmbiguousRetryCount, afterUnk?.pickupSchedulingLockAt], ["ready_to_ship", false, 1, 1, undefined]);
+    const retryHold = await scheduleMpPickupForShipment(db, "pkg_pr06_rebook", kdPort, T0 + 500);
+    assert.deepEqual([retryHold.scheduled, retryHold.retries, retryHold.movedToManualHold, sentIds], [false, 1, true, ["pkg_pr06_rebook_r1", "pkg_pr06_rebook_r1"]]);
+    assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr06_rebook")))?.status, "manual_hold");
+  });
+
+  await t.test("after unknown _r1, stale _r0 callback is ignored while live _r1 reconciles and resets ambiguous count", async () => {
+    await seedPickupPkg(db, "pkg_pr06_reconcile", { status: "ready_to_ship", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupRetryCount: 1, pickupAmbiguousRetryCount: 1 });
+    const staleR0 = await handleKuaidi100Webhook(db, {
+      packageId: "pkg_pr06_reconcile", thirdOrderId: "pkg_pr06_reconcile_r0", taskId: "t0", state: "in_progress", nowUtcMs: T0 + 600,
+    });
+    assert.equal(staleR0.handled, false);
+    const liveR1 = await handleKuaidi100Webhook(db, {
+      packageId: "pkg_pr06_reconcile", thirdOrderId: "pkg_pr06_reconcile_r1", taskId: "t1_real", state: "in_progress", trackingNo: "ZT_R1_LIVE", nowUtcMs: T0 + 700,
+    });
+    const shipRec = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_reconcile"));
+    assert.deepEqual([liveR1.shipmentStatus, shipRec?.kuaidi100TaskId, shipRec?.pickupAmbiguousRetryCount], ["pickup_scheduled", "t1_real", 0]);
+  });
+
+  await t.test("lock stays held during orphan cancel, concurrent edit retries CAS cleanly, aftersale orphan failure bumps ambiguous count, and fast webhook commit is never cancelled", async () => {
+    await seedPickupPkg(db, "pkg_pr06_race", { status: "ready_to_ship", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupRetryCount: 0 });
+    let workerBScheduled = true;
+    const racePort = {
+      async scheduleDoorstepPickup() {
+        const cur = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_race")))!;
+        await casPatchDoc(db, COLLECTIONS.SHIPMENTS, cur, { expectedPickupText: "并发更新备注" }, T0 + 800);
+        return { taskId: "t_orphan_race", orderId: "o_orphan_race", carrierCode: "zhongtong" };
+      },
+      async cancelPickup() {
+        const probe = await scheduleMpPickupForShipment(db, "pkg_pr06_race", {
+          async scheduleDoorstepPickup() { throw new Error("should not execute while lock held"); },
+          async cancelPickup() {},
+        }, T0 + 810);
+        workerBScheduled = probe.scheduled;
+        const cur = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_race")))!;
+        await casPatchDoc(db, COLLECTIONS.SHIPMENTS, cur, { expectedPickupText: "取消期间二次更新" }, T0 + 820);
+        throw new Error("CANCEL_RACE_503");
+      },
+    };
+    const raceRes = await scheduleMpPickupForShipment(db, "pkg_pr06_race", racePort, T0 + 750);
+    const shipRace = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_race"));
+    assert.deepEqual([raceRes.scheduled, workerBScheduled, shipRace?.status, shipRace?.pickupSchedulingLockAt, shipRace?.pickupAmbiguousRetryCount], [false, false, "ready_to_ship", undefined, 1]);
+    assert.ok(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("dlq_kuaidi100_cancel_orphan_pickup_t_orphan_race")));
+    assert.equal((await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_kd100_orphan_cancel_pkg_pr06_race_t_orphan_race")))?.alertSeverity, "critical");
+    assert.ok(await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("alert_kd100_orphan_cancel_pkg_pr06_race_t_orphan_race")));
+
+    await seedPickupPkg(db, "pkg_pr06_af_orphan", { status: "ready_to_ship", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupRetryCount: 0 });
+    const afPort = {
+      async scheduleDoorstepPickup() {
+        const curPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr06_af_orphan")))!;
+        await casPatchDoc(db, COLLECTIONS.ORDER_PACKAGES, curPkg, { aftersaleState: "pending_review" }, T0 + 910);
+        return { taskId: "t_orphan_af", orderId: "o_orphan_af", carrierCode: "zhongtong" };
+      },
+      async cancelPickup() { throw new Error("CANCEL_AF_503"); },
+    };
+    assert.equal((await scheduleMpPickupForShipment(db, "pkg_pr06_af_orphan", afPort, T0 + 900)).scheduled, false);
+    const shipAf = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_af_orphan"));
+    assert.deepEqual([shipAf?.status, shipAf?.pickupSchedulingLockAt, shipAf?.pickupAmbiguousRetryCount], ["ready_to_ship", undefined, 1]);
+
+    await seedPickupPkg(db, "pkg_pr06_fast_wh", { status: "ready_to_ship", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupRetryCount: 0 });
+    const fastCancels: string[] = [];
+    const fastWhPort = {
+      async scheduleDoorstepPickup() {
+        await handleKuaidi100Webhook(db, { packageId: "pkg_pr06_fast_wh", thirdOrderId: "pkg_pr06_fast_wh_r0", taskId: "t_fast_wh", orderId: "o_fast_wh", state: "in_progress", trackingNo: "ZT_FAST_WH", carrierCode: "zhongtong", nowUtcMs: T0 + 960 });
+        return { taskId: "t_fast_wh", orderId: "o_fast_wh", carrierCode: "zhongtong", trackingNo: "ZT_FAST_WH" };
+      },
+      async cancelPickup(tid: string) { fastCancels.push(tid); },
+    };
+    const fastRes = await scheduleMpPickupForShipment(db, "pkg_pr06_fast_wh", fastWhPort, T0 + 950);
+    assert.deepEqual([fastRes.scheduled, fastRes.taskId, fastCancels], [true, "t_fast_wh", []]);
+  });
 });

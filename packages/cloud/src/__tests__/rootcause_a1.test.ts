@@ -294,14 +294,13 @@ test("L4-03 & L3-06: Kuaidi100 never mints new thirdOrderId after ambiguous time
     [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status: "ready_to_ship" })],
   ]);
 
-  // Sub-case A: timeout on r0 followed by returnCode 500 -> escalates to manual_hold, NEVER mints r1!
   const sentIds: string[] = [];
   let idx = 0;
   h.ports.logistics.scheduleDoorstepPickup = async (req) => {
     sentIds.push(req.thirdOrderId ?? req.packageId);
     idx++;
     if (idx === 1) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "timeout");
-    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { provider: "kuaidi100", returnCode: "500" });
+    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { provider: "kuaidi100", returnCode: "400" });
   };
   const r1 = await scheduleMpPickupForShipment(h.db, pkgId, h.ports.logistics, T0 + 1000);
   assert.equal(r1.scheduled, false);

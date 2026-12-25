@@ -280,7 +280,7 @@ test("Wave 10-11 Group 1 regression: local circuit_open is separated from extern
     assert.equal(ship1ABis?.pickupAmbiguousRetryCount, 0);
 
     const res1AFail = await scheduleMpPickupForShipment(dbA, "pkg_cb_pickup", {
-      async scheduleDoorstepPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { provider: "kuaidi100", returnCode: "500" }); },
+      async scheduleDoorstepPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { provider: "kuaidi100", returnCode: "400" }); },
       async cancelPickup() {},
     }, T0 + 20_000);
     assert.equal(res1AFail.movedToManualHold, true);
@@ -318,7 +318,7 @@ test("Wave 10-11 Group 1 regression: local circuit_open is separated from extern
       packageId: "pkg_cb_noshow", weaverId: "usr_w1", reason: "快递员未上门",
       logisticsPort: {
         async scheduleDoorstepPickup() { throw new Error("not expected"); },
-        async cancelPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "已揽收无法取消", { provider: "kuaidi100", returnCode: "500" }); },
+        async cancelPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "已揽收无法取消", { provider: "kuaidi100", returnCode: "400" }); },
       },
       nowUtcMs: T0 + 1000,
     });

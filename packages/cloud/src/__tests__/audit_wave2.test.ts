@@ -138,7 +138,7 @@ test("S-13: Kuaidi100 ambiguous timeout preserves thirdOrderId retry key and web
   ports.logistics.scheduleDoorstepPickup = async (req) => {
     seenThirdOrderIds.push(req.thirdOrderId ?? ""); callIdx++;
     if (callIdx === 1) { const e = new Error("The operation was aborted due to timeout"); e.name = "AbortError"; throw e; }
-    if (callIdx === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=500): 重复单号", { returnCode: "500" });
+    if (callIdx === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=400): 重复单号", { returnCode: "400" });
     return { taskId: "task_new_13", orderId: "ord_new_13", carrierCode: "yuantong", trackingNo: "YT130001" };
   };
   const r1 = await scheduleMpPickupForShipment(db, "pkg_s13", ports.logistics, T0);
@@ -155,7 +155,7 @@ test("S-13: Kuaidi100 ambiguous timeout preserves thirdOrderId retry key and web
   let bIdx = 0;
   ports.logistics.scheduleDoorstepPickup = async (req) => {
     seenB.push(req.thirdOrderId ?? ""); bIdx++;
-    if (bIdx === 1) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=500): 地址超区", { returnCode: "500" });
+    if (bIdx === 1) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=400): 地址超区", { returnCode: "400" });
     return { taskId: "task_new_13", orderId: "ord_new_13", carrierCode: "yuantong", trackingNo: "YT130001" };
   };
   assert.equal((await scheduleMpPickupForShipment(db, "pkg_s13_b", ports.logistics, T0 + 1500)).retries, 1);

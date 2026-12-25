@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES,
   asNotificationId, asOrderId, asPackageId, asRefundId, asShipmentId,
-  checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
+  checkManualHoldOverdue, classifyGatewayError, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
   type EnvStage, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc,
   type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
@@ -23,11 +23,8 @@ export function defaultShouldCountCircuitFailure(err: unknown): boolean {
     : typeof details?.status === "number"
       ? details.status
       : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
-  if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 429) return false;
-  if (details?.provider === "kuaidi100" && details.returnCode !== undefined) {
-    const rc = String(details.returnCode).trim();
-    if (/^\d{3}$/.test(rc) && !rc.startsWith("5")) return false;
-  }
+  if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 408 && httpStatus !== 429) return false;
+  if (details?.provider === "kuaidi100" && details.returnCode !== undefined) return classifyGatewayError(err) === "unknown";
   return true;
 }
 export class CircuitBreaker {
