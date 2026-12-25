@@ -123,6 +123,10 @@ export async function loadPartialReturnPlan(db: DbAdapter, pkg: OrderPackageDoc,
   const orderMap = pkg.orderIds.length > 0 ? await getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : new Map<string, OrderDoc>();
   const refundedOrderIds = await selectReturnedPackageOrderIds(db, pkg, orderMap);
   const part = partitionPackageForPartialReturn(pkg, refundedOrderIds, orderMap);
+  const isStrictSubsetRequest = allowSplit && !isCancelledPkgStatus(pkg.status) && pkg.orderIds.length > 1 && refundedOrderIds.length > 0 && refundedOrderIds.length < pkg.orderIds.length;
+  if (isStrictSubsetRequest && !part.isSplit) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `合单部分退货 (${pkg._id}) 明细或外部单号无法精确拆分，已中止以防误退健康子单`);
+  }
   const willSplit = allowSplit && !isCancelledPkgStatus(pkg.status) && part.isSplit;
   const refOrderId = willSplit ? (part.returnedOrderIds[0] ?? primaryOrderId) : primaryOrderId;
   const priorRefs = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: refOrderId });
@@ -177,15 +181,14 @@ export async function applyPackagePartialOrWholeReversalTx(
   }
   const targetPkg = alreadyCancelled
     ? await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, opts.wholePatch, opts.nowUtcMs, opts.conflictMsg)
-    : opts.splitStatus === "cancelled_made"
-      ? (await reversePackageInTx(tx, pkg, {
-          toStatus: "cancelled_made", cancelShipmentAndSticker: opts.cancelShipmentAndSticker,
-          refundOrderIds: opts.wholeRefundOrderIds,
-          patch: opts.wholePatch, nowUtcMs: opts.nowUtcMs, conflictMsg: opts.conflictMsg,
-        })).doc!
-      : await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", opts.wholePatch, opts.nowUtcMs, opts.conflictMsg);
+    : (await reversePackageInTx(tx, pkg, {
+        toStatus: opts.splitStatus,
+        ...(opts.splitStatus === "cancelled_made" ? { cancelShipmentAndSticker: opts.cancelShipmentAndSticker } : {}),
+        refundOrderIds: opts.wholeRefundOrderIds,
+        patch: opts.wholePatch, nowUtcMs: opts.nowUtcMs, conflictMsg: opts.conflictMsg,
+      })).doc!;
   if (opts.cancelWholeShipment) await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", opts.nowUtcMs);
-  if (opts.wholeRefundOrderIds?.length && (alreadyCancelled || opts.splitStatus === "returned")) {
+  if (opts.wholeRefundOrderIds?.length && alreadyCancelled) {
     await markPackageOrdersRefundedTx(tx, opts.wholeRefundOrderIds, opts.nowUtcMs);
   }
   return { targetPkg, isSplit: false };
@@ -202,12 +205,17 @@ export async function resolvePendingRefundByAdmin(
   params: { refundId: string; adminUserId: string; approve: boolean; paymentPort?: Pick<PaymentPort, "initiateRefund" | "queryRefund">; logisticsPort?: LogisticsPort; confirmedFromWebhook?: boolean; wxRefundIdHint?: string; nowUtcMs?: number },
 ): Promise<RefundDoc> {
   const now = params.nowUtcMs ?? Date.now(), ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(params.refundId));
+  if (ref && ref.channel !== "mp_wechat") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信退款审核仅支持小程序渠道退款单（当前渠道：${ref.channel}）`);
   if (params.confirmedFromWebhook && ref?.status === "succeeded") return ref;
   const isRetryFromFailed = ref?.status === "failed", isRecoverFromRefunding = ref?.status === "refunding";
   const skipGw = (isRecoverFromRefunding || isRetryFromFailed) && params.confirmedFromWebhook;
   if (!ref || (ref.status !== "pending_review" && !isRetryFromFailed && !isRecoverFromRefunding)) throw new AppError(ERROR_CODES.CAS_CONFLICT, "退款单不在待审核或待重试状态");
   if (!params.approve) {
     if (isRetryFromFailed || isRecoverFromRefunding) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "已触发打款的退款单不可驳回，请重试或核销退款");
+    if (ref.trigger !== "pilot_deposit") {
+      const rejPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
+      if (rejPkg && rejPkg.channel !== "mp_wechat") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信退款审核仅支持小程序渠道包裹（当前渠道：${rejPkg.channel}）`);
+    }
     const otherOpenRefsForPkg = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: ref.packageId }, (r) => r._id !== ref._id && (r.status === "pending_review" || r.status === "refunding"));
     const otherOpenOrderIds = new Set(otherOpenRefsForPkg.map((r) => r.orderId));
     return db.transaction(async (tx) => {
@@ -264,6 +272,7 @@ export async function resolvePendingRefundByAdmin(
   if (ord?.status === "refunded" && !isRecoverFromRefunding && !isRetryFromFailed) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "关联订单已退款");
   const missingPkgErr = `关联包裹不存在：${ref.packageId}`;
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, missingPkgErr);
+  if (pkg.channel !== "mp_wechat") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信退款审核仅支持小程序渠道包裹（当前渠道：${pkg.channel}）`);
   const amt = asPositiveFen(ref.amountFen), isFreshApproval = !isRetryFromFailed && !isRecoverFromRefunding;
   if (isFreshApproval) assertRefundTriggerAllowed(ref.trigger, pkg.status);
   const [pkgReviews, existingShipPre, styleMap] = ref.trigger === "buyer_in_making"
@@ -289,7 +298,7 @@ export async function resolvePendingRefundByAdmin(
       if (!freshRef || (freshRef.status !== "pending_review" && freshRef.status !== "failed")) {
         throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
       }
-      let localPrevStatus: OrderPackageDoc["status"] = pkg.status;
+      let localPrevStatus: OrderPackageDoc["status"] = pkg.status, localQcPassed: boolean | undefined;
       if (isFreshApproval) {
         const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
         if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, missingPkgErr);
@@ -306,6 +315,7 @@ export async function resolvePendingRefundByAdmin(
         }
         const rule = REFUND_TRIGGER_RULES[ref.trigger as Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">];
         const qcPassedInTx = hasRestockQcProof(freshPkg.status, freshPkg, existingShipPre, hadApprovedQcReview);
+        if (ref.trigger === "buyer_in_making") localQcPassed = qcPassedInTx;
         const hasRestockable = ref.trigger === "buyer_in_making" && freshPkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
         const needsPendingStockQc = ref.trigger === "buyer_in_making" && !qcPassedInTx && hasRestockable && Boolean(freshPkg.assignedWeaverId) && freshRef.weaverCraftPolicy === "keep_as_stock";
         if (rule.toStatus === "cancelled_made") {
@@ -320,7 +330,12 @@ export async function resolvePendingRefundByAdmin(
           if (ref.trigger === "logistics_loss") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "lost_or_damaged", now);
         }
       }
-      return { doc: await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, freshRef, "refunding", { operatorId: params.adminUserId }, now, REFUND_CAS_ERR), prevStatus: localPrevStatus };
+      return {
+        doc: await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, freshRef, "refunding", {
+          operatorId: params.adminUserId, ...(localQcPassed !== undefined ? { restockQcPassed: localQcPassed } : {}),
+        }, now, REFUND_CAS_ERR),
+        prevStatus: localPrevStatus,
+      };
     });
     tr1Doc = phase1.doc; prevPkgStatus = phase1.prevStatus;
   }
@@ -338,9 +353,11 @@ export async function resolvePendingRefundByAdmin(
     if (gwOut.stillProcessing) return saveRefundingWxIdIfPresent(db, tr1Doc, gwOut.wxRefundId);
     wxRefundId = gwOut.wxRefundId;
   }
-  const qcPassedForStock = isFreshApproval
-    ? hasRestockQcProof(prevPkgStatus, pkg, existingShipPre, hadApprovedQcReview)
-    : Boolean(pkg.isReadyStockReuse || pkg.bagQrCode || existingShipPre || hadApprovedQcReview);
+  const qcPassedForStock = tr1Doc.restockQcPassed !== undefined
+    ? tr1Doc.restockQcPassed
+    : isFreshApproval
+      ? hasRestockQcProof(prevPkgStatus, pkg, existingShipPre, hadApprovedQcReview)
+      : !pkg.pendingStockQcAt && Boolean(pkg.isReadyStockReuse || pkg.bagQrCode || (existingShipPre && existingShipPre.status !== "cancelled") || hadApprovedQcReview);
   const ledgerSpec = ({
     buyer_pre_dispatch: { _id: `pre_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: `派单前顾客自动秒退重试完成 ${ref.orderId}` },
     quality_defect: { _id: ledgerKeyQualityRefund(ref._id), eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, memo: "质量瑕疵全额退买家（不结该单工价，不倒扣织女其他应得）" },
@@ -374,37 +391,52 @@ export function partitionPackageForPartialReturn(
   refundedOrderIds: readonly string[],
   orderMap: ReadonlyMap<string, OrderDoc>,
 ): PartialReturnPartition {
-  const retOrderSet = new Set(refundedOrderIds);
-  const returnedOrderIds = pkg.orderIds.filter((oid) => retOrderSet.has(oid));
-  const survivingOrderIds = pkg.orderIds.filter((oid) => !retOrderSet.has(oid));
+  const uniquePkgOrderIds = [...new Set(pkg.orderIds)];
+  const trimmedPkgExts = pkg.externalOrderIds.map((s) => s.trim());
+  const pkgExtSet = new Set(trimmedPkgExts.filter(Boolean));
   const noSplit = (rIds: OrderId[]): PartialReturnPartition => ({
     isSplit: false, returnedOrderIds: rIds, survivingOrderIds: [],
     returnedExternalIds: [...pkg.externalOrderIds], survivingExternalIds: [],
     returnedItems: [...pkg.itemsSnapshot], survivingItems: [],
     returnedMin: pkg.totalMin, survivingMin: 0, returnedPaidTotalFen: sumOrdersPaidFen(rIds, orderMap),
   });
-  if (returnedOrderIds.length === 0 || survivingOrderIds.length === 0) return noSplit([...pkg.orderIds]);
+  if (uniquePkgOrderIds.length !== pkg.orderIds.length || pkgExtSet.size !== pkg.externalOrderIds.length) return noSplit(uniquePkgOrderIds);
+  const retOrderSet = new Set(refundedOrderIds);
+  const returnedOrderIds = uniquePkgOrderIds.filter((oid) => retOrderSet.has(oid));
+  const survivingOrderIds = uniquePkgOrderIds.filter((oid) => !retOrderSet.has(oid));
+  if (returnedOrderIds.length === 0 || survivingOrderIds.length === 0) return noSplit(uniquePkgOrderIds);
   let curItems = [...pkg.itemsSnapshot];
   const returnedItems: PackageItemSnapshot[] = [];
   const retExtSet = new Set<string>();
   for (const oid of returnedOrderIds) {
     const ord = orderMap.get(oid);
-    if (ord?.externalOrderId?.trim()) retExtSet.add(ord.externalOrderId.trim());
-    if (!ord) continue;
+    if (!ord || !Number.isSafeInteger(ord.qty) || ord.qty <= 0) return noSplit(uniquePkgOrderIds);
+    const ordExt = ord.externalOrderId?.trim();
+    if (pkg.externalOrderIds.length > 0) {
+      if (!ordExt || !pkgExtSet.has(ordExt)) return noSplit(uniquePkgOrderIds);
+      retExtSet.add(ordExt);
+    } else if (ordExt) {
+      retExtSet.add(ordExt);
+    }
     const det = detachOrderFromItems(curItems, ord.skuCode, ord.qty);
+    if (det.shortageQty > 0) return noSplit(uniquePkgOrderIds);
     curItems = det.nextItems;
     returnedItems.push(...det.detachedItems);
   }
   const survivingItems = curItems;
   const returnedExternalIds = pkg.externalOrderIds.filter((ext) => retExtSet.has(ext.trim()));
   const survivingExternalIds = pkg.externalOrderIds.filter((ext) => !retExtSet.has(ext.trim()));
+  const extPartitionOk = pkg.externalOrderIds.length === 0 || (returnedExternalIds.length === retExtSet.size && survivingExternalIds.length > 0 && survivingOrderIds.every((oid) => {
+    const sExt = orderMap.get(oid)?.externalOrderId?.trim();
+    return !sExt || !retExtSet.has(sExt);
+  }));
   const canSplit = returnedItems.length > 0 && survivingItems.length > 0;
-  return canSplit
+  return canSplit && extPartitionOk
     ? {
         isSplit: true, returnedOrderIds, survivingOrderIds, returnedExternalIds, survivingExternalIds,
         returnedItems, survivingItems, returnedMin: sumItemsMin(returnedItems), survivingMin: sumItemsMin(survivingItems), returnedPaidTotalFen: sumOrdersPaidFen(returnedOrderIds, orderMap),
       }
-    : noSplit([...pkg.orderIds]);
+    : noSplit(uniquePkgOrderIds);
 }
 
 export async function cancelScheduledMpPickupForRefund(

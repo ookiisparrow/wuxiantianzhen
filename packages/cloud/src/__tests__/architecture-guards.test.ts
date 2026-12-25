@@ -1632,3 +1632,76 @@ test("Architecture guard: SETTLEMENT_BATCHES writes, transitions, and settlement
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: ORDER_PACKAGES orderIds/externalOrderIds detachment stays in kit/orderLifecycle.ts, CAS helpers never discard upd.doc for stale spread, and aftersale refund/resale boundaries enforce channel isolation (#68/#76/#87)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const LIFECYCLE_OWNER = "packages/cloud/src/kit/orderLifecycle.ts";
+  const HELPERS_FILE = "packages/cloud/src/services/buyerMall/helpers.ts";
+  const RESALE_FILE = "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts";
+  const PKG_TOK = `(?:(?:COLLECTIONS|C)\\.ORDER_PACKAGES|["'\`]orderPackages["'\`])`;
+  const ORDER_KEY_PROP = `[{,]\\s*(?:orderIds|externalOrderIds)\\s*(?::|[,}\\n])`;
+  const ADHOC_PKG_ORDER_PATCH_RE = new RegExp(
+    `\\b(?:casPatchDoc|mustCasPatchDoc|atomicPatchStateDoc|transitionDoc|mustTransitionDoc|transitionOrPatchPkgTx|atomicSpecValidatedTransition)\\s*(?:<[^;()]*?>)?\\s*\\([^;]{0,240}${PKG_TOK}[^;]{0,420}${ORDER_KEY_PROP}`,
+  );
+  const ADHOC_WRAPPER_ORDER_PATCH_RE = new RegExp(`\\btransitionOrPatchPkgTx\\s*\\([^;]{0,420}${ORDER_KEY_PROP}`);
+  const STALE_CAS_SPREAD_RE = /\b(\w+)\.(?:updated|moved)\s*&&\s*\1\.doc\s*\?\s*\1\.doc\s*:\s*\{\s*\.\.\.|\b(\w+)\.doc\s*&&\s*\2\.(?:updated|moved)\s*\?\s*\2\.doc\s*:\s*\{\s*\.\.\.|if\s*\(\s*(?:(\w+)\.(?:updated|moved)\s*&&\s*\3\.doc|(\w+)\.doc\s*&&\s*\4\.(?:updated|moved))\s*\)\s*return\s+(?:\3|\4)\.doc\s*;\s*return\s*\{\s*\.\.\./;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const isDouyinMergeAppend = rel === "packages/cloud/src/services/douyinCsv.ts" && /orderIds\s*:\s*\[\s*\.\.\.cur\.orderIds\s*,\s*ordId\s*\]/.test(clean) && !/\b(?:casPatchDoc|mustCasPatchDoc|atomicPatchStateDoc|transitionDoc|mustTransitionDoc)\s*\([^;]{0,240}ORDER_PACKAGES[^;]{0,420}[{,]\s*(?:orderIds|externalOrderIds)\s*(?::|[,}\n])/.test(clean);
+      if (rel !== LIFECYCLE_OWNER && !isDouyinMergeAppend && (ADHOC_PKG_ORDER_PATCH_RE.test(clean) || ADHOC_WRAPPER_ORDER_PATCH_RE.test(clean))) {
+        out.push(`${rel}: ad-hoc ORDER_PACKAGES orderIds/externalOrderIds patch outside ${LIFECYCLE_OWNER} (use splitPackageForPartialReturnTx / detachOrCancelPreDispatchResaleOrderTx)`);
+      }
+      if (STALE_CAS_SPREAD_RE.test(clean)) {
+        out.push(`${rel}: CAS fallback discards upd.doc and returns stale pre-CAS spread on !updated (return upd.doc ?? ...)`);
+      }
+      if (rel === HELPERS_FILE) {
+        const fnStart = clean.indexOf("export async function resolvePendingRefundByAdmin(");
+        const fnEnd = clean.indexOf("export function partitionPackageForPartialReturn(", fnStart);
+        const body = fnStart >= 0 ? clean.slice(fnStart, fnEnd > fnStart ? fnEnd : undefined) : "";
+        const refGuardRe = /if\s*\([^)]*ref\.channel\s*!==\s*["']mp_wechat["'][^)]*\)\s*throw\s+new\s+AppError\(/;
+        const rejectIdx = body.indexOf("if (!params.approve)");
+        const rejectGuardRe = /if\s*\([^)]*rejPkg\.channel\s*!==\s*["']mp_wechat["'][^)]*\)\s*throw\s+new\s+AppError\(/;
+        const approveGuardRe = /if\s*\([^)]*pkg\.channel\s*!==\s*["']mp_wechat["'][^)]*\)\s*throw\s+new\s+AppError\(/;
+        if (!refGuardRe.test(body) || !approveGuardRe.test(body) || (rejectIdx >= 0 && !rejectGuardRe.test(body.slice(rejectIdx)))) {
+          out.push(`${rel}: resolvePendingRefundByAdmin must throw AppError on non-mp_wechat ref and pkg (on both approve and reject paths)`);
+        }
+      }
+      if (rel === RESALE_FILE) {
+        const fnStart = clean.indexOf("export async function completeReturnStationResale(");
+        const fnEnd = clean.indexOf("export async function releaseAftersaleHold(", fnStart);
+        const body = fnStart >= 0 ? clean.slice(fnStart, fnEnd > fnStart ? fnEnd : undefined) : "";
+        const refGuardRe = /if\s*\([^)]*ref\.channel\s*!==\s*["']douyin_online["'][^)]*\)\s*throw\s+new\s+AppError\(/;
+        const pkgGuardRe = /if\s*\([^)]*pkg\.channel\s*!==\s*["']douyin_online["'][^)]*\)\s*throw\s+new\s+AppError\(/;
+        if (!refGuardRe.test(body) || !pkgGuardRe.test(body)) {
+          out.push(`${rel}: completeReturnStationResale must throw AppError on non-douyin_online ref and pkg`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([{ rel: LIFECYCLE_OWNER, content: "await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { orderIds: nextOrderIds, externalOrderIds: nextExtIds }, now, msg); return upd.doc ?? refDoc;" }]).length, 0);
+  assert.equal(scan([{ rel: RESALE_FILE, content: 'export async function completeReturnStationResale() { if (ref.channel !== "douyin_online") throw new AppError(e); if (pkg.channel !== "douyin_online") throw new AppError(e); } export async function releaseAftersaleHold() {}' }]).length, 0);
+  assert.equal(scan([{ rel: HELPERS_FILE, content: 'export async function resolvePendingRefundByAdmin() { if (ref.channel !== "mp_wechat") throw new AppError(e); if (!params.approve) { if (rejPkg && rejPkg.channel !== "mp_wechat") throw new AppError(e); } if (pkg.channel !== "mp_wechat") throw new AppError(e); } export function partitionPackageForPartialReturn() {}' }]).length, 0);
+
+  const redCases = [
+    { rel: RESALE_FILE, content: 'export async function completeReturnStationResale() { if (ref.channel !== "douyin_online") throw new AppError(e); if (pkg.channel !== "douyin_online") throw new AppError(e); await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, { orderIds: dupPkg.orderIds.filter((id) => id !== x), externalOrderIds: [] }, now, msg); } export async function releaseAftersaleHold() {}' },
+    { rel: RESALE_FILE, content: 'export async function completeReturnStationResale() { if (ref.channel !== "douyin_online") throw new AppError(e); if (pkg.channel !== "douyin_online") throw new AppError(e); await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, { orderIds }, now, msg); } export async function releaseAftersaleHold() {}' },
+    { rel: RESALE_FILE, content: 'export async function completeReturnStationResale() { if (ref.channel !== "douyin_online") throw new AppError(e); if (pkg.channel !== "douyin_online") throw new AppError(e); await transitionOrPatchPkgTx(tx, dupPkg, undefined, { orderIds: nextIds }, now, msg); } export async function releaseAftersaleHold() {}' },
+    { rel: LIFECYCLE_OWNER, content: "return upd.updated && upd.doc ? upd.doc : { ...refDoc, wxRefundId };" },
+    { rel: LIFECYCLE_OWNER, content: "return upd.doc && upd.updated ? upd.doc : { ...refDoc, wxRefundId };" },
+    { rel: LIFECYCLE_OWNER, content: "return tr.moved && tr.doc ? tr.doc : { ...pkg };" },
+    { rel: LIFECYCLE_OWNER, content: "if (upd.updated && upd.doc) return upd.doc; return { ...refDoc, wxRefundId };" },
+    { rel: HELPERS_FILE, content: 'export async function resolvePendingRefundByAdmin() { if (ref.channel !== "mp_wechat") console.warn("x"); if (pkg.channel !== "mp_wechat") console.warn("y"); } export function partitionPackageForPartialReturn() {}' },
+    { rel: HELPERS_FILE, content: 'export async function resolvePendingRefundByAdmin() { if (ref.channel !== "mp_wechat") throw new AppError(e); if (!params.approve) { return rejected; } if (pkg.channel !== "mp_wechat") throw new AppError(e); } export function partitionPackageForPartialReturn() {}' },
+    { rel: RESALE_FILE, content: "export async function completeReturnStationResale() { return ref; } export async function releaseAftersaleHold() {}" },
+  ];
+  for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

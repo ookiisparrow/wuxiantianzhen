@@ -1,7 +1,7 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, buildNormalizedPackageAftersalePatch, canTransition, computeBomConsumedG, extractOrderAftersaleMap, mulFen, type BagStickerDoc,
   type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageId, type PackageItemSnapshot,
-  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ShipmentDoc, type StyleDoc, type UserId
+  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ShipmentDoc, type StyleDoc, type UserId, type WeaverStockDoc
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, findWhereChunked, getManyByIds, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
@@ -261,9 +261,9 @@ export async function callWxInitiateRefund(
   return { wxRefundId: gw.wxRefundId ?? gw.refundId, status: gw.status };
 }
 export async function saveRefundingWxIdIfPresent(db: DbAdapter, refDoc: RefundDoc, wxRefundId: string | undefined): Promise<RefundDoc> {
-  if (!wxRefundId || wxRefundId === refDoc.wxRefundId) return refDoc;
+  if (!wxRefundId || wxRefundId === refDoc.wxRefundId) return (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, refDoc._id)) ?? refDoc;
   const upd = await atomicPatchStateDoc(db, COLLECTIONS.REFUNDS, refDoc._id, (cur) => cur.status === "refunding", (cur) => ({ wxRefundId, version: cur.version + 1 }));
-  return upd.updated && upd.doc ? upd.doc : { ...refDoc, wxRefundId };
+  return upd.doc ?? refDoc;
 }
 export async function settlePilotDepositRefundTx(
   tx: DbReadWrite, p: { weaverId: string; depPayId: PaymentId; funnelId?: string; now: number },
@@ -288,7 +288,7 @@ export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuC
       if (it.qty - take > 0) nextItems.push({ ...it, qty: it.qty - take });
     } else nextItems.push(it);
   }
-  return { nextItems, detachedItems, nextMin: sumItemsMin(nextItems), detachedMin: sumItemsMin(detachedItems) };
+  return { nextItems, detachedItems, nextMin: sumItemsMin(nextItems), detachedMin: sumItemsMin(detachedItems), shortageQty: remaining };
 }
 export const pushToMapList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
   (map.get(key) ?? map.set(key, []).get(key)!).push(val);
@@ -343,6 +343,17 @@ export interface ReversePackageInTxOptions {
   closeQcReviews?: { reviewIds: readonly string[]; decidedBy: string; rejectReason: string };
   refundOrderIds?: readonly OrderId[];
 }
+function buildTerminalPackageCleanupPatch(
+  toStatus: ReversePackageInTxOptions["toStatus"] | SplitPackageForPartialReturnOptions["splitStatus"],
+): Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> {
+  if (toStatus === "cancelled_full") {
+    return { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" };
+  }
+  if (toStatus === "cancelled_made" || toStatus === "returned") {
+    return { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" };
+  }
+  return {};
+}
 export async function reversePackageInTx(tx: TxDbAdapter, pkg: OrderPackageDoc, opts: ReversePackageInTxOptions) {
   assertTxAdapter(tx, "reversePackageInTx");
   if (opts.refundOrderIds?.length) {
@@ -351,8 +362,7 @@ export async function reversePackageInTx(tx: TxDbAdapter, pkg: OrderPackageDoc, 
   }
   const basePatch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">> = {
     ...(opts.releaseStock ? { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
-    ...(opts.toStatus === "cancelled_full" ? { assignedWeaverId: undefined, aftersaleState: "resolved" as const } : {}),
-    ...(opts.toStatus === "cancelled_made" ? { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const } : {}),
+    ...buildTerminalPackageCleanupPatch(opts.toStatus),
   };
   const patchInput = opts.patch;
   const mergedPatch: StatusPatchInput<typeof COLLECTIONS.ORDER_PACKAGES> =
@@ -373,8 +383,8 @@ export async function reversePackageInTx(tx: TxDbAdapter, pkg: OrderPackageDoc, 
   return { moved: true as const, doc: tr.doc, offerRevoked, stockReleasedUnits, ...(shipmentCancel ? { shipmentCancel } : {}), closedQcReviews, refundedOrders };
 }
 function isExactPartition(source: readonly string[], partA: readonly string[], partB: readonly string[]): boolean {
-  const setA = new Set(partA), setB = new Set(partB);
-  return setA.size === partA.length && setB.size === partB.length && setA.size + setB.size === source.length && source.every((id) => setA.has(id) !== setB.has(id));
+  const srcSet = new Set(source), setA = new Set(partA), setB = new Set(partB);
+  return srcSet.size === source.length && setA.size === partA.length && setB.size === partB.length && setA.size + setB.size === srcSet.size && [...srcSet].every((id) => setA.has(id) !== setB.has(id));
 }
 export interface PartialSplitSlice {
   returnedOrderIds: readonly OrderId[]; survivingOrderIds: readonly OrderId[];
@@ -398,10 +408,27 @@ function summarizeSplitItems(items: readonly PackageItemSnapshot[]) {
   }
   return { qtyBySku, totalMin, fin: sumPackageCraftAndYarn({ itemsSnapshot: items }) };
 }
+async function releaseDetachedOrderStockTx(
+  tx: TxDbAdapter,
+  pkg: Pick<OrderPackageDoc, "_id" | "reservedStockDocId" | "isReadyStockReuse" | "assignedWeaverId">,
+  detachedOrderIds: ReadonlySet<string>,
+  skuCodes: readonly string[],
+  nowUtcMs: number,
+  extraStockDocIds: readonly (string | undefined)[] = [],
+): Promise<number> {
+  const stockDocIds = new Set<string>(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []);
+  for (const id of extraStockDocIds) if (id) stockDocIds.add(id);
+  if (pkg.isReadyStockReuse && pkg.assignedWeaverId) for (const sku of skuCodes) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, sku));
+  return stockDocIds.size > 0
+    ? (await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => detachedOrderIds.has(r.orderId) && (!r.packageId || r.packageId === pkg._id), nowUtcMs)).releasedUnits
+    : 0;
+}
 export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: OrderPackageDoc, slice: PartialSplitSlice, opts: SplitPackageForPartialReturnOptions) {
   assertTxAdapter(tx, "splitPackageForPartialReturnTx");
-  if (TERMINAL_PACKAGE_STATUSES.has(pkg.status)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `终态包裹 (${pkg.status}) 不可重复部分退拆包`, { packageId: pkg._id, status: pkg.status });
-  if (!slice.returnedOrderIds.length || !slice.survivingOrderIds.length || !isExactPartition(pkg.orderIds, slice.returnedOrderIds, slice.survivingOrderIds) || (pkg.externalOrderIds.length > 0 && !isExactPartition(pkg.externalOrderIds, slice.returnedExternalIds, slice.survivingExternalIds))) {
+  if (TERMINAL_PACKAGE_STATUSES.has(pkg.status) || !canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, opts.splitStatus)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态 (${pkg.status}) 不可按 ${opts.splitStatus} 部分退拆包`, { packageId: pkg._id, status: pkg.status, splitStatus: opts.splitStatus });
+  }
+  if (!slice.returnedOrderIds.length || !slice.survivingOrderIds.length || !isExactPartition(pkg.orderIds, slice.returnedOrderIds, slice.survivingOrderIds) || !isExactPartition(pkg.externalOrderIds, slice.returnedExternalIds, slice.survivingExternalIds)) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "部分退拆包订单键与原包裹不匹配或未守恒", { packageId: pkg._id });
   }
   if (!slice.returnedItems.length || !slice.survivingItems.length) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "部分退拆包留存与拆出明细均须非空", { packageId: pkg._id });
@@ -411,10 +438,13 @@ export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: Order
   if (!skuConserved || surv.fin.totalQty + det.fin.totalQty !== orig.fin.totalQty || surv.fin.craftTotal + det.fin.craftTotal !== orig.fin.craftTotal || surv.fin.yarnAccrualTotal + det.fin.yarnAccrualTotal !== orig.fin.yarnAccrualTotal || surv.fin.materialTotal + det.fin.materialTotal !== orig.fin.materialTotal || surv.fin.weaverShipShareTotal + det.fin.weaverShipShareTotal !== orig.fin.weaverShipShareTotal || surv.totalMin + det.totalMin !== orig.totalMin) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "部分退拆包数量/工时/金额不守恒", { packageId: pkg._id });
   }
+  if (opts.survivingStatus && pkg.status !== opts.survivingStatus && !canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, opts.survivingStatus)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `留存包裹无法从 ${pkg.status} 流转至 ${opts.survivingStatus}`, { packageId: pkg._id, from: pkg.status, to: opts.survivingStatus });
+  }
   const survivingBody: CasPatchInput<typeof COLLECTIONS.ORDER_PACKAGES> = {
     ...opts.survivingPatch, orderIds: [...slice.survivingOrderIds], externalOrderIds: [...slice.survivingExternalIds], itemsSnapshot: [...slice.survivingItems], totalMin: surv.totalMin,
   };
-  const upd = opts.survivingStatus && pkg.status !== opts.survivingStatus && canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, opts.survivingStatus)
+  const upd = opts.survivingStatus && pkg.status !== opts.survivingStatus
     ? await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, opts.survivingStatus, survivingBody, opts.nowUtcMs).then((r) => ({ ok: r.moved, doc: r.doc }))
     : await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, survivingBody, opts.nowUtcMs, (cur) => cur.status === pkg.status && slice.returnedOrderIds.every((oid) => cur.orderIds.includes(oid))).then((r) => ({ ok: r.updated, doc: r.doc }));
   if (!upd.ok || !upd.doc) {
@@ -424,20 +454,18 @@ export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: Order
   const survivingPkg = upd.doc;
   const shipmentCancel = opts.cancelShipmentAndSticker ? await cancelPackageShipmentAndStickerTx(tx, pkg, opts.nowUtcMs) : undefined;
   const detachedSet = new Set<string>(slice.returnedOrderIds);
-  let stockReleasedUnits = 0;
-  if (opts.releaseDetachedStock && (pkg.reservedStockDocId || pkg.isReadyStockReuse)) {
-    const stockDocIds = new Set<string>(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []);
-    if (pkg.isReadyStockReuse && pkg.assignedWeaverId) for (const it of slice.returnedItems) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, it.skuCode));
-    if (stockDocIds.size > 0) stockReleasedUnits = (await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => detachedSet.has(r.orderId) && (!r.packageId || r.packageId === pkg._id), opts.nowUtcMs)).releasedUnits;
-  }
+  const stockReleasedUnits = opts.releaseDetachedStock
+    ? await releaseDetachedOrderStockTx(tx, pkg, detachedSet, slice.returnedItems.map((it) => it.skuCode), opts.nowUtcMs)
+    : 0;
   const splitPkg: OrderPackageDoc = {
-    ...pkg, _id: newPackageId(), orderIds: [...slice.returnedOrderIds], externalOrderIds: [...slice.returnedExternalIds],
-    itemsSnapshot: [...slice.returnedItems], totalMin: det.totalMin, status: opts.splitStatus, aftersaleState: "resolved",
+    ...pkg, ...buildTerminalPackageCleanupPatch(opts.splitStatus),
+    _id: newPackageId(), orderIds: [...slice.returnedOrderIds], externalOrderIds: [...slice.returnedExternalIds],
+    itemsSnapshot: [...slice.returnedItems], totalMin: det.totalMin, status: opts.splitStatus,
     aftersaleOrderIds: [...slice.returnedExternalIds], orderAftersaleMap: undefined, pendingAftersaleOrderIds: undefined,
     confirmedRefundOrderIds: undefined, earlyRefundPendingAt: undefined,
     ...(opts.splitPendingStockQcAt !== undefined ? { pendingStockQcAt: opts.splitPendingStockQcAt } : {}),
     ...(opts.splitAftersaleNote ? { aftersaleNote: opts.splitAftersaleNote } : {}),
-    bagQrCode: undefined, queueSeq: undefined, stallPromptedAt: undefined, version: 1, updatedAt: opts.nowUtcMs,
+    bagQrCode: undefined, version: 1, updatedAt: opts.nowUtcMs,
   };
   if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, splitPkg)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `拆包包裹已存在：${splitPkg._id}`);
   if (pkg.channel === "douyin_online" && slice.returnedExternalIds.length > 0) {
@@ -449,6 +477,87 @@ export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: Order
   }
   if (opts.markDetachedOrdersRefunded) await markPackageOrdersRefundedTx(tx, slice.returnedOrderIds, opts.nowUtcMs);
   return { split: true as const, survivingPkg, splitPkg, ...(shipmentCancel ? { shipmentCancel } : {}), stockReleasedUnits };
+}
+
+export async function detachOrCancelPreDispatchResaleOrderTx(
+  tx: TxDbAdapter,
+  opts: {
+    dupPkg: OrderPackageDoc; dupOrd: OrderDoc | null; expectedOrderId: OrderId; externalOrderId: string;
+    refundId: RefundId; nowUtcMs: number; conflictMsg: string;
+  },
+): Promise<void> {
+  assertTxAdapter(tx, "detachOrCancelPreDispatchResaleOrderTx");
+  const { dupPkg, dupOrd, expectedOrderId, externalOrderId, refundId, nowUtcMs, conflictMsg } = opts;
+  if (dupPkg.status !== "confirming" && dupPkg.status !== "waiting_dispatch") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${externalOrderId} 关联包裹状态 (${dupPkg.status}) 不支持预派单拆出`);
+  }
+  if (!dupOrd || dupOrd._id !== expectedOrderId || !dupPkg.orderIds.includes(expectedOrderId)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 与包裹 ${dupPkg._id} 订单归属不一致`);
+  }
+  const ordExt = dupOrd.externalOrderId?.trim();
+  if (ordExt && ordExt !== externalOrderId) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 与订单记录外部单号 (${ordExt}) 不一致`);
+  }
+  if (dupPkg.externalOrderIds.length > 0 && !dupPkg.externalOrderIds.includes(externalOrderId)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 不在包裹 ${dupPkg._id} 外部单号清单内`);
+  }
+  if (dupOrd.status !== "paid") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${externalOrderId} 订单状态为 ${dupOrd.status}，拒绝拆出或关闭待派包裹`);
+  }
+  if (dupPkg.orderIds.length <= 1) {
+    if (dupPkg.orderIds.length !== 1 || dupPkg.orderIds[0] !== dupOrd._id) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 单单包裹归属异常`);
+    }
+    await reversePackageInTx(tx, dupPkg, {
+      toStatus: "cancelled_full", releaseStock: true, nowUtcMs, conflictMsg,
+      patch: { aftersaleNote: `该订单 ${externalOrderId} 已由平台退货站点重售履约（退货单 ${refundId}），自动关闭重复待派包裹防重做重付` },
+    });
+    if (dupOrd.reservedStockDocId && dupOrd.reservedStockDocId !== dupPkg.reservedStockDocId) {
+      await releaseDetachedOrderStockTx(tx, dupPkg, new Set<string>([dupOrd._id]), [dupOrd.skuCode], nowUtcMs, [dupOrd.reservedStockDocId]);
+    }
+  } else {
+    if (!Number.isSafeInteger(dupOrd.qty) || dupOrd.qty <= 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 订单数量非法 (${dupOrd.qty})`);
+    }
+    const det = detachOrderFromItems(dupPkg.itemsSnapshot, dupOrd.skuCode, dupOrd.qty);
+    const nextOrderIds = dupPkg.orderIds.filter((id) => id !== dupOrd._id);
+    const nextExternalIds = dupPkg.externalOrderIds.filter((id) => id !== externalOrderId);
+    if (det.shortageQty > 0 || det.nextItems.length === 0 || nextOrderIds.length === 0 || (dupPkg.externalOrderIds.length > 0 && nextExternalIds.length === 0)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${externalOrderId} 拆出明细与包裹 ${dupPkg._id} 不守恒`);
+    }
+    const note = `合单中 ${externalOrderId} 已由平台退货站点重售履约（退货单 ${refundId}），已自动拆出防重派`;
+    const hasPerOrderFreeze = Object.keys(extractOrderAftersaleMap(dupPkg)).length > 0;
+    const aftersalePatch = hasPerOrderFreeze
+      ? buildNormalizedPackageAftersalePatch({
+          pkg: dupPkg,
+          mutateMap: (m) => { delete m[dupOrd._id]; delete m[externalOrderId]; },
+          survivingKeys: new Set<string>([...nextOrderIds, ...nextExternalIds]),
+          now: nowUtcMs,
+          note,
+        })
+      : { aftersaleNote: note };
+    await releaseDetachedOrderStockTx(tx, dupPkg, new Set<string>([dupOrd._id]), [dupOrd.skuCode], nowUtcMs, [dupOrd.reservedStockDocId]);
+    let stockPatch: { reservedStockDocId?: OrderPackageDoc["reservedStockDocId"]; isReadyStockReuse?: boolean } = {};
+    if (dupPkg.reservedStockDocId) {
+      const curStk = await tx.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, dupPkg.reservedStockDocId);
+      const survSet = new Set<string>(nextOrderIds);
+      const keepsCurStk = Boolean(curStk?.reservations.some((r) => survSet.has(r.orderId)));
+      if (!keepsCurStk) {
+        let nextStkId: OrderPackageDoc["reservedStockDocId"];
+        for (const sid of nextOrderIds) {
+          const sOrd = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, sid);
+          if (sOrd?.reservedStockDocId) { nextStkId = sOrd.reservedStockDocId; break; }
+        }
+        stockPatch = { reservedStockDocId: nextStkId, ...(!nextStkId && !dupPkg.assignedWeaverId ? { isReadyStockReuse: false } : {}) };
+      }
+    }
+    await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, {
+      orderIds: nextOrderIds, externalOrderIds: nextExternalIds, itemsSnapshot: det.nextItems, totalMin: det.nextMin,
+      ...aftersalePatch, ...stockPatch,
+    }, nowUtcMs, conflictMsg);
+  }
+  const ordRes = await transitionOrderStatus(tx, dupOrd._id, "fulfilled", (cur) => cur.status === "paid", () => ({ reservedStockDocId: undefined }), nowUtcMs);
+  if (!ordRes.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "关联重复订单状态竞争冲突，请刷新重试");
 }
 
 export type ClassifiedExternalOrderIndex =

@@ -15,14 +15,14 @@ import {
 import { postLedgerEntry, postLedgerPair, recordPrepaidYarnReturnTx } from "../../kit/ledger.ts";
 import {
   CLEAR_AFTERSALE_PATCH, TERMINAL_PACKAGE_STATUSES, accruePackageYarnOnShippedTx, advanceShipmentToSignedTx,
-  callWxInitiateRefund, cancelPackageShipmentAndStickerTx, claimResaleDedupExternalOrderIndexTx, detachOrderFromItems,
+  callWxInitiateRefund, cancelPackageShipmentAndStickerTx, claimResaleDedupExternalOrderIndexTx, detachOrCancelPreDispatchResaleOrderTx,
   findExternalOrderIndicesByParent, getExternalOrderIndices, hasActiveAftersaleFreeze,
-  markPackageOrdersRefundedTx, mustCasPatchDoc, reversePackageInTx,
+  markPackageOrdersRefundedTx, mustCasPatchDoc,
   saveRefundingWxIdIfPresent, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
-import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
-import { mustTransitionDoc, transitionOrderStatus } from "../../kit/transition.ts";
+import { isRestockablePackageItem, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
+import { mustTransitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../../ports/index.ts";
 import {
   CLEAR_SCHEDULED_SHIPMENT_FIELDS, PKG_CAS_ERR, accrueLostPackageForWeaverTx, applyPackagePartialOrWholeReversalTx, cancelPickupAndRunTx,
@@ -99,9 +99,11 @@ export async function completeReturnStationResale(
   if (!resaleOrderId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "重售补付尾款须提供新订单号 resaleOrderId");
   const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(params.refundId));
   if (!ref) throw new AppError(ERROR_CODES.NOT_FOUND, `退货记录不存在：${params.refundId}`);
+  if (ref.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道退货单（当前渠道：${ref.channel}）`);
   if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`);
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg || !pkg.assignedWeaverId) throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
+  if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `退货站点重售仅支持抖店渠道包裹（当前渠道：${pkg.channel}）`);
   if (pkg.externalOrderIds.includes(resaleOrderId)) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `重售订单号 ${resaleOrderId} 不得与原退货订单号相同`);
   }
@@ -127,27 +129,10 @@ export async function completeReturnStationResale(
         }
         if (dupPkg && dupPkg._id !== pkg._id) {
           if (dupPkg.status === "confirming" || dupPkg.status === "waiting_dispatch") {
-            if (dupPkg.orderIds.length <= 1) {
-              await reversePackageInTx(tx, dupPkg, {
-                toStatus: "cancelled_full", releaseStock: true, nowUtcMs: now, conflictMsg: dupConflict,
-                patch: { aftersaleNote: `该订单 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），自动关闭重复待派包裹防重做重付` },
-              });
-            } else if (dupOrd && dupPkg.orderIds.includes(dupOrd._id)) {
-              const { nextItems, nextMin } = detachOrderFromItems(dupPkg.itemsSnapshot, dupOrd.skuCode, dupOrd.qty);
-              await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, dupPkg, {
-                orderIds: dupPkg.orderIds.filter((id) => id !== dupOrd._id),
-                externalOrderIds: dupPkg.externalOrderIds.filter((id) => id !== resaleOrderId),
-                itemsSnapshot: nextItems, totalMin: nextMin,
-                aftersaleNote: `合单中 ${resaleOrderId} 已由平台退货站点重售履约（退货单 ${ref._id}），已自动拆出防重派`,
-              }, now, dupConflict);
-              if (dupPkg.reservedStockDocId) {
-                await releaseReservationsByDocIdsTx(tx, [dupPkg.reservedStockDocId], (r) => r.orderId === dupOrd._id, now);
-              }
-            }
-            if (dupOrd && dupOrd.status === "paid") {
-              const ordRes = await transitionOrderStatus(tx, dupOrd._id, "fulfilled", (cur) => cur.status === "paid", undefined, now);
-              if (!ordRes.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "关联重复订单状态竞争冲突，请刷新重试");
-            }
+            await detachOrCancelPreDispatchResaleOrderTx(tx, {
+              dupPkg, dupOrd, expectedOrderId: existingResaleIdx.orderId, externalOrderId: resaleOrderId,
+              refundId: ref._id, nowUtcMs: now, conflictMsg: dupConflict,
+            });
           } else if (dupPkg.status !== "cancelled_full" && dupPkg.status !== "cancelled_made" && dupPkg.status !== "returned") {
             throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${resaleOrderId} 已进入履约包裹 ${dupPkg._id}（当前状态 ${dupPkg.status}），请先拦截或取消原包裹后再登记重售`);
           }
@@ -429,7 +414,7 @@ export async function resolveInTransitReturn(
       if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
       if (isMpChannel) mpRefundDocForExecution = refDoc;
     }
-    if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: asLedgerEntryId(`intercept_fee:${pkg._id}`), eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
+    if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: asLedgerEntryId(`intercept_fee:${restockTargetPkg._id}`), eventType: "ship_fee", bizId: restockTargetPkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${restockTargetPkg._id}`, createdAt: now });
   });
   let finalRefund: RefundDoc = mpRefundDocForExecution ?? refDoc;
   if (isMpChannel && mpRefundDocForExecution && params.paymentPort) {
