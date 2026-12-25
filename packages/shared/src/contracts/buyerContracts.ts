@@ -8,6 +8,7 @@ import type {
   TicketDoc,
 } from "../schemas.ts";
 import type { OrderPackageStatus, ShipmentStatus } from "../status.ts";
+import type { BuyerRefundTrigger } from "./metaContracts.ts";
 import type { CloudAddressInput, CloudTicketSubmitInput } from "./sharedContractTypes.ts";
 
 export interface BuyerOrderHistoryItemView {
@@ -59,7 +60,7 @@ export interface BuyerContractMap {
     res: { packageId: string; packageStatus: OrderPackageStatus; shipmentStatus?: ShipmentStatus; signedAt: number; settleEligibleAt: number; fulfilledOrders: number };
   };
   "buyer.requestRefund": {
-    req: { orderId: string; reason?: string; trigger?: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" };
+    req: { orderId: string; reason?: string; trigger?: BuyerRefundTrigger };
     res: RefundDoc;
   };
   "buyer.subscribeRestock": { req: { productId: string }; res: NotificationDoc };

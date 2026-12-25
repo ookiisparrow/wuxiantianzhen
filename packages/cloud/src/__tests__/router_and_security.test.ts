@@ -4,9 +4,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, asOrderId, asPackageId, asUserId, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, asSkuCode,
+import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asOrderId, asPackageId, asUserId, type BuyerRefundTrigger, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, asSkuCode,
 } from "@wxtz/shared";
-import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
@@ -452,4 +452,157 @@ test("Privacy boundary guard: weaver.* routes never leak buyer plaintext phone, 
 
   const dashMaking = await h.weaver("oid_w_pii", "weaver.dashboard", {}, h.now + 5000);
   assertNoBuyerPiiLeak(dashMaking, "weaver.dashboard(making)");
+});
+
+test("PR-16a: buyer refund contract blocks logistics_loss/pilot_deposit/invalid triggers pre-dispatch and post-ship with zero side effects, while normal refunds and admin logistics loss succeed", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, styleOverrides: { craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400) } });
+  const buyerId = (await h.buyer("oid_b_pr16a", "auth.login", { phone: "13900160001" })).user._id as string;
+  const weaverId = (await h.weaver("oid_w_pr16a", "auth.login", { phone: "13600160001", nickname: "织女16a" })).user._id as string;
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, asUserId(weaverId), () => true, (u) => ({
+    ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, weaverNo: "ZJ26161",
+  }));
+
+  const preStatuses = ["waiting_dispatch", "offered", "manual_hold"] as const;
+  const invalidDirectCases: ReadonlyArray<[unknown, string]> = [
+    ["logistics_loss", ERROR_CODES.INVALID_STATE_TRANSITION],
+    ["pilot_deposit", ERROR_CODES.VALIDATION_ERROR],
+    ["bogus_trigger", ERROR_CODES.VALIDATION_ERROR],
+    ["", ERROR_CODES.VALIDATION_ERROR],
+    [null, ERROR_CODES.VALIDATION_ERROR],
+    [123, ERROR_CODES.VALIDATION_ERROR],
+    [Object.create(null), ERROR_CODES.VALIDATION_ERROR],
+  ];
+
+  for (const st of preStatuses) {
+    const oid = `ord_16a_${st}`;
+    const pid = `pkg_16a_${st}`;
+    await putMany(h.db, [
+      [COLLECTIONS.ORDERS, mkOrder(oid, { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800), paymentId: `pay_${oid}` })],
+      [COLLECTIONS.PAYMENTS, mkPayment(oid, { buyerUserId: buyerId, status: "paid", amountFen: asFen(5800) })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, {
+        channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [oid], status: st, version: 1,
+        ...(st === "offered" ? { attemptCount: 1 } : {}),
+      })],
+    ]);
+
+    for (const badRouteTrigger of ["logistics_loss", "pilot_deposit", "bogus_trigger", ""]) {
+      const routeErr = await h.buyerErr("oid_b_pr16a", "buyer.requestRefund", {
+        orderId: oid, reason: "路由越权试探", trigger: badRouteTrigger,
+      }, h.now + 100);
+      assert.equal(routeErr.code, ERROR_CODES.VALIDATION_ERROR, `route must reject ${badRouteTrigger} on ${st}`);
+    }
+    for (const [badVal, expectedCode] of invalidDirectCases) {
+      await assert.rejects(
+        () => requestMpBuyerRefund(h.db, {
+          orderId: oid, buyerUserId: buyerId, reason: "直调绕过试探",
+          trigger: badVal as BuyerRefundTrigger, paymentPort: h.ports.payment, logisticsPort: h.ports.logistics, nowUtcMs: h.now + 200,
+        }),
+        (err: unknown) => err instanceof AppError && err.code === expectedCode,
+        `direct service must reject ${typeof badVal === "string" ? badVal : typeof badVal} on ${st}`,
+      );
+    }
+
+    const ordAfter = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(oid));
+    const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pid));
+    assert.deepEqual([ordAfter?.status, pkgAfter?.status, pkgAfter?.version], ["paid", st, 1]);
+  }
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_16a_ship", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800), paymentId: "pay_ord_16a_ship" })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_16a_ship", { buyerUserId: buyerId, status: "paid", amountFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_16a_ship", {
+      channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaverId, orderIds: ["ord_16a_ship"],
+      status: "shipped", shippedAt: h.now - HOUR_MS, version: 1,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_16a_ship", { status: "in_transit", trackingNo: "ZT16A0001", pickedUpAt: h.now - HOUR_MS })],
+  ]);
+
+  for (const badRouteTrigger of ["logistics_loss", "pilot_deposit", "bogus_trigger"]) {
+    assert.equal(
+      (await h.buyerErr("oid_b_pr16a", "buyer.requestRefund", { orderId: "ord_16a_ship", reason: "在途伪造", trigger: badRouteTrigger }, h.now + 300)).code,
+      ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
+  for (const [badVal, expectedCode] of invalidDirectCases) {
+    await assert.rejects(
+      () => requestMpBuyerRefund(h.db, {
+        orderId: "ord_16a_ship", buyerUserId: buyerId, reason: "在途直调伪造",
+        trigger: badVal as BuyerRefundTrigger, paymentPort: h.ports.payment, logisticsPort: h.ports.logistics, nowUtcMs: h.now + 310,
+      }),
+      (err: unknown) => err instanceof AppError && err.code === expectedCode,
+    );
+  }
+  const shipOrdAfter = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_16a_ship"));
+  const shipPkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_ship"));
+  const shipDocAfter = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_16a_ship"));
+  assert.deepEqual([shipOrdAfter?.status, shipPkgAfter?.status, shipPkgAfter?.aftersaleState, shipDocAfter?.status], ["paid", "shipped", undefined, "in_transit"]);
+  assert.equal((await h.db.find<RefundDoc>(COLLECTIONS.REFUNDS, () => true)).length, 0);
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, 0);
+  assert.equal(h.ports.logs.refunds.length, 0);
+
+  assert.ok(BUYER_REFUND_TRIGGERS.includes("buyer_pre_dispatch") && BUYER_REFUND_TRIGGERS.includes("in_transit_intercept"));
+  const preOkRef = await h.buyer<RefundDoc>("oid_b_pr16a", "buyer.requestRefund", {
+    orderId: "ord_16a_waiting_dispatch", reason: "拍错了", trigger: "buyer_pre_dispatch",
+  }, h.now + 400);
+  assert.deepEqual([preOkRef.trigger, preOkRef.status], ["buyer_pre_dispatch", "succeeded"]);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_16a_waiting_dispatch")))?.status, "refunded");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_waiting_dispatch")))?.status, "cancelled_full");
+  assert.equal(h.ports.logs.refunds.length, 1);
+
+  const intOkRef = await h.buyer<RefundDoc>("oid_b_pr16a", "buyer.requestRefund", {
+    orderId: "ord_16a_ship", reason: "在途申请拦截", trigger: "in_transit_intercept",
+  }, h.now + 500);
+  assert.deepEqual([intOkRef.trigger, intOkRef.status, intOkRef.weaverCraftPolicy], ["in_transit_intercept", "pending_review", "none"]);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_ship")))?.aftersaleState, "in_transit_intercept");
+  assert.equal(h.ports.logs.refunds.length, 1);
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_16a_getter", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800), paymentId: "pay_ord_16a_getter" })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_16a_getter", { buyerUserId: buyerId, status: "paid", amountFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_16a_getter", {
+      channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaverId, orderIds: ["ord_16a_getter"],
+      status: "shipped", shippedAt: h.now - HOUR_MS, version: 1,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_16a_getter", { status: "in_transit", trackingNo: "ZT16A0003", pickedUpAt: h.now - HOUR_MS })],
+  ]);
+  let getterReads = 0;
+  const getterParams = {
+    orderId: "ord_16a_getter",
+    buyerUserId: buyerId,
+    reason: "TOCTOU getter probe",
+    paymentPort: h.ports.payment,
+    nowUtcMs: h.now + 550,
+    get trigger(): BuyerRefundTrigger {
+      getterReads += 1;
+      return (getterReads === 1 ? "in_transit_intercept" : "logistics_loss") as BuyerRefundTrigger;
+    },
+  };
+  const getterRef = await requestMpBuyerRefund(h.db, getterParams);
+  assert.deepEqual([getterReads, getterRef.trigger], [1, "in_transit_intercept"]);
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, getterRef._id))?.trigger, "in_transit_intercept");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_16a_loss", { buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800), paymentId: "pay_ord_16a_loss" })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_16a_loss", { buyerUserId: buyerId, status: "paid", amountFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_16a_loss", {
+      channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaverId, orderIds: ["ord_16a_loss"],
+      status: "shipped", shippedAt: h.now - HOUR_MS, version: 1,
+      itemsSnapshot: [{ skuCode: asSkuCode("TZ-SASA-01"), qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(400), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_16a_loss", { status: "in_transit", trackingNo: "ZT16A0002", pickedUpAt: h.now - HOUR_MS })],
+  ]);
+  const lossRef = await h.admin<RefundDoc>("admin.recordPackageLogisticsLoss", {
+    packageId: "pkg_16a_loss", reason: "运营核实中通遗失",
+  }, h.now + 600);
+  assert.deepEqual([lossRef.trigger, lossRef.status, lossRef.weaverCraftPolicy, lossRef.courierClaimStatus], ["logistics_loss", "succeeded", "keep_paid", "pending"]);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_loss")))?.status, "lost_compensated");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_16a_loss")))?.status, "lost_or_damaged");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_16a_loss")))?.status, "refunded");
+  assert.equal(h.ports.logs.refunds.length, 2);
+  const lossLedgers = await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.eventType === "loss_comp");
+  assert.equal(lossLedgers.length, 1);
+  assert.equal(lossLedgers[0]!.lines.some((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP && l.debitFen === 5800), true);
+  const weaverRec = await reconcileWeaverAccount(h.db, weaverId);
+  assert.deepEqual([weaverRec.ok, weaverRec.computed.payableBalanceFen, weaverRec.computed.yarnPoolBalanceFen], [true, 2800, 400]);
 });

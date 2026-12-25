@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { AppError, ERROR_CODES } from "@wxtz/shared";
+import { AppError, BUYER_REFUND_TRIGGERS, ERROR_CODES } from "@wxtz/shared";
 import { requirePlainObject } from "../kit/parse.ts";
 import { validateCloudActionPayload } from "../runtime/payloadValidator.ts";
 import { createHarness } from "./_helpers.ts";
@@ -166,6 +166,27 @@ test("T06-3 (RT-06): rejects invalid enum values and invalid nested object / arr
     { packageId: "pkg_1", photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f2", extraKey: "x" } },
     "unknown nested object key extraKey in photoSlots",
   );
+
+  assert.equal(Object.isFrozen(BUYER_REFUND_TRIGGERS), true);
+  assert.deepEqual(
+    [...BUYER_REFUND_TRIGGERS],
+    ["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"],
+  );
+  for (const okTrigger of BUYER_REFUND_TRIGGERS) {
+    assert.doesNotThrow(() => validateCloudActionPayload("buyer.requestRefund", { orderId: "ord_ok", trigger: okTrigger }));
+  }
+  assert.doesNotThrow(() => validateCloudActionPayload("buyer.requestRefund", { orderId: "ord_ok" }));
+  for (const badTrigger of ["logistics_loss", "pilot_deposit", "bogus", "", null, 123]) {
+    assertPayloadRejected(
+      "buyer.requestRefund",
+      { orderId: "ord_bad", trigger: badTrigger },
+      `forbidden trigger=${String(badTrigger)} on buyer.requestRefund`,
+    );
+    assert.equal(
+      (await h.buyerErr("oid_t06_buyer_ref", "buyer.requestRefund", { orderId: "ord_bad", trigger: badTrigger })).code,
+      ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
 });
 
 test("T06-4 (RT-06): every payloadValidator*.ts file is <= 600 lines with 0 'any' field kind and 0 allowUnknownKeysReason", async () => {

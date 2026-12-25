@@ -1,4 +1,4 @@
-import { AppError, ERROR_CODES, asAddressId, asOrderId, asPackageId, asProductId } from "@wxtz/shared";
+import { AppError, BUYER_REFUND_TRIGGERS, ERROR_CODES, asAddressId, asOrderId, asPackageId, asProductId } from "@wxtz/shared";
 import type { OrderDoc, UserDoc } from "@wxtz/shared";
 import { allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalString, requireString } from "../../kit/parse.ts";
 import * as mall from "../../services/buyerMall.ts";
@@ -39,7 +39,7 @@ export const routes = defineRoutes({
     const packageId = asPackageId(requireString(p.packageId, "packageId", 80));
     return confirmBuyerPackageReceipt(ctx.db, u._id, packageId, () => confirmPackageSigned(ctx.db, { packageId, operatorId: u._id, now }));
   }),
-  "buyer.requestRefund": withBuyer(({ ctx, now }, p, u) => mall.requestMpBuyerRefund(ctx.db, { orderId: asOrderId(requireString(p.orderId, "orderId", 80)), buyerUserId: u._id, reason: allowEmptyString(p.reason, "reason", "", 500), trigger: optionalEnum(p.trigger, "trigger", ["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"] as const), paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics, nowUtcMs: now })),
+  "buyer.requestRefund": withBuyer(({ ctx, now }, p, u) => mall.requestMpBuyerRefund(ctx.db, { orderId: asOrderId(requireString(p.orderId, "orderId", 80)), buyerUserId: u._id, reason: allowEmptyString(p.reason, "reason", "", 500), trigger: optionalEnum(p.trigger, "trigger", BUYER_REFUND_TRIGGERS), paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics, nowUtcMs: now })),
   "buyer.subscribeRestock": withBuyer(({ ctx, now }, p, u) => subscribeProductRestockReminder(ctx.db, { userId: u._id, productId: asProductId(requireString(p.productId, "productId", 80)), nowUtcMs: now })),
   "buyer.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "buyer", "after_sale"),
   "buyer.myTickets": (rc, p) => handleTicketList(rc, p, "buyer"),

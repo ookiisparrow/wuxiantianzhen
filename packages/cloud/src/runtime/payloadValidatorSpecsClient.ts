@@ -1,4 +1,4 @@
-import type { CloudActionInput, SharedCloudActionName } from "@wxtz/shared";
+import { BUYER_REFUND_TRIGGERS, type CloudActionInput, type SharedCloudActionName } from "@wxtz/shared";
 import type { ActionPayloadSpec } from "./payloadValidatorTypes.ts";
 
 export const EMPTY_SPEC = { fields: {} } as const;
@@ -121,7 +121,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   "buyer.requestRefund": {
     fields: { orderId: "string", reason: "string", trigger: "string" },
     required: ["orderId"],
-    enums: { trigger: ["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"] },
+    enums: { trigger: BUYER_REFUND_TRIGGERS },
   },
   "buyer.subscribeRestock": { fields: { productId: "string" }, required: ["productId"] },
   "buyer.submitTicket": TICKET_SPEC,

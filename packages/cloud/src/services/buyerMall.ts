@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
+  BUYER_REFUND_TRIGGERS, COLLECTIONS, DAY_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, AppError, ERROR_CODES,
   addFen, asAddressId, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asProductId, asUserId, asWeaverStockId,
   buildNormalizedPackageAftersalePatch, formatCstYmd, isValidWeaverShortCode, mulFen,
   LEDGER_ACCOUNT_CODES,
-  type AddressDoc, type BagStickerDoc, type BuyerPassportClaimView, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
+  type AddressDoc, type BagStickerDoc, type BuyerPassportClaimView, type BuyerRefundTrigger, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PackageId, type PaymentDoc,
   type ProductDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type UserId, type WeaverStockDoc, type WeaverStockId,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
@@ -25,22 +25,17 @@ import { mustTransitionDoc, transitionOrderStatus, transitionPaymentStatus } fro
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
   IN_MAKING_STATUSES, assertRefundTriggerAllowed, cancelScheduledMpPickupForRefund,
-  executeWxRefundWithRevert, listBuyerOrders, projectDoubleBlindWeaverIdentity, resolvePendingRefundByAdmin,
-  type BuyerOrderHistoryItem,
+  executeWxRefundWithRevert, projectDoubleBlindWeaverIdentity, resolvePendingRefundByAdmin,
 } from "./buyerMall/helpers.ts";
-import {
+import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
+
+export {
   completeReturnStationResale, confirmDouyinPickupCancelled, recordCourierClaimRecovery,
   recordDouyinReturnAtStation, recordPackageLogisticsLoss, releaseAftersaleHold,
   resolveInTransitReturn, updateAftersaleReturnTracking,
 } from "./buyerMall/douyinAftersaleOps.ts";
-import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
-
-export {
-  completeReturnStationResale, confirmDouyinPickupCancelled, listBuyerOrders, raiseRefundFailedAlert,
-  recordCourierClaimRecovery, recordDouyinReturnAtStation, recordPackageLogisticsLoss,
-  releaseAftersaleHold, resolveInTransitReturn, resolvePendingRefundByAdmin, updateAftersaleReturnTracking,
-  type BuyerOrderHistoryItem,
-};
+export { listBuyerOrders, type BuyerOrderHistoryItem } from "./buyerMall/helpers.ts";
+export { raiseRefundFailedAlert, resolvePendingRefundByAdmin };
 
 export function isMpSellableStockWeaver(w: UserDoc | undefined, nowUtcMs: number, excludeBuyerId?: string): boolean {
   if (!w) return true;
@@ -280,8 +275,17 @@ export const sweepExpiredUnpaidOrders = (db: DbAdapter, nowUtcMs: number = Date.
   sweepExpiredUnpaidOrdersCore(db, nowUtcMs, { ...opts, healPaidOrder: opts.healPaidOrder ?? ((p) => handleWxPaySuccessWebhook(db, { orderId: p.orderId, wxTransactionId: p.wxTransactionId, nowUtcMs: p.nowUtcMs })) });
 
 export async function requestMpBuyerRefund(
-  db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: RefundDoc["trigger"]; paymentPort?: Pick<PaymentPort, "initiateRefund">; logisticsPort?: Pick<LogisticsPort, "cancelPickup">; nowUtcMs?: number },
+  db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: BuyerRefundTrigger; paymentPort?: Pick<PaymentPort, "initiateRefund">; logisticsPort?: Pick<LogisticsPort, "cancelPickup">; nowUtcMs?: number },
 ): Promise<RefundDoc> {
+  const raw: unknown = params.trigger;
+  const trigger = BUYER_REFUND_TRIGGERS.find((t) => t === raw);
+  if (raw !== undefined && !trigger) {
+    const isLoss = raw === "logistics_loss";
+    throw new AppError(
+      isLoss ? ERROR_CODES.INVALID_STATE_TRANSITION : ERROR_CODES.VALIDATION_ERROR,
+      isLoss ? "物流丢件赔付仅限运营核实快递异常后登记，在途退款请走拦截退回流程 (in_transit_intercept)" : `不支持的买家退款类型 (${typeof raw === "string" ? raw : typeof raw})`,
+    );
+  }
   const now = params.nowUtcMs ?? Date.now();
   const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(params.orderId));
   if (!ord || ord.buyerUserId !== params.buyerUserId) throw new AppError(ERROR_CODES.FORBIDDEN, "订单不存在或无权操作");
@@ -296,7 +300,7 @@ export async function requestMpBuyerRefund(
   if (pkg.status === "settled_ready" || pkg.status === "settled" || (pkg.status === "signed" && pkg.settleEligibleAt !== undefined && now >= pkg.settleEligibleAt)) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "该包裹已超签收后7天售后期并进入工价结算，请提交售后工单联系人工处理");
   }
-  if (params.trigger === "buyer_return_7d" && pkg.settleEligibleAt !== undefined && now >= pkg.settleEligibleAt) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后 7 天无理由退货窗口");
+  if (trigger === "buyer_return_7d" && pkg.settleEligibleAt !== undefined && now >= pkg.settleEligibleAt) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后 7 天无理由退货窗口");
   if (existingRefunds.some((r) => r.status === "pending_review" || r.status === "refunding" || r.status === "succeeded")) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中或已完成的退款单");
   const rId = refundId(ord._id, existingRefunds.length + 1);
   if (pkg.status === "waiting_dispatch" || pkg.status === "offered" || (pkg.status === "manual_hold" && !pkg.assignedWeaverId)) {
@@ -324,11 +328,8 @@ export async function requestMpBuyerRefund(
       return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef ?? claimedRef, "succeeded", { wxRefundId: gwRes.wxRefundId, completedAt: now }, now, "退款单状态竞争冲突");
     });
   }
-  if (params.trigger === "logistics_loss") {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "物流丢件赔付仅限运营核实快递异常后登记，在途退款请走拦截退回流程 (in_transit_intercept)");
-  }
-  const inferTrigger = (st: OrderPackageDoc["status"]): RefundDoc["trigger"] =>
-    params.trigger ?? (IN_MAKING_STATUSES.includes(st) || st === "manual_hold" ? "buyer_in_making" : st === "shipped" ? "in_transit_intercept" : "quality_defect");
+  const inferTrigger = (st: OrderPackageDoc["status"]): BuyerRefundTrigger =>
+    trigger ?? (IN_MAKING_STATUSES.includes(st) || st === "manual_hold" ? "buyer_in_making" : st === "shipped" ? "in_transit_intercept" : "quality_defect");
   const inferredTrigger = inferTrigger(pkg.status);
   assertRefundTriggerAllowed(inferredTrigger, pkg.status);
   const dupRefundErr = "该订单已有处理中的退款单，请勿重复提交";
@@ -336,7 +337,7 @@ export async function requestMpBuyerRefund(
   if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
     await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now);
   }
-  const craftPolicyForBuyerTrigger = (t: RefundDoc["trigger"]): RefundDoc["weaverCraftPolicy"] =>
+  const craftPolicyForBuyerTrigger = (t: BuyerRefundTrigger): RefundDoc["weaverCraftPolicy"] =>
     t === "buyer_in_making" ? "keep_as_stock" : t === "in_transit_intercept" ? "none" : "forfeit_craft_only";
   const refDoc: RefundDoc = {
     _id: rId, orderId: ord._id, packageId: pkg._id, channel: "mp_wechat", trigger: inferredTrigger, autoApproved: false, amountFen: ord.totalPaidFen,
@@ -354,22 +355,14 @@ export async function requestMpBuyerRefund(
       weaverCraftPolicy: craftPolicyForBuyerTrigger(effTrigger),
     };
     if (!(await tx.insert(COLLECTIONS.REFUNDS, txRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, dupRefundErr);
-    if (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" || freshPkg.status === "shipped" || freshPkg.status === "signed") {
-      const nextAftersaleState: NonNullable<OrderPackageDoc["aftersaleState"]> =
-        freshPkg.status === "signed" ? "signed_return_pending" : freshPkg.status === "shipped" ? "in_transit_intercept" : "pending_review";
-      const note = params.reason?.trim() || (freshPkg.status === "signed" ? "小程序买家签收后发起退货/售后申请，7 天自动结算已冻结" : freshPkg.status === "shipped" ? "小程序买家在途发起退款申请，已升级在途拦截" : "小程序买家发起退款申请，已冻结封袋与揽收待审核");
-      const upd = await atomicPatchStateDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg._id, (cur) => cur.version === freshPkg.version && cur.status === freshPkg.status, (cur) => {
-        const afterPatch = buildNormalizedPackageAftersalePatch({
-          pkg: cur,
-          mutateMap: (m) => { m[ord._id] = "pending_review"; },
-          forcedState: nextAftersaleState,
-          now,
-          note,
-        });
-        return { ...afterPatch, version: cur.version + 1, updatedAt: now };
-      });
-      if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态并发变更，请重试提交退款");
-    }
+    const nextAftersaleState: NonNullable<OrderPackageDoc["aftersaleState"]> =
+      freshPkg.status === "signed" ? "signed_return_pending" : freshPkg.status === "shipped" ? "in_transit_intercept" : "pending_review";
+    const note = params.reason?.trim() || (freshPkg.status === "signed" ? "小程序买家签收后发起退货/售后申请，7 天自动结算已冻结" : freshPkg.status === "shipped" ? "小程序买家在途发起退款申请，已升级在途拦截" : "小程序买家发起退款申请，已冻结封袋与揽收待审核");
+    const upd = await atomicPatchStateDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg._id, (cur) => cur.version === freshPkg.version && cur.status === freshPkg.status, (cur) => ({
+      ...buildNormalizedPackageAftersalePatch({ pkg: cur, mutateMap: (m) => { m[ord._id] = "pending_review"; }, forcedState: nextAftersaleState, now, note }),
+      version: cur.version + 1, updatedAt: now,
+    }));
+    if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态并发变更，请重试提交退款");
   });
   if (pkg.status === "making" && pkg.assignedWeaverId) await compactWeaverQueue(db, pkg.assignedWeaverId, now);
   await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_refund_req_${rId}`, userId: asUserId(params.buyerUserId), role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${pkg.status}）：${params.reason || "未填写原因"}，请尽快审核处理` });

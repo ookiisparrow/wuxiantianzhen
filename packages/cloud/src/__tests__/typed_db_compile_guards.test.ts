@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AppError,
+  BUYER_REFUND_TRIGGERS,
   COLLECTIONS,
   DISPATCH_OFFER_STATUS_SPEC,
   ERROR_CODES,
@@ -19,6 +20,9 @@ import {
   asTicketId,
   asUserId,
   type AuditLogId,
+  type BuyerContractMap,
+  type BuyerRefundTrigger,
+  type CloudActionInput,
   type CollectionName,
   type DispatchOfferDoc,
   type LedgerEntryDoc,
@@ -55,6 +59,7 @@ import {
   mustTransitionDoc,
   postLedgerEntry,
   postLedgerPair,
+  requestMpBuyerRefund,
   reversePackageInTx,
   reviewDecisionId,
   revokePackageActiveOfferTx,
@@ -319,6 +324,21 @@ async function _compileTimeNegativeProofs(
   await atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, batch._id, () => true, () => ({ status: "paid" }));
   // @ts-expect-error transitionSettlementBatchStatus requires TxDbAdapter (rejects non-tx DbAdapter)
   await transitionSettlementBatchStatus(db, batch._id, "confirming", () => true);
+
+  // @ts-expect-error PR-16a: requestMpBuyerRefund forbids logistics_loss
+  await requestMpBuyerRefund(db, { orderId: ord._id, buyerUserId: user._id, reason: "x", trigger: "logistics_loss" });
+  // @ts-expect-error PR-16a: requestMpBuyerRefund forbids pilot_deposit
+  await requestMpBuyerRefund(db, { orderId: ord._id, buyerUserId: user._id, reason: "x", trigger: "pilot_deposit" });
+  // @ts-expect-error PR-16a: requestMpBuyerRefund forbids unknown trigger
+  await requestMpBuyerRefund(db, { orderId: ord._id, buyerUserId: user._id, reason: "x", trigger: "arbitrary_trigger" });
+  // @ts-expect-error PR-16a: buyer.requestRefund contract forbids logistics_loss
+  const _badReqLoss: CloudActionInput<"buyer.requestRefund"> = { orderId: ord._id, trigger: "logistics_loss" };
+  // @ts-expect-error PR-16a: buyer.requestRefund contract forbids pilot_deposit
+  const _badReqDeposit: BuyerContractMap["buyer.requestRefund"]["req"] = { orderId: ord._id, trigger: "pilot_deposit" };
+  const _okBuyerTrigger: BuyerRefundTrigger = BUYER_REFUND_TRIGGERS[0];
+  const _okReq: CloudActionInput<"buyer.requestRefund"> = { orderId: ord._id, trigger: _okBuyerTrigger };
+  await requestMpBuyerRefund(db, { orderId: ord._id, buyerUserId: user._id, reason: "ok", trigger: _okBuyerTrigger });
+  void [_badReqLoss, _badReqDeposit, _okReq];
 
   // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
   await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");

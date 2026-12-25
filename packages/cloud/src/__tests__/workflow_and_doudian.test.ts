@@ -151,7 +151,11 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   const o2 = await createAcceptMp("WX_2", t0 + 1000);
   await advancePkgPostPickup(o2.pkgId, "shipped", "in_transit", t0 + 1500);
   await assert.rejects(
-    () => requestMpBuyerRefund(db2, { orderId: o2.orderId, buyerUserId: buyer._id, reason: "丢件", trigger: "logistics_loss", nowUtcMs: t0 + 1900 }),
+    () => requestMpBuyerRefund(db2, {
+      orderId: o2.orderId, buyerUserId: buyer._id, reason: "丢件",
+      // @ts-expect-error PR-16a: logistics_loss is rejected at compile time
+      trigger: "logistics_loss", nowUtcMs: t0 + 1900,
+    }),
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
   await recordPackageLogisticsLoss(db2, { packageId: o2.pkgId, adminUserId: "usr_admin", reason: "丢件", nowUtcMs: t0 + 2000 });

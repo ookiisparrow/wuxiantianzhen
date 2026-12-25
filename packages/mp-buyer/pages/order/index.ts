@@ -1,11 +1,10 @@
-import type { BuyerCloudAction, CloudActionInput, CloudActionOutput, CloudCallPayload } from "../../../shared/src/contracts/cloudContracts.ts";
+import type { BuyerCloudAction, BuyerRefundTrigger, CloudActionInput, CloudActionOutput, CloudCallPayload } from "../../../shared/src/contracts/cloudContracts.ts";
 import {
   callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev,
   isWeChatCancelError, normalizePhoneDigits, readErrorCode, readErrorMessage, requestBuyerPayment,
   type BuyerAddressRaw,
 } from "../../utils/cloud";
 
-type BuyerRefundTrigger = "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect";
 type PendingPayEntry = { orderId: string; productId: string; receiverAddrId: string; createdAt: number; payParams?: Record<string, unknown> };
 type OrderView = {
   orderId: string; productId: string; skuCode: string; qty: number; totalYuan: string;
