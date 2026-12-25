@@ -113,7 +113,7 @@ export const routes = defineRoutes({
   })),
   "admin.shipStarterKit": auditedCall("shipStarterKit", ({ ctx, now }, p) => funnelSvc.shipStarterKitToWeaver(ctx.db, { userId: asUserId(reqS(p, "userId")), trackingNo: reqS(p, "trackingNo", 64), carrier: optS(p, "carrier", 32), costFen: optI(p, "costFen"), nowUtcMs: now }), (r) => `寄发平台自备开工套装给 ${r.userId}，单号 ${r.starterKitTrackingNo}`, (r) => r._id),
   "admin.funnelPassPortfolio": auditedAdmin("funnelPassPortfolio", async ({ ctx, now }, p, adm) => {
-    const userId = asUserId(reqS(p, "userId")), { approvedCount, funnelId } = await adminConsole.passFunnelPortfolioReviews(ctx.db, { userId, adminSub: adm.sub, now });
+    const userId = asUserId(reqS(p, "userId")), { approvedCount, funnelId } = await fulfillment.approveFunnelPortfolioReviews(ctx.db, { userId, adminSub: adm.sub, now });
     return { data: { approvedCount }, targetId: funnelId, summary: `通过申请织女 ${userId} 历史作品初筛（共审结 ${approvedCount} 单）` };
   }),
   "admin.funnelApproveContract": auditedAdmin("funnelApproveContract", async ({ ctx, now }, p) => {

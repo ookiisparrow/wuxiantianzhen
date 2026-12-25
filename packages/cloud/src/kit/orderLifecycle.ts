@@ -1,12 +1,12 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
+  AppError, COLLECTIONS, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
   type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
   type PhotoReviewDoc, type ShipmentDoc, type StyleDoc, type UserId
 } from "@wxtz/shared";
 import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
 import { bagStickerId, externalOrderIndexId, newPackageId, shipmentId, weaverStockId } from "./ids.ts";
 import { releasePackageStockReservationsTx, releaseReservationsByDocIdsTx } from "./stockLock.ts";
-import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, type StatusPatchInput } from "./transition.ts";
+import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, transitionPhotoReviewTx, type StatusPatchInput } from "./transition.ts";
 
 const PACKAGE_REVERSAL_CAP = claimPackageReversalCapability();
 function assertTxAdapter(tx: DbReadWrite, op: string): asserts tx is TxDbAdapter {
@@ -21,8 +21,14 @@ export const LOCK1_IN_FLIGHT_DOUYIN_STATUSES: readonly OrderPackageStatus[] = [
 ];
 export const CLEAR_AFTERSALE_PATCH = { aftersaleState: undefined, aftersaleOrderIds: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, orderAftersaleMap: undefined, aftersaleRequestedAt: undefined } as const;
 export const sumItemsMin = (arr: readonly PackageItemSnapshot[]): number => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
+export const formatPackageItemsSummary = (pkg: Pick<OrderPackageDoc, "itemsSnapshot">): string | undefined =>
+  (pkg.itemsSnapshot ?? []).map((i) => (i.skuName && i.skuName !== i.skuCode ? `${i.skuName}（${i.skuCode}）×${i.qty}` : `${i.skuCode}×${i.qty}`)).join("、") || undefined;
 export const hasActiveAftersaleFreeze = (pkg: Pick<OrderPackageDoc, "aftersaleState" | "earlyRefundPendingAt">): boolean =>
   Boolean((pkg.aftersaleState && pkg.aftersaleState !== "resolved") || pkg.earlyRefundPendingAt);
+export const isKeptStockQcPkg = (pkg: Pick<OrderPackageDoc, "status" | "pendingStockQcAt"> | null | undefined): boolean =>
+  Boolean(pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
+export const isCancelledNonKeptStockPkg = (pkg: Pick<OrderPackageDoc, "status" | "pendingStockQcAt"> | null | undefined): boolean =>
+  Boolean(pkg && (pkg.status === "cancelled_full" || (pkg.status === "cancelled_made" && !pkg.pendingStockQcAt)));
 export function escalateAftersaleOnLogisticsAdvance(
   pkg: Pick<OrderPackageDoc, "aftersaleState" | "aftersaleNote"> & { status?: OrderPackageStatus },
   nextStatus: "shipped" | "signed",
@@ -119,13 +125,18 @@ export async function cancelPackageShipmentAndStickerTx(tx: TxDbAdapter, pkg: Pi
   }
   return { shipmentCancelled, stickerVoided, ...(cancelledTaskId ? { cancelledTaskId } : {}), ...(cancelledOrderId ? { cancelledOrderId } : {}), ...(fulfillMode ? { fulfillMode } : {}) };
 }
-export async function closeOpenQcReviewsTx(tx: TxDbAdapter, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number }): Promise<number> {
+export async function closeOpenQcReviewsTx(tx: TxDbAdapter, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number; expectedTargetId?: string; closingPreCancelReview?: boolean; requireCancelledPending?: boolean }): Promise<number> {
   assertTxAdapter(tx, "closeOpenQcReviewsTx");
   let closed = 0;
   for (const revId of reviewIds) {
     const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(revId));
-    if (!curRev || (curRev.status !== "pending" && curRev.status !== "needs_admin")) continue;
-    if ((await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, curRev, "rejected", { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs }, params.nowUtcMs)).moved) closed++;
+    if (!curRev || curRev.scene !== "shipment_qc" || (params.requireCancelledPending ? curRev.status !== "pending" : curRev.status !== "pending" && curRev.status !== "needs_admin")) continue;
+    if (params.expectedTargetId && curRev.targetId !== params.expectedTargetId) continue;
+    if (!params.closingPreCancelReview) {
+      const targetPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(String(curRev.targetId)));
+      if (params.requireCancelledPending ? !isCancelledNonKeptStockPkg(targetPkg) : isKeptStockQcPkg(targetPkg)) continue;
+    }
+    if ((await transitionPhotoReviewTx(tx, curRev, "rejected", { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs }, params.nowUtcMs)).moved) closed++;
   }
   return closed;
 }
@@ -235,7 +246,7 @@ export async function reversePackageInTx(tx: TxDbAdapter, pkg: OrderPackageDoc, 
   const offerRevoked = Boolean(opts.revokeOffer && attemptNo > 0 && (await revokePackageActiveOfferTx(tx, pkg._id, opts.revokeOffer.toStatus ?? "cancelled", opts.nowUtcMs, { expectedAttemptNo: attemptNo, includeAccepted: opts.revokeOffer.includeAccepted, expectedWeaverId: opts.revokeOffer.expectedWeaverId, strictConflictMsg: opts.revokeOffer.strictConflictMsg })).revoked);
   const stockReleasedUnits = opts.releaseStock ? (await releasePackageStockReservationsTx(tx, pkg, opts.nowUtcMs, typeof opts.releaseStock === "object" ? opts.releaseStock.weaverIdOverride : undefined)).releasedUnits : 0;
   const shipmentCancel = opts.cancelShipmentAndSticker ? await cancelPackageShipmentAndStickerTx(tx, pkg, opts.nowUtcMs) : undefined;
-  const closedQcReviews = opts.closeQcReviews?.reviewIds.length ? await closeOpenQcReviewsTx(tx, opts.closeQcReviews.reviewIds, { ...opts.closeQcReviews, nowUtcMs: opts.nowUtcMs }) : 0;
+  const closedQcReviews = opts.closeQcReviews?.reviewIds.length ? await closeOpenQcReviewsTx(tx, opts.closeQcReviews.reviewIds, { ...opts.closeQcReviews, expectedTargetId: pkg._id, closingPreCancelReview: true, nowUtcMs: opts.nowUtcMs }) : 0;
   const refundedOrders = opts.refundOrderIds?.length ? await markPackageOrdersRefundedTx(tx, opts.refundOrderIds, opts.nowUtcMs) : 0;
   return { moved: true as const, doc: tr.doc, offerRevoked, stockReleasedUnits, ...(shipmentCancel ? { shipmentCancel } : {}), closedQcReviews, refundedOrders };
 }

@@ -8,7 +8,7 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 本技能用 **TLA+ / TLC** 穷举单包裹成品提交（常规/疑重/免审）、留货入库质检、绑定织女的自审账号与两名独立审核员并发读快照/落锤/版本冲突重试、管理员仲裁、审核 SLA 超时幂等告警与取消包裹并发竞态的全部可达状态。
 
 - **SYNC_COMMIT**：`d3ef6b3`（基线祖先提交；`--drift-only` 同时校验非模型源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`afc984e88f2bf7b6e2368001231a212df5c39ca933616c23d2037a0470a8f2a0`（仅在确认 `formal/blind-qc-sla/BlindQcSla.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COVERED_SHA256**：`13fdef112555bdfc68365b820ef6be16d0d602fe0e41e508461a9f0e7666080f`（仅在确认 `formal/blind-qc-sla/BlindQcSla.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-blind-qc-sla.mjs](../../../scripts/formal/check-blind-qc-sla.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---
@@ -70,8 +70,7 @@ description: "对「成品盲审质检 × 防自审隔离 × 审核 SLA 告警�
 **建模边界**：1 个包裹（织女 `w1`）、1 张审照单槽位、3 个审核员账号（`r_self` 绑定 `w1`，`r1` / `r2` 为独立审核员）、1 个管理员仲裁进程、3 种审核结论（`exquisite` / `pass` / `reject`）、离散 SLA 时钟 `0..1`、`MaxVersion = 6`。
 
 **明确未覆盖（通过本检验不代表以下场景无竞态）**：
-- **前置鉴权与事务提交之间的审核账号变更**：真实实现 `photoReviewOps.ts:200` 在 `db.transaction` 之外读取 `reviewer` 快照检查 `status` 与 `boundUserId`，事务内仅用 `() => true` 递增计数（依赖管理员停用/重绑账号的低频操作边界）。
-- **留货待入库质检并发双提交**：`keptStock.ts:33` 非免审分支在事务内直接插入新审照单而未复核 `freshPkg.pendingStockQcAt`，并发双提交可能插入多张待审单，但首个通过会清除 `pendingStockQcAt`，后续审批在 `photoReviewOps.ts:140-144` 安全空退。
+- **留货待入库质检同包非免审并发双提交**：`keptStock.ts` 事务内已复核 `isKeptStockQcPkg(freshPkg)` 防已入库后补插，但未为同包留货非免审再加唯一待审单锁；并发双提交时首个通过会清除 `pendingStockQcAt`，后续审批在 `photoReviewOps.ts` 按已取消非留货包裹安全阻断（`CAS_CONFLICT`）。
 - **退回返工后的第 2 轮及以上审照单 ID 生命周期与 `recruit_funnel` 试织/作品集场景**。
 - **最小停留时长（`MIN_REVIEWER_DWELL_MS = 2000`）、EXIF 剥离、订阅消息发送与快递预约外部副作用**。
 

@@ -1379,3 +1379,56 @@ test("Architecture guard: cronJob_* and dispatchTickLock writes are confined to 
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PHOTO_REVIEWS and REVIEW_DECISIONS writes stay confined to PR-11a QC boundary", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const PHOTO_TOK = `(?:COLLECTIONS|C)\\.PHOTO_REVIEWS|["'\`]photoReviews["'\`]`;
+  const DEC_TOK = `(?:COLLECTIONS|C)\\.REVIEW_DECISIONS|["'\`]reviewDecisions["'\`]`;
+  const DIRECT_PHOTO_INSERT_RE = new RegExp(`\\binsert\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:${PHOTO_TOK})`);
+  const DIRECT_PHOTO_TRANS_RE = new RegExp(`\\b(?:transitionDoc|mustTransitionDoc|transitionStatus)\\s*(?:<[^>]*>)?\\s*\\([^;]{0,120}(?:${PHOTO_TOK})`);
+  const PHOTO_HELPER_TRANS_RE = /\btransitionPhotoReviewTx\s*\(/;
+  const DEC_INSERT_RE = new RegExp(`\\binsert\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:${DEC_TOK})`);
+  const DEC_MUTATE_RE = new RegExp(`\\b(?:put|update|remove|delete|atomicUpdate)\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:${DEC_TOK})`);
+  const PHOTO_TRANS_OWNERS = new Set([
+    "packages/cloud/src/kit/transition.ts",
+    "packages/cloud/src/kit/orderLifecycle.ts",
+    "packages/cloud/src/kit/funnelTransition.ts",
+    "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
+  ]);
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel !== "packages/cloud/src/kit/transition.ts" && DIRECT_PHOTO_INSERT_RE.test(clean)) {
+        out.push(`${rel}: direct PHOTO_REVIEWS insert outside insertPhotoReviewTx in kit/transition.ts`);
+      }
+      if (rel !== "packages/cloud/src/kit/transition.ts" && DIRECT_PHOTO_TRANS_RE.test(clean)) {
+        out.push(`${rel}: direct generic PHOTO_REVIEWS transition outside kit/transition.ts`);
+      }
+      if (!PHOTO_TRANS_OWNERS.has(rel) && PHOTO_HELPER_TRANS_RE.test(clean)) {
+        out.push(`${rel}: transitionPhotoReviewTx called outside authorized QC owners`);
+      }
+      if (rel !== "packages/cloud/src/services/fulfillment/photoReviewOps.ts" && DEC_INSERT_RE.test(clean)) {
+        out.push(`${rel}: REVIEW_DECISIONS insert outside photoReviewOps.ts`);
+      }
+      if (DEC_MUTATE_RE.test(clean)) {
+        out.push(`${rel}: forbidden REVIEW_DECISIONS put/atomicUpdate/remove`);
+      }
+    }
+    return out;
+  };
+
+  // GREEN self-tests
+  assert.equal(scan([{ rel: "packages/cloud/src/kit/transition.ts", content: "await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment/photoReviewOps.ts", content: "await tx.insert(COLLECTIONS.REVIEW_DECISIONS, dec); await transitionPhotoReviewTx(tx, rev, 'approved', {}, now);" }]).length, 0);
+  // RED self-tests
+  assert.equal(scan([{ rel: "packages/cloud/src/services/funnel.ts", content: "await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/adminConsoleService.ts", content: "await transitionDoc(db, C.PHOTO_REVIEWS, rev, 'approved', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/dispatch.ts", content: "await transitionPhotoReviewTx(tx, rev, 'approved', {}, now);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment.ts", content: "await tx.insert(COLLECTIONS.REVIEW_DECISIONS, dec);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment/photoReviewOps.ts", content: "await tx.put(COLLECTIONS.REVIEW_DECISIONS, dec);" }]).length, 1);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

@@ -334,14 +334,16 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     createdAt: now - 14 * DAY_MS, updatedAt: now - 20 * MIN_MS,
   });
 
-  await putAll(COLLECTIONS.REVIEW_DECISIONS, ([
+  for (const [reviewId, skuCode, verdict, partTags, dwellMs, agoMin] of [
     ["rev_hist_seed_01", "TZ-SASA-01", "exquisite", [], 3400, 55],
     ["rev_hist_seed_02", "TZ-PAPA-01", "reject", ["五官歪斜", "收口线头"], 4100, 25],
-  ] as const).map(([reviewId, skuCode, verdict, partTags, dwellMs, agoMin]): ReviewDecisionDoc => ({
-    _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId: asPhotoReviewId(reviewId),
-    reviewerId: SEED.reviewer._id, reviewerName: SEED.reviewer.displayName,
-    skuCode: asSkuCode(skuCode), verdict, partTags: [...partTags], dwellMs, createdAt: now - agoMin * MIN_MS,
-  })));
+  ] as const) {
+    await db.insert<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, {
+      _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId: asPhotoReviewId(reviewId),
+      reviewerId: SEED.reviewer._id, reviewerName: SEED.reviewer.displayName,
+      skuCode: asSkuCode(skuCode), verdict, partTags: [...partTags], dwellMs, createdAt: now - agoMin * MIN_MS,
+    });
+  }
 
   await putAll(COLLECTIONS.ADDRESSES, ([
     ["addr_w_live_01", SEED.weaverLive.userId, "weaver_send", "林织巧", "13800001111", "浙江省", "嘉兴市", "南湖区", "凌公塘路 88 号"],

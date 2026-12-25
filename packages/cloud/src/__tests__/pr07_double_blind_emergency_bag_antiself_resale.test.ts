@@ -8,11 +8,15 @@ import {
   asBagStickerId,
   asOrderId,
   asPackageId,
+  asPhotoReviewId,
   asTicketId,
   type BagStickerDoc,
   type ExternalOrderIndexDoc,
   type OrderPackageDoc,
+  type PhotoReviewDoc,
   type RecruitFunnelDoc,
+  type ReviewDecisionDoc,
+  type ReviewerAccountDoc,
   type ShipmentDoc,
   type TicketDoc,
   type UserDoc,
@@ -25,13 +29,23 @@ import {
   createMpBuyerOrder,
   dispatchPoolTick,
   externalOrderIndexId,
+  getBlindReviewCardForReviewer,
   handleWxPaySuccessWebhook,
   importDouyinLogisticsCsv,
+  listPendingReviewsForReviewer,
+  passPortfolioAndUnlockExamSample,
   previewDouyinImport,
   recordDouyinReturnAtStation,
   recruitFunnelId,
+  reviewDecisionId,
   sealAndSubmitShipment,
   shipmentId,
+  submitFinishedWork,
+  submitFunnelEntryStep1,
+  submitFunnelTrialPhotos,
+  submitReviewerDecision,
+  upsertReviewerAccount,
+  weaverResolveEarlyRefundChoice,
 } from "../index.ts";
 import {
   T0,
@@ -569,4 +583,137 @@ test("#43 [P1] importDouyinLogisticsCsv and refund/closed-refund CSV ignore retu
   assert.deepEqual(refCsv.needsAdminRefundExternalIds, []);
   const pkgAfterRef = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_canc_int_1"));
   assert.equal(pkgAfterRef?.aftersaleState, "resolved");
+});
+
+test("PR-11a: blind review cards redact identity across all 4 QC scenes, block bound/caller self-review, and fail closed on in-tx reviewer disable/rebind TOCTOU", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const wTarget = mkWeaver("usr_w_pr11a_blind", {
+    weaverNo: "ZJ26911",
+    realName: "隐名织女甲",
+    phone: "13611119911",
+    weaverOpenid: "oid_secret_weaver_911",
+    pool: "live",
+    doudianAddrSyncState: "synced",
+  });
+  const wFunnel = mkWeaver("usr_f_pr11a_blind", {
+    roles: ["buyer"],
+    funnelStage: "apply_entry",
+    acceptingOrders: false,
+    realName: "隐名新人乙",
+    phone: "13622229922",
+    weaverOpenid: "oid_secret_funnel_922",
+  });
+  const pkgShip = mkPkg("pkg_pr11a_ship", {
+    assignedWeaverId: wTarget._id,
+    status: "making",
+    queueSeq: 1,
+    reviewMode: "required",
+  });
+  const pkgKept = mkPkg("pkg_pr11a_kept", {
+    assignedWeaverId: wTarget._id,
+    status: "making",
+    queueSeq: 2,
+    earlyRefundPendingAt: T0,
+    aftersaleState: "pending_review",
+    reviewMode: "required",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wTarget],
+    [COLLECTIONS.USERS, wFunnel],
+    [COLLECTIONS.ORDER_PACKAGES, pkgShip],
+    [COLLECTIONS.ORDER_PACKAGES, pkgKept],
+  ]);
+
+  // Create reviews across all 4 QC scenes: shipment, kept-stock, funnel_portfolio, funnel_trial
+  const shipSub = await submitFinishedWork(h.db, {
+    packageId: pkgShip._id,
+    weaverId: wTarget._id,
+    photoSlots: { frontOnScaleCard: "cloud://p11a_s_f.jpg", sidePlumpness: "cloud://p11a_s_s.jpg" },
+    imageHashes: ["h_p11a_s1", "h_p11a_s2"],
+    nowUtcMs: T0 + 100,
+  });
+  await weaverResolveEarlyRefundChoice(h.db, { packageId: pkgKept._id, weaverId: wTarget._id, choice: "keep_as_stock", nowUtcMs: T0 + 200 });
+  const keptSub = await submitFinishedWork(h.db, {
+    packageId: pkgKept._id,
+    weaverId: wTarget._id,
+    photoSlots: { frontOnScaleCard: "cloud://p11a_k_f.jpg", sidePlumpness: "cloud://p11a_k_s.jpg" },
+    imageHashes: ["h_p11a_k1", "h_p11a_k2"],
+    nowUtcMs: T0 + 300,
+  });
+  await submitFunnelEntryStep1(h.db, {
+    userId: wFunnel._id,
+    province: "浙江省",
+    city: "杭州市",
+    activeRecruitRegions: ["jzh"],
+    quizCorrectCount: 8,
+    portfolioPhotoFileIds: ["cloud://pf1.jpg", "cloud://pf2.jpg", "cloud://pf3.jpg"],
+    nowUtcMs: T0 + 400,
+  });
+  const fAfterEntry = (await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(wFunnel._id)))!;
+  const portRevId = fAfterEntry.portfolioReviewId!;
+  // Inject exifMeta on shipment review to verify blind card strips it
+  await patchDoc<PhotoReviewDoc>(h.db, COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(shipSub.reviewId!), {
+    exifMeta: { cameraOwner: "SECRET_EXIF_GPS_120E" },
+  });
+
+  const indRev = await upsertReviewerAccount(h.db, { username: "rev_pr11a_ind", displayName: "独立审员", password: "Password123!", nowUtcMs: T0 });
+  const boundRev = await upsertReviewerAccount(h.db, { username: "rev_pr11a_self", displayName: "自审绑定号", password: "Password123!", boundUserId: wTarget._id, nowUtcMs: T0 });
+
+  // 1) Blind queue & card strip weaver identity/EXIF and redact funnel targetId
+  const pending = await listPendingReviewsForReviewer(h.db, { reviewerId: indRev._id, nowUtcMs: T0 + 500 });
+  assert.equal(pending.pendingReviews.length, 3);
+  const pendingJson = JSON.stringify(pending.pendingReviews);
+  for (const secret of [wTarget._id, wFunnel._id, "隐名织女甲", "13611119911", "oid_secret_weaver_911", "SECRET_EXIF_GPS_120E", "weaverId", "exifMeta", "finalDecisionBy"]) {
+    assert.equal(pendingJson.includes(secret), false, `listPending leaked: ${secret}`);
+  }
+  const shipCard = await getBlindReviewCardForReviewer(h.db, { reviewId: shipSub.reviewId!, reviewerId: indRev._id });
+  const portCard = await getBlindReviewCardForReviewer(h.db, { reviewId: portRevId, reviewerId: indRev._id });
+  assert.equal("weaverId" in shipCard, false);
+  assert.equal("exifMeta" in shipCard, false);
+  assert.equal("finalDecisionBy" in shipCard, false);
+  assert.equal(portCard.targetId, "funnel_redacted", "funnel_portfolio targetId must be redacted");
+  assert.equal(JSON.stringify(portCard).includes(wFunnel._id), false, "funnel_portfolio card must not leak applicant userId");
+
+  // Approve portfolio -> unlock & submit funnel_trial -> verify funnel_trial targetId redaction too
+  await submitReviewerDecision(h.db, { reviewId: portRevId, reviewerId: indRev._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 600 });
+  await passPortfolioAndUnlockExamSample(h.db, { userId: wFunnel._id, requireApprovedPortfolio: true, nowUtcMs: T0 + 700 });
+  const trialSub = await submitFunnelTrialPhotos(h.db, { userId: wFunnel._id, frontPhotoFileId: "cloud://tr_f.jpg", sidePhotoFileId: "cloud://tr_s.jpg", nowUtcMs: T0 + 800 });
+  const trialCard = await getBlindReviewCardForReviewer(h.db, { reviewId: trialSub.reviewId, reviewerId: indRev._id });
+  assert.equal(trialCard.targetId, "funnel_redacted", "funnel_trial targetId must be redacted");
+  assert.equal(JSON.stringify(trialCard).includes(wFunnel._id), false);
+
+  // 2) Anti-self-review blocks both boundUserId and callerWeaverUserId on shipment & kept-stock
+  const selfPending = await listPendingReviewsForReviewer(h.db, { reviewerId: boundRev._id, nowUtcMs: T0 + 900 });
+  assert.equal(selfPending.pendingReviews.some((r) => r._id === shipSub.reviewId || r._id === keptSub.reviewId), false);
+  for (const revId of [shipSub.reviewId!, keptSub.reviewId!]) {
+    await assert.rejects(
+      () => submitReviewerDecision(h.db, { reviewId: revId, reviewerId: boundRev._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 1000 }),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+    );
+    await assert.rejects(
+      () => submitReviewerDecision(h.db, { reviewId: revId, reviewerId: indRev._id, callerWeaverUserId: wTarget._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 1000 }),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+
+  // 3) In-tx TOCTOU protection: if reviewer is concurrently rebound to target weaver between pre-tx read and tx commit, tx rolls back completely
+  let mutated = false;
+  const racyDb = Object.create(h.db) as typeof h.db;
+  racyDb.transaction = async <T>(fn: Parameters<typeof h.db.transaction<T>>[0]) => {
+    if (!mutated) {
+      mutated = true;
+      await upsertReviewerAccount(h.db, { username: "rev_pr11a_ind", displayName: "独立审员", boundUserId: wTarget._id, nowUtcMs: T0 + 1100 });
+    }
+    return h.db.transaction(fn);
+  };
+  const statsBefore = (await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, indRev._id))!;
+  await assert.rejects(
+    () => submitReviewerDecision(racyDb, { reviewId: shipSub.reviewId!, reviewerId: indRev._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 1200 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(shipSub.reviewId!)))?.status, "pending", "TOCTOU abort must roll back review status");
+  assert.equal(await h.db.get<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, reviewDecisionId(shipSub.reviewId!, indRev._id)), null, "TOCTOU abort must roll back decision insert");
+  assert.equal((await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, indRev._id))?.totalCount, statsBefore.totalCount, "TOCTOU abort must preserve reviewer stats");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgShip._id))?.status, "photo_review", "TOCTOU abort must leave package in photo_review");
 });

@@ -9,9 +9,12 @@ import {
   LEDGER_ACCOUNT_CODES,
   ORDER_PACKAGE_STATUS_SPEC,
   PACKAGE_STATUS_GROUPS,
+  PHOTO_REVIEW_STATUS_SPEC,
   ZERO_FEN,
   asFen,
   asLedgerEntryId,
+  asPhotoReviewId,
+  asReviewerAccountId,
   asTicketId,
   asUserId,
   type AuditLogId,
@@ -20,7 +23,9 @@ import {
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
+  type PhotoReviewDoc,
   type RecruitFunnelDoc,
+  type ReviewDecisionDoc,
   type ShipmentDoc,
   type SystemConfigDoc,
   type UserDoc,
@@ -40,14 +45,17 @@ import {
   dispatchOfferId,
   findFirst,
   findWhereChunked,
+  insertPhotoReviewTx,
   mergeSystemConfig,
   mustTransitionDoc,
   postLedgerEntry,
   postLedgerPair,
   reversePackageInTx,
+  reviewDecisionId,
   revokePackageActiveOfferTx,
   splitPackageForPartialReturnTx,
   transitionDoc,
+  transitionPhotoReviewTx,
   transitionStatus,
   weaverAccountId,
   type AlertTicketDoc,
@@ -57,7 +65,7 @@ import {
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
-import { T0, makeMockWxDb, mkOffer, mkOrder, mkPkg, mkStock, mkWeaver } from "./_helpers.ts";
+import { T0, makeMockWxDb, mkOffer, mkOrder, mkPkg, mkReview, mkStock, mkWeaver } from "./_helpers.ts";
 
 // Exhaustive 30-collection compile-time proof for CollectionDocMap
 type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
@@ -84,6 +92,8 @@ async function _compileTimeNegativeProofs(
   funnel: RecruitFunnelDoc,
   stock: WeaverStockDoc,
   offer: DispatchOfferDoc,
+  review: PhotoReviewDoc,
+  decision: ReviewDecisionDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -250,6 +260,26 @@ async function _compileTimeNegativeProofs(
   await splitPackageForPartialReturnTx(db, pkg, { returnedOrderIds: [], survivingOrderIds: [], returnedExternalIds: [], survivingExternalIds: [], returnedItems: [], survivingItems: [] }, { splitStatus: "cancelled_full", nowUtcMs: T0 });
   // @ts-expect-error cancelPackageShipmentAndStickerTx requires TxDbAdapter (rejects non-tx DbAdapter)
   await cancelPackageShipmentAndStickerTx(db, pkg, T0);
+
+  // 12. PHOTO_REVIEWS & REVIEW_DECISIONS write boundaries (PR-11a)
+  // @ts-expect-error REVIEW_DECISIONS is append-only (forbids put)
+  await db.put(COLLECTIONS.REVIEW_DECISIONS, decision);
+  // @ts-expect-error REVIEW_DECISIONS is append-only (forbids atomicUpdate)
+  await db.atomicUpdate(COLLECTIONS.REVIEW_DECISIONS, decision._id, () => true, (d) => d);
+  // @ts-expect-error REVIEW_DECISIONS is append-only (forbids remove)
+  await db.remove(COLLECTIONS.REVIEW_DECISIONS, decision._id);
+  // @ts-expect-error REVIEW_DECISIONS is append-only in tx (forbids tx.put)
+  await tx.put(COLLECTIONS.REVIEW_DECISIONS, decision);
+  // @ts-expect-error PHOTO_REVIEWS forbids generic transitionDoc
+  await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, review, "approved");
+  // @ts-expect-error PHOTO_REVIEWS forbids generic mustTransitionDoc
+  await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, review, "rejected");
+  // @ts-expect-error PHOTO_REVIEWS forbids generic transitionStatus
+  await transitionStatus(tx, COLLECTIONS.PHOTO_REVIEWS, review._id, PHOTO_REVIEW_STATUS_SPEC, "pending", "approved", 1);
+  // @ts-expect-error insertPhotoReviewTx requires TxDbAdapter
+  await insertPhotoReviewTx(db, review);
+  // @ts-expect-error transitionPhotoReviewTx requires TxDbAdapter
+  await transitionPhotoReviewTx(db, review, "approved", undefined, T0);
 
   // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
   await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");
@@ -571,4 +601,40 @@ test("Runtime PR-10b DISPATCH_OFFERS guard rejects generic transitionStatus bypa
   });
   assert.equal((await mem.get(COLLECTIONS.DISPATCH_OFFERS, off2._id))?.status, "pending");
   assert.equal((await mem.get(COLLECTIONS.DISPATCH_OFFERS, off1._id))?.status, "rejected");
+});
+
+test("Runtime PR-11a guards enforce REVIEW_DECISIONS append-only immutability and PHOTO_REVIEWS transactional entry across InMemoryDb, tx, and WxCloudDbAdapter", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const rev = mkReview("rev_rt_11a", { targetId: "pkg_rt_11a", weaverId: "usr_w_rt_11a" });
+  const dec: ReviewDecisionDoc = {
+    _id: reviewDecisionId(rev._id, asReviewerAccountId("revacc_rt_1")),
+    reviewId: asPhotoReviewId(rev._id),
+    reviewerId: asReviewerAccountId("revacc_rt_1"),
+    reviewerName: "审员",
+    verdict: "pass",
+    partTags: [],
+    dwellMs: 2500,
+    createdAt: T0,
+  };
+  await mem.insert(COLLECTIONS.PHOTO_REVIEWS, rev);
+  await mem.insert(COLLECTIONS.REVIEW_DECISIONS, dec);
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(() => (adapter as any).put(COLLECTIONS.REVIEW_DECISIONS, dec), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).atomicUpdate(COLLECTIONS.REVIEW_DECISIONS, dec._id, () => true, (d: any) => d), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).remove(COLLECTIONS.REVIEW_DECISIONS, dec._id), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  }
+  await assert.rejects(
+    () => (transitionStatus as any)(mem, COLLECTIONS.PHOTO_REVIEWS, rev._id, PHOTO_REVIEW_STATUS_SPEC, "pending", "approved", 1, undefined, T0),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => insertPhotoReviewTx(mem as unknown as TxDbAdapter, rev),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => transitionPhotoReviewTx(mem as unknown as TxDbAdapter, rev, "approved", undefined, T0),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+  );
 });
