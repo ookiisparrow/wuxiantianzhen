@@ -1,16 +1,15 @@
 import crypto from "node:crypto";
 import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asStyleEnrollmentId, asUserId, asYarnCode } from "@wxtz/shared";
 import type { DoudianAddrSyncState, DoudianPublishAction, DoudianShipMode, Fen, PatternDoc, PatternModuleId, RegionCode, SkuCode, StyleEnrollmentDoc, SystemConfigDoc, UserId, YarnBomEntry, YarnCatalogDoc } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, assertDoudianDriverAllowedForEntity, extractConfigPayload, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, validateConfigPayload } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, assertDoudianDriverAllowedForEntity, extractConfigPayload, getTypedConfig, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveDoudianSettings, saveCloudAlertWebhookConfig, upsertConfigDocAtomic, validateConfigPayload } from "../kit/config.ts";
 import type { WarehouseAddressValue } from "../kit/config.ts";
 import { timingSafeHexEqual } from "../kit/crypto.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { styleEnrollmentId } from "../kit/ids.ts";
 import { allowEmptyString, compactObject, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalNonNegativeInt, optionalPositiveInt, optionalString, optionalStringArray, readPlainRecord, requireArray, requireEnum, requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString } from "../kit/parse.ts";
-import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, backfillAdminDeviceSessionKinds, findAdminDeviceSessionDocs, parseAdminDeviceSessionDoc } from "../kit/resilience.ts";
+import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, backfillAdminDeviceSessionKinds, findAdminDeviceSessionDocs, isActiveAdminDeviceSession, parseAdminDeviceSessionDoc } from "../kit/resilience.ts";
 
-export const DEVICE_SESSION_PREFIX = ADMIN_DEVICE_SESSION_PREFIX;
 export const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
 export const ADMIN_JWT_TTL_MS = 12 * HOUR_MS;
 export const REFRESH_TOKEN_GRACE_MS = 24 * HOUR_MS;
@@ -69,14 +68,34 @@ function readDevSessDoc(doc: SystemConfigDoc): DevSess {
   const { hasInvalidExpiresAt: _inv, hasStructuredValue: _sv, hasLegacyAuthFields: _la, ...fields } = parseAdminDeviceSessionDoc(doc);
   return fields;
 }
+const DEFAULT_DEV_LABEL = "win11-workstation", DEFAULT_ADMIN_SUB = "usr_admin_01";
+const normDevType = (t?: DevType): DevType => (t === "chrome_ext" ? "chrome_ext" : "win11_helper");
+const isWebLabel = (s?: string) => Boolean(s && /^(admin[-_]?web|web[-_]?console|browser)/i.test(s));
+const newRefreshToken = () => `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
+const deviceSessionKey = (deviceId: string) => `${ADMIN_DEVICE_SESSION_PREFIX}${deviceId}`;
+const buildDeviceSessionDoc = (key: string, value: Obj, updatedAt: number): SystemConfigDoc =>
+  ({ _id: key, kind: ADMIN_DEVICE_SESSION_KIND, updatedAt, value });
+async function revokeDeviceSessionRecord(
+  db: DbAdapter, deviceId: string, now: number, opts?: { onlyIfActive?: boolean; onDeviceRevoked?: (id: string) => void },
+): Promise<boolean> {
+  const key = deviceSessionKey(deviceId);
+  const res = await db.atomicUpdate<SystemConfigDoc>(
+    C.CONFIG, key,
+    opts?.onlyIfActive ? (cur) => readDevSessDoc(cur).revoked !== true : () => true,
+    (cur) => buildDeviceSessionDoc(key, { ...readDevSessDoc(cur), ...readObj(cur.value), revoked: true }, now),
+  );
+  opts?.onDeviceRevoked?.(deviceId);
+  return res.updated;
+}
 export async function persistNewDeviceSession(db: DbAdapter, opts: { operatorSub: string; passcodeFp?: string; now: number; deviceLabel?: string; deviceType?: DevType }) {
-  const deviceId = `dev_${crypto.randomBytes(8).toString("hex")}`, refreshToken = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
-  const refreshExpiresAt = opts.now + DEVICE_SESSION_TTL_MS, deviceLabel = (opts.deviceLabel ?? "win11-workstation").trim().slice(0, 64) || "win11-workstation";
+  const deviceId = `dev_${crypto.randomBytes(8).toString("hex")}`, refreshToken = newRefreshToken();
+  const refreshExpiresAt = opts.now + DEVICE_SESSION_TTL_MS, deviceLabel = (opts.deviceLabel ?? DEFAULT_DEV_LABEL).trim().slice(0, 64) || DEFAULT_DEV_LABEL;
   const tokenPreview = maskRT(refreshToken), deviceType: DevType = opts.deviceType ?? "win11_helper";
-  await db.put<SystemConfigDoc>(C.CONFIG, {
-    _id: `${DEVICE_SESSION_PREFIX}${deviceId}`, kind: ADMIN_DEVICE_SESSION_KIND, updatedAt: opts.now,
-    value: { sub: opts.operatorSub, tokenHash: sha256Hex(refreshToken), ...(opts.passcodeFp ? { passcodeFingerprint: opts.passcodeFp } : {}), deviceLabel, deviceType, tokenPreview, expiresAt: refreshExpiresAt, revoked: false, createdAt: opts.now, lastRefreshedAt: opts.now },
-  });
+  const { inserted } = await db.insert<SystemConfigDoc>(C.CONFIG, buildDeviceSessionDoc(deviceSessionKey(deviceId), {
+    sub: opts.operatorSub, tokenHash: sha256Hex(refreshToken), ...(opts.passcodeFp ? { passcodeFingerprint: opts.passcodeFp } : {}),
+    deviceLabel, deviceType, tokenPreview, expiresAt: refreshExpiresAt, revoked: false, createdAt: opts.now, lastRefreshedAt: opts.now,
+  }, opts.now));
+  if (!inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "设备会话编号冲突，请重试");
   return { deviceId, deviceLabel, deviceType, tokenPreview, createdAt: opts.now, refreshToken, refreshExpiresAt };
 }
 export async function revokeMatchingActiveDeviceSessions(
@@ -85,14 +104,17 @@ export async function revokeMatchingActiveDeviceSessions(
   await backfillAdminDeviceSessionKinds(db, { nowUtcMs: opts.now });
   const docs = await findAdminDeviceSessionDocs(db), revokedIds: string[] = [];
   for (const doc of docs) {
-    const val = readDevSessDoc(doc);
-    if (val.revoked === true || typeof val.expiresAt !== "number" || val.expiresAt <= opts.now) continue;
-    const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length);
+    if (!isActiveAdminDeviceSession(doc, opts.now)) continue;
+    const deviceId = doc._id.slice(ADMIN_DEVICE_SESSION_PREFIX.length), val = readDevSessDoc(doc);
     if (opts.keepDeviceId && deviceId === opts.keepDeviceId) continue;
-    if (!opts.revokeAllActive && (val.sub !== opts.sub || (val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper") !== opts.deviceType || (val.deviceLabel ?? "win11-workstation") !== opts.deviceLabel)) continue;
-    const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, doc._id, (cur) => readDevSessDoc(cur).revoked !== true, (cur) => ({ _id: doc._id, kind: ADMIN_DEVICE_SESSION_KIND, value: { ...readDevSessDoc(cur), ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
-    opts.onDeviceRevoked?.(deviceId);
-    if (res.updated) revokedIds.push(deviceId);
+    if (!opts.revokeAllActive) {
+      if (val.sub !== opts.sub || normDevType(val.deviceType) !== opts.deviceType || (val.deviceLabel ?? DEFAULT_DEV_LABEL) !== opts.deviceLabel) continue;
+      if (opts.keepDeviceId) {
+        const docCreatedAt = typeof val.createdAt === "number" ? val.createdAt : (doc.updatedAt ?? 0);
+        if (docCreatedAt > opts.now || (docCreatedAt === opts.now && deviceId > opts.keepDeviceId)) continue;
+      }
+    }
+    if (await revokeDeviceSessionRecord(db, deviceId, opts.now, { onlyIfActive: true, onDeviceRevoked: opts.onDeviceRevoked })) revokedIds.push(deviceId);
   }
   return revokedIds;
 }
@@ -109,12 +131,12 @@ export async function loginAdminSession(
   db: DbAdapter,
   opts: { p: Obj; now: number; expectedPasscode: string; passcodeFp: string; assertNotRateLimited: (s: string) => void; checkPasscode: (c: string) => boolean; onFailure: (s: string) => void; onSuccess: (s: string) => void; onDeviceRevoked: (id: string) => void; signJwt: (c: Claims) => string; recordAudit: (a: { actorUserId: string; targetId?: string; summary: string }) => Promise<void> },
 ) {
-  const { p, now } = opts, sub = sO(p, "operatorId", 64) ?? "usr_admin_01", passcode = sR(p, "passcode", 256);
+  const { p, now } = opts, sub = sO(p, "operatorId", 64) ?? DEFAULT_ADMIN_SUB, passcode = sR(p, "passcode", 256);
   opts.assertNotRateLimited(sub);
   if (!opts.checkPasscode(passcode)) { opts.onFailure(sub); throw fErr("运营口令错误"); }
   opts.onSuccess(sub);
   const issueRT = bO(p, "issueRefreshToken"), persist = bO(p, "persistDevice"), deviceType = eO(p, "deviceType", ADMIN_DEVICE_TYPES), devName = sO(p, "deviceName", 64), devLabel = sO(p, "deviceLabel", 64);
-  const isWeb = Boolean(devLabel && /^(admin[-_]?web|web[-_]?console|browser)/i.test(devLabel));
+  const isWeb = isWebLabel(devLabel);
   const shouldPersist = issueRT === false || persist === false ? false : issueRT === true || persist === true || deviceType !== undefined || devName !== undefined ? true : !isWeb;
   if (!shouldPersist) {
     const exp = now + ADMIN_JWT_TTL_MS, token = opts.signJwt(buildAdminSessionClaims(sub, exp, { passcodeFp: opts.passcodeFp }));
@@ -128,8 +150,8 @@ export async function loginAdminSession(
 export async function issueDeviceSessionWorkflow(
   db: DbAdapter, opts: { p: Obj; adminSub: string; now: number; passcodeFp?: string; onDeviceRevoked: (id: string) => void; signJwt: (c: Claims) => string },
 ) {
-  const deviceLabel = sO(opts.p, "deviceLabel", 64) ?? "win11-workstation", deviceType = eO(opts.p, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
-  const replaceExisting = bO(opts.p, "replaceExisting") ?? !/^(admin[-_]?web|web[-_]?console|browser)/i.test(deviceLabel);
+  const deviceLabel = sO(opts.p, "deviceLabel", 64) ?? DEFAULT_DEV_LABEL, deviceType = eO(opts.p, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
+  const replaceExisting = bO(opts.p, "replaceExisting") ?? !isWebLabel(deviceLabel);
   const { payload, dev, replacedDeviceIds } = await issueAndReplaceDevice(db, { sub: opts.adminSub, now: opts.now, passcodeFp: opts.passcodeFp, deviceLabel, deviceType, replaceExisting, onDeviceRevoked: opts.onDeviceRevoked, signJwt: opts.signJwt });
   return { data: payload, targetId: dev.deviceId, summary: `签发插件一键配对设备凭证 ${dev.deviceId} (${deviceType})${replacedDeviceIds.length > 0 ? `（替换 ${replacedDeviceIds.length} 台同名旧会话）` : ""}` };
 }
@@ -140,26 +162,25 @@ export async function revokeDeviceSessionWorkflow(
     const keepDeviceId = sO(opts.p, "keepDeviceId", 64), revokedDeviceIds = await revokeMatchingActiveDeviceSessions(db, { now: opts.now, revokeAllActive: true, ...(keepDeviceId ? { keepDeviceId } : {}), onDeviceRevoked: opts.onDeviceRevoked });
     return { data: { revoked: revokedDeviceIds.length > 0, revokedCount: revokedDeviceIds.length, revokedDeviceIds, ...(keepDeviceId ? { keptDeviceId: keepDeviceId } : {}) }, targetId: keepDeviceId ?? "all", summary: `批量吊销 ${revokedDeviceIds.length} 台多余授权设备${keepDeviceId ? `（保留 ${keepDeviceId}）` : ""}` };
   }
-  const deviceId = sR(opts.p, "deviceId", 64), key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
-  const res = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, key, () => true, (cur) => ({ _id: key, kind: ADMIN_DEVICE_SESSION_KIND, value: { ...readDevSessDoc(cur), ...readObj(cur.value), revoked: true }, updatedAt: opts.now }));
-  opts.onDeviceRevoked(deviceId);
-  return { data: { revoked: res.updated, deviceId }, targetId: deviceId, summary: res.updated ? `已吊销插件设备凭证 ${deviceId}` : `吊销设备凭证 ${deviceId}（未找到）` };
+  const deviceId = sR(opts.p, "deviceId", 64);
+  const revoked = await revokeDeviceSessionRecord(db, deviceId, opts.now, { onDeviceRevoked: opts.onDeviceRevoked });
+  return { data: { revoked, deviceId }, targetId: deviceId, summary: revoked ? `已吊销插件设备凭证 ${deviceId}` : `吊销设备凭证 ${deviceId}（未找到）` };
 }
 export async function listSanitizedDeviceSessions(db: DbAdapter, now: number) {
   return (await findAdminDeviceSessionDocs(db)).map((doc) => {
-    const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length), v = readDevSessDoc(doc);
+    const deviceId = doc._id.slice(ADMIN_DEVICE_SESSION_PREFIX.length), v = readDevSessDoc(doc);
     const issuedAt = typeof v.createdAt === "number" ? v.createdAt : (doc.updatedAt ?? 0), expiresAt = typeof v.expiresAt === "number" ? v.expiresAt : 0, revoked = Boolean(v.revoked);
     return {
-      deviceId, name: v.deviceLabel || "win11-workstation", deviceType: v.deviceType === "chrome_ext" ? ("chrome_ext" as const) : ("win11_helper" as const),
-      sub: v.sub || "usr_admin_01", tokenPreview: v.tokenPreview || `wxtzrt_****${deviceId.slice(-4)}`,
-      issuedAt, expiresAt, lastSeenAt: typeof v.lastRefreshedAt === "number" ? v.lastRefreshedAt : issuedAt, active: !revoked && expiresAt > now, revoked,
+      deviceId, name: v.deviceLabel || DEFAULT_DEV_LABEL, deviceType: normDevType(v.deviceType),
+      sub: v.sub || DEFAULT_ADMIN_SUB, tokenPreview: v.tokenPreview || `wxtzrt_****${deviceId.slice(-4)}`,
+      issuedAt, expiresAt, lastSeenAt: typeof v.lastRefreshedAt === "number" ? v.lastRefreshedAt : issuedAt, active: isActiveAdminDeviceSession(doc, now), revoked,
     };
   }).sort((a, b) => b.issuedAt - a.issuedAt || a.deviceId.localeCompare(b.deviceId));
 }
 export async function rotateAdminDeviceSession(
   db: DbAdapter, opts: { deviceId: string; refreshToken: string; now: number; expectedPasscodeLength: number; expectedPasscodeFp?: string; hasPasscodeConfig: boolean; isProd: boolean; onFailure: () => void; onSuccess: () => void },
 ) {
-  const incomingHash = sha256Hex(opts.refreshToken), key = `${DEVICE_SESSION_PREFIX}${opts.deviceId}`, doc = await db.get<SystemConfigDoc>(C.CONFIG, key), val = doc ? readDevSessDoc(doc) : undefined;
+  const incomingHash = sha256Hex(opts.refreshToken), key = deviceSessionKey(opts.deviceId), doc = await db.get<SystemConfigDoc>(C.CONFIG, key), val = doc ? readDevSessDoc(doc) : undefined;
   const matchCur = (v: DevSess) => typeof v.tokenHash === "string" && timingSafeHexEqual(incomingHash, v.tokenHash);
   const matchPrev = (v: DevSess) => typeof v.prevTokenHash === "string" && typeof v.prevTokenGraceUntil === "number" && opts.now <= v.prevTokenGraceUntil && timingSafeHexEqual(incomingHash, v.prevTokenHash);
   if (!val || val.revoked || typeof val.expiresAt !== "number" || val.expiresAt <= opts.now || typeof val.tokenHash !== "string") { opts.onFailure(); throw fErr("设备免密续期凭证已过期或已吊销，请重新登录"); }
@@ -171,37 +192,34 @@ export async function rotateAdminDeviceSession(
     verifiedFp = opts.expectedPasscodeFp;
     if (!val.passcodeFingerprint || !timingSafeHexEqual(verifiedFp, val.passcodeFingerprint)) throw fErr("运营口令已变更，旧设备凭证已自动失效，请重新登录");
   }
-  const nextRT = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`, nextExp = opts.now + DEVICE_SESSION_TTL_MS, nextHash = sha256Hex(nextRT);
+  const nextRT = newRefreshToken(), nextExp = opts.now + DEVICE_SESSION_TTL_MS, nextHash = sha256Hex(nextRT);
   const rotated = await db.atomicUpdate<SystemConfigDoc>(
     C.CONFIG, key, (cur) => { const cv = readDevSessDoc(cur); return cv.revoked !== true && typeof cv.expiresAt === "number" && cv.expiresAt > opts.now && (matchedCur ? matchCur(cv) : matchPrev(cv)); },
     (cur) => {
       const cv = readDevSessDoc(cur);
-      return {
-        _id: key, kind: ADMIN_DEVICE_SESSION_KIND, updatedAt: opts.now,
-        value: {
-          sub: cv.sub || "usr_admin_01", tokenHash: nextHash, prevTokenHash: matchedCur ? cv.tokenHash : cv.prevTokenHash,
-          prevTokenGraceUntil: matchedCur ? opts.now + REFRESH_TOKEN_GRACE_MS : cv.prevTokenGraceUntil,
-          ...(verifiedFp ? { passcodeFingerprint: verifiedFp } : cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
-          deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "win11-workstation", deviceType: cv.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",
-          tokenPreview: maskRT(nextRT), expiresAt: nextExp, revoked: false, createdAt: typeof cv.createdAt === "number" ? cv.createdAt : opts.now, lastRefreshedAt: opts.now,
-        },
-      };
+      return buildDeviceSessionDoc(key, {
+        sub: cv.sub || DEFAULT_ADMIN_SUB, tokenHash: nextHash, prevTokenHash: matchedCur ? cv.tokenHash : cv.prevTokenHash,
+        prevTokenGraceUntil: matchedCur ? opts.now + REFRESH_TOKEN_GRACE_MS : cv.prevTokenGraceUntil,
+        ...(verifiedFp ? { passcodeFingerprint: verifiedFp } : cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
+        deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : DEFAULT_DEV_LABEL, deviceType: normDevType(cv.deviceType),
+        tokenPreview: maskRT(nextRT), expiresAt: nextExp, revoked: false, createdAt: typeof cv.createdAt === "number" ? cv.createdAt : opts.now, lastRefreshedAt: opts.now,
+      }, opts.now);
     },
   );
   if (!rotated.updated || !rotated.doc) { opts.onFailure(); throw fErr("设备凭证已吊销或已被并发刷新，请重新登录"); }
   opts.onSuccess();
-  const finalSub = readDevSessDoc(rotated.doc).sub || "usr_admin_01", exp = opts.now + ADMIN_JWT_TTL_MS;
+  const finalSub = readDevSessDoc(rotated.doc).sub || DEFAULT_ADMIN_SUB, exp = opts.now + ADMIN_JWT_TTL_MS;
   return { claims: buildAdminSessionClaims(finalSub, exp, { deviceId: opts.deviceId, ...(verifiedFp ? { passcodeFp: verifiedFp } : {}) }), expiresAt: exp, sub: finalSub, deviceId: opts.deviceId, refreshToken: nextRT, refreshExpiresAt: nextExp };
 }
 export function expandRegionGatesToActiveRegions(rawGates: unknown): RegionCode[] {
   if (!Array.isArray(rawGates)) return [];
   const out = new Set<RegionCode>();
   for (const item of rawGates) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = readObj(item);
     if (rec.open !== true || typeof rec.key !== "string") continue;
     const k = rec.key.trim();
-    if (k === "national") { out.add("north"); out.add("sw_ygc"); out.add("nw"); } else if (k === "jzh" || k === "south_central" || k === "north" || k === "sw_ygc" || k === "nw") out.add(k);
+    if (k === "national") { out.add("north"); out.add("sw_ygc"); out.add("nw"); }
+    else if (REGION_CODES.includes(k as RegionCode)) out.add(k as RegionCode);
   }
   return [...out];
 }
@@ -248,20 +266,13 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   const ex: Record<string, Obj> = {};
   await Promise.all([...keysToLoad].map(async (k) => { ex[k] = await getTypedConfig(db, k); }));
   const D = DEFAULT_SETTINGS_VALUES, planned: Array<{ key: string; patch: Obj }> = [];
+  const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) };
+  const effEntity = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
   if (keysToLoad.has("doudian") || keysToLoad.has("finance")) {
-    const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) };
     const mDy = { ...(ex.doudian ?? {}), ...(rawPatches.doudian ?? {}) };
-    const effEntity = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
-    const effDriver = mDy.driver ?? D.doudian.driver;
-    assertDoudianDriverAllowedForEntity(effDriver, effEntity);
+    assertDoudianDriverAllowedForEntity(mDy.driver ?? D.doudian.driver, effEntity);
   }
-  const orderedSecs = (() => {
-    const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) };
-    const effEntity = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
-    return effEntity === "ltd"
-      ? (["finance", "doudian", "dispatch", "yarn", "settlementPolicy", "authMigration", "legal"] as const)
-      : (["doudian", "finance", "dispatch", "yarn", "settlementPolicy", "authMigration", "legal"] as const);
-  })();
+  const orderedSecs = [...(effEntity === "ltd" ? ["finance", "doudian"] : ["doudian", "finance"]), "dispatch", "yarn", "settlementPolicy", "authMigration", "legal"] as const;
   for (const sec of orderedSecs) {
     const patch = rawPatches[sec];
     if (!patch || Object.keys(patch).length === 0) continue;
@@ -274,11 +285,9 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   if (rawPatches.payment || syncMch) {
     const pp: Obj = { ...(rawPatches.payment ?? {}) };
     if (pp.mchId === undefined && syncMch) {
-      const mFin = { ...(ex.finance ?? {}), ...(rawPatches.finance ?? {}) }, mPay = { ...(ex.payment ?? {}), ...pp };
-      const prevEffE = strTrim(ex.finance?.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
-      const effE = strTrim(mFin.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
+      const mPay = { ...(ex.payment ?? {}), ...pp }, prevEffE = strTrim(ex.finance?.legalEntityId) || opts.fallbackLegalEntityId?.trim() || D.finance.legalEntityId;
       const prevMchId = strTrim(ex.payment?.mchId), effO = strTrim(mPay.oldMchId), effN = strTrim(mPay.newMchId);
-      if (effE === "ltd") {
+      if (effEntity === "ltd") {
         if (effN) {
           pp.mchId = effN;
         } else {
@@ -300,38 +309,38 @@ export async function updateAdminSettings(db: DbAdapter, opts: { body: Obj; admi
   }
   let partialWh: Obj | null = null;
   if (rawPatches.warehouse && Object.keys(rawPatches.warehouse).length > 0) {
+    const whReq = ["contactName", "contactPhone", "province", "city", "district"] as const;
     const rawWh = { ...rawPatches.warehouse }, exWh = ex.warehouse ?? {}, baseWh: Obj = {};
-    for (const f of ["contactName", "contactPhone", "province", "city", "district", "detail", "fullAddress"] as const) if (strTrim(exWh[f])) baseWh[f] = strTrim(exWh[f]);
+    for (const f of [...whReq, "detail", "fullAddress"] as const) if (strTrim(exWh[f])) baseWh[f] = strTrim(exWh[f]);
     const retRaw = rawWh.returnAddr; delete rawWh.returnAddr;
     if (retRaw !== undefined) { const cr = requireString(retRaw, "warehouse.returnAddr", 300); rawWh.fullAddress = cr; if (rawWh.detail === undefined) rawWh.detail = cr.slice(0, 256); }
     const mWh: Obj = { ...baseWh, ...rawWh };
-    if ((["contactName", "contactPhone", "province", "city", "district"] as const).some((f) => mWh[f] !== undefined)) { validateConfigPayload("warehouse", mWh); planned.push({ key: "warehouse", patch: mWh }); }
-    else { if (mWh.fullAddress !== undefined) requireString(mWh.fullAddress, "warehouse.fullAddress", 300); if (mWh.detail !== undefined) requireString(mWh.detail, "warehouse.detail", 256); partialWh = mWh; }
+    if (whReq.some((f) => mWh[f] !== undefined)) { validateConfigPayload("warehouse", mWh); planned.push({ key: "warehouse", patch: rawWh }); }
+    else { if (mWh.fullAddress !== undefined) requireString(mWh.fullAddress, "warehouse.fullAddress", 300); if (mWh.detail !== undefined) requireString(mWh.detail, "warehouse.detail", 256); partialWh = rawWh; }
   }
   if (planned.length === 0 && !partialWh && !clearPaymentMchPatch) throw vErr("提交的配置分区未包含任何有效变更字段");
   const updatedSections: string[] = [];
   for (const item of planned) {
-    await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub, opts.fallbackLegalEntityId ? { fallbackLegalEntityId: opts.fallbackLegalEntityId } : undefined);
+    await mergeSystemConfig(db, item.key, item.patch, opts.now, undefined, opts.adminSub, { ordinaryOnly: true, ...(opts.fallbackLegalEntityId ? { fallbackLegalEntityId: opts.fallbackLegalEntityId } : {}) });
     updatedSections.push(item.key);
   }
   if (clearPaymentMchPatch) {
-    const buildClearedPaymentDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
+    await upsertConfigDocAtomic(db, "payment", (prevDoc) => {
       const merged: Obj = { selfShipReimbFen: D.payment.selfShipReimbFen, ...extractConfigPayload(prevDoc), ...clearPaymentMchPatch };
-      delete merged.mchId;
+      const liveNewMch = strTrim(merged.newMchId);
+      if (liveNewMch) merged.mchId = liveNewMch; else delete merged.mchId;
       validateConfigPayload("payment", merged);
       return { ...merged, _id: "payment", value: merged, updatedBy: opts.adminSub, updatedAt: opts.now };
-    };
-    const upd = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, "payment", () => true, buildClearedPaymentDoc);
-    if (!upd.updated) {
-      const fresh = buildClearedPaymentDoc(null);
-      if (!(await db.insert<SystemConfigDoc>(C.CONFIG, fresh)).inserted) {
-        const retry = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, "payment", () => true, buildClearedPaymentDoc);
-        if (!retry.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "系统配置 payment 并发更新失败，请重试");
-      }
-    }
+    });
     updatedSections.push("payment");
   }
-  if (partialWh) { await db.put<SystemConfigDoc>(C.CONFIG, { ...partialWh, _id: "warehouse", value: { ...partialWh }, updatedBy: opts.adminSub, updatedAt: opts.now }); updatedSections.push("warehouse"); }
+  if (partialWh) {
+    await upsertConfigDocAtomic(db, "warehouse", (prevDoc) => {
+      const merged = { ...extractConfigPayload(prevDoc), ...partialWh };
+      return { ...merged, _id: "warehouse", value: merged, updatedBy: opts.adminSub, updatedAt: opts.now };
+    });
+    updatedSections.push("warehouse");
+  }
   return { updatedSections };
 }
 export async function updateAlertWebhookConfig(db: DbAdapter, opts: { rawUrl: unknown; rawEnabled: unknown; now: number; adminSub: string }) {

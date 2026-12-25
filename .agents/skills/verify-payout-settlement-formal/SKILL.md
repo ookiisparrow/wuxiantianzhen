@@ -31,7 +31,7 @@ description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/�
 - `packages/shared/src/stateWatch.ts`（`PACKAGE_STATUS_GROUPS.PAYOUT_ELIGIBLE` 严格限定为 `settled_ready` 与 `lost_compensated`）
 - `packages/cloud/src/services/fulfillment.ts`（`confirmPackageSigned` 落 `settleEligibleAt = signedAt + 7 * DAY_MS`、`sweepSettleEligiblePackages` 强校验 7 天冷静期与退款/售后冻结并在同事务内 `settled_ready` + `accrueSettledPackage`）
 - `packages/cloud/src/kit/transition.ts`（`transitionStatus` 强制执行 `canTransition` 与 `status + version` CAS）
-- `packages/cloud/src/kit/config.ts`（`settlementBatchLock` 与 `ledgerReconcileCheckpoint` 保留在 `PROTECTED_EXACT` 并经 `mergeSystemConfig` 禁止普通配置覆写）
+- `packages/cloud/src/kit/config.ts`（`settlementBatchLock` 与 `ledgerReconcileCheckpoint` 保留在 `HARD_EXACT_CATEGORY` 并经 `assertConfigWriteAllowed` / `mergeSystemConfig` 禁止普通配置覆写）
 - `packages/cloud/src/runtime/routes/admin.ts`（`admin.exportBankPayoutCsv`、`admin.voidSettlementBatch`、`admin.confirmBankPayoutPaid` 路由与 `failedWeaverIds`/`failReasons` 退票名单完整透传）
 - `packages/cloud/src/services/adminConsoleService.ts`（`parseConfirmBankPayoutPaidArgs` 保留 `batchId`、`failedWeaverIds` 与 `failReasons`）
 - `packages/cloud/src/runtime/routes/system.ts`（`runDailySettle` 绑定 `sweepSettleEligiblePackages`、`cron.dailySettleAndReconcile` 经 `cronRoute + runTrackedCronJob` 挂接结算失败与对账差异上报告警）

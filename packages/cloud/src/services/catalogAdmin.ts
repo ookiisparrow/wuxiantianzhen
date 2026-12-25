@@ -457,7 +457,7 @@ export async function recordBagStickerReplenishment(
   return { weaverId, weaverNo: batch.weaverNo, mode, qty, status: "sent", batchId: batch.batchId, createdCount: batch.createdCount, remainingCountAfter, codes: batch.codes, csvContent: batch.csvContent };
 }
 export const upsertSystemConfig = (db: DbAdapter, key: string, value: Record<string, unknown>, adminUserId: string, nowUtcMs: number = Date.now()): Promise<SystemConfigDoc> =>
-  mergeSystemConfig(db, key, value, nowUtcMs, undefined, adminUserId);
+  mergeSystemConfig(db, key, value, nowUtcMs, undefined, adminUserId, { ordinaryOnly: true });
 export async function getSystemConfig(db: DbAdapter, key: string): Promise<SystemConfigDoc | null> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) return null;

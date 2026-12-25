@@ -202,25 +202,35 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
   tier2Shell("packages/cloud/src/kit/config.ts", [
     tier2Rule(
       "dispatch_tick_lock_hard_protected",
-      "dispatchTickLock stays in PROTECTED_EXACT and enforced by isHardProtectedConfigKey",
+      "dispatchTickLock stays hard-protected in HARD_EXACT_CATEGORY enforced by isHardProtectedConfigKey",
       (c) =>
-        /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']dispatchTickLock["'][^\]]*\]\s*\)\s*;/.test(c)
-        && /export\s+const\s+isHardProtectedConfigKey\s*=[^;]*PROTECTED_EXACT\.has\s*\(\s*k\s*\)/.test(c),
+        /\bdispatchTickLock\s*:\s*["']lease["']/.test(sliceBetween(c, "const HARD_EXACT_CATEGORY", "const HARD_PREFIX_CATEGORY"))
+        && inOrder(sliceBetween(c, "export function classifyReservedConfigKey(", "export function assertConfigWriteAllowed("), [
+          "Object.hasOwn(HARD_EXACT_CATEGORY, key)",
+          "hardProtected: true",
+          "export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;",
+        ]),
     ),
     tier2Rule(
       "merge_system_config_blocks_non_cron_lease_and_alert_writes",
-      "mergeSystemConfig blocks non-system_cron overwrites of dispatchTickLock, cronJob_*, cronFailWebhook_*, and cronExhaustedWebhook_*",
+      "mergeSystemConfig enforces assertConfigWriteAllowed for dispatchTickLock, cronJob_*, cronFailWebhook_*, and cronExhaustedWebhook_*",
       (c) =>
-        inOrder(
+        inOrder(sliceBetween(c, "export const LEGACY_OUTBOX_CONFIG_PREFIXES", "export type ReservedConfigCategory"), [
+          '"cronFailWebhook_"',
+          '"cronExhaustedWebhook_"',
+        ])
+        && inOrder(sliceBetween(c, "const CRON_WRITERS", "async function upsertConfigDocAtomicRaw("), [
+          'const CRON_WRITERS = ["system_cron"] as const;',
+          '["cronJob_", "lease", CRON_WRITERS]',
+          "...LEGACY_OUTBOX_CONFIG_PREFIXES.map((p) => [p, SYS, CRON_WRITERS] as const)",
+          "for (const [p, category, allowedWriters] of SCOPED_PREFIX_POLICY)",
+          "export function assertConfigWriteAllowed(",
+          "if (ordinaryOnly || policy.hardProtected || !updatedBy || !policy.allowedWriters?.includes(updatedBy))",
+          "throw new AppError(ERROR_CODES.FORBIDDEN,",
+        ])
+        && inOrder(
           sliceBetween(c, "export async function mergeSystemConfig(", "export async function getDefaultSampleWarehouseAddress("),
-          [
-            "isHardProtectedConfigKey(cleanKey)",
-            '(cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron")',
-            'cleanKey.startsWith("cronFailWebhook_")',
-            'cleanKey.startsWith("cronExhaustedWebhook_")',
-            'updatedBy !== "system_cron"',
-            "throw new AppError(ERROR_CODES.FORBIDDEN,",
-          ],
+          ["assertConfigWriteAllowed(cleanKey, updatedBy, opts?.ordinaryOnly);"],
         ),
     ),
   ]),
@@ -261,8 +271,13 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "kit/db.ts sole config lease entry enforces TTL expiry check (<= now), atomicUpdate -> insert -> retry CAS, active renewal, holder-fenced release, and direct-write rejection",
       (c) =>
         inOrder(
-          sliceBetween(c, "export function assertConfigLeaseWriteAllowed(", "export type StateDocNonStatusPatch<"),
+          sliceBetween(c, "export const CRON_JOB_LEASE_PREFIX", "export type StateDocNonStatusPatch<"),
           [
+            'export const CRON_JOB_LEASE_PREFIX = "cronJob_" as const;',
+            'export const DISPATCH_TICK_LOCK_KEY = "dispatchTickLock" as const;',
+            "export const isConfigLeaseKey =",
+            "id.startsWith(CRON_JOB_LEASE_PREFIX) || id === DISPATCH_TICK_LOCK_KEY;",
+            "export function assertConfigLeaseWriteAllowed(",
             "if (authorizedConfigLeaseKey.getStore() === id) return;",
             "throw new AppError(",
             "ERROR_CODES.FORBIDDEN,",

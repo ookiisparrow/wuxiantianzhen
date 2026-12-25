@@ -29,7 +29,7 @@ description: "对「派单定时任务租约（cronJob_dispatchTick / dispatchTi
 - `packages/cloud/src/services/dispatch.ts`（`dispatchTickLock` 3 分钟 TTL、`acquireDispatchTickLock` 与 `releaseDispatchTickLock` 委托 `kit/db.ts` 唯一租约入口 `acquireConfigLease` / `releaseConfigLease`、`dispatchPoolTick` 先抢锁后执行并在 `finally` 释放）
 - `packages/cloud/src/runtime/routes/system.ts`（`cronRoute` 强制 `assertCronCaller`、`cron.dispatchTick` 经 `runDispatchTickCron` 接入 `dispatchPoolTick`、`cron.fiveMinuteWatchdog` 透传 `envStage` 与 `runDispatchTick` 补跑、`dailySettleAndReconcile`/`dailyDueAndStockAlert`/`weeklyGovernance` 经 `runTrackedCronJob` 租约保护）
 - `packages/cloud/src/kit/resilience.ts`（巡检与派单停滞健康阈值 20m / 90m / 14h、`runSystemHealthCheck` 读取 `cronJob_dispatchTick` / `cronJob_fiveMinuteWatchdog` 并对失败/卡滞/耗尽升级告警）
-- `packages/cloud/src/kit/config.ts`（`dispatchTickLock` 硬保护键、`mergeSystemConfig` 阻断非 `system_cron` 覆写 `cronJob_*` / `cronFailWebhook_*` / `cronExhaustedWebhook_*`）
+- `packages/cloud/src/kit/config.ts`（`dispatchTickLock` 保留在 `HARD_EXACT_CATEGORY`、`cronJob_*` / `cronFailWebhook_*` / `cronExhaustedWebhook_*` 收口在 `SCOPED_PREFIX_POLICY` 并经 `assertConfigWriteAllowed` / `mergeSystemConfig` 阻断普通配置覆写）
 - `packages/cloud/src/kit/db.ts`（`isRetryableTxConflictError` 事务冲突分类、`MemoryDocBase` 的 `insertDoc` 防重与 `atomicUpdateDoc` 冻结守卫前置校验、`assertConfigLeaseWriteAllowed` 拒绝入口外直写 `cronJob_*` / `dispatchTickLock`、唯一租约入口 `acquireConfigLease` / `renewConfigLease` / `releaseConfigLease` 的 TTL 到期回收 + `atomicUpdate -> insert -> retry` CAS + `holderId` 条件释放）
 
 `--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md` 避免改规范自循环）：即使 `SYNC_COVERED_SHA256` 已匹配，只要受覆盖 Tier-1 源码存在新于 `SYNC_COMMIT` 的提交仍会 fail-closed 报错并输出 `committedDiff`。

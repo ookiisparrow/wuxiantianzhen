@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc, asSkuCode, asYarnCode } from "@wxtz/shared";
-import { isWithinDispatchWindowCst, weaverAccountId } from "../index.ts";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asPackageId, asSettlementBatchId, asUserId, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc, asSkuCode, asYarnCode } from "@wxtz/shared";
+import { classifyReservedConfigKey, getTypedConfig, isHardProtectedConfigKey, isWithinDispatchWindowCst, mergeSystemConfig, readMaskedCloudAlertWebhook, resolveCloudAlertWebhookUrl, saveCloudAlertWebhookConfig, signAdminJwt, upsertConfigDocAtomic, weaverAccountId, type DbAdapter } from "../index.ts";
+import { updateAdminSettings } from "../services/adminSessionService.ts";
 import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkShipment, mkStock, mkWeaver, onboardWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Settings snapshot defaults, atomic updateSettings validation, protected config keys, and RBAC isolation", async () => {
@@ -282,4 +283,186 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   });
   assert.deepEqual([upserted.user.weaverNo, upserted.user.doudianAddressAlias, upserted.user.bankCardLast4, "bankCardEncrypted" in upserted.user, upserted.stockCount], ["ZJ26991", "D1-ZJ26991-单测织女甲", "9901", false, 2]);
   await h.adminErr("admin.upsertWeaverProfile", { userId: "usr_e2e_unit_02", phone: "13900099002", realName: "冲突织女", weaverNo: "ZJ26991", sendAddress: { province: "浙江省", city: "杭州市", district: "富阳区", detail: "测试路2号" } });
+});
+
+function wrapInterleavingDb(db: DbAdapter, onAtomic: () => void): DbAdapter {
+  return new Proxy(db, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      if (prop === "atomicUpdate" || prop === "insert" || prop === "get" || prop === "put") {
+        return async (...args: unknown[]) => {
+          if (prop === "atomicUpdate") onAtomic();
+          await Promise.resolve();
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+}
+
+test("PR-07a: single-source reserved CONFIG key protection, empty defaults, and concurrent alertWebhook + ordinary config updates", async () => {
+  const h = createHarness();
+  const hardExpected: ReadonlyArray<readonly [string, string]> = [
+    ["dispatchTickLock", "lease"],
+    ["settlementBatchLock", "lease"],
+    ["weaverNo_ZJ26001", "sequence"],
+    ["weaverSeq_ZJ26", "sequence"],
+    ["yarn_prepaid_bal:usr_w1", "legacy_capital"],
+    ["yarn_prepaid_used:pkg_1", "legacy_capital"],
+    ["yarn_prepaid_ret:pkg_2", "legacy_capital"],
+    ["admin_device_session:dev_01020304", "device_session"],
+    ["ledgerReconcileCheckpoint", "system_internal"],
+    ["analyticsSnapshot", "system_internal"],
+    ["alertWebhook", "system_internal"],
+    ["bag_sticker_replenish:usr_w1", "system_internal"],
+    ["yarnExport_20261201", "system_internal"],
+    ["samplePickupResched_usr_w1", "system_internal"],
+  ];
+  const scopedExpected: ReadonlyArray<readonly [string, string, string]> = [
+    ["dailyReconcile", "system_internal", "system_cron"],
+    ["recruitGate", "system_internal", "system_cron"],
+    ["workstationHeartbeat", "system_internal", "workstation"],
+    ["dailyReconcileWebhook_20261201", "system_internal", "system_cron"],
+    ["dailyDueWebhook_20261201", "system_internal", "system_cron"],
+    ["cronFailWebhook_dispatchTick", "system_internal", "system_cron"],
+    ["cronExhaustedWebhook_dispatchTick", "system_internal", "system_cron"],
+  ];
+
+  for (const [key, cat] of hardExpected) {
+    assert.deepEqual(classifyReservedConfigKey(key), { category: cat, hardProtected: true }, `hard key ${key}`);
+    assert.equal(isHardProtectedConfigKey(key), true, `isHardProtectedConfigKey(${key})`);
+    assert.equal((await h.adminErr("admin.setConfig", { key, value: { spoof: true } })).code, ERROR_CODES.FORBIDDEN);
+    assert.equal((await h.adminErr("admin.getConfig", { key })).code, ERROR_CODES.FORBIDDEN);
+    await assert.rejects(
+      () => mergeSystemConfig(h.db, key, { spoof: true }, h.now, undefined, "system_cron"),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+  const spoofedCronToken = signAdminJwt({ sub: "system_cron", role: "admin", exp: h.now + HOUR_MS }, h.secret);
+  const spoofedWsToken = signAdminJwt({ sub: "workstation", role: "admin", exp: h.now + HOUR_MS }, h.secret);
+  assert.deepEqual(classifyReservedConfigKey("cronJob_dispatchTick"), { category: "lease", hardProtected: false, allowedWriters: ["system_cron"] });
+  assert.equal((await h.adminErr("admin.setConfig", { key: "cronJob_dispatchTick", value: { spoof: true } })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.setConfig", { key: "cronJob_dispatchTick", value: { spoof: true } }, { adminToken: spoofedCronToken })).code, ERROR_CODES.FORBIDDEN);
+  await assert.rejects(
+    () => mergeSystemConfig(h.db, "cronJob_dispatchTick", { spoof: true }, h.now, undefined, "usr_admin_01"),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => mergeSystemConfig(h.db, "cronJob_dispatchTick", { spoof: true }, h.now, undefined, "system_cron"),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  for (const [key, cat, authorizedActor] of scopedExpected) {
+    const policy = classifyReservedConfigKey(key);
+    assert.equal(policy?.category, cat);
+    assert.equal(policy?.hardProtected, false);
+    assert.equal((await h.adminErr("admin.setConfig", { key, value: { spoof: true } })).code, ERROR_CODES.FORBIDDEN);
+    assert.equal((await h.callErr("admin.setConfig", { key, value: { spoof: true } }, { adminToken: spoofedCronToken })).code, ERROR_CODES.FORBIDDEN);
+    assert.equal((await h.callErr("admin.setConfig", { key, value: { spoof: true } }, { adminToken: spoofedWsToken })).code, ERROR_CODES.FORBIDDEN);
+    await assert.rejects(
+      () => mergeSystemConfig(h.db, key, { spoof: true }, h.now, undefined, "usr_admin_01"),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+    const allowedDoc = await mergeSystemConfig(h.db, key, { ok: true }, h.now, undefined, authorizedActor);
+    assert.equal(allowedDoc._id, key);
+  }
+  for (const ordinaryKey of ["doudian", "dispatch", "finance", "custom_flag"]) {
+    assert.equal(classifyReservedConfigKey(ordinaryKey), null);
+    assert.equal(isHardProtectedConfigKey(ordinaryKey), false);
+  }
+
+  const [emptyDoudian, emptyDispatch, emptyYarn, emptyPayment, emptyFinance] = await Promise.all([
+    getTypedConfig(h.db, "doudian"),
+    getTypedConfig(h.db, "dispatch"),
+    getTypedConfig(h.db, "yarn"),
+    getTypedConfig(h.db, "payment"),
+    getTypedConfig(h.db, "finance"),
+  ]);
+  assert.deepEqual([emptyDoudian.driver, emptyDoudian.shipPolicy, emptyDoudian.presaleCoolMin, emptyDoudian.spotCoolMin], ["ego_cdp", "dual", 120, 30]);
+  assert.deepEqual([emptyDispatch.dispatchStart, emptyDispatch.dispatchEnd, emptyDispatch.reviewSlaHours], ["08:00", "21:00", 2]);
+  assert.deepEqual([emptyYarn.skeinRedeemUnitFen, emptyYarn.shippingFeeInProvFen], [510, undefined]);
+  assert.deepEqual([emptyPayment.mchId, emptyPayment.selfShipReimbFen, emptyFinance.legalEntityId], [undefined, 500, undefined]);
+  const prevEnvHook = process.env.WXTZ_ALERT_WEBHOOK_URL;
+  delete process.env.WXTZ_ALERT_WEBHOOK_URL;
+  try {
+    assert.deepEqual(await readMaskedCloudAlertWebhook(h.db), { enabled: true, hasUrl: false, maskedUrl: "", source: "none" });
+    assert.equal(await resolveCloudAlertWebhookUrl(h.db), "");
+    process.env.WXTZ_ALERT_WEBHOOK_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/env-default-hook";
+    assert.equal((await readMaskedCloudAlertWebhook(h.db)).source, "env");
+    assert.equal(await resolveCloudAlertWebhookUrl(h.db), "https://open.feishu.cn/open-apis/bot/v2/hook/env-default-hook");
+  } finally {
+    if (prevEnvHook === undefined) delete process.env.WXTZ_ALERT_WEBHOOK_URL;
+    else process.env.WXTZ_ALERT_WEBHOOK_URL = prevEnvHook;
+  }
+
+  let atomicCalls = 0;
+  const interleavingDb = wrapInterleavingDb(h.db, () => { atomicCalls += 1; });
+  const hookUrl1 = "https://open.feishu.cn/open-apis/bot/v2/hook/pr07a-concurrent-init";
+  await Promise.all([
+    saveCloudAlertWebhookConfig(interleavingDb, { url: hookUrl1 }, h.now + 10, "adm_a"),
+    saveCloudAlertWebhookConfig(interleavingDb, { enabled: false }, h.now + 20, "adm_b"),
+  ]);
+  const afterInitRace = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  assert.deepEqual(afterInitRace?.value, { url: hookUrl1, enabled: false });
+  assert.ok(atomicCalls >= 2, "saveCloudAlertWebhookConfig must use atomicUpdate rather than blind get+put");
+
+  const hookUrl2 = "https://open.feishu.cn/open-apis/bot/v2/hook/pr07a-concurrent-update";
+  await Promise.all([
+    saveCloudAlertWebhookConfig(interleavingDb, { url: hookUrl2 }, h.now + 30, "adm_a"),
+    saveCloudAlertWebhookConfig(interleavingDb, { enabled: true }, h.now + 40, "adm_b"),
+  ]);
+  const afterUpdateRace = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  assert.deepEqual(afterUpdateRace?.value, { url: hookUrl2, enabled: true });
+
+  await Promise.all([
+    mergeSystemConfig(interleavingDb, "dispatch", { reviewSlaHours: 4 }, h.now + 50, undefined, "adm_a", { ordinaryOnly: true }),
+    mergeSystemConfig(interleavingDb, "dispatch", { stockClearDays: 9 }, h.now + 60, undefined, "adm_b", { ordinaryOnly: true }),
+  ]);
+  const mergedDisp = await getTypedConfig(h.db, "dispatch");
+  assert.deepEqual([mergedDisp.reviewSlaHours, mergedDisp.stockClearDays, mergedDisp.dispatchStart], [4, 9, "08:00"]);
+
+  for (const blockedKey of ["admin_device_session:dev_1", "alertWebhook", "settlementBatchLock", "weaverNo_ZJ26001", "yarn_prepaid_bal:u1", "dailyReconcile"]) {
+    await assert.rejects(
+      () => upsertConfigDocAtomic(h.db, blockedKey, () => ({ _id: blockedKey, value: { hacked: true }, updatedAt: h.now })),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+    );
+  }
+
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "warehouse",
+    value: { fullAddress: "浙江省杭州市滨江区旧完整地址", detail: "旧详情" },
+    updatedAt: h.now,
+  });
+  await Promise.all([
+    updateAdminSettings(interleavingDb, { body: { warehouse: { fullAddress: "浙江省杭州市滨江区新完整地址" } }, adminSub: "adm_a", now: h.now + 70 }),
+    updateAdminSettings(interleavingDb, { body: { warehouse: { detail: "江南大道99号新详情" } }, adminSub: "adm_b", now: h.now + 80 }),
+  ]);
+  const whPartial = await getTypedConfig(h.db, "warehouse");
+  assert.deepEqual([whPartial.fullAddress, whPartial.detail], ["浙江省杭州市滨江区新完整地址", "江南大道99号新详情"]);
+
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "warehouse",
+    value: { contactName: "张三", contactPhone: "13800138000", province: "浙江省", city: "杭州市", district: "滨江区", detail: "江南大道1号" },
+    updatedAt: h.now + 90,
+  });
+  await Promise.all([
+    updateAdminSettings(interleavingDb, { body: { warehouse: { contactName: "李四" } }, adminSub: "adm_a", now: h.now + 100 }),
+    updateAdminSettings(interleavingDb, { body: { warehouse: { contactPhone: "13900139000" } }, adminSub: "adm_b", now: h.now + 110 }),
+  ]);
+  const whFull = await getTypedConfig(h.db, "warehouse");
+  assert.deepEqual([whFull.contactName, whFull.contactPhone], ["李四", "13900139000"]);
+
+  await mergeSystemConfig(h.db, "finance", { legalEntityId: "ltd" }, h.now + 120, undefined, "adm_a", { ordinaryOnly: true });
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "payment",
+    value: { selfShipReimbFen: 500, oldMchId: "MCH_OLD_01", newMchId: "" },
+    updatedAt: h.now + 120,
+  });
+  await Promise.all([
+    updateAdminSettings(interleavingDb, { body: { payment: { oldMchId: "MCH_OLD_02" } }, adminSub: "adm_a", now: h.now + 130 }),
+    updateAdminSettings(interleavingDb, { body: { payment: { newMchId: "MCH_LTD_99" } }, adminSub: "adm_b", now: h.now + 140 }),
+  ]);
+  const payAfterRace = await getTypedConfig(h.db, "payment");
+  assert.deepEqual([payAfterRace.oldMchId, payAfterRace.newMchId, payAfterRace.mchId], ["MCH_OLD_02", "MCH_LTD_99", "MCH_LTD_99"]);
 });

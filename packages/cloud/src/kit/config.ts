@@ -46,16 +46,13 @@ const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const FORBIDDEN_CONFIG_KEYS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
 const UNSAFE_CONFIG_KEY_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
 const PHONE_RE = /^1\d{10}$/;
-const HHMM_RE = HHMM_CST_RE;
 const WAREHOUSE_FIELDS = ["contactName", "contactPhone", "province", "city", "district", "detail"] as const;
 const AUTO_BACKFILL_EXCLUDED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   payment: new Set(["mchId", "oldMchId", "newMchId"]), finance: new Set(["legalEntityId"]), yarn: new Set(["shippingFeeInProvFen", "shippingFeeCrossProvFen"]),
 };
 const parseHHMMToMinutes = (val: string) => parseCstHmToMinutes(val) ?? 0;
 const isPlainRecord = (val: unknown): val is Record<string, unknown> => Boolean(val) && typeof val === "object" && !Array.isArray(val);
-export function isWithinDispatchWindowCst(nowUtcMs: number, startHHMM: string, endHHMM: string): boolean {
-  return isWithinDispatchWindowInclusiveCst(nowUtcMs, startHHMM, endHHMM);
-}
+export const isWithinDispatchWindowCst = isWithinDispatchWindowInclusiveCst;
 export function computeTodayDispatchWindowStartUtcMs(nowUtcMs: number, startHHMM: string): number {
   const cstDayStartUtc = Math.floor((nowUtcMs + CST_OFFSET_MS) / DAY_MS) * DAY_MS - CST_OFFSET_MS;
   return cstDayStartUtc + parseHHMMToMinutes(startHHMM) * MINUTE_MS;
@@ -80,31 +77,34 @@ export function extractConfigPayload(doc: SystemConfigDoc | Record<string, unkno
 }
 export function readConfigValue<T>(doc: SystemConfigDoc | Record<string, unknown> | null | undefined, key: string, fallback: T): T {
   if (!isPlainRecord(doc)) return fallback;
-  if (Object.prototype.hasOwnProperty.call(doc, key) && doc[key] !== undefined) return doc[key] as T;
-  if (isPlainRecord(doc.value) && Object.prototype.hasOwnProperty.call(doc.value, key) && doc.value[key] !== undefined) return doc.value[key] as T;
+  if (Object.hasOwn(doc, key) && doc[key] !== undefined) return doc[key] as T;
+  if (isPlainRecord(doc.value) && Object.hasOwn(doc.value, key) && doc.value[key] !== undefined) return doc.value[key] as T;
   return fallback;
 }
 export const readPositiveIntConfig = (doc: SystemConfigDoc | null | undefined, key: string, fallback: number): number => {
   const raw = readConfigValue<unknown>(doc, key, undefined);
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
 };
-export const readTrimmedConfigString = (doc: SystemConfigDoc | null | undefined, key: string): string | undefined => {
+export const readTrimmedConfigString = (doc: SystemConfigDoc | Record<string, unknown> | null | undefined, key: string): string | undefined => {
   const raw = readConfigValue<unknown>(doc, key, undefined);
   return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 };
 function getDefaultSettingsForKey(key: string): Record<string, unknown> {
-  if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS_VALUES, key)) return {};
+  if (!Object.hasOwn(DEFAULT_SETTINGS_VALUES, key)) return {};
   const raw = (DEFAULT_SETTINGS_VALUES as Record<string, unknown>)[key];
   if (!isPlainRecord(raw)) return {};
   const excluded = Object.hasOwn(AUTO_BACKFILL_EXCLUDED_KEYS, key) ? AUTO_BACKFILL_EXCLUDED_KEYS[key] : undefined;
   return excluded ? Object.fromEntries(Object.entries(raw).filter(([k]) => !excluded.has(k))) : { ...raw };
+}
+function assertSafeConfigKey(key: string): void {
+  if (FORBIDDEN_CONFIG_KEYS.has(key) || UNSAFE_CONFIG_KEY_RE.test(key)) badCfg(`配置项 key 非法：${key}`);
 }
 export async function getTypedConfig<K extends keyof KnownSystemConfigMap>(db: DbAdapter, key: K): Promise<Partial<KnownSystemConfigMap[K]>>;
 export async function getTypedConfig<T extends Record<string, unknown> = Record<string, unknown>>(db: DbAdapter, key: string): Promise<Partial<T>>;
 export async function getTypedConfig(db: DbAdapter, key: string): Promise<Record<string, unknown>> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) return {};
-  if (FORBIDDEN_CONFIG_KEYS.has(cleanKey) || UNSAFE_CONFIG_KEY_RE.test(cleanKey)) badCfg(`配置项 key 非法：${cleanKey}`);
+  assertSafeConfigKey(cleanKey);
   return { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey)) };
 }
 function badCfg(msg: string): never { throw new AppError(ERROR_CODES.VALIDATION_ERROR, msg); }
@@ -115,7 +115,7 @@ const assertStr = (v: unknown, label: string, maxLen = 128, allowEmpty = false):
   return v.trim();
 };
 const assertHHMM = (v: unknown, label: string): string => {
-  if (typeof v !== "string" || !HHMM_RE.test(v.trim())) badCfg(`配置项 ${label} 必须为有效 HH:MM 时间格式（00:00-23:59）`);
+  if (typeof v !== "string" || !HHMM_CST_RE.test(v.trim())) badCfg(`配置项 ${label} 必须为有效 HH:MM 时间格式（00:00-23:59）`);
   return v.trim();
 };
 const assertInt = (v: unknown, label: string, min: number, max?: number) => {
@@ -124,6 +124,9 @@ const assertInt = (v: unknown, label: string, min: number, max?: number) => {
 };
 const checkInts = (m: Record<string, unknown>, prefix: string, specs: ReadonlyArray<readonly [string, number, number?]>) => {
   for (const [k, min, max] of specs) if (m[k] !== undefined) assertInt(m[k], `${prefix}.${k}`, min, max);
+};
+const checkStrs = (m: Record<string, unknown>, prefix: string, specs: ReadonlyArray<readonly [string, number, boolean?]>) => {
+  for (const [k, max, allowEmpty] of specs) if (m[k] !== undefined) assertStr(m[k], `${prefix}.${k}`, max, allowEmpty);
 };
 const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
   doudian: (m) => {
@@ -154,16 +157,13 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
     for (const r of m.activeRecruitRegions) if (typeof r !== "string" || !VALID_REGION_CODES.has(r)) badCfg(`非法的招募大区编码：${String(r)}`);
   },
   warehouse: (m) => {
-    assertStr(m.contactName, "warehouse.contactName", 64);
+    for (const f of ["contactName", "province", "city", "district"]) assertStr(m[f], `warehouse.${f}`, 64);
     if (!PHONE_RE.test(assertStr(m.contactPhone, "warehouse.contactPhone", 32))) badCfg("配置项 warehouse.contactPhone 必须为 11 位有效手机号");
-    assertStr(m.province, "warehouse.province", 64); assertStr(m.city, "warehouse.city", 64);
-    assertStr(m.district, "warehouse.district", 64); assertStr(m.detail, "warehouse.detail", 256);
+    assertStr(m.detail, "warehouse.detail", 256);
     if (m.fullAddress !== undefined) assertStr(m.fullAddress, "warehouse.fullAddress", 300, true);
   },
   payment: (m) => {
-    if (m.mchId !== undefined) assertStr(m.mchId, "payment.mchId", 64);
-    if (m.oldMchId !== undefined) assertStr(m.oldMchId, "payment.oldMchId", 64, true);
-    if (m.newMchId !== undefined) assertStr(m.newMchId, "payment.newMchId", 64, true);
+    checkStrs(m, "payment", [["mchId", 64], ["oldMchId", 64, true], ["newMchId", 64, true]]);
     if (m.selfShipReimbFen !== undefined) assertInt(m.selfShipReimbFen, "payment.selfShipReimbFen", 0);
   },
   authMigration: (m) => {
@@ -171,15 +171,10 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
       if (m[k] !== undefined && typeof m[k] !== "boolean") badCfg(`配置项 authMigration.${k} 必须为布尔值`);
     }
   },
-  legal: (m) => {
-    if (m.contractVersion !== undefined) assertStr(m.contractVersion, "legal.contractVersion", 64);
-    if (m.contractTitle !== undefined) assertStr(m.contractTitle, "legal.contractTitle", 128);
-    if (m.contractSummary !== undefined) assertStr(m.contractSummary, "legal.contractSummary", 500);
-    if (m.contractBody !== undefined) assertStr(m.contractBody, "legal.contractBody", 20000, true);
-  },
+  legal: (m) => checkStrs(m, "legal", [["contractVersion", 64], ["contractTitle", 128], ["contractSummary", 500], ["contractBody", 20000, true]]),
 };
 export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => {
-  if (FORBIDDEN_CONFIG_KEYS.has(key) || UNSAFE_CONFIG_KEY_RE.test(key)) badCfg(`配置项 key 非法：${key}`);
+  assertSafeConfigKey(key);
   if (Object.hasOwn(CRITICAL_VALIDATORS, key)) CRITICAL_VALIDATORS[key]!(merged);
 };
 export function assertDoudianDriverAllowedForEntity(driver: unknown, legalEntityId: unknown): void {
@@ -190,100 +185,105 @@ export function assertDoudianDriverAllowedForEntity(driver: unknown, legalEntity
 }
 export const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";
 export const ADMIN_DEVICE_SESSION_KIND = "admin_device_session";
-const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
-const PROTECTED_PREFIXES = [ADMIN_DEVICE_SESSION_PREFIX, "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
-export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
-export interface CloudAlertWebhookConfigValue {
-  url: string;
-  enabled: boolean;
+export const LEGACY_OUTBOX_CONFIG_PREFIXES = ["dailyReconcileWebhook_", "dailyDueWebhook_", "cronFailWebhook_", "cronExhaustedWebhook_"] as const;
+export type ReservedConfigCategory = "lease" | "sequence" | "legacy_capital" | "device_session" | "system_internal";
+export interface ReservedConfigPolicy { readonly category: ReservedConfigCategory; readonly hardProtected: boolean; readonly allowedWriters?: readonly string[] }
+const SYS: ReservedConfigCategory = "system_internal";
+const CRON_WRITERS = ["system_cron"] as const;
+const HARD_EXACT_CATEGORY: Readonly<Record<string, ReservedConfigCategory>> = {
+  settlementBatchLock: "lease", dispatchTickLock: "lease",
+  ledgerReconcileCheckpoint: SYS, analyticsSnapshot: SYS, alertWebhook: SYS,
+};
+const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCategory]> = [
+  [ADMIN_DEVICE_SESSION_PREFIX, "device_session"],
+  ["weaverNo_", "sequence"], ["weaverSeq_", "sequence"], ["yarn_prepaid_", "legacy_capital"],
+  ["bag_sticker_replenish:", SYS], ["yarnExport_", SYS], ["samplePickupResched_", SYS],
+];
+const SCOPED_EXACT_WRITERS: Readonly<Record<string, readonly string[]>> = {
+  dailyReconcile: CRON_WRITERS, recruitGate: CRON_WRITERS, workstationHeartbeat: ["workstation", "system_cron"],
+};
+const SCOPED_PREFIX_POLICY: ReadonlyArray<readonly [string, ReservedConfigCategory, readonly string[]]> = [
+  ["cronJob_", "lease", CRON_WRITERS],
+  ...LEGACY_OUTBOX_CONFIG_PREFIXES.map((p) => [p, SYS, CRON_WRITERS] as const),
+];
+export function classifyReservedConfigKey(key: string): ReservedConfigPolicy | null {
+  if (Object.hasOwn(HARD_EXACT_CATEGORY, key)) return { category: HARD_EXACT_CATEGORY[key]!, hardProtected: true };
+  for (const [p, category] of HARD_PREFIX_CATEGORY) if (key.startsWith(p)) return { category, hardProtected: true };
+  if (Object.hasOwn(SCOPED_EXACT_WRITERS, key)) return { category: SYS, hardProtected: false, allowedWriters: SCOPED_EXACT_WRITERS[key]! };
+  for (const [p, category, allowedWriters] of SCOPED_PREFIX_POLICY) if (key.startsWith(p)) return { category, hardProtected: false, allowedWriters };
+  return null;
 }
-export interface MaskedCloudAlertWebhookView {
-  enabled: boolean;
-  hasUrl: boolean;
-  maskedUrl: string;
-  source: "env" | "db" | "none";
+export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;
+export function assertConfigWriteAllowed(key: string, updatedBy?: string, ordinaryOnly = false): void {
+  const policy = classifyReservedConfigKey(key);
+  if (!policy) return;
+  if (ordinaryOnly || policy.hardProtected || !updatedBy || !policy.allowedWriters?.includes(updatedBy)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");
+  }
+}
+async function upsertConfigDocAtomicRaw(
+  db: DbAdapter, key: string, buildDoc: (prevDoc: SystemConfigDoc | null) => SystemConfigDoc,
+): Promise<SystemConfigDoc> {
+  const upd = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, key, () => true, buildDoc);
+  if (upd.updated && upd.doc) return upd.doc;
+  const freshDoc = buildDoc(null);
+  if ((await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, freshDoc)).inserted) return freshDoc;
+  const retry = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, key, () => true, buildDoc);
+  if (!retry.updated || !retry.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `系统配置 ${key} 并发更新失败，请重试`);
+  return retry.doc;
+}
+export async function upsertConfigDocAtomic(
+  db: DbAdapter, key: string, buildDoc: (prevDoc: SystemConfigDoc | null) => SystemConfigDoc,
+): Promise<SystemConfigDoc> {
+  const cleanKey = typeof key === "string" ? key.trim() : "";
+  if (!cleanKey) badCfg("配置项 key 不能为空");
+  assertSafeConfigKey(cleanKey);
+  assertConfigWriteAllowed(cleanKey, undefined, true);
+  return upsertConfigDocAtomicRaw(db, cleanKey, buildDoc);
+}
+export interface CloudAlertWebhookConfigValue { url: string; enabled: boolean }
+export interface MaskedCloudAlertWebhookView { enabled: boolean; hasUrl: boolean; maskedUrl: string; source: "env" | "db" | "none" }
+const readEnvAlertWebhookUrl = () => String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+function formatMaskedCloudAlertWebhook(doc: SystemConfigDoc | null): MaskedCloudAlertWebhookView {
+  const envUrl = readEnvAlertWebhookUrl(), dbUrl = readTrimmedConfigString(doc, "url") ?? "";
+  const enabled = doc ? Boolean(readConfigValue<boolean>(doc, "enabled", true)) : true;
+  if (doc && dbUrl) return { enabled, hasUrl: true, maskedUrl: maskAlertWebhookUrl(dbUrl), source: "db" };
+  return { enabled, hasUrl: Boolean(envUrl), maskedUrl: envUrl ? maskAlertWebhookUrl(envUrl) : "", source: envUrl ? "env" : "none" };
 }
 export async function saveCloudAlertWebhookConfig(
-  db: DbAdapter,
-  patch: { url?: string; enabled?: boolean },
-  nowUtcMs: number = Date.now(),
-  updatedBy = "admin",
+  db: DbAdapter, patch: { url?: string; enabled?: boolean }, nowUtcMs: number = Date.now(), updatedBy = "admin",
 ): Promise<MaskedCloudAlertWebhookView> {
-  const prevDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
-  const prevUrl = readTrimmedConfigString(prevDoc, "url") ?? "";
-  const prevEnabled = readConfigValue<boolean>(prevDoc, "enabled", true);
-  let nextUrl = prevUrl;
+  let validatedUrl: string | undefined;
   if (patch.url !== undefined) {
     const clean = String(patch.url ?? "").trim();
     const allowHttpLoopback = resolveEnvStageFromEnv(process.env) !== "prod" && process.env.NODE_ENV !== "production";
-    if (clean && !isAllowedExternalEndpointUrl(clean, { allowHttpLoopback })) {
-      badCfg("告警 Webhook 地址必须为公网可访问的 https://（或本机调试）有效 URL");
-    }
-    nextUrl = clean;
+    if (clean && !isAllowedExternalEndpointUrl(clean, { allowHttpLoopback })) badCfg("告警 Webhook 地址必须为公网可访问的 https://（或本机调试）有效 URL");
+    validatedUrl = clean;
   }
-  const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prevEnabled;
-  const val: CloudAlertWebhookConfigValue = { url: nextUrl, enabled: nextEnabled };
-  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+  return formatMaskedCloudAlertWebhook(await upsertConfigDocAtomicRaw(db, "alertWebhook", (prevDoc) => ({
     _id: "alertWebhook",
-    value: { ...val },
-    updatedBy,
-    updatedAt: nowUtcMs,
-  });
-  return readMaskedCloudAlertWebhook(db);
+    value: {
+      url: validatedUrl ?? readTrimmedConfigString(prevDoc, "url") ?? "",
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : readConfigValue<boolean>(prevDoc, "enabled", true),
+    } satisfies CloudAlertWebhookConfigValue,
+    updatedBy, updatedAt: nowUtcMs,
+  })));
 }
 export async function resolveCloudAlertWebhookUrl(db: DbAdapter): Promise<string> {
   const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
-  if (doc) {
-    const enabled = readConfigValue<boolean>(doc, "enabled", true);
-    if (enabled === false) return "";
-    const dbUrl = readTrimmedConfigString(doc, "url") ?? "";
-    if (dbUrl) return dbUrl;
-  }
-  return String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+  if (doc && readConfigValue<boolean>(doc, "enabled", true) === false) return "";
+  return (doc && readTrimmedConfigString(doc, "url")) || readEnvAlertWebhookUrl();
 }
-export async function readMaskedCloudAlertWebhook(db: DbAdapter): Promise<MaskedCloudAlertWebhookView> {
-  const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
-  const envUrl = String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
-  if (doc) {
-    const dbUrl = readTrimmedConfigString(doc, "url") ?? "";
-    const enabled = Boolean(readConfigValue<boolean>(doc, "enabled", true));
-    if (dbUrl) {
-      return { enabled, hasUrl: true, maskedUrl: maskAlertWebhookUrl(dbUrl), source: "db" };
-    }
-    if (!enabled) {
-      return {
-        enabled: false,
-        hasUrl: Boolean(envUrl),
-        maskedUrl: envUrl ? maskAlertWebhookUrl(envUrl) : "",
-        source: envUrl ? "env" : "none",
-      };
-    }
-  }
-  if (envUrl) {
-    return { enabled: true, hasUrl: true, maskedUrl: maskAlertWebhookUrl(envUrl), source: "env" };
-  }
-  return { enabled: true, hasUrl: false, maskedUrl: "", source: "none" };
-}
+export const readMaskedCloudAlertWebhook = async (db: DbAdapter): Promise<MaskedCloudAlertWebhookView> =>
+  formatMaskedCloudAlertWebhook(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook"));
 export async function mergeSystemConfig(
   db: DbAdapter, key: string, patch: Record<string, unknown>, nowUtcMs: number = Date.now(), validator?: ConfigValidator, updatedBy?: string,
-  opts?: { fallbackLegalEntityId?: string },
+  opts?: { fallbackLegalEntityId?: string; ordinaryOnly?: boolean },
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) badCfg("配置项 key 与对象 patch 不能为空");
-  if (FORBIDDEN_CONFIG_KEYS.has(cleanKey) || UNSAFE_CONFIG_KEY_RE.test(cleanKey)) badCfg(`配置项 key 非法：${cleanKey}`);
-  if (
-    isHardProtectedConfigKey(cleanKey) ||
-    ((cleanKey === "dailyReconcile" || cleanKey === "recruitGate") && updatedBy !== "system_cron") ||
-    (cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron") ||
-    ((cleanKey.startsWith("dailyReconcileWebhook_") ||
-      cleanKey.startsWith("dailyDueWebhook_") ||
-      cleanKey.startsWith("cronFailWebhook_") ||
-      cleanKey.startsWith("cronExhaustedWebhook_")) &&
-      updatedBy !== "system_cron") ||
-    (cleanKey === "workstationHeartbeat" && updatedBy !== "workstation" && updatedBy !== "system_cron")
-  ) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");
-  }
+  assertSafeConfigKey(cleanKey);
+  assertConfigWriteAllowed(cleanKey, updatedBy, opts?.ordinaryOnly);
   const cleanPatch: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(patch)) {
     if (FORBIDDEN_PROTO_KEYS.has(k)) badCfg(`配置项包含非法保留键名：${k}`);
@@ -291,43 +291,31 @@ export async function mergeSystemConfig(
   }
   const peerFinanceCfg = cleanKey === "doudian" ? await getTypedConfig(db, "finance") : null;
   const peerDoudianCfg = cleanKey === "finance" ? await getTypedConfig(db, "doudian") : null;
-  const buildMergedDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
+  return upsertConfigDocAtomicRaw(db, cleanKey, (prevDoc) => {
     const merged: Record<string, unknown> = { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(prevDoc), ...cleanPatch };
     validateConfigPayload(cleanKey, merged);
     if (cleanKey === "doudian") {
-      const peerEntity = typeof peerFinanceCfg?.legalEntityId === "string" && peerFinanceCfg.legalEntityId.trim()
-        ? peerFinanceCfg.legalEntityId.trim()
-        : opts?.fallbackLegalEntityId?.trim();
-      assertDoudianDriverAllowedForEntity(merged.driver, peerEntity);
+      assertDoudianDriverAllowedForEntity(merged.driver, readTrimmedConfigString(peerFinanceCfg, "legalEntityId") ?? opts?.fallbackLegalEntityId?.trim());
     }
     if (cleanKey === "finance") assertDoudianDriverAllowedForEntity(peerDoudianCfg?.driver, merged.legalEntityId);
     validator?.(merged);
     const actor = updatedBy ?? prevDoc?.updatedBy;
     return { ...merged, _id: cleanKey, value: merged, ...(actor ? { updatedBy: actor } : {}), updatedAt: nowUtcMs };
-  };
-  const upd = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey, () => true, buildMergedDoc);
-  if (upd.updated && upd.doc) return upd.doc;
-  const freshDoc = buildMergedDoc(null);
-  if ((await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, freshDoc)).inserted) return freshDoc;
-  const retry = await db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey, () => true, buildMergedDoc);
-  if (!retry.updated || !retry.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `系统配置 ${cleanKey} 并发更新失败，请重试`);
-  return retry.doc;
+  });
 }
 export async function getDefaultSampleWarehouseAddress(db: DbAdapter, nodeEnv: string | undefined = process.env.NODE_ENV): Promise<WarehouseAddressValue> {
   const cfg = await getTypedConfig(db, "warehouse");
   const resolved: Record<string, string> = {};
-  let allPresent = true;
   for (const f of WAREHOUSE_FIELDS) {
     const v = typeof cfg[f] === "string" ? cfg[f]!.trim() : "";
-    if (!v) allPresent = false;
+    if (!v) {
+      if (nodeEnv === "production") badCfg("生产环境尚未配置实物样品收件仓地址（config/warehouse）");
+      return { ...DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS };
+    }
     resolved[f] = v;
   }
-  if (allPresent) {
-    const fullAddress = typeof cfg.fullAddress === "string" ? cfg.fullAddress.trim() : "";
-    return { ...(resolved as unknown as WarehouseAddressValue), ...(fullAddress ? { fullAddress } : {}) };
-  }
-  if (nodeEnv === "production") badCfg("生产环境尚未配置实物样品收件仓地址（config/warehouse）");
-  return { ...DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS };
+  const fullAddress = typeof cfg.fullAddress === "string" ? cfg.fullAddress.trim() : "";
+  return { ...(resolved as unknown as WarehouseAddressValue), ...(fullAddress ? { fullAddress } : {}) };
 }
 const RECRUIT_SHORT_REST_WINDOW_MS = 30 * DAY_MS;
 function isAdmittedWeaverForRecruitGate(u: UserDoc, nowUtcMs: number): boolean {

@@ -6,7 +6,7 @@ import {
   type AlertWebhookPayloadInput, type NotificationDoc, type NotificationId, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
-import { extractConfigPayload, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl } from "./config.ts";
+import { LEGACY_OUTBOX_CONFIG_PREFIXES, extractConfigPayload, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl } from "./config.ts";
 import type { DbAdapter } from "./db.ts";
 import { recordDeadLetter, resolveDeadLetter, type DeadLetterResolveOutcome } from "./resilience.ts";
 
@@ -19,7 +19,7 @@ export const ALERT_CLAIM_SCENE = "alert_webhook_claim";
 export const ALERT_OUTBOX_SCENE = "alert_webhook_outbox";
 export const ALERT_OUTBOX_LEGACY_SNAPSHOT_SCENE = "alert_webhook_legacy_snapshot";
 export const ALERT_OUTBOX_LEGACY_STATE_DOC_ID = asNotificationId("alert_outbox_legacy_state");
-export const LEGACY_OUTBOX_CONFIG_PREFIXES = ["dailyReconcileWebhook_", "dailyDueWebhook_", "cronFailWebhook_", "cronExhaustedWebhook_"] as const;
+export { LEGACY_OUTBOX_CONFIG_PREFIXES };
 
 type Rec = Record<string, unknown>;
 const C = COLLECTIONS.CONFIG, N = COLLECTIONS.NOTIFICATIONS;
