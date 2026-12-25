@@ -137,7 +137,7 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   await accrueSettledPackage(dbS, { packageId: "pkg_ltd_1", weaverId: "usr_s_w2", legalEntityId: "ltd", craftFeeFen: asFen(2400), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 100 });
   const ltdBatch = await createSettlementBatchAndExportBankCsv(dbS, T0 + 200, TEST_BANK_KEY, "ltd");
   assert.equal(ltdBatch.payeeCount, 1); assert.equal(ltdBatch.totalAmountFen, asFen(2400));
-  await dbS.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(ltdBatch.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 250 }));
+  await patchDoc(dbS, COLLECTIONS.SETTLEMENT_BATCHES, ltdBatch.batchId, { status: "confirming", confirmingAt: T0 + 250 });
   assert.equal((await voidSettlementBatch(dbS, { batchId: ltdBatch.batchId, reason: "核销进程异常中止重开", now: T0 + 250 + 6 * MINUTE_MS })).status, "voided");
   const spBatch = await createSettlementBatchAndExportBankCsv(dbS, T0 + 10 * MINUTE_MS, TEST_BANK_KEY, "sole_prop");
   assert.equal(spBatch.payeeCount, 1); assert.equal(spBatch.totalAmountFen, asFen(1000));
@@ -149,7 +149,7 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   await accrueSettledPackage(dbS, { packageId: "pkg_ltd_w1", weaverId: "usr_s_w1", legalEntityId: "ltd", craftFeeFen: asFen(1500), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: T0 + 12 * MINUTE_MS });
   const ltdBatch2 = await createSettlementBatchAndExportBankCsv(dbS, T0 + 13 * MINUTE_MS, TEST_BANK_KEY, "ltd");
   assert.equal(ltdBatch2.payeeCount, 2);
-  await dbS.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(ltdBatch2.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 14 * MINUTE_MS }));
+  await patchDoc(dbS, COLLECTIONS.SETTLEMENT_BATCHES, ltdBatch2.batchId, { status: "confirming", confirmingAt: T0 + 14 * MINUTE_MS });
   const resumed = await confirmSettlementBatchPaid(dbS, ltdBatch2.batchId, T0 + 15 * MINUTE_MS, { failedWeaverIds: [asUserId("usr_s_w2")], failReasons: { usr_s_w2: "银行卡户名不符退票" } });
   assert.equal(resumed.paidPayees, 1); assert.equal(resumed.failedPayees, 1);
   assert.equal((await dbS.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(ltdBatch2.batchId)))?.status, "paid");
@@ -349,7 +349,7 @@ test("Wave1 P1-3/P1-4/P1-5: HMAC passcodeFp, revoked device blocked on cron/heal
   });
   await accrueSettledPackage(db, { packageId: "pkg_lease_1", weaverId: "usr_w_lease", craftFeeFen: asFen(2800), yarnPoolAccrualFen: ZERO_FEN, nowUtcMs: now });
   const batch = await createSettlementBatchAndExportBankCsv(db, now + 100, "wave1-bank-key-32-chars-minimum-x");
-  await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(batch.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: now + 200, confirmLeaseOwner: "lease_inflight", confirmLeaseExpiresAt: now + 7 * MINUTE_MS }));
+  await patchDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, batch.batchId, { status: "confirming", confirmingAt: now + 200, confirmLeaseOwner: "lease_inflight", confirmLeaseExpiresAt: now + 7 * MINUTE_MS });
   await assert.rejects(() => confirmSettlementBatchPaid(db, batch.batchId, now + 300), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT);
   await assert.rejects(() => voidSettlementBatch(db, { batchId: batch.batchId, reason: "租约期内禁止作废", now: now + 6 * MINUTE_MS }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
 });

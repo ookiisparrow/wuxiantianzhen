@@ -483,7 +483,7 @@ const PUTTABLE_COLLECTION_KEYS: Record<PuttableCollectionName, true> = {
   users: true, addresses: true, reviewers: true, styles: true, products: true, patterns: true,
   patternModules: true, externalOrderIndex: true,
   yarnCatalog: true, ledgerAccounts: true, weaverAccounts: true,
-  styleEnrollments: true, settlementBatches: true, notifications: true, config: true,
+  styleEnrollments: true, notifications: true, config: true,
 };
 const PUTTABLE_COLLECTION_LIST = Object.keys(PUTTABLE_COLLECTION_KEYS) as PuttableCollectionName[];
 const ORDERED_INSERT_COLLECTION_LIST: readonly CollectionName[] = [

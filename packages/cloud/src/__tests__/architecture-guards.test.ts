@@ -1556,3 +1556,79 @@ test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks s
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: SETTLEMENT_BATCHES writes, transitions, and settlementBatchLock stay confined to PR-09b boundary", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const SUPPLY_OWNER = "packages/cloud/src/services/supplyAndPayout.ts";
+  const TRANSITION_OWNER = "packages/cloud/src/kit/transition.ts";
+  const DB_OWNER = "packages/cloud/src/kit/db.ts";
+  const BATCH_READ_OWNERS = new Set([
+    SUPPLY_OWNER,
+    TRANSITION_OWNER,
+    DB_OWNER,
+    "packages/cloud/src/kit/resilience.ts",
+    "packages/cloud/src/kit/stateWatch.ts",
+    "packages/cloud/src/kit/worldInvariants.ts",
+    "packages/cloud/src/services/adminConsoleService.ts",
+  ]);
+  const LOCK_OWNERS = new Set([SUPPLY_OWNER, "packages/cloud/src/kit/config.ts"]);
+  const BATCH_TOK = `(?:(?:COLLECTIONS|C)\\.SETTLEMENT_BATCHES|\\bSETTLEMENT_BATCHES\\b|["'\`]settlementBatches["'\`])`;
+  const DIRECT_BATCH_MUTATE_RE = new RegExp(`\\b(?:put|remove|delete|atomicUpdate|transitionStatus|transitionDoc|mustTransitionDoc|atomicSpecValidatedTransition)\\s*(?:<[^;()]*?>)?\\s*\\([^;]{0,160}${BATCH_TOK}`);
+  const BATCH_WRITE_OUTSIDE_RE = new RegExp(`\\b(?:insert|atomicPatchStateDoc)\\s*(?:<[^;()]*?>)?\\s*\\([^;]{0,160}${BATCH_TOK}`);
+  const BATCH_ANY_TOKEN_RE = new RegExp(BATCH_TOK);
+  const BATCH_TRANS_CALL_RE = /\btransitionSettlementBatchStatus\s*\(/;
+  const RAW_SDK_BATCH_WRITE_RE = new RegExp(`\\.collection\\s*\\([^;]{0,80}${BATCH_TOK}[^;]{0,140}\\.(?:add|set|update|remove)\\s*\\(`);
+  const LOCK_TOKEN_RE = /["'`]settlementBatchLock["'`]|\bSETTLEMENT_LOCK_ID\b/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel !== DB_OWNER && DIRECT_BATCH_MUTATE_RE.test(clean)) {
+        out.push(`${rel}: direct put/remove/atomicUpdate or generic transition on COLLECTIONS.SETTLEMENT_BATCHES forbidden (use transitionSettlementBatchStatus or atomicPatchStateDoc)`);
+      }
+      if (rel !== SUPPLY_OWNER && rel !== DB_OWNER && BATCH_WRITE_OUTSIDE_RE.test(clean)) {
+        out.push(`${rel}: SETTLEMENT_BATCHES insert/atomicPatchStateDoc forbidden outside ${SUPPLY_OWNER}`);
+      }
+      if (!BATCH_READ_OWNERS.has(rel) && BATCH_ANY_TOKEN_RE.test(clean)) {
+        out.push(`${rel}: unauthorized SETTLEMENT_BATCHES collection reference outside PR-09b boundary`);
+      }
+      if (rel !== SUPPLY_OWNER && rel !== TRANSITION_OWNER && BATCH_TRANS_CALL_RE.test(clean)) {
+        out.push(`${rel}: transitionSettlementBatchStatus call forbidden outside ${SUPPLY_OWNER}`);
+      }
+      if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_BATCH_WRITE_RE.test(clean)) {
+        out.push(`${rel}: raw SDK write on COLLECTIONS.SETTLEMENT_BATCHES forbidden`);
+      }
+      if (!LOCK_OWNERS.has(rel) && LOCK_TOKEN_RE.test(clean)) {
+        out.push(`${rel}: settlementBatchLock reference forbidden outside ${SUPPLY_OWNER} / kit/config.ts`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([{ rel: SUPPLY_OWNER, content: "await tx.insert(COLLECTIONS.SETTLEMENT_BATCHES, doc); await transitionSettlementBatchStatus(tx, id, 'paid', () => true); await atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, id, () => true, () => ({ confirmLeaseOwner: undefined })); await tx.put(COLLECTIONS.CONFIG, { _id: SETTLEMENT_LOCK_ID, activeBatchId: id, value: {}, updatedAt: 1 });" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/adminConsoleService.ts", content: "await db.findWhere(C.SETTLEMENT_BATCHES, { status: { $in: ['exported', 'confirming'] } });" }]).length, 0);
+
+  const forbiddenCases = [
+    { rel: SUPPLY_OWNER, content: "await tx.put(COLLECTIONS.SETTLEMENT_BATCHES, nextBatch);" },
+    { rel: SUPPLY_OWNER, content: "await tx.put<Readonly<SettlementBatchDoc>>(COLLECTIONS.SETTLEMENT_BATCHES, nextBatch);" },
+    { rel: SUPPLY_OWNER, content: "await db.atomicUpdate(COLLECTIONS.SETTLEMENT_BATCHES, id, () => true, (b) => b);" },
+    { rel: SUPPLY_OWNER, content: "await transitionStatus(db, COLLECTIONS.SETTLEMENT_BATCHES, id, spec, 'exported', 'paid', 1);" },
+    { rel: SUPPLY_OWNER, content: "await atomicSpecValidatedTransition(db, COLLECTIONS.SETTLEMENT_BATCHES, id, () => true, (b) => b);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert<Readonly<SettlementBatchDoc>>(COLLECTIONS.SETTLEMENT_BATCHES, doc);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "await atomicPatchStateDoc(getTx(), COLLECTIONS.SETTLEMENT_BATCHES, id, () => true, () => ({}));" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "const { SETTLEMENT_BATCHES } = COLLECTIONS; await db.get(SETTLEMENT_BATCHES, id);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "await transitionSettlementBatchStatus(tx, id, 'voided', () => true);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("settlementBatches", id);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("settlementBatches").doc(id).set({ data: {} });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await tx.put<Record<string, unknown>>(COLLECTIONS.CONFIG, { _id: "settlementBatchLock", value: {}, updatedAt: 1 });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("config", "settlementBatchLock");' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection(COLLECTIONS.CONFIG).doc("settlementBatchLock").set({ data: {} });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const lockDoc = { _id: "settlementBatchLock", value: {} }; await tx.put(COLLECTIONS.CONFIG, lockDoc);' },
+  ];
+  for (const c of forbiddenCases) assert.ok(scan([c]).length >= 1, `expected violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

@@ -15,6 +15,7 @@ import {
   asLedgerEntryId,
   asPhotoReviewId,
   asReviewerAccountId,
+  asSettlementBatchId,
   asTicketId,
   asUserId,
   type AuditLogId,
@@ -27,6 +28,7 @@ import {
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
   type ReviewDecisionDoc,
+  type SettlementBatchDoc,
   type ShipmentDoc,
   type SystemConfigDoc,
   type UserDoc,
@@ -40,6 +42,7 @@ import {
   acquireConfigLease,
   atomicMutateWeaverStockDoc,
   atomicPatchStateDoc,
+  atomicSpecValidatedTransition,
   cancelPackageShipmentAndStickerTx,
   cancelStalePendingOfferTx,
   casPatchDoc,
@@ -59,6 +62,7 @@ import {
   transitionDoc,
   transitionPaymentStatus,
   transitionPhotoReviewTx,
+  transitionSettlementBatchStatus,
   transitionStatus,
   weaverAccountId,
   type AlertTicketDoc,
@@ -98,6 +102,7 @@ async function _compileTimeNegativeProofs(
   offer: DispatchOfferDoc,
   review: PhotoReviewDoc,
   decision: ReviewDecisionDoc,
+  batch: SettlementBatchDoc,
 ): Promise<void> {
   // 1. Wrong doc/collection pair must fail
   // @ts-expect-error UserDoc does not belong to COLLECTIONS.ORDERS
@@ -298,6 +303,22 @@ async function _compileTimeNegativeProofs(
   await db.remove(COLLECTIONS.PAYMENTS, pay._id);
   // @ts-expect-error atomicPatchStateDoc forbids mutating PAYMENTS.status
   await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, pay._id, () => true, () => ({ status: "paid" }));
+
+  // 14. SETTLEMENT_BATCHES is state-machine controlled & tx-only status transition (PR-09b)
+  // @ts-expect-error SETTLEMENT_BATCHES forbids direct put
+  await db.put(COLLECTIONS.SETTLEMENT_BATCHES, batch);
+  // @ts-expect-error SETTLEMENT_BATCHES forbids direct tx.put
+  await tx.put(COLLECTIONS.SETTLEMENT_BATCHES, batch);
+  // @ts-expect-error SETTLEMENT_BATCHES forbids direct atomicUpdate
+  await db.atomicUpdate(COLLECTIONS.SETTLEMENT_BATCHES, batch._id, () => true, (b) => ({ ...b, status: "paid" }));
+  // @ts-expect-error SETTLEMENT_BATCHES forbids direct tx.atomicUpdate
+  await tx.atomicUpdate(COLLECTIONS.SETTLEMENT_BATCHES, batch._id, () => true, (b) => ({ ...b, status: "voided" }));
+  // @ts-expect-error SETTLEMENT_BATCHES forbids direct remove
+  await db.remove(COLLECTIONS.SETTLEMENT_BATCHES, batch._id);
+  // @ts-expect-error atomicPatchStateDoc forbids mutating SETTLEMENT_BATCHES.status
+  await atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, batch._id, () => true, () => ({ status: "paid" }));
+  // @ts-expect-error transitionSettlementBatchStatus requires TxDbAdapter (rejects non-tx DbAdapter)
+  await transitionSettlementBatchStatus(db, batch._id, "confirming", () => true);
 
   // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
   await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");
@@ -682,4 +703,54 @@ test("Runtime PR-12a PAYMENTS guard rejects direct put/remove/status atomicUpdat
   );
   assert.equal((await transitionPaymentStatus(mem, pay._id, "closed", (c) => c.status === "paid")).updated, true);
   assert.equal((await transitionPaymentStatus(mem, pay._id, "init", (c) => c.status === "closed")).updated, true);
+});
+
+test("Runtime PR-09b SETTLEMENT_BATCHES guard rejects direct put/remove/status atomicUpdate/non-tx transition across InMemoryDb, tx, and WxCloudDbAdapter and enforces SETTLEMENT_BATCH_STATUS_SPEC", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const batch1: SettlementBatchDoc = {
+    _id: asSettlementBatchId("batch_rt_09b_1"),
+    batchDate: "20261220",
+    payeeCount: 1,
+    totalAmountFen: asFen(2800),
+    items: [],
+    status: "exported",
+    createdAt: T0,
+  };
+  const batch2: SettlementBatchDoc = { ...batch1, _id: asSettlementBatchId("batch_rt_09b_2") };
+  await mem.insert(COLLECTIONS.SETTLEMENT_BATCHES, batch1);
+  await mem.insert(COLLECTIONS.SETTLEMENT_BATCHES, batch2);
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(() => (adapter as any).put(COLLECTIONS.SETTLEMENT_BATCHES, batch1), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).remove(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).atomicUpdate(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, () => true, (b: SettlementBatchDoc) => ({ ...b, status: "paid" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (atomicPatchStateDoc as any)(adapter, COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, () => true, () => ({ status: "paid" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => transitionSettlementBatchStatus(adapter as unknown as TxDbAdapter, batch1._id, "confirming", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (transitionStatus as any)(adapter, COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, { exported: ["paid"] }, "exported", "paid", undefined), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (atomicSpecValidatedTransition as any)(adapter, COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, () => true, (b: SettlementBatchDoc) => ({ ...b, confirmLeaseOwner: undefined })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  }
+  await mem.transaction(async (tx) => {
+    await assert.rejects(() => (tx as any).put(COLLECTIONS.SETTLEMENT_BATCHES, batch1), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (tx as any).remove(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (tx as any).atomicUpdate(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, () => true, (b: SettlementBatchDoc) => ({ ...b, status: "voided" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    // Illegal exported -> paid direct skip must throw INVALID_STATE_TRANSITION
+    await assert.rejects(() => transitionSettlementBatchStatus(tx, batch1._id, "paid", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+    // Legal exported -> confirming
+    assert.equal((await transitionSettlementBatchStatus(tx, batch1._id, "confirming", (b) => b.status === "exported", () => ({ confirmingAt: T0, confirmLeaseOwner: "l1", confirmLeaseExpiresAt: T0 + 1000 }))).updated, true);
+  });
+  // Clearing lease via WxCloudDbAdapter must actually remove optional lease fields (not retain stale values)
+  const wxCleared = await atomicPatchStateDoc(wx, COLLECTIONS.SETTLEMENT_BATCHES, batch1._id, (b) => b.confirmLeaseOwner === "l1", () => ({ confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }));
+  assert.equal(wxCleared.updated, true);
+  assert.equal((await wx.get(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id))?.confirmLeaseOwner, undefined);
+  assert.equal((await wx.get(COLLECTIONS.SETTLEMENT_BATCHES, batch1._id))?.confirmLeaseExpiresAt, undefined);
+  await mem.transaction(async (tx) => {
+    assert.equal((await transitionSettlementBatchStatus(tx, batch1._id, "paid", (b) => b.status === "confirming", () => ({ paidAt: T0 + 100, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }))).updated, true);
+    // Paid is strictly terminal
+    await assert.rejects(() => transitionSettlementBatchStatus(tx, batch1._id, "voided", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+    await assert.rejects(() => transitionSettlementBatchStatus(tx, batch1._id, "confirming", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+    // Legal exported -> voided, and voided is strictly terminal
+    assert.equal((await transitionSettlementBatchStatus(tx, batch2._id, "voided", (b) => b.status === "exported", () => ({ voidedAt: T0, voidReason: "test" }))).updated, true);
+    await assert.rejects(() => transitionSettlementBatchStatus(tx, batch2._id, "confirming", () => true), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+  });
 });

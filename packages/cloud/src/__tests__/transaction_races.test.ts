@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, paymentId, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
-import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
   return {
@@ -231,7 +231,7 @@ test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch ra
   await seedPayee(h.db, "usr_rec_1", "pkg_rec_1", "赵一", "招行", 2800);
   await seedPayee(h.db, "usr_rec_2", "pkg_rec_2", "钱二", "工行", 3200);
   const exp3 = await createSettlementBatchAndExportBankCsv(h.db, T0, h.bankKey);
-  await h.db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(exp3.batchId), () => true, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 100, items: b.items.map((it) => (it.weaverId === "usr_rec_2" ? { ...it, status: "failed", failReason: "退票" } : it)) }));
+  await patchDoc(h.db, COLLECTIONS.SETTLEMENT_BATCHES, exp3.batchId, (b) => ({ ...b, status: "confirming", confirmingAt: T0 + 100, items: b.items.map((it) => (it.weaverId === "usr_rec_2" ? { ...it, status: "failed" as const, failReason: "退票" } : it)) }));
   assert.ok((await h.admin("admin.overview")).openSettlementBatches.some((b: SettlementBatchDoc) => b._id === exp3.batchId && b.status === "confirming"));
   await assert.rejects(() => voidSettlementBatch(h.db, { batchId: exp3.batchId, reason: "尝试作废confirming", now: T0 + 200 }), (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   await assert.rejects(() => createSettlementBatchAndExportBankCsv(h.db, T0 + 300, h.bankKey), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);

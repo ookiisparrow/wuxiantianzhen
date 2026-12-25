@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, ZERO_FEN, AppError, asAddressId, asBagStickerBatchId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asShipmentId, asSkuCode, asTicketId, asUserId, asWeaverStockId, asYarnClaimId, asYarnCode, canTransition, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StateSpec, type StyleDoc, type TicketDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, type YarnClaimDoc } from "@wxtz/shared";
-import { APPEND_ONLY_COLLECTIONS, InMemoryDb, SPEC_BY_COLLECTION, STATE_MACHINE_COLLECTIONS, advanceFunnelStageTx, atomicPatchStateDoc, atomicSpecValidatedTransition, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, reversePackageInTx, shipmentId, signAdminJwt, transitionOrderStatus, transitionPaymentStatus, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, SETTLEMENT_BATCH_STATUS_SPEC, ZERO_FEN, AppError, asAddressId, asBagStickerBatchId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSettlementBatchId, asShipmentId, asSkuCode, asTicketId, asUserId, asWeaverStockId, asYarnClaimId, asYarnCode, canTransition, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type EntityId, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StateSpec, type StyleDoc, type TicketDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc, type YarnClaimDoc } from "@wxtz/shared";
+import { APPEND_ONLY_COLLECTIONS, InMemoryDb, SPEC_BY_COLLECTION, STATE_MACHINE_COLLECTIONS, advanceFunnelStageTx, atomicPatchStateDoc, atomicSpecValidatedTransition, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, reversePackageInTx, shipmentId, signAdminJwt, transitionOrderStatus, transitionPaymentStatus, transitionSettlementBatchStatus, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type StateMachineCollectionName, type StatusCollectionDocMap, type StatusCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
@@ -32,8 +32,13 @@ function findStatusPath(spec: StateSpec<string>, from: string, to: string): stri
   }
   return null;
 }
-function stripStatusFields(doc: object): Record<string, unknown> {
+function stripStatusFields(doc: object, prev?: object): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...doc };
+  if (prev) {
+    for (const key of Object.keys(prev)) {
+      if (!(key in copy)) copy[key] = undefined;
+    }
+  }
   delete copy._id;
   delete copy.status;
   delete copy.stage;
@@ -197,6 +202,26 @@ async function applyStateDocUpdateForTest(
       return runStatusTransition(SPEC_BY_COLLECTION.bagStickers as StateSpec<string>, current, target,
         (f) => atomicPatchStateDoc(db, COLLECTIONS.BAG_STICKERS, bid, () => true, () => f as Partial<Omit<BagStickerDoc, "_id" | "status" | "stage">>),
         (m) => atomicSpecValidatedTransition(db, COLLECTIONS.BAG_STICKERS, bid, () => true, m));
+    }
+    case COLLECTIONS.SETTLEMENT_BATCHES: {
+      const bid = asSettlementBatchId(id);
+      const current = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, bid);
+      if (!current) return { updated: false, doc: null };
+      const target = computeNext(structuredClone(current)) as SettlementBatchDoc;
+      if (target.status === current.status) {
+        return atomicPatchStateDoc(db, COLLECTIONS.SETTLEMENT_BATCHES, bid, () => true, () => stripStatusFields(target, current) as Partial<Omit<SettlementBatchDoc, "_id" | "status" | "stage">>);
+      }
+      const path = findStatusPath(SETTLEMENT_BATCH_STATUS_SPEC as StateSpec<string>, current.status, target.status);
+      if (!path) throw new Error(`No test transition path for settlementBatches ${id}: ${current.status} -> ${target.status}`);
+      let last: { updated: boolean; doc: SettlementBatchDoc | null } = { updated: false, doc: current };
+      for (let i = 0; i < path.length; i++) {
+        const nextSt = path[i]! as SettlementBatchDoc["status"];
+        const isLast = i === path.length - 1;
+        last = await db.transaction((tx) =>
+          transitionSettlementBatchStatus(tx, bid, nextSt, () => true, isLast ? () => stripStatusFields(target, current) as Partial<Omit<SettlementBatchDoc, "_id" | "status">> : undefined),
+        );
+      }
+      return last;
     }
   }
 }

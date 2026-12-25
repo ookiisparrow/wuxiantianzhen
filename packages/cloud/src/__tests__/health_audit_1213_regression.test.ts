@@ -65,10 +65,9 @@ test("[L-F1 & L-F3] Settlement confirm re-checks lease inside tx and unscoped ba
   dbLease.transaction = async (fn) => {
     txCount++;
     if (txCount === 2) {
-      await dbLease.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, asSettlementBatchId(expLease.batchId), () => true, (b) => ({
-        ...b,
+      await patchDoc(dbLease, COLLECTIONS.SETTLEMENT_BATCHES, expLease.batchId, {
         confirmLeaseOwner: "stolen_owner",
-      }));
+      });
     }
     return origTx(fn);
   };
