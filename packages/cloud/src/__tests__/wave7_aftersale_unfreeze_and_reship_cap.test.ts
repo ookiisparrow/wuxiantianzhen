@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, HOUR_MS, asAddressId, asOrderId, asUserId,
-  type AddressDoc, type ExternalOrderIndexDoc, type OrderPackageDoc,
+  AUTO_RESHIP_MAX_COUNT, AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, asAddressId, asFen, asOrderId, asPackageId, asSkuCode, asUserId,
+  type AddressDoc, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import { commitDouyinImport, getDoudianCopilotStateSnapshot } from "../services/douyinCsv.ts";
 import { sweepOffersAndStalledPackages } from "../services/dispatch.ts";
-import { externalOrderIndexId } from "../kit/ids.ts";
-import { T0, createHarness, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
+import { confirmDouyinPickupCancelled, releaseAftersaleHold } from "../services/buyerMall/douyinAftersaleOps.ts";
+import { partitionPackageForPartialReturn, resolvePendingRefundByAdmin } from "../services/buyerMall/helpers.ts";
+import { requestMpBuyerRefund } from "../services/buyerMall.ts";
+import { externalOrderIndexId, shipmentId, weaverStockId } from "../kit/ids.ts";
+import { T0, createHarness, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedBuyerWithAddr, seedCatalog } from "./_helpers.ts";
 
 test("Wave 7 [M5-06]: closed aftersale unfreezing making package resets lastProgressAt and clears stallPromptedAt", async () => {
   const h = createHarness();
@@ -87,4 +90,152 @@ test("Wave 7 [M4-06 & M5-07 cloud]: autoReshipTasks includes expectedSenderAddre
 
   const hb = await h.admin("admin.workstationHeartbeat", { shopId: "D1", autopilotEnabled: true });
   assert.ok(Array.isArray(hb.pendingCancelPickupPackageIds) && hb.pendingCancelPickupPackageIds.includes(pkgCancel._id));
+});
+
+test("PR-18a.5: pickup cancellation channel separation (Douyin workstation vs MP kuaidi100 cancel+CAS retry) & releaseAftersaleHold", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0, products: true });
+  const { buyerId } = await seedBuyerWithAddr(h, "oid_18a_w7_b", "13900018007");
+  const wDy = mkWeaver("usr_18a_w7_dy", { pool: "live", creditScore: 130, qcTier: "skip", doudianAddrSyncState: "synced" });
+  const wMp = mkWeaver("usr_18a_w7_mp", { pool: "mp", creditScore: 130, qcTier: "skip" });
+
+  let kuaidiCancelCalls = 0;
+  let wxInitCalls = 0;
+  const countedLogistics = {
+    ...h.ports.logistics,
+    async cancelPickup(taskId: string, reason: string, orderId?: string, billingMode?: "platform_prepaid" | "sender_cod") {
+      kuaidiCancelCalls++;
+      return h.ports.logistics.cancelPickup(taskId, reason, orderId, billingMode);
+    },
+  };
+  const countedPayment = {
+    ...h.ports.payment,
+    async initiateRefund(p: Parameters<typeof h.ports.payment.initiateRefund>[0]) {
+      wxInitCalls++;
+      return { wxRefundId: `wx_w7_${p.outRefundNo}`, status: "SUCCESS" as const };
+    },
+  };
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wDy], [COLLECTIONS.USERS, wMp],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_dy_hold", {
+      channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: wDy._id,
+      aftersaleState: "cancel_pickup_pending", aftersaleOrderIds: ["DY_HOLD_1"],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_dy_hold", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "SF_KEEP_1" })],
+  ]);
+  const dyHoldAfter = await releaseAftersaleHold(h.db, {
+    packageId: "pkg_18a_dy_hold", adminUserId: "usr_admin", logisticsPort: countedLogistics, nowUtcMs: T0,
+  });
+  assert.equal(dyHoldAfter.aftersaleState, undefined);
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_18a_dy_hold")))?.trackingNo, "SF_KEEP_1");
+  assert.equal(kuaidiCancelCalls, 0, "Douyin releaseAftersaleHold must not call kuaidi100 cancelPickup");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_hold", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_mp_hold", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_mp_hold", {
+      channel: "mp_wechat", status: "ready_to_ship", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+      orderIds: ["ord_18a_mp_hold"], aftersaleState: "cancel_pickup_pending",
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_mp_hold", {
+      fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", trackingNo: "KD_HOLD_1", kuaidi100TaskId: "kd_t_hold_1", kuaidi100OrderId: "kd_o_hold_1",
+    })],
+  ]);
+  await assert.rejects(
+    () => confirmDouyinPickupCancelled(h.db, { packageId: "pkg_18a_mp_hold", outcome: "cancelled", adminUserId: "usr_admin", nowUtcMs: T0 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+
+  const mpHoldAfter = await releaseAftersaleHold(h.db, {
+    packageId: "pkg_18a_mp_hold", adminUserId: "usr_admin", logisticsPort: countedLogistics, nowUtcMs: T0 + 100,
+  });
+  assert.equal(mpHoldAfter.aftersaleState, undefined);
+  assert.equal(kuaidiCancelCalls, 1);
+  const mpHoldShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_18a_mp_hold"));
+  assert.equal(mpHoldShip?.status, "ready_to_ship");
+  assert.equal(mpHoldShip?.pickupRetryCount, 1, "releaseAftersaleHold must bump pickupRetryCount for _rN fence");
+  assert.ok(mpHoldShip?.voidedTrackingNos?.includes("KD_HOLD_1"));
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_mk", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_mp_mk", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_mp_mk", {
+      channel: "mp_wechat", status: "ready_to_ship", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+      orderIds: ["ord_18a_mp_mk"], bagQrCode: "BAG_18A_MP_1",
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_mp_mk", {
+      fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", trackingNo: "KD_MK_1", kuaidi100TaskId: "kd_t_mk_1", kuaidi100OrderId: "kd_o_mk_1",
+    })],
+  ]);
+  const mkRef = await requestMpBuyerRefund(h.db, { orderId: "ord_18a_mp_mk", buyerUserId: buyerId, reason: "不想要了", nowUtcMs: T0 + 200 });
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_18a_mp_mk")))?.status, "pickup_scheduled");
+  const mkDone = await resolvePendingRefundByAdmin(h.db, {
+    refundId: mkRef._id, adminUserId: "usr_admin", approve: true,
+    paymentPort: countedPayment, logisticsPort: countedLogistics, nowUtcMs: T0 + 300,
+  });
+  assert.equal(mkDone.status, "succeeded");
+  const mkDup = await resolvePendingRefundByAdmin(h.db, {
+    refundId: mkRef._id, adminUserId: "wxpay_refund_webhook", approve: true,
+    paymentPort: countedPayment, logisticsPort: countedLogistics, confirmedFromWebhook: true, nowUtcMs: T0 + 350,
+  });
+  assert.equal(mkDup.status, "succeeded");
+  assert.equal(kuaidiCancelCalls, 2);
+  assert.equal(wxInitCalls, 1);
+  assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01")))?.availableQty, 1);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_18a_mp_mk")))?.status, "cancelled_made");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_mp_cas", {
+      channel: "mp_wechat", status: "ready_to_ship", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+      aftersaleState: "cancel_pickup_pending",
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_mp_cas", {
+      fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", trackingNo: "KD_CAS_1", kuaidi100TaskId: "kd_t_cas_1", kuaidi100OrderId: "kd_o_cas_1",
+    })],
+  ]);
+  let injectedCasOnce = false;
+  const origTx = h.db.transaction.bind(h.db);
+  const casDb = Object.assign(Object.create(Object.getPrototypeOf(h.db)), h.db, {
+    async transaction<T>(fn: Parameters<typeof h.db.transaction<T>>[0]): Promise<T> {
+      if (!injectedCasOnce) {
+        injectedCasOnce = true;
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "simulated transient conflict after pickup cancel");
+      }
+      return origTx(fn);
+    },
+  });
+  const casRel = await releaseAftersaleHold(casDb, {
+    packageId: "pkg_18a_mp_cas", adminUserId: "usr_admin", logisticsPort: countedLogistics, nowUtcMs: T0 + 400,
+  });
+  assert.equal(casRel.aftersaleState, undefined);
+  assert.equal(kuaidiCancelCalls, 3, "CAS retry after cancelPickup must not invoke cancelPickup a second time");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_18a_mp_cas")))?.status, "ready_to_ship");
+});
+
+test("PR-18a.6 (#73): partitionPackageForPartialReturn recomputes returnedPaidTotalFen consistently when returnedOrderIds has empty intersection", () => {
+  const o1 = mkOrder("ord_p73_1", { channel: "douyin_online", externalOrderId: "DY_P73_1", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(4200) });
+  const o2 = mkOrder("ord_p73_2", { channel: "douyin_online", externalOrderId: "DY_P73_2", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: asFen(5800) });
+  const pkg = mkPkg("pkg_p73", {
+    channel: "douyin_online",
+    orderIds: [o1._id, o2._id],
+    externalOrderIds: ["DY_P73_1", "DY_P73_2"],
+    itemsSnapshot: [{ ...mkPkg("t_p73").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 2 }],
+    totalMin: 120,
+  });
+  const orderMap = new Map<string, OrderDoc>([[o1._id, o1], [o2._id, o2]]);
+
+  const emptyHit = partitionPackageForPartialReturn(pkg, ["ord_non_existent"], orderMap);
+  assert.equal(emptyHit.isSplit, false);
+  assert.deepEqual(emptyHit.returnedOrderIds, [o1._id, o2._id]);
+  assert.equal(emptyHit.returnedPaidTotalFen, asFen(10000));
+
+  const partial = partitionPackageForPartialReturn(pkg, [o1._id], orderMap);
+  assert.equal(partial.isSplit, true);
+  assert.equal(partial.returnedPaidTotalFen, asFen(4200));
+
+  const missingMapHit = partitionPackageForPartialReturn(pkg, [o1._id], new Map<string, OrderDoc>([[o2._id, o2]]));
+  assert.equal(missingMapHit.isSplit, false);
+  assert.deepEqual(missingMapHit.returnedOrderIds, [o1._id, o2._id]);
+  assert.equal(missingMapHit.returnedPaidTotalFen, asFen(5800));
 });
