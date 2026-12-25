@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, type OrderPackageDoc, type TicketDoc } from "@wxtz/shared";
+import { COLLECTIONS, asOrderId, asPackageId, asRefundId, asTicketId, type ExternalOrderIndexDoc, type OrderPackageDoc, type TicketDoc } from "@wxtz/shared";
 import { commitDouyinImport, previewDouyinImport, externalOrderIndexId } from "../index.ts";
-import { createHarness, mkDyRow, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkPkg, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
 
 test("Wave 3 [M1-01 & anti-P0-2#1]: bad/inactive/missing SKU isolates the ENTIRE parentExternalOrderId while healthy orders admit cleanly", async () => {
   const h = createHarness();
@@ -81,4 +81,59 @@ test("Wave 3 [M1-04 / M2-06]: autoDispatchNow triggers dispatchPoolTick WITHOUT 
   const pkgs2 = await h.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {});
   const skippedPkg = pkgs2.find((p) => p.externalOrderIds?.includes("6961000000000000403"));
   assert.ok(skippedPkg && (skippedPkg.dispatchableAt ?? 0) <= T0 + 1000, "skipCoolingOff=true must bypass cooling-off window");
+});
+
+test("PR-12b Wave 3: CSV ingest stamps indexPurpose=fulfillment, keeps legacy fulfillment/resale dedup compatible, and isolates ambiguous legacy indices", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0, skuCode: "TZ-SASA-01" });
+  const legacyFulfillmentIndex: ExternalOrderIndexDoc = {
+    _id: externalOrderIndexId("douyin_online", "6961000000000000501"),
+    orderId: asOrderId("ord_w3_leg_ful"),
+    packageId: asPackageId("pkg_w3_leg_ful"),
+    createdAt: T0,
+  };
+  const legacyResaleIndex: ExternalOrderIndexDoc = {
+    _id: externalOrderIndexId("douyin_online", "6961000000000000502"),
+    orderId: asOrderId("ord_w3_leg_res"),
+    packageId: asPackageId("pkg_w3_leg_res"),
+    returnStationResale: true,
+    resaleRefundId: asRefundId("ref_w3_res_1"),
+    createdAt: T0,
+  };
+  const ambiguousLegacyIndex: ExternalOrderIndexDoc = {
+    _id: externalOrderIndexId("douyin_online", "6961000000000000503"),
+    orderId: asOrderId("ord_w3_leg_amb"),
+    packageId: asPackageId("pkg_w3_leg_amb"),
+    resaleRefundId: asRefundId("ref_w3_amb_1"),
+    createdAt: T0,
+  };
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w3_leg_ful", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_w3_leg_ful"], externalOrderIds: ["6961000000000000501"], status: "confirming" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w3_leg_res", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_w3_leg_res"], externalOrderIds: ["6961000000000000500"], status: "returned" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w3_leg_amb", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_w3_leg_amb"], externalOrderIds: ["6961000000000000503"], status: "confirming" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, legacyFulfillmentIndex],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, legacyResaleIndex],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, ambiguousLegacyIndex],
+  ]);
+
+  const rows = [
+    mkDyRow("6961000000000000501", { buyerNote: "加急核对" }),
+    mkDyRow("6961000000000000502", { trackingNo: "SF_RESALE_IGNORE", buyerNote: "重售单不应改旧包" }),
+    mkDyRow("6961000000000000503", { buyerNote: "歧义单不应改旧包" }),
+    mkDyRow("6961000000000000504", { maskedName: "钱*", maskedPhone: "138****5004" }),
+  ];
+  const prev = await previewDouyinImport(h.db, { orderRows: rows, confirmZeroRefundsToday: true });
+  assert.equal(prev.newOrderCount, 1, "only brand-new 504 should count as newOrderCount");
+  assert.equal(prev.logisticsUpdatesCount, 0, "resale 502 must not count as logistics update");
+  assert.ok(prev.skippedOrderErrors?.some((e) => e.externalOrderId === "6961000000000000503"));
+
+  const res = await commitDouyinImport(h.db, { orderRows: rows, confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 3600_000, nowUtcMs: T0 + 2000 });
+  assert.equal(res.createdPackages, 1);
+  const idx504 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6961000000000000504"));
+  assert.equal(idx504?.indexPurpose, "fulfillment");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_w3_leg_ful")))?.buyerNote, "加急核对", "legacy fulfillment record must still receive updates");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_w3_leg_res")))?.buyerNote, undefined, "legacy resale record must not mutate old returned package");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_w3_leg_amb")))?.buyerNote, undefined, "ambiguous legacy record must not mutate package");
+  assert.ok(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_ambig_ext_idx_6961000000000000503")), "ambiguous legacy record must open inspectable alert ticket");
+  assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_poison_sku_6961000000000000503")), null, "ambiguous index must not be mislabeled as poison SKU");
 });

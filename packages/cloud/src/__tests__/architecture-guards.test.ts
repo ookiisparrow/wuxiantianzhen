@@ -1497,3 +1497,62 @@ test("Architecture guard: PAYMENTS status transitions and direct put/remove/atom
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks stay confined to PR-12b unified boundary", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const EXT_ANY_RE = /\bEXTERNAL_ORDER_INDEX\b|["'`]externalOrderIndex["'`]/;
+  const EXT_WRITE_RE = /\b(?:insert|put|atomicUpdate|remove|delete)\s*(?:<[\s\S]*?>)?\s*\([\s\S]{0,200}(?:EXTERNAL_ORDER_INDEX|["'`]externalOrderIndex["'`])/;
+  const RAW_SDK_EXT_MUT_RE = /\.collection\s*\([\s\S]{0,80}(?:EXTERNAL_ORDER_INDEX|["'`]externalOrderIndex["'`])[\s\S]{0,160}\.(?:add|set|update|remove|get)\s*\(/;
+  const PURPOSE_FIELD_RE = /\b(?:returnStationResale|indexPurpose)\b/;
+  const EXT_TOKEN_OWNERS = new Set([
+    "packages/cloud/src/kit/orderLifecycle.ts",
+    "packages/cloud/src/services/douyinCsv/shared.ts",
+    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/worldInvariants.ts",
+    "packages/cloud/src/runtime/wxCloudAdapter.ts",
+  ]);
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (!EXT_TOKEN_OWNERS.has(rel) && EXT_ANY_RE.test(clean)) {
+        out.push(`${rel}: direct EXTERNAL_ORDER_INDEX reference forbidden outside PR-12b boundary`);
+      }
+      if (rel === "packages/cloud/src/services/douyinCsv/shared.ts" && (EXT_WRITE_RE.test(clean) || RAW_SDK_EXT_MUT_RE.test(clean))) {
+        out.push(`${rel}: EXTERNAL_ORDER_INDEX write/raw-SDK access forbidden in douyinCsv/shared.ts`);
+      }
+      if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_EXT_MUT_RE.test(clean)) {
+        out.push(`${rel}: raw SDK access on EXTERNAL_ORDER_INDEX forbidden`);
+      }
+      if (rel !== "packages/cloud/src/kit/orderLifecycle.ts" && PURPOSE_FIELD_RE.test(clean)) {
+        out.push(`${rel}: scattered returnStationResale / indexPurpose access forbidden outside kit/orderLifecycle.ts`);
+      }
+    }
+    return out;
+  };
+
+  const allowedEntries = [
+    { rel: "packages/cloud/src/kit/orderLifecycle.ts", content: "await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, doc); const ok = doc.indexPurpose === 'fulfillment' && !doc.returnStationResale;" },
+    { rel: "packages/cloud/src/services/douyinCsv/shared.ts", content: 'await findWhereChunked<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, "parentExternalOrderId", missedIds);' },
+    { rel: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "const r = await resolveDouyinExternalOrderIndices(db, ids);" },
+  ];
+  for (const entry of allowedEntries) assert.equal(scan([entry]).length, 0);
+
+  const forbiddenEntries = [
+    { rel: "packages/cloud/src/services/douyinCsv.ts", content: "await tx.insert(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc);" },
+    { rel: "packages/cloud/src/services/adminConsoleService.ts", content: "await db.put<Readonly<ExternalOrderIndexDoc>>(C.EXTERNAL_ORDER_INDEX, idxDoc);" },
+    { rel: "packages/cloud/src/services/douyinCsv/dispatchQueue.ts", content: "await findFirst(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { packageId });" },
+    { rel: "packages/cloud/src/services/buyerMall/helpers.ts", content: "const { EXTERNAL_ORDER_INDEX } = COLLECTIONS; await getManyByIds(db, EXTERNAL_ORDER_INDEX, keys);" },
+    { rel: "packages/cloud/src/services/douyinCsv/logisticsSync.ts", content: "const { returnStationResale } = idx;" },
+    { rel: "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts", content: 'if ("indexPurpose" in idx || Reflect.get(idx, "returnStationResale")) return;' },
+    { rel: "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts", content: 'const p = idx["indexPurpose"];' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("externalOrderIndex").add({ data: {} });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("externalOrderIndex").doc(id).get();' },
+    { rel: "packages/cloud/src/services/douyinCsv/shared.ts", content: "await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc);" },
+  ];
+  for (const entry of forbiddenEntries) assert.ok(scan([entry]).length >= 1, `expected violation for ${entry.rel}: ${entry.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

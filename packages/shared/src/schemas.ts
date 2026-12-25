@@ -151,8 +151,10 @@ export interface OrderPackageDoc {
   shippedAt?: number; signedAt?: number; settleEligibleAt?: number; settledBatchId?: SettlementBatchId; weaverStatCountedAt?: number;
   version: number; updatedAt: number;
 }
+export type ExternalOrderIndexPurpose = "fulfillment" | "resale_dedup";
 export interface ExternalOrderIndexDoc {
   _id: ExternalOrderIndexId; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string;
+  indexPurpose?: ExternalOrderIndexPurpose;
   returnStationResale?: boolean; resaleRefundId?: RefundId; createdAt: number;
 }
 export interface DispatchOfferDoc {

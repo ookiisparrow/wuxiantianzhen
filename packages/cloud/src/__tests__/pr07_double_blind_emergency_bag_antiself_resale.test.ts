@@ -9,9 +9,12 @@ import {
   asOrderId,
   asPackageId,
   asPhotoReviewId,
+  asRefundId,
   asTicketId,
+  resolveRefundFulfillmentCard,
   type BagStickerDoc,
   type ExternalOrderIndexDoc,
+  type OrderDoc,
   type OrderPackageDoc,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
@@ -23,6 +26,8 @@ import {
 } from "@wxtz/shared";
 import {
   bagStickerId,
+  buildDoudianDispatchQueue,
+  classifyExternalOrderIndex,
   commitDouyinImport,
   completeReturnStationResale,
   confirmPackageSigned,
@@ -33,8 +38,10 @@ import {
   handleWxPaySuccessWebhook,
   importDouyinLogisticsCsv,
   listPendingReviewsForReviewer,
+  lookupDoudianOrderFulfillmentCard,
   passPortfolioAndUnlockExamSample,
   previewDouyinImport,
+  rebindFulfillmentExternalOrderIndexTx,
   recordDouyinReturnAtStation,
   recruitFunnelId,
   reviewDecisionId,
@@ -46,7 +53,9 @@ import {
   submitReviewerDecision,
   upsertReviewerAccount,
   weaverResolveEarlyRefundChoice,
+  type DbAdapter,
 } from "../index.ts";
+import { confirmPendingAftersaleRefundWorkflow } from "../services/adminConsoleService.ts";
 import {
   T0,
   createHarness,
@@ -716,4 +725,281 @@ test("PR-11a: blind review cards redact identity across all 4 QC scenes, block b
   assert.equal(await h.db.get<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, reviewDecisionId(shipSub.reviewId!, indRev._id)), null, "TOCTOU abort must roll back decision insert");
   assert.equal((await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, indRev._id))?.totalCount, statsBefore.totalCount, "TOCTOU abort must preserve reviewer stats");
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgShip._id))?.status, "photo_review", "TOCTOU abort must leave package in photo_review");
+});
+
+function dbRunningBeforeFirstTx<TDb extends { transaction: DbAdapter["transaction"] }>(
+  baseDb: TDb,
+  beforeFirstTx: () => Promise<void>,
+): { db: TDb; ran: () => boolean } {
+  let triggered = false;
+  const wrapped = Object.create(baseDb) as TDb;
+  wrapped.transaction = (async <T>(fn: Parameters<DbAdapter["transaction"]>[0]) => {
+    if (!triggered) {
+      triggered = true;
+      await beforeFirstTx();
+    }
+    return baseDb.transaction(fn) as Promise<T>;
+  }) as TDb["transaction"];
+  return { db: wrapped, ran: () => triggered };
+}
+
+test("PR-12b.1: classifyExternalOrderIndex distinguishes explicit, legacy, and conflicting/incomplete ambiguous records", () => {
+  const validFulfillment: ExternalOrderIndexDoc = {
+    _id: externalOrderIndexId("douyin_online", "DY_CLS_OK"), orderId: asOrderId("ord_1"), packageId: asPackageId("pkg_1"), createdAt: T0,
+  };
+  assert.equal(classifyExternalOrderIndex(validFulfillment).kind, "fulfillment");
+  assert.equal(classifyExternalOrderIndex({ ...validFulfillment, indexPurpose: "fulfillment" }).kind, "fulfillment");
+  assert.equal(classifyExternalOrderIndex({ ...validFulfillment, returnStationResale: true, resaleRefundId: asRefundId("ref_1") }).kind, "resale_dedup");
+  assert.equal(classifyExternalOrderIndex({ ...validFulfillment, indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: asRefundId("ref_1") }).kind, "resale_dedup");
+
+  const ambiguousSamples: ExternalOrderIndexDoc[] = [
+    { ...validFulfillment, returnStationResale: true },
+    { ...validFulfillment, resaleRefundId: asRefundId("ref_orphan") },
+    { ...validFulfillment, indexPurpose: "fulfillment", returnStationResale: true },
+    { ...validFulfillment, indexPurpose: "fulfillment", resaleRefundId: asRefundId("ref_conflict") },
+    { ...validFulfillment, indexPurpose: "resale_dedup", returnStationResale: false, resaleRefundId: asRefundId("ref_conflict2") },
+    { ...validFulfillment, indexPurpose: "resale_dedup", returnStationResale: true },
+    { ...validFulfillment, orderId: "   " as ExternalOrderIndexDoc["orderId"] },
+    { ...validFulfillment, packageId: "" as ExternalOrderIndexDoc["packageId"] },
+    { ...validFulfillment, returnStationResale: "true" as unknown as boolean },
+    { ...validFulfillment, _id: "douyin_online:" as ExternalOrderIndexDoc["_id"] },
+    { ...validFulfillment, indexPurpose: "unknown_mode" as ExternalOrderIndexDoc["indexPurpose"] },
+  ];
+  for (const sample of ambiguousSamples) {
+    const res = classifyExternalOrderIndex(sample);
+    assert.equal(res.kind, "ambiguous", `expected ambiguous for ${JSON.stringify(sample)}`);
+    assert.ok(res.reason.length > 0);
+  }
+});
+
+test("PR-12b.2: resale_dedup isolates lookup/refund/unfreeze/parent routing and rejects parent-order resale shadowing", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = mkWeaver("usr_w_pr12b", { weaverNo: "ZJ26912", pool: "live", doudianAddrSyncState: "synced" });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_12b", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_12b"], externalOrderIds: ["DY_ORIG_12B"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_12b", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_12B_ORIG" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", "DY_ORIG_12B"), orderId: asOrderId("ord_ret_12b"), packageId: asPackageId("pkg_ret_12b"),
+      parentExternalOrderId: "DY_ORIG_PARENT_12B", indexPurpose: "fulfillment", createdAt: T0,
+    }],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_12b", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const ret12b = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_12b", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+
+  await assert.rejects(
+    () => completeReturnStationResale(h.db, { refundId: ret12b.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_ORIG_PARENT_12B", nowUtcMs: T0 + 2 * DAY_MS + 500 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+
+  await commitDouyinImport(h.db, {
+    orderRows: [
+      mkDyRow("DY_12B_P1_1", { parentExternalOrderId: "DY_12B_P1" }),
+      mkDyRow("DY_12B_P1_2", { parentExternalOrderId: "DY_12B_P1" }),
+    ],
+    confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 5 * DAY_MS, nowUtcMs: T0 + 2 * DAY_MS + 1000,
+  });
+  const importedIdx1 = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_12B_P1_1"));
+  assert.equal(importedIdx1?.indexPurpose, "fulfillment", "normal CSV import must stamp indexPurpose=fulfillment");
+
+  await assert.rejects(
+    () => completeReturnStationResale(h.db, { refundId: ret12b.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_12B_P1", nowUtcMs: T0 + 2 * DAY_MS + 2000 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  await completeReturnStationResale(h.db, {
+    refundId: ret12b.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_12B_P1_1", resalePriceFen: 5800, nowUtcMs: T0 + 3 * DAY_MS,
+  });
+  const resaleIdx = await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_12B_P1_1"));
+  assert.equal(resaleIdx?.indexPurpose, "resale_dedup");
+  assert.equal(resaleIdx?.returnStationResale, true);
+  assert.equal(resaleIdx?.parentExternalOrderId, undefined, "resale_dedup record must strip parentExternalOrderId");
+
+  const cardResale = await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_12B_P1_1" });
+  const cardSibling = await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_12B_P1_2" });
+  const cardParent = await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_12B_P1" });
+  assert.equal(cardResale.found, false, "resale_dedup order must not resolve to old returned package");
+  assert.equal(cardResale.resaleDedup, true);
+  assert.equal(cardResale.packageId, undefined);
+  assert.equal(cardSibling.found, true);
+  assert.equal(cardSibling.packageId, importedIdx1!.packageId);
+  assert.equal(cardParent.found, true);
+  assert.equal(cardParent.matchedExternalOrderId, "DY_12B_P1_2");
+
+  const cardMap = new Map([["DY_12B_P1_1", cardResale], ["DY_12B_P1", cardParent]]);
+  assert.equal(resolveRefundFulfillmentCard(cardMap, "DY_12B_P1_1", "DY_12B_P1")?.found, false, "resale_dedup child card must not fall back to parent sibling");
+
+  const synthUnmatched = await commitDouyinImport(h.db, {
+    orderRows: [],
+    refundRows: [mkRefundRow("DY_REAL_SKU_UNMATCHED", { parentExternalOrderId: "DY_12B_P1", stage: "confirmed" })],
+    dispatchableAtMs: T0 + 4 * DAY_MS, nowUtcMs: T0 + 3 * DAY_MS + 1000,
+  });
+  assert.equal(synthUnmatched.cancelledPreMake, 0, "single unmatched child refund on synthetic parent with resold sibling must freeze, never auto-cancel surviving slot");
+  assert.equal(synthUnmatched.pendingReviewHeld, 1);
+
+  const unfreezeWithResaleSibling = await commitDouyinImport(h.db, {
+    orderRows: [],
+    refundRows: [mkRefundRow("DY_12B_P1_1", { parentExternalOrderId: "DY_12B_P1", stage: "confirmed" })],
+    closedRefundEntries: [{ externalOrderId: "DY_12B_P1_2", parentExternalOrderId: "DY_12B_P1" }],
+    dispatchableAtMs: T0 + 4 * DAY_MS, nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  assert.equal(unfreezeWithResaleSibling.autoUnfrozenCount, 1, "resale sibling refund row must not block healthy sibling unfreeze");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, importedIdx1!.packageId))?.aftersaleState, undefined);
+
+  await assert.rejects(
+    () => h.db.transaction((tx) => rebindFulfillmentExternalOrderIndexTx(tx, { externalOrderId: "DY_12B_P1_1", packageId: importedIdx1!.packageId })),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+});
+
+test("PR-12b.3: ambiguous legacy records stay isolated, auditable, unmasked by legacy resale siblings, and fail closed on resale/return/split", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = mkWeaver("usr_w_pr12b_amb", { weaverNo: "ZJ26913", pool: "live", doudianAddrSyncState: "synced" });
+  const ambigPkg = mkPkg("pkg_ambig_12b", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ambig_12b"], externalOrderIds: ["DY_AMBIG_12B"],
+    assignedWeaverId: w._id, status: "ready_to_ship",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, ambigPkg],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ambig_12b", { fulfillMode: "douyin_online", status: "ready_to_ship" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", "DY_AMBIG_12B"), orderId: asOrderId("ord_ambig_12b"), packageId: asPackageId("pkg_ambig_12b"),
+      parentExternalOrderId: "DY_MIX_PARENT_12B", returnStationResale: true, createdAt: T0,
+    }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", "DY_LEG_RES_MIX"), orderId: asOrderId("ord_ambig_12b"), packageId: asPackageId("pkg_ambig_12b"),
+      parentExternalOrderId: "DY_MIX_PARENT_12B", returnStationResale: true, resaleRefundId: asRefundId("ref_leg_mix"), createdAt: T0,
+    }],
+  ]);
+
+  const ambigCard = await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_AMBIG_12B" });
+  assert.equal(ambigCard.found, false);
+  assert.equal(ambigCard.packageId, undefined);
+  assert.ok(ambigCard.ambiguousIndexReason?.includes("resaleRefundId"));
+  const mixedParentCard = await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_MIX_PARENT_12B" });
+  assert.equal(mixedParentCard.found, false);
+  assert.ok(mixedParentCard.ambiguousIndexReason?.includes("resaleRefundId"), "legacy resale sibling must not mask ambiguous sibling on parent lookup");
+  assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_ambig_ext_idx_DY_AMBIG_12B")), null, "read-only lookup must not write tickets");
+
+  const queue = await buildDoudianDispatchQueue(h.db, { nowUtcMs: T0 + 4 * DAY_MS });
+  assert.ok(queue.some((g) => g.packages.some((p) => p.packageId === "pkg_ambig_12b")));
+
+  const ambigPrev = await previewDouyinImport(h.db, { orderRows: [mkDyRow("DY_AMBIG_12B", { trackingNo: "SF_AMBIG_NOOP" })], confirmZeroRefundsToday: true });
+  assert.equal(ambigPrev.newOrderCount, 0);
+  assert.equal(ambigPrev.logisticsUpdatesCount, 0);
+  assert.ok(ambigPrev.skippedOrderErrors?.some((e) => e.externalOrderId === "DY_AMBIG_12B" && e.reason.includes("隔离")));
+
+  const ambigLog = await importDouyinLogisticsCsv(h.db, {
+    rows: [
+      { externalOrderId: "DY_AMBIG_12B", trackingNo: "SF_AMBIG_BLOCKED", pickedUpAtMs: T0 + 4 * DAY_MS },
+      { externalOrderId: "DY_MIX_PARENT_12B", trackingNo: "SF_MIX_BLOCKED", pickedUpAtMs: T0 + 4 * DAY_MS },
+    ],
+    nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  assert.deepEqual(ambigLog.notFoundIds, ["DY_AMBIG_12B", "DY_MIX_PARENT_12B"]);
+  assert.equal(ambigLog.shippedUpdated, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_ambig_12b")))?.status, "ready_to_ship");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_ambig_12b")))?.trackingNo, undefined);
+  assert.ok(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_ambig_ext_idx_DY_AMBIG_12B")), "ambiguous index must emit inspectable critical alert ticket");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_ambig_src", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_ambig_src"], externalOrderIds: ["DY_ORIG_AMBIG_SRC"],
+      assignedWeaverId: w._id, status: "shipped", shippedAt: T0,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_ambig_src", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_AMBIG_SRC" })],
+  ]);
+  await confirmPackageSigned(h.db, { packageId: "pkg_ret_ambig_src", signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const retAmbigSrc = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_ambig_src", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+  await assert.rejects(
+    () => completeReturnStationResale(h.db, { refundId: retAmbigSrc.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_AMBIG_12B", nowUtcMs: T0 + 5 * DAY_MS }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_multi_ambig", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_m_1", "ord_m_2"], externalOrderIds: ["DY_M_1", "DY_M_2"],
+      aftersaleOrderIds: ["DY_AMBIG_12B"], assignedWeaverId: w._id, status: "signed", shippedAt: T0, signedAt: T0 + DAY_MS,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_multi_ambig", { fulfillMode: "douyin_online", status: "signed", trackingNo: "ZT_MULTI_AMBIG" })],
+  ]);
+  await assert.rejects(
+    () => recordDouyinReturnAtStation(h.db, { packageId: "pkg_multi_ambig", adminUserId: "usr_admin", nowUtcMs: T0 + 5 * DAY_MS }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  await assert.rejects(
+    () => confirmPendingAftersaleRefundWorkflow(h.db, {
+      packageId: "pkg_ambig_12b", confirmedExternalOrderIds: ["DY_AMBIG_12B"], resolvedRealRefundIds: ["DY_REAL_AMBIG_12B"],
+      now: T0 + 5 * DAY_MS, commitRefunds: async () => { throw new Error("must not call commitRefunds"); },
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+});
+
+test("PR-12b.4: concurrent resale blocks refund, logistics, order-row metadata, and fresh-import TOCTOU races", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w = mkWeaver("usr_w_pr12b_conc", { weaverNo: "ZJ26914", pool: "live", doudianAddrSyncState: "synced" });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_c1", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_c1"], externalOrderIds: ["DY_ORIG_C1"], assignedWeaverId: w._id, status: "shipped", shippedAt: T0 })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_c1", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_C1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_c2", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_c2"], externalOrderIds: ["DY_ORIG_C2"], assignedWeaverId: w._id, status: "shipped", shippedAt: T0 })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_c2", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_C2" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ret_c3", { channel: "douyin_online", poolTarget: "live", orderIds: ["ord_ret_c3"], externalOrderIds: ["DY_ORIG_C3"], assignedWeaverId: w._id, status: "shipped", shippedAt: T0 })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_ret_c3", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_C3" })],
+  ]);
+  for (const pid of ["pkg_ret_c1", "pkg_ret_c2", "pkg_ret_c3"]) await confirmPackageSigned(h.db, { packageId: pid, signedAtMs: T0 + DAY_MS, now: T0 + DAY_MS });
+  const ret1 = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_c1", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+  const ret2 = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_c2", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+  const ret3 = await recordDouyinReturnAtStation(h.db, { packageId: "pkg_ret_c3", adminUserId: "usr_admin", nowUtcMs: T0 + 2 * DAY_MS });
+
+  await commitDouyinImport(h.db, {
+    orderRows: [mkDyRow("DY_RACE_REF"), mkDyRow("DY_RACE_LOG")],
+    confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 6 * DAY_MS, nowUtcMs: T0 + 4 * DAY_MS,
+  });
+  const dupLogIdx = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "DY_RACE_LOG")))!;
+  await commitDouyinImport(h.db, {
+    orderRows: [], refundRows: [mkRefundRow("DY_RACE_LOG", { stage: "confirmed" })],
+    dispatchableAtMs: T0 + 6 * DAY_MS, nowUtcMs: T0 + 4 * DAY_MS + 100,
+  });
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dupLogIdx.packageId))?.status, "cancelled_full");
+
+  const refRace = dbRunningBeforeFirstTx(h.db, async () => {
+    await completeReturnStationResale(h.db, { refundId: ret1.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_RACE_REF", resalePriceFen: 5800, nowUtcMs: T0 + 5 * DAY_MS });
+  });
+  const refRes = await commitDouyinImport(refRace.db, {
+    orderRows: [], refundRows: [mkRefundRow("DY_RACE_REF", { stage: "confirmed" })],
+    dispatchableAtMs: T0 + 6 * DAY_MS, nowUtcMs: T0 + 5 * DAY_MS + 100,
+  });
+  assert.equal(refRace.ran(), true);
+  assert.equal(refRes.cancelledPreMake, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_ret_c1")))?.aftersaleState, "resolved");
+
+  const logRace = dbRunningBeforeFirstTx(h.db, async () => {
+    await completeReturnStationResale(h.db, { refundId: ret2.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_RACE_LOG", resalePriceFen: 5800, nowUtcMs: T0 + 5 * DAY_MS + 200 });
+  });
+  await importDouyinLogisticsCsv(logRace.db, {
+    rows: [{ externalOrderId: "DY_RACE_LOG", trackingNo: "SF_RACE_BLOCKED", pickedUpAtMs: T0 + 5 * DAY_MS + 300 }],
+    nowUtcMs: T0 + 5 * DAY_MS + 300,
+  });
+  assert.equal(logRace.ran(), true);
+  assert.equal(await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(dupLogIdx.packageId)), null, "concurrent resale must prevent logisticsSync from resurrecting cancelled shipment");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dupLogIdx.packageId))?.aftersaleState, "resolved");
+
+  const freshRace = dbRunningBeforeFirstTx(h.db, async () => {
+    await completeReturnStationResale(h.db, { refundId: ret3.refund._id, adminUserId: "usr_admin", resaleOrderId: "DY_CONC_FRESH_12B", resalePriceFen: 5800, nowUtcMs: T0 + 5 * DAY_MS + 500 });
+  });
+  const concImpRes = await commitDouyinImport(freshRace.db, {
+    orderRows: [mkDyRow("DY_CONC_FRESH_12B")], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 6 * DAY_MS, nowUtcMs: T0 + 5 * DAY_MS + 600,
+  });
+  assert.equal(freshRace.ran(), true);
+  assert.equal(concImpRes.createdPackages, 0, "concurrent CSV import must skip once resale claims the dedup key");
+  assert.equal((await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_CONC_FRESH_12B" })).found, false);
 });

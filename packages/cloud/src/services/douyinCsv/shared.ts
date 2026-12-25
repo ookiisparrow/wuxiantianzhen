@@ -5,9 +5,10 @@ import {
   type ExternalOrderIndexDoc, type Fen, type ShipmentDoc, type ShipmentId, type TicketDoc, type TrackingNo, type UserDoc,
 } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
-import { externalOrderIndexId } from "../../kit/ids.ts";
-import { pushToMapList } from "../../kit/orderLifecycle.ts";
+import { findWhereChunked, type DbAdapter } from "../../kit/db.ts";
+import {
+  classifyExternalOrderIndex, extractDouyinExternalOrderId, getExternalOrderIndices, pushToMapList,
+} from "../../kit/orderLifecycle.ts";
 
 export type { DouyinLogisticsCsvRow, DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinShippingBillInputRow };
 
@@ -56,34 +57,52 @@ export interface ShipmentMetaInput {
 export const MAX_CSV_BATCH_ROWS = 10_000;
 export const MIN_VALID_EPOCH_MS = Date.UTC(2020, 0, 1);
 export const BILL_RECONCILE_CONCURRENCY = 16;
-export const DOUYIN_INDEX_PREFIX = "douyin_online:";
 
 export const isPlainRowObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 export const safeTrimStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 export const isValidEpochMs = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= MIN_VALID_EPOCH_MS;
 export const sameStringList = (a?: readonly string[], b?: readonly string[]): boolean =>
   (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((v, i) => v === b?.[i]);
-export const extractDouyinExtIdFromIndex = (idx: Pick<ExternalOrderIndexDoc, "_id">): string =>
-  idx._id.startsWith(DOUYIN_INDEX_PREFIX) ? idx._id.slice(DOUYIN_INDEX_PREFIX.length) : idx._id;
+export interface ResolvedDouyinExternalIndices {
+  readonly byId: Map<string, ExternalOrderIndexDoc[]>;
+  readonly resaleIds: Set<string>;
+  readonly ambiguous: Map<string, { readonly doc: ExternalOrderIndexDoc; readonly reason: string }>;
+}
+
+export const collectDouyinLookupIds = (rows: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string }>): string[] =>
+  rows.flatMap((r) => {
+    const id = safeTrimStr(r.externalOrderId), pid = safeTrimStr(r.parentExternalOrderId);
+    return pid ? [id, pid] : [id];
+  });
 
 export async function resolveDouyinExternalOrderIndices(
   db: DbAdapter, extIds: readonly string[], directIdxMap?: ReadonlyMap<string, ExternalOrderIndexDoc>,
-): Promise<Map<string, ExternalOrderIndexDoc[]>> {
+): Promise<ResolvedDouyinExternalIndices> {
   const uniqueIds = [...new Set(extIds.map(safeTrimStr).filter(Boolean))], resolved = new Map<string, ExternalOrderIndexDoc[]>();
-  if (uniqueIds.length === 0) return resolved;
-  const directMap = directIdxMap ?? await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, uniqueIds.map((id) => externalOrderIndexId("douyin_online", id)));
+  const resaleIds = new Set<string>(), parentResaleHits = new Set<string>(), parentAmbigHits = new Set<string>(), ambiguous = new Map<string, { readonly doc: ExternalOrderIndexDoc; readonly reason: string }>();
+  if (uniqueIds.length === 0) return { byId: resolved, resaleIds, ambiguous };
+  const directMap = directIdxMap ?? await getExternalOrderIndices(db, uniqueIds, "dedup");
   const missedIds: string[] = [];
   for (const extId of uniqueIds) {
-    const direct = directMap.get(externalOrderIndexId("douyin_online", extId));
-    if (direct) resolved.set(extId, [direct]); else missedIds.push(extId);
+    const direct = directMap.get(extId);
+    if (!direct) { missedIds.push(extId); continue; }
+    const cls = classifyExternalOrderIndex(direct);
+    if (cls.kind === "fulfillment") resolved.set(extId, [direct]);
+    else if (cls.kind === "resale_dedup") resaleIds.add(extId);
+    else ambiguous.set(extId, { doc: direct, reason: cls.reason });
   }
   if (missedIds.length > 0) {
     for (const doc of await findWhereChunked<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, "parentExternalOrderId", missedIds)) {
       const parentId = safeTrimStr(doc.parentExternalOrderId);
-      if (parentId) pushToMapList(resolved, parentId, doc);
+      if (!parentId) continue;
+      const cls = classifyExternalOrderIndex(doc);
+      if (cls.kind === "fulfillment") pushToMapList(resolved, parentId, doc);
+      else if (cls.kind === "resale_dedup") parentResaleHits.add(parentId);
+      else { parentAmbigHits.add(parentId); ambiguous.set(extractDouyinExternalOrderId(doc), { doc, reason: cls.reason }); }
     }
+    for (const pid of parentResaleHits) if (!resolved.has(pid) && !parentAmbigHits.has(pid)) resaleIds.add(pid);
   }
-  return resolved;
+  return { byId: resolved, resaleIds, ambiguous };
 }
 
 export function assertBatchArray<T>(rows: readonly T[], fieldLabel: string, countLabel: string): void {

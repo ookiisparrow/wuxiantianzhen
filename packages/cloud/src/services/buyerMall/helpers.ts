@@ -2,14 +2,14 @@ import {
   AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN,
   addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRefundId,
   buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, projectDoubleBlindWeaverIdentity,
-  type DoubleBlindWeaverProjection, type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
+  type DoubleBlindWeaverProjection, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
 import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
-import { externalOrderIndexId, ledgerKeyLossComp, ledgerKeyQualityRefund, paymentId, refundId, shipmentId } from "../../kit/ids.ts";
+import { ledgerKeyLossComp, ledgerKeyQualityRefund, paymentId, refundId, shipmentId } from "../../kit/ids.ts";
 import { accrueSettledPackage, postLedgerPair } from "../../kit/ledger.ts";
 import {
-  callWxInitiateRefund, detachOrderFromItems, markPackageOrdersRefundedTx, raiseRefundFailedAlert, reversePackageInTx,
+  callWxInitiateRefund, classifyExternalOrderIndex, detachOrderFromItems, getExternalOrderIndices, markPackageOrdersRefundedTx, raiseRefundFailedAlert, reversePackageInTx,
   saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, sumItemsMin, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
@@ -418,10 +418,15 @@ export async function selectReturnedPackageOrderIds(
     if (ext && targetKeys.has(ext)) matched.add(oid);
   }
   if (matched.size === 0 && pkg.channel === "douyin_online") {
-    const idxKeys = [...targetKeys].map((extId) => externalOrderIndexId("douyin_online", extId));
-    const idxMap = await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKeys);
-    for (const idx of idxMap.values()) {
-      if (idx.orderId && orderMap.has(idx.orderId)) matched.add(idx.orderId);
+    const dedupMap = await getExternalOrderIndices(db, [...targetKeys], "dedup");
+    let sawNonFulfillment = false;
+    for (const idx of dedupMap.values()) {
+      const cls = classifyExternalOrderIndex(idx);
+      if (cls.kind === "fulfillment" && idx.packageId === pkg._id && idx.orderId && orderMap.has(idx.orderId)) matched.add(idx.orderId);
+      else if (cls.kind !== "fulfillment") sawNonFulfillment = true;
+    }
+    if (matched.size === 0 && sawNonFulfillment) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "退货售后目标单号命中非履约或歧义外部索引，已中止整包兜底退款以防误伤同包健康子单");
     }
   }
   return matched.size > 0 ? existingOrderIds.filter((oid) => matched.has(oid)) : existingOrderIds;

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS,
-  REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asExternalOrderIndexId, asNonNegativeFen, asPackageId, asSkuCode,
+  REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen, asPackageId, asSkuCode,
   buildNormalizedPackageAftersalePatch, canTransition, classifyDoudianPreDispatchAction,
   isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
   normalizeDoudianShopId, normalizeProvinceBase, resolveDoudianRefundTargets,
@@ -12,21 +12,23 @@ import {
 import { emitAdminSystemAlert } from "../kit/alerts.ts";
 import { buildDouyinBuyerAntiSelfTokens } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
-import { findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
-import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
 import {
   addToMapSet, buildPackageItemSnapshot,
-  casPatchDoc, detachOrderFromItems,
-  hasActiveAftersaleFreeze, markPackageOrdersRefundedTx,
-  mustCasPatchDoc, pushToMapList, reversePackageInTx,
-  splitPackageForPartialReturnTx, type CasPatchInput,
+  casPatchDoc, classifyExternalOrderIndex, detachOrderFromItems, extractDouyinExternalOrderId,
+  findExternalOrderIndicesByParent, getExternalOrderIndex, getExternalOrderIndices,
+  hasActiveAftersaleFreeze, insertFulfillmentExternalOrderIndex,
+  isFulfillmentExternalOrderIndex, markPackageOrdersRefundedTx, mustCasPatchDoc, pushToMapList,
+  rebindFulfillmentExternalOrderIndexTx, reportAmbiguousExternalOrderIndices, reversePackageInTx,
+  splitPackageForPartialReturnTx,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { atomicSpecValidatedTransition } from "../kit/transition.ts";
 import {
-  MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
+  MAX_CSV_BATCH_ROWS, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject,
   isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
   type DouyinImportPreview, type LogisticsUpdateCounts,
 } from "./douyinCsv/shared.ts";
@@ -52,8 +54,6 @@ const CLOSED_AFTERSALE_UNFREEZE_STATES: ReadonlySet<string> = new Set(["pending_
 const REFUND_TERMINAL_STATUSES: ReadonlySet<string> = new Set(["cancelled_full", "cancelled_made", "returned", "quality_refunded"]);
 const DEFAULT_MAX_SINGLE_CUSTOMER_MIN = 840;
 const isAddressPlaceholder = (v: string): boolean => !v || v === "待核对" || v === "-" || v === "未知";
-// D2/M4-04: unify preview and commit to same-parent-order merge only so Douyin online-post never splits one package into two live waybills.
-const allowDouyinRowMerge = (hasParent: boolean): boolean => hasParent;
 const canMergeIntoConfirming = (
   p: OrderPackageDoc, now: number, itemMin: number, maxMin: number, shopId: string, entityId?: string, sameParent = false,
 ): boolean => {
@@ -92,86 +92,81 @@ async function validateAndPreloadDouyinImport(
   if (refundRows === undefined && !params.confirmZeroRefundsToday) {
     blockingErrors.push("尚未上传今日售后退款表（若今日确实 0 退款，请勾选“确认今日 0 退款”后再导入）");
   }
-  const allIdxKeys: string[] = [];
+  const checkExcelOrderIds = (label: string, id: string, rawId: unknown, parentId: string, rawParent: unknown): string | undefined =>
+    isCorruptedExcelOrderId(id) ? `${label}订单号疑似被 Excel 转为科学计数法或为空：${String(rawId ?? "")}`
+      : parentId && isCorruptedExcelOrderId(parentId) ? `${label}主订单号疑似被 Excel 转为科学计数法或截断：${String(rawParent ?? "")}` : undefined;
+  const allExtIds: string[] = [];
   for (let i = 0; i < (refundRows ?? []).length; i++) {
     const rr = refundRows![i];
     if (!isPlainRowObject(rr)) { blockingErrors.push(`售后退单表第 ${i + 1} 行格式非法`); continue; }
     const rid = safeTrimStr(rr.externalOrderId), rParentId = safeTrimStr(rr.parentExternalOrderId);
-    if (isCorruptedExcelOrderId(rid)) { blockingErrors.push(`售后退单表第 ${i + 1} 行订单号疑似被 Excel 转为科学计数法或为空：${String(rr.externalOrderId ?? "")}`); continue; }
-    if (rParentId && isCorruptedExcelOrderId(rParentId)) { blockingErrors.push(`售后退单表第 ${i + 1} 行主订单号疑似被 Excel 转为科学计数法或截断：${String(rr.parentExternalOrderId ?? "")}`); continue; }
-    allIdxKeys.push(externalOrderIndexId("douyin_online", rid));
-    if (rParentId) allIdxKeys.push(externalOrderIndexId("douyin_online", rParentId));
+    const idErr = checkExcelOrderIds(`售后退单表第 ${i + 1} 行`, rid, rr.externalOrderId, rParentId, rr.parentExternalOrderId);
+    if (idErr) { blockingErrors.push(idErr); continue; }
+    allExtIds.push(rid);
+    if (rParentId) allExtIds.push(rParentId);
   }
   const uniqueSkus: string[] = [], seenBatchExtIds = new Map<string, number>();
   const directBadRows = new Map<object, { extId: string; parentId?: string; reason: string }>();
   const poisonParentIds = new Set<string>();
-  const parsedRows: Array<{ idx: number; row: DouyinOrderCsvRow; extId: string; parentId?: string; idxKey: string; skuCode: string }> = [];
+  const markBadRow = (row: object, extId: string, parentId: string | undefined, reason: string) => {
+    directBadRows.set(row, { extId, ...(parentId ? { parentId } : {}), reason });
+    if (parentId) poisonParentIds.add(parentId);
+  };
+  const parsedRows: Array<{ idx: number; row: DouyinOrderCsvRow; extId: string; parentId?: string; skuCode: string }> = [];
   for (let i = 0; i < orderRows.length; i++) {
     const r = orderRows[i], rowLabel = `第 ${i + 1} 行`;
     if (!isPlainRowObject(r)) { blockingErrors.push(`${rowLabel}订单格式非法`); continue; }
     const id = safeTrimStr(r.externalOrderId), parentId = safeTrimStr(r.parentExternalOrderId), skuCode = safeTrimStr(r.skuCode);
     const firstBatchIdx = seenBatchExtIds.get(id);
-    const idErr = isCorruptedExcelOrderId(id) ? `${rowLabel}订单号疑似被 Excel 转为科学计数法或为空：${String(r.externalOrderId ?? "")}`
-      : parentId && isCorruptedExcelOrderId(parentId) ? `${rowLabel}主订单号疑似被 Excel 转为科学计数法或截断：${String(r.parentExternalOrderId ?? "")}`
-      : firstBatchIdx !== undefined ? `${rowLabel}订单号与第 ${firstBatchIdx + 1} 行重复：${id}` : undefined;
+    const idErr = checkExcelOrderIds(rowLabel, id, r.externalOrderId, parentId, r.parentExternalOrderId)
+      ?? (firstBatchIdx !== undefined ? `${rowLabel}订单号与第 ${firstBatchIdx + 1} 行重复：${id}` : undefined);
     if (idErr) { blockingErrors.push(idErr); continue; }
     seenBatchExtIds.set(id, i);
-    if (!skuCode) {
-      directBadRows.set(r as object, { extId: id || `row_${i + 1}`, ...(parentId ? { parentId } : {}), reason: `${rowLabel}缺少商家编码(款号)` });
-      if (parentId) poisonParentIds.add(parentId);
-      continue;
-    }
+    if (!skuCode) { markBadRow(r as object, id || `row_${i + 1}`, parentId || undefined, `${rowLabel}缺少商家编码(款号)`); continue; }
     const fieldErr = typeof r.qty !== "number" || !Number.isInteger(r.qty) || r.qty <= 0 ? `${rowLabel}数量非法：${String(r.qty)}`
       : typeof r.paidFen !== "number" || !Number.isSafeInteger(r.paidFen) || r.paidFen < 0 ? `${rowLabel}实付金额(分)须为非负整数：${String(r.paidFen)}` : undefined;
     if (fieldErr) { blockingErrors.push(fieldErr); continue; }
     if (!validateLogisticsTimestamps(r, rowLabel, blockingErrors, true)) continue;
-    const idxKey = externalOrderIndexId("douyin_online", id);
-    uniqueSkus.push(skuCode); allIdxKeys.push(idxKey);
-    parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, ...(parentId ? { parentId } : {}), idxKey, skuCode });
+    uniqueSkus.push(skuCode); allExtIds.push(id);
+    parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, ...(parentId ? { parentId } : {}), skuCode });
   }
   const [styleMap, existingIdxMap] = await Promise.all([
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus.map((s) => asSkuCode(s))),
-    getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, allIdxKeys.map((k) => asExternalOrderIndexId(k))),
+    getExternalOrderIndices(db, allExtIds, "dedup"),
   ]);
   for (const item of parsedRows) {
-    if (existingIdxMap.has(item.idxKey)) continue;
+    if (existingIdxMap.has(item.extId)) continue;
     const style = styleMap.get(item.skuCode);
-    if (!style || style.status !== "active") {
-      directBadRows.set(item.row as object, {
-        extId: item.extId,
-        ...(item.parentId ? { parentId: item.parentId } : {}),
-        reason: `第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`,
-      });
-      if (item.parentId) poisonParentIds.add(item.parentId);
-    }
+    if (!style || style.status !== "active") markBadRow(item.row as object, item.extId, item.parentId, `第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`);
   }
   const skippedOrderRowSet = new Set<object>(directBadRows.keys());
-  const skippedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }> = [];
-  for (const entry of directBadRows.values()) {
-    skippedOrderErrors.push({
-      externalOrderId: entry.extId,
-      ...(entry.parentId ? { parentExternalOrderId: entry.parentId } : {}),
-      reason: entry.reason,
-    });
-  }
+  const skippedOrderErrors = [...directBadRows.values()].map((e) => ({ externalOrderId: e.extId, ...(e.parentId ? { parentExternalOrderId: e.parentId } : {}), reason: e.reason }));
   let newOrderCount = 0, mergedIntoExistingPkgCount = 0, logisticsUpdatesCount = 0;
   const newRowMergeEntries: Array<{ mergeKey: string; hasParent: boolean }> = [], seenExtIds = new Set<string>();
+  const ambiguousOrderIndices: Array<{ readonly doc: ExternalOrderIndexDoc; readonly reason: string }> = [], ambiguousOrderExtIds = new Set<string>();
+  const pushSkipped = (item: { extId: string; parentId?: string }, reason: string) =>
+    skippedOrderErrors.push({ externalOrderId: item.extId, ...(item.parentId ? { parentExternalOrderId: item.parentId } : {}), reason });
   for (const item of parsedRows) {
     if (skippedOrderRowSet.has(item.row as object)) continue;
-    const existingIdx = existingIdxMap.get(item.idxKey);
+    const existingIdx = existingIdxMap.get(item.extId);
     const exists = Boolean(existingIdx) || seenExtIds.has(item.extId);
     seenExtIds.add(item.extId);
     if (exists) {
-      if (!existingIdx?.returnStationResale && (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs)) logisticsUpdatesCount++;
+      if (existingIdx) {
+        const cls = classifyExternalOrderIndex(existingIdx);
+        if (cls.kind === "ambiguous") {
+          ambiguousOrderIndices.push({ doc: existingIdx, reason: cls.reason });
+          ambiguousOrderExtIds.add(item.extId);
+          pushSkipped(item, `外部单号索引字段冲突或归属不明（${cls.reason}），已隔离待人工核查`);
+        } else if (cls.kind === "fulfillment" && (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs)) {
+          logisticsUpdatesCount++;
+        }
+      }
       continue;
     }
     if (item.parentId && poisonParentIds.has(item.parentId)) {
       skippedOrderRowSet.add(item.row as object);
-      skippedOrderErrors.push({
-        externalOrderId: item.extId,
-        parentExternalOrderId: item.parentId,
-        reason: `同父单 ${item.parentId} 含缺码或未上架款号，整父单隔离防拆包`,
-      });
+      pushSkipped(item, `同父单 ${item.parentId} 含缺码或未上架款号，整父单隔离防拆包`);
       continue;
     }
     newOrderCount++;
@@ -184,7 +179,7 @@ async function validateAndPreloadDouyinImport(
       if (pkg.mergeKey && (pkg.status === "confirming" || !pkg.assignedWeaverId)) pushToMapList(confirmingByMergeKey, pkg.mergeKey, pkg);
     }
     for (const { mergeKey, hasParent } of newRowMergeEntries) {
-      if (allowDouyinRowMerge(hasParent) && confirmingByMergeKey.get(mergeKey)?.some((p) => p.status === "confirming" || !p.assignedWeaverId)) {
+      if (hasParent && confirmingByMergeKey.get(mergeKey)?.some((p) => p.status === "confirming" || !p.assignedWeaverId)) {
         mergedIntoExistingPkgCount++;
       }
     }
@@ -194,16 +189,12 @@ async function validateAndPreloadDouyinImport(
       valid: blockingErrors.length === 0, blockingErrors, newOrderCount, mergedIntoExistingPkgCount, refundSignalsCount: refundRows?.length ?? 0, logisticsUpdatesCount,
       ...(skippedOrderErrors.length > 0 ? { skippedOrderErrors } : {}),
     },
-    styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet,
+    styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet, ambiguousOrderIndices, ambiguousOrderExtIds,
   };
 }
 export async function previewDouyinImport(
   db: DbAdapter, params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
 ): Promise<DouyinImportPreview> { return (await validateAndPreloadDouyinImport(db, params)).preview; }
-const mustTransitionOrPatchAftersaleTx = (
-  tx: DbReadWrite, pkg: OrderPackageDoc, patch: CasPatchInput<typeof COLLECTIONS.ORDER_PACKAGES>, now: number,
-): Promise<OrderPackageDoc> =>
-  mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, `包裹售后状态并发冲突 (${pkg._id})`);
 
 export async function commitDouyinImport(
   db: DbAdapter,
@@ -221,46 +212,45 @@ export async function commitDouyinImport(
   pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
   skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
 }> {
-  const { preview, styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet } = await validateAndPreloadDouyinImport(db, params);
+  const { preview, styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet, ambiguousOrderIndices, ambiguousOrderExtIds } = await validateAndPreloadDouyinImport(db, params);
   if (!preview.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), { errors: preview.blockingErrors });
   const now = params.nowUtcMs ?? Date.now();
+  const alertAdmin = (id: string, type: "after_sale" | "order_issue", relatedId: string, content: string) =>
+    ensureCriticalAlertTicket(db, { _id: id, userId: "admin", role: "admin", type, relatedId, nowUtcMs: now, content });
   const maxMin = params.maxSingleCustomerMin ?? await resolvePoolMergeMin(db, now, DEFAULT_MAX_SINGLE_CUSTOMER_MIN, params.doudianShopId);
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, cancelledInMake = 0;
   let earlyRefundChoiceQueued = 0, heldForRiskReview = 0, pendingReviewHeld = 0, autoUnfrozenCount = 0;
   const logCounts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };
   const needsAdminRefundExternalIds: string[] = [], cancelPickupPendingPackageIds: string[] = [], inTransitInterceptPackageIds: string[] = [], signedReturnPendingPackageIds: string[] = [];
   const refundRows = params.refundRows ?? [];
-  const refundLookupIds = refundRows.flatMap((r) => {
-    const rid = safeTrimStr(r.externalOrderId), rpid = safeTrimStr(r.parentExternalOrderId);
-    return rpid ? [rid, rpid] : [rid];
-  });
-  const refundResolvedMap = await resolveDouyinExternalOrderIndices(db, refundLookupIds, existingIdxMap);
-  const resolveRefundResolution = (r: DouyinRefundCsvRow) =>
-    resolveDoudianRefundTargets({
-      refundExternalOrderId: safeTrimStr(r.externalOrderId),
-      refundParentOrderId: safeTrimStr(r.parentExternalOrderId) || undefined,
-      lookupById: (id) => (refundResolvedMap.get(id) ?? []).filter((idx) => !idx.returnStationResale),
-      extractExtId: extractDouyinExtIdFromIndex,
+  const resolveTarget = (res: Awaited<ReturnType<typeof resolveDouyinExternalOrderIndices>>, extId: string, parentId?: string) => {
+    const rid = safeTrimStr(extId);
+    if (rid && (res.resaleIds.has(rid) || res.ambiguous.has(rid))) return { kind: "unmatched" as const, docs: [] as ExternalOrderIndexDoc[] };
+    return resolveDoudianRefundTargets({
+      refundExternalOrderId: rid, refundParentOrderId: safeTrimStr(parentId) || undefined,
+      lookupById: (id) => res.byId.get(id) ?? [], extractExtId: extractDouyinExternalOrderId,
     });
+  };
+  const refundResolved = await resolveDouyinExternalOrderIndices(db, collectDouyinLookupIds(refundRows), existingIdxMap);
+  const allAmbiguousIndices: Array<{ readonly doc: ExternalOrderIndexDoc; readonly reason: string }> = [
+    ...ambiguousOrderIndices, ...refundResolved.ambiguous.values(),
+  ];
+  const isIsolatedRefundId = (id: string) => Boolean(id && (refundResolved.resaleIds.has(id) || refundResolved.ambiguous.has(id)));
+  const resolveRefundResolution = (r: DouyinRefundCsvRow) => resolveTarget(refundResolved, r.externalOrderId, r.parentExternalOrderId);
   const unmatchedConfirmedSynthByParent = new Map<string, Set<string>>();
-  for (const r of refundRows) {
-    if (r.stage === "pending_review") continue;
-    const res = resolveRefundResolution(r);
-    if (res.kind === "ambiguous_synthetic_partial") {
-      addToMapSet(unmatchedConfirmedSynthByParent, res.parentId, safeTrimStr(r.externalOrderId));
-    }
-  }
   const activeRefundChildIds = new Set<string>(), activeRefundParentIds = new Set<string>(), anyActiveRefundParentIds = new Set<string>(), activeRefundPkgIds = new Set<string>();
   for (const r of refundRows) {
     const rid = safeTrimStr(r.externalOrderId), rpid = safeTrimStr(r.parentExternalOrderId);
-    if (!rid) continue;
+    if (!rid || isIsolatedRefundId(rid)) continue;
+    const res = resolveRefundResolution(r);
+    if (r.stage !== "pending_review" && res.kind === "ambiguous_synthetic_partial") addToMapSet(unmatchedConfirmedSynthByParent, res.parentId, rid);
     activeRefundChildIds.add(rid);
     if (rpid) {
       anyActiveRefundParentIds.add(rpid);
       if (rid === rpid) activeRefundParentIds.add(rpid);
     }
-    for (const matched of resolveRefundResolution(r).docs) {
-      activeRefundChildIds.add(extractDouyinExtIdFromIndex(matched));
+    for (const matched of res.docs) {
+      activeRefundChildIds.add(extractDouyinExternalOrderId(matched));
       const matchedParent = safeTrimStr(matched.parentExternalOrderId);
       if (matchedParent) anyActiveRefundParentIds.add(matchedParent);
       if (matched.packageId) activeRefundPkgIds.add(matched.packageId);
@@ -285,99 +275,61 @@ export async function commitDouyinImport(
     closedEntriesInput.push({ externalOrderId: extId });
   }
   if (closedEntriesInput.length > 0) {
-    const closedLookupIds = closedEntriesInput.flatMap((e) => (e.parentExternalOrderId ? [e.externalOrderId, e.parentExternalOrderId] : [e.externalOrderId]));
-    const closedResolvedMap = await resolveDouyinExternalOrderIndices(db, closedLookupIds), closedByPkg = new Map<string, Set<string>>();
+    const closedResolved = await resolveDouyinExternalOrderIndices(db, collectDouyinLookupIds(closedEntriesInput)), closedByPkg = new Map<string, Set<string>>();
+    allAmbiguousIndices.push(...closedResolved.ambiguous.values());
     for (const entry of closedEntriesInput) {
-      const resolved = resolveDoudianRefundTargets({
-        refundExternalOrderId: entry.externalOrderId,
-        refundParentOrderId: entry.parentExternalOrderId,
-        lookupById: (id) => (closedResolvedMap.get(id) ?? []).filter((idx) => !idx.returnStationResale),
-        extractExtId: extractDouyinExtIdFromIndex,
-      });
+      const resolved = resolveTarget(closedResolved, entry.externalOrderId, entry.parentExternalOrderId);
       if (resolved.kind === "ambiguous_synthetic_partial") {
-        if (!activeRefundParentIds.has(resolved.parentId) && !anyActiveRefundParentIds.has(resolved.parentId)) {
+        if (!anyActiveRefundParentIds.has(resolved.parentId)) {
           for (const idx of resolved.docs) {
-            const childExtId = extractDouyinExtIdFromIndex(idx);
-            if (!idx.packageId || isProtectedActiveRefundId(childExtId)) continue;
-            addToMapSet(closedByPkg, idx.packageId, childExtId);
+            const childExtId = extractDouyinExternalOrderId(idx);
+            if (idx.packageId && !isProtectedActiveRefundId(childExtId)) addToMapSet(closedByPkg, idx.packageId, childExtId);
           }
         }
         continue;
       }
       for (const idx of resolved.docs) {
-        const childExtId = extractDouyinExtIdFromIndex(idx);
-        const idxParentId = safeTrimStr(idx.parentExternalOrderId);
+        const childExtId = extractDouyinExternalOrderId(idx), idxParentId = safeTrimStr(idx.parentExternalOrderId);
         if (entry.parentExternalOrderId && entry.externalOrderId !== entry.parentExternalOrderId && childExtId !== entry.externalOrderId) continue;
-        if (!idx.packageId || isProtectedActiveRefundId(childExtId) || (idxParentId && (activeRefundParentIds.has(idxParentId) || anyActiveRefundParentIds.has(idxParentId)))) continue;
+        if (!idx.packageId || isProtectedActiveRefundId(childExtId) || (idxParentId && anyActiveRefundParentIds.has(idxParentId))) continue;
         addToMapSet(closedByPkg, idx.packageId, entry.externalOrderId);
         addToMapSet(closedByPkg, idx.packageId, childExtId);
       }
     }
-    const closedShipMap = closedByPkg.size > 0
-      ? await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, [...closedByPkg.keys()].map((pid) => shipmentId(pid)))
-      : new Map<string, ShipmentDoc>();
+    const closedShipMap = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, [...closedByPkg.keys()].map((pid) => shipmentId(pid)));
     for (const [pkgId, closedSet] of closedByPkg.entries()) {
       const pkgHasOtherActiveRefund = activeRefundPkgIds.has(pkgId);
       const shipStatus = closedShipMap.get(shipmentId(pkgId))?.status;
+      const canCloseOnPkg = (cur: OrderPackageDoc, id: string, st: string): boolean =>
+        closedSet.has(id) && !isProtectedActiveRefundId(id) && (st === "pending_review" || (cur.status === "signed" && cur.aftersaleState === "signed_return_pending" && st === "confirmed"));
+      const buildClosedAftersalePatch = (cur: OrderPackageDoc, note?: string) =>
+        buildNormalizedPackageAftersalePatch({
+          pkg: cur, mutateMap: (m) => { for (const id of Object.keys(m)) if (canCloseOnPkg(cur, id, m[id]!)) delete m[id]; },
+          shipStatus, now, ...(note ? { note } : {}),
+        });
       const upd = await atomicSpecValidatedTransition(
-        db,
-        COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId),
+        db, COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId),
         (cur) => {
           if (!cur.aftersaleState || !CLOSED_AFTERSALE_UNFREEZE_STATES.has(cur.aftersaleState) || REFUND_TERMINAL_STATUSES.has(cur.status)) return false;
-          const allowConfirmedReturnUnfreeze = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
-          const canCloseEntry = (id: string, st: string): boolean =>
-            closedSet.has(id) && !isProtectedActiveRefundId(id) && (st === "pending_review" || (allowConfirmedReturnUnfreeze && st === "confirmed"));
+          const allowConfirmed = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
           const mapEntries = cur.orderAftersaleMap ? Object.entries(cur.orderAftersaleMap) : [];
           const hasMatchingPending = mapEntries.length > 0
-            ? mapEntries.some(([id, st]) => canCloseEntry(id, st))
-            : (cur.aftersaleOrderIds ?? []).some((id) => closedSet.has(id) && !isProtectedActiveRefundId(id) && (allowConfirmedReturnUnfreeze || !(cur.confirmedRefundOrderIds ?? []).includes(id)));
+            ? mapEntries.some(([id, st]) => canCloseOnPkg(cur, id, st))
+            : (cur.aftersaleOrderIds ?? []).some((id) => closedSet.has(id) && !isProtectedActiveRefundId(id) && (allowConfirmed || !(cur.confirmedRefundOrderIds ?? []).includes(id)));
           if (!hasMatchingPending) return false;
-          if (pkgHasOtherActiveRefund) {
-            const probe = buildNormalizedPackageAftersalePatch({
-              pkg: cur,
-              mutateMap: (m) => {
-                for (const id of Object.keys(m)) {
-                  if (canCloseEntry(id, m[id]!)) delete m[id];
-                }
-              },
-              shipStatus,
-              now,
-            });
-            if (!probe.aftersaleState) return false;
-          }
-          return true;
+          return !pkgHasOtherActiveRefund || Boolean(buildClosedAftersalePatch(cur).aftersaleState);
         },
         (cur) => {
-          const allowConfirmedReturnUnfreeze = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
-          const normalized = buildNormalizedPackageAftersalePatch({
-            pkg: cur,
-            mutateMap: (m) => {
-              for (const id of Object.keys(m)) {
-                if (closedSet.has(id) && !isProtectedActiveRefundId(id) && (m[id] === "pending_review" || (allowConfirmedReturnUnfreeze && m[id] === "confirmed"))) {
-                  delete m[id];
-                }
-              }
-            },
-            shipStatus,
-            now,
-            note: allowConfirmedReturnUnfreeze ? "抖店退货/仲裁已关闭，已自动解冻恢复 D+7 结算" : "买家已撤销抖店退款申请，已自动解冻恢复履约",
-          });
+          const allowConfirmed = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
+          const normalized = buildClosedAftersalePatch(cur, allowConfirmed ? "抖店退货/仲裁已关闭，已自动解冻恢复 D+7 结算" : "买家已撤销抖店退款申请，已自动解冻恢复履约");
           const shouldAutoRestoreAwaitingSeal =
-            cur.status === "manual_hold" &&
-            !normalized.aftersaleState &&
-            cur.preHoldStatus === "awaiting_seal" &&
-            !cur.pendingRiskHoldReason &&
-            Boolean(cur.assignedWeaverId) &&
-            (!shipStatus || shipStatus === "cancelled" || shipStatus === "awaiting_seal" || shipStatus === "ready_to_ship") &&
-            canTransition(ORDER_PACKAGE_STATUS_SPEC, cur.status, "awaiting_seal");
-          const resetStallOnMakingUnfreeze = cur.status === "making" && !normalized.aftersaleState;
+            cur.status === "manual_hold" && !normalized.aftersaleState && cur.preHoldStatus === "awaiting_seal" && !cur.pendingRiskHoldReason && Boolean(cur.assignedWeaverId) &&
+            (!shipStatus || shipStatus === "cancelled" || shipStatus === "awaiting_seal" || shipStatus === "ready_to_ship") && canTransition(ORDER_PACKAGE_STATUS_SPEC, cur.status, "awaiting_seal");
           return {
-            ...cur,
-            ...normalized,
-            ...(resetStallOnMakingUnfreeze ? { lastProgressAt: now, stallPromptedAt: undefined } : {}),
+            ...cur, ...normalized,
+            ...(cur.status === "making" && !normalized.aftersaleState ? { lastProgressAt: now, stallPromptedAt: undefined } : {}),
             ...(shouldAutoRestoreAwaitingSeal ? { status: "awaiting_seal" as const, preHoldStatus: undefined } : {}),
-            version: cur.version + 1,
-            updatedAt: now,
+            version: cur.version + 1, updatedAt: now,
           };
         },
       );
@@ -391,20 +343,24 @@ export async function commitDouyinImport(
     const res = resolveRefundResolution(ref);
     if (res.kind === "ambiguous_synthetic_partial" && ref.stage !== "pending_review") {
       const confirmedCountForParent = unmatchedConfirmedSynthByParent.get(res.parentId)?.size ?? 0;
-      if (confirmedCountForParent < res.docs.length) {
+      const maxSlotNo = res.docs.reduce((mx, d) => {
+        const m = /_(\d+)$/.exec(extractDouyinExternalOrderId(d));
+        return m?.[1] ? Math.max(mx, Number(m[1])) : mx;
+      }, 0);
+      if (confirmedCountForParent < Math.max(2, res.docs.length, maxSlotNo)) {
         for (const doc of res.docs) {
           if (!doc.packageId) continue;
           const entry = ambiguousSynthRefundByPkg.get(doc.packageId) ?? {
             ref, requestedExtId, parentId: res.parentId, synthExtIds: new Set<string>(),
           };
-          entry.synthExtIds.add(extractDouyinExtIdFromIndex(doc));
+          entry.synthExtIds.add(extractDouyinExternalOrderId(doc));
           ambiguousSynthRefundByPkg.set(doc.packageId, entry);
         }
         continue;
       }
     }
     for (const preIdx of res.docs) {
-      refundTargetEntries.push({ ref, requestedExtId, preIdx, childExtId: extractDouyinExtIdFromIndex(preIdx) });
+      refundTargetEntries.push({ ref, requestedExtId, preIdx, childExtId: extractDouyinExternalOrderId(preIdx) });
     }
   }
   for (const [pkgId, ambig] of ambiguousSynthRefundByPkg.entries()) {
@@ -415,31 +371,21 @@ export async function commitDouyinImport(
       if (!pkg || REFUND_TERMINAL_STATUSES.has(pkg.status)) return { held: false };
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
       const note = `多SKU合成子单局部退单待核对（真实退单 ${ambig.requestedExtId}，父单 ${ambig.parentId}）${cleanReason ? `：${cleanReason}` : ""}，已冻结防错发与防误杀`;
-      if (pkg.status === "shipped" || pkg.status === "signed") {
-        const afterPatch = buildNormalizedPackageAftersalePatch({
-          pkg, mutateMap: (m) => { for (const id of synthIds) m[id] = "confirmed"; }, shipStatus: sh?.status, now, note,
-        });
-        await mustTransitionOrPatchAftersaleTx(tx, pkg, afterPatch, now);
-        return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId, needsAdmin: true };
-      }
-      if ((pkg.status === "ready_to_ship" || pkg.status === "manual_hold") && sh?.status === "pickup_scheduled") {
-        const afterPatch = buildNormalizedPackageAftersalePatch({
-          pkg, mutateMap: (m) => { for (const id of synthIds) m[id] = "pending_review"; }, forcedState: "cancel_pickup_pending", shipStatus: sh.status, now, note,
-        });
-        await mustTransitionOrPatchAftersaleTx(tx, pkg, afterPatch, now);
-        return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId, cancelPickup: true };
-      }
+      const isShippedOrSigned = pkg.status === "shipped" || pkg.status === "signed";
+      const isPickupScheduled = !isShippedOrSigned && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold") && sh?.status === "pickup_scheduled";
       const afterPatch = buildNormalizedPackageAftersalePatch({
-        pkg, mutateMap: (m) => { for (const id of synthIds) m[id] = "pending_review"; }, forcedState: "pending_review", shipStatus: sh?.status, now, note,
+        pkg, mutateMap: (m) => { for (const id of synthIds) m[id] = isShippedOrSigned ? "confirmed" : "pending_review"; },
+        ...(isShippedOrSigned ? {} : { forcedState: isPickupScheduled ? ("cancel_pickup_pending" as const) : ("pending_review" as const) }),
+        shipStatus: sh?.status, now, note,
       });
-      if ((pkg.status === "confirming" || pkg.status === "waiting_dispatch" || pkg.status === "offered") && canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) {
+      if (!isShippedOrSigned && !isPickupScheduled && (pkg.status === "confirming" || pkg.status === "waiting_dispatch" || pkg.status === "offered") && canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) {
         const rev = await reversePackageInTx(tx, pkg, {
           toStatus: "manual_hold", patch: afterPatch, ...(pkg.status === "offered" ? { revokeOffer: {}, releaseStock: true } : {}), nowUtcMs: now,
         });
         return rev.moved ? { held: true, pkgStatus: "manual_hold", weaverId: pkg.assignedWeaverId } : { held: false };
       }
-      await mustTransitionOrPatchAftersaleTx(tx, pkg, afterPatch, now);
-      return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId };
+      await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, afterPatch, now, `包裹售后状态并发冲突 (${pkg._id})`);
+      return { held: true, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId, ...(isPickupScheduled ? { cancelPickup: true } : {}), ...(isShippedOrSigned ? { needsAdmin: true } : {}) };
     });
     if (ambigOutcome.held) {
       pendingReviewHeld++;
@@ -451,15 +397,10 @@ export async function commitDouyinImport(
         if (ambigOutcome.pkgStatus === "shipped") inTransitInterceptPackageIds.push(pkgId);
         else if (ambigOutcome.pkgStatus === "signed") signedReturnPendingPackageIds.push(pkgId);
       }
-      await ensureCriticalAlertTicket(db, {
-        _id: `tkt_dy_ambig_synth_ref_${pkgId}`,
-        userId: "admin",
-        role: "admin",
-        type: "after_sale",
-        relatedId: pkgId,
-        nowUtcMs: now,
-        content: `多SKU合成子单局部退单歧义冻结（包裹 ${pkgId}，父单 ${ambig.parentId}，真实退单号 ${ambig.requestedExtId}，涉及合成槽位 ${synthIds.join("/")}）：已暂停自动派单/发件且保留未退商品，请运营核对后拆单或收口`,
-      });
+      await alertAdmin(
+        `tkt_dy_ambig_synth_ref_${pkgId}`, "after_sale", pkgId,
+        `多SKU合成子单局部退单歧义冻结（包裹 ${pkgId}，父单 ${ambig.parentId}，真实退单号 ${ambig.requestedExtId}，涉及合成槽位 ${synthIds.join("/")}）：已暂停自动派单/发件且保留未退商品，请运营核对后拆单或收口`,
+      );
     }
   }
   const refundTargetPkgIds = [...new Set(refundTargetEntries.map((e) => e.preIdx.packageId).filter(Boolean))];
@@ -484,7 +425,7 @@ export async function commitDouyinImport(
       kind: "none" | "pre" | "post" | "early_choice" | "pending_hold" | "cancel_pickup" | "needs_admin";
       compactWeaverId?: string; pkgId?: string; pkgStatus?: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; splitSealedHoldPkgId?: string;
     }> => {
-      const idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, preIdx._id);
+      const idx = await getExternalOrderIndex(tx, childExtId, "fulfillment");
       const ord = idx ? await tx.get<OrderDoc>(COLLECTIONS.ORDERS, idx.orderId) : null;
       if (!idx || ord?.status === "refunded") return { kind: "none" };
       const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId);
@@ -496,44 +437,22 @@ export async function commitDouyinImport(
           const targetStage: "pending_review" | "confirmed" = ref.stage === "pending_review" ? "pending_review" : "confirmed";
           const curStage = pkg.orderAftersaleMap?.[childExtId];
           if (pkg.aftersaleState !== nextState || curStage !== targetStage || (cleanRetTrack && pkg.aftersaleReturnTrackingNo !== cleanRetTrack) || mergedAftersaleOrders.length !== (pkg.aftersaleOrderIds?.length ?? 0)) {
-            const afterPatch = buildNormalizedPackageAftersalePatch({
-              pkg,
-              mutateMap: (m) => { m[childExtId] = targetStage; },
-              forcedState: nextState,
-              now,
-              note: cleanReason,
-            });
-            await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, {
-              ...afterPatch,
-              ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}),
-            }, now, "包裹售后状态并发冲突");
+            const afterPatch = buildNormalizedPackageAftersalePatch({ pkg, mutateMap: (m) => { m[childExtId] = targetStage; }, forcedState: nextState, now, note: cleanReason });
+            await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, { ...afterPatch, ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}) }, now, "包裹售后状态并发冲突");
           }
         }
         return { kind: "needs_admin", pkgId: pkg._id, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId };
       }
       if (ref.stage === "pending_review") {
         const alreadyPending = Boolean(pkg.orderAftersaleMap ? pkg.orderAftersaleMap[childExtId] === "pending_review" : (pkg.pendingAftersaleOrderIds ?? []).includes(childExtId));
-        if (pkg.aftersaleState === "cancel_pickup_pending") {
-          if (alreadyPending) return { kind: "none" };
-          const afterPatch = buildNormalizedPackageAftersalePatch({
-            pkg,
-            mutateMap: (m) => { if (m[childExtId] !== "confirmed") m[childExtId] = "pending_review"; },
-            forcedState: "cancel_pickup_pending",
-            now,
-            note: pkg.aftersaleNote || cleanReason || "同包其他子单存在待审核退款",
-          });
-          const ok = await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, afterPatch, now).then((r) => r.updated);
-          return ok ? { kind: "pending_hold", pkgId: pkg._id, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId } : { kind: "none" };
-        }
-        if (pkg.aftersaleState === "pending_review" && alreadyPending && (pkg.aftersaleOrderIds ?? []).includes(childExtId)) return { kind: "none" };
+        const isCancelPending = pkg.aftersaleState === "cancel_pickup_pending";
+        if ((isCancelPending && alreadyPending) || (pkg.aftersaleState === "pending_review" && alreadyPending && (pkg.aftersaleOrderIds ?? []).includes(childExtId))) return { kind: "none" };
         const afterPatch = buildNormalizedPackageAftersalePatch({
-          pkg,
-          mutateMap: (m) => { m[childExtId] = "pending_review"; },
-          forcedState: "pending_review",
-          now,
-          note: cleanReason || "抖店买家申请退款（待商家审核，已冻结发件/派单）",
+          pkg, mutateMap: (m) => { if (!isCancelPending || m[childExtId] !== "confirmed") m[childExtId] = "pending_review"; },
+          forcedState: isCancelPending ? "cancel_pickup_pending" : "pending_review", now,
+          note: isCancelPending ? (pkg.aftersaleNote || cleanReason || "同包其他子单存在待审核退款") : (cleanReason || "抖店买家申请退款（待商家审核，已冻结发件/派单）"),
         });
-        const ok = await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, afterPatch, now, (cur) => cur.aftersaleState !== "cancel_pickup_pending").then((r) => r.updated);
+        const ok = await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, afterPatch, now, isCancelPending ? undefined : (cur) => cur.aftersaleState !== "cancel_pickup_pending").then((r) => r.updated);
         return ok ? { kind: "pending_hold", pkgId: pkg._id, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId } : { kind: "none" };
       }
       if (pkg.status === "ready_to_ship" || pkg.status === "manual_hold") {
@@ -542,11 +461,7 @@ export async function commitDouyinImport(
           const alreadyConfirmed = Boolean(pkg.orderAftersaleMap ? pkg.orderAftersaleMap[childExtId] === "confirmed" : (pkg.confirmedRefundOrderIds ?? []).includes(childExtId));
           if (pkg.aftersaleState === "cancel_pickup_pending" && alreadyConfirmed) return { kind: "none" };
           const afterPatch = buildNormalizedPackageAftersalePatch({
-            pkg,
-            mutateMap: (m) => { m[childExtId] = "confirmed"; },
-            forcedState: "cancel_pickup_pending",
-            shipStatus: sh.status,
-            now,
+            pkg, mutateMap: (m) => { m[childExtId] = "confirmed"; }, forcedState: "cancel_pickup_pending", shipStatus: sh.status, now,
             note: cleanReason || "买家已确认退单，待工作站自动去抖店取消预约快递单",
           });
           const ok = await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, afterPatch, now).then((r) => r.updated);
@@ -597,37 +512,29 @@ export async function commitDouyinImport(
       if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, pkg, isRestockableItem, now);
       return { kind: isPreMake ? "pre" : "post", compactWeaverId: isPreMake ? undefined : pkg.assignedWeaverId };
     });
-    if (refundOutcome.kind === "pre") cancelledPreMake++;
-    else if (refundOutcome.kind === "early_choice") {
-      earlyRefundChoiceQueued++;
-      if (refundOutcome.weaverId) await compactWeaverQueue(db, refundOutcome.weaverId, now);
-    } else if (refundOutcome.kind === "pending_hold") {
-      pendingReviewHeld++;
-      if (refundOutcome.pkgStatus === "making" && refundOutcome.weaverId) await compactWeaverQueue(db, refundOutcome.weaverId, now);
-    } else if (refundOutcome.kind === "cancel_pickup" && refundOutcome.pkgId) cancelPickupPendingPackageIds.push(refundOutcome.pkgId);
-    else if (refundOutcome.kind === "post") {
-      cancelledInMake++;
-      if (refundOutcome.compactWeaverId) await compactWeaverQueue(db, refundOutcome.compactWeaverId, now);
-      if (refundOutcome.splitSealedHoldPkgId) {
-        await ensureCriticalAlertTicket(db, {
-          _id: `tkt_dy_split_seal_hold_${refundOutcome.splitSealedHoldPkgId}_${childExtId}`,
-          userId: "admin",
-          role: "admin",
-          type: "after_sale",
-          relatedId: refundOutcome.splitSealedHoldPkgId,
-          nowUtcMs: now,
-          content: `合包局部退单（退单 ${childExtId}）拆除了已封袋包裹 ${refundOutcome.splitSealedHoldPkgId}，剩余未退商品已挂起为 manual_hold 并作废原封袋码，请通知织女拆袋重新贴码后放行`,
-        });
+      let compactWeaverId: string | undefined;
+      if (refundOutcome.kind === "pre") cancelledPreMake++;
+      else if (refundOutcome.kind === "early_choice") { earlyRefundChoiceQueued++; compactWeaverId = refundOutcome.weaverId; }
+      else if (refundOutcome.kind === "pending_hold") { pendingReviewHeld++; if (refundOutcome.pkgStatus === "making") compactWeaverId = refundOutcome.weaverId; }
+      else if (refundOutcome.kind === "cancel_pickup" && refundOutcome.pkgId) cancelPickupPendingPackageIds.push(refundOutcome.pkgId);
+      else if (refundOutcome.kind === "post") {
+        cancelledInMake++; compactWeaverId = refundOutcome.compactWeaverId;
+        if (refundOutcome.splitSealedHoldPkgId) {
+          await alertAdmin(
+            `tkt_dy_split_seal_hold_${refundOutcome.splitSealedHoldPkgId}_${childExtId}`, "after_sale", refundOutcome.splitSealedHoldPkgId,
+            `合包局部退单（退单 ${childExtId}）拆除了已封袋包裹 ${refundOutcome.splitSealedHoldPkgId}，剩余未退商品已挂起为 manual_hold 并作废原封袋码，请通知织女拆袋重新贴码后放行`,
+          );
+        }
+      } else if (refundOutcome.kind === "needs_admin") {
+        needsAdminRefundExternalIds.push(childExtId);
+        if (refundOutcome.pkgId && refundOutcome.pkgStatus === "shipped") inTransitInterceptPackageIds.push(refundOutcome.pkgId);
+        else if (refundOutcome.pkgId && refundOutcome.pkgStatus === "signed") signedReturnPendingPackageIds.push(refundOutcome.pkgId);
+        await alertAdmin(
+          `tkt_dy_postship_ref_${childExtId}`, "after_sale", refundOutcome.pkgId ?? childExtId,
+          `抖店已发/已签收订单退单预警（订单 ${childExtId}，包裹 ${refundOutcome.pkgId ?? "未知"} 当前状态 ${refundOutcome.pkgStatus ?? "未知"}，请运营跟进退货站点或售后处理）`,
+        );
       }
-    } else if (refundOutcome.kind === "needs_admin") {
-      needsAdminRefundExternalIds.push(childExtId);
-      if (refundOutcome.pkgId && refundOutcome.pkgStatus === "shipped") inTransitInterceptPackageIds.push(refundOutcome.pkgId);
-      else if (refundOutcome.pkgId && refundOutcome.pkgStatus === "signed") signedReturnPendingPackageIds.push(refundOutcome.pkgId);
-      await ensureCriticalAlertTicket(db, {
-        _id: `tkt_dy_postship_ref_${childExtId}`, userId: "admin", role: "admin", type: "after_sale", relatedId: refundOutcome.pkgId ?? childExtId, nowUtcMs: now,
-        content: `抖店已发/已签收订单退单预警（订单 ${childExtId}，包裹 ${refundOutcome.pkgId ?? "未知"} 当前状态 ${refundOutcome.pkgStatus ?? "未知"}，请运营跟进退货站点或售后处理）`,
-      });
-    }
+      if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
   }
   const batchOrderExtIds = new Set(params.orderRows.map((o) => o.externalOrderId.trim()).filter(Boolean));
   const synthSlotIdsByParent = new Map<string, Set<string>>();
@@ -645,10 +552,10 @@ export async function commitDouyinImport(
     if (pid && isSyntheticChildOfParent(cid, pid)) recordSynthSlot(pid, cid);
   }
   if (synthSlotIdsByParent.size > 0) {
-    const dbSiblingIndices = await findWhereChunked<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, "parentExternalOrderId", [...synthSlotIdsByParent.keys()]);
+    const dbSiblingIndices = await findExternalOrderIndicesByParent(db, [...synthSlotIdsByParent.keys()]);
     for (const idx of dbSiblingIndices) {
       const pid = safeTrimStr(idx.parentExternalOrderId);
-      const cid = extractDouyinExtIdFromIndex(idx);
+      const cid = extractDouyinExternalOrderId(idx);
       if (pid && isSyntheticChildOfParent(cid, pid)) recordSynthSlot(pid, cid);
     }
   }
@@ -658,8 +565,8 @@ export async function commitDouyinImport(
   const pendingReviewByExt = new Map<string, DouyinRefundCsvRow>(), pendingReviewByParent = new Map<string, DouyinRefundCsvRow>(), fallbackPendingByParent = new Map<string, DouyinRefundCsvRow>();
   for (const r of refundRows) {
     const rid = safeTrimStr(r.externalOrderId), rpid = safeTrimStr(r.parentExternalOrderId);
-    if (!rid) continue;
-    const isUnmatchedChild = Boolean(rpid && rid !== rpid && !(refundResolvedMap.get(rid)?.length) && !batchOrderExtIds.has(rid));
+    if (!rid || isIsolatedRefundId(rid)) continue;
+    const isUnmatchedChild = Boolean(rpid && rid !== rpid && !(refundResolved.byId.get(rid)?.length) && !batchOrderExtIds.has(rid));
     if (r.stage !== "pending_review") {
       refundedExtIds.add(rid);
       if (rpid) {
@@ -679,13 +586,17 @@ export async function commitDouyinImport(
     }
   }
   const admittedOrderRows = params.orderRows.filter((r) => !skippedOrderRowSet.has(r as object));
-  const existingPkgIdsToCheck = [...new Set(admittedOrderRows.map((r) => existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()))?.packageId).filter((id): id is PackageId => Boolean(id)))];
-  const [logisticsPkgCache, logisticsShipCache] = existingPkgIdsToCheck.length > 0
-    ? await Promise.all([getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, existingPkgIdsToCheck), getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, existingPkgIdsToCheck.map((pid) => shipmentId(pid)))])
-    : [new Map<string, OrderPackageDoc>(), new Map<string, ShipmentDoc>()];
+  const existingPkgIdsToCheck = [...new Set(admittedOrderRows.map((r) => {
+    const idx = existingIdxMap.get(r.externalOrderId.trim());
+    return isFulfillmentExternalOrderIndex(idx) ? idx.packageId : undefined;
+  }).filter((id): id is PackageId => Boolean(id)))];
+  const [logisticsPkgCache, logisticsShipCache] = await Promise.all([
+    getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, existingPkgIdsToCheck),
+    getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, existingPkgIdsToCheck.map((pid) => shipmentId(pid))),
+  ]);
   const orderRowGroups = new Map<string, DouyinOrderCsvRow[]>();
   for (const r of admittedOrderRows) {
-    const existingIdx = existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()));
+    const existingIdx = existingIdxMap.get(r.externalOrderId.trim());
     pushToMapList(orderRowGroups, existingIdx ? `pkg:${existingIdx.packageId}` : `mk:${buildCustomerMergeKey(r)}`, r);
   }
   const UNSHIPPED_UPDATE_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(NEAR_DUE_WATCHED);
@@ -694,20 +605,22 @@ export async function commitDouyinImport(
   const deferredCommitWeaverStats: Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }> = [];
   await runBounded([...orderRowGroups.values()], 16, async (groupRows) => {
     for (const r of groupRows) {
-      const extId = r.externalOrderId.trim(), idxKey = externalOrderIndexId("douyin_online", extId), existingIdx = existingIdxMap.get(idxKey);
+      const extId = r.externalOrderId.trim(), existingIdx = existingIdxMap.get(extId);
       if (existingIdx) {
-        if (existingIdx.returnStationResale) continue;
+        const liveIdx = isFulfillmentExternalOrderIndex(existingIdx) ? await getExternalOrderIndex(db, extId, "fulfillment") : null;
+        if (!liveIdx) continue;
         if (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) {
-          await syncDouyinPackageLogistics(db, logisticsPkgCache, existingIdx.packageId, r, now, logCounts, logisticsShipCache, deferredCommitWeaverStats);
+          await syncDouyinPackageLogistics(db, logisticsPkgCache, liveIdx.packageId, r, now, logCounts, logisticsShipCache, deferredCommitWeaverStats);
         }
-        const curPkg = logisticsPkgCache.get(existingIdx.packageId) ?? (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, existingIdx.packageId));
-        if (curPkg && UNSHIPPED_UPDATE_STATUSES.has(curPkg.status)) {
+        const curPkg = logisticsPkgCache.get(liveIdx.packageId) ?? (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, liveIdx.packageId));
+        if (curPkg && UNSHIPPED_UPDATE_STATUSES.has(curPkg.status) && curPkg.externalOrderIds.includes(extId)) {
           const nextProv = safeTrimStr(r.province), nextCity = safeTrimStr(r.city);
           const curProv = safeTrimStr(curPkg.buyerProvince), curCity = safeTrimStr(curPkg.buyerCity);
-          const provBackfill = Boolean(isAddressPlaceholder(curProv) && !isAddressPlaceholder(nextProv));
-          const cityBackfill = Boolean(isAddressPlaceholder(curCity) && !isAddressPlaceholder(nextCity));
-          const provChanged = Boolean(!isAddressPlaceholder(nextProv) && !isAddressPlaceholder(curProv) && normalizeProvinceBase(nextProv) !== normalizeProvinceBase(curProv));
-          const cityChanged = Boolean(!isAddressPlaceholder(nextCity) && !isAddressPlaceholder(curCity) && nextCity !== curCity);
+      const hasNextProv = !isAddressPlaceholder(nextProv), hasCurProv = !isAddressPlaceholder(curProv);
+      const hasNextCity = !isAddressPlaceholder(nextCity), hasCurCity = !isAddressPlaceholder(curCity);
+      const provBackfill = !hasCurProv && hasNextProv, cityBackfill = !hasCurCity && hasNextCity;
+      const provChanged = hasNextProv && hasCurProv && normalizeProvinceBase(nextProv) !== normalizeProvinceBase(curProv);
+      const cityChanged = hasNextCity && hasCurCity && nextCity !== curCity;
           const addrChanged = provChanged || cityChanged;
           const inTags = Array.isArray(r.doudianRiskTags) ? r.doudianRiskTags.map(safeTrimStr).filter(Boolean) : [];
           const mergedTags = [...new Set([...(curPkg.doudianRiskTags ?? []), ...inTags, ...(addrChanged ? ["已改地址"] : [])])];
@@ -722,20 +635,18 @@ export async function commitDouyinImport(
           const urgentUpgrade = curPkg.status === "confirming" && isUrgentBreakRegionProtect({ promisedShipDeadlineAt: effectiveDeadline, doudianRiskTags: mergedTags }, now) && (curPkg.dispatchableAt > now || curPkg.regionProtectUntilAt !== undefined);
           if (addrChanged || provBackfill || cityBackfill || tagsChanged || noteChanged || deadlineChanged || rowAftersalePending || urgentUpgrade) {
             const nextPreAction = classifyDoudianPreDispatchAction({ buyerNote: nextNote, doudianRiskTags: mergedTags });
+            const triggerRiskHold = addrChanged || nextPreAction === "hold_for_review";
             const curShipForHold = curPkg.status === "ready_to_ship"
               ? (logisticsShipCache.get(shipmentId(curPkg._id)) ?? (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(curPkg._id))))
               : null;
             const readyToShipCanHold = curPkg.status === "ready_to_ship" && (!curShipForHold || curShipForHold.status === "ready_to_ship" || curShipForHold.status === "awaiting_seal") && !curShipForHold?.trackingNo;
-            const shouldHoldPreMake = (addrChanged || nextPreAction === "hold_for_review") && (PRE_MAKE_HOLD_STATUSES.has(curPkg.status) || readyToShipCanHold) && canTransition(ORDER_PACKAGE_STATUS_SPEC, curPkg.status, "manual_hold");
-            const deferredRiskReason = (addrChanged || nextPreAction === "hold_for_review") && MID_MAKE_DEFERRED_HOLD_STATUSES.has(curPkg.status)
+            const shouldHoldPreMake = triggerRiskHold && (PRE_MAKE_HOLD_STATUSES.has(curPkg.status) || readyToShipCanHold) && canTransition(ORDER_PACKAGE_STATUS_SPEC, curPkg.status, "manual_hold");
+            const deferredRiskReason = triggerRiskHold && MID_MAKE_DEFERRED_HOLD_STATUSES.has(curPkg.status)
               ? `${addrChanged ? `在途改址至 ${nextProv || curPkg.buyerProvince}${nextCity || curPkg.buyerCity}` : "在途新增高危风险标签或备注"}${nextNote ? `（${nextNote}）` : ""}`
               : undefined;
             const rowAftersalePatch = rowAftersalePending
               ? buildNormalizedPackageAftersalePatch({
-                  pkg: curPkg,
-                  mutateMap: (m) => { m[extId] = "pending_review"; },
-                  forcedState: "pending_review",
-                  now,
+                  pkg: curPkg, mutateMap: (m) => { m[extId] = "pending_review"; }, forcedState: "pending_review", now,
                   note: "订单表检测到进行中售后，已冻结履约防错发",
                 })
               : {};
@@ -752,11 +663,12 @@ export async function commitDouyinImport(
               ...(deferredRiskReason ? { pendingRiskHoldReason: deferredRiskReason } : {}),
               ...rowAftersalePatch,
             };
-            let updatedPkg: OrderPackageDoc | null = null;
-            if (shouldHoldPreMake) {
-              const heldRes = await db.transaction(async (tx) => {
-                const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, curPkg._id);
-                if (!fresh || fresh.version !== curPkg.version || !canTransition(ORDER_PACKAGE_STATUS_SPEC, fresh.status, "manual_hold")) return null;
+            const updatedPkg = await db.transaction(async (tx): Promise<OrderPackageDoc | null> => {
+              const txIdx = await getExternalOrderIndex(tx, extId, "fulfillment");
+              if (!txIdx || txIdx.packageId !== curPkg._id) return null;
+              const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, curPkg._id);
+              if (!fresh || fresh.version !== curPkg.version || !fresh.externalOrderIds.includes(extId)) return null;
+              if (shouldHoldPreMake && canTransition(ORDER_PACKAGE_STATUS_SPEC, fresh.status, "manual_hold")) {
                 if (fresh.status === "ready_to_ship") {
                   const txShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
                   if (txShip && (txShip.status === "pickup_scheduled" || txShip.status === "in_transit" || txShip.status === "signed" || Boolean(txShip.trackingNo))) {
@@ -768,23 +680,21 @@ export async function commitDouyinImport(
                   ...(fresh.status === "offered" ? { revokeOffer: {}, releaseStock: true } : {}), nowUtcMs: now,
                 });
                 return rev.moved ? rev.doc : null;
-              });
-              if (heldRes) { updatedPkg = heldRes; if (heldRes.status === "manual_hold") heldForRiskReview++; }
-            } else {
-              const upd = await casPatchDoc(db, COLLECTIONS.ORDER_PACKAGES, curPkg, metaPatch, now);
-              if (upd.updated && upd.doc) updatedPkg = upd.doc;
-            }
+              }
+              return (await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, metaPatch, now)).doc ?? null;
+            });
             if (updatedPkg) {
-              logisticsPkgCache.set(existingIdx.packageId, updatedPkg);
+              if (shouldHoldPreMake && updatedPkg.status === "manual_hold") heldForRiskReview++;
+              logisticsPkgCache.set(liveIdx.packageId, updatedPkg);
               if (rowAftersalePending) {
                 pendingReviewHeld++;
                 if (updatedPkg.status === "making" && updatedPkg.assignedWeaverId) await compactWeaverQueue(db, updatedPkg.assignedWeaverId, now);
               }
-              if (addrChanged || nextPreAction === "hold_for_review") {
-                await ensureCriticalAlertTicket(db, {
-                  _id: `tkt_dy_updhold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: updatedPkg._id, nowUtcMs: now,
-                  content: `抖店在途订单发生变更（订单 ${extId}，状态 ${updatedPkg.status}）：${addrChanged ? `地址变更至 ${updatedPkg.buyerProvince}${updatedPkg.buyerCity}` : ""}${mergedTags.length ? ` 标签：${mergedTags.join("/")}` : ""}${nextNote ? ` 留言：${nextNote}` : ""}，请客服核实`,
-                });
+              if (triggerRiskHold) {
+                await alertAdmin(
+                  `tkt_dy_updhold_${extId}`, "order_issue", updatedPkg._id,
+                  `抖店在途订单发生变更（订单 ${extId}，状态 ${updatedPkg.status}）：${addrChanged ? `地址变更至 ${updatedPkg.buyerProvince}${updatedPkg.buyerCity}` : ""}${mergedTags.length ? ` 标签：${mergedTags.join("/")}` : ""}${nextNote ? ` 留言：${nextNote}` : ""}，请客服核实`,
+                );
               }
             }
           }
@@ -818,12 +728,17 @@ export async function commitDouyinImport(
       const baseDispatchableAt = isSpotRow && typeof params.spotDispatchableAtMs === "number" ? params.spotDispatchableAtMs : params.dispatchableAtMs;
       const effectiveDispatchableAt = preAction === "defer_dispatch" ? Math.max(baseDispatchableAt, now + 24 * HOUR_MS) : baseDispatchableAt;
       const regionProtectUntilAt = preAction === "dispatch_now" && !isUrgentBreakRegionProtect({ promisedShipDeadlineAt: promisedDeadline, doudianRiskTags: cleanRiskTags }, now) ? now + REGION_PROTECT_WINDOW_MS : undefined;
-      const mergeCandidateIds = isAlreadyRefunded || !allowDouyinRowMerge(sameParent)
+      const mergeCandidateIds = isAlreadyRefunded || !sameParent
         ? [] : (confirmingByMergeKey.get(mergeKey) ?? []).filter((p) => canMergeIntoConfirming(p, now, itemMin, maxMin, rowShopId, rowEntityId, sameParent)).map((p) => p._id);
+      const pendingAftersaleNote = pendingRefundRow
+        ? (isAmbiguousSynthPartialRefund
+            ? `多SKU合成子单局部退单待核对（真实退单 ${safeTrimStr(pendingRefundRow.externalOrderId)}，父单 ${cleanParentExtId}）：已人工挂起冻结防错发与防误杀`
+            : (safeTrimStr(pendingRefundRow.reason) || "买家发起抖店退款待商家审核，已冻结派单"))
+        : undefined;
       const rowResult = await db.transaction(async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean }> => {
-        const existingTxIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey);
+        const existingTxIdx = await getExternalOrderIndex(tx, extId, "dedup");
         if (existingTxIdx) return { outcome: "skipped", idxDoc: existingTxIdx };
-        const ordId = newOrderId(), parentField = cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : {};
+        const ordId = newOrderId();
         const orderDoc: OrderDoc = {
           _id: ordId, channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}), doudianShopId: rowShopId, externalOrderId: extId,
           skuCode: style._id, qty: r.qty, totalPaidFen: asNonNegativeFen(r.paidFen) as Fen, buyerShipFeeFen: ZERO_FEN, status: isAlreadyRefunded ? "refunded" : "paid", paidAt: now, createdAt: now, updatedAt: now,
@@ -835,62 +750,51 @@ export async function commitDouyinImport(
           ...(promisedDeadline ? { promisedShipDeadlineAt: promisedDeadline } : {}), ...(cleanRiskTags?.length ? { doudianRiskTags: cleanRiskTags } : {}),
           ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}), ...(regionProtectUntilAt ? { regionProtectUntilAt } : {}),
           ...((status === "confirming" || status === "manual_hold") && pendingRefundRow ? {
-            aftersaleState: "pending_review" as const,
-            orderAftersaleMap: { [extId]: "pending_review" as const },
-            aftersaleOrderIds: [extId],
-            pendingAftersaleOrderIds: [extId],
-            aftersaleRequestedAt: now,
+            aftersaleState: "pending_review" as const, orderAftersaleMap: { [extId]: "pending_review" as const },
+            aftersaleOrderIds: [extId], pendingAftersaleOrderIds: [extId], aftersaleRequestedAt: now,
             ...(safeTrimStr(pendingRefundRow.returnTrackingNo) ? { aftersaleReturnTrackingNo: safeTrimStr(pendingRefundRow.returnTrackingNo) } : {}),
-            aftersaleNote: isAmbiguousSynthPartialRefund
-              ? `多SKU合成子单局部退单待核对（真实退单 ${safeTrimStr(pendingRefundRow.externalOrderId)}，父单 ${cleanParentExtId}）：已人工挂起冻结防错发与防误杀`
-              : (safeTrimStr(pendingRefundRow.reason) || "买家发起抖店退款待商家审核，已冻结派单"),
+            aftersaleNote: pendingAftersaleNote,
           } : {}),
           dueAt: promisedDeadline ?? (now + 14 * DAY_MS), version: 1, updatedAt: now,
         });
-        if (isAlreadyRefunded || (!sameParent && (isAmbiguousSynthPartialRefund || preAction === "hold_for_review" || Boolean(pendingRefundRow))) || mergeCandidateIds.length === 0) {
-          const freshStatus: "cancelled_full" | "confirming" | "manual_hold" = isAlreadyRefunded ? "cancelled_full" : (isAmbiguousSynthPartialRefund || preAction === "hold_for_review" || overBudgetSingle) ? "manual_hold" : "confirming";
-          const pkgDoc = buildFreshPkg(freshStatus);
-          const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId: pkgDoc._id, ...parentField, createdAt: now };
-          if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc)).inserted) return { outcome: "skipped" };
+        const needsRiskHold = isAmbiguousSynthPartialRefund || preAction === "hold_for_review";
+        const newPkgStatus: "confirming" | "manual_hold" = (needsRiskHold || overBudgetSingle) ? "manual_hold" : "confirming";
+        if (isAlreadyRefunded || (!sameParent && (needsRiskHold || Boolean(pendingRefundRow))) || mergeCandidateIds.length === 0) {
+          const pkgDoc = buildFreshPkg(isAlreadyRefunded ? "cancelled_full" : newPkgStatus);
+          const insIdx = await insertFulfillmentExternalOrderIndex(tx, { externalOrderId: extId, orderId: ordId, packageId: pkgDoc._id, parentExternalOrderId: cleanParentExtId, createdAt: now });
+          if (!insIdx.inserted) return { outcome: "skipped" };
           await Promise.all([tx.insert<OrderDoc>(COLLECTIONS.ORDERS, orderDoc), tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDoc)]);
-          return {
-            outcome: isAlreadyRefunded ? "cancelled_pre" : (isAmbiguousSynthPartialRefund || preAction === "hold_for_review") ? "held_risk" : "created",
-            idxDoc, ...(isAlreadyRefunded ? {} : { pkgDoc }), overBudgetHold: !isAlreadyRefunded && overBudgetSingle,
-          };
+          return { outcome: isAlreadyRefunded ? "cancelled_pre" : needsRiskHold ? "held_risk" : "created", idxDoc: insIdx.doc, ...(isAlreadyRefunded ? {} : { pkgDoc }), overBudgetHold: !isAlreadyRefunded && overBudgetSingle };
         }
-        if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: idxKey, orderId: ordId, packageId: mergeCandidateIds[0]!, ...parentField, createdAt: now })).inserted) return { outcome: "skipped" };
+        const reservedIdx = await insertFulfillmentExternalOrderIndex(tx, { externalOrderId: extId, orderId: ordId, packageId: mergeCandidateIds[0]!, parentExternalOrderId: cleanParentExtId, createdAt: now });
+        if (!reservedIdx.inserted) return { outcome: "skipped" };
         await tx.insert<OrderDoc>(COLLECTIONS.ORDERS, orderDoc);
-        const linkIdx = async (packageId: PackageId) => { const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId, ...parentField, createdAt: now }; await tx.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc); return idxDoc; };
+        const linkIdx = async (packageId: PackageId) =>
+          packageId === mergeCandidateIds[0]!
+            ? reservedIdx.doc!
+            : (await rebindFulfillmentExternalOrderIndexTx(tx, { externalOrderId: extId, packageId, requireExisting: true }))!;
         for (const candidateId of mergeCandidateIds) {
-          let mergedOverBudget = false, mergedHeldRisk = false;
+          let mergedOverBudget = false;
           const upd = await atomicSpecValidatedTransition(
             tx,
             COLLECTIONS.ORDER_PACKAGES, candidateId, (cur) => canMergeIntoConfirming(cur, now, itemMin, maxMin, rowShopId, rowEntityId, sameParent),
             (cur) => {
               const nextTotalMin = cur.totalMin + itemMin;
               mergedOverBudget = sameParent && nextTotalMin > maxMin;
-              const triggerHoldRisk = isAmbiguousSynthPartialRefund || preAction === "hold_for_review";
-              mergedHeldRisk = triggerHoldRisk;
-              const nextStatus: OrderPackageDoc["status"] = (mergedOverBudget || triggerHoldRisk) ? "manual_hold" : cur.status;
+              const nextStatus: OrderPackageDoc["status"] = (mergedOverBudget || needsRiskHold) ? "manual_hold" : cur.status;
               const mergedTags = cleanRiskTags?.length ? [...new Set([...(cur.doudianRiskTags ?? []), ...cleanRiskTags])] : cur.doudianRiskTags;
               const mergedNote = cleanBuyerNote ? (cur.buyerNote ? `${cur.buyerNote} / ${cleanBuyerNote}` : cleanBuyerNote) : cur.buyerNote;
-              const nextDispatchableAt = Math.max(cur.dispatchableAt, effectiveDispatchableAt);
               const pendingPatch = pendingRefundRow
                 ? buildNormalizedPackageAftersalePatch({
-                    pkg: cur,
-                    mutateMap: (m) => { m[extId] = "pending_review"; },
+                    pkg: cur, mutateMap: (m) => { m[extId] = "pending_review"; },
                     survivingKeys: new Set([...cur.orderIds, ordId, ...cur.externalOrderIds, extId]),
-                    forcedState: "pending_review",
-                    now,
-                    note: isAmbiguousSynthPartialRefund
-                      ? `多SKU合成子单局部退单待核对（真实退单 ${safeTrimStr(pendingRefundRow.externalOrderId)}，父单 ${cleanParentExtId}）：已人工挂起冻结防错发与防误杀`
-                      : (safeTrimStr(pendingRefundRow.reason) || "买家发起抖店退款待商家审核，已冻结派单"),
+                    forcedState: "pending_review", now, note: pendingAftersaleNote,
                   })
                 : {};
               return {
                 ...cur, status: nextStatus, orderIds: [...cur.orderIds, ordId], externalOrderIds: [...cur.externalOrderIds, extId], itemsSnapshot: [...cur.itemsSnapshot, snapItem], totalMin: nextTotalMin,
                 ...(rowAntiSelfTokens.length > 0 ? { buyerAntiSelfTokens: [...new Set([...(cur.buyerAntiSelfTokens ?? []), ...rowAntiSelfTokens])] } : {}),
-                dispatchableAt: nextDispatchableAt,
+                dispatchableAt: Math.max(cur.dispatchableAt, effectiveDispatchableAt),
                 ...(preAction !== "dispatch_now" ? { regionProtectUntilAt: undefined } : {}),
                 ...(mergedTags?.length ? { doudianRiskTags: mergedTags } : {}), ...(mergedNote ? { buyerNote: mergedNote } : {}),
                 ...(promisedDeadline && (!cur.promisedShipDeadlineAt || promisedDeadline < cur.promisedShipDeadlineAt) ? { promisedShipDeadlineAt: promisedDeadline, dueAt: promisedDeadline } : {}),
@@ -900,59 +804,41 @@ export async function commitDouyinImport(
               };
             },
           );
-          if (upd.updated && upd.doc) return { outcome: "merged", idxDoc: await linkIdx(candidateId), pkgDoc: upd.doc, overBudgetHold: mergedOverBudget, mergedHeldRisk };
+          if (upd.updated && upd.doc) return { outcome: "merged", idxDoc: await linkIdx(candidateId), pkgDoc: upd.doc, overBudgetHold: mergedOverBudget, mergedHeldRisk: needsRiskHold };
         }
-        const fallbackStatus: "confirming" | "manual_hold" = (isAmbiguousSynthPartialRefund || preAction === "hold_for_review" || overBudgetSingle) ? "manual_hold" : "confirming";
-        const pkgDoc = buildFreshPkg(fallbackStatus);
+        const pkgDoc = buildFreshPkg(newPkgStatus);
         const [idxDoc] = await Promise.all([linkIdx(pkgDoc._id), tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDoc)]);
-        return { outcome: (isAmbiguousSynthPartialRefund || preAction === "hold_for_review") ? "held_risk" : "created", idxDoc, pkgDoc, overBudgetHold: overBudgetSingle };
+        return { outcome: needsRiskHold ? "held_risk" : "created", idxDoc, pkgDoc, overBudgetHold: overBudgetSingle };
       });
-      if (rowResult.idxDoc) existingIdxMap.set(idxKey, rowResult.idxDoc);
+      if (rowResult.idxDoc) existingIdxMap.set(extId, rowResult.idxDoc);
       if (rowResult.pkgDoc && (!hasActiveAftersaleFreeze(rowResult.pkgDoc) || (sameParent && rowResult.pkgDoc.aftersaleState === "pending_review")) && (rowResult.pkgDoc.status === "confirming" || (sameParent && rowResult.pkgDoc.status === "manual_hold" && !rowResult.pkgDoc.assignedWeaverId))) {
         const bucket = confirmingByMergeKey.get(mergeKey) ?? confirmingByMergeKey.set(mergeKey, []).get(mergeKey)!;
         const pos = bucket.findIndex((p) => p._id === rowResult.pkgDoc!._id);
         if (pos >= 0) bucket[pos] = rowResult.pkgDoc; else bucket.push(rowResult.pkgDoc);
       }
       if (rowResult.outcome === "cancelled_pre") cancelledPreMake++;
-      else if (rowResult.outcome === "merged") {
-        mergedOrders++;
-        if (pendingRefundRow) pendingReviewHeld++;
-        if (rowResult.mergedHeldRisk && rowResult.pkgDoc) {
-          heldForRiskReview++;
-          if (isAmbiguousSynthPartialRefund && cleanParentExtId && ambiguousSynthRefRow) {
-            await ensureCriticalAlertTicket(db, {
-              _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "admin", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
-              content: `多SKU合成子单同批局部退单歧义挂起（包裹 ${rowResult.pkgDoc._id}，父单 ${cleanParentExtId}，合成槽位 ${extId}，真实退单号 ${safeTrimStr(ambiguousSynthRefRow.externalOrderId)}）：已冻结并保留未退商品，请运营核对`,
-            });
-          } else {
-            await ensureCriticalAlertTicket(db, {
-              _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
-              content: `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
-            });
-          }
-        }
-      }
-      else if (rowResult.outcome === "created") { createdPackages++; if (pendingRefundRow) pendingReviewHeld++; }
-      else if (rowResult.outcome === "held_risk" && rowResult.pkgDoc) {
-        createdPackages++; heldForRiskReview++;
-        if (pendingRefundRow) pendingReviewHeld++;
+      else if (rowResult.outcome === "merged") mergedOrders++;
+      else if (rowResult.outcome === "created" || rowResult.outcome === "held_risk") createdPackages++;
+      if (pendingRefundRow && (rowResult.outcome === "merged" || rowResult.outcome === "created" || rowResult.outcome === "held_risk")) pendingReviewHeld++;
+      if ((rowResult.outcome === "held_risk" || (rowResult.outcome === "merged" && rowResult.mergedHeldRisk)) && rowResult.pkgDoc) {
+        heldForRiskReview++;
         if (isAmbiguousSynthPartialRefund && cleanParentExtId && ambiguousSynthRefRow) {
-          await ensureCriticalAlertTicket(db, {
-            _id: `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, userId: "admin", role: "admin", type: "after_sale", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
-            content: `多SKU合成子单同批局部退单歧义挂起（包裹 ${rowResult.pkgDoc._id}，父单 ${cleanParentExtId}，合成槽位 ${extId}，真实退单号 ${safeTrimStr(ambiguousSynthRefRow.externalOrderId)}）：已冻结并保留未退商品，请运营核对`,
-          });
+          await alertAdmin(
+            `tkt_dy_ambig_synth_ref_${rowResult.pkgDoc._id}`, "after_sale", rowResult.pkgDoc._id,
+            `多SKU合成子单同批局部退单歧义挂起（包裹 ${rowResult.pkgDoc._id}，父单 ${cleanParentExtId}，合成槽位 ${extId}，真实退单号 ${safeTrimStr(ambiguousSynthRefRow.externalOrderId)}）：已冻结并保留未退商品，请运营核对`,
+          );
         } else {
-          await ensureCriticalAlertTicket(db, {
-            _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
-            content: `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
-          });
+          await alertAdmin(
+            `tkt_dy_prehold_${extId}`, "order_issue", rowResult.pkgDoc._id,
+            `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
+          );
         }
       }
       if (rowResult.overBudgetHold && rowResult.pkgDoc && cleanParentExtId) {
-        await ensureCriticalAlertTicket(db, {
-          _id: `tkt_dy_parent_overbudget_${cleanParentExtId}`, userId: "admin", role: "admin", type: "order_issue", relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
-          content: `抖店同父单超载挂起（父单 ${cleanParentExtId}，包裹 ${rowResult.pkgDoc._id}，总工时 ${rowResult.pkgDoc.totalMin} 分钟 > 上限 ${maxMin} 分钟，整包保留未拆单，请人工拆派或指派高产能织女）`,
-        });
+        await alertAdmin(
+          `tkt_dy_parent_overbudget_${cleanParentExtId}`, "order_issue", rowResult.pkgDoc._id,
+          `抖店同父单超载挂起（父单 ${cleanParentExtId}，包裹 ${rowResult.pkgDoc._id}，总工时 ${rowResult.pkgDoc.totalMin} 分钟 > 上限 ${maxMin} 分钟，整包保留未拆单，请人工拆派或指派高产能织女）`,
+        );
       }
     }
   });
@@ -972,27 +858,15 @@ export async function commitDouyinImport(
       }
     }
   }
-  if (preview.skippedOrderErrors?.length) {
-    const byParent = new Map<string, typeof preview.skippedOrderErrors>();
-    for (const errItem of preview.skippedOrderErrors) {
-      const parentKey = errItem.parentExternalOrderId || errItem.externalOrderId;
-      const list = byParent.get(parentKey) ?? [];
-      list.push(errItem);
-      byParent.set(parentKey, list);
-    }
-    const parentEntries = [...byParent.entries()].slice(0, 50);
-    await runBounded(parentEntries, 8, async ([parentKey, items]) => {
+  if (allAmbiguousIndices.length > 0) await reportAmbiguousExternalOrderIndices(db, allAmbiguousIndices, now, "douyin_csv_import");
+  const poisonSkippedErrors = (preview.skippedOrderErrors ?? []).filter((e) => !ambiguousOrderExtIds.has(e.externalOrderId));
+  if (poisonSkippedErrors.length > 0) {
+    const byParent = new Map<string, typeof poisonSkippedErrors>();
+    for (const errItem of poisonSkippedErrors) pushToMapList(byParent, errItem.parentExternalOrderId || errItem.externalOrderId, errItem);
+    await runBounded([...byParent.entries()].slice(0, 50), 8, async ([parentKey, items]) => {
       const sample = items.slice(0, 6).map((e) => `${e.externalOrderId}(${e.reason})`).join("；");
-      await ensureCriticalAlertTicket(db, {
-        _id: `tkt_dy_poison_sku_${parentKey}`, userId: "admin", role: "admin", type: "order_issue", relatedId: parentKey, nowUtcMs: now,
-        content: `抖店进件已整父单隔离 ${items.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`,
-      });
-      await emitAdminSystemAlert(db, {
-        alertId: `alrt_dy_poison_sku_${parentKey}`,
-        scene: "douyin_poison_sku",
-        payload: { relatedId: parentKey, isolatedCount: items.length, detail: sample },
-        nowUtcMs: now,
-      });
+      await alertAdmin(`tkt_dy_poison_sku_${parentKey}`, "order_issue", parentKey, `抖店进件已整父单隔离 ${items.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`);
+      await emitAdminSystemAlert(db, { alertId: `alrt_dy_poison_sku_${parentKey}`, scene: "douyin_poison_sku", payload: { relatedId: parentKey, isolatedCount: items.length, detail: sample }, nowUtcMs: now });
     });
   }
   return {
