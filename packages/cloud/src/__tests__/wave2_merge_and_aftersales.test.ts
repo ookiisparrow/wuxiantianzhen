@@ -1,26 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, asOrderId, asPackageId, asPhotoReviewId, asSkuCode,
-  type BagStickerDoc, type DispatchOfferDoc, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc,
-  type PhotoReviewDoc, type ShipmentDoc, type WeaverStockDoc,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, ZERO_FEN,
+  asFen, asLedgerEntryId, asOrderId, asPackageId, asPhotoReviewId, asSkuCode,
+  type BagStickerDoc, type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
+  type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type WeaverAccountDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  accruePackageYarnOnShippedTx,
   atomicSpecValidatedTransition,
   bagStickerId,
   cancelPackageShipmentAndStickerTx,
   claimPackageReversalCapability,
   closeOpenQcReviewsTx,
   commitDouyinImport,
+  completeReturnStationResale,
   dispatchOfferId,
   externalOrderIndexId,
+  ledgerKeyCourierClaim,
+  ledgerKeyLossComp,
+  ledgerKeyReturnAdvance,
+  ledgerKeyReturnResaleBalance,
   markPackageOrdersRefundedTx,
   mustTransitionDoc,
   previewDouyinImport,
+  reconcileAllWeaverAccounts,
   recordAutoReshipCancelOnly,
+  recordCourierClaimRecovery,
   recordDouyinReturnAtStation,
+  recordPackageLogisticsLoss,
+  requestMpBuyerRefund,
   resolveInTransitReturn,
+  resolvePendingRefundByAdmin,
   reversePackageInTx,
   shipmentId,
   splitPackageForPartialReturnTx,
@@ -30,10 +42,11 @@ import {
   transitionDoc,
   transitionPackageCancellationTx,
   transitionStatus,
+  weaverAccountId,
   weaverStockId,
   type TxDbAdapter,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkStock, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefundRow, mkShipment, mkSticker, mkStock, mkWeaver, putMany, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 2 [M4-03]: recordAutoReshipCancelOnly rejects stale expectedTrackingNo with CAS_CONFLICT without wiping live T2", async () => {
   const h = createHarness();
@@ -601,4 +614,384 @@ test("PR-13.3: cross-tx, wrong-package, wrong-order, forged-cap, non-tx, and dup
   const retPkg = mkPkg("pkg_legal_ret", { status: "signed" });
   await db.insert(COLLECTIONS.ORDER_PACKAGES, retPkg);
   assert.equal((await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, retPkg, "returned", undefined, now + 3000)).status, "returned");
+});
+
+test("PR-18a.1: dual-channel in-transit intercept succeeded compares craft, yarn, stock, refunds, ledgers, and external calls", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { buyerId } = await seedBuyerWithAddr(h, "oid_18a_b1", "13900018001");
+  const wDy = mkWeaver("usr_18a_w_dy", { pool: "live", creditScore: 130, qcTier: "skip", doudianAddrSyncState: "synced" });
+  const wMp = mkWeaver("usr_18a_w_mp", { pool: "mp", creditScore: 130, qcTier: "skip" });
+  let wxInitCalls = 0;
+  let wxQueryCalls = 0;
+  const initiatedRefunds = new Set<string>();
+  const countedPayPort = {
+    ...h.ports.payment,
+    async initiateRefund(p: Parameters<typeof h.ports.payment.initiateRefund>[0]) {
+      wxInitCalls++;
+      initiatedRefunds.add(p.outRefundNo);
+      return { wxRefundId: `wx_18a_${p.outRefundNo}`, status: "SUCCESS" as const };
+    },
+    async queryRefund(p: Parameters<NonNullable<typeof h.ports.payment.queryRefund>>[0]) {
+      wxQueryCalls++;
+      return initiatedRefunds.has(p.outRefundNo)
+        ? { wxRefundId: `wx_18a_${p.outRefundNo}`, status: "SUCCESS" as const }
+        : { status: "NOT_FOUND" as const };
+    },
+  };
+
+  const itemA = { ...mkPkg("t_dy_1").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 2, craftFeeFen: asFen(1500), yarnPoolAccrualFen: asFen(300) };
+  const pkgDy = mkPkg("pkg_18a_dy_int", {
+    channel: "douyin_online", status: "shipped", assignedWeaverId: wDy._id,
+    orderIds: ["ord_18a_dy_1", "ord_18a_dy_2"], externalOrderIds: ["DY_18A_INT_1", "DY_18A_INT_2"],
+    itemsSnapshot: [itemA], totalMin: 120, shippedAt: h.now - HOUR_MS,
+    aftersaleState: "in_transit_intercept", aftersaleOrderIds: ["DY_18A_INT_1"], confirmedRefundOrderIds: ["DY_18A_INT_1"],
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wDy], [COLLECTIONS.USERS, wMp],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_dy_1", { channel: "douyin_online", externalOrderId: "DY_18A_INT_1", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_dy_2", { channel: "douyin_online", externalOrderId: "DY_18A_INT_2", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgDy],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgDy._id, { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "SF_18A_DY_1", pickedUpAt: h.now - HOUR_MS })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_18A_INT_1"), orderId: asOrderId("ord_18a_dy_1"), packageId: pkgDy._id, createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_18A_INT_2"), orderId: asOrderId("ord_18a_dy_2"), packageId: pkgDy._id, createdAt: h.now }],
+  ]);
+  await h.db.transaction((tx) => accruePackageYarnOnShippedTx(tx, pkgDy, h.now - HOUR_MS));
+
+  const dyRes = await resolveInTransitReturn(h.db, {
+    packageId: pkgDy._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin",
+    interceptFeeFen: 800, returnTrackingNo: "RET_DY_001", paymentPort: countedPayPort, nowUtcMs: h.now,
+  });
+  assert.equal(dyRes.packageStatus, "shipped", "Douyin partial split keeps surviving pkg shipped");
+  assert.equal(dyRes.refund?.status, "succeeded");
+  assert.equal(dyRes.refund?.channel, "douyin_online");
+  assert.equal(dyRes.refund?.amountFen, asFen(5900));
+  assert.equal(wxInitCalls, 0, "Douyin intercept must never call wxpay");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_18a_dy_1")))?.status, "refunded");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_18a_dy_2")))?.status, "paid");
+  const dyStock = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wDy._id, "TZ-SASA-01"));
+  assert.equal(dyStock?.availableQty, 1, "Douyin partial intercept restocks exactly 1 detached unit");
+  const dyAcc = await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id));
+  assert.equal(dyAcc?.payableBalanceFen, ZERO_FEN, "Intercept to stock pays 0 craft wage");
+  assert.equal(dyAcc?.prepaidYarnBalanceFen, asFen(300), "Prepaid yarn return credits 1 detached unit yarn");
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`intercept_fee:${pkgDy._id}`)));
+
+  const ledgerCountAfterDy = (await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length;
+  await assert.rejects(
+    () => resolveInTransitReturn(h.db, { packageId: dyRes.refund!.packageId, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: countedPayPort, nowUtcMs: h.now + 500 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, ledgerCountAfterDy);
+  assert.equal(wxInitCalls, 0);
+
+  const pkgMp = mkPkg("pkg_18a_mp_int", {
+    channel: "mp_wechat", status: "shipped", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+    orderIds: ["ord_18a_mp_1"], externalOrderIds: [],
+    itemsSnapshot: [{ ...itemA, qty: 1 }], totalMin: 60, shippedAt: h.now - HOUR_MS,
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_1", { channel: "mp_wechat", buyerUserId: buyerId, skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_mp_1", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMp],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgMp._id, { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_18A_MP_1", pickedUpAt: h.now - HOUR_MS })],
+  ]);
+  await h.db.transaction((tx) => accruePackageYarnOnShippedTx(tx, pkgMp, h.now - HOUR_MS));
+  const mpReqRef = await requestMpBuyerRefund(h.db, { orderId: "ord_18a_mp_1", buyerUserId: buyerId, reason: "在途不要了", nowUtcMs: h.now + 1000 });
+  assert.equal(mpReqRef.trigger, "in_transit_intercept");
+  assert.equal(mpReqRef.status, "pending_review");
+
+  const mpRes = await resolveInTransitReturn(h.db, {
+    packageId: pkgMp._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin",
+    interceptFeeFen: 600, returnTrackingNo: "RET_MP_001", paymentPort: countedPayPort, nowUtcMs: h.now + 2000,
+  });
+  assert.equal(mpRes.packageStatus, "cancelled_made");
+  assert.equal(mpRes.refund?._id, mpReqRef._id, "MP intercept reuses pending_review refund doc");
+  assert.equal(mpRes.refund?.status, "succeeded");
+  assert.equal(wxInitCalls, 1, "MP intercept calls wxpay initiateRefund exactly once");
+  assert.equal(wxQueryCalls, 1, "MP intercept checks queryRefund once on refunding recovery before initiateRefund");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_18a_mp_1")))?.status, "refunded");
+  const mpStock = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01"));
+  assert.equal(mpStock?.availableQty, 1);
+  const mpAcc = await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wMp._id));
+  assert.equal(mpAcc?.payableBalanceFen, ZERO_FEN);
+  assert.equal(mpAcc?.prepaidYarnBalanceFen, asFen(300));
+  const mpRefLedger = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`intercept_ref:${mpReqRef._id}`));
+  assert.ok(mpRefLedger?.lines.some((l) => l.accountCode === LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH && l.creditFen === asFen(5900)));
+
+  const ledgerCountAfterMp = (await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length;
+  const dupWebhook = await resolvePendingRefundByAdmin(h.db, {
+    refundId: mpReqRef._id, adminUserId: "wxpay_refund_webhook", approve: true,
+    paymentPort: countedPayPort, confirmedFromWebhook: true, wxRefundIdHint: "wx_dup_1", nowUtcMs: h.now + 3000,
+  });
+  assert.equal(dupWebhook.status, "succeeded");
+  await assert.rejects(
+    () => resolveInTransitReturn(h.db, { packageId: pkgMp._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: countedPayPort, nowUtcMs: h.now + 3500 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal(wxInitCalls, 1, "Duplicate notifications must not trigger another wxpay call");
+  assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01")))?.availableQty, 1);
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, ledgerCountAfterMp);
+
+  const pkgDySeq = mkPkg("pkg_18a_dy_seq", {
+    channel: "douyin_online", status: "signed", assignedWeaverId: wDy._id,
+    orderIds: ["ord_18a_seq_1", "ord_18a_seq_2"], externalOrderIds: ["DY_SEQ_1", "DY_SEQ_2"],
+    itemsSnapshot: [itemA], totalMin: 120, shippedAt: h.now - 2 * HOUR_MS, signedAt: h.now - HOUR_MS,
+    aftersaleState: "signed_return_pending", aftersaleOrderIds: ["DY_SEQ_2"], confirmedRefundOrderIds: ["DY_SEQ_2"],
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_seq_1", { channel: "douyin_online", externalOrderId: "DY_SEQ_1", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_seq_2", { channel: "douyin_online", externalOrderId: "DY_SEQ_2", skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgDySeq],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgDySeq._id, { fulfillMode: "douyin_online", status: "signed", pickedUpAt: h.now - 2 * HOUR_MS })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_SEQ_1"), orderId: asOrderId("ord_18a_seq_1"), packageId: pkgDySeq._id, createdAt: h.now }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_SEQ_2"), orderId: asOrderId("ord_18a_seq_2"), packageId: pkgDySeq._id, createdAt: h.now }],
+  ]);
+  const seq1 = await recordDouyinReturnAtStation(h.db, { packageId: pkgDySeq._id, adminUserId: "usr_admin", nowUtcMs: h.now + 4000 });
+  assert.equal(seq1.refund.orderId, asOrderId("ord_18a_seq_2"));
+  const seq2 = await recordDouyinReturnAtStation(h.db, { packageId: pkgDySeq._id, adminUserId: "usr_admin", nowUtcMs: h.now + 5000 });
+  assert.equal(seq2.refund.orderId, asOrderId("ord_18a_seq_1"));
+
+  const pkgMpAlreadyRef = mkPkg("pkg_18a_mp_already_ref", {
+    channel: "mp_wechat", status: "cancelled_made", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+    orderIds: ["ord_18a_mp_already"], externalOrderIds: [], itemsSnapshot: [{ ...itemA, qty: 1 }], totalMin: 60,
+    aftersaleState: "in_transit_intercept",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_already", { channel: "mp_wechat", buyerUserId: buyerId, skuCode: "TZ-SASA-01", qty: 1, status: "refunded", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpAlreadyRef],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgMpAlreadyRef._id, { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_ALREADY_1" })],
+    [COLLECTIONS.REFUNDS, {
+      _id: "ref_ord_18a_mp_already_1" as RefundDoc["_id"], orderId: asOrderId("ord_18a_mp_already"), packageId: pkgMpAlreadyRef._id,
+      channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5900), weaverCraftPolicy: "keep_as_stock",
+      status: "succeeded", operatorId: "usr_admin", reason: "已退", version: 2, createdAt: h.now - 1000, completedAt: h.now - 500,
+    }],
+  ]);
+  const alreadyRefRes = await resolveInTransitReturn(h.db, {
+    packageId: pkgMpAlreadyRef._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: countedPayPort, nowUtcMs: h.now + 6000,
+  });
+  assert.equal(alreadyRefRes.refund?._id, "ref_ord_18a_mp_already_1");
+  assert.equal(wxInitCalls, 1, "Already-refunded MP cancelled_made intercept must not double-refund via wxpay");
+
+  const pkgMpForeignRef = mkPkg("pkg_18a_mp_foreign_ref", {
+    channel: "mp_wechat", status: "shipped", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+    orderIds: ["ord_18a_mp_target"], externalOrderIds: [], itemsSnapshot: [{ ...itemA, qty: 1 }], totalMin: 60,
+    shippedAt: h.now - HOUR_MS, aftersaleState: "in_transit_intercept",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_target", { channel: "mp_wechat", buyerUserId: buyerId, skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_mp_target", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpForeignRef],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgMpForeignRef._id, { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_FOREIGN_1", pickedUpAt: h.now - HOUR_MS })],
+    [COLLECTIONS.REFUNDS, {
+      _id: "ref_ord_other_1" as RefundDoc["_id"], orderId: asOrderId("ord_18a_mp_other"), packageId: pkgMpForeignRef._id,
+      channel: "mp_wechat", trigger: "quality_defect", autoApproved: false, amountFen: asFen(1000), weaverCraftPolicy: "none",
+      status: "succeeded", operatorId: "usr_admin", reason: "其他单已退", version: 2, createdAt: h.now - 2000, completedAt: h.now - 1500,
+    }],
+  ]);
+  const foreignRes = await resolveInTransitReturn(h.db, {
+    packageId: pkgMpForeignRef._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: countedPayPort, nowUtcMs: h.now + 7000,
+  });
+  assert.equal(foreignRes.refund?.trigger, "in_transit_intercept");
+  assert.equal(foreignRes.refund?.orderId, asOrderId("ord_18a_mp_target"));
+  assert.equal(foreignRes.refund?.status, "succeeded");
+  assert.equal(wxInitCalls, 2, "Unrelated succeeded refund on package must not suppress target intercept wxpay refund");
+  assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
+});
+
+test("PR-18a.2: dual-channel intercept failed -> signed return preserves 7d freeze, 0 refunds/stock/external calls, and rejects repeat", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const w = mkWeaver("usr_18a_w_sign", { pool: "live", creditScore: 130, qcTier: "skip" });
+  let wxCalls = 0;
+  const payPort = {
+    ...h.ports.payment,
+    async initiateRefund(p: Parameters<typeof h.ports.payment.initiateRefund>[0]) { wxCalls++; return h.ports.payment.initiateRefund(p); },
+  };
+  for (const [ch, pkgId, shipMode] of [
+    ["douyin_online", "pkg_18a_fail_dy", "douyin_online"],
+    ["mp_wechat", "pkg_18a_fail_mp", "kuaidi100_pickup"],
+  ] as const) {
+    await putMany(h.db, [
+      [COLLECTIONS.USERS, w],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
+        channel: ch, status: "shipped", assignedWeaverId: w._id,
+        shippedAt: h.now - HOUR_MS, aftersaleState: "in_transit_intercept",
+      })],
+      [COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { fulfillMode: shipMode, status: "in_transit", pickedUpAt: h.now - HOUR_MS })],
+    ]);
+    const res = await resolveInTransitReturn(h.db, {
+      packageId: pkgId, outcome: "failed_to_signed_return", adminUserId: "usr_admin",
+      returnTrackingNo: `RET_FAIL_${ch}`, paymentPort: payPort, nowUtcMs: h.now,
+    });
+    assert.equal(res.packageStatus, "signed");
+    const pkgAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(pkgId));
+    assert.equal(pkgAfter?.aftersaleState, "signed_return_pending");
+    assert.equal(pkgAfter?.settleEligibleAt, h.now + 7 * DAY_MS);
+    assert.equal(pkgAfter?.aftersaleReturnTrackingNo, `RET_FAIL_${ch}`);
+    assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId)))?.status, "signed");
+    await assert.rejects(
+      () => resolveInTransitReturn(h.db, { packageId: pkgId, outcome: "failed_to_signed_return", adminUserId: "usr_admin", paymentPort: payPort, nowUtcMs: h.now + 1000 }),
+      (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+  }
+  assert.equal(wxCalls, 0);
+  assert.equal((await h.db.find<RefundDoc>(COLLECTIONS.REFUNDS, () => true)).length, 0);
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length, 0);
+});
+
+test("PR-18a.3: return station channel boundary (Douyin 2-stage advance+resale vs MP rejection + MP 7d buyer return)", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { buyerId } = await seedBuyerWithAddr(h, "oid_18a_b3", "13900018003");
+  const wDy = mkWeaver("usr_18a_w_st_dy", { pool: "live", creditScore: 130, qcTier: "skip" });
+  const wMp = mkWeaver("usr_18a_w_st_mp", { pool: "mp", creditScore: 130, qcTier: "skip" });
+  let wxCalls = 0;
+  const payPort = {
+    ...h.ports.payment,
+    async initiateRefund(p: Parameters<typeof h.ports.payment.initiateRefund>[0]) {
+      wxCalls++;
+      return { wxRefundId: `wx_st_${p.outRefundNo}`, status: "SUCCESS" as const };
+    },
+  };
+  const snap = { ...mkPkg("t_st").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1, craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(400) };
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wDy], [COLLECTIONS.USERS, wMp],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_st_dy", { channel: "douyin_online", externalOrderId: "DY_ST_18A_1", status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_st_dy", {
+      channel: "douyin_online", status: "shipped", assignedWeaverId: wDy._id,
+      orderIds: ["ord_18a_st_dy"], externalOrderIds: ["DY_ST_18A_1"], itemsSnapshot: [snap],
+      shippedAt: h.now - HOUR_MS, aftersaleState: "in_transit_intercept",
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_st_dy", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "SF_ST_1" })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "DY_ST_18A_1"), orderId: asOrderId("ord_18a_st_dy"), packageId: asPackageId("pkg_18a_st_dy"), createdAt: h.now }],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_st_mp", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_st_mp", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_st_mp", {
+      channel: "mp_wechat", status: "shipped", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+      orderIds: ["ord_18a_st_mp"], externalOrderIds: [], itemsSnapshot: [snap],
+      shippedAt: h.now - HOUR_MS, aftersaleState: "in_transit_intercept",
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_st_mp", { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_ST_1" })],
+  ]);
+
+  const stRes = await resolveInTransitReturn(h.db, {
+    packageId: "pkg_18a_st_dy", outcome: "return_to_station", adminUserId: "usr_admin",
+    advanceRatioBp: 5000, paymentPort: payPort, nowUtcMs: h.now,
+  });
+  assert.equal(stRes.packageStatus, "returned");
+  assert.equal(stRes.refund?.returnStationStatus, "received_at_station");
+  assert.equal(stRes.refund?.returnAdvanceFen, asFen(1000));
+  assert.equal(stRes.refund?.returnBalanceFen, asFen(1000));
+  assert.equal(wxCalls, 0);
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyReturnAdvance("pkg_18a_st_dy")));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id)))?.payableBalanceFen, asFen(1000));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id)))?.yarnPoolBalanceFen, asFen(400));
+  assert.equal(await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wDy._id, "TZ-SASA-01")), null, "Return station does not add weaver home stock");
+
+  const resale = await completeReturnStationResale(h.db, {
+    refundId: stRes.refund!._id, adminUserId: "usr_admin", resaleOrderId: "DY_ST_RESALE_1", resalePriceFen: 5800, nowUtcMs: h.now + DAY_MS,
+  });
+  assert.equal(resale.paidBalanceFen, asFen(1000));
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyReturnResaleBalance("pkg_18a_st_dy")));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id)))?.payableBalanceFen, asFen(2000));
+  await assert.rejects(
+    () => recordDouyinReturnAtStation(h.db, { packageId: "pkg_18a_st_dy", adminUserId: "usr_admin", nowUtcMs: h.now + DAY_MS + 100 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  await assert.rejects(
+    () => resolveInTransitReturn(h.db, { packageId: "pkg_18a_st_mp", outcome: "return_to_station", adminUserId: "usr_admin", paymentPort: payPort, nowUtcMs: h.now }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  await assert.rejects(
+    () => recordDouyinReturnAtStation(h.db, { packageId: "pkg_18a_st_mp", adminUserId: "usr_admin", nowUtcMs: h.now }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.equal(wxCalls, 0);
+
+  await resolveInTransitReturn(h.db, { packageId: "pkg_18a_st_mp", outcome: "failed_to_signed_return", adminUserId: "usr_admin", nowUtcMs: h.now + 1000 });
+  const mp7dReq = await requestMpBuyerRefund(h.db, { orderId: "ord_18a_st_mp", buyerUserId: buyerId, trigger: "buyer_return_7d", reason: "7天无理由", nowUtcMs: h.now + 2000 });
+  const mp7dDone = await resolvePendingRefundByAdmin(h.db, { refundId: mp7dReq._id, adminUserId: "usr_admin", approve: true, paymentPort: payPort, nowUtcMs: h.now + 3000 });
+  assert.equal(mp7dDone.status, "succeeded");
+  assert.equal(mp7dDone.returnStationStatus, "received_at_station");
+  assert.equal(wxCalls, 1);
+  assert.equal(await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01")), null);
+  const mp7dDup = await resolvePendingRefundByAdmin(h.db, { refundId: mp7dReq._id, adminUserId: "wxpay_refund_webhook", approve: true, paymentPort: payPort, confirmedFromWebhook: true, nowUtcMs: h.now + 4000 });
+  assert.equal(mp7dDup.status, "succeeded");
+  assert.equal(wxCalls, 1);
+  assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
+});
+
+test("PR-18a.4: dual-channel logistics loss compensation & courier claim recovery + concurrent duplicate webhook convergence", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { buyerId } = await seedBuyerWithAddr(h, "oid_18a_b4", "13900018004");
+  const wDy = mkWeaver("usr_18a_w_loss_dy", { pool: "live", creditScore: 130, qcTier: "skip" });
+  const wMp = mkWeaver("usr_18a_w_loss_mp", { pool: "mp", creditScore: 130, qcTier: "skip" });
+  const snap = { ...mkPkg("t_loss").itemsSnapshot[0]!, skuCode: asSkuCode("TZ-SASA-01"), qty: 1, craftFeeFen: asFen(1800), yarnPoolAccrualFen: asFen(350) };
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wDy], [COLLECTIONS.USERS, wMp],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_loss_dy", { channel: "douyin_online", externalOrderId: "DY_LOSS_18A", status: "paid", totalPaidFen: asFen(6800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_loss_dy", {
+      channel: "douyin_online", status: "shipped", assignedWeaverId: wDy._id,
+      orderIds: ["ord_18a_loss_dy"], externalOrderIds: ["DY_LOSS_18A"], itemsSnapshot: [snap], shippedAt: h.now - HOUR_MS,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_loss_dy", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "SF_LOSS_DY" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_loss_mp", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(6800) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_loss_mp", { buyerUserId: buyerId, amountFen: asFen(6800), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_18a_loss_mp", {
+      channel: "mp_wechat", status: "shipped", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+      orderIds: ["ord_18a_loss_mp"], externalOrderIds: [], itemsSnapshot: [snap], shippedAt: h.now - HOUR_MS,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_18a_loss_mp", { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_LOSS_MP" })],
+  ]);
+
+  let wxInitCalls = 0;
+  const racingPayPort = {
+    ...h.ports.payment,
+    async initiateRefund(p: Parameters<typeof h.ports.payment.initiateRefund>[0]) {
+      wxInitCalls++;
+      await resolvePendingRefundByAdmin(h.db, {
+        refundId: p.outRefundNo, adminUserId: "wxpay_refund_webhook", approve: true,
+        confirmedFromWebhook: true, wxRefundIdHint: `wx_race_${p.outRefundNo}`, nowUtcMs: h.now + 50,
+      });
+      return { wxRefundId: `wx_race_${p.outRefundNo}`, status: "SUCCESS" as const };
+    },
+  };
+
+  const dyLoss = await recordPackageLogisticsLoss(h.db, {
+    packageId: "pkg_18a_loss_dy", adminUserId: "usr_admin", paymentPort: racingPayPort, nowUtcMs: h.now,
+  });
+  assert.equal(dyLoss.status, "succeeded");
+  assert.equal(wxInitCalls, 0);
+  const dyLossLedger = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyLossComp("pkg_18a_loss_dy"));
+  assert.ok(dyLossLedger?.lines.some((l) => l.accountCode === LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR && l.creditFen === asFen(6800)));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id)))?.payableBalanceFen, asFen(1800));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id)))?.yarnPoolBalanceFen, asFen(350));
+
+  const dyClaim = await recordCourierClaimRecovery(h.db, { refundId: dyLoss._id, adminUserId: "usr_admin", claimedFen: 5000, claimRefNo: "SF_CLAIM_18A", nowUtcMs: h.now + DAY_MS });
+  assert.equal(dyClaim.courierClaimStatus, "claimed");
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyCourierClaim(dyLoss._id)));
+  await assert.rejects(
+    () => recordCourierClaimRecovery(h.db, { refundId: dyLoss._id, adminUserId: "usr_admin", claimedFen: 5000, claimRefNo: "SF_CLAIM_DUP", nowUtcMs: h.now + DAY_MS + 100 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  await assert.rejects(
+    () => recordPackageLogisticsLoss(h.db, { packageId: "pkg_18a_loss_dy", adminUserId: "usr_admin", nowUtcMs: h.now + DAY_MS + 200 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  const mpLoss = await recordPackageLogisticsLoss(h.db, {
+    packageId: "pkg_18a_loss_mp", adminUserId: "usr_admin", paymentPort: racingPayPort, nowUtcMs: h.now,
+  });
+  assert.equal(mpLoss.status, "succeeded");
+  assert.equal(wxInitCalls, 1);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_18a_loss_mp")))?.status, "refunded");
+  const mpLossLedger = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyLossComp("pkg_18a_loss_mp"));
+  assert.ok(mpLossLedger?.lines.some((l) => l.accountCode === LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH && l.creditFen === asFen(6800)));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wMp._id)))?.payableBalanceFen, asFen(1800), "Concurrent webhook must not double-pay weaver craft");
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wMp._id)))?.yarnPoolBalanceFen, asFen(350));
+  assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wMp._id, "TZ-SASA-01"))), null);
+  assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
 });

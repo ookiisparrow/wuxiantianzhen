@@ -5,31 +5,24 @@ import {
   type DoubleBlindWeaverProjection, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
   type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
-import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite, type TxDbAdapter } from "../../kit/db.ts";
 import { ledgerKeyLossComp, ledgerKeyQualityRefund, paymentId, refundId, shipmentId } from "../../kit/ids.ts";
 import { accrueSettledPackage, postLedgerPair } from "../../kit/ledger.ts";
 import {
-  callWxInitiateRefund, classifyExternalOrderIndex, detachOrderFromItems, getExternalOrderIndices, markPackageOrdersRefundedTx, raiseRefundFailedAlert, reversePackageInTx,
-  saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, sumItemsMin, sumPackageCraftAndYarn, voidedTrackingPatch,
+  callWxInitiateRefund, classifyExternalOrderIndex, detachOrderFromItems, getExternalOrderIndices, markPackageOrdersRefundedTx, mustCasPatchDoc, raiseRefundFailedAlert, reversePackageInTx,
+  saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, splitPackageForPartialReturnTx, sumItemsMin, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { isRestockablePackageItem, releaseStockReservationForOrderOrPackage, restockFilteredItemsTx } from "../../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort, PaymentPort } from "../../ports/index.ts";
 
-export { callWxInitiateRefund, saveRefundingWxIdIfPresent };
-
 export interface PartialReturnPartition {
   isSplit: boolean;
-  returnedOrderIds: OrderId[];
-  survivingOrderIds: OrderId[];
-  returnedExternalIds: string[];
-  survivingExternalIds: string[];
-  returnedItems: PackageItemSnapshot[];
-  survivingItems: PackageItemSnapshot[];
-  returnedMin: number;
-  survivingMin: number;
-  returnedPaidTotalFen: Fen;
+  returnedOrderIds: OrderId[]; survivingOrderIds: OrderId[];
+  returnedExternalIds: string[]; survivingExternalIds: string[];
+  returnedItems: PackageItemSnapshot[]; survivingItems: PackageItemSnapshot[];
+  returnedMin: number; survivingMin: number; returnedPaidTotalFen: Fen;
 }
 
 export const IN_MAKING_STATUSES: readonly OrderPackageDoc["status"][] = ["making", "photo_review", "awaiting_seal", "ready_to_ship"];
@@ -112,18 +105,93 @@ export async function accrueLostPackageForWeaverTx(
   });
 }
 
+export const CLEAR_SCHEDULED_SHIPMENT_FIELDS = {
+  trackingNo: undefined, carrierCode: undefined, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined,
+  pickupCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
+} as const;
+
+export const isCancelledPkgStatus = (s: OrderPackageDoc["status"]): boolean => s === "cancelled_made" || s === "cancelled_full";
+
 export const sumOrdersPaidFen = (orderIds: readonly string[], orderMap: ReadonlyMap<string, OrderDoc>): Fen =>
   orderIds.reduce<Fen>((t, oid) => { const ord = orderMap.get(oid); return ord ? addFen(t, ord.totalPaidFen) : t; }, ZERO_FEN);
 
-export async function loadPkgRefundContext(db: DbAdapter, pkg: OrderPackageDoc) {
+export const lossCompLedgerEntryId = (pkgId: OrderPackageDoc["_id"], refId: RefundDoc["_id"]) =>
+  refId === `ref_loss_${pkgId}` ? ledgerKeyLossComp(pkgId) : asLedgerEntryId(`${ledgerKeyLossComp(pkgId)}:${refId}`);
+
+export async function loadPartialReturnPlan(db: DbAdapter, pkg: OrderPackageDoc, allowSplit: boolean = true) {
   const primaryOrderId: OrderId = pkg.orderIds[0] ?? asOrderId(String(pkg._id));
-  const [priorRefs, orderMap] = await Promise.all([
-    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
-    pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
-  ]);
-  return { primaryOrderId, orderMap, orderPaidTotalFen: sumOrdersPaidFen(pkg.orderIds, orderMap), rId: refundId(primaryOrderId, priorRefs.length + 1) };
+  const orderMap = pkg.orderIds.length > 0 ? await getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : new Map<string, OrderDoc>();
+  const refundedOrderIds = await selectReturnedPackageOrderIds(db, pkg, orderMap);
+  const part = partitionPackageForPartialReturn(pkg, refundedOrderIds, orderMap);
+  const willSplit = allowSplit && !isCancelledPkgStatus(pkg.status) && part.isSplit;
+  const refOrderId = willSplit ? (part.returnedOrderIds[0] ?? primaryOrderId) : primaryOrderId;
+  const priorRefs = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: refOrderId });
+  return {
+    rId: refundId(refOrderId, priorRefs.length + 1), refundedOrderIds, part, willSplit,
+    effectivePaidTotalFen: willSplit ? part.returnedPaidTotalFen : sumOrdersPaidFen(pkg.orderIds, orderMap),
+    refOrderId,
+  };
 }
 
+export async function cancelPickupAndRunTx<T>(
+  db: DbAdapter,
+  opts: { logisticsPort?: Pick<LogisticsPort, "cancelPickup">; ship: ShipmentDoc | null | undefined; shouldCancel: boolean; cancelReason: string; cancelFailPrefix: string; casConflictMsg: string },
+  runTx: (tx: TxDbAdapter, cancelledTaskId: string | undefined) => Promise<T>,
+): Promise<T> {
+  let cancelledTaskId: string | undefined;
+  if (opts.shouldCancel && opts.ship?.kuaidi100TaskId && opts.logisticsPort) {
+    try {
+      await opts.logisticsPort.cancelPickup(opts.ship.kuaidi100TaskId, opts.cancelReason, opts.ship.kuaidi100OrderId, "platform_prepaid");
+      cancelledTaskId = opts.ship.kuaidi100TaskId;
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `${opts.cancelFailPrefix}：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try { return await db.transaction((tx) => runTx(tx, cancelledTaskId)); }
+    catch (err: unknown) { if (cancelledTaskId && err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 3) continue; throw err; }
+  }
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, opts.casConflictMsg);
+}
+
+export async function applyPackagePartialOrWholeReversalTx(
+  tx: TxDbAdapter, pkg: OrderPackageDoc, part: PartialReturnPartition,
+  opts: {
+    allowSplit: boolean; splitStatus: "cancelled_made" | "returned"; survivingStatus?: "manual_hold";
+    survivingPatch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">>; splitAftersaleNote: string;
+    wholePatch: Partial<Omit<OrderPackageDoc, "_id" | "status" | "version">>;
+    cancelShipmentAndSticker?: boolean; cancelWholeShipment?: boolean;
+    wholeRefundOrderIds?: readonly OrderId[]; nowUtcMs: number; conflictMsg: string;
+  },
+): Promise<{ targetPkg: OrderPackageDoc; survivingPkg?: OrderPackageDoc; isSplit: boolean }> {
+  const alreadyCancelled = isCancelledPkgStatus(pkg.status);
+  if (!alreadyCancelled && opts.allowSplit && part.isSplit) {
+    const splitRes = await splitPackageForPartialReturnTx(tx, pkg, part, {
+      splitStatus: opts.splitStatus, survivingStatus: opts.survivingStatus,
+      survivingPatch: opts.survivingPatch, splitAftersaleNote: opts.splitAftersaleNote,
+      cancelShipmentAndSticker: opts.cancelShipmentAndSticker,
+      markDetachedOrdersRefunded: true, nowUtcMs: opts.nowUtcMs, conflictMsg: opts.conflictMsg,
+    });
+    return { targetPkg: splitRes.splitPkg!, survivingPkg: splitRes.survivingPkg!, isSplit: true };
+  }
+  const targetPkg = alreadyCancelled
+    ? await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, opts.wholePatch, opts.nowUtcMs, opts.conflictMsg)
+    : opts.splitStatus === "cancelled_made"
+      ? (await reversePackageInTx(tx, pkg, {
+          toStatus: "cancelled_made", cancelShipmentAndSticker: opts.cancelShipmentAndSticker,
+          refundOrderIds: opts.wholeRefundOrderIds,
+          patch: opts.wholePatch, nowUtcMs: opts.nowUtcMs, conflictMsg: opts.conflictMsg,
+        })).doc!
+      : await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", opts.wholePatch, opts.nowUtcMs, opts.conflictMsg);
+  if (opts.cancelWholeShipment) await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", opts.nowUtcMs);
+  if (opts.wholeRefundOrderIds?.length && (alreadyCancelled || opts.splitStatus === "returned")) {
+    await markPackageOrdersRefundedTx(tx, opts.wholeRefundOrderIds, opts.nowUtcMs);
+  }
+  return { targetPkg, isSplit: false };
+}
+
+export const PKG_CAS_ERR = "包裹状态竞争冲突";
 const REFUND_CAS_ERR = "退款单状态竞争冲突";
 const SHIPPED_REFUND_BLOCK_ERR = "该包裹已被快递员揽收发出，禁止按未发货退单处理，请改走拦截或退货流程";
 const hasRestockQcProof = (st: OrderPackageDoc["status"], p: Pick<OrderPackageDoc, "isReadyStockReuse" | "bagQrCode">, ship: ShipmentDoc | null, hadQc: boolean) =>
@@ -207,66 +275,53 @@ export async function resolvePendingRefundByAdmin(
     : [[] as PhotoReviewDoc[], null as ShipmentDoc | null, new Map<string, StyleDoc>()];
   const openQcReviewIds = pkgReviews.filter((r) => r.status === "pending" || r.status === "needs_admin").map((r) => r._id);
   const hadApprovedQcReview = pkgReviews.some((r) => r.status === "approved" || r.status === "archived_skip");
-  let cancelledPickupTaskId: string | undefined;
-  if (isFreshApproval && ref.trigger === "buyer_in_making" && existingShipPre) {
-    if (existingShipPre.status === "in_transit" || existingShipPre.status === "signed") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, SHIPPED_REFUND_BLOCK_ERR);
-    if (existingShipPre.status === "pickup_scheduled" && existingShipPre.kuaidi100TaskId && params.logisticsPort) {
-      try {
-        await params.logisticsPort.cancelPickup(existingShipPre.kuaidi100TaskId, "buyer_refund_cancelled", existingShipPre.kuaidi100OrderId, "platform_prepaid");
-        cancelledPickupTaskId = existingShipPre.kuaidi100TaskId;
-      } catch (err: unknown) { if (err instanceof AppError) throw err; throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `取消快递上门取件失败，已中止退款与余货回库以防重复发货：${err instanceof Error ? err.message : String(err)}`); }
-    }
+  if (isFreshApproval && ref.trigger === "buyer_in_making" && existingShipPre && (existingShipPre.status === "in_transit" || existingShipPre.status === "signed")) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, SHIPPED_REFUND_BLOCK_ERR);
   }
   let tr1Doc: RefundDoc = ref, prevPkgStatus: OrderPackageDoc["status"] = pkg.status;
   if (!isRecoverFromRefunding) {
-    let phase1: { doc: RefundDoc; prevStatus: OrderPackageDoc["status"] } | null = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        phase1 = await db.transaction(async (tx) => {
-          const freshRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, ref._id);
-          if (!freshRef || (freshRef.status !== "pending_review" && freshRef.status !== "failed")) {
-            throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
-          }
-          let localPrevStatus: OrderPackageDoc["status"] = pkg.status;
-          if (isFreshApproval) {
-            const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
-            if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, missingPkgErr);
-            localPrevStatus = freshPkg.status;
-            assertRefundTriggerAllowed(ref.trigger, freshPkg.status);
-            if (cancelledPickupTaskId) {
-              const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(freshPkg._id));
-              if (freshShip && (freshShip.status === "in_transit" || freshShip.status === "signed")) {
-                throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, SHIPPED_REFUND_BLOCK_ERR);
-              }
-              if (freshShip?.kuaidi100TaskId && freshShip.kuaidi100TaskId !== cancelledPickupTaskId) {
-                throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹运单任务已更新，请刷新重试");
-              }
-            }
-            const rule = REFUND_TRIGGER_RULES[ref.trigger as Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">];
-            const qcPassedInTx = hasRestockQcProof(freshPkg.status, freshPkg, existingShipPre, hadApprovedQcReview);
-            const hasRestockable = ref.trigger === "buyer_in_making" && freshPkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
-            const needsPendingStockQc = ref.trigger === "buyer_in_making" && !qcPassedInTx && hasRestockable && Boolean(freshPkg.assignedWeaverId) && freshRef.weaverCraftPolicy === "keep_as_stock";
-            if (rule.toStatus === "cancelled_made") {
-              await reversePackageInTx(tx, freshPkg, {
-                toStatus: "cancelled_made", ...(needsPendingStockQc ? { patch: { pendingStockQcAt: now } } : {}),
-                ...(ref.trigger === "buyer_in_making" ? { cancelShipmentAndSticker: true, closeQcReviews: { reviewIds: openQcReviewIds, decidedBy: params.adminUserId, rejectReason: "买家退款取消订单" } } : {}),
-                nowUtcMs: now, conflictMsg: "包裹状态竞争冲突",
-              });
-              if (ref.trigger === "in_transit_intercept") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "cancelled", now);
-            } else {
-              await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, rule.toStatus, { aftersaleState: "resolved" }, now, "包裹状态竞争冲突");
-              if (ref.trigger === "logistics_loss") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "lost_or_damaged", now);
-            }
-          }
-          return { doc: await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, freshRef, "refunding", { operatorId: params.adminUserId }, now, REFUND_CAS_ERR), prevStatus: localPrevStatus };
-        });
-        break;
-      } catch (err: unknown) {
-        if (cancelledPickupTaskId && err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 3) continue;
-        throw err;
+    const phase1 = await cancelPickupAndRunTx(db, {
+      logisticsPort: params.logisticsPort, ship: existingShipPre,
+      shouldCancel: isFreshApproval && ref.trigger === "buyer_in_making" && existingShipPre?.status === "pickup_scheduled",
+      cancelReason: "buyer_refund_cancelled", cancelFailPrefix: "取消快递上门取件失败，已中止退款与余货回库以防重复发货", casConflictMsg: REFUND_CAS_ERR,
+    }, async (tx, cancelledPickupTaskId) => {
+      const freshRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, ref._id);
+      if (!freshRef || (freshRef.status !== "pending_review" && freshRef.status !== "failed")) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
       }
-    }
-    if (!phase1) throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
+      let localPrevStatus: OrderPackageDoc["status"] = pkg.status;
+      if (isFreshApproval) {
+        const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
+        if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, missingPkgErr);
+        localPrevStatus = freshPkg.status;
+        assertRefundTriggerAllowed(ref.trigger, freshPkg.status);
+        if (cancelledPickupTaskId) {
+          const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(freshPkg._id));
+          if (freshShip && (freshShip.status === "in_transit" || freshShip.status === "signed")) {
+            throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, SHIPPED_REFUND_BLOCK_ERR);
+          }
+          if (freshShip?.kuaidi100TaskId && freshShip.kuaidi100TaskId !== cancelledPickupTaskId) {
+            throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹运单任务已更新，请刷新重试");
+          }
+        }
+        const rule = REFUND_TRIGGER_RULES[ref.trigger as Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">];
+        const qcPassedInTx = hasRestockQcProof(freshPkg.status, freshPkg, existingShipPre, hadApprovedQcReview);
+        const hasRestockable = ref.trigger === "buyer_in_making" && freshPkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
+        const needsPendingStockQc = ref.trigger === "buyer_in_making" && !qcPassedInTx && hasRestockable && Boolean(freshPkg.assignedWeaverId) && freshRef.weaverCraftPolicy === "keep_as_stock";
+        if (rule.toStatus === "cancelled_made") {
+          await reversePackageInTx(tx, freshPkg, {
+            toStatus: "cancelled_made", ...(needsPendingStockQc ? { patch: { pendingStockQcAt: now } } : {}),
+            ...(ref.trigger === "buyer_in_making" ? { cancelShipmentAndSticker: true, closeQcReviews: { reviewIds: openQcReviewIds, decidedBy: params.adminUserId, rejectReason: "买家退款取消订单" } } : {}),
+            nowUtcMs: now, conflictMsg: PKG_CAS_ERR,
+          });
+          if (ref.trigger === "in_transit_intercept") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "cancelled", now);
+        } else {
+          await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, rule.toStatus, { aftersaleState: "resolved" }, now, PKG_CAS_ERR);
+          if (ref.trigger === "logistics_loss") await transitionShipmentIfAllowedTx(tx, freshPkg._id, "lost_or_damaged", now);
+        }
+      }
+      return { doc: await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, freshRef, "refunding", { operatorId: params.adminUserId }, now, REFUND_CAS_ERR), prevStatus: localPrevStatus };
+    });
     tr1Doc = phase1.doc; prevPkgStatus = phase1.prevStatus;
   }
   if (ref.trigger === "buyer_pre_dispatch") await releaseStockReservationForOrderOrPackage(db, { orderIds: [ref.orderId], packageId: ref.packageId, nowUtcMs: now });
@@ -286,11 +341,10 @@ export async function resolvePendingRefundByAdmin(
   const qcPassedForStock = isFreshApproval
     ? hasRestockQcProof(prevPkgStatus, pkg, existingShipPre, hadApprovedQcReview)
     : Boolean(pkg.isReadyStockReuse || pkg.bagQrCode || existingShipPre || hadApprovedQcReview);
-  const lossLedgerId = ref._id === `ref_loss_${pkg._id}` ? ledgerKeyLossComp(pkg._id) : `${ledgerKeyLossComp(pkg._id)}:${ref._id}`;
   const ledgerSpec = ({
     buyer_pre_dispatch: { _id: `pre_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: `派单前顾客自动秒退重试完成 ${ref.orderId}` },
     quality_defect: { _id: ledgerKeyQualityRefund(ref._id), eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, memo: "质量瑕疵全额退买家（不结该单工价，不倒扣织女其他应得）" },
-    logistics_loss: { _id: lossLedgerId, eventType: "loss_comp", bizId: pkg._id, debit: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, memo: "快递丢损平台兜底赔买家（照常给织女结全量工价）" },
+    logistics_loss: { _id: lossCompLedgerEntryId(pkg._id, ref._id), eventType: "loss_comp", bizId: pkg._id, debit: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, memo: "快递丢损平台兜底赔买家（照常给织女结全量工价）" },
     buyer_in_making: { _id: `cancel_made_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "开工后买家取消退款，已审固定款转入余货专区" },
     buyer_return_7d: { _id: `ret7d_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "签收7天无理由退货退款（寄回运营收件点验收，不计入织女居家现货）" },
     in_transit_intercept: { _id: `intercept_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "在途包裹拦截退回退款" },
@@ -323,12 +377,11 @@ export function partitionPackageForPartialReturn(
   const retOrderSet = new Set(refundedOrderIds);
   const returnedOrderIds = pkg.orderIds.filter((oid) => retOrderSet.has(oid));
   const survivingOrderIds = pkg.orderIds.filter((oid) => !retOrderSet.has(oid));
-  const returnedPaidTotalFen = returnedOrderIds.reduce<Fen>((s, oid) => addFen(s, orderMap.get(oid)?.totalPaidFen ?? ZERO_FEN), ZERO_FEN);
   const noSplit = (rIds: OrderId[]): PartialReturnPartition => ({
     isSplit: false, returnedOrderIds: rIds, survivingOrderIds: [],
     returnedExternalIds: [...pkg.externalOrderIds], survivingExternalIds: [],
     returnedItems: [...pkg.itemsSnapshot], survivingItems: [],
-    returnedMin: pkg.totalMin, survivingMin: 0, returnedPaidTotalFen,
+    returnedMin: pkg.totalMin, survivingMin: 0, returnedPaidTotalFen: sumOrdersPaidFen(rIds, orderMap),
   });
   if (returnedOrderIds.length === 0 || survivingOrderIds.length === 0) return noSplit([...pkg.orderIds]);
   let curItems = [...pkg.itemsSnapshot];
@@ -349,68 +402,44 @@ export function partitionPackageForPartialReturn(
   return canSplit
     ? {
         isSplit: true, returnedOrderIds, survivingOrderIds, returnedExternalIds, survivingExternalIds,
-        returnedItems, survivingItems, returnedMin: sumItemsMin(returnedItems), survivingMin: sumItemsMin(survivingItems), returnedPaidTotalFen,
+        returnedItems, survivingItems, returnedMin: sumItemsMin(returnedItems), survivingMin: sumItemsMin(survivingItems), returnedPaidTotalFen: sumOrdersPaidFen(returnedOrderIds, orderMap),
       }
-    : noSplit(returnedOrderIds);
+    : noSplit([...pkg.orderIds]);
 }
 
 export async function cancelScheduledMpPickupForRefund(
-  db: DbAdapter,
-  pkg: OrderPackageDoc,
-  logisticsPort: Pick<LogisticsPort, "cancelPickup"> | undefined,
-  now: number,
+  db: DbAdapter, pkg: OrderPackageDoc, logisticsPort: Pick<LogisticsPort, "cancelPickup"> | undefined, now: number,
 ): Promise<void> {
   if ((pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") || !logisticsPort) return;
   const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
   if (!ship || ship.status !== "pickup_scheduled" || !ship.kuaidi100TaskId) return;
-  let cancelSucceeded = false;
-  let cancelError = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await logisticsPort.cancelPickup(ship.kuaidi100TaskId, "buyer_refund_requested_auto_cancel", ship.kuaidi100OrderId, "platform_prepaid");
-      cancelSucceeded = true;
       break;
     } catch (err: unknown) {
-      cancelError = err instanceof Error ? err.message : String(err);
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 100));
+      if (attempt === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `自动取消已预约上门取件失败，暂不创建退款单以免包裹被揽收后死锁：${err instanceof Error ? err.message : String(err)}`);
+      await new Promise((r) => setTimeout(r, 100));
     }
-  }
-  if (!cancelSucceeded) {
-    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `自动取消已预约上门取件失败，暂不创建退款单以免包裹被揽收后死锁：${cancelError}`);
   }
   const freshShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
   const reset = freshShip && freshShip.status === "pickup_scheduled" && freshShip.kuaidi100TaskId === ship.kuaidi100TaskId
-    ? await transitionDoc(
-      db,
-      COLLECTIONS.SHIPMENTS,
-      freshShip,
-      "ready_to_ship",
-      (cur) => ({
-        kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupCode: undefined,
-        trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
+    ? await transitionDoc(db, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", (cur) => ({
+        ...CLEAR_SCHEDULED_SHIPMENT_FIELDS,
         pickupScheduledAt: undefined, expectedPickupText: "买家申请退款，已自动取消上门取件",
-        pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1,
-        ...voidedTrackingPatch(cur),
-      }),
-      now,
-    )
+        pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1, ...voidedTrackingPatch(cur),
+      }), now)
     : { moved: false, doc: freshShip };
   if (!reset.moved) throw new AppError(ERROR_CODES.CAS_CONFLICT, "取消取件后运单状态并发变更，请刷新后重试");
 }
 
-export async function selectReturnedPackageOrderIds(
-  db: DbAdapter,
-  pkg: OrderPackageDoc,
-  orderMap: ReadonlyMap<string, OrderDoc>,
+async function selectReturnedPackageOrderIds(
+  db: DbAdapter, pkg: OrderPackageDoc, orderMap: ReadonlyMap<string, OrderDoc>,
 ): Promise<OrderId[]> {
   const existingOrderIds = pkg.orderIds.filter((oid) => orderMap.has(oid));
   if (existingOrderIds.length <= 1) return existingOrderIds;
-  const targetKeys = new Set<string>([
-    ...(pkg.confirmedRefundOrderIds ?? []),
-    ...(pkg.aftersaleOrderIds ?? []),
-  ].map((s) => s.trim()).filter(Boolean));
+  const targetKeys = new Set<string>([...(pkg.confirmedRefundOrderIds ?? []), ...(pkg.aftersaleOrderIds ?? [])].map((s) => s.trim()).filter(Boolean));
   if (targetKeys.size === 0) return existingOrderIds;
-
   const matched = new Set<string>();
   for (const oid of existingOrderIds) {
     if (targetKeys.has(oid)) matched.add(oid);
