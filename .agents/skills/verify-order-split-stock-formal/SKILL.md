@@ -7,7 +7,7 @@ description: "对「整单毒丸 SKU 隔离 × 合包部分退款拆单 × 现�
 
 本技能用 **TLA+ / TLC** 穷举两子单父单导单、合包部分退单拆单与延迟旧物流 CSV 回导并发交错，以及现货池预占在支付网关成功/失败/熔断三分支下的全部可达状态。
 
-- **SYNC_COMMIT**：`0738f07`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COMMIT**：`e7871ad`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
 - **SYNC_COVERED_SHA256**：`a7a81fc7830c44050acc1ebdb5d8e7564fb2f19cebf3fd91a219f8954e8a03f0`（仅在确认 `formal/order-split-stock/OrderSplitStock.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-order-split-stock.mjs](../../../scripts/formal/check-order-split-stock.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
