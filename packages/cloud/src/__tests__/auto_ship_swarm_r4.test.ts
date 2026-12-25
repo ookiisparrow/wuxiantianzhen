@@ -266,7 +266,7 @@ test("R4-M4-04 & M5-07 & M7-07 & M8-01..05 & M8-09: cancel-only demotion, refund
   await putMany(h.db, [
     [COLLECTIONS.ORDER_PACKAGES, pkgSigned],
     [COLLECTIONS.SHIPMENTS, mkShipment(pkgSigned._id, { fulfillMode: "kuaidi100_pickup", status: "signed", carrierCode: "zhongtong", trackingNo: "ZT_R4_SIGNED", pickedUpAt: T0 - DAY_MS })],
-    [COLLECTIONS.REFUNDS, { _id: "ref_r4_signed", orderId: "ord_signed_1", packageId: pkgSigned._id, buyerId: "usr_b1", reasonCode: "buyer_return_7d", amountFen: asFen(5800), status: "pending_review", createdAt: T0, updatedAt: T0, version: 1 }],
+    [COLLECTIONS.REFUNDS, { _id: "ref_r4_signed", orderId: "ord_signed_1", packageId: pkgSigned._id, channel: "mp_wechat", buyerId: "usr_b1", reasonCode: "buyer_return_7d", amountFen: asFen(5800), status: "pending_review", createdAt: T0, updatedAt: T0, version: 1 }],
   ]);
   await resolvePendingRefundByAdmin(h.db, { refundId: "ref_r4_signed", approve: false, adminUserId: "adm_1", nowUtcMs: T0 + 1000 });
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgSigned._id))?.aftersaleState, undefined);

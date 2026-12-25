@@ -236,6 +236,7 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   assert.ok(newShip?.voidedTrackingNos?.includes("EARLIER_VOID_T0"), "Resealing must preserve prior voidedTrackingNos list");
 
   // 2) Post-ship partial return on a 2-order merged package must only mark the refunded order as refunded, not the healthy sibling!
+  const twoItemSnap = [{ ...mkPkg("tmp_two").itemsSnapshot[0]!, qty: 2 }];
   await putMany(h.db, [
     [COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" })],
     [COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" })],
@@ -245,6 +246,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
       assignedWeaverId: "usr_w_seal",
       orderIds: ["ord_ret_a", "ord_keep_b"],
       externalOrderIds: ["696300000001", "696300000002"],
+      itemsSnapshot: twoItemSnap,
+      totalMin: 120,
       shippedAt: h.now - 2 * HOUR_MS,
       signedAt: h.now - HOUR_MS,
       aftersaleState: "signed_return_pending",
@@ -271,6 +274,8 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
       assignedWeaverId: "usr_w_seal",
       orderIds: ["ord_int_a", "ord_int_b"],
       externalOrderIds: ["696400000001", "696400000002"],
+      itemsSnapshot: twoItemSnap,
+      totalMin: 120,
       shippedAt: h.now - HOUR_MS,
       aftersaleState: "in_transit_intercept",
       aftersaleOrderIds: ["696400000001"],
@@ -674,7 +679,7 @@ test("PR-18a.1: dual-channel in-transit intercept succeeded compares craft, yarn
   const dyAcc = await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wDy._id));
   assert.equal(dyAcc?.payableBalanceFen, ZERO_FEN, "Intercept to stock pays 0 craft wage");
   assert.equal(dyAcc?.prepaidYarnBalanceFen, asFen(300), "Prepaid yarn return credits 1 detached unit yarn");
-  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`intercept_fee:${pkgDy._id}`)));
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, asLedgerEntryId(`intercept_fee:${dyRes.refund!.packageId}`)));
 
   const ledgerCountAfterDy = (await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true)).length;
   await assert.rejects(

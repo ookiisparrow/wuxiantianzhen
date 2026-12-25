@@ -207,6 +207,7 @@ export interface RefundDoc {
   trigger: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" | "logistics_loss" | "pilot_deposit";
   autoApproved: boolean; amountFen: Fen; wxRefundId?: string;
   weaverCraftPolicy: "none" | "keep_as_stock" | "keep_paid" | "forfeit_craft_only";
+  restockQcPassed?: boolean;
   status: RefundStatus; operatorId?: string; reason: string;
   returnStationStatus?: "received_at_station" | "resold" | "scrapped";
   returnAdvanceFen?: Fen; returnBalanceFen?: Fen; resaleOrderId?: string; resalePriceFen?: Fen; resoldAt?: number;
