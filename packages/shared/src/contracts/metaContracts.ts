@@ -30,6 +30,9 @@ export interface CloudActionMeta {
   readonly authLevel: CloudActionAuthLevel;
 }
 
+export const BUYER_REFUND_TRIGGERS = Object.freeze(["buyer_pre_dispatch", "buyer_in_making", "in_transit_intercept", "buyer_return_7d", "quality_defect"] as const);
+export type BuyerRefundTrigger = (typeof BUYER_REFUND_TRIGGERS)[number];
+
 export const CLOUD_ACTION_META = {
   "auth.login": { domain: "auth", readOnly: false, authLevel: "public" },
 

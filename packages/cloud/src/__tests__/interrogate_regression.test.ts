@@ -106,7 +106,11 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
     await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(whLoss.packageId, { status: "in_transit", trackingNo: "ZT_LOSS_R08", pickedUpAt: h.now + 3 * HOUR_MS + 350, updatedAt: h.now + 3 * HOUR_MS + 350 }));
   });
   await assert.rejects(
-    () => requestMpBuyerRefund(h.db, { orderId: ordLoss.order._id, buyerUserId: b2._id, reason: "快递丢件", trigger: "logistics_loss", paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 400 }),
+    () => requestMpBuyerRefund(h.db, {
+      orderId: ordLoss.order._id, buyerUserId: b2._id, reason: "快递丢件",
+      // @ts-expect-error PR-16a: logistics_loss is rejected at compile time
+      trigger: "logistics_loss", paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 400,
+    }),
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
   await recordPackageLogisticsLoss(h.db, { packageId: whLoss.packageId, adminUserId: "usr_admin", reason: "快递丢件", paymentPort: h.ports.payment, nowUtcMs: h.now + 3 * HOUR_MS + 500 });

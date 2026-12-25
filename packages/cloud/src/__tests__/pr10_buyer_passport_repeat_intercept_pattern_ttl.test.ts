@@ -403,6 +403,7 @@ test("PR-10 #41: buyer refund on shipped package routes to in_transit_intercept 
       orderId: "ord_p41_int",
       buyerUserId: buyerId,
       reason: "直接调服务冒充丢件",
+      // @ts-expect-error PR-16a: logistics_loss is rejected at compile time
       trigger: "logistics_loss",
       nowUtcMs: h.now + 110,
     }),

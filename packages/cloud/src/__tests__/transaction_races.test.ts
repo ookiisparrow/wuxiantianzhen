@@ -189,7 +189,11 @@ test("Interrogate B1/B2/B3/B6: Refund gateway failure -> retryable failed, makin
   assert.deepEqual([retried.status, retried.wxRefundId, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_b1")))?.status], ["succeeded", "WX_REF_RETRY_OK", "refunded"]);
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b3", { buyerUserId: buyer._id }));
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b3", { orderIds: ["ord_b3"], buyerUserId: buyer._id, assignedWeaverId: weaver._id, itemsSnapshot: [], status: "making" }));
-  await assert.rejects(() => requestMpBuyerRefund(db, { orderId: "ord_b3", buyerUserId: buyer._id, trigger: "logistics_loss", reason: "伪造丢件", nowUtcMs: T0 + 300 }), (err: any) => err?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+  await assert.rejects(() => requestMpBuyerRefund(db, {
+    orderId: "ord_b3", buyerUserId: buyer._id,
+    // @ts-expect-error PR-16a: logistics_loss is rejected at compile time
+    trigger: "logistics_loss", reason: "伪造丢件", nowUtcMs: T0 + 300,
+  }), (err: any) => err?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   const wB6 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_b6", phone: "13940000009", nowUtcMs: T0 })).user;
   await db.insert(COLLECTIONS.PAYMENTS, mkPayment("DEP_b6", { buyerUserId: wB6._id, mchId: "MCH_PROD", amountFen: WEAVER_DEPOSIT_FEN, status: "paid", paidAt: T0 - DAY_MS }));
   await recordWeaverDeposit(db, wB6._id, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0 - DAY_MS);
