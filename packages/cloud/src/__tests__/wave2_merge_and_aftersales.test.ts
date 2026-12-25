@@ -771,6 +771,30 @@ test("PR-18a.1: dual-channel in-transit intercept succeeded compares craft, yarn
   });
   assert.equal(alreadyRefRes.refund?._id, "ref_ord_18a_mp_already_1");
   assert.equal(wxInitCalls, 1, "Already-refunded MP cancelled_made intercept must not double-refund via wxpay");
+
+  const pkgMpForeignRef = mkPkg("pkg_18a_mp_foreign_ref", {
+    channel: "mp_wechat", status: "shipped", buyerUserId: buyerId, assignedWeaverId: wMp._id,
+    orderIds: ["ord_18a_mp_target"], externalOrderIds: [], itemsSnapshot: [{ ...itemA, qty: 1 }], totalMin: 60,
+    shippedAt: h.now - HOUR_MS, aftersaleState: "in_transit_intercept",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_18a_mp_target", { channel: "mp_wechat", buyerUserId: buyerId, skuCode: "TZ-SASA-01", qty: 1, status: "paid", totalPaidFen: asFen(5900) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_18a_mp_target", { buyerUserId: buyerId, amountFen: asFen(5900), status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpForeignRef],
+    [COLLECTIONS.SHIPMENTS, mkShipment(pkgMpForeignRef._id, { fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "KD_FOREIGN_1", pickedUpAt: h.now - HOUR_MS })],
+    [COLLECTIONS.REFUNDS, {
+      _id: "ref_ord_other_1" as RefundDoc["_id"], orderId: asOrderId("ord_18a_mp_other"), packageId: pkgMpForeignRef._id,
+      channel: "mp_wechat", trigger: "quality_defect", autoApproved: false, amountFen: asFen(1000), weaverCraftPolicy: "none",
+      status: "succeeded", operatorId: "usr_admin", reason: "其他单已退", version: 2, createdAt: h.now - 2000, completedAt: h.now - 1500,
+    }],
+  ]);
+  const foreignRes = await resolveInTransitReturn(h.db, {
+    packageId: pkgMpForeignRef._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: countedPayPort, nowUtcMs: h.now + 7000,
+  });
+  assert.equal(foreignRes.refund?.trigger, "in_transit_intercept");
+  assert.equal(foreignRes.refund?.orderId, asOrderId("ord_18a_mp_target"));
+  assert.equal(foreignRes.refund?.status, "succeeded");
+  assert.equal(wxInitCalls, 2, "Unrelated succeeded refund on package must not suppress target intercept wxpay refund");
   assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
 });
 

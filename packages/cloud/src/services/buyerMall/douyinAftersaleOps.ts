@@ -41,7 +41,7 @@ const transitionOrPatchPkgTx = (
 export async function recordDouyinReturnAtStation(
   db: DbAdapter, params: { packageId: string; adminUserId: string; advanceRatioBp?: number; advanceFen?: number; reason?: string; nowUtcMs?: number },
 ): Promise<{ refund: RefundDoc; advanceFen: Fen; remainingBalanceFen: Fen; yarnAccrualFen: Fen }> {
-  const now = params.nowUtcMs ?? Date.now();
+  const now = params.nowUtcMs ?? Date.now(), note = params.reason?.trim();
   const stationErr = (s: string) => `当前包裹状态 (${s}) 不可登记退回平台退货站点`;
   const pkg = await loadPackageChecked(db, params.packageId, { douyinOnlyMsg: "仅抖店渠道包裹适用退货站点二段结款登记", statuses: ["signed", "shipped", "cancelled_made", "cancelled_full"], statusErr: stationErr, requireWeaver: true });
   const isCancelledIntercept = isCancelledPkgStatus(pkg.status);
@@ -67,14 +67,14 @@ export async function recordDouyinReturnAtStation(
   let refDoc: RefundDoc = {
     _id: rId, orderId: refOrderId, packageId: pkg._id, channel: "douyin_online", trigger: "buyer_return_7d", autoApproved: false,
     amountFen: effectivePaidTotalFen > 0 ? effectivePaidTotalFen : safeCraftTotal, weaverCraftPolicy: "keep_paid", status: "succeeded", operatorId: params.adminUserId,
-    reason: params.reason?.trim() || "抖店 7 天无理由退回平台退货站点", returnStationStatus: "received_at_station", returnAdvanceFen: advanceFen, returnBalanceFen: remainingBalanceFen, version: 1, createdAt: now, completedAt: now,
+    reason: note || "抖店 7 天无理由退回平台退货站点", returnStationStatus: "received_at_station", returnAdvanceFen: advanceFen, returnBalanceFen: remainingBalanceFen, version: 1, createdAt: now, completedAt: now,
   };
   await db.transaction(async (tx) => {
     const rev = await applyPackagePartialOrWholeReversalTx(tx, pkg, part, {
       allowSplit: true, splitStatus: "returned", nowUtcMs: now, conflictMsg: "包裹状态已变更，退货登记冲突",
       survivingPatch: { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: `合单部分退货已拆分 ${part.returnedOrderIds.length} 单，留存单正常结算` },
-      splitAftersaleNote: params.reason?.trim() || "合单部分退货拆分至平台退货站点并先付预付工价",
-      wholePatch: { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || (isCancelledIntercept ? "并发在途退单已退回平台退货站点并先付预付工价" : "已退回平台退货站点并先付预付工价") },
+      splitAftersaleNote: note || "合单部分退货拆分至平台退货站点并先付预付工价",
+      wholePatch: { aftersaleState: "resolved", aftersaleNote: note || (isCancelledIntercept ? "并发在途退单已退回平台退货站点并先付预付工价" : "已退回平台退货站点并先付预付工价") },
       cancelWholeShipment: isCancelledIntercept || pkg.status === "shipped",
       wholeRefundOrderIds: refundedOrderIds,
     });
@@ -199,7 +199,7 @@ export async function releaseAftersaleHold(
 export async function confirmDouyinPickupCancelled(
   db: DbAdapter, params: { packageId: string; outcome: "cancelled" | "already_picked_up" | "cancel_failed"; adminUserId: string; reason?: string; nowUtcMs?: number },
 ): Promise<{ package: OrderPackageDoc; outcome: "cancelled" | "already_picked_up" | "cancel_failed" }> {
-  const now = params.nowUtcMs ?? Date.now();
+  const now = params.nowUtcMs ?? Date.now(), note = params.reason?.trim();
   const pkg = await loadPackageChecked(db, params.packageId, { douyinOnlyMsg: "仅抖店渠道包裹支持取消寄件收口（当前渠道：{ch}）" });
   if (params.outcome === "cancel_failed") {
     const updated = await db.transaction(async (tx) => {
@@ -213,23 +213,24 @@ export async function confirmDouyinPickupCancelled(
       ) return fresh;
       return mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, {
         aftersaleState: "cancel_pickup_pending",
-        aftersaleNote: params.reason?.trim() || "自动取消抖店寄件单失败，请运营手动去抖店取消并提醒织女勿交快递员",
+        aftersaleNote: note || "自动取消抖店寄件单失败，请运营手动去抖店取消并提醒织女勿交快递员",
       }, now, PKG_CAS_ERR);
     });
     return { package: updated, outcome: "cancel_failed" };
   }
   if (params.outcome === "already_picked_up") {
     let phantomStockShortage = 0;
+    const escalateErr = (s: string) => `包裹已流转至 ${s}，无法升格在途拦截`;
     const updated = await db.transaction(async (tx) => {
       const fresh = await loadPackageChecked(tx, pkg._id, {
         statuses: ["ready_to_ship", "manual_hold", "shipped", "signed", "cancelled_full", "cancelled_made"],
-        statusErr: (s) => `包裹已流转至 ${s}，无法升格在途拦截`,
+        statusErr: escalateErr,
       });
       if (fresh.status === "signed") {
         if (fresh.aftersaleState === "signed_return_pending") return fresh;
         return mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, {
           aftersaleState: "signed_return_pending", aftersaleRequestedAt: fresh.aftersaleRequestedAt ?? now,
-          aftersaleNote: params.reason?.trim() || "取消寄件时发现包裹已被买家签收，已自动转入签收退货跟进",
+          aftersaleNote: note || "取消寄件时发现包裹已被买家签收，已自动转入签收退货跟进",
         }, now, PKG_CAS_ERR);
       }
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
@@ -237,7 +238,7 @@ export async function confirmDouyinPickupCancelled(
         throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "运单缺失或已取消，不可按已揽收升格在途拦截");
       }
       if (isCancelledPkgStatus(fresh.status) && fresh.aftersaleState !== "cancel_pickup_pending" && sh.status !== "pickup_scheduled") {
-        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹已流转至 ${fresh.status}，无法升格在途拦截`);
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, escalateErr(fresh.status));
       }
       if (fresh.status === "shipped" && fresh.aftersaleState === "in_transit_intercept") throw new AppError(ERROR_CODES.CAS_CONFLICT, "该包裹已升格为在途拦截");
       if (canTransition(SHIPMENT_STATUS_SPEC, sh.status, "in_transit")) {
@@ -249,7 +250,7 @@ export async function confirmDouyinPickupCancelled(
       }
       const hasFreeze = isCancelledPkgStatus(fresh.status) || hasActiveAftersaleFreeze(fresh);
       const patch = hasFreeze
-        ? { aftersaleState: "in_transit_intercept" as const, aftersaleRequestedAt: fresh.aftersaleRequestedAt ?? now, aftersaleNote: params.reason?.trim() || "取消寄件时发现快递已揽收，已自动升格为在途拦截", shippedAt: fresh.shippedAt ?? now }
+        ? { aftersaleState: "in_transit_intercept" as const, aftersaleRequestedAt: fresh.aftersaleRequestedAt ?? now, aftersaleNote: note || "取消寄件时发现快递已揽收，已自动升格为在途拦截", shippedAt: fresh.shippedAt ?? now }
         : { shippedAt: fresh.shippedAt ?? now };
       const nextPkg = await transitionOrPatchPkgTx(tx, fresh, fresh.status === "ready_to_ship" || fresh.status === "manual_hold" ? "shipped" : undefined, patch, now, PKG_CAS_ERR);
       if (fresh.status === "ready_to_ship" || fresh.status === "manual_hold") await accruePackageYarnOnShippedTx(tx, nextPkg, now);
@@ -275,13 +276,14 @@ export async function confirmDouyinPickupCancelled(
   const isRestockableItem = (it: PackageItemSnapshot) => isRestockablePackageItem(it, styleMap.get(it.skuCode));
   let splitManualHoldPkgId: string | undefined;
   const updated = await db.transaction(async (tx) => {
-    const fresh = await loadPackageChecked(tx, pkg._id, { statuses: ["ready_to_ship", "manual_hold", "cancelled_full", "cancelled_made"], statusErr: (s) => `包裹状态已变为 ${s}，无法重复确认取消寄件` });
+    const cancelDupErr = (s: string) => `包裹状态已变为 ${s}，无法重复确认取消寄件`;
+    const fresh = await loadPackageChecked(tx, pkg._id, { statuses: ["ready_to_ship", "manual_hold", "cancelled_full", "cancelled_made"], statusErr: cancelDupErr });
     const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
     if (isCancelledPkgStatus(fresh.status)) {
-      if (fresh.aftersaleState !== "cancel_pickup_pending" && freshShip?.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态已变为 ${fresh.status}，无法重复确认取消寄件`);
+      if (fresh.aftersaleState !== "cancel_pickup_pending" && freshShip?.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, cancelDupErr(fresh.status));
       await cancelPackageShipmentAndStickerTx(tx, fresh, now);
       return mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, {
-        aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已取消包裹的抖店预约快递单已撤件收口",
+        aftersaleState: "resolved", aftersaleNote: note || "已取消包裹的抖店预约快递单已撤件收口",
       }, now, PKG_CAS_ERR);
     }
     if (!hasActiveAftersaleFreeze(fresh)) {
@@ -293,7 +295,7 @@ export async function confirmDouyinPickupCancelled(
         bagQrCode: undefined,
         ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
         aftersaleState: "pending_review" as const,
-        aftersaleNote: params.reason?.trim() || "抖店预约快递单已撤件止损，当前仅存在待审核退款申请，保留包裹于人工挂起待退款终态确认",
+        aftersaleNote: note || "抖店预约快递单已撤件止损，当前仅存在待审核退款申请，保留包裹于人工挂起待退款终态确认",
       };
       return transitionOrPatchPkgTx(tx, fresh, fresh.status === "manual_hold" ? undefined : "manual_hold", holdPatch, now, PKG_CAS_ERR);
     }
@@ -318,11 +320,11 @@ export async function confirmDouyinPickupCancelled(
       survivingPatch: {
         bagQrCode: undefined, ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
         ...(normalizedSurviving?.aftersaleState
-          ? { ...normalizedSurviving, aftersaleState: "pending_review" as const, confirmedRefundOrderIds: undefined, aftersaleNote: params.reason?.trim() || "合并包裹已拆出退单，留存子单仍有待审核退款（保留冻结）" }
-          : { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: params.reason?.trim() || "合并包裹部分订单已取消寄件并拆单退款，余单已转人工处理" }),
+          ? { ...normalizedSurviving, aftersaleState: "pending_review" as const, confirmedRefundOrderIds: undefined, aftersaleNote: note || "合并包裹已拆出退单，留存子单仍有待审核退款（保留冻结）" }
+          : { ...CLEAR_AFTERSALE_PATCH, aftersaleNote: note || "合并包裹部分订单已取消寄件并拆单退款，余单已转人工处理" }),
       },
-      splitAftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，拆出退款成品已转入织女现货余货池",
-      wholePatch: { orderAftersaleMap: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，成品已转入织女现货余货池" },
+      splitAftersaleNote: note || "抖店预约快递单已取消，拆出退款成品已转入织女现货余货池",
+      wholePatch: { orderAftersaleMap: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: note || "抖店预约快递单已取消，成品已转入织女现货余货池" },
       cancelShipmentAndSticker: true,
       wholeRefundOrderIds: fresh.orderIds.filter((oid) => orderMap.has(oid)),
       nowUtcMs: now, conflictMsg: PKG_CAS_ERR,
@@ -385,7 +387,8 @@ export async function resolveInTransitReturn(
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, pkg.itemsSnapshot.map((it) => it.skuCode)),
     isMpChannel ? db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: pkg._id }, (r) => r.status !== "rejected") : Promise.resolve([] as RefundDoc[]),
   ]);
-  const existingMpRefPre = mpRefsPre.find((r) => r.status === "succeeded") ?? mpRefsPre.find((r) => r.status === "refunding") ?? mpRefsPre[0];
+  const scopedMpRefs = mpRefsPre.filter((r) => r.orderId === refOrderId && (r.status === "pending_review" || r.status === "failed" || isCancelledIntercept || r.trigger === "in_transit_intercept"));
+  const existingMpRefPre = scopedMpRefs.find((r) => r.status === "succeeded") ?? scopedMpRefs.find((r) => r.status === "refunding") ?? scopedMpRefs[0];
   let refDoc: RefundDoc = {
     _id: rId, orderId: refOrderId, packageId: pkg._id, channel: pkg.channel, trigger: "in_transit_intercept", autoApproved: false,
     amountFen: effectivePaidTotalFen > 0 ? effectivePaidTotalFen : sumPackageCraftAndYarn({ itemsSnapshot: willSplit ? part.returnedItems : pkg.itemsSnapshot }).craftTotal, weaverCraftPolicy: "keep_as_stock",
@@ -418,11 +421,9 @@ export async function resolveInTransitReturn(
       }
     }
     const existingRef = existingMpRefPre ? await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, existingMpRefPre._id) : null;
-    if (isMpChannel && existingRef?.status === "succeeded") {
-      refDoc = existingRef;
-    } else if (isMpChannel && existingRef?.status === "refunding") {
-      mpRefundDocForExecution = existingRef;
-    } else if (isMpChannel && existingRef && (existingRef.status === "pending_review" || existingRef.status === "failed")) {
+    if (existingRef?.status === "succeeded") refDoc = existingRef;
+    else if (existingRef?.status === "refunding") mpRefundDocForExecution = existingRef;
+    else if (existingRef && (existingRef.status === "pending_review" || existingRef.status === "failed")) {
       mpRefundDocForExecution = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, existingRef, "refunding", { trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", operatorId: params.adminUserId, reason: refDoc.reason }, now, "关联退款单并发冲突");
     } else {
       if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
