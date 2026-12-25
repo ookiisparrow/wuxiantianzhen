@@ -689,11 +689,11 @@ test("syncLocalMainAfterMerge switches clean checkout back to main, fast-forward
 });
 
 test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Cloud Devbox while keeping DeepSeek and CI strict", () => {
-  assert.equal(isCloudDevboxEnv({ WXTZ_CLOUD_DEVBOX: "1" }, { platform: "darwin", fsExists: () => false }), true);
+  assert.equal(isCloudDevboxEnv({ WXTZ_CLOUD_DEVBOX: "1" }, { platform: "darwin", fsExists: () => false }), false);
   assert.equal(
     isCloudDevboxEnv(
-      { WXTZ_CLOUD_DEVBOX: "0", ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
-      { platform: "linux", fsExists: () => true },
+      { WXTZ_CLOUD_DEVBOX: "1", ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      { platform: "linux", fsExists: () => false },
     ),
     false,
   );
@@ -748,14 +748,14 @@ test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Clou
 
     const greenGh = makeMockGh([makeDeepseekComment(featSha, { verdict: "PASS", warnings: 0 })]);
 
-    // Non-cloud (e.g. local macOS) MUST reject --cloud-deepseek-only fail-closed
+    // Non-cloud (e.g. local macOS) MUST reject --cloud-deepseek-only fail-closed even if env vars are set
     const rejectedLocal = runPrMerge(dir, {
       prNumber: 77,
       ownerRepo: "ookiisparrow/wuxiantianzhen",
       requiredChecks,
       cloudDeepseekOnly: true,
       dryRun: true,
-      env: {},
+      env: { WXTZ_CLOUD_DEVBOX: "1", ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
       platform: "darwin",
       fsExists: () => false,
       execGh: greenGh,
@@ -790,7 +790,9 @@ test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Clou
       requiredChecks,
       cloudDeepseekOnly: true,
       dryRun: true,
-      env: { WXTZ_CLOUD_DEVBOX: "1" },
+      env: { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      platform: "linux",
+      fsExists: (p) => p === "/opt/antigravity/bin/run-repo-env.sh",
       execGh: missingDsGh,
     });
     assert.equal(blockedNoDs.ok, false);

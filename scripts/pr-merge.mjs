@@ -158,9 +158,6 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
 }
 
 export function isCloudDevboxEnv(env = process.env, opts = {}) {
-  const override = String(env?.WXTZ_CLOUD_DEVBOX ?? "").trim();
-  if (override === "0") return false;
-  if (override === "1") return true;
   const platform = opts.platform ?? process.platform;
   const fsExists = opts.fsExists ?? fs.existsSync;
   return (
