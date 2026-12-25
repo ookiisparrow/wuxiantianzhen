@@ -86,6 +86,7 @@ export interface StyleDoc {
   requiresEnrollment: boolean; enrollmentQuota?: number; enrollmentMinOrderCount?: number;
   licenseDocId?: string; doudianProductId?: string; autoSyncDoudianStock?: boolean;
   isZeroProfitSku?: boolean; customCraftBonusFen?: Fen;
+  linkedProductIds?: ProductId[]; catalogRevision?: number;
   status: "draft" | "active" | "archived";
 }
 export interface ProductDoc {
