@@ -27,7 +27,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "e7871ad";
+export const SYNC_COMMIT = "da0b227";
 export const SYNC_COVERED_SHA256 = "05e8d9f3275d4905f32432d08c3a2bdfab2e915031fdac4e36957c8b1ceaaf17";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
