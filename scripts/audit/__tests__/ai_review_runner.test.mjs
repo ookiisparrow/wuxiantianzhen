@@ -53,6 +53,54 @@ function makeFakeClaude(dir, name, jsBody) {
   return shPath;
 }
 
+function buildIsolatedReviewEnv(binDir, overrides = {}) {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      key.startsWith("AI_REVIEW_") ||
+      key.startsWith("WXTZ_") ||
+      key === "CLAUDE_CODE_OAUTH_TOKEN" ||
+      key === "ANTHROPIC_API_KEY"
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  return {
+    ...env,
+    PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+    ...overrides,
+  };
+}
+
+test("isExecutableCommand ignores win32 .cmd/.bat shims incompatible with shell-less spawnSync", async () => {
+  const { runner } = await loadModules();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-win32-probe-"));
+  try {
+    const cmdShim = path.join(binDir, "claude.cmd");
+    const batShim = path.join(binDir, "agy.bat");
+    fs.writeFileSync(cmdShim, "@echo off\r\n", "utf8");
+    fs.writeFileSync(batShim, "@echo off\r\n", "utf8");
+    fs.chmodSync(cmdShim, 0o755);
+    fs.chmodSync(batShim, 0o755);
+
+    assert.equal(runner.isExecutableCommand("claude", { PATH: binDir }, "win32"), false);
+    assert.equal(runner.isExecutableCommand("agy", { PATH: binDir }, "win32"), false);
+    assert.equal(runner.isExecutableCommand(cmdShim, {}, "win32"), false);
+    assert.equal(runner.isExecutableCommand("claude.cmd", { PATH: binDir }, "win32"), false);
+
+    const exeBin = path.join(binDir, "claude.exe");
+    fs.writeFileSync(exeBin, "MZ", "utf8");
+    fs.chmodSync(exeBin, 0o755);
+
+    assert.equal(runner.isExecutableCommand("claude", { PATH: binDir }, "win32"), true);
+    assert.equal(runner.isExecutableCommand("claude", { Path: binDir }, "win32"), true);
+    assert.equal(runner.isExecutableCommand(exeBin, {}, "win32"), true);
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
 test("resolveActiveRunner handles auto precedence, explicit bin overrides, and fail-closed absence", async () => {
   const { runner } = await loadModules();
 
@@ -247,15 +295,10 @@ process.stdout.write(JSON.stringify({
       {
         cwd: repoDir,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        env: buildIsolatedReviewEnv(binDir, {
           CLAUDE_CODE_OAUTH_TOKEN: "test-oauth-token",
           ANTHROPIC_API_KEY: "sk-ant-must-not-leak",
-          AI_REVIEW_RUNNER: "",
-          AI_REVIEW_AGY_BIN: "",
-          AI_REVIEW_CLAUDE_BIN: "",
-        },
+        }),
       },
     );
     assert.equal(run.status, 0, run.stderr || run.stdout);
@@ -293,25 +336,49 @@ test("claude runner fails closed on quota error (never falls back to Gemini) and
   const { receipt } = await loadModules();
   const repoDir = initTempRepo();
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-claude-fail-"));
+  const agySentinelPath = path.join(binDir, "agy-called.json");
+  const claudeCallsPath = path.join(binDir, "claude-calls.jsonl");
   try {
     fs.writeFileSync(path.join(repoDir, "README.md"), "modified\n", "utf8");
+
+    makeFakeClaude(
+      binDir,
+      "agy",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(agySentinelPath)}, JSON.stringify({ argv: process.argv.slice(2) }));
+process.stdout.write(JSON.stringify({
+  status: "SUCCESS",
+  model: "gemini-2.5-pro",
+  structured_output: { summary: "unexpected fallback", findings: [] },
+}));
+`,
+    );
 
     const quotaBin = makeFakeClaude(
       binDir,
       "claude-quota",
-      `process.stdout.write(JSON.stringify({ is_error: true, result: "HTTP 429 rate limit exceeded" }));
+      `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(claudeCallsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify({ is_error: true, result: "HTTP 429 rate limit exceeded" }));
 process.exit(1);
 `,
     );
 
+    const isolatedEnv = buildIsolatedReviewEnv(binDir, {
+      CLAUDE_CODE_OAUTH_TOKEN: "test-oauth-token",
+    });
+
     const quotaRun = spawnSync(
       process.execPath,
       [AI_REVIEW_SCRIPT, "--claude-bin", quotaBin, "--model", "claude-sonnet-5-5", "--json"],
-      { cwd: repoDir, encoding: "utf8" },
+      { cwd: repoDir, encoding: "utf8", env: isolatedEnv },
     );
     assert.equal(quotaRun.status, 2);
     const quotaJson = JSON.parse(quotaRun.stdout);
     assert.equal(quotaJson.kind, "runner_error");
+    assert.equal(fs.existsSync(agySentinelPath), false, "sentinel agy must never be invoked on Claude quota error");
+    const claudeCalls = fs.readFileSync(claudeCallsPath, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(claudeCalls.length, 1, "claude runner must fail closed on first quota error without fallback retry");
     assert.equal(fs.existsSync(receipt.getAiReviewReceiptPath(repoDir)), false);
 
     const spoofBin = makeFakeClaude(
@@ -329,9 +396,12 @@ process.exit(1);
     const spoofRun = spawnSync(
       process.execPath,
       [AI_REVIEW_SCRIPT, "--claude-bin", spoofBin, "--model", "claude-sonnet-5-5", "--no-fallback", "--json"],
-      { cwd: repoDir, encoding: "utf8" },
+      { cwd: repoDir, encoding: "utf8", env: isolatedEnv },
     );
     assert.equal(spoofRun.status, 2);
+    const spoofJson = JSON.parse(spoofRun.stdout);
+    assert.equal(spoofJson.kind, "runner_error");
+    assert.equal(fs.existsSync(agySentinelPath), false);
     assert.equal(fs.existsSync(receipt.getAiReviewReceiptPath(repoDir)), false);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });

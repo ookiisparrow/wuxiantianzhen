@@ -61,15 +61,21 @@ function isExecutableFile(filePath) {
   }
 }
 
-export function isExecutableCommand(binPath, env = process.env) {
+const WIN32_SHELL_SHIM_RE = /\.(?:cmd|bat)$/i;
+
+export function isExecutableCommand(binPath, env = process.env, platform = process.platform) {
   const raw = String(binPath ?? "").trim();
   if (!raw) return false;
+  if (platform === "win32" && WIN32_SHELL_SHIM_RE.test(raw)) {
+    return false;
+  }
   if (raw.includes("/") || raw.includes("\\")) {
     return isExecutableFile(raw);
   }
-  const pathVar = String(env?.PATH ?? "");
-  const dirs = pathVar.split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+  const pathVar = String(platform === "win32" ? (env?.PATH ?? env?.Path ?? "") : (env?.PATH ?? ""));
+  const delimiter = platform === "win32" ? ";" : ":";
+  const dirs = pathVar.split(delimiter).filter(Boolean);
+  const exts = platform === "win32" ? ["", ".exe"] : [""];
   for (const dir of dirs) {
     for (const ext of exts) {
       if (isExecutableFile(path.join(dir, `${raw}${ext}`))) {
