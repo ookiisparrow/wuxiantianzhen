@@ -213,7 +213,9 @@ test("ai-review.yml workflow uses pull_request safely, skips cleanly without sec
   assert.match(yaml, /contents:\s*read/);
   assert.match(yaml, /pull-requests:\s*write/);
   assert.match(yaml, /DEEPSEEK_API_KEY/);
+  assert.match(yaml, /timeout-minutes:\s*20/);
   assert.match(yaml, /AI_REVIEW_API_MAX_TOKENS:\s*\$\{\{\s*vars\.AI_REVIEW_API_MAX_TOKENS\s*\}\}/);
+  assert.match(yaml, /AI_REVIEW_API_CONCURRENCY:\s*\$\{\{\s*vars\.AI_REVIEW_API_CONCURRENCY\s*\}\}/);
   assert.match(yaml, /skip=true/);
   assert.match(yaml, /<!-- wxtz-ci-ai-review -->/);
   assert.match(yaml, /--advisory/);
@@ -372,4 +374,66 @@ test("parseCiReviewArgs uses smaller default chunk bytes for reasoning models an
     { model: "deepseek-reasoner", maxTokens: 16384 },
     { model: "deepseek-chat", maxTokens: 4096 },
   ]);
+});
+
+test("runCiAiReview executes chunks with bounded concurrency, preserves deterministic order, and fails closed on chunk error", async () => {
+  const mod = await loadCiReview();
+  assert.equal(mod.parseCiReviewArgs([], {}).concurrency, 4);
+  assert.equal(mod.parseCiReviewArgs(["--concurrency", "6"], {}).concurrency, 6);
+  assert.equal(mod.parseCiReviewArgs(["--concurrency=3"], {}).concurrency, 3);
+  assert.equal(mod.parseCiReviewArgs([], { AI_REVIEW_API_CONCURRENCY: "5" }).concurrency, 5);
+  assert.throws(() => mod.parseCiReviewArgs(["--concurrency", "0"], {}), /positive integer/i);
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const verdict = await mod.runCiAiReview(makeDiffContext(6), {
+    apiKey: "sk-parallel-test-12345",
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    concurrency: 3,
+    async invokeChunk(chunkOpts) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const m = /\+export const v(\d+)/.exec(chunkOpts.messages[1].content);
+      const idx = Number(m[1]);
+      await new Promise((r) => setTimeout(r, (6 - idx) * 15));
+      inFlight -= 1;
+      return {
+        ok: true,
+        summary: `s${idx + 1}`,
+        findings: [makeFinding({ severity: "warning", file: "changed.ts", line: idx + 1, title: `W${idx + 1}` })],
+        usage: { prompt_tokens: idx + 1, completion_tokens: 1 },
+      };
+    },
+  });
+  assert.equal(verdict.kind, "reviewed");
+  assert.equal(verdict.status, "warn");
+  assert.equal(maxInFlight, 3);
+  assert.equal(
+    verdict.summary,
+    "[chunk 1/6 pkg-1] s1 | [chunk 2/6 pkg-2] s2 | [chunk 3/6 pkg-3] s3 | [chunk 4/6 pkg-4] s4 | [chunk 5/6 pkg-5] s5 | [chunk 6/6 pkg-6] s6",
+  );
+  assert.deepEqual(verdict.findings.map((f) => f.title), ["W1", "W2", "W3", "W4", "W5", "W6"]);
+  assert.deepEqual(verdict.meta.usage.map((u) => u.prompt_tokens), [1, 2, 3, 4, 5, 6]);
+
+  const started = [];
+  const errKey = "sk-abort-secret-999999";
+  const errVerdict = await mod.runCiAiReview(makeDiffContext(6), {
+    apiKey: errKey,
+    apiBase: "https://api.deepseek.com/v1",
+    model: "deepseek-reasoner",
+    concurrency: 2,
+    async invokeChunk(chunkOpts) {
+      const m = /\+export const v(\d+)/.exec(chunkOpts.messages[1].content);
+      const idx = Number(m[1]);
+      started.push(idx);
+      await new Promise((r) => setTimeout(r, idx === 0 ? 5 : 40));
+      if (idx === 0) return { ok: false, error: `boom ${errKey}` };
+      return { ok: true, summary: `s${idx}`, findings: [] };
+    },
+  });
+  assert.equal(errVerdict.kind, "runner_error");
+  assert.equal(errVerdict.reason.includes(errKey), false);
+  assert.match(errVerdict.reason, /boom/);
+  assert.ok(started.length < 6, `expected early stop after failure, started=${started.length}`);
 });

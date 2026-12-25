@@ -16,7 +16,7 @@ jobs:
   ai-review:
     name: AI PR 自动审查（Advisory）
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     if: ${{ !github.event.pull_request.draft }}
     steps:
       - name: Check API key configuration
@@ -53,6 +53,7 @@ jobs:
           AI_REVIEW_API_BASE: ${{ vars.AI_REVIEW_API_BASE }}
           AI_REVIEW_API_MODEL: ${{ vars.AI_REVIEW_API_MODEL }}
           AI_REVIEW_API_MAX_TOKENS: ${{ vars.AI_REVIEW_API_MAX_TOKENS }}
+          AI_REVIEW_API_CONCURRENCY: ${{ vars.AI_REVIEW_API_CONCURRENCY }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
