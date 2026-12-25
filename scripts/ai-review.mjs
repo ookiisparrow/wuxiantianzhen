@@ -1,12 +1,10 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   applyAiReviewGate,
   extractChangedFilesFromSummary,
-  validateGateFinding,
 } from "./ai-review-gate.mjs";
 import {
   AI_REVIEW_RECEIPT_REL_PATH,
@@ -22,6 +20,15 @@ import {
   writeAiReviewReceipt,
 } from "./ai-review-receipt.mjs";
 import {
+  evaluateAgyReviewOutput,
+  evaluateClaudeReviewOutput,
+  invokeAgyReviewChunk,
+  invokeClaudeReviewChunk,
+  makeRunnerError,
+  parseRunnerMode,
+  resolveActiveRunner,
+} from "./ai-review-runner.mjs";
+import {
   computeWorktreeState,
   isMainModule,
   resolveCommitSha,
@@ -36,7 +43,10 @@ export {
   computeAiReviewReceiptDigest,
   computeDiffPatchId,
   evaluateAiReviewReceipt,
+  evaluateAgyReviewOutput as evaluateAiReviewOutput,
+  evaluateClaudeReviewOutput,
   getAiReviewReceiptPath,
+  resolveActiveRunner,
   writeAiReviewReceipt,
 };
 
@@ -169,7 +179,9 @@ const VALUE_FLAG_HANDLERS = new Map([
   ["--reviewer-vendor", (opts, value) => { opts.reviewerVendor = value; }],
   ["--effort", (opts, value) => { opts.effort = value; opts.explicitEffort = true; }],
   ["--timeout", (opts, value) => { opts.timeout = value; }],
-  ["--agy-bin", (opts, value) => { opts.agyBin = value; }],
+  ["--runner", (opts, value) => { opts.runner = parseRunnerMode(value); }],
+  ["--agy-bin", (opts, value) => { opts.agyBin = value; opts.explicitAgyBin = true; }],
+  ["--claude-bin", (opts, value) => { opts.claudeBin = value; opts.explicitClaudeBin = true; }],
   [
     "--max-diff-bytes",
     (opts, rawNum) => {
@@ -199,7 +211,11 @@ export function parseCliArgs(argv) {
     timeout: DEFAULT_TIMEOUT,
     maxDiffBytes: DEFAULT_MAX_DIFF_BYTES,
     json: false,
+    runner: parseRunnerMode(process.env.AI_REVIEW_RUNNER || "auto"),
     agyBin: process.env.AI_REVIEW_AGY_BIN || "agy",
+    claudeBin: process.env.AI_REVIEW_CLAUDE_BIN || "claude",
+    explicitAgyBin: Boolean(process.env.AI_REVIEW_AGY_BIN),
+    explicitClaudeBin: Boolean(process.env.AI_REVIEW_CLAUDE_BIN),
     help: false,
   };
 
@@ -715,115 +731,11 @@ export function buildReviewPrompt(diffContext, chunk = null) {
   ].join("\n");
 }
 
-function makeRunnerError(reason, stderr) {
-  return {
-    kind: "runner_error",
-    ok: false,
-    exitCode: 2,
-    reason,
-    stderr: String(stderr ?? ""),
-  };
-}
-
-function extractEnvelopeError(stdout) {
-  const trimmed = String(stdout ?? "").trim();
-  if (!trimmed.startsWith("{")) return "";
-  try {
-    const parsed = JSON.parse(trimmed);
-    return typeof parsed?.error === "string" ? parsed.error.trim() : "";
-  } catch {
-    return "";
-  }
-}
-
-function mergeErrorText(stderr, envelopeError) {
-  const base = String(stderr ?? "").trim();
-  const extra = String(envelopeError ?? "").trim();
-  if (!extra) return String(stderr ?? "");
-  if (!base) return extra;
-  return base.includes(extra) ? String(stderr ?? "") : `${base}\n${extra}`;
-}
-
 export function isThirdPartyQuotaError(verdict) {
   if (!verdict || verdict.kind !== "runner_error") return false;
   const haystack = `${verdict.reason ?? ""}\n${verdict.stderr ?? ""}`;
   if (NON_FALLBACK_ERROR_RE.test(haystack)) return false;
   return QUOTA_OR_CAPACITY_ERROR_RE.test(haystack);
-}
-
-export function evaluateAiReviewOutput(raw) {
-  const exitCode = Number(raw?.exitCode ?? 1);
-  const stdout = String(raw?.stdout ?? "");
-  const stderr = String(raw?.stderr ?? "");
-
-  if (exitCode !== 0) {
-    return makeRunnerError(`agy exited with non-zero status ${exitCode}`, mergeErrorText(stderr, extractEnvelopeError(stdout)));
-  }
-
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return makeRunnerError("agy produced empty stdout", stderr);
-  }
-
-  let envelope;
-  try {
-    envelope = JSON.parse(trimmed);
-  } catch (err) {
-    return makeRunnerError(`Failed to parse agy JSON envelope: ${String(err)}`, stderr);
-  }
-
-  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return makeRunnerError("agy JSON envelope must be an object", stderr);
-  if (envelope.status !== "SUCCESS") {
-    return makeRunnerError(
-      `agy envelope status was not SUCCESS (got ${String(envelope.status)})`,
-      mergeErrorText(stderr, typeof envelope.error === "string" ? envelope.error : ""),
-    );
-  }
-
-  let payload = envelope.structured_output;
-  if (payload === undefined || payload === null) {
-    if (typeof envelope.response === "string" && envelope.response.trim().length > 0) {
-      try { payload = JSON.parse(envelope.response.trim()); } catch (err) {
-        return makeRunnerError(`Missing structured_output and failed to parse response JSON: ${String(err)}`, stderr);
-      }
-    } else {
-      return makeRunnerError("Missing structured_output in agy envelope", stderr);
-    }
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return makeRunnerError("structured_output must be an object", stderr);
-  if (typeof payload.summary !== "string") return makeRunnerError("structured_output.summary must be a string", stderr);
-  if (!Array.isArray(payload.findings)) return makeRunnerError("structured_output.findings must be an array", stderr);
-
-  const validatedFindings = [];
-  for (let i = 0; i < payload.findings.length; i += 1) {
-    const check = validateGateFinding(payload.findings[i], i);
-    if (!check.ok) {
-      return makeRunnerError(`Invalid structured_output schema: ${check.error}`, stderr);
-    }
-    validatedFindings.push(check.finding);
-  }
-
-  const gated = applyAiReviewGate(validatedFindings);
-
-  return {
-    kind: "reviewed",
-    ok: gated.ok,
-    exitCode: gated.exitCode,
-    status: gated.status,
-    summary: payload.summary,
-    findings: gated.findings,
-    blockers: gated.blockers,
-    warnings: gated.warnings,
-    meta: {
-      durationSeconds:
-        typeof envelope.duration_seconds === "number" && Number.isFinite(envelope.duration_seconds)
-          ? envelope.duration_seconds
-          : null,
-      usage: envelope.usage ?? null,
-      model: typeof envelope.model === "string" && envelope.model.trim().length > 0 ? envelope.model.trim() : null,
-      downgradedCount: gated.downgradedCount,
-    },
-  };
 }
 
 export function runReviewChunks(diffContext, opts = {}) {
@@ -848,6 +760,7 @@ export function runReviewChunks(diffContext, opts = {}) {
   let totalDurationSeconds = 0;
   let hasDuration = false;
   let detectedModel = null;
+  let authoritativeDetectedModel = null;
   let highRiskFallbackRouting = null;
   let fallbackUsed = false;
   let fallbackFrom = null;
@@ -895,14 +808,22 @@ export function runReviewChunks(diffContext, opts = {}) {
     if (typeof chunkVerdict.meta?.durationSeconds === "number") { totalDurationSeconds += chunkVerdict.meta.durationSeconds; hasDuration = true; }
     if (chunkVerdict.meta?.usage !== null && chunkVerdict.meta?.usage !== undefined) chunkUsages.push(chunkVerdict.meta.usage);
     const chunkDetected = typeof chunkVerdict.meta?.model === "string" && chunkVerdict.meta.model.length > 0 ? chunkVerdict.meta.model : null;
+    const modelAuthoritative = Boolean(chunkVerdict.meta?.modelAuthoritative && chunkDetected);
     if (!detectedModel && chunkDetected) detectedModel = chunkDetected;
-    const effModel = chunkRouting.modelArg ?? chunkDetected ?? chunkRouting.reviewerModel;
-    const effVendor = fallbackUsed && chunkRouting === highRiskFallbackRouting
+    if (modelAuthoritative) authoritativeDetectedModel = chunkDetected;
+    const effModel = modelAuthoritative
+      ? chunkDetected
+      : (chunkRouting.modelArg ?? chunkDetected ?? chunkRouting.reviewerModel);
+    const effVendor = modelAuthoritative
       ? (inferVendorFromModel(chunkDetected) ?? chunkRouting.reviewerVendor)
-      : chunkRouting.reviewerVendor;
+      : fallbackUsed && chunkRouting === highRiskFallbackRouting
+        ? (inferVendorFromModel(chunkDetected) ?? chunkRouting.reviewerVendor)
+        : chunkRouting.reviewerVendor;
     pushUnique(usedModels, effModel);
     pushUnique(usedVendors, effVendor);
-    if (chunkRouting.crossVendor) anyCrossVendor = true;
+    if (chunkRouting.crossVendor || (primaryRouting.authorVendor && effVendor && effVendor !== "auto" && primaryRouting.authorVendor !== effVendor)) {
+      anyCrossVendor = true;
+    }
   }
 
   if (fallbackUsed) {
@@ -926,11 +847,13 @@ export function runReviewChunks(diffContext, opts = {}) {
     : null;
   const gated = applyAiReviewGate(findings, { changedFiles });
   const singlePrimary = usedModels.length <= 1 && !fallbackUsed;
-  const reviewerVendor = singlePrimary ? primaryRouting.reviewerVendor : usedVendors.join("+") || primaryRouting.reviewerVendor;
+  const reviewerVendor = singlePrimary
+    ? (usedVendors[0] ?? primaryRouting.reviewerVendor)
+    : usedVendors.join("+") || primaryRouting.reviewerVendor;
   const reviewerModel = singlePrimary
-    ? (primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel)
-    : usedModels.join("+") || (primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel);
-  const crossVendor = singlePrimary ? primaryRouting.crossVendor : anyCrossVendor;
+    ? (authoritativeDetectedModel ?? primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel)
+    : usedModels.join("+") || (authoritativeDetectedModel ?? primaryRouting.modelArg ?? detectedModel ?? primaryRouting.reviewerModel);
+  const crossVendor = singlePrimary ? (primaryRouting.crossVendor || anyCrossVendor) : anyCrossVendor;
   const effort = singlePrimary ? primaryRouting.effort : (highRiskFallbackRouting ?? primaryRouting).effort;
 
   return {
@@ -1002,10 +925,12 @@ Options:
   --high-risk-model <name>   Auto model for high-risk paths (default: ${DEFAULT_HIGH_RISK_MODEL}; off/default disables)
   --no-fallback              Disable automatic Gemini fallback when third-party quota is exhausted
   --effort <level>           Set reasoning effort level (default: ${DEFAULT_EFFORT}, or AI_REVIEW_EFFORT)
-  --timeout <dur>            Set agy --print-timeout (default: ${DEFAULT_TIMEOUT})
+  --timeout <dur>            Set runner timeout (default: ${DEFAULT_TIMEOUT})
   --max-diff-bytes <n>       Max diff bytes per review chunk (default: ${DEFAULT_MAX_DIFF_BYTES})
   --json                     Print structured result JSON to stdout
+  --runner <mode>            Review CLI runner: auto, agy, or claude (default: auto, or AI_REVIEW_RUNNER)
   --agy-bin <path>           Override agy binary (or AI_REVIEW_AGY_BIN env var)
+  --claude-bin <path>        Override claude CLI binary (or AI_REVIEW_CLAUDE_BIN env var)
   -h, --help                 Show this help message
 `);
 }
@@ -1068,45 +993,58 @@ function main() {
     process.exit(0);
   }
 
+  const activeRunner = resolveActiveRunner({
+    runner: opts.runner,
+    agyBin: opts.agyBin,
+    claudeBin: opts.claudeBin,
+    explicitAgyBin: opts.explicitAgyBin,
+    explicitClaudeBin: opts.explicitClaudeBin,
+  });
+  if (activeRunner.runner === "none") {
+    const errRes = makeRunnerError(activeRunner.reason, "");
+    if (opts.json) {
+      console.log(JSON.stringify(errRes, null, 2));
+    } else {
+      console.error(`[review:ai] ERROR — ${errRes.reason}`);
+    }
+    process.exit(2);
+  }
+
   const absSchemaPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ai-review-schema.json");
-  const routing = resolveReviewerRouting({ ...opts, highRisk: isHighRiskFilesSummary(diffContext.filesSummary) });
+  const effectiveOpts = activeRunner.runner === "claude" ? { ...opts, fallbackOnQuota: false } : opts;
+  const routing = resolveReviewerRouting({ ...effectiveOpts, highRisk: isHighRiskFilesSummary(diffContext.filesSummary) });
   const verdict = runReviewChunks(diffContext, {
-    ...opts,
+    ...effectiveOpts,
     routing,
     onFallback({ notice }) {
       console.error(`[review:ai] WARN — ${notice}`);
     },
     invokeChunk(prompt, _chunk, chunkRouting = routing) {
-      const agyArgs = [
-        "--sandbox",
-        "--disable-slash-commands",
-        "--output-format",
-        "json",
-        "--json-schema",
+      if (activeRunner.runner === "claude") {
+        return invokeClaudeReviewChunk({
+          claudeBin: activeRunner.bin,
+          rootDir,
+          absSchemaPath,
+          timeout: opts.timeout,
+          modelArg: chunkRouting.modelArg,
+          effort: chunkRouting.effort,
+          prompt,
+        });
+      }
+      return invokeAgyReviewChunk({
+        agyBin: activeRunner.bin,
+        rootDir,
         absSchemaPath,
-        "--print-timeout",
-        opts.timeout,
-      ];
-      if (chunkRouting.modelArg) agyArgs.push("--model", chunkRouting.modelArg);
-      if (chunkRouting.effort) agyArgs.push("--effort", chunkRouting.effort);
-      agyArgs.push("-p", prompt);
-
-      const proc = spawnSync(opts.agyBin, agyArgs, {
-        cwd: rootDir,
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe"],
+        timeout: opts.timeout,
+        modelArg: chunkRouting.modelArg,
+        effort: chunkRouting.effort,
+        prompt,
       });
-
-      return proc.error
-        ? makeRunnerError(`Failed to spawn ${opts.agyBin}: ${proc.error.message}`, "")
-        : evaluateAiReviewOutput({
-            exitCode: proc.status ?? 1,
-            stdout: proc.stdout ?? "",
-            stderr: proc.stderr ?? "",
-          });
     },
   });
+  if (verdict.kind === "reviewed" && verdict.meta) {
+    verdict.meta.runner = activeRunner.runner;
+  }
 
   let receiptSkippedReason = null;
   if (!opts.cached && verdict.kind === "reviewed") {
