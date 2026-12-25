@@ -5,8 +5,8 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asLedgerEntryId, asOrderId, asPackageId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
-import { InMemoryDb, buildAppByAppIdFromEnv, buildWxPayMiniProgramPayParams, commitDouyinImport, computeCurrentMonthSalesFen, computeKuaidi100ApiSign, computeKuaidi100Signature, computeWxPayV3AuthHeader, createCloudMainHandler, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts, createWxPayV3PaymentPort, formatFenToYuanString, formatRfc3339Cst, handleKuaidi100Webhook, ledgerKeyShipFee, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv, loadWxPayV3LegacyMerchantsFromEnv, mapCarrierToWeChatExpressCompany, maskPhoneForWeChatShipping, normalizeKuaidi100WebhookPayload, normalizePemEnv, parseKuaidi100FormBody, parsePickupWindow, parseYuanStringToFen, runDailyDueAndStockAlerts, scheduleMpPickupForShipment, shipmentId, sweepPendingWeChatShippingUploads, verifyAndDecryptWxPayV3NotificationWithKeys } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, asLedgerEntryId, asNotificationId, asOrderId, asPackageId, asTicketId, outcomeFromGatewayError, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc } from "@wxtz/shared";
+import { CircuitBreaker, InMemoryDb, buildAppByAppIdFromEnv, buildWxPayMiniProgramPayParams, commitDouyinImport, computeCurrentMonthSalesFen, computeKuaidi100ApiSign, computeKuaidi100Signature, computeWxPayV3AuthHeader, createCloudMainHandler, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts, createWxPayV3PaymentPort, defaultShouldCountCircuitFailure, formatFenToYuanString, formatRfc3339Cst, handleKuaidi100Webhook, ledgerKeyShipFee, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv, loadWxPayV3LegacyMerchantsFromEnv, mapCarrierToWeChatExpressCompany, maskPhoneForWeChatShipping, normalizeKuaidi100WebhookPayload, normalizePemEnv, parseKuaidi100FormBody, parsePickupWindow, parseYuanStringToFen, runDailyDueAndStockAlerts, scheduleMpPickupForShipment, shipmentId, sweepPendingWeChatShippingUploads, verifyAndDecryptWxPayV3NotificationWithKeys } from "../index.ts";
 import { T0, createHarness, createWxPayTestCrypto, generateRsaKeyPair, makeJsonResponse, makeMockWxCloud, makeSignedWxPayEvent, mkAddr, mkDyRow, mkOrder, mkPayment, mkPkg, mkShipment, mkStyle, mkWeaver, seedDoc } from "./_helpers.ts";
 
 let mpHooksRegistered = false;
@@ -90,7 +90,7 @@ test("Kuaidi100 bOrder (privacyNumber/needDesensitization/thirdOrderId), cOrder,
   await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_fail_01", { orderIds: ["ord_fail_01"], buyerUserId: "usr_b_kd1", assignedWeaverId: "usr_w_kd1", status: "ready_to_ship", reviewMode: "skip" }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_fail_01", { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship" }));
   const secretVal = "SUPER_SECRET_DO_NOT_LEAK_999";
-  const failPort = createKuaidi100LogisticsPort({ key: "KD_KEY_FAIL", secret: secretVal, callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_FAIL" }, { fetchImpl: async () => makeJsonResponse({ result: false, returnCode: "500", message: "账户预充余额不足" }) });
+  const failPort = createKuaidi100LogisticsPort({ key: "KD_KEY_FAIL", secret: secretVal, callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "SALT_FAIL" }, { fetchImpl: async () => makeJsonResponse({ result: false, returnCode: "601", message: "账户预充余额不足" }) });
   await assert.rejects(() => failPort.scheduleDoorstepPickup({ packageId: "pkg_fail_01", sender, receiver, privacyWaybill: true }), (err: any) => err?.code === ERROR_CODES.EXTERNAL_GATEWAY_ERROR && !String(err?.message).includes(secretVal) && !JSON.stringify(err?.details ?? {}).includes(secretVal));
   assert.equal((await scheduleMpPickupForShipment(db, "pkg_fail_01", failPort, T0 + 1000)).movedToManualHold, false);
   assert.equal((await scheduleMpPickupForShipment(db, "pkg_fail_01", failPort, T0 + 2000)).movedToManualHold, false);
@@ -390,4 +390,225 @@ test("Company upgrade: legalEntityId tax cap isolation, doudianShopId merge isol
     if (prevWx === undefined) delete (globalThis as any).wx; else (globalThis as any).wx = prevWx;
   }
   assert.equal(fs.readFileSync(path.resolve(process.cwd(), "packages/mp-weaver/app.ts"), "utf8").includes("buyerCashierAppId"), false);
+});
+
+test("PR-06: Kuaidi100 pickup outcome matrix (success, definitive 400/601 reject, circuit_open, timeout/500/503/429/200/missing-taskId unknown, DB commit failure & orphan cancel fallback)", async (t) => {
+  const sender = mkAddr("addr_s_pr06", "usr_w_pr06", "weaver_send", { contactName: "王阿姨", district: "余杭区", detail: "良渚文化村 18 号" });
+  const receiver = mkAddr("addr_r_pr06", "usr_b_pr06", "buyer_recv", { contactName: "陈小姐", province: "上海市", city: "上海市", district: "徐汇区", detail: "淮海中路 99 号 3 室" });
+  const kdCfg = { key: "PR06_KEY", secret: "PR06_SEC", callbackUrl: "https://api.wxtz.test/hook", webhookSalt: "PR06_SALT", defaultCarrierCode: "zhongtong", timeoutMs: 40 };
+  const seedReady = async (db: InMemoryDb, pkgId: string, shipOverrides: Partial<ShipmentDoc> = {}) => {
+    await db.put(COLLECTIONS.ADDRESSES, sender);
+    await db.put(COLLECTIONS.ADDRESSES, receiver);
+    await db.insert(COLLECTIONS.ORDERS, mkOrder(`ord_${pkgId}`, { buyerUserId: "usr_b_pr06", receiverAddrId: receiver._id }));
+    await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [`ord_${pkgId}`], buyerUserId: "usr_b_pr06", assignedWeaverId: "usr_w_pr06", status: "ready_to_ship", reviewMode: "skip" }));
+    await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pkgId, { senderAddrId: sender._id, receiverAddrId: receiver._id, status: "ready_to_ship", pickupRetryCount: 0, ...shipOverrides }));
+  };
+  const extractThirdOrderId = (body: unknown): string => JSON.parse(new URLSearchParams(String(body ?? "")).get("param") ?? "{}").thirdOrderId ?? "";
+
+  await t.test("success path persists taskId and clears lock", async () => {
+    const dbOk = new InMemoryDb();
+    await seedReady(dbOk, "pkg_pr06_ok");
+    const okIds: string[] = [];
+    const okPort = createKuaidi100LogisticsPort(kdCfg, {
+      fetchImpl: async (_u, init) => {
+        okIds.push(extractThirdOrderId(init?.body));
+        return makeJsonResponse({ result: true, returnCode: "200", message: "ok", data: { taskId: "T_PR06_OK", orderId: "O_PR06_OK", kuaidinum: "ZT_PR06_OK", kuaidicom: "zhongtong", pickupCode: "8899" } });
+      },
+    });
+    const okRes = await scheduleMpPickupForShipment(dbOk, "pkg_pr06_ok", okPort, T0);
+    const okShip = await dbOk.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_ok"));
+    assert.deepEqual([okRes.scheduled, okRes.taskId, okRes.retries, okRes.movedToManualHold, okIds], [true, "T_PR06_OK", 0, false, ["pkg_pr06_ok_r0"]]);
+    assert.deepEqual([okShip?.status, okShip?.kuaidi100TaskId, okShip?.pickupSchedulingLockAt, okShip?.pickupAmbiguousRetryCount], ["pickup_scheduled", "T_PR06_OK", undefined, 0]);
+  });
+
+  await t.test("definitive 400 rejection rotates _r0.._r2 and escalates on 3rd failure", async () => {
+    const dbRej = new InMemoryDb();
+    await seedReady(dbRej, "pkg_pr06_rej");
+    const rejIds: string[] = [];
+    const rejPort = createKuaidi100LogisticsPort(kdCfg, {
+      fetchImpl: async (_u, init) => {
+        rejIds.push(extractThirdOrderId(init?.body));
+        return makeJsonResponse({ result: false, returnCode: "400", message: "收件地址超区" });
+      },
+    });
+    await assert.rejects(() => rejPort.scheduleDoorstepPickup({ packageId: "pkg_pr06_rej", thirdOrderId: "pkg_pr06_rej_probe", sender, receiver, privacyWaybill: true }), (err: any) => {
+      assert.equal(err?.code, ERROR_CODES.EXTERNAL_GATEWAY_ERROR);
+      const out = outcomeFromGatewayError(err);
+      assert.equal(out.status === "failed" && out.retryable === false && out.faultCode === ERROR_CODES.EXTERNAL_GATEWAY_ERROR, true);
+      return true;
+    });
+    rejIds.length = 0;
+    const rej1 = await scheduleMpPickupForShipment(dbRej, "pkg_pr06_rej", rejPort, T0 + 1000);
+    const rej2 = await scheduleMpPickupForShipment(dbRej, "pkg_pr06_rej", rejPort, T0 + 2000);
+    const rej3 = await scheduleMpPickupForShipment(dbRej, "pkg_pr06_rej", rejPort, T0 + 3000);
+    assert.deepEqual([rej1.retries, rej1.movedToManualHold, rej2.retries, rej2.movedToManualHold, rej3.retries, rej3.movedToManualHold], [1, false, 2, false, 3, true]);
+    assert.deepEqual(rejIds, ["pkg_pr06_rej_r0", "pkg_pr06_rej_r1", "pkg_pr06_rej_r2"]);
+    assert.equal((await dbRej.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr06_rej")))?.status, "manual_hold");
+    assert.equal((await dbRej.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_rej")))?.status, "cancelled");
+  });
+
+  await t.test("circuit_open skips outbound HTTP, preserves counters, and aligns circuit failure counting with outcome classifier", async () => {
+    const dbCb = new InMemoryDb();
+    await seedReady(dbCb, "pkg_pr06_cb", { pickupRetryCount: 2, pickupAmbiguousRetryCount: 1 });
+    let cbHttpCalls = 0;
+    const rawCbPort = createKuaidi100LogisticsPort(kdCfg, { fetchImpl: async () => { cbHttpCalls++; return makeJsonResponse({ result: false, returnCode: "429", message: "请求限流" }); } });
+    const breaker = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 1, cooldownMs: 60_000, now: () => T0 + 1000, shouldCountFailure: defaultShouldCountCircuitFailure });
+    await assert.rejects(() => breaker.execute(() => rawCbPort.scheduleDoorstepPickup({ packageId: "pkg_trip", sender, receiver, privacyWaybill: true })));
+    assert.equal(breaker.getState().state, "open");
+    cbHttpCalls = 0;
+    const cbWrappedPort = { ...rawCbPort, scheduleDoorstepPickup: (r: Parameters<typeof rawCbPort.scheduleDoorstepPickup>[0]) => breaker.execute(() => rawCbPort.scheduleDoorstepPickup(r)) };
+    const cbRes = await scheduleMpPickupForShipment(dbCb, "pkg_pr06_cb", cbWrappedPort, T0 + 2000);
+    const cbShip = await dbCb.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_cb"));
+    assert.deepEqual([cbHttpCalls, cbRes.scheduled, cbRes.retries, cbRes.movedToManualHold], [0, false, 2, false]);
+    assert.deepEqual([cbShip?.status, cbShip?.pickupRetryCount, cbShip?.pickupAmbiguousRetryCount, cbShip?.pickupSchedulingLockAt], ["ready_to_ship", 2, 1, undefined]);
+
+    for (const rc of ["30001", "30002", "400", "601"]) {
+      const bizPort = createKuaidi100LogisticsPort(kdCfg, { fetchImpl: async () => makeJsonResponse({ result: false, returnCode: rc, message: "biz reject" }) });
+      const bizBreaker = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 1, cooldownMs: 60_000, shouldCountFailure: defaultShouldCountCircuitFailure });
+      await assert.rejects(() => bizBreaker.execute(() => bizPort.scheduleDoorstepPickup({ packageId: "pkg_biz", sender, receiver, privacyWaybill: true })));
+      assert.equal(bizBreaker.getState().state, "closed", `returnCode=${rc} must not trip circuit breaker`);
+    }
+    for (const rc of ["200", "408", "429", "500", "503"]) {
+      const unkPort = createKuaidi100LogisticsPort(kdCfg, { fetchImpl: async () => makeJsonResponse({ result: false, returnCode: rc, message: "upstream err" }) });
+      const unkBreaker = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 1, cooldownMs: 60_000, shouldCountFailure: defaultShouldCountCircuitFailure });
+      await assert.rejects(() => unkBreaker.execute(() => unkPort.scheduleDoorstepPickup({ packageId: "pkg_unk", sender, receiver, privacyWaybill: true })));
+      assert.equal(unkBreaker.getState().state, "open", `returnCode=${rc} must trip circuit breaker`);
+    }
+  });
+
+  await t.test("unknown outcomes (timeout, 500, 503, 429, missing taskId, contradictory envelopes) keep _r0 and cap at manual_hold", async () => {
+    const dbUnk = new InMemoryDb();
+    await seedReady(dbUnk, "pkg_pr06_unk");
+    const unkIds: string[] = [];
+    const unkSteps: Array<() => Promise<Response>> = [
+      () => Promise.reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })),
+      async () => makeJsonResponse({ result: false, returnCode: "500", message: "服务器异常" }),
+      async () => makeJsonResponse({ result: false, returnCode: "503", message: "服务暂不可用" }),
+      async () => makeJsonResponse({ result: false, returnCode: "429", message: "请求限流" }),
+      async () => makeJsonResponse({ result: true, returnCode: "200", message: "提交成功", data: {} }),
+    ];
+    let unkIdx = 0;
+    const unkPort = createKuaidi100LogisticsPort(kdCfg, {
+      fetchImpl: async (_u, init) => {
+        unkIds.push(extractThirdOrderId(init?.body));
+        return unkSteps[unkIdx++]!();
+      },
+    });
+    for (let i = 0; i < 4; i++) {
+      const r = await scheduleMpPickupForShipment(dbUnk, "pkg_pr06_unk", unkPort, T0 + (i + 1) * 1000);
+      const s = await dbUnk.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_unk"));
+      assert.deepEqual([r.scheduled, r.retries, r.movedToManualHold, s?.pickupAmbiguousRetryCount, s?.pickupSchedulingLockAt], [false, 0, false, i + 1, undefined]);
+    }
+    const unk5 = await scheduleMpPickupForShipment(dbUnk, "pkg_pr06_unk", unkPort, T0 + 5000);
+    assert.deepEqual([unk5.scheduled, unk5.retries, unk5.movedToManualHold], [false, 0, true]);
+    assert.deepEqual(unkIds, ["pkg_pr06_unk_r0", "pkg_pr06_unk_r0", "pkg_pr06_unk_r0", "pkg_pr06_unk_r0", "pkg_pr06_unk_r0"]);
+    assert.equal((await dbUnk.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr06_unk")))?.status, "manual_hold");
+
+    const dbUnk200 = new InMemoryDb();
+    await seedReady(dbUnk200, "pkg_pr06_u200");
+    const u200Ids: string[] = [];
+    const malformedSteps = [
+      { result: false, returnCode: "200", message: "状态未明" },
+      { result: false, message: "缺少返回码" },
+      { result: true, returnCode: "400", message: "contradictory", data: { taskId: "T_MAYBE_LIVE" } },
+      { returnCode: "400", message: "missing result" },
+      { result: false, returnCode: [400], message: "non-primitive code" },
+    ];
+    for (const body of malformedSteps) {
+      const p = createKuaidi100LogisticsPort(kdCfg, { fetchImpl: async () => makeJsonResponse(body) });
+      await assert.rejects(() => p.scheduleDoorstepPickup({ packageId: "pkg_mal", sender, receiver, privacyWaybill: true }), (err: unknown) => {
+        assert.equal(outcomeFromGatewayError(err).status, "unknown");
+        return true;
+      });
+    }
+    let u200Idx = 0;
+    const u200Port = createKuaidi100LogisticsPort(kdCfg, {
+      fetchImpl: async (_u, init) => {
+        u200Ids.push(extractThirdOrderId(init?.body));
+        u200Idx++;
+        if (u200Idx === 1) return makeJsonResponse({ result: true, returnCode: "400", message: "partial", data: { taskId: "T_LIVE_R0" } });
+        return makeJsonResponse({ result: false, returnCode: "400", message: "thirdOrderId 重复" });
+      },
+    });
+    assert.equal((await scheduleMpPickupForShipment(dbUnk200, "pkg_pr06_u200", u200Port, T0 + 1000)).movedToManualHold, false);
+    const u200Hold = await scheduleMpPickupForShipment(dbUnk200, "pkg_pr06_u200", u200Port, T0 + 2000);
+    assert.deepEqual([u200Hold.retries, u200Hold.movedToManualHold, u200Ids], [0, true, ["pkg_pr06_u200_r0", "pkg_pr06_u200_r0"]]);
+    assert.equal((await dbUnk200.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr06_u200")))?.status, "manual_hold");
+  });
+
+  await t.test("DB commit failure compensation, orphan cancel fallback, post-commit safety, and unknown read guard", async () => {
+    const dbCompA = new InMemoryDb();
+    await seedReady(dbCompA, "pkg_pr06_comp_a");
+    const compACancels: string[] = [];
+    const compAPort = {
+      scheduleDoorstepPickup: async () => ({ taskId: "T_COMP_A", orderId: "O_COMP_A", carrierCode: "zhongtong", trackingNo: "ZT_A" }),
+      cancelPickup: async (tid: string) => { compACancels.push(tid); },
+    };
+    const failTxOnceDb = Object.create(dbCompA) as InMemoryDb;
+    let trippedA = false;
+    failTxOnceDb.transaction = async (fn) => {
+      if (!trippedA) { trippedA = true; throw new Error("DB_TX_ABORT_A"); }
+      return dbCompA.transaction(fn);
+    };
+    await assert.rejects(() => scheduleMpPickupForShipment(failTxOnceDb, "pkg_pr06_comp_a", compAPort, T0 + 1000), /DB_TX_ABORT_A/);
+    const shipCompA = await dbCompA.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_comp_a"));
+    assert.deepEqual([compACancels, shipCompA?.status, shipCompA?.pickupSchedulingLockAt, shipCompA?.pickupRetryCount, shipCompA?.pickupAmbiguousRetryCount ?? 0], [["T_COMP_A"], "ready_to_ship", undefined, 0, 0]);
+    assert.equal((await scheduleMpPickupForShipment(failTxOnceDb, "pkg_pr06_comp_a", compAPort, T0 + 2000)).scheduled, true);
+
+    const dbCompB = new InMemoryDb();
+    await seedReady(dbCompB, "pkg_pr06_comp_b");
+    const compBPort = {
+      scheduleDoorstepPickup: async () => ({ taskId: "T_COMP_B", orderId: "O_COMP_B", carrierCode: "zhongtong" }),
+      cancelPickup: async () => { throw new Error("KD100_CANCEL_503"); },
+    };
+    const failTxBDb = Object.create(dbCompB) as InMemoryDb;
+    let trippedB = false;
+    failTxBDb.transaction = async (fn) => {
+      if (!trippedB) { trippedB = true; throw new Error("DB_TX_ABORT_B"); }
+      return dbCompB.transaction(fn);
+    };
+    await assert.rejects(() => scheduleMpPickupForShipment(failTxBDb, "pkg_pr06_comp_b", compBPort, T0 + 1000), /DB_TX_ABORT_B/);
+    const shipCompB = await dbCompB.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr06_comp_b"));
+    assert.deepEqual([shipCompB?.status, shipCompB?.pickupSchedulingLockAt, shipCompB?.pickupRetryCount, shipCompB?.pickupAmbiguousRetryCount], ["ready_to_ship", undefined, 0, 1]);
+    assert.ok(await dbCompB.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("dlq_kuaidi100_cancel_orphan_pickup_T_COMP_B")));
+    assert.equal((await dbCompB.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_kd100_orphan_cancel_pkg_pr06_comp_b_T_COMP_B")))?.alertSeverity, "critical");
+    assert.ok(await dbCompB.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId("alert_kd100_orphan_cancel_pkg_pr06_comp_b_T_COMP_B")));
+
+    const dbCompC = new InMemoryDb();
+    await seedReady(dbCompC, "pkg_pr06_comp_c");
+    const compCCancels: string[] = [];
+    const compCPort = {
+      scheduleDoorstepPickup: async () => ({ taskId: "T_COMP_C", orderId: "O_COMP_C", carrierCode: "zhongtong" }),
+      cancelPickup: async (tid: string) => { compCCancels.push(tid); },
+    };
+    const postCommitThrowDb = Object.create(dbCompC) as InMemoryDb;
+    postCommitThrowDb.transaction = async (fn) => {
+      await dbCompC.transaction(fn);
+      await handleKuaidi100Webhook(dbCompC, { packageId: "pkg_pr06_comp_c", thirdOrderId: "pkg_pr06_comp_c_r0", taskId: "T_COMP_C", orderId: "O_COMP_C", state: "picked_up", trackingNo: "ZT_C", carrierCode: "zhongtong", nowUtcMs: T0 + 1050 });
+      throw new Error("DB_ACK_TIMEOUT_AFTER_COMMIT");
+    };
+    const compCRes = await scheduleMpPickupForShipment(postCommitThrowDb, "pkg_pr06_comp_c", compCPort, T0 + 1000);
+    assert.deepEqual([compCRes.scheduled, compCRes.taskId, compCCancels], [true, "T_COMP_C", []]);
+
+    const dbCompD = new InMemoryDb();
+    await seedReady(dbCompD, "pkg_pr06_comp_d");
+    const compDCancels: string[] = [];
+    const compDPort = {
+      scheduleDoorstepPickup: async () => ({ taskId: "T_COMP_D", orderId: "O_COMP_D", carrierCode: "zhongtong" }),
+      cancelPickup: async (tid: string) => { compDCancels.push(tid); },
+    };
+    const unknownReadDb = Object.create(dbCompD) as InMemoryDb;
+    let failReadOnce = false;
+    unknownReadDb.transaction = async (fn) => {
+      await dbCompD.transaction(fn);
+      failReadOnce = true;
+      throw new Error("DB_CONN_DROPPED");
+    };
+    unknownReadDb.get = async (col, id) => {
+      if (failReadOnce && col === COLLECTIONS.SHIPMENTS) { failReadOnce = false; throw new Error("DB_CONN_DROPPED"); }
+      return dbCompD.get(col, id);
+    };
+    await assert.rejects(() => scheduleMpPickupForShipment(unknownReadDb, "pkg_pr06_comp_d", compDPort, T0 + 1000), /DB_CONN_DROPPED/);
+    assert.deepEqual(compDCancels, []);
+  });
 });

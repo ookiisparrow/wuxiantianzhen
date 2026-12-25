@@ -54,7 +54,19 @@ test("A1 outcome contract: Outcome<T> constructors and classifyGatewayError fail
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "ABNORMAL", { status: "ABNORMAL" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "CLOSED", { status: "CLOSED" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" })), "failed");
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 biz fail", { provider: "kuaidi100", returnCode: "500" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 param err", { provider: "kuaidi100", returnCode: "400" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 forbidden", { provider: "kuaidi100", returnCode: 403 })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 no balance", { provider: "kuaidi100", returnCode: "601" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 bad param", { provider: "kuaidi100", returnCode: "30001" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 bad sign", { provider: "kuaidi100", returnCode: "30002" })), "failed");
+
+  for (const rc of ["200", 200, "408", "429", 429, "500", 500, "501", "502", "503", "504", "", "999", null]) {
+    const err = new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `kd100 rc=${String(rc)}`, { provider: "kuaidi100", returnCode: rc });
+    assert.equal(classifyGatewayError(err), "unknown", `expected unknown for returnCode=${String(rc)}`);
+    assert.equal(outcomeFromGatewayError(err).status, "unknown");
+  }
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 missing taskId", { provider: "kuaidi100", method: "bOrder", parseError: true })), "unknown");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 parse override", { provider: "kuaidi100", returnCode: "400", parseError: true })), "unknown");
 
   assert.equal(outcomeFromGatewayError(abortErr).status, "unknown");
   const breakerOutcome = outcomeFromGatewayError(breakerOpenErr);
@@ -63,4 +75,6 @@ test("A1 outcome contract: Outcome<T> constructors and classifyGatewayError fail
   const notEnoughOutcome = outcomeFromGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" }));
   assert.equal(notEnoughOutcome.status, "failed");
   assert.equal(notEnoughOutcome.retryable, false);
+  const kdBizOutcome = outcomeFromGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 400", { provider: "kuaidi100", returnCode: "400" }));
+  assert.deepEqual(kdBizOutcome, { status: "failed", retryable: false, reason: "kd100 400", faultCode: ERROR_CODES.EXTERNAL_GATEWAY_ERROR });
 });

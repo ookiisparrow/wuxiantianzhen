@@ -1,12 +1,12 @@
 import {
-  COLLECTIONS, AppError, ERROR_CODES, asPackageId, asTrackingNo, classifyGatewayError,
-  type AddressDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc,
+  COLLECTIONS, AppError, ERROR_CODES, asPackageId, asTrackingNo, okOutcome, outcomeFromGatewayError, readErrorMessage,
+  type AddressDoc, type OrderDoc, type OrderPackageDoc, type Outcome, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
-import { casPatchDoc, formatPickupThirdOrderId, hasActiveAftersaleFreeze, mustCasPatchDoc, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
+import { casPatchDoc, formatPickupThirdOrderId, hasActiveAftersaleFreeze, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
@@ -15,30 +15,16 @@ import { CLEAR_PICKUP_TASK_PATCH, mergeCarrierCode } from "./sharedHelpers.ts";
 const PICKUP_SCHEDULING_LOCK_TTL_MS = 60_000;
 const MAX_AMBIGUOUS_PICKUP_RETRIES = 5;
 
-async function alertOrphanPickupCancelFailure(
+async function emitPickupCriticalAlert(
   db: DbAdapter,
-  p: { pkg: OrderPackageDoc; taskId: string; orderId?: string; reason: string; errorMessage: string; nowUtcMs: number },
+  p: { pkg: OrderPackageDoc; key: string; scene: string; content: string; payload: Record<string, unknown>; nowUtcMs: number },
 ): Promise<void> {
-  await recordDeadLetter(db, {
-    service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: p.taskId,
-    errorMessage: p.errorMessage, payload: { packageId: p.pkg._id, orderId: p.orderId, reason: p.reason }, nowUtcMs: p.nowUtcMs,
-  });
   await ensureIdempotentAlertTicket(db, {
-    _id: `tkt_kd100_orphan_cancel_${p.pkg._id}_${p.taskId}`,
-    userId: p.pkg.assignedWeaverId ?? p.pkg.buyerUserId ?? "admin",
-    role: p.pkg.assignedWeaverId ? "weaver" : "buyer",
-    type: "order_issue",
-    relatedId: p.pkg._id,
-    nowUtcMs: p.nowUtcMs,
-    alertSeverity: "critical",
-    content: `包裹 ${p.pkg._id} 快递100孤儿预约单（任务 ${p.taskId}，原因 ${p.reason}）自动取消失败：${p.errorMessage}，请人工取消以防快递员误揽收`,
+    _id: `tkt_${p.key}`, userId: p.pkg.assignedWeaverId ?? p.pkg.buyerUserId ?? "admin",
+    role: p.pkg.assignedWeaverId ? "weaver" : "buyer", type: "order_issue", relatedId: p.pkg._id,
+    nowUtcMs: p.nowUtcMs, alertSeverity: "critical", content: p.content,
   });
-  await emitAdminSystemAlert(db, {
-    alertId: `alert_kd100_orphan_cancel_${p.pkg._id}_${p.taskId}`,
-    scene: "kuaidi100_orphan_cancel_failed",
-    nowUtcMs: p.nowUtcMs,
-    payload: { packageId: p.pkg._id, taskId: p.taskId, orderId: p.orderId, reason: p.reason, error: p.errorMessage },
-  });
+  await emitAdminSystemAlert(db, { alertId: `alert_${p.key}`, scene: p.scene, nowUtcMs: p.nowUtcMs, payload: p.payload });
 }
 
 export async function cancelShipmentAndEscalateManualHold(
@@ -68,10 +54,9 @@ export async function cancelShipmentAndEscalateManualHold(
       });
       break;
     } catch (err: unknown) {
-      if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 3 && !p.useExactShipVersion) continue;
-      if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && p.useExactShipVersion) {
-        const [latestShip, latestPkg] = await Promise.all([db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, p.ship._id), db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p.pkg._id)]);
-        return { latestShip: latestShip ?? p.ship, latestPkg: latestPkg ?? p.pkg, movedHold: false };
+      if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT) {
+        if (p.useExactShipVersion) break;
+        if (attempt < 3) continue;
       }
       throw err;
     }
@@ -82,13 +67,10 @@ export async function cancelShipmentAndEscalateManualHold(
   }
   if (res.movedHold) {
     const why = p.reason?.trim() || "小程序预约上门取件连续失败，已自动转人工挂起（manual_hold）";
-    await ensureIdempotentAlertTicket(db, {
-      _id: `tkt_mp_pickup_hold_${p.pkg._id}`, userId: p.pkg.assignedWeaverId ?? p.pkg.buyerUserId ?? "admin",
-      role: p.pkg.assignedWeaverId ? "weaver" : "buyer", type: "order_issue", relatedId: p.pkg._id, nowUtcMs: p.now, alertSeverity: "critical",
+    await emitPickupCriticalAlert(db, {
+      pkg: p.pkg, key: `mp_pickup_hold_${p.pkg._id}`,
+      scene: "mp_pickup_manual_hold", nowUtcMs: p.now,
       content: `包裹 ${p.pkg._id} 自动预约快递失败转人工处理（manual_hold）：${why}`,
-    });
-    await emitAdminSystemAlert(db, {
-      alertId: `alert_mp_pickup_hold_${p.pkg._id}`, scene: "mp_pickup_manual_hold", nowUtcMs: p.now,
       payload: { packageId: p.pkg._id, shipmentId: p.ship._id, reason: why },
     });
   }
@@ -109,82 +91,112 @@ export async function scheduleMpPickupForShipment(
   ]);
   if (!senderAddr && pkg.assignedWeaverId) senderAddr = await resolveDefaultWeaverSendAddress(db, { _id: pkg.assignedWeaverId, defaultSendAddrId: (await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId))?.defaultSendAddrId });
   if (!receiverAddr && pkg.orderIds[0]) { const rId = (await db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0]))?.receiverAddrId; if (rId) receiverAddr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, rId); }
+  const failRes = (retries: number, movedToManualHold = false) => ({ scheduled: false, retries, movedToManualHold });
   if (!senderAddr || !receiverAddr) {
     const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
       ship, pkg, expectedShipStatus: "ready_to_ship", nextRetry: (s) => Math.max(3, s.pickupRetryCount), requireShipMoved: true,
       reason: !senderAddr ? "缺少织女默认发件地址" : "缺少买家收件地址", now: nowUtcMs,
     });
-    return { scheduled: false, retries: 3, movedToManualHold: movedHold };
+    return failRes(3, movedHold);
   }
   const lockUpd = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { pickupSchedulingLockAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "ready_to_ship" && (cur.pickupSchedulingLockAt === undefined || nowUtcMs - cur.pickupSchedulingLockAt >= PICKUP_SCHEDULING_LOCK_TTL_MS));
-  if (!lockUpd.updated || !lockUpd.doc) return { scheduled: false, retries: ship.pickupRetryCount, movedToManualHold: false };
+  if (!lockUpd.updated || !lockUpd.doc) return failRes(ship.pickupRetryCount);
   const lockedShip = lockUpd.doc;
   const toPortAddr = ({ contactName, contactPhone, province, city, district, detail }: AddressDoc) => ({ contactName, contactPhone, province, city, district, detail });
-  let gw: Awaited<ReturnType<LogisticsPort["scheduleDoorstepPickup"]>>;
+  let outcome: Outcome<Awaited<ReturnType<LogisticsPort["scheduleDoorstepPickup"]>>>;
   try {
-    gw = await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount), sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" });
+    outcome = okOutcome(await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount), sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" }));
   } catch (err: unknown) {
-    const errClass = classifyGatewayError(err);
+    outcome = outcomeFromGatewayError(err);
+  }
+  if (outcome.status !== "ok") {
+    const isCircuitOpen = outcome.status === "failed" && outcome.retryable;
+    const isDefinitiveFail = outcome.status === "failed" && !outcome.retryable;
     const prevAmbiguous = lockedShip.pickupAmbiguousRetryCount ?? 0;
-    const errText = err instanceof Error ? err.message : String(err);
-    if (errClass === "failed" && prevAmbiguous > 0) {
-      const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
-        ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry: lockedShip.pickupRetryCount, extraShipPatch: { pickupAmbiguousRetryCount: prevAmbiguous },
-        requireShipMoved: true, useExactShipVersion: true,
-        reason: `此前存在 ${prevAmbiguous} 次超时/模糊约件尝试，重试返回业务拒绝（${errText}），疑似原约件已生效，禁止换单重约，已转人工核实防双单`,
-        now: nowUtcMs,
-      });
-      return { scheduled: false, retries: lockedShip.pickupRetryCount, movedToManualHold: movedHold };
-    }
-    const nextRetry = Boolean(hints?.skipRetryIncrementOnError) || errClass !== "failed" ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
-    const nextAmbiguous = errClass === "unknown" && !hints?.skipRetryIncrementOnError ? prevAmbiguous + 1 : prevAmbiguous;
-    if (errClass !== "circuit_open" && (nextRetry > 2 || nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES)) {
+    const nextRetry = isDefinitiveFail && !hints?.skipRetryIncrementOnError && prevAmbiguous === 0 ? lockedShip.pickupRetryCount + 1 : lockedShip.pickupRetryCount;
+    const nextAmbiguous = outcome.status === "unknown" ? prevAmbiguous + 1 : prevAmbiguous;
+    const holdReason = isCircuitOpen ? undefined
+      : isDefinitiveFail && prevAmbiguous > 0
+        ? `此前存在 ${prevAmbiguous} 次超时/模糊约件尝试，重试返回业务拒绝（${outcome.reason}），疑似原约件已生效，禁止换单重约，已转人工核实防双单`
+        : nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES
+          ? `快递100接口连续 ${nextAmbiguous} 次网络超时/模糊失败（${outcome.reason}）`
+          : nextRetry > 2
+            ? `快递100接口连续失败 ${nextRetry} 次（${outcome.reason}）`
+            : undefined;
+    if (holdReason) {
       const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
         ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry, extraShipPatch: { pickupAmbiguousRetryCount: nextAmbiguous },
-        requireShipMoved: true, useExactShipVersion: true,
-        reason: nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES ? `快递100接口连续 ${nextAmbiguous} 次网络超时/模糊失败（${errText}）` : `快递100接口连续失败 ${nextRetry} 次（${errText}）`,
-        now: nowUtcMs,
+        requireShipMoved: true, useExactShipVersion: true, reason: holdReason, now: nowUtcMs,
       });
-      return { scheduled: false, retries: nextRetry, movedToManualHold: movedHold };
+      return failRes(nextRetry, movedHold);
     }
-    const unlockErrRes = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, lockedShip, { pickupRetryCount: nextRetry, pickupAmbiguousRetryCount: nextAmbiguous, pickupSchedulingLockAt: undefined }, nowUtcMs);
-    if (!unlockErrRes.updated) {
-      // Best-effort lock release on error path; concurrent state transition already advanced the shipment.
-    }
-    return { scheduled: false, retries: nextRetry, movedToManualHold: false };
+    const unlockUpd = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, lockedShip, { pickupRetryCount: nextRetry, pickupAmbiguousRetryCount: nextAmbiguous, pickupSchedulingLockAt: undefined }, nowUtcMs);
+    if (!unlockUpd.updated) console.warn("[pickupOps] unlockOnErr: concurrent change");
+    return failRes(nextRetry);
   }
-  const cancelOrphanPickup = async (reason: string) => {
-    try { await logisticsPort.cancelPickup(gw.taskId, reason, gw.orderId, "platform_prepaid"); }
+  const gw = outcome.value;
+  const { taskId, orderId } = gw;
+  const gwRes = (scheduled: boolean) => ({ scheduled, ...gw, retries: lockedShip.pickupRetryCount, movedToManualHold: false });
+  const isCommitted = (s: ShipmentDoc | null | undefined) => Boolean(s && s.status !== "cancelled" && s.kuaidi100TaskId === taskId);
+  const runBestEffort = async <T>(tag: string, fn: () => Promise<T>): Promise<T | null> => {
+    try { return await fn(); }
+    catch (err: unknown) { console.warn(`[pickupOps] ${tag}:`, readErrorMessage(err, String(err))); return null; }
+  };
+  const cleanupUncommittedPickup = async (reason: string): Promise<void> => {
+    let cancelled = false;
+    try { await logisticsPort.cancelPickup(taskId, reason, orderId, "platform_prepaid"); cancelled = true; }
     catch (cancelErr: unknown) {
-      await alertOrphanPickupCancelFailure(db, {
-        pkg, taskId: gw.taskId, orderId: gw.orderId, reason,
-        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
+      const errorMessage = readErrorMessage(cancelErr, String(cancelErr));
+      await runBestEffort("orphanAlertFailed", async () => {
+        await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: taskId, errorMessage, payload: { packageId: pkg._id, orderId, reason }, nowUtcMs });
+        await emitPickupCriticalAlert(db, {
+          pkg, key: `kd100_orphan_cancel_${pkg._id}_${taskId}`,
+          scene: "kuaidi100_orphan_cancel_failed", nowUtcMs,
+          content: `包裹 ${pkg._id} 快递100孤儿预约单（任务 ${taskId}，原因 ${reason}）自动取消失败：${errorMessage}，请人工取消以防快递员误揽收`,
+          payload: { packageId: pkg._id, taskId, orderId, reason, error: errorMessage },
+        });
       });
     }
+    await runBestEffort("cleanupAfterOrphan", async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const latest = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id);
+        if (!latest || latest.status !== "ready_to_ship") return;
+        const patch: Partial<Omit<ShipmentDoc, "_id" | "status" | "version">> = {
+          ...(latest.pickupSchedulingLockAt === nowUtcMs ? { pickupSchedulingLockAt: undefined } : {}),
+          ...(!cancelled ? { pickupAmbiguousRetryCount: (latest.pickupAmbiguousRetryCount ?? 0) + 1 } : {}),
+        };
+        if (Object.keys(patch).length === 0) return;
+        if ((await casPatchDoc(db, COLLECTIONS.SHIPMENTS, latest, patch, nowUtcMs)).updated) return;
+      }
+      console.warn("[pickupOps] cleanupAfterOrphan: cas exhausted");
+    });
   };
   let tr: { moved: boolean; doc: ShipmentDoc | null; blockedByAftersale?: boolean };
   try {
     tr = await db.transaction(async (tx) => {
       const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
       if (!freshPkg || freshPkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(freshPkg)) {
-        const curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id);
-        if (curShip && curShip.status === "ready_to_ship" && curShip.pickupSchedulingLockAt !== undefined) {
-          await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, { pickupSchedulingLockAt: undefined }, nowUtcMs, "释放约件锁并发冲突");
-        }
-        return { moved: false, doc: curShip ?? lockedShip, blockedByAftersale: true };
+        return { moved: false, doc: await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id), blockedByAftersale: true };
       }
       const sTr = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, lockedShip, "pickup_scheduled", {
-        senderAddrId: senderAddr._id, receiverAddrId: receiverAddr._id, kuaidi100TaskId: gw.taskId, kuaidi100OrderId: gw.orderId,
+        senderAddrId: senderAddr._id, receiverAddrId: receiverAddr._id, kuaidi100TaskId: taskId, kuaidi100OrderId: orderId,
         pickupCode: gw.pickupCode, carrierCode: mergeCarrierCode(gw.carrierCode, lockedShip.carrierCode), trackingNo: gw.trackingNo?.trim() ? asTrackingNo(gw.trackingNo) : lockedShip.trackingNo,
         pickupScheduledAt: nowUtcMs, reshipRequestedAt: undefined, reshipReason: undefined,
         pickupSchedulingLockAt: undefined, pickupAmbiguousRetryCount: 0,
       }, nowUtcMs);
       return { moved: sTr.moved, doc: sTr.doc };
     });
-  } catch (dbErr) {
-    await cancelOrphanPickup("db_commit_failed_orphan_cleanup");
+  } catch (dbErr: unknown) {
+    let curShip: ShipmentDoc | null;
+    try { curShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id); }
+    catch (readErr: unknown) { console.warn("[pickupOps] postCommitCheck:", readErrorMessage(readErr, String(readErr))); throw dbErr; }
+    if (isCommitted(curShip)) return gwRes(true);
+    await cleanupUncommittedPickup("db_commit_failed_orphan_cleanup");
     throw dbErr;
   }
-  if (!tr.moved) await cancelOrphanPickup(tr.blockedByAftersale ? "aftersale_frozen_concurrent_pickup" : "duplicate_concurrent_pickup");
-  return { scheduled: tr.moved, taskId: gw.taskId, orderId: gw.orderId, pickupCode: gw.pickupCode, carrierCode: gw.carrierCode, trackingNo: gw.trackingNo, retries: lockedShip.pickupRetryCount, movedToManualHold: false };
+  if (!tr.moved) {
+    if (!tr.blockedByAftersale && isCommitted(tr.doc)) return gwRes(true);
+    await cleanupUncommittedPickup(tr.blockedByAftersale ? "aftersale_frozen_concurrent_pickup" : "duplicate_concurrent_pickup");
+  }
+  return gwRes(tr.moved);
 }

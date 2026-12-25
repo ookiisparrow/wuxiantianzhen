@@ -176,7 +176,7 @@ async function runSoak(): Promise<{
   ports.logistics.scheduleDoorstepPickup = async (req) => {
     const thirdOrderId = req.thirdOrderId ?? req.packageId;
     if (bookedByThirdOrderId.has(thirdOrderId)) {
-      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { returnCode: "500" });
+      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { returnCode: "400" });
     }
     kdBookingSeq += 1;
     const taskId = `kd_soak_task_${kdBookingSeq}`;
