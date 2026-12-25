@@ -1,6 +1,6 @@
-import { COLLECTIONS, type OrderPackageDoc, type UserDoc, type UserId } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, type OrderPackageDoc, type UserDoc, type UserId } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
-import type { DbAdapter } from "./db.ts";
+import { atomicPatchStateDoc, type DbAdapter } from "./db.ts";
 
 export type WeaverQcTier = NonNullable<UserDoc["qcTier"]>;
 export const QC_SAMPLED_MIN_ORDERS = 10;
@@ -55,31 +55,62 @@ function applySingleShippedStatToUser(u: UserDoc, pkg: OrderPackageDoc, shippedA
     updatedAt: shippedAtMs,
   };
 }
+const COUNTABLE_PKG_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set([
+  "ready_to_ship", "shipped", "signed", "settled_ready", "settled",
+]);
+export interface ShippedWeaverStatInput { pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }
 export async function applyShippedWeaverStatsBatch(
-  db: DbAdapter, items: readonly Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>[number][],
+  db: DbAdapter, items: readonly ShippedWeaverStatInput[],
 ): Promise<void> {
   if (items.length === 0) return;
-  const byWeaver = new Map<UserId, Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>>();
+  const byWeaver = new Map<UserId, ShippedWeaverStatInput[]>(), seenPkgIds = new Set<string>();
   for (const item of items) {
     const wid = item.pkg.assignedWeaverId;
-    if (!wid || !Number.isFinite(item.shippedAtMs)) continue;
+    if (!wid || !Number.isFinite(item.shippedAtMs) || seenPkgIds.has(item.pkg._id)) continue;
+    seenPkgIds.add(item.pkg._id);
     (byWeaver.get(wid) ?? byWeaver.set(wid, []).get(wid)!).push(item);
   }
   if (byWeaver.size === 0) return;
   await runBounded([...byWeaver.entries()], 16, async ([weaverId, weaverItems]) => {
-    const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => weaverItems.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
-    if (!upd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "applyShippedWeaverStatsBatch.userMissing", weaverId }));
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await db.transaction(async (tx) => {
+          if (!(await tx.get<UserDoc>(COLLECTIONS.USERS, weaverId))) {
+            console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "applyShippedWeaverStatsBatch.userMissing", weaverId }));
+            return;
+          }
+          const toApply: ShippedWeaverStatInput[] = [];
+          for (const it of weaverItems) {
+            const existingPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, it.pkg._id);
+            if (existingPkg) {
+              if (existingPkg.weaverStatCountedAt !== undefined || existingPkg.assignedWeaverId !== weaverId || !COUNTABLE_PKG_STATUSES.has(existingPkg.status)) continue;
+              const latched = await atomicPatchStateDoc(
+                tx, COLLECTIONS.ORDER_PACKAGES, existingPkg._id,
+                (cur) => cur.version === existingPkg.version && cur.weaverStatCountedAt === undefined && cur.assignedWeaverId === weaverId && COUNTABLE_PKG_STATUSES.has(cur.status),
+                (cur) => ({ weaverStatCountedAt: it.shippedAtMs, version: cur.version + 1, updatedAt: Math.max(cur.updatedAt, it.shippedAtMs) }),
+              );
+              if (!latched.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女完单计数并发冲突");
+            }
+            toApply.push(it);
+          }
+          if (toApply.length === 0) return;
+          const upd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => toApply.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+          if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女完单统计更新并发冲突");
+        });
+        return;
+      } catch (err: unknown) {
+        if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 3) continue;
+        throw err;
+      }
+    }
   });
 }
 export async function updateWeaverSpeedFactorOnShipped(db: DbAdapter, pkg: OrderPackageDoc, shippedAtMs: number): Promise<number | null> {
   if (!pkg.assignedWeaverId || !Number.isFinite(shippedAtMs)) return null;
-  const smoothable = canSmooth(pkg);
-  const res = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => applySingleShippedStatToUser(u, pkg, shippedAtMs));
-  if (!smoothable) return null;
+  await applyShippedWeaverStatsBatch(db, [{ pkg, shippedAtMs }]);
+  if (!canSmooth(pkg)) return null;
+  const user = await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId);
+  if (!user) return null;
   const rawElapsedMs = shippedAtMs - pkg.acceptedAt!;
-  if (!Number.isFinite(rawElapsedMs) || rawElapsedMs <= 0) {
-    const existing = res.doc ?? (await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId));
-    return !existing ? null : Number.isFinite(existing.speedFactor) && existing.speedFactor > 0 ? existing.speedFactor : 1.0;
-  }
-  return res.updated && res.doc ? res.doc.speedFactor : null;
+  return !Number.isFinite(rawElapsedMs) || rawElapsedMs <= 0 ? (Number.isFinite(user.speedFactor) && user.speedFactor > 0 ? user.speedFactor : 1.0) : user.speedFactor;
 }

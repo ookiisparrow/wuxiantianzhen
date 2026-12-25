@@ -11,13 +11,17 @@ import {
   asFen,
   asPackageId,
   type LedgerEntryDoc,
+  type OrderPackageDoc,
   type ShipmentDoc,
+  type UserDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
   buildDoudianDispatchQueue,
   commitDouyinImport,
+  externalOrderIndexId,
   getDoudianCopilotStateSnapshot,
+  importDouyinLogisticsCsv,
   reconcileDouyinShippingBills,
   recordAutoReshipCancelOnly,
   recordAutoReshipOutcome,
@@ -427,4 +431,95 @@ test("PR-03 #35 regression: pre-PR-03 legacy csv:<trackingNo>| and unprefixed cs
   assert.equal(ship2?.shipFeeLedgerNetFen, 280);
   assert.equal(ship2?.reconciledBillAmountsByKey?.["wb:T1_OLD_LEG2"], 0);
   assert.equal(ship2?.reconciledBillAmountsByKey?.["wb:T2_NEW_LEG2"], 280);
+});
+
+test("PR-11b (douyin): old voided pickup adoption keeps active/voided disjoint, blocks superseded T2, counts completedOrderCount strictly once, and voided bills never regress terminal status", async () => {
+  const db = new InMemoryDb();
+  const w = mkWeaver("usr_w_11b_dy", {
+    pool: "live",
+    doudianShopId: "D1",
+    doudianAddrSyncState: "synced",
+    completedOrderCount: 0,
+    qcTier: "required",
+  });
+  const extId = "6960000000000011001";
+  await putMany(db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDERS, mkOrder("ord_11b_dy", { channel: "douyin_online", externalOrderId: extId, status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_11b_dy", {
+      channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
+      status: "ready_to_ship", assignedWeaverId: w._id, orderIds: ["ord_11b_dy"], externalOrderIds: [extId],
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", extId), orderId: "ord_11b_dy" as never, packageId: asPackageId("pkg_11b_dy"), createdAt: T0,
+    }],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_11b_dy", {
+      fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "T1_DY_11B", carrierCode: "yunda", pickupScheduledAt: T0 - HOUR_MS,
+    })],
+  ]);
+
+  // 1) Reship T1 -> T2 moves T1 into voidedTrackingNos
+  await recordAutoReshipOutcome(db, {
+    packageId: "pkg_11b_dy", failedCarrierCode: "yunda", newTrackingNo: "T2_DY_11B", newCarrierCode: "zto", nowUtcMs: T0,
+  });
+
+  // 2) Non-pickup / signedAt-only row on voided T1 is ignored; completedOrderCount stays 0
+  await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extId, trackingNo: "T1_DY_11B", carrierCode: "yunda", signedAtMs: T0 + 100 }],
+    nowUtcMs: T0 + 100,
+  });
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_11b_dy")))?.status, "ready_to_ship");
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, w._id))?.completedOrderCount, 0);
+
+  // 3) Genuine physical pickup on old T1 before T2 pickup adopts T1 cleanly, moves T2 into voidedTrackingNos (disjoint from T1), and counts completedOrderCount ONCE
+  const rPickOld = await importDouyinLogisticsCsv(db, {
+    rows: [
+      { externalOrderId: extId, trackingNo: "T1_DY_11B", carrierCode: "yunda", pickedUpAtMs: T0 + 200 },
+      { externalOrderId: extId, trackingNo: "T1_DY_11B", carrierCode: "yunda", pickedUpAtMs: T0 + 200 },
+    ],
+    nowUtcMs: T0 + 250,
+  });
+  assert.equal(rPickOld.shippedUpdated, 1);
+  const shipAfterAdopt = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_11b_dy"));
+  assert.equal(shipAfterAdopt?.status, "in_transit");
+  assert.equal(shipAfterAdopt?.trackingNo, "T1_DY_11B");
+  assert.deepEqual(shipAfterAdopt?.voidedTrackingNos, ["T2_DY_11B"]);
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, w._id))?.completedOrderCount, 1);
+
+  // 4) Superseded T2 late pickup/sign row is ignored; active T1 advances to signed without double-counting; out-of-order pickup never regresses signed
+  await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extId, trackingNo: "T2_DY_11B", carrierCode: "zto", pickedUpAtMs: T0 + 300, signedAtMs: T0 + 400 }],
+    nowUtcMs: T0 + 450,
+  });
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_11b_dy")))?.status, "shipped");
+  const rSign = await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extId, trackingNo: "T1_DY_11B", carrierCode: "yunda", pickedUpAtMs: T0 + 200, signedAtMs: T0 + 500 }],
+    nowUtcMs: T0 + 550,
+  });
+  assert.equal(rSign.signedUpdated, 1);
+  await importDouyinLogisticsCsv(db, {
+    rows: [{ externalOrderId: extId, trackingNo: "T1_DY_11B", carrierCode: "yunda", pickedUpAtMs: T0 + 200 }],
+    nowUtcMs: T0 + 600,
+  });
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_11b_dy")))?.status, "signed");
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_11b_dy")))?.status, "signed");
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, w._id))?.completedOrderCount, 1);
+
+  // 5) Reconciling shipping bills on BOTH voided T2 (+300/-300) and active T1 (+260) never regresses signed status or active trackingNo or completedOrderCount
+  const rBill = await reconcileDouyinShippingBills(db, {
+    bills: [
+      { trackingNo: "T2_DY_11B", totalCostFen: asFen(300), billKey: "T2_DY_11B|id:pre11b" },
+      { trackingNo: "T2_DY_11B", totalCostFen: -300 as never, billKey: "T2_DY_11B|id:rev11b" },
+      { trackingNo: "T1_DY_11B", totalCostFen: asFen(260), billKey: "T1_DY_11B|id:act11b" },
+    ],
+    nowUtcMs: T0 + 700,
+  });
+  assert.equal(rBill.updatedCount, 1);
+  const shipAfterBill = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_11b_dy"));
+  const pkgAfterBill = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_11b_dy"));
+  assert.equal(shipAfterBill?.status, "signed");
+  assert.equal(shipAfterBill?.trackingNo, "T1_DY_11B");
+  assert.equal(shipAfterBill?.shippingCostFen, 260);
+  assert.equal(pkgAfterBill?.status, "signed");
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, w._id))?.completedOrderCount, 1);
 });

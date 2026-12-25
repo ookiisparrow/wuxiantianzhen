@@ -120,14 +120,14 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
 
     const tier1Mutations = [
       [
-        "kuaidi100Webhook.ts drop _rN stale generation check",
-        "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
-        "if (Number.isInteger(cbGen) && cbGen < ship.pickupRetryCount) {",
-        "if (false && Number.isInteger(cbGen) && cbGen < ship.pickupRetryCount) {",
+        "orderLifecycle.ts drop _rN stale generation check",
+        "packages/cloud/src/kit/orderLifecycle.ts",
+        "if (cbGen !== undefined && cbGen !== ship.pickupRetryCount) {",
+        "if (false && cbGen !== undefined && cbGen !== ship.pickupRetryCount) {",
       ],
       [
-        "kuaidi100Webhook.ts drop taskId mismatch guard",
-        "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+        "orderLifecycle.ts drop taskId mismatch guard",
+        "packages/cloud/src/kit/orderLifecycle.ts",
         "if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;",
         "void params.taskId;",
       ],
@@ -152,7 +152,7 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "pickupOps.ts drop _rN generation suffix on scheduleDoorstepPickup",
         "packages/cloud/src/services/fulfillment/pickupOps.ts",
-        "thirdOrderId: `${pkg._id}_r${lockedShip.pickupRetryCount}`",
+        "thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount)",
         "thirdOrderId: `${pkg._id}`",
       ],
       [

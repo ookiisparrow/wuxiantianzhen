@@ -6,7 +6,7 @@ import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
-import { casPatchDoc, hasActiveAftersaleFreeze, mustCasPatchDoc } from "../../kit/orderLifecycle.ts";
+import { casPatchDoc, formatPickupThirdOrderId, hasActiveAftersaleFreeze, mustCasPatchDoc, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
@@ -56,7 +56,7 @@ export async function cancelShipmentAndEscalateManualHold(
         let curShip = (p.useExactShipVersion && attempt === 0) ? p.ship : ((await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, p.ship._id)) ?? p.ship);
         let curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p.pkg._id)) ?? p.pkg, shipMoved = false, movedHold = false;
         if (curShip.status === p.expectedShipStatus) {
-          curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "cancelled", { pickupRetryCount: typeof p.nextRetry === "function" ? p.nextRetry(curShip) : p.nextRetry, ...CLEAR_PICKUP_TASK_PATCH, ...p.extraShipPatch }, p.now, "取消运单并转人工挂起并发冲突");
+          curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "cancelled", { pickupRetryCount: typeof p.nextRetry === "function" ? p.nextRetry(curShip) : p.nextRetry, ...CLEAR_PICKUP_TASK_PATCH, ...voidedTrackingPatch(curShip), ...p.extraShipPatch }, p.now, "取消运单并转人工挂起并发冲突");
           shipMoved = true;
         }
         if (p.requireShipMoved && !shipMoved) return { latestShip: curShip, latestPkg: curPkg, movedHold: false };
@@ -122,7 +122,7 @@ export async function scheduleMpPickupForShipment(
   const toPortAddr = ({ contactName, contactPhone, province, city, district, detail }: AddressDoc) => ({ contactName, contactPhone, province, city, district, detail });
   let gw: Awaited<ReturnType<LogisticsPort["scheduleDoorstepPickup"]>>;
   try {
-    gw = await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: `${pkg._id}_r${lockedShip.pickupRetryCount}`, sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" });
+    gw = await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount), sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" });
   } catch (err: unknown) {
     const errClass = classifyGatewayError(err);
     const prevAmbiguous = lockedShip.pickupAmbiguousRetryCount ?? 0;
@@ -153,6 +153,15 @@ export async function scheduleMpPickupForShipment(
     }
     return { scheduled: false, retries: nextRetry, movedToManualHold: false };
   }
+  const cancelOrphanPickup = async (reason: string) => {
+    try { await logisticsPort.cancelPickup(gw.taskId, reason, gw.orderId, "platform_prepaid"); }
+    catch (cancelErr: unknown) {
+      await alertOrphanPickupCancelFailure(db, {
+        pkg, taskId: gw.taskId, orderId: gw.orderId, reason,
+        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
+      });
+    }
+  };
   let tr: { moved: boolean; doc: ShipmentDoc | null; blockedByAftersale?: boolean };
   try {
     tr = await db.transaction(async (tx) => {
@@ -173,26 +182,9 @@ export async function scheduleMpPickupForShipment(
       return { moved: sTr.moved, doc: sTr.doc };
     });
   } catch (dbErr) {
-    try {
-      await logisticsPort.cancelPickup(gw.taskId, "db_commit_failed_orphan_cleanup", gw.orderId, "platform_prepaid");
-    } catch (cancelErr: unknown) {
-      await alertOrphanPickupCancelFailure(db, {
-        pkg, taskId: gw.taskId, orderId: gw.orderId, reason: "db_commit_failed_orphan_cleanup",
-        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
-      });
-    }
+    await cancelOrphanPickup("db_commit_failed_orphan_cleanup");
     throw dbErr;
   }
-  if (!tr.moved) {
-    const cancelReason = tr.blockedByAftersale ? "aftersale_frozen_concurrent_pickup" : "duplicate_concurrent_pickup";
-    try {
-      await logisticsPort.cancelPickup(gw.taskId, cancelReason, gw.orderId, "platform_prepaid");
-    } catch (cancelErr: unknown) {
-      await alertOrphanPickupCancelFailure(db, {
-        pkg, taskId: gw.taskId, orderId: gw.orderId, reason: cancelReason,
-        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
-      });
-    }
-  }
+  if (!tr.moved) await cancelOrphanPickup(tr.blockedByAftersale ? "aftersale_frozen_concurrent_pickup" : "duplicate_concurrent_pickup");
   return { scheduled: tr.moved, taskId: gw.taskId, orderId: gw.orderId, pickupCode: gw.pickupCode, carrierCode: gw.carrierCode, trackingNo: gw.trackingNo, retries: lockedShip.pickupRetryCount, movedToManualHold: false };
 }

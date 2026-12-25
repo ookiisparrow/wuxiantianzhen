@@ -29,6 +29,70 @@ export const isKeptStockQcPkg = (pkg: Pick<OrderPackageDoc, "status" | "pendingS
   Boolean(pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
 export const isCancelledNonKeptStockPkg = (pkg: Pick<OrderPackageDoc, "status" | "pendingStockQcAt"> | null | undefined): boolean =>
   Boolean(pkg && (pkg.status === "cancelled_full" || (pkg.status === "cancelled_made" && !pkg.pendingStockQcAt)));
+export function mergeVoidedTrackingNos(
+  existing: readonly string[] | undefined,
+  added: readonly (string | undefined)[],
+  activeTrackingNo?: string,
+): string[] | undefined {
+  const active = activeTrackingNo?.trim() || undefined;
+  const merged = new Set<string>();
+  for (const t of existing ?? []) { const s = t.trim(); if (s && s !== active) merged.add(s); }
+  for (const t of added) { const s = t?.trim(); if (s && s !== active) merged.add(s); }
+  return merged.size > 0 ? [...merged] : undefined;
+}
+export function voidedTrackingPatch(
+  ship: Pick<ShipmentDoc, "trackingNo" | "voidedTrackingNos"> | null | undefined,
+  opts?: { activeTrackingNo?: string; extraVoided?: readonly (string | undefined)[] },
+): { voidedTrackingNos?: string[] } {
+  const next = mergeVoidedTrackingNos(ship?.voidedTrackingNos, [ship?.trackingNo, ...(opts?.extraVoided ?? [])], opts?.activeTrackingNo);
+  return next ? { voidedTrackingNos: next } : ship?.voidedTrackingNos?.length ? { voidedTrackingNos: undefined } : {};
+}
+export const isVoidedTrackingNo = (
+  ship: Pick<ShipmentDoc, "trackingNo" | "voidedTrackingNos"> | null | undefined,
+  trackingNo?: string,
+): boolean => {
+  const clean = trackingNo?.trim();
+  return Boolean(clean && ship?.voidedTrackingNos?.includes(clean) && ship.trackingNo !== clean);
+};
+export const formatPickupThirdOrderId = (packageId: string, retryCount: number): string => `${packageId}_r${retryCount}`;
+export function parsePickupGeneration(thirdOrderId?: string): number | undefined {
+  const m = /_r(\d+)$/.exec(thirdOrderId?.trim() ?? "");
+  if (!m?.[1]) return undefined;
+  const gen = Number(m[1]);
+  return Number.isInteger(gen) ? gen : undefined;
+}
+export function isStaleCourierCallback(
+  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "anomalyTypes" | "trackingNo" | "voidedTrackingNos">,
+  params: { thirdOrderId?: string; taskId?: string; orderId?: string; trackingNo?: string; state: string },
+): boolean {
+  if (ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed")) return false;
+  if (isVoidedTrackingNo(ship, params.trackingNo)) return true;
+  if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;
+  if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) return true;
+  const cbGen = parsePickupGeneration(params.thirdOrderId);
+  if (cbGen !== undefined && cbGen !== ship.pickupRetryCount) {
+    const isReconciledTaskMatch =
+      cbGen < ship.pickupRetryCount &&
+      (ship.status === "in_transit" || ship.status === "signed") &&
+      Boolean(ship.anomalyTypes?.includes("picked_up_after_cancelled")) &&
+      Boolean(
+        (params.taskId && ship.kuaidi100TaskId && params.taskId === ship.kuaidi100TaskId) ||
+        (params.orderId && ship.kuaidi100OrderId && params.orderId === ship.kuaidi100OrderId),
+      );
+    if (!isReconciledTaskMatch) return true;
+  }
+  return false;
+}
+export function shouldSkipVoidedTrackOnActive(
+  pkgStatus: OrderPackageStatus,
+  ship: Pick<ShipmentDoc, "status" | "trackingNo" | "voidedTrackingNos"> | null | undefined,
+  trackingNo: string | undefined,
+  pickedUpAtMs: number | undefined,
+): boolean {
+  if (!isVoidedTrackingNo(ship, trackingNo)) return false;
+  if (!pickedUpAtMs) return true;
+  return pkgStatus === "shipped" || pkgStatus === "signed" || pkgStatus === "settled_ready" || pkgStatus === "settled" || ship?.status === "in_transit" || ship?.status === "signed";
+}
 export function escalateAftersaleOnLogisticsAdvance(
   pkg: Pick<OrderPackageDoc, "aftersaleState" | "aftersaleNote"> & { status?: OrderPackageStatus },
   nextStatus: "shipped" | "signed",

@@ -4,9 +4,26 @@ import {
 } from "@wxtz/shared";
 import { findFirst, type DbAdapter } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
-import { hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
+import { hasActiveAftersaleFreeze, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
 import { mustTransitionDoc } from "../../kit/transition.ts";
 import { safeTrimStr } from "./shared.ts";
+
+const CLEAR_DOUYIN_SHIP_FIELDS = {
+  trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
+  labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: undefined, reshipRequestedAt: undefined, reshipReason: undefined,
+} as const;
+
+async function recordCarrierNoShowAndAutoBlock(db: DbAdapter, weaverId: UserDoc["_id"] | undefined, carrier: string | undefined, now: number): Promise<string | undefined> {
+  if (!weaverId || !carrier) return undefined;
+  let autoBlocked: string | undefined;
+  const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => {
+    const nextCount = (u.carrierNoShowCounts?.[carrier] ?? 0) + 1, prevBlocked = u.blockedCarriers ?? [];
+    const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(carrier);
+    if (shouldBlock) autoBlocked = carrier;
+    return { ...u, carrierNoShowCounts: { ...(u.carrierNoShowCounts ?? {}), [carrier]: nextCount }, ...(shouldBlock ? { blockedCarriers: [...prevBlocked, carrier] } : {}), updatedAt: now };
+  });
+  return updUser.updated ? autoBlocked : undefined;
+}
 
 export async function recordAutoReshipOutcome(
   db: DbAdapter,
@@ -38,7 +55,7 @@ export async function recordAutoReshipOutcome(
       trackingNo: cleanTrack, carrierCode: nextCarrier ?? freshShip.carrierCode, courierName: safeTrimStr(params.courierName) || undefined,
       courierPhone: safeTrimStr(params.courierPhone) || undefined, stationPhone: safeTrimStr(params.stationPhone) || undefined,
       labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: now,
-      ...(freshShip.trackingNo && freshShip.trackingNo !== cleanTrack ? { voidedTrackingNos: [...new Set([...(freshShip.voidedTrackingNos ?? []), freshShip.trackingNo])] } : {}),
+      ...voidedTrackingPatch(freshShip, { activeTrackingNo: cleanTrack }),
       expectedPickupText: params.courierName ? `已换发${nextCarrier || "快递"}，预计今日上门（${params.courierName}）` : "已自动换发另一家快递，预计今日上门取件",
       excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(failedCarrier ? [failedCarrier] : [])])],
       autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1, reshipRequestedAt: undefined, reshipReason: undefined,
@@ -46,16 +63,7 @@ export async function recordAutoReshipOutcome(
     const baseShip = freshShip.status === "pickup_scheduled" ? await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", undefined, now, "更新换发运单发生并发冲突") : freshShip;
     return { shipment: await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, baseShip, "pickup_scheduled", reshipPatch, now, "更新换发运单发生并发冲突"), transitioned: true };
   });
-  let carrierAutoBlocked: string | undefined;
-  if (transitioned && failedCarrier && pkg.assignedWeaverId) {
-    const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
-      const nextCount = (u.carrierNoShowCounts?.[failedCarrier] ?? 0) + 1, prevBlocked = u.blockedCarriers ?? [];
-      const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(failedCarrier);
-      if (shouldBlock) carrierAutoBlocked = failedCarrier;
-      return { ...u, carrierNoShowCounts: { ...(u.carrierNoShowCounts ?? {}), [failedCarrier]: nextCount }, ...(shouldBlock ? { blockedCarriers: [...prevBlocked, failedCarrier] } : {}), updatedAt: now };
-    });
-    if (!updUser.updated) carrierAutoBlocked = undefined;
-  }
+  const carrierAutoBlocked = transitioned ? await recordCarrierNoShowAndAutoBlock(db, pkg.assignedWeaverId, failedCarrier, now) : undefined;
   return { shipment: updatedShip, ...(carrierAutoBlocked ? { carrierAutoBlocked } : {}) };
 }
 
@@ -80,25 +88,15 @@ export async function recordAutoReshipCancelOnly(
     if (freshShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `运单当前状态 ${freshShip.status} 不可释放为待重发`);
     const effCarrier = failedCarrier ?? freshShip.carrierCode;
     const resetPatch = {
-      trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
-      labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: undefined, reshipRequestedAt: undefined, reshipReason: undefined,
-      ...(freshShip.trackingNo ? { voidedTrackingNos: [...new Set([...(freshShip.voidedTrackingNos ?? []), freshShip.trackingNo])] } : {}),
+      ...CLEAR_DOUYIN_SHIP_FIELDS,
+      ...voidedTrackingPatch(freshShip),
       expectedPickupText: safeTrimStr(params.reason) || "原快递已取消，等待重新安排上门取件",
       excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(effCarrier ? [effCarrier] : [])])],
       autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1,
     };
     return { shipment: await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", resetPatch, now, "释放换发运单发生并发冲突"), transitioned: true, effectiveFailedCarrier: effCarrier };
   });
-  let carrierAutoBlocked: string | undefined;
-  if (transitioned && effectiveFailedCarrier && pkg.assignedWeaverId) {
-    const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
-      const nextCount = (u.carrierNoShowCounts?.[effectiveFailedCarrier] ?? 0) + 1, prevBlocked = u.blockedCarriers ?? [];
-      const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(effectiveFailedCarrier);
-      if (shouldBlock) carrierAutoBlocked = effectiveFailedCarrier;
-      return { ...u, carrierNoShowCounts: { ...(u.carrierNoShowCounts ?? {}), [effectiveFailedCarrier]: nextCount }, ...(shouldBlock ? { blockedCarriers: [...prevBlocked, effectiveFailedCarrier] } : {}), updatedAt: now };
-    });
-    if (!updUser.updated) carrierAutoBlocked = undefined;
-  }
+  const carrierAutoBlocked = transitioned ? await recordCarrierNoShowAndAutoBlock(db, pkg.assignedWeaverId, effectiveFailedCarrier, now) : undefined;
   return { shipment: updatedShip, ...(carrierAutoBlocked ? { carrierAutoBlocked } : {}) };
 }
 
@@ -137,20 +135,9 @@ export async function resetCancelledDouyinPickup(
     if (curShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单状态已变更为 ${curShip.status}`);
     if (reqTrack && curShip.trackingNo && curShip.trackingNo !== reqTrack) throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单号已更新为 ${curShip.trackingNo}`);
     const txVoidedTrack = curShip.trackingNo?.trim() || reqTrack || undefined;
-    const txNextVoided = txVoidedTrack ? [...new Set([...(curShip.voidedTrackingNos ?? []), txVoidedTrack])] : curShip.voidedTrackingNos;
     const moved = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "ready_to_ship", {
-      trackingNo: undefined,
-      carrierCode: undefined,
-      courierName: undefined,
-      courierPhone: undefined,
-      stationPhone: undefined,
-      anomalyTypes: undefined,
-      expectedPickupText: undefined,
-      pickupScheduledAt: undefined,
-      labelVerifiedAt: undefined,
-      reshipRequestedAt: undefined,
-      reshipReason: undefined,
-      ...(txNextVoided ? { voidedTrackingNos: txNextVoided } : {}),
+      ...CLEAR_DOUYIN_SHIP_FIELDS, expectedPickupText: undefined,
+      ...voidedTrackingPatch(curShip, { extraVoided: [txVoidedTrack] }),
     }, now);
     return { reset: true, ship: moved, voidedTrack: txVoidedTrack };
   });
