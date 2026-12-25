@@ -2,24 +2,34 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, ZERO_FEN,
-  asFen, asLedgerEntryId, asNotificationId, asPackageId, asTicketId, asUserId,
-  type OrderPackageDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc,
-  type WeaverAccountDoc,
+  asFen, asLedgerEntryId, asNotificationId, asPackageId, asSettlementBatchId, asTicketId, asUserId, formatCstWeekKey,
+  type LedgerEntryDoc, type OrderPackageDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc,
+  type WeaverAccountDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
 import {
   ALERT_OUTBOX_SCENE,
   DLQ_SCENE,
   alertOutboxDocId,
+  cancelWeeklyYarnClaim,
+  confirmSettlementBatchPaid,
+  confirmYarnClaimReceived,
   createSettlementBatchAndExportBankCsv,
   encryptBankCard,
   encryptBankCardV2,
+  exportSupplierCsvAndMarkDispatched,
   listOpenDeadLetters,
   paymentId,
   postLedgerEntry,
+  reconcileAllWeaverAccounts,
   recordDeadLetter,
+  redownloadBankPayoutCsv,
+  redownloadSupplierYarnCsv,
   sendOperatorAlert,
   shipmentId,
+  submitWeeklyYarnClaim,
+  sweepSettleEligiblePackages,
   sweepStaleStates,
+  voidSettlementBatch,
   weaverAccountId,
 } from "../index.ts";
 import { syncWeChatShippingInfoBestEffort } from "../services/fulfillment/sharedHelpers.ts";
@@ -437,4 +447,234 @@ test("#48 [P2] sweepStaleStates flags lost_compensated packages unsettled > 16 d
   // Idempotency: immediate re-sweep must not duplicate or re-alert
   const sw2 = await sweepStaleStates(h.db, T_DEC_SECOND_HALF + MINUTE_MS);
   assert.equal(sw2.staleLostCompensatedAlerted, 0, "immediate re-sweep must be idempotent");
+});
+
+test("PR-09b: 7d cooling & 14d half-month boundary, 5m confirm lease takeover without stale-holder release, duplicate confirm, partial bounce re-settlement, and void", async () => {
+  const T_DEC_15_NOON = Date.UTC(2026, 11, 15, 4, 0, 0); // 2026-12-15 12:00 CST -> 202612上
+  const T_DEC_16_NOON = Date.UTC(2026, 11, 16, 4, 0, 0); // 2026-12-16 12:00 CST -> 202612下
+  const h = createHarness({ now: T_DEC_15_NOON });
+  const c1 = encryptBankCardV2("6222021111222233441", TEST_BANK_KEY, "k1");
+  const c2 = encryptBankCardV2("6222021111222233442", TEST_BANK_KEY, "k1");
+  const signedAt = T_DEC_15_NOON - 7 * DAY_MS;
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, mkWeaver("usr_09b_w1", { realName: "林梅", bankName: "招行", bankCardEncrypted: c1.encrypted, bankCardLast4: c1.last4, weaverNo: "ZJ26901" })],
+    [COLLECTIONS.USERS, mkWeaver("usr_09b_w2", { realName: "陈兰", bankName: "工行", bankCardEncrypted: c2.encrypted, bankCardLast4: c2.last4, weaverNo: "ZJ26902" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_09b_w1", {
+      assignedWeaverId: "usr_09b_w1", status: "signed", reviewMode: "skip",
+      itemsSnapshot: [mkSnap({ craftFeeFen: asFen(2800), yarnPoolAccrualFen: ZERO_FEN })],
+      shippedAt: signedAt - DAY_MS, signedAt, settleEligibleAt: T_DEC_15_NOON,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_09b_w1", { status: "signed", pickedUpAt: signedAt - DAY_MS, updatedAt: signedAt })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_09b_w2", {
+      assignedWeaverId: "usr_09b_w2", status: "signed", reviewMode: "skip",
+      itemsSnapshot: [mkSnap({ craftFeeFen: asFen(3200), yarnPoolAccrualFen: ZERO_FEN })],
+      shippedAt: signedAt - DAY_MS, signedAt, settleEligibleAt: T_DEC_15_NOON,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_09b_w2", { status: "signed", pickedUpAt: signedAt - DAY_MS, updatedAt: signedAt })],
+  ]);
+
+  // 1) Exact 7-day cooling boundary: 1ms before settleEligibleAt must NOT settle; exact timestamp settles both
+  const beforeCool = await sweepSettleEligiblePackages(h.db, T_DEC_15_NOON - 1);
+  assert.equal(beforeCool.settledReadyCount, 0);
+  const atCool = await sweepSettleEligiblePackages(h.db, T_DEC_15_NOON);
+  assert.equal(atCool.settledReadyCount, 2);
+
+  // 2) 15th CST -> 202612上; full void releases settlementBatchLock & blocks confirm/redownload; void is idempotent
+  const b1 = await createSettlementBatchAndExportBankCsv(h.db, T_DEC_15_NOON, TEST_BANK_KEY);
+  assert.equal(b1.payeeCount, 2);
+  assert.equal(b1.totalAmountFen, asFen(6000));
+  assert.ok(b1.csvContent.includes("202612上"), "Dec 15 CST must use 上 half-month label");
+  await assert.rejects(() => createSettlementBatchAndExportBankCsv(h.db, T_DEC_15_NOON + 1000, TEST_BANK_KEY), (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
+
+  const voided1 = await voidSettlementBatch(h.db, { batchId: b1.batchId, reason: "核对银行模板重导", now: T_DEC_15_NOON + 2000 });
+  assert.equal(voided1.status, "voided");
+  assert.equal((await voidSettlementBatch(h.db, { batchId: b1.batchId, reason: "重复作废幂等", now: T_DEC_15_NOON + 3000 })).status, "voided");
+  assert.equal((await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "settlementBatchLock"))?.activeBatchId, undefined);
+  await assert.rejects(() => redownloadBankPayoutCsv(h.db, { batchId: b1.batchId, bankCryptoSecret: TEST_BANK_KEY }), (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+  await assert.rejects(() => confirmSettlementBatchPaid(h.db, b1.batchId, T_DEC_15_NOON + 4000), (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION);
+
+  // 3) 16th CST -> 202612下; redownload matches export amount & CSV byte-for-byte
+  const b2 = await createSettlementBatchAndExportBankCsv(h.db, T_DEC_16_NOON, TEST_BANK_KEY);
+  assert.equal(b2.totalAmountFen, asFen(6000));
+  assert.ok(b2.csvContent.includes("202612下"), "Dec 16 CST must use 下 half-month label");
+  const rd2 = await redownloadBankPayoutCsv(h.db, { batchId: b2.batchId, bankCryptoSecret: TEST_BANK_KEY });
+  assert.equal(rd2.totalAmountFen, b2.totalAmountFen);
+  assert.equal(rd2.csvContent, b2.csvContent);
+
+  // 4) 5-minute confirm lease takeover & stale holder catch-block must NOT clear new holder's active lease
+  const origTx = h.db.transaction.bind(h.db);
+  let workerATxCount = 0;
+  let takeoverLeaseOwner: string | undefined;
+  let resumeWorkerA!: () => void;
+  const workerAPaused = new Promise<void>((r) => { resumeWorkerA = r; });
+  let workerAClaimed!: () => void;
+  const waitWorkerAClaimed = new Promise<void>((r) => { workerAClaimed = r; });
+
+  h.db.transaction = async (fn) => {
+    workerATxCount++;
+    if (workerATxCount >= 2) {
+      workerAClaimed();
+      await workerAPaused;
+    }
+    return origTx(fn);
+  };
+  const workerAPromise = confirmSettlementBatchPaid(h.db, b2.batchId, T_DEC_16_NOON + 1000);
+  await waitWorkerAClaimed;
+  // Restore real transaction for worker B and concurrent probes
+  h.db.transaction = origTx;
+
+  // Before 5 min expiry (4m59.999s): concurrent confirm and void MUST both be rejected
+  await assert.rejects(
+    () => confirmSettlementBatchPaid(h.db, b2.batchId, T_DEC_16_NOON + 1000 + 5 * MINUTE_MS - 1),
+    (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  await assert.rejects(
+    () => voidSettlementBatch(h.db, { batchId: b2.batchId, reason: "租约期内禁作废", now: T_DEC_16_NOON + 1000 + 5 * MINUTE_MS - 1 }),
+    (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  // At exact 5 min expiry: worker B claims lease (with w2 bounced), pauses before Phase 2/3 while stale worker A wakes & fails
+  let workerBTxCount = 0;
+  let resumeWorkerB!: () => void;
+  const workerBPaused = new Promise<void>((r) => { resumeWorkerB = r; });
+  let workerBClaimed!: () => void;
+  const waitWorkerBClaimed = new Promise<void>((r) => { workerBClaimed = r; });
+  h.db.transaction = async (fn) => {
+    workerBTxCount++;
+    if (workerBTxCount >= 2) {
+      const snap = await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, b2.batchId);
+      takeoverLeaseOwner = snap?.confirmLeaseOwner;
+      workerBClaimed();
+      await workerBPaused;
+    }
+    return origTx(fn);
+  };
+  const workerBPromise = confirmSettlementBatchPaid(h.db, b2.batchId, T_DEC_16_NOON + 1000 + 5 * MINUTE_MS, {
+    failedWeaverIds: [asUserId("usr_09b_w2")],
+    failReasons: { usr_09b_w2: "开户行信息有误退票" },
+  });
+  await waitWorkerBClaimed;
+  h.db.transaction = origTx;
+
+  // Wake stale worker A -> MUST fail with CAS_CONFLICT and MUST NOT clear worker B's active lease!
+  resumeWorkerA();
+  await assert.rejects(() => workerAPromise, (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT);
+  const midBatch = await h.db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, b2.batchId);
+  assert.equal(midBatch?.status, "confirming");
+  assert.ok(takeoverLeaseOwner);
+  assert.equal(midBatch?.confirmLeaseOwner, takeoverLeaseOwner, "stale holder catch block must never release new holder's lease");
+
+  // Resume worker B -> finishes Phase 2 & 3 (w1 paid, w2 failed)
+  resumeWorkerB();
+  const resB = await workerBPromise;
+  assert.deepEqual(resB, { paidPayees: 1, failedPayees: 1, settledPackages: 1 });
+
+  // 5) Duplicate confirm on paid batch is strict no-op; w2 obligation preserved for next batch
+  const dupConfirm = await confirmSettlementBatchPaid(h.db, b2.batchId, T_DEC_16_NOON + 10 * MINUTE_MS);
+  assert.deepEqual(dupConfirm, { paidPayees: 0, failedPayees: 0, settledPackages: 0 });
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_09b_w1")))?.payableBalanceFen, ZERO_FEN);
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_09b_w2")))?.payableBalanceFen, asFen(3200));
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_09b_w2")))?.status, "settled_ready");
+
+  // 6) Next batch re-settles bounced weaver w2 cleanly with 0 ledger drift
+  const b3 = await createSettlementBatchAndExportBankCsv(h.db, T_DEC_16_NOON + 15 * MINUTE_MS, TEST_BANK_KEY);
+  assert.equal(b3.payeeCount, 1);
+  assert.equal(b3.totalAmountFen, asFen(3200));
+  const res3 = await confirmSettlementBatchPaid(h.db, b3.batchId, T_DEC_16_NOON + 16 * MINUTE_MS);
+  assert.deepEqual(res3, { paidPayees: 1, failedPayees: 0, settledPackages: 1 });
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_09b_w2")))?.payableBalanceFen, ZERO_FEN);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_09b_w2")))?.status, "settled");
+  assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
+});
+
+test("PR-09b: weekly yarn claim retry/cancel/reopen idempotency never double-debits and export/redownload stays consistent", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  await seedCatalog(h.db, { now: T_DEC_SECOND_HALF, products: false });
+  const { userId: wId } = await onboardWeaver(h, {
+    openid: "oid_w_09b_yarn", phone: "13800110902", weaverNo: "ZJ26909", pool: "live", markSynced: true,
+  });
+  const addr = (await h.db.findWhere(COLLECTIONS.ADDRESSES, { ownerUserId: wId, type: "weaver_send" }))[0]!;
+  await postLedgerEntry(h.db, {
+    _id: asLedgerEntryId("yarn_accrue_ship:pkg_09b_seed"),
+    eventType: "yarn_accrue_ship",
+    bizId: "pkg_09b_seed",
+    payeeId: wId,
+    memo: "seed yarn pool",
+    createdAt: T_DEC_SECOND_HALF - DAY_MS,
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, debitFen: asFen(5000), creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, subAccountId: wId, debitFen: ZERO_FEN, creditFen: asFen(5000) },
+    ],
+  });
+
+  // 1) Submit claim & duplicate retry -> exactly 1 debit (3 * 510 = 1530 fen)
+  const claim1 = await submitWeeklyYarnClaim(h.db, {
+    weaverId: wId, sendAddrId: addr._id, items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }],
+    shippingFeeFen: asFen(250), skeinRedeemUnitFen: asFen(510), nowUtcMs: T_DEC_SECOND_HALF,
+  });
+  assert.equal(claim1.poolDebitFen, asFen(1530));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.yarnPoolBalanceFen, asFen(3470));
+
+  await assert.rejects(
+    () => submitWeeklyYarnClaim(h.db, {
+      weaverId: wId, sendAddrId: addr._id, items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }],
+      shippingFeeFen: asFen(250), skeinRedeemUnitFen: asFen(510), nowUtcMs: T_DEC_SECOND_HALF + 100,
+    }),
+    (e: any) => e?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.yarnPoolBalanceFen, asFen(3470));
+
+  // 2) Cancel restores full balance; repeat cancel rejected without double refund
+  await cancelWeeklyYarnClaim(h.db, { claimId: claim1._id, weaverId: wId, nowUtcMs: T_DEC_SECOND_HALF + 200 });
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.yarnPoolBalanceFen, asFen(5000));
+  await assert.rejects(
+    () => cancelWeeklyYarnClaim(h.db, { claimId: claim1._id, weaverId: wId, nowUtcMs: T_DEC_SECOND_HALF + 300 }),
+    (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.yarnPoolBalanceFen, asFen(5000));
+
+  // 3) Concurrent reopen after cancel -> only 1 succeeds, balance debited once (4 * 510 = 2040 fen)
+  const reopenRace = await Promise.allSettled([
+    submitWeeklyYarnClaim(h.db, {
+      weaverId: wId, sendAddrId: addr._id, items: [{ yarnCode: "YARN-WHITE-01", qty: 4 }],
+      shippingFeeFen: asFen(250), skeinRedeemUnitFen: asFen(510), nowUtcMs: T_DEC_SECOND_HALF + 400,
+    }),
+    submitWeeklyYarnClaim(h.db, {
+      weaverId: wId, sendAddrId: addr._id, items: [{ yarnCode: "YARN-WHITE-01", qty: 4 }],
+      shippingFeeFen: asFen(250), skeinRedeemUnitFen: asFen(510), nowUtcMs: T_DEC_SECOND_HALF + 400,
+    }),
+  ]);
+  const okReopens = reopenRace.filter((r): r is PromiseFulfilledResult<YarnClaimDoc> => r.status === "fulfilled");
+  assert.equal(okReopens.length, 1);
+  assert.equal(okReopens[0]!.value.version, 3);
+  assert.equal(okReopens[0]!.value.poolDebitFen, asFen(2040));
+  assert.equal((await h.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(wId)))?.yarnPoolBalanceFen, asFen(2960));
+
+  // 4) Export & redownload by batchId and weekKey (before & after received) stay byte-identical and preserve claim amounts
+  const weekKey = formatCstWeekKey(T_DEC_SECOND_HALF + 400);
+  const exp = await exportSupplierCsvAndMarkDispatched(h.db, { weekKey, nowUtcMs: T_DEC_SECOND_HALF + 500 });
+  assert.equal(exp.exportedClaimCount, 1);
+  const claimDispatched = (await h.db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, claim1._id))!;
+  await assert.rejects(
+    () => cancelWeeklyYarnClaim(h.db, { claimId: claim1._id, weaverId: wId, nowUtcMs: T_DEC_SECOND_HALF + 600 }),
+    (e: any) => e?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  const rdByBatch = await redownloadSupplierYarnCsv(h.db, exp.exportBatchId);
+  const rdByWeek = await redownloadSupplierYarnCsv(h.db, weekKey);
+  assert.equal(rdByBatch.csvContent, exp.csvContent);
+  assert.equal(rdByBatch.exportedClaimCount, exp.exportedClaimCount);
+  assert.equal(rdByWeek.csvContent, exp.csvContent);
+
+  await confirmYarnClaimReceived(h.db, { claimId: claim1._id, weaverId: wId, nowUtcMs: T_DEC_SECOND_HALF + 700 });
+  const rdAfterRecv = await redownloadSupplierYarnCsv(h.db, exp.exportBatchId);
+  assert.equal(rdAfterRecv.csvContent, exp.csvContent);
+  const claimReceived = (await h.db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, claim1._id))!;
+  assert.deepEqual(
+    [claimReceived.materialsCostFen, claimReceived.shippingFeeFen, claimReceived.poolDebitFen, claimReceived.totalQty],
+    [claimDispatched.materialsCostFen, claimDispatched.shippingFeeFen, claimDispatched.poolDebitFen, claimDispatched.totalQty],
+  );
+  const yarnOutEntries = await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.eventType === "yarn_out" && e.bizId === claim1._id);
+  assert.equal(yarnOutEntries.length, 2, "initial v1 + reopened v3 only (no extra retry debits)");
+  assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
 });

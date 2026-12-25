@@ -8,7 +8,7 @@ import type {
 import type { Fen, YarnBomEntry } from "./money.ts";
 import type {
   BagStickerStatus, DispatchOfferStatus, OrderPackageStatus, PaymentStatus, PhotoReviewStatus,
-  RecruitFunnelStage, RefundStatus, ShipmentStatus, TicketStatus, YarnClaimStatus,
+  RecruitFunnelStage, RefundStatus, SettlementBatchStatus, ShipmentStatus, TicketStatus, YarnClaimStatus,
 } from "./status.ts";
 export type UserRole = "buyer" | "weaver" | "reviewer" | "creator" | "admin";
 export type VerifyLevel = "none" | "phone" | "payee" | "full";
@@ -279,7 +279,7 @@ export interface SettlementBatchItem {
 }
 export interface SettlementBatchDoc {
   _id: SettlementBatchId; batchDate: string; legalEntityId?: string; payeeCount: number; totalAmountFen: Fen;
-  items: SettlementBatchItem[]; status: "exported" | "confirming" | "paid" | "voided";
+  items: SettlementBatchItem[]; status: SettlementBatchStatus;
   createdAt: number; confirmingAt?: number; confirmLeaseOwner?: string; confirmLeaseExpiresAt?: number;
   paidAt?: number; voidedAt?: number; voidReason?: string;
 }

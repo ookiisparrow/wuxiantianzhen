@@ -73,3 +73,5 @@ export const ORDER_STATUS_SPEC = {
 export type OrderStatus = keyof typeof ORDER_STATUS_SPEC;
 export const PAYMENT_STATUS_SPEC = { init: ["paid", "closed"], paid: ["closed"], closed: ["init", "paid"] } as const;
 export type PaymentStatus = keyof typeof PAYMENT_STATUS_SPEC;
+export const SETTLEMENT_BATCH_STATUS_SPEC = { exported: ["confirming", "voided"], confirming: ["paid", "voided"], paid: [], voided: [] } as const;
+export type SettlementBatchStatus = keyof typeof SETTLEMENT_BATCH_STATUS_SPEC;

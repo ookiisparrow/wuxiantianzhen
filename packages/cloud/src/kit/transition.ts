@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AppError, BAG_STICKER_STATUS_SPEC, COLLECTIONS, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC,
-  ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
+  ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SETTLEMENT_BATCH_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
   TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type AcceptEntityId, type BagStickerDoc,
   type CollectionIdBrandMap, type DispatchOfferDoc, type DispatchOfferId, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
-  type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
+  type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
 import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type CollectionDocMap, type DbReadWrite, type TxDbAdapter } from "./db.ts";
 import { dispatchOfferId } from "./ids.ts";
@@ -53,12 +53,18 @@ export const SPEC_BY_COLLECTION: StatusSpecMap & { readonly recruitFunnel: typeo
 export type StatusPatchInput<C extends StatusCollectionName> =
   | Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>
   | ((current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>);
+function assertSpecCollection(col: string, id: string): void {
+  if (!Object.hasOwn(SPEC_BY_COLLECTION, col)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, `${col} 状态流转必须经 kit/transition.ts 专用入口`, { col, id });
+  }
+}
 export async function transitionStatus<C extends GenericStatusCollectionName>(
   db: DbReadWrite, col: C, id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>, spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
   from: StatusCollectionDocMap[C]["status"], to: DirectTransitionTarget<C>, expectedVersion: number,
   patch?: (current: StatusCollectionDocMap[C]) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
+  assertSpecCollection(col, id);
   if ((col as string) === COLLECTIONS.DISPATCH_OFFERS) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "DISPATCH_OFFERS 状态流转必须经 kit/transition.ts 专用事务入口", { col, id, from, to });
   }
@@ -104,15 +110,29 @@ export async function transitionOrderStatus(
     (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to, updatedAt: nowUtcMs }),
   );
 }
-export async function transitionPaymentStatus(
+async function transitionSimpleStatus<C extends typeof COLLECTIONS.PAYMENTS | typeof COLLECTIONS.SETTLEMENT_BATCHES>(
+  db: DbReadWrite, col: C, id: AcceptEntityId<CollectionIdBrandMap[NoInfer<C>]>, spec: StateSpec<CollectionDocMap[C]["status"]>,
+  to: CollectionDocMap[C]["status"], guard: (cur: CollectionDocMap[C]) => boolean,
+  patch?: (cur: CollectionDocMap[C]) => Partial<Omit<CollectionDocMap[C], "_id" | "status">>,
+): Promise<{ updated: boolean; doc: CollectionDocMap[C] | null }> {
+  return atomicTransitionStateDoc(TRANSITION_CAP, db, col, id, (cur) => {
+    if (!guard(cur)) return false;
+    if (!canTransition(spec, cur.status, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on ${col}/${id}: ${cur.status} -> ${to}`, { col, id, from: cur.status, to });
+    return true;
+  }, (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to }));
+}
+export function transitionPaymentStatus(
   db: DbReadWrite, id: AcceptEntityId<"PaymentId">, to: PaymentDoc["status"],
   guard: (cur: PaymentDoc) => boolean, patch?: (cur: PaymentDoc) => Partial<Omit<PaymentDoc, "_id" | "status">>,
 ): Promise<{ updated: boolean; doc: PaymentDoc | null }> {
-  return atomicTransitionStateDoc(TRANSITION_CAP, db, COLLECTIONS.PAYMENTS, id, (cur) => {
-    if (!guard(cur)) return false;
-    if (!canTransition(PAYMENT_STATUS_SPEC, cur.status, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on payments/${id}: ${cur.status} -> ${to}`, { col: COLLECTIONS.PAYMENTS, id, from: cur.status, to });
-    return true;
-  }, (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to }));
+  return transitionSimpleStatus(db, COLLECTIONS.PAYMENTS, id, PAYMENT_STATUS_SPEC, to, guard, patch);
+}
+export function transitionSettlementBatchStatus(
+  tx: TxDbAdapter, id: AcceptEntityId<"SettlementBatchId">, to: SettlementBatchDoc["status"],
+  guard: (cur: SettlementBatchDoc) => boolean, patch?: (cur: SettlementBatchDoc) => Partial<Omit<SettlementBatchDoc, "_id" | "status">>,
+): Promise<{ updated: boolean; doc: SettlementBatchDoc | null }> {
+  if (!tx.isTransaction) return Promise.reject(new AppError(ERROR_CODES.FORBIDDEN, "SETTLEMENT_BATCHES 状态流转必须在事务内执行"));
+  return transitionSimpleStatus(tx, COLLECTIONS.SETTLEMENT_BATCHES, id, SETTLEMENT_BATCH_STATUS_SPEC, to, guard, patch);
 }
 export interface RevokePackageOfferOptions {
   expectedAttemptNo?: number; includeAccepted?: boolean; expectedWeaverId?: string; expectedVersion?: number; strictConflictMsg?: string;
@@ -261,6 +281,7 @@ export async function atomicSpecValidatedTransition<C extends StatusCollectionNa
   guard: (cur: StatusCollectionDocMap[C]) => boolean,
   mutate: (cur: StatusCollectionDocMap[C]) => StatusCollectionDocMap[C],
 ): Promise<{ updated: boolean; doc: StatusCollectionDocMap[C] | null }> {
+  assertSpecCollection(col, id);
   const spec = SPEC_BY_COLLECTION[col] as StateSpec<StatusCollectionDocMap[C]["status"]>;
   return atomicTransitionStateDoc(TRANSITION_CAP, db, col, id, (cur) => guard(cur as StatusCollectionDocMap[C]), (cur) => {
     const typed = cur as StatusCollectionDocMap[C];

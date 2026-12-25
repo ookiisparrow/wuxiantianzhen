@@ -272,7 +272,7 @@ test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminS
   await h.admin("admin.upsertYarn", { _id: "YARN-WHITE-01", name: "奶白", brand: "江南线厂", itemType: "yarn", isBase12: true, isMaterialPack: false, unitWeightG: 50, unitCostFen: 400, supplierId: "SUP_JZH_01", supplierSkuCode: "JZH-4P-001", status: "out_of_stock" });
   assert.ok((await h.admin("admin.listCatalogStudioAssets", {})).yarns.some((y: { _id: string; status: string }) => y._id === "YARN-WHITE-01" && y.status === "out_of_stock"));
   assert.equal((await h.admin("admin.upsertPattern", { _id: "pat_vid_test", skuCode: "TZ-SASA-01", version: 1, status: "approved", parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起6X", stitchCount: 6, videoId: "vid_magic_ring" }] }] })).parts[0].steps[0].videoId, "vid_magic_ring");
-  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, { _id: asSettlementBatchId("batch_paid_reg_01"), batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
+  await h.db.insert(COLLECTIONS.SETTLEMENT_BATCHES, { _id: asSettlementBatchId("batch_paid_reg_01"), batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800), items: [], status: "paid", createdAt: h.now, paidAt: h.now });
   assert.ok((await h.admin("admin.overview", {})).settledBatches.some((b: { _id: string; status: string }) => b._id === "batch_paid_reg_01" && b.status === "paid"));
   const upserted = await h.admin("admin.upsertWeaverProfile", {
     userId: "usr_e2e_unit_01", phone: "13900099001", realName: "单测织女甲", weaverNo: "ZJ26991", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",
