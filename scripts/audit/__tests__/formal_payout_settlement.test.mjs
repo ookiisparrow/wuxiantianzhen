@@ -294,8 +294,8 @@ test("PayoutSettlement dual-tier guards: zero false drift on benign/peripheral e
       [
         "config.ts drop settlementBatchLock from HARD_EXACT_CATEGORY",
         "packages/cloud/src/kit/config.ts",
-        'settlementBatchLock: "lease", dispatchTickLock: "lease",',
-        'dispatchTickLock: "lease",',
+        '  settlementBatchLock: "lease",\n',
+        "",
         "settlement_batch_lock_and_checkpoint_hard_protected",
       ],
       [

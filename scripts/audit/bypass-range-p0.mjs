@@ -95,8 +95,8 @@ export function buildP0Probes() {
           {
             kind: "replace",
             relPath: "packages/cloud/src/kit/config.ts",
-            search: 'settlementBatchLock: "lease", dispatchTickLock: "lease",',
-            replace: 'dispatchTickLock: "lease",',
+            search: '  settlementBatchLock: "lease",\n',
+            replace: "",
           },
         ],
         leakMsg: "PayoutSettlement Tier-2 missed settlementBatchLock removal from PROTECTED_EXACT",

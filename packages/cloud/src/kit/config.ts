@@ -1,5 +1,5 @@
 import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import { isConfigLeaseKey, type DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
 export interface WarehouseAddressValue {
@@ -191,11 +191,11 @@ export interface ReservedConfigPolicy { readonly category: ReservedConfigCategor
 const SYS: ReservedConfigCategory = "system_internal";
 const CRON_WRITERS = ["system_cron"] as const;
 const HARD_EXACT_CATEGORY: Readonly<Record<string, ReservedConfigCategory>> = {
-  settlementBatchLock: "lease", dispatchTickLock: "lease",
+  settlementBatchLock: "lease",
   ledgerReconcileCheckpoint: SYS, analyticsSnapshot: SYS, alertWebhook: SYS,
 };
 const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCategory]> = [
-  ["cronJob_", "lease"], [ADMIN_DEVICE_SESSION_PREFIX, "device_session"],
+  [ADMIN_DEVICE_SESSION_PREFIX, "device_session"],
   ["weaverNo_", "sequence"], ["weaverSeq_", "sequence"], ["yarn_prepaid_", "legacy_capital"],
   ["bag_sticker_replenish:", SYS], ["yarnExport_", SYS], ["samplePickupResched_", SYS],
 ];
@@ -203,6 +203,7 @@ const SCOPED_EXACT_WRITERS: Readonly<Record<string, readonly string[]>> = {
   dailyReconcile: CRON_WRITERS, recruitGate: CRON_WRITERS, workstationHeartbeat: ["workstation", "system_cron"],
 };
 export function classifyReservedConfigKey(key: string): ReservedConfigPolicy | null {
+  if (isConfigLeaseKey(key)) return { category: "lease", hardProtected: true };
   if (Object.hasOwn(HARD_EXACT_CATEGORY, key)) return { category: HARD_EXACT_CATEGORY[key]!, hardProtected: true };
   for (const [p, category] of HARD_PREFIX_CATEGORY) if (key.startsWith(p)) return { category, hardProtected: true };
   if (Object.hasOwn(SCOPED_EXACT_WRITERS, key)) return { category: SYS, hardProtected: false, allowedWriters: SCOPED_EXACT_WRITERS[key]! };
@@ -267,12 +268,8 @@ export async function saveCloudAlertWebhookConfig(
 }
 export async function resolveCloudAlertWebhookUrl(db: DbAdapter): Promise<string> {
   const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
-  if (doc) {
-    if (readConfigValue<boolean>(doc, "enabled", true) === false) return "";
-    const dbUrl = readTrimmedConfigString(doc, "url");
-    if (dbUrl) return dbUrl;
-  }
-  return readEnvAlertWebhookUrl();
+  if (doc && readConfigValue<boolean>(doc, "enabled", true) === false) return "";
+  return (doc && readTrimmedConfigString(doc, "url")) || readEnvAlertWebhookUrl();
 }
 export const readMaskedCloudAlertWebhook = async (db: DbAdapter): Promise<MaskedCloudAlertWebhookView> =>
   formatMaskedCloudAlertWebhook(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook"));

@@ -202,15 +202,11 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
   tier2Shell("packages/cloud/src/kit/config.ts", [
     tier2Rule(
       "dispatch_tick_lock_hard_protected",
-      "dispatchTickLock and cronJob_* stay hard-protected in the single-source reserved config policy",
+      "dispatchTickLock and cronJob_* stay hard-protected via kit/db.ts isConfigLeaseKey in classifyReservedConfigKey",
       (c) =>
-        /\bdispatchTickLock\s*:\s*["']lease["']/.test(sliceBetween(c, "const HARD_EXACT_CATEGORY", "const HARD_PREFIX_CATEGORY"))
-        && /\[\s*["']cronJob_["']\s*,\s*["']lease["']\s*\]/.test(sliceBetween(c, "const HARD_PREFIX_CATEGORY", "const SCOPED_EXACT_WRITERS"))
+        /import\s*\{[^}]*\bisConfigLeaseKey\b[^}]*\}\s*from\s*["']\.\/db\.ts["']/.test(c)
         && inOrder(sliceBetween(c, "export function classifyReservedConfigKey(", "export function assertConfigWriteAllowed("), [
-          "Object.hasOwn(HARD_EXACT_CATEGORY, key)",
-          "hardProtected: true",
-          "HARD_PREFIX_CATEGORY",
-          "hardProtected: true",
+          'if (isConfigLeaseKey(key)) return { category: "lease", hardProtected: true };',
           "export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;",
         ]),
     ),
@@ -273,8 +269,13 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "kit/db.ts sole config lease entry enforces TTL expiry check (<= now), atomicUpdate -> insert -> retry CAS, active renewal, holder-fenced release, and direct-write rejection",
       (c) =>
         inOrder(
-          sliceBetween(c, "export function assertConfigLeaseWriteAllowed(", "export type StateDocNonStatusPatch<"),
+          sliceBetween(c, "export const CRON_JOB_LEASE_PREFIX", "export type StateDocNonStatusPatch<"),
           [
+            'export const CRON_JOB_LEASE_PREFIX = "cronJob_" as const;',
+            'export const DISPATCH_TICK_LOCK_KEY = "dispatchTickLock" as const;',
+            "export const isConfigLeaseKey =",
+            "id.startsWith(CRON_JOB_LEASE_PREFIX) || id === DISPATCH_TICK_LOCK_KEY;",
+            "export function assertConfigLeaseWriteAllowed(",
             "if (authorizedConfigLeaseKey.getStore() === id) return;",
             "throw new AppError(",
             "ERROR_CODES.FORBIDDEN,",
