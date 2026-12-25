@@ -202,25 +202,37 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
   tier2Shell("packages/cloud/src/kit/config.ts", [
     tier2Rule(
       "dispatch_tick_lock_hard_protected",
-      "dispatchTickLock stays in PROTECTED_EXACT and enforced by isHardProtectedConfigKey",
+      "dispatchTickLock and cronJob_* stay hard-protected in the single-source reserved config policy",
       (c) =>
-        /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']dispatchTickLock["'][^\]]*\]\s*\)\s*;/.test(c)
-        && /export\s+const\s+isHardProtectedConfigKey\s*=[^;]*PROTECTED_EXACT\.has\s*\(\s*k\s*\)/.test(c),
+        /\bdispatchTickLock\s*:\s*["']lease["']/.test(sliceBetween(c, "const HARD_EXACT_CATEGORY", "const HARD_PREFIX_CATEGORY"))
+        && /\[\s*["']cronJob_["']\s*,\s*["']lease["']\s*\]/.test(sliceBetween(c, "const HARD_PREFIX_CATEGORY", "const SCOPED_EXACT_WRITERS"))
+        && inOrder(sliceBetween(c, "export function classifyReservedConfigKey(", "export function assertConfigWriteAllowed("), [
+          "Object.hasOwn(HARD_EXACT_CATEGORY, key)",
+          "hardProtected: true",
+          "HARD_PREFIX_CATEGORY",
+          "hardProtected: true",
+          "export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;",
+        ]),
     ),
     tier2Rule(
       "merge_system_config_blocks_non_cron_lease_and_alert_writes",
-      "mergeSystemConfig blocks non-system_cron overwrites of dispatchTickLock, cronJob_*, cronFailWebhook_*, and cronExhaustedWebhook_*",
+      "mergeSystemConfig enforces assertConfigWriteAllowed for dispatchTickLock, cronJob_*, cronFailWebhook_*, and cronExhaustedWebhook_*",
       (c) =>
-        inOrder(
+        inOrder(sliceBetween(c, "export const LEGACY_OUTBOX_CONFIG_PREFIXES", "export type ReservedConfigCategory"), [
+          '"cronFailWebhook_"',
+          '"cronExhaustedWebhook_"',
+        ])
+        && inOrder(sliceBetween(c, "const CRON_WRITERS", "async function upsertConfigDocAtomicRaw("), [
+          'const CRON_WRITERS = ["system_cron"] as const;',
+          'LEGACY_OUTBOX_CONFIG_PREFIXES.some((p) => key.startsWith(p))',
+          "allowedWriters: CRON_WRITERS",
+          "export function assertConfigWriteAllowed(",
+          "if (ordinaryOnly || policy.hardProtected || !updatedBy || !policy.allowedWriters?.includes(updatedBy))",
+          "throw new AppError(ERROR_CODES.FORBIDDEN,",
+        ])
+        && inOrder(
           sliceBetween(c, "export async function mergeSystemConfig(", "export async function getDefaultSampleWarehouseAddress("),
-          [
-            "isHardProtectedConfigKey(cleanKey)",
-            '(cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron")',
-            'cleanKey.startsWith("cronFailWebhook_")',
-            'cleanKey.startsWith("cronExhaustedWebhook_")',
-            'updatedBy !== "system_cron"',
-            "throw new AppError(ERROR_CODES.FORBIDDEN,",
-          ],
+          ["assertConfigWriteAllowed(cleanKey, updatedBy, opts?.ordinaryOnly);"],
         ),
     ),
   ]),

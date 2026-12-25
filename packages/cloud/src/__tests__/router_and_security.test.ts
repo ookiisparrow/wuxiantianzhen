@@ -6,7 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asOrderId, asPackageId, asUserId, type BuyerRefundTrigger, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, asSkuCode,
 } from "@wxtz/shared";
-import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
@@ -605,4 +606,107 @@ test("PR-16a: buyer refund contract blocks logistics_loss/pilot_deposit/invalid 
   assert.equal(lossLedgers[0]!.lines.some((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP && l.debitFen === 5800), true);
   const weaverRec = await reconcileWeaverAccount(h.db, weaverId);
   assert.deepEqual([weaverRec.ok, weaverRec.computed.payableBalanceFen, weaverRec.computed.yarnPoolBalanceFen], [true, 2800, 400]);
+});
+
+test("PR-07a: single-device and bulk revocation immediately invalidate old JWT/refresh/grace tokens without affecting other devices", async () => {
+  const passcode = "WxtzAdmin2026!";
+  const h = createHarness({ extra: { adminPasscode: passcode } });
+  const devA = await h.admin<{ deviceId: string; token: string; refreshToken: string }>(
+    "admin.issueDeviceSession",
+    { deviceLabel: "杭州主控机-A", deviceType: "win11_helper", replaceExisting: false },
+    h.now,
+  );
+  const devB = await h.admin<{ deviceId: string; token: string; refreshToken: string }>(
+    "admin.issueDeviceSession",
+    { deviceLabel: "杭州主控机-B", deviceType: "win11_helper", replaceExisting: false },
+    h.now + 1000,
+  );
+  const devC = await h.admin<{ deviceId: string; token: string; refreshToken: string }>(
+    "admin.issueDeviceSession",
+    { deviceLabel: "备用插件-C", deviceType: "chrome_ext", replaceExisting: false },
+    h.now + 2000,
+  );
+
+  const rtA0 = devA.refreshToken;
+  const rotA = await h.callOk<{ token: string; refreshToken: string }>(
+    "admin.refreshSession",
+    { deviceId: devA.deviceId, refreshToken: rtA0 },
+    { nowUtcMs: h.now + 3000 },
+  );
+  const rtA1 = rotA.refreshToken;
+
+  const revSingle = await h.admin<{ revoked: boolean; deviceId: string }>(
+    "admin.revokeDeviceSession",
+    { deviceId: devA.deviceId },
+    h.now + 4000,
+  );
+  assert.deepEqual(revSingle, { revoked: true, deviceId: devA.deviceId });
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: devA.token, nowUtcMs: h.now + 4100 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: rotA.token, nowUtcMs: h.now + 4100 })).code, ERROR_CODES.FORBIDDEN);
+  await assert.rejects(
+    () => assertAdminDeviceSessionActive(h.db, devA.deviceId, h.now + 4100),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.equal((await h.callErr("admin.refreshSession", { deviceId: devA.deviceId, refreshToken: rtA1 }, { nowUtcMs: h.now + 4200 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.refreshSession", { deviceId: devA.deviceId, refreshToken: rtA0 }, { nowUtcMs: h.now + 4300 })).code, ERROR_CODES.FORBIDDEN);
+
+  assert.ok(await h.callOk("admin.overview", {}, { adminToken: devB.token, nowUtcMs: h.now + 4400 }));
+  assert.ok(await h.callOk("admin.overview", {}, { adminToken: devC.token, nowUtcMs: h.now + 4400 }));
+  const rotB = await h.callOk<{ token: string; refreshToken: string }>(
+    "admin.refreshSession",
+    { deviceId: devB.deviceId, refreshToken: devB.refreshToken },
+    { nowUtcMs: h.now + 4500 },
+  );
+  assert.notEqual(rotB.refreshToken, devB.refreshToken);
+
+  const legacyNoExpId = "dev_legacy0001";
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}${legacyNoExpId}`,
+    value: { sub: "usr_admin_legacy", deviceLabel: "legacy-no-exp", deviceType: "win11_helper", revoked: false, createdAt: h.now - 10_000 },
+    updatedAt: h.now - 10_000,
+  });
+  await assertAdminDeviceSessionActive(h.db, legacyNoExpId, h.now + 5000);
+
+  const revBulk = await h.admin<{ revoked: boolean; revokedCount: number; revokedDeviceIds: string[]; keptDeviceId: string }>(
+    "admin.revokeDeviceSession",
+    { revokeAll: true, keepDeviceId: devB.deviceId },
+    h.now + 5500,
+  );
+  assert.equal(revBulk.revoked, true);
+  assert.equal(revBulk.keptDeviceId, devB.deviceId);
+  assert.deepEqual(new Set(revBulk.revokedDeviceIds), new Set([devC.deviceId, legacyNoExpId]));
+  assert.equal(revBulk.revokedCount, 2);
+
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: devC.token, nowUtcMs: h.now + 5600 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.refreshSession", { deviceId: devC.deviceId, refreshToken: devC.refreshToken }, { nowUtcMs: h.now + 5600 })).code, ERROR_CODES.FORBIDDEN);
+  await assert.rejects(
+    () => assertAdminDeviceSessionActive(h.db, legacyNoExpId, h.now + 5600),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.ok(await h.callOk("admin.overview", {}, { adminToken: rotB.token, nowUtcMs: h.now + 5700 }));
+  const rotB2 = await h.callOk<{ refreshToken: string }>(
+    "admin.refreshSession",
+    { deviceId: devB.deviceId, refreshToken: rotB.refreshToken },
+    { nowUtcMs: h.now + 5800 },
+  );
+  assert.notEqual(rotB2.refreshToken, rotB.refreshToken);
+
+  const [c1, c2] = await Promise.all([
+    h.admin<{ deviceId: string; token: string }>("admin.issueDeviceSession", { deviceLabel: "并发配对机", deviceType: "win11_helper", replaceExisting: true }, h.now + 6000),
+    h.admin<{ deviceId: string; token: string }>("admin.issueDeviceSession", { deviceLabel: "并发配对机", deviceType: "win11_helper", replaceExisting: true }, h.now + 6000),
+  ]);
+  const [r1, r2] = await Promise.all([
+    h.call("admin.overview", {}, { adminToken: c1.token, nowUtcMs: h.now + 6100 }),
+    h.call("admin.overview", {}, { adminToken: c2.token, nowUtcMs: h.now + 6100 }),
+  ]);
+  assert.equal([r1.ok, r2.ok].filter(Boolean).length, 1);
+
+  await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: `${ADMIN_DEVICE_SESSION_PREFIX}dev_legacy_indexed_noexp`,
+    kind: "admin_device_session",
+    value: { sub: "usr_admin_legacy", deviceLabel: "indexed-no-exp", deviceType: "win11_helper", revoked: false, createdAt: h.now + 6200 },
+    updatedAt: h.now + 6200,
+  });
+  const listedNoExp = (await h.admin<Array<{ deviceId: string; active: boolean }>>("admin.listDeviceSessions", {}, h.now + 6300)).find((d) => d.deviceId === "dev_legacy_indexed_noexp");
+  assert.equal(listedNoExp?.active, true);
 });

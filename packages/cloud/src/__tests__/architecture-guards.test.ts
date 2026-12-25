@@ -1705,3 +1705,78 @@ test("Architecture guard: ORDER_PACKAGES orderIds/externalOrderIds detachment st
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PR-07a confines admin_device_session:* writes, alertWebhook atomic writes, and reserved CONFIG policy", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const SESSION_WRITE_OWNERS = new Set([
+    "packages/cloud/src/services/adminSessionService.ts",
+    "packages/cloud/src/kit/resilience.ts",
+  ]);
+  const CONFIG_OWNER = "packages/cloud/src/kit/config.ts";
+  const CATALOG_OWNER = "packages/cloud/src/services/catalogAdmin.ts";
+  const CONFIG_TOK = `(?:(?:COLLECTIONS|C)\\.(?:CONFIG|SYSTEM_CONFIG)|["'\`]config["'\`])`;
+  const SESSION_KEY_TOK = `(?:ADMIN_DEVICE_SESSION_PREFIX|DEVICE_SESSION_PREFIX|deviceSessionKey|["'\`]admin_device_session:)`;
+  const CONFIG_WRITE_CALL_RE = new RegExp(
+    `\\b(?:put|insert|atomicUpdate|remove)\\s*(?:<[^>]*>)?\\s*\\(\\s*${CONFIG_TOK}|\\bupsertConfigDocAtomic\\s*\\(|\\.collection\\s*\\([^;]{0,80}${CONFIG_TOK}[^;]{0,140}\\.(?:add|set|update|remove)\\s*\\(`,
+  );
+  const SESSION_TOKEN_RE = new RegExp(SESSION_KEY_TOK);
+  const ALERT_WEBHOOK_TOKEN_RE = /["'`]alertWebhook["'`]/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const hasConfigWrite = CONFIG_WRITE_CALL_RE.test(clean);
+      if (!SESSION_WRITE_OWNERS.has(rel) && rel !== CONFIG_OWNER && hasConfigWrite && SESSION_TOKEN_RE.test(clean)) {
+        out.push(`${rel}: direct write to admin_device_session:* forbidden outside services/adminSessionService.ts`);
+      }
+      if (rel !== CONFIG_OWNER && hasConfigWrite && ALERT_WEBHOOK_TOKEN_RE.test(clean)) {
+        out.push(`${rel}: direct write to alertWebhook forbidden outside kit/config.ts`);
+      }
+      if (rel === CONFIG_OWNER) {
+        const fnStart = clean.indexOf("export async function saveCloudAlertWebhookConfig(");
+        const fnEnd = clean.indexOf("export async function resolveCloudAlertWebhookUrl(", fnStart);
+        const body = fnStart >= 0 ? clean.slice(fnStart, fnEnd > fnStart ? fnEnd : undefined) : "";
+        if (!body.includes('upsertConfigDocAtomicRaw(db, "alertWebhook"') || /\bdb\.put\s*(?:<[^>]*>)?\s*\(/.test(body)) {
+          out.push(`${rel}: saveCloudAlertWebhookConfig must use upsertConfigDocAtomicRaw without bare db.put`);
+        }
+        const upsertStart = clean.indexOf("export async function upsertConfigDocAtomic(");
+        const upsertBody = upsertStart >= 0 ? clean.slice(upsertStart, upsertStart + 420) : "";
+        if (!upsertBody.includes("assertConfigWriteAllowed(cleanKey, undefined, true)")) {
+          out.push(`${rel}: exported upsertConfigDocAtomic must enforce ordinary-only reserved-key protection`);
+        }
+      }
+      if (rel === CATALOG_OWNER) {
+        const idx = clean.indexOf("export const upsertSystemConfig");
+        const slice = idx >= 0 ? clean.slice(idx, idx + 280) : "";
+        if (!slice.includes("ordinaryOnly: true")) {
+          out.push(`${rel}: upsertSystemConfig must pass ordinaryOnly: true to mergeSystemConfig`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    { rel: "packages/cloud/src/services/adminSessionService.ts", content: 'await db.insert(C.CONFIG, buildDeviceSessionDoc(deviceSessionKey(id), {}, now));' },
+    { rel: CONFIG_OWNER, content: 'export async function upsertConfigDocAtomic() { assertConfigWriteAllowed(cleanKey, undefined, true); } export async function saveCloudAlertWebhookConfig() { return upsertConfigDocAtomicRaw(db, "alertWebhook", () => ({})); } export async function resolveCloudAlertWebhookUrl() {}' },
+    { rel: CATALOG_OWNER, content: 'export const upsertSystemConfig = (db, k, v, u, n) => mergeSystemConfig(db, k, v, n, undefined, u, { ordinaryOnly: true });' },
+  ]).length, 0);
+
+  const redCases = [
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await db.put(COLLECTIONS.CONFIG, { _id: `${ADMIN_DEVICE_SESSION_PREFIX}${id}`, value: { revoked: false } });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const k = `admin_device_session:${id}`; await db.atomicUpdate(COLLECTIONS.CONFIG, k, () => true, (d) => d);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await upsertConfigDocAtomic(db, `${ADMIN_DEVICE_SESSION_PREFIX}${id}`, () => ({ _id: "x", value: {}, updatedAt: 1 }));' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection(COLLECTIONS.CONFIG).doc(`${ADMIN_DEVICE_SESSION_PREFIX}${id}`).set({ data: {} });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const hookDoc = { _id: "alertWebhook", value: { url: "https://x", enabled: true } }; await db.put(COLLECTIONS.CONFIG, hookDoc);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await upsertConfigDocAtomic(db, "alertWebhook", () => ({ _id: "alertWebhook", value: {}, updatedAt: 1 }));' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection(COLLECTIONS.CONFIG).doc("alertWebhook").update({ data: { enabled: false } });' },
+    { rel: CONFIG_OWNER, content: 'export function upsertConfigDocAtomic() {} export async function saveCloudAlertWebhookConfig() { await db.put(COLLECTIONS.CONFIG, { _id: "alertWebhook", value: {} }); } export async function resolveCloudAlertWebhookUrl() {}' },
+    { rel: CATALOG_OWNER, content: 'export const upsertSystemConfig = (db, k, v, u, n) => mergeSystemConfig(db, k, v, n, undefined, u);' },
+  ];
+  for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected PR-07a violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

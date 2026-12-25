@@ -173,22 +173,29 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
   tier2Shell("packages/cloud/src/kit/config.ts", [
     tier2Rule(
       "settlement_batch_lock_and_checkpoint_hard_protected",
-      "settlementBatchLock and ledgerReconcileCheckpoint stay in PROTECTED_EXACT enforced by isHardProtectedConfigKey",
-      (c) =>
-        /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']settlementBatchLock["'][^\]]*\]\s*\)\s*;/.test(c)
-        && /const\s+PROTECTED_EXACT\s*=\s*new\s+Set\s*\(\s*\[[^\]]*["']ledgerReconcileCheckpoint["'][^\]]*\]\s*\)\s*;/.test(c)
-        && /export\s+const\s+isHardProtectedConfigKey\s*=[^;]*PROTECTED_EXACT\.has\s*\(\s*k\s*\)/.test(c),
+      "settlementBatchLock and ledgerReconcileCheckpoint stay hard-protected in HARD_EXACT_CATEGORY enforced by isHardProtectedConfigKey",
+      (c) => {
+        const hardExact = sliceBetween(c, "const HARD_EXACT_CATEGORY", "const HARD_PREFIX_CATEGORY");
+        return /\bsettlementBatchLock\s*:\s*["']lease["']/.test(hardExact)
+          && /\bledgerReconcileCheckpoint\s*:\s*(?:["']system_internal["']|SYS\b)/.test(hardExact)
+          && inOrder(sliceBetween(c, "export function classifyReservedConfigKey(", "export function assertConfigWriteAllowed("), [
+            "Object.hasOwn(HARD_EXACT_CATEGORY, key)",
+            "hardProtected: true",
+            "export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;",
+          ]);
+      },
     ),
     tier2Rule(
       "merge_system_config_blocks_protected_settlement_keys",
-      "mergeSystemConfig rejects normal config writes to hard-protected settlement keys",
+      "mergeSystemConfig rejects normal config writes to hard-protected settlement keys via assertConfigWriteAllowed",
       (c) =>
-        inOrder(
+        inOrder(sliceBetween(c, "export function assertConfigWriteAllowed(", "async function upsertConfigDocAtomicRaw("), [
+          "if (ordinaryOnly || policy.hardProtected || !updatedBy || !policy.allowedWriters?.includes(updatedBy))",
+          "throw new AppError(ERROR_CODES.FORBIDDEN,",
+        ])
+        && inOrder(
           sliceBetween(c, "export async function mergeSystemConfig(", "export async function getDefaultSampleWarehouseAddress("),
-          [
-            "isHardProtectedConfigKey(cleanKey)",
-            "throw new AppError(ERROR_CODES.FORBIDDEN,",
-          ],
+          ["assertConfigWriteAllowed(cleanKey, updatedBy, opts?.ordinaryOnly);"],
         ),
     ),
   ]),

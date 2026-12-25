@@ -95,8 +95,8 @@ export function buildP0Probes() {
           {
             kind: "replace",
             relPath: "packages/cloud/src/kit/config.ts",
-            search: 'const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
-            replace: 'const PROTECTED_EXACT = new Set(["dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);',
+            search: 'settlementBatchLock: "lease", dispatchTickLock: "lease",',
+            replace: 'dispatchTickLock: "lease",',
           },
         ],
         leakMsg: "PayoutSettlement Tier-2 missed settlementBatchLock removal from PROTECTED_EXACT",
