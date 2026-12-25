@@ -22,6 +22,7 @@ export const DEFAULT_REASONER_MAX_DIFF_BYTES = 24000;
 export const MAX_REASONER_RETRY_TOKENS = 32768;
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_CHUNKS = 16;
+export const DEFAULT_CONCURRENCY = 4;
 
 export function isReasoningModelName(model) {
   return /(?:reasoner|thinking|\br1\b)/i.test(String(model ?? ""));
@@ -129,6 +130,7 @@ export function parseCiReviewArgs(argv, env = process.env) {
   const envMaxTokens = String(env.AI_REVIEW_API_MAX_TOKENS ?? "").trim();
   const envMaxDiffBytes = String(env.AI_REVIEW_API_MAX_DIFF_BYTES ?? "").trim();
   const envTimeoutMs = String(env.AI_REVIEW_API_TIMEOUT_MS ?? "").trim();
+  const envConcurrency = String(env.AI_REVIEW_API_CONCURRENCY ?? "").trim();
 
   let hasExplicitMaxTokens = Boolean(envMaxTokens);
   let hasExplicitMaxDiffBytes = Boolean(envMaxDiffBytes);
@@ -139,6 +141,7 @@ export function parseCiReviewArgs(argv, env = process.env) {
     model: envModel || DEFAULT_API_MODEL,
     maxDiffBytes: envMaxDiffBytes ? parsePositiveInt(envMaxDiffBytes, "AI_REVIEW_API_MAX_DIFF_BYTES") : DEFAULT_MAX_DIFF_BYTES,
     maxChunks: DEFAULT_MAX_CHUNKS,
+    concurrency: envConcurrency ? parsePositiveInt(envConcurrency, "AI_REVIEW_API_CONCURRENCY") : DEFAULT_CONCURRENCY,
     maxTokens: envMaxTokens ? parsePositiveInt(envMaxTokens, "AI_REVIEW_API_MAX_TOKENS") : DEFAULT_MAX_TOKENS,
     timeoutMs: envTimeoutMs ? parsePositiveInt(envTimeoutMs, "AI_REVIEW_API_TIMEOUT_MS") : DEFAULT_TIMEOUT_MS,
     commentOut: null,
@@ -185,6 +188,11 @@ export function parseCiReviewArgs(argv, env = process.env) {
       i += 1;
     } else if (arg.startsWith("--max-chunks=")) {
       opts.maxChunks = parsePositiveInt(arg.slice("--max-chunks=".length), "--max-chunks");
+    } else if (arg === "--concurrency") {
+      opts.concurrency = parsePositiveInt(readFlagValue(argv, i, "--concurrency"), "--concurrency");
+      i += 1;
+    } else if (arg.startsWith("--concurrency=")) {
+      opts.concurrency = parsePositiveInt(arg.slice("--concurrency=".length), "--concurrency");
     } else if (arg === "--max-tokens") {
       opts.maxTokens = parsePositiveInt(readFlagValue(argv, i, "--max-tokens"), "--max-tokens");
       hasExplicitMaxTokens = true;
@@ -413,8 +421,13 @@ export async function runCiAiReview(diffContext, opts) {
     if (m && !usedModels.includes(m)) usedModels.push(m);
   };
   const invokeChunk = opts.invokeChunk ?? invokeOpenAiCompatibleChunk;
+  const rawConcurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
+  const workerCount = Math.max(1, Math.min(activeChunks.length, Number.isInteger(rawConcurrency) && rawConcurrency >= 1 ? rawConcurrency : DEFAULT_CONCURRENCY));
+  const chunkResults = new Array(activeChunks.length);
+  let nextIdx = 0;
+  let aborted = false;
 
-  for (const chunk of activeChunks) {
+  const evaluateOneChunk = async (chunk) => {
     const messages = buildApiMessages(diffContext, chunk);
     let chunkModel = opts.model;
     let res = await invokeChunk({
@@ -442,14 +455,36 @@ export async function runCiAiReview(diffContext, opts) {
         fetchImpl: opts.fetchImpl,
       });
     }
-    if (!res.ok) {
-      return {
-        kind: "runner_error",
-        ok: false,
-        exitCode: 2,
-        reason: redactSecrets(res.error, apiKey),
-      };
+    return { chunk, chunkModel, res };
+  };
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!aborted) {
+        const idx = nextIdx;
+        if (idx >= activeChunks.length) return;
+        nextIdx += 1;
+        const outcome = await evaluateOneChunk(activeChunks[idx]);
+        chunkResults[idx] = outcome;
+        if (!outcome.res.ok) aborted = true;
+      }
+    }),
+  );
+
+  const firstFailed = chunkResults.find((o) => o && !o.res.ok);
+  if (firstFailed) {
+    return {
+      kind: "runner_error",
+      ok: false,
+      exitCode: 2,
+      reason: redactSecrets(firstFailed.res.error, apiKey),
+    };
+  }
+  for (const outcome of chunkResults) {
+    if (!outcome) {
+      return { kind: "runner_error", ok: false, exitCode: 2, reason: "Chunk review aborted before completion" };
     }
+    const { chunk, chunkModel, res } = outcome;
     pushModel(chunkModel);
     if (res.summary) {
       summaries.push(allChunks.length > 1 ? `[chunk ${chunk.index}/${allChunks.length} ${chunk.packageKey}] ${res.summary}` : res.summary);
@@ -568,6 +603,7 @@ Options:
   --api-base <url>         OpenAI-compatible base URL (default: ${DEFAULT_API_BASE}, or AI_REVIEW_API_BASE)
   --max-diff-bytes <n>     Max diff bytes per chunk (default: ${DEFAULT_MAX_DIFF_BYTES})
   --max-chunks <n>         Max chunks per run (default: ${DEFAULT_MAX_CHUNKS})
+  --concurrency <n>        Max concurrent chunk requests (default: ${DEFAULT_CONCURRENCY}, or AI_REVIEW_API_CONCURRENCY)
   --max-tokens <n>         Max completion tokens (default: ${DEFAULT_REASONER_MAX_TOKENS} for reasoning models, ${DEFAULT_MAX_TOKENS} otherwise)
   --timeout-ms <n>         Per-request timeout ms (default: ${DEFAULT_TIMEOUT_MS})
   --comment-out <path>     Write Markdown PR comment to file
