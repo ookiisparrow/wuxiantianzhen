@@ -27,6 +27,7 @@ const {
   buildWarningTriageHint,
   detectFormalSyncCommitAdvance,
   evaluateDeepseekPrComment,
+  isCloudDevboxEnv,
   parsePrMergeArgs,
   runPrMerge,
   syncLocalMainAfterMerge,
@@ -686,3 +687,116 @@ test("syncLocalMainAfterMerge switches clean checkout back to main, fast-forward
     fs.rmSync(bareOrigin, { recursive: true, force: true });
   }
 });
+
+test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Cloud Devbox while keeping DeepSeek and CI strict", () => {
+  assert.equal(isCloudDevboxEnv({ WXTZ_CLOUD_DEVBOX: "1" }, { platform: "darwin", fsExists: () => false }), true);
+  assert.equal(
+    isCloudDevboxEnv(
+      { WXTZ_CLOUD_DEVBOX: "0", ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      { platform: "linux", fsExists: () => true },
+    ),
+    false,
+  );
+  assert.equal(
+    isCloudDevboxEnv(
+      { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      { platform: "linux", fsExists: (p) => p === "/opt/antigravity/bin/run-repo-env.sh" },
+    ),
+    true,
+  );
+  assert.equal(
+    isCloudDevboxEnv(
+      { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      { platform: "darwin", fsExists: () => true },
+    ),
+    false,
+  );
+
+  const parsed = parsePrMergeArgs(["77", "--cloud-deepseek-only", "--dry-run"]);
+  assert.equal(parsed.prNumber, 77);
+  assert.equal(parsed.cloudDeepseekOnly, true);
+  assert.equal(parsed.dryRun, true);
+
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a", "check-b"];
+  try {
+    const makeMockGh = (comments) => (args) => {
+      if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/77") {
+        return JSON.stringify({
+          number: 77,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          title: "chore(cloud): deepseek-only merge test",
+          body: makeValidPrBody(),
+          head: { sha: featSha, ref: "feat/sample" },
+          base: { sha: base1, ref: "main" },
+        });
+      }
+      if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+        return JSON.stringify({ check_runs: makeGreenCheckRuns(requiredChecks) });
+      }
+      if (args[0] === "api" && args[1] === "--paginate") {
+        return JSON.stringify([comments]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Merged PR #77";
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    const greenGh = makeMockGh([makeDeepseekComment(featSha, { verdict: "PASS", warnings: 0 })]);
+
+    // Non-cloud (e.g. local macOS) MUST reject --cloud-deepseek-only fail-closed
+    const rejectedLocal = runPrMerge(dir, {
+      prNumber: 77,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      cloudDeepseekOnly: true,
+      dryRun: true,
+      env: {},
+      platform: "darwin",
+      fsExists: () => false,
+      execGh: greenGh,
+    });
+    assert.equal(rejectedLocal.ok, false);
+    assert.equal(rejectedLocal.stage, "claude-review");
+    assert.match(rejectedLocal.summary, /仅允许在云端 Devbox/);
+
+    // Cloud Devbox with --cloud-deepseek-only succeeds without local Claude receipt
+    const cloudDryRun = runPrMerge(dir, {
+      prNumber: 77,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      cloudDeepseekOnly: true,
+      dryRun: true,
+      env: { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
+      platform: "linux",
+      fsExists: (p) => p === "/opt/antigravity/bin/run-repo-env.sh",
+      execGh: greenGh,
+    });
+    assert.equal(cloudDryRun.ok, true, JSON.stringify(cloudDryRun));
+    assert.equal(cloudDryRun.reviewPolicy, "cloud-deepseek-only");
+    assert.equal(cloudDryRun.claude?.skipped, true);
+    assert.equal(cloudDryRun.deepseek?.status, "pass");
+    assert.match(cloudDryRun.summary, /云端模式免本地 Claude/);
+
+    // Cloud Devbox MUST still block when DeepSeek comment is missing or has blockers
+    const missingDsGh = makeMockGh([]);
+    const blockedNoDs = runPrMerge(dir, {
+      prNumber: 77,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      cloudDeepseekOnly: true,
+      dryRun: true,
+      env: { WXTZ_CLOUD_DEVBOX: "1" },
+      execGh: missingDsGh,
+    });
+    assert.equal(blockedNoDs.ok, false);
+    assert.equal(blockedNoDs.stage, "deepseek-review");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

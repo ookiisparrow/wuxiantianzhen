@@ -157,6 +157,19 @@ export function evaluateDeepseekPrComment({ comments, headSha, checkRuns }) {
   };
 }
 
+export function isCloudDevboxEnv(env = process.env, opts = {}) {
+  const override = String(env?.WXTZ_CLOUD_DEVBOX ?? "").trim();
+  if (override === "0") return false;
+  if (override === "1") return true;
+  const platform = opts.platform ?? process.platform;
+  const fsExists = opts.fsExists ?? fs.existsSync;
+  return (
+    platform === "linux" &&
+    String(env?.ANTIGRAVITY_APP_DATA_DIR ?? "").trim() === "/opt/antigravity" &&
+    fsExists("/opt/antigravity/bin/run-repo-env.sh")
+  );
+}
+
 export function parsePrMergeArgs(argv) {
   const opts = {
     prNumber: null,
@@ -164,6 +177,7 @@ export function parsePrMergeArgs(argv) {
     json: false,
     requestedMethod: null,
     claudeReceiptPath: null,
+    cloudDeepseekOnly: false,
     help: false,
   };
 
@@ -172,13 +186,15 @@ export function parsePrMergeArgs(argv) {
     if (arg === "-h" || arg === "--help") {
       opts.help = true;
     } else if (arg === "--admin" || arg.startsWith("--admin=")) {
-      throw new Error("禁止使用 --admin 参数；请等待必填 CI 与双第三方大模型审查全部通过。");
+      throw new Error("禁止使用 --admin 参数；请等待必填 CI 与第三方大模型审查全部通过。");
     } else if (arg === "--rebase") {
       throw new Error("本仓库规则不支持 --rebase 合入；推进 SYNC_COMMIT 用 --merge，其余用 --squash。");
     } else if (arg === "--dry-run") {
       opts.dryRun = true;
     } else if (arg === "--json") {
       opts.json = true;
+    } else if (arg === "--cloud-deepseek-only") {
+      opts.cloudDeepseekOnly = true;
     } else if (arg === "--merge") {
       opts.requestedMethod = "merge";
     } else if (arg === "--squash") {
@@ -388,25 +404,55 @@ export function runPrMerge(rootDir, opts = {}) {
     return { ok: false, stage: "remote-ci", summary: ciRes.summary };
   }
 
-  const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
-    headCommit: headSha,
-    baseCommit: baseSha,
-    receiptPath: opts.claudeReceiptPath ?? null,
-  });
-  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
-  if (!claudeEval.ok) {
-    return {
-      ok: false,
-      stage: "claude-review",
-      summary: `${claudeEval.reason}（${claudeEval.status}）。${remediation}`,
+  const cloudDeepseekOnly = Boolean(opts.cloudDeepseekOnly);
+  let claudePayload = null;
+  let claudeWarnings = 0;
+
+  if (cloudDeepseekOnly) {
+    const inCloudDevbox = isCloudDevboxEnv(opts.env ?? process.env, {
+      platform: opts.platform,
+      fsExists: opts.fsExists,
+    });
+    if (!inCloudDevbox) {
+      return {
+        ok: false,
+        stage: "claude-review",
+        summary: "--cloud-deepseek-only 仅允许在云端 Devbox 环境使用；本地请保留 Claude + DeepSeek 双审。",
+      };
+    }
+    claudePayload = {
+      skipped: true,
+      reason: "cloud_devbox_deepseek_only",
     };
-  }
-  if (!isGenuineClaudePassReceipt(claudeEval.receipt)) {
-    const r = claudeEval.receipt;
-    return {
-      ok: false,
-      stage: "claude-review",
-      summary: `本地审查回执未满足 Claude 零 blocker 直合要求（status=${r?.status}, blockers=${r?.blockerCount}, vendor=${r?.reviewerVendor}, model=${r?.reviewerModel}）。${remediation}`,
+  } else {
+    const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
+      headCommit: headSha,
+      baseCommit: baseSha,
+      receiptPath: opts.claudeReceiptPath ?? null,
+    });
+    const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
+    if (!claudeEval.ok) {
+      return {
+        ok: false,
+        stage: "claude-review",
+        summary: `${claudeEval.reason}（${claudeEval.status}）。${remediation}`,
+      };
+    }
+    if (!isGenuineClaudePassReceipt(claudeEval.receipt)) {
+      const r = claudeEval.receipt;
+      return {
+        ok: false,
+        stage: "claude-review",
+        summary: `本地审查回执未满足 Claude 零 blocker 直合要求（status=${r?.status}, blockers=${r?.blockerCount}, vendor=${r?.reviewerVendor}, model=${r?.reviewerModel}）。${remediation}`,
+      };
+    }
+    claudeWarnings = claudeEval.receipt.warningCount;
+    claudePayload = {
+      status: claudeEval.receipt.status,
+      vendor: claudeEval.receipt.reviewerVendor,
+      model: claudeEval.receipt.reviewerModel,
+      warnings: claudeEval.receipt.warningCount,
+      receiptPath: claudeEval.receiptPath,
     };
   }
 
@@ -443,7 +489,7 @@ export function runPrMerge(rootDir, opts = {}) {
   const mergeMethod = advancesSyncCommit ? "merge" : (opts.requestedMethod ?? "squash");
 
   const warningTriageHint = buildWarningTriageHint({
-    claudeWarnings: claudeEval.receipt.warningCount,
+    claudeWarnings,
     deepseekWarnings: deepseekRes.warnings,
   });
 
@@ -457,21 +503,19 @@ export function runPrMerge(rootDir, opts = {}) {
     baseRef,
     mergeMethod,
     advancesSyncCommit,
+    reviewPolicy: cloudDeepseekOnly ? "cloud-deepseek-only" : "dual-llm",
     warningTriageHint,
-    claude: {
-      status: claudeEval.receipt.status,
-      vendor: claudeEval.receipt.reviewerVendor,
-      model: claudeEval.receipt.reviewerModel,
-      warnings: claudeEval.receipt.warningCount,
-      receiptPath: claudeEval.receiptPath,
-    },
+    claude: claudePayload,
     deepseek: deepseekRes,
   };
 
   if (opts.dryRun) {
+    const reviewSummary = cloudDeepseekOnly
+      ? `云端模式免本地 Claude、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
+      : `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`;
     return {
       ...payload,
-      summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、Claude ${claudeEval.receipt.reviewerModel} ${claudeEval.receipt.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}），将使用 --${mergeMethod} 合入`,
+      summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、${reviewSummary}），将使用 --${mergeMethod} 合入`,
     };
   }
 
@@ -482,11 +526,12 @@ export function runPrMerge(rootDir, opts = {}) {
   }
 
   const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
+  const mergedReviewLabel = cloudDeepseekOnly ? "远端 DeepSeek 审查（云端免本地 Claude）" : "双第三方大模型审查";
   return {
     ...payload,
     merged: true,
     localSync,
-    summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过双第三方大模型审查与远端 CI，并完成 --${mergeMethod} 合入`,
+    summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过${mergedReviewLabel}与远端 CI，并完成 --${mergeMethod} 合入`,
   };
 }
 
@@ -498,6 +543,7 @@ Options:
   --merge                  Merge with merge commit (forced automatically for SYNC_COMMIT PRs)
   --squash                 Merge with squash commit (default for non-SYNC_COMMIT PRs)
   --claude-receipt <path>  Explicit local Claude v4 receipt path
+  --cloud-deepseek-only    Cloud Devbox only: skip local Claude receipt and require Verify + remote DeepSeek
   --json                   Output JSON result
   -h, --help               Show this help message
 `);
