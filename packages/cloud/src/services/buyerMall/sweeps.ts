@@ -1,11 +1,11 @@
-import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, type Fen, type OrderDoc, type PaymentDoc } from "@wxtz/shared";
+import { COLLECTIONS, MINUTE_MS, type Fen, type OrderDoc, type PaymentDoc } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { runBounded } from "../../kit/concurrency.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { paymentId } from "../../kit/ids.ts";
+import { closeUnpaidOrderWithStockRelease } from "../../kit/orderLifecycle.ts";
 import { recordDeadLetter } from "../../kit/resilience.ts";
-import { STOCK_RESERVE_TTL_MS, findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../../kit/stockLock.ts";
-import { transitionOrderStatus } from "../../kit/transition.ts";
+import { STOCK_RESERVE_TTL_MS } from "../../kit/stockLock.ts";
 import type { PaymentPort } from "../../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
@@ -47,11 +47,7 @@ export async function sweepExpiredUnpaidOrdersCore(
     for (const o of freshBatch) seenOrderIds.add(o._id);
     totalScanned += freshBatch.length;
     const lastCreatedAt = page[page.length - 1]!.createdAt;
-    if (page.length >= targetLimit && lastCreatedAt === cursorCreatedAt) {
-      cursorCreatedAt = lastCreatedAt + 1;
-    } else {
-      cursorCreatedAt = lastCreatedAt;
-    }
+    cursorCreatedAt = page.length >= targetLimit && lastCreatedAt === cursorCreatedAt ? lastCreatedAt + 1 : lastCreatedAt;
 
     await runBounded(freshBatch, BATCH_CONCURRENCY, async (ord) => {
       if (opts.paymentPort?.queryOrder) {
@@ -67,8 +63,9 @@ export async function sweepExpiredUnpaidOrdersCore(
         }
         if (q.tradeState === "SUCCESS") {
           if (opts.healPaidOrder) {
+            const wxTransactionId = q.wxTransactionId || `wx_heal_${ord._id}`, paidFen = q.paidFen ?? ord.totalPaidFen;
             try {
-              await opts.healPaidOrder({ orderId: ord._id, wxTransactionId: q.wxTransactionId || `wx_heal_${ord._id}`, paidFen: q.paidFen ?? ord.totalPaidFen, nowUtcMs });
+              await opts.healPaidOrder({ orderId: ord._id, wxTransactionId, paidFen, nowUtcMs });
               healedPaidOrders++;
             } catch (healErr: unknown) {
               healFailedOrders++;
@@ -78,7 +75,7 @@ export async function sweepExpiredUnpaidOrdersCore(
                 service: "wxpay",
                 operation: "sweep_expired_unpaid_heal",
                 targetId: ord._id,
-                payload: { orderId: ord._id, outTradeNo, wxTransactionId: q.wxTransactionId || `wx_heal_${ord._id}`, paidFen: q.paidFen ?? ord.totalPaidFen },
+                payload: { orderId: ord._id, outTradeNo, wxTransactionId, paidFen },
                 errorMessage: msg,
                 nowUtcMs,
               });
@@ -98,28 +95,12 @@ export async function sweepExpiredUnpaidOrdersCore(
         }
         if (q.tradeState === "USERPAYING") return;
       }
-      const stockDocIds = ord.reservedStockDocId ? [ord.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, ord._id);
-      const outcome = await db.transaction(async (tx) => {
-        const closed = await transitionOrderStatus(
-          tx,
-          ord._id,
-          "closed",
-          (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff,
-          () => ({ reservedStockDocId: undefined }),
-          nowUtcMs,
-        );
-        if (!closed.updated) return { closed: false, releasedUnits: 0 };
-        const payClosed = await tx.atomicUpdate<PaymentDoc>(
-          COLLECTIONS.PAYMENTS,
-          paymentId(ord._id),
-          (c) => c.status === "init",
-          (c) => ({ ...c, status: "closed" }),
-        );
-        if (!payClosed.updated && payClosed.doc?.status === "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单关闭并发冲突");
-        const released = stockDocIds.length > 0
-          ? (await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === ord._id, nowUtcMs)).releasedUnits
-          : 0;
-        return { closed: true, releasedUnits: released };
+      const outcome = await closeUnpaidOrderWithStockRelease(db, {
+        orderId: ord._id,
+        paymentId: ord.paymentId,
+        reservedStockDocId: ord.reservedStockDocId,
+        cutoffMs: cutoff,
+        nowUtcMs,
       });
       if (!outcome.closed) return;
       closedOrders++;

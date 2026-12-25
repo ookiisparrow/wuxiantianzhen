@@ -1466,3 +1466,34 @@ test("Architecture guard: shipment lineage merging/generation parsing and comple
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PAYMENTS status transitions and direct put/remove/atomicUpdate stay confined to kit/transition.ts (PR-12a)", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const PAY_TOK = `(?:COLLECTIONS|C)\\.PAYMENTS|["'\`]payments["'\`]`;
+  const DIRECT_PAY_WRITE_RE = new RegExp(`\\b(?:put|remove|delete|atomicUpdate)\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:${PAY_TOK})`);
+  const RAW_SDK_PAY_WRITE_RE = new RegExp(`\\.collection\\s*\\(\\s*(?:${PAY_TOK})\\s*\\)[\\s\\S]{0,120}\\.(?:set|update|remove)\\s*\\(`);
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel !== "packages/cloud/src/kit/db.ts" && DIRECT_PAY_WRITE_RE.test(clean)) {
+        out.push(`${rel}: direct put/remove/atomicUpdate on COLLECTIONS.PAYMENTS forbidden (use transitionPaymentStatus or atomicPatchStateDoc)`);
+      }
+      if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_PAY_WRITE_RE.test(clean)) {
+        out.push(`${rel}: raw SDK write on COLLECTIONS.PAYMENTS forbidden`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([{ rel: "packages/cloud/src/services/buyerMall.ts", content: "await transitionPaymentStatus(tx, payId, 'paid', (c) => c.status === 'init'); await tx.insert(COLLECTIONS.PAYMENTS, doc);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/buyerPortalService.ts", content: "await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, id, (c) => c.status === 'init', () => ({ prepayId: 'p1' }));" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/buyerMall.ts", content: "await tx.put(COLLECTIONS.PAYMENTS, paymentDoc);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/buyerMall/sweeps.ts", content: "await tx.atomicUpdate(COLLECTIONS.PAYMENTS, id, (c) => c.status === 'init', (c) => ({ ...c, status: 'closed' }));" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await db.remove("payments", id);' }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("payments").doc(id).set({ data: {} });' }]).length, 1);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

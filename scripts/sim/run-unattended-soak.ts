@@ -663,7 +663,7 @@ async function runSoak(): Promise<{
       if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, kdPkg)).inserted) throw new Error(`Failed to insert ${kdPkg._id}`);
       if (!(await tx.insert(COLLECTIONS.SHIPMENTS, kdShip)).inserted) throw new Error(`Failed to insert ${kdShip._id}`);
       if (!(await tx.insert(COLLECTIONS.ORDERS, refOrder)).inserted) throw new Error(`Failed to insert ${refOrder._id}`);
-      await tx.put(COLLECTIONS.PAYMENTS, refPayment);
+      if (!(await tx.insert(COLLECTIONS.PAYMENTS, refPayment)).inserted) throw new Error(`Failed to insert ${refPayment._id}`);
       if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
       if (!(await tx.insert(COLLECTIONS.ORDERS, agedManualHoldOrder)).inserted) throw new Error(`Failed to insert ${agedManualHoldOrder._id}`);
       if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);

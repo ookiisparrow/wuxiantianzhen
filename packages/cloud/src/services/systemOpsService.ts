@@ -1,6 +1,6 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, asPaymentId, asRefundId, formatCstCompactYmd, toCstDate,
-  type AlertWebhookPayloadInput, type NotificationDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, asOrderId, asPaymentId, asRefundId, formatCstCompactYmd, toCstDate,
+  type AlertWebhookPayloadInput, type NotificationDoc, type OrderDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../kit/alerts.ts";
 import { drainAlertOutbox, evaluateIncidentAlert, resolveAlertWebhookChannels, sendOperatorAlert } from "../kit/alertExit.ts";
@@ -235,7 +235,8 @@ export async function handleWxPayWebhookRoute<TSuccess>(
           const refundFen = nonNegInt(readObj(dec.amount)?.refund);
           if (refundFen !== refDoc.amountFen) throw fErr(`微信退款回调金额不匹配 (回调 ${refundFen ?? "missing"} 分 != 退款单 ${refDoc.amountFen} 分)`);
           const decOutTradeNo = tStr(dec.out_trade_no), depId = refDoc._id.startsWith("REF_DEP_") ? refDoc._id.slice(8) : "";
-          const payDoc = (depId ? await db.get<PaymentDoc>(C.PAYMENTS, asPaymentId(depId)) : null) ?? (await db.get<PaymentDoc>(C.PAYMENTS, paymentId(refDoc.orderId)));
+          const ordDoc = depId ? null : await db.get<OrderDoc>(C.ORDERS, refDoc.orderId);
+          const payDoc = (depId ? await db.get<PaymentDoc>(C.PAYMENTS, asPaymentId(depId)) : ordDoc?.paymentId ? await db.get<PaymentDoc>(C.PAYMENTS, ordDoc.paymentId) : null) ?? (await db.get<PaymentDoc>(C.PAYMENTS, paymentId(refDoc.orderId)));
           if (decOutTradeNo && !((payDoc?.outTradeNo && decOutTradeNo === payDoc.outTradeNo) || decOutTradeNo.replace(/^WXTZ_/, "") === refDoc.orderId)) throw fErr(`微信退款回调原商户订单号不匹配 (${decOutTradeNo} != ${refDoc.orderId})`);
           assertWxPayMchMatch("微信退款回调商户号与支付单不匹配", tStr(dec.mchid), payDoc);
           try { const upd = await opts.resolvePendingRefund({ refundId: refDoc._id, wxRefundIdHint: tStr(dec.refund_id) || undefined }); handled = { refundId: upd._id, refundStatus: upd.status }; }
@@ -259,11 +260,13 @@ export async function handleWxPayWebhookRoute<TSuccess>(
     if (!outTradeNo || !transactionId) throw fErr("微信支付回调缺少交易单号 out_trade_no 或 transaction_id");
     if (tradeState !== "SUCCESS") return { ignoredTradeState: tradeState ?? "UNKNOWN" };
     orderId = outTradeNo.replace(/^WXTZ_/, ""); wxTransactionId = transactionId;
-    const payDoc = await db.get<PaymentDoc>(C.PAYMENTS, paymentId(orderId));
-    if (payDoc) {
+    const ordDoc = await db.get<OrderDoc>(C.ORDERS, asOrderId(orderId));
+    const payDoc = (ordDoc?.paymentId ? await db.get<PaymentDoc>(C.PAYMENTS, ordDoc.paymentId) : null) ?? (await db.get<PaymentDoc>(C.PAYMENTS, paymentId(orderId)));
+    const expectedFen = payDoc?.amountFen ?? ordDoc?.totalPaidFen;
+    if (expectedFen !== undefined) {
       const paidTotal = nonNegInt(readObj(dec.amount)?.total);
       if (paidTotal === undefined) throw fErr("微信支付交易回调缺少实付金额 amount.total");
-      if (paidTotal !== payDoc.amountFen) throw fErr(`微信支付回调实付金额不匹配 (回调 ${paidTotal} 分 != 订单 ${payDoc.amountFen} 分)`);
+      if (paidTotal !== expectedFen) throw fErr(`微信支付回调实付金额不匹配 (回调 ${paidTotal} 分 != 订单 ${expectedFen} 分)`);
       assertWxPayMchMatch("微信支付回调商户号与支付单不匹配", tStr(dec.mchid), payDoc);
     }
   } else {

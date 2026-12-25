@@ -1,4 +1,4 @@
-import { COLLECTIONS, DAY_MS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderId, type OrderPackageDoc, type PackageId, type SkuCode, type StyleDoc, type UserId, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
+import { COLLECTIONS, DAY_MS, MINUTE_MS, AppError, ERROR_CODES, asOrderId, asWeaverStockId, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageId, type SkuCode, type StyleDoc, type UserId, type WeaverStockDoc, type WeaverStockId } from "@wxtz/shared";
 import { TX_QUERY_FORBIDDEN_MSG, atomicMutateWeaverStockDoc, atomicPatchStateDoc, claimStockLockCapability, type DbAdapter, type DbReadWrite } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
@@ -35,17 +35,12 @@ function runInTxIfTopLevel<T>(db: DbReadWrite, fn: (tx: DbReadWrite) => Promise<
 }
 async function clearOrderReservedStockRefsTx(tx: DbReadWrite, stockDocId: WeaverStockId, removedOrderIds: readonly string[]): Promise<void> {
   const seen = new Set<string>();
+  const needsClear = (o: OrderDoc) => (o.status === "unpaid" || o.status === "closed" || o.status === "paid" || o.status === "refunding") && o.reservedStockDocId === stockDocId;
   for (const rawOrderId of removedOrderIds) {
     if (!rawOrderId.startsWith("ord_") || seen.has(rawOrderId)) continue;
     seen.add(rawOrderId);
-    const patchRes = await atomicPatchStateDoc(
-      tx,
-      COLLECTIONS.ORDERS,
-      asOrderId(rawOrderId),
-      (o) => (o.status === "unpaid" || o.status === "paid" || o.status === "refunding") && o.reservedStockDocId === stockDocId,
-      () => ({ reservedStockDocId: undefined }),
-    );
-    if (!patchRes.updated && patchRes.doc && (patchRes.doc.status === "unpaid" || patchRes.doc.status === "paid" || patchRes.doc.status === "refunding") && patchRes.doc.reservedStockDocId === stockDocId) {
+    const patchRes = await atomicPatchStateDoc(tx, COLLECTIONS.ORDERS, asOrderId(rawOrderId), needsClear, () => ({ reservedStockDocId: undefined }));
+    if (!patchRes.updated && patchRes.doc && needsClear(patchRes.doc)) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, `订单库存引用清理并发冲突 (${rawOrderId})`);
     }
   }

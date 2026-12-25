@@ -184,7 +184,7 @@ test("WxPay v3 config, JSAPI prepay/paySign/refund signing, HTTP /webhook/wxpay 
   await db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_b_http", "usr_b_http", "buyer_recv"));
   await db.put(COLLECTIONS.STYLES, mkStyle("TZ-SASA-01"));
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_http_wxpay_1", { buyerUserId: "usr_b_http", receiverAddrId: "addr_b_http", status: "unpaid" }));
-  await db.put(COLLECTIONS.PAYMENTS, mkPayment("ord_http_wxpay_1", { buyerUserId: "usr_b_http", mchId: "1600000001" }));
+  await db.insert(COLLECTIONS.PAYMENTS, mkPayment("ord_http_wxpay_1", { buyerUserId: "usr_b_http", mchId: "1600000001" }));
   const env = {
     WXTZ_ADMIN_JWT_SECRET: "wxtz-test-admin-jwt-secret-min32chars", WXTZ_WX_BUYER_APP_ID: "wxbuyer0001", WXTZ_WX_BUYER_APP_SECRET: "sec_buyer",
     WXTZ_WXPAY_MCH_ID: "1600000001", WXTZ_WXPAY_CERT_SERIAL_NO: "SERIAL_01", WXTZ_WXPAY_PRIVATE_KEY_PEM: escaped,
@@ -263,7 +263,7 @@ test("WeChat OpenAPI ports: stable_token caching/40001 singleflight/short TTL, p
   assert.deepEqual([autoRes.uploaded, autoRes.deferredReason, shipHttpCalls], [false, "unresolved_carrier_auto", 1]);
   const autoDb = new InMemoryDb();
   await autoDb.put(COLLECTIONS.USERS, mkWeaver("usr_b_auto", { roles: ["buyer"], buyerOpenid: "oid_b_auto" }));
-  await autoDb.put(COLLECTIONS.PAYMENTS, mkPayment("ord_auto_1", { buyerUserId: "usr_b_auto", mchId: "1600000001", wxTransactionId: "420000111", status: "paid", paidAt: T0 - HOUR_MS }));
+  await autoDb.insert(COLLECTIONS.PAYMENTS, mkPayment("ord_auto_1", { buyerUserId: "usr_b_auto", mchId: "1600000001", wxTransactionId: "420000111", status: "paid", paidAt: T0 - HOUR_MS }));
   await autoDb.seedBatch(async () => {
     await seedDoc(autoDb, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_auto_1", { orderIds: ["ord_auto_1"], buyerUserId: "usr_b_auto", status: "shipped", reviewMode: "skip" }));
     await autoDb.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_auto_1", { trackingNo: "UNKNOWN_AUTO_123", carrierCode: "auto", wxShippingSyncStatus: "pending", status: "in_transit" }));

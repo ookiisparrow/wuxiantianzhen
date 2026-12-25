@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AppError, BAG_STICKER_STATUS_SPEC, COLLECTIONS, DISPATCH_OFFER_STATUS_SPEC, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC,
-  ORDER_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
+  ORDER_STATUS_SPEC, PAYMENT_STATUS_SPEC, PHOTO_REVIEW_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC,
   TICKET_STATUS_SPEC, YARN_CLAIM_STATUS_SPEC, canTransition, type AcceptEntityId, type BagStickerDoc,
-  type CollectionIdBrandMap, type DispatchOfferDoc, type DispatchOfferId, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  type CollectionIdBrandMap, type DispatchOfferDoc, type DispatchOfferId, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc,
   type RefundDoc, type ShipmentDoc, type StateSpec, type TicketDoc, type YarnClaimDoc
 } from "@wxtz/shared";
 import { atomicTransitionStateDoc, claimTransitionCapability, type BaseDoc, type CollectionDocMap, type DbReadWrite, type TxDbAdapter } from "./db.ts";
@@ -103,6 +103,16 @@ export async function transitionOrderStatus(
     },
     (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to, updatedAt: nowUtcMs }),
   );
+}
+export async function transitionPaymentStatus(
+  db: DbReadWrite, id: AcceptEntityId<"PaymentId">, to: PaymentDoc["status"],
+  guard: (cur: PaymentDoc) => boolean, patch?: (cur: PaymentDoc) => Partial<Omit<PaymentDoc, "_id" | "status">>,
+): Promise<{ updated: boolean; doc: PaymentDoc | null }> {
+  return atomicTransitionStateDoc(TRANSITION_CAP, db, COLLECTIONS.PAYMENTS, id, (cur) => {
+    if (!guard(cur)) return false;
+    if (!canTransition(PAYMENT_STATUS_SPEC, cur.status, to)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal state transition on payments/${id}: ${cur.status} -> ${to}`, { col: COLLECTIONS.PAYMENTS, id, from: cur.status, to });
+    return true;
+  }, (cur) => ({ ...cur, ...(patch ? patch(cur) : {}), status: to }));
 }
 export interface RevokePackageOfferOptions {
   expectedAttemptNo?: number; includeAccepted?: boolean; expectedWeaverId?: string; expectedVersion?: number; strictConflictMsg?: string;

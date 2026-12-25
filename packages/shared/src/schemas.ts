@@ -7,7 +7,7 @@ import type {
 } from "./ids.ts";
 import type { Fen, YarnBomEntry } from "./money.ts";
 import type {
-  BagStickerStatus, DispatchOfferStatus, OrderPackageStatus, PhotoReviewStatus,
+  BagStickerStatus, DispatchOfferStatus, OrderPackageStatus, PaymentStatus, PhotoReviewStatus,
   RecruitFunnelStage, RefundStatus, ShipmentStatus, TicketStatus, YarnClaimStatus,
 } from "./status.ts";
 export type UserRole = "buyer" | "weaver" | "reviewer" | "creator" | "admin";
@@ -198,7 +198,7 @@ export interface PaymentDoc {
   _id: PaymentId; orderId: OrderId; buyerUserId: UserId; legalEntityId?: string;
   mchId: string; outTradeNo: string; wxTransactionId?: string; amountFen: Fen; wxFeeFen?: Fen;
   prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
-  status: "init" | "paid" | "closed"; paidAt?: number; rawNotifyAt?: number;
+  status: PaymentStatus; paidAt?: number; rawNotifyAt?: number;
 }
 export interface RefundDoc {
   _id: RefundId; orderId: OrderId; packageId: PackageId; channel: OrderChannel;

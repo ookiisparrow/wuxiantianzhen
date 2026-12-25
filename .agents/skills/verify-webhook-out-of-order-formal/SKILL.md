@@ -8,7 +8,7 @@ description: "对「微信支付/快递100 乱序与重放回调 × 过期 _rN/t
 本技能用 **TLA+ / TLC** 穷举单笔订单（现货与按单排产双路径）在超时关单、现货锁被抢、重复微信支付回调、派单前秒退与失败重试、多代快递100 预约（`t0` / `t1`）、事务前预检与事务内复检并发交错下的全部可达状态。
 
 - **SYNC_COMMIT**：`0738f07`（基线祖先提交；`--drift-only` 同时校验非模型 Tier-1 源码自该提交起无新提交，与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`487e51b84e75899a44b63d2783d7be6b128c933803c7a2f3ddf94a628cb859f4`（仅在确认 `formal/webhook-out-of-order/WebhookOutOfOrder.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-webhook-out-of-order.mjs](../../../scripts/formal/check-webhook-out-of-order.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
+- **SYNC_COVERED_SHA256**：`baf4f1f7bea58dfdc400db2ef404bf010ba6eed11f566419e7ad857df95f2ac2`（仅在确认 `formal/webhook-out-of-order/WebhookOutOfOrder.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-webhook-out-of-order.mjs](../../../scripts/formal/check-webhook-out-of-order.mjs) 中的 `SYNC_COVERED_SHA256` 与 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 
 ---

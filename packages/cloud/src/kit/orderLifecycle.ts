@@ -1,12 +1,15 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
   type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
-  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc, type UserId
+  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserId
 } from "@wxtz/shared";
-import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
-import { bagStickerId, externalOrderIndexId, newPackageId, shipmentId, weaverStockId } from "./ids.ts";
-import { releasePackageStockReservationsTx, releaseReservationsByDocIdsTx } from "./stockLock.ts";
-import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, transitionPhotoReviewTx, type StatusPatchInput } from "./transition.ts";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
+import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
+import { bagStickerId, externalOrderIndexId, newPackageId, paymentId, shipmentId, weaverStockId } from "./ids.ts";
+import { refundWeaverDeposit } from "./ledger.ts";
+import { findStockDocIdsForOrderReservation, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx } from "./stockLock.ts";
+import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, transitionPaymentStatus, transitionPhotoReviewTx, type StatusPatchInput } from "./transition.ts";
+import type { PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 
 const PACKAGE_REVERSAL_CAP = claimPackageReversalCapability();
 function assertTxAdapter(tx: DbReadWrite, op: string): asserts tx is TxDbAdapter {
@@ -219,6 +222,65 @@ export const markPackageOrdersRefundedTx = async (tx: TxDbAdapter, orderIds: rea
   assertTxAdapter(tx, "markPackageOrdersRefundedTx");
   return markOrdersStatusTx(tx, orderIds, (cur) => cur.status !== "refunded", "refunded", nowUtcMs);
 };
+export async function closeUnpaidOrderWithStockRelease(
+  db: DbAdapter,
+  params: { orderId: OrderId; paymentId?: PaymentId; reservedStockDocId?: string; cutoffMs?: number; nowUtcMs: number },
+): Promise<{ closed: boolean; releasedUnits: number; payClosed: boolean }> {
+  const preStockIds = params.reservedStockDocId ? [params.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, params.orderId);
+  return db.transaction(async (tx) => {
+    let prevPayId: PaymentId | undefined, prevStockId: string | undefined;
+    const closed = await transitionOrderStatus(tx, params.orderId, "closed", (cur) => cur.status === "unpaid" && (params.cutoffMs === undefined || cur.createdAt <= params.cutoffMs), (cur) => { prevPayId = cur.paymentId; prevStockId = cur.reservedStockDocId; return { reservedStockDocId: undefined }; }, params.nowUtcMs);
+    if (!closed.updated) return { closed: false, releasedUnits: 0, payClosed: false };
+    const payRes = await transitionPaymentStatus(tx, params.paymentId ?? prevPayId ?? paymentId(params.orderId), "closed", (c) => c.status === "init");
+    if (!payRes.updated && payRes.doc?.status === "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单关闭并发冲突");
+    const stockIds = prevStockId && !preStockIds.includes(prevStockId) ? [...preStockIds, prevStockId] : preStockIds;
+    const releasedUnits = stockIds.length > 0 ? (await releaseReservationsByDocIdsTx(tx, stockIds, (r) => r.orderId === params.orderId, params.nowUtcMs)).releasedUnits : 0;
+    return { closed: true, releasedUnits, payClosed: payRes.updated };
+  });
+}
+export async function emitRefundAlert(
+  db: DbAdapter, refDoc: RefundDoc, nowUtcMs: number,
+  opts: { ticketId: string; alertId: string; scene: string; content: string; payload: Record<string, unknown> },
+): Promise<void> {
+  await ensureIdempotentAlertTicket(db, {
+    _id: opts.ticketId, userId: refDoc.operatorId?.startsWith("usr_") ? asUserId(refDoc.operatorId) : "admin",
+    role: refDoc.trigger === "pilot_deposit" ? "weaver" : "buyer", type: "after_sale", relatedId: refDoc.packageId,
+    nowUtcMs, alertSeverity: "critical", content: opts.content,
+  });
+  await emitAdminSystemAlert(db, { alertId: opts.alertId, scene: opts.scene, nowUtcMs, payload: opts.payload });
+}
+export const raiseRefundFailedAlert = (db: DbAdapter, refDoc: RefundDoc, reason: string, nowUtcMs: number): Promise<void> =>
+  emitRefundAlert(db, refDoc, nowUtcMs, {
+    ticketId: `tkt_wx_refund_failed_${refDoc._id}`, alertId: `alert_wx_refund_failed_${refDoc._id}`, scene: "wx_refund_failed",
+    content: `微信退款单 ${refDoc._id}（订单 ${refDoc.orderId}，包裹 ${refDoc.packageId}，金额 ${(refDoc.amountFen / 100).toFixed(2)} 元）退款失败：${reason}，请立即核实并人工补退`,
+    payload: { refundId: refDoc._id, orderId: refDoc.orderId, packageId: refDoc.packageId, amountFen: refDoc.amountFen, reason },
+  });
+export async function callWxInitiateRefund(
+  db: DbAdapter, paymentPort: Pick<PaymentPort, "initiateRefund">,
+  p: { orderId: string; outRefundNo: string; refundFen: Fen; totalFen: Fen; reason: string; errorPrefix?: string; paymentDoc?: PaymentDoc | null },
+): Promise<{ wxRefundId?: string; status?: PaymentRefundStatus }> {
+  const payDoc = p.paymentDoc !== undefined ? p.paymentDoc : await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(p.orderId));
+  const gw = await paymentPort.initiateRefund({ mchId: payDoc?.mchId ?? "MCH_DEFAULT", outTradeNo: payDoc?.outTradeNo ?? `WXTZ_${p.orderId}`, outRefundNo: p.outRefundNo, refundFen: p.refundFen, totalFen: p.totalFen, reason: p.reason });
+  if (gw.status === "ABNORMAL" || gw.status === "CLOSED") throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `${p.errorPrefix ?? "微信退款网关返回异常状态"}：${gw.status}`, { status: gw.status, definitiveFailure: true });
+  return { wxRefundId: gw.wxRefundId ?? gw.refundId, status: gw.status };
+}
+export async function saveRefundingWxIdIfPresent(db: DbAdapter, refDoc: RefundDoc, wxRefundId: string | undefined): Promise<RefundDoc> {
+  if (!wxRefundId || wxRefundId === refDoc.wxRefundId) return refDoc;
+  const upd = await atomicPatchStateDoc(db, COLLECTIONS.REFUNDS, refDoc._id, (cur) => cur.status === "refunding", (cur) => ({ wxRefundId, version: cur.version + 1 }));
+  return upd.updated && upd.doc ? upd.doc : { ...refDoc, wxRefundId };
+}
+export async function settlePilotDepositRefundTx(
+  tx: DbReadWrite, p: { weaverId: string; depPayId: PaymentId; funnelId?: string; now: number },
+): Promise<{ posted: boolean; alreadyExists: boolean }> {
+  const res = await refundWeaverDeposit(tx, p.weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, p.now, `deposit_out:${p.depPayId}`);
+  const payUpd = await transitionPaymentStatus(tx, p.depPayId, "closed", (cur) => cur.status === "paid");
+  if (!payUpd.updated && payUpd.doc && payUpd.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
+  if (res.posted && p.funnelId) {
+    const fUpd = await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(p.funnelId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: p.now }));
+    if (!fUpd.updated && fUpd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "漏斗保证金状态并发变更");
+  }
+  return res;
+}
 export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuCode: string, qtyToDeduct: number) {
   let remaining = qtyToDeduct;
   const nextItems: PackageItemSnapshot[] = [], detachedItems: PackageItemSnapshot[] = [];
