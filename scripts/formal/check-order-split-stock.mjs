@@ -22,7 +22,7 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "477e95c";
+export const SYNC_COMMIT = "d3fe314";
 export const SYNC_COVERED_SHA256 = "a321538cfedad9e11733c098d27a810c6089906051c6f50f0a700e83f7f64f33";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
