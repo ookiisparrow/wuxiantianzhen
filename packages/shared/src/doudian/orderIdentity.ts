@@ -152,7 +152,7 @@ export function resolveRefundFulfillmentCard(
 ): OrderFulfillmentCard | undefined {
   const rid = String(refundExternalOrderId ?? "").trim();
   const direct = rid ? cardMap.get(rid) : undefined;
-  if (direct?.found) return direct;
+  if (direct && (direct.found || direct.ambiguousIndexReason || direct.resaleDedup)) return direct;
   const parsedRid = rid ? parseDoudianExternalOrderId(rid, refundParentOrderId) : undefined;
   const rpid = String(refundParentOrderId ?? "").trim()
     || (parsedRid?.kind === "synthetic_slot" ? parsedRid.parentId : "");

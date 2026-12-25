@@ -2,7 +2,7 @@ import {
   AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asSettlementBatchId, asUserId,
   classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv,
   type AddressDoc, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow, type DouyinRefundCsvRow,
-  type DouyinShippingBillInputRow, type EnvStage, type ExternalOrderIndexDoc, type Fen,
+  type DouyinShippingBillInputRow, type EnvStage, type Fen,
   type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type PhotoReviewId, type ProductDoc, type RecruitFunnelDoc,
   type RefundDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type UserId,
@@ -14,8 +14,10 @@ import { sanitizeReviewerForClient, sanitizeUserForClient } from "../kit/crypto.
 import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { buildDoudianAddressDeletionTodos, buildDoudianAddressTodosDetailed, countOccupiedSlotsFromWeavers } from "../kit/doudian.ts";
 import { resolvePortfolioReviewId } from "../kit/funnelTransition.ts";
-import { externalOrderIndexId } from "../kit/ids.ts";
-import { formatPackageItemsSummary, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
+import {
+  classifyExternalOrderIndex, formatPackageItemsSummary, getExternalOrderIndex, getExternalOrderIndices,
+  hasActiveAftersaleFreeze, insertFulfillmentExternalOrderIndex, isFulfillmentExternalOrderIndex,
+} from "../kit/orderLifecycle.ts";
 import { compactObject, optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireArray, requireFiniteNumber, requirePlainObject, requireRecordArray, requireString } from "../kit/parse.ts";
 import { transitionDoc } from "../kit/transition.ts";
 
@@ -132,9 +134,9 @@ export async function getAdminOverviewData<TDG>(
     findWhereChunked<ShipmentDoc>(db, C.SHIPMENTS, "packageId", shipPkgIds),
     getManyByIds<UserDoc>(db, C.USERS, asWeaverIds),
     buildDoudianAddressTodosDetailed(db, liveWeavers),
-    kitUids.length > 0 ? db.findWhere<UserDoc>(C.USERS, { _id: { $in: kitUids } }) : Promise.resolve<UserDoc[]>([]),
-    kitUids.length > 0 ? db.findWhere<AddressDoc>(C.ADDRESSES, { ownerUserId: { $in: kitUids }, type: "weaver_send" }) : Promise.resolve<AddressDoc[]>([]),
-    getManyByIds<ExternalOrderIndexDoc>(db, C.EXTERNAL_ORDER_INDEX, asExtIds.map((id) => externalOrderIndexId("douyin_online", id))),
+    findWhereChunked<UserDoc>(db, C.USERS, "_id", kitUids),
+    findWhereChunked<AddressDoc>(db, C.ADDRESSES, "ownerUserId", kitUids, { type: "weaver_send" }),
+    getExternalOrderIndices(db, asExtIds, "fulfillment"),
     getManyByIds<OrderPackageDoc>(db, C.ORDER_PACKAGES, missingEscSummaryPkgIds),
     opts.resolveReviewPhotos(escalatedReviews),
   ]);
@@ -163,12 +165,13 @@ export async function getAdminOverviewData<TDG>(
         ? `您好，您的手工定制订单 ${extOrderId}（${sum}）手艺人已投入手工制作，纯手工定制件不支持中途随意取消；如确实不再需要，烦请先和我们沟通确认。`
         : `您好，订单 ${extOrderId}（${sum}）当前状态 ${p.status}${sh?.trackingNo ? `，运单号 ${sh.trackingNo}` : ""}，我们正在为您优先跟进售后处理。`;
       const state = p.aftersaleState ?? "cancel_pickup_pending";
+      const parentEntries = (p.externalOrderIds ?? []).flatMap((eid) => { const pid = extIdxMap.get(eid.trim())?.parentExternalOrderId; return pid ? [[eid, pid] as const] : []; });
       return {
         packageId: p._id, channel: p.channel, ...(p.channel === "douyin_online" ? { doudianShopId: normalizeDoudianShopId(p.doudianShopId) } : {}),
         aftersaleState: state, stage: state, status: p.status, pkgStatus: p.status, craftFeeFen: p.itemsSnapshot.reduce((s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1), 0),
         orderIds: p.orderIds, externalOrderIds: p.externalOrderIds, aftersaleOrderIds: p.aftersaleOrderIds ?? p.externalOrderIds,
-        parentExternalOrderIds: [...new Set((p.externalOrderIds ?? []).map((eid) => extIdxMap.get(externalOrderIndexId("douyin_online", eid))?.parentExternalOrderId).filter((v): v is string => Boolean(v)))],
-        parentOrderIdByExtId: Object.fromEntries((p.externalOrderIds ?? []).flatMap((eid) => { const pid = extIdxMap.get(externalOrderIndexId("douyin_online", eid))?.parentExternalOrderId; return pid ? [[eid, pid] as const] : []; })),
+        parentExternalOrderIds: [...new Set(parentEntries.map(([, pid]) => pid))],
+        parentOrderIdByExtId: Object.fromEntries(parentEntries),
         confirmedRefundOrderIds: p.confirmedRefundOrderIds ?? [], pendingAftersaleOrderIds: p.pendingAftersaleOrderIds ?? [],
         primaryOrderId: extOrderId, skuSummary: sum, weaverId: p.assignedWeaverId ?? "", weaverNo: w?.weaverNo ?? p.assignedWeaverId ?? "", weaverName: w?.realName || w?.nickname || w?.weaverNo || "",
         trackingNo: sh?.trackingNo ?? "", carrierCode: sh?.carrierCode ?? "", shipmentStatus: sh?.status ?? "", courierName: sh?.courierName ?? "", courierPhone: sh?.courierPhone ?? "", stationPhone: sh?.stationPhone ?? "",
@@ -190,14 +193,14 @@ export async function listReviewerAccounts(db: DbAdapter, limit = 100) {
 }
 export async function releaseCoolingPackageForDispatch<TTick>(db: DbAdapter, opts: { packageId: string; now: number; runDispatchTick: (c: Partial<KnownSystemConfigMap["dispatch"]>) => Promise<TTick> }): Promise<TTick> {
   const pkgId = asPackageId(opts.packageId);
-  const existing = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
-  if (!existing) throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
-  if (hasActiveAftersaleFreeze(existing)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${opts.packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
-  if (existing.status !== "confirming" && existing.status !== "waiting_dispatch") throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
+  const checkPkg = (p: OrderPackageDoc | null) => {
+    if (p && hasActiveAftersaleFreeze(p)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${opts.packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
+    if (!p || (p.status !== "confirming" && p.status !== "waiting_dispatch")) throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
+  };
+  checkPkg(await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId));
   const upd = await atomicPatchStateDoc(db, C.ORDER_PACKAGES, pkgId, (c) => (c.status === "confirming" || c.status === "waiting_dispatch") && !hasActiveAftersaleFreeze(c), () => ({ dispatchableAt: 0, updatedAt: opts.now }));
   if (!upd.updated || !upd.doc) {
-    const latest = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
-    if (latest && hasActiveAftersaleFreeze(latest)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${opts.packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
+    checkPkg(await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId));
     throw nfErr(`待派包裹 ${opts.packageId} 不存在或已派发`);
   }
   return opts.runDispatchTick(await getTypedConfig(db, "dispatch"));
@@ -250,22 +253,31 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
   else if (pkg.externalOrderIds.length > 1) throw vErr("合单包裹缺少明确售后子单记录，请通过 confirmedExternalOrderIds 指定要确认退单的子单号");
   else extIds = [];
   if (!extIds.length) throw vErr("该包裹缺少关联抖店外部订单号");
+  for (const id of extIds) {
+    const rawIdx = await getExternalOrderIndex(db, id, "dedup");
+    if (rawIdx && classifyExternalOrderIndex(rawIdx).kind !== "fulfillment") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `外部单号 ${id} 的索引为非履约或歧义状态，已隔离禁止自动确认退单`);
+    }
+  }
   const res = await opts.commitRefunds(extIds, opts.reason ?? "运营后台确认已退单");
   const realIds = [...new Set([...opts.resolvedRealRefundIds, ...noteRealIds])].filter((id) => !pkg.externalOrderIds.includes(id));
   if (realIds.length > 0) {
-    const cIdx = await db.get<ExternalOrderIndexDoc>(C.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extIds[0]!));
-    const resolvedOrderId = cIdx?.orderId ?? pkg.orderIds[0];
-    if (resolvedOrderId) {
+    const raw0 = await getExternalOrderIndex(db, extIds[0]!, "dedup");
+    const cIdx = isFulfillmentExternalOrderIndex(raw0) ? raw0 : null;
+    const allowFallback = !raw0 && pkg.orderIds.length === 1;
+    const resolvedOrderId = cIdx?.orderId ?? (allowFallback ? pkg.orderIds[0] : undefined);
+    const resolvedPkgId = cIdx?.packageId ?? (allowFallback ? pkg._id : undefined);
+    if (resolvedOrderId && resolvedPkgId) {
       for (const rid of realIds) {
-        const tk = externalOrderIndexId("douyin_online", rid);
-        if (!(await db.get(C.EXTERNAL_ORDER_INDEX, tk))) {
-          await db.put<ExternalOrderIndexDoc>(C.EXTERNAL_ORDER_INDEX, { _id: tk, orderId: resolvedOrderId, packageId: cIdx?.packageId ?? pkg._id, ...(cIdx?.parentExternalOrderId ? { parentExternalOrderId: cIdx.parentExternalOrderId } : {}), createdAt: opts.now });
-        }
+        await insertFulfillmentExternalOrderIndex(db, {
+          externalOrderId: rid, orderId: resolvedOrderId, packageId: resolvedPkgId,
+          parentExternalOrderId: cIdx?.parentExternalOrderId, createdAt: opts.now,
+        });
       }
     }
     if (isAmbigSynth) {
       const surv = await db.get<OrderPackageDoc>(C.ORDER_PACKAGES, pkgId);
-      if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0) {
+      if (surv && surv.aftersaleState === "pending_review" && surv.externalOrderIds.length > 0 && extIds.every((id) => !surv.externalOrderIds.includes(id))) {
         const clearPatch = { aftersaleState: undefined, orderAftersaleMap: undefined, aftersaleOrderIds: undefined, pendingAftersaleOrderIds: undefined, aftersaleNote: undefined };
         const shouldReleaseHold = surv.status === "manual_hold" && !surv.assignedWeaverId && !surv.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: surv.buyerNote, doudianRiskTags: surv.doudianRiskTags }) !== "hold_for_review";
         const ok = shouldReleaseHold
@@ -301,7 +313,7 @@ export async function listWeaversOverview(db: DbAdapter) {
 }
 export async function getRecruitAdminStateSnapshot(db: DbAdapter) {
   const [cfgDoc, waitFunnels] = await Promise.all([db.get<SystemConfigDoc>(C.CONFIG, "recruitPolicy"), db.findWhere<RecruitFunnelDoc>(C.RECRUIT_FUNNEL, { stage: "wait_capacity" })]);
-  const userById = waitFunnels.length > 0 ? await getManyByIds<UserDoc>(db, C.USERS, waitFunnels.map((f) => f.userId)) : new Map<string, UserDoc>();
+  const userById = await getManyByIds<UserDoc>(db, C.USERS, waitFunnels.map((f) => f.userId));
   const waitingByRegion: Record<string, string[]> = { jzh: [], south_central: [], national: [] };
   for (const f of waitFunnels) { const r = userById.get(f.userId)?.regionCode ?? "national"; waitingByRegion[r === "jzh" || r === "south_central" ? r : "national"]!.push(f.userId); }
   const raw = cfgDoc?.value ?? {};
@@ -341,6 +353,16 @@ async function loadStockSnapCtx(db: DbAdapter, opts: { horizonDays?: number; dou
   const effId = cfgStr(finCfg, "legalEntityId", opts.fallbackLegalEntityId) ?? D.finance.legalEntityId;
   return { basePlan, finCfg, effId, finCfgWithEntity: { ...finCfg, legalEntityId: effId }, currentMonthSalesFen: await opts.computeMonthSalesFen(effId) };
 }
+function computeTaxBrakeBudgetMap(
+  finCfg: KnownSystemConfigMap["finance"], effId: string, currentMonthSalesFen: number,
+  weightedSkus: ReadonlyArray<{ key: string; weight: number }>, minItems: number,
+): Map<string, number> | null {
+  const warnFen = typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? finCfg.monthlyRevenueTaxAlertFen : D.finance.monthlyRevenueTaxAlertFen;
+  const hardStopFen = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : D.finance.taxBrakeFen;
+  const isLtdDefault = effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen);
+  if (isLtdDefault || currentMonthSalesFen < warnFen || weightedSkus.length < minItems) return null;
+  return apportionByLargestRemainder(Math.max(0, hardStopFen - currentMonthSalesFen), weightedSkus);
+}
 export async function computeLiveSafeStockPlanSnapshot(db: DbAdapter, opts: { horizonDays?: number; doudianShopId?: string; shareWeights?: unknown; fallbackLegalEntityId?: string; now: number; computeMonthSalesFen: MonthSalesFn }) {
   const rawW = opts.shareWeights !== undefined && opts.shareWeights !== null ? reqO(opts.shareWeights, "shareWeights") : {}, weights: Record<string, number> = {};
   for (const [k, v] of Object.entries(rawW)) { const num = requireFiniteNumber(v, `shareWeights.${k}`); if (num < 0) throw vErr(`参数 shareWeights.${k} 不能为负数`); weights[k] = num; }
@@ -359,12 +381,12 @@ export async function computeLiveSafeStockPlanSnapshot(db: DbAdapter, opts: { ho
     }
     return Math.max(5800, costFloor);
   };
-  const entries = Object.entries(basePlan), warnFen = typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? finCfg.monthlyRevenueTaxAlertFen : D.finance.monthlyRevenueTaxAlertFen;
-  const hardStopFen = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : D.finance.taxBrakeFen, remTotalFen = Math.max(0, hardStopFen - currentMonthSalesFen), craftEntries = entries.filter(([, e]) => e.craftCapacity > 0);
-  const apportion = !(effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen)) && currentMonthSalesFen >= warnFen && craftEntries.length > 1;
-  const budgetBySku = apportion
-    ? apportionByLargestRemainder(remTotalFen, craftEntries.map(([sku]) => ({ key: sku, weight: typeof weights[sku] === "number" && weights[sku]! > 0 ? weights[sku]! : 1 })))
-    : null;
+  const entries = Object.entries(basePlan);
+  const budgetBySku = computeTaxBrakeBudgetMap(
+    finCfg, effId, currentMonthSalesFen,
+    entries.filter(([, e]) => e.craftCapacity > 0).map(([sku]) => ({ key: sku, weight: typeof weights[sku] === "number" && weights[sku]! > 0 ? weights[sku]! : 1 })),
+    2,
+  );
   return Object.fromEntries(entries.map(([skuCode, entry]) => {
     const bo = budgetBySku && entry.craftCapacity > 0 ? budgetBySku.get(skuCode) : undefined;
     return [skuCode, applyTaxBrakeToPlanEntry(entry, currentMonthSalesFen, resolvePrice(skuCode), finCfgWithEntity, bo !== undefined ? { remainingBudgetOverrideFen: bo } : undefined)];
@@ -378,49 +400,30 @@ export async function computePublishedCatalogStockAllocation<TPub extends PubCat
   const baseBrakeRes = applyTaxBrakeToPlanEntry(skuPlan, currentMonthSalesFen, Number(opts.published.product.priceFen), finCfgWithEntity);
   const draftSkus = opts.published.doudianDraftSpec.skus;
   let allocatedSkus: Array<(typeof draftSkus)[number] & { initialSafeStock: number }>;
-  let initialSafeStock = baseBrakeRes.taxBrake.adjustedSafeQty;
-  let baseSafeStock = skuPlan.totalSafeQty;
-  let readyStock = skuPlan.readyStock;
-  let craftCapacity = skuPlan.craftCapacity;
-  let taxBrake = baseBrakeRes.taxBrake;
+  let initialSafeStock = baseBrakeRes.taxBrake.adjustedSafeQty, baseSafeStock = skuPlan.totalSafeQty, readyStock = skuPlan.readyStock, craftCapacity = skuPlan.craftCapacity, taxBrake = baseBrakeRes.taxBrake;
   if (draftSkus.length <= 1) {
     allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock }));
+  } else if (draftSkus.every((s) => Boolean(basePlan[s.skuCode]))) {
+    const budgetBySku = computeTaxBrakeBudgetMap(
+      finCfg, effId, currentMonthSalesFen,
+      draftSkus.filter((s) => (basePlan[s.skuCode]?.craftCapacity ?? 0) > 0).map((s) => ({ key: s.skuCode, weight: basePlan[s.skuCode]!.craftCapacity })),
+      1,
+    );
+    let sumSafe = 0, sumBase = 0, sumReady = 0, sumCraft = 0;
+    allocatedSkus = draftSkus.map((s) => {
+      const perEntry = basePlan[s.skuCode]!;
+      const perPrice = s.priceFen > 0 ? s.priceFen : Number(opts.published.product.priceFen);
+      const bo = budgetBySku && perEntry.craftCapacity > 0 ? budgetBySku.get(s.skuCode) : undefined;
+      const perRes = applyTaxBrakeToPlanEntry(perEntry, currentMonthSalesFen, perPrice, finCfgWithEntity, bo !== undefined ? { remainingBudgetOverrideFen: bo } : undefined);
+      sumSafe += perRes.taxBrake.adjustedSafeQty; sumBase += perEntry.totalSafeQty; sumReady += perEntry.readyStock; sumCraft += perRes.craftCapacity;
+      if (perRes.taxBrake.brakeLevel === "hard_stop" || (perRes.taxBrake.brakeLevel === "throttle" && taxBrake.brakeLevel === "normal")) taxBrake = perRes.taxBrake;
+      return { ...s, initialSafeStock: perRes.taxBrake.adjustedSafeQty };
+    });
+    initialSafeStock = sumSafe; baseSafeStock = sumBase; readyStock = sumReady; craftCapacity = sumCraft;
+    taxBrake = { ...taxBrake, adjustedSafeQty: sumSafe, craftCapQty: sumCraft, readyStockQty: sumReady };
   } else {
-    const allInBasePlan = draftSkus.every((s) => Boolean(basePlan[s.skuCode]));
-    if (allInBasePlan) {
-      const warnFen = typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? finCfg.monthlyRevenueTaxAlertFen : D.finance.monthlyRevenueTaxAlertFen;
-      const hardStopFen = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : D.finance.taxBrakeFen;
-      const remTotalFen = Math.max(0, hardStopFen - currentMonthSalesFen);
-      const isLtdDefault = effId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === D.finance.taxBrakeFen);
-      const apportionBudget = !isLtdDefault && currentMonthSalesFen >= warnFen;
-      const craftSkus = draftSkus.filter((s) => (basePlan[s.skuCode]?.craftCapacity ?? 0) > 0);
-      const budgetBySku = apportionBudget && craftSkus.length > 0
-        ? apportionByLargestRemainder(remTotalFen, craftSkus.map((s) => ({ key: s.skuCode, weight: basePlan[s.skuCode]!.craftCapacity })))
-        : null;
-      let sumSafe = 0, sumBase = 0, sumReady = 0, sumCraft = 0;
-      allocatedSkus = draftSkus.map((s) => {
-        const perEntry = basePlan[s.skuCode]!;
-        const perPrice = s.priceFen > 0 ? s.priceFen : Number(opts.published.product.priceFen);
-        const bo = budgetBySku && perEntry.craftCapacity > 0 ? budgetBySku.get(s.skuCode) : undefined;
-        const perRes = applyTaxBrakeToPlanEntry(perEntry, currentMonthSalesFen, perPrice, finCfgWithEntity, bo !== undefined ? { remainingBudgetOverrideFen: bo } : undefined);
-        sumSafe += perRes.taxBrake.adjustedSafeQty;
-        sumBase += perEntry.totalSafeQty;
-        sumReady += perEntry.readyStock;
-        sumCraft += perRes.craftCapacity;
-        if (perRes.taxBrake.brakeLevel === "hard_stop" || (perRes.taxBrake.brakeLevel === "throttle" && taxBrake.brakeLevel === "normal")) {
-          taxBrake = perRes.taxBrake;
-        }
-        return { ...s, initialSafeStock: perRes.taxBrake.adjustedSafeQty };
-      });
-      initialSafeStock = sumSafe;
-      baseSafeStock = sumBase;
-      readyStock = sumReady;
-      craftCapacity = sumCraft;
-      taxBrake = { ...taxBrake, adjustedSafeQty: sumSafe, craftCapQty: sumCraft, readyStockQty: sumReady };
-    } else {
-      const split = apportionByLargestRemainder(initialSafeStock, draftSkus.map((s) => ({ key: s.skuCode, weight: 1 })));
-      allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock: split.get(s.skuCode) ?? 0 }));
-    }
+    const split = apportionByLargestRemainder(initialSafeStock, draftSkus.map((s) => ({ key: s.skuCode, weight: 1 })));
+    allocatedSkus = draftSkus.map((s) => ({ ...s, initialSafeStock: split.get(s.skuCode) ?? 0 }));
   }
   return { ...opts.published, initialSafeStock, baseSafeStock, readyStock, craftCapacity, currentMonthSalesFen, taxBrake, doudianDraftSpec: { ...opts.published.doudianDraftSpec, skus: allocatedSkus } };
 }

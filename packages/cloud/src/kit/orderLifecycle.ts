@@ -1,12 +1,12 @@
 import {
   AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, asOrderId, asPackageId, asPhotoReviewId, asRecruitFunnelId, asUserId, asYarnCode, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
-  type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
-  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserId
+  type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type OrderPackageStatus, type PackageId, type PackageItemSnapshot,
+  type PaymentDoc, type PaymentId, type PhotoReviewDoc, type RefundDoc, type RefundId, type ShipmentDoc, type StyleDoc, type UserId
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
-import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
+import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, findWhereChunked, getManyByIds, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
 import { bagStickerId, externalOrderIndexId, newPackageId, paymentId, shipmentId, weaverStockId } from "./ids.ts";
-import { refundWeaverDeposit } from "./ledger.ts";
+import { accrueYarnOnShippedTx, refundWeaverDeposit } from "./ledger.ts";
 import { findStockDocIdsForOrderReservation, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx } from "./stockLock.ts";
 import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, transitionPaymentStatus, transitionPhotoReviewTx, type StatusPatchInput } from "./transition.ts";
 import type { PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
@@ -101,22 +101,18 @@ export function escalateAftersaleOnLogisticsAdvance(
   nextStatus: "shipped" | "signed",
   noteSuffix?: string,
 ): Partial<Pick<OrderPackageDoc, "aftersaleState" | "aftersaleNote">> {
-  const st = pkg.aftersaleState;
-  const isCancelledPkg = pkg.status === "cancelled_full" || pkg.status === "cancelled_made";
+  const st = pkg.aftersaleState, isCancelledPkg = pkg.status === "cancelled_full" || pkg.status === "cancelled_made";
   if ((!st || st === "resolved") && !isCancelledPkg) return {};
-  if (nextStatus === "signed" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review" || st === "in_transit_intercept")) {
-    return {
-      aftersaleState: "signed_return_pending",
-      ...(noteSuffix ? { aftersaleNote: pkg.aftersaleNote ? `${pkg.aftersaleNote}；${noteSuffix}` : noteSuffix } : {}),
-    };
-  }
-  if (nextStatus === "shipped" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review")) {
-    return {
-      aftersaleState: "in_transit_intercept",
-      ...(noteSuffix ? { aftersaleNote: pkg.aftersaleNote ? `${pkg.aftersaleNote}；${noteSuffix}` : noteSuffix } : {}),
-    };
-  }
-  return {};
+  const nextState = nextStatus === "signed" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review" || st === "in_transit_intercept")
+    ? ("signed_return_pending" as const)
+    : nextStatus === "shipped" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review")
+      ? ("in_transit_intercept" as const)
+      : undefined;
+  if (!nextState) return {};
+  return {
+    aftersaleState: nextState,
+    ...(noteSuffix ? { aftersaleNote: pkg.aftersaleNote ? `${pkg.aftersaleNote}；${noteSuffix}` : noteSuffix } : {}),
+  };
 }
 export async function advanceShipmentToSignedTx(
   tx: DbReadWrite,
@@ -446,12 +442,155 @@ export async function splitPackageForPartialReturnTx(tx: TxDbAdapter, pkg: Order
   if (!(await tx.insert(COLLECTIONS.ORDER_PACKAGES, splitPkg)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `拆包包裹已存在：${splitPkg._id}`);
   if (pkg.channel === "douyin_online" && slice.returnedExternalIds.length > 0) {
     for (const extId of slice.returnedExternalIds) {
-      const idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId));
-      if (!idx) continue;
-      if (idx.packageId !== pkg._id || !detachedSet.has(idx.orderId)) throw new AppError(ERROR_CODES.CAS_CONFLICT, "外部订单索引归属与原包裹不匹配，拒绝跨包裹重指", { packageId: pkg._id, extId, actualPackageId: idx.packageId, actualOrderId: idx.orderId });
-      await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
+      await rebindFulfillmentExternalOrderIndexTx(tx, {
+        externalOrderId: extId, packageId: splitPkg._id, expectedPackageId: pkg._id, expectedOrderIds: detachedSet,
+      });
     }
   }
   if (opts.markDetachedOrdersRefunded) await markPackageOrdersRefundedTx(tx, slice.returnedOrderIds, opts.nowUtcMs);
   return { split: true as const, survivingPkg, splitPkg, ...(shipmentCancel ? { shipmentCancel } : {}), stockReleasedUnits };
+}
+
+export type ClassifiedExternalOrderIndex =
+  | { readonly kind: "fulfillment"; readonly doc: ExternalOrderIndexDoc }
+  | { readonly kind: "resale_dedup"; readonly doc: ExternalOrderIndexDoc }
+  | { readonly kind: "ambiguous"; readonly doc: ExternalOrderIndexDoc; readonly reason: string };
+
+const hasNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+export const extractDouyinExternalOrderId = (idx: Pick<ExternalOrderIndexDoc, "_id">): string =>
+  idx._id.startsWith("douyin_online:") ? idx._id.slice(14) : idx._id;
+
+export function classifyExternalOrderIndex(doc: ExternalOrderIndexDoc): ClassifiedExternalOrderIndex {
+  if (!extractDouyinExternalOrderId(doc).trim() || !hasNonEmptyStr(doc.orderId) || !hasNonEmptyStr(doc.packageId)) {
+    return { kind: "ambiguous", doc, reason: "缺少有效单号、订单或包裹归属" };
+  }
+  if (doc.returnStationResale !== undefined && typeof doc.returnStationResale !== "boolean") {
+    return { kind: "ambiguous", doc, reason: "returnStationResale 字段类型非法" };
+  }
+  const hasRef = hasNonEmptyStr(doc.resaleRefundId), p = doc.indexPurpose;
+  if (p === "fulfillment") return doc.returnStationResale === true || hasRef ? { kind: "ambiguous", doc, reason: "indexPurpose=fulfillment 与退货重售字段冲突" } : { kind: "fulfillment", doc };
+  if (p === "resale_dedup") return doc.returnStationResale === false || !hasRef ? { kind: "ambiguous", doc, reason: "indexPurpose=resale_dedup 缺少退货单归属或标记冲突" } : { kind: "resale_dedup", doc };
+  if (p !== undefined) return { kind: "ambiguous", doc, reason: `未知 indexPurpose 取值 (${String(p)})` };
+  if (doc.returnStationResale === true) return hasRef ? { kind: "resale_dedup", doc } : { kind: "ambiguous", doc, reason: "历史 returnStationResale=true 缺少 resaleRefundId 归属" };
+  return hasRef ? { kind: "ambiguous", doc, reason: "历史记录含 resaleRefundId 但未标 returnStationResale=true" } : { kind: "fulfillment", doc };
+}
+
+export const isFulfillmentExternalOrderIndex = (doc: ExternalOrderIndexDoc | null | undefined): doc is ExternalOrderIndexDoc =>
+  Boolean(doc && classifyExternalOrderIndex(doc).kind === "fulfillment");
+
+export async function getExternalOrderIndex(
+  db: DbReadWrite, externalOrderId: string, mode: "dedup" | "fulfillment",
+): Promise<ExternalOrderIndexDoc | null> {
+  const doc = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", externalOrderId.trim()));
+  return mode === "dedup" ? doc : (isFulfillmentExternalOrderIndex(doc) ? doc : null);
+}
+
+export async function accruePackageYarnOnShippedTx(
+  tx: DbReadWrite,
+  pkg: Pick<OrderPackageDoc, "_id" | "assignedWeaverId" | "legalEntityId" | "itemsSnapshot" | "isReadyStockReuse">,
+  nowUtcMs: number,
+): Promise<void> {
+  if (!pkg.assignedWeaverId) return;
+  const { yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
+  if (yarnAccrualTotal > 0) {
+    await accrueYarnOnShippedTx(tx, {
+      packageId: pkg._id, weaverId: pkg.assignedWeaverId, legalEntityId: pkg.legalEntityId,
+      yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: pkg.isReadyStockReuse, nowUtcMs,
+    });
+  }
+}
+export async function getExternalOrderIndices(
+  db: DbAdapter, externalOrderIds: readonly string[], mode: "dedup" | "fulfillment",
+): Promise<Map<string, ExternalOrderIndexDoc>> {
+  const keys = [...new Set(externalOrderIds.map((s) => s.trim()).filter(Boolean))].map((id) => externalOrderIndexId("douyin_online", id));
+  const out = new Map<string, ExternalOrderIndexDoc>();
+  for (const doc of (await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, keys)).values()) {
+    if (mode === "dedup" || isFulfillmentExternalOrderIndex(doc)) out.set(extractDouyinExternalOrderId(doc), doc);
+  }
+  return out;
+}
+
+export async function findExternalOrderIndicesByParent(
+  db: DbAdapter, parentIds: readonly string[], mode: "fulfillment" | "non_resale" = "fulfillment",
+): Promise<ExternalOrderIndexDoc[]> {
+  const clean = [...new Set(parentIds.map((s) => s.trim()).filter(Boolean))];
+  if (clean.length === 0) return [];
+  const rows = await findWhereChunked<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, "parentExternalOrderId", clean);
+  return rows.filter((d) => {
+    const kind = classifyExternalOrderIndex(d).kind;
+    return mode === "fulfillment" ? kind === "fulfillment" : kind !== "resale_dedup";
+  });
+}
+
+export async function reportAmbiguousExternalOrderIndices(
+  db: DbAdapter, ambiguous: ReadonlyArray<{ readonly doc: ExternalOrderIndexDoc; readonly reason: string }>, nowUtcMs: number, scene: string,
+): Promise<void> {
+  const seen = new Set<string>();
+  for (const { doc, reason } of ambiguous) {
+    if (seen.has(doc._id)) continue;
+    seen.add(doc._id);
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_dy_ambig_ext_idx_${extractDouyinExternalOrderId(doc)}`, userId: "admin", role: "admin", type: "order_issue", relatedId: doc._id,
+      content: `外部单号索引 ${doc._id}（场景 ${scene}）字段冲突或归属不明（${reason}），已隔离未自动绑定，请人工核查`, nowUtcMs, alertSeverity: "critical",
+    });
+  }
+}
+
+const buildFulfillmentIdx = (id: ExternalOrderIndexDoc["_id"], orderId: OrderId, packageId: PackageId, parentRaw: string | undefined, createdAt: number): ExternalOrderIndexDoc => {
+  const parent = parentRaw?.trim();
+  return { _id: id, orderId, packageId, ...(parent ? { parentExternalOrderId: parent } : {}), indexPurpose: "fulfillment", createdAt };
+};
+
+export async function insertFulfillmentExternalOrderIndex(
+  db: DbReadWrite,
+  p: { externalOrderId: string; orderId: OrderId; packageId: PackageId; parentExternalOrderId?: string; createdAt: number },
+): Promise<{ inserted: boolean; doc?: ExternalOrderIndexDoc }> {
+  const doc = buildFulfillmentIdx(externalOrderIndexId("douyin_online", p.externalOrderId.trim()), p.orderId, p.packageId, p.parentExternalOrderId, p.createdAt);
+  return (await db.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, doc)).inserted ? { inserted: true, doc } : { inserted: false };
+}
+
+export async function rebindFulfillmentExternalOrderIndexTx(
+  tx: DbReadWrite,
+  p: { externalOrderId: string; packageId: PackageId; expectedPackageId?: PackageId; expectedOrderIds?: ReadonlySet<string>; requireExisting?: boolean },
+): Promise<ExternalOrderIndexDoc | null> {
+  assertTxAdapter(tx, "rebindFulfillmentExternalOrderIndexTx");
+  const idx = await getExternalOrderIndex(tx, p.externalOrderId, "dedup");
+  if (!idx) {
+    if (p.requireExisting) throw new AppError(ERROR_CODES.NOT_FOUND, `外部订单索引不存在：${p.externalOrderId}`);
+    return null;
+  }
+  const cls = classifyExternalOrderIndex(idx);
+  if (cls.kind !== "fulfillment") {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "外部订单索引非有效履约用途，拒绝重指包裹", { extId: p.externalOrderId, kind: cls.kind, ...(cls.kind === "ambiguous" ? { reason: cls.reason } : {}) });
+  }
+  if ((p.expectedPackageId && idx.packageId !== p.expectedPackageId) || (p.expectedOrderIds && !p.expectedOrderIds.has(idx.orderId))) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "外部订单索引归属与原包裹不匹配，拒绝跨包裹重指", { packageId: p.expectedPackageId, extId: p.externalOrderId, actualPackageId: idx.packageId, actualOrderId: idx.orderId });
+  }
+  const next = buildFulfillmentIdx(idx._id, idx.orderId, p.packageId, idx.parentExternalOrderId, idx.createdAt);
+  await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, next);
+  return next;
+}
+
+export async function claimResaleDedupExternalOrderIndexTx(
+  tx: DbReadWrite,
+  p: { externalOrderId: string; orderId: OrderId; packageId: PackageId; resaleRefundId: RefundId; createdAt: number; onExistingFulfillment: (existing: ExternalOrderIndexDoc) => Promise<void> },
+): Promise<ExternalOrderIndexDoc> {
+  assertTxAdapter(tx, "claimResaleDedupExternalOrderIndexTx");
+  const extId = p.externalOrderId.trim(), key = externalOrderIndexId("douyin_online", extId);
+  const existing = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, key);
+  const resaleDoc: ExternalOrderIndexDoc = {
+    _id: key, orderId: p.orderId, packageId: p.packageId, indexPurpose: "resale_dedup", returnStationResale: true, resaleRefundId: p.resaleRefundId,
+    createdAt: existing?.createdAt ?? p.createdAt,
+  };
+  if (!existing) {
+    if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被并发登记，请刷新重试`);
+    return resaleDoc;
+  }
+  const cls = classifyExternalOrderIndex(existing);
+  if (cls.kind === "ambiguous") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `重售订单号 ${extId} 的历史索引存在字段冲突或归属不明（${cls.reason}），已隔离禁止自动覆盖，请人工核查`, { idxId: existing._id, reason: cls.reason });
+  if (cls.kind === "resale_dedup") {
+    if (existing.resaleRefundId !== p.resaleRefundId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `重售订单号 ${extId} 已被其他退货重售单占用`);
+  } else await p.onExistingFulfillment(existing);
+  await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, resaleDoc);
+  return resaleDoc;
 }

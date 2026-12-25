@@ -5,16 +5,16 @@ import {
 import { runBounded } from "../../kit/concurrency.ts";
 import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
-import { accrueYarnOnShippedTx } from "../../kit/ledger.ts";
 import {
-  advanceShipmentToSignedTx, escalateAftersaleOnLogisticsAdvance, markPackageOrdersFulfilledTx,
-  mustCasPatchDoc, pushToMapList, shouldSkipVoidedTrackOnActive, sumPackageCraftAndYarn, voidedTrackingPatch,
+  accruePackageYarnOnShippedTx, advanceShipmentToSignedTx, escalateAftersaleOnLogisticsAdvance, getExternalOrderIndex,
+  isFulfillmentExternalOrderIndex, markPackageOrdersFulfilledTx, mustCasPatchDoc, pushToMapList,
+  reportAmbiguousExternalOrderIndices, shouldSkipVoidedTrackOnActive, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../../kit/speed.ts";
 import { reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
 import { mustTransitionDoc, reconcileCancelledShipmentPickupTx } from "../../kit/transition.ts";
 import {
-  assertBatchArray, ensureCriticalAlertTicket, isPlainRowObject, mergeAnomalyTypes,
+  assertBatchArray, collectDouyinLookupIds, ensureCriticalAlertTicket, isPlainRowObject, mergeAnomalyTypes,
   resolveDouyinExternalOrderIndices, safeTrimStr, sameStringList, validateLogisticsTimestamps,
   type LogisticsUpdateCounts, type ShipmentMetaInput,
 } from "./shared.ts";
@@ -108,8 +108,8 @@ function isLogisticsSyncNoOp(
 
 export async function syncDouyinPackageLogistics(
   db: DbAdapter, pkgCache: Map<string, OrderPackageDoc>, packageId: string,
-  row: Pick<DouyinLogisticsCsvRow, "trackingNo" | "carrierCode" | "courierName" | "courierPhone" | "stationPhone" | "pickedUpAtMs" | "signedAtMs" | "anomalyTypes" | "shippingCostFen">,
-  now: number, counts: LogisticsUpdateCounts, shipCache?: Map<string, ShipmentDoc>,
+  row: Pick<DouyinLogisticsCsvRow, "externalOrderId" | "trackingNo" | "carrierCode" | "courierName" | "courierPhone" | "stationPhone" | "pickedUpAtMs" | "signedAtMs" | "anomalyTypes" | "shippingCostFen">,
+  now: number, counts: LogisticsUpdateCounts, shipCache: Map<string, ShipmentDoc>,
   deferredWeaverStats?: Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }>,
 ): Promise<{ casConflict: boolean }> {
   if (hasCancelledLogisticsRowStatus(row)) return { casConflict: false };
@@ -119,76 +119,68 @@ export async function syncDouyinPackageLogistics(
   const cleanCostFen = row.shippingCostFen !== undefined ? asNonNegativeFen(row.shippingCostFen) : undefined;
   const hasMeta = cleanCostFen !== undefined || Boolean(row.anomalyTypes?.length || cleanTracking || cleanCarrier || cleanCourierName || cleanCourierPhone || cleanStationPhone);
   if (!hasRealPickup && !hasMeta) return { casConflict: false };
-  const sId = shipmentId(packageId);
-  const meta: ShipmentMetaInput = { shipId: sId, packageId, trackingNo: cleanTracking, carrierCode: cleanCarrier, courierName: cleanCourierName, courierPhone: cleanCourierPhone, stationPhone: cleanStationPhone, anomalyTypes: row.anomalyTypes, shippingCostFen: cleanCostFen, now };
+  const cleanRowExtId = safeTrimStr(row.externalOrderId);
+  const metaBase = { trackingNo: cleanTracking, carrierCode: cleanCarrier, courierName: cleanCourierName, courierPhone: cleanCourierPhone, stationPhone: cleanStationPhone, anomalyTypes: row.anomalyTypes, shippingCostFen: cleanCostFen, now };
   const pkgHint = pkgCache.get(packageId);
-  if (pkgHint) {
-    if (shipCache !== undefined) { if (isLogisticsSyncNoOp(pkgHint, shipCache.get(sId), meta, pickedUpAtMs, signedAtMs)) return { casConflict: false }; }
-    else {
-      const st = pkgHint.status;
-      const isCancelledWithTrack = (st === "cancelled_full" || st === "cancelled_made") && Boolean(cleanTracking);
-      const canAdvance = ((st === "ready_to_ship" || st === "manual_hold") && (Boolean(cleanTracking) || hasRealPickup)) || (Boolean(signedAtMs) && st === "shipped");
-      const needsAftersaleUpgrade = (st === "shipped" && (pkgHint.aftersaleState === "cancel_pickup_pending" || pkgHint.aftersaleState === "pending_review")) || (st === "signed" && (pkgHint.aftersaleState === "cancel_pickup_pending" || pkgHint.aftersaleState === "pending_review" || pkgHint.aftersaleState === "in_transit_intercept"));
-      if (!isCancelledWithTrack && !canAdvance && !needsAftersaleUpgrade && !((st === "ready_to_ship" || st === "shipped" || st === "signed") && hasMeta)) return { casConflict: false };
-    }
+  if (pkgHint && isLogisticsSyncNoOp(pkgHint, shipCache.get(shipmentId(packageId)), metaBase, pickedUpAtMs, signedAtMs)) {
+    return { casConflict: false };
   }
   type SyncTxResult = {
     pickupScheduledMoved: boolean; shippedMoved: boolean; signedMoved: boolean;
-    latestPkg: OrderPackageDoc | undefined; latestShip: ShipmentDoc | undefined;
+    effectivePkgId: string; latestPkg: OrderPackageDoc | undefined; latestShip: ShipmentDoc | undefined;
     cancelledLiveTrackAlert: { trackingNo: string; pkgStatus: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; phantomStockShortage?: number } | undefined;
   };
-  const noopTx = (latestPkg?: OrderPackageDoc, latestShip?: ShipmentDoc): SyncTxResult => ({
-    pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg, latestShip, cancelledLiveTrackAlert: undefined,
+  const noopTx = (effectivePkgId = packageId, latestPkg?: OrderPackageDoc, latestShip?: ShipmentDoc): SyncTxResult => ({
+    pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, effectivePkgId, latestPkg, latestShip, cancelledLiveTrackAlert: undefined,
   });
   let res: SyncTxResult | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       res = await db.transaction(async (tx): Promise<SyncTxResult> => {
-        const typedPkgId = asPackageId(packageId);
+        let typedPkgId = asPackageId(packageId);
+        if (cleanRowExtId) {
+          const txIdx = await getExternalOrderIndex(tx, cleanRowExtId, "dedup");
+          if (txIdx) {
+            if (!isFulfillmentExternalOrderIndex(txIdx)) return noopTx();
+            typedPkgId = txIdx.packageId;
+          }
+        }
+        const effPkgId = typedPkgId as string, sId = shipmentId(typedPkgId);
+        const meta: ShipmentMetaInput = { shipId: sId, packageId: effPkgId, ...metaBase };
         let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, typedPkgId);
-        if (!curPkg) return noopTx();
+        if (!curPkg) return noopTx(effPkgId);
         let curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
         if ((curPkg.status === "cancelled_full" || curPkg.status === "cancelled_made") && cleanTracking) {
-          if (curShip?.voidedTrackingNos?.includes(cleanTracking)) return noopTx(curPkg, curShip);
+          if (curShip?.voidedTrackingNos?.includes(cleanTracking)) return noopTx(effPkgId, curPkg, curShip);
           if (curShip && curShip.trackingNo === cleanTracking && curPkg.aftersaleState === "resolved" && (curShip.status === "cancelled" || curShip.status === "signed") && (!hasRealPickup || Boolean(curShip.pickedUpAt))) {
-            return noopTx(curPkg, curShip);
+            return noopTx(effPkgId, curPkg, curShip);
           }
           const shipTarget: ShipmentDoc["status"] = signedAtMs ? "signed" : hasRealPickup ? "in_transit" : "pickup_scheduled";
           const pkgAftersale: NonNullable<OrderPackageDoc["aftersaleState"]> = signedAtMs ? "signed_return_pending" : hasRealPickup ? "in_transit_intercept" : "cancel_pickup_pending";
           const { commonPatch } = computeShipmentPatch(curShip, meta, true, shipTarget);
+          const cancShipErr = (act: string) => `取消包裹${act}运单并发冲突 (${sId})`;
           if (!curShip) {
             const freshShip: ShipmentDoc = {
               _id: sId, packageId: typedPkgId, fulfillMode: "douyin_online", ...commonPatch,
               ...(hasRealPickup ? { pickedUpAt: pickedUpAtMs ?? signedAtMs ?? now } : {}),
               pickupRetryCount: 0, status: shipTarget, version: 1, updatedAt: now,
             };
-            const ins = await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, freshShip);
-            if (!ins.inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹补建运单并发冲突 (${sId})`);
+            if (!(await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, freshShip)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, cancShipErr("补建"));
             curShip = freshShip;
           } else {
-            const pickupMetaPatch = {
-              ...commonPatch,
-              ...(hasRealPickup ? { pickedUpAt: curShip.pickedUpAt ?? pickedUpAtMs ?? signedAtMs ?? now } : {}),
-            };
+            const pickupMetaPatch = { ...commonPatch, ...(hasRealPickup ? { pickedUpAt: curShip.pickedUpAt ?? pickedUpAtMs ?? signedAtMs ?? now } : {}) };
             if (curShip.status === shipTarget) {
-              curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, pickupMetaPatch, now, `取消包裹更新运单并发冲突 (${sId})`);
+              curShip = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, curShip, pickupMetaPatch, now, cancShipErr("更新"));
             } else if (canTransition(SHIPMENT_STATUS_SPEC, curShip.status, shipTarget)) {
-              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipTarget, pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, shipTarget, pickupMetaPatch, now, cancShipErr("流转"));
             } else if (curShip.status === "pickup_scheduled" && shipTarget === "signed") {
-              const midShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
-              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, midShip, "signed", pickupMetaPatch, now, `取消包裹流转运单并发冲突 (${sId})`);
+              const midShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", pickupMetaPatch, now, cancShipErr("流转"));
+              curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, midShip, "signed", pickupMetaPatch, now, cancShipErr("流转"));
             } else {
               const shipConflict = await reconcileCancelledShipmentPickupTx(
-                tx,
-                curShip._id,
-                (c) => c.version === curShip!.version && c.status === curShip!.status,
-                shipTarget,
-                () => pickupMetaPatch,
-                now,
+                tx, curShip._id, (c) => c.version === curShip!.version && c.status === curShip!.status, shipTarget, () => pickupMetaPatch, now,
               );
-              if (!shipConflict.updated || !shipConflict.doc) {
-                throw new AppError(ERROR_CODES.CAS_CONFLICT, `取消包裹更新运单并发冲突 (${sId})`);
-              }
+              if (!shipConflict.updated || !shipConflict.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, cancShipErr("更新"));
               curShip = shipConflict.doc;
             }
           }
@@ -204,12 +196,14 @@ export async function syncDouyinPackageLogistics(
             aftersaleNote: `已取消包裹收到抖店活跃运单 ${cleanTracking}，已置为待撤件/拦截告警，请立即处理`,
           }, now, `取消包裹更新告警状态并发冲突 (${packageId})`);
           return {
-            pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip ?? undefined,
+            ...noopTx(effPkgId, curPkg, curShip ?? undefined),
             cancelledLiveTrackAlert: { trackingNo: cleanTracking, pkgStatus: curPkg.status, weaverId: curPkg.assignedWeaverId, phantomStockShortage },
           };
         }
-        if (shouldSkipVoidedTrackOnActive(curPkg.status, curShip ?? undefined, cleanTracking, pickedUpAtMs)) return noopTx(curPkg, curShip ?? undefined);
-        if (curShip && (curShip.status === "cancelled" || curShip.status === "lost_or_damaged")) return noopTx(curPkg, curShip);
+        if (shouldSkipVoidedTrackOnActive(curPkg.status, curShip ?? undefined, cleanTracking, pickedUpAtMs)) return noopTx(effPkgId, curPkg, curShip ?? undefined);
+        if (curShip && (curShip.status === "cancelled" || curShip.status === "lost_or_damaged")) return noopTx(effPkgId, curPkg, curShip);
+        const PICKUP_NOTE = "物流回导检测到快递已揽收，已自动升格为在途拦截";
+        const SIGN_NOTE = "物流回导检测到包裹已签收，已自动升格为签收退货待处理";
         let pickupScheduledMoved = false, shippedMoved = false, signedMoved = false;
         if (cleanTracking && !hasRealPickup && curPkg.status === "ready_to_ship") {
           const r = await upsertOrAdvanceShipmentTx(tx, curShip, meta, { targetStatus: "pickup_scheduled", createIfMissing: true, onlyFromStatus: "ready_to_ship", patchIfAtTarget: true, overwriteTracking: true });
@@ -217,13 +211,13 @@ export async function syncDouyinPackageLogistics(
         }
         if (hasRealPickup && (curPkg.status === "ready_to_ship" || (curPkg.status === "manual_hold" && curShip?.status === "pickup_scheduled"))) {
           const effectivePickupMs = pickedUpAtMs ?? signedAtMs ?? now;
-          const shipAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", "物流回导检测到快递已揽收，已自动升格为在途拦截");
+          const shipAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", PICKUP_NOTE);
           curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "shipped", { shippedAt: effectivePickupMs, ...shipAftersalePatch }, now, `包裹揽收流转并发冲突 (${packageId})`);
           shippedMoved = true;
           curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, { targetStatus: "in_transit", createIfMissing: true, overwriteTracking: true, pickedUpAt: effectivePickupMs })).ship;
         }
         if (signedAtMs && curPkg.status === "shipped") {
-          const signAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "signed", "物流回导检测到包裹已签收，已自动升格为签收退货待处理");
+          const signAftersalePatch = escalateAftersaleOnLogisticsAdvance(curPkg, "signed", SIGN_NOTE);
           curPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "signed", { signedAt: signedAtMs, settleEligibleAt: signedAtMs + 7 * DAY_MS, ...signAftersalePatch }, now, `包裹签收流转并发冲突 (${packageId})`);
           signedMoved = true;
           if (curShip && curShip.status !== "signed") {
@@ -237,24 +231,16 @@ export async function syncDouyinPackageLogistics(
           }
           await markPackageOrdersFulfilledTx(tx, curPkg, now);
         }
-        if ((shippedMoved || signedMoved) && curPkg.assignedWeaverId) {
-          const { yarnAccrualTotal } = sumPackageCraftAndYarn(curPkg);
-          if (yarnAccrualTotal > 0) {
-            await accrueYarnOnShippedTx(tx, {
-              packageId: curPkg._id, weaverId: curPkg.assignedWeaverId,
-              legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: curPkg.isReadyStockReuse, nowUtcMs: now,
-            });
-          }
-        }
+        if (shippedMoved || signedMoved) await accruePackageYarnOnShippedTx(tx, curPkg, now);
         if (curPkg.status === "shipped" && (curPkg.aftersaleState === "cancel_pickup_pending" || curPkg.aftersaleState === "pending_review")) {
-          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", "物流回导检测到快递已揽收，已自动升格为在途拦截"), now, `包裹售后升格并发冲突 (${packageId})`);
+          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "shipped", PICKUP_NOTE), now, `包裹售后升格并发冲突 (${packageId})`);
         } else if (curPkg.status === "signed" && (curPkg.aftersaleState === "cancel_pickup_pending" || curPkg.aftersaleState === "pending_review" || curPkg.aftersaleState === "in_transit_intercept")) {
-          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "signed", "物流回导检测到包裹已签收，已自动升格为签收退货待处理"), now, `包裹售后升格并发冲突 (${packageId})`);
+          curPkg = await mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, escalateAftersaleOnLogisticsAdvance(curPkg, "signed", SIGN_NOTE), now, `包裹售后升格并发冲突 (${packageId})`);
         }
         if (!pickupScheduledMoved && !shippedMoved && !signedMoved && hasMeta && (curPkg.status === "ready_to_ship" || curPkg.status === "shipped" || curPkg.status === "signed")) {
           curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, { overwriteTracking: false })).ship;
         }
-        return { pickupScheduledMoved, shippedMoved, signedMoved, latestPkg: curPkg, latestShip: curShip ?? undefined, cancelledLiveTrackAlert: undefined };
+        return { pickupScheduledMoved, shippedMoved, signedMoved, effectivePkgId: effPkgId, latestPkg: curPkg, latestShip: curShip ?? undefined, cancelledLiveTrackAlert: undefined };
       });
       break;
     } catch (err: unknown) {
@@ -266,20 +252,21 @@ export async function syncDouyinPackageLogistics(
     }
   }
   if (!res) return { casConflict: true };
+  const targetPkgId = res.effectivePkgId;
   if (res.cancelledLiveTrackAlert) {
     const shortageHint = (res.cancelledLiveTrackAlert.phantomStockShortage ?? 0) > 0 ? `；原回库现货已部分被占用（缺口 ${res.cancelledLiveTrackAlert.phantomStockShortage} 件），请核销防超卖` : "";
     await ensureCriticalAlertTicket(db, {
-      _id: `tkt_dy_cancelled_live_track_${packageId}_${res.cancelledLiveTrackAlert.trackingNo}`,
-      userId: res.cancelledLiveTrackAlert.weaverId ?? "admin", role: "weaver", type: "after_sale", relatedId: packageId, nowUtcMs: now,
-      content: `已取消包裹 ${packageId}（状态 ${res.cancelledLiveTrackAlert.pkgStatus}）收到抖店活跃运单 ${res.cancelledLiveTrackAlert.trackingNo}，已置为待撤件/拦截告警，请立即处理并提醒织女勿交快递员${shortageHint}`,
+      _id: `tkt_dy_cancelled_live_track_${targetPkgId}_${res.cancelledLiveTrackAlert.trackingNo}`,
+      userId: res.cancelledLiveTrackAlert.weaverId ?? "admin", role: "weaver", type: "after_sale", relatedId: targetPkgId, nowUtcMs: now,
+      content: `已取消包裹 ${targetPkgId}（状态 ${res.cancelledLiveTrackAlert.pkgStatus}）收到抖店活跃运单 ${res.cancelledLiveTrackAlert.trackingNo}，已置为待撤件/拦截告警，请立即处理并提醒织女勿交快递员${shortageHint}`,
     });
   }
   if (res.shippedMoved && res.latestPkg) {
     const stat = { pkg: res.latestPkg, shippedAtMs: now, ...(cleanCarrier ? { resetCarrier: cleanCarrier } : {}) };
     if (deferredWeaverStats) deferredWeaverStats.push(stat); else await applyShippedWeaverStatsBatch(db, [stat]);
   }
-  if (res.latestPkg) pkgCache.set(packageId, res.latestPkg);
-  if (res.latestShip && shipCache) shipCache.set(sId, res.latestShip);
+  if (res.latestPkg) pkgCache.set(targetPkgId, res.latestPkg);
+  if (res.latestShip) shipCache.set(shipmentId(targetPkgId), res.latestShip);
   if (res.pickupScheduledMoved) counts.pickupScheduledUpdated++;
   if (res.shippedMoved) counts.shippedUpdated++;
   if (res.signedMoved) counts.signedUpdated++;
@@ -332,21 +319,24 @@ export async function importDouyinLogisticsCsv(
   }
   if (blockingErrors.length > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, blockingErrors.join("；"), { errors: blockingErrors });
   const activeRows = params.rows.filter((r) => !hasCancelledLogisticsRowStatus(r));
-  if (activeRows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] };
   const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(activeRows);
-  const lookupIds = dedupedRows.flatMap((r) => (r.parentExternalOrderId ? [r.externalOrderId, r.parentExternalOrderId] : [r.externalOrderId]));
-  const resolvedIdxMap = await resolveDouyinExternalOrderIndices(db, lookupIds);
-  const allTargetPkgIds = [...new Set([...resolvedIdxMap.values()].flat().filter((idx) => !idx.returnStationResale).map((idx) => idx.packageId).filter(Boolean))];
+  const resolvedIdx = await resolveDouyinExternalOrderIndices(db, collectDouyinLookupIds(dedupedRows));
+  if (resolvedIdx.ambiguous.size > 0) {
+    await reportAmbiguousExternalOrderIndices(db, [...resolvedIdx.ambiguous.values()], now, "douyin_logistics_csv");
+  }
+  const allTargetPkgIds = [...new Set([...resolvedIdx.byId.values()].flat().map((idx) => idx.packageId).filter(Boolean))];
   const [pkgCache, shipCache] = await Promise.all([
     getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, allTargetPkgIds),
     getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, allTargetPkgIds.map((pid) => shipmentId(pid))),
   ]);
   const counts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 }, notFoundIds: string[] = [], casConflictIds: string[] = [], casConflictExternalOrderIds: string[] = [], rowsByPkgId = new Map<string, DouyinLogisticsCsvRow[]>();
   for (const r of dedupedRows) {
-    const directMatches = resolvedIdxMap.get(r.externalOrderId) ?? [];
-    const matchedIndices = directMatches.length > 0 ? directMatches : (r.parentExternalOrderId ? (resolvedIdxMap.get(r.parentExternalOrderId) ?? []) : []);
-    if (matchedIndices.length > 0 && matchedIndices.every((idx) => idx.returnStationResale)) continue;
-    const targetPkgIds = [...new Set(matchedIndices.filter((idx) => !idx.returnStationResale).map((idx) => idx.packageId).filter((pid) => pkgCache.has(pid)))];
+    if (resolvedIdx.resaleIds.has(r.externalOrderId)) continue;
+    if (resolvedIdx.ambiguous.has(r.externalOrderId)) { notFoundIds.push(r.externalOrderId); continue; }
+    const directMatches = resolvedIdx.byId.get(r.externalOrderId) ?? [];
+    const matchedIndices = directMatches.length > 0 ? directMatches : (r.parentExternalOrderId ? (resolvedIdx.byId.get(r.parentExternalOrderId) ?? []) : []);
+    if (matchedIndices.length === 0 && r.parentExternalOrderId && resolvedIdx.resaleIds.has(r.parentExternalOrderId)) continue;
+    const targetPkgIds = [...new Set(matchedIndices.map((idx) => idx.packageId).filter((pid) => pkgCache.has(pid)))];
     if (targetPkgIds.length === 0) { notFoundIds.push(r.externalOrderId); continue; }
     for (const pid of targetPkgIds) pushToMapList(rowsByPkgId, pid, r);
   }

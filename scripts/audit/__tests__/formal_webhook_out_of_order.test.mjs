@@ -164,8 +164,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "orderLifecycle.ts skip aftersale escalation on signed advance",
         "packages/cloud/src/kit/orderLifecycle.ts",
-        'aftersaleState: "signed_return_pending",',
-        'aftersaleState: "resolved",',
+        '? ("signed_return_pending" as const)',
+        '? ("resolved" as const)',
       ],
     ];
     for (const [label, rel, search, replace] of tier1Mutations) {
