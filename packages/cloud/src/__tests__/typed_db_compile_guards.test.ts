@@ -23,6 +23,7 @@ import {
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
+  type PaymentDoc,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
   type ReviewDecisionDoc,
@@ -38,6 +39,7 @@ import {
   acceptPackageDispatchOfferTx,
   acquireConfigLease,
   atomicMutateWeaverStockDoc,
+  atomicPatchStateDoc,
   cancelPackageShipmentAndStickerTx,
   cancelStalePendingOfferTx,
   casPatchDoc,
@@ -55,6 +57,7 @@ import {
   revokePackageActiveOfferTx,
   splitPackageForPartialReturnTx,
   transitionDoc,
+  transitionPaymentStatus,
   transitionPhotoReviewTx,
   transitionStatus,
   weaverAccountId,
@@ -65,7 +68,7 @@ import {
   type DbAdapter,
   type TxDbAdapter,
 } from "../index.ts";
-import { T0, makeMockWxDb, mkOffer, mkOrder, mkPkg, mkReview, mkStock, mkWeaver } from "./_helpers.ts";
+import { T0, makeMockWxDb, mkOffer, mkOrder, mkPayment, mkPkg, mkReview, mkStock, mkWeaver } from "./_helpers.ts";
 
 // Exhaustive 30-collection compile-time proof for CollectionDocMap
 type _AssertAllCollectionsMapped = CollectionName extends keyof CollectionDocMap
@@ -88,6 +91,7 @@ async function _compileTimeNegativeProofs(
   audit: AuditLogDoc,
   pkg: OrderPackageDoc,
   ord: OrderDoc,
+  pay: PaymentDoc,
   ship: ShipmentDoc,
   funnel: RecruitFunnelDoc,
   stock: WeaverStockDoc,
@@ -280,6 +284,20 @@ async function _compileTimeNegativeProofs(
   await insertPhotoReviewTx(db, review);
   // @ts-expect-error transitionPhotoReviewTx requires TxDbAdapter
   await transitionPhotoReviewTx(db, review, "approved", undefined, T0);
+
+  // 13. PAYMENTS is state-machine controlled (PR-12a)
+  // @ts-expect-error PAYMENTS forbids direct put
+  await db.put(COLLECTIONS.PAYMENTS, pay);
+  // @ts-expect-error PAYMENTS forbids direct tx.put
+  await tx.put(COLLECTIONS.PAYMENTS, pay);
+  // @ts-expect-error PAYMENTS forbids direct atomicUpdate
+  await db.atomicUpdate(COLLECTIONS.PAYMENTS, pay._id, () => true, (p) => ({ ...p, status: "paid" }));
+  // @ts-expect-error PAYMENTS forbids direct tx.atomicUpdate
+  await tx.atomicUpdate(COLLECTIONS.PAYMENTS, pay._id, () => true, (p) => ({ ...p, status: "closed" }));
+  // @ts-expect-error PAYMENTS forbids direct remove
+  await db.remove(COLLECTIONS.PAYMENTS, pay._id);
+  // @ts-expect-error atomicPatchStateDoc forbids mutating PAYMENTS.status
+  await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, pay._id, () => true, () => ({ status: "paid" }));
 
   // Positive proofs: other legal ORDER_PACKAGES transitions remain allowed at compile time
   await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch");
@@ -637,4 +655,31 @@ test("Runtime PR-11a guards enforce REVIEW_DECISIONS append-only immutability an
     () => transitionPhotoReviewTx(mem as unknown as TxDbAdapter, rev, "approved", undefined, T0),
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
   );
+});
+
+test("Runtime PR-12a PAYMENTS guard rejects direct put/remove/status atomicUpdate across InMemoryDb, tx, and WxCloudDbAdapter and enforces PAYMENT_STATUS_SPEC", async () => {
+  const mem = new InMemoryDb();
+  const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
+  const pay = mkPayment("ord_rt_12a", { status: "init" });
+  await mem.insert(COLLECTIONS.PAYMENTS, pay);
+
+  for (const adapter of [mem, wx] as const) {
+    await assert.rejects(() => (adapter as any).put(COLLECTIONS.PAYMENTS, pay), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).remove(COLLECTIONS.PAYMENTS, pay._id), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (adapter as any).atomicUpdate(COLLECTIONS.PAYMENTS, pay._id, () => true, (p: PaymentDoc) => ({ ...p, status: "paid" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (atomicPatchStateDoc as any)(adapter, COLLECTIONS.PAYMENTS, pay._id, () => true, () => ({ status: "paid" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  }
+  await mem.transaction(async (tx) => {
+    await assert.rejects(() => (tx as any).put(COLLECTIONS.PAYMENTS, pay), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+    await assert.rejects(() => (tx as any).atomicUpdate(COLLECTIONS.PAYMENTS, pay._id, () => true, (p: PaymentDoc) => ({ ...p, status: "paid" })), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  });
+
+  // Legal transitions init -> paid -> closed work, while illegal paid -> init throws INVALID_STATE_TRANSITION
+  assert.equal((await transitionPaymentStatus(mem, pay._id, "paid", (c) => c.status === "init", () => ({ wxTransactionId: "WX_RT_12A", paidAt: T0 }))).updated, true);
+  await assert.rejects(
+    () => transitionPaymentStatus(mem, pay._id, "init", () => true),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await transitionPaymentStatus(mem, pay._id, "closed", (c) => c.status === "paid")).updated, true);
+  assert.equal((await transitionPaymentStatus(mem, pay._id, "init", (c) => c.status === "closed")).updated, true);
 });

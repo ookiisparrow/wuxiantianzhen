@@ -27,8 +27,8 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "0738f07";
-export const SYNC_COVERED_SHA256 = "487e51b84e75899a44b63d2783d7be6b128c933803c7a2f3ddf94a628cb859f4";
+export const SYNC_COMMIT = "da0b227";
+export const SYNC_COVERED_SHA256 = "05e8d9f3275d4905f32432d08c3a2bdfab2e915031fdac4e36957c8b1ceaaf17";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
@@ -344,7 +344,8 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
             "await opts.resolvePendingRefund({ refundId: refDoc._id,",
             'if (eventType && eventType !== "TRANSACTION.SUCCESS") return { ignoredEventType: eventType };',
             'if (tradeState !== "SUCCESS") return { ignoredTradeState: tradeState ?? "UNKNOWN" };',
-            "if (paidTotal !== payDoc.amountFen) throw fErr(",
+            "const expectedFen = payDoc?.amountFen ?? ordDoc?.totalPaidFen;",
+            "if (paidTotal !== expectedFen) throw fErr(",
             "return opts.handleWxPaySuccess({ orderId, wxTransactionId });",
           ],
         ),

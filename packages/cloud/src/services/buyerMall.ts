@@ -14,19 +14,19 @@ import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, isRetry
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
 import { bagStickerId, ledgerKeyPay, newOrderId, paymentId, refundId } from "../kit/ids.ts";
 import { postLedgerPair } from "../kit/ledger.ts";
-import { buildPackageItemSnapshot, markPackageOrdersRefundedTx, reversePackageInTx } from "../kit/orderLifecycle.ts";
+import { buildPackageItemSnapshot, callWxInitiateRefund, emitRefundAlert, markPackageOrdersRefundedTx, raiseRefundFailedAlert, reversePackageInTx, saveRefundingWxIdIfPresent } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import {
   STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation,
   releaseStockReservationForOrderOrPackage, reserveReadyStock,
 } from "../kit/stockLock.ts";
-import { mustTransitionDoc, transitionOrderStatus } from "../kit/transition.ts";
+import { mustTransitionDoc, transitionOrderStatus, transitionPaymentStatus } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
 import {
-  IN_MAKING_STATUSES, assertRefundTriggerAllowed, callWxInitiateRefund, cancelScheduledMpPickupForRefund,
-  executeWxRefundWithRevert, listBuyerOrders, projectDoubleBlindWeaverIdentity, raiseRefundFailedAlert, resolvePendingRefundByAdmin,
-  saveRefundingWxIdIfPresent, type BuyerOrderHistoryItem,
+  IN_MAKING_STATUSES, assertRefundTriggerAllowed, cancelScheduledMpPickupForRefund,
+  executeWxRefundWithRevert, listBuyerOrders, projectDoubleBlindWeaverIdentity, resolvePendingRefundByAdmin,
+  type BuyerOrderHistoryItem,
 } from "./buyerMall/helpers.ts";
 import {
   completeReturnStationResale, confirmDouyinPickupCancelled, recordCourierClaimRecovery,
@@ -77,6 +77,8 @@ async function evaluateProductSellability(
   })[prod._id]!;
 }
 
+const orderPaymentId = (ord: Pick<OrderDoc, "_id" | "paymentId">) => ord.paymentId ?? paymentId(ord._id);
+
 async function findExistingMpPackageOrThrow(db: DbAdapter, orderId: string, deterministicPkgId: PackageId): Promise<{ packageId: string; alreadyProcessed: true }> {
   const existing = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId)) ?? (await findFirst<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, { orderIds: orderId }));
   if (existing) return { packageId: existing._id, alreadyProcessed: true };
@@ -111,7 +113,7 @@ export async function createMpBuyerOrder(
         throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付或处理，请勿重复下单");
       }
       if (existingOrd.status === "unpaid") {
-        const existingPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, existingOrd.paymentId ?? paymentId(ordId));
+        const existingPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(existingOrd));
         if (existingPay) return { order: existingOrd, payment: existingPay, ...(existingOrd.reservedStockDocId ? { reservedStockDocId: existingOrd.reservedStockDocId } : {}), timeExpireIso: new Date(Math.max(existingOrd.createdAt + STOCK_RESERVE_TTL_MS, now + STOCK_RESERVE_TTL_MS)).toISOString(), reused: true };
       } else if (existingOrd.status === "closed") {
         reopeningClosedOrder = true;
@@ -155,6 +157,7 @@ export async function createMpBuyerOrder(
       return !hasAntiSelfTokenOverlap(buildWeaverAntiSelfTokens(w, candAddrs.filter((a) => a.ownerUserId === w._id)), buyerTokens);
     });
   }
+  const soldOutErr = "现货刚刚被抢光啦，请稍后再试";
   const { orderDoc, reservedStockWeaverId, reservedStockDocId, reused } = await db.transaction(async (tx) => {
     let chosenWeaverId: string | undefined, chosenStockDocId: string | undefined;
     if (needsReadyStockLock) {
@@ -162,7 +165,7 @@ export async function createMpBuyerOrder(
         const r = await reserveReadyStock(tx, { weaverId: candidate.weaverId, skuCode: prod.skuCode, orderId: ordId, qty, nowUtcMs: now });
         if (r.reserved) { chosenWeaverId = candidate.weaverId; chosenStockDocId = r.doc?._id ?? candidate._id; break; }
       }
-      if (!chosenWeaverId) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
+      if (!chosenWeaverId) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, soldOutErr);
     }
     const nextOrderDoc: OrderDoc = {
       _id: ordId, channel: "mp_wechat", ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), buyerUserId: buyerId,
@@ -176,7 +179,12 @@ export async function createMpBuyerOrder(
       const { _id: _omitId, status: _omitStatus, ...reopenFields } = nextOrderDoc;
       const reopened = await transitionOrderStatus(tx, ordId, "unpaid", (cur) => cur.status === "closed" && cur.buyerUserId === params.buyerUserId, () => ({ ...reopenFields, reservedStockDocId: nextOrderDoc.reservedStockDocId }), now);
       if (!reopened.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "原超时关闭订单状态已变化，请重试");
-      await tx.put(COLLECTIONS.PAYMENTS, paymentDoc);
+      const { _id: _omitPayId, status: _omitPayStatus, ...payReset } = paymentDoc;
+      const resetPatch = { ...payReset, prepayId: undefined, prepayPayParams: undefined, prepayCreatedAt: undefined };
+      const payReopen = await transitionPaymentStatus(tx, payId, "init", (cur) => cur.status === "closed", () => resetPatch);
+      const payOk = payReopen.updated
+        || (!payReopen.doc ? (await tx.insert(COLLECTIONS.PAYMENTS, paymentDoc)).inserted : payReopen.doc.status === "init" && (await atomicPatchStateDoc(tx, COLLECTIONS.PAYMENTS, payId, (cur) => cur.status === "init", () => resetPatch)).updated);
+      if (!payOk) throw new AppError(ERROR_CODES.CAS_CONFLICT, "原超时关闭支付单状态已变化，请重试");
     } else {
       await tx.insert(COLLECTIONS.ORDERS, nextOrderDoc); await tx.insert(COLLECTIONS.PAYMENTS, paymentDoc);
     }
@@ -184,17 +192,17 @@ export async function createMpBuyerOrder(
   }).catch(async (err) => {
     if (cleanIdem) {
       const racedOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ordId);
-      const racedPay = racedOrd ? await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, racedOrd.paymentId ?? paymentId(ordId)) : null;
+      const racedPay = racedOrd ? await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(racedOrd)) : null;
       if (racedOrd && racedOrd.status === "unpaid" && racedPay && racedOrd.buyerUserId === params.buyerUserId) return { orderDoc: racedOrd, reservedStockWeaverId: undefined, reservedStockDocId: racedOrd.reservedStockDocId, reused: true };
     }
     if (needsReadyStockLock && isRetryableTxConflictError(err)) {
       const freshStocks = await getManyByIds<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, stockCandidates.map((s) => s._id));
-      if (![...freshStocks.values()].some((s) => s.availableQty >= qty)) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
+      if (![...freshStocks.values()].some((s) => s.availableQty >= qty)) throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, soldOutErr);
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "当前抢购人数较多，请稍后再试");
     }
     throw err;
   });
-  return { order: orderDoc, payment: (await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(ordId))) ?? paymentDoc, reservedStockWeaverId, ...(reservedStockDocId ? { reservedStockDocId } : {}), timeExpireIso, reused };
+  return { order: orderDoc, payment: (await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(orderDoc))) ?? paymentDoc, reservedStockWeaverId, ...(reservedStockDocId ? { reservedStockDocId } : {}), timeExpireIso, reused };
 }
 
 export async function handleWxPaySuccessWebhook(
@@ -214,10 +222,8 @@ export async function handleWxPaySuccessWebhook(
       const existingByDet = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
       return existingByDet ? { packageId: existingByDet._id, alreadyProcessed: true } : null;
     }
-    const payDoc = await tx.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(ord._id));
-    if (payDoc && (payDoc.status === "init" || payDoc.status === "closed")) {
-      await tx.put<PaymentDoc>(COLLECTIONS.PAYMENTS, { ...payDoc, wxTransactionId: params.wxTransactionId, status: "paid", paidAt: now, rawNotifyAt: now });
-    }
+    const payUpd = await transitionPaymentStatus(tx, orderPaymentId(ord), "paid", (cur) => cur.status === "init" || cur.status === "closed", () => ({ wxTransactionId: params.wxTransactionId, paidAt: now, rawNotifyAt: now }));
+    if (!payUpd.updated && payUpd.doc && (payUpd.doc.status === "init" || payUpd.doc.status === "closed")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单状态竞争冲突");
     await postLedgerPair(tx, { _id: ledgerKeyPay(ord._id), eventType: "mp_pay", bizId: ord._id, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, creditAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, amountFen: ord.totalPaidFen, memo: `小程序订单 ${ord._id} 微信支付收款`, createdAt: now });
     const [style, prod, addr, buyerUser] = await Promise.all([
       tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),
@@ -305,23 +311,28 @@ export async function requestMpBuyerRefund(
     });
     const gwRes = await executeWxRefundWithRevert<{ wxRefundId?: string; status?: PaymentRefundStatus }>(db, claimedRef, now, async () => {
       await releaseStockReservationForOrderOrPackage(db, { orderIds: [ord._id], packageId: pkg._id, nowUtcMs: now });
-      return params.paymentPort ? callWxInitiateRefund(db, params.paymentPort, { orderId: ord._id, outRefundNo: rId, refundFen: ord.totalPaidFen, totalFen: ord.totalPaidFen, reason: params.reason || "派单前买家秒退" }) : { status: "SUCCESS" as const };
+      if (!params.paymentPort) return { status: "SUCCESS" as const };
+      const payDoc = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, orderPaymentId(ord));
+      return callWxInitiateRefund(db, params.paymentPort, { orderId: ord._id, outRefundNo: rId, refundFen: ord.totalPaidFen, totalFen: ord.totalPaidFen, reason: params.reason || "派单前买家秒退", paymentDoc: payDoc });
     });
     if (gwRes.status !== "SUCCESS") return saveRefundingWxIdIfPresent(db, claimedRef, gwRes.wxRefundId);
     return db.transaction(async (tx) => {
+      const curRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, claimedRef._id);
+      if (curRef?.status === "succeeded") return curRef;
       await markPackageOrdersRefundedTx(tx, [ord._id], now);
       await postLedgerPair(tx, { _id: asLedgerEntryId(`pre_ref:${rId}`), eventType: "quality_refund", bizId: rId, legalEntityId: ord.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: ord.totalPaidFen, memo: `派单前顾客自动秒退 ${ord._id}`, createdAt: now });
-      return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, claimedRef, "succeeded", { wxRefundId: gwRes.wxRefundId, completedAt: now }, now, "退款单状态竞争冲突");
+      return mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef ?? claimedRef, "succeeded", { wxRefundId: gwRes.wxRefundId, completedAt: now }, now, "退款单状态竞争冲突");
     });
   }
   if (params.trigger === "logistics_loss") {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "物流丢件赔付仅限运营核实快递异常后登记，在途退款请走拦截退回流程 (in_transit_intercept)");
   }
-  const inferredTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(pkg.status) || pkg.status === "manual_hold" ? "buyer_in_making" : pkg.status === "shipped" ? "in_transit_intercept" : "quality_defect");
+  const inferTrigger = (st: OrderPackageDoc["status"]): RefundDoc["trigger"] =>
+    params.trigger ?? (IN_MAKING_STATUSES.includes(st) || st === "manual_hold" ? "buyer_in_making" : st === "shipped" ? "in_transit_intercept" : "quality_defect");
+  const inferredTrigger = inferTrigger(pkg.status);
   assertRefundTriggerAllowed(inferredTrigger, pkg.status);
-  if (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) {
-    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中的退款单，请勿重复提交");
-  }
+  const dupRefundErr = "该订单已有处理中的退款单，请勿重复提交";
+  if (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, dupRefundErr);
   if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
     await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now);
   }
@@ -335,14 +346,14 @@ export async function requestMpBuyerRefund(
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
-    const effTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" ? "buyer_in_making" : freshPkg.status === "shipped" ? "in_transit_intercept" : "quality_defect");
+    const effTrigger = inferTrigger(freshPkg.status);
     assertRefundTriggerAllowed(effTrigger, freshPkg.status);
     const txRefDoc: RefundDoc = effTrigger === refDoc.trigger ? refDoc : {
       ...refDoc,
       trigger: effTrigger,
       weaverCraftPolicy: craftPolicyForBuyerTrigger(effTrigger),
     };
-    if (!(await tx.insert(COLLECTIONS.REFUNDS, txRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中的退款单，请勿重复提交");
+    if (!(await tx.insert(COLLECTIONS.REFUNDS, txRefDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, dupRefundErr);
     if (IN_MAKING_STATUSES.includes(freshPkg.status) || freshPkg.status === "manual_hold" || freshPkg.status === "shipped" || freshPkg.status === "signed") {
       const nextAftersaleState: NonNullable<OrderPackageDoc["aftersaleState"]> =
         freshPkg.status === "signed" ? "signed_return_pending" : freshPkg.status === "shipped" ? "in_transit_intercept" : "pending_review";
@@ -390,28 +401,18 @@ export async function reconcileStuckRefundingDocs(
       const res = await resolvePendingRefundByAdmin(db, { refundId: ref._id, adminUserId: "system_refund_reconciler", approve: true, paymentPort, logisticsPort: opts.logisticsPort, nowUtcMs });
       if (res.status === "succeeded") completed++; else if (res.status === "refunding") stillProcessing++; else failed++;
     } catch (err: unknown) {
+      const curRef = (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, ref._id)) ?? ref;
+      if (curRef.status === "succeeded") { completed++; continue; }
       const msg = err instanceof Error ? err.message : String(err);
       errors.push({ refundId: ref._id, error: msg });
-      const curRef = (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, ref._id)) ?? ref;
       if (curRef.status === "failed") {
         failed++;
         await raiseRefundFailedAlert(db, curRef, msg, nowUtcMs);
       } else {
         stillProcessing++;
-        await ensureIdempotentAlertTicket(db, {
-          _id: `tkt_wx_refund_reconcile_${ref._id}`,
-          userId: curRef.operatorId?.startsWith("usr_") ? asUserId(curRef.operatorId) : "admin",
-          role: curRef.trigger === "pilot_deposit" ? "weaver" : "buyer",
-          type: "after_sale",
-          relatedId: curRef.packageId,
-          nowUtcMs,
-          alertSeverity: "critical",
+        await emitRefundAlert(db, curRef, nowUtcMs, {
+          ticketId: `tkt_wx_refund_reconcile_${ref._id}`, alertId: `alert_wx_refund_reconcile_${ref._id}`, scene: "wx_refund_reconcile_error",
           content: `微信退款单 ${ref._id}（订单 ${curRef.orderId}）巡检核销异常：${msg}，当前仍停留在 ${curRef.status}，请核实微信支付退款状态`,
-        });
-        await emitAdminSystemAlert(db, {
-          alertId: `alert_wx_refund_reconcile_${ref._id}`,
-          scene: "wx_refund_reconcile_error",
-          nowUtcMs,
           payload: { refundId: ref._id, orderId: curRef.orderId, packageId: curRef.packageId, status: curRef.status, error: msg },
         });
       }

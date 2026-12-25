@@ -110,7 +110,7 @@ test("F-05: WxPay PROCESSING async refund, 25m unpaid grace + late-pay recovery,
   const whAbn = await h.callOk("webhook.wxpay", abnEnv, { invocationSource: "http_gateway", webhookSecrets: whSecrets, nowUtcMs: h.now + 3000 });
   assert.equal(whAbn.refundHandled?.refundStatus, "failed"); assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_abn_1")))?.status, "failed");
   const ordLate = mkOrder("ord_late_grace", { buyerUserId: buyerId, receiverAddrId: addrId, productId: "prod_mto_01", status: "unpaid", createdAt: h.now, updatedAt: h.now });
-  await h.db.insert(COLLECTIONS.ORDERS, ordLate); await h.db.put(COLLECTIONS.PAYMENTS, mkPayment(ordLate._id, { buyerUserId: buyerId, status: "init" }));
+  await h.db.insert(COLLECTIONS.ORDERS, ordLate); await h.db.insert(COLLECTIONS.PAYMENTS, mkPayment(ordLate._id, { buyerUserId: buyerId, status: "init" }));
   assert.equal((await sweepExpiredUnpaidOrders(h.db, h.now + 18 * MINUTE_MS)).closedOrders, 0);
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, ordLate._id))?.status, "unpaid");
   assert.equal((await sweepExpiredUnpaidOrders(h.db, h.now + 26 * MINUTE_MS)).closedOrders, 1);
@@ -369,7 +369,7 @@ test("Wave2 P0-6 & P1-12..P1-19: freeze guards, wxpay refund verification, ledge
   await assert.rejects(() => weaverReportTrackingNo(h.db, { packageId: "pkg_w2_rts_frz", weaverId: wId, trackingNo: "YD1234567890", nowUtcMs: h.now + 100 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION);
   const { privateKey: platformPrivPem, publicKey: platformPubPem } = createWxPayTestCrypto(), apiV3Key = "fedcba9876543210fedcba9876543210";
   await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
-  await h.db.put(COLLECTIONS.PAYMENTS, mkPayment("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
+  await h.db.insert(COLLECTIONS.PAYMENTS, mkPayment("ord_w2_ref", { buyerUserId: buyerId, status: "paid", paidAt: h.now }));
   await h.db.insert(COLLECTIONS.REFUNDS, mkRefund("ref_w2_bad_amt", "ord_w2_ref", "pkg_w2_rts_frz", { status: "refunding" }));
   const badAmtEnv = makeSignedWxPayEvent({ platformPrivateKeyPem: platformPrivPem, apiV3Key, eventType: "REFUND.SUCCESS", nowUtcMs: h.now + 500, payload: { out_refund_no: "ref_w2_bad_amt", out_trade_no: "WXTZ_ord_w2_ref", refund_id: "wx_bad_1", refund_status: "SUCCESS", amount: { total: 5800, refund: 1 } } });
   const badWh = await dispatchCloudAction({ db: h.db, ports: h.ports, adminJwtSecret: TEST_SECRET, invocationSource: "http_gateway", webhookSecrets: { wxpayPlatformPublicKeyPem: platformPubPem, wxpayApiV3Key: apiV3Key }, nowUtcMs: h.now + 500 }, "webhook.wxpay", badAmtEnv);

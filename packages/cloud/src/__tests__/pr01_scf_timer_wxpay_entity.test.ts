@@ -1,20 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, ERROR_CODES, HOUR_MS } from "@wxtz/shared";
+import { COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, asOrderId, asPackageId, asPaymentId, asRefundId, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type TicketDoc, type WeaverStockDoc } from "@wxtz/shared";
 import {
   InMemoryDb,
   createCloudEntryMain,
   createCloudMainHandler,
   createMockExternalPorts,
+  createMpBuyerOrder,
   createTcbCloudAdapter,
   getTypedConfig,
+  ledgerKeyPay,
   loadWxPayV3LegacyMerchantsFromEnv,
+  paymentId,
   requestContextStorage,
+  sweepExpiredUnpaidOrders,
   type CloudBaseSdkLike,
   type TcbSdkLike,
 } from "../index.ts";
 import { REFRESH_TOKEN_GRACE_MS } from "../services/adminSessionService.ts";
-import { TEST_SECRET, createHarness, generateRsaKeyPair, makeMockWxCloud, makeTcbDatabaseFromMemory } from "./_helpers.ts";
+import { TEST_SECRET, createHarness, createWxPayTestCrypto, generateRsaKeyPair, makeMockWxCloud, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkOrder, mkPayment, mkPkg, mkRefund, mkStock, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
 
 function makeTcbSdk(db: InMemoryDb): TcbSdkLike {
   return {
@@ -261,4 +265,121 @@ test("#21: Cloud adminSessionService widens prevTokenHash replay grace window so
   assert.notEqual(r3.refreshToken, r2.refreshToken);
   const oldReplay = await h.callErr("admin.refreshSession", { deviceId: dev.deviceId, refreshToken: rt0 }, { nowUtcMs: h.now + 4 * HOUR_MS + 1000 });
   assert.equal(oldReplay.code, ERROR_CODES.FORBIDDEN);
+});
+
+test("PR-12a: Real webhook.wxpay (TRANSACTION.SUCCESS & REFUND.SUCCESS) handles legacy orders, custom paymentId, duplicate replays, and guarded reopen without over-unlock or over-refund", async () => {
+  const h = createHarness();
+  const wxCrypto = createWxPayTestCrypto();
+  const webhookSecrets = { wxpayPlatformPublicKeyPem: wxCrypto.publicKey, wxpayApiV3Key: wxCrypto.apiV3Key };
+  const gwCtx = { invocationSource: "http_gateway" as const, wxpayMchId: "1600000001", webhookSecrets, nowUtcMs: h.now + 1000 };
+  const signEvt = (payload: Record<string, unknown>, eventType?: string) =>
+    makeSignedWxPayEvent({ eventType, platformPrivateKeyPem: wxCrypto.privateKey, apiV3Key: wxCrypto.apiV3Key, payload, nowUtcMs: h.now + 1000 });
+
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const buyer = mkWeaver("usr_b_pr12a", { roles: ["buyer"], phone: "13970000001", buyerOpenid: "oid_b_pr12a" });
+  const weaver = mkWeaver("usr_w_pr12a", { phone: "13970000002", pool: "mp", acceptingOrders: true, dailyCapacityMin: 300 });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, buyer],
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b_pr12a", buyer._id, "buyer_recv")],
+  ]);
+
+  // 1) Legacy order WITHOUT PaymentDoc and WITHOUT reservedStockDocId (reservation exists only on WEAVER_STOCK)
+  const stockLegacy = mkStock(weaver._id, "TZ-SASA-01", {
+    availableQty: 0,
+    reservedQty: 1,
+    reservations: [{ orderId: asOrderId("ord_legacy_nopay"), qty: 1, expireAt: h.now + 15 * MINUTE_MS }],
+    items: [{ sourceType: "premade_quota", createdAt: h.now - HOUR_MS }],
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.WEAVER_STOCK, stockLegacy],
+    [COLLECTIONS.ORDERS, mkOrder("ord_legacy_nopay", { buyerUserId: buyer._id, receiverAddrId: "addr_b_pr12a", productId: "prod_rs_01", status: "unpaid", paymentId: undefined, reservedStockDocId: undefined, totalPaidFen: asFen(5800), createdAt: h.now })],
+  ]);
+
+  // Amount mismatch on legacy order without PaymentDoc must still be rejected via OrderDoc.totalPaidFen
+  const badAmtEvt = signEvt({ out_trade_no: "ord_legacy_nopay", transaction_id: "WX_LEG_BAD", trade_state: "SUCCESS", mchid: "1600000001", amount: { total: 1 } });
+  assert.equal((await h.callErr("webhook.wxpay", badAmtEvt, gwCtx)).code, ERROR_CODES.FORBIDDEN);
+
+  // Valid signed webhook succeeds and duplicate replay is strictly idempotent
+  const okLegacyEvt = signEvt({ out_trade_no: "ord_legacy_nopay", transaction_id: "WX_LEG_OK_1", trade_state: "SUCCESS", mchid: "1600000001", amount: { total: 5800 } });
+  const leg1 = await h.callOk<{ packageId: string; alreadyProcessed: boolean }>("webhook.wxpay", okLegacyEvt, gwCtx);
+  const leg2 = await h.callOk<{ packageId: string; alreadyProcessed: boolean }>("webhook.wxpay", okLegacyEvt, gwCtx);
+  assert.deepEqual([leg1.alreadyProcessed, leg2.alreadyProcessed, leg1.packageId === leg2.packageId], [false, true, true]);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_legacy_nopay")))?.status, "paid");
+  assert.ok(await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyPay("ord_legacy_nopay")));
+  assert.equal((await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.orderIds.includes(asOrderId("ord_legacy_nopay")))).length, 1);
+  const stkAfterLeg = (await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockLegacy._id))!;
+  assert.deepEqual([stkAfterLeg.availableQty, stkAfterLeg.reservedQty, stkAfterLeg.reservations[0]?.paid], [0, 1, true]);
+
+  // 2) Legacy order with CUSTOM ord.paymentId: webhook transitions custom PaymentDoc & duplicate replay keeps first wxTransactionId
+  const customPayId = asPaymentId("pay_legacy_custom_01");
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_legacy_custom_pay", { buyerUserId: buyer._id, receiverAddrId: "addr_b_pr12a", productId: "prod_mto_01", status: "unpaid", paymentId: customPayId, totalPaidFen: asFen(5800), createdAt: h.now })],
+    [COLLECTIONS.PAYMENTS, { ...mkPayment("ord_legacy_custom_pay", { buyerUserId: buyer._id, mchId: "1600000001", amountFen: asFen(5800), status: "init" }), _id: customPayId, outTradeNo: "WXTZ_ord_legacy_custom_pay" }],
+  ]);
+  const custEvt1 = signEvt({ out_trade_no: "WXTZ_ord_legacy_custom_pay", transaction_id: "WX_CUST_FIRST", trade_state: "SUCCESS", mchid: "1600000001", amount: { total: 5800 } });
+  const custEvt2 = signEvt({ out_trade_no: "WXTZ_ord_legacy_custom_pay", transaction_id: "WX_CUST_REPLAY", trade_state: "SUCCESS", mchid: "1600000001", amount: { total: 5800 } });
+  await h.callOk("webhook.wxpay", custEvt1, gwCtx);
+  const custReplay = await h.callOk<{ alreadyProcessed: boolean }>("webhook.wxpay", custEvt2, gwCtx);
+  assert.equal(custReplay.alreadyProcessed, true);
+  const customPayAfter = (await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, customPayId))!;
+  assert.deepEqual([customPayAfter.status, customPayAfter.wxTransactionId], ["paid", "WX_CUST_FIRST"]);
+
+  // 3) Legacy unpaid order timeout close with custom paymentId + missing reservedStockDocId closes payment, clears stock once, and second sweep does not over-unlock
+  const customClosePayId = asPaymentId("pay_legacy_close_01");
+  const stockClose = mkStock("usr_w_pr12a_close", "TZ-SASA-01", {
+    availableQty: 0,
+    reservedQty: 1,
+    reservations: [{ orderId: asOrderId("ord_legacy_close_1"), qty: 1, expireAt: h.now - 20 * MINUTE_MS }],
+    items: [{ sourceType: "premade_quota", createdAt: h.now - HOUR_MS }],
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.WEAVER_STOCK, stockClose],
+    [COLLECTIONS.ORDERS, mkOrder("ord_legacy_close_1", { buyerUserId: buyer._id, status: "unpaid", paymentId: customClosePayId, reservedStockDocId: undefined, createdAt: h.now - 40 * MINUTE_MS })],
+    [COLLECTIONS.PAYMENTS, { ...mkPayment("ord_legacy_close_1", { buyerUserId: buyer._id, mchId: "1600000001", status: "init" }), _id: customClosePayId }],
+  ]);
+  const sw1 = await sweepExpiredUnpaidOrders(h.db, h.now);
+  const sw2 = await sweepExpiredUnpaidOrders(h.db, h.now + MINUTE_MS);
+  assert.deepEqual([sw1.closedOrders, sw1.releasedStockUnits, sw2.closedOrders, sw2.releasedStockUnits], [1, 1, 0, 0]);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_legacy_close_1")))?.status, "closed");
+  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, customClosePayId))?.status, "closed");
+  const stkCloseAfter = (await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockClose._id))!;
+  assert.deepEqual([stkCloseAfter.availableQty, stkCloseAfter.reservedQty, stkCloseAfter.reservations.length], [1, 0, 0]);
+
+  // 4) Reopening closed idempotent order transitions PaymentDoc closed->init, handles missing PaymentDoc, and refuses overwriting paid PaymentDoc
+  const created = await createMpBuyerOrder(h.db, { buyerUserId: buyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_pr12a", qty: 1, idempotencyKey: "idem_pr12a_reopen", mchId: "1600000001", nowUtcMs: h.now - 40 * MINUTE_MS });
+  await sweepExpiredUnpaidOrders(h.db, h.now);
+  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, created.payment._id))?.status, "closed");
+  const reopened = await createMpBuyerOrder(h.db, { buyerUserId: buyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_pr12a", qty: 1, idempotencyKey: "idem_pr12a_reopen", mchId: "1600000001", nowUtcMs: h.now + 5000 });
+  assert.deepEqual([reopened.order.status, reopened.payment.status], ["unpaid", "init"]);
+  // Drifted state: closed order whose PaymentDoc is already paid must NEVER be overwritten back to init
+  const paidBlocked = await createMpBuyerOrder(h.db, { buyerUserId: buyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_pr12a", qty: 1, idempotencyKey: "idem_pr12a_paid_guard", mchId: "1600000001", nowUtcMs: h.now - 40 * MINUTE_MS });
+  await sweepExpiredUnpaidOrders(h.db, h.now);
+  const { transitionPaymentStatus } = await import("../index.ts");
+  await transitionPaymentStatus(h.db, paidBlocked.payment._id, "paid", (c) => c.status === "closed", () => ({ wxTransactionId: "WX_ALREADY_PAID", paidAt: h.now + 100 }));
+  await assert.rejects(
+    () => createMpBuyerOrder(h.db, { buyerUserId: buyer._id, productId: "prod_mto_01", receiverAddrId: "addr_b_pr12a", qty: 1, idempotencyKey: "idem_pr12a_paid_guard", mchId: "1600000001", nowUtcMs: h.now + 6000 }),
+    (e: any) => e?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  assert.equal((await h.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paidBlocked.payment._id))?.status, "paid");
+
+  // 5) Concurrent duplicate signed REFUND.SUCCESS webhooks converge to succeeded once with zero DLQ or failure alerts
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_ref_wh_dup", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_ref_wh_dup", { buyerUserId: buyer._id, mchId: "1600000001", amountFen: asFen(5800), status: "paid", paidAt: h.now - HOUR_MS })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_ref_wh_dup", { orderIds: ["ord_ref_wh_dup"], buyerUserId: buyer._id, status: "cancelled_full" })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_ord_ref_wh_dup_1", "ord_ref_wh_dup", "pkg_ref_wh_dup", { trigger: "buyer_pre_dispatch", autoApproved: true, weaverCraftPolicy: "none", amountFen: asFen(5800), status: "refunding", createdAt: h.now - 10 * MINUTE_MS })],
+  ]);
+  const refOkEvt = signEvt({ mchid: "1600000001", out_trade_no: "WXTZ_ord_ref_wh_dup", out_refund_no: "ref_ord_ref_wh_dup_1", refund_id: "WX_REF_DUP_OK", refund_status: "SUCCESS", amount: { total: 5800, refund: 5800 } }, "REFUND.SUCCESS");
+  const refWhResults = await Promise.all([
+    h.callOk("webhook.wxpay", refOkEvt, gwCtx),
+    h.callOk("webhook.wxpay", refOkEvt, gwCtx),
+    h.callOk("webhook.wxpay", refOkEvt, gwCtx),
+  ]);
+  assert.equal(refWhResults.length, 3);
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_ord_ref_wh_dup_1")))?.status, "succeeded");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_ref_wh_dup")))?.status, "refunded");
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "ref_ord_ref_wh_dup_1")).length, 1);
+  assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_wx_refund_failed_ref_ord_ref_wh_dup_1` as never), null);
+  assert.equal((await h.db.find(COLLECTIONS.CONFIG, (d) => d._id.startsWith("dlq:"))).length, 0);
 });

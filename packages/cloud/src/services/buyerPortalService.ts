@@ -4,11 +4,10 @@ import { pickDefaultAddress } from "../kit/address.ts";
 import type { MiniProgramApp } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch } from "../kit/capacity.ts";
 import { getTypedConfig } from "../kit/config.ts";
-import { findWhereChunked, getManyByIds } from "../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds } from "../kit/db.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
-import { findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
-import { transitionOrderStatus } from "../kit/transition.ts";
+import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import type { PaymentPort } from "../ports/index.ts";
 
 type Db = DbAdapter;
@@ -84,22 +83,16 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
   }
   try {
     const prepay = await paymentPort.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: params.buyerOpenid, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
-    const cachedPay = await db.atomicUpdate(COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
+    const cachedPay = await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), () => ({ prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
     return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
   } catch (prepayErr) {
     const prepayErrClass = classifyGatewayError(prepayErr);
     if (!res.reused && (prepayErrClass === "failed" || prepayErrClass === "circuit_open")) {
       const orderRec = res.order as { _id: string; reservedStockDocId?: string };
-      const stockDocIds = orderRec.reservedStockDocId ? [orderRec.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, res.order._id);
-      const { payClosed } = await db.transaction(async (tx) => {
-        const closedOrder = await transitionOrderStatus(tx, asOrderId(res.order._id), "closed", (c) => c.status === "unpaid", () => ({ reservedStockDocId: undefined }), now);
-        const payRes = await tx.atomicUpdate(COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
-        if (closedOrder.updated && stockDocIds.length > 0) {
-          await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === res.order._id, now);
-        }
-        return { payClosed: payRes };
+      const closeRes = await closeUnpaidOrderWithStockRelease(db, {
+        orderId: asOrderId(res.order._id), paymentId: asPaymentId(res.payment._id), reservedStockDocId: orderRec.reservedStockDocId, nowUtcMs: now,
       });
-      if (!payClosed.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
+      if (!closeRes.payClosed) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
     }
     throw prepayErr;
   }

@@ -4,17 +4,16 @@ import {
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc, type SkuCode, type UserId
 } from "@wxtz/shared";
-import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms } from "../kit/alerts.ts";
+import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, evaluateLiveRecruitGate, mergeSystemConfig, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
-import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
+import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
-import { sumPackageCraftFen } from "../kit/orderLifecycle.ts";
+import { callWxInitiateRefund, raiseRefundFailedAlert, reversePackageInTx, saveRefundingWxIdIfPresent, settlePilotDepositRefundTx, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, optionalFiniteNumber, optionalString, requireArray, requireEnum, requireString } from "../kit/parse.ts";
-import { reversePackageInTx } from "../kit/orderLifecycle.ts";
 import { clearWeaverAvailableStockOnExitTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { NotificationPort, PaymentPort } from "../ports/index.ts";
@@ -171,93 +170,60 @@ async function refundLegacyPilotDeposit(
     const allDeps = await db.findWhere<PaymentDoc>(COLLECTIONS.PAYMENTS, { buyerUserId: weaverId }, (p) => p.orderId.startsWith("DEP_") && (p.status === "paid" || p.status === "closed"));
     depPay = allDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0))[0] ?? null;
   }
-  const markFunnelRefunded = async (target: DbReadWrite): Promise<void> => {
-    if (!funnel) return;
-    const fUpd = await atomicPatchStateDoc(target, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
-    if (!fUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "refundLegacyPilotDeposit.markFunnelMissed", fId }));
-  };
   let wxRefundId: string | undefined, depRes: { posted: boolean; alreadyExists: boolean };
   if (depPay) {
     if (depPay.status === "paid" && paymentPort) {
-      const rId = asRefundId(`REF_DEP_${depPay._id}`);
+      const rId = asRefundId(`REF_DEP_${depPay._id}`), depReason = "历史试跑期保证金无违约原路退还", depCasErr = "保证金退款单状态并发冲突";
       let refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
       if (refDoc?.status === "succeeded") {
         return { refundedFen: ZERO_FEN, wxRefundId: refDoc.wxRefundId, refundId: rId, refundStatus: "succeeded" };
       }
       if (refDoc?.status === "failed") {
-        refDoc = await mustTransitionDoc(db, COLLECTIONS.REFUNDS, refDoc, "refunding", { operatorId: weaverId }, now, "保证金退款单状态并发冲突");
+        refDoc = await mustTransitionDoc(db, COLLECTIONS.REFUNDS, refDoc, "refunding", { operatorId: weaverId }, now, depCasErr);
       } else if (!refDoc) {
         const initRef: RefundDoc = {
           _id: rId, orderId: depPay.orderId, packageId: asPackageId(fId), channel: "mp_wechat",
           trigger: "pilot_deposit", autoApproved: true, amountFen: WEAVER_DEPOSIT_FEN,
           weaverCraftPolicy: "none", status: "refunding", operatorId: weaverId,
-          reason: "历史试跑期保证金无违约原路退还", version: 1, createdAt: now,
+          reason: depReason, version: 1, createdAt: now,
         };
         const ins = await db.insert<RefundDoc>(COLLECTIONS.REFUNDS, initRef);
         refDoc = ins.inserted ? initRef : await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
         if (!refDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金退款单并发创建冲突");
       }
-      const markDepositRefundFailed = async (reason: string) => {
-        let latestRef = (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) ?? refDoc!;
-        if (latestRef.status === "refunding") {
-          const tr = await transitionDoc(db, COLLECTIONS.REFUNDS, latestRef, "failed", { completedAt: now }, now);
-          if (tr.moved && tr.doc) latestRef = tr.doc;
-        }
-        await ensureIdempotentAlertTicket(db, {
-          _id: `tkt_wx_refund_failed_${rId}`, userId: asUserId(weaverId), role: "weaver", type: "after_sale", relatedId: fId,
-          nowUtcMs: now, alertSeverity: "critical",
-          content: `历史保证金微信退款单 ${rId}（织女 ${weaverId}，金额 ${(WEAVER_DEPOSIT_FEN / 100).toFixed(2)} 元）退款失败：${reason}，请人工核实补退`,
-        });
-        await emitAdminSystemAlert(db, {
-          alertId: `alert_wx_refund_failed_${rId}`, scene: "wx_refund_failed", nowUtcMs: now,
-          payload: { refundId: rId, orderId: depPay._id, weaverId, amountFen: WEAVER_DEPOSIT_FEN, reason },
-        });
-      };
-      let gw: Awaited<ReturnType<Pick<PaymentPort, "initiateRefund">["initiateRefund"]>>;
+      let gw: Awaited<ReturnType<typeof callWxInitiateRefund>>;
       try {
-        gw = await paymentPort.initiateRefund({ mchId: depPay.mchId, outTradeNo: depPay.outTradeNo, outRefundNo: rId, refundFen: WEAVER_DEPOSIT_FEN, totalFen: depPay.amountFen, reason: "历史试跑期保证金无违约原路退还" });
+        gw = await callWxInitiateRefund(db, paymentPort, { orderId: depPay.orderId, outRefundNo: rId, refundFen: WEAVER_DEPOSIT_FEN, totalFen: depPay.amountFen, reason: depReason, errorPrefix: "微信保证金退款网关返回异常状态", paymentDoc: depPay });
       } catch (gwErr: unknown) {
         if (classifyGatewayError(gwErr) === "failed") {
-          await markDepositRefundFailed(gwErr instanceof Error ? gwErr.message : String(gwErr));
+          let latestRef = (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, rId)) ?? refDoc!;
+          if (latestRef.status === "refunding") { const tr = await transitionDoc(db, COLLECTIONS.REFUNDS, latestRef, "failed", { completedAt: now }, now); if (tr.moved && tr.doc) latestRef = tr.doc; }
+          await raiseRefundFailedAlert(db, latestRef, gwErr instanceof Error ? gwErr.message : String(gwErr), now);
         }
         throw gwErr;
       }
-      if (gw.status === "ABNORMAL" || gw.status === "CLOSED") {
-        const msg = `微信保证金退款网关返回异常状态：${gw.status}`;
-        await markDepositRefundFailed(msg);
-        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, msg, { status: gw.status, definitiveFailure: true });
-      }
-      wxRefundId = gw.wxRefundId ?? gw.refundId;
+      wxRefundId = gw.wxRefundId;
       if (gw.status !== "SUCCESS") {
-        if (wxRefundId && wxRefundId !== refDoc.wxRefundId) {
-          const refUpd = await atomicPatchStateDoc(db, COLLECTIONS.REFUNDS, rId, (c) => c.status === "refunding", (c) => ({ wxRefundId, version: c.version + 1 }));
-          if (!refUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "refundLegacyPilotDeposit.saveWxIdMissed", refundId: rId }));
-        }
+        await saveRefundingWxIdIfPresent(db, refDoc, wxRefundId);
         return { refundedFen: ZERO_FEN, wxRefundId, refundId: rId, refundStatus: "refunding" };
       }
       depRes = await db.transaction(async (tx) => {
-        const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now, `deposit_out:${depPay!._id}`);
-        const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
-        if (!payUpd.updated && payUpd.doc && payUpd.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
-        if (res.posted) await markFunnelRefunded(tx);
+        const res = await settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: funnel ? fId : undefined, now });
         const curRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
         if (curRef && curRef.status === "refunding") {
-          await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef, "succeeded", { wxRefundId, completedAt: now }, now, "保证金退款单状态并发冲突");
+          await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef, "succeeded", { wxRefundId, completedAt: now }, now, depCasErr);
         }
         return res;
       });
       return { refundedFen: depRes.posted ? WEAVER_DEPOSIT_FEN : ZERO_FEN, wxRefundId, refundId: rId, refundStatus: "succeeded" };
     }
-    depRes = await db.transaction(async (tx) => {
-      const res = await refundWeaverDeposit(tx, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now, `deposit_out:${depPay!._id}`);
-      const payUpd = await tx.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, depPay!._id, (p) => p.status === "paid", (p) => ({ ...p, status: "closed" }));
-      if (!payUpd.updated && payUpd.doc && payUpd.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "保证金支付单状态并发变更");
-      if (res.posted) await markFunnelRefunded(tx);
-      return res;
-    });
+    depRes = await db.transaction((tx) => settlePilotDepositRefundTx(tx, { weaverId, depPayId: depPay!._id, funnelId: funnel ? fId : undefined, now }));
   } else {
     depRes = await refundWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, now);
-    if (depRes.posted) await markFunnelRefunded(db);
+    if (depRes.posted && funnel) {
+      const fUpd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(fId), () => true, (f) => ({ depositStatus: "refunded" as const, version: f.version + 1, updatedAt: now }));
+      if (!fUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "refundLegacyPilotDeposit.markFunnelMissed", fId }));
+    }
   }
   return { refundedFen: depRes.posted ? WEAVER_DEPOSIT_FEN : ZERO_FEN, wxRefundId };
 }

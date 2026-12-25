@@ -158,8 +158,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "buyerMall/sweeps.ts skip releasing stock reservations on close",
         "packages/cloud/src/services/buyerMall/sweeps.ts",
-        "(await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === ord._id, nowUtcMs)).releasedUnits",
-        "0",
+        "reservedStockDocId: ord.reservedStockDocId,",
+        "reservedStockDocId: undefined,",
       ],
       [
         "orderLifecycle.ts skip aftersale escalation on signed advance",
@@ -306,8 +306,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "systemOpsService.ts skip amount check in handleWxPayWebhookRoute",
         "packages/cloud/src/services/systemOpsService.ts",
-        "if (paidTotal !== payDoc.amountFen) throw fErr(",
-        "if (false && paidTotal !== payDoc.amountFen) throw fErr(",
+        "if (paidTotal !== expectedFen) throw fErr(",
+        "if (false && paidTotal !== expectedFen) throw fErr(",
         "wxpay_webhook_verifies_amount_and_forwards_success_and_refund",
       ],
       [

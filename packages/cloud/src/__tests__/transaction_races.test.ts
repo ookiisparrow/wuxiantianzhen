@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, loginOrMergeUser, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
-import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, paymentId, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
   return {
@@ -403,4 +404,153 @@ test("PR-10b rollback & stale-round isolation: mid-tx failure leaves zero half-c
     (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offEarly1._id))?.status,
     (await dbRe.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offEarly2._id))?.status,
   ], ["cancelled_full", "rejected", "cancelled"]);
+});
+
+test("PR-12a race: unpaid close vs pay webhook never double-unlocks stock, clears reservedStockDocId, and keeps payment/order/ledger consistent", async () => {
+  // Run concurrent race across both orderings (sweep-first vs pay-first)
+  for (let round = 0; round < 2; round++) {
+    const db = new InMemoryDb();
+    await seedCatalog(db, { now: T0, products: true });
+    const weaver = mkWeaver("usr_w_12a_r", { phone: "13971000001", pool: "mp", acceptingOrders: true, dailyCapacityMin: 300 });
+    const buyer = mkWeaver("usr_b_12a_r", { phone: "13971000002", roles: ["buyer"], buyerOpenid: "oid_b_12a_r" });
+    const stock = mkStock(weaver._id, "TZ-SASA-01", { availableQty: 1, items: [{ sourceType: "premade_quota", createdAt: T0 - DAY_MS }] });
+    await putMany(db, [
+      [COLLECTIONS.USERS, weaver],
+      [COLLECTIONS.USERS, buyer],
+      [COLLECTIONS.ADDRESSES, mkAddr("addr_b_12a_r", buyer._id, "buyer_recv")],
+      [COLLECTIONS.WEAVER_STOCK, stock],
+    ]);
+    const created = await createMpBuyerOrder(db, {
+      buyerUserId: buyer._id, productId: "prod_rs_01", receiverAddrId: "addr_b_12a_r", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0,
+    });
+    assert.equal(created.order.reservedStockDocId, stock._id);
+    const tClose = T0 + 30 * MINUTE_MS;
+
+    const tasks = round === 0
+      ? [
+          sweepExpiredUnpaidOrders(db, tClose),
+          handleWxPaySuccessWebhook(db, { orderId: created.order._id, wxTransactionId: "WX_RACE_12A", nowUtcMs: tClose }),
+        ]
+      : [
+          handleWxPaySuccessWebhook(db, { orderId: created.order._id, wxTransactionId: "WX_RACE_12A", nowUtcMs: tClose }),
+          sweepExpiredUnpaidOrders(db, tClose),
+        ];
+    await Promise.all(tasks);
+
+    // Repeat both operations after race settles: neither may double-unlock or double-post
+    const sweepRepeat = await sweepExpiredUnpaidOrders(db, tClose + MINUTE_MS);
+    const payRepeat = await handleWxPaySuccessWebhook(db, { orderId: created.order._id, wxTransactionId: "WX_RACE_12A_DUP", nowUtcMs: tClose + MINUTE_MS });
+    assert.deepEqual([sweepRepeat.closedOrders, sweepRepeat.releasedStockUnits, payRepeat.alreadyProcessed], [0, 0, true]);
+
+    const ord = (await db.get<OrderDoc>(COLLECTIONS.ORDERS, created.order._id))!;
+    const pay = (await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, created.payment._id))!;
+    const stk = (await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))!;
+    const pkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.orderIds.includes(created.order._id));
+    const payLedgers = await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e._id === ledgerKeyPay(created.order._id));
+    assert.deepEqual([ord.status, pay.status, pay.wxTransactionId, pkgs.length, payLedgers.length, stk.availableQty + stk.reservedQty], ["paid", "paid", "WX_RACE_12A", 1, 1, 1]);
+    if (pkgs[0]!.status === "manual_hold") {
+      // Sweep won first -> late pay recovered into manual_hold, stock released ONCE and reservedStockDocId cleared
+      assert.deepEqual([ord.reservedStockDocId, stk.availableQty, stk.reservedQty, pkgs[0]!.isReadyStockReuse], [undefined, 1, 0, false]);
+    } else {
+      // Pay won first -> normal ready_stock dispatch, stock committed ONCE (paid: true)
+      assert.deepEqual([pkgs[0]!.status, stk.availableQty, stk.reservedQty, stk.reservations[0]?.paid], ["waiting_dispatch", 0, 1, true]);
+    }
+  }
+});
+
+test("PR-12a race: refund timeout re-query converges with concurrent REFUND.SUCCESS webhook without double refund, double stock release, or spurious alerts", async () => {
+  const db = new InMemoryDb();
+  await seedCatalog(db, { now: T0, products: true });
+  const weaver = mkWeaver("usr_w_12a_ref", { phone: "13971000011", pool: "mp", acceptingOrders: true, dailyCapacityMin: 300 });
+  const buyer = mkWeaver("usr_b_12a_ref", { phone: "13971000012", roles: ["buyer"], buyerOpenid: "oid_b_12a_ref" });
+  const stock = mkStock(weaver._id, "TZ-SASA-01", { availableQty: 1, items: [{ sourceType: "premade_quota", createdAt: T0 - DAY_MS }] });
+  await putMany(db, [
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.USERS, buyer],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b_12a_ref", buyer._id, "buyer_recv")],
+    [COLLECTIONS.WEAVER_STOCK, stock],
+  ]);
+  const created = await createMpBuyerOrder(db, { buyerUserId: buyer._id, productId: "prod_rs_01", receiverAddrId: "addr_b_12a_ref", qty: 1, mchId: "MCH_PROD", nowUtcMs: T0 });
+  await handleWxPaySuccessWebhook(db, { orderId: created.order._id, wxTransactionId: "WX_12A_REF_1", nowUtcMs: T0 + 100 });
+
+  // 1) Pre-dispatch refund times out ambiguously -> RefundDoc stays refunding, stock released ONCE
+  let initiateCalls = 0, queryCalls = 0;
+  let queryMode: "PROCESSING" | "SUCCESS" = "PROCESSING";
+  const flakyPayPort = {
+    async initiateRefund() { initiateCalls++; throw new Error("ETIMEDOUT"); },
+    async queryRefund() {
+      queryCalls++;
+      return queryMode === "PROCESSING"
+        ? { status: "PROCESSING" as const, wxRefundId: "WX_REF_12A_STUCK" }
+        : { status: "SUCCESS" as const, wxRefundId: "WX_REF_12A_STUCK" };
+    },
+  };
+  await assert.rejects(() => requestMpBuyerRefund(db, { orderId: created.order._id, buyerUserId: buyer._id, reason: "拍错了", paymentPort: flakyPayPort, nowUtcMs: T0 + 200 }), /ETIMEDOUT/);
+  const refsAfterTimeout = await db.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === created.order._id);
+  const stkAfterTimeout = (await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))!;
+  assert.deepEqual([initiateCalls, refsAfterTimeout.length, refsAfterTimeout[0]!.status, stkAfterTimeout.availableQty, stkAfterTimeout.reservedQty], [1, 1, "refunding", 1, 0]);
+
+  // 2) First watchdog reconcile queries PROCESSING -> does NOT call initiateRefund again, keeps refunding
+  const rProc = await reconcileStuckRefundingDocs(db, flakyPayPort, T0 + 10 * MINUTE_MS);
+  assert.deepEqual([rProc.stillProcessing, rProc.completed, initiateCalls, queryCalls], [1, 0, 1, 1]);
+
+  // 3) Next watchdog reconcile (queryRefund=SUCCESS) races concurrently with REFUND.SUCCESS webhook -> converges cleanly
+  queryMode = "SUCCESS";
+  const refId = refsAfterTimeout[0]!._id;
+  const [recRes, whRes] = await Promise.all([
+    reconcileStuckRefundingDocs(db, flakyPayPort, T0 + 15 * MINUTE_MS),
+    resolvePendingRefundByAdmin(db, { refundId: refId, adminUserId: "wxpay_refund_webhook", approve: true, paymentPort: flakyPayPort, confirmedFromWebhook: true, wxRefundIdHint: "WX_REF_12A_STUCK", nowUtcMs: T0 + 15 * MINUTE_MS }),
+  ]);
+  assert.deepEqual([recRes.errors.length, recRes.completed, whRes.status, initiateCalls], [0, 1, "succeeded", 1]);
+  assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, created.order._id))?.status, "refunded");
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === refId)).length, 1);
+  const stkFinal = (await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))!;
+  assert.deepEqual([stkFinal.availableQty, stkFinal.reservedQty], [1, 0]);
+  assert.equal(await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_wx_refund_reconcile_${refId}`)), null);
+  assert.equal((await db.find(COLLECTIONS.CONFIG, (d) => d._id.startsWith("dlq:"))).length, 0);
+});
+
+test("PR-12a review: closeUnpaidOrderWithStockRelease aborts when payment is already paid & failed refund completes via webhook", async () => {
+  const db = new InMemoryDb();
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_12a_rev", phone: "13930000125", nowUtcMs: T0 })).user;
+  const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_12a_rev", phone: "13930000126", nowUtcMs: T0 })).user;
+  const stock = mkStock(weaver._id, "TZ-SASA-01", {
+    availableQty: 0, reservedQty: 1,
+    items: [{ sourceType: "premade_quota", createdAt: T0 - DAY_MS }],
+    reservations: [{ orderId: asOrderId("ord_12a_paid_pay"), qty: 1, expireAt: T0 + 15 * MINUTE_MS }],
+  });
+  await putMany(db, [
+    [COLLECTIONS.WEAVER_STOCK, stock],
+    [COLLECTIONS.ORDERS, mkOrder("ord_12a_paid_pay", { buyerUserId: buyer._id, status: "unpaid", paymentId: paymentId("ord_12a_paid_pay"), reservedStockDocId: stock._id, createdAt: T0 })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_12a_paid_pay", { buyerUserId: buyer._id, status: "paid", wxTransactionId: "WX_ALREADY_PAID", paidAt: T0 + 10 })],
+  ]);
+
+  // 1) Payment already paid -> closeUnpaidOrderWithStockRelease throws CAS_CONFLICT and rolls back order + stock
+  await assert.rejects(
+    () => closeUnpaidOrderWithStockRelease(db, { orderId: asOrderId("ord_12a_paid_pay"), reservedStockDocId: stock._id, nowUtcMs: T0 + HOUR_MS }),
+    (err: unknown) => err instanceof Error && /支付单关闭并发冲突/.test(err.message),
+  );
+  const ordAfter = (await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_12a_paid_pay")))!;
+  const stkAfter = (await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))!;
+  assert.deepEqual([ordAfter.status, ordAfter.reservedStockDocId, stkAfter.availableQty, stkAfter.reservedQty], ["unpaid", stock._id, 0, 1]);
+
+  // 2) Failed non-deposit refund confirmed by REFUND.SUCCESS webhook transitions failed -> refunding -> succeeded
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_12a_fail_ref", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(19900) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_12a_fail_ref", { orderIds: ["ord_12a_fail_ref"], buyerUserId: buyer._id, assignedWeaverId: weaver._id, status: "cancelled_made" })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_12a_fail_wh", "ord_12a_fail_ref", "pkg_12a_fail_ref", { trigger: "buyer_in_making", status: "failed", amountFen: asFen(19900), weaverCraftPolicy: "forfeit_craft_only" })],
+  ]);
+  let gwCalls = 0;
+  const doneRef = await resolvePendingRefundByAdmin(db, {
+    refundId: "ref_12a_fail_wh",
+    adminUserId: "wxpay_refund_webhook",
+    approve: true,
+    confirmedFromWebhook: true,
+    wxRefundIdHint: "WX_REF_FAIL_OK",
+    paymentPort: { async initiateRefund() { gwCalls++; return { wxRefundId: "SHOULD_NOT_CALL", status: "SUCCESS" }; } },
+    nowUtcMs: T0 + HOUR_MS,
+  });
+  assert.deepEqual([doneRef.status, doneRef.wxRefundId, gwCalls], ["succeeded", "WX_REF_FAIL_OK", 0]);
+  assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_12a_fail_ref")))?.status, "refunded");
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "ref_12a_fail_wh")).length, 1);
 });
