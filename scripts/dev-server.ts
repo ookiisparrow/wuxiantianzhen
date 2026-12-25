@@ -481,7 +481,7 @@ type DiskSnapshot = { collections?: { [K in CollectionName]?: CollectionDocMap[K
 
 const PUTTABLE_COLLECTION_KEYS: Record<PuttableCollectionName, true> = {
   users: true, addresses: true, reviewers: true, styles: true, products: true, patterns: true,
-  patternModules: true, externalOrderIndex: true, reviewDecisions: true,
+  patternModules: true, externalOrderIndex: true,
   payments: true, yarnCatalog: true, ledgerAccounts: true, weaverAccounts: true,
   styleEnrollments: true, settlementBatches: true, notifications: true, config: true,
 };

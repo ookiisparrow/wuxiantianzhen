@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asPhotoReviewId, asSettlementBatchId, asUserId,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asPackageId, asSettlementBatchId, asUserId,
   classifyDoudianPreDispatchAction, hasSyntheticChildSuffix, normalizeDoudianShopId, resolveEnvStageFromEnv,
   type AddressDoc, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow, type DouyinRefundCsvRow,
   type DouyinShippingBillInputRow, type EnvStage, type ExternalOrderIndexDoc, type Fen,
@@ -13,8 +13,9 @@ import { DEFAULT_SETTINGS_VALUES, getTypedConfig, resolveDispatchWindow, resolve
 import { sanitizeReviewerForClient, sanitizeUserForClient } from "../kit/crypto.ts";
 import { atomicPatchStateDoc, findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { buildDoudianAddressDeletionTodos, buildDoudianAddressTodosDetailed, countOccupiedSlotsFromWeavers } from "../kit/doudian.ts";
-import { externalOrderIndexId, recruitFunnelId } from "../kit/ids.ts";
-import { hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
+import { resolvePortfolioReviewId } from "../kit/funnelTransition.ts";
+import { externalOrderIndexId } from "../kit/ids.ts";
+import { formatPackageItemsSummary, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import { compactObject, optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireArray, requireFiniteNumber, requirePlainObject, requireRecordArray, requireString } from "../kit/parse.ts";
 import { transitionDoc } from "../kit/transition.ts";
 
@@ -36,7 +37,6 @@ const strArr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => 
 const cfgInt = (c: Obj, k: string, fb: number, min: number, max: number) => (typeof c[k] === "number" && Number.isSafeInteger(c[k]) && c[k] >= min && c[k] <= max ? c[k] : fb);
 const cfgStr = (c: Obj, k: string, fb?: string) => (typeof c[k] === "string" && c[k].trim() ? c[k].trim() : typeof fb === "string" && fb.trim() ? fb.trim() : undefined);
 const skuSum = (p: OrderPackageDoc) => p.itemsSnapshot.map((it) => `${it.skuCode} × ${it.qty}`).join("、");
-const reviewItemsSum = (p: OrderPackageDoc) => p.itemsSnapshot.map((it) => (it.skuName && it.skuName !== it.skuCode ? `${it.skuName}（${it.skuCode}）×${it.qty}` : `${it.skuCode}×${it.qty}`)).join("、") || undefined;
 
 export function parseDouyinOrderRows(raw: unknown): DouyinOrderCsvRow[] {
   return reqRA(raw, "orderRows", 5000).map((r) => compact({
@@ -115,42 +115,39 @@ export async function getAdminOverviewData<TDG>(
       }
     }
   }
-  const escRevMap = new Map<string, PhotoReviewDoc>();
-  for (const rev of [...needsAdminReviews, ...slaOverduePendingReviews]) if (!escRevMap.has(rev._id)) escRevMap.set(rev._id, rev);
-  const escalatedReviews = [...escRevMap.values()].sort((a, b) => a.createdAt - b.createdAt);
+  const escalatedReviews = [...new Map([...needsAdminReviews, ...slaOverduePendingReviews].map((r) => [r._id, r])).values()].sort((a, b) => a.createdAt - b.createdAt);
   const missingEscSummaryPkgIds = escalatedReviews.filter((r) => r.scene === "shipment_qc" && !r.itemsSummary).map((r) => asPackageId(String(r.targetId)));
   const activeAs = [...asMap.values()], portRevIds: PhotoReviewId[] = [], applyNoRev: string[] = [];
   for (const f of rawFunnel) {
     if (f.stage !== "apply_entry") continue;
-    const revId = f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? `rev_portfolio_${f.userId}_${f.portfolioAttempts}` : undefined);
-    if (revId) portRevIds.push(asPhotoReviewId(revId)); else applyNoRev.push(f._id);
+    const revId = resolvePortfolioReviewId(f);
+    if (revId) portRevIds.push(revId); else applyNoRev.push(f._id);
   }
   const shipPkgIds = [...new Set([...inTransitPkgs.map((p) => p._id), ...activeAs.map((p) => p._id)])];
   const asWeaverIds = [...new Set(activeAs.map((p) => p.assignedWeaverId).filter((v): v is UserId => Boolean(v)))];
   const kitUids = pendingKits.map((k) => k.userId), asExtIds = [...new Set(activeAs.flatMap((p) => p.externalOrderIds ?? []).filter(Boolean))];
   const [portRevMap, fbApproved, relShips, asWeaverMap, doudianAddressTodos, kitUsers, kitAddrs, extIdxMap, escPkgMap, resolvedEscalatedReviewsRaw] = await Promise.all([
-    portRevIds.length > 0 ? getManyByIds<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, portRevIds) : Promise.resolve(new Map<string, PhotoReviewDoc>()),
-    applyNoRev.length > 0 ? findWhereChunked<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, "targetId", applyNoRev, { scene: "funnel_portfolio", status: "approved" }) : Promise.resolve<PhotoReviewDoc[]>([]),
-    shipPkgIds.length > 0 ? findWhereChunked<ShipmentDoc>(db, C.SHIPMENTS, "packageId", shipPkgIds) : Promise.resolve<ShipmentDoc[]>([]),
-    asWeaverIds.length > 0 ? getManyByIds<UserDoc>(db, C.USERS, asWeaverIds) : Promise.resolve(new Map<string, UserDoc>()),
+    getManyByIds<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, portRevIds),
+    findWhereChunked<PhotoReviewDoc>(db, C.PHOTO_REVIEWS, "targetId", applyNoRev, { scene: "funnel_portfolio", status: "approved" }),
+    findWhereChunked<ShipmentDoc>(db, C.SHIPMENTS, "packageId", shipPkgIds),
+    getManyByIds<UserDoc>(db, C.USERS, asWeaverIds),
     buildDoudianAddressTodosDetailed(db, liveWeavers),
     kitUids.length > 0 ? db.findWhere<UserDoc>(C.USERS, { _id: { $in: kitUids } }) : Promise.resolve<UserDoc[]>([]),
     kitUids.length > 0 ? db.findWhere<AddressDoc>(C.ADDRESSES, { ownerUserId: { $in: kitUids }, type: "weaver_send" }) : Promise.resolve<AddressDoc[]>([]),
-    asExtIds.length > 0 ? getManyByIds<ExternalOrderIndexDoc>(db, C.EXTERNAL_ORDER_INDEX, asExtIds.map((id) => externalOrderIndexId("douyin_online", id))) : Promise.resolve(new Map<string, ExternalOrderIndexDoc>()),
-    missingEscSummaryPkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, C.ORDER_PACKAGES, missingEscSummaryPkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
+    getManyByIds<ExternalOrderIndexDoc>(db, C.EXTERNAL_ORDER_INDEX, asExtIds.map((id) => externalOrderIndexId("douyin_online", id))),
+    getManyByIds<OrderPackageDoc>(db, C.ORDER_PACKAGES, missingEscSummaryPkgIds),
     opts.resolveReviewPhotos(escalatedReviews),
   ]);
   const resolvedEscalatedReviews = resolvedEscalatedReviewsRaw.map((rev) => {
-    if (rev.itemsSummary || rev.scene !== "shipment_qc") return rev;
-    const pkg = escPkgMap.get(rev.targetId);
-    const itemsSummary = pkg ? reviewItemsSum(pkg) : undefined;
+    const pkg = !rev.itemsSummary && rev.scene === "shipment_qc" ? escPkgMap.get(rev.targetId) : undefined;
+    const itemsSummary = pkg ? formatPackageItemsSummary(pkg) : undefined;
     return itemsSummary ? { ...rev, itemsSummary } : rev;
   });
   const fbApprovedSet = new Set(fbApproved.map((r) => r.targetId));
   const funnelCandidates = rawFunnel.filter((f) => {
     if (f.stage !== "apply_entry") return true;
     if ("portfolioPassedAt" in f && f.portfolioPassedAt) return false;
-    const revId = f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? `rev_portfolio_${f.userId}_${f.portfolioAttempts}` : undefined);
+    const revId = resolvePortfolioReviewId(f);
     return revId ? portRevMap.get(revId)?.status !== "approved" : !fbApprovedSet.has(f._id);
   });
   const shipByPkg = new Map<string, ShipmentDoc>();
@@ -187,12 +184,6 @@ export async function getAdminOverviewData<TDG>(
     inTransitPackages: inTransitPkgs.map((p) => { const sh = shipByPkg.get(p._id); return { packageId: p._id, orderId: p.externalOrderIds[0] ?? p.orderIds[0] ?? p._id, weaverId: p.assignedWeaverId ?? "", trackingNo: sh?.trackingNo ?? "", pickedUpAt: sh?.pickedUpAt ?? p.shippedAt ?? p.updatedAt, status: p.status }; }),
     openSettlementBatches, settledBatches, latestReconcileStatus: latestRecDoc ? (latestRecDoc.value ?? latestRecDoc) : null,
   };
-}
-export async function passFunnelPortfolioReviews(db: DbAdapter, opts: { userId: string; adminSub: string; now: number }) {
-  const fId = recruitFunnelId(opts.userId), reviews = await db.findWhere<PhotoReviewDoc>(C.PHOTO_REVIEWS, { scene: "funnel_portfolio", targetId: fId }, (r) => r.status === "pending" || r.status === "needs_admin");
-  let approvedCount = 0;
-  for (const rev of reviews) if ((await transitionDoc(db, C.PHOTO_REVIEWS, rev, "approved", { finalDecisionBy: opts.adminSub, decidedAt: opts.now }, opts.now)).moved) approvedCount++;
-  return { approvedCount, funnelId: fId };
 }
 export async function listReviewerAccounts(db: DbAdapter, limit = 100) {
   return (await db.findWhere<ReviewerAccountDoc>(C.REVIEWERS, { status: { $in: ["active", "disabled"] } }, undefined, { orderBy: { field: "createdAt", direction: "asc" }, limit })).map(sanitizeReviewerForClient);

@@ -89,7 +89,7 @@ export interface CollectionDocMap {
   auditLog: AuditLogDocShape;
   config: SystemConfigDoc | (BaseDoc & Record<string, unknown>);
 }
-export const APPEND_ONLY_COLLECTION_LIST = [COLLECTIONS.LEDGER_ENTRIES, COLLECTIONS.AUDIT_LOG] as const;
+export const APPEND_ONLY_COLLECTION_LIST = [COLLECTIONS.LEDGER_ENTRIES, COLLECTIONS.AUDIT_LOG, COLLECTIONS.REVIEW_DECISIONS] as const;
 export const APPEND_ONLY_COLLECTIONS: ReadonlySet<CollectionName> = new Set(APPEND_ONLY_COLLECTION_LIST);
 export const STATE_MACHINE_COLLECTION_LIST = [
   COLLECTIONS.ORDERS,

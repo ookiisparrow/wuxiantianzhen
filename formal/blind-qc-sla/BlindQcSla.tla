@@ -71,6 +71,7 @@ SumReviewers(f) == f["r_self"] + f["r1"] + f["r2"]
 TotalDecisions == CountTrue(revHasDecisionDoc) + (IF adminDecided THEN 1 ELSE 0)
 NextVer == IF revVersion < MaxVersion THEN revVersion + 1 ELSE revVersion
 IsCancelled(st) == st \in {"cancelled_full", "cancelled_made"}
+CancelledNonKeptPkg == IsCancelled(pkgStatus) /\ ~(pkgStatus = "cancelled_made" /\ pendingStockQc)
 ActiveReview == revStatus \in {"pending", "needs_admin"}
 
 Init ==
@@ -240,10 +241,11 @@ ReviewerLoad(r) ==
                  adminPc, adminSnapVer, adminDecided, revHasDecisionDoc,
                  revTotal, revExquisite, revPass, revReject>>
 
-\* submitReviewerDecision tx (photoReviewOps.ts:135-159, 203-216)
+\* submitReviewerDecision tx (photoReviewOps.ts: dispatchReviewOutcomeTx blocks cancelled non-kept pkg)
 ReviewerCommit(r, verdict) ==
   /\ revPc[r] = "loaded"
   /\ (IF G_PhotoReviewCas THEN (revStatus = "pending" /\ revVersion = revSnapVer[r]) ELSE TRUE)
+  /\ (G_BlockCancelledPkgApproval => ~CancelledNonKeptPkg)
   /\ LET approved == verdict # "reject"
          nextRevStatus == IF approved THEN "approved" ELSE "rejected"
      IN
@@ -280,11 +282,11 @@ ReviewerCommit(r, verdict) ==
                  slaAlertCount, slaAutoApproved, sysClosedCancelled,
                  adminPc, adminSnapVer, adminDecided, revSnapVer>>
 
-\* mustTransitionDoc throws CAS_CONFLICT for losing reviewer (photoReviewOps.ts:204)
+\* transitionPhotoReviewTx or cancelled-pkg mutex throws CAS_CONFLICT for losing reviewer
 ReviewerCasReject(r) ==
   /\ revPc[r] = "loaded"
-  /\ (revStatus # "pending" \/ revVersion # revSnapVer[r])
-  /\ revPc' = [revPc EXCEPT ![r] = IF revStatus = "pending" THEN "idle" ELSE "done"]
+  /\ (revStatus # "pending" \/ revVersion # revSnapVer[r] \/ (G_BlockCancelledPkgApproval /\ CancelledNonKeptPkg))
+  /\ revPc' = [revPc EXCEPT ![r] = IF revStatus = "pending" /\ ~(G_BlockCancelledPkgApproval /\ CancelledNonKeptPkg) THEN "idle" ELSE "done"]
   /\ revSnapVer' = [revSnapVer EXCEPT ![r] = 0]
   /\ UNCHANGED <<pkgStatus, aftersaleFreeze, pendingStockQc, restocked, everCancelled,
                  revStatus, revVersion, revDuplicateFlag, revVoteCount, revFinalBy,
@@ -305,10 +307,11 @@ AdminLoad ==
                  adminDecided, revPc, revSnapVer, revHasDecisionDoc,
                  revTotal, revExquisite, revPass, revReject>>
 
-\* adminArbitratePhotoReview tx (photoReviewOps.ts:266-271)
+\* adminArbitratePhotoReview tx (approve=TRUE blocked on cancelled non-kept pkg)
 AdminCommit(approve) ==
   /\ adminPc = "loaded"
   /\ (IF G_PhotoReviewCas THEN (ActiveReview /\ revVersion = adminSnapVer) ELSE TRUE)
+  /\ ((G_BlockCancelledPkgApproval /\ approve) => ~CancelledNonKeptPkg)
   /\ revStatus' = IF approve THEN "approved" ELSE "rejected"
   /\ revVersion' = NextVer
   /\ revFinalBy' = "admin"
@@ -338,11 +341,11 @@ AdminCommit(approve) ==
                  adminSnapVer, revPc, revSnapVer, revHasDecisionDoc,
                  revTotal, revExquisite, revPass, revReject>>
 
-\* Admin loses CAS race on mustTransitionDoc (photoReviewOps.ts:267)
+\* Admin loses CAS race or approval blocked by cancelled package
 AdminCasReject ==
   /\ adminPc = "loaded"
-  /\ (~ActiveReview \/ revVersion # adminSnapVer)
-  /\ adminPc' = IF ActiveReview THEN "idle" ELSE "done"
+  /\ (~ActiveReview \/ revVersion # adminSnapVer \/ (G_BlockCancelledPkgApproval /\ CancelledNonKeptPkg))
+  /\ adminPc' = IF ActiveReview /\ (~(G_BlockCancelledPkgApproval /\ CancelledNonKeptPkg) \/ revStatus = "needs_admin") THEN "idle" ELSE "done"
   /\ adminSnapVer' = 0
   /\ UNCHANGED <<pkgStatus, aftersaleFreeze, pendingStockQc, restocked, everCancelled,
                  revStatus, revVersion, revDuplicateFlag, revVoteCount, revFinalBy,

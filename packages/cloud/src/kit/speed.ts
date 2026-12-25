@@ -21,6 +21,12 @@ export function resolveEffectiveQcTier(
   if (user.qcTier) return user.qcTier;
   return computeQcTierForCompletedCount(user.completedOrderCount);
 }
+export function applyQcOutcomeToWeaverUser(u: UserDoc, approved: boolean, nowUtcMs: number): UserDoc {
+  if (!approved) return { ...u, qcTier: "required", qcRejectCooldownOrders: QC_REJECT_RECOVERY_CLEAN_ORDERS, updatedAt: nowUtcMs };
+  if ((u.qcRejectCooldownOrders ?? 0) > 0) return u;
+  const syncedTier = computeQcTierForCompletedCount(u.completedOrderCount);
+  return u.qcTier === syncedTier ? u : { ...u, qcTier: syncedTier, updatedAt: nowUtcMs };
+}
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 const canSmooth = (pkg: OrderPackageDoc) =>

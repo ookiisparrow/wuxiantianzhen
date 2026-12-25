@@ -1,7 +1,28 @@
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type RecruitFunnelDoc, type UserDoc } from "@wxtz/shared";
-import { atomicTransitionStateDoc, claimTransitionCapability, type DbReadWrite } from "./db.ts";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, RECRUIT_FUNNEL_SPEC, asPhotoReviewId, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type PhotoReviewId, type RecruitFunnelDoc, type RecruitFunnelId, type UserDoc, type UserId } from "@wxtz/shared";
+import { atomicTransitionStateDoc, claimTransitionCapability, type DbReadWrite, type TxDbAdapter } from "./db.ts";
+import { insertPhotoReviewTx, transitionPhotoReviewTx } from "./transition.ts";
 
 const FUNNEL_TRANSITION_CAP = claimTransitionCapability("funnelTransition");
+
+export const resolvePortfolioReviewId = (f: { userId: string; portfolioReviewId?: PhotoReviewId; portfolioAttempts: number }): PhotoReviewId | undefined =>
+  f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? asPhotoReviewId(`rev_portfolio_${f.userId}_${f.portfolioAttempts}`) : undefined);
+export const insertFunnelPhotoReviewTx = (
+  tx: TxDbAdapter,
+  p: { _id: PhotoReviewId; scene: "funnel_portfolio" | "funnel_trial"; targetId: RecruitFunnelId; weaverId: UserId; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number; conflictMsg: string },
+): Promise<void> =>
+  insertPhotoReviewTx(tx, {
+    _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
+    photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
+  }, p.conflictMsg);
+export async function approveFunnelReviewTx(
+  tx: TxDbAdapter, reviewId: PhotoReviewId, decidedBy: string, now: number, opts?: { conflictMsg?: string; applyOutcome?: boolean },
+): Promise<boolean> {
+  const rev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, reviewId);
+  if (!rev || (rev.scene !== "funnel_portfolio" && rev.scene !== "funnel_trial") || (rev.status !== "pending" && rev.status !== "needs_admin")) return false;
+  const tr = await transitionPhotoReviewTx(tx, rev, "approved", { finalDecisionBy: decidedBy, decidedAt: now }, now, opts?.conflictMsg);
+  if (tr.moved && opts?.applyOutcome) await applyFunnelReviewOutcomeTx(tx, rev, { approved: true, now });
+  return tr.moved;
+}
 
 export interface FunnelReviewOutcome { approved: boolean; rejectReason?: string; now: number }
 export interface FunnelTransitionResult { updated: boolean; nextStage?: RecruitFunnelDoc["stage"]; funnel?: RecruitFunnelDoc }

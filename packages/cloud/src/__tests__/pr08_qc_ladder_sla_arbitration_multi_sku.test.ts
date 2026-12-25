@@ -18,26 +18,40 @@ import {
   formatCstWeekKey,
   type OrderPackageDoc,
   type PhotoReviewDoc,
+  type RecruitFunnelDoc,
+  type ReviewDecisionDoc,
+  type ReviewerAccountDoc,
   type StyleDoc,
   type SystemConfigDoc,
   type TicketDoc,
   type UserDoc,
+  type WeaverStockDoc,
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import {
+  adminArbitratePhotoReview,
   applyShippedWeaverStatsBatch,
+  closeOpenQcReviewsTx,
   commitDouyinImport,
   confirmYarnClaimReceived,
   dispatchPoolTick,
   exportSupplierCsvAndMarkDispatched,
   getBlindReviewCardForReviewer,
   listPendingReviewsForReviewer,
+  passPortfolioAndUnlockExamSample,
+  passTrialPhotosToSampleInspect,
+  recruitFunnelId,
   redownloadSupplierYarnCsv,
+  reversePackageInTx,
   sealAndSubmitShipment,
   submitFinishedWork,
+  submitFunnelEntryStep1,
+  submitFunnelTrialPhotos,
   submitReviewerDecision,
   sweepPhotoReviewSla,
   upsertReviewerAccount,
+  weaverResolveEarlyRefundChoice,
+  weaverStockId,
   type DbAdapter,
 } from "../index.ts";
 import {
@@ -696,4 +710,177 @@ test("PR-01c: redownloadSupplierYarnCsv covers direct batchId, dispatched/receiv
     () => redownloadSupplierYarnCsv(spyDb, "   "),
     (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && (err as { code: string }).code === ERROR_CODES.VALIDATION_ERROR),
   );
+});
+
+test("PR-11a: separates shipment/kept-stock/funnel-portfolio/funnel-trial QC responsibilities, protects kept-stock from SLA & cancel mis-close, enforces cancel-vs-vote tx mutex, and conserves concurrent reviewer stats without extra completedOrderCount", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0 });
+  const r1 = await upsertReviewerAccount(h.db, { username: "rev_pr11a_1", displayName: "审员1", password: "Password123!", nowUtcMs: T0 });
+  const r2 = await upsertReviewerAccount(h.db, { username: "rev_pr11a_2", displayName: "审员2", password: "Password123!", nowUtcMs: T0 });
+  const weaver = mkWeaver("usr_w_pr11a_qc", {
+    pool: "live",
+    weaverNo: "ZJ26912",
+    doudianAddrSyncState: "synced",
+    completedOrderCount: 15,
+    qcTier: "required",
+  });
+  const applicant = mkWeaver("usr_f_pr11a_qc", {
+    roles: ["buyer"],
+    funnelStage: "apply_entry",
+    acceptingOrders: false,
+    completedOrderCount: 0,
+    qcTier: "required",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.USERS, applicant],
+  ]);
+
+  // 1) Kept-stock QC: SLA sweep alerts idempotently without auto-approve or mis-close; closeOpenQcReviewsTx refuses to mis-close kept-stock review; reject preserves pendingStockQcAt; approve restocks & keeps cancelled_made without touching completedOrderCount/qcTier
+  const pkgKept = mkPkg("pkg_pr11a_kept_1", {
+    assignedWeaverId: weaver._id,
+    status: "making",
+    queueSeq: 1,
+    earlyRefundPendingAt: T0,
+    aftersaleState: "pending_review",
+    reviewMode: "required",
+  });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgKept);
+  await weaverResolveEarlyRefundChoice(h.db, { packageId: pkgKept._id, weaverId: weaver._id, choice: "keep_as_stock", nowUtcMs: T0 + 100 });
+  const keptSub1 = await submitFinishedWork(h.db, {
+    packageId: pkgKept._id,
+    weaverId: weaver._id,
+    photoSlots: { frontOnScaleCard: "cloud://ks_f1.jpg", sidePlumpness: "cloud://ks_s1.jpg" },
+    imageHashes: ["h_ks_1a", "h_ks_1b"],
+    reviewSlaHours: 2,
+    nowUtcMs: T0 + 200,
+  });
+  const sla1 = await sweepPhotoReviewSla(h.db, T0 + 3 * HOUR_MS);
+  const sla2 = await sweepPhotoReviewSla(h.db, T0 + 4 * HOUR_MS);
+  assert.deepEqual([sla1.autoApproved, sla1.escalatedToAdmin, sla1.autoClosedCancelled], [0, 1, 0]);
+  assert.deepEqual([sla2.autoApproved, sla2.escalatedToAdmin, sla2.autoClosedCancelled], [0, 0, 0], "repeated SLA sweep must be idempotent");
+  assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(keptSub1.reviewId!)))?.status, "pending");
+
+  const misClosed = await h.db.transaction((tx) =>
+    closeOpenQcReviewsTx(tx, [keptSub1.reviewId!], { decidedBy: "system_test", rejectReason: "误关测试", nowUtcMs: T0 + 4 * HOUR_MS + 100 }),
+  );
+  assert.equal(misClosed, 0, "closeOpenQcReviewsTx must never mis-close kept-stock QC review");
+
+  // Reject kept-stock QC -> stays cancelled_made + keeps pendingStockQcAt, does NOT touch completedOrderCount/qcTier
+  await submitReviewerDecision(h.db, { reviewId: keptSub1.reviewId!, reviewerId: r1._id, verdict: "reject", partTags: ["五官歪斜"], dwellMs: 2500, nowUtcMs: T0 + 4 * HOUR_MS + 200 });
+  const pkgKeptAfterRej = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))!;
+  assert.equal(pkgKeptAfterRej.status, "cancelled_made");
+  assert.ok(pkgKeptAfterRej.pendingStockQcAt, "rejected kept-stock QC must preserve pendingStockQcAt for resubmission");
+  const wAfterKeptRej = (await h.db.get<UserDoc>(COLLECTIONS.USERS, weaver._id))!;
+  assert.equal(wAfterKeptRej.completedOrderCount, 15);
+  assert.equal(wAfterKeptRej.qcRejectCooldownOrders, undefined, "kept-stock QC reject must not mutate shipment qcRejectCooldownOrders");
+
+  // Re-submit kept-stock QC and approve -> restocks WEAVER_STOCK, clears pendingStockQcAt, stays cancelled_made, no completedOrderCount increment
+  const keptSub2 = await submitFinishedWork(h.db, {
+    packageId: pkgKept._id,
+    weaverId: weaver._id,
+    photoSlots: { frontOnScaleCard: "cloud://ks_f2.jpg", sidePlumpness: "cloud://ks_s2.jpg" },
+    imageHashes: ["h_ks_2a", "h_ks_2b"],
+    nowUtcMs: T0 + 4 * HOUR_MS + 300,
+  });
+  await submitReviewerDecision(h.db, { reviewId: keptSub2.reviewId!, reviewerId: r1._id, verdict: "exquisite", dwellMs: 2500, nowUtcMs: T0 + 4 * HOUR_MS + 400 });
+  const pkgKeptAfterPass = (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgKept._id))!;
+  assert.equal(pkgKeptAfterPass.status, "cancelled_made", "kept-stock approval must never push cancelled_made to awaiting_seal/ready_to_ship");
+  assert.equal(pkgKeptAfterPass.pendingStockQcAt, undefined);
+  assert.equal((await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(weaver._id, "TZ-SASA-01")))?.availableQty, 1);
+  assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, weaver._id))?.completedOrderCount, 15);
+
+  // 2) Cancel vs Vote strict tx mutex: cancelling a photo_review package blocks racing reviewer vote & admin approval with CAS_CONFLICT and zero stat mutation
+  const pkgCancelRace = mkPkg("pkg_pr11a_cancel_race", { assignedWeaverId: weaver._id, status: "making", queueSeq: 1, reviewMode: "required" });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgCancelRace);
+  const raceSub = await submitFinishedWork(h.db, {
+    packageId: pkgCancelRace._id,
+    weaverId: weaver._id,
+    photoSlots: { frontOnScaleCard: "cloud://cr_f.jpg", sidePlumpness: "cloud://cr_s.jpg" },
+    imageHashes: ["h_cr_1", "h_cr_2"],
+    nowUtcMs: T0 + 5 * HOUR_MS,
+  });
+  // Cancel package WITHOUT closing review (simulating unclosed race) -> reviewer vote and admin approve MUST throw CAS_CONFLICT & roll back
+  await h.db.transaction(async (tx) => {
+    const fresh = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgCancelRace._id))!;
+    await reversePackageInTx(tx, fresh, { toStatus: "cancelled_made", nowUtcMs: T0 + 5 * HOUR_MS + 100 });
+  });
+  const r2BeforeCancel = (await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, r2._id))!;
+  await assert.rejects(
+    () => submitReviewerDecision(h.db, { reviewId: raceSub.reviewId!, reviewerId: r2._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 5 * HOUR_MS + 200 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  await assert.rejects(
+    () => adminArbitratePhotoReview(h.db, { reviewId: raceSub.reviewId!, adminUserId: "usr_admin", approve: true, nowUtcMs: T0 + 5 * HOUR_MS + 250 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgCancelRace._id))?.status, "cancelled_made");
+  assert.equal((await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, r2._id))?.totalCount, r2BeforeCancel.totalCount);
+  assert.equal((await h.db.findWhere<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, { reviewId: asPhotoReviewId(raceSub.reviewId!) })).length, 0);
+  // SLA sweep closes the orphaned cancelled review cleanly inside tx
+  const slaClose = await sweepPhotoReviewSla(h.db, T0 + 8 * HOUR_MS);
+  assert.equal(slaClose.autoClosedCancelled, 1);
+  assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(raceSub.reviewId!)))?.status, "rejected");
+
+  // 3) Concurrent reviewer race on same shipment review: exactly 1 succeeds, stats & decisions strictly conserved, qcTier synced to sampled, completedOrderCount unchanged
+  const pkgShipRace = mkPkg("pkg_pr11a_ship_race", { assignedWeaverId: weaver._id, status: "making", queueSeq: 1, reviewMode: "required" });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgShipRace);
+  const shipSub = await submitFinishedWork(h.db, {
+    packageId: pkgShipRace._id,
+    weaverId: weaver._id,
+    photoSlots: { frontOnScaleCard: "cloud://sr_f.jpg", sidePlumpness: "cloud://sr_s.jpg" },
+    imageHashes: ["h_sr_1", "h_sr_2"],
+    nowUtcMs: T0 + 8 * HOUR_MS + 100,
+  });
+  const [res1, res2] = await Promise.allSettled([
+    submitReviewerDecision(h.db, { reviewId: shipSub.reviewId!, reviewerId: r1._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 8 * HOUR_MS + 200 }),
+    submitReviewerDecision(h.db, { reviewId: shipSub.reviewId!, reviewerId: r2._id, verdict: "exquisite", dwellMs: 2500, nowUtcMs: T0 + 8 * HOUR_MS + 200 }),
+  ]);
+  const fulfilled = [res1, res2].filter((r) => r.status === "fulfilled");
+  const rejected = [res1, res2].filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "exactly 1 concurrent reviewer must win");
+  assert.equal(rejected.length, 1, "losing concurrent reviewer must fail with CAS_CONFLICT");
+  assert.equal((await h.db.findWhere<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, { reviewId: asPhotoReviewId(shipSub.reviewId!) })).length, 1);
+  const r1After = (await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, r1._id))!;
+  const r2After = (await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, r2._id))!;
+  assert.equal(r1After.totalCount, r1After.exquisiteCount + r1After.passCount + r1After.rejectCount);
+  assert.equal(r2After.totalCount, r2After.exquisiteCount + r2After.passCount + r2After.rejectCount);
+  assert.equal(r1After.totalCount + r2After.totalCount, 3, "2 kept-stock decisions + 1 shipment decision = 3 total");
+  const wAfterShipQc = (await h.db.get<UserDoc>(COLLECTIONS.USERS, weaver._id))!;
+  assert.equal(wAfterShipQc.completedOrderCount, 15, "single shipment QC must not increment completedOrderCount");
+  assert.equal(wAfterShipQc.qcTier, "sampled", "15 completed orders must sync qcTier to sampled on shipment QC pass");
+
+  // 4) Funnel portfolio & trial QC responsibilities route through unified boundary without touching completedOrderCount
+  await submitFunnelEntryStep1(h.db, {
+    userId: applicant._id,
+    province: "浙江省",
+    city: "杭州市",
+    activeRecruitRegions: ["jzh"],
+    quizCorrectCount: 9,
+    portfolioPhotoFileIds: ["cloud://fp_1.jpg", "cloud://fp_2.jpg", "cloud://fp_3.jpg"],
+    nowUtcMs: T0 + 9 * HOUR_MS,
+  });
+  const f1 = (await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(applicant._id)))!;
+  await submitReviewerDecision(h.db, { reviewId: f1.portfolioReviewId!, reviewerId: r2._id, verdict: "reject", partTags: ["收口线头"], dwellMs: 2500, nowUtcMs: T0 + 9 * HOUR_MS + 100 });
+  assert.equal((await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1._id))?.portfolioRejected, true);
+  // Resubmit portfolio and pass via admin.funnelPassPortfolio (uses approveFunnelPortfolioReviews + applyFunnelReviewOutcomeTx)
+  await submitFunnelEntryStep1(h.db, {
+    userId: applicant._id,
+    province: "浙江省",
+    city: "杭州市",
+    activeRecruitRegions: ["jzh"],
+    quizCorrectCount: 9,
+    portfolioPhotoFileIds: ["cloud://fp_4.jpg", "cloud://fp_5.jpg", "cloud://fp_6.jpg"],
+    nowUtcMs: T0 + 9 * HOUR_MS + 200,
+  });
+  const passPort = await h.admin<{ approvedCount: number }>("admin.funnelPassPortfolio", { userId: applicant._id }, T0 + 9 * HOUR_MS + 300);
+  assert.equal(passPort.approvedCount, 1);
+  const fAfterPort = (await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1._id))!;
+  assert.equal(fAfterPort.portfolioRejected, false);
+  await passPortfolioAndUnlockExamSample(h.db, { userId: applicant._id, requireApprovedPortfolio: true, nowUtcMs: T0 + 9 * HOUR_MS + 400 });
+  const trSub = await submitFunnelTrialPhotos(h.db, { userId: applicant._id, frontPhotoFileId: "cloud://ft_f.jpg", sidePhotoFileId: "cloud://ft_s.jpg", nowUtcMs: T0 + 9 * HOUR_MS + 500 });
+  await passTrialPhotosToSampleInspect(h.db, applicant._id, T0 + 9 * HOUR_MS + 600);
+  assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(trSub.reviewId)))?.status, "approved");
+  assert.equal((await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1._id))?.stage, "sample_inspect");
+  assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, applicant._id))?.completedOrderCount, 0, "funnel QC must never increment completedOrderCount");
 });

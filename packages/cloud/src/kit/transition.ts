@@ -13,6 +13,7 @@ const TRANSITION_CAP = claimTransitionCapability("transition");
 export type PackageCancelStatus = "cancelled_full" | "cancelled_made";
 const PACKAGE_CANCEL_TARGETS: ReadonlySet<OrderPackageDoc["status"]> = new Set(["cancelled_full", "cancelled_made"]);
 const authorizedPackageCancel = new AsyncLocalStorage<{ tx: TxDbAdapter; packageId: string; toStatus: PackageCancelStatus }>();
+const authorizedPhotoReviewTx = new AsyncLocalStorage<TxDbAdapter>();
 export interface PackageReversalCapability { readonly __packageReversalCap: unique symbol }
 let claimedPackageReversalCap: PackageReversalCapability | null = null;
 export function claimPackageReversalCapability(): PackageReversalCapability {
@@ -39,7 +40,7 @@ export interface StatusCollectionDocMap {
   refunds: RefundDoc; tickets: TicketDoc; yarnClaims: YarnClaimDoc; bagStickers: BagStickerDoc;
 }
 export type StatusCollectionName = keyof StatusCollectionDocMap;
-export type GenericStatusCollectionName = Exclude<StatusCollectionName, typeof COLLECTIONS.DISPATCH_OFFERS>;
+export type GenericStatusCollectionName = Exclude<StatusCollectionName, typeof COLLECTIONS.DISPATCH_OFFERS | typeof COLLECTIONS.PHOTO_REVIEWS>;
 export type DirectTransitionTarget<C extends GenericStatusCollectionName> =
   C extends typeof COLLECTIONS.ORDER_PACKAGES ? Exclude<OrderPackageDoc["status"], PackageCancelStatus> : StatusCollectionDocMap[C]["status"];
 export interface TransitionResult<T> { moved: boolean; doc: T | null }
@@ -60,6 +61,9 @@ export async function transitionStatus<C extends GenericStatusCollectionName>(
 ): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
   if ((col as string) === COLLECTIONS.DISPATCH_OFFERS) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "DISPATCH_OFFERS 状态流转必须经 kit/transition.ts 专用事务入口", { col, id, from, to });
+  }
+  if ((col as string) === COLLECTIONS.PHOTO_REVIEWS && (!db.isTransaction || authorizedPhotoReviewTx.getStore() !== db)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "PHOTO_REVIEWS 状态流转必须经 kit/transition.ts 专用事务入口", { col, id, from, to });
   }
   if ((col as string) === COLLECTIONS.ORDER_PACKAGES && PACKAGE_CANCEL_TARGETS.has(to as OrderPackageDoc["status"])) {
     const auth = authorizedPackageCancel.getStore();
@@ -314,6 +318,21 @@ export async function reopenCancelledYarnClaimTx(
     (cur) => cur.status === "cancelled" && cur.version === expectedVersion,
     () => nextDoc,
   );
+}
+export async function insertPhotoReviewTx(tx: TxDbAdapter, doc: PhotoReviewDoc, conflictMsg = "审照单生成冲突，请重试"): Promise<void> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "PHOTO_REVIEWS 创建必须在事务内执行");
+  if (!(await tx.insert(COLLECTIONS.PHOTO_REVIEWS, doc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+}
+export async function transitionPhotoReviewTx(
+  tx: TxDbAdapter, rev: Pick<PhotoReviewDoc, "_id" | "status" | "version">, to: PhotoReviewDoc["status"],
+  patch: StatusPatchInput<typeof COLLECTIONS.PHOTO_REVIEWS> | undefined, nowUtcMs: number, conflictMsg?: string,
+): Promise<TransitionResult<PhotoReviewDoc>> {
+  if (!tx.isTransaction) throw new AppError(ERROR_CODES.FORBIDDEN, "PHOTO_REVIEWS 状态流转必须在事务内执行");
+  const tr = await authorizedPhotoReviewTx.run(tx, () =>
+    transitionStatus(tx, COLLECTIONS.PHOTO_REVIEWS as never, rev._id as never, PHOTO_REVIEW_STATUS_SPEC as never, rev.status as never, to as never, rev.version, (patch === undefined ? undefined : typeof patch === "function" ? patch : () => patch) as never, nowUtcMs),
+  );
+  if (!tr.moved && conflictMsg) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+  return tr as TransitionResult<PhotoReviewDoc>;
 }
 export async function transitionPackageCancellationTx(
   cap: PackageReversalCapability, tx: TxDbAdapter, pkg: Pick<OrderPackageDoc, "_id" | "status" | "version">,

@@ -925,7 +925,7 @@ export async function holdPackageByAdmin(
         }
       }
     } else if (pkg.status === "photo_review" && openRevIds.length > 0) {
-      await closeOpenQcReviewsTx(tx, openRevIds, { decidedBy: params.operatorId ?? "admin", rejectReason: cleanReason, nowUtcMs: now });
+      await closeOpenQcReviewsTx(tx, openRevIds, { decidedBy: params.operatorId ?? "admin", rejectReason: cleanReason, expectedTargetId: pkg._id, nowUtcMs: now });
     }
     return nextPkg;
   });
