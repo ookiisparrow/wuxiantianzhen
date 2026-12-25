@@ -305,7 +305,6 @@ function wrapInterleavingDb(db: DbAdapter, onAtomic: () => void): DbAdapter {
 test("PR-07a: single-source reserved CONFIG key protection, empty defaults, and concurrent alertWebhook + ordinary config updates", async () => {
   const h = createHarness();
   const hardExpected: ReadonlyArray<readonly [string, string]> = [
-    ["cronJob_dispatchTick", "lease"],
     ["dispatchTickLock", "lease"],
     ["settlementBatchLock", "lease"],
     ["weaverNo_ZJ26001", "sequence"],
@@ -321,14 +320,14 @@ test("PR-07a: single-source reserved CONFIG key protection, empty defaults, and 
     ["yarnExport_20261201", "system_internal"],
     ["samplePickupResched_usr_w1", "system_internal"],
   ];
-  const scopedExpected: ReadonlyArray<readonly [string, string]> = [
-    ["dailyReconcile", "system_cron"],
-    ["recruitGate", "system_cron"],
-    ["workstationHeartbeat", "workstation"],
-    ["dailyReconcileWebhook_20261201", "system_cron"],
-    ["dailyDueWebhook_20261201", "system_cron"],
-    ["cronFailWebhook_dispatchTick", "system_cron"],
-    ["cronExhaustedWebhook_dispatchTick", "system_cron"],
+  const scopedExpected: ReadonlyArray<readonly [string, string, string]> = [
+    ["dailyReconcile", "system_internal", "system_cron"],
+    ["recruitGate", "system_internal", "system_cron"],
+    ["workstationHeartbeat", "system_internal", "workstation"],
+    ["dailyReconcileWebhook_20261201", "system_internal", "system_cron"],
+    ["dailyDueWebhook_20261201", "system_internal", "system_cron"],
+    ["cronFailWebhook_dispatchTick", "system_internal", "system_cron"],
+    ["cronExhaustedWebhook_dispatchTick", "system_internal", "system_cron"],
   ];
 
   for (const [key, cat] of hardExpected) {
@@ -343,9 +342,20 @@ test("PR-07a: single-source reserved CONFIG key protection, empty defaults, and 
   }
   const spoofedCronToken = signAdminJwt({ sub: "system_cron", role: "admin", exp: h.now + HOUR_MS }, h.secret);
   const spoofedWsToken = signAdminJwt({ sub: "workstation", role: "admin", exp: h.now + HOUR_MS }, h.secret);
-  for (const [key, authorizedActor] of scopedExpected) {
+  assert.deepEqual(classifyReservedConfigKey("cronJob_dispatchTick"), { category: "lease", hardProtected: false, allowedWriters: ["system_cron"] });
+  assert.equal((await h.adminErr("admin.setConfig", { key: "cronJob_dispatchTick", value: { spoof: true } })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.setConfig", { key: "cronJob_dispatchTick", value: { spoof: true } }, { adminToken: spoofedCronToken })).code, ERROR_CODES.FORBIDDEN);
+  await assert.rejects(
+    () => mergeSystemConfig(h.db, "cronJob_dispatchTick", { spoof: true }, h.now, undefined, "usr_admin_01"),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => mergeSystemConfig(h.db, "cronJob_dispatchTick", { spoof: true }, h.now, undefined, "system_cron"),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.FORBIDDEN,
+  );
+  for (const [key, cat, authorizedActor] of scopedExpected) {
     const policy = classifyReservedConfigKey(key);
-    assert.equal(policy?.category, "system_internal");
+    assert.equal(policy?.category, cat);
     assert.equal(policy?.hardProtected, false);
     assert.equal((await h.adminErr("admin.setConfig", { key, value: { spoof: true } })).code, ERROR_CODES.FORBIDDEN);
     assert.equal((await h.callErr("admin.setConfig", { key, value: { spoof: true } }, { adminToken: spoofedCronToken })).code, ERROR_CODES.FORBIDDEN);

@@ -202,11 +202,12 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
   tier2Shell("packages/cloud/src/kit/config.ts", [
     tier2Rule(
       "dispatch_tick_lock_hard_protected",
-      "dispatchTickLock and cronJob_* stay hard-protected via kit/db.ts isConfigLeaseKey in classifyReservedConfigKey",
+      "dispatchTickLock stays hard-protected in HARD_EXACT_CATEGORY enforced by isHardProtectedConfigKey",
       (c) =>
-        /import\s*\{[^}]*\bisConfigLeaseKey\b[^}]*\}\s*from\s*["']\.\/db\.ts["']/.test(c)
+        /\bdispatchTickLock\s*:\s*["']lease["']/.test(sliceBetween(c, "const HARD_EXACT_CATEGORY", "const HARD_PREFIX_CATEGORY"))
         && inOrder(sliceBetween(c, "export function classifyReservedConfigKey(", "export function assertConfigWriteAllowed("), [
-          'if (isConfigLeaseKey(key)) return { category: "lease", hardProtected: true };',
+          "Object.hasOwn(HARD_EXACT_CATEGORY, key)",
+          "hardProtected: true",
           "export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;",
         ]),
     ),
@@ -220,8 +221,9 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         ])
         && inOrder(sliceBetween(c, "const CRON_WRITERS", "async function upsertConfigDocAtomicRaw("), [
           'const CRON_WRITERS = ["system_cron"] as const;',
-          'LEGACY_OUTBOX_CONFIG_PREFIXES.some((p) => key.startsWith(p))',
-          "allowedWriters: CRON_WRITERS",
+          '["cronJob_", "lease", CRON_WRITERS]',
+          "...LEGACY_OUTBOX_CONFIG_PREFIXES.map((p) => [p, SYS, CRON_WRITERS] as const)",
+          "for (const [p, category, allowedWriters] of SCOPED_PREFIX_POLICY)",
           "export function assertConfigWriteAllowed(",
           "if (ordinaryOnly || policy.hardProtected || !updatedBy || !policy.allowedWriters?.includes(updatedBy))",
           "throw new AppError(ERROR_CODES.FORBIDDEN,",

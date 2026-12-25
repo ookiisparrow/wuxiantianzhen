@@ -333,10 +333,10 @@ test("CronLeaseWatchdog dual-tier guards: zero false drift on benign/peripheral 
         "health_check_reads_cron_lease_docs_and_escalates_stale_or_failed",
       ],
       [
-        "config.ts drop isConfigLeaseKey hard-protection in classifyReservedConfigKey",
+        "config.ts drop dispatchTickLock from HARD_EXACT_CATEGORY",
         "packages/cloud/src/kit/config.ts",
-        'if (isConfigLeaseKey(key)) return { category: "lease", hardProtected: true };',
-        "void key;",
+        'settlementBatchLock: "lease", dispatchTickLock: "lease",',
+        'settlementBatchLock: "lease",',
         "dispatch_tick_lock_hard_protected",
       ],
       [

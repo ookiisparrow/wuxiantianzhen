@@ -1,5 +1,5 @@
 import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
-import { isConfigLeaseKey, type DbAdapter } from "./db.ts";
+import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
 export interface WarehouseAddressValue {
@@ -85,7 +85,7 @@ export const readPositiveIntConfig = (doc: SystemConfigDoc | null | undefined, k
   const raw = readConfigValue<unknown>(doc, key, undefined);
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
 };
-export const readTrimmedConfigString = (doc: SystemConfigDoc | null | undefined, key: string): string | undefined => {
+export const readTrimmedConfigString = (doc: SystemConfigDoc | Record<string, unknown> | null | undefined, key: string): string | undefined => {
   const raw = readConfigValue<unknown>(doc, key, undefined);
   return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 };
@@ -191,7 +191,7 @@ export interface ReservedConfigPolicy { readonly category: ReservedConfigCategor
 const SYS: ReservedConfigCategory = "system_internal";
 const CRON_WRITERS = ["system_cron"] as const;
 const HARD_EXACT_CATEGORY: Readonly<Record<string, ReservedConfigCategory>> = {
-  settlementBatchLock: "lease",
+  settlementBatchLock: "lease", dispatchTickLock: "lease",
   ledgerReconcileCheckpoint: SYS, analyticsSnapshot: SYS, alertWebhook: SYS,
 };
 const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCategory]> = [
@@ -202,12 +202,15 @@ const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCatego
 const SCOPED_EXACT_WRITERS: Readonly<Record<string, readonly string[]>> = {
   dailyReconcile: CRON_WRITERS, recruitGate: CRON_WRITERS, workstationHeartbeat: ["workstation", "system_cron"],
 };
+const SCOPED_PREFIX_POLICY: ReadonlyArray<readonly [string, ReservedConfigCategory, readonly string[]]> = [
+  ["cronJob_", "lease", CRON_WRITERS],
+  ...LEGACY_OUTBOX_CONFIG_PREFIXES.map((p) => [p, SYS, CRON_WRITERS] as const),
+];
 export function classifyReservedConfigKey(key: string): ReservedConfigPolicy | null {
-  if (isConfigLeaseKey(key)) return { category: "lease", hardProtected: true };
   if (Object.hasOwn(HARD_EXACT_CATEGORY, key)) return { category: HARD_EXACT_CATEGORY[key]!, hardProtected: true };
   for (const [p, category] of HARD_PREFIX_CATEGORY) if (key.startsWith(p)) return { category, hardProtected: true };
   if (Object.hasOwn(SCOPED_EXACT_WRITERS, key)) return { category: SYS, hardProtected: false, allowedWriters: SCOPED_EXACT_WRITERS[key]! };
-  if (LEGACY_OUTBOX_CONFIG_PREFIXES.some((p) => key.startsWith(p))) return { category: SYS, hardProtected: false, allowedWriters: CRON_WRITERS };
+  for (const [p, category, allowedWriters] of SCOPED_PREFIX_POLICY) if (key.startsWith(p)) return { category, hardProtected: false, allowedWriters };
   return null;
 }
 export const isHardProtectedConfigKey = (k: string): boolean => classifyReservedConfigKey(k)?.hardProtected === true;
@@ -260,7 +263,7 @@ export async function saveCloudAlertWebhookConfig(
   return formatMaskedCloudAlertWebhook(await upsertConfigDocAtomicRaw(db, "alertWebhook", (prevDoc) => ({
     _id: "alertWebhook",
     value: {
-      url: validatedUrl !== undefined ? validatedUrl : (readTrimmedConfigString(prevDoc, "url") ?? ""),
+      url: validatedUrl ?? readTrimmedConfigString(prevDoc, "url") ?? "",
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : readConfigValue<boolean>(prevDoc, "enabled", true),
     } satisfies CloudAlertWebhookConfigValue,
     updatedBy, updatedAt: nowUtcMs,
@@ -292,10 +295,7 @@ export async function mergeSystemConfig(
     const merged: Record<string, unknown> = { ...getDefaultSettingsForKey(cleanKey), ...extractConfigPayload(prevDoc), ...cleanPatch };
     validateConfigPayload(cleanKey, merged);
     if (cleanKey === "doudian") {
-      const peerEntity = typeof peerFinanceCfg?.legalEntityId === "string" && peerFinanceCfg.legalEntityId.trim()
-        ? peerFinanceCfg.legalEntityId.trim()
-        : opts?.fallbackLegalEntityId?.trim();
-      assertDoudianDriverAllowedForEntity(merged.driver, peerEntity);
+      assertDoudianDriverAllowedForEntity(merged.driver, readTrimmedConfigString(peerFinanceCfg, "legalEntityId") ?? opts?.fallbackLegalEntityId?.trim());
     }
     if (cleanKey === "finance") assertDoudianDriverAllowedForEntity(peerDoudianCfg?.driver, merged.legalEntityId);
     validator?.(merged);
