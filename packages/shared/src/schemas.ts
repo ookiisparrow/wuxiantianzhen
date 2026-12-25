@@ -148,7 +148,7 @@ export interface OrderPackageDoc {
   aftersaleReturnTrackingNo?: string; aftersaleInterceptFeeFen?: Fen; aftersaleNote?: string;
   syncedDoudianFlagColor?: "none" | "yellow" | "red" | "green";
   acceptedAt?: number; lastProgressAt?: number; stallPromptedAt?: number; dueAt?: number;
-  shippedAt?: number; signedAt?: number; settleEligibleAt?: number; settledBatchId?: SettlementBatchId;
+  shippedAt?: number; signedAt?: number; settleEligibleAt?: number; settledBatchId?: SettlementBatchId; weaverStatCountedAt?: number;
   version: number; updatedAt: number;
 }
 export interface ExternalOrderIndexDoc {

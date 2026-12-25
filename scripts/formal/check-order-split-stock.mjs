@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "d7076d3";
-export const SYNC_COVERED_SHA256 = "5fcb2b0454aeec8fa1b2e78644175ff9f198f08ddc63a21556fc1b2e405acd28";
+export const SYNC_COVERED_SHA256 = "8e917487c09189e75f6ebba6494f8eb8cf59abe7651b96c923a60fbf82fdab07";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",
@@ -231,9 +231,8 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "transitionShipmentIfAllowedTx records cancelled trackingNo in voidedTrackingNos",
       (c) => inOrder(c, [
         "export async function transitionShipmentIfAllowedTx(",
-        'const voidPatch = toStatus === "cancelled" && sh.trackingNo',
-        "voidedTrackingNos: [...new Set([...(sh.voidedTrackingNos ?? []), sh.trackingNo])]",
-        "await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, toStatus, { ...voidPatch, ...patch }, now",
+        "await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, toStatus,",
+        'toStatus === "cancelled" ? voidedTrackingPatch(sh) : {}',
       ]),
     ),
     tier2Rule(
@@ -243,7 +242,7 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         "export async function cancelScheduledMpPickupForRefund(",
         "await logisticsPort.cancelPickup(ship.kuaidi100TaskId,",
         /transitionDoc\s*\(\s*db\s*,\s*COLLECTIONS\.SHIPMENTS\s*,\s*freshShip\s*,\s*["']ready_to_ship["']\s*,/,
-        "voidedTrackingNos: [...new Set([...(cur.voidedTrackingNos ?? []), cur.trackingNo])]",
+        "...voidedTrackingPatch(cur)",
       ]),
     ),
     tier2Rule(
@@ -275,7 +274,7 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
       "sealAndSubmitShipment preserves prior voidedTrackingNos and replaced trackingNo before replaceShipmentOnResealTx",
       (c) => inOrder(c, [
         "const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);",
-        "const mergedVoided = [...new Set([...(prevShip?.voidedTrackingNos ?? []), ...(prevShip?.trackingNo && prevShip.trackingNo !== shipDoc.trackingNo ? [prevShip.trackingNo] : []), ...(shipDoc.voidedTrackingNos ?? [])])];",
+        "voidedTrackingPatch(prevShip, { activeTrackingNo: shipDoc.trackingNo, extraVoided: shipDoc.voidedTrackingNos })",
         "await replaceShipmentOnResealTx(tx, prevShip.version, targetShipDoc)",
       ]),
     ),

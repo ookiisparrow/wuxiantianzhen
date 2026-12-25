@@ -1432,3 +1432,37 @@ test("Architecture guard: PHOTO_REVIEWS and REVIEW_DECISIONS writes stay confine
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: shipment lineage merging/generation parsing and completedOrderCount writes stay confined to PR-11b boundaries", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const INLINE_VOIDED_SET_RE = /\bvoidedTrackingNos\s*:\s*\[\s*\.\.\.\s*new\s+Set\s*\(/;
+  const INLINE_GEN_RE = /\/_r\(\\d\+\)\$\//;
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel !== "packages/cloud/src/kit/orderLifecycle.ts") {
+        if (INLINE_VOIDED_SET_RE.test(clean)) out.push(`${rel}: hand-rolled voidedTrackingNos Set merge — use voidedTrackingPatch / mergeVoidedTrackingNos in kit/orderLifecycle.ts`);
+        if (INLINE_GEN_RE.test(clean)) out.push(`${rel}: inline /_r(\\d+)$/ generation regex — use parsePickupGeneration / isStaleCourierCallback in kit/orderLifecycle.ts`);
+      }
+      if (rel !== "packages/cloud/src/kit/speed.ts") {
+        for (const m of clean.matchAll(/\bcompletedOrderCount\s*:\s*([^,}\n]+)/g)) {
+          const expr = (m[1] ?? "").trim();
+          const isProfilePreserve = rel === "packages/cloud/src/services/catalogAdmin.ts" && /^cur\.completedOrderCount\s*\?\?\s*userDoc\.completedOrderCount\s*\?\?\s*0$/.test(expr);
+          if (!isProfilePreserve) out.push(`${rel}: direct completedOrderCount write (${expr}) outside kit/speed.ts`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([{ rel: "packages/cloud/src/kit/orderLifecycle.ts", content: "const m = /_r(\\d+)$/.exec(s); const p = { voidedTrackingNos: [...new Set([])] };" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/kit/speed.ts", content: "return { ...u, completedOrderCount: nextCount };" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment.ts", content: "const p = { voidedTrackingNos: [...new Set([...(s.voidedTrackingNos ?? []), s.trackingNo])] };" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts", content: "const m = /_r(\\d+)$/.exec(id);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fulfillment.ts", content: "return { ...u, completedOrderCount: (u.completedOrderCount ?? 0) + 1 };" }]).length, 1);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

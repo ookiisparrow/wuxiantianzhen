@@ -17,7 +17,7 @@ import {
   CLEAR_AFTERSALE_PATCH, TERMINAL_PACKAGE_STATUSES, advanceShipmentToSignedTx,
   cancelPackageShipmentAndStickerTx, detachOrderFromItems, hasActiveAftersaleFreeze,
   markPackageOrdersRefundedTx, mustCasPatchDoc, reversePackageInTx,
-  splitPackageForPartialReturnTx, sumPackageCraftAndYarn,
+  splitPackageForPartialReturnTx, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, restoreClawedBackWeaverStockTx, reverseCancelledPackageWeaverStock } from "../../kit/stockLock.ts";
@@ -214,7 +214,7 @@ export async function releaseAftersaleHold(
             ship.status === "pickup_scheduled" &&
             (params.resetScheduledWaybill === true || !(pkg.channel === "douyin_online" && ship.fulfillMode === "douyin_online" && Boolean(ship.trackingNo)));
           if (canResetShip) {
-            await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, ship, "ready_to_ship", { trackingNo: undefined, carrierCode: undefined, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined, expectedPickupText: undefined, labelVerifiedAt: undefined, pickupSchedulingLockAt: undefined, ...(ship.trackingNo ? { voidedTrackingNos: [...new Set([...(ship.voidedTrackingNos ?? []), ship.trackingNo])] } : {}) }, now, "运单状态竞争冲突，请刷新重试");
+            await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, ship, "ready_to_ship", { trackingNo: undefined, carrierCode: undefined, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined, expectedPickupText: undefined, labelVerifiedAt: undefined, pickupSchedulingLockAt: undefined, ...voidedTrackingPatch(ship) }, now, "运单状态竞争冲突，请刷新重试");
           } else if (ship.status === "cancelled") clearedBagPatch = { bagQrCode: undefined };
         }
         const patch = { ...CLEAR_AFTERSALE_PATCH, pendingRiskHoldReason: undefined, aftersaleNote: params.reason?.trim() || `已由 ${params.adminUserId} 解除售后冻结`, ...clearedBagPatch };

@@ -12,11 +12,11 @@ import { bagStickerId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import {
   advanceShipmentToSignedTx, casPatchDoc, escalateAftersaleOnLogisticsAdvance, hasActiveAftersaleFreeze, isKeptStockQcPkg,
-  markPackageOrdersFulfilledTx, mustCasPatchDoc, reversePackageInTx, sumPackageCraftAndYarn,
+  markPackageOrdersFulfilledTx, mustCasPatchDoc, reversePackageInTx, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
-import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
+import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { insertPhotoReviewTx, mustTransitionDoc, replaceShipmentOnResealTx, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
@@ -131,8 +131,7 @@ async function finalizeSealAndDispatchShipment(
     const readyPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "ready_to_ship", { bagQrCode: finalBagCode, queueSeq: undefined, ...p.extraPkgPatch }, p.now, p.conflictMsg);
     if (p.archivedReview) await insertPhotoReviewTx(tx, p.archivedReview, p.conflictMsg);
     const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);
-    const mergedVoided = [...new Set([...(prevShip?.voidedTrackingNos ?? []), ...(prevShip?.trackingNo && prevShip.trackingNo !== shipDoc.trackingNo ? [prevShip.trackingNo] : []), ...(shipDoc.voidedTrackingNos ?? [])])];
-    const finalShipDoc: ShipmentDoc = mergedVoided.length > 0 ? { ...shipDoc, voidedTrackingNos: mergedVoided } : shipDoc;
+    const finalShipDoc: ShipmentDoc = { ...shipDoc, ...voidedTrackingPatch(prevShip, { activeTrackingNo: shipDoc.trackingNo, extraVoided: shipDoc.voidedTrackingNos }) };
     const targetShipDoc: ShipmentDoc = freshPkg.pendingRiskHoldReason && isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
     const shipOk = prevShip
       ? await replaceShipmentOnResealTx(tx, prevShip.version, targetShipDoc)
@@ -155,7 +154,7 @@ async function finalizeSealAndDispatchShipment(
     await ensureIdempotentAlertTicket(db, { _id: `tkt_seal_risk_hold_${p.pkg._id}`, userId: "admin", role: "admin", type: "order_issue", relatedId: p.pkg._id, nowUtcMs: p.now, alertSeverity: "critical", content: `包裹 ${p.pkg._id} 已封袋但制作期间存在未核销风险变更（${txOutcome.heldRiskReason}），已自动拦截并挂起为 manual_hold，请客服核实后再放行发件` });
     await emitAdminSystemAlert(db, { alertId: `alert_seal_risk_hold_${p.pkg._id}`, scene: "seal_pending_risk_hold", nowUtcMs: p.now, payload: { packageId: p.pkg._id, weaverId: p.weaverId, reason: txOutcome.heldRiskReason } });
   } else if (finalStatus === "shipped") {
-    await updateWeaverSpeedFactorOnShipped(db, txOutcome.latestPkg, p.now);
+    await applyShippedWeaverStatsBatch(db, [{ pkg: txOutcome.latestPkg, shippedAtMs: p.now }]);
     if (isSelfShipped && p.logisticsPort?.subscribeTracking && txOutcome.latestShip.trackingNo) {
       try { await p.logisticsPort.subscribeTracking({ packageId: txOutcome.latestPkg._id, trackingNo: txOutcome.latestShip.trackingNo, carrierCode: txOutcome.latestShip.carrierCode }); }
       catch (subErr: unknown) { console.warn("[fulfillment] self-ship subscribeTracking failed:", txOutcome.latestPkg._id, subErr instanceof Error ? subErr.message : String(subErr)); }
@@ -503,11 +502,10 @@ export async function weaverReportCourierNoShow(
       if (prevTaskId && curShip.kuaidi100TaskId && curShip.kuaidi100TaskId !== prevTaskId) {
         throw new AppError(ERROR_CODES.CAS_CONFLICT, "运单任务已更新，请刷新后重试");
       }
-      const trackToVoid = curShip.trackingNo ?? prevTrackingNo;
       const sTr = await transitionDoc(db, COLLECTIONS.SHIPMENTS, curShip, "ready_to_ship", {
         pickupRetryCount: curShip.pickupRetryCount + 1, autoReshipCount: (curShip.autoReshipCount ?? 0) + 1,
         reshipRequestedAt: now, reshipReason: cleanReason, ...CLEAR_PICKUP_TASK_PATCH,
-        ...(trackToVoid ? { voidedTrackingNos: [...new Set([...(curShip.voidedTrackingNos ?? []), trackToVoid])] } : {}),
+        ...voidedTrackingPatch(curShip, { extraVoided: [prevTrackingNo] }),
         expectedPickupText: "已为您取消原约件并重新安排上门取件",
       }, now);
       if (sTr.moved && sTr.doc) {

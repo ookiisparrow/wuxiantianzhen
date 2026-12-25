@@ -10,7 +10,7 @@ import { atomicPatchStateDoc, findWhereChunked, getManyByIds, type DbAdapter, ty
 import { externalOrderIndexId, ledgerKeyLossComp, ledgerKeyQualityRefund, paymentId, refundId, shipmentId } from "../../kit/ids.ts";
 import { accrueSettledPackage, postLedgerPair, refundWeaverDeposit } from "../../kit/ledger.ts";
 import {
-  detachOrderFromItems, markPackageOrdersRefundedTx, reversePackageInTx, sumItemsMin, sumPackageCraftAndYarn,
+  detachOrderFromItems, markPackageOrdersRefundedTx, reversePackageInTx, sumItemsMin, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../../kit/queue.ts";
 import { isRestockablePackageItem, releaseStockReservationForOrderOrPackage, restockFilteredItemsTx } from "../../kit/stockLock.ts";
@@ -115,10 +115,7 @@ export async function transitionShipmentIfAllowedTx(
 ): Promise<void> {
   const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId));
   if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, toStatus)) {
-    const voidPatch = toStatus === "cancelled" && sh.trackingNo
-      ? { voidedTrackingNos: [...new Set([...(sh.voidedTrackingNos ?? []), sh.trackingNo])] }
-      : {};
-    await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, toStatus, { ...voidPatch, ...patch }, now, "运单状态流转并发冲突");
+    await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, toStatus, { ...(toStatus === "cancelled" ? voidedTrackingPatch(sh) : {}), ...patch }, now, "运单状态流转并发冲突");
   }
 }
 
@@ -424,7 +421,7 @@ export async function cancelScheduledMpPickupForRefund(
         trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
         pickupScheduledAt: undefined, expectedPickupText: "买家申请退款，已自动取消上门取件",
         pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1,
-        ...(cur.trackingNo ? { voidedTrackingNos: [...new Set([...(cur.voidedTrackingNos ?? []), cur.trackingNo])] } : {}),
+        ...voidedTrackingPatch(cur),
       }),
       now,
     )
