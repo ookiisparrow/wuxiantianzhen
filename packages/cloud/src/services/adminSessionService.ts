@@ -42,6 +42,7 @@ const optIntOrFb = (v: unknown) => (typeof v === "number" && Number.isInteger(v)
 const optRawStr = (v: unknown, f: string): string | undefined => { if (v === undefined) return undefined; if (typeof v !== "string") throw vErr(`${f} 须为字符串`); return v; };
 const compact = compactObject, readObj = readPlainRecord;
 const sO = (o: Obj, k: string, max?: number) => optionalString(o[k], k, max);
+const sClear = (o: Obj, k: string, max?: number) => (o[k] === undefined || o[k] === null ? undefined : (optionalString(o[k], k, max) ?? ""));
 const sR = (o: Obj, k: string, max?: number) => requireString(o[k], k, max);
 const bO = (o: Obj, k: string) => optionalBoolean(o[k], k);
 const nO = (o: Obj, k: string) => optionalNonNegativeInt(o[k], k);
@@ -414,7 +415,7 @@ export function parseUpsertStylePayload(raw: Obj) {
     riskClass: eO(raw, "riskClass", ["core", "trial"] as const), ownerType: eO(raw, "ownerType", ["platform", "creator"] as const), qcOwner: eO(raw, "qcOwner", ["reviewer_or_admin", "creator_led"] as const),
     status: eO(raw, "status", ["draft", "active", "archived"] as const), trafficCommissionBp: optBI(raw.trafficCommissionBp, "trafficCommissionBp", 0, 10000), wasteRateBp: optI(raw.wasteRateBp, "wasteRateBp"),
     yarnPoolAccrualFen: asNonNegativeFen(reqNI(raw.yarnPoolAccrualFen, "yarnPoolAccrualFen")), craftFeeFen: asPositiveFen(reqPI(raw.craftFeeFen, "craftFeeFen")),
-    ...pickStrs(raw, [["creatorUserId"], ["tutorialVideoUrl"], ["doudianProductId", 64], ["licenseDocId"]] as const),
+    ...pickBy(raw, ["creatorUserId", "tutorialVideoUrl", "doudianProductId", "licenseDocId"] as const, (v, k) => (v === undefined || v === null ? undefined : (optionalString(v, k, k === "doudianProductId" ? 64 : undefined) ?? ""))),
     ...pickNonNegFens(raw, ["extraAccessoryCostFen", "weaverShipShareFen", "royaltyFen", "creatorQcFeeFen", "customCraftBonusFen"] as const),
     ...pickNonNegs(raw, ["enrollmentQuota", "enrollmentMinOrderCount"] as const),
     ...pickBools(raw, ["autoSyncDoudianStock", "requiresEnrollment", "isZeroProfitSku"] as const),
@@ -424,7 +425,7 @@ export function parseUpsertProductPayload(raw: Obj) {
   return compact({
     _id: raw._id !== undefined ? asProductId(sR(raw, "_id")) : undefined, skuCode: asSkuCode(sR(raw, "skuCode")),
     saleType: reqE(raw.saleType ?? "made_to_order", "saleType", ["made_to_order", "ready_stock"] as const), title: sR(raw, "title"), priceFen: asPositiveFen(reqPI(raw.priceFen, "priceFen")),
-    buyerShipFeeFen: raw.buyerShipFeeFen !== undefined ? asNonNegativeFen(nO(raw, "buyerShipFeeFen") ?? 0) : undefined, coverFileIds: saO(raw, "coverFileIds"), detailFileIds: saO(raw, "detailFileIds"), etaText: sO(raw, "etaText"), sortOrder: optIntOrFb(raw.sortOrder), isOnSale: bO(raw, "isOnSale"),
+    buyerShipFeeFen: raw.buyerShipFeeFen !== undefined ? asNonNegativeFen(nO(raw, "buyerShipFeeFen") ?? 0) : undefined, coverFileIds: saO(raw, "coverFileIds"), detailFileIds: saO(raw, "detailFileIds"), etaText: sClear(raw, "etaText"), sortOrder: optIntOrFb(raw.sortOrder), isOnSale: bO(raw, "isOnSale"),
   });
 }
 function parseShipMode(raw: unknown): DoudianShipMode | undefined {

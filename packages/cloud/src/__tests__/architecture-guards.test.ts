@@ -1780,3 +1780,109 @@ test("Architecture guard: PR-07a confines admin_device_session:* writes, alertWe
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin transactional write boundary", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const CATALOG_OWNER = "packages/cloud/src/services/catalogAdmin.ts";
+  const TARGET_COL = `(?:(?:COLLECTIONS|C)\\.(?:STYLES|PRODUCTS)|["'\`](?:styles|products)["'\`])`;
+  const GENERIC_SKIP = `(?:<[^()]{0,160}>)?`;
+  const DIRECT_WRITE_RE = new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${TARGET_COL}`);
+  const RAW_COL_RE = new RegExp(`\\.collection\\s*\\(\\s*${TARGET_COL}\\s*\\)`);
+  const RAW_MUTATE_RE = /\.(?:add|set|update|remove)\s*\(/;
+  const ANY_DB_WRITE_RE = new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(`);
+  const NON_TX_WRITE_RE = new RegExp(`\\b(?!tx\\.)[A-Za-z_$][\\w$]*\\.(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${TARGET_COL}`);
+  const TARGET_REF_RE = new RegExp(TARGET_COL);
+
+  const extractFnBlock = (src: string, name: string): { start: number; end: number; body: string } | null => {
+    const m = new RegExp(`\\basync\\s+function\\s+${name}\\s*\\(`).exec(src);
+    if (!m) return null;
+    let i = m.index + m[0].length - 1, pDepth = 0;
+    for (; i < src.length; i++) {
+      if (src[i] === "(") pDepth++;
+      else if (src[i] === ")") { pDepth--; if (pDepth === 0) { i++; break; } }
+    }
+    let aDepth = 0, braceStart = -1;
+    for (; i < src.length; i++) {
+      if (src[i] === "<") aDepth++;
+      else if (src[i] === ">" && aDepth > 0) aDepth--;
+      else if (src[i] === "{" && aDepth === 0) { braceStart = i; break; }
+    }
+    if (braceStart < 0) return null;
+    let depth = 0;
+    for (let j = braceStart; j < src.length; j++) {
+      if (src[j] === "{") depth++;
+      else if (src[j] === "}") {
+        depth--;
+        if (depth === 0) return { start: m.index, end: j + 1, body: src.slice(m.index, j + 1) };
+      }
+    }
+    return null;
+  };
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel !== CATALOG_OWNER) {
+        if (DIRECT_WRITE_RE.test(clean) || (RAW_COL_RE.test(clean) && RAW_MUTATE_RE.test(clean))) {
+          out.push(`${rel}: direct STYLES/PRODUCTS write forbidden outside ${CATALOG_OWNER}`);
+        } else if (TARGET_REF_RE.test(clean) && ANY_DB_WRITE_RE.test(clean)) {
+          const aliasMatch = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${TARGET_COL}`).exec(clean);
+          if (aliasMatch && new RegExp(`\\b(?:put|insert|atomicUpdate|remove)\\s*${GENERIC_SKIP}\\s*\\(\\s*${aliasMatch[1]}\\b`).test(clean)) {
+            out.push(`${rel}: aliased STYLES/PRODUCTS write forbidden outside ${CATALOG_OWNER}`);
+          }
+        }
+        continue;
+      }
+      if (/\bexport\s+async\s+function\s+(?:writeStyleWithLinkedTx|writeProductWithParityTx)\b/.test(clean)) {
+        out.push(`${rel}: internal catalog write boundary helpers must not be exported`);
+      }
+      if (RAW_COL_RE.test(clean) && RAW_MUTATE_RE.test(clean)) {
+        out.push(`${rel}: raw collection mutation on STYLES/PRODUCTS forbidden`);
+      }
+      const blocks = [extractFnBlock(clean, "writeStyleWithLinkedTx"), extractFnBlock(clean, "writeProductWithParityTx")].filter((b): b is NonNullable<typeof b> => b !== null);
+      if (blocks.length !== 2) {
+        out.push(`${rel}: missing writeStyleWithLinkedTx or writeProductWithParityTx boundary`);
+        continue;
+      }
+      for (const b of blocks) {
+        if (NON_TX_WRITE_RE.test(b.body)) out.push(`${rel}: non-tx write on STYLES/PRODUCTS inside write boundary forbidden`);
+      }
+      let stripped = clean;
+      for (const b of [...blocks].sort((a, b2) => b2.start - a.start)) {
+        stripped = stripped.slice(0, b.start) + stripped.slice(b.end);
+      }
+      if (DIRECT_WRITE_RE.test(stripped) || NON_TX_WRITE_RE.test(stripped)) {
+        out.push(`${rel}: STYLES/PRODUCTS writes outside writeStyleWithLinkedTx/writeProductWithParityTx forbidden`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    {
+      rel: CATALOG_OWNER,
+      content: 'async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); } export async function upsertStyleWithBom(db) { return db.transaction((tx) => writeStyleWithLinkedTx(tx)); }',
+    },
+    { rel: "packages/cloud/src/services/buyerMall.ts", content: 'const s = await db.get(COLLECTIONS.STYLES, sku); const p = await db.get(COLLECTIONS.PRODUCTS, id);' },
+  ]).length, 0);
+
+  const redCases = [
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await db.put(COLLECTIONS.STYLES, style);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await tx.put(COLLECTIONS.PRODUCTS, prod);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await rawDb.collection("products").doc(id).update({ data: { priceFen: 100 } });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const col = rawDb.collection("products"); await col.doc(id).update({ data: {} });' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const col = COLLECTIONS.PRODUCTS; await db.put(col, doc);' },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'await db.put<StyleDoc & { tags?: Array<string> }>(COLLECTIONS.STYLES, doc);' },
+    { rel: CATALOG_OWNER, content: 'export async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(adapter) { await adapter.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'export async function upsertYarnCatalogItem(db) { await db.transaction((tx) => tx.put(COLLECTIONS.STYLES, s)); } async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'export async function upsertYarnCatalogItem(rawDb) { await rawDb.collection("styles").doc(id).update({ data: {} }); } async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); }' },
+    { rel: CATALOG_OWNER, content: 'async function writeStyleWithLinkedTx(tx) { await tx.put(COLLECTIONS.STYLES, s); } async function writeProductWithParityTx(tx) { await tx.put(COLLECTIONS.PRODUCTS, p); } export async function upsertStyleWithBom(db) { await db.transaction((tx) => tx.put(COLLECTIONS.PRODUCTS, p)); }' },
+  ];
+  for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected PR-07b violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

@@ -213,7 +213,7 @@ export const routes = defineRoutes({
   "admin.upsertYarn": catalogUpsert("upsertYarn", adminSession.parseUpsertYarnPayload, (db, b) => catalog.upsertYarnCatalogItem(db, b), (r) => `维护线材/辅料目录 ${r._id} (${r.name})`),
   "admin.upsertPatternModule": catalogUpsert("upsertPatternModule", adminSession.parseUpsertPatternModulePayload, (db, b, now) => catalog.upsertPatternModule(db, b, now), (r) => `维护可拼装图解部件 ${r._id} (${r.name})`),
   "admin.upsertPattern": catalogUpsert("upsertPattern", adminSession.parseUpsertPatternPayload, (db, b, now) => catalog.upsertPattern(db, b, now), (r) => `维护歌词式图解 ${r._id} (款号 ${r.skuCode})`),
-  "admin.upsertStyle": pubUpsert("upsertStyle", adminSession.parseUpsertStylePayload, (db, b) => catalog.upsertStyleWithBom(db, b), (r) => `维护款式与克重BOM ${r._id} (材料费 ${r.materialCostFen} 分 / 计提 ${r.yarnPoolAccrualFen} 分)`),
+  "admin.upsertStyle": pubUpsert("upsertStyle", adminSession.parseUpsertStylePayload, (db, b, now) => catalog.upsertStyleWithBom(db, b, now), (r) => `维护款式与克重BOM ${r._id} (材料费 ${r.materialCostFen} 分 / 计提 ${r.yarnPoolAccrualFen} 分)`),
   "admin.bindStyleDoudianProduct": auditedAdmin("bindStyleDoudianProduct", async ({ ctx }, p) => {
     const doudianProductId = p.doudianProductId !== undefined ? allowEmptyString(p.doudianProductId, "doudianProductId", "") : undefined, autoSyncDoudianStock = optB(p, "autoSyncDoudianStock");
     const doc = await catalog.bindStyleDoudianProduct(ctx.db, { skuCode: asSkuCode(reqS(p, "skuCode", 64)), ...(doudianProductId !== undefined ? { doudianProductId } : {}), ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}) });

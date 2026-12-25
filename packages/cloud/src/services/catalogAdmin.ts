@@ -12,7 +12,7 @@ import { assertNotSelfOrder, normalizeChinaMobilePhone } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, isHardProtectedConfigKey, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
 import { encryptBankCard } from "../kit/crypto.ts";
-import { getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { getManyByIds, type DbAdapter, type TxDbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
@@ -33,7 +33,9 @@ const INELIGIBLE_REASON_MESSAGES: Readonly<Record<WeaverIneligibilityReason, str
   doudian_ineligible: "目标织女不满足抖店直发条件（需 live 池、上门取件、地址已同步且店铺匹配）",
   missing_enrollment: "目标织女尚未通过该特殊款式的报名认证",
 };
-const nonNegFen = (v: number | Fen | undefined): Fen => (v === undefined ? ZERO_FEN : asNonNegativeFen(v));
+const optFen = (v: number | Fen | undefined, fb: Fen = ZERO_FEN): Fen => (v !== undefined ? asNonNegativeFen(v) : fb);
+const optTrim = (v: string | undefined, fb?: string): string | undefined => (v !== undefined ? v.trim() || undefined : fb);
+const skuSlug = (sku: string): string => sku.toLowerCase().replace(/[^a-z0-9]+/g, "_");
 function vErr(msg: string): never { throw new AppError(ERROR_CODES.VALIDATION_ERROR, msg); }
 function buildYarnPriceMap(yarnMap: ReadonlyMap<string, YarnCatalogDoc>, opts?: { requiredCodes?: readonly string[]; requireActive?: boolean }): Record<string, YarnPriceSpec> {
   const catalog: Record<string, YarnPriceSpec> = {};
@@ -89,7 +91,7 @@ export async function upsertPatternModule(
   const yarnBom = normalizeYarnBom(mod.yarnBom, true);
   const doc: PatternModuleDoc = {
     _id: mod._id, name: mod.name.trim(), category: mod.category,
-    standardMin: mod.standardMin, yarnBom, extraAccessoryCostFen: nonNegFen(mod.extraAccessoryCostFen),
+    standardMin: mod.standardMin, yarnBom, extraAccessoryCostFen: optFen(mod.extraAccessoryCostFen),
     steps: normalizePatternSteps(mod.steps, "图解部件 steps"), authorUserId: mod.authorUserId?.trim() || "usr_admin",
     status: mod.status ?? "approved", updatedAt: nowUtcMs,
   };
@@ -137,127 +139,200 @@ export async function upsertPattern(
 }
 export interface UpsertStyleInput
   extends Pick<StyleDoc, "name" | "standardMin" | "yarnBom">,
-    Partial<Omit<StyleDoc, "_id" | "name" | "standardMin" | "patternId" | "yarnBom" | "materialCostFen" | "yarnPoolAccrualFen" | "craftFeeFen" | "extraAccessoryCostFen" | "weaverShipShareFen" | "royaltyFen" | "creatorQcFeeFen">> {
+    Partial<Omit<StyleDoc, "_id" | "name" | "standardMin" | "patternId" | "yarnBom" | "materialCostFen" | "yarnPoolAccrualFen" | "craftFeeFen" | "extraAccessoryCostFen" | "weaverShipShareFen" | "royaltyFen" | "creatorQcFeeFen" | "customCraftBonusFen">> {
   _id?: SkuCode; skuCode?: SkuCode; patternId: PatternId; yarnPoolAccrualFen: number | Fen; craftFeeFen: number | Fen;
-  extraAccessoryCostFen?: number | Fen; weaverShipShareFen?: number | Fen; royaltyFen?: number | Fen; creatorQcFeeFen?: number | Fen;
-}
-export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput): Promise<StyleDoc> {
-  const skuCode = input._id ?? input.skuCode ?? vErr("参数 skuCode 不能为空"), name = input.name.trim(), patternId = input.patternId;
-  const yarnBom = normalizeYarnBom(input.yarnBom, false), riskClass = input.riskClass ?? "core";
-  if (riskClass !== "core" && riskClass !== "trial") vErr("参数 riskClass 必须为 core 或 trial");
-  const ownerType = input.ownerType ?? "platform", creatorUserId = input.creatorUserId?.trim() || undefined;
-  if (ownerType === "creator" && !creatorUserId) vErr("创作者归属款式 (ownerType=creator) 须指定 creatorUserId");
-  const qcOwner = input.qcOwner ?? "reviewer_or_admin", status = input.status ?? "active", trafficCommissionBp = input.trafficCommissionBp ?? 0;
-  const yarnCodes = yarnBom.map((b) => asYarnCode(b.yarnCode));
-  const [patternDoc, yarnMap, existingStyle] = await Promise.all([db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId), getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnCodes), db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode)]);
-  if (!patternDoc) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
-  if (patternDoc.skuCode !== skuCode) vErr(`关联图解 ${patternId} 绑定款号 (${patternDoc.skuCode}) 与当前款号 (${skuCode}) 不一致`);
-  if (status === "active" && patternDoc.status !== "approved") vErr(`上架款式关联的图解尚未审核通过：${patternId}`);
-  const wasteRateBp = input.wasteRateBp ?? 1000, extraAccessoryCostFen = nonNegFen(input.extraAccessoryCostFen);
-  const materialCostFen = computeStyleMaterialCostFen(yarnBom, buildYarnPriceMap(yarnMap, { requiredCodes: yarnCodes, requireActive: status !== "archived" }), wasteRateBp, extraAccessoryCostFen);
-  const yarnPoolAccrualFen = asNonNegativeFen(input.yarnPoolAccrualFen);
-  if (yarnPoolAccrualFen < materialCostFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `线材池计提(${yarnPoolAccrualFen}分)不得低于BOM核算材料成本(${materialCostFen}分)，严防线材池亏空`, { yarnPoolAccrualFen, materialCostFen });
-  const craftFeeFen = asPositiveFen(input.craftFeeFen), weaverShipShareFen = nonNegFen(input.weaverShipShareFen);
-  if (weaverShipShareFen > craftFeeFen) vErr("织女分摊邮费不得超过单件纯工价");
-  const doudianProductId = input.doudianProductId !== undefined ? input.doudianProductId.trim() || undefined : existingStyle?.doudianProductId;
-  const autoSyncDoudianStock = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : (existingStyle?.autoSyncDoudianStock ?? (doudianProductId ? true : undefined));
-  const doc: StyleDoc = {
-    _id: skuCode, name, riskClass, standardMin: input.standardMin, patternId, yarnBom, wasteRateBp, extraAccessoryCostFen, materialCostFen, yarnPoolAccrualFen, craftFeeFen, weaverShipShareFen,
-    ownerType, creatorUserId, tutorialVideoUrl: input.tutorialVideoUrl?.trim() || undefined, qcOwner, royaltyFen: nonNegFen(input.royaltyFen),
-    creatorQcFeeFen: nonNegFen(input.creatorQcFeeFen), trafficCommissionBp, requiresEnrollment: Boolean(input.requiresEnrollment),
-    enrollmentQuota: input.enrollmentQuota, enrollmentMinOrderCount: input.enrollmentMinOrderCount,
-    licenseDocId: input.licenseDocId?.trim() || undefined, ...(doudianProductId ? { doudianProductId } : {}), ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}), status,
-  };
-  await db.transaction(async (tx) => {
-    await tx.put(COLLECTIONS.STYLES, doc);
-    if (status === "archived" && !skuCode.endsWith("-CUST")) {
-      const custStyle = await tx.get<StyleDoc>(COLLECTIONS.STYLES, asSkuCode(`${skuCode}-CUST`));
-      if (custStyle && custStyle.status !== "archived") await tx.put(COLLECTIONS.STYLES, { ...custStyle, status: "archived" });
-    }
-  });
-  return doc;
-}
-export async function bindStyleDoudianProduct(db: DbAdapter, params: { skuCode: SkuCode; doudianProductId?: string; autoSyncDoudianStock?: boolean }): Promise<StyleDoc> {
-  const { skuCode } = params;
-  const nextProductId = params.doudianProductId !== undefined ? params.doudianProductId.trim() || undefined : undefined;
-  const hasAutoSync = params.autoSyncDoudianStock !== undefined;
-  if (params.doudianProductId === undefined && !hasAutoSync) vErr("至少需要提供 doudianProductId 或 autoSyncDoudianStock 之一");
-  if (!(await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode))) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到款式主数据：${skuCode}`);
-  const upd = await db.atomicUpdate<StyleDoc>(COLLECTIONS.STYLES, skuCode, () => true, (cur) => {
-    const next: StyleDoc = { ...cur };
-    if (params.doudianProductId !== undefined) { if (nextProductId) next.doudianProductId = nextProductId; else delete next.doudianProductId; }
-    if (hasAutoSync) next.autoSyncDoudianStock = Boolean(params.autoSyncDoudianStock);
-    else if (nextProductId && cur.autoSyncDoudianStock === undefined) next.autoSyncDoudianStock = true;
-    return next;
-  });
-  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `款式 ${skuCode} 绑定抖店商品并发冲突`);
-  return upd.doc;
+  extraAccessoryCostFen?: number | Fen; weaverShipShareFen?: number | Fen; royaltyFen?: number | Fen; creatorQcFeeFen?: number | Fen; customCraftBonusFen?: number | Fen;
 }
 export interface UpsertProductInput
   extends Pick<ProductDoc, "saleType" | "title">,
     Partial<Omit<ProductDoc, "skuCode" | "saleType" | "title" | "priceFen" | "buyerShipFeeFen" | "updatedAt">> {
   skuCode: SkuCode; priceFen: number | Fen; buyerShipFeeFen?: number | Fen; doudianPriceFen?: number | Fen;
 }
-const buildProductDoc = (p: { _id: ProductDoc["_id"]; skuCode: SkuCode; saleType: "made_to_order" | "ready_stock"; title: string; coverFileIds: string[]; detailFileIds: string[]; priceFen: Fen; buyerShipFeeFen: Fen; etaText: string; sortOrder: unknown; isOnSale: boolean; updatedAt: number }): ProductDoc => ({
-  _id: p._id, skuCode: p.skuCode, saleType: p.saleType, title: p.title, coverFileIds: p.coverFileIds, detailFileIds: p.detailFileIds, priceFen: p.priceFen,
-  buyerShipFeeFen: p.buyerShipFeeFen, etaText: p.etaText, sortOrder: typeof p.sortOrder === "number" && Number.isInteger(p.sortOrder) ? p.sortOrder : 10, isOnSale: p.isOnSale, updatedAt: p.updatedAt,
+const deterministicProductId = (skuCode: string, saleType: "made_to_order" | "ready_stock"): ProductId =>
+  asProductId(`prod_${skuSlug(skuCode).replace(/^_+|_+$/g, "") || "sku"}_${saleType === "ready_stock" ? "ready" : "mto"}`);
+const styleCostArgs = (s: StyleDoc) => ({
+  craftFeeFen: Number(s.craftFeeFen), yarnPoolAccrualFen: Number(s.yarnPoolAccrualFen),
+  weaverShipShareFen: Number(s.weaverShipShareFen ?? 0), royaltyFen: Number(s.royaltyFen ?? 0),
+  creatorQcFeeFen: Number(s.creatorQcFeeFen ?? 0), trafficCommissionBp: s.trafficCommissionBp ?? 0,
 });
-export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, nowUtcMs: number = Date.now()): Promise<ProductDoc> {
-  const { skuCode } = input, title = input.title.trim(), saleType = input.saleType ?? "made_to_order";
-  if (saleType !== "made_to_order" && saleType !== "ready_stock") vErr("参数 saleType 必须为 made_to_order 或 ready_stock");
-  const forbiddenWords = findForbiddenTitleWords(title);
-  if (forbiddenWords.length > 0) vErr(`商品标题包含违规/14+合规禁用词：${forbiddenWords.join("、")}`);
-  const priceFen = asPositiveFen(input.priceFen), buyerShipFeeFen = nonNegFen(input.buyerShipFeeFen);
-  if (input.doudianPriceFen !== undefined && Number(asPositiveFen(input.doudianPriceFen)) !== Number(priceFen)) {
-    vErr(`双端同价拦截：小程序售价 (${priceFen} 分) 与抖店售价 (${input.doudianPriceFen} 分) 不一致`);
-  }
-  const style = await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode);
-  if (!style) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到关联款式主数据：${skuCode}`);
-  const isOnSale = input.isOnSale ?? true;
-  if (isOnSale && style.status !== "active") vErr(`关联款式 ${skuCode} 当前状态为 ${style.status}，非启用款式禁止上架销售`);
-  const minFloorFen = computeMinBreakEvenPriceFen({
-    craftFeeFen: Number(style.craftFeeFen), yarnPoolAccrualFen: Number(style.yarnPoolAccrualFen),
-    weaverShipShareFen: Number(style.weaverShipShareFen ?? 0), royaltyFen: Number(style.royaltyFen ?? 0),
-    creatorQcFeeFen: Number(style.creatorQcFeeFen ?? 0), trafficCommissionBp: style.trafficCommissionBp ?? 0,
-  });
-  if (!Number.isFinite(minFloorFen) || Number(priceFen) < minFloorFen) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `商品售价 (${priceFen} 分) 低于含版权/审照/分佣/技术服务费保本底线 (${minFloorFen} 分)，严防错标价亏损`, { priceFen, minFloorFen });
-  }
-  if (style.isZeroProfitSku === true && Number(priceFen) > minFloorFen + ZERO_PROFIT_MAX_MARGIN_FEN) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `无利润公开账目专款（isZeroProfitSku）售价 (${priceFen} 分) 超出保本容差上限 (${minFloorFen + ZERO_PROFIT_MAX_MARGIN_FEN} 分)`, { priceFen, minFloorFen });
-  }
-  const prodId = input._id ?? newProductId();
-  const existingProd = input._id ? await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, prodId) : null;
-  let siblingsToSync: ProductDoc[] = [];
-  if (isOnSale) {
-    const siblings = await db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { skuCode, isOnSale: true });
-    const diffSiblings = siblings.filter((p) => p._id !== prodId && Number(p.priceFen) !== Number(priceFen));
-    if (diffSiblings.length > 0) {
-      const isRepricingExisting = Boolean(existingProd?.isOnSale && existingProd.skuCode === skuCode && Number(existingProd.priceFen) !== Number(priceFen));
-      if (isRepricingExisting && diffSiblings.every((p) => p.saleType !== saleType)) {
-        siblingsToSync = diffSiblings;
-      } else {
-        vErr(`双端同价拦截：同款 ${skuCode} 已有在售商品 (${diffSiblings[0]!._id}) 售价为 ${diffSiblings[0]!.priceFen} 分，须保持一致`);
-      }
+function assertProductPriceBounds(style: StyleDoc, priceFen: Fen, platformOverheadFen: number | Fen = 0): void {
+  const minFloorFen = computeMinBreakEvenPriceFen({ ...styleCostArgs(style), platformOverheadFen: Number(platformOverheadFen) });
+  if (!Number.isFinite(minFloorFen) || Number(priceFen) < minFloorFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `商品售价 (${priceFen} 分) 低于含版权/审照/分佣/技术服务费保本底线 (${minFloorFen} 分)，严防错标价亏损`, { priceFen, minFloorFen });
+  if (style.isZeroProfitSku === true && Number(priceFen) > minFloorFen + ZERO_PROFIT_MAX_MARGIN_FEN) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `无利润公开账目专款（isZeroProfitSku）售价 (${priceFen} 分) 超出保本容差上限 (${minFloorFen + ZERO_PROFIT_MAX_MARGIN_FEN} 分)`, { priceFen, minFloorFen });
+}
+async function collectSkuProductCandidateIds(db: DbAdapter, skuCode: SkuCode, includeCust = false, extraId?: ProductId): Promise<ProductId[]> {
+  const skus = includeCust && !skuCode.endsWith("-CUST") ? [skuCode, asSkuCode(`${skuCode}-CUST`)] : [skuCode];
+  const ids = new Set<ProductId>(extraId ? [extraId] : []);
+  for (const sku of skus) { ids.add(deterministicProductId(sku, "made_to_order")); ids.add(deterministicProductId(sku, "ready_stock")); }
+  for (const r of await db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { skuCode: { $in: skus } })) ids.add(r._id);
+  return [...ids];
+}
+type StyleMergeInput = Partial<Omit<UpsertStyleInput, "name" | "standardMin" | "patternId" | "yarnBom" | "yarnPoolAccrualFen" | "craftFeeFen">> & { creatorName?: string; isCreatorCollab?: boolean };
+async function resolveStyleDocTx(
+  tx: TxDbAdapter, cur: StyleDoc | null, input: StyleMergeInput,
+  cfg: { skuCode: SkuCode; name: string; standardMin: number; patternId: PatternId; yarnBom: YarnBomEntry[]; yarnPoolAccrualFen: Fen; craftFeeFen: Fen; status: StyleDoc["status"]; defaultShipShareFen: Fen; requireActiveYarn: boolean; unified?: boolean },
+): Promise<StyleDoc> {
+  if (input.riskClass !== undefined && input.riskClass !== "core" && input.riskClass !== "trial") vErr("参数 riskClass 必须为 core 或 trial");
+  const { skuCode, craftFeeFen, status, unified } = cfg, dropCollab = (unified && input.isCreatorCollab === false) || (!unified && input.ownerType === "platform");
+  const wasteRateBp = input.wasteRateBp ?? cur?.wasteRateBp ?? 1000, extraAccessoryCostFen = optFen(input.extraAccessoryCostFen, cur?.extraAccessoryCostFen ?? ZERO_FEN);
+  const weaverShipShareFen = optFen(input.weaverShipShareFen, cur?.weaverShipShareFen ?? cfg.defaultShipShareFen);
+  const codes = cfg.yarnBom.map((b) => asYarnCode(b.yarnCode));
+  const materialCostFen = computeStyleMaterialCostFen(cfg.yarnBom, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(tx, COLLECTIONS.YARN_CATALOG, codes), { requiredCodes: codes, requireActive: cfg.requireActiveYarn }), wasteRateBp, extraAccessoryCostFen);
+  if (weaverShipShareFen > craftFeeFen) vErr("织女分摊邮费不得超过单件纯工价");
+  const ownerType = unified ? (input.isCreatorCollab !== undefined ? (input.isCreatorCollab ? "creator" : "platform") : (cur?.ownerType ?? "platform")) : (input.ownerType ?? cur?.ownerType ?? "platform");
+  const creatorUserId = unified ? (dropCollab ? undefined : (input.creatorName?.trim() || cur?.creatorUserId)) : (input.creatorUserId !== undefined ? optTrim(input.creatorUserId) : (dropCollab ? undefined : cur?.creatorUserId));
+  if (ownerType === "creator" && !creatorUserId && status !== "archived") vErr("创作者归属款式 (ownerType=creator) 须指定 creatorUserId");
+  const doudianProductId = unified ? (input.doudianProductId?.trim() || cur?.doudianProductId) : optTrim(input.doudianProductId, cur?.doudianProductId);
+  const next: StyleDoc = {
+    ...(cur ?? {}), _id: skuCode, name: cfg.name, standardMin: cfg.standardMin, patternId: cfg.patternId, yarnBom: cfg.yarnBom,
+    wasteRateBp, extraAccessoryCostFen, materialCostFen, yarnPoolAccrualFen: cfg.yarnPoolAccrualFen, craftFeeFen, weaverShipShareFen,
+    riskClass: input.riskClass ?? cur?.riskClass ?? "core", ownerType, qcOwner: input.qcOwner ?? (dropCollab ? "reviewer_or_admin" : (cur?.qcOwner ?? "reviewer_or_admin")),
+    royaltyFen: optFen(input.royaltyFen, dropCollab ? ZERO_FEN : (cur?.royaltyFen ?? ZERO_FEN)),
+    creatorQcFeeFen: optFen(input.creatorQcFeeFen, dropCollab ? ZERO_FEN : (cur?.creatorQcFeeFen ?? ZERO_FEN)),
+    trafficCommissionBp: input.trafficCommissionBp !== undefined ? (unified ? Math.max(0, Math.min(5000, Math.round(Number(input.trafficCommissionBp) || 0))) : input.trafficCommissionBp) : (dropCollab ? 0 : (cur?.trafficCommissionBp ?? 0)),
+    requiresEnrollment: input.requiresEnrollment ?? cur?.requiresEnrollment ?? false, status, creatorUserId,
+    tutorialVideoUrl: optTrim(input.tutorialVideoUrl, cur?.tutorialVideoUrl), licenseDocId: optTrim(input.licenseDocId, cur?.licenseDocId), doudianProductId,
+    autoSyncDoudianStock: input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : (cur?.autoSyncDoudianStock ?? (unified || doudianProductId ? true : undefined)),
+  };
+  if (input.enrollmentQuota !== undefined) next.enrollmentQuota = input.enrollmentQuota;
+  if (input.enrollmentMinOrderCount !== undefined) next.enrollmentMinOrderCount = input.enrollmentMinOrderCount;
+  if (input.isZeroProfitSku !== undefined) next.isZeroProfitSku = Boolean(input.isZeroProfitSku);
+  if (input.customCraftBonusFen !== undefined) next.customCraftBonusFen = asNonNegativeFen(input.customCraftBonusFen);
+  for (const k of ["creatorUserId", "tutorialVideoUrl", "licenseDocId", "doudianProductId"] as const) if (!next[k]) delete next[k];
+  if (next.autoSyncDoudianStock === undefined) delete next.autoSyncDoudianStock;
+  return next;
+}
+async function writeStyleWithLinkedTx(
+  tx: TxDbAdapter,
+  p: { skuCode: SkuCode; build: (cur: StyleDoc | null) => Promise<StyleDoc> | StyleDoc; customMode?: "cascade_inactive" | "sync" | "archive"; preserveCustPid?: boolean; preserveCustAutoSync?: boolean; candidateProductIds?: readonly ProductId[]; skipPriceBoundSku?: SkuCode; nowUtcMs?: number },
+): Promise<{ style: StyleDoc; customStyle?: StyleDoc }> {
+  const { skuCode } = p, cur = await tx.get<StyleDoc>(COLLECTIONS.STYLES, skuCode);
+  const built = await p.build(cur);
+  const style: StyleDoc = { ...built, ...(cur?.linkedProductIds ? { linkedProductIds: cur.linkedProductIds } : {}), catalogRevision: (cur?.catalogRevision ?? 0) + 1 };
+  await tx.put(COLLECTIONS.STYLES, style);
+  const custSku = !skuCode.endsWith("-CUST") ? asSkuCode(`${skuCode}-CUST`) : undefined;
+  const offSkus = new Set<SkuCode>(style.status !== "active" ? [skuCode] : []), checkMap = new Map<SkuCode, StyleDoc>();
+  if (style.status === "active" && p.skipPriceBoundSku !== skuCode) checkMap.set(skuCode, style);
+  let customStyle: StyleDoc | undefined, curCust: StyleDoc | null = null;
+  if (custSku && p.customMode) {
+    curCust = await tx.get<StyleDoc>(COLLECTIONS.STYLES, custSku);
+    if (p.customMode === "sync" || (p.customMode === "cascade_inactive" && style.status === "active" && curCust?.status === "active")) {
+      const bonus = style.customCraftBonusFen ?? curCust?.customCraftBonusFen ?? ZERO_FEN;
+      customStyle = { ...style, _id: custSku, name: `${style.name}（纯毛线直绣定制）`, craftFeeFen: addFen(style.craftFeeFen, bonus), customCraftBonusFen: bonus, catalogRevision: (curCust?.catalogRevision ?? 0) + 1 };
+      if (curCust?.linkedProductIds) customStyle.linkedProductIds = curCust.linkedProductIds; else delete customStyle.linkedProductIds;
+      if (p.preserveCustPid && curCust) { if (curCust.doudianProductId) customStyle.doudianProductId = curCust.doudianProductId; else delete customStyle.doudianProductId; }
+      if (p.preserveCustAutoSync && curCust) { if (curCust.autoSyncDoudianStock !== undefined) customStyle.autoSyncDoudianStock = curCust.autoSyncDoudianStock; else delete customStyle.autoSyncDoudianStock; }
+      await tx.put(COLLECTIONS.STYLES, customStyle);
+      if (customStyle.status === "active") checkMap.set(custSku, customStyle);
+    } else if (p.customMode === "archive" || style.status !== "active") {
+      const targetStatus = p.customMode === "archive" ? "archived" : style.status;
+      if (curCust && curCust.status !== targetStatus) await tx.put(COLLECTIONS.STYLES, { ...curCust, status: targetStatus, catalogRevision: (curCust.catalogRevision ?? 0) + 1 });
+      offSkus.add(custSku);
     }
   }
-  const doc = buildProductDoc({
-    _id: prodId, skuCode, saleType, title,
-    coverFileIds: input.coverFileIds ?? [], detailFileIds: input.detailFileIds ?? [],
-    priceFen, buyerShipFeeFen, etaText: input.etaText?.trim() || (saleType === "ready_stock" ? "现货 48 小时内发出" : "下单后 3–5 天内发出"),
-    sortOrder: input.sortOrder, isOnSale, updatedAt: nowUtcMs,
-  });
-  if (siblingsToSync.length > 0) {
-    await db.transaction(async (tx) => {
-      await tx.put(COLLECTIONS.PRODUCTS, doc);
-      for (const sib of siblingsToSync) {
-        await tx.put(COLLECTIONS.PRODUCTS, { ...sib, priceFen, updatedAt: nowUtcMs });
-      }
-    });
-  } else {
-    await db.put(COLLECTIONS.PRODUCTS, doc);
+  const allProdIds = [...new Set([...(p.candidateProductIds ?? []), ...(style.linkedProductIds ?? []), ...(curCust?.linkedProductIds ?? [])])];
+  if (allProdIds.length > 0 && (offSkus.size > 0 || checkMap.size > 0)) {
+    for (const prod of (await getManyByIds<ProductDoc>(tx, COLLECTIONS.PRODUCTS, allProdIds)).values()) {
+      if (!prod.isOnSale) continue;
+      if (offSkus.has(prod.skuCode)) await tx.put(COLLECTIONS.PRODUCTS, { ...prod, isOnSale: false, updatedAt: p.nowUtcMs ?? Date.now() });
+      else { const st = checkMap.get(prod.skuCode); if (st) assertProductPriceBounds(st, prod.priceFen); }
+    }
   }
-  return doc;
+  return { style, customStyle };
+}
+async function writeProductWithParityTx(
+  tx: TxDbAdapter,
+  input: Omit<UpsertProductInput, "saleType"> & { saleType?: "made_to_order" | "ready_stock" },
+  opts: { prodId?: ProductId; defaultEtaText?: string; style?: StyleDoc; platformOverheadFen?: number | Fen; enforceDoudianLiveParity?: boolean; candidateProductIds: readonly ProductId[]; nowUtcMs: number },
+): Promise<{ product: ProductDoc; style: StyleDoc }> {
+  const { skuCode } = input, title = input.title.trim(), saleType = input.saleType ?? "made_to_order", priceFen = asPositiveFen(input.priceFen), { nowUtcMs } = opts;
+  if (saleType !== "made_to_order" && saleType !== "ready_stock") vErr("参数 saleType 必须为 made_to_order 或 ready_stock");
+  const forbidden = findForbiddenTitleWords(title);
+  if (forbidden.length > 0) vErr(`商品标题包含违规/14+合规禁用词：${forbidden.join("、")}`);
+  if (input.doudianPriceFen !== undefined && Number(asPositiveFen(input.doudianPriceFen)) !== Number(priceFen)) vErr(`双端同价拦截：小程序售价 (${priceFen} 分) 与抖店售价 (${input.doudianPriceFen} 分) 不一致`);
+  const style = opts.style ?? (await tx.get<StyleDoc>(COLLECTIONS.STYLES, skuCode));
+  if (!style) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到关联款式主数据：${skuCode}`);
+  const fallbackId = opts.prodId ?? deterministicProductId(skuCode, saleType);
+  const allIds = [...new Set([...opts.candidateProductIds, ...(style.linkedProductIds ?? []), fallbackId])];
+  const prodMap = await getManyByIds<ProductDoc>(tx, COLLECTIONS.PRODUCTS, allIds);
+  let prodId = opts.prodId;
+  if (!prodId) {
+    const matched = [...prodMap.values()].filter((x) => x.skuCode === skuCode && x.saleType === saleType).sort((a, b) => Number(b.isOnSale) - Number(a.isOnSale) || Number(b._id === fallbackId) - Number(a._id === fallbackId) || a._id.localeCompare(b._id))[0];
+    if (matched) prodId = matched._id;
+    else if (!prodMap.has(fallbackId)) prodId = fallbackId;
+    else {
+      const hashedId = asProductId(`${fallbackId}_${crypto.createHash("sha256").update(skuCode).digest("hex").slice(0, 6)}`);
+      prodId = !(prodMap.get(hashedId) ?? (await tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, hashedId))) ? hashedId : newProductId();
+    }
+  }
+  const cur = prodMap.get(prodId) ?? null, isOnSale = input.isOnSale ?? cur?.isOnSale ?? true, overhead = opts.platformOverheadFen ?? 0;
+  if (isOnSale && style.status !== "active") vErr(`关联款式 ${skuCode} 当前状态为 ${style.status}，非启用款式禁止上架销售`);
+  assertProductPriceBounds(style, priceFen, overhead);
+  const liveSibs = [...prodMap.values()].filter((x) => x._id !== prodId && x.skuCode === skuCode && x.isOnSale);
+  const diffSibs = liveSibs.filter((x) => Number(x.priceFen) !== Number(priceFen));
+  if (isOnSale) {
+    if (diffSibs.length > 0) {
+      if (Boolean(cur?.isOnSale && cur.skuCode === skuCode && Number(cur.priceFen) !== Number(priceFen)) && diffSibs.every((x) => x.saleType !== saleType)) {
+        for (const sib of diffSibs) await tx.put(COLLECTIONS.PRODUCTS, { ...sib, priceFen, updatedAt: nowUtcMs });
+      } else vErr(`双端同价拦截：同款 ${skuCode} 已有在售商品 (${diffSibs[0]!._id}) 售价为 ${diffSibs[0]!.priceFen} 分，须保持一致`);
+    }
+  } else {
+    if ((opts.enforceDoudianLiveParity || input.doudianPriceFen !== undefined) && diffSibs.length > 0) vErr(`双端同价拦截：同款 ${skuCode} 已有在售商品 (${diffSibs[0]!._id}) 售价为 ${diffSibs[0]!.priceFen} 分，须保持一致`);
+    for (const sib of liveSibs) assertProductPriceBounds(style, sib.priceFen, overhead);
+  }
+  const defaultEta = opts.defaultEtaText ?? (saleType === "ready_stock" ? "现货 48 小时内发出" : "下单后 3–5 天内发出");
+  const doc: ProductDoc = {
+    _id: prodId, skuCode, saleType, title, priceFen, isOnSale, updatedAt: nowUtcMs,
+    sortOrder: typeof input.sortOrder === "number" && Number.isInteger(input.sortOrder) ? input.sortOrder : (cur?.sortOrder ?? 10),
+    buyerShipFeeFen: optFen(input.buyerShipFeeFen, cur?.buyerShipFeeFen ?? ZERO_FEN),
+    coverFileIds: input.coverFileIds ?? cur?.coverFileIds ?? [], detailFileIds: input.detailFileIds ?? cur?.detailFileIds ?? [],
+    etaText: input.etaText !== undefined ? (input.etaText.trim() || defaultEta) : (cur?.etaText ?? defaultEta),
+  };
+  await tx.put(COLLECTIONS.PRODUCTS, doc);
+  const linkedProductIds = [...new Set([...[...prodMap.values()].filter((x) => x.skuCode === skuCode).map((x) => x._id), prodId])].sort();
+  const nextStyle: StyleDoc = { ...style, linkedProductIds, catalogRevision: (style.catalogRevision ?? 0) + 1 };
+  await tx.put(COLLECTIONS.STYLES, nextStyle);
+  return { product: doc, style: nextStyle };
+}
+export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput, nowUtcMs: number = Date.now()): Promise<StyleDoc> {
+  const skuCode = input._id ?? input.skuCode ?? vErr("参数 skuCode 不能为空"), yarnBom = normalizeYarnBom(input.yarnBom, false);
+  const candidateProductIds = await collectSkuProductCandidateIds(db, skuCode, true);
+  return (await db.transaction((tx) => writeStyleWithLinkedTx(tx, {
+    skuCode, customMode: "cascade_inactive", preserveCustPid: true, preserveCustAutoSync: true, candidateProductIds, nowUtcMs,
+    build: async (cur) => {
+      const patternDoc = await tx.get<PatternDoc>(COLLECTIONS.PATTERNS, input.patternId);
+      if (!patternDoc) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${input.patternId}`);
+      if (patternDoc.skuCode !== skuCode) vErr(`关联图解 ${input.patternId} 绑定款号 (${patternDoc.skuCode}) 与当前款号 (${skuCode}) 不一致`);
+      const status = input.status ?? cur?.status ?? "active";
+      if (status === "active" && patternDoc.status !== "approved") vErr(`上架款式关联的图解尚未审核通过：${input.patternId}`);
+      const next = await resolveStyleDocTx(tx, cur, input, {
+        skuCode, name: input.name.trim(), standardMin: input.standardMin, patternId: input.patternId, yarnBom,
+        yarnPoolAccrualFen: asNonNegativeFen(input.yarnPoolAccrualFen), craftFeeFen: asPositiveFen(input.craftFeeFen),
+        status, defaultShipShareFen: ZERO_FEN, requireActiveYarn: status !== "archived",
+      });
+      if (next.yarnPoolAccrualFen < next.materialCostFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `线材池计提(${next.yarnPoolAccrualFen}分)不得低于BOM核算材料成本(${next.materialCostFen}分)，严防线材池亏空`, { yarnPoolAccrualFen: next.yarnPoolAccrualFen, materialCostFen: next.materialCostFen });
+      return next;
+    },
+  }))).style;
+}
+export async function bindStyleDoudianProduct(db: DbAdapter, params: { skuCode: SkuCode; doudianProductId?: string; autoSyncDoudianStock?: boolean }): Promise<StyleDoc> {
+  const { skuCode } = params, nextPid = optTrim(params.doudianProductId), hasAutoSync = params.autoSyncDoudianStock !== undefined;
+  if (params.doudianProductId === undefined && !hasAutoSync) vErr("至少需要提供 doudianProductId 或 autoSyncDoudianStock 之一");
+  return (await db.transaction((tx) => writeStyleWithLinkedTx(tx, {
+    skuCode, skipPriceBoundSku: skuCode,
+    build: (cur) => {
+      if (!cur) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到款式主数据：${skuCode}`);
+      const next: StyleDoc = { ...cur };
+      if (params.doudianProductId !== undefined) { if (nextPid) next.doudianProductId = nextPid; else delete next.doudianProductId; }
+      if (hasAutoSync) next.autoSyncDoudianStock = Boolean(params.autoSyncDoudianStock);
+      else if (nextPid && cur.autoSyncDoudianStock === undefined) next.autoSyncDoudianStock = true;
+      return next;
+    },
+  }))).style;
+}
+export async function upsertProduct(db: DbAdapter, input: UpsertProductInput, nowUtcMs: number = Date.now()): Promise<ProductDoc> {
+  const prodId = input._id ?? newProductId(), candidateProductIds = await collectSkuProductCandidateIds(db, input.skuCode, false, prodId);
+  return (await db.transaction((tx) => writeProductWithParityTx(tx, input, { prodId, candidateProductIds, nowUtcMs }))).product;
 }
 const buildBagStickerCsv = (codes: readonly string[], weaverNo: string, weaverId: string, batchId: string): string =>
   ["code,weaverNo,weaverId,batchId", ...codes.map((c) => [c, weaverNo, weaverId, batchId].map(escapeCsvCell).join(","))].join("\n");
@@ -701,99 +776,66 @@ export interface PublishUnifiedCatalogItemInput {
   applicableAge?: string; doudianPriceFen?: number | Fen;
 }
 export interface PublishUnifiedCatalogItemResult { style: StyleDoc; customStyle?: StyleDoc; product: ProductDoc; patternId: string; doudianDraftSpec: DoudianListingDraftSpec; warnings: string[] }
-const deterministicProductId = (skuCode: string, saleType: "made_to_order" | "ready_stock"): string =>
-  `prod_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "sku"}_${saleType === "ready_stock" ? "ready" : "mto"}`;
 export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUnifiedCatalogItemInput, nowUtcMs: number = Date.now()): Promise<PublishUnifiedCatalogItemResult> {
-  const { skuCode, patternId } = input, title = input.title.trim();
-  const name = input.name?.trim() || title.slice(0, 40), saleType = input.saleType ?? "made_to_order";
-  const riskClass = input.riskClass ?? "core", publishAction = input.publishAction ?? "save_draft", wasteRateBp = input.wasteRateBp ?? 1000;
-  const extraAccessoryCostFen = nonNegFen(input.extraAccessoryCostFen), craftFeeFen = asPositiveFen(input.craftFeeFen);
-  const yarnPoolAccrualFen = asNonNegativeFen(input.yarnPoolAccrualFen);
-  const weaverShipShareFen = input.weaverShipShareFen !== undefined ? asNonNegativeFen(input.weaverShipShareFen) : asNonNegativeFen(300);
-  const platformOverheadFen = nonNegFen(input.platformOverheadFen), priceFen = asPositiveFen(input.priceFen);
-  const buyerShipFeeFen = nonNegFen(input.buyerShipFeeFen), customExtraFen = nonNegFen(input.customEmbroideryExtraFen);
-  const enableCustom = Boolean(input.enableCustomEmbroiderySku), isOnSale = input.isOnSale ?? true;
-  const coverFileIds = input.coverFileIds ?? [], detailFileIds = input.detailFileIds ?? [];
-  const mainImagePaths = input.mainImagePaths ?? [], detailImagePaths = input.detailImagePaths ?? [];
-  const templateProductId = input.templateProductId?.trim() || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId;
-  const leafCategoryId = input.leafCategoryId?.trim() || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId;
+  const { skuCode, patternId } = input, title = input.title.trim(), saleType = input.saleType ?? "made_to_order";
+  const craftFeeFen = asPositiveFen(input.craftFeeFen), yarnPoolAccrualFen = asNonNegativeFen(input.yarnPoolAccrualFen), priceFen = asPositiveFen(input.priceFen);
+  const enableCustom = Boolean(input.enableCustomEmbroiderySku), custSkuCode = asSkuCode(`${skuCode}-CUST`);
   const shipMode: DoudianShipMode = input.shipMode ?? (saleType === "ready_stock" ? { kind: "spot", hours: 48 } : { kind: "presale", days: 5 });
-  const custSkuCode = asSkuCode(`${skuCode}-CUST`);
-  const [sourcePattern, existingStyle, existingCustStyle] = await Promise.all([db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId), db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode), db.get<StyleDoc>(COLLECTIONS.STYLES, custSkuCode)]);
-  if (!sourcePattern) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
-  if (sourcePattern.status !== "approved") vErr(`关联图解尚未审核通过，禁止建品：${patternId}`);
-  let derivedStandardMin = input.standardMin !== undefined ? input.standardMin : existingStyle?.standardMin;
-  let derivedYarnBom = input.yarnBom !== undefined ? normalizeYarnBom(input.yarnBom, false) : existingStyle?.yarnBom;
-  if ((!derivedStandardMin || !derivedYarnBom?.length) && sourcePattern.sourceModuleIds?.length) {
-    const modMap = await getManyByIds<PatternModuleDoc>(db, COLLECTIONS.PATTERN_MODULES, sourcePattern.sourceModuleIds);
-    const selections = sourcePattern.sourceModuleIds.map((mid) => modMap.get(mid)).filter((m): m is PatternModuleDoc => Boolean(m)).map((module) => ({ module }));
-    if (selections.length > 0) {
-      const composed = composeModularPatternAndBom(selections, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, selections.flatMap((s) => s.module.yarnBom.map((b) => asYarnCode(b.yarnCode))))), wasteRateBp);
-      derivedStandardMin ??= composed.standardMin;
-      if (!derivedYarnBom?.length) derivedYarnBom = composed.mergedYarnBom;
-    }
-  }
-  if (!derivedStandardMin) vErr("缺少款式标准工时 standardMin（分钟）");
-  if (!derivedYarnBom?.length) vErr("款级线材克重 BOM 不能为空");
-  const yarnCodes = derivedYarnBom.map((b) => asYarnCode(b.yarnCode));
-  const materialCostFen = computeStyleMaterialCostFen(derivedYarnBom, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnCodes), { requiredCodes: yarnCodes, requireActive: true }), wasteRateBp, extraAccessoryCostFen);
-  const customCraftBonusFen = input.customCraftBonusFen !== undefined ? asNonNegativeFen(input.customCraftBonusFen) : (existingStyle?.customCraftBonusFen ?? ZERO_FEN);
-  const resolvedRoyaltyFen = input.royaltyFen !== undefined ? asNonNegativeFen(input.royaltyFen) : (input.isCreatorCollab === false ? ZERO_FEN : (existingStyle?.royaltyFen ?? ZERO_FEN));
-  const resolvedCreatorQcFeeFen = input.creatorQcFeeFen !== undefined ? asNonNegativeFen(input.creatorQcFeeFen) : (input.isCreatorCollab === false ? ZERO_FEN : (existingStyle?.creatorQcFeeFen ?? ZERO_FEN));
-  const resolvedTrafficBp = input.trafficCommissionBp !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(input.trafficCommissionBp) || 0))) : (input.isCreatorCollab === false ? 0 : (existingStyle?.trafficCommissionBp ?? 0));
-  const resolvedZeroProfit = input.isZeroProfitSku !== undefined ? Boolean(input.isZeroProfitSku) : existingStyle?.isZeroProfitSku;
-  const doudianBasePriceFen = input.doudianPriceFen !== undefined ? Number(asPositiveFen(input.doudianPriceFen)) : Number(priceFen);
-  const applicableAge = input.applicableAge !== undefined ? input.applicableAge.trim() : REQUIRED_APPLICABLE_AGE;
-  const skus: DoudianListingDraftSpec["skus"] = enableCustom
-    ? [{ specLabel: "常规款（7天无理由）", skuCode, priceFen: doudianBasePriceFen, initialSafeStock: 0 }, { specLabel: "纯毛线直绣定制（不可退）", skuCode: custSkuCode, priceFen: doudianBasePriceFen + Number(customExtraFen), initialSafeStock: 0 }]
-    : [{ skuCode, priceFen: doudianBasePriceFen, initialSafeStock: 0 }];
-  const doudianDraftSpec: DoudianListingDraftSpec = { skuCode, templateProductId, leafCategoryId, title, mainImagePaths, detailImagePaths, shipMode, skus, publishAction, applicableAge };
-  const validation = validateDoudianListingDraft(doudianDraftSpec, {
-    craftFeeFen: Number(craftFeeFen), materialCostFen: Number(materialCostFen), yarnPoolAccrualFen: Number(yarnPoolAccrualFen),
-    weaverShipShareFen: Number(weaverShipShareFen), platformOverheadFen: Number(platformOverheadFen),
-    royaltyFen: Number(resolvedRoyaltyFen), creatorQcFeeFen: Number(resolvedCreatorQcFeeFen), trafficCommissionBp: resolvedTrafficBp,
-    isZeroProfitSku: resolvedZeroProfit === true, customCraftBonusFen: Number(customCraftBonusFen), mpPriceFen: Number(priceFen),
-  });
-  if (!validation.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `建品前置硬校验未通过：${validation.errors.join("；")}`, { errors: validation.errors, byteLen: validation.byteLen, forbiddenWords: validation.forbiddenWords });
-  if (weaverShipShareFen > craftFeeFen) vErr("织女分摊邮费不得超过单件纯工价");
-  const productId = input.productId ?? asProductId(deterministicProductId(skuCode, saleType));
-  const resolvedPatternId = sourcePattern.skuCode === skuCode ? sourcePattern._id : asPatternId(`pat_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_v${sourcePattern.version}`);
-  const resolvedCreatorId = input.isCreatorCollab === false ? undefined : (input.creatorName?.trim() || existingStyle?.creatorUserId);
-  const resolvedDoudianPid = input.doudianProductId?.trim() || existingStyle?.doudianProductId;
-  const resolvedAutoSync = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : (existingStyle?.autoSyncDoudianStock ?? true);
-  const { style, customStyle, product } = await db.transaction(async (tx) => {
-    if (resolvedPatternId !== sourcePattern._id) await tx.put(COLLECTIONS.PATTERNS, { ...sourcePattern, _id: resolvedPatternId, skuCode, updatedAt: nowUtcMs });
-    const styleDoc: StyleDoc = {
-      _id: skuCode, name, riskClass, standardMin: derivedStandardMin, patternId: resolvedPatternId, yarnBom: derivedYarnBom, wasteRateBp, extraAccessoryCostFen, materialCostFen, yarnPoolAccrualFen, craftFeeFen, weaverShipShareFen,
-      ownerType: input.isCreatorCollab !== undefined ? (input.isCreatorCollab ? "creator" : "platform") : (existingStyle?.ownerType ?? "platform"),
-      ...(resolvedCreatorId ? { creatorUserId: resolvedCreatorId } : {}), ...(existingStyle?.tutorialVideoUrl ? { tutorialVideoUrl: existingStyle.tutorialVideoUrl } : {}),
-      qcOwner: existingStyle?.qcOwner ?? "reviewer_or_admin", royaltyFen: resolvedRoyaltyFen,
-      creatorQcFeeFen: resolvedCreatorQcFeeFen,
-      trafficCommissionBp: resolvedTrafficBp,
-      ...(resolvedZeroProfit !== undefined ? { isZeroProfitSku: resolvedZeroProfit } : {}),
-      ...(input.customCraftBonusFen !== undefined || existingStyle?.customCraftBonusFen !== undefined ? { customCraftBonusFen } : {}),
-      requiresEnrollment: input.requiresEnrollment ?? existingStyle?.requiresEnrollment ?? false,
-      ...(existingStyle?.enrollmentQuota !== undefined ? { enrollmentQuota: existingStyle.enrollmentQuota } : {}),
-      ...(existingStyle?.enrollmentMinOrderCount !== undefined ? { enrollmentMinOrderCount: existingStyle.enrollmentMinOrderCount } : {}),
-      ...(existingStyle?.licenseDocId ? { licenseDocId: existingStyle.licenseDocId } : {}),
-      ...(resolvedDoudianPid ? { doudianProductId: resolvedDoudianPid } : {}), ...(resolvedAutoSync !== undefined ? { autoSyncDoudianStock: resolvedAutoSync } : {}), status: "active",
-    };
-    await tx.put(COLLECTIONS.STYLES, styleDoc);
-    let custStyleDoc: StyleDoc | undefined;
-    if (enableCustom) {
-      const nextCustStyle: StyleDoc = { ...styleDoc, _id: custSkuCode, name: `${name}（纯毛线直绣定制）`, craftFeeFen: addFen(craftFeeFen, customCraftBonusFen), customCraftBonusFen };
-      custStyleDoc = nextCustStyle;
-      await tx.put(COLLECTIONS.STYLES, nextCustStyle);
-    } else if (existingCustStyle && existingCustStyle.status !== "archived") await tx.put(COLLECTIONS.STYLES, { ...existingCustStyle, status: "archived" });
-    const productDoc = buildProductDoc({
-      _id: productId, skuCode, saleType, title, coverFileIds, detailFileIds, priceFen, buyerShipFeeFen,
-      etaText: input.etaText?.trim() || (shipMode.kind === "spot" ? `现货 ${shipMode.hours} 小时内发出` : `下单后 ${shipMode.days} 天内发出`),
-      sortOrder: input.sortOrder, isOnSale, updatedAt: nowUtcMs,
+  const dyPrice = input.doudianPriceFen !== undefined ? Number(asPositiveFen(input.doudianPriceFen)) : Number(priceFen);
+  const doudianDraftSpec: DoudianListingDraftSpec = {
+    skuCode, title, shipMode, publishAction: input.publishAction ?? "save_draft",
+    templateProductId: input.templateProductId?.trim() || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
+    leafCategoryId: input.leafCategoryId?.trim() || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
+    mainImagePaths: input.mainImagePaths ?? [], detailImagePaths: input.detailImagePaths ?? [],
+    applicableAge: input.applicableAge !== undefined ? input.applicableAge.trim() : REQUIRED_APPLICABLE_AGE,
+    skus: enableCustom
+      ? [{ specLabel: "常规款（7天无理由）", skuCode, priceFen: dyPrice, initialSafeStock: 0 }, { specLabel: "纯毛线直绣定制（不可退）", skuCode: custSkuCode, priceFen: dyPrice + Number(optFen(input.customEmbroideryExtraFen)), initialSafeStock: 0 }]
+      : [{ skuCode, priceFen: dyPrice, initialSafeStock: 0 }],
+  };
+  const candidateProductIds = await collectSkuProductCandidateIds(db, skuCode, true, input.productId);
+  return db.transaction(async (tx) => {
+    const sourcePattern = await tx.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId);
+    if (!sourcePattern) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
+    if (sourcePattern.status !== "approved") vErr(`关联图解尚未审核通过，禁止建品：${patternId}`);
+    const resolvedPatternId = sourcePattern.skuCode === skuCode ? sourcePattern._id : asPatternId(`pat_${skuSlug(skuCode)}_v${sourcePattern.version}`);
+    let warnings: string[] = [];
+    const { style, customStyle } = await writeStyleWithLinkedTx(tx, {
+      skuCode, customMode: enableCustom ? "sync" : "archive", preserveCustPid: !input.doudianProductId?.trim(), preserveCustAutoSync: input.autoSyncDoudianStock === undefined,
+      candidateProductIds, skipPriceBoundSku: skuCode, nowUtcMs,
+      build: async (cur) => {
+        const wasteRateBp = input.wasteRateBp ?? cur?.wasteRateBp ?? 1000;
+        let derivedMin = input.standardMin ?? cur?.standardMin, derivedBom = input.yarnBom !== undefined ? normalizeYarnBom(input.yarnBom, false) : cur?.yarnBom;
+        if ((!derivedMin || !derivedBom?.length) && sourcePattern.sourceModuleIds?.length) {
+          const modMap = await getManyByIds<PatternModuleDoc>(tx, COLLECTIONS.PATTERN_MODULES, sourcePattern.sourceModuleIds);
+          const sels = sourcePattern.sourceModuleIds.map((mid) => modMap.get(mid)).filter((m): m is PatternModuleDoc => Boolean(m)).map((module) => ({ module }));
+          if (sels.length > 0) {
+            const composed = composeModularPatternAndBom(sels, buildYarnPriceMap(await getManyByIds<YarnCatalogDoc>(tx, COLLECTIONS.YARN_CATALOG, sels.flatMap((s) => s.module.yarnBom.map((b) => asYarnCode(b.yarnCode))))), wasteRateBp);
+            derivedMin ??= composed.standardMin;
+            if (!derivedBom?.length) derivedBom = composed.mergedYarnBom;
+          }
+        }
+        if (!derivedMin) vErr("缺少款式标准工时 standardMin（分钟）");
+        if (!derivedBom?.length) vErr("款级线材克重 BOM 不能为空");
+        const next = await resolveStyleDocTx(tx, cur, input, {
+          skuCode, name: input.name?.trim() || title.slice(0, 40), standardMin: derivedMin, patternId: resolvedPatternId, yarnBom: derivedBom,
+          yarnPoolAccrualFen, craftFeeFen, status: "active", defaultShipShareFen: asNonNegativeFen(300), requireActiveYarn: true, unified: true,
+        });
+        const validation = validateDoudianListingDraft(doudianDraftSpec, {
+          ...styleCostArgs(next), materialCostFen: Number(next.materialCostFen), platformOverheadFen: Number(optFen(input.platformOverheadFen)),
+          isZeroProfitSku: next.isZeroProfitSku === true, customCraftBonusFen: Number(next.customCraftBonusFen ?? ZERO_FEN), mpPriceFen: Number(priceFen),
+        });
+        if (!validation.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `建品前置硬校验未通过：${validation.errors.join("；")}`, { errors: validation.errors, byteLen: validation.byteLen, forbiddenWords: validation.forbiddenWords });
+        warnings = validation.warnings;
+        if (resolvedPatternId !== sourcePattern._id) await tx.put(COLLECTIONS.PATTERNS, { ...sourcePattern, _id: resolvedPatternId, skuCode, updatedAt: nowUtcMs });
+        return next;
+      },
     });
-    await tx.put(COLLECTIONS.PRODUCTS, productDoc);
-    return { style: styleDoc, customStyle: custStyleDoc, product: productDoc };
+    const { product, style: finalStyle } = await writeProductWithParityTx(tx, input, {
+      prodId: input.productId, style, platformOverheadFen: optFen(input.platformOverheadFen), enforceDoudianLiveParity: true, candidateProductIds, nowUtcMs,
+      defaultEtaText: shipMode.kind === "spot" ? `现货 ${shipMode.hours} 小时内发出` : `下单后 ${shipMode.days} 天内发出`,
+    });
+    return { style: finalStyle, ...(customStyle ? { customStyle } : {}), product, patternId: resolvedPatternId, doudianDraftSpec, warnings };
   });
-  return { style, ...(customStyle ? { customStyle } : {}), product, patternId: resolvedPatternId, doudianDraftSpec, warnings: validation.warnings };
 }
 export interface UpsertWeaverProfileInput {
   userId?: UserId; phone: string; realName: string; nickname?: string; weaverNo: string; regionCode?: RegionCode; pool?: "live" | "mp";
