@@ -23,7 +23,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "e7871ad";
-export const SYNC_COVERED_SHA256 = "a7a81fc7830c44050acc1ebdb5d8e7564fb2f19cebf3fd91a219f8954e8a03f0";
+export const SYNC_COVERED_SHA256 = "71c5f3c9042d76199f63b9bdf6006adeb55faabb2efacfd3a6ae693fdc46ad17";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/status.ts",
   "packages/shared/src/outcome.ts",

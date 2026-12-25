@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, SHIPMENT_STATUS_SPEC, ZERO_FEN,
+  AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, REFUND_STATUS_SPEC, SHIPMENT_STATUS_SPEC, ZERO_FEN,
   addFen, asLedgerEntryId, asOrderId, asPackageId, asPaymentId, asPositiveFen, asRefundId,
   buildNormalizedPackageAftersalePatch, canTransition, classifyGatewayError, projectDoubleBlindWeaverIdentity,
   type DoubleBlindWeaverProjection, type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderId, type OrderPackageDoc, type PackageItemSnapshot,
@@ -298,7 +298,7 @@ export async function resolvePendingRefundByAdmin(
   const completedRef = await db.transaction(async (tx) => {
     const curRef = await loadRefInTx(tx, tr1Doc._id);
     if (curRef.status === "succeeded") return curRef;
-    if (curRef.status !== "refunding") throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
+    if (!canTransition(REFUND_STATUS_SPEC, curRef.status, "succeeded")) throw new AppError(ERROR_CODES.CAS_CONFLICT, REFUND_CAS_ERR);
     tr1Doc = curRef;
     if (ref.trigger === "buyer_in_making" && qcPassedForStock) await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
     await postLedgerPair(tx, { _id: asLedgerEntryId(ledgerSpec._id), eventType: ledgerSpec.eventType, bizId: ledgerSpec.bizId, legalEntityId: pkg.legalEntityId, debitAccount: ledgerSpec.debit, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: amt, memo: ledgerSpec.memo, createdAt: now });

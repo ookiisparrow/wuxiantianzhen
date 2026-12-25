@@ -232,7 +232,7 @@ export async function closeUnpaidOrderWithStockRelease(
     const closed = await transitionOrderStatus(tx, params.orderId, "closed", (cur) => cur.status === "unpaid" && (params.cutoffMs === undefined || cur.createdAt <= params.cutoffMs), (cur) => { prevPayId = cur.paymentId; prevStockId = cur.reservedStockDocId; return { reservedStockDocId: undefined }; }, params.nowUtcMs);
     if (!closed.updated) return { closed: false, releasedUnits: 0, payClosed: false };
     const payRes = await transitionPaymentStatus(tx, params.paymentId ?? prevPayId ?? paymentId(params.orderId), "closed", (c) => c.status === "init");
-    if (!payRes.updated && payRes.doc?.status === "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单关闭并发冲突");
+    if (!payRes.updated && payRes.doc && payRes.doc.status !== "closed") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单关闭并发冲突");
     const stockIds = prevStockId && !preStockIds.includes(prevStockId) ? [...preStockIds, prevStockId] : preStockIds;
     const releasedUnits = stockIds.length > 0 ? (await releaseReservationsByDocIdsTx(tx, stockIds, (r) => r.orderId === params.orderId, params.nowUtcMs)).releasedUnits : 0;
     return { closed: true, releasedUnits, payClosed: payRes.updated };

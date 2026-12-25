@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
 import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, paymentId, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
 import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
@@ -507,4 +508,49 @@ test("PR-12a race: refund timeout re-query converges with concurrent REFUND.SUCC
   assert.deepEqual([stkFinal.availableQty, stkFinal.reservedQty], [1, 0]);
   assert.equal(await db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_wx_refund_reconcile_${refId}`)), null);
   assert.equal((await db.find(COLLECTIONS.CONFIG, (d) => d._id.startsWith("dlq:"))).length, 0);
+});
+
+test("PR-12a review: closeUnpaidOrderWithStockRelease aborts when payment is already paid & failed refund completes via webhook", async () => {
+  const db = new InMemoryDb();
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_12a_rev", phone: "13930000125", nowUtcMs: T0 })).user;
+  const weaver = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_12a_rev", phone: "13930000126", nowUtcMs: T0 })).user;
+  const stock = mkStock(weaver._id, "TZ-SASA-01", {
+    availableQty: 0, reservedQty: 1,
+    items: [{ sourceType: "premade_quota", createdAt: T0 - DAY_MS }],
+    reservations: [{ orderId: asOrderId("ord_12a_paid_pay"), qty: 1, expireAt: T0 + 15 * MINUTE_MS }],
+  });
+  await putMany(db, [
+    [COLLECTIONS.WEAVER_STOCK, stock],
+    [COLLECTIONS.ORDERS, mkOrder("ord_12a_paid_pay", { buyerUserId: buyer._id, status: "unpaid", paymentId: paymentId("ord_12a_paid_pay"), reservedStockDocId: stock._id, createdAt: T0 })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_12a_paid_pay", { buyerUserId: buyer._id, status: "paid", wxTransactionId: "WX_ALREADY_PAID", paidAt: T0 + 10 })],
+  ]);
+
+  // 1) Payment already paid -> closeUnpaidOrderWithStockRelease throws CAS_CONFLICT and rolls back order + stock
+  await assert.rejects(
+    () => closeUnpaidOrderWithStockRelease(db, { orderId: asOrderId("ord_12a_paid_pay"), reservedStockDocId: stock._id, nowUtcMs: T0 + HOUR_MS }),
+    (err: unknown) => err instanceof Error && /支付单关闭并发冲突/.test(err.message),
+  );
+  const ordAfter = (await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_12a_paid_pay")))!;
+  const stkAfter = (await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stock._id))!;
+  assert.deepEqual([ordAfter.status, ordAfter.reservedStockDocId, stkAfter.availableQty, stkAfter.reservedQty], ["unpaid", stock._id, 0, 1]);
+
+  // 2) Failed non-deposit refund confirmed by REFUND.SUCCESS webhook transitions failed -> refunding -> succeeded
+  await putMany(db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_12a_fail_ref", { buyerUserId: buyer._id, status: "paid", totalPaidFen: asFen(19900) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_12a_fail_ref", { orderIds: ["ord_12a_fail_ref"], buyerUserId: buyer._id, assignedWeaverId: weaver._id, status: "cancelled_made" })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_12a_fail_wh", "ord_12a_fail_ref", "pkg_12a_fail_ref", { trigger: "buyer_in_making", status: "failed", amountFen: asFen(19900), weaverCraftPolicy: "forfeit_craft_only" })],
+  ]);
+  let gwCalls = 0;
+  const doneRef = await resolvePendingRefundByAdmin(db, {
+    refundId: "ref_12a_fail_wh",
+    adminUserId: "wxpay_refund_webhook",
+    approve: true,
+    confirmedFromWebhook: true,
+    wxRefundIdHint: "WX_REF_FAIL_OK",
+    paymentPort: { async initiateRefund() { gwCalls++; return { wxRefundId: "SHOULD_NOT_CALL", status: "SUCCESS" }; } },
+    nowUtcMs: T0 + HOUR_MS,
+  });
+  assert.deepEqual([doneRef.status, doneRef.wxRefundId, gwCalls], ["succeeded", "WX_REF_FAIL_OK", 0]);
+  assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_12a_fail_ref")))?.status, "refunded");
+  assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "ref_12a_fail_wh")).length, 1);
 });
