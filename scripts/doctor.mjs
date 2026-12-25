@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { inspectCloudDevReadiness } from "./bootstrap-cloud-dev.mjs";
+import { isCloudDevboxEnv } from "./pr-merge.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -143,6 +145,63 @@ export function evaluateProdAlertWebhookReadiness({ env = {}, wsConfigs = [], cl
 
 const sh = (cmd) => { try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; } };
 
+export function evaluateDevPlatformChecks({
+  rootDir = ROOT,
+  platform = process.platform,
+  env = process.env,
+  fsExists = fs.existsSync,
+  readiness = inspectCloudDevReadiness(rootDir, { env, fsExists }),
+} = {}) {
+  const out = [];
+  const inCloud = isCloudDevboxEnv(env, { platform, fsExists });
+  if (platform === "darwin") {
+    const hasMpCli = fsExists("/Applications/wechatwebdevtools.app/Contents/MacOS/cli");
+    out.push({
+      ok: hasMpCli,
+      label: "微信开发者工具",
+      detail: hasMpCli ? "已安装" : "未找到",
+      hint: "安装微信开发者工具，并在 设置 > 安全 中开启服务端口",
+    });
+  } else {
+    out.push({
+      ok: true,
+      label: "微信开发者工具",
+      detail: inCloud ? "云端环境跳过（真机预览与提审请在本地 macOS 执行）" : `${platform} 环境跳过（仅 macOS 支持）`,
+    });
+  }
+
+  for (const [id, label] of [
+    ["git-history", "Git 历史"],
+    ["git-hooks", "Git Hooks"],
+    ["formal-toolchain", "TLA+ 工具链"],
+  ]) {
+    const item = readiness.byId?.[id];
+    if (item) {
+      out.push({ ok: item.ok, label, detail: item.detail, hint: item.hint });
+    }
+  }
+
+  out.push({
+    ok: true,
+    label: "PR 合入策略",
+    detail: inCloud
+      ? "云端模式：远端 Verify (3/3) + DeepSeek（npm run pr:merge:cloud），免本地 Claude"
+      : "本地模式：远端 Verify (3/3) + 本地 Claude + 远端 DeepSeek（npm run pr:merge）",
+  });
+
+  return out;
+}
+
+function inspectPortOwner(port) {
+  const lsofOut = sh(`lsof -nP -iTCP:${port} -sTCP:LISTEN`).split("\n")[1];
+  if (lsofOut) return lsofOut;
+  if (process.platform === "linux") {
+    const ssOut = sh(`ss -ltnp "sport = :${port}"`).split("\n")[1];
+    if (ssOut) return ssOut;
+  }
+  return "未知进程";
+}
+
 async function runDoctorCli() {
   const PROD_MODE = process.argv.includes("--prod");
   const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
@@ -193,11 +252,13 @@ try {
     record(!stale, `联调服务 :${PORT}`, `运行中（run ${j.runId}，代码版本 ${j.gitHead}${stale ? `，仓库已是 ${head}` : ""}）`, "代码有更新，重启 `npm run dev`");
     for (const [k, v] of Object.entries(j.ports ?? {})) record(true, `  接口 ${k}`, String(v));
   } else {
-    record(false, `联调服务 :${PORT}`, `端口被其他程序占用：${sh(`lsof -nP -iTCP:${PORT} -sTCP:LISTEN`).split("\n")[1] ?? "未知进程"}`, "结束该进程，或用 WXTZ_DEV_PORT 换端口");
+    record(false, `联调服务 :${PORT}`, `端口被其他程序占用：${inspectPortOwner(PORT)}`, "结束该进程，或用 WXTZ_DEV_PORT 换端口");
   }
 } catch { record(true, `联调服务 :${PORT}`, "未运行", "启动：npm run dev"); }
 
-record(fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli"), "微信开发者工具", fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli") ? "已安装" : "未找到", "安装微信开发者工具，并在 设置 > 安全 中开启服务端口");
+for (const item of evaluateDevPlatformChecks({ rootDir: ROOT })) {
+  record(item.ok, item.label, item.detail, item.hint);
+}
 const dirty = sh("git status --porcelain").split("\n").filter(Boolean).length;
 record(true, "Git", dirty ? `${dirty} 个文件未提交` : "工作区干净");
 

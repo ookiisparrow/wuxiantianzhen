@@ -55,6 +55,8 @@
     "sim:soak": "node scripts/link-workspaces.mjs && node scripts/sim/run-unattended-soak.ts",
     "branches:clean": "node scripts/clean-merged-branches.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
+    "bootstrap:cloud": "node scripts/bootstrap-cloud-dev.mjs",
+    "bootstrap:cloud:check": "node scripts/bootstrap-cloud-dev.mjs --check",
     "verify": "node scripts/run-verify.mjs",
     "verify:mp": "node scripts/verify-mp-devtools.mjs",
     "verify:e2e": "node scripts/link-workspaces.mjs && node scripts/verify-four-end-e2e.ts",
