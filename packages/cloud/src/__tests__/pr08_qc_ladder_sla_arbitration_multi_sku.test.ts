@@ -35,6 +35,7 @@ import {
   commitDouyinImport,
   confirmYarnClaimReceived,
   dispatchPoolTick,
+  encryptBankCard,
   exportSupplierCsvAndMarkDispatched,
   getBlindReviewCardForReviewer,
   listPendingReviewsForReviewer,
@@ -56,9 +57,11 @@ import {
 } from "../index.ts";
 import {
   T0,
+  TEST_BANK_KEY,
   createHarness,
   mkAddr,
   mkDyRow,
+  mkFunnel,
   mkPkg,
   mkRefundRow,
   mkShipment,
@@ -883,4 +886,121 @@ test("PR-11a: separates shipment/kept-stock/funnel-portfolio/funnel-trial QC res
   assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, asPhotoReviewId(trSub.reviewId)))?.status, "approved");
   assert.equal((await h.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1._id))?.stage, "sample_inspect");
   assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, applicant._id))?.completedOrderCount, 0, "funnel QC must never increment completedOrderCount");
+});
+
+test("PR-08a: payoutDraft & sensitive draft fields never leak into ordinary profile responses and QC cooldown survives profile edits", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0 });
+  const card = encryptBankCard("6214830012349988", TEST_BANK_KEY);
+  const wId = asUserId("usr_pr08a_leak");
+  const leakPayload = {
+    payoutDraft: { bankCardNo: "6214830012349988", realName: "草稿隐私", idCardNo: "330102199001019999" },
+    payoutAccountDraft: { iban: "SECRET_DRAFT_ACCT" },
+    bankCardDraft: "6214830012349988",
+    bankCardNo: "6214830012349988",
+  };
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, {
+      ...mkWeaver(wId, {
+        phone: "13980001111", weaverOpenid: "oid_w_pr08a_leak", buyerOpenid: "oid_b_pr08a_leak",
+        roles: ["buyer", "weaver"], weaverNo: "ZJ26601", realName: "沈敏", pool: "mp", funnelStage: "approved",
+        acceptingOrders: true, dailyCapacityMin: 300, completedOrderCount: 20, qcTier: "skip",
+        bankName: "工商银行", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4, idCardHash: "sha256_pr08a_secret_hash",
+        savedYarnDraft: { "YARN-WHITE-01": 3 },
+      }),
+      ...leakPayload,
+    } as UserDoc],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_leak", wId, "weaver_send", { province: "浙江省", city: "杭州市" })],
+  ]);
+
+  const forbiddenProfileKeys = ["payoutDraft", "payoutAccountDraft", "bankCardDraft", "bankCardNo", "bankCardEncrypted", "idCardHash", "savedYarnDraft"] as const;
+  const assertCleanProfile = (label: string, obj: Record<string, unknown>) => {
+    const raw = JSON.stringify(obj);
+    assert.equal(raw.includes("6214830012349988"), false, `${label} must not leak plain card`);
+    assert.equal(raw.includes("SECRET_DRAFT_ACCT"), false, `${label} must not leak draft account`);
+    assert.equal(raw.includes("sha256_pr08a_secret_hash"), false, `${label} must not leak idCardHash`);
+    for (const k of forbiddenProfileKeys) {
+      assert.equal(k in obj, false, `${label} must not expose key "${k}"`);
+    }
+  };
+
+  const buyerLogin = await h.buyer<{ user: Record<string, unknown> }>("oid_b_pr08a_leak", "auth.login", {}, T0 + 10);
+  assertCleanProfile("buyer auth.login", buyerLogin.user);
+
+  const weaverLogin = await h.weaver<{ user: Record<string, unknown> }>("oid_w_pr08a_leak", "auth.login", {}, T0 + 20);
+  assertCleanProfile("weaver auth.login", weaverLogin.user);
+  assert.deepEqual([weaverLogin.user.hasBankCard, weaverLogin.user.bankCardMasked], [true, "**** **** **** 9988"]);
+
+  const dash = await h.weaver<{ user: Record<string, unknown>; yarnSummary: { savedYarnDraft: Record<string, number> } }>("oid_w_pr08a_leak", "weaver.dashboard", {}, T0 + 30);
+  assertCleanProfile("weaver.dashboard.user", dash.user);
+  assert.deepEqual(dash.yarnSummary.savedYarnDraft, { "YARN-WHITE-01": 3 }, "weaver.dashboard yarnSummary.savedYarnDraft remains intact");
+
+  const acceptResp = await h.weaver<Record<string, unknown>>("oid_w_pr08a_leak", "weaver.setAcceptingOrders", { acceptingOrders: true }, T0 + 40);
+  assertCleanProfile("weaver.setAcceptingOrders", acceptResp);
+
+  const upsertResp = await h.admin<{ user: Record<string, unknown> }>("admin.upsertWeaverProfile", {
+    userId: wId, phone: "13980001111", realName: "沈敏改", weaverNo: "ZJ26601", pool: "mp",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "隐私防护路1号" },
+  }, T0 + 50);
+  assertCleanProfile("admin.upsertWeaverProfile.user", upsertResp.user);
+
+  const statusResp = await h.admin<Record<string, unknown>>("admin.manageWeaverStatus", { userId: wId, creditScore: 105 }, T0 + 60);
+  assertCleanProfile("admin.manageWeaverStatus", statusResp);
+
+  const poolResp = await h.admin<Record<string, unknown>>("admin.promoteWeaverPool", { userId: wId, pool: "live", markSynced: false }, T0 + 70);
+  assertCleanProfile("admin.promoteWeaverPool", poolResp);
+
+  const syncResp = await h.admin<Record<string, unknown>>("admin.syncWeaverDoudianAddress", { userId: wId, state: "synced" }, T0 + 80);
+  assertCleanProfile("admin.syncWeaverDoudianAddress", syncResp);
+
+  const signId = asUserId("usr_pr08a_sign_leak");
+  const adminSignId = asUserId("usr_pr08a_admin_sign_leak");
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, {
+      ...mkWeaver(signId, {
+        phone: "13980002222", weaverOpenid: "oid_w_pr08a_sign", weaverNo: undefined, pool: undefined,
+        doudianShopId: undefined, doudianAddrSyncState: undefined, funnelStage: "pending_contract", acceptingOrders: false,
+        cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", bankCardEncrypted: card.encrypted, bankCardLast4: card.last4, realName: "签约防漏",
+      }),
+      ...leakPayload,
+    } as UserDoc],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_sign_leak", signId, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(signId, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+    [COLLECTIONS.USERS, {
+      ...mkWeaver(adminSignId, {
+        phone: "13980002223", weaverOpenid: "oid_w_pr08a_asign", weaverNo: undefined, pool: undefined,
+        doudianShopId: undefined, doudianAddrSyncState: undefined, funnelStage: "pending_contract", acceptingOrders: false,
+        cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", bankCardEncrypted: "   ", realName: "空格防误判",
+      }),
+      ...leakPayload,
+    } as UserDoc],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_asign_leak", adminSignId, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(adminSignId, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  const signResp = await h.weaver<Record<string, unknown>>("oid_w_pr08a_sign", "weaver.signContract", { contractVersion: "v2026.12" }, T0 + 90);
+  assertCleanProfile("weaver.signContract", signResp);
+  const adminSignResp = await h.admin<Record<string, unknown>>("admin.funnelApproveContract", { userId: adminSignId, contractVersion: "v2026.12" }, T0 + 95);
+  assertCleanProfile("admin.funnelApproveContract", adminSignResp);
+  assert.deepEqual([adminSignResp.hasBankCard, adminSignResp.bankCardMasked], [false, undefined]);
+
+  const reviewer = await upsertReviewerAccount(h.db, { username: "rev_pr08a_cd", displayName: "冷却盲审", password: "Password123!", nowUtcMs: T0 + 100 });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_cd_rej", { channel: "mp_wechat", poolTarget: "mp", assignedWeaverId: wId, status: "making", queueSeq: 1, reviewMode: "required" }));
+  const sub = await submitFinishedWork(h.db, {
+    packageId: asPackageId("pkg_pr08a_cd_rej"), weaverId: wId,
+    photoSlots: { frontOnScaleCard: "cloud://cd/f.jpg", sidePlumpness: "cloud://cd/s.jpg" },
+    imageHashes: ["h_cd_1", "h_cd_2"], nowUtcMs: T0 + 110,
+  });
+  await submitReviewerDecision(h.db, { reviewId: sub.reviewId!, reviewerId: reviewer._id, verdict: "reject", partTags: ["收口线头"], dwellMs: 2500, nowUtcMs: T0 + 120 });
+  await h.admin("admin.upsertWeaverProfile", {
+    userId: wId, phone: "13980001111", realName: "沈敏改", weaverNo: "ZJ26601", pool: "live", doudianAddrSyncState: "synced",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "隐私防护路1号" },
+  }, T0 + 130);
+  const wAfterEdit = (await h.db.get<UserDoc>(COLLECTIONS.USERS, wId))!;
+  assert.deepEqual([wAfterEdit.qcTier, wAfterEdit.qcRejectCooldownOrders, wAfterEdit.completedOrderCount], ["required", 3, 20]);
+  for (let i = 1; i <= 3; i++) {
+    const cleanPkg = mkPkg(`pkg_pr08a_cd_clean_${i}`, { channel: "mp_wechat", poolTarget: "mp", assignedWeaverId: wId, status: "ready_to_ship" });
+    await applyShippedWeaverStatsBatch(h.db, [{ pkg: cleanPkg, shippedAtMs: T0 + 200 + i * 10 }]);
+  }
+  const wRecovered = (await h.db.get<UserDoc>(COLLECTIONS.USERS, wId))!;
+  assert.deepEqual([wRecovered.qcTier, wRecovered.qcRejectCooldownOrders, wRecovered.completedOrderCount], ["skip", undefined, 23]);
 });
