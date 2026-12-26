@@ -15,7 +15,7 @@ import {
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import { requireRecordArray } from "../kit/parse.ts";
-import { pick, pickList, pickNumRecord, pickObjRecord, pickOrNull, pickStrProps, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
+import { pick, pickList, pickNumRecord, pickObjRecord, pickOrNull, pickScalars, pickStrProps, pickStrRecord, sanitizeAdminBag, sanitizeErrorDetails, sanitizeMaskedCard } from "../runtime/projection.ts";
 import {
   REGISTERED_CLOUD_ACTIONS,
   dispatchCloudAction,
@@ -317,4 +317,76 @@ test("PR-20c: reviewer contract outputs exclude credentials/boundUserId/internal
     sanitizeErrorDetails({ reviewId: "rev_diag_20c", claimedBy: "revacc_other" }, false),
     { reviewId: "rev_diag_20c", claimedBy: "revacc_other" },
   );
+});
+
+test("PR-20d: admin contract outputs exclude raw secrets and admin projection primitives scrub bags/cards while preserving operational config", () => {
+  type AssertExcluded<T, K extends PropertyKey> = Extract<keyof T, K> extends never ? true : false;
+  const _approveNoSecret: AssertExcluded<CloudActionOutput<"admin.funnelApproveContract">, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> = true;
+  const _profileUserNoSecret: AssertExcluded<CloudActionOutput<"admin.upsertWeaverProfile">["user"], "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> = true;
+  const _statusNoSecret: AssertExcluded<CloudActionOutput<"admin.manageWeaverStatus">, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> = true;
+  const _poolNoSecret: AssertExcluded<CloudActionOutput<"admin.promoteWeaverPool">, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> = true;
+  const _addrNoSecret: AssertExcluded<CloudActionOutput<"admin.syncWeaverDoudianAddress">, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> = true;
+  const _revUpsertNoPwd: AssertExcluded<CloudActionOutput<"admin.upsertReviewer">, "passwordHash"> = true;
+  const _revListNoPwd: AssertExcluded<CloudActionOutput<"admin.listReviewers">[number], "passwordHash"> = true;
+  void [_approveNoSecret, _profileUserNoSecret, _statusNoSecret, _poolNoSecret, _addrNoSecret, _revUpsertNoPwd, _revListNoPwd];
+
+  assert.equal(sanitizeMaskedCard("**** **** **** 1234"), "**** **** **** 1234");
+  assert.equal(sanitizeMaskedCard("****1234"), "****1234");
+  assert.equal(sanitizeMaskedCard("enc:v1:iv:tag:ct"), "****");
+  assert.equal(sanitizeMaskedCard("6222021234567890123"), "****");
+  assert.equal(sanitizeMaskedCard("6222 0212 3456 7890 123"), "****");
+  assert.equal(sanitizeMaskedCard(null), "****");
+
+  assert.deepEqual(
+    pickScalars({ a: "cloud://env/pic.jpg", b: "enc:v1:iv:tag:ct", c: "scrypt$aa$bb", d: 42 }, "a b c d", true),
+    { a: "cloud://env/pic.jpg", d: 42 },
+  );
+
+  const cyclicBag: Record<string, unknown> = {
+    allowOpenidRebind: true,
+    allowUnionidRebind: false,
+    contactName: "天真仓",
+    contactPhone: "13805718899",
+    mchId: "1600000001",
+    extId: "6900123456789012345",
+    emptyArr: [],
+    emptyObj: {},
+    bankCardEncrypted: "enc:v1:iv:tag:ct",
+    idCardHash: "sha256_secret",
+    passwordHash: "scrypt$aa$bb",
+    tokenHash: "abc123",
+    refreshToken: "wxtzrt_secret",
+    webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=secret",
+    resolveClaimToken: "tok_claim",
+    buyerOpenid: "oid_secret_b",
+    weaverOpenid: "oid_secret_w",
+    unionid: "uid_secret",
+    legacyBuyerOpenids: ["oid_old"],
+    antiSelfTokens: ["as1_secret_tok"],
+    buyerAntiSelfTokens: ["as1_secret_b"],
+    mergeKey: "mk_secret",
+    savedYarnDraft: { "YARN-1": 2 },
+    exifMeta: { gps: "120E" },
+    receiverPhone: "13900001111",
+    buyerAddress: "隐私地址",
+    rawCardVal: "6222021234567890123",
+    rawIdCardVal: "33010619900101123X",
+    rawJwtVal: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature12345",
+    rawCipherVal: "enc:v2:k1:iv:tag:ct",
+  };
+  cyclicBag.self = cyclicBag;
+  Object.defineProperty(cyclicBag, "boom", { enumerable: true, get() { throw new Error("boom"); } });
+  const cleaned = sanitizeAdminBag(cyclicBag);
+  assert.deepEqual(cleaned, {
+    allowOpenidRebind: true,
+    allowUnionidRebind: false,
+    contactName: "天真仓",
+    contactPhone: "13805718899",
+    mchId: "1600000001",
+    extId: "6900123456789012345",
+    emptyArr: [],
+    emptyObj: {},
+  });
+  assert.deepEqual(sanitizeAdminBag(null), {});
+  assert.deepEqual(sanitizeAdminBag(JSON.parse('{"__proto__":{"polluted":true},"ok":1}')), { ok: 1 });
 });

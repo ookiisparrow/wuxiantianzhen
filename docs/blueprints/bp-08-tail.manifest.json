@@ -99,7 +99,7 @@
       "id": "PR-20d",
       "title": "角色输出投影（运营端与总验收）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": ["PR-20b", "PR-20c"],
@@ -122,7 +122,10 @@
       "branch": "refactor/pr-20d-admin-output-projection",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20d 运营端)",
-      "acceptanceSummary": "收口运营路由显式 DTO 投影并保留合法下载、解密与临时媒体授权；完成后勾选 docs/08 PR-20 总验收框。"
+      "acceptanceSummary": "收口运营路由显式 DTO 投影并保留合法下载、解密与临时媒体授权；完成后勾选 docs/08 PR-20 总验收框。",
+      "netProdLines": 418,
+      "cloudBundleBytes": 1480510,
+      "note": "81 条运营路由全量显式白名单投影 + 保留合法银行结款解密/毛线导出/贴纸 CSV 下载与临时签名媒体 URL + 已知配置/对账/题库显式白名单与死信/监控脱敏（生产净增 +418 行，包体 1445.81 KiB，余量 90.19 KiB；PR-20 四角色总验收收口）。"
     },
     {
       "id": "PR-14",

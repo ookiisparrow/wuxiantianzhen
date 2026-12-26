@@ -4,9 +4,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asReviewerAccountId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ReviewerAccountDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
+import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asExternalOrderIndexId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asReviewerAccountId, asSettlementBatchId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
-import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, recordDeadLetter, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
@@ -1562,5 +1562,245 @@ test("PR-20c: reviewer.* routes project explicit DTO allowlists, preserve signed
   if (!errRes.ok) {
     assertCleanReviewerDto(errRes, "reviewer.login(error)");
     assert.deepEqual(errRes.details, { reviewId: "rev_diag_ok_20c" });
+  }
+});
+
+test("PR-20d: admin.* routes project explicit DTO allowlists, preserve authorized CSV downloads/decryption/signed media, and reject unauthorized callers", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 22, 4, 0, 0) });
+  await seedCatalog(h.db, { now: h.now, products: true });
+
+  const plainCard = "6222021234567890654";
+  const encCard = encryptBankCard(plainCard, TEST_BANK_KEY);
+  const wId = asUserId("usr_w_pr20d_1");
+  const injectedSecrets = {
+    bankCardEncrypted: encCard.encrypted,
+    idCardHash: "sha256_pr20d_secret_idcard",
+    passwordHash: "scrypt$deadbeef$0123456789abcdef",
+    tokenHash: "tokhash_pr20d_secret",
+    prevTokenHash: "prevhash_pr20d_secret",
+    passcodeFingerprint: "fp_pr20d_secret",
+    webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=pr20d_secret_hook",
+    resolveClaimToken: "claim_tok_pr20d_secret",
+    savedYarnDraft: { "YARN-WHITE-01": 9 },
+    buyerAntiSelfTokens: ["as1_pr20d_antiself_secret"],
+    mergeKey: "mk_pr20d_secret_merge",
+    exifMeta: { cameraOwner: "EXIF_GPS_PR20D_SECRET" },
+    injectedExtra: "SHOULD_NEVER_SERIALIZE_20D",
+  };
+  const forbiddenKeys = new Set([
+    "bankCardEncrypted", "idCardHash", "passwordHash", "tokenHash", "prevTokenHash", "passcodeFingerprint",
+    "webhookUrl", "resolveClaimToken", "savedYarnDraft", "buyerAntiSelfTokens", "mergeKey", "exifMeta", "injectedExtra",
+  ]);
+  const forbiddenValues = [
+    encCard.encrypted, "sha256_pr20d_secret_idcard", "scrypt$deadbeef$0123456789abcdef",
+    "tokhash_pr20d_secret", "prevhash_pr20d_secret", "fp_pr20d_secret",
+    "pr20d_secret_hook", "claim_tok_pr20d_secret", "as1_pr20d_antiself_secret",
+    "mk_pr20d_secret_merge", "EXIF_GPS_PR20D_SECRET", "SHOULD_NEVER_SERIALIZE_20D",
+  ];
+  const assertCleanAdminDto = (data: unknown, label: string, opts?: { allowPlainCard?: boolean }): void => {
+    const raw = JSON.stringify(data);
+    for (const secret of forbiddenValues) assert.equal(raw.includes(secret), false, `${label} leaked value "${secret}"`);
+    if (!opts?.allowPlainCard) assert.equal(raw.includes(plainCard), false, `${label} leaked raw bank card`);
+    const visit = (node: unknown, p: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach((item, idx) => visit(item, `${p}[${idx}]`)); return; }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (v !== undefined) assert.equal(forbiddenKeys.has(k), false, `${label} leaked key "${p}.${k}"`);
+        visit(v, `${p}.${k}`);
+      }
+    };
+    visit(data, "$");
+  };
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, {
+      ...injectedSecrets,
+      ...mkWeaver(wId, {
+        weaverOpenid: "oid_w_pr20d_1", weaverNo: "ZJ26920", realName: "运营投影织女", phone: "13800009041",
+        pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26920-运营投影织女",
+        bankName: "工商银行", bankCardEncrypted: encCard.encrypted, bankCardLast4: encCard.last4,
+        idCardHash: "sha256_pr20d_secret_idcard", savedYarnDraft: { "YARN-WHITE-01": 9 },
+        stockQuota: { "TZ-SASA-01": 2, ...({ bankCardEncrypted: encCard.encrypted, buyerPhone: 13900001111 } as Record<string, unknown>) } as Record<string, number>,
+      }),
+    } as UserDoc],
+    [COLLECTIONS.ADDRESSES, { ...injectedSecrets, ...mkAddr("addr_w_pr20d_1", wId, "weaver_send", { contactName: "运营投影织女", contactPhone: "13800009041", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路 88 号" }) }],
+    [COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wId), userId: wId, yarnPoolBalanceFen: asFen(3000), payableBalanceFen: asFen(4500), depositFen: asFen(0), version: 1, updatedAt: h.now } as WeaverAccountDoc],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      ...injectedSecrets,
+      ...mkPkg("pkg_pr20d_ready", {
+        channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", status: "ready_to_ship",
+        assignedWeaverId: wId, externalOrderIds: ["DY20D001"], buyerAntiSelfTokens: ["as1_pr20d_antiself_secret"], mergeKey: "mk_pr20d_secret_merge",
+      }),
+    } as OrderPackageDoc],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      ...injectedSecrets,
+      ...mkPkg("pkg_pr20d_settle", {
+        channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", status: "settled",
+        assignedWeaverId: wId, externalOrderIds: ["DY20D002"], settleEligibleAt: h.now - DAY_MS,
+        itemsSnapshot: [{ skuCode: asSkuCode("TZ-SASA-01"), qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(400), craftFeeFen: asFen(4500), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(0), saleType: "made_to_order" }],
+      }),
+    } as OrderPackageDoc],
+    [COLLECTIONS.SHIPMENTS, { ...injectedSecrets, ...mkShipment("pkg_pr20d_ready", { fulfillMode: "douyin_online", status: "ready_to_ship", sealedPhotoFileId: "cloud://env/seal_20d.jpg" }) } as ShipmentDoc],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr20d_settle", { fulfillMode: "douyin_online", status: "signed", trackingNo: "ZT20DSET01", pickedUpAt: h.now - 2 * DAY_MS })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: asExternalOrderIndexId("douyin_online:DY20D001"), orderId: asOrderId("ord_dy_20d_1"), packageId: asPackageId("pkg_pr20d_ready"), indexPurpose: "fulfillment", createdAt: h.now }],
+    [COLLECTIONS.PHOTO_REVIEWS, {
+      ...injectedSecrets,
+      ...mkReview("rev_pr20d_esc", {
+        scene: "shipment_qc", targetId: "pkg_pr20d_ready", weaverId: wId, status: "needs_admin",
+        photoSlots: { frontOnScaleCard: "cloud://env/esc_front.jpg", sidePlumpness: "cloud://env/esc_side.jpg", ...injectedSecrets } as unknown as { frontOnScaleCard: string; sidePlumpness: string },
+        photoFileIds: ["cloud://env/esc_front.jpg", "cloud://env/esc_side.jpg"],
+        exifMeta: { cameraOwner: "EXIF_GPS_PR20D_SECRET" },
+      }),
+    }],
+    [COLLECTIONS.RECRUIT_FUNNEL, { ...injectedSecrets, ...mkFunnel("usr_w_pr20d_cand", { stage: "sample_inspect" }) } as RecruitFunnelDoc],
+    [COLLECTIONS.TICKETS, { ...injectedSecrets, _id: asTicketId("tkt_pr20d_1"), userId: wId, role: "weaver", type: "order_issue", content: "运营工单投影测试", photoFileIds: ["cloud://env/tkt_20d.jpg"], status: "open", version: 1, createdAt: h.now, updatedAt: h.now } as TicketDoc],
+    [COLLECTIONS.SETTLEMENT_BATCHES, {
+      ...injectedSecrets,
+      _id: asSettlementBatchId("settle_20d_seed"), batchDate: "2026-12-22", legalEntityId: "sole_prop", payeeCount: 2, totalAmountFen: asFen(5000), status: "paid", createdAt: h.now - DAY_MS, paidAt: h.now - 1000,
+      items: [
+        { ...injectedSecrets, weaverId: wId, weaverNo: "ZJ26920", realName: "运营投影织女", bankCard: "**** **** **** 0654", amountFen: asFen(2500), packageIds: [asPackageId("pkg_pr20d_p1")], status: "paid" },
+        { ...injectedSecrets, weaverId: wId, weaverNo: "ZJ26920", realName: "运营投影织女", bankCard: plainCard, amountFen: asFen(2500), packageIds: [asPackageId("pkg_pr20d_p2")], status: "paid" },
+      ],
+    } as SettlementBatchDoc],
+    [COLLECTIONS.YARN_CLAIMS, {
+      ...injectedSecrets,
+      _id: asYarnClaimId("ycl_pr20d_1"), weaverId: wId, weekKey: "2026-W52", sendAddrId: asAddressId("addr_w_pr20d_1"),
+      items: [{ yarnCode: asYarnCode("YARN-WHITE-01"), supplierSkuCode: "SUP-W01", qty: 3, unitWeightG: 50, unitCostFen: asFen(400) }],
+      totalQty: 3, materialsCostFen: asFen(1200), shippingFeeFen: asFen(250), poolDebitFen: asFen(1500), status: "confirmed", version: 1, createdAt: h.now,
+    } as YarnClaimDoc],
+    [COLLECTIONS.CONFIG, { _id: "dailyReconcile", value: { ok: true, mismatchCount: 0, reconciledAt: h.now, ...injectedSecrets }, ...injectedSecrets, updatedAt: h.now } as SystemConfigDoc],
+    [COLLECTIONS.CONFIG, { _id: "authMigration", value: { allowOpenidRebind: true, allowUnionidRebind: false, ...injectedSecrets }, ...injectedSecrets, updatedAt: h.now } as SystemConfigDoc],
+    [COLLECTIONS.CONFIG, { _id: "warehouse", value: { contactName: "天真仓", contactPhone: "13805718899", province: "浙江省", city: "杭州市", district: "滨江区", detail: "江南大道 3 号", ...injectedSecrets }, ...injectedSecrets, updatedAt: h.now } as SystemConfigDoc],
+    [COLLECTIONS.CONFIG, { _id: "recruitPolicy", value: { passPercentile: 30, regionGates: [{ key: "jzh", name: "江浙沪", open: true, ...injectedSecrets }], quizBank: [{ no: 1, title: "审美题", ...injectedSecrets }] }, updatedAt: h.now } as SystemConfigDoc],
+  ]);
+
+  const { injectedExtra: _omitNonSecretDebugKey, ...dlqSecretBag } = injectedSecrets;
+  const dlqCreated = await recordDeadLetter(h.db, {
+    service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: "tk_pr20d_1", errorMessage: "upstream 503",
+    payload: { packageId: "pkg_pr20d_ready", ...dlqSecretBag }, nowUtcMs: h.now,
+  });
+
+  const mediaResolver = {
+    resolveMediaUrls: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `https://cdn.wxtz.test/${encodeURIComponent(id)}?sig=20d`])),
+  };
+
+  // 1) admin.overview preserves signed media URLs, masks raw SettlementBatchItem.bankCard, strips injected secrets
+  const ov = await h.admin<Record<string, unknown>>("admin.overview", {}, { ...mediaResolver, nowUtcMs: h.now + 10 });
+  assertCleanAdminDto(ov, "admin.overview");
+  const escRev = (ov.escalatedReviews as Array<{ photoFileIds: string[]; photoSlots?: { frontOnScaleCard: string; sidePlumpness: string } }>)[0]!;
+  assert.match(escRev.photoFileIds[0]!, /^https:\/\/cdn\.wxtz\.test\//);
+  assert.match(escRev.photoSlots!.frontOnScaleCard, /^https:\/\/cdn\.wxtz\.test\//);
+  const settledBatch = (ov.settledBatches as Array<{ items: Array<{ bankCard: string }> }>)[0]!;
+  assert.deepEqual(settledBatch.items.map((x) => x.bankCard), ["**** **** **** 0654", "****"]);
+  assert.equal((ov.latestReconcileStatus as Record<string, unknown>).ok, true);
+
+  // 2) Reviewer CRUD strips passwordHash & injectedExtra
+  const revUpsert = await h.admin<Record<string, unknown>>("admin.upsertReviewer", { username: "rev_pr20d_01", displayName: "运营审照员", password: "Rev20dPassword!" }, h.now + 20);
+  assertCleanAdminDto(revUpsert, "admin.upsertReviewer");
+  const rawRev = await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, asReviewerAccountId(String(revUpsert._id)));
+  await h.db.put(COLLECTIONS.REVIEWERS, { ...rawRev!, ...injectedSecrets, passwordHash: rawRev!.passwordHash });
+  const revList = await h.admin<Array<Record<string, unknown>>>("admin.listReviewers", {}, h.now + 25);
+  assertCleanAdminDto(revList, "admin.listReviewers");
+  assert.equal(revList.length, 1);
+
+  // 3) Weaver status/pool/address/profile routes strip secrets while preserving masked card & stockQuota
+  const managed = await h.admin<Record<string, unknown>>("admin.manageWeaverStatus", { userId: wId, creditScore: 105 }, h.now + 30);
+  assertCleanAdminDto(managed, "admin.manageWeaverStatus");
+  assert.deepEqual([managed.hasBankCard, managed.bankCardMasked, managed.stockQuota], [true, "**** **** **** 0654", { "TZ-SASA-01": 2 }]);
+  assertCleanAdminDto(await h.admin("admin.promoteWeaverPool", { userId: wId, pool: "live" }, h.now + 35), "admin.promoteWeaverPool");
+  assertCleanAdminDto(await h.admin("admin.syncWeaverDoudianAddress", { userId: wId, state: "synced" }, h.now + 40), "admin.syncWeaverDoudianAddress");
+
+  // 4) Config & Settings preserve operational keys (allowOpenidRebind, warehouse.contactPhone) and strip injected secrets
+  const authCfg = await h.admin<SystemConfigDoc>("admin.getConfig", { key: "authMigration" }, h.now + 45);
+  assertCleanAdminDto(authCfg, "admin.getConfig(authMigration)");
+  assert.deepEqual(authCfg.value, { allowOpenidRebind: true, allowUnionidRebind: false });
+  const whCfg = await h.admin<SystemConfigDoc>("admin.getConfig", { key: "warehouse" }, h.now + 46);
+  assertCleanAdminDto(whCfg, "admin.getConfig(warehouse)");
+  assert.equal(whCfg.value.contactPhone, "13805718899");
+  assert.equal((await h.adminErr("admin.getConfig", { key: "alertWebhook" }, h.now + 47)).code, ERROR_CODES.FORBIDDEN);
+  const settingsSnap = await h.admin<Record<string, unknown>>("admin.getSettingsSnapshot", {}, h.now + 48);
+  assertCleanAdminDto(settingsSnap, "admin.getSettingsSnapshot");
+  assert.equal((settingsSnap.warehouse as Record<string, unknown>).contactPhone, "13805718899");
+
+  // 5) Catalog, weavers, recruit state, tickets, analytics, stock plan
+  assertCleanAdminDto(await h.admin("admin.listTickets", {}, h.now + 50), "admin.listTickets");
+  assertCleanAdminDto(await h.admin("admin.listCatalogStudioAssets", {}, h.now + 52), "admin.listCatalogStudioAssets");
+  assertCleanAdminDto(await h.admin("admin.listWeavers", {}, h.now + 54), "admin.listWeavers");
+  assertCleanAdminDto(await h.admin("admin.getRecruitAdminState", {}, h.now + 56), "admin.getRecruitAdminState");
+  assertCleanAdminDto(await h.admin("admin.getAnalyticsSummary", { refresh: true }, h.now + 58), "admin.getAnalyticsSummary");
+  assertCleanAdminDto(await h.admin("admin.liveSafeStockPlan", { horizonDays: 5 }, h.now + 60), "admin.liveSafeStockPlan");
+
+  // 6) Authorized downloads & decryption: Bank payout CSV, Supplier yarn CSV, Bag stickers
+  const payoutExp = await h.admin<{ batchId: string; csvContent: string; excelSafeCsvContent: string; payeeCount: number }>("admin.exportBankPayoutCsv", {}, h.now + 70);
+  assertCleanAdminDto(payoutExp, "admin.exportBankPayoutCsv", { allowPlainCard: true });
+  assert.equal(payoutExp.payeeCount, 1);
+  assert.equal(payoutExp.csvContent.includes(plainCard), true, "authorized admin bank payout CSV must preserve decrypted bank card");
+  const payoutRedl = await h.admin<{ batchId: string; csvContent: string; status: string }>("admin.redownloadBankPayoutCsv", { batchId: payoutExp.batchId }, h.now + 72);
+  assertCleanAdminDto(payoutRedl, "admin.redownloadBankPayoutCsv", { allowPlainCard: true });
+  assert.equal(payoutRedl.csvContent.includes(plainCard), true);
+  assertCleanAdminDto(await h.admin("admin.voidSettlementBatch", { batchId: payoutExp.batchId, reason: "测试作废投影" }, h.now + 74), "admin.voidSettlementBatch");
+
+  const yarnExp = await h.admin<{ exportBatchId: string; exportedClaimCount: number; csvContent: string }>("admin.exportSupplierYarnCsv", { weekKey: "2026-W52" }, h.now + 76);
+  assertCleanAdminDto(yarnExp, "admin.exportSupplierYarnCsv");
+  assert.equal(yarnExp.exportedClaimCount, 1);
+  assert.equal(yarnExp.csvContent.includes("学院路 88 号"), true, "authorized supplier yarn CSV must preserve weaver address");
+  assertCleanAdminDto(await h.admin("admin.redownloadSupplierYarnCsv", { exportBatchId: yarnExp.exportBatchId }, h.now + 78), "admin.redownloadSupplierYarnCsv");
+
+  const stickers = await h.admin<{ batchId: string; codes: string[]; csvContent: string }>("admin.generateBagStickers", { weaverId: wId, qty: 2 }, h.now + 80);
+  assertCleanAdminDto(stickers, "admin.generateBagStickers");
+  assert.equal(stickers.codes.length, 2);
+
+  // 7) adminDispatch routes: dispatch queue, copilot snapshot, fulfillment cards, hold/release
+  assertCleanAdminDto(await h.admin("admin.listDoudianDispatchQueue", { doudianShopId: "D1" }, h.now + 82), "admin.listDoudianDispatchQueue");
+  assertCleanAdminDto(await h.admin("admin.getCopilotStateSnapshot", { doudianShopId: "D1" }, h.now + 84), "admin.getCopilotStateSnapshot");
+  const card = await h.admin<{ found: boolean; sealedPhotoFileId?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: "DY20D001" }, h.now + 86);
+  assertCleanAdminDto(card, "admin.lookupOrderFulfillmentCard");
+  assert.deepEqual([card.found, card.sealedPhotoFileId], [true, "cloud://env/seal_20d.jpg"]);
+  const batchCards = await h.admin<{ cards: Record<string, { found: boolean }> }>("admin.batchLookupOrderFulfillmentCards", { externalOrderIds: ["DY20D001"] }, h.now + 88);
+  assertCleanAdminDto(batchCards, "admin.batchLookupOrderFulfillmentCards");
+  assert.deepEqual(Object.keys(batchCards.cards), ["DY20D001"]);
+  assertCleanAdminDto(await h.admin("admin.holdPackage", { packageId: "pkg_pr20d_ready", reason: "投影核验" }, h.now + 90), "admin.holdPackage");
+  assertCleanAdminDto(await h.admin("admin.releaseManualHold", { packageId: "pkg_pr20d_ready", reason: "恢复" }, h.now + 92), "admin.releaseManualHold");
+
+  // 8) adminHealth routes: systemHealthCheck, workstationHeartbeat, listDeadLetters, resolveDeadLetter
+  assertCleanAdminDto(await h.admin("admin.systemHealthCheck", {}, h.now + 94), "admin.systemHealthCheck");
+  const hb = await h.admin<{ ok: true; cloudCron: { fiveMinuteWatchdogLastOkAt: number | null; dispatchTickLastOkAt: number | null } }>("admin.workstationHeartbeat", { shopId: "D1", phase: "idle" }, h.now + 96);
+  assertCleanAdminDto(hb, "admin.workstationHeartbeat");
+  assert.equal(hb.ok, true);
+  const dlqs = await h.admin<{ count: number; items: Array<{ id: string; payload?: Record<string, unknown> }> }>("admin.listDeadLetters", {}, h.now + 98);
+  assertCleanAdminDto(dlqs, "admin.listDeadLetters");
+  assert.deepEqual([dlqs.count, dlqs.items[0]?.payload], [1, { packageId: "pkg_pr20d_ready" }]);
+  const dlqResolved = await h.admin<Record<string, unknown>>("admin.resolveDeadLetter", { id: dlqCreated.id, note: "确认终态" }, h.now + 100);
+  assertCleanAdminDto(dlqResolved, "admin.resolveDeadLetter");
+
+  // 9) Unauthorized callers & workstation device token isolation on admin_only routes
+  assert.equal((await h.buyerErr("oid_b_pr20d", "admin.overview", {}, h.now + 110)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20d_1", "admin.exportBankPayoutCsv", {}, h.now + 110)).code, ERROR_CODES.FORBIDDEN);
+  const devSession = await h.admin<{ token: string }>("admin.issueDeviceSession", { deviceLabel: "ws-pr20d" }, h.now + 112);
+  assertCleanAdminDto(devSession, "admin.issueDeviceSession");
+  assert.equal((await h.callErr("admin.exportBankPayoutCsv", {}, { adminToken: devSession.token, nowUtcMs: h.now + 114 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.setConfig", { key: "dispatch", value: { reviewSlaHours: 3 } }, { adminToken: devSession.token, nowUtcMs: h.now + 114 })).code, ERROR_CODES.FORBIDDEN);
+
+  // 10) Admin AppError.details redacts secrets while keeping admin decrypt diagnostics
+  const leakyAdminDb = (): DbAdapter => {
+    const boom = async () => {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "运营错误脱敏", {
+        decryptFailedWeavers: [{ weaverId: wId, reason: "密钥不匹配" }],
+        bankCardEncrypted: encCard.encrypted,
+        idCardHash: "sha256_pr20d_secret_idcard",
+        receiverPhone: "13900001111",
+      });
+    };
+    return { get: boom, find: boom, findWhere: boom, insert: boom, put: boom, atomicUpdate: boom, remove: boom, transaction: boom };
+  };
+  const admErr = await dispatchCloudAction(
+    { db: leakyAdminDb(), ports: h.ports, adminJwtSecret: TEST_SECRET, adminToken: h.adminToken, nowUtcMs: h.now + 120 },
+    "admin.listTickets",
+    {},
+  );
+  assert.equal(admErr.ok, false);
+  if (!admErr.ok) {
+    assertCleanAdminDto(admErr, "admin.listTickets(error)");
+    assert.deepEqual(admErr.details, { decryptFailedWeavers: [{ weaverId: wId, reason: "密钥不匹配" }] });
   }
 });
