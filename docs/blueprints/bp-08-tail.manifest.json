@@ -210,7 +210,7 @@
       "id": "PR-17",
       "title": "派单到封袋",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "dependsOn": [],
       "touchPaths": [
@@ -225,7 +225,10 @@
       "branch": "refactor/pr-17-dispatch-to-seal",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-17",
-      "acceptanceSummary": "隔离派单资格并按需迁交件、质检和封袋，渠道差异显式传入；双渠道队首、产能、质检失败禁发件及重复封袋幂等全通过。"
+      "acceptanceSummary": "隔离派单资格并按需迁交件、质检和封袋，渠道差异显式传入；双渠道队首、产能、质检失败禁发件及重复封袋幂等全通过。",
+      "netProdLines": 46,
+      "cloudBundleBytes": 1487870,
+      "note": "原地收口派单资格（ChannelDispatchPolicy/isChannelOfferEligible）与封袋渠道差异（SealChannelSpec），补齐 2 路 /interrogate 实证的派单事务资格/产能 TOCTOU、接单防自买/低分/现货队首收敛、免审直封队首/质检冷却/ABA/shippingMode TOCTOU、作废单号核验与爽约渠道/冻结防线（生产净增 +46 行，包体 1453.00 KiB，余量 83.00 KiB；BlindQcSla 推进至 SYNC_COMMIT=fab01e5，WebhookOutOfOrder 零漂移通过；范围外重封世代老问题跟踪 #123）。"
     },
     {
       "id": "PR-03",
