@@ -14,6 +14,8 @@ import { CLEAR_PICKUP_TASK_PATCH, mergeCarrierCode } from "./sharedHelpers.ts";
 
 const PICKUP_SCHEDULING_LOCK_TTL_MS = 60_000;
 const MAX_AMBIGUOUS_PICKUP_RETRIES = 5;
+const isMpKuaidiPickup = (pkg: Pick<OrderPackageDoc, "channel">, ship: Pick<ShipmentDoc, "fulfillMode">): boolean =>
+  pkg.channel === "mp_wechat" && ship.fulfillMode === "kuaidi100_pickup";
 
 async function emitPickupCriticalAlert(
   db: DbAdapter,
@@ -35,12 +37,14 @@ export async function cancelShipmentAndEscalateManualHold(
     requireShipMoved?: boolean; useExactShipVersion?: boolean; reason?: string; now: number;
   },
 ) {
+  if (!isMpKuaidiPickup(p.pkg, p.ship)) return { latestShip: p.ship, latestPkg: p.pkg, movedHold: false };
   let res: { latestShip: ShipmentDoc; latestPkg: OrderPackageDoc; movedHold: boolean } | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       res = await db.transaction(async (tx) => {
-        let curShip = (p.useExactShipVersion && attempt === 0) ? p.ship : ((await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, p.ship._id)) ?? p.ship);
+        let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, p.ship._id)) ?? p.ship;
         let curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p.pkg._id)) ?? p.pkg, shipMoved = false, movedHold = false;
+        if (!isMpKuaidiPickup(curPkg, curShip) || (p.useExactShipVersion && curShip.version !== p.ship.version)) return { latestShip: curShip, latestPkg: curPkg, movedHold: false };
         if (curShip.status === p.expectedShipStatus) {
           curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "cancelled", { pickupRetryCount: typeof p.nextRetry === "function" ? p.nextRetry(curShip) : p.nextRetry, ...CLEAR_PICKUP_TASK_PATCH, ...voidedTrackingPatch(curShip), ...p.extraShipPatch }, p.now, "取消运单并转人工挂起并发冲突");
           shipMoved = true;
@@ -54,10 +58,7 @@ export async function cancelShipmentAndEscalateManualHold(
       });
       break;
     } catch (err: unknown) {
-      if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT) {
-        if (p.useExactShipVersion) break;
-        if (attempt < 3) continue;
-      }
+      if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT && attempt < 3) continue;
       throw err;
     }
   }
@@ -84,7 +85,7 @@ export async function scheduleMpPickupForShipment(
     hints?.pkg ? Promise.resolve(hints.pkg) : db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId)),
     hints?.ship ? Promise.resolve(hints.ship) : db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(packageId)),
   ]);
-  if (!pkg || !ship || pkg.status !== "ready_to_ship" || ship.fulfillMode !== "kuaidi100_pickup" || ship.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) return { scheduled: false };
+  if (!pkg || !ship || !isMpKuaidiPickup(pkg, ship) || pkg.status !== "ready_to_ship" || ship.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) return { scheduled: false };
   let [senderAddr, receiverAddr] = await Promise.all([
     ship.senderAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.senderAddrId) : Promise.resolve(null),
     ship.receiverAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.receiverAddrId) : Promise.resolve(null),
@@ -175,8 +176,11 @@ export async function scheduleMpPickupForShipment(
   try {
     tr = await db.transaction(async (tx) => {
       const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-      if (!freshPkg || freshPkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(freshPkg)) {
+      if (!freshPkg || !isMpKuaidiPickup(freshPkg, lockedShip) || hasActiveAftersaleFreeze(freshPkg)) {
         return { moved: false, doc: await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id), blockedByAftersale: true };
+      }
+      if (freshPkg.status !== "ready_to_ship") {
+        return { moved: false, doc: await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, lockedShip._id), blockedByAftersale: false };
       }
       const sTr = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, lockedShip, "pickup_scheduled", {
         senderAddrId: senderAddr._id, receiverAddrId: receiverAddr._id, kuaidi100TaskId: taskId, kuaidi100OrderId: orderId,

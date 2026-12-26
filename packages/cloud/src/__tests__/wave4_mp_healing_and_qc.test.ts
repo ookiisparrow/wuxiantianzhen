@@ -1,17 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asPhotoReviewId, asRefundId, classifyGatewayError,
+  COLLECTIONS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, asAddressId, asFen, asPhotoReviewId, asRefundId, classifyGatewayError,
   type BagStickerDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type UserDoc, asBagStickerBatchId, asPackageId, asTrackingNo,
 } from "@wxtz/shared";
 import {
-  CircuitBreaker, applyShippedWeaverStatsBatch, bagStickerId, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
-  paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId,
-  signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, sweepExpiredUnpaidOrders,
+  CircuitBreaker, applyShippedWeaverStatsBatch, bagStickerId, handleKuaidi100Webhook, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
+  paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, scheduleMpPickupForShipment,
+  sealAndSubmitShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, sweepExpiredUnpaidOrders,
   sweepOverdueMpPickups, sweepOverdueSelfShipAutoConfirm, sweepPendingWeChatShippingUploads, sweepPhotoReviewSla,
-  upsertReviewerAccount, weaverReportCourierNoShow,
+  upsertReviewerAccount, weaverReportCourierNoShow, type DbAdapter,
 } from "../index.ts";
-import { createHarness, mkOrder, mkPkg, mkWeaver, putMany, seedBuyerWithAddr, seedCatalog, T0 } from "./_helpers.ts";
+import { cancelShipmentAndEscalateManualHold } from "../services/fulfillment/pickupOps.ts";
+import { createHarness, mkOrder, mkPkg, mkWeaver, patchDoc, putMany, seedBuyerWithAddr, seedCatalog, T0 } from "./_helpers.ts";
 
 test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx non-trip circuit, and circuit-open refund retryability", async () => {
   // M3-01 carrier aliases
@@ -227,4 +228,190 @@ test("Wave 4 [M3-05 D4 & anti-P0-4#1 & M3-06 D9b]: SLA alert keeps pending unblo
   await signContractAndApproveWeaver(h.db, { userId: uNew._id, contractVersion: "v2", nowUtcMs: T0 + DAY_MS });
   const provisioned = await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: uNew._id });
   assert.equal(provisioned.length, 50, "D9b: weaver approval must auto-provision 50 digital bag stickers");
+});
+
+test("PR-16b.3: Douyin packages never trigger MP pickup/hold/WeChat sync; MP pickup recovery, fast-webhook non-cancel, and pkg-CAS hold retry all succeed", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_pr16b_3", "13900050301");
+  const weaver = mkWeaver("usr_w_pr16b_3", { pool: "live", weaverNo: "ZJ26163", defaultSendAddrId: "addr_w_pr16b_3" });
+  await h.db.put(COLLECTIONS.ADDRESSES, {
+    _id: asAddressId("addr_w_pr16b_3"), ownerUserId: weaver._id, type: "weaver_send",
+    contactName: "张织女", contactPhone: "13800050301", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路16号",
+    isDefault: true, createdAt: T0, updatedAt: T0,
+  });
+
+  const dyOrd = mkOrder("ord_dy_pickup_16b", { channel: "douyin_online", status: "paid", totalPaidFen: asFen(5800) });
+  const dyPkg = mkPkg("pkg_dy_pickup_16b", {
+    channel: "douyin_online", poolTarget: "live", orderIds: [dyOrd._id], externalOrderIds: ["DY_PK_16B_1"],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const dyShip: ShipmentDoc = {
+    _id: shipmentId(dyPkg._id), packageId: dyPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_pr16b_3"), receiverAddrId: addrId,
+    pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: T0,
+  };
+  await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, dyOrd], [COLLECTIONS.ORDER_PACKAGES, dyPkg], [COLLECTIONS.SHIPMENTS, dyShip]]);
+
+  let pickupCalls = 0;
+  const trackingPort = {
+    ...h.ports.logistics,
+    scheduleDoorstepPickup: async (p: Parameters<typeof h.ports.logistics.scheduleDoorstepPickup>[0]) => {
+      pickupCalls++;
+      return h.ports.logistics.scheduleDoorstepPickup(p);
+    },
+  };
+  const dySched = await scheduleMpPickupForShipment(h.db, dyPkg._id, trackingPort, T0 + 100);
+  assert.equal(dySched.scheduled, false);
+  assert.equal(pickupCalls, 0, "Douyin package must NEVER invoke Kuaidi100 scheduleDoorstepPickup");
+  const dyHold = await cancelShipmentAndEscalateManualHold(h.db, {
+    ship: dyShip, pkg: dyPkg, expectedShipStatus: "ready_to_ship", nextRetry: 3, requireShipMoved: true, now: T0 + 200,
+  });
+  assert.equal(dyHold.movedHold, false);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, dyPkg._id))?.status, "ready_to_ship");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, dyShip._id))?.status, "ready_to_ship");
+  assert.equal((await h.db.find(COLLECTIONS.NOTIFICATIONS, (n) => (n as { scene?: string }).scene === "mp_pickup_manual_hold")).length, 0);
+
+  const mpOrd = mkOrder("ord_mp_pickup_16b", { channel: "mp_wechat", buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: asFen(5800) });
+  const mpPkg = mkPkg("pkg_mp_pickup_16b", {
+    channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [mpOrd._id],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const mpShip: ShipmentDoc = {
+    _id: shipmentId(mpPkg._id), packageId: mpPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_pr16b_3"), receiverAddrId: addrId,
+    pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: T0,
+  };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, mpOrd], [COLLECTIONS.ORDER_PACKAGES, mpPkg], [COLLECTIONS.SHIPMENTS, mpShip]]);
+  const failOnceRes = await scheduleMpPickupForShipment(h.db, mpPkg._id, {
+    ...h.ports.logistics,
+    scheduleDoorstepPickup: async () => { throw new Error("ETIMEDOUT temporary gateway timeout"); },
+  }, T0 + 300);
+  assert.equal(failOnceRes.scheduled, false);
+  assert.equal(failOnceRes.movedToManualHold, false);
+  const afterTimeoutShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, mpShip._id);
+  assert.equal(afterTimeoutShip?.pickupAmbiguousRetryCount, 1);
+  assert.equal(afterTimeoutShip?.pickupSchedulingLockAt, undefined);
+
+  const recoveredRes = await scheduleMpPickupForShipment(h.db, mpPkg._id, h.ports.logistics, T0 + 400);
+  assert.equal(recoveredRes.scheduled, true);
+  const afterRecoverShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, mpShip._id);
+  assert.equal(afterRecoverShip?.status, "pickup_scheduled");
+  assert.equal(afterRecoverShip?.pickupAmbiguousRetryCount, 0);
+  assert.ok(afterRecoverShip?.kuaidi100TaskId);
+
+  const fastOrd = mkOrder("ord_mp_fast_wh_16b", { channel: "mp_wechat", buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: asFen(5800) });
+  const fastPkg = mkPkg("pkg_mp_fast_wh_16b", {
+    channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [fastOrd._id],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const fastShip: ShipmentDoc = {
+    _id: shipmentId(fastPkg._id), packageId: fastPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_pr16b_3"), receiverAddrId: addrId,
+    pickupRetryCount: 0, status: "ready_to_ship", version: 1, updatedAt: T0,
+  };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, fastOrd], [COLLECTIONS.ORDER_PACKAGES, fastPkg], [COLLECTIONS.SHIPMENTS, fastShip]]);
+  let fastCancelCalls = 0;
+  const fastRes = await scheduleMpPickupForShipment(h.db, fastPkg._id, {
+    scheduleDoorstepPickup: async () => {
+      await handleKuaidi100Webhook(h.db, {
+        packageId: fastPkg._id, taskId: "KD_FAST_16B", orderId: "KD_ORD_FAST_16B",
+        thirdOrderId: `${fastPkg._id}_r0`, state: "picked_up", trackingNo: "SF1600000000099", carrierCode: "shunfeng", nowUtcMs: T0 + 420,
+      });
+      return { taskId: "KD_FAST_16B", orderId: "KD_ORD_FAST_16B", pickupCode: "8888", carrierCode: "shunfeng", trackingNo: "SF1600000000099" };
+    },
+    cancelPickup: async () => { fastCancelCalls++; },
+  }, T0 + 410);
+  assert.equal(fastRes.scheduled, true);
+  assert.equal(fastCancelCalls, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, fastPkg._id))?.status, "shipped");
+
+  const casOrd = mkOrder("ord_mp_pkgcas_16b", { channel: "mp_wechat", buyerUserId: buyerId, receiverAddrId: addrId, status: "paid", totalPaidFen: asFen(5800) });
+  const casPkg = mkPkg("pkg_mp_pkgcas_16b", {
+    channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, orderIds: [casOrd._id],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const casShip: ShipmentDoc = {
+    _id: shipmentId(casPkg._id), packageId: casPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_pr16b_3"), receiverAddrId: addrId,
+    pickupRetryCount: 2, status: "ready_to_ship", version: 1, updatedAt: T0,
+  };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, casOrd], [COLLECTIONS.ORDER_PACKAGES, casPkg], [COLLECTIONS.SHIPMENTS, casShip]]);
+  let bumpedPkgOnce = false;
+  const pkgCasDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: Parameters<Parameters<DbAdapter["transaction"]>[0]>[0]) => Promise<T>): Promise<T> => {
+          return target.transaction<T>(async (tx) => {
+            const wrappedTx = new Proxy(tx, {
+              get(t2, p2, r2) {
+                if (p2 === "get") {
+                  return async (col: Parameters<typeof tx.get>[0], id: Parameters<typeof tx.get>[1]) => {
+                    const doc = await t2.get(col, id);
+                    if (!bumpedPkgOnce && col === COLLECTIONS.ORDER_PACKAGES && id === casPkg._id) {
+                      bumpedPkgOnce = true;
+                      await patchDoc<OrderPackageDoc>(h.db, COLLECTIONS.ORDER_PACKAGES, casPkg._id, (cur) => ({ ...cur, version: cur.version + 1 }));
+                    }
+                    return doc;
+                  };
+                }
+                const v2 = Reflect.get(t2, p2, r2);
+                return typeof v2 === "function" ? v2.bind(t2) : v2;
+              },
+            });
+            return fn(wrappedTx);
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const casHoldRes = await scheduleMpPickupForShipment(pkgCasDb, casPkg._id, {
+    scheduleDoorstepPickup: async () => { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "bad addr", { httpStatus: 400 }); },
+    cancelPickup: async () => {},
+  }, T0 + 450);
+  assert.equal(casHoldRes.movedToManualHold, true);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, casPkg._id))?.status, "manual_hold");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, casShip._id))?.pickupSchedulingLockAt, undefined);
+
+  const hSync = createHarness();
+  await seedCatalog(hSync.db, { now: T0 });
+  const { buyerId: syncBuyerId } = await seedBuyerWithAddr(hSync, "oid_b_pr16b_sync", "13900050309");
+  const dyShipInTransit: ShipmentDoc = {
+    _id: shipmentId(asPackageId("pkg_dy_wx_skip_16b")), packageId: asPackageId("pkg_dy_wx_skip_16b"),
+    fulfillMode: "kuaidi100_pickup", trackingNo: asTrackingNo("SF1600000000001"), carrierCode: "shunfeng",
+    wxShippingSyncStatus: "pending", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0,
+  };
+  const dyPkgInTransit = mkPkg("pkg_dy_wx_skip_16b", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_dy_wx_skip_16b"], externalOrderIds: ["DY_WX_16B"],
+    assignedWeaverId: weaver._id, status: "shipped", shippedAt: T0,
+  });
+  const mpOrdSync = mkOrder("ord_mp_wx_sync_16b", { channel: "mp_wechat", buyerUserId: syncBuyerId, status: "paid", totalPaidFen: asFen(5800) });
+  const mpPkgSync = mkPkg("pkg_mp_wx_sync_16b", {
+    channel: "mp_wechat", poolTarget: "mp", buyerUserId: syncBuyerId, orderIds: [mpOrdSync._id],
+    assignedWeaverId: weaver._id, status: "shipped", shippedAt: T0,
+  });
+  const mpPaySync: PaymentDoc = {
+    _id: paymentId(mpOrdSync._id), orderId: mpOrdSync._id, buyerUserId: syncBuyerId,
+    mchId: "MCH_16B", outTradeNo: mpOrdSync._id, wxTransactionId: "WX_SYNC_16B", amountFen: asFen(5800), status: "paid", paidAt: T0,
+  };
+  const mpShipSync: ShipmentDoc = {
+    _id: shipmentId(mpPkgSync._id), packageId: mpPkgSync._id, fulfillMode: "kuaidi100_pickup",
+    trackingNo: asTrackingNo("SF1600000000002"), carrierCode: "shunfeng",
+    wxShippingSyncStatus: "failed", wxShippingRetryCount: 1, pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0,
+  };
+  await putMany(hSync.db, [
+    [COLLECTIONS.USERS, weaver],
+    [COLLECTIONS.ORDER_PACKAGES, dyPkgInTransit], [COLLECTIONS.SHIPMENTS, dyShipInTransit],
+    [COLLECTIONS.ORDERS, mpOrdSync], [COLLECTIONS.ORDER_PACKAGES, mpPkgSync], [COLLECTIONS.PAYMENTS, mpPaySync], [COLLECTIONS.SHIPMENTS, mpShipSync],
+  ]);
+  const uploadedTrackings: string[] = [];
+  const syncRes = await sweepPendingWeChatShippingUploads(hSync.db, {
+    uploadMiniProgramShippingInfo: async (p) => { uploadedTrackings.push(p.trackingNo); return { uploaded: true }; },
+  }, T0 + 500);
+  assert.equal(syncRes.checkedCount, 1);
+  assert.equal(syncRes.uploadedCount, 1);
+  assert.deepEqual(uploadedTrackings, ["SF1600000000002"], "WeChat shipping retry must upload MP shipment and skip Douyin");
+  assert.equal((await hSync.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, mpShipSync._id))?.wxShippingSyncStatus, "uploaded");
 });

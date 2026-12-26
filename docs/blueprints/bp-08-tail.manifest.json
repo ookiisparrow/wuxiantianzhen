@@ -185,7 +185,7 @@
       "id": "PR-16b",
       "title": "微信渠道编排",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "dependsOn": [],
       "touchPaths": [
@@ -201,7 +201,10 @@
       "branch": "refactor/pr-16b-wechat-orchestration",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-16b",
-      "acceptanceSummary": "迁下单支付、护照复购或预约同步路径并保留共用售后入口；抖店不触发微信专属操作。"
+      "acceptanceSummary": "迁下单支付、护照复购或预约同步路径并保留共用售后入口；抖店不触发微信专属操作。",
+      "netProdLines": 52,
+      "cloudBundleBytes": 1485646,
+      "note": "原地收口微信渠道编排与 7 项并发/TOCTOU 边界（buyerMall.ts / buyerPortalService.ts / pickupOps.ts）：全路径强制 mp_wechat 渠道隔离并保留共用售后与抖店袋卡护照合法认领；修复 tx.insert 幂等双锁、关单重开残留 preferredWeaverId、晚到支付旧 stockDocId、并发退款/约件竞态、预下单后置 CAS 脑裂、快速实揽误撤与包 CAS 丢锁（生产净增 +52 行，包体 1450.83 KiB，余量 85.17 KiB；WebhookOutOfOrder & OrderSplitStock 推进至 SYNC_COMMIT=73f95ca；范围外老缺口跟踪 #121）。"
     },
     {
       "id": "PR-17",

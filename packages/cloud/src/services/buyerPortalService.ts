@@ -1,5 +1,5 @@
 import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, classifyGatewayError } from "@wxtz/shared";
-import type { Fen, ProductDoc, UserDoc } from "@wxtz/shared";
+import type { Fen, OrderDoc, PaymentDoc, ProductDoc, UserDoc } from "@wxtz/shared";
 import { pickDefaultAddress } from "../kit/address.ts";
 import type { MiniProgramApp } from "../kit/auth.ts";
 import { evaluateStyleSellabilityBatch } from "../kit/capacity.ts";
@@ -63,7 +63,7 @@ export async function checkBuyerProductSellability<T>(
   return checkFn({ productId: params.productId, buyerUserId: buyer?._id, qty: params.qty, mpHorizonDays, nowUtcMs: params.nowUtcMs });
 }
 const pickCfgStr = (raw: unknown, fb?: string) => (typeof raw === "string" && raw.trim() ? raw.trim() : typeof fb === "string" && fb.trim() ? fb.trim() : undefined);
-export async function createBuyerOrderWithPrepay<TCreated extends { reused: boolean; timeExpireIso: string; order: { _id: string; skuCode: string; createdAt: number }; payment: { _id: string; mchId: string; outTradeNo: string; amountFen: Fen; prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number } }>(
+export async function createBuyerOrderWithPrepay<TCreated extends { reused: boolean; timeExpireIso: string; order: { _id: string; channel?: OrderDoc["channel"]; skuCode: string; createdAt: number; reservedStockDocId?: string }; payment: { _id: string; mchId: string; outTradeNo: string; amountFen: Fen; status?: PaymentDoc["status"]; prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number } }>(
   db: Db, paymentPort: Pick<PaymentPort, "createJsapiPrepay">,
   params: {
     buyerUserId: string; buyerOpenid: string; productId: string; receiverAddrId: string; qty: number; referrerCreatorId?: string; idempotencyKey?: string;
@@ -78,29 +78,42 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
     ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
     legalEntityId: pickCfgStr(finCfg.legalEntityId, params.ctxLegalEntityId), mchId: pickCfgStr(payCfg.mchId, params.ctxWxpayMchId) ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now,
   });
+  if (res.order.channel && res.order.channel !== "mp_wechat") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信预下单仅支持小程序渠道订单（当前渠道：${res.order.channel}）`);
+  if (res.payment.status && res.payment.status !== "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单已非待支付状态，请刷新订单");
   if (res.reused && res.payment.prepayId && now - (res.payment.prepayCreatedAt ?? res.order.createdAt) < 15 * MINUTE_MS) {
     return { ...res, prepay: { prepayId: res.payment.prepayId, payParams: res.payment.prepayPayParams ?? { package: `prepay_id=${res.payment.prepayId}` } } };
   }
+  let prepay: Awaited<ReturnType<Pick<PaymentPort, "createJsapiPrepay">["createJsapiPrepay"]>>;
   try {
-    const prepay = await paymentPort.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: params.buyerOpenid, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
-    const cachedPay = await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), () => ({ prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
-    return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
+    prepay = await paymentPort.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: params.buyerOpenid, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
   } catch (prepayErr) {
     const prepayErrClass = classifyGatewayError(prepayErr);
     if (!res.reused && (prepayErrClass === "failed" || prepayErrClass === "circuit_open")) {
-      const orderRec = res.order as { _id: string; reservedStockDocId?: string };
       const closeRes = await closeUnpaidOrderWithStockRelease(db, {
-        orderId: asOrderId(res.order._id), paymentId: asPaymentId(res.payment._id), reservedStockDocId: orderRec.reservedStockDocId, nowUtcMs: now,
+        orderId: asOrderId(res.order._id), paymentId: asPaymentId(res.payment._id), reservedStockDocId: res.order.reservedStockDocId, nowUtcMs: now,
       });
       if (!closeRes.payClosed) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
     }
     throw prepayErr;
   }
+  const cachedPay = await atomicPatchStateDoc(db, COLLECTIONS.PAYMENTS, asPaymentId(res.payment._id), (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS), () => ({ prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }));
+  if (!cachedPay.updated) {
+    if (cachedPay.doc?.status === "paid") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已完成支付，请勿重复支付");
+    if (cachedPay.doc && cachedPay.doc.status !== "init") throw new AppError(ERROR_CODES.CAS_CONFLICT, "支付单状态已变更，请刷新订单后重试");
+    if (cachedPay.doc?.prepayId) {
+      return { ...res, payment: cachedPay.doc, prepay: { prepayId: cachedPay.doc.prepayId, payParams: cachedPay.doc.prepayPayParams ?? { package: `prepay_id=${cachedPay.doc.prepayId}` } } };
+    }
+  }
+  return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
 }
 export async function listBuyerOrdersWithAddress<TOrder>(
   db: Db, buyerUserId: string, loadOrders: () => Promise<TOrder[]>,
 ) {
-  const [orders, buyerAddrs] = await Promise.all([loadOrders(), db.findWhere(COLLECTIONS.ADDRESSES, { ownerUserId: buyerUserId, type: "buyer_recv" }, undefined, { limit: 20 })]);
+  const [rawOrders, buyerAddrs] = await Promise.all([loadOrders(), db.findWhere(COLLECTIONS.ADDRESSES, { ownerUserId: buyerUserId, type: "buyer_recv" }, undefined, { limit: 20 })]);
+  const orders = rawOrders.filter((item) => {
+    const ch = (item as { order?: { channel?: string } })?.order?.channel;
+    return !ch || ch === "mp_wechat";
+  });
   return { orders, defaultAddress: pickDefaultAddress(buyerAddrs) };
 }
 export async function confirmBuyerPackageReceipt<TRes>(
@@ -108,6 +121,7 @@ export async function confirmBuyerPackageReceipt<TRes>(
 ): Promise<TRes> {
   const pkg = await db.get(COLLECTIONS.ORDER_PACKAGES, asPackageId(packageId));
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
+  if (pkg.channel !== "mp_wechat") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `小程序确认收货仅支持微信渠道包裹（当前渠道：${pkg.channel}）`);
   let owns = pkg.buyerUserId === buyerUserId;
   if (!owns && pkg.orderIds.length > 0) owns = [...(await getManyByIds(db, COLLECTIONS.ORDERS, pkg.orderIds)).values()].some((o) => o.buyerUserId === buyerUserId);
   if (!owns) throw new AppError(ERROR_CODES.FORBIDDEN, "无权确认他人订单收货");
