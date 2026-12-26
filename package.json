@@ -59,6 +59,7 @@
     "bootstrap:cloud": "node scripts/bootstrap-cloud-dev.mjs",
     "bootstrap:cloud:check": "node scripts/bootstrap-cloud-dev.mjs --check",
     "verify": "node scripts/run-verify.mjs",
+    "verify:fast": "node scripts/run-verify-fast.mjs",
     "verify:mp": "node scripts/verify-mp-devtools.mjs",
     "verify:e2e": "node scripts/link-workspaces.mjs && node scripts/verify-four-end-e2e.ts",
     "review:ai": "node scripts/ai-review.mjs"

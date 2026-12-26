@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -23,8 +26,11 @@ def _make_card(
     mode: str = "required",
     status: str = "todo",
     requires_human_gate: bool = False,
-) -> dict:
-    return {
+    profile: str | None = None,
+    allow_net_growth: bool | None = None,
+    reference_files: list[str] | None = None,
+) -> dict[str, Any]:
+    card: dict[str, Any] = {
         "id": cid,
         "title": f"Task {cid}",
         "mode": mode,
@@ -38,9 +44,16 @@ def _make_card(
         "specRef": f"docs/08-模块解耦与局部开发长期蓝图.md #{cid}",
         "acceptanceSummary": f"Complete {cid}",
     }
+    if profile is not None:
+        card["profile"] = profile
+    if allow_net_growth is not None:
+        card["allowNetGrowth"] = allow_net_growth
+    if reference_files is not None:
+        card["referenceFiles"] = list(reference_files)
+    return card
 
 
-def _make_manifest(cards: list[dict], brakes: dict | None = None) -> dict:
+def _make_manifest(cards: list[dict[str, Any]], brakes: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "schemaVersion": 1,
         "blueprintId": "test-bp",
@@ -52,22 +65,103 @@ def _make_manifest(cards: list[dict], brakes: dict | None = None) -> dict:
             "maxAttemptsPerCard": 2,
             "maxCardsPerRun": 5,
             "maxWallSeconds": 14400,
-            "maxTotalTokens": 30000000,
+            "maxTotalTokens": 150000000,
             **(brakes or {}),
         },
         "cards": cards,
     }
 
 
+def _load_workflow_namespace(
+    *,
+    repo_root: Path,
+    agent_fn: Any,
+    with_budget_fn: Any,
+    budget_exc_cls: type[Exception],
+    tokens_fn: Any,
+) -> dict[str, Any]:
+    src = (SCRIPT_DIR / "run_blueprint_workflow.py").read_text(encoding="utf-8")
+    marker = "\nresult = await main()\n"
+    idx = src.find(marker)
+    assert idx != -1, "Expected top-level await entrypoint in run_blueprint_workflow.py"
+    module_src = src[:idx]
+
+    async def _parallel(items: list[Any], fn: Any) -> list[Any]:
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    ns: dict[str, Any] = {
+        "__name__": "run_blueprint_workflow_test",
+        "args": {},
+        "WORKSPACES": (str(repo_root),),
+        "agent": agent_fn,
+        "parallel": _parallel,
+        "phase": lambda _name: None,
+        "log": lambda *_a, **_kw: None,
+        "tokens_used": tokens_fn,
+        "with_budget": with_budget_fn,
+        "BudgetExceeded": budget_exc_cls,
+    }
+    exec(compile(module_src, str(SCRIPT_DIR / "run_blueprint_workflow.py"), "exec"), ns)
+    ns["_REPO_ROOT"] = repo_root
+    return ns
+
+
 class TestValidateManifest(unittest.TestCase):
     def test_valid_manifest_passes(self) -> None:
-        m = _make_manifest([_make_card("A"), _make_card("B", depends_on=["A"])])
+        m = _make_manifest([
+            _make_card("A", profile="light", allow_net_growth=True),
+            _make_card("B", depends_on=["A"], profile="heavy"),
+        ])
         self.assertEqual(planner.validate_manifest(m), [])
 
-    def test_real_bp08_tail_manifest_valid_against_repo_root(self) -> None:
+    def test_real_bp08_tail_manifest_valid_and_synced(self) -> None:
         manifest_path = REPO_ROOT / "docs" / "blueprints" / "bp-08-tail.manifest.json"
         m = planner.load_manifest(manifest_path)
         self.assertEqual(planner.validate_manifest(m, repo_root=REPO_ROOT), [])
+
+        by_id = {c["id"]: c for c in m["cards"]}
+        self.assertEqual(by_id["PR-20a"]["status"], "done")
+        self.assertEqual(by_id["PR-20b"]["status"], "done")
+        self.assertEqual(by_id["PR-20b"]["prNumber"], 111)
+        self.assertEqual(by_id["PR-20c"]["status"], "done")
+        self.assertEqual(by_id["PR-20c"]["prNumber"], 113)
+        self.assertIn(by_id["PR-20d"]["profile"], ("light", "standard"))
+        self.assertIn(by_id["PR-14"]["profile"], ("light", "standard"))
+        self.assertEqual(by_id["PR-15"]["profile"], "heavy")
+        self.assertEqual(by_id["PR-16b"]["profile"], "heavy")
+        self.assertEqual(by_id["PR-17"]["profile"], "heavy")
+
+        next_wave = planner.select_next_wave(m)
+        self.assertEqual([c["id"] for c in next_wave], ["PR-20d"])
+
+    def test_rejects_bad_profile_allow_net_growth_and_reference_files(self) -> None:
+        m = _make_manifest([
+            _make_card(
+                "A",
+                profile="turbo",
+                allow_net_growth="yes",  # type: ignore[arg-type]
+                reference_files=["../escape.ts", "packages/cloud/src/does-not-exist.ts"],
+            )
+        ])
+        errs = planner.validate_manifest(m, repo_root=REPO_ROOT)
+        self.assertTrue(any(".profile" in e for e in errs))
+        self.assertTrue(any(".allowNetGrowth" in e for e in errs))
+        self.assertTrue(any(".referenceFiles contains unsafe path" in e for e in errs))
+        self.assertTrue(any(".referenceFiles path missing" in e for e in errs))
+
+    def test_profile_budgets_calibrated(self) -> None:
+        self.assertEqual(
+            planner.resolve_card_budget(_make_card("L", profile="light")),
+            {"maxTokens": 20_000_000, "maxSeconds": 1800},
+        )
+        self.assertEqual(
+            planner.resolve_card_budget(_make_card("S")),
+            {"maxTokens": 35_000_000, "maxSeconds": 2700},
+        )
+        self.assertEqual(
+            planner.resolve_card_budget(_make_card("H", profile="heavy")),
+            {"maxTokens": 50_000_000, "maxSeconds": 3600},
+        )
 
     def test_rejects_bad_schema_version_and_bool_numbers(self) -> None:
         m = _make_manifest([_make_card("A")])
@@ -117,10 +211,10 @@ class TestSelectNextWave(unittest.TestCase):
         wave = planner.select_next_wave(m)
         self.assertEqual([c["id"] for c in wave], ["B"])
 
-    def test_only_ids_filters_candidates(self) -> None:
+    def test_only_ids_and_exclude_ids_filter_candidates(self) -> None:
         m = _make_manifest([_make_card("A"), _make_card("B")])
-        wave = planner.select_next_wave(m, only_ids={"B"})
-        self.assertEqual([c["id"] for c in wave], ["B"])
+        self.assertEqual([c["id"] for c in planner.select_next_wave(m, only_ids={"B"})], ["B"])
+        self.assertEqual([c["id"] for c in planner.select_next_wave(m, exclude_ids={"A"})], ["B"])
 
     def test_paths_overlap_distinguishes_dir_prefix_from_sibling_file(self) -> None:
         self.assertTrue(
@@ -146,13 +240,28 @@ class TestSelectNextWave(unittest.TestCase):
         ])
         wave = planner.select_next_wave(m, max_parallel=2)
         self.assertEqual([c["id"] for c in wave], ["A", "E_OK"])
-
         self.assertEqual([c["id"] for c in planner.select_next_wave(m, max_parallel=1)], ["A"])
 
 
 class TestEvaluateBrakes(unittest.TestCase):
     def setUp(self) -> None:
-        self.manifest = _make_manifest([_make_card("A"), _make_card("B", requires_human_gate=True)])
+        self.manifest = _make_manifest([
+            _make_card(
+                "A",
+                touch_paths=[
+                    "packages/cloud/src/runtime/routes/reviewer.ts",
+                    "packages/cloud/src/runtime/projection.ts",
+                    "packages/cloud/src/services/douyinCsv",
+                ],
+                reference_files=["packages/cloud/src/runtime/routes/buyer.ts"],
+            ),
+            _make_card("B", requires_human_gate=True),
+            _make_card(
+                "C_FORMAL",
+                touch_paths=["packages/cloud/src/services/douyinCsv.ts"],
+                formal_models=["order-split-stock"],
+            ),
+        ])
 
     def test_pass_when_clean(self) -> None:
         res = planner.evaluate_brakes(
@@ -161,10 +270,86 @@ class TestEvaluateBrakes(unittest.TestCase):
             completed_receipts=[{"cardId": "A", "status": "merged", "netProdLines": -5, "cloudBundleBytes": 1500 * 1024}],
             card_attempts={"A": 1},
             next_cards=[_make_card("C")],
-            last_receipt={"cardId": "A", "status": "merged", "netProdLines": -5, "cloudBundleBytes": 1500 * 1024},
+            last_receipt={
+                "cardId": "A",
+                "status": "merged",
+                "netProdLines": -5,
+                "cloudBundleBytes": 1500 * 1024,
+                "changedFiles": [
+                    "packages/cloud/src/runtime/routes/reviewer.ts",
+                    "packages/cloud/src/runtime/projection.ts",
+                    "packages/cloud/src/services/douyinCsv/shared.ts",
+                    "packages/cloud/src/__tests__/router_and_security.test.ts",
+                    "packages/shared/src/contracts/weaverContracts.ts",
+                    "docs/08-模块解耦与局部开发长期蓝图.md",
+                    "docs/blueprints/bp-08-tail.manifest.json",
+                ],
+            },
         )
         self.assertFalse(res["stop"])
         self.assertIsNone(res["code"])
+
+    def test_brake_scope_drift_positive_cases(self) -> None:
+        drift_receipt = {
+            "cardId": "A",
+            "status": "merged",
+            "prNumber": 113,
+            "prUrl": "https://github.com/example/pull/113",
+            "netProdLines": -52,
+            "cloudBundleBytes": 1500 * 1024,
+            "changedFiles": [
+                "packages/cloud/src/runtime/routes/reviewer.ts",
+                "packages/cloud/src/runtime/adminJwt.ts",
+                "packages/cloud/src/runtime/payloadValidator.ts",
+                "packages/cloud/src/runtime/routes/buyer.ts",
+                "packages/cloud/src/services/douyinCsv.ts",
+                "scripts/formal/check-order-split-stock.mjs",
+                "../outside.ts",
+            ],
+        }
+        res = planner.evaluate_brakes(
+            manifest=self.manifest,
+            open_prs=[],
+            completed_receipts=[drift_receipt],
+            card_attempts={"A": 1},
+            last_receipt=drift_receipt,
+        )
+        self.assertTrue(res["stop"])
+        self.assertEqual(res["code"], "SCOPE_DRIFT_EXCEEDED")
+        self.assertEqual(
+            res["details"]["driftFiles"],
+            [
+                "packages/cloud/src/runtime/adminJwt.ts",
+                "packages/cloud/src/runtime/payloadValidator.ts",
+                "packages/cloud/src/runtime/routes/buyer.ts",
+                "packages/cloud/src/services/douyinCsv.ts",
+                "scripts/formal/check-order-split-stock.mjs",
+                "../outside.ts",
+            ],
+        )
+
+    def test_brake_scope_drift_negative_case_allows_formal_when_declared(self) -> None:
+        receipt = {
+            "cardId": "C_FORMAL",
+            "status": "merged",
+            "netProdLines": -2,
+            "cloudBundleBytes": 1500 * 1024,
+            "changedFiles": [
+                "packages/cloud/src/services/douyinCsv.ts",
+                "formal/order-split-stock/OrderSplitStock.tla",
+                "scripts/formal/check-order-split-stock.mjs",
+                "packages/cloud/src/__tests__/wave3_ingest_and_cooling.test.ts",
+                "CHANGELOG.md",
+            ],
+        }
+        res = planner.evaluate_brakes(
+            manifest=self.manifest,
+            open_prs=[],
+            completed_receipts=[receipt],
+            card_attempts={"C_FORMAL": 1},
+            last_receipt=receipt,
+        )
+        self.assertFalse(res["stop"])
 
     def test_brake_open_pr_exists(self) -> None:
         res = planner.evaluate_brakes(
@@ -205,7 +390,7 @@ class TestEvaluateBrakes(unittest.TestCase):
         self.assertTrue(r_card["stop"])
         self.assertEqual(r_card["code"], "HUMAN_GATE_REQUIRED")
 
-    def test_brake_retry_exhausted(self) -> None:
+    def test_brake_retry_exhausted_receipt_and_next_cards(self) -> None:
         r1 = planner.evaluate_brakes(
             manifest=self.manifest,
             open_prs=[],
@@ -224,6 +409,16 @@ class TestEvaluateBrakes(unittest.TestCase):
         )
         self.assertTrue(r2["stop"])
         self.assertEqual(r2["code"], "CARD_RETRY_EXHAUSTED")
+
+        r3 = planner.evaluate_brakes(
+            manifest=self.manifest,
+            open_prs=[],
+            completed_receipts=[],
+            card_attempts={"A": 2},
+            next_cards=[self.manifest["cards"][0]],
+        )
+        self.assertTrue(r3["stop"])
+        self.assertEqual(r3["code"], "CARD_RETRY_EXHAUSTED")
 
     def test_brake_cloud_bundle_headroom_low(self) -> None:
         min_bytes = self.manifest["brakes"]["minCloudBundleHeadroomKiB"] * 1024
@@ -254,15 +449,34 @@ class TestEvaluateBrakes(unittest.TestCase):
         )
         self.assertFalse(ok["stop"])
 
-    def test_brake_consecutive_net_line_growth(self) -> None:
-        interrupted = [
+    def test_brake_consecutive_net_line_growth_and_allow_net_growth_exemption(self) -> None:
+        m = _make_manifest([
+            _make_card("A", allow_net_growth=False),
+            _make_card("B", allow_net_growth=True),
+            _make_card("C"),
+            _make_card("D"),
+        ])
+        exempt = [
             {"cardId": "A", "status": "merged", "netProdLines": 5},
-            {"cardId": "B", "status": "merged", "netProdLines": 0},
-            {"cardId": "C", "status": "merged", "netProdLines": 3},
+            {"cardId": "B", "status": "merged", "netProdLines": 71},
         ]
         self.assertFalse(
             planner.evaluate_brakes(
-                manifest=self.manifest,
+                manifest=m,
+                open_prs=[],
+                completed_receipts=exempt,
+                card_attempts={},
+            )["stop"]
+        )
+
+        interrupted = [
+            {"cardId": "A", "status": "merged", "netProdLines": 5},
+            {"cardId": "C", "status": "merged", "netProdLines": 0},
+            {"cardId": "D", "status": "merged", "netProdLines": 3},
+        ]
+        self.assertFalse(
+            planner.evaluate_brakes(
+                manifest=m,
                 open_prs=[],
                 completed_receipts=interrupted,
                 card_attempts={},
@@ -270,11 +484,11 @@ class TestEvaluateBrakes(unittest.TestCase):
         )
 
         streak = [
-            {"cardId": "A", "status": "merged", "netProdLines": 5},
-            {"cardId": "B", "status": "merged", "netProdLines": 3},
+            {"cardId": "C", "status": "merged", "netProdLines": 5},
+            {"cardId": "D", "status": "merged", "netProdLines": 3},
         ]
         res = planner.evaluate_brakes(
-            manifest=self.manifest,
+            manifest=m,
             open_prs=[],
             completed_receipts=streak,
             card_attempts={},
@@ -300,28 +514,55 @@ class TestEvaluateBrakes(unittest.TestCase):
 
 
 class TestPromptAndTsv(unittest.TestCase):
-    def test_render_card_prompt_and_merge_command(self) -> None:
-        m = _make_manifest([_make_card("PR-20b", formal_models=["order-split-stock"])])
-        local_prompt = planner.render_card_prompt(
-            m["cards"][0],
+    def test_render_card_prompt_removes_pressure_and_honors_profiles(self) -> None:
+        light_card = _make_card(
+            "PR-20d",
+            profile="light",
+            reference_files=["packages/cloud/src/runtime/routes/buyer.ts"],
+        )
+        heavy_card = _make_card(
+            "PR-15",
+            profile="heavy",
+            formal_models=["order-split-stock"],
+        )
+        m = _make_manifest([light_card, heavy_card])
+
+        light_prompt = planner.render_card_prompt(
+            light_card,
             m,
             manifest_path="docs/blueprints/bp-08-tail.manifest.json",
             base_sha="abc1234",
             is_cloud_devbox=False,
-            last_bundle_bytes=1515 * 1024,
         )
-        self.assertIn("poteto-mode/SKILL.md", local_prompt)
-        self.assertIn("/poteto-mode", local_prompt)
-        self.assertIn("abc1234", local_prompt)
-        self.assertIn("npm run pr:merge -- <pr>", local_prompt)
-        self.assertIn("按需加跑", local_prompt)
-        self.assertIn("git push -u origin refactor/pr-20b", local_prompt)
-        self.assertIn("verify-order-split-stock-formal", local_prompt)
+        self.assertNotIn("目标生产代码净行数 <= 0", light_prompt)
+        self.assertNotIn("<= 0", light_prompt)
+        self.assertNotIn("上一张实测云产物", light_prompt)
+        self.assertNotIn("余量", light_prompt)
+        self.assertIn("仅允许改动本卡 touchPaths", light_prompt)
+        self.assertIn("严禁为凑行数或腾包体修改无关文件", light_prompt)
+        self.assertIn("如实上报净行数与包体", light_prompt)
+        self.assertIn("跳过重复 `/architect` 与重型 `/interrogate`", light_prompt)
+        self.assertIn("只读参考文件", light_prompt)
+        self.assertIn("packages/cloud/src/runtime/routes/buyer.ts", light_prompt)
+        self.assertIn("pnpm install --prefer-offline --frozen-lockfile", light_prompt)
+        self.assertIn("npm run verify:fast --", light_prompt)
+        self.assertIn("只跑 1 次全量", light_prompt)
+        self.assertIn("npm run pr:merge -- <pr>", light_prompt)
+
+        heavy_prompt = planner.render_card_prompt(
+            heavy_card,
+            m,
+            manifest_path="docs/blueprints/bp-08-tail.manifest.json",
+            base_sha="abc1234",
+            is_cloud_devbox=False,
+        )
+        self.assertIn("保留全套 `/architect` 跨边界设计与 `/interrogate` 对抗复核", heavy_prompt)
+        self.assertIn("verify-order-split-stock-formal", heavy_prompt)
 
         cloud_manifest = copy.deepcopy(m)
         cloud_manifest["mergeMode"] = "cloud"
         cloud_prompt = planner.render_card_prompt(
-            cloud_manifest["cards"][0],
+            cloud_manifest["cards"][1],
             cloud_manifest,
             manifest_path="docs/blueprints/bp-08-tail.manifest.json",
             base_sha="abc1234",
@@ -357,36 +598,309 @@ class TestPromptAndTsv(unittest.TestCase):
             )
             lines = tsv.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 3)
-            header_cols = lines[0].split("\t")
-            self.assertEqual(len(header_cols), len(planner.TSV_COLUMNS))
+            self.assertEqual(len(lines[0].split("\t")), len(planner.TSV_COLUMNS))
             self.assertEqual(len(lines[1].split("\t")), len(planner.TSV_COLUMNS))
             self.assertEqual(len(lines[2].split("\t")), len(planner.TSV_COLUMNS))
             self.assertIn("line1 col2 line2 line3", lines[1])
 
-    def test_format_ketchup_summary(self) -> None:
-        m = _make_manifest([_make_card("A", status="done"), _make_card("B", status="todo")])
-        text = planner.format_ketchup_summary(
+    def test_format_ketchup_summary_includes_drift_files_and_dry_run_wave(self) -> None:
+        card_b = _make_card("PR-20d", status="todo")
+        m = _make_manifest([_make_card("PR-20c", status="done"), card_b])
+        drift_text = planner.format_ketchup_summary(
             m,
-            [{"cardId": "A", "status": "merged", "prNumber": 105, "mergedSha": "abcdef1234567", "netProdLines": -4, "cloudBundleBytes": 1510 * 1024}],
-            {"stop": True, "code": "HUMAN_GATE_REQUIRED", "reason": "test stop", "details": {"prUrl": "https://example/105"}},
+            [{"cardId": "PR-20c", "status": "merged", "prNumber": 113, "mergedSha": "33098ea", "netProdLines": -52, "cloudBundleBytes": 1564550}],
+            {
+                "stop": True,
+                "code": "SCOPE_DRIFT_EXCEEDED",
+                "reason": "scope drift",
+                "details": {"prUrl": "https://example/113", "driftFiles": ["packages/cloud/src/runtime/adminJwt.ts"]},
+            },
         )
-        self.assertIn("1 / 2（50.0%）", text)
-        self.assertIn("PR #105", text)
-        self.assertIn("HUMAN_GATE_REQUIRED", text)
-        self.assertIn("https://example/105", text)
+        self.assertIn("SCOPE_DRIFT_EXCEEDED", drift_text)
+        self.assertIn("packages/cloud/src/runtime/adminJwt.ts", drift_text)
 
-    def test_format_ketchup_summary_dry_run_shows_next_wave(self) -> None:
-        card_b = _make_card("PR-20b", status="todo")
-        m = _make_manifest([_make_card("PR-20a", status="done"), card_b])
-        text = planner.format_ketchup_summary(
+        dry_text = planner.format_ketchup_summary(
             m,
             [],
             {"stop": False, "code": None, "reason": "ok", "details": {}},
             dry_run=True,
             next_wave=[card_b],
         )
-        self.assertIn("下一波就绪卡：PR-20b", text)
-        self.assertNotIn("待做必做卡已全部清零", text)
+        self.assertIn("下一波就绪卡：PR-20d", dry_text)
+        self.assertNotIn("待做必做卡已全部清零", dry_text)
+
+
+class TestIssue107AndWorkflowRuntime(unittest.TestCase):
+    def test_parse_remote_manifest_json_handles_malformed_and_non_dict(self) -> None:
+        self.assertEqual(planner.parse_remote_manifest_json(None), (None, None))
+        self.assertEqual(planner.parse_remote_manifest_json("   "), (None, None))
+
+        bad_json, err1 = planner.parse_remote_manifest_json("{not-json")
+        self.assertIsNone(bad_json)
+        self.assertIsNotNone(err1)
+
+        list_json, err2 = planner.parse_remote_manifest_json("[1, 2, 3]")
+        self.assertIsNone(list_json)
+        self.assertIsNotNone(err2)
+        self.assertIn("JSON 对象", err2 or "")
+
+        invalid_schema, err3 = planner.parse_remote_manifest_json("{}")
+        self.assertIsNone(invalid_schema)
+        self.assertIsNotNone(err3)
+
+        valid_m = _make_manifest([_make_card("A")])
+        parsed, err4 = planner.parse_remote_manifest_json(json.dumps(valid_m))
+        self.assertIsNone(err4)
+        self.assertEqual(parsed, valid_m)
+
+    def test_record_wave_receipts_journals_all_parallel_receipts_without_early_break(self) -> None:
+        m = _make_manifest([
+            _make_card("A", touch_paths=["packages/cloud/src/a.ts"]),
+            _make_card("B", touch_paths=["packages/workstation/src/b.ts"]),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = Path(tmp) / "run.tsv"
+            completed: list[dict[str, Any]] = []
+            brake = planner.record_wave_receipts(
+                manifest=m,
+                wave_receipts=[
+                    {
+                        "cardId": "A",
+                        "status": "merged",
+                        "prNumber": 201,
+                        "mergedSha": "aaaa111",
+                        "netProdLines": -10,
+                        "cloudBundleBytes": 1500 * 1024,
+                        "changedFiles": ["packages/cloud/src/unrelated.ts"],
+                    },
+                    {
+                        "cardId": "B",
+                        "status": "merged",
+                        "prNumber": 202,
+                        "mergedSha": "bbbb222",
+                        "netProdLines": -2,
+                        "cloudBundleBytes": 1500 * 1024,
+                        "changedFiles": ["packages/workstation/src/b.ts"],
+                    },
+                ],
+                completed_receipts=completed,
+                card_attempts={"A": 1, "B": 1},
+                tsv_path=tsv,
+            )
+            self.assertTrue(brake["stop"])
+            self.assertEqual(brake["code"], "SCOPE_DRIFT_EXCEEDED")
+            self.assertEqual([r["cardId"] for r in completed], ["A", "B"])
+            lines = tsv.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("\tA\t", lines[1])
+            self.assertIn("\tB\t", lines[2])
+
+    def test_workflow_live_malformed_remote_manifest_stops_cleanly(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            self.assertIn("Preflight", role)
+            return {
+                "originMainSha": "33098ea",
+                "isCloudDevbox": False,
+                "openPrs": [],
+                "manifestJson": "{broken-json",
+            }
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            m = _make_manifest([_make_card("A", profile="light")])
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 2,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertIn("HUMAN_GATE_REQUIRED", summary)
+            self.assertIn("JSON 解析失败", summary)
+
+    def test_workflow_live_per_card_budget_isolation_and_parallel_wave_verify(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        recorded_budgets: list[tuple[str, int | None, int | None]] = []
+        verify_calls: list[int] = []
+        m = _make_manifest([
+            _make_card("A", profile="light", touch_paths=["packages/cloud/src/a.ts"]),
+            _make_card("B", profile="heavy", touch_paths=["packages/workstation/src/b.ts"]),
+        ])
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            if role.startswith("Preflight"):
+                return {
+                    "originMainSha": "33098ea",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                }
+            if role.startswith("A "):
+                return {
+                    "cardId": "A",
+                    "status": "merged",
+                    "prNumber": 301,
+                    "prUrl": "https://example/301",
+                    "headSha": "1111111",
+                    "mergedSha": "aaaa111",
+                    "netProdLines": -3,
+                    "cloudBundleBytes": 1500 * 1024,
+                    "summary": "A done",
+                }
+            if role.startswith("B "):
+                return {
+                    "cardId": "B",
+                    "status": "merged",
+                    "prNumber": 302,
+                    "prUrl": "https://example/302",
+                    "headSha": "2222222",
+                    "mergedSha": "bbbb222",
+                    "netProdLines": -1,
+                    "cloudBundleBytes": 1500 * 1024,
+                    "summary": "B done",
+                }
+            if role == "Verify PR #301":
+                verify_calls.append(301)
+                return {
+                    "verified": True,
+                    "prState": "MERGED",
+                    "mergeCommitSha": "aaaa111",
+                    "originMainSha": "aaaa111",
+                    "changedFiles": ["packages/cloud/src/unrelated.ts"],
+                    "reason": "ok",
+                }
+            if role == "Verify PR #302":
+                verify_calls.append(302)
+                return {
+                    "verified": True,
+                    "prState": "MERGED",
+                    "mergeCommitSha": "bbbb222",
+                    "originMainSha": "bbbb222",
+                    "changedFiles": ["packages/workstation/src/b.ts"],
+                    "reason": "ok",
+                }
+            raise AssertionError(f"Unexpected agent role: {role}")
+
+        async def fake_with_budget(fn: Any, *, max_agents: int | None = None, max_seconds: int | None = None, max_tokens: int | None = None) -> Any:
+            res = await fn()
+            tag = res.get("cardId") if isinstance(res, dict) and "cardId" in res else "probe"
+            recorded_budgets.append((str(tag), max_tokens, max_seconds))
+            if tag == "A":
+                # Simulate post-turn token accounting breach after A already returned merged receipt
+                raise FakeBudgetExceeded("post-turn cache_read_tokens exceeded")
+            return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 100_000},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 5,
+                "maxParallel": 2,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 14400,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertIn("SCOPE_DRIFT_EXCEEDED", summary)
+            self.assertEqual(verify_calls, [301, 302])
+            self.assertIn(("A", 20_000_000, 1800), recorded_budgets)
+            self.assertIn(("B", 50_000_000, 3600), recorded_budgets)
+
+            tsv_file = Path(tmp) / ".local-dev" / "blueprint-runs" / "test-bp.tsv"
+            lines = tsv_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("\tA\t", lines[1])
+            self.assertIn("\tB\t", lines[2])
+
+    def test_workflow_live_preflight_stops_exhausted_card_before_selection(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        exec_count = 0
+        m = _make_manifest([_make_card("A", profile="light")], brakes={"maxAttemptsPerCard": 2})
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            nonlocal exec_count
+            if role.startswith("Preflight"):
+                # Remote manifest keeps card A as todo even after merges/attempts
+                return {
+                    "originMainSha": "33098ea",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                }
+            if role.startswith("A "):
+                exec_count += 1
+                return {
+                    "cardId": "A",
+                    "status": "merged",
+                    "prNumber": 400 + exec_count,
+                    "prUrl": f"https://example/{400 + exec_count}",
+                    "headSha": "1111111",
+                    "mergedSha": "aaaa111",
+                    "netProdLines": -1,
+                    "cloudBundleBytes": 1500 * 1024,
+                    "summary": "merged but forgot manifest flip",
+                }
+            if role.startswith("Verify PR #"):
+                return {
+                    "verified": True,
+                    "prState": "MERGED",
+                    "mergeCommitSha": "aaaa111",
+                    "originMainSha": "bbbb222",
+                    "changedFiles": ["packages/cloud/src/services/a.ts"],
+                    "reason": "ok",
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 5,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 14400,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertEqual(exec_count, 2)
+            self.assertIn("CARD_RETRY_EXHAUSTED", summary)
+            self.assertIn("Preflight 拦截", summary)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import sys
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -54,29 +54,32 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
 
 def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
     return f"""你是蓝图流水线的独立只读合入复核探针，禁止修改任何文件或 checkout 分支。
-1. 运行 `gh pr view {pr_number} --json state,mergeCommit`。
+1. 运行 `gh pr view {pr_number} --json state,mergeCommit,files`。
 2. 运行 `git fetch origin main && git rev-parse origin/main`。
 3. 核验：PR 的 `state` 是否严格等于 `"MERGED"`，且最新 `origin/main` SHA 是否不同于 `{prev_sha}`（或已包含 `mergeCommit.oid`）。
-4. 立刻调用 `finish` 返回 verified/prState/mergeCommitSha/originMainSha/reason。"""
+4. 立刻调用 `finish` 返回 verified/prState/mergeCommitSha/originMainSha/changedFiles/reason（其中 `changedFiles` 为 `files[].path` 字符串数组）。"""
 
 
 async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
     phase("Preflight (Dry-Run)")
-    preflight = await agent(
-        _preflight_prompt(cfg["manifestPath"], dry_run=True),
-        schema=planner.PREFLIGHT_SCHEMA,
-        role="Preflight (Dry-Run)",
-        model="flash",
-        workspace="inherit",
+    preflight = await with_budget(
+        lambda: agent(
+            _preflight_prompt(cfg["manifestPath"], dry_run=True),
+            schema=planner.PREFLIGHT_SCHEMA,
+            role="Preflight (Dry-Run)",
+            model="flash",
+            workspace="inherit",
+        ),
+        max_agents=1,
+        max_seconds=180,
+        max_tokens=1_000_000,
     )
     active_manifest = local_manifest
-    if preflight.get("manifestJson"):
-        try:
-            remote_m = json.loads(preflight["manifestJson"])
-            if not planner.validate_manifest(remote_m):
-                active_manifest = remote_m
-        except json.JSONDecodeError:
-            pass
+    remote_m, remote_err = planner.parse_remote_manifest_json(preflight.get("manifestJson"))
+    if remote_m is not None:
+        active_manifest = remote_m
+    elif remote_err is not None:
+        log(f"remote manifest skipped in dry-run: {remote_err}")
 
     next_wave = planner.select_next_wave(
         active_manifest,
@@ -90,11 +93,18 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
         card_attempts={},
         next_cards=next_wave,
         max_cards_override=cfg["maxCards"],
+        manifest_path=cfg["manifestPath"],
     )
     log(f"origin/main SHA: {preflight['originMainSha']}")
     log(f"isCloudDevbox: {preflight['isCloudDevbox']}")
     log(f"openPrs: {len(preflight['openPrs'])}")
-    log(f"nextWave: {[c['id'] for c in next_wave]}")
+    log(
+        "nextWave:",
+        [
+            f"{c['id']}(profile={planner.get_card_profile(c)}, budget={planner.resolve_card_budget(c)})"
+            for c in next_wave
+        ],
+    )
     if next_wave:
         preview = planner.render_card_prompt(
             next_wave[0],
@@ -111,43 +121,208 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
     return summary
 
 
+async def _execute_single_card(
+    card: dict[str, Any],
+    *,
+    active_manifest: dict[str, Any],
+    manifest_rel: str,
+    base_sha: str,
+    is_cloud_devbox: bool,
+    remaining_wall_seconds: int,
+) -> dict[str, Any]:
+    profile = planner.get_card_profile(card)
+    budget = planner.resolve_card_budget(card)
+    card_seconds = min(budget["maxSeconds"], max(60, remaining_wall_seconds))
+    card_tokens = budget["maxTokens"]
+    prompt = planner.render_card_prompt(
+        card,
+        active_manifest,
+        manifest_path=manifest_rel,
+        base_sha=base_sha,
+        is_cloud_devbox=is_cloud_devbox,
+    )
+    captured: list[dict[str, Any]] = []
+
+    async def _run_card_agent() -> dict[str, Any]:
+        receipt = await agent(
+            prompt,
+            schema=planner.CARD_RECEIPT_SCHEMA,
+            role=f"{card['id']} {card['title']}",
+            model="inherit",
+            workspace="share",
+        )
+        captured.append(receipt)
+        return receipt
+
+    try:
+        return await with_budget(
+            _run_card_agent,
+            max_agents=1,
+            max_seconds=card_seconds,
+            max_tokens=card_tokens,
+        )
+    except BudgetExceeded as exc:
+        if captured:
+            log(f"card {card['id']} returned receipt before post-turn budget check triggered: {exc}")
+            return captured[0]
+        return {
+            "cardId": card["id"],
+            "status": "failed",
+            "prNumber": None,
+            "prUrl": None,
+            "headSha": None,
+            "mergedSha": None,
+            "netProdLines": None,
+            "cloudBundleBytes": None,
+            "changedFiles": None,
+            "blockedReason": (
+                f"单卡执行触发独立预算上限（profile={profile}, "
+                f"maxTokens={card_tokens}, maxSeconds={card_seconds}s）：{exc}"
+            ),
+            "decisionsTsv": None,
+            "summary": f"卡片 {card['id']} 超出单卡预算并已安全中止。",
+        }
+
+
+async def _verify_wave_receipts(
+    wave_receipts: list[dict[str, Any]],
+    *,
+    prev_origin_main_sha: str,
+) -> list[dict[str, Any]]:
+    verified_receipts: list[dict[str, Any]] = []
+    for receipt in wave_receipts:
+        if receipt.get("status") != "merged":
+            verified_receipts.append(receipt)
+            continue
+
+        pr_num = receipt.get("prNumber")
+        if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num < 1:
+            verified_receipts.append(
+                {
+                    **receipt,
+                    "status": "failed",
+                    "blockedReason": "执行代理返回 merged 但缺少合法 prNumber",
+                }
+            )
+            continue
+
+        phase(f"Verify {receipt['cardId']} PR #{pr_num}")
+        try:
+            ver = await with_budget(
+                lambda pr=pr_num: agent(
+                    _verify_merge_prompt(pr, prev_origin_main_sha),
+                    schema=planner.VERIFY_MERGE_SCHEMA,
+                    role=f"Verify PR #{pr}",
+                    model="flash",
+                    workspace="inherit",
+                ),
+                max_agents=1,
+                max_seconds=180,
+                max_tokens=1_000_000,
+            )
+        except BudgetExceeded as exc:
+            verified_receipts.append(
+                {
+                    **receipt,
+                    "status": "failed",
+                    "blockedReason": f"独立复核超时或超预算：{exc}",
+                }
+            )
+            continue
+        updated = dict(receipt)
+        if isinstance(ver.get("changedFiles"), list):
+            updated["changedFiles"] = [str(f) for f in ver["changedFiles"] if isinstance(f, str)]
+        if not ver.get("verified"):
+            updated["status"] = "failed"
+            updated["blockedReason"] = f"独立复核未通过：{ver.get('reason')}"
+        verified_receipts.append(updated)
+    return verified_receipts
+
+
 async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> str:
     brakes_cfg = {**planner.DEFAULT_BRAKES, **(initial_manifest.get("brakes") or {})}
     max_cards = cfg["maxCards"] if cfg["maxCards"] is not None else int(brakes_cfg["maxCardsPerRun"])
+    max_wall = cfg["maxWallSeconds"] if cfg["maxWallSeconds"] is not None else int(brakes_cfg["maxWallSeconds"])
+    max_tok = cfg["maxTotalTokens"] if cfg["maxTotalTokens"] is not None else int(brakes_cfg["maxTotalTokens"])
+    max_attempts = int(brakes_cfg["maxAttemptsPerCard"])
     tsv_path = _REPO_ROOT / ".local-dev" / "blueprint-runs" / f"{initial_manifest['blueprintId']}.tsv"
 
     completed_receipts: list[dict[str, Any]] = []
     card_attempts: dict[str, int] = {}
-    last_bundle_bytes: int | None = None
     active_manifest = initial_manifest
     brake: dict[str, Any] = {"stop": False, "code": None, "reason": "ok", "details": {}}
+    run_started_at = time.monotonic()
 
-    for step_idx in range(1, max_cards * int(brakes_cfg["maxAttemptsPerCard"]) + 3):
+    for step_idx in range(1, max_cards * max_attempts + 3):
+        elapsed_seconds = time.monotonic() - run_started_at
+        spent_tokens = int((tokens_used() or {}).get("total_tokens", 0))
+        if elapsed_seconds >= max_wall or spent_tokens >= max_tok:
+            brake = {
+                "stop": True,
+                "code": "RUN_BUDGET_REACHED",
+                "reason": (
+                    f"已达整轮预算上限（已用 {spent_tokens} / {max_tok} tokens，"
+                    f"{int(elapsed_seconds)}s / {max_wall}s），安全收尾不中断已完成记账。"
+                ),
+                "details": {
+                    "spentTokens": spent_tokens,
+                    "maxTotalTokens": max_tok,
+                    "elapsedSeconds": int(elapsed_seconds),
+                    "maxWallSeconds": max_wall,
+                },
+            }
+            break
+
         phase(f"Preflight #{step_idx}")
-        preflight = await agent(
-            _preflight_prompt(cfg["manifestPath"], dry_run=False),
-            schema=planner.PREFLIGHT_SCHEMA,
-            role=f"Preflight #{step_idx}",
-            model="flash",
-            workspace="inherit",
+        preflight = await with_budget(
+            lambda: agent(
+                _preflight_prompt(cfg["manifestPath"], dry_run=False),
+                schema=planner.PREFLIGHT_SCHEMA,
+                role=f"Preflight #{step_idx}",
+                model="flash",
+                workspace="inherit",
+            ),
+            max_agents=1,
+            max_seconds=180,
+            max_tokens=1_000_000,
         )
-        if preflight.get("manifestJson"):
-            remote_manifest = json.loads(preflight["manifestJson"])
-            remote_errors = planner.validate_manifest(remote_manifest)
-            if remote_errors:
-                brake = {
-                    "stop": True,
-                    "code": "HUMAN_GATE_REQUIRED",
-                    "reason": f"origin/main 上的清单校验失败：{'; '.join(remote_errors)}",
-                    "details": {},
-                }
-                break
+        remote_manifest, remote_err = planner.parse_remote_manifest_json(preflight.get("manifestJson"))
+        if remote_err is not None:
+            brake = {
+                "stop": True,
+                "code": "HUMAN_GATE_REQUIRED",
+                "reason": remote_err,
+                "details": {},
+            }
+            break
+        if remote_manifest is not None:
             active_manifest = remote_manifest
+
+        exhausted_ids = planner.find_exhausted_cards(
+            active_manifest,
+            card_attempts,
+            only_ids=cfg["onlyCardIds"],
+        )
+        if exhausted_ids:
+            active_max_attempts = int(
+                {**planner.DEFAULT_BRAKES, **(active_manifest.get("brakes") or {})}["maxAttemptsPerCard"]
+            )
+            brake = {
+                "stop": True,
+                "code": "CARD_RETRY_EXHAUSTED",
+                "reason": (
+                    f"Preflight 拦截：卡片 {', '.join(exhausted_ids)} 已达重试上限"
+                    f"（{active_max_attempts} 次），已停机。"
+                ),
+                "details": {"cardIds": exhausted_ids, "maxAttemptsPerCard": active_max_attempts},
+            }
+            break
 
         next_wave = planner.select_next_wave(
             active_manifest,
             max_parallel=cfg["maxParallel"],
             only_ids=cfg["onlyCardIds"],
+            exclude_ids=set(exhausted_ids),
         )
         brake = planner.evaluate_brakes(
             manifest=active_manifest,
@@ -157,6 +332,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             next_cards=next_wave,
             last_receipt=None,
             max_cards_override=max_cards,
+            manifest_path=cfg["manifestPath"],
         )
         if brake["stop"] or not next_wave:
             break
@@ -165,22 +341,16 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             card_attempts[c["id"]] = card_attempts.get(c["id"], 0) + 1
 
         phase(f"Execute {','.join(c['id'] for c in next_wave)}")
+        remaining_wall = max(60, int(max_wall - (time.monotonic() - run_started_at)))
 
         def _build_exec(card: dict[str, Any]):
-            prompt = planner.render_card_prompt(
+            return _execute_single_card(
                 card,
-                active_manifest,
-                manifest_path=cfg["manifestPath"],
+                active_manifest=active_manifest,
+                manifest_rel=cfg["manifestPath"],
                 base_sha=preflight["originMainSha"],
                 is_cloud_devbox=preflight["isCloudDevbox"],
-                last_bundle_bytes=last_bundle_bytes,
-            )
-            return agent(
-                prompt,
-                schema=planner.CARD_RECEIPT_SCHEMA,
-                role=f"{card['id']} {card['title']}",
-                model="inherit",
-                workspace="share",
+                remaining_wall_seconds=remaining_wall,
             )
 
         if len(next_wave) == 1:
@@ -188,62 +358,21 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
         else:
             wave_receipts = await parallel(next_wave, _build_exec)
 
-        for receipt in wave_receipts:
-            if receipt.get("status") == "merged":
-                pr_num = receipt.get("prNumber")
-                if not isinstance(pr_num, int) or pr_num < 1:
-                    receipt = {
-                        **receipt,
-                        "status": "failed",
-                        "blockedReason": "执行代理返回 merged 但缺少合法 prNumber",
-                    }
-                else:
-                    phase(f"Verify {receipt['cardId']} PR #{pr_num}")
-                    ver = await agent(
-                        _verify_merge_prompt(pr_num, preflight["originMainSha"]),
-                        schema=planner.VERIFY_MERGE_SCHEMA,
-                        role=f"Verify PR #{pr_num}",
-                        model="flash",
-                        workspace="inherit",
-                    )
-                    if not ver.get("verified"):
-                        receipt = {
-                            **receipt,
-                            "status": "failed",
-                            "blockedReason": f"独立复核未通过：{ver.get('reason')}",
-                        }
-
-            if isinstance(receipt.get("cloudBundleBytes"), int) and receipt["cloudBundleBytes"] > 0:
-                last_bundle_bytes = receipt["cloudBundleBytes"]
-
-            planner.append_run_tsv(
-                tsv_path,
-                {
-                    "blueprintId": active_manifest["blueprintId"],
-                    "cardId": receipt.get("cardId"),
-                    "attempt": card_attempts.get(str(receipt.get("cardId", "")), 1),
-                    "status": receipt.get("status"),
-                    "prNumber": receipt.get("prNumber"),
-                    "prUrl": receipt.get("prUrl"),
-                    "mergedSha": receipt.get("mergedSha"),
-                    "netProdLines": receipt.get("netProdLines"),
-                    "cloudBundleBytes": receipt.get("cloudBundleBytes"),
-                    "blockedReason": receipt.get("blockedReason"),
-                },
-            )
-            completed_receipts.append(receipt)
-            brake = planner.evaluate_brakes(
-                manifest=active_manifest,
-                open_prs=[],
-                completed_receipts=completed_receipts,
-                card_attempts=card_attempts,
-                last_receipt=receipt,
-                max_cards_override=max_cards,
-            )
-            if brake["stop"]:
-                break
-
-        if brake["stop"]:
+        verified_receipts = await _verify_wave_receipts(
+            wave_receipts,
+            prev_origin_main_sha=preflight["originMainSha"],
+        )
+        wave_brake = planner.record_wave_receipts(
+            manifest=active_manifest,
+            wave_receipts=verified_receipts,
+            completed_receipts=completed_receipts,
+            card_attempts=card_attempts,
+            tsv_path=tsv_path,
+            max_cards_override=max_cards,
+            manifest_path=cfg["manifestPath"],
+        )
+        if wave_brake["stop"]:
+            brake = wave_brake
             break
 
     summary = planner.format_ketchup_summary(
@@ -262,36 +391,13 @@ async def main() -> str:
         raise ValueError(f"Manifest validation failed ({cfg['manifestPath']}): {'; '.join(errors)}")
 
     if cfg["dryRun"]:
-        try:
-            res = await with_budget(
-                lambda: _run_dry(cfg, local_manifest),
-                max_agents=2,
-                max_seconds=180,
-                max_tokens=500_000,
-            )
-            log("tokens_used:", tokens_used())
-            return res
-        except BudgetExceeded:
-            raise
-
-    brakes_cfg = {**planner.DEFAULT_BRAKES, **(local_manifest.get("brakes") or {})}
-    max_cards = cfg["maxCards"] if cfg["maxCards"] is not None else int(brakes_cfg["maxCardsPerRun"])
-    max_wall = cfg["maxWallSeconds"] if cfg["maxWallSeconds"] is not None else int(brakes_cfg["maxWallSeconds"])
-    max_tok = cfg["maxTotalTokens"] if cfg["maxTotalTokens"] is not None else int(brakes_cfg["maxTotalTokens"])
-    max_agents = max(6, max_cards * int(brakes_cfg["maxAttemptsPerCard"]) * 4)
-
-    try:
-        res = await with_budget(
-            lambda: _run_live(cfg, local_manifest),
-            max_agents=max_agents,
-            max_seconds=max_wall,
-            max_tokens=max_tok,
-        )
+        res = await _run_dry(cfg, local_manifest)
         log("tokens_used:", tokens_used())
         return res
-    except BudgetExceeded:
-        log("tokens_used (stopped by budget):", tokens_used())
-        raise
+
+    res = await _run_live(cfg, local_manifest)
+    log("tokens_used:", tokens_used())
+    return res
 
 
 result = await main()
