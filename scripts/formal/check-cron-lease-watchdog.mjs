@@ -14,7 +14,7 @@ const MAIN_CFG_FILENAME = "CronLeaseWatchdog.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "e7871ad";
+export const SYNC_COMMIT = "ee59a14";
 export const SYNC_COVERED_SHA256 = "9a1c6d9ed3a07de650bc1f5a8279b5d34267a411d801b62f35ecb6d7d02f29d5";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/systemOpsService.ts",
