@@ -6,6 +6,8 @@ import { shipmentId } from "./ids.ts";
 import { reversePackageInTx } from "./orderLifecycle.ts";
 
 export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
+export const DOUDIAN_SHOP_SLOT_HARD_LIMIT = 500;
+export const DOUDIAN_SHOP_SLOT_SAFE_LIMIT = 495;
 export async function resumeExpiredTimedPauses(db: DbAdapter, nowUtcMs: number): Promise<number> {
   const paused = await db.findWhere<UserDoc>(
     COLLECTIONS.USERS,
@@ -49,12 +51,16 @@ export async function revertPendingOffersAndAlertDirtyAddress(
     });
     if (reverted) revertedOfferCount++;
   }
-  const inFlightDouyin = await db.findWhere<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    { assignedWeaverId: weaverId, channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_ACCEPTED_PRE_SHIP } },
-  );
+  const [acceptedDouyin, holdDouyin] = await Promise.all([
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, channel: "douyin_online", status: { $in: PACKAGE_STATUS_GROUPS.WEAVER_ACCEPTED_PRE_SHIP } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, channel: "douyin_online", status: "manual_hold" }),
+  ]);
+  const inFlightCandidates = [...acceptedDouyin, ...holdDouyin];
+  const ships = inFlightCandidates.length > 0
+    ? await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, inFlightCandidates.map((pkg) => shipmentId(pkg._id)))
+    : new Map<string, ShipmentDoc>();
+  const inFlightDouyin = inFlightCandidates.filter((pkg) => pkg.status !== "manual_hold" || ships.get(shipmentId(pkg._id))?.status === "pickup_scheduled");
   if (inFlightDouyin.length > 0) {
-    const ships = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, inFlightDouyin.map((pkg) => shipmentId(pkg._id)));
     const scheduledIds = inFlightDouyin.filter((pkg) => ships.get(shipmentId(pkg._id))?.status === "pickup_scheduled").map((pkg) => pkg._id);
     const sampleIds = inFlightDouyin.map((p) => p._id).slice(0, 5).join("、");
     await ensureIdempotentAlertTicket(db, {
@@ -82,26 +88,27 @@ export interface DoudianAddressTodoItem {
 export interface DoudianAddressTodoDetailed extends DoudianAddressTodoItem {
   smartFillLine: string; address?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">;
 }
+export function isDoudianSlotOccupied(u: UserDoc, normalizedShop: string, excludeUserId?: string): boolean {
+  if (u._id === excludeUserId || normalizeDoudianShopId(u.doudianShopId) !== normalizedShop) return false;
+  if (u.doudianAddrSyncState === "cold_evicted" || u.doudianAddrSyncState === "retired") return !u.doudianAddressDeletedAt;
+  return u.pool === "live" && u.funnelStage === "approved";
+}
 export function countOccupiedSlotsFromWeavers(weavers: readonly UserDoc[], shopId: string, excludeUserId?: string): number {
-  const normalizedShop = normalizeDoudianShopId(shopId);
-  return weavers.filter((u) => {
-    if (u._id === excludeUserId) return false;
-    if (normalizeDoudianShopId(u.doudianShopId) !== normalizedShop) return false;
-    if (u.doudianAddrSyncState === "cold_evicted" || u.doudianAddrSyncState === "retired") {
-      return !u.doudianAddressDeletedAt;
-    }
-    return u.pool === "live" && u.funnelStage === "approved";
-  }).length;
+  const normalizedShop = normalizeDoudianShopId(shopId), seen = new Set<string>();
+  let occupied = 0;
+  for (const u of weavers) {
+    if (seen.has(u._id)) continue;
+    seen.add(u._id);
+    if (isDoudianSlotOccupied(u, normalizedShop, excludeUserId)) occupied++;
+  }
+  return occupied;
 }
 export async function countOccupiedDoudianShopSlots(db: DbAdapter, shopId: string, excludeUserId?: string): Promise<number> {
   const [liveApproved, pendingDelete] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { doudianAddrSyncState: { $in: ["cold_evicted", "retired"] } }, (u) => !u.doudianAddressDeletedAt),
   ]);
-  const byId = new Map<string, UserDoc>();
-  for (const u of liveApproved) byId.set(u._id, u);
-  for (const u of pendingDelete) byId.set(u._id, u);
-  return countOccupiedSlotsFromWeavers([...byId.values()], shopId, excludeUserId);
+  return countOccupiedSlotsFromWeavers([...liveApproved, ...pendingDelete], shopId, excludeUserId);
 }
 const pendingSyncWeavers = (liveWeavers: readonly UserDoc[], shopId?: string): UserDoc[] => {
   const normalizedShop = shopId ? normalizeDoudianShopId(shopId) : undefined;

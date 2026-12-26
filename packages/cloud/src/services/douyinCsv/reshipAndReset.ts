@@ -25,6 +25,20 @@ async function recordCarrierNoShowAndAutoBlock(db: DbAdapter, weaverId: UserDoc[
   return updUser.updated ? autoBlocked : undefined;
 }
 
+const isDouyinOnlineShipment = (ship: ShipmentDoc): boolean => !ship.fulfillMode || ship.fulfillMode === "douyin_online";
+const mergeExcludedCarriers = (existing: readonly string[] | undefined, carrier: string | undefined): string[] =>
+  [...new Set([...(existing ?? []), ...(carrier ? [carrier] : [])])];
+
+async function loadDouyinReshipTarget(db: DbAdapter, rawPkgId: string): Promise<{ pkg: OrderPackageDoc; ship: ShipmentDoc }> {
+  const pkgId = asPackageId(rawPkgId);
+  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);
+  if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
+  if (pkg.channel !== "douyin_online" || !isDouyinOnlineShipment(ship)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件包裹执行自动换发或撤件释放");
+  }
+  return { pkg, ship };
+}
+
 export async function recordAutoReshipOutcome(
   db: DbAdapter,
   params: { packageId: string; failedCarrierCode?: string; newTrackingNo: string; newCarrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string; nowUtcMs?: number },
@@ -33,9 +47,7 @@ export async function recordAutoReshipOutcome(
   if (cleanTrackRaw.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新运单号格式非法");
   const cleanTrack = asTrackingNo(cleanTrackRaw);
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined, nextCarrier = safeTrimStr(params.newCarrierCode) || undefined;
-  const pkgId = asPackageId(params.packageId);
-  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);
-  if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
+  const { pkg, ship } = await loadDouyinReshipTarget(db, params.packageId);
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹存在进行中的售后或退单，禁止自动换发新快递");
   if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许自动换发新快递`);
   if (ship.status === "pickup_scheduled" && ship.trackingNo === cleanTrack) {
@@ -46,8 +58,9 @@ export async function recordAutoReshipOutcome(
       tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
       tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
     ]);
-    if (!freshPkg || freshPkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "包裹状态已变更或存在进行中售后，禁止自动换发新快递");
+    if (!freshPkg || freshPkg.channel !== "douyin_online" || freshPkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "包裹状态已变更或存在进行中售后，禁止自动换发新快递");
     if (!freshShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
+    if (!isDouyinOnlineShipment(freshShip)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件运单执行自动换发或撤件释放");
     if (freshShip.status === "pickup_scheduled" && freshShip.trackingNo === cleanTrack) {
       return { shipment: freshShip, transitioned: false };
     }
@@ -57,7 +70,7 @@ export async function recordAutoReshipOutcome(
       labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: now,
       ...voidedTrackingPatch(freshShip, { activeTrackingNo: cleanTrack }),
       expectedPickupText: params.courierName ? `已换发${nextCarrier || "快递"}，预计今日上门（${params.courierName}）` : "已自动换发另一家快递，预计今日上门取件",
-      excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(failedCarrier ? [failedCarrier] : [])])],
+      excludedCarriers: mergeExcludedCarriers(freshShip.excludedCarriers, failedCarrier),
       autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1, reshipRequestedAt: undefined, reshipReason: undefined,
     };
     const baseShip = freshShip.status === "pickup_scheduled" ? await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", undefined, now, "更新换发运单发生并发冲突") : freshShip;
@@ -74,13 +87,18 @@ export async function recordAutoReshipCancelOnly(
   const now = params.nowUtcMs ?? Date.now();
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined;
   const expectedTrackingNo = safeTrimStr(params.expectedTrackingNo) || undefined;
-  const pkgId = asPackageId(params.packageId);
-  const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId))]);
-  if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
+  const { pkg, ship } = await loadDouyinReshipTarget(db, params.packageId);
   if (pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许释放已撤件运单`);
   const { shipment: updatedShip, transitioned, effectiveFailedCarrier } = await db.transaction(async (tx) => {
-    const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
+    const [freshPkg, freshShip] = await Promise.all([
+      tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
+    ]);
+    if (!freshPkg || freshPkg.channel !== "douyin_online" || (freshPkg.status !== "ready_to_ship" && freshPkg.status !== "manual_hold")) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${freshPkg?.status ?? "未知"} 不允许释放已撤件运单`);
+    }
     if (!freshShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
+    if (!isDouyinOnlineShipment(freshShip)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件运单执行自动换发或撤件释放");
     if (expectedTrackingNo && safeTrimStr(freshShip.trackingNo) !== expectedTrackingNo) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, `当前绑定运单 ${freshShip.trackingNo ?? "空"} 与待释放原运单 ${expectedTrackingNo} 不一致，禁止释放新运单`);
     }
@@ -91,7 +109,7 @@ export async function recordAutoReshipCancelOnly(
       ...CLEAR_DOUYIN_SHIP_FIELDS,
       ...voidedTrackingPatch(freshShip),
       expectedPickupText: safeTrimStr(params.reason) || "原快递已取消，等待重新安排上门取件",
-      excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(effCarrier ? [effCarrier] : [])])],
+      excludedCarriers: mergeExcludedCarriers(freshShip.excludedCarriers, effCarrier),
       autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1,
     };
     return { shipment: await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", resetPatch, now, "释放换发运单发生并发冲突"), transitioned: true, effectiveFailedCarrier: effCarrier };
@@ -119,6 +137,7 @@ export async function resetCancelledDouyinPickup(
   if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件包裹重置已取消运单");
   if (!ship) ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
   if (!ship) throw new AppError(ERROR_CODES.NOT_FOUND, `运单不存在 (${pkg._id})`);
+  if (!isDouyinOnlineShipment(ship)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件运单重置已取消运单");
   if (ship.status === "ready_to_ship" && !ship.trackingNo) {
     return { reset: false, alreadyReset: true, packageId: pkg._id, ...(reqTrack ? { voidedTrackingNo: reqTrack } : {}), shipment: ship };
   }
@@ -129,8 +148,15 @@ export async function resetCancelledDouyinPickup(
     throw new AppError(ERROR_CODES.CAS_CONFLICT, `当前绑定运单 ${ship.trackingNo} 与待重置运单 ${reqTrack} 不一致`);
   }
   const updated = await db.transaction(async (tx) => {
-    const curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id);
+    const [curPkg, curShip] = await Promise.all([
+      tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id),
+    ]);
+    if (!curPkg || curPkg.channel !== "douyin_online" || (curPkg.status !== "ready_to_ship" && curPkg.status !== "manual_hold")) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `包裹状态已变更为 ${curPkg?.status ?? "未知"}`);
+    }
     if (!curShip) throw new AppError(ERROR_CODES.NOT_FOUND, `运单不存在 (${ship!._id})`);
+    if (!isDouyinOnlineShipment(curShip)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件运单重置已取消运单");
     if (curShip.status === "ready_to_ship" && !curShip.trackingNo) return { reset: false, ship: curShip, voidedTrack: reqTrack || undefined };
     if (curShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单状态已变更为 ${curShip.status}`);
     if (reqTrack && curShip.trackingNo && curShip.trackingNo !== reqTrack) throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单号已更新为 ${curShip.trackingNo}`);
