@@ -86,6 +86,7 @@ function isLogisticsSyncNoOp(
   meta: Pick<ShipmentMetaInput, "trackingNo" | "carrierCode" | "courierName" | "courierPhone" | "stationPhone" | "anomalyTypes" | "shippingCostFen">,
   pickedUpAtMs: number | undefined, signedAtMs: number | undefined,
 ): boolean {
+  if (pkg.channel !== "douyin_online") return true;
   const hasRealPickup = Boolean(pickedUpAtMs || signedAtMs), st = pkg.status;
   if (st === "cancelled_full" || st === "cancelled_made") {
     if (!meta.trackingNo || ship?.voidedTrackingNos?.includes(meta.trackingNo)) return true;
@@ -148,7 +149,7 @@ export async function syncDouyinPackageLogistics(
         const effPkgId = typedPkgId as string, sId = shipmentId(typedPkgId);
         const meta: ShipmentMetaInput = { shipId: sId, packageId: effPkgId, ...metaBase };
         let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, typedPkgId);
-        if (!curPkg) return noopTx(effPkgId);
+        if (!curPkg || curPkg.channel !== "douyin_online") return noopTx(effPkgId);
         let curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
         if ((curPkg.status === "cancelled_full" || curPkg.status === "cancelled_made") && cleanTracking) {
           if (curShip?.voidedTrackingNos?.includes(cleanTracking)) return noopTx(effPkgId, curPkg, curShip);

@@ -1,8 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, asOrderId, asPackageId, asRefundId, asTicketId, type ExternalOrderIndexDoc, type OrderPackageDoc, type TicketDoc } from "@wxtz/shared";
-import { commitDouyinImport, previewDouyinImport, externalOrderIndexId } from "../index.ts";
-import { createHarness, mkDyRow, mkPkg, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import {
+  COLLECTIONS, ERROR_CODES, HOUR_MS, AppError, asFen, asOrderId, asPackageId, asRefundId, asTicketId,
+  hasSyntheticChildSuffix, type ExternalOrderIndexDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc,
+} from "@wxtz/shared";
+import {
+  DOUDIAN_SHOP_SLOT_HARD_LIMIT, DOUDIAN_SHOP_SLOT_SAFE_LIMIT,
+  buildDoudianDispatchQueue, commitDouyinImport, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers,
+  externalOrderIndexId, getDoudianCopilotStateSnapshot, importDouyinLogisticsCsv, previewDouyinImport,
+  reconcileDouyinShippingBills, recordAutoReshipCancelOnly, recordAutoReshipOutcome, resetCancelledDouyinPickup,
+  revertPendingOffersAndAlertDirtyAddress, shipmentId,
+} from "../index.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
 
 test("Wave 3 [M1-01 & anti-P0-2#1]: bad/inactive/missing SKU isolates the ENTIRE parentExternalOrderId while healthy orders admit cleanly", async () => {
   const h = createHarness();
@@ -136,4 +145,249 @@ test("PR-12b Wave 3: CSV ingest stamps indexPurpose=fulfillment, keeps legacy fu
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_w3_leg_amb")))?.buyerNote, undefined, "ambiguous legacy record must not mutate package");
   assert.ok(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_ambig_ext_idx_6961000000000000503")), "ambiguous legacy record must open inspectable alert ticket");
   assert.equal(await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId("tkt_dy_poison_sku_6961000000000000503")), null, "ambiguous index must not be mislabeled as poison SKU");
+});
+
+test("PR-15.1: dual-CSV requirement, idempotent repeat import, and same-batch duplicate externalOrderId rejection", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0, skuCode: "TZ-SASA-01" });
+  const row1 = mkDyRow("6961500000000000101", { maskedName: "钱*", maskedPhone: "138****1501" });
+
+  const missingRefundPrev = await previewDouyinImport(h.db, { orderRows: [row1] });
+  assert.equal(missingRefundPrev.valid, false);
+  assert.ok(missingRefundPrev.blockingErrors.some((e) => e.includes("售后退款表")));
+
+  const dupBatchPrev = await previewDouyinImport(h.db, { orderRows: [row1, row1], refundRows: [] });
+  assert.equal(dupBatchPrev.valid, false);
+  assert.ok(dupBatchPrev.blockingErrors.some((e) => e.includes("重复")));
+
+  const first = await commitDouyinImport(h.db, {
+    orderRows: [row1], refundRows: [], dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0,
+  });
+  assert.equal(first.createdPackages, 1);
+
+  const secondPrev = await previewDouyinImport(h.db, { orderRows: [row1], refundRows: [] });
+  assert.equal(secondPrev.valid, true);
+  assert.equal(secondPrev.newOrderCount, 0);
+  const second = await commitDouyinImport(h.db, {
+    orderRows: [row1], refundRows: [], dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 1000,
+  });
+  assert.equal(second.createdPackages, 0);
+  assert.equal(second.mergedOrders, 0);
+  assert.equal((await h.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {})).length, 1);
+});
+
+test("PR-15.2: 500-slot boundary constants, deduplicated slot counting, shop isolation, and dirty-address manual_hold+pickup_scheduled alert", async () => {
+  assert.equal(DOUDIAN_SHOP_SLOT_HARD_LIMIT, 500);
+  assert.equal(DOUDIAN_SHOP_SLOT_SAFE_LIMIT, 495);
+
+  const h = createHarness();
+  const wLive = mkWeaver("usr_pr15_live", { weaverNo: "ZJ26901", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" });
+  const wEvictedPending = mkWeaver("usr_pr15_evict", { weaverNo: "ZJ26902", pool: "mp", doudianShopId: "D1", doudianAddrSyncState: "cold_evicted" });
+  const wEvictedDeleted = mkWeaver("usr_pr15_del", { weaverNo: "ZJ26903", pool: "mp", doudianShopId: "D1", doudianAddrSyncState: "cold_evicted", doudianAddressDeletedAt: T0 });
+  const wOtherShop = mkWeaver("usr_pr15_d2", { weaverNo: "ZJ26904", pool: "live", doudianShopId: "D2", doudianAddrSyncState: "synced" });
+  const wMpOnly = mkWeaver("usr_pr15_mp", { weaverNo: "ZJ26905", pool: "mp" });
+
+  assert.equal(countOccupiedSlotsFromWeavers([wLive, wLive, wEvictedPending, wEvictedDeleted, wOtherShop, wMpOnly], "D1"), 2);
+  assert.equal(countOccupiedSlotsFromWeavers([wLive, wEvictedPending], "D1", wLive._id), 1);
+  assert.equal(countOccupiedSlotsFromWeavers([wLive, wOtherShop], "D2"), 1);
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wLive], [COLLECTIONS.USERS, wEvictedPending],
+    [COLLECTIONS.USERS, wEvictedDeleted], [COLLECTIONS.USERS, wOtherShop], [COLLECTIONS.USERS, wMpOnly],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_mh_pu", { channel: "douyin_online", status: "manual_hold", assignedWeaverId: wLive._id })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_mh_pu", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD_MH_PU_1" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_mh_idle", { channel: "douyin_online", status: "manual_hold", assignedWeaverId: wLive._id })],
+  ]);
+  assert.equal(await countOccupiedDoudianShopSlots(h.db, "D1"), 2);
+
+  const dirty = await revertPendingOffersAndAlertDirtyAddress(h.db, wLive._id, "修改发件地址", T0 + 1000);
+  assert.equal(dirty.inFlightDouyinCount, 1);
+  const tkt = await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, asTicketId(`tkt_weaver_addr_dirty_${wLive._id}`));
+  assert.ok(tkt && tkt.content.includes("pkg_pr15_mh_pu") && !tkt.content.includes("pkg_pr15_mh_idle"));
+});
+
+test("PR-15.3: synthetic child IDs never leak into parentExternalOrderIds (dispatchQueue + autoReshipTasks) even when index lacks parentExternalOrderId", async () => {
+  const h = createHarness();
+  const w = mkWeaver("usr_pr15_syn", { weaverNo: "ZJ26910", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" });
+  const parentId = "6961500000000000800";
+  const syn1 = `${parentId}_1`;
+  const syn2 = `${parentId}_2`;
+  const realChild = "6961500000000000801";
+  const realParent = "6961500000000000809";
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_syn_q", {
+      channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship",
+      assignedWeaverId: w._id, externalOrderIds: [syn1, realChild],
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", realChild), orderId: asOrderId("ord_pr15_rc"),
+      packageId: asPackageId("pkg_pr15_syn_q"), parentExternalOrderId: realParent, createdAt: T0,
+    }],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_syn_r", {
+      channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship",
+      assignedWeaverId: w._id, externalOrderIds: [syn2],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_syn_r", {
+      fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD_SYN_R_1",
+      carrierCode: "yunda", pickupScheduledAt: T0 - 4 * HOUR_MS, reshipRequestedAt: T0 - HOUR_MS,
+    })],
+  ]);
+
+  const groups = await buildDoudianDispatchQueue(h.db, { shopId: "D1", nowUtcMs: T0 });
+  const qPkg = groups[0]?.packages.find((p) => p.packageId === "pkg_pr15_syn_q");
+  assert.deepEqual(qPkg?.parentExternalOrderIds, [parentId, realParent]);
+  assert.equal(qPkg?.parentExternalOrderIds?.some((id) => hasSyntheticChildSuffix(id)), false);
+
+  const snap = await getDoudianCopilotStateSnapshot(h.db, { shopId: "D1", nowUtcMs: T0 });
+  const rTask = snap.autoReshipTasks.find((t) => t.packageId === "pkg_pr15_syn_r");
+  assert.deepEqual(rTask?.parentExternalOrderIds, [parentId]);
+  assert.equal(rTask?.parentExternalOrderIds?.some((id) => hasSyntheticChildSuffix(id)), false);
+});
+
+test("PR-15.4: manual_hold + pickup_scheduled protection on closed-refund unfreeze, post-settlement/lost ambiguous synthetic refund, and channel/legacy-fulfillMode reship/logistics/bills", async () => {
+  const h = createHarness();
+  const w = mkWeaver("usr_pr15_prot", { weaverNo: "ZJ26920", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced" });
+  const extHold = "6961500000000000901";
+  const settledParent = "6961500000000000950";
+  const lostParent = "6961500000000000960";
+  const legacyNoFmShip: ShipmentDoc = {
+    ...mkShipment("pkg_pr15_leg_fm", {
+      fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD_LEG_FM_1", carrierCode: "yunda",
+    }),
+  };
+  Reflect.deleteProperty(legacyNoFmShip, "fulfillMode");
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, w],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_hold_pu", {
+      channel: "douyin_online", status: "manual_hold", preHoldStatus: "awaiting_seal", assignedWeaverId: w._id,
+      orderIds: ["ord_pr15_hold_pu"], externalOrderIds: [extHold],
+      aftersaleState: "pending_review", aftersaleOrderIds: [extHold], pendingAftersaleOrderIds: [extHold],
+      orderAftersaleMap: { [extHold]: "pending_review" },
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_hold_pu", {
+      fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD_HOLD_PU_1",
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", extHold), orderId: asOrderId("ord_pr15_hold_pu"),
+      packageId: asPackageId("pkg_pr15_hold_pu"), createdAt: T0,
+    }],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_settled", {
+      channel: "douyin_online", status: "settled", assignedWeaverId: w._id,
+      orderIds: ["ord_pr15_s1", "ord_pr15_s2"], externalOrderIds: [`${settledParent}_1`, `${settledParent}_2`],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_settled", {
+      fulfillMode: "douyin_online", status: "signed", trackingNo: "YD_SETTLED_1", pickedUpAt: T0 - 10 * HOUR_MS,
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", `${settledParent}_1`), orderId: asOrderId("ord_pr15_s1"),
+      packageId: asPackageId("pkg_pr15_settled"), parentExternalOrderId: settledParent, createdAt: T0,
+    }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", `${settledParent}_2`), orderId: asOrderId("ord_pr15_s2"),
+      packageId: asPackageId("pkg_pr15_settled"), parentExternalOrderId: settledParent, createdAt: T0,
+    }],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_lost", {
+      channel: "douyin_online", status: "lost_compensated", assignedWeaverId: w._id,
+      orderIds: ["ord_pr15_l1", "ord_pr15_l2"], externalOrderIds: [`${lostParent}_1`, `${lostParent}_2`],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_lost", {
+      fulfillMode: "douyin_online", status: "lost_or_damaged", trackingNo: "YD_LOST_1", pickedUpAt: T0 - 10 * HOUR_MS,
+    })],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", `${lostParent}_1`), orderId: asOrderId("ord_pr15_l1"),
+      packageId: asPackageId("pkg_pr15_lost"), parentExternalOrderId: lostParent, createdAt: T0,
+    }],
+    [COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", `${lostParent}_2`), orderId: asOrderId("ord_pr15_l2"),
+      packageId: asPackageId("pkg_pr15_lost"), parentExternalOrderId: lostParent, createdAt: T0,
+    }],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr15_mp", { channel: "mp_wechat", status: "paid" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_mp", {
+      channel: "mp_wechat", status: "ready_to_ship", assignedWeaverId: w._id, orderIds: ["ord_pr15_mp"], externalOrderIds: [],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_mp", {
+      fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", trackingNo: "KD_MP_001",
+    })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_mismatch_fm", {
+      channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: w._id, externalOrderIds: ["6961500000000000971"],
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_mismatch_fm", {
+      fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", trackingNo: "KD_MIS_001",
+    })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_leg_fm", {
+      channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: w._id, externalOrderIds: ["6961500000000000972"],
+    })],
+    [COLLECTIONS.SHIPMENTS, legacyNoFmShip],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr15_leg_bill", { channel: "douyin_online", status: "shipped", assignedWeaverId: w._id })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr15_leg_bill", {
+      fulfillMode: "douyin_online", status: "in_transit", trackingNo: "YD_LEG_BILL_1",
+      shippingCostFen: asFen(300), reconciledWaybillNetFen: asFen(300), shipFeeLedgerNetFen: asFen(300), shipFeeLedgerSeq: 1,
+      reconciledBillKeys: ["csv:YD_LEG_BILL_1|基础运费||300#1"],
+      reconciledBillAmountsByKey: { "YD_LEG_BILL_1|基础运费|300|": 300 },
+    })],
+  ]);
+
+  const unfreeze = await commitDouyinImport(h.db, {
+    orderRows: [],
+    refundRows: [
+      { externalOrderId: "6961500000000000951", parentExternalOrderId: settledParent, refundStatus: "refunded", stage: "confirmed", reason: "售后部分退款" },
+      { externalOrderId: "6961500000000000961", parentExternalOrderId: lostParent, refundStatus: "refunded", stage: "confirmed", reason: "丢件后部分退" },
+    ],
+    closedRefundExternalIds: [extHold],
+    dispatchableAtMs: T0 + HOUR_MS,
+    nowUtcMs: T0 + 1000,
+  });
+  assert.equal(unfreeze.autoUnfrozenCount, 1);
+  assert.equal(unfreeze.pendingReviewHeld, 0);
+  const holdAfter = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr15_hold_pu"));
+  assert.equal(holdAfter?.status, "manual_hold", "pickup_scheduled manual_hold must never auto-restore to awaiting_seal");
+  assert.equal(holdAfter?.aftersaleState, undefined);
+
+  assert.ok(unfreeze.needsAdminRefundExternalIds.includes("6961500000000000951"), "settled ambiguous synthetic refund must route to needsAdmin");
+  assert.ok(unfreeze.needsAdminRefundExternalIds.includes("6961500000000000961"), "lost_compensated ambiguous synthetic refund must route to needsAdmin");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr15_settled")))?.aftersaleState, undefined);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr15_lost")))?.aftersaleState, undefined);
+
+  for (const badPkgId of ["pkg_pr15_mp", "pkg_pr15_mismatch_fm"] as const) {
+    await assert.rejects(
+      () => recordAutoReshipOutcome(h.db, { packageId: badPkgId, newTrackingNo: "ZT999000111", nowUtcMs: T0 + 2000 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+    await assert.rejects(
+      () => recordAutoReshipCancelOnly(h.db, { packageId: badPkgId, nowUtcMs: T0 + 2000 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+    await assert.rejects(
+      () => resetCancelledDouyinPickup(h.db, { packageId: badPkgId, nowUtcMs: T0 + 2000 }),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    );
+  }
+
+  const legReship = await recordAutoReshipOutcome(h.db, {
+    packageId: "pkg_pr15_leg_fm", failedCarrierCode: "yunda", newTrackingNo: "ZT_LEG_FM_2", newCarrierCode: "zto", nowUtcMs: T0 + 2500,
+  });
+  assert.equal(legReship.shipment.trackingNo, "ZT_LEG_FM_2");
+
+  const reshipCancel = await recordAutoReshipCancelOnly(h.db, {
+    packageId: "pkg_pr15_hold_pu", failedCarrierCode: "yunda", expectedTrackingNo: "YD_HOLD_PU_1", nowUtcMs: T0 + 3000,
+  });
+  assert.equal(reshipCancel.shipment.status, "ready_to_ship");
+  assert.deepEqual(reshipCancel.shipment.voidedTrackingNos, ["YD_HOLD_PU_1"]);
+  const billRes = await reconcileDouyinShippingBills(h.db, {
+    bills: [
+      { trackingNo: "YD_HOLD_PU_1", totalCostFen: asFen(350), billKey: "csv:YD_HOLD_PU_1|基础运费|350|2026-12-14 11:00:00" },
+      { trackingNo: "YD_LEG_BILL_1", totalCostFen: asFen(50), billKey: "csv:YD_LEG_BILL_1|续重费|50|2026-12-14 12:00:00" },
+    ],
+    nowUtcMs: T0 + 4000,
+  });
+  assert.equal(billRes.updatedCount, 2);
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr15_hold_pu")))?.shippingCostFen, 350);
+  const legBillShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr15_leg_bill"));
+  assert.equal(legBillShip?.reconciledBillAmountsByKey?.["wbp:YD_LEG_BILL_1|YD_LEG_BILL_1|基础运费|300|"], 300);
+  const logNoop = await importDouyinLogisticsCsv(h.db, {
+    rows: [{ externalOrderId: extHold, trackingNo: "YD_HOLD_PU_1", pickedUpAtMs: T0 + 5000 }],
+    nowUtcMs: T0 + 5000,
+  });
+  assert.equal(logNoop.shippedUpdated, 0, "manual_hold without pickup_scheduled must not advance on voided trackingNo");
 });

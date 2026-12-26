@@ -12,6 +12,7 @@ import {
 } from "./shared.ts";
 
 const VALID_CANONICAL_BILL_TIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
+const SIGNED_INT_RE = /^-?\d+$/;
 function isValidCanonicalBillTime(norm: string): boolean {
   const m = VALID_CANONICAL_BILL_TIME_RE.exec(norm);
   if (!m) return false;
@@ -22,6 +23,47 @@ function isValidCanonicalBillTime(norm: string): boolean {
     && dt.getUTCHours() === hh && dt.getUTCMinutes() === mm && dt.getUTCSeconds() === ss;
 }
 
+function parseBillPart(rawPart: string, strictLineNo?: number): string {
+  const p = rawPart.trim();
+  if (!p) return "";
+  const stripped = p.replace(/^csv:/i, "").trim();
+  const idMatch = /^(?:[^|;]+\|)?id:(.*)$/i.exec(stripped);
+  if (idMatch) {
+    const cleanId = idMatch[1]?.trim() ?? "";
+    if (!cleanId) {
+      if (strictLineNo !== undefined) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${strictLineNo} 行账单流水号为空`);
+      return stripped;
+    }
+    return `id:${cleanId}`;
+  }
+  const segs = stripped.split("|").map((x) => x.trim());
+  if (segs.length === 4) {
+    const occMatch = /#(\d+)$/.exec(segs[3]!);
+    const occ = occMatch ? Number(occMatch[1]) : 1;
+    const lastClean = segs[3]!.replace(/#\d+$/, "").trim();
+    const third = segs[2]!;
+    const occSuffix = occ > 1 ? `#${occ}` : "";
+    const thirdInt = SIGNED_INT_RE.test(third), lastInt = SIGNED_INT_RE.test(lastClean);
+    const amountSeg = thirdInt && !lastInt ? third : !thirdInt && lastInt ? lastClean : "";
+    const rawTime = thirdInt && !lastInt ? lastClean : !thirdInt && lastInt ? third : "";
+    const normTime = rawTime ? normalizeCstBillTimeText(rawTime) : "";
+    if (strictLineNo !== undefined && (!rawTime || !isValidCanonicalBillTime(normTime))) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${strictLineNo} 行缺少账单流水号且无有效动账/计费时间，拒绝使用空时间幂等键`);
+    }
+    if (amountSeg) return `${segs[0]}|${segs[1]}|${amountSeg}|${normTime}${occSuffix}`;
+  }
+  return stripped;
+}
+
+const splitRawBillParts = (k: string): string[] => {
+  const cleaned = [...new Set((k.includes(";") ? k.split(";") : [k]).map((p) => p.trim()).filter(Boolean))];
+  return cleaned.length > 0 ? cleaned : [k.trim()];
+};
+const splitCanonicalBillParts = (k: string): string[] => {
+  const normalized = [...new Set(splitRawBillParts(k).map((p) => parseBillPart(p)).filter(Boolean))];
+  return normalized.length > 0 ? normalized : [k.trim()];
+};
+
 function assertValidIncomingBillKey(billKey: string, lineNo: number): void {
   if (!billKey) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号或有效动账时间（billKey 不能为空，Fail-Closed 拦截防跨日碰撞）`);
@@ -30,34 +72,7 @@ function assertValidIncomingBillKey(billKey: string, lineNo: number): void {
   if (parts.length === 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号或有效动账时间（billKey 为空）`);
   }
-  const isInt = (s: string) => /^-?\d+$/.test(s);
-  for (const part of parts) {
-    const stripped = part.replace(/^csv:/i, "").trim();
-    const directId = /^id:(.*)$/i.exec(stripped);
-    if (directId) {
-      if (!directId[1]?.trim()) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行账单流水号为空`);
-      continue;
-    }
-    const trackId = /^[^|;]+\|id:(.*)$/i.exec(stripped);
-    if (trackId) {
-      if (!trackId[1]?.trim()) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行账单流水号为空`);
-      continue;
-    }
-    const segs = stripped.split("|").map((x) => x.trim());
-    if (segs.length === 4) {
-      const lastClean = segs[3]!.replace(/#\d+$/, "").trim();
-      const third = segs[2]!;
-      let rawTime = "";
-      if (isInt(third) && !isInt(lastClean)) rawTime = lastClean;
-      else if (!isInt(third) && isInt(lastClean)) rawTime = third;
-      else {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号且无有效动账/计费时间，拒绝使用空时间幂等键`);
-      }
-      if (!rawTime || !isValidCanonicalBillTime(normalizeCstBillTimeText(rawTime))) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${lineNo} 行缺少账单流水号且无有效动账/计费时间，拒绝使用空时间幂等键`);
-      }
-    }
-  }
+  for (const part of parts) parseBillPart(part, lineNo);
 }
 
 export async function reconcileDouyinShippingBills(
@@ -105,40 +120,6 @@ export async function reconcileDouyinShippingBills(
   const WB_PART_PREFIX = "wbp:";
   const WB_COVERED_PREFIX = "wbc:";
   const WB_SECONDARY_PREFIX = "wbs:";
-  const canonicalizeBillPart = (rawPart: string): string => {
-    const p = rawPart.trim();
-    if (!p) return "";
-    const stripped = p.replace(/^csv:/i, "").trim();
-    const directId = /^id:(.+)$/i.exec(stripped);
-    if (directId?.[1]) return `id:${directId[1].trim()}`;
-    const trackId = /^[^|;]+\|id:(.+)$/i.exec(stripped);
-    if (trackId?.[1]) return `id:${trackId[1].trim()}`;
-    const segs = stripped.split("|").map((x) => x.trim());
-    if (segs.length === 4) {
-      const occMatch = /#(\d+)$/.exec(segs[3]!);
-      const occ = occMatch ? Number(occMatch[1]) : 1;
-      const lastClean = segs[3]!.replace(/#\d+$/, "").trim();
-      const third = segs[2]!;
-      const isInt = (s: string) => /^-?\d+$/.test(s);
-      const occSuffix = occ > 1 ? `#${occ}` : "";
-      if (isInt(third) && !isInt(lastClean)) {
-        return `${segs[0]}|${segs[1]}|${third}|${normalizeCstBillTimeText(lastClean)}${occSuffix}`;
-      }
-      if (!isInt(third) && isInt(lastClean)) {
-        return `${segs[0]}|${segs[1]}|${lastClean}|${normalizeCstBillTimeText(third)}${occSuffix}`;
-      }
-    }
-    return stripped;
-  };
-  const splitRawParts = (k: string): string[] => {
-    const raw = !k.includes(";") ? [k] : k.split(";");
-    const cleaned = [...new Set(raw.map((p) => p.trim()).filter(Boolean))];
-    return cleaned.length > 0 ? cleaned : [k.trim()];
-  };
-  const splitParts = (k: string): string[] => {
-    const normalized = [...new Set(splitRawParts(k).map(canonicalizeBillPart).filter(Boolean))];
-    return normalized.length > 0 ? normalized : [k.trim()];
-  };
 
   interface ShipTrackTask {
     trackingNo: string;
@@ -180,9 +161,9 @@ export async function reconcileDouyinShippingBills(
       ...(curShip.voidedTrackingNos ?? []),
     ];
     for (const rawKey of curShip.reconciledBillKeys ?? []) {
-      for (const rawPart of splitRawParts(rawKey)) {
+      for (const rawPart of splitRawBillParts(rawKey)) {
         const stripped = rawPart.replace(/^csv:/i, "").trim();
-        const canonical = canonicalizeBillPart(rawPart);
+        const canonical = parseBillPart(rawPart);
         for (const cand of candidates) {
           if (rawPart.startsWith(`${cand}|`) || stripped.startsWith(`${cand}|`) || canonical.startsWith(`${cand}|`)) {
             return cand;
@@ -216,8 +197,8 @@ export async function reconcileDouyinShippingBills(
         amountByPart[`${WB_SECONDARY_PREFIX}${legacyOwner}`] = 1;
       }
       for (const rawKey of curShip.reconciledBillKeys ?? []) {
-        for (const rawPart of splitRawParts(rawKey)) {
-          const p = canonicalizeBillPart(rawPart);
+        for (const rawPart of splitRawBillParts(rawKey)) {
+          const p = parseBillPart(rawPart);
           const knownAmt = typeof amountByPart[p] === "number"
             ? amountByPart[p]
             : (typeof amountByPart[rawPart] === "number" ? amountByPart[rawPart] : undefined);
@@ -260,7 +241,7 @@ export async function reconcileDouyinShippingBills(
         ? amountByPart[`${WB_NET_PREFIX}${track}`]!
         : 0;
       const orderedItems = [...tt.billItems].sort((a, b) => {
-        const pa = splitParts(a.key), pb = splitParts(b.key);
+        const pa = splitCanonicalBillParts(a.key), pb = splitCanonicalBillParts(b.key);
         const aSup = trackInitialCovered.size > 0 && pa.length > 1 && [...trackInitialCovered].every((p) => pa.includes(p)) ? 1 : 0;
         const bSup = trackInitialCovered.size > 0 && pb.length > 1 && [...trackInitialCovered].every((p) => pb.includes(p)) ? 1 : 0;
         if (aSup !== bSup) return bSup - aSup;
@@ -268,8 +249,8 @@ export async function reconcileDouyinShippingBills(
       });
       let baseTotal = existingTotal, batchDelta = 0, usedSuperset = false, changed = false, partialOverlapConflict = false;
       for (const item of orderedItems) {
-        const rawParts = splitRawParts(item.key);
-        const parts = rawParts.map(canonicalizeBillPart);
+        const rawParts = splitRawBillParts(item.key);
+        const parts = rawParts.map((p) => parseBillPart(p));
         if (parts.every((p) => coveredParts.has(p))) continue;
         if (parts.every((p) => !coveredParts.has(p))) {
           batchDelta += item.costFen;
@@ -371,28 +352,15 @@ export async function reconcileDouyinShippingBills(
         ledgerTargetFen += v;
       }
     }
-    return {
-      anyChanged,
-      newKeys,
-      updatedTracks,
-      totalWaybillNet,
-      ledgerTargetFen,
-      amountByPart,
-      overlapTracks,
-      skipReversalTracks,
-      negErrors,
-    };
+    return { anyChanged, newKeys, updatedTracks, totalWaybillNet, ledgerTargetFen, amountByPart, overlapTracks, skipReversalTracks, negErrors };
   };
 
+  const pushUnique = (list: string[], value: string) => { if (!list.includes(value)) list.push(value); };
   await runBounded([...tasksByShipId.values()], BILL_RECONCILE_CONCURRENCY, async (shipTask) => {
     const s = shipTask.ship;
     const hasSharedTrack = shipTask.trackTasks.some((t) => t.sharedAcrossMultipleShips);
     let committed = false;
-    let terminalMeta: {
-      overlapTracks: string[];
-      skipReversalTracks: string[];
-      negErrors: Array<{ trackingNo: string; message: string }>;
-    } | null = null;
+    let terminalMeta: { overlapTracks: string[]; skipReversalTracks: string[]; negErrors: Array<{ trackingNo: string; message: string }> } | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const legacyEntries = await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: s.packageId });
       const step = await db.transaction(async (tx) => {
@@ -412,24 +380,17 @@ export async function reconcileDouyinShippingBills(
         const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, freshShip.packageId);
         const memoTracks = calc.updatedTracks.length > 0 ? calc.updatedTracks.join("、") : shipTask.trackTasks.map((t) => t.trackingNo).join("、");
         const led = await syncShipFeeLedgerTx(tx, {
-          packageId: freshShip.packageId,
-          legalEntityId: pkg?.legalEntityId,
-          shipFeeLedgerSeq: freshShip.shipFeeLedgerSeq,
-          shipFeeLedgerNetFen: freshShip.shipFeeLedgerNetFen,
-          targetFen: calc.ledgerTargetFen,
-          creditAccount: LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
-          memoBase: `抖店在线寄件运费对账（运单 ${memoTracks}）`,
-          nowUtcMs: now,
-          legacyEntries,
+          packageId: freshShip.packageId, legalEntityId: pkg?.legalEntityId,
+          shipFeeLedgerSeq: freshShip.shipFeeLedgerSeq, shipFeeLedgerNetFen: freshShip.shipFeeLedgerNetFen,
+          targetFen: calc.ledgerTargetFen, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
+          memoBase: `抖店在线寄件运费对账（运单 ${memoTracks}）`, nowUtcMs: now, legacyEntries,
         });
-        const nextReconciledKeys = [...(freshShip.reconciledBillKeys ?? []), ...calc.newKeys];
         await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
           shippingCostFen: asNonNegativeFen(calc.ledgerTargetFen),
-          reconciledBillKeys: nextReconciledKeys,
+          reconciledBillKeys: [...(freshShip.reconciledBillKeys ?? []), ...calc.newKeys],
           reconciledWaybillNetFen: asNonNegativeFen(calc.totalWaybillNet),
           ...(Object.keys(calc.amountByPart).length > 0 ? { reconciledBillAmountsByKey: calc.amountByPart } : {}),
-          shipFeeLedgerSeq: led.nextSeq,
-          shipFeeLedgerNetFen: led.nextNetFen,
+          shipFeeLedgerSeq: led.nextSeq, shipFeeLedgerNetFen: led.nextNetFen,
         }, now, "运费对账运单并发冲突");
         return { kind: "updated" as const, overlapTracks: calc.overlapTracks, skipReversalTracks: calc.skipReversalTracks, negErrors: calc.negErrors };
       }).catch((err: unknown) => {
@@ -437,30 +398,16 @@ export async function reconcileDouyinShippingBills(
         throw err;
       });
       if (step.kind === "retry") continue;
-      terminalMeta = {
-        overlapTracks: step.overlapTracks,
-        skipReversalTracks: step.skipReversalTracks,
-        negErrors: step.negErrors,
-      };
+      terminalMeta = { overlapTracks: step.overlapTracks, skipReversalTracks: step.skipReversalTracks, negErrors: step.negErrors };
       if (step.kind === "updated") committed = true;
       break;
     }
     if (terminalMeta) {
-      for (const t of terminalMeta.overlapTracks) {
-        if (!casConflictTrackingNos.includes(t)) casConflictTrackingNos.push(t);
-      }
-      for (const ne of terminalMeta.negErrors) {
-        negativeNetErrors.push(ne.message);
-        if (!negativeNetTrackingNos.includes(ne.trackingNo)) negativeNetTrackingNos.push(ne.trackingNo);
-      }
-      for (const t of terminalMeta.skipReversalTracks) {
-        skippedReversalCount++;
-        if (!skippedOrphanReversalTrackingNos.includes(t)) skippedOrphanReversalTrackingNos.push(t);
-      }
+      for (const t of terminalMeta.overlapTracks) pushUnique(casConflictTrackingNos, t);
+      for (const ne of terminalMeta.negErrors) { negativeNetErrors.push(ne.message); pushUnique(negativeNetTrackingNos, ne.trackingNo); }
+      for (const t of terminalMeta.skipReversalTracks) { skippedReversalCount++; pushUnique(skippedOrphanReversalTrackingNos, t); }
     } else if (!committed) {
-      for (const tt of shipTask.trackTasks) {
-        if (!casConflictTrackingNos.includes(tt.trackingNo)) casConflictTrackingNos.push(tt.trackingNo);
-      }
+      for (const tt of shipTask.trackTasks) pushUnique(casConflictTrackingNos, tt.trackingNo);
     }
     if (committed) updatedCount++;
   });

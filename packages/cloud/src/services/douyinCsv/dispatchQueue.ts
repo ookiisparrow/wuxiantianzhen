@@ -2,7 +2,7 @@ import {
   ACTIVE_PRE_SHIP, AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
   AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, REGION_LABELS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES, asPackageId,
   computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, isSyntheticChildOfParent,
-  normalizeDoudianShopId, normalizeProvinceBase, projectDoubleBlindWeaverIdentity,
+  normalizeDoudianShopId, normalizeProvinceBase, projectDoubleBlindWeaverIdentity, toOutboundDoudianOrderId,
   type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type ExternalOrderIndexDoc,
   type OrderFulfillmentCard, type OrderPackageDoc, type PackageId, type PhotoReviewDoc, type ShipmentDoc, type UserDoc, type UserId,
 } from "@wxtz/shared";
@@ -17,8 +17,12 @@ import {
   type MultiPackageRiskLevel, type UrgentCancelShipmentTaskItem,
 } from "./shared.ts";
 
+const isShipScheduled = (s?: ShipmentDoc): boolean => s?.status === "pickup_scheduled" || Boolean(s?.trackingNo);
 const mapParentExternalIds = (extIds: readonly string[], idxMap: ReadonlyMap<string, ExternalOrderIndexDoc>): string[] =>
-  extIds.map((extId) => safeTrimStr(idxMap.get(extId.trim())?.parentExternalOrderId) || extId);
+  extIds.map((extId) => {
+    const clean = safeTrimStr(extId), parent = safeTrimStr(idxMap.get(clean)?.parentExternalOrderId);
+    return parent ? toOutboundDoudianOrderId(parent) : clean ? toOutboundDoudianOrderId(clean) : "";
+  });
 
 export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?: string; nowUtcMs?: number; onlyEligibleNow?: boolean } = {}): Promise<DoudianDispatchGroup[]> {
   const now = params.nowUtcMs ?? Date.now(), targetShopId = params.shopId ? normalizeDoudianShopId(params.shopId) : undefined;
@@ -46,7 +50,7 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
     const skuSignatures = new Set<string>(), citySkuMap = new Map<string, Set<string>>();
     let pickupScheduledCount = 0, unscheduledPackageCount = 0, deferredPackageCount = 0, preferJdUrgentRelay = false, earliestDeadlineAt: number | undefined;
     const pkgRows = pkgs.map((p) => {
-      const s = shipMap.get(shipmentId(p._id)), isScheduled = s?.status === "pickup_scheduled" || Boolean(s?.trackingNo);
+      const s = shipMap.get(shipmentId(p._id)), isScheduled = isShipScheduled(s);
       const dynamicUrgentJd = Boolean(
         s?.preferJdUrgentRelay ||
         hasUrgentDoudianRiskTag(p.doudianRiskTags) ||
@@ -78,7 +82,7 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
       };
     });
     if (params.onlyEligibleNow && unscheduledPackageCount === 0) continue;
-    const riskPackageCount = pkgs.filter((p) => { const s = shipMap.get(shipmentId(p._id)); return !(s?.status === "pickup_scheduled" || Boolean(s?.trackingNo)); }).length;
+    const riskPackageCount = pkgs.filter((p) => !isShipScheduled(shipMap.get(shipmentId(p._id)))).length;
     const riskLevel: MultiPackageRiskLevel = riskPackageCount <= 1 ? "single" : [...citySkuMap.values()].some((set) => set.size > 1) ? "collision_high_risk" : skuSignatures.size > 1 ? "mixed_sku" : "same_sku";
     const syncState = w?.doudianAddrSyncState ?? "pending_sync", groupShopId = normalizeDoudianShopId(w?.doudianShopId ?? pkgs[0]?.doudianShopId);
     const blockedReason: DoudianDispatchGroup["blockedReason"] = syncState === "dirty_addr_changed" ? "dirty_addr_changed" : (syncState !== "synced" || !expectedSenderAddress) ? "not_synced" : undefined;
@@ -107,6 +111,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const shipMap = new Map<string, ShipmentDoc>(pickupScheduledShips.map((s) => [s._id, s]));
   const shipByPkgId = new Map<string, ShipmentDoc>();
   for (const s of pickupScheduledShips) if (s.packageId) shipByPkgId.set(s.packageId, s);
+  const resolveShip = (pkgId: PackageId) => shipMap.get(shipmentId(pkgId)) ?? shipByPkgId.get(pkgId);
   const activePkgIdSet = new Set<string>(activePkgs.map((p) => p._id));
   const scheduledOtherPkgIds = pickupScheduledShips.map((s) => s.packageId).filter((id): id is PackageId => Boolean(id) && !activePkgIdSet.has(id));
   const scheduledOtherPkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds);
@@ -163,7 +168,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
     return false;
   };
   for (const pkg of scopedActive) {
-    const s = pkg.status === "ready_to_ship" ? (shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id)) : undefined;
+    const s = pkg.status === "ready_to_ship" ? resolveShip(pkg._id) : undefined;
     const isScheduled = s?.status === "pickup_scheduled" && Boolean(s.trackingNo);
     if (!pkg.earlyRefundPendingAt && !isScheduled) knownActiveExternalOrderIds.push(...pkg.externalOrderIds);
     if (isScheduled && s?.trackingNo && !handleScheduledCancelOrDirty(pkg, s, false) && !(pkg.aftersaleState && pkg.aftersaleState !== "resolved") && pkg.assignedWeaverId && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT) {
@@ -185,11 +190,11 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
     if (desiredFlag !== (pkg.syncedDoudianFlagColor ?? "none") && pkg.externalOrderIds.length > 0 && !isScheduled) flagSyncTasks.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, flagColor: desiredFlag });
   }
   for (const pkg of scopedCancelled) {
-    const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
+    const s = resolveShip(pkg._id);
     if (s?.status === "pickup_scheduled" && s.trackingNo) urgentCancelShipments.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo, reason: "包裹已取消但抖店运单仍处于待揽收，需取消寄件退回预扣" });
   }
   for (const pkg of scopedManualHoldScheduled) {
-    const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
+    const s = resolveShip(pkg._id);
     if (s?.status === "pickup_scheduled" && s.trackingNo) handleScheduledCancelOrDirty(pkg, s, true);
   }
   if (autoReshipDirtyAlerts.length > 0) {

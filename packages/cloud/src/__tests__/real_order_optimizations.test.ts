@@ -17,6 +17,7 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
   });
   await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg);
   const ship = mkShipment("pkg_dy_reset_1", {
+    fulfillMode: "douyin_online",
     status: "pickup_scheduled",
     trackingNo: "321524506485241",
     carrierCode: "STO",
