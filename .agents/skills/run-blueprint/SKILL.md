@@ -1,6 +1,6 @@
 ---
 name: run-blueprint
-description: Run a machine-readable blueprint manifest via Antigravity run_workflow with isolated share worktrees, deterministic DAG scheduling, 6 hard brake lines, and independent post-merge verification. Use when the user invokes /run-blueprint or asks to auto-execute a blueprint queue.
+description: Run a machine-readable blueprint manifest via Antigravity run_workflow with isolated share worktrees, deterministic DAG scheduling, 7 hard brake lines, and independent post-merge verification. Use when the user invokes /run-blueprint or asks to auto-execute a blueprint queue.
 ---
 
 # 蓝图自动推进流水线（`/run-blueprint`）
@@ -23,10 +23,10 @@ description: Run a machine-readable blueprint manifest via Antigravity run_workf
    - 流水线运行结束后，直接用大白话把日志中的汇总发给用户：
      - 本轮已合入的 PR 编号、短 SHA、净行数变化与云函数包体实测值；
      - 当前蓝图清单剩余进度；
-     - 若触发任一刹车线（`OPEN_PR_EXISTS`、`HUMAN_GATE_REQUIRED`、`CARD_RETRY_EXHAUSTED`、`CLOUD_BUNDLE_HEADROOM_LOW`、`CONSECUTIVE_NET_LINE_GROWTH`、`RUN_CARD_LIMIT_REACHED`），给出对应 PR 链接、`decisions.tsv` 反证和下一步处理建议。
+     - 若触发任一刹车线（`OPEN_PR_EXISTS`、`HUMAN_GATE_REQUIRED`、`CARD_RETRY_EXHAUSTED`、`SCOPE_DRIFT_EXCEEDED`、`CLOUD_BUNDLE_HEADROOM_LOW`、`CONSECUTIVE_NET_LINE_GROWTH`、`RUN_CARD_LIMIT_REACHED`），给出对应 PR 链接、越界文件或 `decisions.tsv` 反证和下一步处理建议。
 
 ## 关键约束
 
-- 严禁绕过 `scripts/blueprint/planner.py` 的 6 条硬刹车线或现有双审/门禁联锁。
+- 严禁绕过 `scripts/blueprint/planner.py` 的 7 条硬刹车线或现有双审/门禁联锁。
 - 流水线规范与字段说明见 [docs/blueprints/README.md](../../../docs/blueprints/README.md) 与 [blueprint-manifest.schema.json](../../../docs/blueprints/blueprint-manifest.schema.json)。
 - 运行日志落在已忽略的 `.local-dev/blueprint-runs/<blueprintId>.tsv`，不提交入库。
