@@ -1,11 +1,9 @@
 import { AppError, ERROR_CODES, asAddressId } from "@wxtz/shared";
-import type { AddressDoc, AddressId, CloudTicketSubmitInput, TicketDoc, UserDoc, UserId } from "@wxtz/shared";
+import type { AddressDoc, AddressId, CloudTicketSubmitInput, TicketDoc, UserId } from "@wxtz/shared";
 import { saveUserAddressNormalized } from "../../kit/address.ts";
 import type { SaveUserAddressResult } from "../../kit/address.ts";
 import { getTypedConfig } from "../../kit/config.ts";
 import type { KnownSystemConfigMap } from "../../kit/config.ts";
-import { sanitizeUserForClient } from "../../kit/crypto.ts";
-import type { ClientSafeUserDoc } from "../../kit/crypto.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireString } from "../../kit/parse.ts";
 import { listTickets, submitTicket } from "../../services/governance.ts";
@@ -107,9 +105,4 @@ export async function handleTicketSubmit({ ctx, now }: RC, payload: Readonly<Clo
 export async function handleTicketList({ ctx }: RC, payload: Readonly<{ limit?: number }>, role: "weaver" | "buyer") {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
   return listTickets(ctx.db, { userId: u._id, role, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 });
-}
-export type WeaverDashboardSafeUser = Omit<ClientSafeUserDoc, "buyerOpenid" | "weaverOpenid" | "unionid" | "legacyBuyerOpenids" | "legacyWeaverOpenids" | "legacyUnionids" | "poolTier">;
-export function sanitizeWeaverUserForDashboard(user: UserDoc): WeaverDashboardSafeUser {
-  const { buyerOpenid: _b, weaverOpenid: _w, unionid: _u, legacyBuyerOpenids: _lb, legacyWeaverOpenids: _lw, legacyUnionids: _lu, poolTier: _p, ...rest } = sanitizeUserForClient(user);
-  return rest;
 }

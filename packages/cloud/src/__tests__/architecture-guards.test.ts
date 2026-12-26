@@ -2184,3 +2184,53 @@ test("Architecture guard: PR-08b confines RECRUIT_FUNNEL writes and sample webho
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PR-20a enforces router error-details redaction and explicit allowlist projections on weaver routes", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const ROUTER_FILE = "packages/cloud/src/runtime/router.ts";
+  const WEAVER_ROUTE = "packages/cloud/src/runtime/routes/weaver.ts";
+  const PORTAL_SVC = "packages/cloud/src/services/weaverPortalService.ts";
+  const BLACKLIST_REST_RE = /\{[^}]*:\s*_[A-Za-z0-9_]+[^}]*\.\.\.[A-Za-z_$][\w$]*\s*\}/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel === ROUTER_FILE) {
+        if (!clean.includes("sanitizeErrorDetails(") || /\bdetails\s*:\s*err\.details\b/.test(clean)) {
+          out.push(`${rel}: AppError.details exit must sanitize via sanitizeErrorDetails()`);
+        }
+      }
+      if (rel === WEAVER_ROUTE) {
+        if (!clean.includes('from "../projection.ts"') || !clean.includes("pick(") || BLACKLIST_REST_RE.test(clean)) {
+          out.push(`${rel}: weaver routes must project DTOs via ../projection.ts allowlist without blacklist destructuring`);
+        }
+        if (/return\s+sanitizeUserForClient\s*\(/.test(clean) || /=>\s*sanitizeUserForClient\s*\(/.test(clean)) {
+          out.push(`${rel}: weaver routes must not return raw sanitizeUserForClient() (leaks openid/unionid/poolTier)`);
+        }
+      }
+      if (rel === PORTAL_SVC && BLACKLIST_REST_RE.test(clean)) {
+        out.push(`${rel}: blacklist rest-destructuring sanitization is forbidden in weaverPortalService`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    { rel: ROUTER_FILE, content: 'const safeDetails = err.details !== undefined ? sanitizeErrorDetails(err.details) : undefined; return { ok: false, ...(safeDetails !== undefined ? { details: safeDetails } : {}) };' },
+    { rel: WEAVER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = () => pick(doc, "_id");' },
+    { rel: PORTAL_SVC, content: 'export async function loadWeaverDashboardData() { return {}; }' },
+  ]).length, 0);
+
+  for (const bad of [
+    { rel: ROUTER_FILE, content: 'return { ok: false, details: err.details };' },
+    { rel: WEAVER_ROUTE, content: 'import { pick } from "../projection.ts"; const fn = (u) => { const { bankCardEncrypted: _b, ...rest } = u; return rest; };' },
+    { rel: WEAVER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = () => sanitizeUserForClient(u);' },
+    { rel: PORTAL_SVC, content: 'const strip = ({ supplierId: _s, ...rest }) => rest;' },
+  ]) {
+    assert.ok(scan([bad]).length >= 1, `expected PR-20a guard violation for ${bad.rel}: ${bad.content}`);
+  }
+
+  const liveFiles = [ROUTER_FILE, WEAVER_ROUTE, PORTAL_SVC].map((rel) => ({ rel, content: fs.readFileSync(path.join(ROOT, rel), "utf8") }));
+  assert.deepEqual(scan(liveFiles), []);
+});

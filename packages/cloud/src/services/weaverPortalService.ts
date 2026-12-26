@@ -1,5 +1,5 @@
 import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, PACKAGE_STATUS_GROUPS, ZERO_FEN, addFen, asFen, asPhotoReviewId, cstMonthBounds, formatDoudianAddressAlias, normalizeProvinceBase, tryInferRegionFromProvince } from "@wxtz/shared";
-import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RegionCode, ShippingMode, UserDoc, UserId, WeaverDashboardPackageView, WeaverDashboardResponse, WeaverSafePackageBaseView, WeaverSafeYarnView, YarnCatalogDoc, YarnClaimId } from "@wxtz/shared";
+import type { AddressDoc, AddressId, Fen, LedgerEntryDoc, OrderPackageDoc, PackageId, PhotoReviewDoc, RegionCode, ShipmentDoc, ShippingMode, UserDoc, UserId, WeaverDashboardFunnelView, WeaverIncomeEntryView, WeaverStarterKitView, YarnCatalogDoc, YarnClaimDoc, YarnClaimId } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress, saveUserAddressNormalized } from "../kit/address.ts";
 import { getDefaultSampleWarehouseAddress, getTypedConfig, type KnownSystemConfigMap, type WarehouseAddressValue } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
@@ -15,33 +15,18 @@ export interface WeaverSaveAddressInput {
   addressId?: AddressId; contactName: string; contactPhone: string;
   province: string; city: string; district: string; detail: string; isDefault: boolean;
 }
-const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250), FALLBACK_SKEIN_UNIT_FEN = 500;
-const sanitizeYarnForWeaverClient = ({ supplierId: _s, supplierSkuCode: _c, unitCostFen: _u, ...rest }: YarnCatalogDoc): WeaverSafeYarnView => rest;
-function sanitizePackageForWeaverClient(p: OrderPackageDoc): WeaverSafePackageBaseView {
-  return {
-    _id: p._id,
-    channel: p.channel,
-    buyerProvince: p.buyerProvince,
-    buyerCity: p.buyerCity,
-    itemsSnapshot: p.itemsSnapshot,
-    totalMin: p.totalMin,
-    status: p.status,
-    ...(p.queueSeq !== undefined ? { queueSeq: p.queueSeq } : {}),
-    isReadyStockReuse: p.isReadyStockReuse,
-    reviewMode: p.reviewMode,
-    ...(p.bagQrCode !== undefined ? { bagQrCode: p.bagQrCode } : {}),
-    ...(p.earlyRefundPendingAt !== undefined ? { earlyRefundPendingAt: p.earlyRefundPendingAt } : {}),
-    ...(p.pendingStockQcAt !== undefined ? { pendingStockQcAt: p.pendingStockQcAt } : {}),
-    ...(p.aftersaleState !== undefined ? { aftersaleState: p.aftersaleState } : {}),
-    ...(p.stallPromptedAt !== undefined ? { stallPromptedAt: p.stallPromptedAt } : {}),
-    ...(p.acceptedAt !== undefined ? { acceptedAt: p.acceptedAt } : {}),
-    ...(p.dueAt !== undefined ? { dueAt: p.dueAt } : {}),
-    ...(p.shippedAt !== undefined ? { shippedAt: p.shippedAt } : {}),
-    ...(p.signedAt !== undefined ? { signedAt: p.signedAt } : {}),
-    ...(p.settleEligibleAt !== undefined ? { settleEligibleAt: p.settleEligibleAt } : {}),
-    updatedAt: p.updatedAt,
-  };
+export interface WeaverDashboardRawPackage {
+  pkg: OrderPackageDoc; shipment?: ShipmentDoc; offerExpireAt?: number;
+  latestRejectPartTags?: string[]; latestRejectReason?: string;
 }
+export interface WeaverDashboardRawData {
+  defaultAddress: AddressDoc | null; funnel: WeaverDashboardFunnelView | null;
+  account: { payableBalanceFen: Fen; pendingConfirmFen: Fen; monthEarnedFen: Fen };
+  incomeEntries: WeaverIncomeEntryView[]; starterKit: WeaverStarterKitView | null;
+  yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
+  baseYarns: YarnCatalogDoc[]; packages: WeaverDashboardRawPackage[]; yarnClaims: YarnClaimDoc[];
+}
+const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500), DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250), FALLBACK_SKEIN_UNIT_FEN = 500;
 const sumCraft = (list: readonly OrderPackageDoc[]): Fen => list.reduce((s, p) => addFen(s, sumPackageCraftFen(p)), ZERO_FEN);
 function sumLedgerPayableCredit(entry: LedgerEntryDoc | undefined, weaverId: string): number {
   if (!entry) return 0;
@@ -105,7 +90,7 @@ export async function loadWeaverDashboardData(
   db: Db, u: UserDoc, now: number,
   computeSkeins: (yarnPoolBalanceFen: number, skeinUnitFen: Fen) => number,
   defaultSkeinUnitFen = FALLBACK_SKEIN_UNIT_FEN,
-): Promise<Omit<WeaverDashboardResponse, "user">> {
+): Promise<WeaverDashboardRawData> {
   const { startUtcMs: monthStart, endUtcMs: nextMonthStart } = cstMonthBounds(now);
   const [account, funnel, rawPackages, keptStockPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] = await Promise.all([
     db.get(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)), db.get(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
@@ -138,12 +123,16 @@ export async function loadWeaverDashboardData(
   ]);
   const latestRejectByPkgId = new Map<string, Rev>();
   for (const rev of rejectedReviews) { const prev = latestRejectByPkgId.get(rev.targetId); if (!prev || (rev.decidedAt ?? rev.createdAt) > (prev.decidedAt ?? prev.createdAt)) latestRejectByPkgId.set(rev.targetId, rev); }
-  const packagesForClient: WeaverDashboardPackageView[] = packages.map((p) => {
-    const s = p.status === "ready_to_ship" ? shipMap.get(shipmentId(p._id)) : undefined, off = p.status === "offered" && p.attemptCount > 0 ? offerMap.get(dispatchOfferId(p._id, p.attemptCount)) : undefined, rej = p.status === "making" ? latestRejectByPkgId.get(p._id) : undefined;
+  const packagesForClient: WeaverDashboardRawPackage[] = packages.map((p) => {
+    const shipment = p.status === "ready_to_ship" ? shipMap.get(shipmentId(p._id)) : undefined;
+    const off = p.status === "offered" && p.attemptCount > 0 ? offerMap.get(dispatchOfferId(p._id, p.attemptCount)) : undefined;
+    const rej = p.status === "making" ? latestRejectByPkgId.get(p._id) : undefined;
     return {
-      ...sanitizePackageForWeaverClient(p),
-      ...(s ? { shipmentPreview: { status: s.status, ...(s.trackingNo ? { trackingNo: s.trackingNo } : {}), ...(s.carrierCode ? { carrierCode: s.carrierCode } : {}), ...(s.pickupCode ? { pickupCode: s.pickupCode } : {}), ...(s.courierName ? { courierName: s.courierName } : {}), ...(s.courierPhone ? { courierPhone: s.courierPhone } : {}), ...(s.stationPhone ? { stationPhone: s.stationPhone } : {}), ...(s.expectedPickupText ? { expectedPickupText: s.expectedPickupText } : {}), ...(s.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: s.dispatchEligibleAt } : {}), ...(s.reshipRequestedAt !== undefined ? { reshipRequestedAt: s.reshipRequestedAt } : {}), ...(s.autoReshipCount !== undefined ? { autoReshipCount: s.autoReshipCount } : {}), ...(s.labelVerifiedAt ? { labelVerifiedAt: s.labelVerifiedAt } : {}) } } : {}),
-      ...(off ? { offerExpireAt: off.expireAt } : {}), ...(rej?.rejectPartTags?.length ? { latestRejectPartTags: rej.rejectPartTags } : {}), ...(rej?.rejectReason ? { latestRejectReason: rej.rejectReason } : {}),
+      pkg: p,
+      ...(shipment ? { shipment } : {}),
+      ...(off ? { offerExpireAt: off.expireAt } : {}),
+      ...(rej?.rejectPartTags?.length ? { latestRejectPartTags: rej.rejectPartTags } : {}),
+      ...(rej?.rejectReason ? { latestRejectReason: rej.rejectReason } : {}),
     };
   });
   const returnedPkgIds = allIncomePkgs.filter((p) => p.status === "returned").map((p) => p._id);
@@ -207,7 +196,7 @@ export async function loadWeaverDashboardData(
     account: { payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN, pendingConfirmFen: sumCraft(signedPkgs), monthEarnedFen }, incomeEntries,
     starterKit: funnel?.starterKitStatus ? { status: funnel.starterKitStatus, trackingNo: funnel.starterKitTrackingNo, carrier: funnel.starterKitCarrier, shippedAt: funnel.starterKitShippedAt, receivedAt: funnel.starterKitReceivedAt } : null,
     yarnSummary: { redeemableSkeins: computeSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen), minShipSkeins, savedYarnDraft: u.savedYarnDraft ?? {} },
-    baseYarns: baseYarns.map(sanitizeYarnForWeaverClient), packages: packagesForClient, yarnClaims,
+    baseYarns, packages: packagesForClient, yarnClaims,
   };
 }
 export async function saveWeaverSendAddress(db: Db, u: UserDoc, addrInput: WeaverSaveAddressInput, nowUtcMs: number) {
