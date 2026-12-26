@@ -5,13 +5,16 @@ import {
   DAY_MS,
   ERROR_CODES,
   HOUR_MS,
+  asAddressId,
   asBagStickerId,
   asOrderId,
   asPackageId,
   asPhotoReviewId,
   asRefundId,
   asTicketId,
+  asUserId,
   resolveRefundFulfillmentCard,
+  type AddressDoc,
   type BagStickerDoc,
   type ExternalOrderIndexDoc,
   type OrderDoc,
@@ -35,6 +38,7 @@ import {
   dispatchPoolTick,
   externalOrderIndexId,
   getBlindReviewCardForReviewer,
+  handleKuaidi100Webhook,
   handleWxPaySuccessWebhook,
   importDouyinLogisticsCsv,
   listPendingReviewsForReviewer,
@@ -1002,4 +1006,67 @@ test("PR-12b.4: concurrent resale blocks refund, logistics, order-row metadata, 
   assert.equal(freshRace.ran(), true);
   assert.equal(concImpRes.createdPackages, 0, "concurrent CSV import must skip once resale claims the dedup key");
   assert.equal((await lookupDoudianOrderFulfillmentCard(h.db, { externalOrderId: "DY_CONC_FRESH_12B" })).found, false);
+});
+
+test("PR-08b: pre-printed bag sticker duplicate claim & cross-owner address overwrite rejected, and sample webhook never mutates formal bag/shipment state", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: T0, products: true });
+  const w1 = await onboardWeaver(h, {
+    openid: "oid_w_pr08b_1", phone: "13600008811", weaverNo: "ZJ26881",
+    province: "浙江省", city: "杭州市", realName: "陈阿姨", pool: "live", markSynced: true,
+  });
+  const w2 = await onboardWeaver(h, {
+    openid: "oid_w_pr08b_2", phone: "13600008812", weaverNo: "ZJ26882",
+    province: "浙江省", city: "宁波市", realName: "赵阿姨", pool: "live", markSynced: true,
+  });
+  const w1Addr = (await h.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: w1.userId, type: "weaver_send" }))[0]!;
+  assert.ok(w1Addr);
+
+  const addrHijack = await h.weaverErr("oid_w_pr08b_2", "weaver.saveAddress", {
+    addressId: w1Addr._id, contactName: "越权篡改", contactPhone: "13600008812",
+    province: "浙江省", city: "宁波市", district: "鄞州区", detail: "企图修改他人默认地址99号", isDefault: true,
+  }, T0 + 100);
+  assert.equal(addrHijack.code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, w1Addr._id))?.ownerUserId, w1.userId);
+
+  await putMany(h.db, [
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PRE-W1-001", w1.userId)],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PRE-W1-RACE", w1.userId)],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bag_dup_1", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bag_dup_2", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bag_race_1", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_bag_race_2", { channel: "douyin_online", poolTarget: "live", assignedWeaverId: w1.userId, status: "awaiting_seal" })],
+  ]);
+  const s1 = await sealAndSubmitShipment(h.db, {
+    packageId: "pkg_bag_dup_1", weaverId: w1.userId, bagStickerCode: "PRE-W1-001", sealedPhotoFileId: "cloud://s1.jpg", nowUtcMs: T0 + 200,
+  });
+  assert.equal(s1.status, "ready_to_ship");
+  await assert.rejects(
+    () => sealAndSubmitShipment(h.db, {
+      packageId: "pkg_bag_dup_2", weaverId: w1.userId, bagStickerCode: "PRE-W1-001", sealedPhotoFileId: "cloud://s2.jpg", nowUtcMs: T0 + 300,
+    }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+    "re-claiming an already bound pre-printed bag sticker must be rejected with FORBIDDEN",
+  );
+  assert.equal((await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId(bagStickerId("PRE-W1-001"))))?.boundPackageId, "pkg_bag_dup_1");
+
+  const raceResults = await Promise.allSettled([
+    sealAndSubmitShipment(h.db, { packageId: "pkg_bag_race_1", weaverId: w1.userId, bagStickerCode: "PRE-W1-RACE", sealedPhotoFileId: "cloud://r1.jpg", nowUtcMs: T0 + 400 }),
+    sealAndSubmitShipment(h.db, { packageId: "pkg_bag_race_2", weaverId: w1.userId, bagStickerCode: "PRE-W1-RACE", sealedPhotoFileId: "cloud://r2.jpg", nowUtcMs: T0 + 400 }),
+  ]);
+  assert.equal(raceResults.filter((r) => r.status === "fulfilled").length, 1, "concurrent pre-printed sticker claim must allow exactly 1 winner");
+  assert.equal(raceResults.filter((r) => r.status === "rejected").length, 1);
+
+  const candUid = asUserId("usr_pr08b_cand");
+  await putMany(h.db, [
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(candUid, { stage: "sample_inspect", sampleShippingMode: "auto_pickup", samplePickupTaskId: "KD_SMP_ISO_1", samplePickupOrderId: "KD_SMP_ORD_1" })],
+  ]);
+  const smpRes = await handleKuaidi100Webhook(h.db, {
+    thirdOrderId: `${recruitFunnelId(candUid)}_sample`, taskId: "KD_SMP_ISO_1", orderId: "KD_SMP_ORD_1", state: "signed", trackingNo: "YT_ISO_1", nowUtcMs: T0 + 500,
+  });
+  assert.equal(smpRes.scene, "funnel_sample");
+  assert.equal(smpRes.handled, true);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_bag_dup_1")))?.status, "ready_to_ship");
+  assert.equal((await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(w1Addr._id)))?.ownerUserId, w1.userId);
+  assert.equal(w2.userId.startsWith("usr_"), true);
 });

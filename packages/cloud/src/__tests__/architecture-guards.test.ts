@@ -2049,3 +2049,138 @@ test("Architecture guard: PR-08a forbids naked USERS put, confines weaverNo_*/we
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PR-08b confines RECRUIT_FUNNEL writes and sample webhook handling to kit/funnelTransition.ts and blocks fulfillment webhook bypass", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const TRANSITION_OWNER = "packages/cloud/src/kit/funnelTransition.ts";
+  const FUNNEL_SVC = "packages/cloud/src/services/funnel.ts";
+  const LIFECYCLE_KIT = "packages/cloud/src/kit/orderLifecycle.ts";
+  const GOVERNANCE_SVC = "packages/cloud/src/services/governance.ts";
+  const WEBHOOK_SVC = "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts";
+  const FUNNEL_TOK = `(?:[A-Za-z_$][\\w$]*\\.RECRUIT_FUNNEL|[A-Za-z_$][\\w$]*\\s*\\[\\s*["'\`]RECRUIT_FUNNEL["'\`]\\s*\\]|["'\`]recruitFunnel["'\`])`;
+  const GENERIC_SKIP = `(?:<(?:[^<>]|<[^<>]*>){0,240}>)?`;
+  const FUNNEL_REF_RE = new RegExp(FUNNEL_TOK);
+  const FUNNEL_WRITE_RE = new RegExp(
+    `\\b(?:put|insert|atomicUpdate|remove|atomicPatchStateDoc|atomicTransitionStateDoc|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|transitionStatus)\\s*${GENERIC_SKIP}\\s*\\([^;]{0,600}${FUNNEL_TOK}|\\.collection\\s*\\(\\s*${FUNNEL_TOK}\\s*\\)[^;]{0,200}\\.(?:add|set|update|remove)\\s*\\(`,
+  );
+  const FUNNEL_MUTATE_NON_INSERT_RE = new RegExp(
+    `\\b(?:put|atomicUpdate|remove|atomicPatchStateDoc|atomicTransitionStateDoc|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|transitionStatus)\\s*${GENERIC_SKIP}\\s*\\([^;]{0,600}${FUNNEL_TOK}|\\.collection\\s*\\(\\s*${FUNNEL_TOK}\\s*\\)[^;]{0,200}\\.(?:add|set|update|remove)\\s*\\(`,
+  );
+  const collectAliases = (clean: string): string[] => {
+    const names = new Set<string>();
+    for (const m of clean.matchAll(new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)(?:\\s*:\\s*[^=;]+)?\\s*=\\s*${FUNNEL_TOK}`, "g"))) names.add(m[1]!);
+    for (const m of clean.matchAll(/\b(?:const|let|var)\s*\{[^}]*\bRECRUIT_FUNNEL(?:\s*:\s*([A-Za-z_$][\w$]*))?[^}]*\}(?:\s*:\s*[^=;]+)?\s*=\s*[A-Za-z_$][\w$]*/g)) names.add(m[1] ?? "RECRUIT_FUNNEL");
+    return [...names];
+  };
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      const aliases = collectAliases(clean);
+      const aliasedWrite = aliases.some((a) =>
+        new RegExp(`\\b(?:put|insert|atomicUpdate|remove|atomicPatchStateDoc|atomicTransitionStateDoc|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc|transitionStatus)\\s*${GENERIC_SKIP}\\s*\\([^;]{0,600}\\b${a}\\b|\\.collection\\s*\\(\\s*${a}\\s*\\)`).test(clean),
+      );
+      const rawHandleWrite = new RegExp(`\\.collection\\s*\\(\\s*${FUNNEL_TOK}\\s*\\)`).test(clean) && /\.(?:add|set|update|remove)\s*\(/.test(clean);
+      if (rel === "packages/cloud/src/services/fulfillment.ts" || rel.startsWith("packages/cloud/src/services/fulfillment/")) {
+        if (FUNNEL_REF_RE.test(clean) || /\bhandleFunnelSampleWebhookFallback\b/.test(clean)) {
+          out.push(`${rel}: fulfillment modules must not touch RECRUIT_FUNNEL or define handleFunnelSampleWebhookFallback (delegate to kit/funnelTransition.ts)`);
+        }
+      }
+      if (rel === WEBHOOK_SVC) {
+        if (!clean.includes("handleFunnelSampleLogisticsWebhook(") || !clean.includes("parseFunnelSampleThirdOrderId(")) {
+          out.push(`${rel}: kuaidi100Webhook must delegate funnel sample callbacks via handleFunnelSampleLogisticsWebhook and parseFunnelSampleThirdOrderId`);
+        }
+      }
+      if (rel === TRANSITION_OWNER) {
+        const start = clean.indexOf("export async function handleFunnelSampleLogisticsWebhook(");
+        const end = clean.indexOf("export const resolvePortfolioReviewId", start);
+        const body = start >= 0 && end > start ? clean.slice(start, end) : "";
+        if (
+          !body ||
+          !body.includes('stage === "sample_inspect"') ||
+          !body.includes('sampleShippingMode !== "self_dropoff"') ||
+          !body.includes("!d.sampleReceivedAt") ||
+          !body.includes("!d.samplePickedUpAt") ||
+          !body.includes("thirdFunnelId === d._id") ||
+          !body.includes("samplePickupTaskId") ||
+          !body.includes("samplePickupOrderId") ||
+          !body.includes("CLEAR_SAMPLE_SHIPMENT_PATCH") ||
+          !body.includes("atomicPatchStateDoc(") ||
+          /\b(?:db|tx)\.put\s*(?:<[^>]*>)?\s*\(/.test(body)
+        ) {
+          out.push(`${rel}: handleFunnelSampleLogisticsWebhook must enforce stage/mode/received/pickedUp/thirdId/task/order CAS guards and CLEAR_SAMPLE_SHIPMENT_PATCH without naked put`);
+        }
+        continue;
+      }
+      if (rel === FUNNEL_SVC) {
+        if (FUNNEL_MUTATE_NON_INSERT_RE.test(clean) || aliasedWrite || rawHandleWrite) {
+          out.push(`${rel}: services/funnel.ts may only tx.insert RECRUIT_FUNNEL; route updates/transitions through kit/funnelTransition.ts`);
+        }
+        continue;
+      }
+      if (rel === LIFECYCLE_KIT) {
+        const start = clean.indexOf("export async function settlePilotDepositRefundTx(");
+        const end = clean.indexOf("export function detachOrderFromItems(", start);
+        if (start < 0 || end < 0) {
+          out.push(`${rel}: missing settlePilotDepositRefundTx / detachOrderFromItems anchor`);
+          continue;
+        }
+        const outside = clean.slice(0, start) + clean.slice(end);
+        if (FUNNEL_WRITE_RE.test(outside) || aliasedWrite || rawHandleWrite) {
+          out.push(`${rel}: RECRUIT_FUNNEL writes in kit/orderLifecycle.ts are restricted to settlePilotDepositRefundTx`);
+        }
+        continue;
+      }
+      if (rel === GOVERNANCE_SVC) {
+        const start = clean.indexOf("async function refundLegacyPilotDeposit(");
+        const end = clean.indexOf("export async function subscribeProductRestockReminder(", start);
+        if (start < 0 || end < 0) {
+          out.push(`${rel}: missing refundLegacyPilotDeposit / subscribeProductRestockReminder anchor`);
+          continue;
+        }
+        const outside = clean.slice(0, start) + clean.slice(end);
+        if (FUNNEL_WRITE_RE.test(outside) || aliasedWrite || rawHandleWrite) {
+          out.push(`${rel}: RECRUIT_FUNNEL writes in services/governance.ts are restricted to refundLegacyPilotDeposit/requestWeaverExit`);
+        }
+        continue;
+      }
+      if (FUNNEL_WRITE_RE.test(clean) || aliasedWrite || rawHandleWrite) {
+        out.push(`${rel}: direct RECRUIT_FUNNEL write forbidden outside ${TRANSITION_OWNER}`);
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    { rel: WEBHOOK_SVC, content: 'import { handleFunnelSampleLogisticsWebhook, parseFunnelSampleThirdOrderId } from "../../kit/funnelTransition.ts"; const id = parseFunnelSampleThirdOrderId(x); if (!ship && !lookupPkgId) await handleFunnelSampleLogisticsWebhook(db, p, now);' },
+    { rel: TRANSITION_OWNER, content: 'export async function handleFunnelSampleLogisticsWebhook() { const ok = d.stage === "sample_inspect" && d.sampleShippingMode !== "self_dropoff" && !d.sampleReceivedAt && !d.samplePickedUpAt && thirdFunnelId === d._id && d.samplePickupTaskId === taskId && d.samplePickupOrderId === orderId; await atomicPatchStateDoc(db, C, id, () => ok, () => CLEAR_SAMPLE_SHIPMENT_PATCH); } export const resolvePortfolioReviewId = () => undefined;' },
+    { rel: FUNNEL_SVC, content: "await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc); await patchFunnelCas(db, cur, () => true, {}, msg, now);" },
+    { rel: LIFECYCLE_KIT, content: "export async function settlePilotDepositRefundTx() { await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, id, () => true, () => ({ depositStatus: 'refunded' })); } export function detachOrderFromItems() {}" },
+    { rel: GOVERNANCE_SVC, content: "async function refundLegacyPilotDeposit() { await atomicPatchStateDoc(db, C.RECRUIT_FUNNEL, id, () => true, () => ({})); } export async function subscribeProductRestockReminder() {}" },
+    { rel: "packages/cloud/src/services/weaverPortalService.ts", content: "const f = await db.get(COLLECTIONS.RECRUIT_FUNNEL, id);" },
+  ]).length, 0);
+
+  const redCases = [
+    { rel: WEBHOOK_SVC, content: "export async function handleFunnelSampleWebhookFallback() { await casPatchDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur, {}, now); }" },
+    { rel: WEBHOOK_SVC, content: 'const r = await db.get("recruitFunnel", id); handleFunnelSampleLogisticsWebhook(); parseFunnelSampleThirdOrderId();' },
+    { rel: WEBHOOK_SVC, content: 'const r = await db.get(COLLECTIONS["RECRUIT_FUNNEL"], id); handleFunnelSampleLogisticsWebhook(); parseFunnelSampleThirdOrderId();' },
+    { rel: WEBHOOK_SVC, content: "export async function handleKuaidi100Webhook() { return null; }" },
+    { rel: "packages/cloud/src/services/fulfillment.ts", content: "await db.get(COLLECTIONS.RECRUIT_FUNNEL, id);" },
+    { rel: "packages/cloud/src/services/fulfillment/pickupOps.ts", content: "await db.get(COLLECTIONS.RECRUIT_FUNNEL, id);" },
+    { rel: FUNNEL_SVC, content: "await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, id, () => true, () => ({}));" },
+    { rel: FUNNEL_SVC, content: "const F: CollectionName = COLLECTIONS.RECRUIT_FUNNEL; await casPatchDoc(db, F, cur, {}, now);" },
+    { rel: FUNNEL_SVC, content: "await atomicPatchStateDoc<Partial<RecruitFunnelDoc>>(db, COLLECTIONS.RECRUIT_FUNNEL, id, () => true, () => ({}));" },
+    { rel: TRANSITION_OWNER, content: 'export async function handleFunnelSampleLogisticsWebhook() { const ok = d.stage === "sample_inspect" && d.sampleShippingMode !== "self_dropoff" && !d.sampleReceivedAt && d.samplePickupTaskId === taskId && d.samplePickupOrderId === orderId; await db.put(C, CLEAR_SAMPLE_SHIPMENT_PATCH); } export const resolvePortfolioReviewId = () => undefined;' },
+    { rel: LIFECYCLE_KIT, content: "export async function settlePilotDepositRefundTx() {} export async function other() { await atomicPatchStateDoc(tx, COLLECTIONS.RECRUIT_FUNNEL, id, () => true, () => ({})); }" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "await casPatchDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur, {}, now);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: "const { RECRUIT_FUNNEL }: typeof COLLECTIONS = COLLECTIONS; await db.put(RECRUIT_FUNNEL, doc);" },
+    { rel: "packages/cloud/src/services/fake.ts", content: `await atomicPatchStateDoc(${"x".repeat(220)}, COLLECTIONS.RECRUIT_FUNNEL, id, () => true, () => ({}));` },
+    { rel: "packages/cloud/src/services/fake.ts", content: 'const col = rawDb.collection("recruitFunnel"); await col.doc(id).update({ data: {} });' },
+  ];
+  for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected PR-08b violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

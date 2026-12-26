@@ -1,9 +1,10 @@
 import {
   COLLECTIONS, DAY_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, asNonNegativeFen, asTrackingNo,
-  type LedgerEntryDoc, type OrderPackageDoc, type RecruitFunnelDoc, type ShipmentDoc,
+  type LedgerEntryDoc, type OrderPackageDoc, type ShipmentDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import { findFirst, type DbAdapter } from "../../kit/db.ts";
+import { handleFunnelSampleLogisticsWebhook, parseFunnelSampleThirdOrderId } from "../../kit/funnelTransition.ts";
 import { shipmentId } from "../../kit/ids.ts";
 import { accrueYarnOnShippedTx, syncShipFeeLedgerTx } from "../../kit/ledger.ts";
 import {
@@ -19,30 +20,6 @@ import {
   CLEAR_PICKUP_TASK_PATCH, MAX_WX_SHIPPING_RETRIES, isUnresolvedCarrierCode,
   mergeCarrierCode, syncWeChatShippingInfoBestEffort,
 } from "./sharedHelpers.ts";
-
-export async function handleFunnelSampleWebhookFallback(
-  db: DbAdapter, params: { taskId?: string; orderId?: string; state: string; trackingNo?: string }, now: number,
-) {
-  const funnel = (params.taskId ? await findFirst<RecruitFunnelDoc>(db, COLLECTIONS.RECRUIT_FUNNEL, { samplePickupTaskId: params.taskId }) : null)
-    ?? (params.orderId ? await findFirst<RecruitFunnelDoc>(db, COLLECTIONS.RECRUIT_FUNNEL, { samplePickupOrderId: params.orderId }) : null);
-  if (!funnel) return null;
-  let curFunnel = funnel;
-  let patched = false;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const upd = await casPatchDoc(db, COLLECTIONS.RECRUIT_FUNNEL, curFunnel, {
-      sampleTrackingNo: params.trackingNo?.trim() || curFunnel.sampleTrackingNo, samplePickupOrderId: params.orderId?.trim() || curFunnel.samplePickupOrderId,
-      ...(params.state === "picked_up" && !curFunnel.sampleShippedAt ? { sampleShippedAt: now } : {}), ...(params.state === "signed" && !curFunnel.sampleReceivedAt ? { sampleReceivedAt: now } : {}),
-      ...(params.state === "cancelled" || params.state === "pickup_failed" ? { samplePickupTaskId: undefined } : {}),
-    }, now);
-    if (upd.updated) { patched = true; break; }
-    const reloaded = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, curFunnel._id);
-    if (!reloaded) break;
-    curFunnel = reloaded;
-  }
-  if (!patched) throw new AppError(ERROR_CODES.CAS_CONFLICT, "寄样物流回调并发冲突超过重试上限");
-  const shipmentStatus: ShipmentDoc["status"] = params.state === "signed" ? "signed" : params.state === "picked_up" ? "in_transit" : params.state === "cancelled" ? "cancelled" : "pickup_scheduled";
-  return { handled: true as const, scene: "funnel_sample" as const, funnelId: curFunnel._id, packageId: curFunnel._id, shipmentStatus, packageStatus: "ready_to_ship" as const };
-}
 
 export { isStaleCourierCallback };
 async function emitShipmentAlert(
@@ -67,12 +44,19 @@ export async function handleKuaidi100Webhook(
   const cleanTrack = params.trackingNo?.trim() || undefined;
   const derivedPkgIdFromThird = cleanThirdOrderId ? cleanThirdOrderId.replace(/_r\d+$/, "") : undefined;
   const lookupPkgId = params.packageId?.trim() || (derivedPkgIdFromThird && derivedPkgIdFromThird.startsWith("pkg_") ? derivedPkgIdFromThird : undefined);
-  const ship = (lookupPkgId ? await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(lookupPkgId)) : null)
-    ?? (params.taskId ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { kuaidi100TaskId: params.taskId }) : null)
-    ?? (params.orderId ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { kuaidi100OrderId: params.orderId }) : null)
-    ?? (cleanTrack ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { trackingNo: cleanTrack }) : null)
-    ?? (cleanTrack ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { voidedTrackingNos: cleanTrack }) : null);
-  if (!ship && (params.taskId || params.orderId)) { const sampleRes = await handleFunnelSampleWebhookFallback(db, params, now); if (sampleRes) return sampleRes; }
+  const sampleFunnelFromThird = !params.packageId?.trim() ? parseFunnelSampleThirdOrderId(cleanThirdOrderId) : undefined;
+  let ship = sampleFunnelFromThird ? null
+    : (lookupPkgId ? await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(lookupPkgId)) : null)
+      ?? (params.taskId ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { kuaidi100TaskId: params.taskId }) : null)
+      ?? (params.orderId ? await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { kuaidi100OrderId: params.orderId }) : null);
+  if (!ship && !lookupPkgId && (params.taskId || params.orderId || sampleFunnelFromThird)) {
+    const sampleRes = await handleFunnelSampleLogisticsWebhook(db, { thirdOrderId: cleanThirdOrderId, taskId: params.taskId, orderId: params.orderId, state: params.state, trackingNo: cleanTrack }, now);
+    if (sampleRes) return sampleRes;
+  }
+  if (!ship && !sampleFunnelFromThird && cleanTrack) {
+    ship = (await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { trackingNo: cleanTrack }))
+      ?? (await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { voidedTrackingNos: cleanTrack }));
+  }
   if (!ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应的快递100发货单");
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ship.packageId);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到关联履约订单包");

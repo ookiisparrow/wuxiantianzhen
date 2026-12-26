@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS,
-  asAddressId, asUserId,
-  type DispatchOfferDoc, type OrderPackageDoc, type SystemConfigDoc, type UserDoc,
+  asAddressId, asPackageId, asUserId,
+  type AddressDoc, type DispatchOfferDoc, type OrderPackageDoc, type RecruitFunnelDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb, countOccupiedDoudianShopSlots, createKuaidi100LogisticsPort, createMockExternalPorts,
-  dispatchOfferId, dispatchPoolTick, evaluateWeaverPackageEligibility, loadKuaidi100ConfigFromEnv,
+  dispatchOfferId, dispatchPoolTick, evaluateWeaverPackageEligibility, handleKuaidi100Webhook, loadKuaidi100ConfigFromEnv,
   loginOrMergeUser, passPortfolioAndUnlockExamSample, passTrialPhotosToSampleInspect,
   recordPhysicalSampleInspection, recruitFunnelId, releaseMakingOrderVoluntarily, requestWeaverExit,
-  runWeeklyGovernance, scheduleFunnelSampleShipment, setWeaverOrderAcceptance,
-  signContractAndApproveWeaver, submitFunnelEntryStep1, syncWeaverDoudianAddressService,
+  runWeeklyGovernance, saveUserAddressNormalized, scheduleFunnelSampleShipment, setWeaverOrderAcceptance,
+  shipmentId, signContractAndApproveWeaver, submitFunnelEntryStep1, syncWeaverDoudianAddressService,
   upsertSystemConfig,
 } from "../index.ts";
 import {
@@ -19,7 +19,7 @@ import {
   createAddressAutoSyncState,
 } from "../../../workstation/src/engine/addressAutoSync.ts";
 import { evaluateJsonAddressDeleteLocks } from "../../../workstation/src/jsonParsers.ts";
-import { T0, createHarness, mkAddr, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, createHarness, mkAddr, mkPkg, mkShipment, mkWeaver, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("PR-09 #30: zero-attendance autonomy — resume clears pauseUntil even at consecutiveTimeouts=4, offerWindowMs steps down (60/30/15m), 10 voluntary releases never deduct creditScore", async () => {
   const h = createHarness({ now: T0 });
@@ -478,4 +478,268 @@ test("PR-09 #40: trial sample sender_cod restricts to 3 zero-fee carriers (rejec
   const booked = ports.logs.pickups.at(-1) as { billingMode?: string; carrierCode?: string } | undefined;
   assert.equal(booked?.billingMode, "sender_cod");
   assert.equal(booked?.carrierCode, "yuantong", "scheduleFunnelSampleShipment must pass zero-fee allowlist carrier");
+});
+
+test("PR-08b: funnel sample logistics webhooks enforce stage/idempotency/stale-task/pickedUp/received guards, isolate formal shipments, and allow legal re-ship/re-book", async () => {
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const { user: u1 } = await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_pr08b_1", phone: "13900008801", nowUtcMs: T0 });
+  const { user: u2 } = await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_pr08b_2", phone: "13900008802", nowUtcMs: T0 });
+  const f1Id = recruitFunnelId(u1._id);
+  const f2Id = recruitFunnelId(u2._id);
+  const sender1 = (await saveUserAddressNormalized(db, {
+    ownerUserId: u1._id, type: "weaver_send", contactName: "林一", contactPhone: "13900008801",
+    province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路101号2幢", nowUtcMs: T0,
+  })).address;
+  const buyerAddr1 = (await saveUserAddressNormalized(db, {
+    ownerUserId: u1._id, type: "buyer_recv", contactName: "林一收", contactPhone: "13900008801",
+    province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路102号", nowUtcMs: T0,
+  })).address;
+  const receiver = mkAddr("addr_pr08b_wh", asUserId("usr_admin"), "buyer_recv");
+
+  await assert.rejects(
+    () => saveUserAddressNormalized(db, {
+      ownerUserId: u2._id, type: "weaver_send", addressId: sender1._id, contactName: "越权改", contactPhone: "13900008802",
+      province: "浙江省", city: "杭州市", district: "西湖区", detail: "恶意覆盖地址123号", nowUtcMs: T0 + 10,
+    }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => saveUserAddressNormalized(db, {
+      ownerUserId: u1._id, type: "weaver_send", addressId: buyerAddr1._id, contactName: "跨类型", contactPhone: "13900008801",
+      province: "浙江省", city: "杭州市", district: "西湖区", detail: "跨类型覆盖地址123号", nowUtcMs: T0 + 20,
+    }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.equal((await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, sender1._id))?.detail, "文三路101号2幢");
+
+  for (const uid of [u1._id, u2._id]) {
+    await submitFunnelEntryStep1(db, {
+      userId: uid, province: "浙江省", city: "杭州市", activeRecruitRegions: ["jzh"],
+      quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"], nowUtcMs: T0 + 100,
+    });
+    await passPortfolioAndUnlockExamSample(db, { userId: uid, nowUtcMs: T0 + 200 });
+    await passTrialPhotosToSampleInspect(db, uid, T0 + 300);
+  }
+
+  let seq = 0;
+  let omitNextTrack = false;
+  ports.logistics.scheduleDoorstepPickup = async () => {
+    seq++;
+    const trackingNo = omitNextTrack ? undefined : `YT_SMP_00${seq}`;
+    omitNextTrack = false;
+    return { taskId: `KD_SMP_T${seq}`, orderId: `KD_SMP_O${seq}`, carrierCode: "yuantong", trackingNo, pickupCode: `800${seq}` };
+  };
+  const b1 = await scheduleFunnelSampleShipment(db, ports.logistics, {
+    userId: u1._id, mode: "auto_pickup", senderAddress: sender1, receiverAddress: receiver, pickupWindow: "今天 14:00-16:00", nowUtcMs: T0 + 400,
+  });
+  assert.equal(b1.taskId, "KD_SMP_T1");
+
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08b_iso", { channel: "mp_wechat", status: "ready_to_ship", assignedWeaverId: u2._id })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr08b_iso", { status: "pickup_scheduled", kuaidi100TaskId: "KD_FORMAL_T1", kuaidi100OrderId: "KD_FORMAL_O1", trackingNo: "YT_SMP_001" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08b_void", { channel: "mp_wechat", status: "manual_hold", assignedWeaverId: u2._id })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_pr08b_void", { status: "cancelled", kuaidi100TaskId: "KD_FORMAL_OTHER", voidedTrackingNos: ["YT_SMP_001"] })],
+  ]);
+  await assert.rejects(
+    () => handleKuaidi100Webhook(db, { packageId: "pkg_missing_999", taskId: "KD_SMP_T1", orderId: "KD_SMP_O1", state: "cancelled", nowUtcMs: T0 + 450 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.NOT_FOUND,
+  );
+  await assert.rejects(
+    () => handleKuaidi100Webhook(db, { thirdOrderId: "pkg_missing_888_r0", taskId: "KD_SMP_T1", orderId: "KD_SMP_O1", state: "cancelled", nowUtcMs: T0 + 460 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.NOT_FOUND,
+  );
+
+  const smpMetaNoThird = await handleKuaidi100Webhook(db, {
+    taskId: "KD_SMP_T1", orderId: "KD_SMP_O1", state: "in_progress", trackingNo: "YT_SMP_001", nowUtcMs: T0 + 470,
+  });
+  assert.equal(smpMetaNoThird.scene, "funnel_sample", "sample webhook without thirdOrderId must match funnel taskId before formal trackingNo/voidedTrackingNos");
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr08b_iso")))?.status, "pickup_scheduled");
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_pr08b_void")))?.status, "cancelled");
+
+  const lostIgnored = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T1", orderId: "KD_SMP_O1", state: "lost", trackingNo: "YT_LOST_BOGUS", nowUtcMs: T0 + 480,
+  });
+  assert.equal(lostIgnored.handled, false);
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.sampleTrackingNo, "YT_SMP_001");
+
+  omitNextTrack = true;
+  const b2 = await scheduleFunnelSampleShipment(db, ports.logistics, {
+    userId: u1._id, mode: "auto_pickup", senderAddress: sender1, receiverAddress: receiver, pickupWindow: "明天 10:00-12:00", nowUtcMs: T0 + 500,
+  });
+  assert.equal(b2.taskId, "KD_SMP_T2");
+  const f1AtT2 = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!;
+  assert.equal(f1AtT2.sampleTrackingNo, undefined, "rescheduling to a new task without immediate trackingNo must not carry over old voided trackingNo");
+
+  for (const stalePayload of [
+    { thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T1", orderId: "KD_SMP_O1", state: "cancelled" },
+    { thirdOrderId: `${f1Id}_sample_r1`, taskId: "KD_SMP_T2", orderId: "KD_SMP_O_STALE", state: "cancelled" },
+    { thirdOrderId: `${f2Id}_sample`, taskId: "KD_SMP_T2", orderId: "KD_SMP_O2", state: "cancelled" },
+    { thirdOrderId: `${f1Id}_sample_r1`, state: "cancelled" },
+  ]) {
+    const res = await handleKuaidi100Webhook(db, { ...stalePayload, nowUtcMs: T0 + 550 });
+    assert.equal(res.handled, false, `expected stale ignored for ${JSON.stringify(stalePayload)}`);
+  }
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.samplePickupTaskId, "KD_SMP_T2");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.version, f1AtT2.version);
+
+  const validCancel = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample_r1`, taskId: "KD_SMP_T2", orderId: "KD_SMP_O2", state: "cancelled", nowUtcMs: T0 + 600,
+  });
+  assert.equal(validCancel.handled, true);
+  assert.equal(validCancel.shipmentStatus, "cancelled");
+  const f1Cleared = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!;
+  assert.equal(f1Cleared.stage, "sample_inspect");
+  assert.equal(f1Cleared.samplePickupTaskId, undefined);
+  assert.equal(f1Cleared.samplePickupOrderId, undefined);
+  assert.equal(f1Cleared.sampleShippedAt, undefined);
+  const dupCancel = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample_r1`, taskId: "KD_SMP_T2", orderId: "KD_SMP_O2", state: "cancelled", nowUtcMs: T0 + 620,
+  });
+  assert.equal(dupCancel.handled, false);
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.version, f1Cleared.version);
+
+  const b3 = await scheduleFunnelSampleShipment(db, ports.logistics, {
+    userId: u1._id, mode: "auto_pickup", senderAddress: sender1, receiverAddress: receiver, pickupWindow: "明天 10:00-12:00", nowUtcMs: T0 + 700,
+  });
+  assert.equal(b3.taskId, "KD_SMP_T3");
+  const firstPick = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T3", orderId: "KD_SMP_O3", state: "picked_up", trackingNo: "YT_SMP_003", nowUtcMs: T0 + 750,
+  });
+  assert.equal(firstPick.handled, true, "first picked_up must record samplePickedUpAt even when booking returned trackingNo");
+  assert.equal(firstPick.shipmentStatus, "in_transit");
+  const f1Picked = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!;
+  assert.equal(f1Picked.samplePickedUpAt, T0 + 750);
+
+  const dupPick = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T3", orderId: "KD_SMP_O3", state: "picked_up", trackingNo: "YT_SMP_003", nowUtcMs: T0 + 760,
+  });
+  assert.equal(dupPick.handled, false);
+  assert.equal(dupPick.shipmentStatus, "in_transit");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.version, f1Picked.version);
+
+  const lateCancelAfterPick = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T3", orderId: "KD_SMP_O3", state: "pickup_failed", nowUtcMs: T0 + 780,
+  });
+  assert.equal(lateCancelAfterPick.handled, false, "late pickup_failed after picked_up must not wipe active in-transit booking");
+  assert.equal(lateCancelAfterPick.shipmentStatus, "in_transit");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.samplePickupTaskId, "KD_SMP_T3");
+
+  const formalRes = await handleKuaidi100Webhook(db, {
+    packageId: "pkg_pr08b_iso", taskId: "KD_FORMAL_T1", orderId: "KD_FORMAL_O1", state: "picked_up", trackingNo: "YT_FORMAL_REAL", nowUtcMs: T0 + 790,
+  });
+  assert.equal(formalRes.packageStatus, "shipped");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.version, f1Picked.version);
+
+  const signedRes = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T3", orderId: "KD_SMP_O3", state: "signed", trackingNo: "YT_SMP_003", nowUtcMs: T0 + 800,
+  });
+  assert.equal(signedRes.handled, true);
+  assert.equal(signedRes.shipmentStatus, "signed");
+  const f1Signed = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!;
+  assert.equal(f1Signed.stage, "sample_inspect", "signed webhook must never jump stage out of sample_inspect");
+  assert.equal(f1Signed.sampleReceivedAt, T0 + 800);
+  for (const afterSignedState of ["signed", "picked_up", "cancelled", "pickup_failed"] as const) {
+    const lateRes = await handleKuaidi100Webhook(db, {
+      thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T3", orderId: "KD_SMP_O3", state: afterSignedState, nowUtcMs: T0 + 850,
+    });
+    assert.equal(lateRes.handled, false, `callback state=${afterSignedState} after sampleReceivedAt must be ignored`);
+    assert.equal(lateRes.shipmentStatus, "signed");
+  }
+  await assert.rejects(
+    () => scheduleFunnelSampleShipment(db, ports.logistics, { userId: u1._id, mode: "self_dropoff", trackingNo: "SF_WIPE_999", nowUtcMs: T0 + 860 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    "self_dropoff must not wipe terminal sampleReceivedAt",
+  );
+  await assert.rejects(
+    () => scheduleFunnelSampleShipment(db, ports.logistics, { userId: u1._id, mode: "auto_pickup", senderAddress: sender1, receiverAddress: receiver, pickupWindow: "后天 14:00-16:00", nowUtcMs: T0 + 870 }),
+    (e: unknown) => (e as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    "reschedule must not overwrite terminal sampleReceivedAt",
+  );
+  const f1PostLate = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!;
+  assert.equal(f1PostLate.version, f1Signed.version);
+  assert.equal(f1PostLate.sampleReceivedAt, T0 + 800);
+  assert.equal(f1PostLate.samplePickupTaskId, "KD_SMP_T3");
+
+  const fail1 = await recordPhysicalSampleInspection(db, { userId: u1._id, trackingNo: "YT_SMP_003", passed: false, nowUtcMs: T0 + 900 });
+  assert.equal(fail1.stage, "sample_inspect");
+  assert.equal(fail1.sampleAttempts, 1);
+  assert.equal(fail1.samplePickedUpAt, undefined);
+  assert.equal(fail1.sampleReceivedAt, undefined);
+  const b4 = await scheduleFunnelSampleShipment(db, ports.logistics, {
+    userId: u1._id, mode: "auto_pickup", senderAddress: sender1, receiverAddress: receiver, pickupWindow: "后天 10:00-12:00", nowUtcMs: T0 + 1000,
+  });
+  assert.equal(b4.taskId, "KD_SMP_T4");
+  const failPick = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T4", orderId: "KD_SMP_O4", state: "pickup_failed", nowUtcMs: T0 + 1100,
+  });
+  assert.equal(failPick.handled, true);
+  assert.equal(failPick.shipmentStatus, "ready_to_ship");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.samplePickupTaskId, undefined);
+  await scheduleFunnelSampleShipment(db, ports.logistics, { userId: u1._id, mode: "self_dropoff", trackingNo: "SF_RESHIP_888", nowUtcMs: T0 + 1200 });
+  const verSelf = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))!.version;
+  const selfStale = await handleKuaidi100Webhook(db, { thirdOrderId: `${f1Id}_sample`, taskId: "KD_SMP_T4", state: "picked_up", trackingNo: "YT_STALE", nowUtcMs: T0 + 1250 });
+  assert.equal(selfStale.handled, false);
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.sampleTrackingNo, "SF_RESHIP_888");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f1Id))?.version, verSelf);
+  const passed2 = await recordPhysicalSampleInspection(db, { userId: u1._id, trackingNo: "SF_RESHIP_888", passed: true, nowUtcMs: T0 + 1300 });
+  assert.equal(passed2.stage, "wait_capacity");
+
+  const bU2 = await scheduleFunnelSampleShipment(db, ports.logistics, {
+    userId: u2._id, mode: "auto_pickup", senderAddress: mkAddr("addr_u2_s", u2._id, "weaver_send"), receiverAddress: receiver, nowUtcMs: T0 + 1400,
+  });
+  assert.equal(bU2.taskId, "KD_SMP_T5");
+  await recordPhysicalSampleInspection(db, { userId: u2._id, trackingNo: "YT_SMP_005", passed: true, nowUtcMs: T0 + 1500 });
+  const f2Wait = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f2Id))!;
+  assert.equal(f2Wait.stage, "wait_capacity");
+  const nonInspectRes = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${f2Id}_sample`, taskId: "KD_SMP_T5", orderId: "KD_SMP_O5", state: "cancelled", nowUtcMs: T0 + 1600,
+  });
+  assert.equal(nonInspectRes.handled, false);
+  const f2After = (await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, f2Id))!;
+  assert.equal(f2After.stage, "wait_capacity");
+  assert.equal(f2After.version, f2Wait.version);
+
+  const dotUid = asUserId("usr.dot_pr08b");
+  const dotFid = recruitFunnelId(dotUid);
+  await db.insert(COLLECTIONS.RECRUIT_FUNNEL, {
+    _id: dotFid, userId: dotUid, stage: "sample_inspect", regionCheckPassed: true,
+    quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 0,
+    sampleShippingMode: "auto_pickup", samplePickupTaskId: "KD_DOT_T1", samplePickupOrderId: "KD_DOT_O1",
+    sampleShippedAt: T0, version: 1, updatedAt: T0,
+  });
+  const dotRes = await handleKuaidi100Webhook(db, {
+    thirdOrderId: `${dotFid}_sample`, taskId: "KD_DOT_T1", orderId: "KD_DOT_O1", state: "signed", trackingNo: "YT_DOT_1", nowUtcMs: T0 + 1700,
+  });
+  assert.equal(dotRes.handled, true);
+  assert.equal(dotRes.shipmentStatus, "signed");
+  assert.equal((await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, dotFid))?.sampleReceivedAt, T0 + 1700);
+
+  const raceUid = asUserId("usr_pr08b_cas5");
+  const raceFid = recruitFunnelId(raceUid);
+  await db.insert(COLLECTIONS.RECRUIT_FUNNEL, {
+    _id: raceFid, userId: raceUid, stage: "sample_inspect", regionCheckPassed: true,
+    quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 0,
+    sampleShippingMode: "auto_pickup", samplePickupTaskId: "KD_CAS5_T1", samplePickupOrderId: "KD_CAS5_O1",
+    sampleShippedAt: T0, version: 1, updatedAt: T0,
+  });
+  let casAttempt = 0;
+  const racingDb = Object.create(db) as typeof db;
+  const origAtomic = db.atomicUpdate.bind(db) as (col: string, id: string, guard: unknown, mutate: unknown) => Promise<{ updated: boolean; doc: unknown }>;
+  (racingDb as unknown as { atomicUpdate: typeof origAtomic }).atomicUpdate = async (col, id, guard, mutate) => {
+    if (col === COLLECTIONS.RECRUIT_FUNNEL && id === raceFid) {
+      casAttempt++;
+      await patchDoc<RecruitFunnelDoc>(db, COLLECTIONS.RECRUIT_FUNNEL, raceFid, (cur) => ({
+        ...cur, ...(casAttempt === 5 ? { sampleReceivedAt: T0 + 1800 } : {}), version: cur.version + 1, updatedAt: T0 + 1800,
+      }));
+      return { updated: false, doc: await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, raceFid) };
+    }
+    return origAtomic(col, id, guard, mutate);
+  };
+  const cas5Res = await handleKuaidi100Webhook(racingDb, {
+    thirdOrderId: `${raceFid}_sample`, taskId: "KD_CAS5_T1", orderId: "KD_CAS5_O1", state: "cancelled", nowUtcMs: T0 + 1850,
+  });
+  assert.equal(casAttempt, 5);
+  assert.equal(cas5Res.handled, false, "5th CAS conflict turning stale must return handled=false instead of throwing CAS_CONFLICT");
+  assert.equal(cas5Res.shipmentStatus, "signed");
 });
