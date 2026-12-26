@@ -219,10 +219,13 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
     ),
     tier2Rule(
       "buyer_create_order_strips_weaver_and_stock_links",
-      "buyer.createOrder strips reservedStockWeaverId, reservedStockDocId, and preferredWeaverId from response",
+      "buyer.createOrder projects response via explicit allowlist without reservedStockWeaverId, reservedStockDocId, or preferredWeaverId",
       (c) =>
-        /const\s*\{\s*reservedStockWeaverId\s*:\s*_w\s*,\s*reservedStockDocId\s*:\s*_s\s*,\s*\.\.\.safeRes\s*\}\s*=\s*res\s*;/.test(c)
-        && /return\s*\{\s*\.\.\.safeRes\s*,\s*order\s*:\s*stripOrderWeaverLinks\s*\(\s*res\.order\s*\)\s*\}\s*;/.test(c),
+        /const\s+projectOrder\s*=\s*\([^)]*\)\s*(?::[^=]+)?=>\s*pick\s*\(\s*order\s*,\s*["'][^"']+["']\s*\)/.test(c)
+        && /return\s*\{\s*\.\.\.pick\s*\(\s*res\s*,\s*["']timeExpireIso reused["']\s*\)\s*,\s*order\s*:\s*projectOrder\s*\(\s*res\.order\s*\)\s*,\s*payment\s*:\s*\{\s*\.\.\.pick\s*\(\s*res\.payment\s*,/.test(c)
+        && !/\b(?:reservedStockWeaverId|reservedStockDocId|preferredWeaverId)\b/.test(c)
+        && !/\bObject\.assign\b/.test(c)
+        && !/\.\.\.(?!pick\s*\(|optPayParams\s*\(|parseSaveAddressPayload\s*\(|args\b|\((?:latestRefund\b|preferredWeaverShortCode\b|res\.sellabilityByProductId\b|Object\.keys\(payload\)))/.test(c),
     ),
   ]),
   tier2Shell("packages/cloud/src/services/buyerMall/helpers.ts", [

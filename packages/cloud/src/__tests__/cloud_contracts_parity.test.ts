@@ -15,7 +15,7 @@ import {
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import { requireRecordArray } from "../kit/parse.ts";
-import { pick, pickList, pickNumRecord, pickOrNull, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
+import { pick, pickList, pickNumRecord, pickObjRecord, pickOrNull, pickStrProps, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
 import {
   REGISTERED_CLOUD_ACTIONS,
   dispatchCloudAction,
@@ -216,4 +216,45 @@ test("PR-20a: projection primitives construct explicit allowlist DTOs and weaver
   assert.equal(getterReads, 1);
   assert.deepEqual(sanitizeErrorDetails({ packageId: "pkg_1", bankCardEncrypted: "enc:v1:a", antiSelfTokens: ["t1"], buyerAddress: { detail: "x" }, scrubbedArr: [{ idCardHash: "h" }] }), { packageId: "pkg_1" });
   assert.equal(sanitizeErrorDetails({ idCardHash: "h1", unionid: "u1" }), undefined);
+});
+
+test("PR-20b: buyer contract outputs exclude weaver/stock/internal fields and projection pickObjRecord/pickStrProps enforce allowlists", () => {
+  type AssertExcluded<T, K extends PropertyKey> = Extract<keyof T, K> extends never ? true : false;
+  const _createTopNoStock: AssertExcluded<CloudActionOutput<"buyer.createOrder">, "reservedStockWeaverId" | "reservedStockDocId"> = true;
+  const _createOrderNoLinks: AssertExcluded<CloudActionOutput<"buyer.createOrder">["order"], "preferredWeaverId" | "reservedStockDocId" | "legalEntityId" | "doudianShopId" | "externalOrderId"> = true;
+  const _createPayNoInternal: AssertExcluded<CloudActionOutput<"buyer.createOrder">["payment"], "legalEntityId" | "wxFeeFen" | "rawNotifyAt"> = true;
+  const _listOrderNoLinks: AssertExcluded<CloudActionOutput<"buyer.listOrders">["orders"][number]["order"], "preferredWeaverId" | "reservedStockDocId" | "legalEntityId" | "doudianShopId" | "externalOrderId"> = true;
+  const _refundNoInternal: AssertExcluded<CloudActionOutput<"buyer.requestRefund">, "weaverCraftPolicy" | "restockQcPassed" | "operatorId" | "returnStationStatus" | "returnAdvanceFen" | "resaleOrderId" | "courierClaimStatus" | "version"> = true;
+  const _restockNoUser: AssertExcluded<CloudActionOutput<"buyer.subscribeRestock">, "userId"> = true;
+  const _ticketNoHandler: AssertExcluded<CloudActionOutput<"buyer.submitTicket">, "userId" | "role" | "handlerId" | "alertSeverity" | "version"> = true;
+  void [_createTopNoStock, _createOrderNoLinks, _createPayNoInternal, _listOrderNoLinks, _refundNoInternal, _restockNoUser, _ticketNoHandler];
+
+  assert.deepEqual(
+    pickObjRecord(
+      { prod_tz_token_01: { sellable: true, availableReadyUnits: 2, weaverId: "usr_w_1" }, weaverId: { sellable: true, availableReadyUnits: 1 }, injectedExtra: { sellable: true, availableReadyUnits: 9 }, bad: "x" },
+      (s: { sellable: boolean; availableReadyUnits: number; reason?: string }) => pick(s, "sellable availableReadyUnits reason"),
+      ["prod_tz_token_01"],
+    ),
+    { prod_tz_token_01: { sellable: true, availableReadyUnits: 2 } },
+  );
+  assert.deepEqual(
+    pickNumRecord({ "COOKIE-BEAR-01": 3, weaverId: 9, injectedExtra: 1 }, ["COOKIE-BEAR-01"]),
+    { "COOKIE-BEAR-01": 3 },
+  );
+
+  let reads = 0;
+  const paySrc: Record<string, unknown> = { appId: "wx1", nonceStr: "n1", buyerOpenid: "oid_x", extra: "drop", timeStamp: "enc:v1:iv:tag:ct", signType: "cloud://raw" };
+  Object.defineProperty(paySrc, "package", { enumerable: true, get: () => (++reads === 1 ? "prepay_id=p1" : "enc:v1:swap:tag:ct") });
+  assert.deepEqual(pickStrProps(paySrc, "appId timeStamp nonceStr package signType paySign"), { appId: "wx1", nonceStr: "n1", package: "prepay_id=p1" });
+  assert.equal(reads, 1);
+  assert.deepEqual(pickStrProps({ contactName: "买家甲", detail: "安福路20号", extra: "drop" }, "contactName detail"), { contactName: "买家甲", detail: "安福路20号" });
+  assert.deepEqual(pickStrProps(null, "productId title"), {});
+  assert.deepEqual(
+    sanitizeErrorDetails({ orderId: "ord_1", weaverId: "usr_w_1", stockDocId: "stk_1", contact: 13800009021, uri: "cloud://env/a.png", legalEntityId: "sole_prop" }, true),
+    { orderId: "ord_1" },
+  );
+  assert.deepEqual(
+    sanitizeErrorDetails({ decryptFailedWeavers: [{ weaverId: "usr_pay_corrupt" }] }, false),
+    { decryptFailedWeavers: [{ weaverId: "usr_pay_corrupt" }] },
+  );
 });

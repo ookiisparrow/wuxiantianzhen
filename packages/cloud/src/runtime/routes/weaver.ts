@@ -1,8 +1,8 @@
 import { AppError, ERROR_CODES, asAddressId, asPackageId, asSkuCode, asYarnClaimId } from "@wxtz/shared";
 import type {
-  CloudActionInput, PackageId, PackageItemSnapshot, PatternDoc, RecruitFunnelDoc, TicketDoc, UserDoc,
+  CloudActionInput, PackageId, PackageItemSnapshot, PatternDoc, RecruitFunnelDoc, UserDoc,
   WeaverDashboardFunnelView, WeaverDashboardPackageView, WeaverDashboardSafeUserView, WeaverSafePackageItemView,
-  WeaverSafePatternView, WeaverSafeTicketView, WeaverSafeYarnClaimView, WeaverSafeYarnView, YarnCatalogDoc, YarnClaimDoc,
+  WeaverSafePatternView, WeaverSafeYarnClaimView, WeaverSafeYarnView, YarnCatalogDoc, YarnClaimDoc,
 } from "@wxtz/shared";
 import { CLIENT_SAFE_USER_KEYS, sanitizeUserForClient } from "../../kit/crypto.ts";
 import { optionalBoolean, optionalInt, optionalPositiveInt, optionalString, optionalStringArray, parseYarnQtyItems, requireBoolean, requireBoundedInt, requireEnum, requirePlainObject, requireString } from "../../kit/parse.ts";
@@ -15,7 +15,7 @@ import * as weaverPortal from "../../services/weaverPortalService.ts";
 import { recordAdminAudit } from "../adminJwt.ts";
 import { isRawCloudMediaUri, mapObjects, omitFromAllowlist, pick, pickKeys, pickList, pickNumRecord, pickOrNull, pickStrArr, pickStrRecord } from "../projection.ts";
 import { assertApprovedWeaver, requireApprovedWeaver, requireMiniProgramUser } from "./guards.ts";
-import { MAX_UGC_IMAGES_PER_REQUEST, getConfigInt, handleTicketList, handleTicketSubmit, parseSaveAddressPayload, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
+import { MAX_UGC_IMAGES_PER_REQUEST, SAFE_ADDRESS_SPEC, getConfigInt, handleTicketList, handleTicketSubmit, parseSaveAddressPayload, submitImageChecksBatch, validateTrackingNo } from "./helpers.ts";
 import { defineRoutes } from "./types.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
@@ -33,7 +33,6 @@ const WEAVER_USER_KEYS = [
   ...omitFromAllowlist(CLIENT_SAFE_USER_KEYS, ["buyerOpenid", "weaverOpenid", "unionid", "legacyBuyerOpenids", "legacyWeaverOpenids", "legacyUnionids", "poolTier"] as const),
   "hasBankCard", "bankCardMasked",
 ] as const;
-const ADDRESS_SPEC = "_id ownerUserId type contactName contactPhone province city district detail isDefault createdAt updatedAt";
 const FUNNEL_SPEC = "_id userId stage examSampleCode trialAttempts sampleShippingMode sampleTrackingNo samplePickupWindow samplePickupCode sampleShippedAt starterKitStatus starterKitTrackingNo starterKitCarrier starterKitShippedAt starterKitReceivedAt updatedAt";
 const DASH_FUNNEL_SPEC = "stage portfolioSubmitted portfolioApproved portfolioRejected portfolioRejectReason examSampleCode trialSubmitted trialAttempts trialReviewStatus trialRejected trialRejectReason sampleShippingMode sampleTrackingNo samplePickupWindow samplePickupCode sampleShippedAt cooldownUntil canReapply";
 const PKG_BASE_SPEC = "_id channel buyerProvince buyerCity totalMin status queueSeq isReadyStockReuse reviewMode bagQrCode earlyRefundPendingAt pendingStockQcAt aftersaleState stallPromptedAt acceptedAt dueAt shippedAt signedAt settleEligibleAt updatedAt";
@@ -79,7 +78,6 @@ const projectPattern = (pat: PatternDoc): WeaverSafePatternView => ({
   ...pick(pat, "_id skuCode version status updatedAt"),
   parts: mapObjects(pat.parts, (pt) => ({ ...pick(pt, "partName moduleId"), steps: mapObjects(pt.steps, projectPatternStep) })),
 });
-const projectTicket = (t: TicketDoc): WeaverSafeTicketView => ({ ...pick(t, "_id type relatedId content voiceFileId status reply createdAt updatedAt"), photoFileIds: pickStrArr(t.photoFileIds) });
 
 async function loadHeadPattern({ ctx, now }: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>, includeSignedUrls = false) {
   const u = await requireApprovedWeaver(ctx), rawSku = optionalString(p.skuCode, "skuCode", 64);
@@ -127,7 +125,7 @@ export const routes = defineRoutes({
   "weaver.confirmStarterKitReceived": withWeaver(async ({ ctx, now }, _p, u) => projectFunnel(await funnelSvc.confirmStarterKitReceived(ctx.db, { userId: u._id, nowUtcMs: now }))),
   "weaver.dashboard": withWeaver(async ({ ctx, now }, _p, u) => {
     const raw = await weaverPortal.loadWeaverDashboardData(ctx.db, u, now, supply.computeRedeemableSkeins, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN);
-    const defaultAddress = pickOrNull(raw.defaultAddress, ADDRESS_SPEC);
+    const defaultAddress = pickOrNull(raw.defaultAddress, SAFE_ADDRESS_SPEC);
     return {
       user: sanitizeWeaverUserForDashboard(u), defaultAddress: defaultAddress ?? null,
       funnel: projectDashFunnel(raw.funnel),
@@ -139,7 +137,7 @@ export const routes = defineRoutes({
     };
   }),
   "weaver.saveBankCard": withWeaver(async ({ ctx, now, bankCryptoSecret }, p, u) => pick(await supply.bindWeaverBankCard(ctx.db, { weaverId: u._id, realName: requireString(p.realName, "realName", 64), bankName: requireString(p.bankName, "bankName", 64), bankCardNo: requireString(p.bankCardNo, "bankCardNo", 32), bankCryptoSecret: bankCryptoSecret ?? "", nowUtcMs: now }), "weaverId realName bankName bankCardLast4 bankCardMasked verifyLevel")),
-  "weaver.saveAddress": withWeaver(async ({ ctx, now }, p, u) => pick(await weaverPortal.saveWeaverSendAddress(ctx.db, u, parseSaveAddressPayload(p), now), ADDRESS_SPEC)),
+  "weaver.saveAddress": withWeaver(async ({ ctx, now }, p, u) => pick(await weaverPortal.saveWeaverSendAddress(ctx.db, u, parseSaveAddressPayload(p), now), SAFE_ADDRESS_SPEC)),
   "weaver.reportTrackingNo": withApproved(async ({ ctx, now }, p, u) => {
     const res = await fulfillment.weaverReportTrackingNo(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, trackingNo: reqTrackNo(p), carrierCode: optCarrier(p), nowUtcMs: now });
     return { shipment: pick(res.shipment, SHIPMENT_SPEC), labelVerifiedAt: res.labelVerifiedAt };
@@ -189,6 +187,6 @@ export const routes = defineRoutes({
   }),
   "weaver.setAcceptingOrders": withWeaver(async ({ ctx, now }, p, u) => sanitizeWeaverUserForDashboard(await governance.setWeaverOrderAcceptance(ctx.db, { weaverId: u._id, acceptingOrders: requireBoolean(p.acceptingOrders, "acceptingOrders"), pauseUntil: optionalInt(p.pauseUntil, "pauseUntil"), restDays: p.restDays !== undefined ? optionalStringArray(p.restDays, "restDays", 90, 32) : undefined, nowUtcMs: now }))),
   "weaver.requestExit": withWeaver(async ({ ctx, now }, _p, u) => pick(await governance.requestWeaverExit(ctx.db, { weaverId: u._id, paymentPort: ctx.ports.payment, nowUtcMs: now }), "refundedFen wxRefundId")),
-  "weaver.submitTicket": async (rc, p) => projectTicket(await handleTicketSubmit(rc, p, "weaver", "other")),
-  "weaver.myTickets": async (rc, p) => (await handleTicketList(rc, p, "weaver")).map(projectTicket),
+  "weaver.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "weaver", "other"),
+  "weaver.myTickets": (rc, p) => handleTicketList(rc, p, "weaver"),
 });

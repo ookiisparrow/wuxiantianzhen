@@ -2234,3 +2234,64 @@ test("Architecture guard: PR-20a enforces router error-details redaction and exp
   const liveFiles = [ROUTER_FILE, WEAVER_ROUTE, PORTAL_SVC].map((rel) => ({ rel, content: fs.readFileSync(path.join(ROOT, rel), "utf8") }));
   assert.deepEqual(scan(liveFiles), []);
 });
+
+test("Architecture guard: PR-20b enforces explicit allowlist projections on buyer routes and shared ticket helper", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const BUYER_ROUTE = "packages/cloud/src/runtime/routes/buyer.ts";
+  const ROUTE_HELPERS = "packages/cloud/src/runtime/routes/helpers.ts";
+  const ANY_REST_DESTRUCTURE_RE = /(?:const|let|var)\s*\{[^}]*,\s*\.\.\.[A-Za-z_$][\w$]*\s*\}\s*=/;
+  const BUYER_ACTIONS = [
+    "buyer.listCatalog", "buyer.saveAddress", "buyer.checkSellability", "buyer.createOrder", "buyer.listOrders",
+    "buyer.confirmReceipt", "buyer.requestRefund", "buyer.subscribeRestock", "buyer.submitTicket", "buyer.myTickets", "buyer.claimPassport",
+  ];
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (rel === BUYER_ROUTE) {
+        if (!clean.includes('from "../projection.ts"') || !clean.includes("pick(") || ANY_REST_DESTRUCTURE_RE.test(clean) || /\bstripOrderWeaverLinks\b|\.\.\.res\b|\.\.\.safeRes\b|\bObject\.assign\b/.test(clean)) {
+          out.push(`${rel}: buyer routes must project DTOs via ../projection.ts allowlist without blacklist destructuring or raw ...res spread`);
+        }
+        const routeIdx = BUYER_ACTIONS.map((a) => ({ a, i: clean.indexOf(`"${a}":`) })).filter((x) => x.i >= 0).sort((x, y) => x.i - y.i);
+        if (routeIdx.length === BUYER_ACTIONS.length) {
+          for (let k = 0; k < routeIdx.length; k++) {
+            const slice = clean.slice(routeIdx[k]!.i, routeIdx[k + 1]?.i ?? clean.length);
+            const ok = /\b(?:pick|pickOrNull|projectOrder|handleTicketSubmit|handleTicketList)\s*\(/.test(slice);
+            if (!ok) out.push(`${rel}: route ${routeIdx[k]!.a} must explicitly project its return DTO`);
+          }
+        }
+      }
+      if (rel === ROUTE_HELPERS) {
+        if (!clean.includes('from "../projection.ts"')) out.push(`${rel}: must import ../projection.ts`);
+        if (!/const\s+projectSafeTicket\s*=\s*\([^)]*\)\s*(?::[^=]+)?=>\s*\(\s*\{\s*\.\.\.pick\s*\(/.test(clean)) {
+          out.push(`${rel}: projectSafeTicket must project via pick() allowlist`);
+        }
+        if (!/return\s+projectSafeTicket\s*\(\s*await\s+submitTicket\s*\(/.test(clean) || !/return\s+mapObjects\s*\(\s*await\s+listTickets\s*\([\s\S]*?,\s*projectSafeTicket\s*\)/.test(clean)) {
+          out.push(`${rel}: both handleTicketSubmit and handleTicketList must project tickets via projectSafeTicket`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = () => pick(doc, "_id");' },
+    { rel: ROUTE_HELPERS, content: 'import { mapObjects, pick } from "../projection.ts"; const projectSafeTicket = (t) => ({ ...pick(t, "_id") }); export async function a() { return projectSafeTicket(await submitTicket()); } export async function b() { return mapObjects(await listTickets(), projectSafeTicket); }' },
+  ]).length, 0);
+
+  const liveBuyer = fs.readFileSync(path.join(ROOT, BUYER_ROUTE), "utf8");
+  const liveHelpers = fs.readFileSync(path.join(ROOT, ROUTE_HELPERS), "utf8");
+
+  for (const bad of [
+    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; const fn = (res) => { const { reservedStockWeaverId, ...publicRes } = res; return publicRes; };' },
+    { rel: BUYER_ROUTE, content: 'import { pick } from "../projection.ts"; export const r = (res) => ({ ...res, order: pick(res.order, "_id") });' },
+    { rel: BUYER_ROUTE, content: liveBuyer.replace(/"buyer\.requestRefund":[^\n]+/, '"buyer.requestRefund": withBuyer(async ({ ctx, now }, p, u) => mall.requestMpBuyerRefund(ctx.db, { orderId: asOrderId("o"), buyerUserId: u._id, reason: "", nowUtcMs: now })),') },
+    { rel: ROUTE_HELPERS, content: liveHelpers.replace(/const projectSafeTicket =[\s\S]*?;/, "const projectSafeTicket = (t) => t;") },
+    { rel: ROUTE_HELPERS, content: liveHelpers.replace(/return mapObjects\(await listTickets[\s\S]*?\);/, "return listTickets(ctx.db, {});") },
+  ]) {
+    assert.ok(scan([bad]).length >= 1, `expected PR-20b guard violation for ${bad.rel}`);
+  }
+
+  assert.deepEqual(scan([{ rel: BUYER_ROUTE, content: liveBuyer }, { rel: ROUTE_HELPERS, content: liveHelpers }]), []);
+});
