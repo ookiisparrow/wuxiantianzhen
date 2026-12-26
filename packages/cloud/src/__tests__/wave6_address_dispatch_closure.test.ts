@@ -1,24 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, AppError, asNotificationId, asOrderId, asTicketId,
-  type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
+  COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, REVIEW_REJECT_PART_TAGS, AppError, asBagStickerId, asNotificationId, asOrderId, asTicketId, formatCstYmd,
+  type BagStickerDoc, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
-import { InMemoryDb, assertUniversalSingleDocInvariant, matchesDbFilter, type DbFilter } from "../kit/db.ts";
+import { buildBuyerAntiSelfTokens } from "../kit/auth.ts";
+import { InMemoryDb, assertUniversalSingleDocInvariant, atomicPatchStateDoc, matchesDbFilter, type DbFilter } from "../kit/db.ts";
 import { WxCloudDbAdapter, type WxCloudDatabase, type WxCloudQuery } from "../runtime/wxCloudAdapter.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { generateBagStickerBatch } from "../services/catalogAdmin.ts";
 import {
-  dispatchPoolTick, respondDispatchOffer, sweepOffersAndStalledPackages,
+  dispatchPoolTick, getHeadPatternForWeaver, respondDispatchOffer, sweepOffersAndStalledPackages,
 } from "../services/dispatch.ts";
+import {
+  getBlindReviewCardForReviewer, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
+  sweepUnscheduledMpPickups, upsertReviewerAccount, weaverReportCourierNoShow, weaverReportTrackingNo,
+} from "../services/fulfillment.ts";
 import { setWeaverOrderAcceptance } from "../services/governance.ts";
 import {
   commitDouyinImport, getDoudianCopilotStateSnapshot, resetCancelledDouyinPickup,
 } from "../services/douyinCsv.ts";
 import { resolvePoolMergeMin } from "../services/douyinCsv/mergeBudget.ts";
-import { dispatchOfferId, shipmentId, weaverStockId } from "../kit/ids.ts";
+import { bagStickerId, dispatchOfferId, shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
-  T0, createHarness, mkOffer, mkPkg, mkShipment, mkStock, mkWeaver, putMany, seedCatalog,
+  T0, createHarness, mkAddr, mkOffer, mkOrder, mkPkg, mkReview, mkShipment, mkSnap, mkSticker, mkStock, mkWeaver, putMany, seedCatalog,
 } from "./_helpers.ts";
 
 test("Wave 6 [M2-03]: dirty_addr_changed emits cancelOnly tasks for ready_to_ship & manual_hold, and resetCancelledDouyinPickup accepts manual_hold with trackingNo CAS", async () => {
@@ -407,4 +412,525 @@ test("dispatchPoolTick quarantines pre-existing empty-orderIds packages into man
       `expected manual_hold with non-array orderIds (${JSON.stringify(nonArrayOrderIds)}) to fail closed`,
     );
   }
+});
+
+test("PR-17.1: dual-channel dispatch -> reject/redispatch -> accept -> head-of-queue & capacity -> submit -> blind QC reject/pass -> seal", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const wMp1 = mkWeaver("usr_pr17_mp1", {
+    weaverNo: "ZJ26701", pool: "mp", acceptingOrders: true, dailyCapacityMin: 120,
+    cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", defaultSendAddrId: "addr_pr17_mp1",
+  });
+  const wMp2 = mkWeaver("usr_pr17_mp2", {
+    weaverNo: "ZJ26702", pool: "mp", acceptingOrders: true, dailyCapacityMin: 120,
+    cityQuotaKey: "浙江省-宁波市", regionCode: "jzh", defaultSendAddrId: "addr_pr17_mp2",
+  });
+  const wLive1 = mkWeaver("usr_pr17_live1", {
+    weaverNo: "ZJ26703", pool: "live", acceptingOrders: true, dailyCapacityMin: 120,
+    doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26703-甲",
+    cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", defaultSendAddrId: "addr_pr17_live1",
+  });
+  const wLive2 = mkWeaver("usr_pr17_live2", {
+    weaverNo: "ZJ26704", pool: "live", acceptingOrders: true, dailyCapacityMin: 120,
+    doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26704-乙",
+    cityQuotaKey: "浙江省-温州市", regionCode: "jzh", defaultSendAddrId: "addr_pr17_live2",
+  });
+  const wLiveOtherShop = mkWeaver("usr_pr17_live_d2", {
+    weaverNo: "ZJ26705", pool: "live", acceptingOrders: true, dailyCapacityMin: 240,
+    doudianShopId: "D2", doudianAddrSyncState: "synced", doudianAddressAlias: "D2-ZJ26705-丙",
+    cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", defaultSendAddrId: "addr_pr17_live_d2",
+  });
+  const pkgMp = mkPkg("pkg_pr17_mp", {
+    channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_pr17_mp"], status: "waiting_dispatch",
+    dispatchableAt: T0 - MINUTE_MS, totalMin: 60, reviewMode: "required", buyerProvince: "浙江省",
+  });
+  const pkgDy = mkPkg("pkg_pr17_dy", {
+    channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", orderIds: ["ord_pr17_dy"],
+    externalOrderIds: ["DY_PR17_001"], status: "waiting_dispatch",
+    dispatchableAt: T0 - MINUTE_MS, totalMin: 60, reviewMode: "required", buyerProvince: "浙江省",
+  });
+  const pkgMpOverCap = mkPkg("pkg_pr17_mp_cap", {
+    channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_pr17_mp_cap"], status: "waiting_dispatch",
+    dispatchableAt: T0 - MINUTE_MS, totalMin: 360, reviewMode: "required", buyerProvince: "浙江省",
+  });
+  const pkgDyInCap = mkPkg("pkg_pr17_dy_cap", {
+    channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", orderIds: ["ord_pr17_dy_cap"],
+    externalOrderIds: ["DY_PR17_002"], status: "waiting_dispatch",
+    dispatchableAt: T0 - MINUTE_MS, totalMin: 300, reviewMode: "required", buyerProvince: "浙江省",
+  });
+  const rev = await upsertReviewerAccount(h.db, { username: "rev_pr17", password: "Password123!", displayName: "盲审PR17", nowUtcMs: T0 });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wMp1], [COLLECTIONS.USERS, wMp2], [COLLECTIONS.USERS, wLive1], [COLLECTIONS.USERS, wLive2], [COLLECTIONS.USERS, wLiveOtherShop],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_mp1", wMp1._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_mp2", wMp2._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_live1", wLive1._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_live2", wLive2._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_live_d2", wLiveOtherShop._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_buyer", "usr_buyer_default", "buyer_recv")],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_mp", { receiverAddrId: "addr_pr17_buyer" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_dy", { channel: "douyin_online" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_mp_cap", { receiverAddrId: "addr_pr17_buyer" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_dy_cap", { channel: "douyin_online" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMp], [COLLECTIONS.ORDER_PACKAGES, pkgDy],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpOverCap], [COLLECTIONS.ORDER_PACKAGES, pkgDyInCap],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-MP-01", wMp2._id)],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-DY-01", wLive2._id)],
+  ]);
+
+  const tick1 = await dispatchPoolTick(h.db, { nowUtcMs: T0, mpHorizonDays: 2, liveHorizonDays: 5 });
+  assert.equal(tick1.dispatchedCount, 3);
+  assert.equal(tick1.movedToManualHold, 1);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMpOverCap._id))?.status, "manual_hold");
+  const mpOff1 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMp._id);
+  const dyOff1 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDy._id);
+  const dyCapOff = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDyInCap._id);
+  assert.ok(mpOff1?.assignedWeaverId === wMp1._id || mpOff1?.assignedWeaverId === wMp2._id, "mp_wechat should prefer mp pool over live pool");
+  assert.ok(dyOff1?.assignedWeaverId === wLive1._id || dyOff1?.assignedWeaverId === wLive2._id, "douyin_online must only route to matching D1 synced live weaver");
+  assert.notEqual(dyOff1?.assignedWeaverId, wLiveOtherShop._id);
+  assert.notEqual(dyCapOff?.assignedWeaverId, wLiveOtherShop._id);
+
+  const firstMpWeaver = mpOff1!.assignedWeaverId!;
+  const firstDyWeaver = dyOff1!.assignedWeaverId!;
+  assert.equal((await respondDispatchOffer(h.db, { packageId: pkgMp._id, weaverId: firstMpWeaver, action: "reject", nowUtcMs: T0 + 1000 })).status, "waiting_dispatch");
+  assert.equal((await respondDispatchOffer(h.db, { packageId: pkgDy._id, weaverId: firstDyWeaver, action: "reject", nowUtcMs: T0 + 1000 })).status, "waiting_dispatch");
+  const tick2 = await dispatchPoolTick(h.db, { nowUtcMs: T0 + 2000, mpHorizonDays: 2, liveHorizonDays: 5 });
+  assert.equal(tick2.dispatchedCount, 2);
+  const mpOff2 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMp._id);
+  const dyOff2 = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDy._id);
+  assert.notEqual(mpOff2?.assignedWeaverId, firstMpWeaver);
+  assert.notEqual(dyOff2?.assignedWeaverId, firstDyWeaver);
+  const finalMpWeaver = mpOff2!.assignedWeaverId!;
+  const finalDyWeaver = dyOff2!.assignedWeaverId!;
+  await putMany(h.db, [
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-MP-WIN", finalMpWeaver)],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-DY-WIN", finalDyWeaver)],
+  ]);
+
+  const accMp = await respondDispatchOffer(h.db, { packageId: pkgMp._id, weaverId: finalMpWeaver, action: "accept", nowUtcMs: T0 + 3000 });
+  const accDy = await respondDispatchOffer(h.db, { packageId: pkgDy._id, weaverId: finalDyWeaver, action: "accept", nowUtcMs: T0 + 3000 });
+  assert.deepEqual([accMp.status, accMp.queueSeq], ["making", 1]);
+  assert.deepEqual([accDy.status, accDy.queueSeq], ["making", 1]);
+
+  const pkgMp2 = mkPkg("pkg_pr17_mp_q2", {
+    channel: "mp_wechat", status: "offered", assignedWeaverId: finalMpWeaver, attemptCount: 1, totalMin: 60, reviewMode: "required",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, pkgMp2],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgMp2._id, 1), pkgMp2._id, finalMpWeaver, { expireAt: T0 + HOUR_MS })],
+  ]);
+  const accMp2 = await respondDispatchOffer(h.db, { packageId: pkgMp2._id, weaverId: finalMpWeaver, action: "accept", nowUtcMs: T0 + 3500 });
+  assert.equal(accMp2.queueSeq, 2);
+  await assert.rejects(
+    () => getHeadPatternForWeaver(h.db, { packageId: pkgMp2._id, weaverId: finalMpWeaver, nowUtcMs: T0 + 3600 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "non-head package must not unlock pattern",
+  );
+  await assert.rejects(
+    () => submitFinishedWork(h.db, { packageId: pkgMp2._id, weaverId: finalMpWeaver, photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" }, imageHashes: ["h_q2"], nowUtcMs: T0 + 3600 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "non-head package must not submit finished work",
+  );
+  const pat = await getHeadPatternForWeaver(h.db, { packageId: pkgMp._id, weaverId: finalMpWeaver, nowUtcMs: T0 + 3700 });
+  assert.ok(pat.pattern._id);
+
+  const subMp1 = await submitFinishedWork(h.db, {
+    packageId: pkgMp._id, weaverId: finalMpWeaver,
+    photoSlots: { frontOnScaleCard: "cloud://mp_f1.jpg", sidePlumpness: "cloud://mp_s1.jpg" },
+    imageHashes: ["h_pr17_mp1"], nowUtcMs: T0 + 4000,
+  });
+  assert.equal(subMp1.nextStatus, "photo_review");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMp2._id))?.queueSeq, 2);
+  const blindCard = await getBlindReviewCardForReviewer(h.db, { reviewId: subMp1.reviewId!, reviewerId: rev._id });
+  assert.equal("weaverId" in blindCard, false);
+  await submitReviewerDecision(h.db, {
+    reviewId: subMp1.reviewId!, reviewerId: rev._id, verdict: "reject", partTags: [REVIEW_REJECT_PART_TAGS[0]!], dwellMs: 2500, nowUtcMs: T0 + 5000,
+  });
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMp._id))?.status, "making");
+  await assert.rejects(
+    () => sealAndSubmitShipment(h.db, {
+      packageId: pkgMp._id, weaverId: finalMpWeaver, bagStickerCode: "PR17-MP-WIN", sealedPhotoFileId: "cloud://seal_fail.jpg",
+      logisticsPort: h.ports.logistics, nowUtcMs: T0 + 5100,
+    }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "QC-rejected package must never be sealable/shippable",
+  );
+  assert.equal(await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgMp._id)), null);
+
+  const subMp2 = await submitFinishedWork(h.db, {
+    packageId: pkgMp._id, weaverId: finalMpWeaver,
+    photoSlots: { frontOnScaleCard: "cloud://mp_f2.jpg", sidePlumpness: "cloud://mp_s2.jpg" },
+    imageHashes: ["h_pr17_mp2"], nowUtcMs: T0 + 6000,
+  });
+  const subDy = await submitFinishedWork(h.db, {
+    packageId: pkgDy._id, weaverId: finalDyWeaver,
+    photoSlots: { frontOnScaleCard: "cloud://dy_f1.jpg", sidePlumpness: "cloud://dy_s1.jpg" },
+    imageHashes: ["h_pr17_dy1"], nowUtcMs: T0 + 6000,
+  });
+  await submitReviewerDecision(h.db, { reviewId: subMp2.reviewId!, reviewerId: rev._id, verdict: "pass", dwellMs: 2500, nowUtcMs: T0 + 7000 });
+  await submitReviewerDecision(h.db, { reviewId: subDy.reviewId!, reviewerId: rev._id, verdict: "exquisite", dwellMs: 2500, nowUtcMs: T0 + 7000 });
+
+  const pickupsBefore = h.ports.logs.pickups.length;
+  const sealMp = await sealAndSubmitShipment(h.db, {
+    packageId: pkgMp._id, weaverId: finalMpWeaver, bagStickerCode: "PR17-MP-WIN", sealedPhotoFileId: "cloud://mp_seal.jpg",
+    logisticsPort: h.ports.logistics, shippingPort: h.ports.shipping, nowUtcMs: T0 + 8000,
+  });
+  assert.equal(sealMp.status, "ready_to_ship");
+  assert.equal(sealMp.expectedPickupText, undefined);
+  assert.equal(h.ports.logs.pickups.length, pickupsBefore + 1, "mp_wechat seal must schedule kuaidi100 pickup once");
+  const mpShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgMp._id));
+  assert.equal(mpShip?.fulfillMode, "kuaidi100_pickup");
+  assert.equal(mpShip?.receiverAddrId, "addr_pr17_buyer");
+  assert.equal(mpShip?.doudianAddressAlias, undefined);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMp2._id))?.queueSeq, 1);
+
+  const pickupsBeforeDy = h.ports.logs.pickups.length;
+  const sealDy = await sealAndSubmitShipment(h.db, {
+    packageId: pkgDy._id, weaverId: finalDyWeaver, bagStickerCode: "PR17-DY-WIN", sealedPhotoFileId: "cloud://dy_seal.jpg",
+    logisticsPort: h.ports.logistics, shippingPort: h.ports.shipping, nowUtcMs: T0 + 8000,
+  });
+  assert.equal(sealDy.status, "ready_to_ship");
+  assert.ok(sealDy.expectedPickupText, "douyin_online seal must compute expectedPickupText");
+  assert.equal(h.ports.logs.pickups.length, pickupsBeforeDy, "douyin_online seal must NOT call kuaidi100 pickup");
+  const dyShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgDy._id));
+  assert.equal(dyShip?.fulfillMode, "douyin_online");
+  assert.equal(dyShip?.receiverAddrId, undefined);
+  assert.ok(dyShip?.doudianAddressAlias?.startsWith("D1-"));
+});
+
+test("PR-17.2: concurrent and sequential duplicate sealing produce zero duplicate shipments/pickups across both channels", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const wMp = mkWeaver("usr_pr17_dup_mp", { weaverNo: "ZJ26711", pool: "mp", defaultSendAddrId: "addr_pr17_d_mp" });
+  const wDy = mkWeaver("usr_pr17_dup_dy", {
+    weaverNo: "ZJ26712", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced",
+    doudianAddressAlias: "D1-ZJ26712-重封", defaultSendAddrId: "addr_pr17_d_dy",
+  });
+  const pkgMp = mkPkg("pkg_pr17_dup_mp", {
+    channel: "mp_wechat", orderIds: ["ord_pr17_dup_mp"], assignedWeaverId: wMp._id, status: "awaiting_seal",
+  });
+  const pkgDy = mkPkg("pkg_pr17_dup_dy", {
+    channel: "douyin_online", poolTarget: "live", doudianShopId: "D1", orderIds: ["ord_pr17_dup_dy"],
+    externalOrderIds: ["DY_DUP_1"], assignedWeaverId: wDy._id, status: "awaiting_seal",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wMp], [COLLECTIONS.USERS, wDy],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_d_mp", wMp._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_d_dy", wDy._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_d_recv", "usr_buyer_default", "buyer_recv")],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_dup_mp", { receiverAddrId: "addr_pr17_d_recv" })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_dup_dy", { channel: "douyin_online" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMp], [COLLECTIONS.ORDER_PACKAGES, pkgDy],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-DUP-MP", wMp._id)],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-DUP-DY", wDy._id)],
+  ]);
+
+  const mpRace = await Promise.allSettled([
+    sealAndSubmitShipment(h.db, { packageId: pkgMp._id, weaverId: wMp._id, bagStickerCode: "PR17-DUP-MP", sealedPhotoFileId: "cloud://s_mp.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 100 }),
+    sealAndSubmitShipment(h.db, { packageId: pkgMp._id, weaverId: wMp._id, bagStickerCode: "PR17-DUP-MP", sealedPhotoFileId: "cloud://s_mp.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 100 }),
+  ]);
+  assert.equal(mpRace.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(mpRace.filter((r) => r.status === "rejected").length, 1);
+  assert.equal(h.ports.logs.pickups.length, 1, "concurrent MP seal must call scheduleDoorstepPickup strictly once");
+
+  const dyRace = await Promise.allSettled([
+    sealAndSubmitShipment(h.db, { packageId: pkgDy._id, weaverId: wDy._id, bagStickerCode: "PR17-DUP-DY", sealedPhotoFileId: "cloud://s_dy.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 100 }),
+    sealAndSubmitShipment(h.db, { packageId: pkgDy._id, weaverId: wDy._id, bagStickerCode: "PR17-DUP-DY", sealedPhotoFileId: "cloud://s_dy.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 100 }),
+  ]);
+  assert.equal(dyRace.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(dyRace.filter((r) => r.status === "rejected").length, 1);
+  assert.equal(h.ports.logs.pickups.length, 1, "concurrent Douyin seal must make zero kuaidi100 calls");
+
+  await assert.rejects(
+    () => sealAndSubmitShipment(h.db, { packageId: pkgMp._id, weaverId: wMp._id, bagStickerCode: "PR17-DUP-MP", sealedPhotoFileId: "cloud://s_mp.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 200 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+  );
+  await assert.rejects(
+    () => sealAndSubmitShipment(h.db, { packageId: pkgDy._id, weaverId: wDy._id, bagStickerCode: "PR17-DUP-DY", sealedPhotoFileId: "cloud://s_dy.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 200 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+  );
+  assert.equal((await h.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: pkgMp._id })).length, 1);
+  assert.equal((await h.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: pkgDy._id })).length, 1);
+  assert.equal((await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, asBagStickerId(bagStickerId("PR17-DUP-MP"))))?.boundPackageId, pkgMp._id);
+  assert.equal(h.ports.logs.pickups.length, 1);
+});
+
+test("PR-17.3: dispatch tx eligibility TOCTOU, accept penalty/unsealed-head seq, skip-QC head-of-queue TOCTOU, and channel sweep/noshow guards", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const wCreditDrop = mkWeaver("usr_pr17_cdrop", { weaverNo: "ZJ26721", pool: "mp", acceptingOrders: true, creditScore: 80, dailyCapacityMin: 240 });
+  const pkgCredit = mkPkg("pkg_pr17_cdrop", { channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - MINUTE_MS, totalMin: 60 });
+  await putMany(h.db, [[COLLECTIONS.USERS, wCreditDrop], [COLLECTIONS.ORDER_PACKAGES, pkgCredit]]);
+
+  const origTx = h.db.transaction.bind(h.db);
+  let dropped = false;
+  const creditRaceDb = Object.create(h.db) as InMemoryDb;
+  creditRaceDb.transaction = async (fn) => {
+    if (!dropped) {
+      dropped = true;
+      await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wCreditDrop._id, () => true, (u) => ({ ...u, creditScore: 50, updatedAt: T0 + 1 }));
+    }
+    return origTx(fn);
+  };
+  const tickDrop = await dispatchPoolTick(creditRaceDb, { nowUtcMs: T0 });
+  assert.equal(tickDrop.dispatchedCount, 0, "in-tx creditScore drop must abort dispatch");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgCredit._id))?.status, "waiting_dispatch");
+
+  const hRest = createHarness();
+  await seedCatalog(hRest.db, { now: T0 });
+  const todayYmd = formatCstYmd(T0);
+  const wRest = mkWeaver("usr_pr17_rest", { weaverNo: "ZJ26722", pool: "mp", acceptingOrders: true, dailyCapacityMin: 240 });
+  const pkgRest = mkPkg("pkg_pr17_rest", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - MINUTE_MS, isReadyStockReuse: true, totalMin: 60,
+  });
+  await putMany(hRest.db, [
+    [COLLECTIONS.USERS, wRest],
+    [COLLECTIONS.ORDER_PACKAGES, pkgRest],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wRest._id, "TZ-SASA-01", { availableQty: 1, reservedQty: 0, reservations: [] })],
+  ]);
+  const origRestTx = hRest.db.transaction.bind(hRest.db);
+  let rested = false;
+  const restRaceDb = Object.create(hRest.db) as InMemoryDb;
+  restRaceDb.transaction = async (fn) => {
+    if (!rested) {
+      rested = true;
+      await hRest.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wRest._id, () => true, (u) => ({ ...u, restDays: [todayYmd], updatedAt: T0 + 1 }));
+    }
+    return origRestTx(fn);
+  };
+  const tickRest = await dispatchPoolTick(restRaceDb, { nowUtcMs: T0 });
+  assert.equal(tickRest.dispatchedCount, 0, "in-tx restDays update must abort ready-stock dispatch");
+  assert.equal((await hRest.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgRest._id))?.status, "waiting_dispatch");
+
+  const wPen = mkWeaver("usr_pr17_pen", { weaverNo: "ZJ26723", pool: "mp", penaltyPauseUntil: T0 + DAY_MS });
+  const pkgPen = mkPkg("pkg_pr17_pen", { channel: "mp_wechat", status: "offered", assignedWeaverId: wPen._id, attemptCount: 1 });
+  const wHead = mkWeaver("usr_pr17_head", { weaverNo: "ZJ26724", pool: "mp", defaultSendAddrId: "addr_pr17_head" });
+  const pkgSealHead = mkPkg("pkg_pr17_shead", { channel: "mp_wechat", status: "awaiting_seal", assignedWeaverId: wHead._id });
+  const pkgNewOffer = mkPkg("pkg_pr17_newoff", { channel: "mp_wechat", status: "offered", assignedWeaverId: wHead._id, attemptCount: 1 });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wPen], [COLLECTIONS.ORDER_PACKAGES, pkgPen],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgPen._id, 1), pkgPen._id, wPen._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.USERS, wHead], [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_head", wHead._id, "weaver_send")],
+    [COLLECTIONS.ORDER_PACKAGES, pkgSealHead], [COLLECTIONS.ORDER_PACKAGES, pkgNewOffer],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgNewOffer._id, 1), pkgNewOffer._id, wHead._id, { expireAt: T0 + HOUR_MS })],
+  ]);
+  await assert.rejects(
+    () => respondDispatchOffer(h.db, { packageId: pkgPen._id, weaverId: wPen._id, action: "accept", nowUtcMs: T0 + 100 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "penalty-paused weaver must be blocked from accepting offer",
+  );
+  const accBehindHead = await respondDispatchOffer(h.db, { packageId: pkgNewOffer._id, weaverId: wHead._id, action: "accept", nowUtcMs: T0 + 100 });
+  assert.equal(accBehindHead.queueSeq, 2, "accepting while awaiting_seal head exists must assign queueSeq=2 directly");
+
+  const pkgSkip = mkPkg("pkg_pr17_skip_toctou", {
+    channel: "mp_wechat", orderIds: ["ord_pr17_skip"], assignedWeaverId: wHead._id,
+    status: "making", queueSeq: 1, reviewMode: "skip",
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_skip")],
+    [COLLECTIONS.ORDER_PACKAGES, pkgSkip],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("PR17-SKIP-01", wHead._id)],
+  ]);
+  let bumpedSeq = false;
+  const seqRaceDb = Object.create(h.db) as InMemoryDb;
+  seqRaceDb.transaction = async (fn) => {
+    if (!bumpedSeq) {
+      bumpedSeq = true;
+      await atomicPatchStateDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkgSkip._id, () => true, (cur) => ({ queueSeq: 2, version: cur.version + 1 }));
+    }
+    return origTx(fn);
+  };
+  await assert.rejects(
+    () => submitFinishedWork(seqRaceDb, {
+      packageId: pkgSkip._id, weaverId: wHead._id,
+      photoSlots: { frontOnScaleCard: "cloud://sk_f.jpg", sidePlumpness: "cloud://sk_s.jpg" },
+      imageHashes: ["h_pr17_skip"], bagStickerCode: "PR17-SKIP-01", sealedPhotoFileId: "cloud://sk_seal.jpg",
+      nowUtcMs: T0 + 200,
+    }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT,
+    "skip-QC direct seal must reject if queueSeq is no longer 1 inside tx",
+  );
+
+  const pkgDyCorrupt = mkPkg("pkg_pr17_dy_corrupt", {
+    channel: "douyin_online", poolTarget: "live", assignedWeaverId: wHead._id, status: "ready_to_ship",
+  });
+  const shipDyCorrupt = mkShipment(pkgDyCorrupt._id, { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship" });
+  const pkgMpSelfShip = mkPkg("pkg_pr17_mp_self", {
+    channel: "mp_wechat", assignedWeaverId: wHead._id, status: "ready_to_ship",
+  });
+  const shipMpSelfShip = mkShipment(pkgMpSelfShip._id, { fulfillMode: "weaver_self_ship", status: "pickup_scheduled", trackingNo: "SF1234567890" });
+  const pkgMpDouyinShip = mkPkg("pkg_pr17_mp_dy_ship", {
+    channel: "mp_wechat", assignedWeaverId: wHead._id, status: "ready_to_ship",
+  });
+  const shipMpDouyinShip = mkShipment(pkgMpDouyinShip._id, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YT9988776655" });
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, pkgDyCorrupt], [COLLECTIONS.SHIPMENTS, shipDyCorrupt],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpSelfShip], [COLLECTIONS.SHIPMENTS, shipMpSelfShip],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMpDouyinShip], [COLLECTIONS.SHIPMENTS, shipMpDouyinShip],
+  ]);
+  const sweepRes = await sweepUnscheduledMpPickups(h.db, h.ports.logistics, T0 + 300);
+  assert.equal(sweepRes.retriedCount, 0, "douyin_online package must never be retried by sweepUnscheduledMpPickups");
+  await assert.rejects(
+    () => weaverReportCourierNoShow(h.db, { packageId: pkgMpSelfShip._id, weaverId: wHead._id, nowUtcMs: T0 + 400 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    "mp_wechat self_ship shipment must not fall into Douyin auto-reship",
+  );
+  await assert.rejects(
+    () => weaverReportCourierNoShow(h.db, { packageId: pkgMpDouyinShip._id, weaverId: wHead._id, nowUtcMs: T0 + 400 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+    "mp_wechat package with mismatched douyin_online shipment must not queue Douyin auto-reship",
+  );
+});
+
+test("PR-17.4: interrogate regressions — QC cooldown/ABA/prior-reject, shippingMode TOCTOU, ready-stock queue compaction, address anti-self, creditScore, in-tx capacity, resting stock, and voided trackingNo", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const revAcc = await upsertReviewerAccount(h.db, { username: "rev_pr17_4", password: "Password123!", displayName: "盲审4", nowUtcMs: T0 });
+
+  const wQc = mkWeaver("usr_pr17_4_qc", {
+    weaverNo: "ZJ26731", pool: "mp", shippingMode: "auto_pickup", qcTier: "skip", completedOrderCount: 25, defaultSendAddrId: "addr_pr17_4_qc",
+  });
+  const pkgHead = mkPkg("pkg_pr17_4_head", { channel: "mp_wechat", orderIds: ["ord_pr17_4_h"], assignedWeaverId: wQc._id, status: "making", queueSeq: 1, reviewMode: "skip" });
+  const pkgOther = mkPkg("pkg_pr17_4_other", { channel: "mp_wechat", orderIds: ["ord_pr17_4_o"], assignedWeaverId: wQc._id, status: "photo_review", aftersaleState: "pending_review", reviewMode: "required" });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wQc],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_4_qc", wQc._id, "weaver_send")],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_4_h")],
+    [COLLECTIONS.ORDER_PACKAGES, pkgHead],
+    [COLLECTIONS.ORDER_PACKAGES, pkgOther],
+    [COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_pr17_4_other", { targetId: pkgOther._id, weaverId: wQc._id, status: "pending" })],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("STK-PR17-4-QC", wQc._id)],
+  ]);
+  const origTx = h.db.transaction.bind(h.db);
+  let rejFired = false;
+  const qcRaceDb = Object.create(h.db) as InMemoryDb;
+  qcRaceDb.transaction = async (fn) => {
+    if (!rejFired) {
+      rejFired = true;
+      await submitReviewerDecision(h.db, { reviewId: "rev_pr17_4_other", reviewerId: revAcc._id, verdict: "reject", partTags: [REVIEW_REJECT_PART_TAGS[0]!], dwellMs: 3000, nowUtcMs: T0 + 10 });
+    }
+    return origTx(fn);
+  };
+  await assert.rejects(
+    () => submitFinishedWork(qcRaceDb, {
+      packageId: pkgHead._id, weaverId: wQc._id,
+      photoSlots: { frontOnScaleCard: "cloud://f4.jpg", sidePlumpness: "cloud://s4.jpg" },
+      imageHashes: ["h_pr17_4_qc"], bagStickerCode: "STK-PR17-4-QC", sealedPhotoFileId: "cloud://seal4.jpg", nowUtcMs: T0 + 20,
+    }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT,
+    "cross-package QC reject cooldown TOCTOU must abort skip-QC direct seal",
+  );
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wQc._id, () => true, (u) => ({ ...u, qcRejectCooldownOrders: 0, qcTier: "skip" }));
+  await h.db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_pr17_4_prior_rej", { targetId: pkgHead._id, weaverId: wQc._id, status: "rejected" }));
+  const resubAfterRej = await submitFinishedWork(h.db, {
+    packageId: pkgHead._id, weaverId: wQc._id,
+    photoSlots: { frontOnScaleCard: "cloud://f4b.jpg", sidePlumpness: "cloud://s4b.jpg" },
+    imageHashes: ["h_pr17_4_qcb"], bagStickerCode: "STK-PR17-4-QC", sealedPhotoFileId: "cloud://seal4b.jpg", nowUtcMs: T0 + 30,
+  });
+  assert.equal(resubAfterRej.nextStatus, "photo_review", "package with prior rejected QC must never skip re-QC even after cooldown clears");
+
+  const wSm = mkWeaver("usr_pr17_4_sm", { weaverNo: "ZJ26732", pool: "mp", shippingMode: "auto_pickup", defaultSendAddrId: "addr_pr17_4_sm" });
+  const pkgSm = mkPkg("pkg_pr17_4_sm", { channel: "mp_wechat", orderIds: ["ord_pr17_4_sm"], assignedWeaverId: wSm._id, status: "awaiting_seal" });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wSm], [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_4_sm", wSm._id, "weaver_send")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_4_b", "usr_buyer_default", "buyer_recv")],
+    [COLLECTIONS.ORDERS, mkOrder("ord_pr17_4_sm", { receiverAddrId: "addr_pr17_4_b" })],
+    [COLLECTIONS.ORDER_PACKAGES, pkgSm], [COLLECTIONS.BAG_STICKERS, mkSticker("STK-PR17-4-SM", wSm._id)],
+  ]);
+  let smSwitched = false;
+  const smRaceDb = Object.create(h.db) as InMemoryDb;
+  smRaceDb.transaction = async (fn) => {
+    if (!smSwitched) {
+      smSwitched = true;
+      await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wSm._id, () => true, (u) => ({ ...u, shippingMode: "self_dropoff", updatedAt: T0 + 40 }));
+    }
+    return origTx(fn);
+  };
+  const pickupsBeforeSm = h.ports.logs.pickups.length;
+  await assert.rejects(
+    () => sealAndSubmitShipment(smRaceDb, { packageId: pkgSm._id, weaverId: wSm._id, bagStickerCode: "STK-PR17-4-SM", sealedPhotoFileId: "cloud://sm.jpg", logisticsPort: h.ports.logistics, nowUtcMs: T0 + 50 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.CAS_CONFLICT,
+    "concurrent shippingMode switch must abort seal inside tx with zero pickup calls",
+  );
+  assert.equal(h.ports.logs.pickups.length, pickupsBeforeSm);
+
+  const wHoq = mkWeaver("usr_pr17_4_hoq", { weaverNo: "ZJ26733", pool: "mp", defaultSendAddrId: "addr_pr17_4_hoq" });
+  const pkgMk = mkPkg("pkg_pr17_4_mk", { channel: "mp_wechat", status: "offered", assignedWeaverId: wHoq._id, attemptCount: 1 });
+  const pkgStk = mkPkg("pkg_pr17_4_stk", { channel: "mp_wechat", status: "offered", assignedWeaverId: wHoq._id, attemptCount: 1, isReadyStockReuse: true });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wHoq], [COLLECTIONS.ADDRESSES, mkAddr("addr_pr17_4_hoq", wHoq._id, "weaver_send")],
+    [COLLECTIONS.ORDER_PACKAGES, pkgMk], [COLLECTIONS.ORDER_PACKAGES, pkgStk],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgMk._id, 1), pkgMk._id, wHoq._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgStk._id, 1), pkgStk._id, wHoq._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wHoq._id, "TZ-SASA-01", { availableQty: 1 })],
+  ]);
+  assert.equal((await respondDispatchOffer(h.db, { packageId: pkgMk._id, weaverId: wHoq._id, action: "accept", nowUtcMs: T0 + 60 })).queueSeq, 1);
+  assert.equal((await respondDispatchOffer(h.db, { packageId: pkgStk._id, weaverId: wHoq._id, action: "accept", nowUtcMs: T0 + 70 })).status, "awaiting_seal");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgMk._id))?.queueSeq, 2, "ready-stock accept must compact making package down to queueSeq=2");
+
+  const wAnti = mkWeaver("usr_pr17_4_anti", { weaverNo: "ZJ26734", pool: "mp", phone: "13800001111" });
+  const antiAddr = mkAddr("addr_pr17_4_anti", wAnti._id, "weaver_send", { contactName: "李四", contactPhone: "13900002222", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路99号3栋501室" });
+  const pkgAnti = mkPkg("pkg_pr17_4_anti", {
+    channel: "mp_wechat", status: "offered", assignedWeaverId: wAnti._id, attemptCount: 1, buyerUserId: "usr_buyer_rel_4",
+    buyerAntiSelfTokens: buildBuyerAntiSelfTokens({ buyerPhone: "13700003333", address: { contactName: "王五", contactPhone: "13700003333", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路99号3栋501室" } }),
+  });
+  const wLow = mkWeaver("usr_pr17_4_low", { weaverNo: "ZJ26735", pool: "mp", creditScore: 55 });
+  const pkgLow = mkPkg("pkg_pr17_4_low", { channel: "mp_wechat", status: "offered", assignedWeaverId: wLow._id, attemptCount: 1 });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, wAnti], [COLLECTIONS.ADDRESSES, antiAddr], [COLLECTIONS.ORDER_PACKAGES, pkgAnti],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgAnti._id, 1), pkgAnti._id, wAnti._id, { expireAt: T0 + HOUR_MS })],
+    [COLLECTIONS.USERS, wLow], [COLLECTIONS.ORDER_PACKAGES, pkgLow],
+    [COLLECTIONS.DISPATCH_OFFERS, mkOffer(dispatchOfferId(pkgLow._id, 1), pkgLow._id, wLow._id, { expireAt: T0 + HOUR_MS })],
+  ]);
+  await assert.rejects(
+    () => respondDispatchOffer(h.db, { packageId: pkgAnti._id, weaverId: wAnti._id, action: "accept", nowUtcMs: T0 + 80 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "respondDispatchOffer must include weaver_send addresses in anti-self check",
+  );
+  await assert.rejects(
+    () => respondDispatchOffer(h.db, { packageId: pkgLow._id, weaverId: wLow._id, action: "accept", nowUtcMs: T0 + 80 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN,
+    "respondDispatchOffer must block weaver with creditScore < 60",
+  );
+
+  const hCap = createHarness();
+  await seedCatalog(hCap.db, { now: T0 });
+  const wCap = mkWeaver("usr_pr17_4_cap", { weaverNo: "ZJ26736", pool: "mp", acceptingOrders: true, dailyCapacityMin: 120 });
+  const pkgCap = mkPkg("pkg_pr17_4_cap", { channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - MINUTE_MS, totalMin: 60 });
+  await putMany(hCap.db, [[COLLECTIONS.USERS, wCap], [COLLECTIONS.ORDER_PACKAGES, pkgCap]]);
+  const origCapTx = hCap.db.transaction.bind(hCap.db);
+  let capZeroed = false;
+  const capRaceDb = Object.create(hCap.db) as InMemoryDb;
+  capRaceDb.transaction = async (fn) => {
+    if (!capZeroed) {
+      capZeroed = true;
+      await hCap.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wCap._id, () => true, (u) => ({ ...u, dailyCapacityMin: 0, updatedAt: T0 + 1 }));
+    }
+    return origCapTx(fn);
+  };
+  assert.equal((await dispatchPoolTick(capRaceDb, { nowUtcMs: T0 })).dispatchedCount, 0, "in-tx capacity drop to 0 must abort MTO dispatch");
+
+  const hRestStk = createHarness();
+  await seedCatalog(hRestStk.db, { now: T0, styleOverrides: { requiresEnrollment: true, standardMin: 400 } });
+  const wRestStk = mkWeaver("usr_pr17_4_rstk", { pool: "mp", acceptingOrders: true, dailyCapacityMin: 60, restDays: [formatCstYmd(T0)] });
+  const pkgRestStk = mkPkg("pkg_pr17_4_rstk", {
+    channel: "mp_wechat", status: "waiting_dispatch", dispatchableAt: T0 - MINUTE_MS, totalMin: 400,
+    itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", standardMin: 400, saleType: "made_to_order" })],
+  });
+  await putMany(hRestStk.db, [
+    [COLLECTIONS.USERS, wRestStk], [COLLECTIONS.WEAVER_STOCK, mkStock(wRestStk._id, "TZ-SASA-01", { availableQty: 1 })], [COLLECTIONS.ORDER_PACKAGES, pkgRestStk],
+  ]);
+  const restStkTick = await dispatchPoolTick(hRestStk.db, { nowUtcMs: T0 });
+  assert.equal(restStkTick.movedToManualHold, 0, "resting ready-stock holder must not trigger false crafting-budget manual_hold");
+  assert.equal((await hRestStk.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgRestStk._id))?.status, "waiting_dispatch");
+
+  const pkgVoid = mkPkg("pkg_pr17_4_void", { channel: "mp_wechat", assignedWeaverId: wHoq._id, status: "ready_to_ship" });
+  const shipVoid = mkShipment(pkgVoid._id, {
+    fulfillMode: "kuaidi100_pickup", status: "pickup_scheduled", kuaidi100TaskId: "kd_v1", trackingNo: undefined, voidedTrackingNos: ["SF_VOIDED_999"],
+  });
+  await putMany(h.db, [[COLLECTIONS.ORDER_PACKAGES, pkgVoid], [COLLECTIONS.SHIPMENTS, shipVoid]]);
+  await assert.rejects(
+    () => weaverReportTrackingNo(h.db, { packageId: pkgVoid._id, weaverId: wHoq._id, trackingNo: "SF_VOIDED_999", nowUtcMs: T0 + 90 }),
+    (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR,
+    "weaverReportTrackingNo must reject already-voided tracking number",
+  );
 });

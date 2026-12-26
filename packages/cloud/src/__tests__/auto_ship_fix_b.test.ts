@@ -245,7 +245,7 @@ test("P1-11: respondDispatchOffer blocks frozen packages (outer & inner tx), Dou
 
   // 4) weaverReportCourierNoShow first report creates alert ticket and returns CS-escalation text
   await putMany(dbSweep, [
-    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_noshow_1", { status: "ready_to_ship", assignedWeaverId: wSweep._id })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_noshow_1", { channel: "douyin_online", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: wSweep._id })],
     [COLLECTIONS.SHIPMENTS, mkShipment("pkg_noshow_1", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD12345678", autoReshipCount: 0 })],
   ]);
   const noShowRes = await weaverReportCourierNoShow(dbSweep, { packageId: "pkg_noshow_1", weaverId: wSweep._id, reason: "快递员未联系", nowUtcMs: T0 + 4 * HOUR_MS });
