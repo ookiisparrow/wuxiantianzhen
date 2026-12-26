@@ -2,7 +2,7 @@ import { CANCELLED_DOUDIAN_TRACK_STATUSES, DOUDIAN_API_ENDPOINTS, DOUDIAN_PAGE_U
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { errMsg, isRecord } from "../fsUtils.ts";
 import { outcomeFromPostSubmitError } from "../outcome.ts";
-import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE, DOUDIAN_LOGIN_URL_RE } from "../rules/doudianRiskRules.ts";
+import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE } from "../rules/doudianRiskRules.ts";
 import {
   EVALUATE_PACKAGE_COMBINE_CONFIG_JS,
   finalizeTrackBDomBooking,
@@ -30,6 +30,32 @@ import {
   evalScrapeShippedWaybills,
 } from "./in-page/onlinePostDom.ts";
 
+export const FETCH_ALL_ONLINE_POST_ORDERS_JS = `const fetchAllOnlinePostOrders = async (ids, targets = ids, opts = {}) => {
+  const maxPages = 20, reqPageSize = 100, allRows = [], timeoutMs = opts.timeoutMs ?? 10000;
+  let total = 0, effectivePageSize = reqPageSize, truncated = false;
+  for (let p = 0; p < maxPages; p++) {
+    if (p > 0) await sleep(80);
+    const r = await safeFetchJson(buildOnlinePostSearchUrl(ids, p), { credentials: "include" }, timeoutMs);
+    if (r.captchaDetected || r.authRedirected) return { ok: false, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), body: { data: allRows, total }, truncated: true };
+    const badCode = firstNonZeroDoudianBizCode(r.body);
+    const invalid = !r.ok || !r.body || typeof r.body !== "object" || badCode !== undefined || (opts.requireArrayData && !Array.isArray(r.body.data));
+    if (invalid) {
+      if (p === 0 || opts.failFast) return { ...r, ok: false, rawOk: Boolean(r.ok), badCode, body: r.body, truncated: true };
+      truncated = true; break;
+    }
+    const rows = Array.isArray(r.body.data) ? r.body.data : [];
+    const pageTotal = Number(r.body?.total ?? r.body?.count ?? 0);
+    if (Number.isFinite(pageTotal) && pageTotal > total) total = pageTotal;
+    allRows.push(...rows);
+    if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && (ids.length > rows.length || targets.length > rows.length || hasUnseenOnlinePostTargets(allRows, targets, ids))))) effectivePageSize = rows.length;
+    if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
+    if (total > 0 && allRows.length >= total) break;
+    if (total === 0 && rows.length < effectivePageSize) break;
+    if (p === maxPages - 1 && ((total > 0 && allRows.length < total) || (total === 0 && rows.length >= effectivePageSize))) truncated = true;
+  }
+  return { ok: true, body: { data: allRows, total }, truncated };
+};`;
+
 export interface OnlinePostDomPhase1Result {
   firstSnapshot: DispatchPageSnapshot;
   secondSnapshot: DispatchPageSnapshot;
@@ -48,7 +74,7 @@ export async function runOnlinePostRpcGroup(
     checkAborted: () => boolean;
   },
 ): Promise<DispatchGroupExecutionResult | null> {
-  const { runEgoPage, ensureOriginSnippet, buildNodePacedFetchSnippet, finishNonPersistentSpace } = runtime;
+  const { runEgoPage, rewriteDoudianUrl, rewriteLocatorsUrls, buildNodePacedFetchSnippet, finishNonPersistentSpace } = runtime;
   const { input, locators, onlinePostRatePath, beforeSubmitClick, checkAborted } = params;
 
   const rpcPhase1 = await runEgoPage<{
@@ -58,13 +84,14 @@ export async function runOnlinePostRpcGroup(
     steps: string[];
   }>({
     timeoutMs: 95_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:rpcPhase1",
-    captchaExpr: "Boolean(_out?.captchaDetected)", skipFinish: true,
+    captchaDetect: "out", finishMode: "skip",
+    params: { input, locators: rewriteLocatorsUrls(locators), fallbackPageUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.onlinePost) },
     riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
     buildBody: () => `
-const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, inp = INPUT;
+const { input: INPUT, locators: LOC, fallbackPageUrl } = __P, inp = INPUT;
 let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-if (!curHref || !curHref.includes("/logistics/online-post") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
-  await page.goto(LOC.pageUrl || ${JSON.stringify(DOUDIAN_PAGE_URLS.onlinePost)}, { timeout: 35000 }); await sleep(600);
+if (!curHref || !curHref.includes("/logistics/online-post") || parseHostRe(__P._sys.loginUrlRe).test(curHref)) {
+  await page.goto(LOC.pageUrl || fallbackPageUrl, { timeout: 35000 }); await sleep(600);
 }
 ${buildNodePacedFetchSnippet()}
 ${DOM_HELPERS_JS}
@@ -134,30 +161,7 @@ const fetchAllAddresses = async (keyword) => {
   }
   return { ok: true, rows: acc, total, truncated };
 };
-const fetchAllOnlinePostOrders = async (ids, targets = ids) => {
-  const maxPages = 20, reqPageSize = 100, allRows = [];
-  let total = 0, effectivePageSize = reqPageSize, truncated = false;
-  for (let p = 0; p < maxPages; p++) {
-    if (p > 0) await sleep(80);
-    const r = await safeFetchJson(buildOnlinePostSearchUrl(ids, p), { credentials: "include" });
-    if (r.captchaDetected || r.authRedirected) return { ok: false, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), body: { data: allRows, total }, truncated: true };
-    const bizErr = getBizErr(r, "待寄件列表 searchlist");
-    if (bizErr) {
-      if (p === 0) return { ...r, ok: false, reason: bizErr, body: r.body, truncated: true };
-      truncated = true; break;
-    }
-    const rows = Array.isArray(r.body?.data) ? r.body.data : [];
-    const pageTotal = Number(r.body?.total ?? r.body?.count ?? 0);
-    if (Number.isFinite(pageTotal) && pageTotal > total) total = pageTotal;
-    allRows.push(...rows);
-    if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && (ids.length > rows.length || targets.length > rows.length || hasUnseenOnlinePostTargets(allRows, targets, ids))))) effectivePageSize = rows.length;
-    if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
-    if (total > 0 && allRows.length >= total) break;
-    if (total === 0 && rows.length < effectivePageSize) break;
-    if (p === maxPages - 1 && ((total > 0 && allRows.length < total) || (total === 0 && rows.length >= effectivePageSize))) truncated = true;
-  }
-  return { ok: true, body: { data: allRows, total }, truncated };
-};
+${FETCH_ALL_ONLINE_POST_ORDERS_JS}
 const cleanNo = String(inp.weaverNo || "").trim();
 const [cfgRes, listRes1, addrRes] = await Promise.all([
   safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderPackageConfig}?config_key=package_combine_config&with_default=true&_bid=ffa_order&aid=4272", { credentials: "include" }),
@@ -175,7 +179,8 @@ else {
   const combineAlert = evaluatePackageCombineConfigAlert(cfgRes.body);
   if (combineAlert) blockingAlerts.push(combineAlert);
 }
-if (!listRes1.ok && listRes1.reason) blockingAlerts.push(listRes1.reason);
+const listErr1 = !listRes1.ok ? (getBizErr({ ...listRes1, ok: listRes1.rawOk ?? listRes1.ok }, "待寄件列表 searchlist") || listRes1.reason) : null;
+if (listErr1) blockingAlerts.push(listErr1);
 if (!addrRes.ok && addrRes.reason) blockingAlerts.push(addrRes.reason);
 if (listRes1.truncated) blockingAlerts.push("待寄件列表 searchlist 分页不完整，已中止直连发件");
 if (addrRes.truncated) blockingAlerts.push("发件地址分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
@@ -279,7 +284,7 @@ const [listRes2, quoteRes2] = await Promise.all([fetchAllOnlinePostOrders(search
 const blockingAlerts2 = [...blockingAlerts];
 let selectedOrderIds2 = snap1.selectedOrderIds, rowRefundedOrderIds2 = snap1.rowRefundedOrderIds;
 if (listRes2.captchaDetected || listRes2.authRedirected) { blockingAlerts2.push(listRes2.authRedirected ? "二次快照期间登录失效" : "二次快照期间触发抖店安全验证"); selectedOrderIds2 = []; }
-else if (!listRes2.ok) { blockingAlerts2.push("二次快照拉取 searchlist 失败：" + (listRes2.reason || "unknown")); selectedOrderIds2 = []; }
+else if (!listRes2.ok) { blockingAlerts2.push("二次快照拉取 searchlist 失败：" + (getBizErr({ ...listRes2, ok: listRes2.rawOk ?? listRes2.ok }, "待寄件列表 searchlist") || listRes2.reason || "unknown")); selectedOrderIds2 = []; }
 else if (listRes2.truncated) { blockingAlerts2.push("二次快照待寄件列表 searchlist 分页不完整，已中止直连发件"); selectedOrderIds2 = []; }
 else {
   const snap2 = parseOnlinePostOrders(listRes2.body, targetSet, knownRefundSet, true);
@@ -382,16 +387,17 @@ return {
   try {
     rpcPhase3Raw = await runEgoPage<{ bookRes: RawFetchResult; verifyRes?: RawFetchResult }>({
       timeoutMs: 95_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:rpcPhase3",
-      captchaExpr: "Boolean(_out?.bookRes?.captchaDetected || _out?.verifyRes?.captchaDetected)",
+      captchaDetect: "rpc_booking",
+      params: { booking: rpcPhase1.bookingPayload, pageUrl: rewriteDoudianUrl(locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost) },
       riskFlags: (r) => ({
         captchaDetected: Boolean(r.bookRes?.captchaDetected || r.verifyRes?.captchaDetected || (r.bookRes?.reason && DOUDIAN_CAPTCHA_ERR_RE.test(r.bookRes.reason))),
         authRedirected: Boolean(r.bookRes?.authRedirected || r.verifyRes?.authRedirected || (r.bookRes?.reason && DOUDIAN_AUTH_ERR_RE.test(r.bookRes.reason))),
       }),
       buildBody: () => `
-const booking = ${JSON.stringify(rpcPhase1.bookingPayload)};
-${ensureOriginSnippet(locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost, 600)}
+const booking = __P.booking;
+await ensureOrigin(__P.pageUrl, 600);
 const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; }));
-if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(_p3Url)) {
+if (parseHostRe(__P._sys.loginUrlRe).test(_p3Url)) {
   return { bookRes: { ok: false, authRedirected: true, preflightAborted: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
 }
 ${buildNodePacedFetchSnippet()}
@@ -494,7 +500,7 @@ export async function runOnlinePostDomPhase3(
     steps: string[];
   },
 ): Promise<DispatchGroupExecutionResult> {
-  const { runEgoPage, finishNonPersistentSpace } = runtime;
+  const { runEgoPage, rewriteLocatorsUrls, finishNonPersistentSpace } = runtime;
   const { input, locators, onlinePostRatePath, phase1, steps } = params;
 
   let phase3: {
@@ -513,13 +519,19 @@ export async function runOnlinePostDomPhase3(
       steps: string[]; error?: string;
     }>({
       timeoutMs: 75_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:domPhase3",
-      captchaExpr: `Boolean(_out?.captchaDetected || (_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error))))`,
+      captchaDetect: "error_text",
+      params: {
+        input,
+        locators: rewriteLocatorsUrls(locators),
+        authErrRe: DOUDIAN_AUTH_ERR_RE.toString(),
+        captchaErrRe: DOUDIAN_CAPTCHA_ERR_RE.toString(),
+      },
       riskFlags: (r) => ({
         captchaDetected: Boolean(r.captchaDetected || (r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error))),
         authRedirected: Boolean(r.authRedirected || (r.error && DOUDIAN_AUTH_ERR_RE.test(r.error))),
       }),
       buildBody: () => `
-const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, localSteps = [], cdpJsonBodies = [], scrapedTrackingNos = [], scrapedWaybillRows = [];
+const INPUT = __P.input, LOC = __P.locators, localSteps = [], cdpJsonBodies = [], scrapedTrackingNos = [], scrapedWaybillRows = [];
 const TARGET_IDS = (INPUT.targetOrderIds || []).map((s) => String(s).trim()).filter(Boolean);
 const PARENT_MAP = INPUT.parentOrderIdByTarget && typeof INPUT.parentOrderIdByTarget === "object" ? INPUT.parentOrderIdByTarget : {};
 const CANCELLED_ROW_RE = /商家取消|已取消|已取消寄件|取消寄件成功|运单已作废|已作废|已关闭|退款成功/;
@@ -563,7 +575,7 @@ if (INPUT.dryRunReset) {
         }
       }
       for (const rid of [...pendingBodyReqIds.keys()]) await tryReadBody(rid);
-      const probe = await ${evalProbeSubmitOutcome(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString(), DOUDIAN_AUTH_ERR_RE.toString(), DOUDIAN_CAPTCHA_ERR_RE.toString(), "{ loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP }")};
+      const probe = await ${evalProbeSubmitOutcome(DOM_HELPERS_JS, "{ loc: LOC, targetIds: TARGET_IDS, parentMap: PARENT_MAP, loginUrlRe: __P._sys.loginUrlRe, authErrRe: __P.authErrRe, captchaErrRe: __P.captchaErrRe }")};
       if (probe) {
         settled = probe;
         if (probe.state === "ok") submitted = true;

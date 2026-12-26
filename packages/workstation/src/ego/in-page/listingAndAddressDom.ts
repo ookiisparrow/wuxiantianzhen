@@ -3,6 +3,8 @@ import { evalInPage, evalInPageWithPreamble } from "./pageCommon.ts";
 
 declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
 declare const isVis: InPageDomHelpersRuntime["isVis"];
+declare const asField: InPageDomHelpersRuntime["asField"];
+declare const textOf: InPageDomHelpersRuntime["textOf"];
 declare const norm: InPageDomHelpersRuntime["norm"];
 declare const setNative: InPageDomHelpersRuntime["setNative"];
 declare const matchSkuExact: InPageDomHelpersRuntime["matchSkuExact"];
@@ -71,10 +73,6 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     presaleText,
     spotText,
   }) => {
-    const isFieldEl = (el: Element | null | undefined): el is HTMLInputElement | HTMLTextAreaElement =>
-      Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement) || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement)));
-    const asField = (el: Element | null | undefined): HTMLInputElement | HTMLTextAreaElement | null =>
-      isFieldEl(el) ? el : null;
     const locateRows = () => {
       const allInputs = [...document.querySelectorAll("input")];
       const stockEls = [...document.querySelectorAll(stockSel)].map(asField);
@@ -180,7 +178,6 @@ export function evalOpenStockDrawer(domHelpersJs: string, argExpr: string): stri
     triggerMissing?: boolean;
     clicked?: boolean;
   } = ({ sku, prodId, triggers }) => {
-    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
     const hit = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")].find(
       (r) => (Boolean(prodId) && textOf(r).includes(prodId)) || (Boolean(sku) && matchSkuExact(textOf(r), sku)),
     );
@@ -207,9 +204,6 @@ export function evalEditAndSaveStockDrawer(domHelpersJs: string, argExpr: string
     target,
     sku,
   }) => {
-    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
-    const asField = (el: Element | undefined): HTMLInputElement | HTMLTextAreaElement | null =>
-      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
     const drawer = document.querySelector(drawerSel);
     if (!drawer) return { ok: false, error: "库存抽屉未渲染" };
     const cleanSku = String(sku || "").trim();
@@ -251,7 +245,6 @@ export function evalReadStockAfterSave(domHelpersJs: string, argExpr: string): s
     errToast?: string;
     domStock?: number;
   } = ({ sku, prodId, drawerSel }) => {
-    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
     const rows = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")];
     const hit = (sku ? rows.find((r) => matchSkuExact(textOf(r), sku)) : undefined)
       || (prodId ? rows.find((r) => textOf(r).includes(prodId) && (!sku || !textOf(r) || !/[A-Z]{2,}-[A-Z0-9_-]+/i.test(textOf(r)))) : undefined);
@@ -288,9 +281,6 @@ export function evalPrefillAddressModal(domHelpersJs: string, argExpr: string): 
       smartFillClicked: boolean;
     };
   }> = async ({ inp, loc }) => {
-    const textOf = (el: Element): string => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
-    const asField = (el: Element | null): HTMLInputElement | HTMLTextAreaElement | null =>
-      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
     const modal = [...document.querySelectorAll(loc.drawerContainer || ".aurora-drawer-section, .auxo-modal-content, .ant-modal-content, [role='dialog']")].find(
       (m) => isVis(m) && /联系人|详细地址|新建地址|新增地址|发货地址/.test(textOf(m)),
     ) || null;

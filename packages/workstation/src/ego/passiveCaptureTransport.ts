@@ -1,6 +1,5 @@
 import {
   DOUDIAN_API_ENDPOINTS,
-  DOUDIAN_ORIGIN,
   DOUDIAN_PAGE_URLS,
   assertOutboundDoudianOrderIds,
   findFirstNonZeroDoudianBizCode,
@@ -21,14 +20,13 @@ import {
   type OnlinePostDomProbeResult,
   type PassiveCaptureResult,
 } from "./egoTypes.ts";
-import { buildExportTriggerScriptSnippet, finalizeExportTriggerResult } from "./exportCenterDriver.ts";
-import { buildFrontierDrainPageBody } from "./frontierListener.ts";
+import { buildExportTriggerRuntimeParams, evalExportTrigger, finalizeExportTriggerResult } from "./exportCenterDriver.ts";
+import { FRONTIER_DRAIN_PAGE_BODY_JS, buildFrontierRuntimeParams } from "./frontierListener.ts";
 import { DOM_HELPERS_JS, DOUDIAN_DIRECT_REQUEST_JS, META_PARSER_JS } from "./inPageSnippets.ts";
 import {
   evalCheckLoginAndVc,
   evalCheckPageRiskDom,
   evalLocationHref,
-  evalSnippetResult,
   evalWaitDomReady,
 } from "./in-page/pageCommon.ts";
 import { evalClickNextPage, evalProbeOnlinePostDom, evalSwitchPageSize } from "./in-page/passiveCaptureDom.ts";
@@ -149,19 +147,45 @@ export function createPassiveCaptureMethods(runtime: EgoScriptRuntime): {
   triggerExportReport: NonNullable<EgoBrowserTransport["triggerExportReport"]>;
   probeOnlinePostDom: NonNullable<EgoBrowserTransport["probeOnlinePostDom"]>;
 } {
-  const { runEgoPage, ensureOriginSnippet, buildNodePacedFetchSnippet, buildRecoverDoudianOriginSnippet, getSeededInPageRateOpts, sessionId } = runtime;
+  const { runEgoPage, rewriteDoudianUrl, rewriteLocatorsUrls, buildNodePacedFetchSnippet, getSeededInPageRateOpts } = runtime;
+
+  const runWithHangRecovery = async <T>(runOnce: () => Promise<T>, noAutoRecover = false): Promise<T> => {
+    try {
+      const res = await runOnce();
+      runtime.resetUnverifiedRestarts();
+      return res;
+    } catch (err) {
+      if (noAutoRecover || !isBrowserNetworkHangError(err)) throw err;
+      const rec1 = await runtime.recoverBrowserNetwork({ allowAppRestart: false });
+      if (rec1.recovered) {
+        try {
+          const res = await runOnce();
+          runtime.resetUnverifiedRestarts();
+          return res;
+        } catch (err2) {
+          if (!isBrowserNetworkHangError(err2)) throw err2;
+        }
+      }
+      const rec2 = await runtime.recoverBrowserNetwork({ allowAppRestart: true });
+      if (!rec2.recovered) throw err;
+      const res = await runOnce();
+      runtime.resetUnverifiedRestarts();
+      return res;
+    }
+  };
 
   const fetchProductSkuPreview: NonNullable<EgoBrowserTransport["fetchProductSkuPreview"]> = (productId: string) => {
     const cleanId = String(productId ?? "").trim();
     if (!cleanId) return Promise.resolve({ ok: false, productId: cleanId, error: "productId 不能为空" });
     return runEgoPage<{ ok: boolean; productId: string; body?: unknown; authRedirected?: boolean; captchaDetected?: boolean; error?: string }>({
       timeoutMs: 75_000, ratePath: DOUDIAN_API_ENDPOINTS.productPreviewOnline, retryOnSleep: true, forensicsSource: "fetchProductSkuPreview",
-      captchaExpr: "Boolean(_out?.captchaDetected)",
+      captchaDetect: "out",
+      params: { pageUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.goodsList), productId: cleanId },
       riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
       buildBody: () => `
-${ensureOriginSnippet(DOUDIAN_PAGE_URLS.goodsList)}
+await ensureOrigin(__P.pageUrl);
 ${buildNodePacedFetchSnippet()}
-const productId = ${JSON.stringify(cleanId)};
+const productId = __P.productId;
 const r = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.productPreviewOnline}?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
 if (r.captchaDetected || r.authRedirected) return { ok: false, productId, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), error: r.reason || (r.authRedirected ? "抖店登录已失效" : "触发抖店安全验证") };
 if (!r.ok || !r.body || typeof r.body !== "object") return { ok: false, productId, error: r.reason || "previewOnline 请求失败" };
@@ -190,15 +214,30 @@ return { ok: true, productId, body: r.body, authRedirected: false, captchaDetect
         ratePath: pageUrl,
         retryOnSleep: true,
         forensicsSource: `capturePassiveJson:${directFetchKind ?? "passive"}`,
-        captchaExpr: "Boolean(_out?.captchaDetected)",
+        captchaDetect: "out",
+        params: {
+          urlPatterns: [...urlPatterns],
+          targetUrl: rewriteDoudianUrl(pageUrl),
+          waitMs: Math.max(2000, Math.min(20_000, waitMs)),
+          paginate: Boolean(paginate),
+          maxPages: clampedMaxPages,
+          preferMaxPageSize: Boolean(preferMaxPageSize),
+          pageSizeTarget: Math.max(10, Math.min(200, Math.floor(pageSizeTarget))),
+          stopBeforeSec,
+          minPagesWatermark: Math.max(1, Math.floor(minPagesBeforeWatermarkStop)),
+          directFetchKind: directFetchKind ?? null,
+          packageState: cleanPackageState,
+          searchOrderIds: cleanSearchOrderIds,
+          applyTimeStartSec: cleanApplyTimeStartSec,
+        },
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
-const URL_PATTERNS = ${JSON.stringify([...urlPatterns])}, TARGET_URL = ${JSON.stringify(pageUrl)};
-const WAIT_MS = ${Math.max(2000, Math.min(20_000, waitMs))}, PAGINATE = ${Boolean(paginate)}, MAX_PAGES = ${clampedMaxPages};
-const PREFER_MAX_PAGE_SIZE = ${Boolean(preferMaxPageSize)}, PAGE_SIZE_TARGET = ${Math.max(10, Math.min(200, Math.floor(pageSizeTarget)))};
-const STOP_BEFORE_SEC = ${stopBeforeSec}, MIN_PAGES_WATERMARK = ${Math.max(1, Math.floor(minPagesBeforeWatermarkStop))};
-const DIRECT_FETCH_KIND = ${JSON.stringify(directFetchKind ?? null)}, PACKAGE_STATE = ${JSON.stringify(cleanPackageState)};
-const SEARCH_ORDER_IDS = ${JSON.stringify(cleanSearchOrderIds)}, APPLY_TIME_START_SEC = ${cleanApplyTimeStartSec};
+const {
+  urlPatterns: URL_PATTERNS, targetUrl: TARGET_URL, waitMs: WAIT_MS, paginate: PAGINATE, maxPages: MAX_PAGES,
+  preferMaxPageSize: PREFER_MAX_PAGE_SIZE, pageSizeTarget: PAGE_SIZE_TARGET, stopBeforeSec: STOP_BEFORE_SEC,
+  minPagesWatermark: MIN_PAGES_WATERMARK, directFetchKind: DIRECT_FETCH_KIND, packageState: PACKAGE_STATE,
+  searchOrderIds: SEARCH_ORDER_IDS, applyTimeStartSec: APPLY_TIME_START_SEC,
+} = __P;
 const matchesEndpoint = (rawUrl) => { try { const p = new URL(rawUrl).pathname; return URL_PATTERNS.some((pat) => (pat.startsWith("/") ? p === pat || p.endsWith(pat) : p.includes(pat))); } catch (e) { console.warn("[ego] invalid url in matchesEndpoint:", rawUrl, e?.message || e); return false; } };
 ${META_PARSER_JS}
 
@@ -206,7 +245,7 @@ let directCaptured = null;
 if (DIRECT_FETCH_KIND) {
   try {
     let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-    if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)}) || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
+    if (!curHref || !curHref.startsWith(__P._sys.originPrefix) || parseHostRe(__P._sys.loginUrlRe).test(curHref)) {
       await page.goto(TARGET_URL, { timeout: 35000 });
       await ${evalWaitDomReady()};
       curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return TARGET_URL; });
@@ -217,7 +256,7 @@ if (DIRECT_FETCH_KIND) {
       ${buildNodePacedFetchSnippet()}
       ${DOUDIAN_DIRECT_REQUEST_JS}
       const nowSec = Math.floor(Date.now() / 1000);
-      const curOrigin = (() => { try { return new URL(curHref || TARGET_URL).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
+      const curOrigin = (() => { try { return new URL(curHref || TARGET_URL).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return __P._sys.doudianOrigin; } })();
       directCaptured = await runDirectPagination({
         kind: DIRECT_FETCH_KIND, maxPages: MAX_PAGES, paginate: PAGINATE, stopBeforeSec: STOP_BEFORE_SEC, minPagesWatermark: MIN_PAGES_WATERMARK,
         interPageMs: 140, parallelOrders: true, currentUrl: curHref || TARGET_URL, currentOrigin: curOrigin,
@@ -259,16 +298,20 @@ await page.events();
 await page.goto(TARGET_URL, { timeout: 35000 });
 ${CDP_PASSIVE_DRAIN_SNIPPET_JS}
 
+const summarizeBatch = (batch) => {
+  let count = 0, total = 0, hasMore = null;
+  for (const r of batch) {
+    const m = parseMeta(r.body, DIRECT_FETCH_KIND || "");
+    if (m.total > total) total = m.total;
+    if (m.count > count) { count = m.count; hasMore = m.hasMore; }
+    else if (m.isList && hasMore === null && m.hasMore !== null) hasMore = m.hasMore;
+  }
+  return { count, total, hasMore };
+};
 let currentBatch = await drainResponses(WAIT_MS, URL_PATTERNS.length);
-let pagesCaptured = 1, truncated = false, stopReason = "completed", pageSizeObserved = 0, maxTotal = 0, accCount = 0;
-let lastHasMore = null, lastPageCount = 0;
-for (const r of currentBatch) {
-  const m = parseMeta(r.body, DIRECT_FETCH_KIND || "");
-  if (m.total > maxTotal) maxTotal = m.total;
-  if (m.count > accCount) { accCount = m.count; lastHasMore = m.hasMore; }
-  else if (m.isList && lastHasMore === null && m.hasMore !== null) lastHasMore = m.hasMore;
-}
-lastPageCount = accCount;
+let pagesCaptured = 1, truncated = false, stopReason = "completed", pageSizeObserved = 0;
+const b0 = summarizeBatch(currentBatch);
+let maxTotal = b0.total, accCount = b0.count, lastHasMore = b0.hasMore, lastPageCount = b0.count;
 if (accCount > 0) pageSizeObserved = accCount;
 let fullPageSize = PAGE_SIZE_TARGET;
 
@@ -276,18 +319,12 @@ if (PAGINATE && PREFER_MAX_PAGE_SIZE && (maxTotal > accCount || lastHasMore === 
   const switched = await ${evalSwitchPageSize(DOM_HELPERS_JS, "{ curSize: accCount, targetMax: PAGE_SIZE_TARGET }")};
   if (switched > 0) {
     const rb = await drainResponses(4800, 1);
-    let rc = 0, rt = 0, rh = null;
-    for (const r of rb) {
-      const m = parseMeta(r.body, DIRECT_FETCH_KIND || "");
-      if (m.total > rt) rt = m.total;
-      if (m.count > rc) { rc = m.count; rh = m.hasMore; }
-      else if (m.isList && rh === null && m.hasMore !== null) rh = m.hasMore;
-    }
-    if (rc > accCount || (rc > 0 && rc >= Math.min(maxTotal || switched, switched))) {
+    const bs = summarizeBatch(rb);
+    if (bs.count > accCount || (bs.count > 0 && bs.count >= Math.min(maxTotal || switched, switched))) {
       const rSet = new Set(rb), priors = new Set(currentBatch.filter((r) => parseMeta(r.body).isList));
       responses = responses.filter((r) => !priors.has(r) || rSet.has(r));
-      currentBatch = rb; accCount = rc; if (rt > 0) maxTotal = rt; pageSizeObserved = rc;
-      lastHasMore = rh; lastPageCount = rc; fullPageSize = switched;
+      currentBatch = rb; accCount = bs.count; if (bs.total > 0) maxTotal = bs.total; pageSizeObserved = bs.count;
+      lastHasMore = bs.hasMore; lastPageCount = bs.count; fullPageSize = switched;
     }
   }
 }
@@ -314,26 +351,21 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
   if (needMore() && hitWm(lastBounds)) stopReason = "watermark_reached";
   else {
     while (needMore() && pagesCaptured < MAX_PAGES) {
-      const step = await ${evalClickNextPage(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString())};
+      const step = await ${evalClickNextPage(DOM_HELPERS_JS, "{ loginUrlRe: __P._sys.loginUrlRe }")};
       if (step.authRedirected || step.captchaDetected) { paginationAuthRedirected ||= step.authRedirected; paginationCaptchaDetected ||= step.captchaDetected; stopReason = "empty_page"; truncated = true; break; }
       if (!step.clicked) { stopReason = "next_button_missing"; truncated = true; break; }
       await sleep(250);
       const nextBatch = await drainResponses(4000, 1);
-      const postRisk = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString())}.catch((e) => { console.warn("[ego] postRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
+      const postRisk = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, "{ loginUrlRe: __P._sys.loginUrlRe }")}.catch((e) => { console.warn("[ego] postRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
       if (postRisk.authRedirected || postRisk.captchaDetected) { paginationAuthRedirected ||= postRisk.authRedirected; paginationCaptchaDetected ||= postRisk.captchaDetected; stopReason = "empty_page"; truncated = true; break; }
       if (nextBatch.length === 0 || nextBatch.some((r) => r.status === 0 || r.status >= 400)) { stopReason = "empty_page"; truncated = true; break; }
       pagesCaptured++;
-      let pageAdded = 0, pageHasMore = null;
-      for (const r of nextBatch) {
-        const m = parseMeta(r.body, DIRECT_FETCH_KIND || "");
-        if (m.total > maxTotal) maxTotal = m.total;
-        if (m.count > pageAdded) { pageAdded = m.count; pageHasMore = m.hasMore; }
-        else if (m.isList && pageHasMore === null && m.hasMore !== null) pageHasMore = m.hasMore;
-      }
-      if (pageAdded <= 0) { stopReason = "empty_page"; truncated = true; break; }
-      accCount += pageAdded;
-      lastPageCount = pageAdded;
-      lastHasMore = pageHasMore;
+      const bn = summarizeBatch(nextBatch);
+      if (bn.total > maxTotal) maxTotal = bn.total;
+      if (bn.count <= 0) { stopReason = "empty_page"; truncated = true; break; }
+      accCount += bn.count;
+      lastPageCount = bn.count;
+      lastHasMore = bn.hasMore;
       lastBounds = inspectBounds(nextBatch);
       if (hitWm(lastBounds)) { stopReason = "watermark_reached"; truncated = false; break; }
     }
@@ -351,28 +383,7 @@ return {
   overflowSuggestedCsv: Boolean(truncated),
 };`,
       });
-      try {
-        const res = await runOnce();
-        runtime.resetUnverifiedRestarts();
-        return res;
-      } catch (err) {
-        if (noAutoRecover || !isBrowserNetworkHangError(err)) throw err;
-        const rec1 = await runtime.recoverBrowserNetwork({ allowAppRestart: false });
-        if (rec1.recovered) {
-          try {
-            const res = await runOnce();
-            runtime.resetUnverifiedRestarts();
-            return res;
-          } catch (err2) {
-            if (!isBrowserNetworkHangError(err2)) throw err2;
-          }
-        }
-        const rec2 = await runtime.recoverBrowserNetwork({ allowAppRestart: true });
-        if (!rec2.recovered) throw err;
-        const res = await runOnce();
-        runtime.resetUnverifiedRestarts();
-        return res;
-      }
+      return runWithHangRecovery(runOnce, noAutoRecover);
     },
 
     async runDeltaProbe(probeOpts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot> {
@@ -384,21 +395,28 @@ return {
           bodies?: { tabCnt?: RawFetchResult; afCnt?: RawFetchResult; fastTag?: RawFetchResult; excAggr?: RawFetchResult; afPeek?: RawFetchResult };
         }>({
           timeoutMs: 85_000, ratePath: DOUDIAN_API_ENDPOINTS.orderTabCount, retryOnSleep: true, forensicsSource: "runDeltaProbe",
-          captchaExpr: "Boolean(_out?.captchaDetected)",
+          captchaDetect: "out", includeRecoverOriginHelper: true,
+          params: {
+            pageUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.orderList),
+            recoveryOpts: { forceNavigateOnLogin: Boolean(probeOpts?.forceRevalidateAuth) },
+            exceptionSubTypes: ALL_PARCEL_EXCEPTION_SUBTYPES,
+            clockSkewHeadroomSec: DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
+            midDomCfg: { loginUrlRe: DOUDIAN_LOGIN_URL_RE.toString(), auth: "authNow", captcha: "vcActive" },
+          },
           riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
           buildBody: () => `
 const startedAt = Date.now();
 ${buildNodePacedFetchSnippet()}
-${buildRecoverDoudianOriginSnippet(DOUDIAN_PAGE_URLS.orderList, { forceNavigateOnLogin: Boolean(probeOpts?.forceRevalidateAuth) })}
+const { authBlocked, preCaptcha } = await recoverDoudianOrigin(__P.pageUrl, __P.recoveryOpts, safeFetchJson);
 if (preCaptcha) return { ok: false, authRedirected: false, captchaDetected: true, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
-const exceptionSubTypes = ${JSON.stringify(ALL_PARCEL_EXCEPTION_SUBTYPES)};
-const nowSec = Math.floor(Date.now() / 1000), endSec = nowSec + ${DOUDIAN_CLOCK_SKEW_HEADROOM_SEC}, start14d = nowSec - 14 * 86400, start30d = endSec - 30 * 86400;
+const exceptionSubTypes = __P.exceptionSubTypes;
+const nowSec = Math.floor(Date.now() / 1000), endSec = nowSec + __P.clockSkewHeadroomSec, start14d = nowSec - 14 * 86400, start30d = endSec - 30 * 86400;
 const [tabCnt, afCnt] = await Promise.all([
   safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 10000),
   safeFetchJson("${DOUDIAN_API_ENDPOINTS.aftersaleCounts}?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg", { credentials: "include" }, 10000),
 ]);
-const midDom = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString(), { auth: "authNow", captcha: "vcActive" })}.catch((e) => { console.warn("[ego] midDom evaluate failed:", e?.message || e); return { authNow: false, vcActive: false }; });
+const midDom = await ${evalCheckLoginAndVc(DOM_HELPERS_JS, "__P.midDomCfg")}.catch((e) => { console.warn("[ego] midDom evaluate failed:", e?.message || e); return { authNow: false, vcActive: false }; });
 const b1Auth = Boolean(tabCnt?.authRedirected || afCnt?.authRedirected || midDom.authNow), b1Cap = Boolean(tabCnt?.captchaDetected || afCnt?.captchaDetected || midDom.vcActive);
 if (b1Auth || b1Cap) return { ok: false, checkedAt: Date.now(), authRedirected: b1Auth, captchaDetected: b1Cap, durationMs: Date.now() - startedAt };
 await sleep(120);
@@ -415,28 +433,7 @@ return { checkedAt: Date.now(), authRedirected: all.some((r) => Boolean(r?.authR
         });
         return parseDeltaProbeBodies(raw, startedAt);
       };
-      try {
-        const res = await runOnce();
-        runtime.resetUnverifiedRestarts();
-        return res;
-      } catch (err) {
-        if (!isBrowserNetworkHangError(err)) throw err;
-        const rec1 = await runtime.recoverBrowserNetwork({ allowAppRestart: false });
-        if (rec1.recovered) {
-          try {
-            const res = await runOnce();
-            runtime.resetUnverifiedRestarts();
-            return res;
-          } catch (err2) {
-            if (!isBrowserNetworkHangError(err2)) throw err2;
-          }
-        }
-        const rec2 = await runtime.recoverBrowserNetwork({ allowAppRestart: true });
-        if (!rec2.recovered) throw err;
-        const res = await runOnce();
-        runtime.resetUnverifiedRestarts();
-        return res;
-      }
+      return runWithHangRecovery(runOnce);
     },
 
     async captureMultiplexedSweep({ lookbackDays = 14, parcelSignedLookbackDays = 14 } = {}) {
@@ -448,25 +445,37 @@ return { checkedAt: Date.now(), authRedirected: all.some((r) => Boolean(r?.authR
         parcels: PassiveCaptureResult; addresses: PassiveCaptureResult; bills: PassiveCaptureResult;
       }>({
         timeoutMs: 120_000, ratePath: DOUDIAN_API_ENDPOINTS.orderSearchList, retryOnSleep: true, forensicsSource: "captureMultiplexedSweep",
-        captchaExpr: "Boolean(_out?.captchaDetected)",
+        captchaDetect: "out", includeRecoverOriginHelper: true,
+        params: {
+          orderListUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.orderList),
+          lookbackDays: clampedLookback,
+          signedLookbackDays: clampedSignedLookback,
+          domainUrls: {
+            goodsList: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.goodsList),
+            orderList: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.orderList),
+            aftersaleList: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.aftersaleList),
+            parcelCenter: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.parcelCenter),
+            addressList: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.addressList),
+            shippingBill: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.shippingBill),
+          },
+        },
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
-const startedAt = Date.now();
+const startedAt = Date.now(), DU = __P.domainUrls;
 ${buildNodePacedFetchSnippet()}
-${buildRecoverDoudianOriginSnippet(DOUDIAN_PAGE_URLS.orderList, { forceNavigateOnLogin: true })}
+const { curHref, authBlocked, preCaptcha } = await recoverDoudianOrigin(__P.orderListUrl, { forceNavigateOnLogin: true }, safeFetchJson);
 if (preCaptcha || authBlocked) {
   const mk = (pageUrl) => ({ pageUrl, finalUrl: curHref || pageUrl, authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page", overflowSuggestedCsv: false });
   return {
     authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, durationMs: Date.now() - startedAt,
-    goods: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.goodsList)}), orders: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}),
-    aftersales: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.aftersaleList)}), parcels: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}),
-    addresses: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.addressList)}), bills: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.shippingBill)}),
+    goods: mk(DU.goodsList), orders: mk(DU.orderList), aftersales: mk(DU.aftersaleList),
+    parcels: mk(DU.parcelCenter), addresses: mk(DU.addressList), bills: mk(DU.shippingBill),
   };
 }
 ${META_PARSER_JS}
 ${DOUDIAN_DIRECT_REQUEST_JS}
-const lookbackDays = ${clampedLookback}, signedLookbackDays = ${clampedSignedLookback};
-const curOrigin = (() => { try { return new URL(curHref || ${JSON.stringify(DOUDIAN_ORIGIN)}).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
+const { lookbackDays, signedLookbackDays } = __P;
+const curOrigin = (() => { try { return new URL(curHref || __P._sys.doudianOrigin).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return __P._sys.doudianOrigin; } })();
 const nowSec = Math.floor(Date.now() / 1000), startSec = nowSec - lookbackDays * 86400;
 const signedStartSec = signedLookbackDays > 0 ? nowSec - signedLookbackDays * 86400 : 0;
 const sharedStop = { captcha: false, auth: false };
@@ -485,13 +494,13 @@ const fetchDomain = async (domainUrl, kind, maxPages, reqOpts) => {
 };
 const baseOpts = { nowSec, applyStartSec: startSec, parcelStartSec: startSec, billStartSec: startSec, pkgState: "", searchIds: [] };
 const tasks = [
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.goodsList)}, "goodsList", 10, baseOpts),
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}, "orderList", 10, baseOpts),
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.aftersaleList)}, "aftersaleList", 10, baseOpts),
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}, "parcelCenter", 10, baseOpts),
-  () => signedStartSec > 0 ? fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}, "parcelCenter", 10, { ...baseOpts, parcelStartSec: signedStartSec, pkgState: "3" }) : Promise.resolve(null),
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.addressList)}, "addressList", 25, baseOpts),
-  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.shippingBill)}, "shippingBill", 10, baseOpts),
+  () => fetchDomain(DU.goodsList, "goodsList", 10, baseOpts),
+  () => fetchDomain(DU.orderList, "orderList", 10, baseOpts),
+  () => fetchDomain(DU.aftersaleList, "aftersaleList", 10, baseOpts),
+  () => fetchDomain(DU.parcelCenter, "parcelCenter", 10, baseOpts),
+  () => signedStartSec > 0 ? fetchDomain(DU.parcelCenter, "parcelCenter", 10, { ...baseOpts, parcelStartSec: signedStartSec, pkgState: "3" }) : Promise.resolve(null),
+  () => fetchDomain(DU.addressList, "addressList", 25, baseOpts),
+  () => fetchDomain(DU.shippingBill, "shippingBill", 10, baseOpts),
 ];
 const results = new Array(tasks.length).fill(null);
 let nextIdx = 0;
@@ -518,16 +527,17 @@ return { authRedirected: domains.some((d) => Boolean(d.authRedirected)), captcha
       }
       return runEgoPage<PassiveCaptureResult>({
         timeoutMs: 85_000, ratePath: DOUDIAN_API_ENDPOINTS.aftersaleList, retryOnSleep: true, forensicsSource: "queryAftersalesByOrderIds",
-        captchaExpr: "Boolean(_out?.captchaDetected)",
+        captchaDetect: "out",
+        params: { ids: cleanIds, pageUrl: rewriteDoudianUrl(pageUrl) },
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
-${ensureOriginSnippet(pageUrl)}
+const { ids, pageUrl } = __P;
+await ensureOrigin(pageUrl);
 ${buildNodePacedFetchSnippet()}
 ${META_PARSER_JS}
 ${DOUDIAN_DIRECT_REQUEST_JS}
-const ids = ${JSON.stringify(cleanIds)}, pageUrl = ${JSON.stringify(pageUrl)};
-curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return pageUrl; });
-const curOrigin = (() => { try { return new URL(curHref || pageUrl).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return ${JSON.stringify(DOUDIAN_ORIGIN)}; } })();
+const curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return pageUrl; });
+const curOrigin = (() => { try { return new URL(curHref || pageUrl).origin; } catch (e) { console.warn("[ego] parse curOrigin failed:", e?.message || e); return __P._sys.doudianOrigin; } })();
 const responses = [];
 let pagesCaptured = 0, totalReported = 0, truncated = false, stopReason = "completed";
 for (let offset = 0; offset < ids.length; offset += 80) {
@@ -568,7 +578,9 @@ return { pageUrl, finalUrl: curHref || pageUrl, authRedirected: false, captchaDe
 
     async drainFrontierEvents() {
       return runEgoPage<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[]; authRedirected?: boolean }>({
-        timeoutMs: 25_000, retryOnSleep: true, buildBody: () => buildFrontierDrainPageBody(DOUDIAN_LOGIN_URL_RE.toString()),
+        timeoutMs: 25_000, retryOnSleep: true,
+        params: { orderListUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.orderList), frontierCfg: buildFrontierRuntimeParams() },
+        buildBody: () => FRONTIER_DRAIN_PAGE_BODY_JS,
       });
     },
 
@@ -576,20 +588,35 @@ return { pageUrl, finalUrl: curHref || pageUrl, authRedirected: false, captchaDe
       assertBrowserLockToken(lockToken, "triggerExportReport");
       const maxSteps = reportKind === "parcels" ? 15 : 12;
       const stepDelayMs = reportKind === "parcels" ? 1500 : 2500;
-      const runExportStep = (curTaskId?: string) => runEgoPage<DoudianExportTriggerResult & { fileBase64?: string }>({
-        timeoutMs: 45_000, ratePath: DOUDIAN_API_ENDPOINTS.orderExport, forensicsSource: `triggerExportReport:${reportKind}`,
-        captchaExpr: 'Boolean(_out?.status === "needs_human_verify" && _out?.verifyType !== "auth_expired")',
+      const runExportStep = (curTaskId?: string) => {
+        const exportCfg = buildExportTriggerRuntimeParams({
+          reportKind, startSec, endSec, saveDir,
+          ...(curTaskId ? { resumeTaskId: curTaskId } : {}),
+          maxPollTries: curTaskId ? 2 : 1,
+          pollDelayMs: curTaskId ? 500 : 0,
+        });
+        exportCfg.exportPageUrl = rewriteDoudianUrl(exportCfg.exportPageUrl);
+        return runEgoPage<DoudianExportTriggerResult & { fileBase64?: string }>({
+          timeoutMs: 45_000, ratePath: DOUDIAN_API_ENDPOINTS.orderExport, forensicsSource: `triggerExportReport:${reportKind}`,
+          captchaDetect: "export_verify",
+          params: {
+            orderListUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.orderList),
+            reportKind,
+            saveDir,
+            exportCfg,
+          },
         riskFlags: (r) => ({
           captchaDetected: r.status === "needs_human_verify" && r.verifyType !== "auth_expired",
           authRedirected: r.status === "needs_human_verify" && r.verifyType === "auth_expired",
         }),
         buildBody: () => `
-${ensureOriginSnippet(DOUDIAN_PAGE_URLS.orderList)}
+await ensureOrigin(__P.orderListUrl);
 ${buildNodePacedFetchSnippet()}
 const preSlot = await waitNodeRateSlot("${DOUDIAN_API_ENDPOINTS.orderExport}");
-if (preSlot?.abortedByCaptcha) return { ok: false, reportKind: ${JSON.stringify(reportKind)}, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证", exportPageUrl: "", saveDir: ${JSON.stringify(saveDir)} };
-return await ${evalSnippetResult(buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, ...(curTaskId ? { resumeTaskId: curTaskId } : {}), maxPollTries: curTaskId ? 2 : 1, pollDelayMs: curTaskId ? 500 : 0, inPageRateOpts: getSeededInPageRateOpts() }))};`,
-      });
+if (preSlot?.abortedByCaptcha) return { ok: false, reportKind: __P.reportKind, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证", exportPageUrl: "", saveDir: __P.saveDir };
+return await ${evalExportTrigger(getSeededInPageRateOpts(), "__P.exportCfg")};`,
+        });
+      };
       let raw = await runExportStep(resumeTaskId);
       let activeTaskId = raw.taskId || resumeTaskId;
       for (let step = 1; step < maxSteps && raw.status === "queued" && activeTaskId; step++) {
@@ -604,20 +631,24 @@ return await ${evalSnippetResult(buildExportTriggerScriptSnippet({ reportKind, s
       const pageUrl = locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost;
       return runEgoPage<OnlinePostDomProbeResult>({
         timeoutMs: 45_000, ratePath: pageUrl, retryOnSleep: true, forensicsSource: "probeOnlinePostDom",
-        captchaExpr: "Boolean(_out?.captchaDetected)",
+        captchaDetect: "out", finishMode: "close_non_persistent", includeRecoverOriginHelper: true,
+        params: {
+          locators: rewriteLocatorsUrls(locators),
+          pageUrl: rewriteDoudianUrl(pageUrl),
+          recoveryOpts: { forceNavigateOnLogin: true, requireSubstring: "/logistics/online-post", postGotoWaitMs: 2500 },
+        },
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
-        customFinishSnippet: sessionId ? "" : `await task.finish({ keep: [] });`,
         buildBody: () => `
-const LOC = ${JSON.stringify(locators)};
+const LOC = __P.locators;
 ${buildNodePacedFetchSnippet()}
-${buildRecoverDoudianOriginSnippet(pageUrl, { forceNavigateOnLogin: true, requireSubstring: "/logistics/online-post", postGotoWaitMs: 2500 })}
+const { curHref, authBlocked, preCaptcha, navigatedToTarget } = await recoverDoudianOrigin(__P.pageUrl, __P.recoveryOpts, safeFetchJson);
 if (preCaptcha) {
-  return { ok: false, finalUrl: curHref || ${JSON.stringify(pageUrl)}, authRedirected: false, captchaDetected: true, foundSelectors: [], missingSelectors: [], visibleRowCount: 0 };
+  return { ok: false, finalUrl: curHref || __P.pageUrl, authRedirected: false, captchaDetected: true, foundSelectors: [], missingSelectors: [], visibleRowCount: 0 };
 }
 if (!authBlocked && !navigatedToTarget) await sleep(300);
 const finalUrl = String(await page.url());
 const probe = await ${evalProbeOnlinePostDom(DOM_HELPERS_JS, "{ loc: LOC }")};
-const authRedirected = Boolean(probe.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(finalUrl));
+const authRedirected = Boolean(probe.authRedirected || parseHostRe(__P._sys.loginUrlRe).test(finalUrl));
 return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors.length === 0, finalUrl, authRedirected, captchaDetected: probe.captchaDetected, foundSelectors: probe.foundSelectors, missingSelectors: probe.missingSelectors, visibleRowCount: probe.visibleRowCount };`,
       });
     },

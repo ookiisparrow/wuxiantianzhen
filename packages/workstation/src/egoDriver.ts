@@ -22,6 +22,7 @@ import {
 import { createEgoScriptRuntime } from "./ego/egoScriptRunner.ts";
 import {
   AbortedBeforeSubmitError,
+  EGO_SIDECAR_SESSIONS_EXPR,
   extractCaptureItemTimeBounds,
   extractDomWaybillsFromCdpAndRows,
   filterActiveShippedWaybillTexts,
@@ -62,9 +63,15 @@ import {
   evalWaitDrawerClosed,
   evalWaitOrderInputVisible,
 } from "./ego/in-page/dispatchDom.ts";
-import { evalCheckPageRiskDomWithVc, evalIsOnlinePostUrl, evalLocationProtocol } from "./ego/in-page/pageCommon.ts";
+import {
+  evalCheckPageRiskDomWithVc,
+  evalIsOnlinePostUrl,
+  evalLocationProtocol,
+  serializeSafeEvalArg,
+} from "./ego/in-page/pageCommon.ts";
 import { createListingAndAddressMethods } from "./ego/listingAndAddressTransport.ts";
 import {
+  FETCH_ALL_ONLINE_POST_ORDERS_JS,
   runOnlinePostDomPhase3,
   runOnlinePostRpcGroup,
   type OnlinePostDomPhase1Result,
@@ -72,7 +79,7 @@ import {
 import { createPassiveCaptureMethods, parseDeltaProbeBodies } from "./ego/passiveCaptureTransport.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk } from "./ego/riskGuard.ts";
 import { errMsg } from "./fsUtils.ts";
-import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE, DOUDIAN_LOGIN_URL_RE } from "./rules/doudianRiskRules.ts";
+import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE } from "./rules/doudianRiskRules.ts";
 
 export {
   AbortedBeforeSubmitError,
@@ -122,9 +129,10 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
   const {
     spaceName,
     sessionId,
+    rewriteDoudianUrl,
+    rewriteLocatorsUrls,
     checkWriteAllowed,
     runTransportScript,
-    ensureOriginSnippet,
     runEgoPage,
     finishNonPersistentSpace,
     recoverBrowserNetwork,
@@ -144,8 +152,8 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
       if (!sessionId) return;
       try {
         await runTransportScript<{ ok: boolean }>(
-          (outFile) => `const fs = await import("node:fs"); const c = globalThis.__wxtzSessions?.[${JSON.stringify(spaceName)}]; if (c?.task) { try { await c.task.finish({ keep: [] }); } catch (e) { console.warn("[ego] close task.finish failed:", e?.message || e); } delete globalThis.__wxtzSessions[${JSON.stringify(spaceName)}]; } fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8");`,
-          { timeoutMs: 8000 },
+          (outFile) => `const fs = await import("node:fs"); const c = ${EGO_SIDECAR_SESSIONS_EXPR}?.[__P.spaceName]; if (c?.task) { try { await c.task.finish({ keep: [] }); } catch (e) { console.warn("[ego] close task.finish failed:", e?.message || e); } delete ${EGO_SIDECAR_SESSIONS_EXPR}[__P.spaceName]; } fs.writeFileSync(${serializeSafeEvalArg(outFile)}, JSON.stringify({ ok: true }), "utf8");`,
+          { timeoutMs: 8000, params: { spaceName }, label: "close" },
         );
       } catch (err) {
         console.warn("[egoDriver] close session failed:", errMsg(err));
@@ -206,10 +214,16 @@ export function createEgoCliTransport(opts: EgoCliTransportOptions = {}): EgoBro
       // Track B (Visual DOM)
       const phase1 = await runEgoPage<OnlinePostDomPhase1Result>({
         timeoutMs: 75_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:domPhase1",
-        captchaExpr: "Boolean(_out?.captchaDetected)", skipFinish: true,
+        captchaDetect: "out", finishMode: "skip",
+        params: {
+          input,
+          locators: rewriteLocatorsUrls(locators),
+          captchaErrRe: DOUDIAN_CAPTCHA_ERR_RE.toString(),
+          authErrRe: DOUDIAN_AUTH_ERR_RE.toString(),
+        },
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
-const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, steps = [];
+const INPUT = __P.input, LOC = __P.locators, steps = [];
 await page.cdp("Network.enable"); await page.events();
 const reuseCheck = INPUT.reuseCurrentPage !== false ? await ${evalCheckReuseOnlinePostPage(DOM_HELPERS_JS, "{ loc: LOC }")} : { reused: false };
 
@@ -231,6 +245,7 @@ const readSnapshot = () => { const snapArg = { loc: LOC, addrScan: prepDrawer, t
 
 ${buildNodePacedFetchSnippet()}
 ${ONLINE_POST_ORDER_PARSER_JS}
+${FETCH_ALL_ONLINE_POST_ORDERS_JS}
 const queryLiveBackend = async () => {
   try {
     const proto = await ${evalLocationProtocol()}.catch((e) => { console.warn("[ego] read location.protocol failed:", e?.message || e); return ""; });
@@ -240,32 +255,17 @@ const queryLiveBackend = async () => {
     const parentMap = INPUT.parentOrderIdByTarget && typeof INPUT.parentOrderIdByTarget === "object" ? INPUT.parentOrderIdByTarget : {};
     const knownRefundSet = new Set((INPUT.knownRefundedOrderIds || []).map((s) => String(s).trim()).filter(Boolean));
     const searchIds = [...new Set(cleanTargets.map((id) => String(parentMap[id] || "").trim() || id.replace(/_\\d+$/, "")))];
-    const maxPages = 20, reqPageSize = 100, allRows = [];
-    let total = 0, effectivePageSize = reqPageSize, truncated = false;
-    for (let p = 0; p < maxPages; p++) {
-      if (p > 0) await sleep(80);
-      const res = await safeFetchJson(buildOnlinePostSearchUrl(searchIds, p), { credentials: "include" }, 5000);
-      if (res.captchaDetected || res.authRedirected) {
-        return { supported: true, captchaDetected: Boolean(res.captchaDetected), authRedirected: Boolean(res.authRedirected), blockingAlerts: [res.authRedirected ? "DOM 双快照复核期间抖店登录失效" : "DOM 双快照复核期间触发抖店安全验证"], refundedIds: [], fingerprints: {} };
-      }
-      const badCode = firstNonZeroDoudianBizCode(res.body);
-      if (!res.ok || !Array.isArray(res.body?.data) || badCode !== undefined) {
-        return { supported: true, blockingAlerts: ["DOM 双快照后端复核接口异常（" + (badCode !== undefined ? "code=" + String(badCode) : (res.reason || "HTTP " + String(res.status ?? "error"))) + "），按 Fail-Closed 中止自动发件"], refundedIds: [], fingerprints: {} };
-      }
-      const rows = res.body.data;
-      allRows.push(...rows);
-      const pt = Number(res.body?.total ?? res.body?.count ?? 0);
-      if (Number.isFinite(pt) && pt > total) total = pt;
-      if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && (searchIds.length > rows.length || cleanTargets.length > rows.length || hasUnseenOnlinePostTargets(allRows, cleanTargets, searchIds))))) effectivePageSize = rows.length;
-      if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
-      if (total > 0 && allRows.length >= total) break;
-      if (total === 0 && rows.length < effectivePageSize) break;
-      if (p === maxPages - 1 && ((total > 0 && allRows.length < total) || (total === 0 && rows.length >= effectivePageSize))) truncated = true;
+    const fetched = await fetchAllOnlinePostOrders(searchIds, cleanTargets, { timeoutMs: 5000, requireArrayData: true, failFast: true });
+    if (fetched.captchaDetected || fetched.authRedirected) {
+      return { supported: true, captchaDetected: Boolean(fetched.captchaDetected), authRedirected: Boolean(fetched.authRedirected), blockingAlerts: [fetched.authRedirected ? "DOM 双快照复核期间抖店登录失效" : "DOM 双快照复核期间触发抖店安全验证"], refundedIds: [], fingerprints: {} };
     }
-    const parsed = parseOnlinePostOrders({ data: allRows, total }, new Set(cleanTargets), knownRefundSet, false);
+    if (!fetched.ok) {
+      return { supported: true, blockingAlerts: ["DOM 双快照后端复核接口异常（" + (fetched.badCode !== undefined ? "code=" + String(fetched.badCode) : (fetched.reason || "HTTP " + String(fetched.status ?? "error"))) + "），按 Fail-Closed 中止自动发件"], refundedIds: [], fingerprints: {} };
+    }
+    const parsed = parseOnlinePostOrders(fetched.body, new Set(cleanTargets), knownRefundSet, false);
     const liveAlerts = [...parsed.riskAlerts];
     const refundedIds = [...parsed.rowRefundedOrderIds];
-    if (truncated) liveAlerts.push("DOM 双快照后端复核分页不完整，按 Fail-Closed 中止自动发件");
+    if (fetched.truncated) liveAlerts.push("DOM 双快照后端复核分页不完整，按 Fail-Closed 中止自动发件");
     const foundSet = new Set([...parsed.selectedOrderIds, ...refundedIds]);
     const missingTargets = cleanTargets.filter((id) => !foundSet.has(id));
     if (missingTargets.length > 0) {
@@ -299,10 +299,11 @@ if (liveFirst?.supported && liveSecond?.supported) {
   if (diffK) secondSnapshot.blockingAlerts = [...new Set([...secondSnapshot.blockingAlerts, "订单 " + diffK + " 在 DOM 双快照 500ms 期间后端状态/收货地址发生变更，已中止下单"])];
 }
 const allAlerts = [...(firstSnapshot.blockingAlerts || []), ...(secondSnapshot.blockingAlerts || [])];
+const capRe = parseHostRe(__P.captchaErrRe), authRe = parseHostRe(__P.authErrRe);
 return {
   firstSnapshot, secondSnapshot, steps,
-  captchaDetected: Boolean(liveFirst?.captchaDetected || liveSecond?.captchaDetected || allAlerts.some((a) => ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(a)))),
-  authRedirected: Boolean(liveFirst?.authRedirected || liveSecond?.authRedirected || allAlerts.some((a) => ${DOUDIAN_AUTH_ERR_RE.toString()}.test(String(a)))),
+  captchaDetected: Boolean(liveFirst?.captchaDetected || liveSecond?.captchaDetected || allAlerts.some((a) => capRe.test(String(a)))),
+  authRedirected: Boolean(liveFirst?.authRedirected || liveSecond?.authRedirected || allAlerts.some((a) => authRe.test(String(a)))),
 };`,
       });
 
@@ -377,16 +378,23 @@ return {
         Partial<CancelPickupExecutionResult> & { finalObs?: { afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number } }
       >({
         timeoutMs: 85_000, ratePath: DOUDIAN_API_ENDPOINTS.onlineSendCancelTrackNos, forensicsSource: "cancelOnlinePostPickup",
-        captchaExpr: `Boolean(_out?.detail && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.detail)))`,
+        captchaDetect: "detail_text",
+        params: {
+          locators: rewriteLocatorsUrls(locators),
+          targetOid: outboundOid,
+          targetTrack: cleanTrack,
+          pageUrl: rewriteDoudianUrl(pageUrl),
+          cancelledStatuses: [...CANCELLED_DOUDIAN_TRACK_STATUSES],
+        },
         riskFlags: (r) => ({ captchaDetected: Boolean(r.detail && DOUDIAN_CAPTCHA_ERR_RE.test(r.detail)), authRedirected: Boolean(r.detail && DOUDIAN_AUTH_ERR_RE.test(r.detail)) }),
         buildBody: () => `
-const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(outboundOid)}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
-${ensureOriginSnippet(pageUrl, 2200)}
-if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
+const LOC = __P.locators, TARGET_OID = __P.targetOid, TARGET_TRACK = __P.targetTrack, LOGIN_RE = parseHostRe(__P._sys.loginUrlRe);
+await ensureOrigin(__P.pageUrl, 2200);
+if (LOGIN_RE.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
 ${buildNodePacedFetchSnippet()}
 const rpcCancel = await (async ({ oid, track }) => {
   const PICKED_UP = new Set(["collected", "on_the_way", "delivering", "wait_pick", "signed", "returned"]);
-  const CANCELLED = new Set(${JSON.stringify([...CANCELLED_DOUDIAN_TRACK_STATUSES])});
+  const CANCELLED = new Set(__P.cancelledStatuses);
   const queryTokens = [...new Set([track, oid].filter(Boolean))];
   const isBizOkBody = (b) => Boolean(b && typeof b === "object" && !Array.isArray(b) && !firstNonZeroDoudianBizCode(b));
   const fmtRiskDetail = (r, prefix) => {
@@ -453,16 +461,16 @@ const rpcCancel = await (async ({ oid, track }) => {
 
 if (rpcCancel?.handled) return { outcome: rpcCancel.outcome, ...(rpcCancel.trackingNo || TARGET_TRACK ? { trackingNo: rpcCancel.trackingNo || TARGET_TRACK } : {}), detail: rpcCancel.detail };
 if (!(await ${evalIsOnlinePostUrl()}.catch((e) => { console.warn("[ego] check online-post url failed:", e?.message || e); return false; }))) {
-  await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: "domcontentloaded" }).catch((e) => { console.warn("[ego] cancelOnlinePostPickup goto failed:", e?.message || e); }); await sleep(2200);
+  await page.goto(__P.pageUrl, { waitUntil: "domcontentloaded" }).catch((e) => { console.warn("[ego] cancelOnlinePostPickup goto failed:", e?.message || e); }); await sleep(2200);
 }
 const domRisk = await ${evalCheckPageRiskDomWithVc(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] cancelOnlinePostPickup domRisk evaluate failed:", e?.message || e); return { finalUrl: "", authRedirected: false, captchaDetected: false, vcActive: false }; });
-if (domRisk.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(domRisk.finalUrl || ""))) {
+if (domRisk.authRedirected || LOGIN_RE.test(String(domRisk.finalUrl || ""))) {
   return { outcome: "cancel_failed", ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}), detail: "AUTH_EXPIRED: 取消寄件页面已跳转登录页，抖店登录已失效" };
 }
 if (domRisk.captchaDetected || domRisk.vcActive) {
   return { outcome: "cancel_failed", ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}), detail: "CAPTCHA_REQUIRED: 取消寄件页面触发抖店安全验证，请人工处理" };
 }
-const res = await ${evalCancelOnlinePostPickupDom(DOM_HELPERS_JS, DOUDIAN_LOGIN_URL_RE.toString(), "{ loc: LOC, oid: TARGET_OID, track: TARGET_TRACK }")};
+const res = await ${evalCancelOnlinePostPickupDom(DOM_HELPERS_JS, "{ loc: LOC, oid: TARGET_OID, track: TARGET_TRACK, loginUrlRe: __P._sys.loginUrlRe }")};
 return { ...res, ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}) };`,
       });
       if (raw.finalObs) {

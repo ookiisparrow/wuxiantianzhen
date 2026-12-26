@@ -10,6 +10,7 @@ import { scanAndIngestCsvHotFolder } from "../csvHotFolder.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver } from "../drivers/openApiDriver.ts";
 import { EXPORT_PAGE_URLS } from "../ego/exportCenterDriver.ts";
+import { decodeStructuredEgoParamsFromScript } from "../ego/egoScriptRunner.ts";
 import { buildInPageRiskFetchSnippet } from "../ego/riskGuard.ts";
 import { createEgoCliTransport, processRpcBookingResult } from "../egoDriver.ts";
 import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE } from "../rules/doudianRiskRules.ts";
@@ -648,10 +649,12 @@ if (m) {
     await transport.captureMultiplexedSweep!({ lookbackDays: 7, parcelSignedLookbackDays: 7 });
     const logContent = fs.readFileSync(path.join(dir, "scripts.log"), "utf8");
     capturedScripts.push(logContent);
-    assert.ok(logContent.includes(canonicalAftersaleUrl), "captureMultiplexedSweep must use canonical aftersale URL");
-    assert.ok(logContent.includes(canonicalParcelUrl), "captureMultiplexedSweep must use canonical parcelCenter URL");
-    assert.ok(!logContent.includes("/ffa/maftersale/aftersale/list"), "captureMultiplexedSweep must not contain drifted /ffa/maftersale URL");
-    assert.ok(!logContent.includes("/ffa/morder/logistics/parcelcenter"), "captureMultiplexedSweep must not contain drifted /ffa/morder/logistics/parcelcenter URL");
+    const decoded = decodeStructuredEgoParamsFromScript<{ domainUrls?: Record<string, string> }>(logContent);
+    const serializedUrls = JSON.stringify(decoded?.domainUrls ?? {});
+    assert.equal(decoded?.domainUrls?.aftersaleList, canonicalAftersaleUrl, "captureMultiplexedSweep must use canonical aftersale URL");
+    assert.equal(decoded?.domainUrls?.parcelCenter, canonicalParcelUrl, "captureMultiplexedSweep must use canonical parcelCenter URL");
+    assert.ok(!serializedUrls.includes("/ffa/maftersale/aftersale/list") && !logContent.includes("/ffa/maftersale/aftersale/list"), "captureMultiplexedSweep must not contain drifted /ffa/maftersale URL");
+    assert.ok(!serializedUrls.includes("/ffa/morder/logistics/parcelcenter") && !logContent.includes("/ffa/morder/logistics/parcelcenter"), "captureMultiplexedSweep must not contain drifted /ffa/morder/logistics/parcelcenter URL");
 
     const egoSrc = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), "../egoDriver.ts"), "utf8");
     assert.ok(

@@ -1,5 +1,5 @@
-import { DOUDIAN_ORIGIN, DOUDIAN_PAGE_URLS, type FrontierPushEvent } from "@wxtz/shared";
-import { evalLocationHref, evalSnippetResult } from "./in-page/pageCommon.ts";
+import type { FrontierPushEvent } from "@wxtz/shared";
+import { evalLocationHref, evalSnippetResult, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 import { isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "./riskGuard.ts";
 
 const FRONTIER_EVENT_PRIORITY: Readonly<Record<FrontierPushEvent["kind"], number>> = {
@@ -163,27 +163,38 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
   return events.reduce((best, cur) => (FRONTIER_EVENT_PRIORITY[cur.kind] > FRONTIER_EVENT_PRIORITY[best.kind] ? cur : best));
 }
 
-export function buildFrontierInstallAndDrainSnippet(): string {
-  const stealth = isStealthSessionStateEnabled();
-  const holderExpr = stealth
-    ? `(() => {
-    const _SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
-    let st = window[_SYM];
-    if (!st || typeof st !== "object") {
-      st = {};
-      try { Object.defineProperty(window, _SYM, { value: st, enumerable: false, configurable: true, writable: true }); }
-      catch { window[_SYM] = st; }
-    }
-    return st;
-  })()`
-    : `window`;
-  const qKey = stealth ? "frontierQueue" : "__wxtzFrontierQueue";
-  const hKey = stealth ? "frontierHook" : "__wxtzFrontierHook";
-  return `(() => {
+export interface FrontierRuntimeParams {
+  stealth: boolean;
+  stateKey: string;
+  qKey: string;
+  hKey: string;
+}
+
+export function buildFrontierRuntimeParams(stealth = isStealthSessionStateEnabled()): FrontierRuntimeParams {
+  return {
+    stealth,
+    stateKey: STEALTH_PAGE_STATE_SYMBOL_KEY,
+    qKey: stealth ? "frontierQueue" : "__wx" + "tzFrontierQueue",
+    hKey: stealth ? "frontierHook" : "__wx" + "tzFrontierHook",
+  };
+}
+
+const FRONTIER_INSTALL_AND_DRAIN_FN_JS = `(_fCfg) => {
   const MAX_QUEUE = 100;
-  const _holder = ${holderExpr};
-  const _qKey = ${JSON.stringify(qKey)};
-  const _hKey = ${JSON.stringify(hKey)};
+  const _holder = _fCfg.stealth
+    ? (() => {
+        const _SYM = Symbol.for(_fCfg.stateKey);
+        let st = window[_SYM];
+        if (!st || typeof st !== "object") {
+          st = {};
+          try { Object.defineProperty(window, _SYM, { value: st, enumerable: false, configurable: true, writable: true }); }
+          catch { window[_SYM] = st; }
+        }
+        return st;
+      })()
+    : window;
+  const _qKey = _fCfg.qKey;
+  const _hKey = _fCfg.hKey;
 ${FRONTIER_CLASSIFIER_JS}
   if (!Array.isArray(_holder[_qKey])) _holder[_qKey] = [];
   let hook = _holder[_hKey];
@@ -229,26 +240,28 @@ ${FRONTIER_CLASSIFIER_JS}
   const wsReadyState = fws && typeof fws.readyState === "number" ? fws.readyState : null;
   const events = _holder[_qKey].splice(0, _holder[_qKey].length);
   return { installed: Boolean(hook.hookedFws && hook.hookedFws === fws), wsReadyState, events };
-})()`;
+}`;
+
+export function buildFrontierInstallAndDrainSnippet(): string {
+  return `(${FRONTIER_INSTALL_AND_DRAIN_FN_JS})(${serializeSafeEvalArg(buildFrontierRuntimeParams())})`;
 }
 
-export function buildFrontierDrainPageBody(loginUrlRegexLiteral: string): string {
-  return `
+export const FRONTIER_DRAIN_PAGE_BODY_JS = `
+const loginRe = parseHostRe(__P._sys.loginUrlRe);
 let curHref = "";
 try { curHref = await ${evalLocationHref()}; } catch (err) { console.warn("[frontier] read href failed:", err?.message || err); }
-if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
-if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)})) {
+if (curHref && loginRe.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
+if (!curHref || !curHref.startsWith(__P._sys.originPrefix)) {
   try {
-    await page.goto(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}, { timeout: 15000 });
+    await page.goto(__P.orderListUrl, { timeout: 15000 });
     await sleep(600);
     curHref = await ${evalLocationHref()};
   } catch (err) {
     console.warn("[frontier] recover doudian page failed:", err?.message || err);
   }
-  if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
+  if (curHref && loginRe.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
 }
 const out = { installed: false, wsReadyState: null, events: [] };
-if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)})) return out;
-try { return await ${evalSnippetResult(buildFrontierInstallAndDrainSnippet())}; }
+if (!curHref || !curHref.startsWith(__P._sys.originPrefix)) return out;
+try { return await ${evalSnippetResult(FRONTIER_INSTALL_AND_DRAIN_FN_JS, "__P.frontierCfg")}; }
 catch (err) { console.warn("[frontier] drain failed:", err?.message || err); return out; }`;
-}

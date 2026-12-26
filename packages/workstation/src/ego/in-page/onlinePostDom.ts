@@ -3,6 +3,7 @@ import { evalInPageWithPreamble } from "./pageCommon.ts";
 
 declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
 declare const isVis: InPageDomHelpersRuntime["isVis"];
+declare const isClickable: InPageDomHelpersRuntime["isClickable"];
 declare const norm: InPageDomHelpersRuntime["norm"];
 declare const isDisabled: InPageDomHelpersRuntime["isDisabled"];
 declare const setNative: InPageDomHelpersRuntime["setNative"];
@@ -13,12 +14,10 @@ declare const ensurePendingTab: InPageDomHelpersRuntime["ensurePendingTab"];
 declare const extractIds: InPageDomHelpersRuntime["extractIds"];
 declare const normCarrier: InPageDomHelpersRuntime["normCarrier"];
 declare const isVcDomActive: InPageDomHelpersRuntime["isVcDomActive"];
-declare const __probeReLits: { loginUrlRe: string; authErrRe: string; captchaErrRe: string };
+declare const parseRe: InPageDomHelpersRuntime["parseRe"];
 
 export function evalDryRunResetOnlinePost(domHelpersJs: string, argExpr: string): string {
   const dryRunReset: (arg: { loc: InPageLocator }) => Promise<void> = async ({ loc }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
     const drawer = findDrawer(loc.drawerContainer);
     if (drawer) {
       const closeBtn = drawer.querySelector("button[aria-label='Close'], [class*='drawer-close'], [class*='modal-close']")
@@ -50,8 +49,6 @@ export function evalHighlightConfirmButton(domHelpersJs: string, argExpr: string
 
 export function evalClickSubmitOrderButton(domHelpersJs: string, argExpr: string): string {
   const clickSubmit: (arg: { loc: InPageLocator }) => { clicked: boolean; label?: string } = ({ loc }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
     const drawer: ParentNode = findDrawer(loc.drawerContainer) || document;
     const re = new RegExp(loc.submitButtonRegex || "^(?:寄件并发货|确认寄件并发货|立即下单)(?:[（(]\\d+[）)])?$");
     const btn = [...drawer.querySelectorAll("button, [role='button']")].find((b) => isVis(b) && !isDisabled(b) && re.test(norm(b, true)));
@@ -62,30 +59,25 @@ export function evalClickSubmitOrderButton(domHelpersJs: string, argExpr: string
   return evalInPageWithPreamble(domHelpersJs, clickSubmit, argExpr);
 }
 
-export function evalProbeSubmitOutcome(
-  domHelpersJs: string,
-  loginUrlReSource: string,
-  authErrReSource: string,
-  captchaErrReSource: string,
-  argExpr: string,
-): string {
-  const preamble = `${domHelpersJs}\nconst __probeReLits = ${JSON.stringify({
-    loginUrlRe: loginUrlReSource,
-    authErrRe: authErrReSource,
-    captchaErrRe: captchaErrReSource,
-  })};`;
+export function evalProbeSubmitOutcome(domHelpersJs: string, argExpr: string): string {
   const probeOutcome: (arg: {
     loc: InPageLocator;
     targetIds: readonly string[];
     parentMap?: Record<string, string | undefined>;
-  }) => { state: string; reason?: string; text?: string } | null = ({ loc, targetIds, parentMap }) => {
-    const parseRe = (lit: string): RegExp => {
-      const slash = lit.lastIndexOf("/");
-      return slash > 0 && lit.startsWith("/") ? new RegExp(lit.slice(1, slash), lit.slice(slash + 1)) : new RegExp(lit);
-    };
-    const loginUrlRe = parseRe(__probeReLits.loginUrlRe);
-    const authErrRe = parseRe(__probeReLits.authErrRe);
-    const captchaErrRe = parseRe(__probeReLits.captchaErrRe);
+    loginUrlRe: string;
+    authErrRe: string;
+    captchaErrRe: string;
+  }) => { state: string; reason?: string; text?: string } | null = ({
+    loc,
+    targetIds,
+    parentMap,
+    loginUrlRe: loginUrlReSrc,
+    authErrRe: authErrReSrc,
+    captchaErrRe: captchaErrReSrc,
+  }) => {
+    const loginUrlRe = parseRe(loginUrlReSrc);
+    const authErrRe = parseRe(authErrReSrc);
+    const captchaErrRe = parseRe(captchaErrReSrc);
     const rules = (globalThis as GlobalWithSharedAppRules)[Symbol.for("app.rules.v1")];
     if (!rules) throw new Error("app.rules.v1 missing");
     if (loginUrlRe.test(String(location.href || ""))) {
@@ -124,7 +116,7 @@ export function evalProbeSubmitOutcome(
     }
     return null;
   };
-  return evalInPageWithPreamble(preamble, probeOutcome, argExpr);
+  return evalInPageWithPreamble(domHelpersJs, probeOutcome, argExpr);
 }
 
 export function evalScrapeShippedWaybills(domHelpersJs: string, argExpr: string): string {

@@ -3,18 +3,17 @@ import { evalInPageWithPreamble } from "./pageCommon.ts";
 
 declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
 declare const isVis: InPageDomHelpersRuntime["isVis"];
+declare const isClickable: InPageDomHelpersRuntime["isClickable"];
 declare const norm: InPageDomHelpersRuntime["norm"];
 declare const isDisabled: InPageDomHelpersRuntime["isDisabled"];
 declare const findOrderInput: InPageDomHelpersRuntime["findOrderInput"];
 declare const findTab: InPageDomHelpersRuntime["findTab"];
 declare const isVcDomActive: InPageDomHelpersRuntime["isVcDomActive"];
 declare const checkPageRiskDom: InPageDomHelpersRuntime["checkPageRiskDom"];
-declare const __loginUrlReLit: string;
+declare const parseRe: InPageDomHelpersRuntime["parseRe"];
 
 export function evalSwitchPageSize(domHelpersJs: string, argExpr: string): string {
   const switchPageSize: (arg: { curSize: number; targetMax: number }) => Promise<number> = async ({ curSize, targetMax }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
     const changer = [...document.querySelectorAll("[class*='pagination-options-size-changer'], [class*='page-size'], [class*='size-changer']")].find(isVis);
     if (!isClickable(changer)) return 0;
     changer.scrollIntoView({ block: "center" });
@@ -38,15 +37,9 @@ export function evalSwitchPageSize(domHelpersJs: string, argExpr: string): strin
   return evalInPageWithPreamble(domHelpersJs, switchPageSize, argExpr);
 }
 
-export function evalClickNextPage(domHelpersJs: string, loginUrlReSource: string): string {
-  const preamble = `${domHelpersJs}\nconst __loginUrlReLit = ${JSON.stringify(loginUrlReSource)};`;
-  const clickNextPage: () => { clicked: boolean; authRedirected: boolean; captchaDetected: boolean } = () => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
-    const slash = __loginUrlReLit.lastIndexOf("/");
-    const loginUrlRe = slash > 0 && __loginUrlReLit.startsWith("/")
-      ? new RegExp(__loginUrlReLit.slice(1, slash), __loginUrlReLit.slice(slash + 1))
-      : new RegExp(__loginUrlReLit);
+export function evalClickNextPage(domHelpersJs: string, argExpr: string): string {
+  const clickNextPage: (arg: { loginUrlRe: string }) => { clicked: boolean; authRedirected: boolean; captchaDetected: boolean } = ({ loginUrlRe: loginUrlReSrc }) => {
+    const loginUrlRe = parseRe(loginUrlReSrc);
     if (loginUrlRe.test(String(location.href || ""))) {
       return { clicked: false, authRedirected: true, captchaDetected: false };
     }
@@ -81,7 +74,7 @@ export function evalClickNextPage(domHelpersJs: string, loginUrlReSource: string
     }
     return { clicked: false, authRedirected: false, captchaDetected: false };
   };
-  return evalInPageWithPreamble(preamble, clickNextPage);
+  return evalInPageWithPreamble(domHelpersJs, clickNextPage, argExpr);
 }
 
 export function evalProbeOnlinePostDom(domHelpersJs: string, argExpr: string): string {
