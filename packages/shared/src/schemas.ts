@@ -59,7 +59,7 @@ export interface RecruitFunnelDoc {
   trialAttempts: number; trialReviewId?: PhotoReviewId; trialPassedAt?: number;
   sampleAttempts: number; sampleShippingMode?: ShippingMode; sampleTrackingNo?: string;
   samplePickupWindow?: string; samplePickupTaskId?: string; samplePickupOrderId?: string; samplePickupCode?: string;
-  sampleShippedAt?: number; sampleReceivedAt?: number; sampleInspectResult?: "pass" | "fail";
+  sampleShippedAt?: number; samplePickedUpAt?: number; sampleReceivedAt?: number; sampleInspectResult?: "pass" | "fail";
   contractSignedAt?: number; contractVersion?: string; initialYarnOrderId?: string;
   starterKitStatus?: "pending_pack" | "shipped" | "received";
   starterKitTrackingNo?: string; starterKitCarrier?: string; starterKitCostFen?: Fen;

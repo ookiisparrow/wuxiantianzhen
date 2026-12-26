@@ -70,7 +70,8 @@ test("WebhookOutOfOrder configs, mutant registration, SKILL parity, and non-tran
   );
   assert.equal(drift.effectiveCoveredFiles.length, 13);
   assert.equal(drift.tier2CheckedFiles.length, TIER2_SHELL_GUARDS.length);
-  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 18);
+  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 19);
+  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.has("packages/cloud/src/kit/funnelTransition.ts"), true);
 
   for (const dropped of [
     "packages/cloud/src/kit/db.ts",

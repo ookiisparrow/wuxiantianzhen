@@ -9,9 +9,9 @@ import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { patchUserFieldsAtomic, withAllocatedWeaverShortCodeTx } from "../kit/auth.ts";
 import { evaluateLiveRecruitGate, getTypedConfig, readConfigValue } from "../kit/config.ts";
-import { atomicPatchStateDoc, type DbAdapter, type DbReadWrite } from "../kit/db.ts";
+import type { DbAdapter, DbReadWrite } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
-import { advanceFunnelStageTx, approveFunnelReviewTx, insertFunnelPhotoReviewTx, replaceFunnelQuizStateTx, resolvePortfolioReviewId } from "../kit/funnelTransition.ts";
+import { CLEAR_SAMPLE_SHIPMENT_PATCH, advanceFunnelStageTx, approveFunnelReviewTx, insertFunnelPhotoReviewTx, patchFunnelCas, replaceFunnelQuizStateTx, resolvePortfolioReviewId } from "../kit/funnelTransition.ts";
 import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
 import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
@@ -26,14 +26,6 @@ const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycle
   return asPhotoReviewId(`rev_${kind}_${digest}`);
 };
 const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string => `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
-async function updateFunnelCas(
-  db: DbReadWrite, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
-  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version" | "updatedAt">> & { readonly stage?: never }, conflictMsg: string, now: number,
-): Promise<RecruitFunnelDoc> {
-  const upd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...patch, version: doc.version + 1, updatedAt: now }));
-  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
-  return upd.doc;
-}
 async function mustAdvanceFunnelStageTx(
   tx: DbReadWrite, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
   funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
@@ -109,9 +101,6 @@ export async function submitFunnelEntryStep1(
       if (!uUpd.updated && userDoc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "用户信息并发变更，请重试");
     }
     if (existing) {
-      if (!isStartingNewCycle && !canTransition(RECRUIT_FUNNEL_SPEC, existing.stage, doc.stage)) {
-        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `Illegal funnel transition: ${existing.stage} -> ${doc.stage}`);
-      }
       const fUpd = await replaceFunnelQuizStateTx(tx, existing, doc, isStartingNewCycle, isReapplyingAfterExit);
       if (!fUpd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
     } else if (!(await tx.insert(COLLECTIONS.RECRUIT_FUNNEL, doc)).inserted) {
@@ -149,7 +138,7 @@ export async function submitFunnelTrialPhotos(
     await assertNoBlockingReviewTx(tx, cur.trialReviewId, "当前试钩照片正在审核中，请等待审核结果", "试钩照片已审核通过，无需重复提交");
     if (cur.trialAttempts >= 2) throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
     const attemptNo = cur.trialAttempts + 1, reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
-    const funnel = await updateFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
+    const funnel = await patchFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
     await insertFunnelPhotoReviewTx(tx, { _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: asUserId(params.userId), photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now, conflictMsg: "试钩照片审核单生成冲突，请重试" });
     return { funnel, reviewId };
   });
@@ -161,6 +150,9 @@ export async function scheduleFunnelSampleShipment(
   const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
   const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, asUserId(params.userId))]);
   if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
+  if ((cur.sampleReceivedAt || cur.samplePickedUpAt) && (cur.samplePickupTaskId || cur.sampleShippedAt)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "考级小样已揽收或已签收，请等待仓库实物验收结果，无需重复寄件");
+  }
   const reschedCfgId = samplePickupReschedConfigId(fId, cur.cycleNo ?? 1, cur.sampleAttempts);
   const commitShipmentTx = (conflictMsg: string, funnelPatch: (doc: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch: Partial<Omit<UserDoc, "_id">>, nextReschedCount = 0) =>
     db.transaction(async (tx) => {
@@ -185,13 +177,7 @@ export async function scheduleFunnelSampleShipment(
       nextReschedCount = prevCount + 1;
     }
     const rawCarrier = params.carrierCode?.trim().toLowerCase();
-    if (rawCarrier && !SAMPLE_COD_ALLOWED_CARRIERS.has(rawCarrier)) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `考级寄样到付仅支持零手续费快递白名单 (${KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS.join("/")})，不支持：${params.carrierCode}`,
-        { carrierCode: params.carrierCode, allowedCarriers: [...KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS] },
-      );
-    }
+    if (rawCarrier && !SAMPLE_COD_ALLOWED_CARRIERS.has(rawCarrier)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `考级寄样到付仅支持零手续费快递白名单 (${KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS.join("/")})，不支持：${params.carrierCode}`, { carrierCode: params.carrierCode, allowedCarriers: [...KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS] });
     const sampleCarrierCode = rawCarrier || KUAIDI100_SENDER_COD_ZERO_FEE_CARRIERS[0];
     const pickup = await logistics.scheduleDoorstepPickup({
       packageId: nextReschedCount > 0 ? `${fId}_sample_r${nextReschedCount}` : `${fId}_sample`, sender: params.senderAddress, receiver: params.receiverAddress,
@@ -200,8 +186,9 @@ export async function scheduleFunnelSampleShipment(
     let next: RecruitFunnelDoc;
     try {
       next = await commitShipmentTx("寄样预约状态并发冲突，请刷新重试", (doc) => ({
-        sampleShippingMode: "auto_pickup", sampleTrackingNo: pickup.trackingNo ?? doc.sampleTrackingNo, samplePickupWindow: pickupWindow,
-        samplePickupTaskId: pickup.taskId, samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
+        sampleShippingMode: "auto_pickup", sampleTrackingNo: pickup.trackingNo ?? (doc.samplePickupTaskId === pickup.taskId ? doc.sampleTrackingNo : undefined),
+        samplePickupWindow: pickupWindow, samplePickupTaskId: pickup.taskId, samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
+        ...(!doc.samplePickupTaskId && !doc.sampleShippedAt ? { samplePickedUpAt: undefined, sampleReceivedAt: undefined } : {}),
       }), { shippingMode: "auto_pickup", defaultSendAddrId: params.senderAddress._id }, nextReschedCount);
     } catch (err) {
       await cancelSample(pickup.taskId, "duplicate_sample_pickup", pickup.orderId);
@@ -213,7 +200,7 @@ export async function scheduleFunnelSampleShipment(
   const trackingNo = String(params.trackingNo ?? "").trim();
   if (trackingNo.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写完整的快递单号（至少 6 位）");
   const next = await commitShipmentTx("寄样单号保存并发冲突，请刷新重试", () => ({
-    sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined, sampleShippedAt: now,
+    ...CLEAR_SAMPLE_SHIPMENT_PATCH, sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, sampleShippedAt: now,
   }), { shippingMode: "self_dropoff" });
   if (cur.samplePickupTaskId) await cancelSample(cur.samplePickupTaskId, "switch_to_self_dropoff", cur.samplePickupOrderId);
   return { funnel: next, trackingNo };
@@ -255,10 +242,8 @@ export async function recordPhysicalSampleInspection(
     const isRetryableFail = !params.passed && nextStage === "sample_inspect";
     return mustAdvanceFunnelStageTx(tx, cur, nextStage, now, "实物验收状态并发冲突", (doc) => ({
       sampleAttempts: attempts, sampleShippingMode: confirmedMode ?? doc.sampleShippingMode,
-      ...(isRetryableFail
-        ? { sampleTrackingNo: undefined, sampleShippedAt: undefined, samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined }
-        : { sampleTrackingNo: params.trackingNo }),
-      sampleReceivedAt: now, sampleInspectResult: params.passed ? "pass" : "fail", cooldownUntil,
+      ...(isRetryableFail ? CLEAR_SAMPLE_SHIPMENT_PATCH : { sampleTrackingNo: params.trackingNo, sampleReceivedAt: now }),
+      sampleInspectResult: params.passed ? "pass" : "fail", cooldownUntil,
     }), (u) => ({ shippingMode: confirmedMode ?? u.shippingMode ?? "auto_pickup" }));
   });
 }
@@ -266,7 +251,7 @@ export async function releaseWaitCapacityToContract(db: DbAdapter, params: { use
   const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "pending_contract") || cur.stage !== "wait_capacity") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
+    if (!cur || cur.stage !== "wait_capacity") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
     return mustAdvanceFunnelStageTx(tx, cur, "pending_contract", now, "放行状态并发冲突");
   });
 }
@@ -368,11 +353,11 @@ export async function shipStarterKitToWeaver(
   if (!cur || cur.stage !== "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已签约开通的织女可寄发开工套装");
   if (cur.starterKitStatus === "shipped" || cur.starterKitStatus === "received") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该织女开工套装已处于 ${cur.starterKitStatus} 状态`);
   const costFen: Fen | undefined = params.costFen !== undefined ? asNonNegativeFen(params.costFen) : cur.starterKitCostFen;
-  return updateFunnelCas(db, cur, (doc) => doc.stage === "approved", { starterKitStatus: "shipped", starterKitTrackingNo: trackingNo, starterKitCarrier: params.carrier?.trim() || "zhongtong", starterKitCostFen: costFen, starterKitShippedAt: now }, "开工套装发货状态冲突", now);
+  return patchFunnelCas(db, cur, (doc) => doc.stage === "approved", { starterKitStatus: "shipped", starterKitTrackingNo: trackingNo, starterKitCarrier: params.carrier?.trim() || "zhongtong", starterKitCostFen: costFen, starterKitShippedAt: now }, "开工套装发货状态冲突", now);
 }
 export async function confirmStarterKitReceived(db: DbAdapter, params: { userId: string; nowUtcMs?: number }): Promise<RecruitFunnelDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.userId));
   if (!cur || cur.stage !== "approved" || cur.starterKitStatus !== "shipped") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
-  return updateFunnelCas(db, cur, (doc) => doc.starterKitStatus === "shipped", { starterKitStatus: "received", starterKitReceivedAt: now }, "开工套装签收状态冲突", now);
+  return patchFunnelCas(db, cur, (doc) => doc.starterKitStatus === "shipped", { starterKitStatus: "received", starterKitReceivedAt: now }, "开工套装签收状态冲突", now);
 }

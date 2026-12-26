@@ -1,8 +1,68 @@
-import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, RECRUIT_FUNNEL_SPEC, asPhotoReviewId, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type PhotoReviewId, type RecruitFunnelDoc, type RecruitFunnelId, type UserDoc, type UserId } from "@wxtz/shared";
-import { atomicTransitionStateDoc, claimTransitionCapability, type DbReadWrite, type TxDbAdapter } from "./db.ts";
+import { AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, RECRUIT_FUNNEL_SPEC, asPhotoReviewId, asRecruitFunnelId, canTransition, type PhotoReviewDoc, type PhotoReviewId, type RecruitFunnelDoc, type RecruitFunnelId, type ShipmentDoc, type UserDoc, type UserId } from "@wxtz/shared";
+import { atomicPatchStateDoc, atomicTransitionStateDoc, claimTransitionCapability, findFirst, type DbAdapter, type DbReadWrite, type TxDbAdapter } from "./db.ts";
 import { insertPhotoReviewTx, transitionPhotoReviewTx } from "./transition.ts";
 
 const FUNNEL_TRANSITION_CAP = claimTransitionCapability("funnelTransition");
+const FUNNEL_SAMPLE_THIRD_ID_RE = /^(funnel_[^\s/?#%\\\x00-\x1f\x7f]+)_sample(?:_r\d+)?$/;
+export const CLEAR_SAMPLE_SHIPMENT_PATCH = {
+  sampleTrackingNo: undefined, sampleShippedAt: undefined, samplePickedUpAt: undefined, sampleReceivedAt: undefined,
+  samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined,
+} as const;
+export const parseFunnelSampleThirdOrderId = (thirdOrderId?: string): RecruitFunnelId | undefined => {
+  const matched = FUNNEL_SAMPLE_THIRD_ID_RE.exec(thirdOrderId?.trim() ?? "")?.[1];
+  return matched && matched.length <= 256 && !matched.includes("..") ? asRecruitFunnelId(matched) : undefined;
+};
+export async function patchFunnelCas(
+  db: DbReadWrite, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
+  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version" | "updatedAt">> & { readonly stage?: never }, conflictMsg: string, now: number,
+): Promise<RecruitFunnelDoc> {
+  const upd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...patch, version: doc.version + 1, updatedAt: now }));
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+  return upd.doc;
+}
+export async function handleFunnelSampleLogisticsWebhook(
+  db: DbAdapter, params: { thirdOrderId?: string; taskId?: string; orderId?: string; state: string; trackingNo?: string }, now: number,
+): Promise<{ handled: boolean; scene: "funnel_sample"; funnelId: RecruitFunnelId; packageId: RecruitFunnelId; shipmentStatus: ShipmentDoc["status"]; packageStatus: "ready_to_ship" } | null> {
+  const taskId = params.taskId?.trim() || undefined, orderId = params.orderId?.trim() || undefined;
+  const trackingNo = params.trackingNo?.trim() || undefined, cleanThird = params.thirdOrderId?.trim() || undefined;
+  const thirdFunnelId = parseFunnelSampleThirdOrderId(cleanThird);
+  const found = (taskId ? await findFirst<RecruitFunnelDoc>(db, COLLECTIONS.RECRUIT_FUNNEL, { samplePickupTaskId: taskId }) : null)
+    ?? (orderId ? await findFirst<RecruitFunnelDoc>(db, COLLECTIONS.RECRUIT_FUNNEL, { samplePickupOrderId: orderId }) : null)
+    ?? (thirdFunnelId ? await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, thirdFunnelId) : null);
+  if (!found) return null;
+  const isCancelOrFail = params.state === "cancelled" || params.state === "pickup_failed";
+  const isPickedOrTransit = params.state === "picked_up" || params.state === "in_transit";
+  const isProgress = isPickedOrTransit || params.state === "signed" || params.state === "in_progress";
+  const matchesActive = (d: RecruitFunnelDoc): boolean =>
+    d.stage === "sample_inspect" && d.sampleShippingMode !== "self_dropoff" && !d.sampleReceivedAt
+    && (!isCancelOrFail || !d.samplePickedUpAt)
+    && (!cleanThird || thirdFunnelId === d._id)
+    && (taskId ? d.samplePickupTaskId === taskId : Boolean(orderId && d.samplePickupOrderId === orderId))
+    && (!orderId || !d.samplePickupOrderId || d.samplePickupOrderId === orderId);
+  const mkRes = (handled: boolean, f: RecruitFunnelDoc, st?: string): { handled: boolean; scene: "funnel_sample"; funnelId: RecruitFunnelId; packageId: RecruitFunnelId; shipmentStatus: ShipmentDoc["status"]; packageStatus: "ready_to_ship" } => ({
+    handled, scene: "funnel_sample", funnelId: f._id, packageId: f._id, packageStatus: "ready_to_ship",
+    shipmentStatus: f.sampleReceivedAt ? "signed" : st === "cancelled" ? "cancelled" : st === "pickup_failed" ? "ready_to_ship" : f.samplePickedUpAt || st === "picked_up" || st === "in_transit" ? "in_transit" : f.samplePickupTaskId ? "pickup_scheduled" : "ready_to_ship",
+  });
+  if (!isCancelOrFail && !isProgress) return mkRes(false, found);
+  let cur = found;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (!matchesActive(cur)) return mkRes(false, cur);
+    const nextTrack = trackingNo || cur.sampleTrackingNo, nextOrderId = cur.samplePickupOrderId ?? orderId;
+    const nextShippedAt = isPickedOrTransit || params.state === "signed" ? (cur.sampleShippedAt ?? now) : cur.sampleShippedAt;
+    const nextPickedUpAt = isPickedOrTransit || params.state === "signed" ? (cur.samplePickedUpAt ?? now) : cur.samplePickedUpAt;
+    const nextReceivedAt = params.state === "signed" ? now : cur.sampleReceivedAt;
+    if (!isCancelOrFail && nextTrack === cur.sampleTrackingNo && nextOrderId === cur.samplePickupOrderId && nextShippedAt === cur.sampleShippedAt && nextPickedUpAt === cur.samplePickedUpAt && nextReceivedAt === cur.sampleReceivedAt) {
+      return mkRes(false, cur, params.state);
+    }
+    const patch = isCancelOrFail ? CLEAR_SAMPLE_SHIPMENT_PATCH : { sampleTrackingNo: nextTrack, samplePickupOrderId: nextOrderId, sampleShippedAt: nextShippedAt, samplePickedUpAt: nextPickedUpAt, sampleReceivedAt: nextReceivedAt };
+    const upd = await atomicPatchStateDoc(db, COLLECTIONS.RECRUIT_FUNNEL, cur._id, (d) => d.version === cur.version && matchesActive(d), (d) => ({ ...patch, version: d.version + 1, updatedAt: now }));
+    if (upd.updated && upd.doc) return mkRes(true, upd.doc, params.state);
+    const reloaded = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, cur._id);
+    if (!reloaded || !matchesActive(reloaded)) return mkRes(false, reloaded ?? cur);
+    cur = reloaded;
+  }
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, "寄样物流回调并发冲突超过重试上限");
+}
 
 export const resolvePortfolioReviewId = (f: { userId: string; portfolioReviewId?: PhotoReviewId; portfolioAttempts: number }): PhotoReviewId | undefined =>
   f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? asPhotoReviewId(`rev_portfolio_${f.userId}_${f.portfolioAttempts}`) : undefined);
@@ -49,8 +109,7 @@ export async function applyFunnelReviewOutcomeTx(
   tx: DbReadWrite, review: Pick<PhotoReviewDoc, "_id" | "scene" | "targetId" | "weaverId">, outcome: FunnelReviewOutcome,
 ): Promise<FunnelTransitionResult> {
   if (review.scene !== "funnel_portfolio" && review.scene !== "funnel_trial") return { updated: false };
-  const rawTargetId: string = review.targetId;
-  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(rawTargetId));
+  const funnel = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, asRecruitFunnelId(String(review.targetId)));
   if (!funnel) return { updated: false };
   if (review.scene === "funnel_portfolio") {
     if (funnel.stage !== "apply_entry" || (funnel.portfolioReviewId && funnel.portfolioReviewId !== review._id)) return { updated: false };

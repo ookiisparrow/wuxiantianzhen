@@ -27,8 +27,8 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_RELEASE_TAG}/tla2tools.jar`;
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "bbbfb89";
-export const SYNC_COVERED_SHA256 = "89ed042a6d67298e7178842bb95142c77fd366030168185fcdff5edea487781e";
+export const SYNC_COMMIT = "7473cd9";
+export const SYNC_COVERED_SHA256 = "733912fc5d251e08f1bb38c2f31a5e16ba9ac61f772db4d848e1c9b22b92c9ac";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
@@ -48,6 +48,7 @@ export const TIER1_ALLOWED_SUPPORT_IMPORTS = Object.freeze(
     "packages/cloud/src/kit/concurrency.ts",
     "packages/cloud/src/kit/db.ts",
     "packages/cloud/src/kit/eligibility.ts",
+    "packages/cloud/src/kit/funnelTransition.ts",
     "packages/cloud/src/kit/ids.ts",
     "packages/cloud/src/kit/ledger.ts",
     "packages/cloud/src/kit/queue.ts",
