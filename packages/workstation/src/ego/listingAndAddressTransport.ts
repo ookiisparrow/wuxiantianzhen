@@ -4,12 +4,11 @@ import { isRecord } from "../fsUtils.ts";
 import { DOUDIAN_AUTH_ERR_RE, DOUDIAN_CAPTCHA_ERR_RE } from "../rules/doudianRiskRules.ts";
 import { toStockWriteOutcome } from "./bookingOutcome.ts";
 import type { EgoScriptRuntime } from "./egoScriptRunner.ts";
-import {
-  EGO_SIDECAR_SESSIONS_EXPR,
-  type AddressPrefillExecutionResult,
-  type CloneListingExecutionResult,
-  type EgoBrowserTransport,
-  type StockDrawerExecutionResult,
+import type {
+  AddressPrefillExecutionResult,
+  CloneListingExecutionResult,
+  EgoBrowserTransport,
+  StockDrawerExecutionResult,
 } from "./egoTypes.ts";
 import { DOM_HELPERS_JS } from "./inPageSnippets.ts";
 import {
@@ -36,7 +35,7 @@ export function createListingAndAddressMethods(
   executeStockDrawerUpdate: EgoBrowserTransport["executeStockDrawerUpdate"];
   executeAddressModalPrefill: EgoBrowserTransport["executeAddressModalPrefill"];
 } {
-  const { runEgoPage, checkWriteAllowed, ensureOriginSnippet, buildNodePacedFetchSnippet } = runtime;
+  const { runEgoPage, checkWriteAllowed, rewriteDoudianUrl, rewriteLocatorsUrls, buildNodePacedFetchSnippet } = runtime;
   const { fetchProductSkuPreview } = deps;
 
   return {
@@ -61,18 +60,19 @@ export function createListingAndAddressMethods(
       };
       const raw = await runEgoPage<{ error?: string }>({
         timeoutMs: 95_000, ratePath: DOUDIAN_API_ENDPOINTS.stockManageEdit, forensicsSource: "executeDirectStockUpdate",
-        captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
+        captchaDetect: "error_text",
+        params: { pageUrl: rewriteDoudianUrl(DOUDIAN_PAGE_URLS.goodsList), payload, reqToken: cleanTok },
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
-${ensureOriginSnippet(DOUDIAN_PAGE_URLS.goodsList)}
+await ensureOrigin(__P.pageUrl);
 ${buildNodePacedFetchSnippet()}
-const payload = ${JSON.stringify(payload)}, reqToken = ${JSON.stringify(cleanTok)};
+const payload = __P.payload, reqToken = __P.reqToken;
+const fmtRiskErr = (r, authMsg, capMsg) => {
+  const detail = [r.verifyType, r.reason].filter(Boolean).join(" / ");
+  return (r.authRedirected ? "AUTH_EXPIRED: " + authMsg : "CAPTCHA_REQUIRED: " + capMsg) + (detail ? "（" + detail + "）" : "");
+};
 const updRes = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.stockManageEdit}", { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json, text/plain, */*" }, body: JSON.stringify(payload) });
-if (updRes.captchaDetected || updRes.authRedirected) {
-  const tag = updRes.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED";
-  const detail = [updRes.verifyType, updRes.reason].filter(Boolean).join(" / ");
-  return { error: tag + ": " + (updRes.authRedirected ? "抖店登录已失效，已中止库存写入" : "触发抖店安全验证，已中止库存写入") + (detail ? "（" + detail + "）" : "") };
-}
+if (updRes.captchaDetected || updRes.authRedirected) return { error: fmtRiskErr(updRes, "抖店登录已失效，已中止库存写入", "触发抖店安全验证，已中止库存写入") };
 if (!updRes.ok || !updRes.body || typeof updRes.body !== "object") return { error: updRes.reason || "stock/manage/edit 请求失败" };
 const rawCode = firstNonZeroDoudianBizCode(updRes.body), codeNum = Number(rawCode ?? 0);
 if (codeNum === 30001) {
@@ -82,11 +82,7 @@ if (codeNum === 30001) {
   for (let i = 0; i < 30; i++) {
     await sleep(1000);
     const poll = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.productCheckReqComplete}?req_token=" + encodeURIComponent(pollTok) + "&appid=1&_bid=ffa_goods", { credentials: "include" });
-    if (poll.captchaDetected || poll.authRedirected) {
-      const tag = poll.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED";
-      const detail = [poll.verifyType, poll.reason].filter(Boolean).join(" / ");
-      return { error: tag + ": " + (poll.authRedirected ? "轮询库存任务时登录失效" : "轮询库存任务时触发安全验证") + (detail ? "（" + detail + "）" : "") };
-    }
+    if (poll.captchaDetected || poll.authRedirected) return { error: fmtRiskErr(poll, "轮询库存任务时登录失效", "轮询库存任务时触发安全验证") };
     const st = Number(poll.body?.data?.status ?? 0);
     if (st === 2) { completed = true; break; }
     if (st === 3 || st === -1) return { error: String(poll.body?.data?.msg || poll.body?.msg || "抖店异步库存任务执行失败") };
@@ -119,11 +115,18 @@ return {};`,
       checkWriteAllowed("product_clone", cloneSkus.length > 0 ? { skuCodes: cloneSkus } : undefined);
       return runEgoPage<CloneListingExecutionResult>({
         timeoutMs: 110_000, ratePath: DOUDIAN_API_ENDPOINTS.productCreate, forensicsSource: "executeCloneListing",
-        captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
+        captchaDetect: "error_text",
+        params: {
+          cloneUrl: rewriteDoudianUrl(cloneUrl),
+          spec,
+          locators: rewriteLocatorsUrls(locators),
+          shotPath: screenshotPath ?? "",
+          verifyOnly: verifySelectorOnly ?? null,
+        },
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
-const SPEC = ${JSON.stringify(spec)}, LOC = ${JSON.stringify(locators)}, SHOT_PATH = ${JSON.stringify(screenshotPath ?? "")}, VERIFY_ONLY = ${JSON.stringify(verifySelectorOnly ?? null)};
-await page.goto(${JSON.stringify(cloneUrl)}, { timeout: 45000 });
+const { spec: SPEC, locators: LOC, shotPath: SHOT_PATH, verifyOnly: VERIFY_ONLY, cloneUrl: CLONE_URL } = __P;
+await page.goto(CLONE_URL, { timeout: 45000 });
 const preRisk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] clone preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
 if (preRisk.authRedirected || preRisk.captchaDetected) {
   return { ok: false, mode: "ReadyForHumanPublish", readback: { title: "", skuCodes: [], pricesFen: [], stocks: [] }, checkPassed: false, checkMessages: [], error: preRisk.authRedirected ? "AUTH_EXPIRED: 建品页跳转登录，抖店登录已失效" : "CAPTCHA_REQUIRED: 建品页触发抖店安全验证" };
@@ -221,13 +224,19 @@ return {
       });
       const drawerRes = await runEgoPage<StockDrawerExecutionResult>({
         timeoutMs: 75_000, ratePath: DOUDIAN_API_ENDPOINTS.stockManageEdit, forensicsSource: "executeStockDrawerUpdate",
-        captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
+        captchaDetect: "error_text",
+        params: {
+          skuCode,
+          productId: productId ?? "",
+          targetStock: Math.max(0, Math.floor(targetStock)),
+          locators: rewriteLocatorsUrls(locators),
+        },
         riskFlags: (r) => ({
           captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)),
           authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)),
         }),
         buildBody: () => `
-const SKU = ${JSON.stringify(skuCode)}, PROD_ID = ${JSON.stringify(productId ?? "")}, TARGET = ${Math.max(0, Math.floor(targetStock))}, LOC = ${JSON.stringify(locators)};
+const { skuCode: SKU, productId: PROD_ID, targetStock: TARGET, locators: LOC } = __P;
 const checkDrawerRisk = async (stage) => {
   const risk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] checkDrawerRisk evaluate failed:", e?.message || e); return { finalUrl: "", authRedirected: false, captchaDetected: false }; });
   if (risk.authRedirected) {
@@ -302,11 +311,12 @@ return {
       checkWriteAllowed("address_sync", weaverToken ? { weaverNos: [weaverToken] } : undefined);
       return runEgoPage<AddressPrefillExecutionResult>({
         timeoutMs: 75_000, ratePath: locators.pageUrl || "/ffa/morder/logistics/address-list", forensicsSource: "executeAddressModalPrefill",
-        captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
+        captchaDetect: "error_text",
+        finishMode: input.dryRunCloseModal ? "evict_and_close" : "evict_and_keep",
+        params: { input, locators: rewriteLocatorsUrls(locators) },
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
-        customFinishSnippet: `if (${EGO_SIDECAR_SESSIONS_EXPR}) delete ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME]; await task.finish({ keep: ${input.dryRunCloseModal ? "[]" : "[page.label]"} });`,
         buildBody: () => `
-const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)};
+const { input: INPUT, locators: LOC } = __P;
 await page.goto(LOC.pageUrl, { timeout: 35000 }); await sleep(2200);
 const preRisk = await ${evalCheckPageRiskDom(DOM_HELPERS_JS)}.catch((e) => { console.warn("[ego] address preRisk evaluate failed:", e?.message || e); return { authRedirected: false, captchaDetected: false }; });
 if (preRisk.authRedirected || preRisk.captchaDetected) {

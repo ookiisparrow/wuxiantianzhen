@@ -10,6 +10,11 @@ import { evalInPageWithPreamble } from "./pageCommon.ts";
 declare const sleepIn: InPageDomHelpersRuntime["sleepIn"];
 declare const waitUntil: InPageDomHelpersRuntime["waitUntil"];
 declare const isVis: InPageDomHelpersRuntime["isVis"];
+declare const isClickable: InPageDomHelpersRuntime["isClickable"];
+declare const isInputEl: InPageDomHelpersRuntime["isInputEl"];
+declare const isSelectEl: InPageDomHelpersRuntime["isSelectEl"];
+declare const isFieldEl: InPageDomHelpersRuntime["isFieldEl"];
+declare const createTargetIdResolver: InPageDomHelpersRuntime["createTargetIdResolver"];
 declare const norm: InPageDomHelpersRuntime["norm"];
 declare const setNative: InPageDomHelpersRuntime["setNative"];
 declare const findBtn: InPageDomHelpersRuntime["findBtn"];
@@ -23,7 +28,7 @@ declare const matchesWeaverAddressOption: InPageDomHelpersRuntime["matchesWeaver
 declare const pickBestCarrier: InPageDomHelpersRuntime["pickBestCarrier"];
 declare const isVcDomActive: InPageDomHelpersRuntime["isVcDomActive"];
 declare const checkPageRiskDom: InPageDomHelpersRuntime["checkPageRiskDom"];
-declare const __loginUrlReLit: string;
+declare const parseRe: InPageDomHelpersRuntime["parseRe"];
 
 interface AddrScanInput {
   verifiedUniqueAddressCount?: number;
@@ -33,8 +38,6 @@ interface AddrScanInput {
 
 export function evalCheckReuseOnlinePostPage(domHelpersJs: string, argExpr: string): string {
   const checkReuse: (arg: { loc: InPageLocator }) => Promise<{ reused: boolean }> = async ({ loc }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
     if (!(location.href || "").includes("/logistics/online-post")) return { reused: false };
     if (ensurePendingTab()) await sleepIn(350);
     if (!findOrderInput(loc)) return { reused: false };
@@ -72,10 +75,6 @@ export function evalPrepOnlinePostRows(domHelpersJs: string, argExpr: string): s
     checkedCount: number;
     drawerOpened: boolean;
   }> = async ({ inp, loc }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
-    const isInputEl = (el: Element | null | undefined): el is HTMLInputElement =>
-      Boolean(el && (el.tagName === "INPUT" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement)));
     const rules = (globalThis as GlobalWithSharedAppRules)[Symbol.for("app.rules.v1")];
     if (!rules) throw new Error("app.rules.v1 missing");
     const AFTERSALE_CLOSED_RE = rules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
@@ -113,41 +112,9 @@ export function evalPrepOnlinePostRows(domHelpersJs: string, argExpr: string): s
     }
     const orderInput = findOrderInput(loc);
     const targetIds = (inp.targetOrderIds || []).map((s) => String(s).trim()).filter(Boolean);
-    const targetSet = new Set(targetIds);
     const parentMap: Record<string, string | undefined> =
       inp.parentOrderIdByTarget && typeof inp.parentOrderIdByTarget === "object" ? inp.parentOrderIdByTarget : {};
-    const targetsByParent = new Map<string, string[]>();
-    const addParentTarget = (parentId: string, tid: string) => {
-      const p = String(parentId || "").trim();
-      if (!p) return;
-      const arr = targetsByParent.get(p);
-      if (arr) {
-        if (!arr.includes(tid)) arr.push(tid);
-      } else {
-        targetsByParent.set(p, [tid]);
-      }
-    };
-    for (const tid of targetIds) {
-      const mappedParent = String(parentMap[tid] || "").trim();
-      if (mappedParent && mappedParent !== tid) addParentTarget(mappedParent, tid);
-      const strippedTid = rules.stripSyntheticOrderSlot(tid);
-      if (strippedTid && strippedTid !== tid) addParentTarget(strippedTid, tid);
-    }
-    const resolveDomIds = (rawIds: string[]): string[] => {
-      const out = new Set<string>();
-      const directHits = rawIds.filter((id) => targetSet.has(id));
-      if (directHits.length > 0) {
-        for (const id of directHits) out.add(id);
-        return [...out];
-      }
-      for (const id of rawIds) {
-        const mapped = targetsByParent.get(id);
-        if (mapped) {
-          for (const tid of mapped) out.add(tid);
-        }
-      }
-      return [...out];
-    };
+    const { resolveIds: resolveDomIds } = createTargetIdResolver(targetIds, parentMap, rules.stripSyntheticOrderSlot);
     const searchIds = [...new Set(targetIds.map((id) => String(parentMap[id] || "").trim() || rules.stripSyntheticOrderSlot(id)))];
     const knownRefundSet = new Set((inp.knownRefundedOrderIds || []).map((s) => String(s).trim()));
     if (orderInput && isVis(orderInput) && searchIds.length > 0) {
@@ -239,12 +206,6 @@ export function evalPrepOnlinePostDrawer(domHelpersJs: string, argExpr: string):
     duplicateAddressDetected: boolean;
     verifiedUniqueAddressCount: number;
   }> = async ({ inp, loc, canFillDrawer }) => {
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
-    const isInputEl = (el: Element | null | undefined): el is HTMLInputElement =>
-      Boolean(el && (el.tagName === "INPUT" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement)));
-    const isSelectEl = (el: Element | null | undefined): el is HTMLSelectElement =>
-      Boolean(el && (el.tagName === "SELECT" || (typeof HTMLSelectElement !== "undefined" && el instanceof HTMLSelectElement)));
     const localSteps: string[] = [];
     if (!canFillDrawer) {
       return { steps: localSteps, matchedAddressOptions: [], duplicateAddressDetected: false, verifiedUniqueAddressCount: 0 };
@@ -427,10 +388,6 @@ export function evalReadOnlinePostSnapshot(domHelpersJs: string, argExpr: string
     parentOrderIdByTarget?: Record<string, string | undefined>;
     knownRefundIds?: readonly string[];
   }) => Record<string, unknown> = ({ loc, addrScan, targetIds, parentOrderIdByTarget, knownRefundIds }) => {
-    const isSelectEl = (el: Element | null | undefined): el is HTMLSelectElement =>
-      Boolean(el && (el.tagName === "SELECT" || (typeof HTMLSelectElement !== "undefined" && el instanceof HTMLSelectElement)));
-    const isFieldEl = (el: Element | null | undefined): el is HTMLInputElement | HTMLTextAreaElement =>
-      Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement) || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement)));
     const rules = (globalThis as GlobalWithSharedAppRules)[Symbol.for("app.rules.v1")];
     if (!rules) throw new Error("app.rules.v1 missing");
     const drawer = findDrawer(loc.drawerContainer);
@@ -439,38 +396,7 @@ export function evalReadOnlinePostSnapshot(domHelpersJs: string, argExpr: string
     const parentMap: Record<string, string | undefined> =
       parentOrderIdByTarget && typeof parentOrderIdByTarget === "object" ? parentOrderIdByTarget : {};
     const knownRefundSet = new Set((knownRefundIds || []).map((s) => String(s).trim()).filter(Boolean));
-    const targetsByParent = new Map<string, string[]>();
-    const addParentTarget = (parentId: string, tid: string) => {
-      const p = String(parentId || "").trim();
-      if (!p) return;
-      const arr = targetsByParent.get(p);
-      if (arr) {
-        if (!arr.includes(tid)) arr.push(tid);
-      } else {
-        targetsByParent.set(p, [tid]);
-      }
-    };
-    for (const tid of targetSet) {
-      const mappedParent = String(parentMap[tid] || "").trim();
-      if (mappedParent && mappedParent !== tid) addParentTarget(mappedParent, tid);
-      const strippedTid = rules.stripSyntheticOrderSlot(tid);
-      if (strippedTid && strippedTid !== tid) addParentTarget(strippedTid, tid);
-    }
-    const resolveIds = (rawIds: string[]): string[] => {
-      const out = new Set<string>();
-      const directHits = rawIds.filter((id) => targetSet.has(id));
-      if (directHits.length > 0) {
-        for (const id of directHits) out.add(id);
-        return [...out];
-      }
-      for (const id of rawIds) {
-        const mapped = targetsByParent.get(id);
-        if (mapped) {
-          for (const tid of mapped) out.add(tid);
-        }
-      }
-      return [...out];
-    };
+    const { targetsByParent, resolveIds } = createTargetIdResolver(targetSet, parentMap, rules.stripSyntheticOrderSlot);
     const AFTERSALE_CLOSED_RE = rules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
     const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|换货中|拦截中|补寄|仲裁|退款失败|订单已关闭|交易关闭|已取消/;
     let selectedOrderIds: string[] = [];
@@ -601,17 +527,9 @@ export function evalReadOnlinePostSnapshot(domHelpersJs: string, argExpr: string
   return evalInPageWithPreamble(domHelpersJs, readSnapshot, argExpr);
 }
 
-export function evalCancelOnlinePostPickupDom(
-  domHelpersJs: string,
-  loginUrlReSource: string,
-  argExpr: string,
-): string {
-  const preamble = `${domHelpersJs}\nconst __loginUrlReLit = ${JSON.stringify(loginUrlReSource)};`;
-  const cancelPickup: (arg: { loc: InPageLocator; oid: string; track: string }) => Promise<Record<string, unknown>> = async ({ loc, oid, track }) => {
-    const slash = __loginUrlReLit.lastIndexOf("/");
-    const loginUrlRe = slash > 0 && __loginUrlReLit.startsWith("/")
-      ? new RegExp(__loginUrlReLit.slice(1, slash), __loginUrlReLit.slice(slash + 1))
-      : new RegExp(__loginUrlReLit);
+export function evalCancelOnlinePostPickupDom(domHelpersJs: string, argExpr: string): string {
+  const cancelPickup: (arg: { loc: InPageLocator; oid: string; track: string; loginUrlRe: string }) => Promise<Record<string, unknown>> = async ({ loc, oid, track, loginUrlRe: loginUrlReSrc }) => {
+    const loginUrlRe = parseRe(loginUrlReSrc);
     const tab = findTab(new RegExp(loc.shippedTabText || "已寄件"));
     if (tab) {
       tab.click();
@@ -652,10 +570,6 @@ export function evalCancelOnlinePostPickupDom(
       ensurePendingTab();
       return { outcome: "cancelled", detail: "抖店寄件单已处于取消状态" };
     }
-    const isClickable = (el: Element | null | undefined): el is HTMLElement =>
-      Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
-    const isInputEl = (el: Element | null | undefined): el is HTMLInputElement =>
-      Boolean(el && (el.tagName === "INPUT" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement)));
     const cancelBtn = [...matchRow.querySelectorAll("button, a, [role='button']")].find((el) => isVis(el) && /取消寄件|取消下单/.test(norm(el)));
     if (!isClickable(cancelBtn)) {
       ensurePendingTab();
@@ -708,5 +622,5 @@ export function evalCancelOnlinePostPickupDom(
     ensurePendingTab();
     return { finalObs };
   };
-  return evalInPageWithPreamble(preamble, cancelPickup, argExpr);
+  return evalInPageWithPreamble(domHelpersJs, cancelPickup, argExpr);
 }

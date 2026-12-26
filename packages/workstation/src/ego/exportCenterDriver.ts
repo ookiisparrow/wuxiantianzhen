@@ -1,6 +1,7 @@
 import path from "node:path";
 import { DOUDIAN_API_ENDPOINTS, DOUDIAN_PAGE_URLS, type DoudianExportReportKind, type DoudianExportTriggerResult } from "@wxtz/shared";
 import { isRecord, writeFileAtomic0600 } from "../fsUtils.ts";
+import { evalSnippetResult, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
 
 export function finalizeExportTriggerResult(
@@ -65,21 +66,39 @@ export function isBackgroundAutoExportAllowed(reportKind: DoudianExportReportKin
   return BACKGROUND_AUTO_EXPORT_KINDS.has(reportKind) && !SMS_GATED_EXPORT_KINDS.has(reportKind);
 }
 
-export function buildExportTriggerScriptSnippet(params: {
-  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; inPageRateOpts?: InPageRiskFetchOptions; maxPollTries?: number; pollDelayMs?: number;
-}): string {
+export interface ExportTriggerRuntimeParams {
+  reportKind: DoudianExportReportKind;
+  startSec: number;
+  endSec: number;
+  saveDir: string;
+  exportPageUrl: string;
+  resumeTaskId: string;
+  maxPollTries: number;
+  pollDelayMs: number;
+}
+
+export function buildExportTriggerRuntimeParams(params: {
+  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string;
+  resumeTaskId?: string; maxPollTries?: number; pollDelayMs?: number;
+}): ExportTriggerRuntimeParams {
   const startSec = Math.max(0, Math.floor(params.startSec));
   const endSec = Math.max(startSec, Math.floor(params.endSec));
-  const exportPageUrl = EXPORT_PAGE_URLS[params.reportKind];
-  const resumeTaskId = String(params.resumeTaskId ?? "").trim();
-  const maxPollTries = typeof params.maxPollTries === "number" && Number.isFinite(params.maxPollTries) && params.maxPollTries >= 1 ? Math.floor(params.maxPollTries) : 0;
-  const pollDelayMs = typeof params.pollDelayMs === "number" && Number.isFinite(params.pollDelayMs) && params.pollDelayMs >= 0 ? Math.floor(params.pollDelayMs) : -1;
+  return {
+    reportKind: params.reportKind,
+    startSec,
+    endSec,
+    saveDir: params.saveDir,
+    exportPageUrl: EXPORT_PAGE_URLS[params.reportKind],
+    resumeTaskId: String(params.resumeTaskId ?? "").trim(),
+    maxPollTries: typeof params.maxPollTries === "number" && Number.isFinite(params.maxPollTries) && params.maxPollTries >= 1 ? Math.floor(params.maxPollTries) : 0,
+    pollDelayMs: typeof params.pollDelayMs === "number" && Number.isFinite(params.pollDelayMs) && params.pollDelayMs >= 0 ? Math.floor(params.pollDelayMs) : -1,
+  };
+}
 
-  return `(async () => {
-  ${buildInPageRiskFetchSnippet(params.inPageRateOpts)}
-  const REPORT_KIND = ${JSON.stringify(params.reportKind)}, START_SEC = ${startSec}, END_SEC = ${endSec};
-  const SAVE_DIR = ${JSON.stringify(params.saveDir)}, EXPORT_PAGE_URL = ${JSON.stringify(exportPageUrl)}, RESUME_TASK_ID = ${JSON.stringify(resumeTaskId)};
-  const MAX_POLL_TRIES_OVERRIDE = ${maxPollTries}, POLL_DELAY_MS_OVERRIDE = ${pollDelayMs};
+function buildExportTriggerFnExpr(inPageRateOpts?: InPageRiskFetchOptions): string {
+  return `async (_expCfg) => {
+  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  const { reportKind: REPORT_KIND, startSec: START_SEC, endSec: END_SEC, saveDir: SAVE_DIR, exportPageUrl: EXPORT_PAGE_URL, resumeTaskId: RESUME_TASK_ID, maxPollTries: MAX_POLL_TRIES_OVERRIDE, pollDelayMs: POLL_DELAY_MS_OVERRIDE } = _expCfg;
   const COOLDOWN_RE = /冷却|频繁|分钟内只能|间隔请保持|3\\s*分钟|5\\s*分钟|请勿重复|稍后再试|操作过于频繁/i;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch (err) { console.warn("[exportCenter] read ttwid failed:", err?.message || err); return ""; } };
@@ -223,14 +242,21 @@ export function buildExportTriggerScriptSnippet(params: {
     const res = await safeFetchJson(url, init), gate = checkExportGate(res);
     return gate.blocked ? { blocked: failOut(gate.status, gate.reason, { verifyType: gate.verifyType, ...extra }) } : { res };
   };
-  const pollLoop = async (tries, delayMs, step) => {
+  const pollTask = async (tries, delayMs, taskId, missingPrefix, fetchAndCheck) => {
     const effTries = MAX_POLL_TRIES_OVERRIDE > 0 ? MAX_POLL_TRIES_OVERRIDE : tries;
     const effDelay = POLL_DELAY_MS_OVERRIDE >= 0 ? POLL_DELAY_MS_OVERRIDE : delayMs;
+    let found = false, missing = 0;
     for (let i = 0; i < effTries; i++) {
-      const r = await step();
-      if (r) return r;
+      const r = await fetchAndCheck();
+      if (r?.matched === false) {
+        if (RESUME_TASK_ID && ++missing >= 2) return { out: failOut("failed", missingPrefix + taskId, { taskId }) };
+      } else {
+        if (r?.matched !== undefined) { found = true; missing = 0; }
+        if (r && !r.continue) return r;
+      }
       if (i + 1 < effTries && effDelay > 0) await sleep(effDelay);
     }
+    if (RESUME_TASK_ID && !found && missing >= 2) return { out: failOut("failed", missingPrefix + taskId, { taskId }) };
     return null;
   };
   const token = getDoudianInitialToken(), ttwid = getTtwid();
@@ -249,28 +275,19 @@ export function buildExportTriggerScriptSnippet(params: {
       taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
       if (!taskId) return failOut("failed", "订单导出未返回 task_id");
     }
-    let foundOrderTask = false, missingOrderTries = 0;
-    const polled = await pollLoop(12, 2500, async () => {
+    const polled = await pollTask(12, 2500, taskId, "未在订单导出状态查询中找到任务 ", async () => {
       const p = await fetchChecked("${DOUDIAN_API_ENDPOINTS.orderExportQueryStatus}?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
       if (p.blocked) return { out: p.blocked };
       const rd = p.res.body?.data, tasks = Array.isArray(rd) ? rd : Array.isArray(rd?.task_list) ? rd.task_list : rd && typeof rd === "object" ? [rd] : [];
       const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || null;
-      if (!matched) {
-        if (RESUME_TASK_ID && ++missingOrderTries >= 2) return { out: failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId }) };
-        return null;
-      }
-      foundOrderTask = true;
-      missingOrderTries = 0;
+      if (!matched) return { matched: false };
       const st = Number(matched?.status ?? 1);
-      if (st === 2) return { ready: true };
-      if (st === 3) return { out: failOut("failed", "抖店订单导出任务处理失败", { taskId }) };
-      return null;
+      if (st === 2) return { matched: true, ready: true };
+      if (st === 3) return { matched: true, out: failOut("failed", "抖店订单导出任务处理失败", { taskId }) };
+      return { matched: true, continue: true };
     });
     if (polled?.out) return polled.out;
-    if (!polled?.ready) {
-      if (RESUME_TASK_ID && !foundOrderTask && missingOrderTries >= 2) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
-      return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
-    }
+    if (!polled?.ready) return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
     const dlUrl = "${DOUDIAN_API_ENDPOINTS.orderExportDownloadFile}?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
     const dl = await fetchChecked(dlUrl, { credentials: "include" }, { taskId });
     if (dl.blocked) return dl.blocked;
@@ -295,30 +312,22 @@ export function buildExportTriggerScriptSnippet(params: {
       taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
       if (!taskId) return failOut("failed", "售后导出未返回 task_id");
     }
-    let foundAftersaleTask = false, missingAftersaleTries = 0, lastAftersaleStatus = 0;
-    const polled = await pollLoop(12, 2500, async () => {
+    let lastAftersaleStatus = 0;
+    const polled = await pollTask(12, 2500, taskId, "未在售后导出历史中找到任务 ", async () => {
       const h = await fetchChecked("/shopuser/aftersale/export/history" + qs, { credentials: "include" }, { taskId });
       if (h.blocked) return { out: h.blocked };
       const list = Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [];
       const cur = list.find((t) => String(t?.task_id ?? "") === taskId) || null;
-      if (!cur) {
-        if (RESUME_TASK_ID && ++missingAftersaleTries >= 2) return { out: failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId }) };
-        return null;
-      }
-      foundAftersaleTask = true;
-      missingAftersaleTries = 0;
-      if (!taskId) taskId = String(cur.task_id ?? "").trim();
+      if (!cur) return { matched: false };
       const st = Number(cur?.status ?? 1);
       lastAftersaleStatus = st;
-      if ((st === 2 || st === 20) && cur?.resource_url) return { url: String(cur.resource_url).trim() };
-      if (st === 3) return { out: failOut("failed", String(cur?.error_message || "售后导出任务失败"), { taskId }) };
-      return null;
+      if ((st === 2 || st === 20) && cur?.resource_url) return { matched: true, url: String(cur.resource_url).trim() };
+      if (st === 3) return { matched: true, out: failOut("failed", String(cur?.error_message || "售后导出任务失败"), { taskId }) };
+      return { matched: true, continue: true };
     });
     if (polled?.out) return polled.out;
     if (!polled?.url) {
-      if (RESUME_TASK_ID && !foundAftersaleTask && missingAftersaleTries >= 2) return failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId });
       if (lastAftersaleStatus === 2 || lastAftersaleStatus === 20) return failOut("failed", "售后导出任务已完成但缺少下载链接", { taskId });
-      if (!taskId) return failOut("failed", "售后导出任务未返回 task_id 且未在历史中命中任务");
       return failOut("queued", "售后导出任务仍在生成中，请稍后在售后导出历史查看", { taskId });
     }
     return downloadOut(polled.url, { credentials: "same-origin" }, taskId, "aftersales_export_" + (taskId || Date.now()) + ".xlsx", "售后导出文件下载失败");
@@ -332,28 +341,19 @@ export function buildExportTriggerScriptSnippet(params: {
       taskId = String(cr.res.body?.data?.taskId ?? cr.res.body?.data?.task_id ?? cr.res.body?.taskId ?? "").trim();
       if (!taskId) return failOut("failed", "包裹中心导出未返回 taskId");
     }
-    let foundParcelTask = false, missingParcelTries = 0;
-    const polled = await pollLoop(15, 1500, async () => {
+    const polled = await pollTask(15, 1500, taskId, "未在包裹中心导出状态查询中找到任务 ", async () => {
       const p = await fetchChecked("/shopuser/power/queryExceptionExportStatus?task_id_list=" + encodeURIComponent(taskId) + "&appid=1", hdrs, { taskId });
       if (p.blocked) return { out: p.blocked };
       const arr = Array.isArray(p.res.body?.data) ? p.res.body.data : [];
       const matched = arr.find((t) => String(t?.task_id ?? t?.taskId ?? "") === taskId) || null;
-      if (!matched) {
-        if (RESUME_TASK_ID && ++missingParcelTries >= 2) return { out: failOut("failed", "未在包裹中心导出状态查询中找到任务 " + taskId, { taskId }) };
-        return null;
-      }
-      foundParcelTask = true;
-      missingParcelTries = 0;
+      if (!matched) return { matched: false };
       const st = String(matched?.status ?? "").toUpperCase();
-      if (st === "SUCCESS" || st === "2") return { ready: true };
-      if (st === "FAILED" || st === "3") return { out: failOut("failed", "包裹中心导出任务失败", { taskId }) };
-      return null;
+      if (st === "SUCCESS" || st === "2") return { matched: true, ready: true };
+      if (st === "FAILED" || st === "3") return { matched: true, out: failOut("failed", "包裹中心导出任务失败", { taskId }) };
+      return { matched: true, continue: true };
     });
     if (polled?.out) return polled.out;
-    if (!polled?.ready) {
-      if (RESUME_TASK_ID && !foundParcelTask && missingParcelTries >= 2) return failOut("failed", "未在包裹中心导出状态查询中找到任务 " + taskId, { taskId });
-      return failOut("queued", "包裹中心导出任务仍在生成中", { taskId });
-    }
+    if (!polled?.ready) return failOut("queued", "包裹中心导出任务仍在生成中", { taskId });
     return downloadOut("/shopuser/power/downloadPackageException?task_id=" + encodeURIComponent(taskId) + "&appid=1", hdrs, taskId, "parcels_export_" + taskId + ".xlsx", "包裹导出文件下载失败");
   }
   if (REPORT_KIND === "shipping_bills") {
@@ -364,37 +364,40 @@ export function buildExportTriggerScriptSnippet(params: {
       taskId = String(cr.res.body?.data?.taskId ?? cr.res.body?.data?.id ?? "").trim();
       if (!taskId) return failOut("failed", "运费账单导出未返回 taskId");
     }
-    let foundBillTask = false, missingBillTries = 0, lastBillStatus = 0;
-    const polled = await pollLoop(12, 2500, async () => {
+    let lastBillStatus = 0;
+    const polled = await pollTask(12, 2500, taskId, "未在运费账单导出历史中找到任务 ", async () => {
       const l = await fetchChecked("${DOUDIAN_API_ENDPOINTS.settlementListExportTask}?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
       if (l.blocked) return { out: l.blocked };
       const list = Array.isArray(l.res.body?.data?.list) ? l.res.body.data.list : (Array.isArray(l.res.body?.data) ? l.res.body.data : []);
       const cur = list.find((t) => String(t?.taskId ?? t?.id ?? "") === taskId) || null;
-      if (!cur) {
-        if (RESUME_TASK_ID && ++missingBillTries >= 2) return { out: failOut("failed", "未在运费账单导出历史中找到任务 " + taskId, { taskId }) };
-        return null;
-      }
-      foundBillTask = true;
-      missingBillTries = 0;
-      if (!taskId) taskId = String(cur.taskId ?? cur.id ?? "").trim();
+      if (!cur) return { matched: false };
       lastBillStatus = Number(cur.status ?? 0);
       if (lastBillStatus === 60 && cur.downloadUrl) {
-        return { url: String(cur.downloadUrl).trim(), fileName: String(cur.fileName || ("shipping_bills_" + (taskId || Date.now()) + ".xlsx")).trim() };
+        return { matched: true, url: String(cur.downloadUrl).trim(), fileName: String(cur.fileName || ("shipping_bills_" + (taskId || Date.now()) + ".xlsx")).trim() };
       }
       if (lastBillStatus === 70 || lastBillStatus === 50 || /fail/i.test(String(cur.statusDesc || ""))) {
-        return { out: failOut("failed", String(cur.failReason || cur.statusDesc || "运费账单导出失败"), { taskId }) };
+        return { matched: true, out: failOut("failed", String(cur.failReason || cur.statusDesc || "运费账单导出失败"), { taskId }) };
       }
-      return null;
+      return { matched: true, continue: true };
     });
     if (polled?.out) return polled.out;
     if (!polled?.url) {
-      if (RESUME_TASK_ID && !foundBillTask && missingBillTries >= 2) return failOut("failed", "未在运费账单导出历史中找到任务 " + taskId, { taskId });
       if (lastBillStatus === 60) return failOut("failed", "运费账单导出任务已完成但缺少下载链接", { taskId });
-      if (!taskId) return failOut("failed", "运费账单导出任务未返回 taskId 且未在历史中命中任务");
       return failOut("queued", "运费账单导出任务仍在生成中", { taskId });
     }
     return downloadOut(polled.url, { credentials: "same-origin" }, taskId, polled.fileName, "运费账单导出文件下载失败");
   }
   return failOut("failed", "不支持的导出报表类型：" + REPORT_KIND);
-})()`;
+}`;
+}
+
+export function evalExportTrigger(inPageRateOpts: InPageRiskFetchOptions | undefined, argExpr: string): string {
+  return evalSnippetResult(buildExportTriggerFnExpr(inPageRateOpts), argExpr);
+}
+
+export function buildExportTriggerScriptSnippet(params: {
+  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; inPageRateOpts?: InPageRiskFetchOptions; maxPollTries?: number; pollDelayMs?: number;
+}): string {
+  const cfg = buildExportTriggerRuntimeParams(params);
+  return `(${buildExportTriggerFnExpr(params.inPageRateOpts)})(${serializeSafeEvalArg(cfg)})`;
 }

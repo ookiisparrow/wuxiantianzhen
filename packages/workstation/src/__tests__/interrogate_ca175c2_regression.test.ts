@@ -68,7 +68,8 @@ test("P0-1: Local-DB write firewall pins data provenance across mid-run Test->Li
 const fs = require("node:fs");
 let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", () => {
   const out = (s.match(/[^"'\\s]*wxtz-ego-res-[^"'\\s]*\\.json/) || [])[0];
-  const oid = (s.match(/const TARGET_OID = "([^"]*)"/) || [])[1] || "";
+  const pm = /const __P = \\([\\s\\S]*?\\)\\("([A-Za-z0-9+/=]*)"\\);/.exec(s);
+  const oid = (pm ? JSON.parse(Buffer.from(pm[1], "base64").toString("utf8")).targetOid : "") || "";
   fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ cancelOid: oid }) + "\\n");
   if (out) fs.writeFileSync(out, JSON.stringify({ outcome: "cancelled", detail: "fake cancelled " + oid }));
 });

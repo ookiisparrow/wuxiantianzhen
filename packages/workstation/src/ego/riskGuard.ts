@@ -14,6 +14,7 @@ import {
   DOUDIAN_LOGIN_URL_RE,
   DOUDIAN_VERIFY_REDIRECT_URL_RE,
 } from "../rules/doudianRiskRules.ts";
+import { serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 import {
   DEFAULT_OUTBOUND_RATE_BUDGET,
   OUTBOUND_RATE_WINDOW_GUARD_MS,
@@ -147,6 +148,10 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
   const csrfHolderExpr = stealthState ? `_getStealthStore()` : `window`;
   const csrfKeyExpr = stealthState ? `"csrfRefreshInFlight"` : `"__wxtzCsrfRefreshInFlight"`;
 
+  const safeHeavyPrefixes = serializeSafeEvalArg([...heavyPrefixes]).replaceAll(
+    DOUDIAN_ORIGIN,
+    `https:\\u002f\\u002f${DOUDIAN_ORIGIN.slice("https://".length)}`,
+  );
   return `
 const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']";
 const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
@@ -158,7 +163,7 @@ const _NET_RATE_CFG = {
   maxPer10s: ${maxPer10s},
   maxPer60s: ${maxPer60s},
   maxHeavyGoodsPer60s: ${maxHeavyGoodsPer60s},
-  heavyPathPrefixes: ${JSON.stringify([...heavyPrefixes])},
+  heavyPathPrefixes: ${safeHeavyPrefixes},
 };
 const _NET_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};
 const _NET_RATE_SEED = {

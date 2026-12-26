@@ -384,7 +384,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       return snap;
     });
   }
-  async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> { return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] }; }
+  async drainFrontierEvents(opts?: { lockToken?: BrowserLockToken }): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> {
+    return this.withBrowserLock("drain_frontier", opts?.lockToken, async () =>
+      this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] },
+    );
+  }
   async triggerExportReport(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; lockToken?: BrowserLockToken }): Promise<DoudianExportTriggerResult> {
     if (!this.opts.transport.triggerExportReport) return { ok: false, reportKind: params.reportKind, status: "failed", reason: "当前传输层未启用抖店导出中心直连能力" };
     return this.withBrowserLock("trigger_export_report", params.lockToken, async (lockToken) => {
@@ -407,8 +411,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     );
   }
 
-  async fetchCurrentShelfProducts(): Promise<ParsedDoudianProduct[]> {
-    return fetchCurrentShelfProductsOp((key, label, opts) => this.captureEndpoint(key, label, opts));
+  async fetchCurrentShelfProducts(opts?: { lockToken?: BrowserLockToken }): Promise<ParsedDoudianProduct[]> {
+    return this.withBrowserLock("fetch_shelf_products", opts?.lockToken, () =>
+      fetchCurrentShelfProductsOp((key, label, epOpts) => this.captureEndpoint(key, label, epOpts)),
+    );
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult> {
@@ -595,64 +601,70 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     });
   }
 
-  async probeSessionAndAddressBook(): Promise<{ authRedirected: boolean; captchaDetected: boolean; finalUrl: string; addressBook: ParsedDoudianAddressBook; shopMismatch?: string }> {
-    let cap: PassiveCaptureResult;
-    try {
-      cap = await this.captureEndpoint("addressList", "地址库", { paginate: true, maxPages: 25, noAutoRecover: true, skipHealthCheck: true });
-    } catch (err) {
-      const msg = errMsg(err);
-      if (/SHOP_MISMATCH/.test(msg)) {
-        return {
-          authRedirected: false,
-          captchaDetected: false,
-          finalUrl: "",
-          addressBook: { addresses: [], normalAddressCount: 0, addAddressBlockedToday: false },
-          shopMismatch: msg,
-        };
+  async probeSessionAndAddressBook(opts?: { lockToken?: BrowserLockToken }): Promise<{ authRedirected: boolean; captchaDetected: boolean; finalUrl: string; addressBook: ParsedDoudianAddressBook; shopMismatch?: string }> {
+    return this.withBrowserLock("probe_session_address_book", opts?.lockToken, async () => {
+      let cap: PassiveCaptureResult;
+      try {
+        cap = await this.captureEndpoint("addressList", "地址库", { paginate: true, maxPages: 25, noAutoRecover: true, skipHealthCheck: true });
+      } catch (err) {
+        const msg = errMsg(err);
+        if (/SHOP_MISMATCH/.test(msg)) {
+          return {
+            authRedirected: false,
+            captchaDetected: false,
+            finalUrl: "",
+            addressBook: { addresses: [], normalAddressCount: 0, addAddressBlockedToday: false },
+            shopMismatch: msg,
+          };
+        }
+        throw err;
       }
-      throw err;
-    }
-    if (!cap.authRedirected && !cap.captchaDetected) {
-      const bad = cap.responses.find((r) => r.status === 0 || r.status >= 500);
-      if (bad) throw new Error(`地址库接口返回异常 HTTP ${bad.status}`);
-      if (!cap.responses.some((r) => r.status === 200)) throw new Error("未捕获到有效的 HTTP 200 地址库响应，按 Fail-Closed 中止");
-      assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.addressAfterSaleList, "地址库探针", "地址", "按 Fail-Closed 中止探针");
-      if (cap.truncated) throw new Error("地址库分页采集不完整（truncated），请重试探针");
-    }
-    return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, finalUrl: cap.finalUrl, addressBook: mergeDoudianAddressBookResponses(cap.responses) };
+      if (!cap.authRedirected && !cap.captchaDetected) {
+        const bad = cap.responses.find((r) => r.status === 0 || r.status >= 500);
+        if (bad) throw new Error(`地址库接口返回异常 HTTP ${bad.status}`);
+        if (!cap.responses.some((r) => r.status === 200)) throw new Error("未捕获到有效的 HTTP 200 地址库响应，按 Fail-Closed 中止");
+        assertMatchedJson(cap, DOUDIAN_API_ENDPOINTS.addressAfterSaleList, "地址库探针", "地址", "按 Fail-Closed 中止探针");
+        if (cap.truncated) throw new Error("地址库分页采集不完整（truncated），请重试探针");
+      }
+      return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, finalUrl: cap.finalUrl, addressBook: mergeDoudianAddressBookResponses(cap.responses) };
+    });
   }
 
-  async probeActiveAftersalesFast(): Promise<{
+  async probeActiveAftersalesFast(opts?: { lockToken?: BrowserLockToken }): Promise<{
     authRedirected: boolean;
     captchaDetected: boolean;
     activeRefundOrderIds: string[];
     activeRefundRows?: ParsedAftersaleRow[];
   }> {
-    const cap = await this.captureEndpoint("aftersaleList", "快速售后探针", {
-      paginate: true, maxPages: 10, preferMaxPageSize: true, noAutoRecover: true, skipHealthCheck: true,
-      applyTimeStartSec: Math.floor(Date.now() / 1000) - 30 * 86400,
+    return this.withBrowserLock("probe_active_aftersales", opts?.lockToken, async () => {
+      const cap = await this.captureEndpoint("aftersaleList", "快速售后探针", {
+        paginate: true, maxPages: 10, preferMaxPageSize: true, noAutoRecover: true, skipHealthCheck: true,
+        applyTimeStartSec: Math.floor(Date.now() / 1000) - 30 * 86400,
+      });
+      if (cap.authRedirected || cap.captchaDetected) {
+        return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, activeRefundOrderIds: [], activeRefundRows: [] };
+      }
+      const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "快速售后探针"));
+      if (merged.unrecognizedStatusCount > 0) {
+        throw new Error(`快速售后探针含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止核验`);
+      }
+      return {
+        authRedirected: false, captchaDetected: false,
+        activeRefundRows: merged.rows,
+        activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => {
+          const ext = r.externalOrderId?.trim() ?? "";
+          const parsed = parseDoudianExternalOrderId(ext, r.parentExternalOrderId);
+          const includeParent = parsed.kind === "parent_or_single" || parsed.kind === "synthetic_slot";
+          return [ext, ...(includeParent ? [parsed.parentId] : [])].filter(Boolean);
+        }))],
+      };
     });
-    if (cap.authRedirected || cap.captchaDetected) {
-      return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, activeRefundOrderIds: [], activeRefundRows: [] };
-    }
-    const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "快速售后探针"));
-    if (merged.unrecognizedStatusCount > 0) {
-      throw new Error(`快速售后探针含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止核验`);
-    }
-    return {
-      authRedirected: false, captchaDetected: false,
-      activeRefundRows: merged.rows,
-      activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => {
-        const ext = r.externalOrderId?.trim() ?? "";
-        const parsed = parseDoudianExternalOrderId(ext, r.parentExternalOrderId);
-        const includeParent = parsed.kind === "parent_or_single" || parsed.kind === "synthetic_slot";
-        return [ext, ...(includeParent ? [parsed.parentId] : [])].filter(Boolean);
-      }))],
-    };
   }
 
-  async probeOnlinePostDomContract(): Promise<OnlinePostDomProbeResult | null> {
-    return this.opts.transport.probeOnlinePostDom?.({ locators: this.getLocators().writers.onlinePost }) ?? null;
+  async probeOnlinePostDomContract(opts?: { lockToken?: BrowserLockToken }): Promise<OnlinePostDomProbeResult | null> {
+    return this.withBrowserLock("probe_online_post_dom", opts?.lockToken, async () =>
+      this.opts.transport.probeOnlinePostDom?.({ locators: this.getLocators().writers.onlinePost }) ?? null,
+    );
   }
 
   async recoverBrowserNetwork(opts?: { allowAppRestart?: boolean; lockToken?: BrowserLockToken }): Promise<BrowserRecoveryResult | null> {

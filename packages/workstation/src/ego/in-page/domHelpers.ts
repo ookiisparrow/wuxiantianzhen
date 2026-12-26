@@ -1,7 +1,3 @@
-interface VerifyCenterWindow extends Window {
-  __vc_is_render__?: boolean;
-}
-
 export interface OrderInputLocator {
   orderIdInput?: string;
   orderSearchTextarea?: string;
@@ -72,6 +68,17 @@ export interface InPageDomHelpersRuntime {
   sleepIn: (ms: number) => Promise<void>;
   waitUntil: <T>(pred: () => T, timeoutMs?: number, pollMs?: number) => Promise<T>;
   isVis: (el: Element | null | undefined) => boolean;
+  isClickable: (el: Element | null | undefined) => el is HTMLElement;
+  isInputEl: (el: Element | null | undefined) => el is HTMLInputElement;
+  isSelectEl: (el: Element | null | undefined) => el is HTMLSelectElement;
+  isFieldEl: (el: Element | null | undefined) => el is HTMLInputElement | HTMLTextAreaElement;
+  asField: (el: Element | null | undefined) => HTMLInputElement | HTMLTextAreaElement | null;
+  textOf: (el: Element) => string;
+  createTargetIdResolver: (
+    targetIds: Iterable<string>,
+    parentMap: Record<string, string | undefined>,
+    stripSynthetic: (id: string) => string,
+  ) => { targetsByParent: Map<string, string[]>; resolveIds: (rawIds: string[]) => string[] };
   norm: (el: Element | null | undefined, compact?: boolean) => string;
   isDisabled: (el: Element | null | undefined) => boolean;
   setNative: (el: HTMLInputElement | HTMLTextAreaElement | Element | null | undefined, val: string, blur?: boolean) => boolean;
@@ -88,6 +95,7 @@ export interface InPageDomHelpersRuntime {
   pickBestCarrier: <T extends InPageCarrierCandidate>(items: readonly T[], inp: InPageDispatchInput, fallbackRaw?: boolean) => T | null;
   isVcDomActive: () => boolean;
   checkPageRiskDom: () => InPageDomRisk;
+  parseRe: (raw: string) => RegExp;
 }
 
 const VALID_PROVINCE_CODE_ALT = "SH|JS|ZJ|AH|BJ|TJ|HE|SX|NM|LN|JL|HL|SD|HA|CQ|SC|GZ|YN|XZ|SN|GS|QH|NX|XJ|FJ|JX|HB|HN|GD|GX|HI";
@@ -95,114 +103,6 @@ const DEFAULT_DRAWER_SELECTOR =
   ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']";
 const VC_DOM_SELECTOR =
   "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']";
-
-export function isElementVisible(el: Element | null | undefined): boolean {
-  if (!el || typeof el.getBoundingClientRect !== "function") return false;
-  if (el instanceof HTMLElement) {
-    const s = window.getComputedStyle(el);
-    if (s.display === "none" || s.visibility === "hidden" || Number.parseFloat(s.opacity || "1") === 0) {
-      return false;
-    }
-  }
-  const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0;
-}
-
-export function normalizeElementText(el: Element | null | undefined, compact = false): string {
-  return (el?.textContent ?? "").replace(/\s+/g, compact ? "" : " ").trim();
-}
-
-export function isElementDisabled(el: Element | null | undefined): boolean {
-  if (!el) return false;
-  const disabledProp = "disabled" in el && Boolean((el as HTMLButtonElement | HTMLInputElement).disabled);
-  const ariaDisabled = el.getAttribute("aria-disabled") === "true";
-  const classDisabled = /(?:^|[-\s_])disabled(?:$|[-\s_])/i.test(String(el.className || ""));
-  return disabledProp || ariaDisabled || classDisabled;
-}
-
-export function setNativeInputValue(
-  el: HTMLInputElement | HTMLTextAreaElement | null | undefined,
-  val: string,
-  blur = false,
-): boolean {
-  if (!el) return false;
-  const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-  el.focus();
-  if (setter) setter.call(el, String(val));
-  else el.value = String(val);
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  if (blur) el.dispatchEvent(new Event("blur", { bubbles: true }));
-  return true;
-}
-
-export function findVisibleButton(
-  patterns: readonly RegExp[],
-  scope: ParentNode = document,
-): HTMLElement | null {
-  for (const b of scope.querySelectorAll("button, [role='button']")) {
-    if (b instanceof HTMLElement && isElementVisible(b) && !isElementDisabled(b) && patterns.some((re) => re.test(normalizeElementText(b, true)))) {
-      return b;
-    }
-  }
-  return null;
-}
-
-export function findOnlinePostDrawer(selector?: string): Element | null {
-  const candidates = [...document.querySelectorAll(selector || DEFAULT_DRAWER_SELECTOR)]
-    .filter((el) => isElementVisible(el) && /发货地址|发货物流商|预估总报价|寄件并发货|立即下单/.test(el.textContent || ""))
-    .sort((a, b) => (b.textContent?.length || 0) - (a.textContent?.length || 0));
-  return candidates[0] ?? null;
-}
-
-export function findOrderIdInput(loc?: OrderInputLocator): HTMLInputElement | HTMLTextAreaElement | null {
-  const found =
-    document.querySelector(loc?.orderIdInput || "#order_id") ||
-    document.querySelector(loc?.orderSearchTextarea || "input[placeholder*='单号']");
-  if (found instanceof HTMLInputElement || found instanceof HTMLTextAreaElement) return found;
-  return null;
-}
-
-export function findVisibleTab(pattern: RegExp): HTMLElement | null {
-  for (const el of document.querySelectorAll("[role='tab'], [class*='-tabs-tab'], button")) {
-    if (el instanceof HTMLElement && isElementVisible(el) && pattern.test(normalizeElementText(el, true))) {
-      return el;
-    }
-  }
-  return null;
-}
-
-export function ensurePendingShipmentTab(clickIfInactive = true): boolean {
-  const tab = findVisibleTab(/^待寄件/);
-  if (!tab) return false;
-  const active =
-    tab.getAttribute("aria-selected") === "true" ||
-    /active|selected/i.test(`${String(tab.className || "")} ${String(tab.parentElement?.className || "")}`);
-  if (!active && clickIfInactive) {
-    tab.click();
-    return true;
-  }
-  return false;
-}
-
-export function extractOrderIdsFromText(txt: string | null | undefined): string[] {
-  return [...new Set([...String(txt || "").matchAll(/(?<!\d)\d{18,22}(?!\d)/g)].map((m) => m[0]))];
-}
-
-export function matchSkuCodeExact(txt: string | null | undefined, code: string | null | undefined): boolean {
-  const clean = String(code || "").trim().toUpperCase();
-  if (!clean) return false;
-  const esc = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![A-Z0-9_-])${esc}(?![A-Z0-9_-])`).test(String(txt || "").toUpperCase());
-}
-
-export function isVerifyCenterDomActive(): boolean {
-  return (
-    (window as VerifyCenterWindow).__vc_is_render__ === true ||
-    [...document.querySelectorAll(VC_DOM_SELECTOR)].some((el) => !(el instanceof HTMLElement) || isElementVisible(el))
-  );
-}
 
 export function buildDomHelpersSnippet(params: DomHelpersSnippetParams): string {
   return `${params.sharedRulesJs}
@@ -224,6 +124,28 @@ const isVis = (el) => {
   }
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0;
+};
+const isClickable = (el) => Boolean(el && ((typeof HTMLElement !== "undefined" && el instanceof HTMLElement) || "click" in el));
+const isInputEl = (el) => Boolean(el && (el.tagName === "INPUT" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement)));
+const isSelectEl = (el) => Boolean(el && (el.tagName === "SELECT" || (typeof HTMLSelectElement !== "undefined" && el instanceof HTMLSelectElement)));
+const isFieldEl = (el) => Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement) || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement)));
+const asField = (el) => (isFieldEl(el) ? el : null);
+const textOf = (el) => (el instanceof HTMLElement ? el.innerText : el.textContent || "");
+const createTargetIdResolver = (targetIds, parentMap, stripSynthetic) => {
+  const targetSet = new Set(targetIds), targetsByParent = new Map();
+  const add = (p, tid) => { const k = String(p || "").trim(); if (!k) return; const arr = targetsByParent.get(k); if (arr) { if (!arr.includes(tid)) arr.push(tid); } else targetsByParent.set(k, [tid]); };
+  for (const tid of targetSet) {
+    const mp = String(parentMap[tid] || "").trim(); if (mp && mp !== tid) add(mp, tid);
+    const st = stripSynthetic(tid); if (st && st !== tid) add(st, tid);
+  }
+  const resolveIds = (rawIds) => {
+    const direct = rawIds.filter((id) => targetSet.has(id));
+    if (direct.length > 0) return [...new Set(direct)];
+    const out = new Set();
+    for (const id of rawIds) { const m = targetsByParent.get(id); if (m) for (const tid of m) out.add(tid); }
+    return [...out];
+  };
+  return { targetsByParent, resolveIds };
 };
 const norm = (el, compact = false) => (el?.textContent ?? "").replace(/\\s+/g, compact ? "" : " ").trim();
 const isDisabled = (el) =>
@@ -338,6 +260,11 @@ const isVcDomActive = () =>
   [...document.querySelectorAll(${JSON.stringify(VC_DOM_SELECTOR)})].some(
     (el) => !(el instanceof HTMLElement) || isVis(el),
   );
+const parseRe = (raw) => {
+  const s = String(raw || "");
+  const slash = s.lastIndexOf("/");
+  return slash > 0 && s.startsWith("/") ? new RegExp(s.slice(1, slash), s.slice(slash + 1)) : new RegExp(s);
+};
 const checkPageRiskDom = () => {
   const href = String(location?.href || "");
   const isVerifyUrl = ${params.verifyRedirectUrlReSource}.test(href);

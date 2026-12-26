@@ -11,6 +11,7 @@ import {
   evaluateDispatchSnapshots,
 } from "../domainHelpers.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
+import { decodeStructuredEgoParamsFromScript } from "../ego/egoScriptRunner.ts";
 import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { DOM_HELPERS_JS, DOUDIAN_DIRECT_REQUEST_JS } from "../ego/inPageSnippets.ts";
 import { resolveEffectiveWriteStage } from "../ego/riskForensics.ts";
@@ -724,9 +725,10 @@ test("[M4-02][M5-05] cancelOnlinePostPickup generated script strips synthetic _\
       lockToken,
     }));
     const script = fs.readFileSync(capturePath, "utf8");
-    assert.ok(script.includes('TARGET_OID = "6958000000000000001"'), "synthetic _2 suffix must be stripped");
+    const decoded = decodeStructuredEgoParamsFromScript<{ targetOid?: string; cancelledStatuses?: string[] }>(script);
+    assert.equal(decoded?.targetOid, "6958000000000000001", "synthetic _2 suffix must be stripped");
     for (const tok of ["canceled", "cancelled", "buyer_canceled", "platform_canceled", "courier_canceled"]) {
-      assert.ok(script.includes(`"${tok}"`), `CANCELLED set must include ${tok}`);
+      assert.ok(decoded?.cancelledStatuses?.includes(tok), `CANCELLED set must include ${tok}`);
     }
     assert.ok(!script.includes('!buttons.includes("cancel_online_send")) return buttons.length ? { handled: true, outcome: "already_picked_up"'), "must NOT return already_picked_up when !PICKED_UP.has(pkgStatus)");
     assert.ok(script.includes('!buttons.includes("cancel_online_send")) return { handled: false'));

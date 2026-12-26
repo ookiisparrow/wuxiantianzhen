@@ -510,6 +510,8 @@ let src = "";
 for await (const chunk of process.stdin) src += chunk.toString("utf8");
 const m = /fs\\.writeFileSync\\(("[^"]+\\.json")/.exec(src);
 const outFile = JSON.parse(m[1]);
+const pm = /const __P = \\([\\s\\S]*?\\)\\("([A-Za-z0-9+/=]*)"\\);/.exec(src);
+const p = pm ? JSON.parse(Buffer.from(pm[1], "base64").toString("utf8")) : {};
 if (src.includes("create_online_send_track_nos_and_deliver_goods")) {
   fs.writeFileSync(outFile, JSON.stringify({
     bookRes: { ok: true, status: 200, body: { code: 0, data: { success_deliver_list: [{ shop_order_id: ${JSON.stringify(orderId)} }] } } },
@@ -535,7 +537,7 @@ if (src.includes("create_online_send_track_nos_and_deliver_goods")) {
     bookingPayload: { address: {}, logistics_company_code: "zhongtong", shop_order_list: [{}], matchedShopOrderIds: [${JSON.stringify(orderId)}], shopOrderToTargetIds: { ${JSON.stringify(orderId)}: [${JSON.stringify(orderId)}] } },
     steps: [],
   }), "utf8");
-} else if (src.includes('DIRECT_FETCH_KIND = "parcelCenter"')) {
+} else if (p.directFetchKind === "parcelCenter") {
   fs.writeFileSync(outFile, JSON.stringify({
     pageUrl: "https://fxg.jinritemai.com/ffa/morder/logistics/parcelcenter",
     finalUrl: "https://fxg.jinritemai.com/ffa/morder/logistics/parcelcenter",

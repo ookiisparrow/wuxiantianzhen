@@ -3,9 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DOUDIAN_API_ENDPOINTS, DOUDIAN_BIZ_CODE_JS_SNIPPET, DOUDIAN_ORIGIN, WorkstationFaultError } from "@wxtz/shared";
+import { DOUDIAN_API_ENDPOINTS, DOUDIAN_BIZ_CODE_JS_SNIPPET, WorkstationFaultError } from "@wxtz/shared";
 import { errMsg, isRecord } from "../fsUtils.ts";
-import { DOUDIAN_LOGIN_URL_RE, DOUDIAN_VERIFY_REDIRECT_URL_RE } from "../rules/doudianRiskRules.ts";
+import { DOUDIAN_CAPTCHA_ERR_RE, DOUDIAN_LOGIN_URL_RE, DOUDIAN_VERIFY_REDIRECT_URL_RE } from "../rules/doudianRiskRules.ts";
 import {
   DEFAULT_DOUDIAN_ORIGIN,
   EGO_SIDECAR_SESSIONS_EXPR,
@@ -19,19 +19,183 @@ import {
 import {
   DEFAULT_OUTBOUND_RATE_BUDGET,
   DoudianOutboundLimiter,
+  FORENSICS_DRAIN_AND_SCREENSHOT_JS,
   assertLiveDoudianPullAllowed,
   assertLiveDoudianWriteAllowed,
-  buildForensicsDrainAndScreenshotSnippet,
+  buildForensicsDrainParams,
   type DoudianOutboundReadAction,
   type DoudianOutboundWriteAction,
+  type ForensicsCaptchaDetectMode,
   type LiveDoudianWriteTarget,
   type OutboundRateBudgetConfig,
 } from "./riskForensics.ts";
 import { buildInPageRiskFetchSnippet, type InPageRiskFetchOptions } from "./riskGuard.ts";
-import { evalLocationHref, evalPing, evalRatePeek, evalSafeFetchJson } from "./in-page/pageCommon.ts";
+import { evalLocationHref, evalPing, evalRatePeek, evalSafeFetchJson, serializePageFn, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 
 const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
 const egoSessionExecutionQueues = new Map<string, Promise<unknown>>();
+const UNDEF_TAG = "$__u";
+const ESC_TAG = "$__e";
+
+function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+  else obj[key] = value;
+}
+
+function wrapStructuredValue(v: unknown): unknown {
+  if (v === undefined) return { [UNDEF_TAG]: 1 };
+  if (v === null || typeof v !== "object") return v;
+  if (typeof (v as { toJSON?: unknown }).toJSON === "function") {
+    return wrapStructuredValue((v as { toJSON: () => unknown }).toJSON());
+  }
+  if (Array.isArray(v)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < v.length; i++) out.push(wrapStructuredValue(v[i]));
+    return out;
+  }
+  const mapped: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) setOwnProp(mapped, k, wrapStructuredValue(val));
+  return Object.prototype.hasOwnProperty.call(mapped, UNDEF_TAG) || Object.prototype.hasOwnProperty.call(mapped, ESC_TAG)
+    ? { [ESC_TAG]: mapped }
+    : mapped;
+}
+
+function unwrapStructuredValue(v: unknown): unknown {
+  if (!v || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(unwrapStructuredValue);
+  const rec = v as Record<string, unknown>;
+  const ks = Object.keys(rec);
+  if (ks.length === 1 && rec.$__u === 1) return undefined;
+  const esc = rec.$__e;
+  const src = ks.length === 1 && Object.prototype.hasOwnProperty.call(rec, "$__e") && esc && typeof esc === "object" && !Array.isArray(esc)
+    ? (esc as Record<string, unknown>)
+    : rec;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(src)) {
+    const u = unwrapStructuredValue(val);
+    if (k === "__proto__") Object.defineProperty(out, k, { value: u, enumerable: true, writable: true, configurable: true });
+    else out[k] = u;
+  }
+  return out;
+}
+
+export function encodeStructuredEgoParams(value: unknown): string {
+  return Buffer.from(JSON.stringify(wrapStructuredValue(value)), "utf8").toString("base64");
+}
+
+export function decodeStructuredEgoParams<T = unknown>(b64: string): T {
+  return unwrapStructuredValue(JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as unknown) as T;
+}
+
+const DECODE_STRUCTURED_PARAMS_JS = `(b64) => (${serializePageFn(unwrapStructuredValue)})(JSON.parse(Buffer.from(b64, "base64").toString("utf8")))`;
+
+const STRUCTURED_PARAMS_RE = /^;\{\r?\nconst __P = \([\s\S]*?\)\("([A-Za-z0-9+/=]*)"\);\r?\n/;
+
+export function decodeStructuredEgoParamsFromScript<T = Record<string, unknown>>(scriptSrc: string): T | null {
+  const m = STRUCTURED_PARAMS_RE.exec(scriptSrc);
+  return m?.[1] !== undefined ? decodeStructuredEgoParams<T>(m[1]) : null;
+}
+
+const PARSE_HOST_RE_JS = `const parseHostRe = (raw) => {
+  const s = String(raw || "");
+  const slash = s.lastIndexOf("/");
+  return slash > 0 && s.startsWith("/") ? new RegExp(s.slice(1, slash), s.slice(slash + 1)) : new RegExp(s);
+};`;
+
+const OPEN_FRESH_SPACE_JS = `const existingSpaces = await listTaskSpaces();
+const found = existingSpaces.find((s) => s.name === SPACE_NAME);
+task = !found ? await taskSpace(SPACE_NAME)
+  : found.ownership === "user" ? await claimTaskSpace(found.id)
+  : found.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(found.id)
+  : await taskSpace(found.id);
+const existingPages = await task.pages();
+page = existingPages[0] ?? (await task.adopt((await task.tabs())[0].page));`;
+
+const OPEN_SPACE_FROM_PARAMS_JS = `const SPACE_NAME = __P._sys.spaceName;
+let task = null, page = null;
+if (!__P._sys.persistent) { ${OPEN_FRESH_SPACE_JS} } else {
+  ${EGO_SIDECAR_SESSIONS_EXPR} = ${EGO_SIDECAR_SESSIONS_EXPR} || {};
+  const cached = ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME];
+  task = cached?.task || null; page = cached?.page || null;
+  if (task && page) { try { await ${evalPing()}; } catch (e) { console.warn("[ego] cached page health check failed:", e?.message || e); task = null; page = null; } }
+  if (!task || !page) { ${OPEN_FRESH_SPACE_JS} ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page }; }
+}`;
+
+const ENSURE_ORIGIN_HELPER_JS = `const ensureOrigin = async (gotoUrl, waitMs = 0) => {
+  const loginRe = parseHostRe(__P._sys.loginUrlRe);
+  const curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+  if (!curHref || !curHref.startsWith(__P._sys.originPrefix) || loginRe.test(curHref)) {
+    await page.goto(gotoUrl, { timeout: 35000 });
+    if (waitMs > 0) await sleep(waitMs);
+  }
+};`;
+
+const RECOVER_ORIGIN_HELPER_JS = `const recoverDoudianOrigin = async (targetUrl, recoveryOpts = {}, probeFetch = null) => {
+  const LOGIN_URL_RE = parseHostRe(__P._sys.loginUrlRe);
+  const VERIFY_URL_RE = parseHostRe(__P._sys.verifyUrlRe);
+  const forceNavOnLogin = Boolean(recoveryOpts.forceNavigateOnLogin);
+  const requireSubstr = String(recoveryOpts.requireSubstring || "");
+  const postGotoWaitMs = Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs || 0));
+  const originPrefix = __P._sys.originPrefix;
+  const isAuthProbeBizOk = (r) => Boolean(r?.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) && !firstNonZeroDoudianBizCode(r.body));
+  let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+  let authBlocked = LOGIN_URL_RE.test(curHref), verifyBlocked = VERIFY_URL_RE.test(curHref), preCaptcha = false;
+  let onDoudianOrigin = curHref.startsWith(originPrefix), navigatedToTarget = false;
+  if (authBlocked || verifyBlocked || !onDoudianOrigin) {
+    const _tabs = typeof task?.tabs === "function" ? await task.tabs().catch((e) => { console.warn("[ego] task.tabs failed:", e?.message || e); return []; }) : [];
+    for (const _t of Array.isArray(_tabs) ? _tabs : []) {
+      if (!_t?.page) continue;
+      const _samePage = _t.page === page || (_t.label && page?.label && _t.label === page.label) || (_t.targetId && page?.targetId && _t.targetId === page.targetId);
+      if (_samePage) continue;
+      const _u = String(_t.url || (typeof _t.page.url === "function" ? await _t.page.url().catch((e) => { console.warn("[ego] tab page.url failed:", e?.message || e); return ""; }) : "") || "");
+      if (_u.startsWith(originPrefix) && !LOGIN_URL_RE.test(_u) && !VERIFY_URL_RE.test(_u)) {
+        const _adopted = _t.label ? _t.page : (typeof task?.adopt === "function" ? await task.adopt(_t.page).catch((e) => { console.warn("[ego] task.adopt failed:", e?.message || e); return null; }) : _t.page);
+        if (_adopted) {
+          page = _adopted;
+          if (${EGO_SIDECAR_SESSIONS_EXPR}) ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page };
+          curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read adopted location.href failed:", e?.message || e); return _u; });
+          authBlocked = LOGIN_URL_RE.test(curHref); verifyBlocked = VERIFY_URL_RE.test(curHref); onDoudianOrigin = curHref.startsWith(originPrefix);
+          break;
+        }
+      }
+    }
+  }
+  const gotoTarget = async () => {
+    await page.goto(targetUrl, { timeout: 35000 });
+    if (postGotoWaitMs > 0) await sleep(postGotoWaitMs);
+    navigatedToTarget = true;
+    curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
+    authBlocked = LOGIN_URL_RE.test(curHref); verifyBlocked = VERIFY_URL_RE.test(curHref); onDoudianOrigin = curHref.startsWith(originPrefix);
+    if (verifyBlocked) preCaptcha = true;
+  };
+  if (!authBlocked && !verifyBlocked && (!onDoudianOrigin || (requireSubstr && !curHref.includes(requireSubstr)))) await gotoTarget();
+  if ((authBlocked || verifyBlocked) && !navigatedToTarget) {
+    let shouldGoto = authBlocked && !verifyBlocked ? forceNavOnLogin : false;
+    if (onDoudianOrigin && typeof probeFetch === "function") {
+      const probe = await probeFetch("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 8000, false, true);
+      if (probe?.captchaDetected) { preCaptcha = true; shouldGoto = false; }
+      else if (isAuthProbeBizOk(probe)) shouldGoto = true;
+      else if (verifyBlocked) { if (probe?.authRedirected) authBlocked = true; else preCaptcha = true; }
+    } else if (verifyBlocked) preCaptcha = true;
+    if (shouldGoto) await gotoTarget();
+  }
+  return { curHref, authBlocked, verifyBlocked, preCaptcha, navigatedToTarget };
+};`;
+
+const FINISH_SPACE_JS = `const _fm = __P._sys.finishMode;
+if (_fm === "evict_and_keep" || _fm === "evict_and_close") {
+  if (${EGO_SIDECAR_SESSIONS_EXPR}) delete ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME];
+  await task.finish({ keep: _fm === "evict_and_keep" ? [page.label] : [] });
+} else if (_fm === "close_non_persistent") {
+  if (!__P._sys.persistent) await task.finish({ keep: [] });
+} else if (_fm !== "skip") {
+  if (_keepPage) {
+    if (${EGO_SIDECAR_SESSIONS_EXPR}) delete ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME];
+    await task.finish({ keep: [page.label] });
+  } else if (!__P._sys.persistent) {
+    await task.finish({ keep: __P._sys.keepSpaceOpen ? [page.label] : [] });
+  }
+}`;
 
 function resolveEgoBin(explicit?: string): string {
   if (explicit && fs.existsSync(explicit)) return explicit;
@@ -48,7 +212,7 @@ export function runEgoNodeScript<T>(
   buildScript: (outFile: string) => string,
   opts: {
     egoBin: string; timeoutMs?: number; sessionId?: string; beforeInvoke?: () => Promise<void>;
-    retryOnSleep?: boolean; clock?: EgoScriptClockOptions;
+    retryOnSleep?: boolean; clock?: EgoScriptClockOptions; params?: Record<string, unknown>; label?: string;
   },
 ): Promise<T> {
   const timeoutMs = Math.max(1000, Math.min(600_000, opts.timeoutMs ?? 90_000));
@@ -58,10 +222,14 @@ export function runEgoNodeScript<T>(
   const postWakeGraceMs = Math.max(50, opts.clock?.postWakeGraceMs ?? 15_000);
   const wakeRetryDelayMs = Math.max(0, opts.clock?.wakeRetryDelayMs ?? 2000);
   const totalBudgetMs = timeoutMs + 5000;
+  const labelTag = opts.label ? ` [${opts.label}]` : "";
 
   const invoke = (useSession: boolean): { promise: Promise<T>; waitForExit: Promise<void> } => {
     const outFile = path.join(os.tmpdir(), "wxtz-ego-res-" + Date.now() + "-" + crypto.randomBytes(4).toString("hex") + ".json");
-    const script = `;{\n${buildScript(outFile)}\n}\n`;
+    const paramsPrefix = opts.params !== undefined
+      ? `const __P = (${DECODE_STRUCTURED_PARAMS_JS})("${encodeStructuredEgoParams(opts.params)}");\n`
+      : "";
+    const script = `;{\n${paramsPrefix}${buildScript(outFile)}\n}\n`;
     const args = useSession && opts.sessionId ? ["nodejs", "--session", opts.sessionId, "--timeout-ms", String(timeoutMs)] : ["nodejs"];
     let resolveExit!: () => void;
     let exitResolved = false;
@@ -118,10 +286,11 @@ export function runEgoNodeScript<T>(
         if (sleepDetected && postWakeAwakeMs >= postWakeGraceMs) {
           abortChild(new SystemSleepInterruptError(timeoutMs));
         } else if (awakeElapsedMs >= totalBudgetMs) {
+          const tail = stderr.trim().slice(-400);
           abortChild(
             sleepDetected
               ? new SystemSleepInterruptError(timeoutMs)
-              : new WorkstationFaultError("CDP_EVAL_TIMEOUT", `ego-browser 脚本执行超时 (${timeoutMs}ms)`),
+              : new WorkstationFaultError("CDP_EVAL_TIMEOUT", `ego-browser 脚本执行超时 (${timeoutMs}ms${labelTag})${tail ? `：${tail}` : ""}`),
           );
         }
       }, tickMs);
@@ -133,7 +302,7 @@ export function runEgoNodeScript<T>(
         clearTimers(); cleanup(); markExited();
         if (!settled) { settled = true; reject(new Error(`无法启动 ego-browser (${opts.egoBin})：${err.message}`)); }
       });
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
         clearTimers(); markExited();
         if (settled) { cleanup(); return; }
         settled = true;
@@ -141,16 +310,32 @@ export function runEgoNodeScript<T>(
           if (fs.existsSync(outFile)) {
             const raw = fs.readFileSync(outFile, "utf8");
             cleanup();
-            resolve(JSON.parse(raw) as T);
+            const parsed = JSON.parse(raw) as unknown;
+            if (isRecord(parsed) && isRecord(parsed.__egoScriptError)) {
+              const se = parsed.__egoScriptError;
+              const errName = typeof se.name === "string" && se.name ? se.name : "Error";
+              const errMessage = typeof se.message === "string" ? se.message : String(se.message ?? "unknown");
+              const detailPrefix = opts.label ? `[${opts.label}] ` : "";
+              const err = new Error(`ego-browser 退出码 1：${detailPrefix}${errName}: ${errMessage}`);
+              if (errName !== "Error" && errName !== "TimeoutError") err.name = errName;
+              if (typeof se.stack === "string" && se.stack.trim()) {
+                err.stack = `${err.name}: ${err.message}\n--- remote ego-browser stack ---\n${se.stack}\n--- host stack ---\n${err.stack ?? ""}`;
+              }
+              reject(err);
+              return;
+            }
+            resolve(parsed as T);
             return;
           }
-        } catch (e) { cleanup(); reject(new Error(`ego-browser 返回 JSON 解析失败：${errMsg(e)}`)); return; }
+        } catch (e) { cleanup(); reject(new Error(`ego-browser 返回 JSON 解析失败${labelTag}：${errMsg(e)}`)); return; }
         cleanup();
         if (sleepDetected || Math.max(0, nowFn() - lastTickAt) > sleepJumpThresholdMs) {
           reject(new SystemSleepInterruptError(timeoutMs));
           return;
         }
-        reject(new Error(`ego-browser 退出码 ${code ?? -1}：${(stderr || stdout).trim().slice(0, 400)}`));
+        const metaPrefix = [opts.label ? `[${opts.label}]` : "", signal ? `[信号 ${signal}]` : ""].filter(Boolean).join(" ");
+        const tail = (stderr || stdout).trim().slice(0, 2000);
+        reject(new Error(`ego-browser 退出码 ${code ?? -1}：${metaPrefix ? `${metaPrefix}${tail ? ` ${tail}` : ""}` : tail}`));
       });
       child.stdin?.on("error", () => {});
       child.stdin.end(script, "utf8");
@@ -204,24 +389,6 @@ export function runEgoNodeScript<T>(
   return runSerialized;
 }
 
-export function buildOpenSpaceSnippet(spaceName: string, persistentSession = true): string {
-  const openFresh = `
-const existingSpaces = await listTaskSpaces();
-const found = existingSpaces.find((s) => s.name === SPACE_NAME);
-task = !found ? await taskSpace(SPACE_NAME)
-  : found.ownership === "user" ? await claimTaskSpace(found.id)
-  : found.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(found.id)
-  : await taskSpace(found.id);
-const existingPages = await task.pages();
-page = existingPages[0] ?? (await task.adopt((await task.tabs())[0].page));`;
-  if (!persistentSession) return `const SPACE_NAME = ${JSON.stringify(spaceName)}; let task = null, page = null;\n${openFresh}`;
-  return `const SPACE_NAME = ${JSON.stringify(spaceName)};
-${EGO_SIDECAR_SESSIONS_EXPR} = ${EGO_SIDECAR_SESSIONS_EXPR} || {};
-let cached = ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME], task = cached?.task || null, page = cached?.page || null;
-if (task && page) { try { await ${evalPing()}; } catch (e) { console.warn("[ego] cached page health check failed:", e?.message || e); task = null; page = null; } }
-if (!task || !page) { ${openFresh} ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page }; }`;
-}
-
 function resolveInPageRateBudget(explicit?: Partial<OutboundRateBudgetConfig>): InPageRiskFetchOptions {
   const posEnv = (raw?: string) => { const n = Number(raw); return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined; };
   return {
@@ -232,14 +399,17 @@ function resolveInPageRateBudget(explicit?: Partial<OutboundRateBudgetConfig>): 
   };
 }
 
+export type EgoPageFinishMode = "default" | "skip" | "close_non_persistent" | "evict_and_keep" | "evict_and_close";
+
 export interface EgoPageRunConfig<T extends object> {
   timeoutMs: number;
   ratePath?: string;
   forensicsSource?: string;
-  captchaExpr?: string;
+  params?: Record<string, unknown>;
+  captchaDetect?: ForensicsCaptchaDetectMode;
   retryOnSleep?: boolean;
-  skipFinish?: boolean;
-  customFinishSnippet?: string;
+  finishMode?: EgoPageFinishMode;
+  includeRecoverOriginHelper?: boolean;
   riskFlags?: (raw: T) => { captchaDetected?: boolean; authRedirected?: boolean };
   buildBody: () => string;
 }
@@ -247,18 +417,19 @@ export interface EgoPageRunConfig<T extends object> {
 export interface EgoScriptRuntime {
   readonly spaceName: string;
   readonly sessionId: string | undefined;
+  readonly doudianOrigin: string;
   readonly opts: EgoCliTransportOptions;
+  rewriteDoudianUrl(rawUrl: string): string;
+  rewriteLocatorsUrls<L extends Record<string, unknown>>(loc: L): L;
   checkWriteAllowed(action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget): void;
   getSeededInPageRateOpts(): InPageRiskFetchOptions;
   runTransportScript<T>(
     buildScript: (outFile: string) => string,
-    scriptOpts?: { timeoutMs?: number; retryOnSleep?: boolean; beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void> },
+    scriptOpts?: {
+      timeoutMs?: number; retryOnSleep?: boolean; params?: Record<string, unknown>; label?: string;
+      beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void>;
+    },
   ): Promise<T>;
-  ensureOriginSnippet(gotoUrl: string, waitMs?: number): string;
-  buildRecoverDoudianOriginSnippet(
-    gotoUrl: string,
-    recoveryOpts?: { forceNavigateOnLogin?: boolean; requireSubstring?: string; postGotoWaitMs?: number },
-  ): string;
   runEgoPage<T extends object>(cfg: EgoPageRunConfig<T>): Promise<T>;
   finishNonPersistentSpace(): Promise<void>;
   recoverBrowserNetwork(recOpts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
@@ -277,20 +448,22 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
   const inPageRateOpts = resolveInPageRateBudget(opts.rateBudget);
   const nodeLimiter = new DoudianOutboundLimiter(inPageRateOpts);
 
-  const checkWriteAllowed = (action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget) => {
-    const cloudUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
-    const sourceUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
+  const buildCloudEnvGuardContext = () => {
+    const cloudEndpointUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
+    const sourceCloudEndpointUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
     const envStage = opts.getCloudEnvStage?.();
     const sourceEnvStage = opts.getSourceEnvStage?.();
-    assertLiveDoudianWriteAllowed({
-      cloudEndpointUrl: cloudUrl,
-      ...(sourceUrl ? { sourceCloudEndpointUrl: sourceUrl } : {}),
+    return {
+      cloudEndpointUrl,
+      ...(sourceCloudEndpointUrl ? { sourceCloudEndpointUrl } : {}),
       ...(envStage ? { envStage } : {}),
       ...(sourceEnvStage ? { sourceEnvStage } : {}),
       doudianOrigin,
-      action,
-      ...(target ? { target } : {}),
-    });
+    };
+  };
+
+  const checkWriteAllowed = (action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget) => {
+    assertLiveDoudianWriteAllowed({ ...buildCloudEnvGuardContext(), action, ...(target ? { target } : {}) });
   };
 
   const checkPullAllowedIfScoped = (forensicsSource?: string) => {
@@ -300,20 +473,8 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
     else if (forensicsSource === "capturePassiveJson:orderList" || forensicsSource === "capturePassiveJson:aftersaleList") action = "pull_orders";
     else if (forensicsSource === "capturePassiveJson:parcelCenter" || forensicsSource === "capturePassiveJson:shippingBill") action = "reconcile_parcels";
     if (!action) return;
-    const hasCloudContext = Boolean(opts.getCloudEndpointUrl || opts.getCloudEnvStage || process.env.WXTZ_CLOUD_API_URL?.trim());
-    if (!hasCloudContext) return;
-    const cloudUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
-    const sourceUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
-    const envStage = opts.getCloudEnvStage?.();
-    const sourceEnvStage = opts.getSourceEnvStage?.();
-    assertLiveDoudianPullAllowed({
-      cloudEndpointUrl: cloudUrl,
-      ...(sourceUrl ? { sourceCloudEndpointUrl: sourceUrl } : {}),
-      ...(envStage ? { envStage } : {}),
-      ...(sourceEnvStage ? { sourceEnvStage } : {}),
-      doudianOrigin,
-      action,
-    });
+    if (!opts.getCloudEndpointUrl && !opts.getCloudEnvStage && !process.env.WXTZ_CLOUD_API_URL?.trim()) return;
+    assertLiveDoudianPullAllowed({ ...buildCloudEnvGuardContext(), action });
   };
 
   const ingestTransportForensics = <T extends object>(
@@ -345,15 +506,36 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
     ...inPageRateOpts, initialTimestamps: activeCallSeedState.timestamps, initialHeavyTimestamps: activeCallSeedState.heavyTimestamps,
   });
 
+  const rewriteDoudianUrl = (rawUrl: string): string => {
+    if (doudianOrigin === DEFAULT_DOUDIAN_ORIGIN) return rawUrl;
+    if (rawUrl === DEFAULT_DOUDIAN_ORIGIN) return doudianOrigin;
+    return rawUrl.startsWith(`${DEFAULT_DOUDIAN_ORIGIN}/`)
+      ? `${doudianOrigin}${rawUrl.slice(DEFAULT_DOUDIAN_ORIGIN.length)}`
+      : rawUrl;
+  };
+  const rewriteLocatorsUrls = <L extends Record<string, unknown>>(loc: L): L => {
+    if (doudianOrigin === DEFAULT_DOUDIAN_ORIGIN) return loc;
+    const out: Record<string, unknown> = { ...loc };
+    for (const [k, v] of Object.entries(out)) {
+      if (typeof v === "string" && /url$/i.test(k)) out[k] = rewriteDoudianUrl(v);
+    }
+    return out as L;
+  };
+
   const runTransportScript = <T>(
     buildScript: (outFile: string) => string,
-    scriptOpts: { timeoutMs?: number; retryOnSleep?: boolean; beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void> } = {},
+    scriptOpts: {
+      timeoutMs?: number; retryOnSleep?: boolean; params?: Record<string, unknown>; label?: string;
+      beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void>;
+    } = {},
   ): Promise<T> => {
     let callToken: { tokenTs?: number; heavy?: boolean } | undefined;
     return runEgoNodeScript<T>(
       (outFile) => { const raw = buildScript(outFile); return doudianOrigin === DEFAULT_DOUDIAN_ORIGIN ? raw : raw.replaceAll(DEFAULT_DOUDIAN_ORIGIN, doudianOrigin); },
       {
         egoBin, timeoutMs: scriptOpts.timeoutMs, sessionId, retryOnSleep: scriptOpts.retryOnSleep, clock: opts.clock,
+        ...(scriptOpts.params !== undefined ? { params: scriptOpts.params } : {}),
+        ...(scriptOpts.label ? { label: scriptOpts.label } : {}),
         beforeInvoke: async () => {
           const acq = await scriptOpts.beforeInvoke?.();
           callToken = acq && typeof acq === "object" ? acq : undefined;
@@ -373,108 +555,50 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
     });
   };
 
-  const finishSnippet = persistent ? `/* persistent */` : opts.keepSpaceOpen ? `await task.finish({ keep: [page.label] });` : `await task.finish({ keep: [] });`;
-  const ensureOriginSnippet = (gotoUrl: string, waitMs = 0) => `
-let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-if (!curHref || !curHref.startsWith(${JSON.stringify(`${DOUDIAN_ORIGIN}/`)}) || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
-  await page.goto(${JSON.stringify(gotoUrl)}, { timeout: 35000 });
-  ${waitMs > 0 ? `await sleep(${waitMs});` : ""}
-}`;
-
-  const buildRecoverDoudianOriginSnippet = (
-    gotoUrl: string,
-    recoveryOpts: { forceNavigateOnLogin?: boolean; requireSubstring?: string; postGotoWaitMs?: number } = {},
-  ) => `
-const LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
-const VERIFY_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
-const _RECOVERY_TARGET_URL = ${JSON.stringify(gotoUrl)};
-const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
-const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
-const _POST_GOTO_WAIT_MS = ${Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs ?? 0))};
-const _isAuthProbeBizOk = (r) => Boolean(r?.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) && !firstNonZeroDoudianBizCode(r.body));
-let curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-let authBlocked = LOGIN_URL_RE.test(curHref);
-let verifyBlocked = VERIFY_URL_RE.test(curHref);
-let preCaptcha = false;
-const _DOUDIAN_ORIGIN_PREFIX = ${JSON.stringify(`${DOUDIAN_ORIGIN}/`)};
-let onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
-let navigatedToTarget = false;
-if (authBlocked || verifyBlocked || !onDoudianOrigin) {
-  const _tabs = typeof task?.tabs === "function" ? await task.tabs().catch((e) => { console.warn("[ego] task.tabs failed:", e?.message || e); return []; }) : [];
-  for (const _t of Array.isArray(_tabs) ? _tabs : []) {
-    if (!_t?.page) continue;
-    const _samePage = _t.page === page || (_t.label && page?.label && _t.label === page.label) || (_t.targetId && page?.targetId && _t.targetId === page.targetId);
-    if (_samePage) continue;
-    const _u = String(_t.url || (typeof _t.page.url === "function" ? await _t.page.url().catch((e) => { console.warn("[ego] tab page.url failed:", e?.message || e); return ""; }) : "") || "");
-    if (_u.startsWith(_DOUDIAN_ORIGIN_PREFIX) && !LOGIN_URL_RE.test(_u) && !VERIFY_URL_RE.test(_u)) {
-      const _adopted = _t.label ? _t.page : (typeof task?.adopt === "function" ? await task.adopt(_t.page).catch((e) => { console.warn("[ego] task.adopt failed:", e?.message || e); return null; }) : _t.page);
-      if (_adopted) {
-        page = _adopted;
-        if (${EGO_SIDECAR_SESSIONS_EXPR}) ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME] = { task, page };
-        curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read adopted location.href failed:", e?.message || e); return _u; });
-        authBlocked = LOGIN_URL_RE.test(curHref);
-        verifyBlocked = VERIFY_URL_RE.test(curHref);
-        onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
-        break;
-      }
-    }
-  }
-}
-if (!authBlocked && !verifyBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !curHref.includes(_REQUIRE_SUBSTR)))) {
-  await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
-  if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
-  navigatedToTarget = true;
-  curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-  authBlocked = LOGIN_URL_RE.test(curHref);
-  verifyBlocked = VERIFY_URL_RE.test(curHref);
-  onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
-  if (verifyBlocked) preCaptcha = true;
-}
-if ((authBlocked || verifyBlocked) && !navigatedToTarget) {
-  let _shouldGoto = authBlocked && !verifyBlocked ? _FORCE_NAV_ON_LOGIN : false;
-  if (onDoudianOrigin) {
-    const _cookieProbe = await safeFetchJson("${DOUDIAN_API_ENDPOINTS.orderTabCount}?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 8000, false, true);
-    if (_cookieProbe?.captchaDetected) {
-      preCaptcha = true;
-      _shouldGoto = false;
-    } else if (_isAuthProbeBizOk(_cookieProbe)) {
-      _shouldGoto = true;
-    } else if (verifyBlocked) {
-      if (_cookieProbe?.authRedirected) authBlocked = true;
-      else preCaptcha = true;
-    }
-  } else if (verifyBlocked) {
-    preCaptcha = true;
-  }
-  if (_shouldGoto) {
-    await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
-    if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
-    navigatedToTarget = true;
-    curHref = await ${evalLocationHref()}.catch((e) => { console.warn("[ego] read location.href failed:", e?.message || e); return ""; });
-    authBlocked = LOGIN_URL_RE.test(curHref);
-    verifyBlocked = VERIFY_URL_RE.test(curHref);
-    onDoudianOrigin = curHref.startsWith(_DOUDIAN_ORIGIN_PREFIX);
-    if (verifyBlocked) preCaptcha = true;
-  }
-}`;
-
   let lastAppRestartAt = 0;
   let consecutiveUnverifiedRestarts = 0;
 
   async function runEgoPage<T extends object>(cfg: EgoPageRunConfig<T>): Promise<T> {
     checkPullAllowedIfScoped(cfg.forensicsSource);
+    const sysParams = {
+      spaceName,
+      persistent,
+      doudianOrigin,
+      originPrefix: `${doudianOrigin}/`,
+      loginUrlRe: DOUDIAN_LOGIN_URL_RE.toString(),
+      verifyUrlRe: DOUDIAN_VERIFY_REDIRECT_URL_RE.toString(),
+      finishMode: cfg.finishMode ?? "default",
+      keepSpaceOpen: Boolean(opts.keepSpaceOpen),
+      ...(cfg.captchaDetect ? { forensics: buildForensicsDrainParams(incidentsDir, cfg.captchaDetect, DOUDIAN_CAPTCHA_ERR_RE.toString()) } : {}),
+    };
     const raw = await runTransportScript<T & { _forensics?: TransportForensicsPayload & { observedShopId?: string } }>(
-      (outFile) => `
+      (outFile) => {
+        const outLit = serializeSafeEvalArg(outFile);
+        return `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName, persistent)}
+try {
+${PARSE_HOST_RE_JS}
+${OPEN_SPACE_FROM_PARAMS_JS}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 ${DOUDIAN_BIZ_CODE_JS_SNIPPET}
+${ENSURE_ORIGIN_HELPER_JS}
+${cfg.includeRecoverOriginHelper ? RECOVER_ORIGIN_HELPER_JS : ""}
 let _keepPage = false;
 const _out = await (async () => {\n${cfg.buildBody()}\n})();
-${cfg.captchaExpr !== undefined ? buildForensicsDrainAndScreenshotSnippet(incidentsDir, cfg.captchaExpr) : ""}
-${cfg.customFinishSnippet ?? (cfg.skipFinish ? "" : `if (_keepPage) { if (${EGO_SIDECAR_SESSIONS_EXPR}) delete ${EGO_SIDECAR_SESSIONS_EXPR}[SPACE_NAME]; await task.finish({ keep: [page.label] }); } else { ${finishSnippet} }`)}
-fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !== undefined ? "{ ..._out, _forensics: _forensicsSnap }" : "_out"}), "utf8");`,
-      { timeoutMs: cfg.timeoutMs, retryOnSleep: cfg.retryOnSleep, ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}) },
+${cfg.captchaDetect ? FORENSICS_DRAIN_AND_SCREENSHOT_JS : ""}
+${FINISH_SPACE_JS}
+fs.writeFileSync(${outLit}, JSON.stringify(${cfg.captchaDetect ? "{ ..._out, _forensics: _forensicsSnap }" : "_out"}), "utf8");
+} catch (_egoErr) {
+  const _se = _egoErr instanceof Error ? { name: _egoErr.name, message: _egoErr.message, stack: _egoErr.stack || "" } : { name: "Error", message: String(_egoErr), stack: "" };
+  fs.writeFileSync(${outLit}, JSON.stringify({ __egoScriptError: _se }), "utf8");
+}`;
+      },
+      {
+        timeoutMs: cfg.timeoutMs, retryOnSleep: cfg.retryOnSleep,
+        params: { ...(cfg.params ?? {}), _sys: sysParams },
+        ...(cfg.forensicsSource ? { label: cfg.forensicsSource } : {}),
+        ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}),
+      },
     );
     if (consecutiveUnverifiedRestarts > 0) consecutiveUnverifiedRestarts = 0;
     return cfg.forensicsSource ? ingestTransportForensics(cfg.forensicsSource, raw, cfg.riskFlags?.(raw)) : raw;
@@ -484,8 +608,11 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
     if (persistent) return;
     try {
       await runTransportScript<{ ok: boolean }>(
-        (outFile) => `const fs = await import("node:fs"); ${buildOpenSpaceSnippet(spaceName, false)} ${finishSnippet} fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8");`,
-        { timeoutMs: 10_000 },
+        (outFile) => `const fs = await import("node:fs");\n${OPEN_SPACE_FROM_PARAMS_JS}\nlet _keepPage = false;\n${FINISH_SPACE_JS}\nfs.writeFileSync(${serializeSafeEvalArg(outFile)}, JSON.stringify({ ok: true }), "utf8");`,
+        {
+          timeoutMs: 10_000, label: "finishNonPersistentSpace",
+          params: { _sys: { spaceName, persistent: false, finishMode: "default", keepSpaceOpen: Boolean(opts.keepSpaceOpen) } },
+        },
       );
     } catch (err) {
       console.warn("[egoScriptRunner] finishNonPersistentSpace failed:", errMsg(err));
@@ -533,29 +660,26 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
           return false;
         }
       };
+      const waitAppState = async (wantRunning: boolean, tries: number, delayMs: number): Promise<boolean> => {
+        if (isAppRunning() === wantRunning) return true;
+        for (let i = 0; i < tries; i++) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          if (isAppRunning() === wantRunning) return true;
+        }
+        return false;
+      };
       if (isAppRunning()) {
-        try { execFileSync("osascript", ["-e", 'tell application "ego lite" to quit'], { stdio: "ignore", timeout: 5000 }); }
-        catch (err) { console.warn("[egoScriptRunner] osascript quit ego lite failed:", errMsg(err)); }
-        let exited = !isAppRunning();
-        for (let i = 0; i < 12 && !exited; i++) {
-          await new Promise((r) => setTimeout(r, 400));
-          exited = !isAppRunning();
-        }
-        if (!exited) {
-          try { execFileSync("pkill", ["-x", "ego lite"], { stdio: "ignore" }); }
-          catch (err) { console.warn("[egoScriptRunner] pkill ego lite failed:", errMsg(err)); }
-          for (let i = 0; i < 6 && !exited; i++) {
-            await new Promise((r) => setTimeout(r, 400));
-            exited = !isAppRunning();
-          }
-        }
-        if (!exited) {
-          try { execFileSync("pkill", ["-9", "-x", "ego lite"], { stdio: "ignore" }); }
-          catch (err) { console.warn("[egoScriptRunner] pkill -9 ego lite failed:", errMsg(err)); }
-          for (let i = 0; i < 5 && !exited; i++) {
-            await new Promise((r) => setTimeout(r, 300));
-            exited = !isAppRunning();
-          }
+        const stopSteps: Array<{ cmd: string; args: string[]; label: string; tries: number; delayMs: number; timeout?: number }> = [
+          { cmd: "osascript", args: ["-e", 'tell application "ego lite" to quit'], label: "osascript quit", tries: 12, delayMs: 400, timeout: 5000 },
+          { cmd: "pkill", args: ["-x", "ego lite"], label: "pkill", tries: 6, delayMs: 400 },
+          { cmd: "pkill", args: ["-9", "-x", "ego lite"], label: "pkill -9", tries: 5, delayMs: 300 },
+        ];
+        let exited = false;
+        for (const s of stopSteps) {
+          try { execFileSync(s.cmd, s.args, { stdio: "ignore", ...(s.timeout ? { timeout: s.timeout } : {}) }); }
+          catch (err) { console.warn(`[egoScriptRunner] ${s.label} ego lite failed:`, errMsg(err)); }
+          exited = await waitAppState(false, s.tries, s.delayMs);
+          if (exited) break;
         }
         if (!exited) {
           return { recovered: false, stage: "app_restart", detail: "ego lite 进程未能退出，中止重复拉起以防会话冲突" };
@@ -564,16 +688,11 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
       try { execFileSync("open", ["-g", "-a", "/Applications/ego lite.app"], { stdio: "ignore", timeout: 5000 }); }
       catch (err) { return { recovered: false, stage: "app_restart", detail: `后台拉起 ego lite 失败：${errMsg(err)}` }; }
       lastAppRestartAt = Date.now();
-      let started = false;
-      for (let i = 0; i < 10; i++) {
-        await new Promise((r) => setTimeout(r, 400));
-        if (isAppRunning()) { started = true; break; }
-      }
+      const started = await waitAppState(true, 10, 400);
+      consecutiveUnverifiedRestarts++;
       if (!started) {
-        consecutiveUnverifiedRestarts++;
         return { recovered: false, stage: "app_restart", detail: "已执行拉起 ego lite 但未检测到进程存活" };
       }
-      consecutiveUnverifiedRestarts++;
       await new Promise((r) => setTimeout(r, 1500));
       return { recovered: true, stage: "app_restart", detail: "已后台重启 ego lite 浏览器恢复网络进程（保留抖店登录态）" };
     });
@@ -619,12 +738,13 @@ const safeFetchJson = (url, init, timeoutMs = 10000, _csrfRetried = false, allow
   return {
     spaceName,
     sessionId,
+    doudianOrigin,
     opts,
+    rewriteDoudianUrl,
+    rewriteLocatorsUrls,
     checkWriteAllowed,
     getSeededInPageRateOpts,
     runTransportScript,
-    ensureOriginSnippet,
-    buildRecoverDoudianOriginSnippet,
     runEgoPage,
     finishNonPersistentSpace,
     recoverBrowserNetwork,

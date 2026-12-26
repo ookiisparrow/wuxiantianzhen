@@ -13,7 +13,7 @@ import {
   type StagingDoudianAllowlist,
 } from "@wxtz/shared";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
-import { evalForensicsDrain, evalInPage } from "./in-page/pageCommon.ts";
+import { evalForensicsDrain, evalInPage, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 
 export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
 export type DoudianOutboundReadAction = "pull_orders" | "reconcile_parcels" | "export_report";
@@ -26,57 +26,58 @@ export function isStealthSessionStateEnabled(): boolean {
   return process.env.WXTZ_STEALTH_SESSION_STATE !== "0";
 }
 
-export function buildForensicsDrainAndScreenshotSnippet(
+export type ForensicsCaptchaDetectMode = "none" | "out" | "error_text" | "detail_text" | "rpc_booking" | "export_verify";
+const VALID_CAPTCHA_MODES = new Set<string>(["none", "out", "error_text", "detail_text", "rpc_booking", "export_verify"]);
+export interface ForensicsDrainRuntimeParams {
+  incidentsDir: string; captchaMode: ForensicsCaptchaDetectMode; captchaErrRe: string;
+  drain: { stateKey: string; legacyFlightKey?: string; legacyDeltaKey?: string };
+}
+
+export function buildForensicsDrainParams(
   incidentsDir: string | null | undefined,
-  captchaCondExpr: string,
+  captchaMode: ForensicsCaptchaDetectMode,
+  captchaErrRe: string,
   stealthState = isStealthSessionStateEnabled(),
-): string {
-  const cleanDir = incidentsDir?.trim() || "";
-  const drainExpr = stealthState
-    ? `const _st = window[Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)})];
-      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : [];
-      const d = _st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object" ? _st.rateLimiterDelta : null;`
-    : `const _st = window[Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)})];
-      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : (Array.isArray(window["__wx" + "tzFlightLog"]) ? window["__wx" + "tzFlightLog"] : []);
-      const _legDelta = window["__wx" + "tzRateLimiterDelta"];
-      const d = _st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object" ? _st.rateLimiterDelta : (_legDelta && typeof _legDelta === "object" ? _legDelta : null);`;
-  const readPageShopId: () => string = () => {
-    try {
-      const w = window as unknown as {
-        __INITIAL_USER_INFO__?: { shop_id?: unknown; shopId?: unknown; data?: { shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown } } };
-        __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { shop_id?: unknown; shopId?: unknown } };
-      };
-      const candidates = [
-        w.__INITIAL_USER_INFO__?.data?.shop_id,
-        w.__INITIAL_USER_INFO__?.data?.shopId,
-        w.__INITIAL_USER_INFO__?.data?.shop_info?.shop_id,
-        w.__INITIAL_USER_INFO__?.shop_id,
-        w.__INITIAL_USER_INFO__?.shopId,
-        w.__INITIAL_STATE__?.user?.shop_id,
-        w.__INITIAL_STATE__?.user?.shopId,
-        w.__INITIAL_STATE__?.shop?.shop_id,
-        w.__INITIAL_STATE__?.shop?.shopId,
-      ];
-      for (const c of candidates) {
-        const s = String(c ?? "").trim();
-        if (s && s !== "0" && s !== "null" && s !== "undefined") return s;
-      }
-      const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
-      const m = /(?:^|;\s*)(?:shop_id|fxg_shop_id)=([^;\s]+)/i.exec(ck);
-      if (m?.[1] && m[1] !== "0") return decodeURIComponent(m[1]).trim();
-      const q = new URLSearchParams(String(location.search || ""));
-      const qs = (q.get("shop_id") || q.get("shopId") || "").trim();
-      if (qs && qs !== "0") return qs;
-    } catch (err) {
-      console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
-    }
-    return "";
+): ForensicsDrainRuntimeParams {
+  if (!VALID_CAPTCHA_MODES.has(captchaMode)) throw new TypeError(`Invalid forensics captchaMode: ${String(captchaMode)}`);
+  return {
+    incidentsDir: incidentsDir?.trim() || "", captchaMode, captchaErrRe,
+    drain: {
+      stateKey: STEALTH_PAGE_STATE_SYMBOL_KEY,
+      ...(stealthState ? {} : { legacyFlightKey: "__wx" + "tzFlightLog", legacyDeltaKey: "__wx" + "tzRateLimiterDelta" }),
+    },
   };
+}
+
+const READ_PAGE_SHOP_ID_EVAL = evalInPage(() => {
+  try {
+    const w = window as unknown as {
+      __INITIAL_USER_INFO__?: { shop_id?: unknown; shopId?: unknown; data?: { shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown } } };
+      __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { shop_id?: unknown; shopId?: unknown } };
+    };
+    const ui = w.__INITIAL_USER_INFO__, st = w.__INITIAL_STATE__;
+    const candidates = [ui?.data?.shop_id, ui?.data?.shopId, ui?.data?.shop_info?.shop_id, ui?.shop_id, ui?.shopId, st?.user?.shop_id, st?.user?.shopId, st?.shop?.shop_id, st?.shop?.shopId];
+    for (const c of candidates) {
+      const s = String(c ?? "").trim();
+      if (s && s !== "0" && s !== "null" && s !== "undefined") return s;
+    }
+    const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
+    const m = /(?:^|;\s*)(?:shop_id|fxg_shop_id)=([^;\s]+)/i.exec(ck);
+    if (m?.[1] && m[1] !== "0") return decodeURIComponent(m[1]).trim();
+    const qs = (new URLSearchParams(String(location.search || "")).get("shop_id") || new URLSearchParams(String(location.search || "")).get("shopId") || "").trim();
+    if (qs && qs !== "0") return qs;
+  } catch (err) {
+    console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
+  }
+  return "";
+});
+
+function renderForensicsDrainBody(cfgExpr: string): string {
   return `
-const _forensicsSnap = await (async () => {
+const _forensicsSnap = await (async (_fCfg) => {
   let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "", observedShopId = "";
   try {
-    const drained = await ${evalForensicsDrain(drainExpr)};
+    const drained = await ${evalForensicsDrain("_fCfg.drain")};
     if (drained && typeof drained === "object") {
       if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
       if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
@@ -84,20 +85,46 @@ const _forensicsSnap = await (async () => {
       if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
       if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
     }
-    const rawShopId = await ${evalInPage(readPageShopId)}.catch((err) => { console.warn("[forensics] eval shop_id failed:", err instanceof Error ? err.message : String(err)); return ""; });
+    const rawShopId = await ${READ_PAGE_SHOP_ID_EVAL}.catch((err) => { console.warn("[forensics] eval shop_id failed:", err instanceof Error ? err.message : String(err)); return ""; });
     if (typeof rawShopId === "string" && rawShopId.trim()) observedShopId = rawShopId.trim();
   } catch (err) { console.warn("[forensics] drain failed:", err instanceof Error ? err.message : String(err)); }
-  if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
+  const _parseRe = (raw) => {
+    const s = String(raw || ""), i = s.lastIndexOf("/");
+    return i > 0 && s.startsWith("/") ? new RegExp(s.slice(1, i), s.slice(i + 1)) : new RegExp(s);
+  };
+  const _hasCaptcha = (() => {
+    const m = _fCfg.captchaMode;
+    if (m === "out") return Boolean(_out?.captchaDetected);
+    if (m === "error_text") return Boolean(_out?.captchaDetected || (_out?.error && _parseRe(_fCfg.captchaErrRe).test(String(_out.error))));
+    if (m === "detail_text") return Boolean(_out?.detail && _parseRe(_fCfg.captchaErrRe).test(String(_out.detail)));
+    if (m === "rpc_booking") return Boolean(_out?.bookRes?.captchaDetected || _out?.verifyRes?.captchaDetected);
+    if (m === "export_verify") return Boolean(_out?.status === "needs_human_verify" && _out?.verifyType !== "auth_expired");
+    return false;
+  })();
+  if (_fCfg.incidentsDir && _hasCaptcha) {
     try {
       const pathMod = await import("node:path"), tsNow = Date.now();
-      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + ${CST_OFFSET_MS}).toISOString().slice(0, 10));
+      const shotDir = pathMod.join(_fCfg.incidentsDir, new Date(tsNow + ${CST_OFFSET_MS}).toISOString().slice(0, 10));
       fs.mkdirSync(shotDir, { recursive: true });
       const shotFile = pathMod.join(shotDir, "cap_" + tsNow + ".png");
       if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
     } catch (err) { console.warn("[forensics] screenshot failed:", err instanceof Error ? err.message : String(err)); }
   }
   return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}), ...(observedShopId ? { observedShopId } : {}) };
-})();`;
+})(${cfgExpr});`;
+}
+
+export const FORENSICS_DRAIN_AND_SCREENSHOT_JS = renderForensicsDrainBody("__P._sys.forensics");
+
+export function buildForensicsDrainAndScreenshotSnippet(
+  incidentsDir: string | null | undefined,
+  captchaModeOrFlag: ForensicsCaptchaDetectMode | "false" = "none",
+  stealthState = isStealthSessionStateEnabled(),
+  captchaErrRe = "/captcha/i",
+): string {
+  const mode: ForensicsCaptchaDetectMode = captchaModeOrFlag === "false" ? "none" : captchaModeOrFlag;
+  const params = buildForensicsDrainParams(incidentsDir, mode, captchaErrRe, stealthState);
+  return renderForensicsDrainBody(serializeSafeEvalArg(params));
 }
 
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
