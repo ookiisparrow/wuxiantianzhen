@@ -1,0 +1,211 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-08-tail",
+  "docPath": "docs/08-模块解耦与局部开发长期蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 5,
+    "maxWallSeconds": 14400,
+    "maxTotalTokens": 30000000
+  },
+  "cards": [
+    {
+      "id": "PR-20a",
+      "title": "角色输出投影（织女端）",
+      "mode": "required",
+      "status": "done",
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/runtime/routes/weaver.ts",
+        "packages/cloud/src/runtime/routes/helpers.ts",
+        "packages/cloud/src/runtime/router.ts",
+        "packages/cloud/src/runtime/projection.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "refactor/pr-20a-weaver-output-projection",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20a 织女端)",
+      "acceptanceSummary": "建立轻量显式白名单投影原语与错误详情脱敏，覆盖织女全部路由响应与嵌套对象，确保银行卡密文、证件哈希、身份关联信息及未授权地址零泄露且保留合法临时媒体 URL。",
+      "prNumber": 104,
+      "mergedSha": "74a47b11af51b5d5afcd87dd8c7108f99e1027b4",
+      "netProdLines": 240,
+      "cloudBundleBytes": 1561171,
+      "note": "含 4 角色共用 projection.ts 一次性开销（+5.45 KiB），当前余量 11.42 KiB。"
+    },
+    {
+      "id": "PR-20b",
+      "title": "角色输出投影（买家端）",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": ["PR-20a"],
+      "touchPaths": [
+        "packages/cloud/src/runtime/routes/buyer.ts",
+        "packages/cloud/src/runtime/projection.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "refactor/pr-20b-buyer-output-projection",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20b 买家端)",
+      "acceptanceSummary": "复用 projection.ts 将买家路由返回值与嵌套对象改为显式白名单 DTO，杜绝织女身份、库存关联或内部敏感字段泄露，授权字段完整且越权拒绝。"
+    },
+    {
+      "id": "PR-20c",
+      "title": "角色输出投影（盲审员端）",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": ["PR-20a"],
+      "touchPaths": [
+        "packages/cloud/src/runtime/routes/reviewer.ts",
+        "packages/cloud/src/runtime/projection.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "refactor/pr-20c-reviewer-output-projection",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20c 盲审员端)",
+      "acceptanceSummary": "复用 projection.ts 将盲审员路由返回值与评审卡片嵌套对象改为显式白名单 DTO，严守双盲隔离且保留合法签名媒体 URL。"
+    },
+    {
+      "id": "PR-20d",
+      "title": "角色输出投影（运营端与总验收）",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": ["PR-20b", "PR-20c"],
+      "touchPaths": [
+        "packages/cloud/src/runtime/routes/admin.ts",
+        "packages/cloud/src/runtime/routes/adminDispatch.ts",
+        "packages/cloud/src/runtime/routes/adminHealth.ts",
+        "packages/cloud/src/runtime/projection.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "refactor/pr-20d-admin-output-projection",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20d 运营端)",
+      "acceptanceSummary": "收口运营路由显式 DTO 投影并保留合法下载、解密与临时媒体授权；完成后勾选 docs/08 PR-20 总验收框。"
+    },
+    {
+      "id": "PR-14",
+      "title": "路由试点",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/runtime/routes/admin.ts",
+        "packages/cloud/src/runtime/routes/adminDispatch.ts",
+        "packages/cloud/src/runtime/router.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts",
+        "packages/cloud/src/__tests__/wave2b_t12a_router_typed_auth.test.ts"
+      ],
+      "branch": "refactor/pr-14-route-pilot",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-14",
+      "acceptanceSummary": "按一个实际业务组拆路由，保留鉴权、审计、加载及对外导出；注册 action 集合零丢失零重复零鉴权降级，冷启动双渠道各调一次。"
+    },
+    {
+      "id": "PR-15",
+      "title": "抖店导入与发件",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/services/douyinCsv.ts",
+        "packages/cloud/src/services/douyinCsv",
+        "packages/cloud/src/kit/doudian.ts"
+      ],
+      "formalModels": ["order-split-stock", "dispatch-reship"],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave3_ingest_and_cooling.test.ts",
+        "packages/cloud/src/__tests__/pr05_parcel_center_and_bill_headers.test.ts"
+      ],
+      "branch": "refactor/pr-15-douyin-ingest-dispatch",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-15",
+      "acceptanceSummary": "先迁导入及防重再按需迁地址池、发件、账单；双 CSV、毒丸、重复导入、500 席边界、manual_hold/pickup_scheduled 保护及合成号不外呼全通过。"
+    },
+    {
+      "id": "PR-16b",
+      "title": "微信渠道编排",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/services/buyerMall.ts",
+        "packages/cloud/src/services/buyerPortalService.ts",
+        "packages/cloud/src/services/fulfillment/pickupOps.ts"
+      ],
+      "formalModels": ["webhook-out-of-order", "order-split-stock"],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr10_buyer_passport_repeat_intercept_pattern_ttl.test.ts",
+        "packages/cloud/src/__tests__/wave4_mp_healing_and_qc.test.ts"
+      ],
+      "branch": "refactor/pr-16b-wechat-orchestration",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-16b",
+      "acceptanceSummary": "迁下单支付、护照复购或预约同步路径并保留共用售后入口；抖店不触发微信专属操作。"
+    },
+    {
+      "id": "PR-17",
+      "title": "派单到封袋",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/services/dispatch.ts",
+        "packages/cloud/src/services/fulfillment.ts"
+      ],
+      "formalModels": ["blind-qc-sla", "webhook-out-of-order"],
+      "localTests": [
+        "packages/cloud/src/__tests__/wave2_kernel_modules.test.ts",
+        "packages/cloud/src/__tests__/wave6_address_dispatch_closure.test.ts"
+      ],
+      "branch": "refactor/pr-17-dispatch-to-seal",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-17",
+      "acceptanceSummary": "隔离派单资格并按需迁交件、质检和封袋，渠道差异显式传入；双渠道队首、产能、质检失败禁发件及重复封袋幂等全通过。"
+    },
+    {
+      "id": "PR-03",
+      "title": "共享子路径试点",
+      "mode": "required",
+      "status": "todo",
+      "dependsOn": ["PR-20d", "PR-14", "PR-15", "PR-16b", "PR-17"],
+      "touchPaths": [
+        "packages/shared/src/index.ts",
+        "packages/shared/package.json",
+        "tsconfig.base.json",
+        "scripts/build-cloud.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/shared.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts"
+      ],
+      "branch": "refactor/pr-03-shared-subpath-pilot",
+      "requiresHumanGate": false,
+      "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.3 PR-03",
+      "acceptanceSummary": "选已独立的纯模块和一个真实调用方验证子路径导出、类型解析、Node 22、静态/动态导入、云产物与 check:shared-browser，保留根导出。"
+    }
+  ]
+}

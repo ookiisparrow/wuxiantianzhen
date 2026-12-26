@@ -28,6 +28,7 @@
 - **规范冲突优先级**：项目规则 > 触控/无障碍专项（Emil / WCAG） > 通用审美（`impeccable` / `frontend-design`）。
 - **形式化变更**：触及下表形式化覆盖源码时，同步阅读对应技能并跑 `npm run formal:*`。
 - **日常协作**：非平凡任务 `/poteto-mode`，跨包/外部适配器先 `/architect`，合入前 `/interrogate`，改底层公共函数先 `/blast-radius`。
+- **蓝图自动推进**：按机读清单串行/受控并行推进蓝图队列并执行 6 条硬刹车线走 [run-blueprint](.agents/skills/run-blueprint/SKILL.md)（清单规范见 [docs/blueprints/README.md](docs/blueprints/README.md)）。
 
 ## 5. 规则 → 门禁映射表
 
@@ -58,3 +59,4 @@
 | 织女端禁用词、矛盾话术、`cm/mm`、`ease-in`、`scale(0)`、裸 `:hover`、禁 `wx.getLocation` | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs)、[adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
 | 售后拆包/预派单拆出唯一入口、CAS 禁丢 `upd.doc` 旧快照回传与跨渠道退单/重售隔离 | `npm run test`（[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)、[correct_aftersale_reversal_invariants.test.ts](packages/cloud/src/__tests__/correct_aftersale_reversal_invariants.test.ts)） |
 | 云函数 V8 模块语法权威、未知语法禁删与跨脚本模块说明符同源扫描 | `npm run test`（[correct_phase2_guards.test.ts](packages/cloud/src/__tests__/correct_phase2_guards.test.ts)、[pr31_build_cloud_scanner.test.ts](packages/cloud/src/__tests__/pr31_build_cloud_scanner.test.ts)、[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)）、`npm run build:cloud`（[build-cloud.mjs](scripts/build-cloud.mjs)、[js-lexer.mjs](scripts/audit/js-lexer.mjs)） |
+| 蓝图机读清单 DAG 无环校验、冲突隔离选卡与 6 条硬刹车线 | `npm run test:blueprint`（[planner.py](scripts/blueprint/planner.py)、[test_planner.py](scripts/blueprint/test_planner.py)、[blueprint-manifest.schema.json](docs/blueprints/blueprint-manifest.schema.json)） |

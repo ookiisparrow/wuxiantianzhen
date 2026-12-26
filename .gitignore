@@ -62,3 +62,5 @@ project.private.config.json
 /design/handoff.json
 /design/handoff.md
 /design/__pycache__/
+**/__pycache__/
+*.py[cod]
