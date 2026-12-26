@@ -770,6 +770,7 @@ test("PR-00 build & smoke: cloud bundle stays under 1536 KiB, prunes unreachable
       "cloud/runtime/routes/reviewer.mjs",
       "cloud/runtime/routes/buyer.mjs",
       "cloud/runtime/routes/admin.mjs",
+      "cloud/runtime/routes/adminDispatch.mjs",
       "cloud/runtime/routes/system.mjs",
     ]) {
       assert.equal(fs.existsSync(path.join(bundle.outDir, routeRel)), true, `missing route chunk ${routeRel}`);

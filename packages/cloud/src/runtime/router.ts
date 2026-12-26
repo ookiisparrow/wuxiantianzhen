@@ -59,20 +59,24 @@ const CHUNK_ACTION_GROUPS = [
     "admin.upsertReviewer", "admin.listReviewers", "admin.reassignManualHold", "admin.releaseManualHold", "admin.listTickets", "admin.resolveTicket",
     "admin.setConfig", "admin.getConfig", "admin.getSettingsSnapshot", "admin.updateSettings", "admin.generateBagStickers", "admin.listWeaverUnusedBagStickers",
     "admin.recordBagStickerReplenish", "admin.confirmPackageSigned", "admin.upsertWeaverProfile", "admin.manageWeaverStatus",
-    "admin.liveSafeStockPlan", "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.holdPackage", "admin.setAlertWebhook", "admin.releaseCoolingPackage", "admin.promoteWeaverPool",
-    "admin.syncWeaverDoudianAddress", "admin.listDoudianDispatchQueue", "admin.getCopilotStateSnapshot",
-    "admin.recordAutoReship", "admin.recordAutoReshipCancelOnly", "admin.recordSyncedDoudianFlags", "admin.reconcileDouyinShippingBills",
-    "admin.lookupOrderFulfillmentCard", "admin.batchLookupOrderFulfillmentCards", "admin.reportDoudianAnomalies", "admin.importDouyinLogistics", "admin.resetCancelledDouyinPickup",
-    "admin.checkWeaverAddressDeletePreflight", "admin.exportSupplierYarnCsv", "admin.redownloadSupplierYarnCsv",
+    "admin.liveSafeStockPlan", "admin.holdPackage", "admin.setAlertWebhook", "admin.promoteWeaverPool",
+    "admin.syncWeaverDoudianAddress", "admin.checkWeaverAddressDeletePreflight",
+    "admin.exportSupplierYarnCsv", "admin.redownloadSupplierYarnCsv",
     "admin.exportBankPayoutCsv", "admin.redownloadBankPayoutCsv", "admin.voidSettlementBatch", "admin.confirmBankPayoutPaid",
     "admin.resolveRefund", "admin.recordDouyinReturnAtStation", "admin.completeReturnStationResale",
     "admin.recordPackageLogisticsLoss", "admin.recordCourierClaimRecovery",
-    "admin.releaseAftersaleHold", "admin.confirmDouyinPickupCancelled", "admin.resolveInTransitReturn",
-    "admin.confirmPendingAftersaleRefund", "admin.updateAftersaleReturnTracking",
     "admin.upsertYarn", "admin.upsertPatternModule", "admin.upsertPattern", "admin.upsertStyle",
     "admin.bindStyleDoudianProduct", "admin.upsertProduct", "admin.listCatalogStudioAssets", "admin.publishUnifiedCatalogItem",
     "admin.listWeavers", "admin.toggleStyleEnrollment", "admin.getRecruitAdminState", "admin.getAnalyticsSummary",
     "admin.systemHealthCheck", "admin.workstationHeartbeat", "admin.listDeadLetters", "admin.resolveDeadLetter",
+  ]),
+  defineActionChunk(() => import("./routes/adminDispatch.ts"), [
+    "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.listDoudianDispatchQueue", "admin.getCopilotStateSnapshot",
+    "admin.recordAutoReship", "admin.recordAutoReshipCancelOnly", "admin.recordSyncedDoudianFlags", "admin.reconcileDouyinShippingBills",
+    "admin.lookupOrderFulfillmentCard", "admin.batchLookupOrderFulfillmentCards", "admin.reportDoudianAnomalies",
+    "admin.importDouyinLogistics", "admin.resetCancelledDouyinPickup", "admin.releaseCoolingPackage",
+    "admin.releaseAftersaleHold", "admin.confirmDouyinPickupCancelled", "admin.resolveInTransitReturn",
+    "admin.confirmPendingAftersaleRefund", "admin.updateAftersaleReturnTracking",
   ]),
   defineActionChunk(() => import("./routes/system.ts"), [
     "system.health", "webhook.wxpay", "webhook.kuaidi100", "cron.dispatchTick", "cron.fiveMinuteWatchdog",
@@ -80,11 +84,21 @@ const CHUNK_ACTION_GROUPS = [
   ]),
 ] as const;
 export type CloudActionName = (typeof CHUNK_ACTION_GROUPS)[number][1][number];
-type _EnsureContractParity = Exclude<CloudActionName, SharedCloudActionName> | Exclude<SharedCloudActionName, CloudActionName>;
+type DuplicateAcrossChunks<Groups extends readonly (readonly [unknown, readonly string[]])[], Seen extends string = never> =
+  Groups extends readonly [readonly [unknown, infer A extends readonly string[]], ...infer Rest extends readonly (readonly [unknown, readonly string[]])[]]
+    ? Extract<A[number], Seen> | DuplicateAcrossChunks<Rest, Seen | A[number]>
+    : never;
+type _EnsureContractParity = Exclude<CloudActionName, SharedCloudActionName> | Exclude<SharedCloudActionName, CloudActionName> | DuplicateAcrossChunks<typeof CHUNK_ACTION_GROUPS>;
 type _AssertNever<T extends never> = T;
 export type _CloudContractParityCheck = _AssertNever<_EnsureContractParity>;
 const ACTION_CHUNK_LOADERS: Readonly<Record<string, ChunkLoader>> = Object.freeze(
-  Object.fromEntries(CHUNK_ACTION_GROUPS.flatMap(([loader, actions]) => actions.map((a) => [a, loader] as const))),
+  CHUNK_ACTION_GROUPS.reduce<Record<string, ChunkLoader>>((acc, [loader, actions]) => {
+    for (const a of actions) {
+      if (Object.hasOwn(acc, a)) throw new Error(`Duplicate cloud action registration: ${a}`);
+      acc[a] = loader;
+    }
+    return acc;
+  }, {}),
 );
 export const REGISTERED_CLOUD_ACTIONS: readonly CloudActionName[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS) as CloudActionName[]);
 async function assertRouterAuthLevel(

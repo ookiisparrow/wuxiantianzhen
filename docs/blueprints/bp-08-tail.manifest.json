@@ -131,7 +131,7 @@
       "id": "PR-14",
       "title": "路由试点",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "dependsOn": [],
       "touchPaths": [
@@ -151,7 +151,10 @@
       "branch": "refactor/pr-14-route-pilot",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-14",
-      "acceptanceSummary": "按一个实际业务组拆路由，保留鉴权、审计、加载及对外导出；注册 action 集合零丢失零重复零鉴权降级，冷启动双渠道各调一次。"
+      "acceptanceSummary": "按一个实际业务组拆路由，保留鉴权、审计、加载及对外导出；注册 action 集合零丢失零重复零鉴权降级，冷启动双渠道各调一次。",
+      "netProdLines": 14,
+      "cloudBundleBytes": 1480473,
+      "note": "将 adminDispatch.ts（19 条抖店发件/冷静期放行/售后履约路由）拆为 router.ts 独立懒加载 chunk，admin.ts 移除静态合并与 dispatch/config 依赖（62+19=81 零重叠零丢失），补齐编译/运行期重复动作防线；生产净增 +14 行，包体 1445.77 KiB（余量 90.23 KiB）。"
     },
     {
       "id": "PR-15",

@@ -3,6 +3,7 @@ import type {
   DoudianAddressTodoItem, DoudianDispatchGroupItem, DouyinCommitResultView, ExpectedSenderAddress,
   OrderFulfillmentCard, OrderPackageDoc, PackageItemSnapshot, RefundDoc, ShipmentDoc,
 } from "@wxtz/shared";
+import { resolveDispatchWindow } from "../../kit/config.ts";
 import {
   optionalBoolean, optionalEnum, optionalInt, optionalPositiveInt, optionalString,
   optionalStringArray, requireArray, requireEnum, requirePlainObject, requireString,
@@ -209,6 +210,18 @@ export const adminDispatchRoutes = defineRoutes({
       summary: `回导抖店物流：待揽收单号 ${res.pickupScheduledUpdated} 单，实揽发货 ${res.shippedUpdated} 单，签收 ${res.signedUpdated} 单（去重 ${res.mergedDuplicatesCount} 行）`,
     };
   }),
+  "admin.releaseCoolingPackage": auditedAdmin("releaseCoolingPackage", async ({ ctx, now }, p) => {
+    const packageId = asPackageId(reqS(p, "packageId"));
+    const tick = await adminConsole.releaseCoolingPackageForDispatch(ctx.db, {
+      packageId, now,
+      runDispatchTick: (dc) => {
+        const dw = resolveDispatchWindow(dc);
+        return dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, ...(typeof dc.miniappHorizonDays === "number" ? { mpHorizonDays: dc.miniappHorizonDays } : {}), ...(typeof dc.douyinHorizonDays === "number" ? { liveHorizonDays: dc.douyinHorizonDays } : {}), ...(dw ? { dispatchWindow: dw } : {}) });
+      },
+    });
+    const safeTick = pickScalars(tick, "promotedConfirming dispatchedCount movedToManualHold outsideDispatchWindow lockContended");
+    return { data: { packageId, dispatchedCount: safeTick.dispatchedCount, tick: safeTick }, targetId: packageId, summary: `放行包裹 ${packageId} 冷静期并立即派单 (${safeTick.dispatchedCount})` };
+  }),
   "admin.releaseAftersaleHold": auditedCall("releaseAftersaleHold", async ({ ctx, now }, p, adm) => projectAdminPackage(await mall.releaseAftersaleHold(ctx.db, { packageId: asPackageId(reqS(p, "packageId")), adminUserId: adm.sub, reason: optS(p, "reason", 300), resetScheduledWaybill: optB(p, "resetScheduledWaybill"), logisticsPort: ctx.ports.logistics, nowUtcMs: now })), (r) => `解除包裹 ${r._id} 售后冻结，恢复正常履约`, (r) => r._id),
   "admin.confirmDouyinPickupCancelled": auditedCall("confirmDouyinPickupCancelled", async ({ ctx, now }, p, adm) => {
     const res = await mall.confirmDouyinPickupCancelled(ctx.db, { packageId: asPackageId(reqS(p, "packageId")), outcome: requireEnum(p.outcome, "outcome", ["cancelled", "already_picked_up", "cancel_failed"] as const), adminUserId: adm.sub, reason: optS(p, "reason", 300), nowUtcMs: now });
@@ -229,3 +242,5 @@ export const adminDispatchRoutes = defineRoutes({
   }),
   "admin.updateAftersaleReturnTracking": auditedCall("updateAftersaleReturnTracking", async ({ ctx, now }, p) => projectAdminPackage(await mall.updateAftersaleReturnTracking(ctx.db, { packageId: asPackageId(reqS(p, "packageId")), returnTrackingNo: reqS(p, "returnTrackingNo", 64), note: optS(p, "note", 300), nowUtcMs: now })), (r) => `登记包裹 ${r._id} 退货物流单号 ${r.aftersaleReturnTrackingNo}`, (r) => r._id),
 });
+
+export const routes = adminDispatchRoutes;
