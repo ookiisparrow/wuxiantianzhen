@@ -568,8 +568,28 @@ function walkSourceTs(dir, out = []) {
   return out;
 }
 
-export function rewriteImports(jsCode, depthFromOutRoot) {
-  const sharedPrefix = depthFromOutRoot === 0 ? "./shared/index.mjs" : `${"../".repeat(depthFromOutRoot)}shared/index.mjs`;
+function isSafeSubpathSegments(rel) {
+  return Boolean(rel) && !rel.includes("\\") && !rel.includes("*") && !rel.split("/").some((seg) => !seg || seg === "." || seg === "..");
+}
+
+function loadSharedSubpathMap(sharedPkgPath = path.join(ROOT, "packages/shared/package.json")) {
+  const pkg = JSON.parse(fs.readFileSync(sharedPkgPath, "utf8"));
+  const map = new Map();
+  for (const [key, rawTarget] of Object.entries(pkg.exports ?? {})) {
+    if (typeof rawTarget !== "string" || !rawTarget.startsWith("./src/") || !rawTarget.endsWith(".ts") || rawTarget.endsWith(".d.ts")) continue;
+    const relTs = rawTarget.slice("./src/".length);
+    if (!isSafeSubpathSegments(relTs)) continue;
+    const subKey = key === "." ? "" : key.startsWith("./") ? key.slice(2) : null;
+    if (subKey === null || (subKey !== "" && !isSafeSubpathSegments(subKey))) continue;
+    map.set(subKey === "" ? "@wxtz/shared" : `@wxtz/shared/${subKey}`, `${relTs.slice(0, -3)}.mjs`);
+  }
+  return map;
+}
+
+const DEFAULT_SHARED_SUBPATH_MAP = loadSharedSubpathMap();
+
+export function rewriteImports(jsCode, depthFromOutRoot, sharedSubpathMap = DEFAULT_SHARED_SUBPATH_MAP) {
+  const sharedBase = depthFromOutRoot === 0 ? "./shared/" : `${"../".repeat(depthFromOutRoot)}shared/`;
   const cleaned = jsCode.replace(/^[ \t]+$/gm, "");
   const { specifiers } = scanJsTsModuleSpecifiers(cleaned, {
     includeRequire: false,
@@ -579,8 +599,9 @@ export function rewriteImports(jsCode, depthFromOutRoot) {
   const edits = [];
   for (const s of specifiers) {
     let nextClean = null;
-    if (s.cleanSpec === "@wxtz/shared") {
-      nextClean = sharedPrefix;
+    const mappedShared = sharedSubpathMap.get(s.cleanSpec);
+    if (mappedShared) {
+      nextClean = `${sharedBase}${mappedShared}`;
     } else if ((s.cleanSpec.startsWith("./") || s.cleanSpec.startsWith("../")) && s.cleanSpec.endsWith(".ts")) {
       nextClean = `${s.cleanSpec.slice(0, -3)}.mjs`;
     }
@@ -598,13 +619,13 @@ export function rewriteImports(jsCode, depthFromOutRoot) {
   return out;
 }
 
-function compileTree(srcDir, outDir, outSubdir) {
+function compileTree(srcDir, outDir, outSubdir, sharedSubpathMap) {
   for (const absTs of walkSourceTs(srcDir)) {
     const dest = path.join(outDir, outSubdir, path.relative(srcDir, absTs).replace(/\.ts$/, ".mjs"));
     const relFromOutRoot = path.relative(outDir, path.dirname(dest));
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const rewritten = rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth);
+    const rewritten = rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth, sharedSubpathMap);
     fs.writeFileSync(dest, compactCloudJs(rewritten, { isDivisionAt: v8IsDivisionAt, canParse: canParseEsm }), "utf8");
   }
 }
@@ -1147,8 +1168,9 @@ export function buildCloudArtifact(opts = {}) {
   const maxColdStartMs = Number(opts.maxColdStartMs ?? 150);
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
-  compileTree(path.join(ROOT, "packages/shared/src"), outDir, "shared");
-  compileTree(path.join(ROOT, "packages/cloud/src"), outDir, "cloud");
+  const sharedSubpathMap = loadSharedSubpathMap();
+  compileTree(path.join(ROOT, "packages/shared/src"), outDir, "shared", sharedSubpathMap);
+  compileTree(path.join(ROOT, "packages/cloud/src"), outDir, "cloud", sharedSubpathMap);
 
   const entryFile = path.join(outDir, "entry.mjs");
   fs.writeFileSync(entryFile, `export { doctor, main } from "./cloud/cloudEntry.mjs";\n`, "utf8");

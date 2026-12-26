@@ -234,7 +234,7 @@
       "id": "PR-03",
       "title": "共享子路径试点",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "dependsOn": ["PR-20d", "PR-14", "PR-15", "PR-16b", "PR-17"],
       "touchPaths": [
@@ -251,7 +251,10 @@
       "branch": "refactor/pr-03-shared-subpath-pilot",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.3 PR-03",
-      "acceptanceSummary": "选已独立的纯模块和一个真实调用方验证子路径导出、类型解析、Node 22、静态/动态导入、云产物与 check:shared-browser，保留根导出。"
+      "acceptanceSummary": "选已独立的纯模块和一个真实调用方验证子路径导出、类型解析、Node 22、静态/动态导入、云产物与 check:shared-browser，保留根导出。",
+      "netProdLines": 0,
+      "cloudBundleBytes": 1487870,
+      "note": "显式导出零依赖纯模块 @wxtz/shared/errors（保留根导出不动）并对齐既有 @wxtz/shared/worktreePorts 至 tsconfig.base.json paths 与 scripts/build-cloud.mjs 导出表同源静态/动态重写，未声明子路径 fail-closed；验证 Node 22、6 项 tsc、oxlint、check:shared-browser、build:cloud/smoke:cloud 与 12 道门禁（生产 TS 净行 0，包体 1453.00 KiB / 余量 83.00 KiB；并记录 check-dispatch-reship.mjs 暂仅扫相对路径）。"
     }
   ]
 }

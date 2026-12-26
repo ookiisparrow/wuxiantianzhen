@@ -130,9 +130,10 @@ class TestValidateManifest(unittest.TestCase):
         self.assertEqual(by_id["PR-15"]["profile"], "heavy")
         self.assertEqual(by_id["PR-16b"]["profile"], "heavy")
         self.assertEqual(by_id["PR-17"]["profile"], "heavy")
+        self.assertEqual(by_id["PR-03"]["status"], "done")
 
         next_wave = planner.select_next_wave(m)
-        self.assertEqual([c["id"] for c in next_wave], ["PR-20d"])
+        self.assertEqual([c["id"] for c in next_wave], [])
 
     def test_rejects_bad_profile_allow_net_growth_and_reference_files(self) -> None:
         m = _make_manifest([
