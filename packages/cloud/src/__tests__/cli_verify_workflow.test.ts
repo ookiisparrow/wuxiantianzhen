@@ -531,7 +531,7 @@ test("ai-review.mjs enforces mid-run race rejection, subdirectory root resolutio
   }
 });
 
-test("stop guard covers miniprogram UI assets, catches commit-before-stop review:ai, allows read-only turns & subagents, and works via symlinked paths", async () => {
+test("stop guard covers miniprogram UI assets, allows missing local review:ai when verify passes, blocks on local review blocker, allows read-only turns & subagents, and works via symlinked paths", async () => {
   const { receiptMod, stopGuardMod } = await loadModules();
   const repoDir = initTempGitRepo({ withGitHooks: true });
   const artDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stop-art-"));
@@ -548,7 +548,8 @@ test("stop guard covers miniprogram UI assets, catches commit-before-stop review
     assert.equal(stopGuardMod.isProdCodePath("docs/guide.md"), false);
     assert.equal(stopGuardMod.isProdCodePath("package.json"), false);
 
-    // 2) Turn snapshot + commit-before-stop still catches missing review:ai
+    // 2) Turn snapshot + commit-before-stop allows missing local review:ai when verify passed,
+    //    and still blocks if an explicit local review:ai receipt reports a blocker.
     const startHead = runGit(repoDir, ["rev-parse", "HEAD"]);
     assert.deepEqual(
       runJsonHook(TURN_HOOK_SCRIPT, {
@@ -567,15 +568,49 @@ test("stop guard covers miniprogram UI assets, catches commit-before-stop review
     const commitRes = spawnSync("git", ["commit", "-m", "ui update"], { cwd: repoDir, encoding: "utf8" });
     assert.equal(commitRes.status, 0, commitRes.stderr);
 
-    const stopNeedReview = runJsonHook(STOP_HOOK_SCRIPT, {
+    assert.deepEqual(
+      runJsonHook(STOP_HOOK_SCRIPT, {
+        conversationId: "c1",
+        cwd: repoDir,
+        artifactDirectoryPath: artDir,
+        terminationReason: "NO_TOOL_CALL",
+      }),
+      { decision: "allow" },
+    );
+
+    const blockAgy = createFakeAgyBinary(binDir, {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: "SUCCESS",
+        structured_output: {
+          summary: "blocker found",
+          findings: [{
+            severity: "blocker",
+            scope: "introduced",
+            category: "correctness",
+            file: "packages/mp-weaver/pages/work/index.wxml",
+            title: "broken layout",
+            detail: "bad",
+            suggestion: "fix",
+          }],
+        },
+      }),
+    });
+    const blockReviewRes = spawnSync(
+      process.execPath,
+      [AI_REVIEW_SCRIPT, "--base", startHead.slice(0, 12), "--agy-bin", blockAgy, "--json"],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(blockReviewRes.status, 1, blockReviewRes.stderr);
+    const stopBlockedReview = runJsonHook(STOP_HOOK_SCRIPT, {
       conversationId: "c1",
       cwd: repoDir,
       artifactDirectoryPath: artDir,
       terminationReason: "NO_TOOL_CALL",
     });
-    assert.equal(stopNeedReview.decision, "continue");
-    assert.match(String(stopNeedReview.reason), new RegExp(`--base ${startHead.slice(0, 12)}`));
-    assert.doesNotMatch(String(stopNeedReview.reason), /npm run verify/);
+    assert.equal(stopBlockedReview.decision, "continue");
+    assert.match(String(stopBlockedReview.reason), new RegExp(`--base ${startHead.slice(0, 12)}`));
+    assert.match(String(stopBlockedReview.reason), /1 个 blocker/);
 
     const passAgy = createFakeAgyBinary(binDir, {
       exitCode: 0,

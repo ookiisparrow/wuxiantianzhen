@@ -59,22 +59,22 @@ git push -u origin <type>/<short-kebab>
 ./scripts/with-node.sh npm run check:remote-ci
 ```
 
-## 3. 云端 PR 审查与合入（仅保留远端 DeepSeek）
+## 3. PR 审查与合入（统一走远端 Verify + DeepSeek）
 
-云端 Devbox 无本机 `agy` CLI 且不登录外部 Claude 账号，因此云端取消本地 Claude 审查，仅保留远端 `Verify`（3 项）与远端 DeepSeek（`AI PR 自动审查（Advisory）`）强门禁：
+本机 macOS 与云端 Devbox 规则已统一：默认仅强制要求远端 `Verify`（3 项）与远端 DeepSeek（`AI PR 自动审查（Advisory）`）零 blocker 门禁；本地 Claude（`npm run review:ai`）改为高危变更按需加跑（额度紧张时不会卡住正常 PR 与蓝图自动流水线）：
 
 1. 按 [PULL_REQUEST_TEMPLATE.md](../../.github/PULL_REQUEST_TEMPLATE.md) 填写 PR 正文并用 `node scripts/check-pr-metadata.mjs` 校验后创建 PR。
 2. 等待 GitHub Actions 全部通过：
    - 3 项 `Verify`（`全仓门禁、严格单测与压测仿真`、`云函数构建与 Node 20.19 产物冒烟`、`抖店发件/撤件/换快递 TLA+ 形式化校验`）均为 `success`；
    - `AI PR 自动审查（Advisory）` 产出 `github-actions[bot]` 评论（`deepseek-*`、`PASS` 或 `WARN`、`blockers=0`、`truncatedBytes=0`、分片完整、commit 前缀匹配 `HEAD`）。
-3. 逐条核实 DeepSeek 非阻断 `warning`（真实遗留查重后建 Issue，误报/纯风格 Nit 不建单），然后通过云端专用入口预检并合入：
+3. 逐条核实 DeepSeek 非阻断 `warning`（真实遗留查重后建 Issue，误报/纯风格 Nit 不建单），然后统一预检并合入：
 
 ```bash
-./scripts/with-node.sh npm run pr:merge:cloud -- <pr> --dry-run
-./scripts/with-node.sh npm run pr:merge:cloud -- <pr>
+./scripts/with-node.sh npm run pr:merge -- <pr> --dry-run
+./scripts/with-node.sh npm run pr:merge -- <pr>
 ```
 
-> 本地 macOS 上 `--cloud-deepseek-only` 会严格 fail-closed 拒绝执行，本机仍须通过 `npm run review:ai` + `npm run pr:merge -- <pr>` 完成 Claude + DeepSeek 双审直合。禁止使用裸 `gh pr merge` 或 `--admin`。
+> 如需对高危改动强制校验本地 Claude 回执，请在远端全绿后加跑 `npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`，再传入 `--require-claude`。`npm run pr:merge:cloud`（`--cloud-deepseek-only`）继续保留为兼容别名。禁止使用裸 `gh pr merge` 或 `--admin`。
 
 ## 4. 云端与本地 macOS 能力边界
 
@@ -82,7 +82,7 @@ git push -u origin <type>/<short-kebab>
 |---|---|---|---|
 | 12 道 `verify`、`test:fuzz`、`sim:soak`、6 套 TLA+ | 支持 | 支持 | 完全对齐 GitHub Actions `verify` 与 `formal` 任务 |
 | 云函数 `Node 20.19` 产物冒烟 | 远端 CI 兜底 | 远端 CI / 本地 nvm | 云端 VM 用 Node 22 快速预检，精确 20.19 由 GitHub Actions `cloud-node20` 把关 |
-| PR 审查与直合 | 远端 `Verify` + DeepSeek（`pr:merge:cloud`） | 本地 Claude + 远端 DeepSeek（`pr:merge`） | 均禁 `--admin`、禁裸 `gh pr merge`、均自动强制 `SYNC_COMMIT` 用 `--merge` |
+| PR 审查与直合 | 远端 `Verify` + DeepSeek（`pr:merge`） | 远端 `Verify` + DeepSeek（`pr:merge`，可选 `--require-claude`） | 均禁 `--admin`、禁裸 `gh pr merge`、均自动强制 `SYNC_COMMIT` 用 `--merge` |
 | 微信开发者工具（`verify:mp` / 真机提审） | 不支持 | 支持 | 仅 macOS 客户端可用 |
 | 本机工作站 CDP（`ego-browser`）与 `daemon:*` | 不支持 | 支持 | LaunchAgent 与本机抖店工作站归属本地 Mac |
 | 生产 CloudBase 部署密钥（`.env.cloud.local`） | 不托管 | 本地保管 | 严格遵循 `guard:env` 不入库红线 |

@@ -122,7 +122,9 @@ test("doctor.mjs evaluateDevPlatformChecks skips macOS WeChat DevTools on Linux 
   assert.equal(mpItem?.ok, true);
   assert.match(mpItem?.detail ?? "", /云端环境跳过/);
   const policyItem = cloudChecks.find((c) => c.label === "PR 合入策略");
-  assert.match(policyItem?.detail ?? "", /pr:merge:cloud/);
+  assert.match(policyItem?.detail ?? "", /npm run pr:merge/);
+  assert.match(policyItem?.detail ?? "", /DeepSeek/);
+  assert.match(policyItem?.detail ?? "", /--require-claude/);
 
   const macMissingMp = evaluateDevPlatformChecks({
     rootDir: ROOT,

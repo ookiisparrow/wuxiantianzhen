@@ -276,9 +276,9 @@ export function evaluateStopGuard(rootDir, opts = {}) {
   const reviewRes = baseCommit
     ? reviewEvaluator(rootDir, currentState, { baseRef: baseCommit })
     : reviewEvaluator(rootDir, currentState);
-  const reviewOk = reviewRes.status === "pass" || reviewRes.status === "warn";
+  const reviewBlocked = reviewRes.status === "block";
 
-  if (verifyOk && reviewOk) {
+  if (verifyOk && !reviewBlocked) {
     return { decision: "allow" };
   }
 
@@ -291,10 +291,7 @@ export function evaluateStopGuard(rootDir, opts = {}) {
   if (!verifyOk) {
     actions.push(`1) 运行 \`npm run verify\`（verify=${verifyRes.status}）`);
   }
-  if (reviewRes.status === "missing" || reviewRes.status === "stale") {
-    const idx = actions.length + 1;
-    actions.push(`${idx}) 运行 \`${reviewCmd}\`（review:ai=${reviewRes.status}）`);
-  } else if (reviewRes.status === "block") {
+  if (reviewBlocked) {
     const idx = actions.length + 1;
     const blockers = reviewRes.receipt?.blockerCount ?? 1;
     actions.push(
