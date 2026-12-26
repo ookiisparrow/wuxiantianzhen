@@ -1,8 +1,11 @@
 import type { Fen } from "../money.ts";
+import type { YarnCode } from "../ids.ts";
 import type {
   AddressDoc,
   OrderPackageDoc,
+  PackageItemSnapshot,
   PatternDoc,
+  PatternStep,
   PhotoReviewDoc,
   RecruitFunnelDoc,
   ReviewDecisionDoc,
@@ -35,13 +38,30 @@ export type WeaverDashboardSafeUserView = Omit<
 >;
 
 export type WeaverSafeYarnView = Omit<YarnCatalogDoc, "supplierId" | "supplierSkuCode" | "unitCostFen">;
+export type WeaverSafeAddressView = Pick<
+  AddressDoc,
+  "_id" | "ownerUserId" | "type" | "contactName" | "contactPhone" | "province" | "city" | "district" | "detail" | "isDefault" | "createdAt" | "updatedAt"
+>;
+export type WeaverSafeFunnelView = Pick<
+  RecruitFunnelDoc,
+  | "_id" | "userId" | "stage" | "examSampleCode" | "trialAttempts"
+  | "sampleShippingMode" | "sampleTrackingNo" | "samplePickupWindow" | "samplePickupCode" | "sampleShippedAt"
+  | "starterKitStatus" | "starterKitTrackingNo" | "starterKitCarrier" | "starterKitShippedAt" | "starterKitReceivedAt"
+  | "updatedAt"
+>;
+export type WeaverSafePackageItemView = Pick<
+  PackageItemSnapshot,
+  "skuCode" | "skuName" | "qty" | "standardMin" | "craftFeeFen" | "saleType"
+> & {
+  yarnBomSnapshot: Array<{ yarnCode: YarnCode; consumedG: number }>;
+  customSpec?: { text: string; yarnCode?: YarnCode; customCraftBonusFen?: Fen };
+};
 export type WeaverSafePackageBaseView = Pick<
   OrderPackageDoc,
   | "_id"
   | "channel"
   | "buyerProvince"
   | "buyerCity"
-  | "itemsSnapshot"
   | "totalMin"
   | "status"
   | "queueSeq"
@@ -58,16 +78,34 @@ export type WeaverSafePackageBaseView = Pick<
   | "signedAt"
   | "settleEligibleAt"
   | "updatedAt"
->;
+> & { itemsSnapshot: WeaverSafePackageItemView[] };
 export type WeaverSafeTicketView = Pick<
   TicketDoc,
   "_id" | "type" | "relatedId" | "content" | "photoFileIds" | "voiceFileId" | "status" | "reply" | "createdAt" | "updatedAt"
 >;
+export type WeaverSafeYarnClaimItemView = Pick<YarnClaimDoc["items"][number], "yarnCode" | "qty" | "unitWeightG">;
+export type WeaverSafeYarnClaimView = Pick<
+  YarnClaimDoc,
+  "_id" | "weaverId" | "weekKey" | "sendAddrId" | "totalQty" | "shippingFeeFen" | "status" | "receivedConfirmedAt" | "confirmPhotoFileId" | "createdAt"
+> & { items: WeaverSafeYarnClaimItemView[] };
+export type WeaverSafePatternStepView = Pick<PatternStep, "rowNo" | "text" | "stitchCount" | "note" | "imageUrl" | "videoId">;
+export interface WeaverSafePatternPartView {
+  partName: string;
+  moduleId?: PatternDoc["parts"][number]["moduleId"];
+  steps: WeaverSafePatternStepView[];
+}
+export type WeaverSafePatternView = Pick<PatternDoc, "_id" | "skuCode" | "version" | "status" | "updatedAt"> & {
+  parts: WeaverSafePatternPartView[];
+};
 
 export interface WeaverShipmentPreviewView {
   status: ShipmentStatus; trackingNo?: string; carrierCode?: string; pickupCode?: string;
   courierName?: string; courierPhone?: string; stationPhone?: string; expectedPickupText?: string;
   dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
+}
+export interface WeaverSafeShipmentView extends WeaverShipmentPreviewView {
+  _id: ShipmentDoc["_id"]; packageId: ShipmentDoc["packageId"]; fulfillMode: ShipmentDoc["fulfillMode"];
+  pickupWindow?: string; sealedPhotoFileId?: string; pickupScheduledAt?: number; pickedUpAt?: number; updatedAt: number;
 }
 
 export interface WeaverDashboardPackageView extends WeaverSafePackageBaseView {
@@ -98,11 +136,11 @@ export interface WeaverStarterKitView {
 }
 
 export interface WeaverDashboardResponse {
-  user: WeaverDashboardSafeUserView; defaultAddress: AddressDoc | null; funnel: WeaverDashboardFunnelView | null;
+  user: WeaverDashboardSafeUserView; defaultAddress: WeaverSafeAddressView | null; funnel: WeaverDashboardFunnelView | null;
   account: { payableBalanceFen: Fen; pendingConfirmFen: Fen; monthEarnedFen: Fen };
   incomeEntries: WeaverIncomeEntryView[]; starterKit: WeaverStarterKitView | null;
   yarnSummary: { redeemableSkeins: number; minShipSkeins: number; savedYarnDraft: Record<string, number> };
-  baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: YarnClaimDoc[];
+  baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: WeaverSafeYarnClaimView[];
 }
 
 export interface ReviewerStatsView {
@@ -126,33 +164,33 @@ export interface WeaverContractMap {
     req: { province: string; city: string; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[] };
     res: { passedQuizAndRegion: boolean; stage: RecruitFunnelStage; silentPool?: SilentPoolTier; reason?: string };
   };
-  "weaver.unlockExamSample": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
+  "weaver.unlockExamSample": { req: CloudEmptyPayload; res: WeaverSafeFunnelView };
   "weaver.submitTrialPhotos": {
     req: { frontPhotoFileId: string; sidePhotoFileId: string };
-    res: { funnel: RecruitFunnelDoc; reviewId: string };
+    res: { funnel: WeaverSafeFunnelView; reviewId: string };
   };
   "weaver.scheduleSampleShipment": {
     req: {
       mode: ShippingMode; pickupWindow?: string; trackingNo?: string; addressId?: string;
       contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
     };
-    res: { funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string; addressId?: string };
+    res: { funnel: WeaverSafeFunnelView; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string; addressId?: string };
   };
-  "weaver.signContract": { req: { contractVersion?: string; dailyCapacityMin?: number }; res: ClientSafeUserView };
-  "weaver.confirmStarterKitReceived": { req: CloudEmptyPayload; res: RecruitFunnelDoc };
+  "weaver.signContract": { req: { contractVersion?: string; dailyCapacityMin?: number }; res: WeaverDashboardSafeUserView };
+  "weaver.confirmStarterKitReceived": { req: CloudEmptyPayload; res: WeaverSafeFunnelView };
   "weaver.dashboard": { req: CloudEmptyPayload; res: WeaverDashboardResponse };
   "weaver.saveBankCard": {
     req: { realName: string; bankName: string; bankCardNo: string };
     res: { weaverId: string; realName: string; bankName: string; bankCardLast4: string; bankCardMasked: string; verifyLevel: VerifyLevel };
   };
-  "weaver.saveAddress": { req: CloudAddressInput; res: AddressDoc };
+  "weaver.saveAddress": { req: CloudAddressInput; res: WeaverSafeAddressView };
   "weaver.reportTrackingNo": {
     req: { packageId: string; trackingNo: string; carrierCode?: string };
-    res: { shipment: ShipmentDoc; labelVerifiedAt: number };
+    res: { shipment: WeaverSafeShipmentView; labelVerifiedAt: number };
   };
   "weaver.verifyWaybillByTrackingNo": {
     req: { trackingNo: string; carrierCode?: string };
-    res: { packageId: string; bagQrCode?: string; skuSummary: string; shipment: ShipmentDoc; labelVerifiedAt: number };
+    res: { packageId: string; bagQrCode?: string; skuSummary: string; shipment: WeaverSafeShipmentView; labelVerifiedAt: number };
   };
   "weaver.reportCourierNoShow": {
     req: { packageId: string; reason?: string };
@@ -168,11 +206,11 @@ export interface WeaverContractMap {
   };
   "weaver.getHeadPattern": {
     req: { packageId: string; skuCode?: string };
-    res: { pattern: PatternDoc; patterns: PatternDoc[]; watermarkText: string; urlExpiresAt: number };
+    res: { pattern: WeaverSafePatternView; patterns: WeaverSafePatternView[]; watermarkText: string; urlExpiresAt: number };
   };
   "weaver.getPatternSignedUrl": {
     req: { packageId: string; skuCode?: string };
-    res: { pattern: PatternDoc; patterns: PatternDoc[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number };
+    res: { pattern: WeaverSafePatternView; patterns: WeaverSafePatternView[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number };
   };
   "weaver.releaseOrder": { req: { packageId: string; reason?: string }; res: { penaltyApplied: number } };
   "weaver.submitFinishedWork": {
@@ -196,13 +234,13 @@ export interface WeaverContractMap {
   };
   "weaver.submitYarnClaim": {
     req: { sendAddrId: string; items: Array<{ yarnCode: string; qty: number }> };
-    res: YarnClaimDoc & { redeemableSkeins: number };
+    res: WeaverSafeYarnClaimView & { redeemableSkeins: number };
   };
-  "weaver.cancelYarnClaim": { req: { claimId: string }; res: YarnClaimDoc };
-  "weaver.confirmYarnReceived": { req: { claimId: string; confirmPhotoFileId?: string }; res: YarnClaimDoc };
+  "weaver.cancelYarnClaim": { req: { claimId: string }; res: WeaverSafeYarnClaimView };
+  "weaver.confirmYarnReceived": { req: { claimId: string; confirmPhotoFileId?: string }; res: WeaverSafeYarnClaimView };
   "weaver.setAcceptingOrders": {
     req: { acceptingOrders: boolean; pauseUntil?: number; restDays?: string[] };
-    res: ClientSafeUserView;
+    res: WeaverDashboardSafeUserView;
   };
   "weaver.requestExit": { req: CloudEmptyPayload; res: { refundedFen: Fen; wxRefundId?: string } };
   "weaver.submitTicket": { req: CloudTicketSubmitInput; res: WeaverSafeTicketView };

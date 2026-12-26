@@ -11,9 +11,11 @@ import {
   fenToYuanText,
   isWeChatCancelError,
   normalizePhoneDigits,
+  type CloudActionOutput,
   type SharedCloudActionName,
 } from "@wxtz/shared";
 import { requireRecordArray } from "../kit/parse.ts";
+import { pick, pickList, pickNumRecord, pickOrNull, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
 import {
   REGISTERED_CLOUD_ACTIONS,
   dispatchCloudAction,
@@ -187,4 +189,31 @@ test("mp-weaver READ_ONLY_ACTIONS stays in exact sync with READ_ONLY_WEAVER_ACTI
   assert.equal(isWeChatCancelError({ errMsg: "requestPayment:fail cancel" }), true);
   assert.equal(isWeChatCancelError({ message: "network timeout" }), false);
   assert.equal(isWeChatCancelError(null), false);
+});
+
+test("PR-20a: projection primitives construct explicit allowlist DTOs and weaver contract outputs exclude sensitive/internal fields", () => {
+  type AssertExcluded<T, K extends PropertyKey> = Extract<keyof T, K> extends never ? true : false;
+  const _signContractNoOpenid: AssertExcluded<CloudActionOutput<"weaver.signContract">, "bankCardEncrypted" | "idCardHash" | "buyerOpenid" | "weaverOpenid" | "unionid" | "poolTier" | "savedYarnDraft"> = true;
+  const _acceptNoOpenid: AssertExcluded<CloudActionOutput<"weaver.setAcceptingOrders">, "bankCardEncrypted" | "idCardHash" | "buyerOpenid" | "weaverOpenid" | "unionid" | "poolTier"> = true;
+  const _shipmentNoCost: AssertExcluded<CloudActionOutput<"weaver.reportTrackingNo">["shipment"], "receiverAddrId" | "shippingCostFen" | "kuaidi100TaskId" | "wxShippingSyncStatus"> = true;
+  const _patternNoAuthor: AssertExcluded<CloudActionOutput<"weaver.getHeadPattern">["pattern"], "authorUserId" | "copyrightDocId"> = true;
+  const _stepNoFileId: AssertExcluded<CloudActionOutput<"weaver.getHeadPattern">["pattern"]["parts"][number]["steps"][number], "imageFileId"> = true;
+  const _claimNoCost: AssertExcluded<CloudActionOutput<"weaver.submitYarnClaim">, "materialsCostFen" | "poolDebitFen" | "exportBatchId"> = true;
+  const _claimItemNoSupplier: AssertExcluded<CloudActionOutput<"weaver.submitYarnClaim">["items"][number], "supplierSkuCode" | "unitCostFen"> = true;
+  const _ticketNoHandler: AssertExcluded<CloudActionOutput<"weaver.submitTicket">, "userId" | "role" | "handlerId" | "alertSeverity"> = true;
+  void [_signContractNoOpenid, _acceptNoOpenid, _shipmentNoCost, _patternNoAuthor, _stepNoFileId, _claimNoCost, _claimItemNoSupplier, _ticketNoHandler];
+
+  const raw = Object.assign({ a: 1, b: "ok", "": "empty_leak" }, { bankCardEncrypted: "enc:v1:x", buyerOpenid: "oid_x", extra: 9 });
+  assert.deepEqual(pick(raw, "a b"), { a: 1, b: "ok" });
+  assert.deepEqual(pick(raw as Record<string, unknown>, "a "), { a: 1 });
+  assert.deepEqual(pickOrNull(null, "a"), null);
+  assert.deepEqual(pickList([null as unknown as typeof raw, raw], "a"), [{ a: 1 }]);
+  assert.deepEqual(pickNumRecord({ "YARN-WHITE-01": 2, "YARN-PASTEL": 3, "TZ-PHONE-01": 1, buyerPhone: 13900001111, bad: "x", inf: Number.POSITIVE_INFINITY }), { "YARN-WHITE-01": 2, "YARN-PASTEL": 3, "TZ-PHONE-01": 1 });
+  let getterReads = 0;
+  const toctouRec: Record<string, unknown> = { "cloud://env/phone_strap_r1.png": "https://cdn.test/a.png", "cloud://raw.png": "CLOUD://raw.png", buyerOpenid: "oid_x", leak: "enc:v1:iv:tag:ct" };
+  Object.defineProperty(toctouRec, "safeKey", { enumerable: true, get: () => (++getterReads === 1 ? "https://cdn.test/ok.png" : "enc:v1:swap:tag:ct") });
+  assert.deepEqual(pickStrRecord(toctouRec), { "cloud://env/phone_strap_r1.png": "https://cdn.test/a.png", safeKey: "https://cdn.test/ok.png" });
+  assert.equal(getterReads, 1);
+  assert.deepEqual(sanitizeErrorDetails({ packageId: "pkg_1", bankCardEncrypted: "enc:v1:a", antiSelfTokens: ["t1"], buyerAddress: { detail: "x" }, scrubbedArr: [{ idCardHash: "h" }] }), { packageId: "pkg_1" });
+  assert.equal(sanitizeErrorDetails({ idCardHash: "h1", unionid: "u1" }), undefined);
 });

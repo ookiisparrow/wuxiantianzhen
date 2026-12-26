@@ -4,11 +4,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asFen, asOrderId, asPackageId, asUserId, type BuyerRefundTrigger, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc, asSkuCode,
+import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asOrderId, asPackageId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
-import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
+import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
-import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
   const now = 1_760_000_000_000;
@@ -709,4 +709,343 @@ test("PR-07a: single-device and bulk revocation immediately invalidate old JWT/r
   });
   const listedNoExp = (await h.admin<Array<{ deviceId: string; active: boolean }>>("admin.listDeviceSessions", {}, h.now + 6300)).find((d) => d.deviceId === "dev_legacy_indexed_noexp");
   assert.equal(listedNoExp?.active, true);
+});
+
+test("PR-20a: weaver.* routes project explicit DTO allowlists across nested objects/arrays, preserve authorized fields & signed media URLs, and reject unauthorized callers", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 20, 2, 0, 0) });
+  await seedCatalog(h.db, { now: h.now, products: true });
+
+  const encCard = encryptBankCard("6222021234567890456", TEST_BANK_KEY);
+  const injectedPii = {
+    bankCardEncrypted: encCard.encrypted,
+    idCardHash: "sha256_pr20a_secret_idcard",
+    antiSelfTokens: ["as1_pr20a_secret_tok"],
+    buyerAntiSelfTokens: ["as1_pr20a_buyer_tok"],
+    buyerOpenid: "oid_pr20a_secret_buyer",
+    weaverOpenid: "oid_pr20a_secret_weaver_leak",
+    unionid: "uid_pr20a_secret_union",
+    legacyBuyerOpenids: ["oid_pr20a_legacy_b"],
+    legacyWeaverOpenids: ["oid_pr20a_legacy_w"],
+    legacyUnionids: ["uid_pr20a_legacy_u"],
+    poolTier: "priority",
+    payoutDraft: { bankCardNo: "6222021234567890456" },
+    receiverPhone: "13987654321",
+    receiverName: "隐私买家陈某",
+    receiverDetail: "隐私小区88栋808室",
+    buyerAddress: "上海市徐汇区隐私路88号",
+    buyerPhone: "13987654321",
+    extraInjectedLeak: "LEAK_SENTINEL_PR20A",
+  };
+  const secretSentinels = [
+    encCard.encrypted,
+    "6222021234567890456",
+    "sha256_pr20a_secret_idcard",
+    "as1_pr20a_secret_tok",
+    "as1_pr20a_buyer_tok",
+    "oid_pr20a_secret_buyer",
+    "oid_pr20a_secret_weaver_leak",
+    "uid_pr20a_secret_union",
+    "oid_pr20a_legacy_b",
+    "oid_pr20a_legacy_w",
+    "uid_pr20a_legacy_u",
+    "13987654321",
+    "隐私买家陈某",
+    "隐私小区88栋808室",
+    "上海市徐汇区隐私路88号",
+    "LEAK_SENTINEL_PR20A",
+    "SUP_SECRET_SKU_PR20A",
+    "usr_secret_author_pr20a",
+    "usr_secret_handler_pr20a",
+    "addr_secret_buyer_recv_pr20a",
+    "kd_secret_task_pr20a",
+  ] as const;
+  const forbiddenKeys = new Set([
+    "bankCardEncrypted", "idCardHash", "antiSelfTokens", "buyerAntiSelfTokens", "buyerOpenid", "weaverOpenid", "unionid",
+    "legacyBuyerOpenids", "legacyWeaverOpenids", "legacyUnionids", "poolTier", "payoutDraft", "savedYarnDraftKeyLeak",
+    "receiverPhone", "receiverName", "receiverDetail", "buyerAddress", "buyerPhone", "extraInjectedLeak",
+    "supplierId", "supplierSkuCode", "unitCostFen", "materialsCostFen", "poolDebitFen", "materialCostFen", "yarnPoolAccrualFen",
+    "weaverShipShareFen", "receiverAddrId", "shippingCostFen", "kuaidi100TaskId", "kuaidi100OrderId", "wxShippingSyncStatus",
+    "authorUserId", "copyrightDocId", "imageFileId", "starterKitCostFen", "samplePickupTaskId", "samplePickupOrderId",
+    "handlerId", "alertSeverity", "buyerUserId", "mergeKey", "externalOrderIds", "buyerNote",
+  ]);
+  const assertCleanWeaverDto = (payload: unknown, label: string): void => {
+    const raw = JSON.stringify(payload);
+    for (const s of secretSentinels) {
+      assert.equal(raw.includes(s), false, `${label} leaked sentinel "${s}"`);
+    }
+    const walk = (node: unknown, p: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach((it, i) => walk(it, `${p}[${i}]`)); return; }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (v !== undefined) {
+          assert.equal(forbiddenKeys.has(k), false, `${label} leaked forbidden key "${p}.${k}"`);
+        }
+        walk(v, `${p}.${k}`);
+      }
+    };
+    walk(payload, "$");
+  };
+
+  const wId = asUserId("usr_w_pr20a_1");
+  const wOtherId = asUserId("usr_w_pr20a_2");
+  const wUnapprovedId = asUserId("usr_w_pr20a_unapproved");
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, {
+      ...mkWeaver(wId, {
+        weaverOpenid: "oid_w_pr20a_1",
+        buyerOpenid: "oid_pr20a_secret_buyer",
+        unionid: "uid_pr20a_secret_union",
+        legacyBuyerOpenids: ["oid_pr20a_legacy_b"],
+        legacyWeaverOpenids: ["oid_pr20a_legacy_w"],
+        legacyUnionids: ["uid_pr20a_legacy_u"],
+        poolTier: "priority",
+        weaverNo: "ZJ26901",
+        realName: "周巧手",
+        bankName: "招商银行",
+        bankCardEncrypted: encCard.encrypted,
+        bankCardLast4: encCard.last4,
+        idCardHash: "sha256_pr20a_secret_idcard",
+        defaultSendAddrId: "addr_w_pr20a_1",
+        stockQuota: { "TZ-SASA-01": 2, "TZ-PHONE-01": 3, "TZ-PASTEL": 1, ...({ bankCardEncrypted: encCard.encrypted, buyerPhone: 13987654321 } as Record<string, unknown>) } as Record<string, number>,
+        carrierNoShowCounts: { zhongtong: 1, ...({ buyerOpenid: "oid_pr20a_secret_buyer" } as Record<string, unknown>) } as Record<string, number>,
+        savedYarnDraft: { "YARN-WHITE-01": 2, "YARN-PASTEL": 4, "YARN-PHONE-CORD": 1, ...({ buyerPhone: "13987654321", bankCardEncrypted: encCard.encrypted } as Record<string, unknown>) } as Record<string, number>,
+      }),
+      ...injectedPii,
+      weaverOpenid: "oid_w_pr20a_1",
+    } as UserDoc],
+    [COLLECTIONS.USERS, mkWeaver(wOtherId, { weaverOpenid: "oid_w_pr20a_2", weaverNo: "ZJ26902", phone: "13800002022" })],
+    [COLLECTIONS.USERS, mkWeaver(wUnapprovedId, { weaverOpenid: "oid_w_pr20a_unapp", funnelStage: "apply_entry", acceptingOrders: false, weaverNo: undefined, phone: "13800002023" })],
+    [COLLECTIONS.USERS, { ...mkWeaver("usr_b_pr20a", { buyerOpenid: "oid_b_pr20a", roles: ["buyer"], funnelStage: "none", acceptingOrders: false, phone: "13987654321" }) }],
+    [COLLECTIONS.ADDRESSES, { ...mkAddr("addr_w_pr20a_1", wId, "weaver_send", { contactName: "周巧手", contactPhone: "13800002021", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路 20 号" }), ...injectedPii }],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b_pr20a", "usr_b_pr20a", "buyer_recv", { contactName: "隐私买家陈某", contactPhone: "13987654321", detail: "隐私小区88栋808室" })],
+    [COLLECTIONS.CONFIG, { _id: "warehouse", value: { contactName: "天真仓", contactPhone: "13805718899", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚仓 1 号", ...injectedPii }, updatedAt: h.now } as SystemConfigDoc],
+    [COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wId), userId: wId, yarnPoolBalanceFen: asFen(5000), payableBalanceFen: asFen(3200), depositFen: asFen(0), version: 1, updatedAt: h.now } as WeaverAccountDoc],
+    [COLLECTIONS.YARN_CATALOG, {
+      ...mkYarn("YARN-WHITE-01", { supplierId: "SUP_SECRET_01", supplierSkuCode: "SUP_SECRET_SKU_PR20A", unitCostFen: asFen(400), isMaterialPack: true, packItems: [{ yarnCode: asYarnCode("YARN-WHITE-01"), qty: 1, ...injectedPii } as { yarnCode: ReturnType<typeof asYarnCode>; qty: number }] }),
+      ...injectedPii,
+    } as YarnCatalogDoc],
+    [COLLECTIONS.YARN_CLAIMS, {
+      _id: asYarnClaimId("ycl_pr20a_disp"), weaverId: wId, weekKey: "2026-W50", sendAddrId: asAddressId("addr_w_pr20a_1"),
+      items: [{ yarnCode: asYarnCode("YARN-WHITE-01"), supplierSkuCode: "SUP_SECRET_SKU_PR20A", qty: 3, unitWeightG: 50, unitCostFen: asFen(400), ...injectedPii }],
+      totalQty: 3, materialsCostFen: asFen(1200), shippingFeeFen: asFen(250), poolDebitFen: asFen(1500), status: "dispatched", exportBatchId: "BATCH_SECRET", version: 1, createdAt: h.now - DAY_MS,
+      ...injectedPii,
+    } as YarnClaimDoc],
+    [COLLECTIONS.RECRUIT_FUNNEL, {
+      ...mkFunnel(wId, { stage: "approved", starterKitStatus: "shipped", starterKitTrackingNo: "ZT_KIT_20A", starterKitCarrier: "zhongtong", starterKitCostFen: asFen(999), samplePickupTaskId: "kd_secret_task_pr20a", samplePickupOrderId: "kd_ord_secret" }),
+      ...injectedPii,
+    } as RecruitFunnelDoc],
+    [COLLECTIONS.PATTERNS, {
+      ...mkPattern("pat_sasa_01", "TZ-SASA-01", {
+        authorUserId: "usr_secret_author_pr20a", copyrightDocId: "copy_secret_pr20a",
+        parts: [{
+          partName: "主体",
+          steps: [
+            { rowNo: 1, text: "环起6短针", stitchCount: 6, imageFileId: "cloud://env/pat/phone_strap_r1.png", ...injectedPii },
+            { rowNo: 2, text: "加针", stitchCount: 12, imageUrl: "cloud://env/pat/direct_raw.png", videoId: "CLOUD://env/pat/raw_vid.mp4" },
+          ],
+          ...injectedPii,
+        } as PatternDoc["parts"][number]],
+      }),
+      ...injectedPii,
+    } as PatternDoc],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      ...mkPkg("pkg_pr20a_head", {
+        assignedWeaverId: wId, status: "making", queueSeq: 1, buyerUserId: "usr_b_pr20a", buyerAntiSelfTokens: ["as1_pr20a_buyer_tok"],
+        buyerNote: "隐私买家陈某 13987654321", externalOrderIds: ["DY_SECRET_20A"], mergeKey: "mk_secret_20a",
+        itemsSnapshot: [{
+          skuCode: asSkuCode("TZ-SASA-01"), skuName: "小兔挂件", qty: 1, standardMin: 90,
+          yarnBomSnapshot: [{ yarnCode: asYarnCode("YARN-WHITE-01"), consumedG: 20, ...injectedPii } as { yarnCode: ReturnType<typeof asYarnCode>; consumedG: number }],
+          materialCostFen: asFen(400), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300),
+          customSpec: { text: "A", yarnCode: asYarnCode("YARN-WHITE-01"), customCraftBonusFen: asFen(200), ...injectedPii } as OrderPackageDoc["itemsSnapshot"][number]["customSpec"],
+          saleType: "made_to_order",
+          ...injectedPii,
+        }, {
+          skuCode: asSkuCode("TZ-SASA-01"), skuName: "无定制款", qty: 1, standardMin: 60,
+          yarnBomSnapshot: [], materialCostFen: asFen(200), craftFeeFen: asFen(1000), yarnPoolAccrualFen: asFen(200), weaverShipShareFen: asFen(100),
+          customSpec: null as unknown as OrderPackageDoc["itemsSnapshot"][number]["customSpec"],
+          saleType: "made_to_order",
+        }],
+      }),
+      ...injectedPii,
+    } as OrderPackageDoc],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      ...mkPkg("pkg_pr20a_ship", {
+        channel: "douyin_online", poolTarget: "live", assignedWeaverId: wId, status: "ready_to_ship", bagQrCode: "BAG-PR20A-01",
+        buyerUserId: "usr_b_pr20a", buyerAntiSelfTokens: ["as1_pr20a_buyer_tok"], externalOrderIds: ["DY_SECRET_SHIP_20A"],
+      }),
+      ...injectedPii,
+    } as OrderPackageDoc],
+    [COLLECTIONS.SHIPMENTS, {
+      ...mkShipment("pkg_pr20a_ship", {
+        fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "ZT20A998877", carrierCode: "zhongtong",
+        receiverAddrId: "addr_secret_buyer_recv_pr20a", kuaidi100TaskId: "kd_secret_task_pr20a", kuaidi100OrderId: "kd_ord_20a",
+        shippingCostFen: asFen(450), wxShippingSyncStatus: "pending",
+      }),
+      ...injectedPii,
+    } as ShipmentDoc],
+    [COLLECTIONS.TICKETS, {
+      _id: asTicketId("tkt_pr20a_1"), userId: wId, role: "weaver", type: "yarn_issue", content: "补发线材测试",
+      photoFileIds: ["cloud://env/tkt/1.jpg"], status: "open", handlerId: "usr_secret_handler_pr20a", alertSeverity: "warn",
+      version: 1, createdAt: h.now - 1000, updatedAt: h.now - 1000, ...injectedPii,
+    } as TicketDoc],
+    [COLLECTIONS.BAG_STICKERS, {
+      _id: asBagStickerId("stk_BAG-PR20A-SEAL"), code: "BAG-PR20A-SEAL", weaverId: wId, batchId: asBagStickerBatchId("B_20A"), status: "unused", version: 1,
+    } as BagStickerDoc],
+  ]);
+
+  const mediaResolver = {
+    resolveMediaUrls: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `https://cdn.wxtz.test/${encodeURIComponent(id)}?sig=ok`])),
+  };
+
+  const dash = await h.weaver<Record<string, unknown>>("oid_w_pr20a_1", "weaver.dashboard", {}, h.now + 10);
+  assertCleanWeaverDto(dash, "weaver.dashboard");
+  assert.deepEqual([(dash.user as Record<string, unknown>).hasBankCard, (dash.user as Record<string, unknown>).bankCardMasked], [true, "**** **** **** 0456"]);
+  assert.deepEqual((dash.user as Record<string, unknown>).stockQuota, { "TZ-SASA-01": 2, "TZ-PHONE-01": 3, "TZ-PASTEL": 1 });
+  assert.deepEqual((dash.yarnSummary as Record<string, unknown>).savedYarnDraft, { "YARN-WHITE-01": 2, "YARN-PASTEL": 4, "YARN-PHONE-CORD": 1 });
+  assert.equal((dash.defaultAddress as Record<string, unknown>).contactName, "周巧手");
+  assert.equal(((dash.packages as Array<Record<string, unknown>>).find((p) => p._id === "pkg_pr20a_head")?.itemsSnapshot as Array<Record<string, unknown>>)?.[0]?.skuName, "小兔挂件");
+
+  const patHead = await h.weaver<{ pattern: { parts: Array<{ steps: Array<{ imageUrl?: string; videoId?: string }> }> }; watermarkText: string }>("oid_w_pr20a_1", "weaver.getHeadPattern", { packageId: "pkg_pr20a_head" }, { ...mediaResolver, nowUtcMs: h.now + 20 });
+  assertCleanWeaverDto(patHead, "weaver.getHeadPattern");
+  assert.match(patHead.pattern.parts[0]!.steps[0]!.imageUrl!, /^https:\/\/cdn\.wxtz\.test\//);
+  assert.deepEqual([patHead.pattern.parts[0]!.steps[1]!.imageUrl, patHead.pattern.parts[0]!.steps[1]!.videoId], [undefined, undefined]);
+  assert.equal(JSON.stringify(patHead).toLowerCase().includes("cloud://"), false);
+
+  const patSigned = await h.weaver<{ signedUrls: Record<string, string>; pattern: { parts: Array<{ steps: Array<{ imageUrl?: string }> }> } }>("oid_w_pr20a_1", "weaver.getPatternSignedUrl", { packageId: "pkg_pr20a_head" }, { ...mediaResolver, nowUtcMs: h.now + 30 });
+  assertCleanWeaverDto(patSigned, "weaver.getPatternSignedUrl");
+  assert.match(patSigned.signedUrls["cloud://env/pat/phone_strap_r1.png"]!, /^https:\/\/cdn\.wxtz\.test\//);
+
+  const repTrack = await h.weaver<{ shipment: { trackingNo?: string; status: string }; labelVerifiedAt: number }>("oid_w_pr20a_1", "weaver.reportTrackingNo", { packageId: "pkg_pr20a_ship", trackingNo: "ZT20A998877" }, h.now + 40);
+  assertCleanWeaverDto(repTrack, "weaver.reportTrackingNo");
+  assert.deepEqual([repTrack.shipment.trackingNo, repTrack.shipment.status], ["ZT20A998877", "pickup_scheduled"]);
+
+  const verWaybill = await h.weaver<{ packageId: string; bagQrCode?: string; shipment: { trackingNo?: string } }>("oid_w_pr20a_1", "weaver.verifyWaybillByTrackingNo", { trackingNo: "ZT20A998877" }, h.now + 50);
+  assertCleanWeaverDto(verWaybill, "weaver.verifyWaybillByTrackingNo");
+  assert.deepEqual([verWaybill.packageId, verWaybill.bagQrCode, verWaybill.shipment.trackingNo], ["pkg_pr20a_ship", "BAG-PR20A-01", "ZT20A998877"]);
+
+  const accResp = await h.weaver<Record<string, unknown>>("oid_w_pr20a_1", "weaver.setAcceptingOrders", { acceptingOrders: true }, h.now + 60);
+  assertCleanWeaverDto(accResp, "weaver.setAcceptingOrders");
+  assert.deepEqual([accResp.acceptingOrders, accResp.hasBankCard], [true, true]);
+
+  const savedAddr = await h.weaver<Record<string, unknown>>("oid_w_pr20a_1", "weaver.saveAddress", { addressId: "addr_w_pr20a_1", contactName: "周巧手", contactPhone: "13800002021", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路 22 号", isDefault: true }, h.now + 70);
+  assertCleanWeaverDto(savedAddr, "weaver.saveAddress");
+  assert.equal(savedAddr.detail, "学院路 22 号");
+
+  const kitResp = await h.weaver<Record<string, unknown>>("oid_w_pr20a_1", "weaver.confirmStarterKitReceived", {}, h.now + 80);
+  assertCleanWeaverDto(kitResp, "weaver.confirmStarterKitReceived");
+  assert.equal(kitResp.starterKitStatus, "received");
+
+  const recvClaim = await h.weaver<{ status: string; items: Array<{ yarnCode: string; qty: number }> }>("oid_w_pr20a_1", "weaver.confirmYarnReceived", { claimId: "ycl_pr20a_disp" }, h.now + 90);
+  assertCleanWeaverDto(recvClaim, "weaver.confirmYarnReceived");
+  assert.deepEqual([recvClaim.status, recvClaim.items[0]?.yarnCode, recvClaim.items[0]?.qty], ["received", "YARN-WHITE-01", 3]);
+
+  const newClaim = await h.weaver<{ _id: string; totalQty: number; shippingFeeFen: number; redeemableSkeins: number }>("oid_w_pr20a_1", "weaver.submitYarnClaim", { sendAddrId: "addr_w_pr20a_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }] }, h.now + 100);
+  assertCleanWeaverDto(newClaim, "weaver.submitYarnClaim");
+  assert.equal(newClaim.totalQty, 3);
+
+  const cancelledClaim = await h.weaver<{ status: string }>("oid_w_pr20a_1", "weaver.cancelYarnClaim", { claimId: newClaim._id }, h.now + 110);
+  assertCleanWeaverDto(cancelledClaim, "weaver.cancelYarnClaim");
+  assert.equal(cancelledClaim.status, "cancelled");
+
+  const tickets = await h.weaver<Array<{ _id: string; content: string; photoFileIds: string[] }>>("oid_w_pr20a_1", "weaver.myTickets", {}, h.now + 120);
+  assertCleanWeaverDto(tickets, "weaver.myTickets");
+  assert.equal(tickets.length, 1);
+  assert.equal(tickets[0]?.content, "补发线材测试");
+
+  const submittedTkt = await h.weaver<{ _id: string; content: string }>("oid_w_pr20a_1", "weaver.submitTicket", { type: "yarn_issue", content: "新增反馈工单", photoFileIds: ["cloud://env/tkt/2.jpg"] }, h.now + 130);
+  assertCleanWeaverDto(submittedTkt, "weaver.submitTicket");
+  assert.equal(submittedTkt.content, "新增反馈工单");
+
+  assert.equal((await h.buyerErr("oid_b_pr20a", "weaver.dashboard", {}, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20a_unapp", "weaver.getHeadPattern", { packageId: "pkg_pr20a_head" }, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20a_2", "weaver.getHeadPattern", { packageId: "pkg_pr20a_head" }, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20a_2", "weaver.reportTrackingNo", { packageId: "pkg_pr20a_ship", trackingNo: "ZT20A998877" }, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20a_2", "weaver.cancelYarnClaim", { claimId: newClaim._id }, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.weaverErr("oid_w_pr20a_1", "weaver.saveAddress", { addressId: "addr_b_pr20a", contactName: "越权改买家", contactPhone: "13800002021", province: "浙江省", city: "杭州市", district: "西湖区", detail: "测试路 1 号" }, h.now + 140)).code, ERROR_CODES.FORBIDDEN);
+});
+
+test("PR-20a: unified router AppError exit redacts sensitive privacy fields from error details while preserving safe diagnostics", async () => {
+  const h = createHarness();
+  const enc = encryptBankCard("6222021234567890789", TEST_BANK_KEY);
+  const leakyDetails: Record<string, unknown> = {
+    bankCardEncrypted: enc.encrypted,
+    idCardHash: "sha256_err_detail_idcard",
+    antiSelfTokens: ["as1_err_detail_tok"],
+    buyerAntiSelfTokens: ["as1_err_buyer_tok"],
+    buyerOpenid: "oid_err_buyer_secret",
+    weaverOpenid: "oid_err_weaver_secret",
+    unionid: "uid_err_secret",
+    receiverPhone: "13912349876",
+    receiver_detail: "隐私门牌蛇形88号",
+    buyerStreet: "隐私街道99号",
+    addressLine1: "隐私地址行1",
+    telNo1: "0571-88889999",
+    bankAccount: "6222021234567890789",
+    wxSessionKey: "sess_secret_20a",
+    authorization: "Bearer secret_jwt_hdr",
+    receiverName: "报错买家隐私名",
+    buyerAddress: { detail: "隐私门牌777号", contactPhone: "13912349876" },
+    errors: [
+      "手机号 13912349876 校验失败",
+      "银行卡 6222021234567890789 不合法",
+      "命中 as1_abcdef123456",
+      "身份证 33010619900101123X 异常",
+      "ENC:V1:UPPER:TAG:CT",
+      "SCRYPT$deadbeef$0123456789abcdef",
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature12345",
+      "-----BEGIN PRIVATE KEY-----abc",
+      "普通诊断提示",
+    ],
+    nested: [
+      { packageId: "pkg_diag_ok", bankCardNo: "6222021234567890789", rawCipher: enc.encrypted, rawHash: "scrypt$aa$bb" },
+      { buyerPhone: "13912349876" },
+    ],
+    extId: "6900123456789012345",
+    blockingPackageIds: ["pkg_blk_1"],
+    state: "open",
+  };
+  Object.defineProperty(leakyDetails, "explodingProp", {
+    enumerable: true,
+    get() { throw new Error("INTERNAL_DB_CONN_STRING=postgres://root:pw@10.0.0.1"); },
+  });
+  leakyDetails.selfCycle = leakyDetails;
+
+  const throwLeakyDb = (): DbAdapter => {
+    const boom = async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "业务校验失败", leakyDetails); };
+    return { get: boom, find: boom, findWhere: boom, insert: boom, put: boom, atomicUpdate: boom, remove: boom, transaction: boom };
+  };
+
+  const res = await dispatchCloudAction(
+    { db: throwLeakyDb(), ports: h.ports, app: "mp-weaver", openid: "oid_w_err_1", adminJwtSecret: TEST_SECRET, nowUtcMs: T0 },
+    "weaver.dashboard",
+    {},
+  );
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    const raw = JSON.stringify(res);
+    for (const secret of [enc.encrypted, "6222021234567890789", "sha256_err_detail_idcard", "as1_err_detail_tok", "as1_err_buyer_tok", "as1_abcdef123456", "oid_err_buyer_secret", "oid_err_weaver_secret", "uid_err_secret", "13912349876", "33010619900101123X", "报错买家隐私名", "隐私门牌777号", "隐私门牌蛇形88号", "隐私街道99号", "隐私地址行1", "0571-88889999", "sess_secret_20a", "secret_jwt_hdr", "scrypt$aa$bb", "ENC:V1:", "SCRYPT$", "eyJhbGci", "PRIVATE KEY", "INTERNAL_DB_CONN_STRING"]) {
+      assert.equal(raw.includes(secret), false, `AppError response leaked "${secret}"`);
+    }
+    assert.deepEqual(res.details, {
+      errors: ["普通诊断提示"],
+      nested: [{ packageId: "pkg_diag_ok" }],
+      extId: "6900123456789012345",
+      blockingPackageIds: ["pkg_blk_1"],
+      state: "open",
+    });
+  }
+
+  const allSensitiveDb = (): DbAdapter => {
+    const boom = async () => { throw new AppError(ERROR_CODES.FORBIDDEN, "拒绝访问", { bankCardEncrypted: enc.encrypted, idCardHash: "sha256_only", buyerOpenid: "oid_only" }); };
+    return { get: boom, find: boom, findWhere: boom, insert: boom, put: boom, atomicUpdate: boom, remove: boom, transaction: boom };
+  };
+  const resOnlySensitive = await dispatchCloudAction(
+    { db: allSensitiveDb(), ports: h.ports, app: "mp-weaver", openid: "oid_w_err_2", adminJwtSecret: TEST_SECRET, nowUtcMs: T0 },
+    "weaver.dashboard",
+    {},
+  );
+  assert.equal(resOnlySensitive.ok, false);
+  if (!resOnlySensitive.ok) {
+    assert.equal("details" in resOnlySensitive, false, "all-sensitive AppError.details must collapse to omitted details");
+  }
 });

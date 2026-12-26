@@ -81,7 +81,7 @@ export function decryptBankCard(stored: string, secret?: string, opts?: DecryptB
   throw new AppError(ERROR_CODES.FORBIDDEN, "银行卡密文解密或完整性校验失败");
 }
 type SafeUserKey = keyof Omit<UserDoc, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft">;
-const CLIENT_SAFE_USER_KEYS = [
+export const CLIENT_SAFE_USER_KEYS = [
   "_id", "buyerOpenid", "weaverOpenid", "unionid", "legacyBuyerOpenids", "legacyWeaverOpenids", "legacyUnionids",
   "phone", "nickname", "avatarFileId", "roles", "tags", "verifyLevel", "realName", "bankName", "bankCardLast4",
   "weaverNo", "regionCode", "poolTier", "shippingMode", "pool", "poolRank", "cityQuotaKey", "funnelStage",
