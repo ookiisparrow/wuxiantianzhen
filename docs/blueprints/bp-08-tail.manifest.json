@@ -160,7 +160,7 @@
       "id": "PR-15",
       "title": "抖店导入与发件",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "dependsOn": [],
       "touchPaths": [
@@ -176,7 +176,10 @@
       "branch": "refactor/pr-15-douyin-ingest-dispatch",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-15",
-      "acceptanceSummary": "先迁导入及防重再按需迁地址池、发件、账单；双 CSV、毒丸、重复导入、500 席边界、manual_hold/pickup_scheduled 保护及合成号不外呼全通过。"
+      "acceptanceSummary": "先迁导入及防重再按需迁地址池、发件、账单；双 CSV、毒丸、重复导入、500 席边界、manual_hold/pickup_scheduled 保护及合成号不外呼全通过。",
+      "netProdLines": -28,
+      "cloudBundleBytes": 1481989,
+      "note": "原地收口抖店导入/防重/地址槽位/发件出站号/撤件补发/运费账单边界：单事务解冻防 pickup_scheduled 竞态、终态合成退单防误冻、parentExternalOrderIds 强制 toOutboundDoudianOrderId、reship/logistics 渠道与 fulfillMode 事务复检、账单键单一解析与 500 席去重（生产净减 -28 行，包体 1447.25 KiB，余量 88.75 KiB；OrderSplitStock & DispatchReship 推进至 SYNC_COMMIT=a451145）。"
     },
     {
       "id": "PR-16b",
