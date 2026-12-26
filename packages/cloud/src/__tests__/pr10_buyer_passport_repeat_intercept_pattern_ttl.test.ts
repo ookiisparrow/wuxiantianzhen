@@ -17,31 +17,44 @@ import {
   asPackageId,
   asPatternId,
   asProductId,
+  asRefundId,
   asSkuCode,
   type BagStickerDoc,
   type DispatchOfferDoc,
   type LedgerEntryDoc,
+  type OrderDoc,
   type OrderPackageDoc,
   type PatternDoc,
+  type PaymentDoc,
   type RefundDoc,
   type ShipmentDoc,
   type StyleEnrollmentDoc,
   type UserDoc,
+  type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
   REGISTERED_CLOUD_ACTIONS,
   bagStickerId,
+  claimBuyerPassport,
+  closeUnpaidOrderWithStockRelease,
   createCloudMainHandler,
   createMockExternalPorts,
+  createMpBuyerOrder,
   dispatchCloudAction,
   dispatchOfferId,
+  handleWxPaySuccessWebhook,
+  paymentId,
+  reconcileStuckRefundingDocs,
   reconcileWeaverAccount,
   requestMpBuyerRefund,
   shipmentId,
   styleEnrollmentId,
+  weaverStockId,
   type CloudBaseSdkLike,
+  type DbAdapter,
 } from "../index.ts";
+import { createBuyerOrderWithPrepay } from "../services/buyerPortalService.ts";
 import {
   T0,
   TEST_SECRET,
@@ -52,7 +65,10 @@ import {
   mkPattern,
   mkPkg,
   mkProduct,
+  mkRefund,
   mkShipment,
+  mkSticker,
+  mkStock,
   mkStyle,
   onboardWeaver,
   patchDoc,
@@ -648,4 +664,462 @@ test("PR-10 #34: pattern media uses maxAge=300 temp URLs, strips all cloud:// ID
     prevGlobal.getApp = savedGetApp;
     prevGlobal.wx = savedWx;
   }
+});
+
+test("PR-16b.1: Douyin orders, packages, and refunds never trigger WeChat-exclusive orchestration (wxpay webhook, prepay, refund, confirmReceipt, stuck refund reconcile)", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { userId: wId } = await onboardWeaver(h, {
+    openid: "oid_w_pr16b_iso",
+    phone: "13800050001",
+    weaverNo: "ZJ26161",
+    creditScore: 110,
+    setBankCard: true,
+  });
+  const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_pr16b_iso", "13900050001", h.now);
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_dy_unpaid_16b", { channel: "douyin_online", buyerUserId: buyerId, status: "unpaid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_dy_paid_16b", { channel: "douyin_online", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_16b", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_dy_paid_16b"], externalOrderIds: ["DY_ISO_16B_1"],
+      buyerUserId: buyerId, assignedWeaverId: wId, status: "shipped", shippedAt: h.now - DAY_MS,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_16b", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_DY_16B_1", pickedUpAt: h.now - DAY_MS })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_dy_stuck_16b", "ord_dy_paid_16b", "pkg_dy_16b", {
+      channel: "douyin_online", status: "refunding", createdAt: h.now - 20 * MINUTE_MS,
+    })],
+    [COLLECTIONS.ORDERS, mkOrder("ord_mp_mismatch_16b", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_mismatch_16b", {
+      channel: "douyin_online", poolTarget: "live", orderIds: ["ord_mp_mismatch_16b"], buyerUserId: buyerId, assignedWeaverId: wId, status: "making",
+    })],
+  ]);
+
+  for (const dyOrdId of ["ord_dy_unpaid_16b", "ord_dy_paid_16b"]) {
+    await assert.rejects(
+      () => handleWxPaySuccessWebhook(h.db, { orderId: dyOrdId, wxTransactionId: `WX_DY_${dyOrdId}`, nowUtcMs: h.now + 100 }),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_dy_unpaid_16b")))?.status, "unpaid");
+  assert.equal(await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_mp_ord_dy_unpaid_16b")), null);
+  assert.equal((await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.eventType === "mp_pay")).length, 0);
+
+  let prepayCalls = 0;
+  await assert.rejects(
+    () => createBuyerOrderWithPrepay(
+      h.db,
+      {
+        createJsapiPrepay: async () => {
+          prepayCalls++;
+          return { prepayId: "should_not_run", payParams: {} };
+        },
+      },
+      {
+        buyerUserId: buyerId,
+        buyerOpenid: "oid_b_pr16b_iso",
+        productId: "prod_mto_01",
+        receiverAddrId: addrId,
+        qty: 1,
+        nowUtcMs: h.now + 150,
+        createOrder: async () => ({
+          reused: false,
+          timeExpireIso: new Date(h.now + 15 * MINUTE_MS).toISOString(),
+          order: { _id: "ord_dy_unpaid_16b", channel: "douyin_online" as const, skuCode: "TZ-SASA-01", createdAt: h.now },
+          payment: { _id: paymentId("ord_dy_unpaid_16b"), mchId: "MCH_1", outTradeNo: "WXTZ_DY", amountFen: asFen(5800), status: "init" as const },
+        }),
+      },
+    ),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.equal(prepayCalls, 0, "Douyin order must NEVER call WeChat JSAPI prepay");
+
+  let wxRefundCalls = 0;
+  let cancelPickupCalls = 0;
+  for (const oid of ["ord_dy_paid_16b", "ord_mp_mismatch_16b"]) {
+    await assert.rejects(
+      () => requestMpBuyerRefund(h.db, {
+        orderId: oid,
+        buyerUserId: buyerId,
+        reason: "跨渠道退单测试",
+        paymentPort: { initiateRefund: async () => { wxRefundCalls++; return { wxRefundId: "NO", status: "SUCCESS" }; } },
+        logisticsPort: { cancelPickup: async () => { cancelPickupCalls++; } },
+        nowUtcMs: h.now + 200,
+      }),
+      (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
+  assert.equal(wxRefundCalls, 0);
+  assert.equal(cancelPickupCalls, 0);
+
+  const confirmErr = await h.buyerErr("oid_b_pr16b_iso", "buyer.confirmReceipt", { packageId: "pkg_dy_16b" }, h.now + 250);
+  assert.equal(confirmErr.code, ERROR_CODES.VALIDATION_ERROR);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_dy_16b")))?.status, "shipped");
+
+  const buyerList = await h.buyer<{ orders: Array<{ order: { _id: string; channel?: string } }> }>("oid_b_pr16b_iso", "buyer.listOrders", {}, h.now + 260);
+  assert.ok(buyerList.orders.every((item) => item.order.channel === "mp_wechat"), "buyer.listOrders must exclude Douyin orders");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_mp_stuck_16b", { channel: "mp_wechat", buyerUserId: buyerId, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mp_stuck_16b", {
+      channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_mp_stuck_16b"], buyerUserId: buyerId, assignedWeaverId: wId, status: "cancelled_made",
+    })],
+    [COLLECTIONS.REFUNDS, mkRefund("ref_mp_stuck_16b", "ord_mp_stuck_16b", "pkg_mp_stuck_16b", {
+      channel: "mp_wechat", trigger: "buyer_in_making", status: "refunding", createdAt: h.now - 20 * MINUTE_MS,
+    })],
+  ]);
+  const recRes = await reconcileStuckRefundingDocs(h.db, {
+    initiateRefund: async () => ({ wxRefundId: "WX_REC_16B", status: "SUCCESS" }),
+    queryRefund: async () => ({ wxRefundId: "WX_REC_16B", status: "SUCCESS" }),
+  }, h.now + 300);
+  assert.equal(recRes.checked, 1);
+  assert.equal(recRes.completed, 1);
+  assert.deepEqual(recRes.processedIds, ["ref_mp_stuck_16b"]);
+  assert.equal(recRes.errors.length, 0);
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId("ref_dy_stuck_16b")))?.status, "refunding");
+  assert.equal((await h.db.find(COLLECTIONS.NOTIFICATIONS, (n) => (n as { scene?: string }).scene === "wx_refund_reconcile_error")).length, 0);
+});
+
+test("PR-16b.2: passport TOCTOU/split-owner guards, concurrent refund/pickup CAS, closed-order reopen cleanup, tx.insert idempotency rollback, and post-prepay CAS", async () => {
+  const h = createHarness({ now: T0 });
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { userId: wId } = await onboardWeaver(h, {
+    openid: "oid_w_pr16b_2",
+    phone: "13800050002",
+    weaverNo: "ZJ26162",
+    creditScore: 110,
+    setBankCard: true,
+  });
+  const { userId: wId2 } = await onboardWeaver(h, {
+    openid: "oid_w_pr16b_2b",
+    phone: "13800050009",
+    weaverNo: "ZJ26169",
+    creditScore: 110,
+    setBankCard: true,
+  });
+  const { buyerId: bAId, addrId: addrA } = await seedBuyerWithAddr(h, "oid_b_pr16b_2a", "13900050002", h.now);
+  const { buyerId: bBId } = await seedBuyerWithAddr(h, "oid_b_pr16b_2b", "13900050003", h.now);
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split_pass_16b", {
+      channel: "douyin_online", poolTarget: "live", assignedWeaverId: wId, bagQrCode: "ZJ26162-B261220-001",
+      status: "shipped", shippedAt: h.now, passportClaimedByUserId: bBId, passportClaimedAt: h.now,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_split_pass_16b", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "ZT_SPLIT_16B", pickedUpAt: h.now })],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("ZJ26162-B261220-001", wId, {
+      status: "bound", boundPackageId: asPackageId("pkg_split_pass_16b"), boundAt: h.now,
+      passportClaimedByUserId: bAId, passportClaimedAt: h.now,
+    })],
+  ]);
+  await assert.rejects(
+    () => claimBuyerPassport(h.db, { buyerUserId: bAId, bagQrCode: "ZJ26162-B261220-001", nowUtcMs: h.now + 100 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.FORBIDDEN,
+  );
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_toctou_pass_16b", {
+      channel: "mp_wechat", poolTarget: "mp", buyerUserId: bAId, assignedWeaverId: wId,
+      bagQrCode: "ZJ26162-B261220-002", status: "shipped", shippedAt: h.now,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_toctou_pass_16b", { status: "in_transit", trackingNo: "ZT_TOCTOU_16B", pickedUpAt: h.now })],
+    [COLLECTIONS.BAG_STICKERS, mkSticker("ZJ26162-B261220-002", wId, {
+      status: "bound", boundPackageId: asPackageId("pkg_toctou_pass_16b"), boundAt: h.now,
+    })],
+  ]);
+  let injectedCancel = false;
+  const wrappedDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: Parameters<Parameters<DbAdapter["transaction"]>[0]>[0]) => Promise<T>): Promise<T> => {
+          if (!injectedCancel) {
+            injectedCancel = true;
+            await patchDoc<OrderPackageDoc>(h.db, COLLECTIONS.ORDER_PACKAGES, "pkg_toctou_pass_16b", { status: "cancelled_made" });
+          }
+          return target.transaction<T>(fn);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await assert.rejects(
+    () => claimBuyerPassport(wrappedDb, { buyerUserId: bAId, bagQrCode: "ZJ26162-B261220-002", nowUtcMs: h.now + 200 }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await h.db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId("ZJ26162-B261220-002")))?.passportClaimedByUserId, undefined);
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_race_ref_16b", { channel: "mp_wechat", buyerUserId: bAId, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_race_ref_16b", {
+      channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_race_ref_16b"], buyerUserId: bAId, assignedWeaverId: wId, status: "making",
+    })],
+  ]);
+  let injectedShip = false;
+  const raceRefundDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: Parameters<Parameters<DbAdapter["transaction"]>[0]>[0]) => Promise<T>): Promise<T> => {
+          if (!injectedShip) {
+            injectedShip = true;
+            await putMany(h.db, [
+              [COLLECTIONS.SHIPMENTS, mkShipment("pkg_race_ref_16b", { status: "in_transit", trackingNo: "ZT_RACE_16B", pickedUpAt: h.now + 250 })],
+              [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_race_ref_16b", {
+                channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_race_ref_16b"], buyerUserId: bAId, assignedWeaverId: wId,
+                status: "shipped", shippedAt: h.now + 250,
+              })],
+            ]);
+          }
+          return target.transaction<T>(fn);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const committedRef = await requestMpBuyerRefund(raceRefundDb, {
+    orderId: "ord_race_ref_16b",
+    buyerUserId: bAId,
+    reason: "刚发出就不想要了",
+    nowUtcMs: h.now + 300,
+  });
+  assert.equal(committedRef.trigger, "in_transit_intercept");
+  assert.equal(committedRef.weaverCraftPolicy, "none");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_race_ref_16b")))?.aftersaleState, "in_transit_intercept");
+
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, mkOrder("ord_race_pick_16b", { channel: "mp_wechat", buyerUserId: bAId, status: "paid", totalPaidFen: asFen(5800) })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_race_pick_16b", {
+      channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_race_pick_16b"], buyerUserId: bAId, assignedWeaverId: wId, status: "making",
+    })],
+  ]);
+  let injectedPickup = false;
+  const racePickupRefundDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: Parameters<Parameters<DbAdapter["transaction"]>[0]>[0]) => Promise<T>): Promise<T> => {
+          if (!injectedPickup) {
+            injectedPickup = true;
+            await putMany(h.db, [
+              [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_race_pick_16b", {
+                channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_race_pick_16b"], buyerUserId: bAId, assignedWeaverId: wId, status: "ready_to_ship",
+              })],
+              [COLLECTIONS.SHIPMENTS, mkShipment("pkg_race_pick_16b", { status: "pickup_scheduled", kuaidi100TaskId: "kd_live_16b" })],
+            ]);
+          }
+          return target.transaction<T>(fn);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await assert.rejects(
+    () => requestMpBuyerRefund(racePickupRefundDb, {
+      orderId: "ord_race_pick_16b",
+      buyerUserId: bAId,
+      reason: "封袋并发退款",
+      logisticsPort: { cancelPickup: async () => {} },
+      nowUtcMs: h.now + 350,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+
+  const created = await createMpBuyerOrder(h.db, {
+    buyerUserId: bAId,
+    productId: "prod_mto_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    preferredWeaverShortCode: "ZJ26162",
+    idempotencyKey: "idem_pay_status_16b",
+    nowUtcMs: h.now + 400,
+  });
+  await patchDoc<PaymentDoc>(h.db, COLLECTIONS.PAYMENTS, created.payment._id, { status: "paid", paidAt: h.now + 410 });
+  await assert.rejects(
+    () => createMpBuyerOrder(h.db, {
+      buyerUserId: bAId,
+      productId: "prod_mto_01",
+      receiverAddrId: addrA,
+      qty: 1,
+      mchId: "MCH_16B",
+      idempotencyKey: "idem_pay_status_16b",
+      nowUtcMs: h.now + 420,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+  await patchDoc<PaymentDoc>(h.db, COLLECTIONS.PAYMENTS, created.payment._id, { status: "closed" });
+  await assert.rejects(
+    () => createMpBuyerOrder(h.db, {
+      buyerUserId: bAId,
+      productId: "prod_mto_01",
+      receiverAddrId: addrA,
+      qty: 1,
+      mchId: "MCH_16B",
+      idempotencyKey: "idem_pay_status_16b",
+      nowUtcMs: h.now + 430,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+
+  await patchDoc<OrderDoc>(h.db, COLLECTIONS.ORDERS, created.order._id, { status: "closed" });
+  const reopened = await createMpBuyerOrder(h.db, {
+    buyerUserId: bAId,
+    productId: "prod_mto_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    idempotencyKey: "idem_pay_status_16b",
+    nowUtcMs: h.now + 440,
+  });
+  const reopenedDbOrd = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, reopened.order._id);
+  assert.equal(reopenedDbOrd?.preferredWeaverShortCode, undefined);
+  assert.equal(reopenedDbOrd?.preferredWeaverId, undefined);
+
+  await putMany(h.db, [
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wId, "TZ-SASA-01", { availableQty: 1, reservedQty: 0, oldestCreatedAt: h.now })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wId2, "TZ-SASA-01", { availableQty: 1, reservedQty: 0, oldestCreatedAt: h.now + 10 })],
+  ]);
+  const winnerRs = await createMpBuyerOrder(h.db, {
+    buyerUserId: bAId,
+    productId: "prod_rs_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    idempotencyKey: "idem_rs_race_16b",
+    nowUtcMs: h.now + 500,
+  });
+  let skipFirstOrdGet = true;
+  const idemRaceDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return async (col: Parameters<DbAdapter["get"]>[0], id: Parameters<DbAdapter["get"]>[1]) => {
+          if (skipFirstOrdGet && col === COLLECTIONS.ORDERS && id === winnerRs.order._id) {
+            skipFirstOrdGet = false;
+            return null;
+          }
+          return target.get(col, id);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const racedRs = await createMpBuyerOrder(idemRaceDb, {
+    buyerUserId: bAId,
+    productId: "prod_rs_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    idempotencyKey: "idem_rs_race_16b",
+    nowUtcMs: h.now + 510,
+  });
+  assert.equal(racedRs.reused, true);
+  assert.equal(racedRs.reservedStockDocId, winnerRs.reservedStockDocId);
+  const w2StockAfterRace = await h.db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(wId2, "TZ-SASA-01"));
+  assert.deepEqual([w2StockAfterRace?.availableQty, w2StockAfterRace?.reservedQty], [1, 0]);
+
+  const paidMidFlightOrd = await createMpBuyerOrder(h.db, {
+    buyerUserId: bAId,
+    productId: "prod_mto_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    idempotencyKey: "idem_midflight_paid_16b",
+    nowUtcMs: h.now + 550,
+  });
+  await assert.rejects(
+    () => createBuyerOrderWithPrepay(
+      h.db,
+      {
+        createJsapiPrepay: async () => {
+          await handleWxPaySuccessWebhook(h.db, { orderId: paidMidFlightOrd.order._id, wxTransactionId: "WX_MID_16B", nowUtcMs: h.now + 560 });
+          return { prepayId: "stale_prepay_mid_16b", payParams: { package: "prepay_id=stale_prepay_mid_16b" } };
+        },
+      },
+      {
+        buyerUserId: bAId,
+        buyerOpenid: "oid_b_pr16b_2a",
+        productId: "prod_mto_01",
+        receiverAddrId: addrA,
+        qty: 1,
+        nowUtcMs: h.now + 555,
+        createOrder: async () => ({ ...paidMidFlightOrd, reused: true }),
+      },
+    ),
+    (err: unknown) => (err as { code?: string })?.code === ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  );
+
+  const splitBrainOrd = await createMpBuyerOrder(h.db, {
+    buyerUserId: bAId,
+    productId: "prod_mto_01",
+    receiverAddrId: addrA,
+    qty: 1,
+    mchId: "MCH_16B",
+    idempotencyKey: "idem_split_prepay_16b",
+    nowUtcMs: h.now + 580,
+  });
+  const splitRes = await createBuyerOrderWithPrepay(
+    h.db,
+    {
+      createJsapiPrepay: async () => {
+        await patchDoc<PaymentDoc>(h.db, COLLECTIONS.PAYMENTS, splitBrainOrd.payment._id, {
+          prepayId: "PREPAY_WIN_16B",
+          prepayPayParams: { package: "prepay_id=PREPAY_WIN_16B" },
+          prepayCreatedAt: h.now + 585,
+        });
+        return { prepayId: "PREPAY_LOSE_16B", payParams: { package: "prepay_id=PREPAY_LOSE_16B" } };
+      },
+    },
+    {
+      buyerUserId: bAId,
+      buyerOpenid: "oid_b_pr16b_2a",
+      productId: "prod_mto_01",
+      receiverAddrId: addrA,
+      qty: 1,
+      nowUtcMs: h.now + 590,
+      createOrder: async () => ({ ...splitBrainOrd, reused: true }),
+    },
+  );
+  assert.equal(splitRes.payment.prepayId, "PREPAY_WIN_16B");
+  assert.equal(splitRes.prepay.prepayId, "PREPAY_WIN_16B");
+
+  await closeUnpaidOrderWithStockRelease(h.db, {
+    orderId: winnerRs.order._id,
+    paymentId: winnerRs.payment._id,
+    reservedStockDocId: winnerRs.reservedStockDocId,
+    nowUtcMs: h.now + 600,
+  });
+  let reopenedInsideWxPay = false;
+  const wxPayReopenDb: DbAdapter = new Proxy(h.db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: Parameters<Parameters<DbAdapter["transaction"]>[0]>[0]) => Promise<T>): Promise<T> => {
+          if (!reopenedInsideWxPay) {
+            reopenedInsideWxPay = true;
+            await createMpBuyerOrder(h.db, {
+              buyerUserId: bAId,
+              productId: "prod_rs_01",
+              receiverAddrId: addrA,
+              qty: 1,
+              mchId: "MCH_16B",
+              idempotencyKey: "idem_rs_race_16b",
+              nowUtcMs: h.now + 610,
+            });
+          }
+          return target.transaction<T>(fn);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const reopenedPayRes = await handleWxPaySuccessWebhook(wxPayReopenDb, {
+    orderId: winnerRs.order._id,
+    wxTransactionId: "WX_REOPEN_RS_16B",
+    nowUtcMs: h.now + 620,
+  });
+  assert.equal(reopenedPayRes.manualHoldReason, undefined);
+  const reopenedPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId(reopenedPayRes.packageId));
+  assert.equal(reopenedPkg?.status, "waiting_dispatch");
+  assert.equal(reopenedPkg?.isReadyStockReuse, true);
 });
