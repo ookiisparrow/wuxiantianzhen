@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, PACKAGE_STATUS_GROUPS, REGION_LABELS, REQUIRED_APPLICABLE_AGE, ZERO_FEN, ZERO_PROFIT_MAX_MARGIN_FEN, addFen, asAddressId, asBagStickerBatchId, asNonNegativeFen, asPatternId, asPatternModuleId, asPositiveFen, asProductId, asSkuCode, asYarnCode,
-  canTransition, composeModularPatternAndBom, computeMinBreakEvenPriceFen, computeStyleMaterialCostFen, findForbiddenTitleWords, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
+  canTransition, composeModularPatternAndBom, computeMinBreakEvenPriceFen, computeStyleMaterialCostFen, findForbiddenTitleWords, formatCstCompactYmd, formatDoudianAddressAlias, normalizeDoudianShopId,
   validateCrochetPattern, validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
   type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PackageId, type PatternDoc, type PatternId, type PatternModuleDoc, type PatternStep, type PatternValidationWarning,
-  type PhotoReviewDoc, type ProductDoc, type ProductId, type ShipmentDoc, type SkuCode, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type WeaverStockDoc,
+  type PhotoReviewDoc, type ProductDoc, type ProductId, type ShipmentDoc, type SkuCode, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type UserId, type VerifyLevel, type WeaverStockDoc,
   type YarnBomEntry, type YarnCatalogDoc, type YarnPriceSpec, type RegionCode
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
-import { assertNotSelfOrder, normalizeChinaMobilePhone } from "../kit/auth.ts";
+import { assertNotSelfOrder, buildNewUserDoc, normalizeChinaMobilePhone, patchUserFieldsAtomic, withAllocatedWeaverShortCodeTx, type UserFieldPatch } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, isHardProtectedConfigKey, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
 import { encryptBankCard } from "../kit/crypto.ts";
@@ -673,8 +673,8 @@ async function loadApprovedWeaver(db: DbAdapter, userId: UserId, errMsg: string)
   if (!user || user.funnelStage !== "approved") throw new AppError(ERROR_CODES.VALIDATION_ERROR, errMsg);
   return user;
 }
-async function updateApprovedWeaver(db: DbAdapter, userId: UserId, guard: (u: UserDoc) => boolean, mutate: (u: UserDoc) => UserDoc, conflictMsg: string): Promise<UserDoc> {
-  const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, guard, mutate);
+async function updateApprovedWeaver(db: DbAdapter, userId: UserId, guard: (u: UserDoc) => boolean, patch: (u: UserDoc) => UserFieldPatch, now: number, conflictMsg: string): Promise<UserDoc> {
+  const upd = await patchUserFieldsAtomic(db, userId, patch, { guard, nowUtcMs: now });
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return upd.doc;
 }
@@ -694,13 +694,16 @@ export async function promoteWeaverPoolService(db: DbAdapter, params: { userId: 
   if (pool === "live") {
     const primaryAddr = await resolveDefaultWeaverSendAddress(db, user), targetShop = normalizeDoudianShopId(params.doudianShopId ?? user.doudianShopId);
     await assertDoudianLiveSlotReady(db, user, targetShop, primaryAddr);
-    const nextSyncState: DoudianAddrSyncState = params.markSynced || (user.pool === "live" && normalizeDoudianShopId(user.doudianShopId) === targetShop && user.doudianAddrSyncState === "synced") ? "synced" : "pending_sync";
-    return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved" && u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({ ...u, pool: "live", doudianShopId: targetShop, doudianAddrSyncState: nextSyncState, doudianAddressAlias: buildDoudianAlias(user, targetShop, primaryAddr, user.fallbackCarrierTag), updatedAt: now }), "切换抖店 live 池状态并发冲突，请重试");
+    return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved" && u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({
+      pool: "live", doudianShopId: targetShop,
+      doudianAddrSyncState: params.markSynced || (u.pool === "live" && normalizeDoudianShopId(u.doudianShopId) === targetShop && u.doudianAddrSyncState === "synced") ? "synced" : "pending_sync",
+      doudianAddressAlias: buildDoudianAlias(u, targetShop, primaryAddr, u.fallbackCarrierTag),
+    }), now, "切换抖店 live 池状态并发冲突，请重试");
   }
   if (user.pool === "live") await assertLock1ZeroInFlightDouyin(db, userId, "移出抖店 live 池");
   return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved", (u) => ({
-    ...u, pool: "mp", ...(u.doudianAddrSyncState && u.doudianAddrSyncState !== "cold_evicted" && u.doudianAddrSyncState !== "retired" ? { doudianAddrSyncState: "cold_evicted" as const } : {}), updatedAt: now,
-  }), "切换小程序 mp 池状态并发冲突，请重试");
+    pool: "mp", ...(u.doudianAddrSyncState && u.doudianAddrSyncState !== "cold_evicted" && u.doudianAddrSyncState !== "retired" ? { doudianAddrSyncState: "cold_evicted" as const } : {}),
+  }), now, "切换小程序 mp 池状态并发冲突，请重试");
 }
 export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { userId: UserId; state: DoudianAddrSyncState; doudianShopId?: string; fallbackCarrierTag?: string; markAddressDeleted?: boolean; now?: number }): Promise<UserDoc> {
   const now = params.now ?? Date.now(), { userId, state } = params;
@@ -710,16 +713,16 @@ export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { u
   const existingUser = canUpdateRetiredExited && rawUser ? rawUser : await loadApprovedWeaver(db, userId, "织女尚未通过准入漏斗，无法同步抖店地址态");
   const primaryAddr = await resolveDefaultWeaverSendAddress(db, existingUser), resolvedShop = normalizeDoudianShopId(params.doudianShopId ?? existingUser.doudianShopId);
   if (state === "synced") await assertDoudianLiveSlotReady(db, existingUser, resolvedShop, primaryAddr);
-  const resolvedFallbackTag = params.fallbackCarrierTag !== undefined ? params.fallbackCarrierTag.trim() || undefined : existingUser.fallbackCarrierTag;
-  const deletedAtPatch = (state === "cold_evicted" || state === "retired") && params.markAddressDeleted
-    ? { doudianAddressDeletedAt: now }
-    : state === "synced"
-      ? { doudianAddressDeletedAt: undefined }
-      : {};
+  const deletedAtPatch = (state === "cold_evicted" || state === "retired") && params.markAddressDeleted ? { doudianAddressDeletedAt: now } : state === "synced" ? { doudianAddressDeletedAt: undefined } : {};
   const nextPool = state === "synced" ? "live" : (state === "cold_evicted" || state === "retired") ? "mp" : undefined;
-  return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved" || (state === "retired" && u.doudianAddrSyncState === "retired"), (u) => ({
-    ...u, pool: nextPool ?? u.pool, doudianShopId: resolvedShop, doudianAddrSyncState: state, doudianAddressAlias: buildDoudianAlias(existingUser, resolvedShop, primaryAddr, resolvedFallbackTag), fallbackCarrierTag: resolvedFallbackTag, ...deletedAtPatch, updatedAt: now,
-  }), "抖店地址态更新冲突，请重试");
+  return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved" || (state === "retired" && u.doudianAddrSyncState === "retired"), (u) => {
+    const liveShop = params.doudianShopId !== undefined ? resolvedShop : normalizeDoudianShopId(u.doudianShopId);
+    const resolvedFallbackTag = params.fallbackCarrierTag !== undefined ? params.fallbackCarrierTag.trim() || undefined : u.fallbackCarrierTag;
+    return {
+      ...(nextPool ? { pool: nextPool } : {}), doudianShopId: liveShop, doudianAddrSyncState: state,
+      doudianAddressAlias: buildDoudianAlias(u, liveShop, primaryAddr, resolvedFallbackTag), fallbackCarrierTag: resolvedFallbackTag, ...deletedAtPatch,
+    };
+  }, now, "抖店地址态更新冲突，请重试");
 }
 export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: { userId: UserId; doudianShopId?: string; allowDirtyAddressReplace?: boolean }) {
   const { userId } = params;
@@ -847,73 +850,91 @@ export async function upsertWeaverProfileService(
   db: DbAdapter, input: UpsertWeaverProfileInput, opts: { bankCryptoSecret?: string; now?: number } = {},
 ): Promise<{ user: UserDoc; address: AddressDoc; stockCount: number }> {
   const now = opts.now ?? Date.now(), userId = input.userId ?? newUserId();
-  const phone = normalizeChinaMobilePhone(input.phone.trim()), realName = input.realName.trim();
-  const nickname = input.nickname?.trim() || realName, weaverNo = input.weaverNo.trim().toUpperCase();
-  if (!isValidWeaverShortCode(weaverNo)) {
-    vErr(`织女短码格式非法（须为 7 位省码+2位年份+3位避4序号，如 ZJ26101）：${weaverNo}`);
-  }
-  const regionCode: RegionCode = input.regionCode && (VALID_REGION_CODES as readonly string[]).includes(input.regionCode) ? input.regionCode : "jzh";
-  const pool = input.pool ?? "live", shippingMode = input.shippingMode ?? "auto_pickup";
-  if (pool === "live" && shippingMode !== "auto_pickup") vErr("抖店 live 池仅允许上门取件（auto_pickup）模式的织女");
-  const doudianShopId = pool === "live" ? normalizeDoudianShopId(input.doudianShopId) : undefined;
-  const doudianAddrSyncState: DoudianAddrSyncState | undefined = pool === "live" ? (input.doudianAddrSyncState ?? "pending_sync") : undefined;
-  const acceptingOrders = input.acceptingOrders ?? true, dailyCapacityMin = input.dailyCapacityMin ?? 360;
-  const creditScore = input.creditScore ?? 110, tags = input.tags ?? [];
-  const addrIn = input.sendAddress, province = addrIn.province.trim();
-  const city = addrIn.city.trim(), district = addrIn.district?.trim() ?? "";
+  const phone = normalizeChinaMobilePhone(input.phone), realName = input.realName.trim();
+  const explicitNickname = input.nickname?.trim() || undefined, weaverNo = input.weaverNo.trim().toUpperCase();
+  const explicitRegionCode: RegionCode | undefined = input.regionCode && (VALID_REGION_CODES as readonly string[]).includes(input.regionCode) ? input.regionCode : undefined;
+  const explicitBankName = input.bankName?.trim() || undefined, plainCard = input.bankCardNo?.trim(), tags = input.tags ?? [];
+  const addrIn = input.sendAddress, province = addrIn.province.trim(), city = addrIn.city.trim(), district = addrIn.district?.trim() ?? "";
   const detail = addrIn.detail.trim(), contactName = addrIn.contactName?.trim() || realName;
-  const rawContactPhone = addrIn.contactPhone?.trim(), contactPhone = rawContactPhone ? normalizeChinaMobilePhone(rawContactPhone) : phone;
-  const [existing, phoneHits, noHits] = await Promise.all([
-    db.get<UserDoc>(COLLECTIONS.USERS, userId), db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone }, undefined, { limit: 2 }), db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo }, undefined, { limit: 2 }),
+  const contactPhone = addrIn.contactPhone?.trim() ? normalizeChinaMobilePhone(addrIn.contactPhone) : phone;
+  const [existing, phoneHits] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, userId), db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone }, undefined, { limit: 2 }),
   ]);
   if (phoneHits.some((u) => u._id !== userId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `手机号 ${phone} 已被其他账号占用`);
-  if (noHits.some((u) => u._id !== userId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被其他账号占用`);
-  const addrId = asAddressId(existing?.defaultSendAddrId ?? `addr_${userId}`);
+  const existingAddr = existing ? await resolveDefaultWeaverSendAddress(db, existing) : null;
+  const preAddrId = existingAddr?._id ?? asAddressId(existing?.defaultSendAddrId ?? `addr_${userId}`);
+  const addrMutated = Boolean(existingAddr && (existingAddr.contactName !== contactName || existingAddr.contactPhone !== contactPhone || existingAddr.province !== province || existingAddr.city !== city || existingAddr.district !== district || existingAddr.detail !== detail));
+  const resolvePoolSpec = (base: UserDoc | null, resolvedNo: string) => {
+    const pool = input.pool ?? base?.pool ?? "live", shippingMode = input.shippingMode ?? base?.shippingMode ?? "auto_pickup";
+    if (pool === "live" && shippingMode !== "auto_pickup") vErr("抖店 live 池仅允许上门取件（auto_pickup）模式的织女");
+    if (pool === "live" && (input.doudianAddrSyncState === "cold_evicted" || input.doudianAddrSyncState === "retired")) vErr("抖店 live 池不可设置地址态为 cold_evicted 或 retired");
+    const shopId = pool === "live" ? normalizeDoudianShopId(input.doudianShopId ?? base?.doudianShopId) : undefined;
+    const keepSynced = Boolean(
+      pool === "live" && base?.pool === "live" && base.doudianAddrSyncState === "synced"
+      && normalizeDoudianShopId(base.doudianShopId) === shopId && base.realName === realName
+      && (!base.weaverNo || base.weaverNo.trim().toUpperCase() === resolvedNo) && !addrMutated,
+    );
+    let syncState: DoudianAddrSyncState | undefined;
+    if (pool === "live") syncState = input.doudianAddrSyncState ?? (keepSynced ? "synced" : "pending_sync");
+    else if (base?.pool === "live") syncState = base.doudianAddrSyncState && base.doudianAddrSyncState !== "cold_evicted" && base.doudianAddrSyncState !== "retired" ? "cold_evicted" : base.doudianAddrSyncState;
+    return { pool, shippingMode, shopId, syncState };
+  };
+  const pre = resolvePoolSpec(existing, weaverNo);
+  let lock1Verified = false;
   if (existing?.pool === "live") {
-    const existingAddr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, addrId);
-    const addrMutated = Boolean(existingAddr && (existingAddr.contactName !== contactName || existingAddr.contactPhone !== contactPhone || existingAddr.province !== province || existingAddr.city !== city || existingAddr.district !== district || existingAddr.detail !== detail));
-    if (pool !== "live" || normalizeDoudianShopId(existing.doudianShopId) !== doudianShopId || doudianAddrSyncState === "cold_evicted" || doudianAddrSyncState === "retired" || (existing.doudianAddrSyncState === "synced" && (addrMutated || existing.realName !== realName || existing.weaverNo !== weaverNo))) {
+    const profileIdentityChanged = addrMutated || existing.realName !== realName || (Boolean(existing.weaverNo) && existing.weaverNo!.trim().toUpperCase() !== weaverNo);
+    const syncDowngraded = existing.doudianAddrSyncState === "synced" && pre.syncState !== "synced";
+    if (pre.pool !== "live" || normalizeDoudianShopId(existing.doudianShopId) !== pre.shopId || pre.syncState === "cold_evicted" || pre.syncState === "retired" || syncDowngraded || profileIdentityChanged) {
       await assertLock1ZeroInFlightDouyin(db, userId, "修改抖店排产池、店铺、同步态或已同步发件地址");
+      lock1Verified = true;
     }
   }
-  const addressDoc: AddressDoc = { _id: addrId, ownerUserId: userId, type: "weaver_send", contactName, contactPhone, province, city, district, detail, isDefault: true, createdAt: now, updatedAt: now };
-  if (pool === "live" && doudianShopId) {
-    const occupied = await countOccupiedDoudianShopSlots(db, doudianShopId, userId);
-    if (occupied >= MAX_DOUDIAN_SHOP_ACTIVE_SLOTS) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `抖店 ${doudianShopId} 活跃地址槽位已满（${occupied}/${MAX_DOUDIAN_SHOP_ACTIVE_SLOTS}）`);
+  if (pre.pool === "live" && pre.shopId) {
+    const occupied = await countOccupiedDoudianShopSlots(db, pre.shopId, userId);
+    if (occupied >= MAX_DOUDIAN_SHOP_ACTIVE_SLOTS) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `抖店 ${pre.shopId} 活跃地址槽位已满（${occupied}/${MAX_DOUDIAN_SHOP_ACTIVE_SLOTS}）`);
   }
-  let bankCardEncrypted = existing?.bankCardEncrypted, bankCardLast4 = existing?.bankCardLast4;
-  const bankName = input.bankName?.trim() || existing?.bankName, plainCard = input.bankCardNo?.trim();
+  let newBankCard: { encrypted: string; last4: string } | undefined;
   if (plainCard) {
     const secret = (opts.bankCryptoSecret ?? "").trim();
     if (!secret) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "未配置银行卡加密密钥，无法保存卡号");
-    ({ encrypted: bankCardEncrypted, last4: bankCardLast4 } = encryptBankCard(plainCard, secret));
+    newBankCard = encryptBankCard(plainCard, secret);
   }
-  const doudianAddressAlias = pool === "live" && doudianShopId ? formatDoudianAddressAlias({ shopId: doudianShopId, weaverNo, realName, fallbackCarrierTag: existing?.fallbackCarrierTag }) : existing?.doudianAddressAlias;
-  const userDoc: UserDoc = {
-    ...(existing ?? {}), _id: userId, phone, nickname, realName, roles: [...new Set([...(existing?.roles ?? []), "weaver" as const])], verifyLevel: bankCardEncrypted ? "payee" : (existing?.verifyLevel ?? "phone"),
-    ...(bankName ? { bankName } : {}), ...(bankCardLast4 ? { bankCardLast4 } : {}), ...(bankCardEncrypted ? { bankCardEncrypted } : {}),
-    pool, weaverNo, funnelStage: "approved", regionCode, cityQuotaKey: `${province}-${city}`, acceptingOrders, dailyCapacityMin, creditScore, shippingMode,
-    ...(doudianShopId ? { doudianShopId } : {}), ...(doudianAddrSyncState ? { doudianAddrSyncState } : {}), ...(doudianAddressAlias ? { doudianAddressAlias } : {}),
-    defaultSendAddrId: addrId, tags: tags.length > 0 ? tags : (existing?.tags ?? []), acceptsTrial: existing?.acceptsTrial ?? false, restDays: existing?.restDays ?? [],
-    stockQuota: existing?.stockQuota ?? {}, speedFactor: existing?.speedFactor ?? 1.0, consecutiveTimeouts: existing?.consecutiveTimeouts ?? 0, createdAt: existing?.createdAt ?? now, updatedAt: now,
+  const buildProfilePatch = (cur: UserDoc, resolvedNo: string, resolvedAddrId: AddressDoc["_id"]): UserFieldPatch => {
+    const { pool, shippingMode, shopId, syncState } = resolvePoolSpec(cur, resolvedNo);
+    const alias = pool === "live" && shopId ? formatDoudianAddressAlias({ shopId, weaverNo: resolvedNo, realName, fallbackCarrierTag: cur.fallbackCarrierTag }) : cur.doudianAddressAlias;
+    const verifyLevel: VerifyLevel = cur.verifyLevel === "full" ? "full" : (newBankCard || cur.bankCardEncrypted || cur.verifyLevel === "payee") ? "payee" : "phone";
+    return {
+      phone, realName, ...(explicitNickname ? { nickname: explicitNickname } : (!cur.nickname ? { nickname: realName } : {})),
+      roles: cur.roles.includes("weaver") ? cur.roles : [...cur.roles, "weaver"], verifyLevel,
+      ...(explicitBankName ? { bankName: explicitBankName } : {}), ...(newBankCard ? { bankCardLast4: newBankCard.last4, bankCardEncrypted: newBankCard.encrypted } : {}),
+      pool, weaverNo: resolvedNo, funnelStage: "approved", ...(explicitRegionCode ? { regionCode: explicitRegionCode } : (!cur.regionCode ? { regionCode: "jzh" } : {})),
+      cityQuotaKey: `${province}-${city}`, shippingMode, defaultSendAddrId: resolvedAddrId,
+      ...(input.acceptingOrders !== undefined ? { acceptingOrders: input.acceptingOrders } : {}),
+      ...(input.dailyCapacityMin !== undefined ? { dailyCapacityMin: input.dailyCapacityMin } : (cur.dailyCapacityMin <= 0 ? { dailyCapacityMin: 360 } : {})),
+      ...(input.creditScore !== undefined ? { creditScore: input.creditScore } : {}),
+      ...(shopId ? { doudianShopId: shopId } : {}), ...(syncState ? { doudianAddrSyncState: syncState } : {}), ...(syncState === "synced" ? { doudianAddressDeletedAt: undefined } : {}),
+      ...(alias ? { doudianAddressAlias: alias } : {}), ...(tags.length > 0 ? { tags } : {}),
+    };
   };
-  const { finalUserDoc, stockCount } = await db.transaction(async (tx) => {
-    const resKey = `weaverNo_${weaverNo}`;
-    const existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
-    if (existingRes) {
-      const owner = readConfigValue<string | undefined>(existingRes, "ownerUserId", undefined);
-      if (owner && owner !== userId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被占用`);
-    } else if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: resKey, ownerUserId: userId, weaverNo, value: { ownerUserId: userId, weaverNo }, updatedAt: now })).inserted) {
-      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被占用`);
-    }
+  const { finalUserDoc, savedAddress, stockCount } = await withAllocatedWeaverShortCodeTx(db, {
+    userId, existingWeaverNo: existing?.weaverNo, explicitWeaverNo: weaverNo, retryOnUserConflict: true, nowUtcMs: now,
+  }, async (tx, resolvedWeaverNo, liveUser) => {
+    const resolvedAddrId = liveUser?.defaultSendAddrId ?? preAddrId;
+    const addressDoc: AddressDoc = { _id: resolvedAddrId, ownerUserId: userId, type: "weaver_send", contactName, contactPhone, province, city, district, detail, isDefault: true, createdAt: now, updatedAt: now };
     await tx.put(COLLECTIONS.ADDRESSES, addressDoc);
-    const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, () => true, (cur) => ({
-      ...cur, ...userDoc, ...(cur.buyerOpenid ? { buyerOpenid: cur.buyerOpenid } : {}), ...(cur.weaverOpenid ? { weaverOpenid: cur.weaverOpenid } : {}), ...(cur.unionid ? { unionid: cur.unionid } : {}),
-      completedOrderCount: cur.completedOrderCount ?? userDoc.completedOrderCount ?? 0, consecutiveTimeouts: cur.consecutiveTimeouts ?? userDoc.consecutiveTimeouts ?? 0,
-      speedFactor: cur.speedFactor ?? userDoc.speedFactor ?? 1.0, createdAt: cur.createdAt ?? userDoc.createdAt, updatedAt: now,
-    }));
-    const savedUserDoc = userUpd.updated && userUpd.doc ? userUpd.doc : userDoc;
-    if (!userUpd.updated) await tx.put(COLLECTIONS.USERS, userDoc);
+    let savedUserDoc: UserDoc;
+    if (liveUser) {
+      const upd = await patchUserFieldsAtomic(tx, userId, (cur) => buildProfilePatch(cur, resolvedWeaverNo, resolvedAddrId), {
+        nowUtcMs: now,
+        guard: (cur) => lock1Verified || cur.pool !== "live" || (existing?.pool === "live" && cur.doudianAddrSyncState === existing.doudianAddrSyncState && normalizeDoudianShopId(cur.doudianShopId) === normalizeDoudianShopId(existing.doudianShopId)),
+      });
+      if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女档案更新并发冲突，请重试");
+      savedUserDoc = upd.doc;
+    } else {
+      const base = buildNewUserDoc({ _id: userId, phone, acceptingOrders: true, dailyCapacityMin: 360, creditScore: 110 }, now);
+      savedUserDoc = { ...base, ...buildProfilePatch(base, resolvedWeaverNo, resolvedAddrId), updatedAt: now };
+      if (!(await tx.insert(COLLECTIONS.USERS, savedUserDoc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女档案并发创建冲突，请重试");
+    }
     let txStockCount = 0;
     if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
       for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
@@ -923,9 +944,9 @@ export async function upsertWeaverProfileService(
         txStockCount += qty;
       }
     }
-    return { finalUserDoc: savedUserDoc, stockCount: txStockCount };
+    return { finalUserDoc: savedUserDoc, savedAddress: addressDoc, stockCount: txStockCount };
   });
-  return { user: finalUserDoc, address: addressDoc, stockCount };
+  return { user: finalUserDoc, address: savedAddress, stockCount };
 }
 export async function holdPackageByAdmin(
   db: DbAdapter,

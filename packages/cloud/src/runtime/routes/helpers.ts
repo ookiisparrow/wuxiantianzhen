@@ -1,5 +1,5 @@
-import { AppError, ERROR_CODES, asAddressId, asFen } from "@wxtz/shared";
-import type { AddressDoc, AddressId, CloudTicketSubmitInput, Fen, TicketDoc, UserDoc, UserId, YarnCatalogDoc } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asAddressId } from "@wxtz/shared";
+import type { AddressDoc, AddressId, CloudTicketSubmitInput, TicketDoc, UserDoc, UserId } from "@wxtz/shared";
 import { saveUserAddressNormalized } from "../../kit/address.ts";
 import type { SaveUserAddressResult } from "../../kit/address.ts";
 import { getTypedConfig } from "../../kit/config.ts";
@@ -13,9 +13,6 @@ import type { MediaTempUrlOptions } from "../../ports/index.ts";
 import { requireMiniProgramUser } from "./guards.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
-export const DEFAULT_SELF_SHIP_REIMB_FEN: Fen = asFen(500);
-export const DEFAULT_YARN_SHIP_FEE_FEN: Fen = asFen(250);
-export const DEFAULT_SKEIN_REDEEM_UNIT_FEN: Fen = asFen(510);
 export const MAX_UGC_IMAGES_PER_REQUEST = 9;
 const TRACKING_NO_RE = /^[A-Za-z0-9_-]{6,40}$/;
 const UNSAFE_MEDIA_CHAR_RE = /[\s\x00-\x1f\x7f]/;
@@ -68,7 +65,6 @@ export async function getConfigInt<K extends CfgKey>(db: Db, section: K, field: 
   const raw: unknown = (await getTypedConfig(db, section))[field];
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= min && raw <= max ? raw : fallback;
 }
-export const getConfigFen = async <K extends CfgKey>(db: Db, section: K, field: CfgField<K>, fallback: Fen, min = 0) => asFen(await getConfigInt(db, section, field, fallback, min));
 export async function getConfigString<K extends CfgKey>(db: Db, section: K, field: CfgField<K>, envFallback?: string) {
   const raw: unknown = (await getTypedConfig(db, section))[field];
   return typeof raw === "string" && raw.trim() ? raw.trim() : typeof envFallback === "string" && envFallback.trim() ? envFallback.trim() : undefined;
@@ -117,5 +113,3 @@ export function sanitizeWeaverUserForDashboard(user: UserDoc): WeaverDashboardSa
   const { buyerOpenid: _b, weaverOpenid: _w, unionid: _u, legacyBuyerOpenids: _lb, legacyWeaverOpenids: _lw, legacyUnionids: _lu, poolTier: _p, ...rest } = sanitizeUserForClient(user);
   return rest;
 }
-export type WeaverSafeYarnDoc = Omit<YarnCatalogDoc, "supplierId" | "supplierSkuCode" | "unitCostFen">;
-export const sanitizeYarnForWeaverClient = ({ supplierId: _s, supplierSkuCode: _c, unitCostFen: _u, ...rest }: YarnCatalogDoc): WeaverSafeYarnDoc => rest;

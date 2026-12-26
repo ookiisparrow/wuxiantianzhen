@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
-import { COLLECTIONS, AppError, ERROR_CODES, normalizeProvinceBase, type AddressDoc, type DouyinOrderCsvRow, type UserDoc, type UserRole } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
+import {
+  COLLECTIONS, CST_OFFSET_MS, AppError, ERROR_CODES, formatWeaverShortCode, isValidWeaverShortCode,
+  nextNonFourShortSeq, normalizeProvinceBase, type AddressDoc, type DouyinOrderCsvRow, type ProvinceShortCode,
+  type SystemConfigDoc, type UserDoc, type UserId, type UserRole,
+} from "@wxtz/shared";
+import { readConfigValue } from "./config.ts";
+import type { DbAdapter, DbReadWrite, TxDbAdapter } from "./db.ts";
 import { newUserId } from "./ids.ts";
 
 export type MiniProgramApp = "mp-buyer" | "mp-weaver";
@@ -8,11 +13,123 @@ export interface LoginInput {
   app: MiniProgramApp; openid: string; phone?: string; unionid?: string; nickname?: string;
   allowOpenidRebind?: boolean; allowUnionidRebind?: boolean; nowUtcMs?: number;
 }
+export type UserFieldPatch = Partial<Omit<UserDoc, "_id" | "createdAt">>;
 const CN_MOBILE_RE = /^1[3-9]\d{9}$/;
+const WEAVER_NO_RETRY_ERR = "WXTZ_WEAVER_NO_COLLISION_RETRY";
+const normNo = (raw?: string) => String(raw ?? "").trim().toUpperCase();
+const resKeyOf = (code: string) => `weaverNo_${code}`;
+const resOwnerOf = (doc: SystemConfigDoc | null) => readConfigValue<string | undefined>(doc, "ownerUserId", undefined);
+const lastSeqOf = (doc: SystemConfigDoc | null) => readConfigValue<number>(doc, "lastSeq", 100);
+const occupiedNoErr = (code: string) => new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${code} 已被占用`);
+const immutableNoErr = (cur: string, req: string) => new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `织女短码一经分配不可变更（当前：${cur}，请求：${req}）`);
+const seqExhaustedErr = (provCode: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
+const stripPhone = (raw?: string): string => String(raw ?? "").trim().replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
 export function normalizeChinaMobilePhone(rawPhone: string): string {
-  const cleaned = String(rawPhone ?? "").trim().replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
+  const cleaned = stripPhone(rawPhone);
   if (!CN_MOBILE_RE.test(cleaned)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提供有效的 11 位中国大陆手机号");
   return cleaned;
+}
+export function buildNewUserDoc(fields: Pick<UserDoc, "_id" | "phone"> & Partial<UserDoc>, nowUtcMs: number): UserDoc {
+  return {
+    roles: [], tags: [], verifyLevel: "phone", funnelStage: "none", acceptingOrders: false, acceptsTrial: false,
+    restDays: [], dailyCapacityMin: 0, speedFactor: 1.0, stockQuota: {}, creditScore: 100, consecutiveTimeouts: 0,
+    createdAt: nowUtcMs, updatedAt: nowUtcMs, ...fields,
+  };
+}
+export function patchUserFieldsAtomic(
+  db: DbReadWrite, userId: UserId, patch: (cur: UserDoc) => UserFieldPatch | null,
+  opts?: { guard?: (cur: UserDoc) => boolean; nowUtcMs?: number },
+): Promise<{ updated: boolean; doc: UserDoc | null }> {
+  return db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, opts?.guard ?? (() => true), (cur) => {
+    const delta = patch(cur);
+    if (!delta) return cur;
+    const curNo = normNo(cur.weaverNo), reqNo = normNo(delta.weaverNo);
+    if ("weaverNo" in delta && curNo && reqNo !== curNo) throw immutableNoErr(curNo, reqNo);
+    const updatedAt = Math.max(cur.updatedAt, delta.updatedAt ?? opts?.nowUtcMs ?? cur.updatedAt);
+    return { ...cur, ...delta, updatedAt };
+  });
+}
+async function probeNextWeaverNo(db: DbAdapter, userId: UserId, provCode: ProvinceShortCode, yearTwo: number, seqKey: string, minSeq: number): Promise<{ weaverNo: string; seq: number }> {
+  let seq = nextNonFourShortSeq(Math.max(minSeq, lastSeqOf(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, seqKey)) + 1));
+  while (seq <= 999) {
+    let formatted: string;
+    try { formatted = formatWeaverShortCode(provCode, yearTwo, seq); } catch { throw seqExhaustedErr(provCode); }
+    const [resDoc, userHit] = await Promise.all([
+      db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKeyOf(formatted)),
+      db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: formatted }, undefined, { limit: 1 }),
+    ]);
+    if (!(resDoc !== null && resOwnerOf(resDoc) !== userId) && !(userHit[0] && userHit[0]._id !== userId)) return { weaverNo: formatted, seq };
+    seq = nextNonFourShortSeq(seq + 1);
+  }
+  throw seqExhaustedErr(provCode);
+}
+async function reserveWeaverNoTx(tx: TxDbAdapter, p: { userId: UserId; weaverNo: string; isFixed: boolean; seqKey?: string; allocatedSeq?: number; nowUtcMs: number }): Promise<void> {
+  const failOccupied = (): never => { if (p.isFixed) throw occupiedNoErr(p.weaverNo); throw new Error(WEAVER_NO_RETRY_ERR); };
+  const resKey = resKeyOf(p.weaverNo), existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
+  if (existingRes) {
+    if (resOwnerOf(existingRes) !== p.userId) failOccupied();
+  } else if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: resKey, ownerUserId: p.userId, weaverNo: p.weaverNo, value: { ownerUserId: p.userId, weaverNo: p.weaverNo }, updatedAt: p.nowUtcMs })).inserted) {
+    failOccupied();
+  }
+  if (p.allocatedSeq !== undefined && p.seqKey) {
+    const txSeqDoc = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, p.seqKey), txLastSeq = lastSeqOf(txSeqDoc);
+    if (txLastSeq >= p.allocatedSeq) throw new Error(WEAVER_NO_RETRY_ERR);
+    const nextSeqDoc: SystemConfigDoc = { _id: p.seqKey, lastSeq: p.allocatedSeq, value: { lastSeq: p.allocatedSeq }, updatedAt: p.nowUtcMs };
+    const ok = txSeqDoc
+      ? (await tx.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, p.seqKey, (c) => lastSeqOf(c) === txLastSeq, () => nextSeqDoc)).updated
+      : (await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, nextSeqDoc)).inserted;
+    if (!ok) throw new Error(WEAVER_NO_RETRY_ERR);
+  }
+}
+export interface AllocateWeaverShortCodeInput {
+  userId: UserId; existingWeaverNo?: string; explicitWeaverNo?: string;
+  provinceCode?: ProvinceShortCode; enforceProvincePrefix?: boolean; retryOnUserConflict?: boolean; nowUtcMs: number;
+}
+export async function withAllocatedWeaverShortCodeTx<T>(
+  db: DbAdapter, params: AllocateWeaverShortCodeInput, runTx: (tx: TxDbAdapter, weaverNo: string, liveUser: UserDoc | null) => Promise<T>,
+): Promise<T> {
+  const explicitNo = normNo(params.explicitWeaverNo), knownNo = normNo(params.existingWeaverNo);
+  if (knownNo && explicitNo && explicitNo !== knownNo) throw immutableNoErr(knownNo, explicitNo);
+  if (explicitNo) {
+    if (!isValidWeaverShortCode(explicitNo)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `织女短码格式非法（须为 7 位省码且末尾 3 位序号 101-999 避开数字 4，如 ${params.provinceCode ?? "ZJ"}26101）：${explicitNo}`);
+    if (params.enforceProvincePrefix && params.provinceCode && !explicitNo.startsWith(params.provinceCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `织女短码省码前缀 (${explicitNo.slice(0, 2)}) 与该织女所属省份 (${params.provinceCode}) 不一致`);
+    if (explicitNo !== knownNo && (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: explicitNo }, undefined, { limit: 2 })).some((u) => u._id !== params.userId)) throw occupiedNoErr(explicitNo);
+  }
+  const fixedNo = knownNo || explicitNo;
+  if (!fixedNo && !params.provinceCode) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "未提供织女短码或自动发号省份代码");
+  const yearTwo = new Date(params.nowUtcMs + CST_OFFSET_MS).getUTCFullYear() % 100;
+  const seqKey = params.provinceCode ? `weaverSeq_${params.provinceCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}` : undefined;
+  const maxAttempts = fixedNo ? (params.retryOnUserConflict ? 4 : 1) : 64;
+  let minSeq = 101;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const allocated = fixedNo ? undefined : await probeNextWeaverNo(db, params.userId, params.provinceCode!, yearTwo, seqKey!, minSeq);
+    const candidateNo = fixedNo || allocated!.weaverNo, allocatedSeq = allocated?.seq;
+    let usedLiveNo = false;
+    try {
+      return await db.transaction(async (tx) => {
+        const liveUser = await tx.get<UserDoc>(COLLECTIONS.USERS, params.userId), liveNo = normNo(liveUser?.weaverNo);
+        if (liveNo && explicitNo && explicitNo !== liveNo) throw immutableNoErr(liveNo, explicitNo);
+        usedLiveNo = Boolean(liveNo);
+        const resolvedNo = liveNo || candidateNo;
+        await reserveWeaverNoTx(tx, { userId: params.userId, weaverNo: resolvedNo, isFixed: Boolean(liveNo || fixedNo), seqKey: liveNo ? undefined : seqKey, allocatedSeq: liveNo ? undefined : allocatedSeq, nowUtcMs: params.nowUtcMs });
+        return runTx(tx, resolvedNo, liveUser);
+      });
+    } catch (err: unknown) {
+      const isCas = err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT;
+      const errCol = isCas ? (err.details as { col?: string } | undefined)?.col : undefined;
+      if (errCol === COLLECTIONS.RECRUIT_FUNNEL) throw err;
+      const resDoc = isCas && (fixedNo || errCol === undefined || errCol === COLLECTIONS.CONFIG) ? await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKeyOf(candidateNo)) : null;
+      const ownedByOther = Boolean(resDoc && resOwnerOf(resDoc) !== params.userId);
+      if (!fixedNo && !usedLiveNo && allocatedSeq !== undefined && seqKey && (
+        (err instanceof Error && err.message === WEAVER_NO_RETRY_ERR)
+        || (isCas && (errCol === COLLECTIONS.CONFIG || (errCol === undefined && (ownedByOther || (!resDoc && lastSeqOf(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, seqKey)) >= allocatedSeq)))))
+      )) { minSeq = nextNonFourShortSeq(allocatedSeq + 1); continue; }
+      if (fixedNo && ownedByOther) throw occupiedNoErr(candidateNo);
+      if (params.retryOnUserConflict && attempt + 1 < maxAttempts && isCas && (errCol === undefined || errCol === COLLECTIONS.USERS || (errCol === COLLECTIONS.CONFIG && !ownedByOther))) continue;
+      throw err;
+    }
+  }
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女编号并发分配冲突次数过多，请稍后重试");
 }
 const findOneUserBy = async (db: DbAdapter, field: string, value: string): Promise<UserDoc | undefined> =>
   (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { [field]: value }, undefined, { limit: 1 }))[0];
@@ -20,38 +137,32 @@ async function mergeExistingUserByPhone(
   db: DbAdapter, existing: UserDoc, input: LoginInput, openidField: "buyerOpenid" | "weaverOpenid", defaultRole: UserRole, now: number,
 ): Promise<{ user: UserDoc; created: boolean; mergedByPhone: boolean }> {
   const legacyField = input.app === "mp-buyer" ? "legacyBuyerOpenids" : "legacyWeaverOpenids";
-  let rejectedReason: string | null = null;
-  const upd = await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    existing._id,
-    (cur) => {
+  let rejectedReason = "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移";
+  const upd = await patchUserFieldsAtomic(db, existing._id, (cur) => {
+    const prevOpenid = cur[openidField];
+    const nextLegacyOpenids = prevOpenid && prevOpenid !== input.openid ? [...new Set([...(cur[legacyField] ?? []), prevOpenid])] : cur[legacyField];
+    const nextLegacyUnionids = cur.unionid && input.unionid && cur.unionid !== input.unionid ? [...new Set([...(cur.legacyUnionids ?? []), cur.unionid])] : cur.legacyUnionids;
+    const resolvedUnionid = input.unionid ?? cur.unionid;
+    return {
+      [openidField]: input.openid,
+      ...(nextLegacyOpenids ? { [legacyField]: nextLegacyOpenids } : {}),
+      ...(resolvedUnionid !== undefined ? { unionid: resolvedUnionid } : {}),
+      ...(nextLegacyUnionids ? { legacyUnionids: nextLegacyUnionids } : {}),
+      roles: cur.roles.includes(defaultRole) ? cur.roles : [...cur.roles, defaultRole],
+      verifyLevel: cur.verifyLevel === "none" ? "phone" : cur.verifyLevel,
+    };
+  }, {
+    nowUtcMs: now,
+    guard: (cur) => {
       if (cur.unionid && input.unionid && cur.unionid !== input.unionid && input.allowUnionidRebind !== true) {
         rejectedReason = "该手机号已绑定其他微信主体账号，禁止覆盖";
         return false;
       }
       const sameUnion = Boolean(cur.unionid && input.unionid && cur.unionid === input.unionid);
-      if (cur[openidField] && cur[openidField] !== input.openid && input.allowOpenidRebind !== true && !sameUnion) {
-        rejectedReason = "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移";
-        return false;
-      }
-      return true;
+      return !(cur[openidField] && cur[openidField] !== input.openid && input.allowOpenidRebind !== true && !sameUnion);
     },
-    (cur) => {
-      const prevOpenid = cur[openidField];
-      const nextLegacyOpenids = prevOpenid && prevOpenid !== input.openid ? [...new Set([...(cur[legacyField] ?? []), prevOpenid])] : cur[legacyField];
-      const nextLegacyUnionids = cur.unionid && input.unionid && cur.unionid !== input.unionid ? [...new Set([...(cur.legacyUnionids ?? []), cur.unionid])] : cur.legacyUnionids;
-      const resolvedUnionid = input.unionid ?? cur.unionid;
-      return {
-        ...cur, [openidField]: input.openid,
-        ...(nextLegacyOpenids ? { [legacyField]: nextLegacyOpenids } : {}),
-        ...(resolvedUnionid !== undefined ? { unionid: resolvedUnionid } : {}),
-        ...(nextLegacyUnionids ? { legacyUnionids: nextLegacyUnionids } : {}),
-        roles: cur.roles.includes(defaultRole) ? cur.roles : [...cur.roles, defaultRole],
-        verifyLevel: cur.verifyLevel === "none" ? "phone" : cur.verifyLevel, updatedAt: now,
-      };
-    },
-  );
-  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.FORBIDDEN, rejectedReason ?? "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移");
+  });
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.FORBIDDEN, rejectedReason);
   return { user: upd.doc, created: false, mergedByPhone: true };
 }
 export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promise<{ user: UserDoc; created: boolean; mergedByPhone: boolean }> {
@@ -61,7 +172,7 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
   const byOpenid = await findOneUserBy(db, openidField, input.openid);
   if (byOpenid) {
     if (input.unionid && !byOpenid.unionid) {
-      const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, byOpenid._id, (c) => !c.unionid, (c) => ({ ...c, unionid: input.unionid, updatedAt: now }));
+      const upd = await patchUserFieldsAtomic(db, byOpenid._id, () => ({ unionid: input.unionid }), { guard: (c) => !c.unionid, nowUtcMs: now });
       return { user: upd.doc ?? byOpenid, created: false, mergedByPhone: false };
     }
     return { user: byOpenid, created: false, mergedByPhone: false };
@@ -71,13 +182,10 @@ export async function loginOrMergeUser(db: DbAdapter, input: LoginInput): Promis
   const normalizedPhone = normalizeChinaMobilePhone(rawPhone);
   const byPhone = await findOneUserBy(db, "phone", normalizedPhone);
   if (byPhone) return mergeExistingUserByPhone(db, byPhone, input, openidField, defaultRole, now);
-  const created: UserDoc = {
-    _id: newUserId(), [openidField]: input.openid, ...(input.unionid !== undefined ? { unionid: input.unionid } : {}),
-    phone: normalizedPhone, ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
-    roles: [defaultRole], tags: [], verifyLevel: "phone", funnelStage: "none",
-    acceptingOrders: false, acceptsTrial: false, restDays: [], dailyCapacityMin: 0, speedFactor: 1.0,
-    stockQuota: {}, creditScore: 100, consecutiveTimeouts: 0, createdAt: now, updatedAt: now,
-  };
+  const created = buildNewUserDoc({
+    _id: newUserId(), [openidField]: input.openid, phone: normalizedPhone, roles: [defaultRole],
+    ...(input.unionid !== undefined ? { unionid: input.unionid } : {}), ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+  }, now);
   if ((await db.insert(COLLECTIONS.USERS, created)).inserted) return { user: created, created: true, mergedByPhone: false };
   const racedByOpenid = await findOneUserBy(db, openidField, input.openid);
   if (racedByOpenid) return { user: racedByOpenid, created: false, mergedByPhone: false };
@@ -89,7 +197,7 @@ const getAntiSelfSalt = (): string => process.env.WXTZ_ANTI_SELF_SALT?.trim() ||
 const hashAntiSelfToken = (kind: string, value: string): string =>
   `as1_${kind}_${crypto.createHash("sha256").update(`${getAntiSelfSalt()}|${kind}|${value}`).digest("hex").slice(0, 24)}`;
 function parsePhoneFeatures(raw?: string): { full?: string; prefix3?: string; suffix4?: string } {
-  const s = String(raw ?? "").trim().replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
+  const s = stripPhone(raw);
   if (!s) return {};
   if (CN_MOBILE_RE.test(s)) return { full: s, prefix3: s.slice(0, 3), suffix4: s.slice(-4) };
   const p3 = /^(1[3-9]\d)/.exec(s)?.[1];
@@ -183,14 +291,8 @@ export function hasAntiSelfTokenOverlap(
   buyerTokens: readonly string[] | undefined,
 ): boolean {
   if (!weaverTokens || !buyerTokens?.length) return false;
-  if (!Array.isArray(weaverTokens)) {
-    const tokenSet = weaverTokens as ReadonlySet<string>;
-    if (tokenSet.size === 0) return false;
-    return buyerTokens.some((t) => tokenSet.has(t));
-  }
-  if (weaverTokens.length === 0) return false;
-  const set = new Set<string>(weaverTokens);
-  return buyerTokens.some((t) => set.has(t));
+  const set = Array.isArray(weaverTokens) ? new Set<string>(weaverTokens) : (weaverTokens as ReadonlySet<string>);
+  return set.size > 0 && buyerTokens.some((t) => set.has(t));
 }
 export function assertNotSelfOrder(
   buyerUserId: string | undefined,

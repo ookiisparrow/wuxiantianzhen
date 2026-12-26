@@ -80,12 +80,25 @@ export function decryptBankCard(stored: string, secret?: string, opts?: DecryptB
   if (lastDecryptErr) console.warn("[crypto] decryptBankCard failed across candidate keys:", lastDecryptErr instanceof Error ? lastDecryptErr.message : String(lastDecryptErr));
   throw new AppError(ERROR_CODES.FORBIDDEN, "银行卡密文解密或完整性校验失败");
 }
-export interface ClientSafeUserDoc extends Omit<UserDoc, "bankCardEncrypted" | "idCardHash"> { hasBankCard: boolean; bankCardMasked?: string }
+type SafeUserKey = keyof Omit<UserDoc, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft">;
+const CLIENT_SAFE_USER_KEYS = [
+  "_id", "buyerOpenid", "weaverOpenid", "unionid", "legacyBuyerOpenids", "legacyWeaverOpenids", "legacyUnionids",
+  "phone", "nickname", "avatarFileId", "roles", "tags", "verifyLevel", "realName", "bankName", "bankCardLast4",
+  "weaverNo", "regionCode", "poolTier", "shippingMode", "pool", "poolRank", "cityQuotaKey", "funnelStage",
+  "ageConfirmedAt", "contractSignedAt", "contractVersion", "acceptingOrders", "acceptsTrial", "restDays",
+  "dailyCapacityMin", "speedFactor", "completedOrderCount", "stockQuota", "creditScore", "consecutiveTimeouts",
+  "pauseUntil", "penaltyPauseUntil", "qcTier", "qcRejectCooldownOrders", "exitStatus", "doudianShopId",
+  "doudianAddressAlias", "fallbackCarrierTag", "blockedCarriers", "carrierNoShowCounts", "doudianAddrSyncState",
+  "doudianAddressDeletedAt", "defaultSendAddrId", "orgId", "creatorLevel", "createdAt", "updatedAt",
+] as const satisfies readonly SafeUserKey[];
+export interface ClientSafeUserDoc extends Pick<UserDoc, SafeUserKey> { hasBankCard: boolean; bankCardMasked?: string }
 export function sanitizeUserForClient(user: UserDoc): ClientSafeUserDoc {
-  const { bankCardEncrypted, idCardHash: _idCardHash, ...rest } = user;
-  const hasBankCard = Boolean(user.realName && bankCardEncrypted);
-  const last4 = user.bankCardLast4 ?? (bankCardEncrypted && !isEncryptedBankCard(bankCardEncrypted) ? bankCardEncrypted.slice(-4) : undefined);
-  return { ...rest, hasBankCard, bankCardMasked: hasBankCard && last4 ? maskBankCard(last4) : undefined };
+  const out: Record<string, unknown> = {};
+  for (const k of CLIENT_SAFE_USER_KEYS) if (Object.hasOwn(user, k) && user[k] !== undefined) out[k] = user[k];
+  const encCard = typeof user.bankCardEncrypted === "string" ? user.bankCardEncrypted.trim() : "";
+  const hasBankCard = Boolean(user.realName && encCard);
+  const last4 = user.bankCardLast4 ?? (encCard && !isEncryptedBankCard(encCard) ? encCard.slice(-4) : undefined);
+  return { ...(out as Pick<UserDoc, SafeUserKey>), hasBankCard, bankCardMasked: hasBankCard && last4 ? maskBankCard(last4) : undefined };
 }
 export function hashReviewerPassword(password: string): string {
   if (typeof password !== "string" || password.trim().length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员密码须为至少 6 位非空字符");

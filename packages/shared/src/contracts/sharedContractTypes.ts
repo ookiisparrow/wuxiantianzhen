@@ -42,7 +42,7 @@ export interface CloudEmptyPayload {
   [key: string]: never;
 }
 
-export type ClientSafeUserView = Omit<UserDoc, "bankCardEncrypted" | "idCardHash"> & {
+export type ClientSafeUserView = Omit<UserDoc, "bankCardEncrypted" | "idCardHash" | "savedYarnDraft"> & {
   hasBankCard: boolean; bankCardMasked?: string;
 };
 

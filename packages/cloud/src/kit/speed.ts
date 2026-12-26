@@ -1,4 +1,5 @@
 import { AppError, COLLECTIONS, ERROR_CODES, type OrderPackageDoc, type UserDoc, type UserId } from "@wxtz/shared";
+import { patchUserFieldsAtomic, type UserFieldPatch } from "./auth.ts";
 import { runBounded } from "./concurrency.ts";
 import { atomicPatchStateDoc, type DbAdapter } from "./db.ts";
 
@@ -13,46 +14,50 @@ export function computeQcTierForCompletedCount(completedOrderCount?: number): We
   if (count >= QC_SAMPLED_MIN_ORDERS) return "sampled";
   return "required";
 }
-
-export function resolveEffectiveQcTier(
-  user: Pick<UserDoc, "completedOrderCount" | "qcTier" | "qcRejectCooldownOrders">,
-): WeaverQcTier {
+export function resolveEffectiveQcTier(user: Pick<UserDoc, "completedOrderCount" | "qcTier" | "qcRejectCooldownOrders">): WeaverQcTier {
   if ((user.qcRejectCooldownOrders ?? 0) > 0) return "required";
-  if (user.qcTier) return user.qcTier;
-  return computeQcTierForCompletedCount(user.completedOrderCount);
+  return user.qcTier ?? computeQcTierForCompletedCount(user.completedOrderCount);
 }
 export function applyQcOutcomeToWeaverUser(u: UserDoc, approved: boolean, nowUtcMs: number): UserDoc {
-  if (!approved) return { ...u, qcTier: "required", qcRejectCooldownOrders: QC_REJECT_RECOVERY_CLEAN_ORDERS, updatedAt: nowUtcMs };
+  const updatedAt = Math.max(u.updatedAt, nowUtcMs);
+  if (!approved) return { ...u, qcTier: "required", qcRejectCooldownOrders: QC_REJECT_RECOVERY_CLEAN_ORDERS, updatedAt };
   if ((u.qcRejectCooldownOrders ?? 0) > 0) return u;
   const syncedTier = computeQcTierForCompletedCount(u.completedOrderCount);
-  return u.qcTier === syncedTier ? u : { ...u, qcTier: syncedTier, updatedAt: nowUtcMs };
+  return u.qcTier === syncedTier ? u : { ...u, qcTier: syncedTier, updatedAt };
 }
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 const canSmooth = (pkg: OrderPackageDoc) =>
   !pkg.isReadyStockReuse && Boolean(pkg.acceptedAt) && Number.isFinite(pkg.acceptedAt) && Number.isFinite(pkg.totalMin) && pkg.totalMin > 0;
-function applySingleShippedStatToUser(u: UserDoc, pkg: OrderPackageDoc, shippedAtMs: number, resetCarrier?: string): UserDoc {
-  let nextSpeed = u.speedFactor;
-  if (canSmooth(pkg)) {
-    const rawElapsedMs = shippedAtMs - pkg.acceptedAt!;
-    if (Number.isFinite(rawElapsedMs) && rawElapsedMs > 0) {
-      const elapsedMin = Math.max(15, Math.round(rawElapsedMs / 60_000));
-      const dailyCapMin = clamp(u.dailyCapacityMin > 0 ? u.dailyCapacityMin : 180, 60, 720);
-      const expectedWallMin = Math.max(pkg.totalMin, Math.round((pkg.totalMin / dailyCapMin) * 1440));
-      nextSpeed = Math.round(clamp((u.speedFactor || 1.0) * 0.9 + clamp(expectedWallMin / elapsedMin, 0.6, 1.3) * 0.1, 0.6, 1.3) * 1000) / 1000;
+function buildShippedStatsPatch(u: UserDoc, items: readonly ShippedWeaverStatInput[]): UserFieldPatch {
+  let speedFactor = u.speedFactor, completedOrderCount = u.completedOrderCount ?? 0, cooldown = u.qcRejectCooldownOrders ?? 0;
+  let updatedAt = u.updatedAt, noShowCounts = u.carrierNoShowCounts, noShowCloned = false;
+  const dailyCapMin = clamp(u.dailyCapacityMin > 0 ? u.dailyCapacityMin : 180, 60, 720);
+  for (const { pkg, shippedAtMs, resetCarrier } of items) {
+    if (canSmooth(pkg)) {
+      const rawElapsedMs = shippedAtMs - pkg.acceptedAt!;
+      if (Number.isFinite(rawElapsedMs) && rawElapsedMs > 0) {
+        const elapsedMin = Math.max(15, Math.round(rawElapsedMs / 60_000));
+        const expectedWallMin = Math.max(pkg.totalMin, Math.round((pkg.totalMin / dailyCapMin) * 1440));
+        speedFactor = Math.round(clamp((speedFactor || 1.0) * 0.9 + clamp(expectedWallMin / elapsedMin, 0.6, 1.3) * 0.1, 0.6, 1.3) * 1000) / 1000;
+      }
     }
+    completedOrderCount += 1;
+    if (cooldown > 0) cooldown -= 1;
+    if (resetCarrier && noShowCounts?.[resetCarrier]) {
+      if (!noShowCloned) { noShowCounts = { ...noShowCounts }; noShowCloned = true; }
+      noShowCounts[resetCarrier] = 0;
+    }
+    if (shippedAtMs > updatedAt) updatedAt = shippedAtMs;
   }
-  const nextCount = (u.completedOrderCount ?? 0) + 1;
-  const prevCooldown = u.qcRejectCooldownOrders ?? 0;
-  const nextCooldown = prevCooldown > 0 ? prevCooldown - 1 : 0;
-  const nextQcTier: WeaverQcTier = nextCooldown > 0 ? "required" : computeQcTierForCompletedCount(nextCount);
+  const qcTier: WeaverQcTier = cooldown > 0 ? "required" : computeQcTierForCompletedCount(completedOrderCount);
   return {
-    ...u, ...(nextSpeed !== u.speedFactor ? { speedFactor: nextSpeed } : {}),
-    completedOrderCount: nextCount,
-    qcTier: nextQcTier,
-    ...(nextCooldown > 0 ? { qcRejectCooldownOrders: nextCooldown } : { qcRejectCooldownOrders: undefined }),
-    ...(resetCarrier && u.carrierNoShowCounts?.[resetCarrier] ? { carrierNoShowCounts: { ...u.carrierNoShowCounts, [resetCarrier]: 0 } } : {}),
-    updatedAt: shippedAtMs,
+    ...(speedFactor !== u.speedFactor ? { speedFactor } : {}),
+    completedOrderCount,
+    qcTier,
+    qcRejectCooldownOrders: cooldown > 0 ? cooldown : undefined,
+    ...(noShowCloned ? { carrierNoShowCounts: noShowCounts } : {}),
+    updatedAt,
   };
 }
 const COUNTABLE_PKG_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set([
@@ -94,7 +99,7 @@ export async function applyShippedWeaverStatsBatch(
             toApply.push(it);
           }
           if (toApply.length === 0) return;
-          const upd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverId, () => true, (u) => toApply.reduce((cur, it) => applySingleShippedStatToUser(cur, it.pkg, it.shippedAtMs, it.resetCarrier), u));
+          const upd = await patchUserFieldsAtomic(tx, weaverId, (u) => buildShippedStatsPatch(u, toApply));
           if (!upd.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女完单统计更新并发冲突");
         });
         return;

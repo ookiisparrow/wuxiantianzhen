@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
-import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, paymentId, postLedgerEntry, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, asAddressId, asFen, asLedgerEntryId, asOrderId, asPackageId, asRefundId, asSettlementBatchId, asTicketId, asUserId, asYarnClaimId, isDoudianDispatchEligibleWeaver, type DispatchOfferDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RecruitFunnelDoc, type RefundDoc, type SettlementBatchDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, adminManageWeaverStatus, applyShippedWeaverStatsBatch, bindWeaverBankCard, buildDoudianAddressDeletionTodos, buildDoudianAddressTodos, cancelWeeklyYarnClaim, commitDouyinImport, confirmSettlementBatchPaid, createMockExternalPorts, createMpBuyerOrder, createSettlementBatchAndExportBankCsv, debitYarnPoolAtomic, dispatchOfferId, encryptBankCard, handleWxPaySuccessWebhook, holdPackageByAdmin, ledgerKeyPay, loginOrMergeUser, patchUserFieldsAtomic, paymentId, postLedgerEntry, promoteWeaverPoolService, reassignManualHoldPackage, reconcileAllWeaverAccounts, reconcileStuckRefundingDocs, reconcileWeaverAccount, recordWeaverDeposit, recruitFunnelId, releaseMakingOrderVoluntarily, requestMpBuyerRefund, requestWeaverExit, resolvePendingRefundByAdmin, respondDispatchOffer, revokePackageActiveOfferTx, setWeaverOrderAcceptance, signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, submitWeeklyYarnClaim, sweepExpiredUnpaidOrders, sweepOffersAndStalledPackages, sweepSettleEligiblePackages, upsertReviewerAccount, upsertWeaverProfileService, voidSettlementBatch, weaverAccountId, weaverResolveEarlyRefundChoice, type DbAdapter, type TxDbAdapter, type WxCloudDatabase } from "../index.ts";
 import { closeUnpaidOrderWithStockRelease } from "../kit/orderLifecycle.ts";
-import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeMockWxDb, mkAddr, mkDyRow, mkFunnel, mkOffer, mkOrder, mkPayment, mkPkg, mkRefund, mkShipment, mkStock, mkWeaver, mkYarn, patchDoc, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 function wrapTxLedgerInsertFail(db: InMemoryDb, errorMessage: string): DbAdapter {
   return {
@@ -557,4 +557,313 @@ test("PR-12a review: closeUnpaidOrderWithStockRelease aborts when payment is alr
   assert.deepEqual([doneRef.status, doneRef.wxRefundId, gwCalls], ["succeeded", "WX_REF_FAIL_OK", 0]);
   assert.equal((await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId("ord_12a_fail_ref")))?.status, "refunded");
   assert.equal((await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "ref_12a_fail_wh")).length, 1);
+});
+
+test("PR-08a race: concurrent short-code allocation is strictly unique and existing weaverNo is immutable across funnel & catalogAdmin", async () => {
+  const db = new InMemoryDb();
+  const baseTs = Date.UTC(2026, 10, 20, 4, 0, 0);
+  const weaverIds = Array.from({ length: 8 }, (_, i) => asUserId(`usr_pr08a_seq_${i}`));
+  for (let i = 0; i < weaverIds.length; i++) {
+    const uid = weaverIds[i]!;
+    await putMany(db, [
+      [COLLECTIONS.USERS, mkWeaver(uid, { phone: `1397000001${i}`, funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh" })],
+      [COLLECTIONS.ADDRESSES, mkAddr(`addr_pr08a_seq_${i}`, uid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+      [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+    ]);
+  }
+  const signed = await Promise.all(weaverIds.map((uid) => signContractAndApproveWeaver(db, { userId: uid, nowUtcMs: baseTs })));
+  const allocatedCodes = signed.map((u) => u.weaverNo!);
+  assert.equal(new Set(allocatedCodes).size, 8, `all 8 concurrent allocations must be unique: ${allocatedCodes.join(",")}`);
+  assert.equal(allocatedCodes.some((c) => c.includes("4")), false, "allocated short codes must skip digit 4");
+  assert.deepEqual([...allocatedCodes].sort(), ["ZJ26101", "ZJ26102", "ZJ26103", "ZJ26105", "ZJ26106", "ZJ26107", "ZJ26108", "ZJ26109"]);
+  for (const u of signed) {
+    const resDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `weaverNo_${u.weaverNo}`);
+    assert.equal(resDoc?.ownerUserId, u._id, `reservation owner must match ${u._id}`);
+  }
+  const seqDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverSeq_ZJ26");
+  assert.equal(seqDoc?.lastSeq, 109);
+
+  const expRace = await Promise.allSettled([
+    upsertWeaverProfileService(db, { userId: asUserId("usr_pr08a_exp_a"), phone: "13970000101", realName: "显式甲", weaverNo: "ZJ26777", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "显式路1号" } }, { now: baseTs + 10 }),
+    upsertWeaverProfileService(db, { userId: asUserId("usr_pr08a_exp_b"), phone: "13970000102", realName: "显式乙", weaverNo: "ZJ26777", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "显式路2号" } }, { now: baseTs + 10 }),
+  ]);
+  const expWins = expRace.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof upsertWeaverProfileService>>> => r.status === "fulfilled");
+  const expErrs = expRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([expWins.length, expErrs.length, expErrs[0]?.reason?.code], [1, 1, ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY]);
+  const winnerId = expWins[0]!.value.user._id;
+  assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverNo_ZJ26777"))?.ownerUserId, winnerId);
+
+  const existingWeaver = signed[0]!;
+  await assert.rejects(
+    () => upsertWeaverProfileService(db, { userId: existingWeaver._id, phone: existingWeaver.phone, realName: "改名不改号", weaverNo: "ZJ26888", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "改号路1号" } }, { now: baseTs + 20 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, existingWeaver._id))?.weaverNo, existingWeaver.weaverNo);
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverNo_ZJ26888"), null, "rejected change must not leak reservation");
+
+  const reapplyUid = asUserId("usr_pr08a_reapply");
+  await putMany(db, [
+    [COLLECTIONS.USERS, mkWeaver(reapplyUid, { phone: "13970000188", funnelStage: "pending_contract", exitStatus: "exited", weaverNo: "ZJ26655", pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh" })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_reapply", reapplyUid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(reapplyUid, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  await assert.rejects(
+    () => signContractAndApproveWeaver(db, { userId: reapplyUid, weaverNo: "ZJ26889", nowUtcMs: baseTs + 30 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverNo_ZJ26889"), null, "rejected funnel override must not leak reservation");
+  const kept = await signContractAndApproveWeaver(db, { userId: reapplyUid, nowUtcMs: baseTs + 40 });
+  assert.equal(kept.weaverNo, "ZJ26655", "re-signing without explicit weaverNo keeps existing code");
+  assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverSeq_ZJ26"))?.lastSeq, 109, "re-signing existing code must not advance sequence");
+
+  const raceUid = asUserId("usr_pr08a_same_race");
+  await putMany(db, [
+    [COLLECTIONS.USERS, mkWeaver(raceUid, { phone: "13970000199", funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh" })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_same_race", raceUid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(raceUid, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  await Promise.allSettled([
+    upsertWeaverProfileService(db, { userId: raceUid, phone: "13970000199", realName: "同号竞态", weaverNo: "ZJ26890", pool: "mp", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "同号路1号" } }, { now: baseTs + 50 }),
+    signContractAndApproveWeaver(db, { userId: raceUid, nowUtcMs: baseTs + 50 }),
+  ]);
+  const raceUser = (await db.get<UserDoc>(COLLECTIONS.USERS, raceUid))!;
+  assert.ok(raceUser.weaverNo === "ZJ26890" || raceUser.weaverNo === "ZJ26110", `unexpected raced weaverNo: ${raceUser.weaverNo}`);
+  const raceRes = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `weaverNo_${raceUser.weaverNo}`);
+  assert.equal(raceRes?.ownerUserId, raceUid);
+  if (raceUser.weaverNo === "ZJ26110") {
+    assert.equal(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverNo_ZJ26890"), null, "losing explicit code must not leave orphan reservation");
+  }
+
+  const lowerUid = asUserId("usr_pr08a_lower");
+  await putMany(db, [
+    [COLLECTIONS.USERS, mkWeaver(lowerUid, { phone: "13970000171", weaverNo: "zj26911", pool: "mp", updatedAt: baseTs + 5000 })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_lower", lowerUid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+  ]);
+  const lowerEdited = await upsertWeaverProfileService(db, {
+    userId: lowerUid, phone: "13970000171", realName: "大小写归一化", weaverNo: "zj26911", pool: "mp",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "归一路径1号" },
+  }, { now: baseTs + 60 });
+  assert.equal(lowerEdited.user.weaverNo, "ZJ26911");
+  assert.equal((await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "weaverNo_ZJ26911"))?.ownerUserId, lowerUid);
+  assert.equal(lowerEdited.user.updatedAt, baseTs + 5000, "updatedAt must stay monotonic");
+  const monoPatch = await patchUserFieldsAtomic(db, lowerUid, () => ({ updatedAt: baseTs + 10 }), { nowUtcMs: baseTs + 20 });
+  assert.equal(monoPatch.doc?.updatedAt, baseTs + 5000, "explicit stale delta.updatedAt must not regress updatedAt");
+
+  const db999 = new InMemoryDb();
+  const uid999 = asUserId("usr_pr08a_seq999");
+  await putMany(db999, [
+    [COLLECTIONS.CONFIG, { _id: "weaverSeq_ZJ26", lastSeq: 998, value: { lastSeq: 998 }, updatedAt: baseTs }],
+    [COLLECTIONS.USERS, mkWeaver(uid999, { phone: "13970000198", funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh", updatedAt: baseTs + 9000 })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_999", uid999, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(uid999, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  const dup999 = await Promise.allSettled([
+    signContractAndApproveWeaver(db999, { userId: uid999, nowUtcMs: baseTs + 100 }),
+    signContractAndApproveWeaver(db999, { userId: uid999, nowUtcMs: baseTs + 100 }),
+  ]);
+  const ok999 = dup999.filter((r): r is PromiseFulfilledResult<UserDoc> => r.status === "fulfilled");
+  const err999 = dup999.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([ok999.length, err999.length, ok999[0]?.value.weaverNo, ok999[0]?.value.updatedAt, err999[0]?.reason?.code], [1, 1, "ZJ26999", baseTs + 9000, ERROR_CODES.CAS_CONFLICT]);
+});
+
+test("PR-08a race: upsertWeaverProfileService atomic patch preserves concurrent QC, completion, penalty, bank-card, and login-bind fields", async () => {
+  const db = new InMemoryDb();
+  const baseTs = Date.UTC(2026, 10, 20, 6, 0, 0);
+  const wId = asUserId("usr_pr08a_conc");
+  await putMany(db, [
+    [COLLECTIONS.USERS, mkWeaver(wId, {
+      phone: "13970000201", weaverOpenid: "oid_w_pr08a_conc", weaverNo: "ZJ26501", realName: "林原名",
+      pool: "mp", acceptingOrders: true, dailyCapacityMin: 300, creditScore: 100, completedOrderCount: 19,
+      qcTier: "sampled", speedFactor: 1.0, savedYarnDraft: { "YARN-WHITE-01": 2 }, carrierNoShowCounts: { zhongtong: 1 },
+    })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_conc", wId, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_ship", { channel: "mp_wechat", poolTarget: "mp", assignedWeaverId: wId, status: "ready_to_ship", acceptedAt: baseTs - 2 * HOUR_MS, totalMin: 60 })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_qc", { channel: "mp_wechat", poolTarget: "mp", assignedWeaverId: wId, status: "making", queueSeq: 1, reviewMode: "required" })],
+  ]);
+  const reviewer = await upsertReviewerAccount(db, { username: "rev_pr08a_race", displayName: "竞态盲审", password: "Password123!", nowUtcMs: baseTs });
+  const subQc = await submitFinishedWork(db, {
+    packageId: asPackageId("pkg_pr08a_qc"), weaverId: wId,
+    photoSlots: { frontOnScaleCard: "cloud://pr08a/f.jpg", sidePlumpness: "cloud://pr08a/s.jpg" },
+    imageHashes: ["h_pr08a_f", "h_pr08a_s"], nowUtcMs: baseTs + 100,
+  });
+
+  let injected = false;
+  const interleavedDb: DbAdapter = new Proxy(db, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> => {
+          if (!injected) {
+            injected = true;
+            await applyShippedWeaverStatsBatch(db, [{ pkg: (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr08a_ship")))!, shippedAtMs: baseTs + 200, resetCarrier: "zhongtong" }]);
+            await submitReviewerDecision(db, { reviewId: subQc.reviewId!, reviewerId: reviewer._id, verdict: "reject", partTags: ["五官歪斜"], dwellMs: 2500, nowUtcMs: baseTs + 300 });
+            await adminManageWeaverStatus(db, { userId: wId, creditScore: 85, penaltyPauseUntil: baseTs + DAY_MS, now: baseTs + 400 });
+            await bindWeaverBankCard(db, { weaverId: wId, realName: "林原名", bankName: "招商银行", bankCardNo: "6214830012345678", bankCryptoSecret: TEST_BANK_KEY, nowUtcMs: baseTs + 500 });
+            await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_pr08a_conc", unionid: "uid_pr08a_conc", phone: "13970000201", nowUtcMs: baseTs + 600 });
+          }
+          return target.transaction(fn);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+
+  const updated = await upsertWeaverProfileService(interleavedDb, {
+    userId: wId, phone: "13970000201", realName: "林新名", weaverNo: "ZJ26501", pool: "mp",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "滨江区", detail: "新地址88号" },
+  }, { now: baseTs + 700 });
+
+  assert.equal(injected, true);
+  assert.equal(updated.user.realName, "林新名", "profile update must apply realName");
+  assert.equal(updated.address.detail, "新地址88号", "profile update must apply address");
+  assert.equal(updated.user.completedOrderCount, 20, "concurrent shipped completion count must survive profile update");
+  assert.equal(updated.user.carrierNoShowCounts?.zhongtong, 0, "concurrent carrierNoShow reset must survive profile update");
+  assert.equal(updated.user.qcTier, "required", "concurrent QC reject tier must survive profile update");
+  assert.equal(updated.user.qcRejectCooldownOrders, 3, "concurrent QC reject cooldown must survive profile update");
+  assert.equal(updated.user.creditScore, 85, "concurrent penalty creditScore must survive profile update when creditScore omitted");
+  assert.equal(updated.user.penaltyPauseUntil, baseTs + DAY_MS, "concurrent penaltyPauseUntil must survive profile update");
+  assert.equal(updated.user.bankName, "招商银行", "concurrent bankName bind must survive profile update");
+  assert.equal(updated.user.bankCardLast4, "5678", "concurrent bankCardLast4 bind must survive profile update");
+  assert.ok(updated.user.bankCardEncrypted, "concurrent bankCardEncrypted bind must survive profile update");
+  assert.equal(updated.user.verifyLevel, "payee", "concurrent verifyLevel upgrade must not be downgraded");
+  assert.equal(updated.user.buyerOpenid, "oid_b_pr08a_conc", "concurrent buyerOpenid login merge must survive");
+  assert.equal(updated.user.unionid, "uid_pr08a_conc", "concurrent unionid login merge must survive");
+  assert.deepEqual([...updated.user.roles].sort(), ["buyer", "weaver"], "concurrent buyer role merge must survive");
+  assert.deepEqual(updated.user.savedYarnDraft, { "YARN-WHITE-01": 2 }, "savedYarnDraft must survive profile update");
+
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_ship2", { channel: "mp_wechat", poolTarget: "mp", assignedWeaverId: wId, status: "ready_to_ship", acceptedAt: baseTs - HOUR_MS, totalMin: 60 }));
+  const pkg2 = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_pr08a_ship2")))!;
+  const [profRes] = await Promise.all([
+    upsertWeaverProfileService(db, { userId: wId, phone: "13970000201", realName: "林并发名", weaverNo: "ZJ26501", pool: "mp", dailyCapacityMin: 420, sendAddress: { province: "浙江省", city: "杭州市", district: "滨江区", detail: "并发路99号" } }, { now: baseTs + 800 }),
+    applyShippedWeaverStatsBatch(db, [{ pkg: pkg2, shippedAtMs: baseTs + 810 }]),
+  ]);
+  assert.equal(profRes.user.weaverNo, "ZJ26501");
+  const finalUser = (await db.get<UserDoc>(COLLECTIONS.USERS, wId))!;
+  assert.deepEqual(
+    [finalUser.realName, finalUser.dailyCapacityMin, finalUser.completedOrderCount, finalUser.qcRejectCooldownOrders, finalUser.qcTier],
+    ["林并发名", 420, 21, 2, "required"],
+  );
+
+  const dbInter = new InMemoryDb();
+  const signBankUid = asUserId("usr_pr08a_sign_bank");
+  await putMany(dbInter, [
+    [COLLECTIONS.USERS, mkWeaver(signBankUid, { phone: "13970000301", funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh" })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_sb", signBankUid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(signBankUid, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  const signP = signContractAndApproveWeaver(dbInter, { userId: signBankUid, nowUtcMs: baseTs + 100 });
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+  const bankP = bindWeaverBankCard(dbInter, { weaverId: signBankUid, realName: "林绑卡", bankName: "招商银行", bankCardNo: "6214830012345678", bankCryptoSecret: TEST_BANK_KEY, nowUtcMs: baseTs + 110 });
+  const [signedUser, boundBank] = await Promise.all([signP, bankP]);
+  assert.equal(boundBank.bankCardLast4, "5678");
+  assert.equal(signedUser.bankCardLast4, "5678");
+  assert.ok(signedUser.weaverNo?.startsWith("ZJ26"));
+
+  const shopRaceUid = asUserId("usr_pr08a_shop_race");
+  await putMany(dbInter, [
+    [COLLECTIONS.USERS, mkWeaver(shopRaceUid, { phone: "13970000302", funnelStage: "pending_contract", weaverNo: undefined, pool: undefined, doudianShopId: undefined, doudianAddrSyncState: undefined, acceptingOrders: false, cityQuotaKey: "浙江省-杭州市", regionCode: "jzh" })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_shop_race", shopRaceUid, "weaver_send", { province: "浙江省", city: "杭州市" })],
+    [COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(shopRaceUid, { stage: "pending_contract", sampleShippingMode: "auto_pickup", version: 1 })],
+  ]);
+  let shopInjected = false;
+  const shopProxyDb = new Proxy(dbInter, {
+    get(target, prop, receiver) {
+      const val = Reflect.get(target, prop, receiver);
+      if (typeof val !== "function") return val;
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> => {
+          if (!shopInjected) {
+            shopInjected = true;
+            await upsertWeaverProfileService(dbInter, {
+              userId: shopRaceUid, phone: "13970000302", realName: "林二店", weaverNo: "ZJ26891", pool: "live",
+              doudianShopId: "D2", doudianAddrSyncState: "synced", sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "二店路1号" },
+            }, { now: baseTs + 50 });
+          }
+          return target.transaction(fn);
+        };
+      }
+      return val.bind(target);
+    },
+  });
+  const shopSigned = await signContractAndApproveWeaver(shopProxyDb, { userId: shopRaceUid, nowUtcMs: baseTs + 100 });
+  assert.deepEqual([shopSigned.weaverNo, shopSigned.doudianShopId, shopSigned.doudianAddrSyncState, shopSigned.doudianAddressAlias], ["ZJ26891", "D2", "synced", "D2-ZJ26891-林二店"]);
+
+  const syncGuardUid = asUserId("usr_pr08a_sync_guard");
+  await putMany(dbInter, [
+    [COLLECTIONS.USERS, mkWeaver(syncGuardUid, { phone: "13970000303", weaverNo: "ZJ26521", pool: "mp", doudianShopId: "D1", doudianAddrSyncState: "cold_evicted" })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_pr08a_sg", syncGuardUid, "weaver_send", { province: "浙江省", city: "杭州市", detail: "旧路1号" })],
+  ]);
+  const rePromoted = await upsertWeaverProfileService(dbInter, {
+    userId: syncGuardUid, phone: "13970000303", realName: "林回归", weaverNo: "ZJ26521", pool: "live",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "新路1号" },
+  }, { now: baseTs + 200 });
+  assert.deepEqual([rePromoted.user.pool, rePromoted.user.doudianAddrSyncState, buildDoudianAddressTodos([rePromoted.user]).length, buildDoudianAddressDeletionTodos([rePromoted.user]).length], ["live", "pending_sync", 1, 0]);
+  const syncedAgain = await upsertWeaverProfileService(dbInter, {
+    userId: syncGuardUid, phone: "13970000303", realName: "林回归", weaverNo: "ZJ26521", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "新路1号" },
+  }, { now: baseTs + 210 });
+  const switchedShop = await upsertWeaverProfileService(dbInter, {
+    userId: syncGuardUid, phone: "13970000303", realName: "林跨店", weaverNo: "ZJ26521", pool: "live", doudianShopId: "D2",
+    sendAddress: { province: "广东省", city: "深圳市", district: "南山区", detail: "深南路88号" },
+  }, { now: baseTs + 220 });
+  assert.deepEqual([syncedAgain.user.doudianAddrSyncState, switchedShop.user.doudianShopId, switchedShop.user.doudianAddrSyncState, isDoudianDispatchEligibleWeaver(switchedShop.user, "D2")], ["synced", "D2", "pending_sync", false]);
+  const demoted = await upsertWeaverProfileService(dbInter, {
+    userId: syncGuardUid, phone: "13970000303", realName: "林跨店", weaverNo: "ZJ26521", pool: "mp",
+    sendAddress: { province: "广东省", city: "深圳市", district: "南山区", detail: "深南路88号" },
+  }, { now: baseTs + 230 });
+  assert.deepEqual([demoted.user.pool, demoted.user.doudianAddrSyncState, buildDoudianAddressDeletionTodos([demoted.user]).length], ["mp", "cold_evicted", 1]);
+
+  const lockUid = asUserId("usr_pr08a_lock1");
+  await putMany(dbInter, [
+    [COLLECTIONS.USERS, mkWeaver(lockUid, { phone: "13970000304", weaverNo: "ZJ26522", realName: "锁一织女", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", defaultSendAddrId: undefined })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_random_lock1", lockUid, "weaver_send", { contactName: "锁一织女", contactPhone: "13970000304", province: "浙江省", city: "杭州市", detail: "原锁地址1号" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_lock1", { channel: "douyin_online", assignedWeaverId: lockUid, status: "making" })],
+  ]);
+  await assert.rejects(
+    () => upsertWeaverProfileService(dbInter, {
+      userId: lockUid, phone: "13970000304", realName: "锁一织女", weaverNo: "ZJ26522", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",
+      sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "原锁地址1号" },
+    }, { now: baseTs + 300 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  await assert.rejects(
+    () => upsertWeaverProfileService(dbInter, {
+      userId: lockUid, phone: "13970000304", realName: "锁一织女", weaverNo: "ZJ26522", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced",
+      sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "新地址绕过" },
+    }, { now: baseTs + 310 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+
+  const toctouUid = asUserId("usr_pr08a_toctou");
+  await putMany(dbInter, [
+    [COLLECTIONS.USERS, mkWeaver(toctouUid, { phone: "13970000305", weaverNo: "ZJ26523", realName: "竞态锁", pool: "mp", defaultSendAddrId: asAddressId("addr_toctou") })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_toctou", toctouUid, "weaver_send", { province: "浙江省", city: "杭州市", detail: "原路" })],
+  ]);
+  let promoted = false;
+  const toctouDb = new Proxy(dbInter, {
+    get(target, prop, receiver) {
+      const val = Reflect.get(target, prop, receiver);
+      if (typeof val !== "function") return val;
+      if (prop === "transaction") {
+        return async <T>(fn: (tx: TxDbAdapter) => Promise<T>): Promise<T> => {
+          if (!promoted) {
+            promoted = true;
+            await promoteWeaverPoolService(dbInter, { userId: toctouUid, pool: "live", doudianShopId: "D1", markSynced: true, now: baseTs + 400 });
+            await seedDoc(dbInter, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr08a_toctou", { channel: "douyin_online", assignedWeaverId: toctouUid, status: "making" }));
+          }
+          return target.transaction(fn);
+        };
+      }
+      return val.bind(target);
+    },
+  });
+  await assert.rejects(
+    () => upsertWeaverProfileService(toctouDb, {
+      userId: toctouUid, phone: "13970000305", realName: "并发覆写名", weaverNo: "ZJ26523", pool: "mp",
+      sendAddress: { province: "浙江省", city: "杭州市", district: "西湖区", detail: "并发覆盖地址99号" },
+    }, { now: baseTs + 410 }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === ERROR_CODES.CAS_CONFLICT,
+  );
+  assert.equal((await dbInter.get<UserDoc>(COLLECTIONS.USERS, toctouUid))?.pool, "live");
 });
