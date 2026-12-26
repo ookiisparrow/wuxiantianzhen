@@ -1886,3 +1886,72 @@ test("Architecture guard: PR-07b confines STYLES/PRODUCTS writes to catalogAdmin
   const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 });
+
+test("Architecture guard: PR-07c confines resolveDeadLetter and settleVerifiedDeadLetter to CAS single-entry boundaries without route-inlined replay or naked put", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const RESILIENCE = "packages/cloud/src/kit/resilience.ts";
+  const ALERT_EXIT = "packages/cloud/src/kit/alertExit.ts";
+  const HEALTH_SVC = "packages/cloud/src/services/adminHealthService.ts";
+  const HEALTH_ROUTE = "packages/cloud/src/runtime/routes/adminHealth.ts";
+  const RESOLVE_CALLERS = new Set([RESILIENCE, HEALTH_SVC]);
+  const SETTLE_CALLERS = new Set([RESILIENCE, ALERT_EXIT]);
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (!RESOLVE_CALLERS.has(rel) && /\bresolveDeadLetter\s*\(/.test(clean)) {
+        out.push(`${rel}: direct resolveDeadLetter call forbidden outside ${HEALTH_SVC}`);
+      }
+      if (!SETTLE_CALLERS.has(rel) && /\bsettleVerifiedDeadLetter\s*\(/.test(clean)) {
+        out.push(`${rel}: direct settleVerifiedDeadLetter call forbidden outside ${ALERT_EXIT}`);
+      }
+      if (rel === HEALTH_ROUTE) {
+        if (/\b(?:replayOrClearAlertOutboxDeadLetter|verifyGenericDeadLetterTerminalState)\s*\(/.test(clean)) {
+          out.push(`${rel}: inline 3-way DLQ dispatch forbidden in route (use resolveAdminDeadLetter)`);
+        }
+        if (!/\bresolveAdminDeadLetter\s*\(/.test(clean) || !clean.includes("replayWeChatShipping:")) {
+          out.push(`${rel}: admin.resolveDeadLetter must delegate to resolveAdminDeadLetter with replayWeChatShipping`);
+        }
+      }
+      if (rel === HEALTH_SVC) {
+        const fnStart = clean.indexOf("export function resolveAdminDeadLetter(");
+        const body = fnStart >= 0 ? clean.slice(fnStart) : "";
+        if (!body.includes("onResolve:") || !body.includes("replayWeChatShipping(") || !body.includes("replayOrClearAlertOutboxDeadLetter(") || !body.includes("verifyGenericDeadLetterTerminalState(")) {
+          out.push(`${rel}: resolveAdminDeadLetter must wire all 3 replay/verification branches via onResolve`);
+        }
+      }
+      if (rel === RESILIENCE) {
+        const fnStart = clean.indexOf("export async function resolveDeadLetter(");
+        const fnEnd = clean.indexOf("export const WORKSTATION_HEARTBEAT_STALE_MS", fnStart);
+        const body = fnStart >= 0 ? clean.slice(fnStart, fnEnd > fnStart ? fnEnd : undefined) : "";
+        if (!body || /\bdb\.put\s*(?:<[^>]*>)?\s*\(/.test(body) || !body.includes("db.atomicUpdate") || !body.includes("resolveClaimToken") || /\bonResolve\?\s*:/.test(body)) {
+          out.push(`${rel}: resolveDeadLetter must require onResolve and use CAS atomicUpdate with resolveClaimToken (never naked db.put)`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan([
+    { rel: HEALTH_ROUTE, content: 'export const r = { "admin.resolveDeadLetter": () => resolveAdminDeadLetter(db, { ...p, replayWeChatShipping: (rec) => replayWeChatShippingDeadLetter(db, rec) }) };' },
+    { rel: HEALTH_SVC, content: "export function resolveAdminDeadLetter(db, p) { return resolveDeadLetter(db, { ...p, onResolve: (r) => p.replayWeChatShipping(r) || replayOrClearAlertOutboxDeadLetter(db, r) || verifyGenericDeadLetterTerminalState(db, r) }); }" },
+    { rel: ALERT_EXIT, content: "await settleVerifiedDeadLetter(db, { id, resolvedBy, detail, nowUtcMs });" },
+    { rel: RESILIENCE, content: "export async function resolveDeadLetter(db, p: { onResolve: () => Promise<void> }) { await db.atomicUpdate(N, id, (c) => c.payload?.resolveClaimToken === tok, (c) => c); } export const WORKSTATION_HEARTBEAT_STALE_MS = 1;" },
+  ]).length, 0);
+
+  const redCases = [
+    { rel: HEALTH_ROUTE, content: "export const r = { a: () => resolveDeadLetter(db, p) };" },
+    { rel: HEALTH_ROUTE, content: "export const r = { a: () => { resolveAdminDeadLetter(db, { replayWeChatShipping }); replayOrClearAlertOutboxDeadLetter(db, p); } };" },
+    { rel: HEALTH_SVC, content: "export function resolveAdminDeadLetter(db, p) { return resolveDeadLetter(db, p); }" },
+    { rel: HEALTH_SVC, content: "export function resolveAdminDeadLetter(db, p) { return settleVerifiedDeadLetter(db, p); }" },
+    { rel: RESILIENCE, content: "export async function resolveDeadLetter(db, p: { onResolve?: () => Promise<void> }) { await db.put(N, doc); } export const WORKSTATION_HEARTBEAT_STALE_MS = 1;" },
+    { rel: "packages/cloud/src/services/other.ts", content: "await resolveDeadLetter(db, { id, resolvedBy, onResolve });" },
+    { rel: "packages/cloud/src/services/other.ts", content: "await settleVerifiedDeadLetter(db, { id, resolvedBy, detail });" },
+  ];
+  for (const c of redCases) assert.ok(scan([c]).length >= 1, `expected PR-07c violation for ${c.rel}: ${c.content}`);
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const liveViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+});

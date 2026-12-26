@@ -16,7 +16,7 @@ import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { readPlainRecord, requirePlainObject, requireString } from "../kit/parse.ts";
 import {
   DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS,
-  findAdminDeviceSessionDocs, isActiveAdminDeviceSession, readDeviceSessionCreatedAt, recordDeadLetter,
+  findAdminDeviceSessionDocs, isActiveAdminDeviceSession, isDeadLetterReplayClaimActive, readDeviceSessionCreatedAt, recordDeadLetter,
 } from "../kit/resilience.ts";
 export { isActiveAdminDeviceSession, readDeviceSessionCreatedAt };
 import { sweepStaleStates } from "../kit/stateWatch.ts";
@@ -473,24 +473,35 @@ async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, a
   const LEASE = 2 * MINUTE_MS;
   const openDlq = await db.findWhere<NotificationDoc>(C.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 });
   const phone = await resolveAdminAlertPhone(db), channels = await resolveAlertWebhookChannels(db);
+  const claimDlqAlert = (doc: NotificationDoc, doneKey: "smsEscalatedAt" | "alertedAt") => db.atomicUpdate<NotificationDoc>(
+    C.NOTIFICATIONS,
+    doc._id,
+    (c) => {
+      const cp = c.payload ?? {}, cAt = typeof cp.alertClaimedAt === "number" ? cp.alertClaimedAt : 0;
+      return c.status === "queued" && !cp[doneKey] && !isDeadLetterReplayClaimActive(cp, now) && (cAt === 0 || now - cAt >= LEASE);
+    },
+    (c) => ({ ...c, payload: { ...(c.payload ?? {}), alertClaimedAt: now }, updatedAt: now }),
+  );
+  const finishDlqAlert = (doc: NotificationDoc, doneKey: "smsEscalatedAt" | "alertedAt", ok: boolean) => db.atomicUpdate<NotificationDoc>(
+    C.NOTIFICATIONS,
+    doc._id,
+    (c) => c.status === "queued" && (ok || (c.payload ?? {}).alertClaimedAt === now),
+    (c) => ({ ...c, payload: { ...(c.payload ?? {}), alertClaimedAt: 0, ...(ok ? { [doneKey]: now } : {}) }, updatedAt: now }),
+  );
   let alerted = 0, smsEscalated = 0;
   for (const doc of openDlq) {
     const pl = doc.payload ?? {}, service = tStr(pl.service) || "unknown", operation = tStr(pl.operation) || "unknown", errorMessage = tStr(pl.errorMessage) || "未知外部调用异常";
+    const claimedAt = typeof pl.alertClaimedAt === "number" ? pl.alertClaimedAt : 0;
+    if (isDeadLetterReplayClaimActive(pl, now) || (claimedAt > 0 && now - claimedAt < LEASE)) continue;
     const sendDlqSms = (dedupId: string, scene: string, templateCode: string, smsParams: Record<string, string>) =>
       phone ? sendDedupAdminUrgentSms(db, { dedupId, scene, payload: { dlqId: doc._id, service, operation, errorMessage }, phone, templateCode, smsParams, notifyPort, nowUtcMs: now }) : Promise.resolve(false);
     if (service === "alert_webhook") {
-      if (!pl.smsEscalatedAt && await sendDlqSms(`alert_dlq_wh_sms_${doc._id}`, "dlq_alert_webhook_sms", "SMS_ALERT_WEBHOOK_DLQ", { dlqId: doc._id, operation })) {
-        if ((await db.atomicUpdate<NotificationDoc>(C.NOTIFICATIONS, doc._id, (c) => c.status === "queued", (c) => ({ ...c, payload: { ...(c.payload ?? {}), smsEscalatedAt: now }, updatedAt: now }))).updated) smsEscalated += 1;
-      }
+      if (pl.smsEscalatedAt || !phone || !(await claimDlqAlert(doc, "smsEscalatedAt")).updated) continue;
+      const sent = await sendDlqSms(`alert_dlq_wh_sms_${doc._id}`, "dlq_alert_webhook_sms", "SMS_ALERT_WEBHOOK_DLQ", { dlqId: doc._id, operation });
+      if ((await finishDlqAlert(doc, "smsEscalatedAt", sent)).updated && sent) smsEscalated += 1;
       continue;
     }
-    const claimedAt = typeof pl.alertClaimedAt === "number" ? pl.alertClaimedAt : 0;
-    if (pl.alertedAt || (claimedAt > 0 && now - claimedAt < LEASE) || (!channels.hasActiveChannel && !phone)) continue;
-    const claim = await db.atomicUpdate<NotificationDoc>(C.NOTIFICATIONS, doc._id, (c) => {
-      const cp = c.payload ?? {}, cAt = typeof cp.alertClaimedAt === "number" ? cp.alertClaimedAt : 0;
-      return c.status === "queued" && !cp.alertedAt && (cAt === 0 || now - cAt >= LEASE);
-    }, (c) => ({ ...c, payload: { ...(c.payload ?? {}), alertClaimedAt: now }, updatedAt: now }));
-    if (!claim.updated) continue;
+    if (pl.alertedAt || (!channels.hasActiveChannel && !phone) || !(await claimDlqAlert(doc, "alertedAt")).updated) continue;
     let ok = false;
     if (channels.hasActiveChannel) {
       const wh = await sendOperatorAlert({
@@ -502,8 +513,7 @@ async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, a
       if (wh.error) alertErrs[`dlqWatch_${doc._id}`] = wh.error;
     }
     if (await sendDlqSms(`alert_dlq_sms_${doc._id}`, "dlq_external_call_sms", "SMS_DLQ_EXTERNAL_CALL", { service, operation })) { smsEscalated += 1; ok = true; }
-    const ackPatch = ok ? { alertedAt: now, alertClaimedAt: 0 } : { alertClaimedAt: 0 };
-    const upd = await db.atomicUpdate<NotificationDoc>(C.NOTIFICATIONS, doc._id, (c) => c.status === "queued", (c) => ({ ...c, payload: { ...(c.payload ?? {}), ...ackPatch }, updatedAt: now }));
+    const upd = await finishDlqAlert(doc, "alertedAt", ok);
     if (ok && upd.updated) alerted += 1;
     else if (!ok && !upd.updated) warnLog("dlqWatch.releaseClaimMissed", { docId: doc._id });
   }

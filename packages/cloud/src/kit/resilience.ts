@@ -15,14 +15,10 @@ export interface CircuitBreakerOptions { name: string; failureThreshold?: number
 export interface CircuitBreakerSnapshot { name: string; state: CircuitState; consecutiveFailures: number; openedAt: number | null; remainingCooldownMs: number }
 const NON_TRIP_CIRCUIT_ERROR_CODES: ReadonlySet<string> = new Set([ERROR_CODES.VALIDATION_ERROR, ERROR_CODES.INVALID_AMOUNT, ERROR_CODES.FORBIDDEN, ERROR_CODES.NOT_FOUND, "UNAUTHORIZED"]);
 export function defaultShouldCountCircuitFailure(err: unknown): boolean {
-  if (err instanceof AppError && NON_TRIP_CIRCUIT_ERROR_CODES.has(err.code)) return false;
-  if (err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string" && NON_TRIP_CIRCUIT_ERROR_CODES.has((err as { code: string }).code)) return false;
-  const details = (err instanceof AppError ? err.details : (err && typeof err === "object" ? (err as { details?: Record<string, unknown> }).details : undefined)) as Record<string, unknown> | undefined;
-  const httpStatus = typeof details?.httpStatus === "number"
-    ? details.httpStatus
-    : typeof details?.status === "number"
-      ? details.status
-      : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
+  const rec = err && typeof err === "object" ? (err as { code?: unknown; details?: Record<string, unknown> }) : undefined;
+  if (typeof rec?.code === "string" && NON_TRIP_CIRCUIT_ERROR_CODES.has(rec.code)) return false;
+  const details = rec?.details;
+  const httpStatus = typeof details?.httpStatus === "number" ? details.httpStatus : typeof details?.status === "number" ? details.status : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
   if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 408 && httpStatus !== 429) return false;
   if (details?.provider === "kuaidi100" && details.returnCode !== undefined) return classifyGatewayError(err) === "unknown";
   return true;
@@ -81,11 +77,39 @@ export class CircuitBreaker {
   }
 }
 export const DLQ_SCENE = "dlq_external_call";
+export const DLQ_RESOLVE_CLAIM_LEASE_MS = 2 * MINUTE_MS;
 export interface DeadLetterRecord {
   id: string; service: string; operation: string; targetId?: string; errorMessage: string; retryCount: number;
   status: "open" | "resolved"; payload?: Record<string, unknown>; createdAt: number; updatedAt: number;
   resolvedBy?: string; resolvedAt?: number; resolutionNote?: string;
 }
+export function isDeadLetterReplayClaimActive(payload: Record<string, unknown> | undefined, now: number): boolean {
+  const claimedAt = typeof payload?.resolveClaimedAt === "number" && Number.isFinite(payload.resolveClaimedAt) ? payload.resolveClaimedAt : 0;
+  return claimedAt > 0 && now - claimedAt < DLQ_RESOLVE_CLAIM_LEASE_MS;
+}
+function stripDlqPayloadKeys(payload: Record<string, unknown> | undefined, keys: readonly string[]): Record<string, unknown> {
+  const next = { ...(payload ?? {}) };
+  for (const k of keys) delete next[k];
+  return next;
+}
+const DLQ_CLAIM_KEYS = ["resolveClaimToken", "resolveClaimedAt", "resolveClaimedBy"] as const;
+const DLQ_REOPEN_CLEAR_KEYS = [...DLQ_CLAIM_KEYS, "resolvedBy", "resolvedAt", "resolutionNote", "resolutionMode", "alertedAt", "alertClaimedAt", "smsEscalatedAt"] as const;
+const dlqRetryCountOf = (pl: Record<string, unknown> | undefined) => (typeof pl?.retryCount === "number" ? pl.retryCount : 1);
+const buildResolvedDlqDoc = (
+  cur: NotificationDoc,
+  p: { resolvedBy: string; now: number; resolutionNote?: string; mode: DeadLetterResolveOutcome["mode"] },
+): NotificationDoc => ({
+  ...cur,
+  status: "sent",
+  payload: {
+    ...stripDlqPayloadKeys(cur.payload, DLQ_CLAIM_KEYS),
+    resolvedBy: p.resolvedBy,
+    resolvedAt: p.now,
+    ...(p.resolutionNote ? { resolutionNote: p.resolutionNote } : {}),
+    resolutionMode: p.mode,
+  },
+  updatedAt: Math.max(cur.updatedAt, p.now),
+});
 function sanitizeIdPart(raw: string): string {
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
   return clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
@@ -99,8 +123,9 @@ export async function recordDeadLetter(db: DbReadWrite, p: {
     const existing = await store.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
     const basePayload = { service: p.service, operation: p.operation, ...(p.targetId ? { targetId: p.targetId } : {}), errorMessage: p.errorMessage.slice(0, 500), ...(p.payload ? { meta: p.payload } : {}) };
     if (existing && existing.scene === DLQ_SCENE) {
-      const retryCount = (typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1) + 1;
-      await store.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, status: "queued", payload: { ...(existing.payload ?? {}), ...basePayload, retryCount }, updatedAt: now });
+      const retryCount = dlqRetryCountOf(existing.payload) + 1;
+      const prevPayload = existing.status === "queued" ? { ...(existing.payload ?? {}) } : stripDlqPayloadKeys(existing.payload, DLQ_REOPEN_CLEAR_KEYS);
+      await store.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, status: "queued", payload: { ...prevPayload, ...basePayload, retryCount }, updatedAt: now });
       return { id, retryCount, created: false };
     }
     await store.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: id, userId: "usr_admin", channel: "system_alert", scene: DLQ_SCENE, status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: now, updatedAt: now });
@@ -113,7 +138,7 @@ function toDeadLetterRecord(doc: NotificationDoc): DeadLetterRecord {
   return {
     id: doc._id, service: typeof pl.service === "string" ? pl.service : "unknown", operation: typeof pl.operation === "string" ? pl.operation : "unknown",
     ...(typeof pl.targetId === "string" ? { targetId: pl.targetId } : {}), errorMessage: typeof pl.errorMessage === "string" ? pl.errorMessage : "",
-    retryCount: typeof pl.retryCount === "number" ? pl.retryCount : 1, status: doc.status === "queued" ? "open" : "resolved",
+    retryCount: dlqRetryCountOf(pl), status: doc.status === "queued" ? "open" : "resolved",
     ...(pl.meta && typeof pl.meta === "object" ? { payload: pl.meta as Record<string, unknown> } : {}), createdAt: doc.createdAt, updatedAt: doc.updatedAt,
     ...(typeof pl.resolvedBy === "string" ? { resolvedBy: pl.resolvedBy } : {}), ...(typeof pl.resolvedAt === "number" ? { resolvedAt: pl.resolvedAt } : {}),
     ...(typeof pl.resolutionNote === "string" ? { resolutionNote: pl.resolutionNote } : {}),
@@ -132,17 +157,18 @@ export async function verifyGenericDeadLetterTerminalState(
   record: DeadLetterRecord,
 ): Promise<DeadLetterResolveOutcome> {
   const targetId = record.targetId?.trim() ?? "";
+  const stateErr = (msg: string, details: Record<string, unknown>) => new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, msg, details);
   if (record.service === "wxpay" && (record.operation === "refund_webhook_resolve" || record.operation === "reconcile_stuck_refund") && targetId) {
     const refDoc = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, asRefundId(targetId));
     if (refDoc && refDoc.status !== "succeeded" && refDoc.status !== "rejected") {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `退款单 ${refDoc._id} 当前状态为 ${refDoc.status}，尚未终态闭环，请先完成退款核销后再关闭死信`, { refundId: refDoc._id, refundStatus: refDoc.status });
+      throw stateErr(`退款单 ${refDoc._id} 当前状态为 ${refDoc.status}，尚未终态闭环，请先完成退款核销后再关闭死信`, { refundId: refDoc._id, refundStatus: refDoc.status });
     }
     return { mode: "verified_terminal", detail: refDoc ? `退款单 ${refDoc._id} 已处终态 (${refDoc.status})` : "关联退款单不存在，按终态归档" };
   }
   if (record.service === "wxpay" && record.operation === "sweep_expired_unpaid_heal" && targetId) {
     const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(targetId));
     if (ord && ord.status !== "paid" && ord.status !== "fulfilled" && ord.status !== "refunded") {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `订单 ${ord._id} 当前状态为 ${ord.status}，尚未完成补单闭环，禁止直接关闭死信`, { orderId: ord._id, orderStatus: ord.status });
+      throw stateErr(`订单 ${ord._id} 当前状态为 ${ord.status}，尚未完成补单闭环，禁止直接关闭死信`, { orderId: ord._id, orderStatus: ord.status });
     }
     return { mode: "verified_terminal", detail: ord ? `订单 ${ord._id} 已处有效终态 (${ord.status})` : "关联订单不存在，按终态归档" };
   }
@@ -152,42 +178,72 @@ export async function verifyGenericDeadLetterTerminalState(
       db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, asShipmentId(`ship_${targetId}`)),
     ]);
     if (pkg && pkg.status === "ready_to_ship" && ship && ship.status === "ready_to_ship" && !ship.kuaidi100TaskId) {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${pkg._id} 仍处于待约件状态且无取件任务，请先完成约件或转人工挂起后再关闭死信`, { packageId: pkg._id });
+      throw stateErr(`包裹 ${pkg._id} 仍处于待约件状态且无取件任务，请先完成约件或转人工挂起后再关闭死信`, { packageId: pkg._id });
     }
     return { mode: "verified_terminal", detail: pkg ? `包裹 ${pkg._id} 已流转至 ${pkg.status}` : "目标包裹不存在，按终态归档" };
   }
   return { mode: "verified_terminal", detail: "已核验死信无活跃阻塞记录" };
 }
+export async function settleVerifiedDeadLetter(
+  db: DbAdapter,
+  p: { id: string; resolvedBy: string; detail: string; nowUtcMs?: number },
+): Promise<boolean> {
+  const now = p.nowUtcMs ?? Date.now(), resolutionNote = `[verified_terminal] ${p.detail}`.slice(0, 500);
+  return (await db.atomicUpdate<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    asNotificationId(p.id),
+    (cur) => cur.scene === DLQ_SCENE && cur.status === "queued",
+    (cur) => buildResolvedDlqDoc(cur, { resolvedBy: p.resolvedBy, now, resolutionNote, mode: "verified_terminal" }),
+  )).updated;
+}
 export async function resolveDeadLetter(
   db: DbAdapter,
-  p: {
-    id: string;
-    resolvedBy: string;
-    note?: string;
-    nowUtcMs?: number;
-    onResolve?: (record: DeadLetterRecord) => Promise<DeadLetterResolveOutcome | void>;
-  },
+  p: { id: string; resolvedBy: string; note?: string; nowUtcMs?: number; onResolve: (record: DeadLetterRecord) => Promise<DeadLetterResolveOutcome> },
 ): Promise<DeadLetterRecord> {
-  const now = p.nowUtcMs ?? Date.now(), doc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(p.id));
-  if (!doc || doc.scene !== DLQ_SCENE) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
-  if (doc.status !== "queued") return toDeadLetterRecord(doc);
-  const outcome = p.onResolve ? await p.onResolve(toDeadLetterRecord(doc)) : undefined;
-  const noteParts = [outcome ? `[${outcome.mode}] ${outcome.detail}` : "", p.note?.trim() ?? ""].filter(Boolean);
-  const resolutionNote = noteParts.length > 0 ? noteParts.join(" · ").slice(0, 500) : undefined;
-  const updated: NotificationDoc = {
-    ...doc,
-    status: "sent",
-    payload: {
-      ...(doc.payload ?? {}),
-      resolvedBy: p.resolvedBy,
-      resolvedAt: now,
-      ...(resolutionNote ? { resolutionNote } : {}),
-      ...(outcome ? { resolutionMode: outcome.mode } : {}),
-    },
-    updatedAt: now,
+  const now = p.nowUtcMs ?? Date.now(), docId = asNotificationId(p.id);
+  const claimToken = `${now}_${crypto.randomBytes(6).toString("hex")}`;
+  const casConflict = (msg: string) => new AppError(ERROR_CODES.CAS_CONFLICT, msg, { dlqId: p.id });
+  const claim = await db.atomicUpdate<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    docId,
+    (cur) => cur.scene === DLQ_SCENE && cur.status === "queued" && !isDeadLetterReplayClaimActive(cur.payload, now),
+    (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), resolveClaimToken: claimToken, resolveClaimedAt: now, resolveClaimedBy: p.resolvedBy }, updatedAt: Math.max(cur.updatedAt, now) }),
+  );
+  if (!claim.updated || !claim.doc) {
+    if (!claim.doc || claim.doc.scene !== DLQ_SCENE) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
+    if (claim.doc.status !== "queued") return toDeadLetterRecord(claim.doc);
+    throw casConflict(`死信 ${p.id} 正在重放处理中，请稍后刷新核对`);
+  }
+  const claimedRetryCount = dlqRetryCountOf(claim.doc.payload);
+  const ownClaimGuard = (cur: NotificationDoc) => cur.scene === DLQ_SCENE && cur.status === "queued" && cur.payload?.resolveClaimToken === claimToken;
+  const releaseOwnClaim = async () => {
+    const logRel = (action: string, extra?: Record<string, unknown>) =>
+      console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action, dlqId: p.id, ...extra }));
+    try {
+      const rel = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, docId, ownClaimGuard, (cur) => ({ ...cur, payload: stripDlqPayloadKeys(cur.payload, DLQ_CLAIM_KEYS), updatedAt: Math.max(cur.updatedAt, now) }));
+      if (!rel.updated) logRel("resolveDeadLetter.releaseClaimMissed");
+    } catch (relErr: unknown) {
+      logRel("resolveDeadLetter.releaseClaimFailed", { message: relErr instanceof Error ? relErr.message : String(relErr) });
+    }
   };
-  await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, updated);
-  return toDeadLetterRecord(updated);
+  let outcome: DeadLetterResolveOutcome;
+  try {
+    outcome = await p.onResolve(toDeadLetterRecord(claim.doc));
+  } catch (err: unknown) {
+    await releaseOwnClaim();
+    throw err;
+  }
+  const noteParts = [`[${outcome.mode}] ${outcome.detail}`, p.note?.trim() ?? ""].filter(Boolean);
+  const resolutionNote = noteParts.length > 0 ? noteParts.join(" · ").slice(0, 500) : undefined;
+  const commit = await db.atomicUpdate<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    docId,
+    (cur) => ownClaimGuard(cur) && dlqRetryCountOf(cur.payload) === claimedRetryCount,
+    (cur) => buildResolvedDlqDoc(cur, { resolvedBy: p.resolvedBy, now, resolutionNote, mode: outcome.mode }),
+  );
+  if (commit.updated && commit.doc) return toDeadLetterRecord(commit.doc);
+  if (commit.doc && ownClaimGuard(commit.doc)) await releaseOwnClaim();
+  throw casConflict(`死信 ${p.id} 状态已并发变更，请刷新核对`);
 }
 export const WORKSTATION_HEARTBEAT_STALE_MS = 30 * 60_000;
 export const WORKSTATION_PROD_STANDBY_MAX_MS = 2 * HOUR_MS;
@@ -223,41 +279,32 @@ const LEGACY_DEVICE_SESSION_FIELDS = [
   "sub", "tokenHash", "prevTokenHash", "prevTokenGraceUntil", "passcodeFingerprint",
   "deviceLabel", "deviceType", "tokenPreview", "expiresAt", "revoked", "revokedAt", "createdAt", "lastRefreshedAt",
 ] as const;
-function readSessionValueRecord(doc: SystemConfigDoc): Record<string, unknown> {
-  return doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? (doc.value as Record<string, unknown>) : {};
-}
+const asPlainObj = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+const readSessionValueRecord = (doc: SystemConfigDoc): Record<string, unknown> => asPlainObj(doc.value) ?? {};
+const SESSION_STR_FIELDS = ["sub", "tokenHash", "prevTokenHash", "passcodeFingerprint", "deviceLabel", "tokenPreview"] as const;
+const SESSION_NUM_FIELDS = ["prevTokenGraceUntil", "createdAt", "lastRefreshedAt"] as const;
 export function parseAdminDeviceSessionDoc(doc: SystemConfigDoc): ParsedAdminDeviceSession {
   const raw = doc as unknown as Record<string, unknown>;
-  const hasStructuredValue = Boolean(doc.value && typeof doc.value === "object" && !Array.isArray(doc.value));
-  const val = hasStructuredValue ? (doc.value as Record<string, unknown>) : {};
+  const valObj = asPlainObj(doc.value), hasStructuredValue = valObj !== null, val = valObj ?? {};
   const pick = (k: string) => (val[k] !== undefined ? val[k] : raw[k]);
-  const str = (k: string) => { const v = pick(k); return typeof v === "string" ? v : undefined; };
-  const finNum = (k: string) => { const v = pick(k); return typeof v === "number" && Number.isFinite(v) ? v : undefined; };
   const rawExp = pick("expiresAt");
-  const hasInvalidExpiresAt = rawExp !== undefined && !(typeof rawExp === "number" && Number.isFinite(rawExp));
   const expiresAt = typeof rawExp === "number" && Number.isFinite(rawExp) ? rawExp : undefined;
+  const hasInvalidExpiresAt = rawExp !== undefined && expiresAt === undefined;
   const revokedFlag = val.revoked === true || raw.revoked === true || Boolean(val.revokedAt) || Boolean(raw.revokedAt);
-  const revoked = revokedFlag
-    ? true
-    : (typeof val.revoked === "boolean" ? val.revoked : (typeof raw.revoked === "boolean" ? raw.revoked : undefined));
+  const revoked = revokedFlag ? true : (typeof val.revoked === "boolean" ? val.revoked : (typeof raw.revoked === "boolean" ? raw.revoked : undefined));
   const devType = pick("deviceType");
-  return {
-    ...(str("sub") !== undefined ? { sub: str("sub") } : {}),
-    ...(str("tokenHash") !== undefined ? { tokenHash: str("tokenHash") } : {}),
-    ...(str("prevTokenHash") !== undefined ? { prevTokenHash: str("prevTokenHash") } : {}),
-    ...(finNum("prevTokenGraceUntil") !== undefined ? { prevTokenGraceUntil: finNum("prevTokenGraceUntil") } : {}),
-    ...(str("passcodeFingerprint") !== undefined ? { passcodeFingerprint: str("passcodeFingerprint") } : {}),
-    ...(str("deviceLabel") !== undefined ? { deviceLabel: str("deviceLabel") } : {}),
-    ...(devType === "chrome_ext" || devType === "win11_helper" ? { deviceType: devType } : {}),
-    ...(str("tokenPreview") !== undefined ? { tokenPreview: str("tokenPreview") } : {}),
-    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  const out: ParsedAdminDeviceSession = {
     hasInvalidExpiresAt,
-    ...(revoked !== undefined ? { revoked } : {}),
-    ...(finNum("createdAt") !== undefined ? { createdAt: finNum("createdAt") } : {}),
-    ...(finNum("lastRefreshedAt") !== undefined ? { lastRefreshedAt: finNum("lastRefreshedAt") } : {}),
     hasStructuredValue,
     hasLegacyAuthFields: expiresAt !== undefined || raw.revoked !== undefined || raw.revokedAt !== undefined,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(revoked !== undefined ? { revoked } : {}),
+    ...(devType === "chrome_ext" || devType === "win11_helper" ? { deviceType: devType } : {}),
   };
+  for (const k of SESSION_STR_FIELDS) { const v = pick(k); if (typeof v === "string") out[k] = v; }
+  for (const k of SESSION_NUM_FIELDS) { const v = pick(k); if (typeof v === "number" && Number.isFinite(v)) out[k] = v; }
+  return out;
 }
 export function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
   if (!doc._id.startsWith(ADMIN_DEVICE_SESSION_PREFIX)) return false;
@@ -343,9 +390,10 @@ export async function backfillAdminDeviceSessionKinds(
 }
 export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: number; currentMonthSalesFen: number; envStage?: EnvStage }): Promise<SystemHealthReport> {
   const now = opts.nowUtcMs ?? Date.now();
+  const ageMins = (ms: number) => Number((Math.max(0, ms) / MINUTE_MS).toFixed(1));
   const [
     reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, dispCfg, d1Used, d2Used, workstationHbDoc,
-    deviceSessionDocs, cronSettleDoc, cronDueDoc, cronWeeklyDoc, cronDispatchDoc, cronWatchdogDoc,
+    deviceSessionDocs, cronSettleDoc, cronDueDoc, cronWeeklyDoc, cronDispatchDoc, cronWatchdogDoc, openSettlementBatches,
   ] = await Promise.all([
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"), db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "analyticsSnapshot"),
     listOpenDeadLetters(db, 50), db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }, undefined, { limit: 100 }),
@@ -358,6 +406,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_weeklyGovernance"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog"),
+    db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: OPEN_SETTLEMENT_BATCH_STATUSES } }, undefined, { limit: 50 }),
   ]);
   const recVal = (reconcileDoc?.value ?? {}) as Record<string, unknown>;
   const recMismatch = typeof recVal.mismatchCount === "number" ? recVal.mismatchCount : 0;
@@ -379,16 +428,12 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   const ledgerMetrics: Record<string, unknown> = { ok: recOk, mismatchCount: recMismatch, settleFailedCount: recSettleFailed, reconciledAt: recAt, ageHours: recAgeHours };
   const summarizeCronDoc = (doc: SystemConfigDoc | null) => {
     if (!doc) return undefined;
-    const v = (doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? doc.value : doc) as Record<string, unknown>;
+    const v = asPlainObj(doc.value) ?? (doc as unknown as Record<string, unknown>);
+    const s = (k: string) => (typeof v[k] === "string" ? v[k] : null), n = (k: string) => (typeof v[k] === "number" ? v[k] : null);
     return {
-      status: typeof v.status === "string" ? v.status : "unknown",
-      periodKey: typeof v.periodKey === "string" ? v.periodKey : null,
-      attempts: typeof v.attempts === "number" ? v.attempts : 0,
-      consecutiveFailures: typeof v.consecutiveFailures === "number" ? v.consecutiveFailures : 0,
-      startedAt: typeof v.startedAt === "number" ? v.startedAt : null,
-      lastSucceededPeriodKey: typeof v.lastSucceededPeriodKey === "string" ? v.lastSucceededPeriodKey : null,
-      lastSucceededAt: typeof v.lastSucceededAt === "number" && Number.isFinite(v.lastSucceededAt) ? v.lastSucceededAt : null,
-      lastError: typeof v.lastError === "string" ? v.lastError : null,
+      status: s("status") ?? "unknown", periodKey: s("periodKey"), attempts: n("attempts") ?? 0, consecutiveFailures: n("consecutiveFailures") ?? 0,
+      startedAt: n("startedAt"), lastSucceededPeriodKey: s("lastSucceededPeriodKey"),
+      lastSucceededAt: typeof v.lastSucceededAt === "number" && Number.isFinite(v.lastSucceededAt) ? v.lastSucceededAt : null, lastError: s("lastError"),
     };
   };
   const cronSettleInfo = summarizeCronDoc(cronSettleDoc);
@@ -440,8 +485,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     }
   }
   const isProdStage = opts.envStage === "prod";
-  const wdLastOkAt = cronWatchdogInfo?.lastSucceededAt ?? null;
-  const wdAgeMin = wdLastOkAt !== null ? Number((Math.max(0, now - wdLastOkAt) / MINUTE_MS).toFixed(1)) : null;
+  const wdLastOkAt = cronWatchdogInfo?.lastSucceededAt ?? null, wdAgeMin = wdLastOkAt !== null ? ageMins(now - wdLastOkAt) : null;
   if (!cronWatchdogInfo || wdLastOkAt === null) {
     if (cronWatchdogInfo?.status === "failed") {
       escalateCloudCrons("red", `5 分钟云端巡检执行失败：${cronWatchdogInfo.lastError || "未知错误"}`);
@@ -455,8 +499,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   }
   const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
   const inDispatchWindow = isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end);
-  const dtLastOkAt = cronDispatchInfo?.lastSucceededAt ?? null;
-  const dtAgeMin = dtLastOkAt !== null ? Number((Math.max(0, now - dtLastOkAt) / MINUTE_MS).toFixed(1)) : null;
+  const dtLastOkAt = cronDispatchInfo?.lastSucceededAt ?? null, dtAgeMin = dtLastOkAt !== null ? ageMins(now - dtLastOkAt) : null;
   if (!cronDispatchInfo || dtLastOkAt === null) {
     if (cronDispatchInfo?.status === "failed") {
       const failCount = Math.max(cronDispatchInfo.attempts, cronDispatchInfo.consecutiveFailures);
@@ -476,46 +519,22 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     const dtStaleThreshold = inDispatchWindow ? DISPATCH_TICK_STALE_MS : DISPATCH_TICK_OFFHOURS_STALE_MS;
     const effectiveDtLastOk = inDispatchWindow ? Math.max(dtLastOkAt, computeTodayDispatchWindowStartUtcMs(now, dispatchWindow.start)) : dtLastOkAt;
     if (now - effectiveDtLastOk > dtStaleThreshold) {
-      escalateCloudCrons("red", `整点派单定时任务已超过 ${Number((Math.max(0, now - effectiveDtLastOk) / MINUTE_MS).toFixed(1))} 分钟未成功`);
+      escalateCloudCrons("red", `整点派单定时任务已超过 ${ageMins(now - effectiveDtLastOk)} 分钟未成功`);
     }
   }
   const cloudCrons: HealthCheckItem = {
     status: cloudCronsStatus,
     summary: cronIssues.length > 0 ? cronIssues[0]! : "云端定时任务心跳与执行均正常",
     metrics: {
-      inDispatchWindow,
-      issues: cronIssues,
-      fiveMinuteWatchdog: {
-        status: cronWatchdogInfo?.status ?? "missing",
-        lastSucceededAt: wdLastOkAt,
-        ageMin: wdAgeMin,
-        lastError: cronWatchdogInfo?.lastError ?? null,
-      },
-      dispatchTick: {
-        status: cronDispatchInfo?.status ?? "missing",
-        lastSucceededAt: dtLastOkAt,
-        ageMin: dtAgeMin,
-        attempts: cronDispatchInfo?.attempts ?? 0,
-        lastError: cronDispatchInfo?.lastError ?? null,
-      },
-      dailySettleAndReconcile: cronSettleInfo ?? null,
-      dailyDueAndStockAlert: cronDueInfo ?? null,
-      weeklyGovernance: cronWeeklyInfo ?? null,
+      inDispatchWindow, issues: cronIssues,
+      fiveMinuteWatchdog: { status: cronWatchdogInfo?.status ?? "missing", lastSucceededAt: wdLastOkAt, ageMin: wdAgeMin, lastError: cronWatchdogInfo?.lastError ?? null },
+      dispatchTick: { status: cronDispatchInfo?.status ?? "missing", lastSucceededAt: dtLastOkAt, ageMin: dtAgeMin, attempts: cronDispatchInfo?.attempts ?? 0, lastError: cronDispatchInfo?.lastError ?? null },
+      dailySettleAndReconcile: cronSettleInfo ?? null, dailyDueAndStockAlert: cronDueInfo ?? null, weeklyGovernance: cronWeeklyInfo ?? null,
     },
   };
-  const ledgerReconcile: HealthCheckItem = {
-    status: ledgerStatus,
-    summary: ledgerSummary,
-    metrics: ledgerMetrics,
-  };
+  const ledgerReconcile: HealthCheckItem = { status: ledgerStatus, summary: ledgerSummary, metrics: ledgerMetrics };
   const dlqCount = openDlq.length;
   const deadLetters: HealthCheckItem = { status: dlqCount >= 10 ? "red" : dlqCount > 0 ? "yellow" : "green", summary: dlqCount === 0 ? "外部调用死信队列为空" : `存在 ${dlqCount} 条待处理外部调用死信`, metrics: { openCount: dlqCount } };
-  const openSettlementBatches = await db.findWhere<SettlementBatchDoc>(
-    COLLECTIONS.SETTLEMENT_BATCHES,
-    { status: { $in: OPEN_SETTLEMENT_BATCH_STATUSES } },
-    undefined,
-    { limit: 50 },
-  );
   const overdueManualHoldIds = manualHoldPkgs.filter((p) => checkManualHoldOverdue(p, now).overdue).map((p) => p._id);
   const overdueNeedsAdminIds = needsAdminReviews.filter((r) => isNeedsAdminReviewOverdue(r, now)).map((r) => r._id);
   const staleSettlementBatchIds = openSettlementBatches.filter((b) => isSettlementBatchOverdue(b, now)).map((b) => b._id);
@@ -529,16 +548,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
       : overdueCount > 0
         ? `人工待处理 ${backlogTotal} 项，其中 ${overdueCount} 项已超时/临期（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}${staleSettlementBatchCount > 0 ? ` / 滞留结款批次 ${staleSettlementBatchCount}` : ""}）`
         : `人工待处理 ${backlogTotal} 项（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}）`,
-    metrics: {
-      manualHoldCount,
-      needsAdminCount,
-      staleSettlementBatchCount,
-      staleSettlementBatchIds,
-      overdueManualHoldCount: overdueManualHoldIds.length,
-      overdueNeedsAdminCount: overdueNeedsAdminIds.length,
-      overdueCount,
-      total: backlogTotal,
-    },
+    metrics: { manualHoldCount, needsAdminCount, staleSettlementBatchCount, staleSettlementBatchIds, overdueManualHoldCount: overdueManualHoldIds.length, overdueNeedsAdminCount: overdueNeedsAdminIds.length, overdueCount, total: backlogTotal },
   };
   const snapAt = typeof analyticsDoc?.value?.computedAt === "number" ? analyticsDoc.value.computedAt : null, snapAgeHours = snapAt !== null ? Number(((now - snapAt) / HOUR_MS).toFixed(1)) : null;
   const analyticsFreshness: HealthCheckItem = {
@@ -548,115 +558,66 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   };
   const maxSlotsUsed = Math.max(d1Used, d2Used);
   const doudianSlots: HealthCheckItem = { status: maxSlotsUsed >= 495 ? "red" : maxSlotsUsed >= 450 ? "yellow" : "green", summary: `抖店地址库槽位 D1=${d1Used}/500 · D2=${d2Used}/500`, metrics: { d1Used, d2Used, limit: 500 } };
-  const warnFen = Number(finCfg.monthlyRevenueTaxAlertFen ?? DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen);
-  const brakeFen = Number(finCfg.taxBrakeFen ?? DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
-  const ceilingFen = Number(finCfg.solePropMonthlyCeilingFen ?? DEFAULT_SETTINGS_VALUES.finance.solePropMonthlyCeilingFen);
-  const isLtdDefaultExempt = finCfg.legalEntityId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
-  const salesFen = opts.currentMonthSalesFen;
+  const finDef = DEFAULT_SETTINGS_VALUES.finance;
+  const warnFen = Number(finCfg.monthlyRevenueTaxAlertFen ?? finDef.monthlyRevenueTaxAlertFen);
+  const brakeFen = Number(finCfg.taxBrakeFen ?? finDef.taxBrakeFen);
+  const ceilingFen = Number(finCfg.solePropMonthlyCeilingFen ?? finDef.solePropMonthlyCeilingFen);
+  const isLtdDefaultExempt = finCfg.legalEntityId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === finDef.taxBrakeFen);
+  const salesFen = opts.currentMonthSalesFen, salesYuan = Math.round(salesFen / 100);
   const taxStatus: HealthSeverity = isLtdDefaultExempt ? "green" : salesFen >= brakeFen ? "red" : salesFen >= warnFen ? "yellow" : "green";
   const taxHeadroom: HealthCheckItem = {
     status: taxStatus,
     summary: isLtdDefaultExempt
-      ? `有限公司主体不适用个体户免税刹车线（本月 ${Math.round(salesFen / 100)} 元）`
+      ? `有限公司主体不适用个体户免税刹车线（本月 ${salesYuan} 元）`
       : taxStatus === "red"
-        ? `本月营收已触达刹车线（${Math.round(salesFen / 100)} 元）`
+        ? `本月营收已触达刹车线（${salesYuan} 元）`
         : taxStatus === "yellow"
-          ? `本月营收接近预警线（${Math.round(salesFen / 100)} 元）`
-          : `免税额度充裕（本月 ${Math.round(salesFen / 100)} 元）`,
+          ? `本月营收接近预警线（${salesYuan} 元）`
+          : `免税额度充裕（本月 ${salesYuan} 元）`,
     metrics: { currentMonthSalesFen: salesFen, warnFen, brakeFen, ceilingFen, remainingToBrakeFen: Math.max(0, brakeFen - salesFen), exemptLtd: isLtdDefaultExempt },
   };
-  const hb = (workstationHbDoc?.value && typeof workstationHbDoc.value === "object" && !Array.isArray(workstationHbDoc.value)
-    ? workstationHbDoc.value
-    : workstationHbDoc ?? {}) as Record<string, unknown>;
+  const hb = asPlainObj(workstationHbDoc?.value) ?? (workstationHbDoc as unknown as Record<string, unknown> | null) ?? {};
   const activeDeviceSessions = deviceSessionDocs.filter((d) => isActiveAdminDeviceSession(d, now));
   const expectHeartbeat = opts.envStage === "prod" || activeDeviceSessions.length > 0 || Boolean(workstationHbDoc && hb.autopilotEnabled === true);
   let workstationHeartbeat: HealthCheckItem;
   if (!workstationHbDoc || typeof hb.lastHeartbeatAt !== "number") {
     if (!expectHeartbeat) {
-      workstationHeartbeat = {
-        status: "green",
-        summary: "尚未接入自动发件工作站心跳",
-        metrics: { state: "never_seen", lastHeartbeatAt: null, ageMin: null },
-      };
+      workstationHeartbeat = { status: "green", summary: "尚未接入自动发件工作站心跳", metrics: { state: "never_seen", lastHeartbeatAt: null, ageMin: null } };
     } else {
       let firstExpectedAt: number | undefined;
       for (const sess of activeDeviceSessions) {
         const cAt = readDeviceSessionCreatedAt(sess);
         if (cAt !== undefined && (firstExpectedAt === undefined || cAt < firstExpectedAt)) firstExpectedAt = cAt;
       }
-      if (firstExpectedAt === undefined && typeof hb.neverSeenSinceAt === "number" && Number.isFinite(hb.neverSeenSinceAt)) {
-        firstExpectedAt = hb.neverSeenSinceAt;
-      }
-      if (firstExpectedAt !== undefined && now - firstExpectedAt > WORKSTATION_HEARTBEAT_STALE_MS) {
-        const ageMin = Number((Math.max(0, now - firstExpectedAt) / 60_000).toFixed(1));
-        workstationHeartbeat = {
-          status: "red",
-          summary: "自动发件工作站首次部署超时未上报心跳",
-          metrics: { state: "never_seen_stale", lastHeartbeatAt: null, ageMin, firstExpectedAt },
-        };
-      } else {
-        workstationHeartbeat = {
-          status: "yellow",
-          summary: "尚未收到自动发件工作站首次心跳",
-          metrics: { state: "never_seen", lastHeartbeatAt: null, ageMin: null, ...(firstExpectedAt !== undefined ? { firstExpectedAt } : {}) },
-        };
-      }
+      if (firstExpectedAt === undefined && typeof hb.neverSeenSinceAt === "number" && Number.isFinite(hb.neverSeenSinceAt)) firstExpectedAt = hb.neverSeenSinceAt;
+      workstationHeartbeat = firstExpectedAt !== undefined && now - firstExpectedAt > WORKSTATION_HEARTBEAT_STALE_MS
+        ? { status: "red", summary: "自动发件工作站首次部署超时未上报心跳", metrics: { state: "never_seen_stale", lastHeartbeatAt: null, ageMin: ageMins(now - firstExpectedAt), firstExpectedAt } }
+        : { status: "yellow", summary: "尚未收到自动发件工作站首次心跳", metrics: { state: "never_seen", lastHeartbeatAt: null, ageMin: null, ...(firstExpectedAt !== undefined ? { firstExpectedAt } : {}) } };
     }
   } else {
-    const lastHeartbeatAt = hb.lastHeartbeatAt;
-    const ageMs = Math.max(0, now - lastHeartbeatAt);
-    const ageMin = Number((ageMs / 60_000).toFixed(1));
-    const shopId = typeof hb.shopId === "string" && hb.shopId.trim() ? hb.shopId.trim() : "D1";
-    const phase = typeof hb.phase === "string" && hb.phase.trim() ? hb.phase.trim() : "idle";
-    const autopilotEnabled = hb.autopilotEnabled === true;
-    const running = hb.running === true;
-    const riskPaused = hb.riskPaused === true;
-    const riskReason = typeof hb.riskReason === "string" ? hb.riskReason.trim() : "";
-    const riskPausedAt = typeof hb.riskPausedAt === "number" ? hb.riskPausedAt : undefined;
-    const criticalHaltReason = typeof hb.criticalHaltReason === "string" ? hb.criticalHaltReason.trim() : "";
-    const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
-    const hasAlertWebhook = hb.hasAlertWebhook === true;
-    const autopilotDisabledSinceAt = typeof hb.autopilotDisabledSinceAt === "number" && Number.isFinite(hb.autopilotDisabledSinceAt)
-      ? hb.autopilotDisabledSinceAt
-      : lastHeartbeatAt;
+    const lastHeartbeatAt = hb.lastHeartbeatAt, ageMs = Math.max(0, now - lastHeartbeatAt), ageMin = ageMins(ageMs);
+    const hbStr = (k: string, fb = "") => (typeof hb[k] === "string" && hb[k].trim() ? hb[k].trim() : fb);
+    const hbNum = (k: string) => (typeof hb[k] === "number" ? hb[k] : undefined);
+    const shopId = hbStr("shopId", "D1"), phase = hbStr("phase", "idle"), autopilotEnabled = hb.autopilotEnabled === true, running = hb.running === true;
+    const riskPaused = hb.riskPaused === true, riskReason = hbStr("riskReason"), riskPausedAt = hbNum("riskPausedAt");
+    const criticalHaltReason = hbStr("criticalHaltReason"), criticalHaltAt = hbNum("criticalHaltAt"), hasAlertWebhook = hb.hasAlertWebhook === true;
+    const autopilotDisabledSinceAt = typeof hb.autopilotDisabledSinceAt === "number" && Number.isFinite(hb.autopilotDisabledSinceAt) ? hb.autopilotDisabledSinceAt : lastHeartbeatAt;
     const disabledMs = !autopilotEnabled ? Math.max(0, now - autopilotDisabledSinceAt) : 0;
+    const baseHb = { lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused, riskReason, hasAlertWebhook };
+    const pausedHb = riskPausedAt !== undefined ? { ...baseHb, riskPausedAt } : baseHb;
     if (criticalHaltReason) {
-      workstationHeartbeat = {
-        status: "red",
-        summary: `自动发件工作站已紧急停机（${criticalHaltReason}）`,
-        metrics: { state: "critical_halt", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), criticalHaltReason, ...(criticalHaltAt !== undefined ? { criticalHaltAt } : {}), hasAlertWebhook },
-      };
+      workstationHeartbeat = { status: "red", summary: `自动发件工作站已紧急停机（${criticalHaltReason}）`, metrics: { state: "critical_halt", ...pausedHb, criticalHaltReason, ...(criticalHaltAt !== undefined ? { criticalHaltAt } : {}) } };
     } else if (autopilotEnabled && ageMs > WORKSTATION_HEARTBEAT_STALE_MS) {
-      workstationHeartbeat = {
-        status: "red",
-        summary: `自动发件工作站已失联 ${ageMin} 分钟（超 30 分钟阈值）`,
-        metrics: { state: "stale", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: true, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
-      };
+      workstationHeartbeat = { status: "red", summary: `自动发件工作站已失联 ${ageMin} 分钟（超 30 分钟阈值）`, metrics: { state: "stale", ...pausedHb } };
     } else if (!autopilotEnabled && isProdStage && ageMs > WORKSTATION_PROD_STANDBY_MAX_MS) {
-      workstationHeartbeat = {
-        status: "red",
-        summary: `生产环境自动发件工作站已停用且失联 ${ageMin} 分钟（超 2 小时阈值）`,
-        metrics: { state: "stale_standby", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: false, autopilotDisabledSinceAt, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
-      };
+      workstationHeartbeat = { status: "red", summary: `生产环境自动发件工作站已停用且失联 ${ageMin} 分钟（超 2 小时阈值）`, metrics: { state: "stale_standby", ...pausedHb, autopilotDisabledSinceAt } };
     } else if (!autopilotEnabled && isProdStage && disabledMs > WORKSTATION_PROD_STANDBY_MAX_MS) {
-      const disabledMin = Number((disabledMs / 60_000).toFixed(1));
-      workstationHeartbeat = {
-        status: "yellow",
-        summary: `生产环境自动发件工作站已停用 ${disabledMin} 分钟（超 2 小时阈值）`,
-        metrics: { state: "autopilot_disabled_prolonged", lastHeartbeatAt, ageMin, disabledMin, shopId, phase, autopilotEnabled: false, autopilotDisabledSinceAt, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
-      };
+      const disabledMin = ageMins(disabledMs);
+      workstationHeartbeat = { status: "yellow", summary: `生产环境自动发件工作站已停用 ${disabledMin} 分钟（超 2 小时阈值）`, metrics: { state: "autopilot_disabled_prolonged", ...pausedHb, disabledMin, autopilotDisabledSinceAt } };
     } else if (riskPaused) {
-      workstationHeartbeat = {
-        status: "yellow",
-        summary: `自动发件工作站处于风控熔断暂停态（${riskReason || "待处理"}）`,
-        metrics: { state: "risk_paused", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: true, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
-      };
+      workstationHeartbeat = { status: "yellow", summary: `自动发件工作站处于风控熔断暂停态（${riskReason || "待处理"}）`, metrics: { state: "risk_paused", ...pausedHb } };
     } else {
-      workstationHeartbeat = {
-        status: "green",
-        summary: autopilotEnabled ? `自动发件工作站在线（${ageMin} 分钟前心跳）` : `自动发件工作站待命（${ageMin} 分钟前心跳）`,
-        metrics: { state: "online", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: false, riskReason, hasAlertWebhook },
-      };
+      workstationHeartbeat = { status: "green", summary: autopilotEnabled ? `自动发件工作站在线（${ageMin} 分钟前心跳）` : `自动发件工作站待命（${ageMin} 分钟前心跳）`, metrics: { state: "online", ...baseHb } };
     }
   }
   const checks = { ledgerReconcile, cloudCrons, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom, workstationHeartbeat };
