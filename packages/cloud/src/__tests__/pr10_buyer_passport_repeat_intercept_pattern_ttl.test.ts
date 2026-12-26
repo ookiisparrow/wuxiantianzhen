@@ -411,13 +411,14 @@ test("PR-10 #41: buyer refund on shipped package routes to in_transit_intercept 
   );
 
   // Normal buyer refund on shipped package routes to in_transit_intercept
-  const interceptRef = await h.buyer<RefundDoc>("oid_b_p41", "buyer.requestRefund", {
+  const interceptRef = await h.buyer<Record<string, unknown>>("oid_b_p41", "buyer.requestRefund", {
     orderId: "ord_p41_int",
     reason: "不想要了申请在途拦截",
   }, h.now + 200);
   assert.equal(interceptRef.trigger, "in_transit_intercept");
   assert.equal(interceptRef.status, "pending_review");
-  assert.notEqual(interceptRef.weaverCraftPolicy, "keep_paid");
+  assert.equal("weaverCraftPolicy" in interceptRef, false);
+  assert.notEqual((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, interceptRef._id as RefundDoc["_id"]))?.weaverCraftPolicy, "keep_paid");
   assert.equal(
     (await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_p41_int")))?.aftersaleState,
     "in_transit_intercept",

@@ -157,7 +157,8 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
       if (ctx.invocationSource === "timer") {
         console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: "timer", code: err.code, message: err.message }));
       }
-      const safeDetails = err.details !== undefined ? sanitizeErrorDetails(err.details) : undefined;
+      const authLvl = Object.hasOwn(CLOUD_ACTION_META, action) ? CLOUD_ACTION_META[action as CloudActionName].authLevel : undefined;
+      const safeDetails = err.details !== undefined ? sanitizeErrorDetails(err.details, authLvl !== "admin_only" && authLvl !== "admin_or_workstation") : undefined;
       return { ok: false, code: err.code, message: err.message, ...(safeDetails !== undefined ? { details: safeDetails } : {}), requestId };
     }
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));

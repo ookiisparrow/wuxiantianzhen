@@ -1,17 +1,18 @@
 import { AppError, ERROR_CODES, asAddressId } from "@wxtz/shared";
-import type { AddressDoc, AddressId, CloudTicketSubmitInput, TicketDoc, UserId } from "@wxtz/shared";
-import { saveUserAddressNormalized } from "../../kit/address.ts";
-import type { SaveUserAddressResult } from "../../kit/address.ts";
+import type { AddressId, CloudTicketSubmitInput, TicketDoc, WeaverSafeTicketView } from "@wxtz/shared";
 import { getTypedConfig } from "../../kit/config.ts";
 import type { KnownSystemConfigMap } from "../../kit/config.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { optionalBoolean, optionalBoundedInt, optionalString, optionalStringArray, requireString } from "../../kit/parse.ts";
 import { listTickets, submitTicket } from "../../services/governance.ts";
 import type { MediaTempUrlOptions } from "../../ports/index.ts";
+import { mapObjects, pick, pickStrArr } from "../projection.ts";
 import { requireMiniProgramUser } from "./guards.ts";
 import type { CloudRequestContext, RouteContext } from "./types.ts";
 
 export const MAX_UGC_IMAGES_PER_REQUEST = 9;
+export const SAFE_ADDRESS_SPEC = "_id ownerUserId type contactName contactPhone province city district detail isDefault createdAt updatedAt";
+const projectSafeTicket = (t: TicketDoc): WeaverSafeTicketView => ({ ...pick(t, "_id type relatedId content voiceFileId status reply createdAt updatedAt"), photoFileIds: pickStrArr(t.photoFileIds) });
 const TRACKING_NO_RE = /^[A-Za-z0-9_-]{6,40}$/;
 const UNSAFE_MEDIA_CHAR_RE = /[\s\x00-\x1f\x7f]/;
 const CLOUD_FILE_ID_RE = /^cloud:\/\/[A-Za-z0-9._-]+(?:\/[^\s?#]+)*$/;
@@ -82,12 +83,6 @@ export function parseSaveAddressPayload(d: P, phoneFallback?: string): ParsedSav
     isDefault: phoneFallback ? true : (optionalBoolean(d.isDefault, "isDefault") ?? true),
   };
 }
-export function upsertUserAddress(db: Db, p: { ownerUserId: UserId; type: AddressDoc["type"]; payload: P; prevDefaultAddrId?: AddressId; nowUtcMs: number }): Promise<SaveUserAddressResult> {
-  return saveUserAddressNormalized(db, {
-    ownerUserId: p.ownerUserId, type: p.type, prevDefaultAddrId: p.prevDefaultAddrId, nowUtcMs: p.nowUtcMs,
-    ...parseSaveAddressPayload(p.payload),
-  });
-}
 function resolveTicketType(raw: string | undefined, fallback: TK): TK {
   if (raw === undefined) return fallback;
   if (raw === "order_issue" || raw === "after_sale" || raw === "yarn_issue" || raw === "pattern_bug" || raw === "other") return raw;
@@ -100,9 +95,9 @@ export async function handleTicketSubmit({ ctx, now }: RC, payload: Readonly<Clo
   await submitImageChecksBatch(ctx, photoFileIds, 2);
   if (voiceFileId) await submitImageChecksBatch(ctx, [voiceFileId], 2, 1, 1);
   if (!(await ctx.ports.contentSec.checkTextSafe({ app: ctx.app, openid: ctx.openid ?? "", content })).pass) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "反馈内容包含违规敏感信息");
-  return submitTicket(ctx.db, { userId: u._id, role, type, relatedId: optionalString(payload.relatedId, "relatedId", 80), content, photoFileIds, voiceFileId, nowUtcMs: now });
+  return projectSafeTicket(await submitTicket(ctx.db, { userId: u._id, role, type, relatedId: optionalString(payload.relatedId, "relatedId", 80), content, photoFileIds, voiceFileId, nowUtcMs: now }));
 }
 export async function handleTicketList({ ctx }: RC, payload: Readonly<{ limit?: number }>, role: "weaver" | "buyer") {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
-  return listTickets(ctx.db, { userId: u._id, role, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 });
+  return mapObjects(await listTickets(ctx.db, { userId: u._id, role, limit: optionalBoundedInt(payload.limit, "limit", 1, 100) ?? 50 }), projectSafeTicket);
 }

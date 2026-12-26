@@ -44,7 +44,7 @@
       "id": "PR-20b",
       "title": "角色输出投影（买家端）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "dependsOn": ["PR-20a"],
       "touchPaths": [
         "packages/cloud/src/runtime/routes/buyer.ts",
@@ -58,7 +58,10 @@
       "branch": "refactor/pr-20b-buyer-output-projection",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20b 买家端)",
-      "acceptanceSummary": "复用 projection.ts 将买家路由返回值与嵌套对象改为显式白名单 DTO，杜绝织女身份、库存关联或内部敏感字段泄露，授权字段完整且越权拒绝。"
+      "acceptanceSummary": "复用 projection.ts 将买家路由返回值与嵌套对象改为显式白名单 DTO，杜绝织女身份、库存关联或内部敏感字段泄露，授权字段完整且越权拒绝。",
+      "netProdLines": 71,
+      "cloudBundleBytes": 1564573,
+      "note": "含 29 行构建裁剪契约类型 + 42 行运行时白名单投影与非运营错误脱敏，当前余量 8.10 KiB。"
     },
     {
       "id": "PR-20c",

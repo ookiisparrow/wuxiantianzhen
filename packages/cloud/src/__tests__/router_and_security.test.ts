@@ -4,11 +4,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asOrderId, asPackageId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
+import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
 import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
-import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
   const now = 1_760_000_000_000;
@@ -551,10 +551,11 @@ test("PR-16a: buyer refund contract blocks logistics_loss/pilot_deposit/invalid 
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_waiting_dispatch")))?.status, "cancelled_full");
   assert.equal(h.ports.logs.refunds.length, 1);
 
-  const intOkRef = await h.buyer<RefundDoc>("oid_b_pr16a", "buyer.requestRefund", {
+  const intOkRef = await h.buyer<Record<string, unknown>>("oid_b_pr16a", "buyer.requestRefund", {
     orderId: "ord_16a_ship", reason: "在途申请拦截", trigger: "in_transit_intercept",
   }, h.now + 500);
-  assert.deepEqual([intOkRef.trigger, intOkRef.status, intOkRef.weaverCraftPolicy], ["in_transit_intercept", "pending_review", "none"]);
+  assert.deepEqual([intOkRef.trigger, intOkRef.status, "weaverCraftPolicy" in intOkRef], ["in_transit_intercept", "pending_review", false]);
+  assert.equal((await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, intOkRef._id as RefundDoc["_id"]))?.weaverCraftPolicy, "none");
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_16a_ship")))?.aftersaleState, "in_transit_intercept");
   assert.equal(h.ports.logs.refunds.length, 1);
 
@@ -1047,5 +1048,277 @@ test("PR-20a: unified router AppError exit redacts sensitive privacy fields from
   assert.equal(resOnlySensitive.ok, false);
   if (!resOnlySensitive.ok) {
     assert.equal("details" in resOnlySensitive, false, "all-sensitive AppError.details must collapse to omitted details");
+  }
+});
+
+test("PR-20b: buyer.* routes project explicit DTO allowlists across nested objects/arrays/maps, preserve authorized fields, and reject unauthorized callers", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 20, 4, 0, 0) });
+  await seedCatalog(h.db, { now: h.now, products: true });
+
+  const encCard = encryptBankCard("6222021234567890987", TEST_BANK_KEY);
+  const wId = asUserId("usr_w_pr20b_1");
+  const b1Id = asUserId("usr_b_pr20b_1");
+  const b2Id = asUserId("usr_b_pr20b_2");
+  const injectedPii = {
+    bankCardEncrypted: encCard.encrypted,
+    idCardHash: "sha256_pr20b_secret_idcard",
+    antiSelfTokens: ["as1_pr20b_secret_tok"],
+    buyerAntiSelfTokens: ["as1_pr20b_buyer_tok"],
+    buyerOpenid: "oid_pr20b_secret_buyer",
+    weaverOpenid: "oid_pr20b_secret_weaver",
+    unionid: "uid_pr20b_secret_union",
+    preferredWeaverId: wId,
+    assignedWeaverId: wId,
+    reservedStockWeaverId: wId,
+    reservedStockDocId: `stk_${wId}_TZ-SASA-01`,
+    weaverId: wId,
+    legalEntityId: "sole_prop_secret_20b",
+    doudianShopId: "D_SECRET_20B",
+    externalOrderId: "DY_SECRET_EXT_20B",
+    wxFeeFen: asFen(35),
+    rawNotifyAt: h.now - 500,
+    weaverCraftPolicy: "keep_as_stock",
+    operatorId: "usr_admin_secret_20b",
+    restockQcPassed: true,
+    returnStationStatus: "received_at_station",
+    courierClaimStatus: "pending",
+    handlerId: "usr_handler_secret_20b",
+    alertSeverity: "critical",
+    injectedExtra: "SHOULD_NEVER_SERIALIZE_20B",
+  };
+  const forbiddenKeys = new Set([
+    "bankCardEncrypted", "idCardHash", "antiSelfTokens", "buyerAntiSelfTokens", "buyerOpenid", "weaverOpenid", "unionid",
+    "preferredWeaverId", "assignedWeaverId", "reservedStockWeaverId", "reservedStockDocId", "weaverId",
+    "legalEntityId", "doudianShopId", "externalOrderId", "wxFeeFen", "rawNotifyAt",
+    "weaverCraftPolicy", "operatorId", "restockQcPassed", "returnStationStatus", "returnAdvanceFen", "returnBalanceFen",
+    "resaleOrderId", "resalePriceFen", "courierClaimStatus", "courierClaimedFen", "courierClaimRefNo",
+    "handlerId", "alertSeverity", "pushClaimedAt", "pushedAt", "injectedExtra",
+  ]);
+  const forbiddenValues = [
+    encCard.encrypted, "sha256_pr20b_secret_idcard", "as1_pr20b_secret_tok", "as1_pr20b_buyer_tok",
+    "oid_pr20b_secret_buyer", "oid_pr20b_secret_weaver", "uid_pr20b_secret_union",
+    wId, "织女隐私真名林某", "13800009021", "织女隐私门牌99号",
+    "他人买家隐私名赵某", "13900009022", "他人买家隐私门牌77号",
+    "sole_prop_secret_20b", "D_SECRET_20B", "DY_SECRET_EXT_20B", "usr_admin_secret_20b", "usr_handler_secret_20b",
+    "SHOULD_NEVER_SERIALIZE_20B",
+  ];
+  const assertCleanBuyerDto = (data: unknown, label: string): void => {
+    const raw = JSON.stringify(data);
+    for (const secret of forbiddenValues) assert.equal(raw.includes(secret), false, `${label} leaked value "${secret}"`);
+    const visit = (node: unknown, p: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach((item, idx) => visit(item, `${p}[${idx}]`)); return; }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (v !== undefined) assert.equal(forbiddenKeys.has(k), false, `${label} leaked key "${p}.${k}"`);
+        visit(v, `${p}.${k}`);
+      }
+    };
+    visit(data, "$");
+  };
+
+  await putMany(h.db, [
+    [COLLECTIONS.STYLES, {
+      _id: asSkuCode("COOKIE-BEAR-01"), name: "曲奇小熊", riskClass: "core", standardMin: 60, patternId: "pat_cookie_1",
+      yarnBom: [], wasteRateBp: 0, extraAccessoryCostFen: asFen(0), materialCostFen: asFen(500),
+      yarnPoolAccrualFen: asFen(200), craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0),
+      ownerType: "platform", qcOwner: "reviewer_or_admin", royaltyFen: asFen(0), creatorQcFeeFen: asFen(0),
+      trafficCommissionBp: 0, requiresEnrollment: false, status: "active",
+    }],
+    [COLLECTIONS.PRODUCTS, {
+      ...injectedPii,
+      ...mkProduct("prod_ready_20b", {
+        skuCode: "TZ-SASA-01", saleType: "ready_stock", title: "现货小萨萨", sortOrder: 2,
+        coverFileIds: ["cloud://env/prod/cover_1.jpg", 123 as unknown as string],
+        detailFileIds: ["cloud://env/prod/detail_1.jpg", null as unknown as string],
+      }),
+    } as ProductDoc],
+    [COLLECTIONS.PRODUCTS, {
+      ...injectedPii,
+      ...mkProduct("prod_tz_token_01_ready", { skuCode: "COOKIE-BEAR-01", saleType: "ready_stock", title: "曲奇信物小熊", sortOrder: 3 }),
+    } as ProductDoc],
+    [COLLECTIONS.USERS, {
+      ...injectedPii,
+      ...mkWeaver(wId, {
+        weaverOpenid: "oid_w_pr20b_1", weaverNo: "ZJ26801", realName: "织女隐私真名林某", phone: "13800009021",
+        cityQuotaKey: "浙江省-杭州市", bankCardEncrypted: encCard.encrypted, idCardHash: "sha256_pr20b_secret_idcard",
+      }),
+    } as UserDoc],
+    [COLLECTIONS.USERS, mkWeaver(b1Id, { buyerOpenid: "oid_b_pr20b_1", roles: ["buyer"], funnelStage: "none", acceptingOrders: false, phone: "13900009021", weaverNo: undefined })],
+    [COLLECTIONS.USERS, mkWeaver(b2Id, { buyerOpenid: "oid_b_pr20b_2", roles: ["buyer"], funnelStage: "none", acceptingOrders: false, phone: "13900009022", weaverNo: undefined })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_w_pr20b_1", wId, "weaver_send", { contactName: "织女隐私真名林某", contactPhone: "13800009021", detail: "织女隐私门牌99号" })],
+    [COLLECTIONS.ADDRESSES, { ...injectedPii, ...mkAddr("addr_b1_pr20b", b1Id, "buyer_recv", { contactName: "买家甲", contactPhone: "13900009021", province: "上海市", city: "上海市", district: "徐汇区", detail: "安福路 20 号" }) }],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_b2_pr20b", b2Id, "buyer_recv", { contactName: "他人买家隐私名赵某", contactPhone: "13900009022", detail: "他人买家隐私门牌77号" })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wId, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: h.now, updatedAt: h.now })],
+    [COLLECTIONS.WEAVER_STOCK, mkStock(wId, "COOKIE-BEAR-01", { availableQty: 3, oldestCreatedAt: h.now, updatedAt: h.now })],
+    [COLLECTIONS.TICKETS, {
+      ...injectedPii,
+      _id: asTicketId("tkt_pr20b_1"), userId: b1Id, role: "buyer", type: "after_sale", content: "咨询包装盒",
+      photoFileIds: ["cloud://env/b_tkt/1.jpg", 99 as unknown as string], status: "open",
+      handlerId: "usr_handler_secret_20b", alertSeverity: "critical", version: 1, createdAt: h.now - 1000, updatedAt: h.now - 1000,
+    } as TicketDoc],
+  ]);
+
+  const origPrepay = h.ports.payment.createJsapiPrepay.bind(h.ports.payment);
+  h.ports.payment.createJsapiPrepay = async (req) => {
+    const base = await origPrepay(req);
+    return {
+      prepayId: base.prepayId,
+      payParams: {
+        ...base.payParams,
+        appId: "wx_buyer_app_20b",
+        timeStamp: "1798000000",
+        nonceStr: "nonce20b",
+        signType: "RSA",
+        paySign: "BASE64SIG==",
+        ...({ buyerOpenid: "oid_pr20b_secret_buyer", bankCardEncrypted: encCard.encrypted, injectedExtra: "SHOULD_NEVER_SERIALIZE_20B" } as Record<string, string>),
+      },
+      ...({ weaverId: wId, injectedExtra: "SHOULD_NEVER_SERIALIZE_20B" } as Record<string, unknown>),
+    };
+  };
+
+  const catalog = await h.buyer<{ products: Array<{ _id: string; coverFileIds: string[]; detailFileIds: string[] }>; readyStockBySku: Record<string, number>; sellabilityByProductId: Record<string, { sellable: boolean; availableReadyUnits: number }> }>(
+    "oid_b_pr20b_1", "buyer.listCatalog", { includeSellability: true }, h.now + 10,
+  );
+  assertCleanBuyerDto(catalog, "buyer.listCatalog");
+  const readyProd = catalog.products.find((p) => p._id === "prod_ready_20b");
+  assert.deepEqual(readyProd?.coverFileIds, ["cloud://env/prod/cover_1.jpg"]);
+  assert.deepEqual(readyProd?.detailFileIds, ["cloud://env/prod/detail_1.jpg"]);
+  assert.deepEqual([catalog.readyStockBySku["TZ-SASA-01"], catalog.readyStockBySku["COOKIE-BEAR-01"]], [2, 3]);
+  assert.deepEqual([catalog.sellabilityByProductId.prod_tz_token_01_ready?.sellable, catalog.sellabilityByProductId.prod_tz_token_01_ready?.availableReadyUnits], [true, 3]);
+
+  const sell = await h.buyer<{ sellable: boolean; availableReadyUnits: number }>(
+    "oid_b_pr20b_1", "buyer.checkSellability", { productId: "prod_ready_20b", qty: 1 }, h.now + 20,
+  );
+  assertCleanBuyerDto(sell, "buyer.checkSellability");
+  assert.deepEqual([sell.sellable, sell.availableReadyUnits], [true, 2]);
+
+  const savedAddr = await h.buyer<Record<string, unknown>>(
+    "oid_b_pr20b_1", "buyer.saveAddress",
+    { addressId: "addr_b1_pr20b", contactName: "买家甲", contactPhone: "13900009021", province: "上海市", city: "上海市", district: "徐汇区", detail: "安福路 21 号", isDefault: true },
+    h.now + 30,
+  );
+  assertCleanBuyerDto(savedAddr, "buyer.saveAddress");
+  assert.equal(savedAddr.detail, "安福路 21 号");
+
+  const created = await h.buyer<{ order: Record<string, unknown>; payment: Record<string, unknown>; prepay: { prepayId: string; payParams: Record<string, string> }; reused: boolean }>(
+    "oid_b_pr20b_1", "buyer.createOrder",
+    { productId: "prod_ready_20b", receiverAddrId: "addr_b1_pr20b", qty: 1, preferredWeaverShortCode: "ZJ26801", idempotencyKey: "idem_20b_1" },
+    h.now + 40,
+  );
+  assertCleanBuyerDto(created, "buyer.createOrder");
+  assert.deepEqual([created.order.preferredWeaverShortCode, created.order.status, created.payment.status, created.reused], ["ZJ26801", "unpaid", "init", false]);
+  assert.deepEqual(Object.keys(created.prepay.payParams).sort(), ["appId", "nonceStr", "package", "paySign", "signType", "timeStamp"]);
+  const reused = await h.buyer<{ order: Record<string, unknown>; payment: Record<string, unknown>; prepay: { prepayId: string; payParams: Record<string, string> }; reused: boolean }>(
+    "oid_b_pr20b_1", "buyer.createOrder",
+    { productId: "prod_ready_20b", receiverAddrId: "addr_b1_pr20b", qty: 1, preferredWeaverShortCode: "ZJ26801", idempotencyKey: "idem_20b_1" },
+    h.now + 50,
+  );
+  assertCleanBuyerDto(reused, "buyer.createOrder(reused)");
+  assert.equal(reused.reused, true);
+
+  const createdDbOrd = await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, asOrderId(String(created.order._id)));
+  assert.ok(createdDbOrd?.reservedStockDocId && createdDbOrd.preferredWeaverId === wId, "DB order must hold real reservedStockDocId and preferredWeaverId for projection test");
+
+  const { reservedStockDocId: _omitStockRefForPaidSeed, ...injectedPaidOrderPii } = injectedPii;
+  const shippedOrdId = asOrderId("ord_pr20b_shipped");
+  const shippedPkgId = asPackageId("pkg_pr20b_shipped");
+  const refundOrdId = asOrderId("ord_pr20b_ref");
+  const refundPkgId = asPackageId("pkg_pr20b_ref");
+  await putMany(h.db, [
+    [COLLECTIONS.ORDERS, { ...injectedPaidOrderPii, ...mkOrder(shippedOrdId, { buyerUserId: b1Id, receiverAddrId: asAddressId("addr_b1_pr20b"), productId: asProductId("prod_mto_01"), status: "paid", preferredWeaverId: wId, preferredWeaverShortCode: "ZJ26801", legalEntityId: "sole_prop_secret_20b", doudianShopId: "D_SECRET_20B", externalOrderId: "DY_SECRET_EXT_20B" }) } as OrderDoc],
+    [COLLECTIONS.ORDER_PACKAGES, {
+      ...injectedPaidOrderPii,
+      ...mkPkg(shippedPkgId, {
+        channel: "mp_wechat", poolTarget: "mp", buyerUserId: b1Id, assignedWeaverId: wId, orderIds: [shippedOrdId],
+        status: "shipped", shippedAt: h.now - HOUR_MS, bagQrCode: "ZJ26801-B261220-001",
+        itemsSnapshot: [{ ...injectedPii, ...mkPkg(shippedPkgId).itemsSnapshot[0]!, skuName: "小萨萨" } as OrderPackageDoc["itemsSnapshot"][number]],
+      }),
+    } as OrderPackageDoc],
+    [COLLECTIONS.SHIPMENTS, { ...injectedPii, ...mkShipment(shippedPkgId, { status: "in_transit", trackingNo: "ZT20B0001", carrierCode: "zhongtong", pickedUpAt: h.now - HOUR_MS }) } as ShipmentDoc],
+    [COLLECTIONS.BAG_STICKERS, { ...injectedPii, _id: asBagStickerId("stk_ZJ26801-B261220-001"), code: "ZJ26801-B261220-001", weaverId: wId, batchId: asBagStickerBatchId("B_20B"), status: "bound", boundPackageId: shippedPkgId, version: 1 } as BagStickerDoc],
+    [COLLECTIONS.ORDERS, { ...injectedPaidOrderPii, ...mkOrder(refundOrdId, { buyerUserId: b1Id, status: "paid", totalPaidFen: asFen(5800), paymentId: "pay_ord_pr20b_ref", legalEntityId: "sole_prop_secret_20b" }) } as OrderDoc],
+    [COLLECTIONS.PAYMENTS, { ...injectedPii, ...mkPayment(refundOrdId, { buyerUserId: b1Id, status: "paid", amountFen: asFen(5800), wxFeeFen: asFen(35), rawNotifyAt: h.now - 100 }) }],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg(refundPkgId, { channel: "mp_wechat", poolTarget: "mp", buyerUserId: b1Id, assignedWeaverId: wId, orderIds: [refundOrdId], status: "shipped", shippedAt: h.now - HOUR_MS })],
+    [COLLECTIONS.SHIPMENTS, mkShipment(refundPkgId, { status: "in_transit", trackingNo: "ZT20B0002", pickedUpAt: h.now - HOUR_MS })],
+  ]);
+
+  const refRes = await h.buyer<Record<string, unknown>>(
+    "oid_b_pr20b_1", "buyer.requestRefund", { orderId: refundOrdId, reason: "在途申请拦截", trigger: "in_transit_intercept" }, h.now + 60,
+  );
+  assertCleanBuyerDto(refRes, "buyer.requestRefund");
+  assert.deepEqual([refRes.orderId, refRes.trigger, refRes.status, "version" in refRes], [refundOrdId, "in_transit_intercept", "pending_review", false]);
+
+  const ordersRes = await h.buyer<{ orders: Array<Record<string, unknown>>; defaultAddress: Record<string, unknown> | null }>(
+    "oid_b_pr20b_1", "buyer.listOrders", { limit: 20 }, h.now + 70,
+  );
+  assertCleanBuyerDto(ordersRes, "buyer.listOrders");
+  assert.equal(ordersRes.defaultAddress?._id, "addr_b1_pr20b");
+  const shippedItem = ordersRes.orders.find((it) => (it.order as Record<string, unknown>)._id === shippedOrdId);
+  assert.deepEqual([shippedItem?.weaverProvince, shippedItem?.weaverShortCode, shippedItem?.weaverDisplayLabel, shippedItem?.trackingNo], ["浙江", "ZJ26801", "浙江 · ZJ26801", "ZT20B0001"]);
+  const refundedItem = ordersRes.orders.find((it) => (it.order as Record<string, unknown>)._id === refundOrdId);
+  assert.equal((refundedItem?.latestRefund as Record<string, unknown>)?.status, "pending_review");
+
+  const receipt = await h.buyer<Record<string, unknown>>(
+    "oid_b_pr20b_1", "buyer.confirmReceipt", { packageId: shippedPkgId }, h.now + 80,
+  );
+  assertCleanBuyerDto(receipt, "buyer.confirmReceipt");
+  assert.deepEqual([receipt.packageId, receipt.packageStatus, receipt.fulfilledOrders], [shippedPkgId, "signed", 1]);
+
+  const passport = await h.buyer<{ bagQrCode: string; weaverProvince: string; weaverShortCode: string; items: Array<Record<string, unknown>>; canRepeatOrder: boolean }>(
+    "oid_b_pr20b_1", "buyer.claimPassport", { bagQrCode: "ZJ26801-B261220-001" }, h.now + 90,
+  );
+  assertCleanBuyerDto(passport, "buyer.claimPassport");
+  assert.deepEqual([passport.bagQrCode, passport.weaverProvince, passport.weaverShortCode, passport.canRepeatOrder, passport.items.length], ["ZJ26801-B261220-001", "浙江", "ZJ26801", true, 1]);
+
+  await h.db.put(COLLECTIONS.NOTIFICATIONS, {
+    ...injectedPii,
+    _id: asNotificationId(`ntf_restock_${b1Id}_TZ-SASA-01`), userId: b1Id, channel: "restock_watch", scene: "restock_reminder",
+    skuCode: asSkuCode("TZ-SASA-01"), status: "watching", payload: { productId: "prod_ready_20b", title: "现货小萨萨", ...injectedPii },
+    createdAt: h.now - 500, updatedAt: h.now - 500,
+  } as NotificationDoc);
+  const restock = await h.buyer<Record<string, unknown>>(
+    "oid_b_pr20b_1", "buyer.subscribeRestock", { productId: "prod_ready_20b" }, h.now + 100,
+  );
+  assertCleanBuyerDto(restock, "buyer.subscribeRestock");
+  assert.deepEqual([restock.status, "userId" in restock, (restock.payload as Record<string, unknown>)?.productId], ["watching", false, "prod_ready_20b"]);
+
+  const myTickets = await h.buyer<Array<Record<string, unknown>>>("oid_b_pr20b_1", "buyer.myTickets", {}, h.now + 110);
+  assertCleanBuyerDto(myTickets, "buyer.myTickets");
+  const seededTkt = myTickets.find((t) => t._id === "tkt_pr20b_1");
+  assert.ok(seededTkt, "seeded buyer ticket must be present");
+  assert.deepEqual([seededTkt.content, "userId" in seededTkt, "role" in seededTkt, seededTkt.photoFileIds], ["咨询包装盒", false, false, ["cloud://env/b_tkt/1.jpg"]]);
+  const newTicket = await h.buyer<Record<string, unknown>>(
+    "oid_b_pr20b_1", "buyer.submitTicket", { type: "after_sale", content: "新增买家工单", photoFileIds: ["cloud://env/b_tkt/2.jpg"] }, h.now + 120,
+  );
+  assertCleanBuyerDto(newTicket, "buyer.submitTicket");
+  assert.deepEqual([newTicket.content, "userId" in newTicket, "role" in newTicket], ["新增买家工单", false, false]);
+
+  assert.equal((await h.weaverErr("oid_w_pr20b_1", "buyer.listOrders", {}, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.buyerErr("oid_b_pr20b_2", "buyer.saveAddress", { addressId: "addr_b1_pr20b", contactName: "越权", contactPhone: "13900009022", province: "上海市", city: "上海市", district: "徐汇区", detail: "越权路" }, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.buyerErr("oid_b_pr20b_2", "buyer.createOrder", { productId: "prod_ready_20b", receiverAddrId: "addr_b1_pr20b", qty: 1 }, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.buyerErr("oid_b_pr20b_2", "buyer.confirmReceipt", { packageId: shippedPkgId }, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.buyerErr("oid_b_pr20b_2", "buyer.requestRefund", { orderId: shippedOrdId, reason: "越权退款" }, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.buyerErr("oid_b_pr20b_2", "buyer.claimPassport", { bagQrCode: "ZJ26801-B261220-001" }, h.now + 130)).code, ERROR_CODES.FORBIDDEN);
+
+  const leakyBuyerDb = (): DbAdapter => {
+    const boom = async () => {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "买家错误脱敏", {
+        orderId: "ord_ok_20b", weaverId: wId, weaver: { _id: wId, realName: "织女隐私真名林某" },
+        stockDocId: `stk_${wId}_TZ-SASA-01`, reservedStockDocId: `stk_${wId}_TZ-SASA-01`, assignedWeaverId: wId,
+        preferredWeaverId: wId, reservedStockWeaverId: wId, weaverCraftPolicy: "keep_as_stock", craftFeeFen: 2000,
+        wxFeeFen: 35, rawNotifyAt: h.now, legalEntityId: "sole_prop_secret_20b", doudianShopId: "D_SECRET_20B",
+        externalOrderId: "DY_SECRET_EXT_20B", operatorId: "usr_admin_secret_20b", handlerId: "usr_handler_secret_20b",
+        returnAdvanceFen: 1000, returnStationStatus: "received_at_station", courierClaimStatus: "pending",
+        alertSeverity: "critical", contact: 13800009021, rawCloudUri: "cloud://env-prod/private/p.png",
+        bankCardEncrypted: encCard.encrypted,
+      });
+    };
+    return { get: boom, find: boom, findWhere: boom, insert: boom, put: boom, atomicUpdate: boom, remove: boom, transaction: boom };
+  };
+  const errRes = await dispatchCloudAction({ db: leakyBuyerDb(), ports: h.ports, app: "mp-buyer", openid: "oid_b_pr20b_1", adminJwtSecret: TEST_SECRET, nowUtcMs: h.now + 140 }, "buyer.listCatalog", {});
+  assert.equal(errRes.ok, false);
+  if (!errRes.ok) {
+    assertCleanBuyerDto(errRes, "buyer.listCatalog(error)");
+    assert.deepEqual(errRes.details, { orderId: "ord_ok_20b" });
   }
 });
