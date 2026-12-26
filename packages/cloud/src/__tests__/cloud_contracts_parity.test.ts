@@ -265,9 +265,23 @@ test("PR-20c: reviewer contract outputs exclude credentials/boundUserId/internal
   const _pendingRevNoCred: AssertExcluded<CloudActionOutput<"reviewer.listPending">["reviewer"], "passwordHash" | "boundUserId" | "tokenVersion"> = true;
   const _pendingItemNoBlind: AssertExcluded<CloudActionOutput<"reviewer.listPending">["pendingReviews"][number], "weaverId" | "finalDecisionBy" | "exifMeta" | "imageHashes" | "duplicateFlag" | "isCalibrationSample" | "isPublicStandard" | "slaAlertedAt" | "claimedBy" | "avgScore" | "scoreSpread" | "version"> = true;
   const _cardNoBlind: AssertExcluded<CloudActionOutput<"reviewer.getCard">, "weaverId" | "finalDecisionBy" | "exifMeta" | "imageHashes" | "duplicateFlag" | "isCalibrationSample" | "isPublicStandard" | "requiredVotes" | "voteCount" | "avgScore" | "scoreSpread" | "slaAlertedAt" | "claimedBy" | "claimedAt" | "claimExpireAt" | "verdict" | "rejectPartTags" | "rejectReason" | "decidedAt" | "version"> = true;
+  const _decideNoBlind: AssertExcluded<CloudActionOutput<"reviewer.decide">, "weaverId" | "finalDecisionBy" | "exifMeta" | "imageHashes" | "claimedBy" | "version" | "boundUserId" | "passwordHash" | "tokenVersion"> = true;
   const _historyRevNoCred: AssertExcluded<CloudActionOutput<"reviewer.listHistory">["reviewer"], "passwordHash" | "boundUserId" | "tokenVersion"> = true;
   const _historyDecNoBlind: AssertExcluded<CloudActionOutput<"reviewer.listHistory">["decisions"][number], "weaverId" | "boundUserId" | "passwordHash"> = true;
-  void [_loginNoCred, _pendingRevNoCred, _pendingItemNoBlind, _cardNoBlind, _historyRevNoCred, _historyDecNoBlind];
+  void [_loginNoCred, _pendingRevNoCred, _pendingItemNoBlind, _cardNoBlind, _decideNoBlind, _historyRevNoCred, _historyDecNoBlind];
+
+  const protoAttack = JSON.parse('{"__proto__":{"isAdmin":true},"constructor":{"sellable":true},"prototype":{"sellable":true},"ok":{"sellable":true,"availableReadyUnits":1}}') as Record<string, unknown>;
+  const safeObjRec = pickObjRecord(protoAttack, (v: { sellable: boolean }) => pick(v, "sellable"));
+  assert.deepEqual(safeObjRec, { ok: { sellable: true } });
+  assert.equal((Object.getPrototypeOf(safeObjRec) as Record<string, unknown>).isAdmin, undefined);
+  assert.deepEqual(
+    pickStrRecord(JSON.parse('{"__proto__":"https://evil","constructor":"x","prototype":"y","https://ok/a.png":"https://signed/a.png"}')),
+    { "https://ok/a.png": "https://signed/a.png" },
+  );
+  assert.deepEqual(
+    pickNumRecord(JSON.parse('{"__proto__":1,"constructor":2,"prototype":3,"SKU-1":4}')),
+    { "SKU-1": 4 },
+  );
 
   assert.deepEqual(
     sanitizeErrorDetails({

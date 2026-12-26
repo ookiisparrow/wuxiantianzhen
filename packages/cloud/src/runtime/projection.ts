@@ -80,8 +80,8 @@ function mapRecord<V>(src: unknown, checkKey: (k: string) => boolean, mapVal: (v
   return out;
 }
 
-const isSafeMapKey = (k: string): boolean => !MAP_SENSITIVE_KEY_RE.test(k);
-const isSafeMediaMapKey = (k: string): boolean => k.includes("://") || k.includes("/") || isSafeMapKey(k);
+const isSafeMapKey = (k: string): boolean => !isProtoKey(k) && !MAP_SENSITIVE_KEY_RE.test(k);
+const isSafeMediaMapKey = (k: string): boolean => !isProtoKey(k) && (k.includes("://") || k.includes("/") || isSafeMapKey(k));
 
 export const pickNumRecord = (src: unknown, allowedKeys?: Iterable<string>): Record<string, number> =>
   mapRecord(src, isSafeMapKey, (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined), allowedKeys);

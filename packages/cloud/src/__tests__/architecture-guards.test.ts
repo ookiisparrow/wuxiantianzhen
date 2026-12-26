@@ -2334,7 +2334,7 @@ test("Architecture guard: PR-20c enforces explicit allowlist projections on all 
         const lp = byAction.get("reviewer.listPending")!;
         if (!/projectReviewer\s*\(/.test(lp) || !/pickScalars\s*\(\s*res\.stats\b/.test(lp) || !/projectReviewItem\b/.test(lp)) out.push(`${REVIEWER_ROUTE}: reviewer.listPending must project reviewer, stats, and pendingReviews`);
         if (!/projectBlindCard\s*\(/.test(byAction.get("reviewer.getCard")!)) out.push(`${REVIEWER_ROUTE}: reviewer.getCard must project via projectBlindCard`);
-        if (!/pickScalars\s*\(/.test(byAction.get("reviewer.decide")!)) out.push(`${REVIEWER_ROUTE}: reviewer.decide must project via pickScalars`);
+        if (!/pickScalars\s*\([\s\S]*["']reviewStatus verdict decisionId["']\s*\)/.test(byAction.get("reviewer.decide")!)) out.push(`${REVIEWER_ROUTE}: reviewer.decide must project via pickScalars allowlist`);
         const lh = byAction.get("reviewer.listHistory")!;
         if (!/projectReviewer\s*\(/.test(lh) || !/pickScalars\s*\(\s*res\.stats\b/.test(lh) || !/mapObjects\s*\(\s*res\.decisions\b[\s\S]*?pickScalars\s*\(/.test(lh)) {
           out.push(`${REVIEWER_ROUTE}: reviewer.listHistory must project reviewer, stats, and decisions`);
@@ -2352,6 +2352,7 @@ test("Architecture guard: PR-20c enforces explicit allowlist projections on all 
     liveReviewer.replace("return { reviewer: projectReviewer(res.reviewer), stats: pickScalars(res.stats, `pendingCount ${STATS_SPEC}`), pendingReviews: await resolveReviewPhotos(ctx, mapObjects(res.pendingReviews, projectReviewItem).slice(0, limit)) };", "return { ...res, reviewer: projectReviewer(res.reviewer) };"),
     liveReviewer.replace("return { reviewer: projectReviewer(res.reviewer), stats: pickScalars(res.stats, STATS_SPEC), decisions: mapObjects(res.decisions, (d: ReviewDecisionDoc) => ({ ...pickScalars(d, \"_id reviewId reviewerId reviewerName skuCode verdict dwellMs createdAt\"), partTags: pickStrArr(d.partTags) })) };", "return { reviewer: projectReviewer(res.reviewer), stats: res.stats, decisions: res.decisions };"),
     liveReviewer.replace('"reviewer.decide":', "'reviewer.decide':").replace(/'reviewer\.decide':[\s\S]*?"reviewer\.listHistory":/, "'reviewer.decide': withReviewer(({ ctx }) => fulfillment.submitReviewerDecision(ctx.db, {} as never)),\n  \"reviewer.listHistory\":"),
+    liveReviewer.replace('"reviewStatus verdict decisionId"', '"reviewStatus verdict decisionId finalDecisionBy"'),
     liveReviewer.replace(/const projectBlindCard = [\s\S]*?\}\);/, "const projectBlindCard = (card: ReviewerBlindCardView) => card;"),
     liveReviewer.replace("projectReviewer(acc)", "sanitizeReviewerForClient(acc)"),
   ]) {
