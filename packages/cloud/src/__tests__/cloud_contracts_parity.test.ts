@@ -4,9 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  AppError,
   CLOUD_ACTION_META,
-  ERROR_CODES,
   READ_ONLY_WEAVER_ACTIONS,
   fenToYuanText,
   isWeChatCancelError,
@@ -14,6 +12,7 @@ import {
   type CloudActionOutput,
   type SharedCloudActionName,
 } from "@wxtz/shared";
+import { AppError, ERROR_CODES, type ErrorCode } from "@wxtz/shared/errors";
 import { requireRecordArray } from "../kit/parse.ts";
 import { pick, pickList, pickNumRecord, pickObjRecord, pickOrNull, pickScalars, pickStrProps, pickStrRecord, sanitizeAdminBag, sanitizeErrorDetails, sanitizeMaskedCard } from "../runtime/projection.ts";
 import {
@@ -426,4 +425,25 @@ test("PR-14: admin.ts and adminDispatch.ts are disjoint route chunks covering al
     [...registeredAdmin].sort(),
     "Disjoint union of admin.ts and adminDispatch.ts routes must match all registered admin.* actions 1:1",
   );
+});
+
+test("PR-03: @wxtz/cloud resolves @wxtz/shared/errors statically and dynamically with root export identity preserved", async () => {
+  const validCode: ErrorCode = ERROR_CODES.FORBIDDEN;
+  const err = new AppError(validCode, "denied");
+  assert.equal(err.code, "FORBIDDEN");
+
+  const rejectInvalidCode = (c: ErrorCode) => c;
+  // @ts-expect-error undeclared error code must fail ErrorCode typecheck from @wxtz/shared/errors
+  assert.equal(rejectInvalidCode("NOT_A_REAL_CODE"), "NOT_A_REAL_CODE");
+
+  const [rootMod, subMod, portsMod] = await Promise.all([
+    import("@wxtz/shared"),
+    import("@wxtz/shared/errors"),
+    import("@wxtz/shared/worktreePorts"),
+  ]);
+  assert.strictEqual(subMod.AppError, AppError);
+  assert.strictEqual(subMod.AppError, rootMod.AppError);
+  assert.strictEqual(subMod.ERROR_CODES, ERROR_CODES);
+  assert.strictEqual(subMod.ERROR_CODES, rootMod.ERROR_CODES);
+  assert.equal(portsMod.MAIN_WORKTREE_PORTS.devPort, 3880);
 });

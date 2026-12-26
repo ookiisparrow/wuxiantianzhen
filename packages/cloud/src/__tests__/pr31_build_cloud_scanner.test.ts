@@ -381,3 +381,102 @@ test("compactCloudJs removes safe same-line punctuation spaces while preserving 
   const fallback = compactCloudJs(sample, { canParse: () => false });
   assert.ok(fallback.includes("export const obj = { a: 1, b: [2, 3] };"), "canParse=false must fall back to compactJsWhitespace");
 });
+
+test("PR-03: build-cloud rewrites declared @wxtz/shared subpaths (static & dynamic), prunes unused exports, smokes cleanly, and fails closed on undeclared subpaths", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-pr03-subpath-"));
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
+  try {
+    const sampleJs = [
+      'import { AppError, ERROR_CODES } from "@wxtz/shared/errors";',
+      'import { MAIN_WORKTREE_PORTS } from "@wxtz/shared/worktreePorts";',
+      'export { ERROR_CODES as CODES } from "@wxtz/shared/errors?v=1";',
+      'export const loadDyn = () => import("@wxtz/shared/errors");',
+      'export const loadTpl = () => import(`@wxtz/shared/errors`);',
+      'export const loadParen = () => import(("@wxtz/shared/errors"));',
+      'export const literal = \'mention "@wxtz/shared/errors" in string\';',
+      'export { AppError, ERROR_CODES, MAIN_WORKTREE_PORTS };',
+    ].join("\n");
+    const rewrittenD0 = rewriteImports(sampleJs, 0);
+    assert.ok(rewrittenD0.includes('from "./shared/errors.mjs";'), rewrittenD0);
+    assert.ok(rewrittenD0.includes('from "./shared/worktreePorts.mjs";'), rewrittenD0);
+
+    const sharedD2 = ["..", "..", "shared"].join("/");
+    const rewrittenD2 = rewriteImports(sampleJs, 2);
+    assert.ok(rewrittenD2.includes(`from "${sharedD2}/errors.mjs";`), rewrittenD2);
+    assert.ok(rewrittenD2.includes(`from "${sharedD2}/worktreePorts.mjs";`), rewrittenD2);
+    assert.ok(rewrittenD2.includes(`from "${sharedD2}/errors.mjs?v=1";`), rewrittenD2);
+    assert.ok(rewrittenD2.includes(`import("${sharedD2}/errors.mjs")`), rewrittenD2);
+    assert.ok(rewrittenD2.includes(`import(\`${sharedD2}/errors.mjs\`)`), rewrittenD2);
+    assert.ok(rewrittenD2.includes(`import(("${sharedD2}/errors.mjs"))`), rewrittenD2);
+    assert.ok(rewrittenD2.includes('\'mention "@wxtz/shared/errors" in string\''), rewrittenD2);
+
+    const undeclaredJs = 'import { COLLECTIONS } from "@wxtz/shared/collections";\nexport const c = COLLECTIONS;\n';
+    const undeclaredRewritten = rewriteImports(undeclaredJs, 1);
+    assert.ok(undeclaredRewritten.includes('"@wxtz/shared/collections"'), undeclaredRewritten);
+    const badBundleDir = path.join(tmpDir, "bad-undeclared");
+    fs.mkdirSync(path.join(badBundleDir, "cloud"), { recursive: true });
+    fs.writeFileSync(path.join(badBundleDir, "cloud/bad.mjs"), undeclaredRewritten, "utf8");
+    assert.throws(() => assertNoUndeclaredBareImports(badBundleDir, {}), /@wxtz\/shared\/collections/);
+
+    const bundleDir = path.join(tmpDir, "good-subpath-bundle");
+    fs.mkdirSync(path.join(bundleDir, "cloud/kit"), { recursive: true });
+    fs.mkdirSync(path.join(bundleDir, "shared"), { recursive: true });
+    fs.writeFileSync(path.join(bundleDir, "package.json"), '{"name":"t","private":true}\n', "utf8");
+    fs.writeFileSync(
+      path.join(bundleDir, "shared/errors.mjs"),
+      'export const ERROR_CODES = { VALIDATION_ERROR: "VALIDATION_ERROR" };\nexport class AppError extends Error { constructor(c, m) { super(m); this.code = c; } }\n',
+      "utf8",
+    );
+    fs.writeFileSync(path.join(bundleDir, "shared/worktreePorts.mjs"), "export const DEAD_PORT = 3880;\n", "utf8");
+    fs.writeFileSync(path.join(bundleDir, "shared/unused.mjs"), "export const UNUSED = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(bundleDir, "shared/index.mjs"),
+      'export * from "./errors.mjs";\nexport * from "./unused.mjs";\nexport const ROOT_TAG = "ok";\n',
+      "utf8",
+    );
+    const consumerSrc = [
+      'import { ROOT_TAG } from "@wxtz/shared";',
+      'import { AppError, ERROR_CODES } from "@wxtz/shared/errors";',
+      'export async function run() {',
+      '  const dyn = await import("@wxtz/shared/errors");',
+      '  const err = new AppError(ERROR_CODES.VALIDATION_ERROR, "bad");',
+      '  return { root: ROOT_TAG, same: dyn.AppError === AppError, code: err.code };',
+      '}',
+    ].join("\n");
+    fs.writeFileSync(path.join(bundleDir, "cloud/kit/consumer.mjs"), rewriteImports(consumerSrc, 2), "utf8");
+    const entryFile = path.join(bundleDir, "entry.mjs");
+    fs.writeFileSync(
+      entryFile,
+      'import { run } from "./cloud/kit/consumer.mjs";\nexport const doctor = async () => ({ ok: true });\nexport const main = async () => ({ ok: true, data: { ok: true, collections: 30, probe: await run() } });\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(bundleDir, "index.js"),
+      '"use strict";\nexports.main = async () => (await import("./entry.mjs")).main();\n',
+      "utf8",
+    );
+
+    const pruned = pruneUnreachableCloudModules(bundleDir, entryFile);
+    assert.deepEqual(pruned, ["shared/unused.mjs", "shared/worktreePorts.mjs"]);
+    assert.equal(fs.existsSync(path.join(bundleDir, "shared/errors.mjs")), true);
+    assert.equal(fs.readFileSync(path.join(bundleDir, "shared/index.mjs"), "utf8").includes("./errors.mjs"), false);
+    assert.equal(fs.existsSync(path.join(bundleDir, "shared/unused.mjs")), false);
+    assert.equal(fs.existsSync(path.join(bundleDir, "shared/worktreePorts.mjs")), false);
+    assert.doesNotThrow(() => assertNoUndeclaredBareImports(bundleDir, {}));
+
+    const smokeMod = (await import(pathToFileURL(path.join(rootDir, "scripts/smoke-cloud-artifact.mjs")).href)) as {
+      smokeCloudArtifact: (outDir?: string, opts?: { maxColdStartMs?: number }) => Promise<{ ok: boolean; collections: number | null }>;
+    };
+    const smokeRes = await smokeMod.smokeCloudArtifact(bundleDir, { maxColdStartMs: 500 });
+    assert.equal(smokeRes.ok, true);
+    assert.equal(smokeRes.collections, 30);
+
+    const entryMod = (await import(pathToFileURL(entryFile).href)) as {
+      main: () => Promise<{ ok: boolean; data: { probe: { root: string; same: boolean; code: string } } }>;
+    };
+    const out = await entryMod.main();
+    assert.deepEqual(out.data.probe, { root: "ok", same: true, code: "VALIDATION_ERROR" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

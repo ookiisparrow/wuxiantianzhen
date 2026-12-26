@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPatternModuleId, assertOutboundDoudianOrderId, assertOutboundDoudianOrderIds, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPatternModuleId, assertOutboundDoudianOrderId, assertOutboundDoudianOrderIds, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
+import { AppError as SubpathAppError, ERROR_CODES as SUBPATH_ERROR_CODES, type ErrorCode } from "@wxtz/shared/errors";
 
 test("COLLECTIONS contains all 26 core + 4 system = 30 unique collections", () => {
   assert.deepEqual([ALL_COLLECTION_NAMES.length, new Set(ALL_COLLECTION_NAMES).size, COLLECTIONS.WEAVER_ACCOUNTS, COLLECTIONS.STYLE_ENROLLMENTS, COLLECTIONS.PATTERN_MODULES], [30, 30, "weaverAccounts", "styleEnrollments", "patternModules"]);
@@ -259,4 +263,53 @@ test("assertOutboundDoudianOrderId and assertOutboundDoudianOrderIds accept vali
   }
   assert.throws(() => assertOutboundDoudianOrderIds(["6951234567890", "6951234567890_2"]), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
   assert.throws(() => assertOutboundDoudianOrderIds([""]), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
+});
+
+test("PR-03 shared subpath exports stay in 1:1 parity with tsconfig.base.json, preserve root exports, and fail closed on undeclared subpaths", async () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+  const sharedPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "packages/shared/package.json"), "utf8")) as {
+    exports: Record<string, string>;
+  };
+  const tsconfigBase = JSON.parse(fs.readFileSync(path.join(rootDir, "tsconfig.base.json"), "utf8")) as {
+    compilerOptions: { paths: Record<string, string[]> };
+  };
+
+  const expectedPaths: Record<string, string[]> = {};
+  for (const [expKey, targetRel] of Object.entries(sharedPkg.exports)) {
+    assert.equal(expKey === "." || expKey.startsWith("./"), true, `invalid export key: ${expKey}`);
+    assert.equal(expKey.includes("*"), false, `wildcard subpath export is forbidden: ${expKey}`);
+    assert.equal(
+      targetRel.startsWith("./src/") && targetRel.endsWith(".ts") && !targetRel.endsWith(".d.ts"),
+      true,
+      `export target must be a runtime .ts file under ./src/: ${targetRel}`,
+    );
+    const spec = expKey === "." ? "@wxtz/shared" : `@wxtz/shared/${expKey.slice(2)}`;
+    const expectedTsPath = `./packages/shared/${targetRel.slice(2)}`;
+    assert.equal(fs.existsSync(path.join(rootDir, "packages/shared", targetRel)), true, `missing export target ${targetRel}`);
+    expectedPaths[spec] = [expectedTsPath];
+  }
+  const actualSharedPaths = Object.fromEntries(
+    Object.entries(tsconfigBase.compilerOptions.paths).filter(([k]) => k === "@wxtz/shared" || k.startsWith("@wxtz/shared/")),
+  );
+  assert.deepEqual(actualSharedPaths, expectedPaths);
+
+  const code: ErrorCode = SUBPATH_ERROR_CODES.VALIDATION_ERROR;
+  const err = new SubpathAppError(code, "bad input", { field: "skuCode" });
+  assert.equal(err instanceof AppError, true);
+  assert.strictEqual(SubpathAppError, AppError);
+  assert.strictEqual(SUBPATH_ERROR_CODES, ERROR_CODES);
+  assert.equal(err.code, "VALIDATION_ERROR");
+
+  const dynErrors = await import("@wxtz/shared/errors");
+  assert.strictEqual(dynErrors.AppError, AppError);
+  assert.strictEqual(dynErrors.ERROR_CODES, ERROR_CODES);
+
+  const dynPorts = await import("@wxtz/shared/worktreePorts");
+  assert.deepEqual(dynPorts.deriveWorktreePorts("/tmp/main", false), { slot: 0, ...dynPorts.MAIN_WORKTREE_PORTS });
+
+  const undeclaredSpec = ["@wxtz", "shared", "collections"].join("/");
+  await assert.rejects(() => import(undeclaredSpec), (e: unknown) => {
+    const rec = e as { code?: string };
+    return rec?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED";
+  });
 });
