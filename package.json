@@ -42,6 +42,7 @@
     "check:test-hygiene": "node scripts/audit/test-hygiene.mjs",
     "test": "node scripts/link-workspaces.mjs && node scripts/run-tests.mjs",
     "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts packages/cloud/src/__tests__/stateful_conformance.test.ts packages/cloud/src/__tests__/stateful_invariant_fuzz.test.ts packages/workstation/src/__tests__/stateful_wal_crash_conformance.test.ts",
+    "test:blueprint": "python3 -m unittest discover -s scripts/blueprint -p 'test_*.py' -v",
     "audit:ratchet": "node scripts/audit/ratchet.mjs",
     "audit:bypass-range": "node scripts/audit/bypass-range.mjs",
     "audit:prepaid-yarn": "node scripts/link-workspaces.mjs && node scripts/audit-prepaid-yarn.ts",

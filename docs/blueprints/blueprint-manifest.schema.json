@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wuxiantianzhen.local/schemas/blueprint-manifest.schema.json",
+  "title": "Blueprint Auto-Execution Manifest",
+  "description": "Machine-readable DAG manifest consumed by scripts/blueprint/planner.py and scripts/blueprint/run_blueprint_workflow.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "blueprintId",
+    "docPath",
+    "mergeMode",
+    "brakes",
+    "cards"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "blueprintId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "docPath": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mergeMode": {
+      "enum": ["auto", "local", "cloud"]
+    },
+    "brakes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "minCloudBundleHeadroomKiB",
+        "maxConsecutiveNetLineGrowth",
+        "maxAttemptsPerCard",
+        "maxCardsPerRun",
+        "maxWallSeconds",
+        "maxTotalTokens"
+      ],
+      "properties": {
+        "minCloudBundleHeadroomKiB": { "type": "number", "minimum": 0 },
+        "maxConsecutiveNetLineGrowth": { "type": "integer", "minimum": 1 },
+        "maxAttemptsPerCard": { "type": "integer", "minimum": 1 },
+        "maxCardsPerRun": { "type": "integer", "minimum": 1 },
+        "maxWallSeconds": { "type": "integer", "minimum": 60 },
+        "maxTotalTokens": { "type": "integer", "minimum": 10000 }
+      }
+    },
+    "cards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "mode",
+          "status",
+          "dependsOn",
+          "touchPaths",
+          "formalModels",
+          "localTests",
+          "branch",
+          "requiresHumanGate",
+          "specRef",
+          "acceptanceSummary"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "mode": { "enum": ["required", "optional"] },
+          "status": { "enum": ["todo", "done", "deferred", "blocked"] },
+          "dependsOn": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "touchPaths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "formalModels": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "localTests": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "branch": { "type": "string", "minLength": 1 },
+          "requiresHumanGate": { "type": "boolean" },
+          "specRef": { "type": "string", "minLength": 1 },
+          "acceptanceSummary": { "type": "string", "minLength": 1 },
+          "prNumber": { "type": "integer", "minimum": 1 },
+          "mergedSha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+          "netProdLines": { "type": "integer" },
+          "cloudBundleBytes": { "type": "integer", "minimum": 0 },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

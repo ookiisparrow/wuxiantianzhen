@@ -1,0 +1,40 @@
+# 蓝图自动推进清单与运行说明
+
+本目录保存蓝图的**机读排班清单**（`*.manifest.json`），与对应中文蓝图（如 [08-模块解耦与局部开发长期蓝图.md](../08-模块解耦与局部开发长期蓝图.md)）配套使用：中文蓝图负责给人和审稿人讲清楚业务与验收背景，清单 JSON 负责给 [planner.py](../../scripts/blueprint/planner.py) 和 [run_blueprint_workflow.py](../../scripts/blueprint/run_blueprint_workflow.py) 做确定性排班、并发冲突检查和刹车线拦截。
+
+## 1. 启动方式
+
+在 Antigravity 对话里使用 [run-blueprint](../../.agents/skills/run-blueprint/SKILL.md) 技能触发：
+
+- 先干跑预检（只校验清单、查远端挂起 PR、输出下一波计划，不改任何文件）：
+  `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "dryRun": true}`
+- 正式自动推进（默认 `maxParallel = 1` 严格串行，每张卡在独立 `workspace="share"` 副本中按 `/poteto-mode` 执行、过 12 道门禁与双审后合入 `main`）：
+  `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "maxCards": 5}`
+
+运行日志仅追加写入已忽略的 `.local-dev/blueprint-runs/<blueprintId>.tsv`，不污染工作区。
+
+## 2. 清单写法与同步规则
+
+- 结构约束见 [blueprint-manifest.schema.json](./blueprint-manifest.schema.json)。
+- 每次新增蓝图时，同时新建 `docs/blueprints/<id>.manifest.json`，填写每张卡的 `id`、`mode`（`required`/`optional`）、`status`、`dependsOn`、`touchPaths`、`formalModels`、`localTests`、`branch`、`requiresHumanGate`、`specRef` 与 `acceptanceSummary`。
+- 每张卡在合入前必须在**同一个 PR** 中同步更新中文蓝图验收记录与清单中的卡片 `status: "done"` 及元数据（`prNumber`、`mergedSha`、`netProdLines`、`cloudBundleBytes`）。
+- 若某张卡在 `main` 上已独立完成，启动前或收尾时同步把清单内对应卡片标为 `done`（可附 `prNumber` / `mergedSha`）。
+
+## 3. 6 条硬刹车线
+
+任一刹车触发即停机并汇报，绝不静默跳过或硬冲：
+
+| 刹车码 | 默认触发条件 | 恢复方式 |
+|---|---|---|
+| `OPEN_PR_EXISTS` | 启动前或每轮间发现远端存在未合 Open PR | 先处理并合并/关闭挂起 PR，再重跑流水线 |
+| `HUMAN_GATE_REQUIRED` | 卡片设 `requiresHumanGate: true`，或回执为 `needs_human_merge` / `needs_human_decision`（如审核误报假 blocker） | 按汇报链接与 `decisions.tsv` 人工拍板或点合并，再继续跑 |
+| `CARD_RETRY_EXHAUSTED` | 同一张卡失败次数达到 `maxAttemptsPerCard`（默认 `2`） | 排查最后一次失败分支与 PR 日志，修复或拆分后再续跑 |
+| `CLOUD_BUNDLE_HEADROOM_LOW` | 云函数包体距 `1536 KiB` 上限余量低于 `minCloudBundleHeadroomKiB`（默认 `15 KiB`） | 先做包体瘦身或由维护者调整本轮阈值 |
+| `CONSECUTIVE_NET_LINE_GROWTH` | 连续 `maxConsecutiveNetLineGrowth`（默认 `2`）张合入卡 `netProdLines > 0` | 人工复核是否存在膨胀趋势，必要时先收口再续跑 |
+| `RUN_CARD_LIMIT_REACHED` | 本轮已合入必做卡数达到 `maxCardsPerRun`（默认 `5`） | 正常收尾，确认汇总后可再次触发下一批 |
+
+## 4. 本地校验
+
+```bash
+./scripts/with-node.sh npm run test:blueprint
+```
