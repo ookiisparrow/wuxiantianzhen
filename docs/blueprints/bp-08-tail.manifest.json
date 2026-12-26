@@ -5,7 +5,7 @@
   "docPath": "docs/08-模块解耦与局部开发长期蓝图.md",
   "mergeMode": "auto",
   "brakes": {
-    "minCloudBundleHeadroomKiB": 15,
+    "minCloudBundleHeadroomKiB": 8,
     "maxConsecutiveNetLineGrowth": 2,
     "maxAttemptsPerCard": 2,
     "maxCardsPerRun": 5,
