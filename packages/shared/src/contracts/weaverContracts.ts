@@ -9,6 +9,7 @@ import type {
   PhotoReviewDoc,
   RecruitFunnelDoc,
   ReviewDecisionDoc,
+  ReviewerAccountDoc,
   ReviewVerdict,
   ShipmentDoc,
   ShippingMode,
@@ -25,7 +26,6 @@ import type {
   ShipmentStatus,
 } from "../status.ts";
 import type {
-  ClientSafeReviewerView,
   ClientSafeUserView,
   CloudAddressInput,
   CloudEmptyPayload,
@@ -143,14 +143,16 @@ export interface WeaverDashboardResponse {
   baseYarns: WeaverSafeYarnView[]; packages: WeaverDashboardPackageView[]; yarnClaims: WeaverSafeYarnClaimView[];
 }
 
+export type ReviewerSelfView = Pick<ReviewerAccountDoc, "_id" | "username" | "displayName" | "status" | "todayCount" | "todayDate" | "totalCount" | "exquisiteCount" | "passCount" | "rejectCount" | "createdAt" | "updatedAt">;
 export interface ReviewerStatsView {
   todayDone: number; totalDone: number; exquisiteCount: number; passCount: number; rejectCount: number;
 }
-
 export interface ReviewerPendingReviewItemView {
-  _id: string; scene: PhotoReviewDoc["scene"]; skuCode?: string; skuName?: string; customEmbroideryText?: string;
+  _id: string; scene: PhotoReviewDoc["scene"]; skuCode?: string; skuName?: string; itemsSummary?: string; customEmbroideryText?: string;
   photoSlots?: PhotoReviewDoc["photoSlots"]; photoFileIds: string[]; createdAt: number; slaDeadlineAt: number;
 }
+export type ReviewerBlindCardView = ReviewerPendingReviewItemView & { targetId: PhotoReviewDoc["targetId"] | "funnel_redacted"; status: PhotoReviewStatus };
+export type ReviewerDecisionView = Pick<ReviewDecisionDoc, "_id" | "reviewId" | "reviewerId" | "reviewerName" | "skuCode" | "verdict" | "partTags" | "dwellMs" | "createdAt">;
 
 export interface AuthContractMap {
   "auth.login": {
@@ -250,15 +252,15 @@ export interface WeaverContractMap {
 export interface ReviewerContractMap {
   "reviewer.login": {
     req: { username: string; password: string };
-    res: { token: string; expiresAt: number; reviewer: ClientSafeReviewerView };
+    res: { token: string; expiresAt: number; reviewer: ReviewerSelfView };
   };
   "reviewer.listPending": {
     req: { limit?: number; reviewerToken?: string };
-    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView & { pendingCount: number }; pendingReviews: ReviewerPendingReviewItemView[] };
+    res: { reviewer: ReviewerSelfView; stats: ReviewerStatsView & { pendingCount: number }; pendingReviews: ReviewerPendingReviewItemView[] };
   };
   "reviewer.getCard": {
     req: { reviewId: string; reviewerToken?: string };
-    res: Omit<PhotoReviewDoc, "weaverId" | "finalDecisionBy" | "exifMeta" | "targetId"> & { targetId: PhotoReviewDoc["targetId"] | "funnel_redacted"; skuName?: string };
+    res: ReviewerBlindCardView;
   };
   "reviewer.decide": {
     req: { reviewId: string; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; reviewerToken?: string };
@@ -266,6 +268,6 @@ export interface ReviewerContractMap {
   };
   "reviewer.listHistory": {
     req: { limit?: number; reviewerToken?: string };
-    res: { reviewer: ClientSafeReviewerView; stats: ReviewerStatsView; decisions: ReviewDecisionDoc[] };
+    res: { reviewer: ReviewerSelfView; stats: ReviewerStatsView; decisions: ReviewerDecisionView[] };
   };
 }

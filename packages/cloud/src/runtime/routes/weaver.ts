@@ -25,9 +25,13 @@ type P = Record<string, unknown>;
 const withWeaver = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-weaver"));
 const withApproved = <R, Pay = P>(fn: (rc: RC, p: Pay, u: UserDoc) => Promise<R>) => async (rc: RC, p: Pay) => fn(rc, p, await requireApprovedWeaver(rc.ctx));
 const assertNotExiting = (u: UserDoc, label: string) => { if (u.exitStatus === "exiting" || u.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, `当前账号处于退出中或已退出状态，无法${label}`); };
+const reqS = <T extends object, K extends keyof T & string>(p: T, k: K, max?: number) => requireString(p[k], k, max);
+const optS = <T extends object, K extends keyof T & string>(p: T, k: K, max?: number) => optionalString(p[k], k, max);
 const reqPkgId = (p: Readonly<{ packageId?: unknown }>) => asPackageId(requireString(p.packageId, "packageId", 80));
-const reqTrackNo = (p: Readonly<{ trackingNo?: unknown }>) => validateTrackingNo(requireString(p.trackingNo, "trackingNo", 64), "trackingNo");
-const optCarrier = (p: Readonly<{ carrierCode?: unknown }>) => optionalString(p.carrierCode, "carrierCode", 32);
+const reqClaimId = (p: Readonly<{ claimId?: unknown }>) => asYarnClaimId(reqS(p, "claimId", 100));
+const reqYarnItems = (p: Readonly<{ items?: unknown }>) => parseYarnQtyItems(p.items, "items", 100);
+const reqTrackNo = (p: Readonly<{ trackingNo?: unknown }>) => validateTrackingNo(reqS(p, "trackingNo", 64), "trackingNo");
+const optCarrier = (p: Readonly<{ carrierCode?: unknown }>) => optS(p, "carrierCode", 32);
 
 const WEAVER_USER_KEYS = [
   ...omitFromAllowlist(CLIENT_SAFE_USER_KEYS, ["buyerOpenid", "weaverOpenid", "unionid", "legacyBuyerOpenids", "legacyWeaverOpenids", "legacyUnionids", "poolTier"] as const),
@@ -54,11 +58,10 @@ const projectYarn = (y: YarnCatalogDoc): WeaverSafeYarnView => ({
   ...pick(y, "_id name brand itemType isBase12 isMaterialPack unitWeightG status"),
   ...(y.packItems !== undefined ? { packItems: pickList(y.packItems, "yarnCode qty") } : {}),
 });
-const projectPkgItem = (it: PackageItemSnapshot): WeaverSafePackageItemView => ({
-  ...pick(it, "skuCode skuName qty standardMin craftFeeFen saleType"),
-  yarnBomSnapshot: pickList(it.yarnBomSnapshot, "yarnCode consumedG"),
-  ...(it.customSpec && typeof it.customSpec === "object" ? { customSpec: pick(it.customSpec, "text yarnCode customCraftBonusFen") } : {}),
-});
+const projectPkgItem = (it: PackageItemSnapshot): WeaverSafePackageItemView => {
+  const customSpec = pickOrNull(it.customSpec, "text yarnCode customCraftBonusFen");
+  return { ...pick(it, "skuCode skuName qty standardMin craftFeeFen saleType"), yarnBomSnapshot: pickList(it.yarnBomSnapshot, "yarnCode consumedG"), ...(customSpec ? { customSpec } : {}) };
+};
 const projectDashPkg = ({ pkg, shipment, offerExpireAt, latestRejectPartTags, latestRejectReason }: weaverPortal.WeaverDashboardRawPackage): WeaverDashboardPackageView => ({
   ...pick(pkg, PKG_BASE_SPEC),
   itemsSnapshot: mapObjects(pkg.itemsSnapshot, projectPkgItem),
@@ -79,22 +82,24 @@ const projectPattern = (pat: PatternDoc): WeaverSafePatternView => ({
   parts: mapObjects(pat.parts, (pt) => ({ ...pick(pt, "partName moduleId"), steps: mapObjects(pt.steps, projectPatternStep) })),
 });
 
+async function loadHeadPattern(rc: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>, includeSignedUrls?: false): Promise<{ pattern: WeaverSafePatternView; patterns: WeaverSafePatternView[]; watermarkText: string; urlExpiresAt: number }>;
+async function loadHeadPattern(rc: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>, includeSignedUrls: true): Promise<{ pattern: WeaverSafePatternView; patterns: WeaverSafePatternView[]; signedUrls: Record<string, string>; watermarkText: string; urlExpiresAt: number }>;
 async function loadHeadPattern({ ctx, now }: RC, p: Readonly<CloudActionInput<"weaver.getHeadPattern">>, includeSignedUrls = false) {
-  const u = await requireApprovedWeaver(ctx), rawSku = optionalString(p.skuCode, "skuCode", 64);
+  const u = await requireApprovedWeaver(ctx), rawSku = optS(p, "skuCode", 64);
   const args = { packageId: reqPkgId(p), weaverId: u._id, skuCode: rawSku ? asSkuCode(rawSku) : undefined, resolveMediaUrls: ctx.resolveMediaUrls, resolveMediaUrl: ctx.resolveMediaUrl, nowUtcMs: now };
   const res = includeSignedUrls ? await dispatch.getHeadPatternWithSignedUrlsForWeaver(ctx.db, args) : await dispatch.getHeadPatternForWeaver(ctx.db, args);
   return { pattern: projectPattern(res.pattern), patterns: res.patterns.map(projectPattern), watermarkText: res.watermarkText, urlExpiresAt: res.urlExpiresAt, ...("signedUrls" in res ? { signedUrls: pickStrRecord(res.signedUrls) } : {}) };
 }
-async function prepareShipmentSubmit(ctx: Ctx, u: UserDoc, packageId: PackageId, expectedStatus: "making" | "awaiting_seal", errMsg: string, mediaIds: readonly string[], rawTrackingNo?: string, sealingNow = expectedStatus === "awaiting_seal") {
-  const trackingNo = rawTrackingNo ? validateTrackingNo(rawTrackingNo, "selfDropoffTrackingNo") : undefined;
+async function prepareShipmentSubmit(ctx: Ctx, u: UserDoc, packageId: PackageId, expectedStatus: "making" | "awaiting_seal", errMsg: string, mediaIds: readonly string[], p: Readonly<{ pickupWindow?: unknown; selfDropoffTrackingNo?: unknown; selfDropoffCarrierCode?: unknown }>, sealingNow = expectedStatus === "awaiting_seal") {
+  const rawTrack = optS(p, "selfDropoffTrackingNo", 64), selfDropoffTrackingNo = rawTrack ? validateTrackingNo(rawTrack, "selfDropoffTrackingNo") : undefined;
   assertApprovedWeaver(u);
-  const { standardSelfShipReimbFen } = await weaverPortal.assertWeaverPackageReadyForSubmit(ctx.db, u, packageId, expectedStatus, errMsg, Boolean(trackingNo), sealingNow);
+  const { standardSelfShipReimbFen } = await weaverPortal.assertWeaverPackageReadyForSubmit(ctx.db, u, packageId, expectedStatus, errMsg, Boolean(selfDropoffTrackingNo), sealingNow);
   await submitImageChecksBatch(ctx, mediaIds, 2, mediaIds.length);
-  return { trackingNo, standardSelfShipReimbFen };
+  return { pickupWindow: optS(p, "pickupWindow", 80), selfDropoffTrackingNo, selfDropoffCarrierCode: optS(p, "selfDropoffCarrierCode", 32), standardSelfShipReimbFen, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping };
 }
 export const routes = defineRoutes({
   "weaver.funnelStep1": withWeaver(async ({ ctx, now }, p, u) => {
-    const province = requireString(p.province, "province", 64), city = requireString(p.city, "city", 64), ageConfirmed = optionalBoolean(p.ageConfirmed, "ageConfirmed") ?? true;
+    const province = reqS(p, "province", 64), city = reqS(p, "city", 64), ageConfirmed = optionalBoolean(p.ageConfirmed, "ageConfirmed") ?? true;
     if (!ageConfirmed) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "报名接单须年满 18 周岁");
     const quizCorrectCount = requireBoundedInt(p.quizCorrectCount, "quizCorrectCount", 0, 8), portfolioPhotoFileIds = optionalStringArray(p.portfolioPhotoFileIds, "portfolioPhotoFileIds", MAX_UGC_IMAGES_PER_REQUEST);
     if (portfolioPhotoFileIds.length < 3) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请至少上传 3 张历史钩织作品照");
@@ -103,21 +108,21 @@ export const routes = defineRoutes({
   }),
   "weaver.unlockExamSample": withWeaver(async ({ ctx, now }, _p, u) => projectFunnel(await funnelSvc.passPortfolioAndUnlockExamSample(ctx.db, { userId: u._id, requireApprovedPortfolio: true, nowUtcMs: now }))),
   "weaver.submitTrialPhotos": withWeaver(async ({ ctx, now }, p, u) => {
-    const frontPhotoFileId = requireString(p.frontPhotoFileId, "frontPhotoFileId"), sidePhotoFileId = requireString(p.sidePhotoFileId, "sidePhotoFileId");
+    const frontPhotoFileId = reqS(p, "frontPhotoFileId"), sidePhotoFileId = reqS(p, "sidePhotoFileId");
     await weaverPortal.assertWeaverInTrialMakeStage(ctx.db, u._id);
     await submitImageChecksBatch(ctx, [frontPhotoFileId, sidePhotoFileId], 2, 2);
     const res = await funnelSvc.submitFunnelTrialPhotos(ctx.db, { userId: u._id, frontPhotoFileId, sidePhotoFileId, nowUtcMs: now });
     return { funnel: projectFunnel(res.funnel), reviewId: res.reviewId };
   }),
   "weaver.scheduleSampleShipment": withWeaver(async ({ ctx, now }, p, u) => {
-    const mode = requireEnum(p.mode, "mode", ["auto_pickup", "self_dropoff"] as const), pickupWindow = optionalString(p.pickupWindow, "pickupWindow", 80), rawTrackingNo = optionalString(p.trackingNo, "trackingNo", 64);
+    const mode = requireEnum(p.mode, "mode", ["auto_pickup", "self_dropoff"] as const), pickupWindow = optS(p, "pickupWindow", 80), rawTrackingNo = optS(p, "trackingNo", 64);
     const trackingNo = mode === "self_dropoff" && rawTrackingNo ? validateTrackingNo(rawTrackingNo, "trackingNo") : rawTrackingNo;
     const senderAddressInput = mode === "auto_pickup" && typeof p.detail === "string" && p.detail.trim().length > 0 ? parseSaveAddressPayload(p, u.phone) : undefined;
     const res = await weaverPortal.scheduleWeaverSampleShipment(ctx.db, u, { mode, pickupWindow, trackingNo, senderAddressInput }, now, (args) => funnelSvc.scheduleFunnelSampleShipment(ctx.db, ctx.ports.logistics, args));
     return { ...pick(res, "trackingNo pickupCode taskId carrierCode addressId"), funnel: projectFunnel(res.funnel) };
   }),
   "weaver.signContract": withWeaver(async ({ ctx, now }, p, u) => {
-    const contractVersion = optionalString(p.contractVersion, "contractVersion", 64) ?? await weaverPortal.resolveLegalContractVersion(ctx.db);
+    const contractVersion = optS(p, "contractVersion", 64) ?? await weaverPortal.resolveLegalContractVersion(ctx.db);
     const res = await funnelSvc.signContractAndApproveWeaver(ctx.db, { userId: u._id, contractVersion, dailyCapacityMin: optionalPositiveInt(p.dailyCapacityMin, "dailyCapacityMin"), nowUtcMs: now });
     await recordAdminAudit(ctx.db, { actorUserId: u._id, action: "weaverSignContract", targetId: res._id, nowUtcMs: now, summary: `织女在线签署合作协议 (${res.contractVersion}) 并正式开通接单 ${res.weaverNo}` });
     return sanitizeWeaverUserForDashboard(res);
@@ -136,7 +141,7 @@ export const routes = defineRoutes({
       baseYarns: raw.baseYarns.map(projectYarn), packages: raw.packages.map(projectDashPkg), yarnClaims: raw.yarnClaims.map(projectYarnClaim),
     };
   }),
-  "weaver.saveBankCard": withWeaver(async ({ ctx, now, bankCryptoSecret }, p, u) => pick(await supply.bindWeaverBankCard(ctx.db, { weaverId: u._id, realName: requireString(p.realName, "realName", 64), bankName: requireString(p.bankName, "bankName", 64), bankCardNo: requireString(p.bankCardNo, "bankCardNo", 32), bankCryptoSecret: bankCryptoSecret ?? "", nowUtcMs: now }), "weaverId realName bankName bankCardLast4 bankCardMasked verifyLevel")),
+  "weaver.saveBankCard": withWeaver(async ({ ctx, now, bankCryptoSecret }, p, u) => pick(await supply.bindWeaverBankCard(ctx.db, { weaverId: u._id, realName: reqS(p, "realName", 64), bankName: reqS(p, "bankName", 64), bankCardNo: reqS(p, "bankCardNo", 32), bankCryptoSecret: bankCryptoSecret ?? "", nowUtcMs: now }), "weaverId realName bankName bankCardLast4 bankCardMasked verifyLevel")),
   "weaver.saveAddress": withWeaver(async ({ ctx, now }, p, u) => pick(await weaverPortal.saveWeaverSendAddress(ctx.db, u, parseSaveAddressPayload(p), now), SAFE_ADDRESS_SPEC)),
   "weaver.reportTrackingNo": withApproved(async ({ ctx, now }, p, u) => {
     const res = await fulfillment.weaverReportTrackingNo(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, trackingNo: reqTrackNo(p), carrierCode: optCarrier(p), nowUtcMs: now });
@@ -146,42 +151,42 @@ export const routes = defineRoutes({
     const res = await fulfillment.weaverVerifyWaybillByTrackingNo(ctx.db, { weaverId: u._id, trackingNo: reqTrackNo(p), carrierCode: optCarrier(p), nowUtcMs: now });
     return { ...pick(res, "packageId bagQrCode skuSummary labelVerifiedAt"), shipment: pick(res.shipment, SHIPMENT_SPEC) };
   }),
-  "weaver.reportCourierNoShow": withApproved(async ({ ctx, now }, p, u) => pick(await fulfillment.weaverReportCourierNoShow(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, reason: optionalString(p.reason, "reason", 200), logisticsPort: ctx.ports.logistics, nowUtcMs: now }), "mode expectedPickupText")),
+  "weaver.reportCourierNoShow": withApproved(async ({ ctx, now }, p, u) => pick(await fulfillment.weaverReportCourierNoShow(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, reason: optS(p, "reason", 200), logisticsPort: ctx.ports.logistics, nowUtcMs: now }), "mode expectedPickupText")),
   "weaver.resolveEarlyRefundChoice": withApproved(async ({ ctx, now }, p, u) => pick(await fulfillment.weaverResolveEarlyRefundChoice(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, choice: requireEnum(p.choice, "choice", ["release_new", "keep_as_stock"] as const), nowUtcMs: now }), "status stockRegistered pendingQcForStock")),
   "weaver.respondOffer": withWeaver(async ({ ctx, now }, p, u) => { const packageId = reqPkgId(p), action = requireEnum(p.decision, "decision", ["accept", "reject"] as const); assertApprovedWeaver(u); return pick(await dispatch.respondDispatchOffer(ctx.db, { packageId, weaverId: u._id, action, nowUtcMs: now }), "status queueSeq"); }),
   "weaver.getHeadPattern": (rc, p) => loadHeadPattern(rc, p),
-  "weaver.getPatternSignedUrl": async (rc, p) => { const res = await loadHeadPattern(rc, p, true); return { pattern: res.pattern, patterns: res.patterns, signedUrls: res.signedUrls ?? {}, watermarkText: res.watermarkText, urlExpiresAt: res.urlExpiresAt }; },
+  "weaver.getPatternSignedUrl": (rc, p) => loadHeadPattern(rc, p, true),
   "weaver.releaseOrder": withApproved(async ({ ctx, now }, p, u) => pick(await dispatch.releaseMakingOrderVoluntarily(ctx.db, { packageId: reqPkgId(p), weaverId: u._id, cancelFreeHours: await getConfigInt(ctx.db, "dispatch", "cancelFreeHours", 12, 1, 48), nowUtcMs: now }), "penaltyApplied")),
   "weaver.submitFinishedWork": withWeaver(async ({ ctx, now }, p, u) => {
     const packageId = reqPkgId(p), slotsObj = requirePlainObject(p.photoSlots, "photoSlots");
     const photoSlots = { frontOnScaleCard: requireString(slotsObj.frontOnScaleCard, "photoSlots.frontOnScaleCard"), sidePlumpness: requireString(slotsObj.sidePlumpness, "photoSlots.sidePlumpness") };
-    const sealedPhotoFileId = optionalString(p.sealedPhotoFileId, "sealedPhotoFileId"), bagStickerCode = optionalString(p.bagStickerCode, "bagStickerCode", 64);
-    const [{ trackingNo, standardSelfShipReimbFen }, reviewSlaHours] = await Promise.all([
-      prepareShipmentSubmit(ctx, u, packageId, "making", "Package is not in making state for this weaver", [photoSlots.frontOnScaleCard, photoSlots.sidePlumpness, ...(sealedPhotoFileId ? [sealedPhotoFileId] : [])], optionalString(p.selfDropoffTrackingNo, "selfDropoffTrackingNo", 64), Boolean(bagStickerCode && sealedPhotoFileId)),
+    const sealedPhotoFileId = optS(p, "sealedPhotoFileId"), bagStickerCode = optS(p, "bagStickerCode", 64);
+    const [shipArgs, reviewSlaHours] = await Promise.all([
+      prepareShipmentSubmit(ctx, u, packageId, "making", "Package is not in making state for this weaver", [photoSlots.frontOnScaleCard, photoSlots.sidePlumpness, ...(sealedPhotoFileId ? [sealedPhotoFileId] : [])], p, Boolean(bagStickerCode && sealedPhotoFileId)),
       getConfigInt(ctx.db, "dispatch", "reviewSlaHours", 2, 1, 12),
     ]);
-    return pick(await fulfillment.submitFinishedWork(ctx.db, { packageId, weaverId: u._id, photoSlots, sealedPhotoFileId, imageHashes: optionalStringArray(p.imageHashes, "imageHashes", 8, 128), bagStickerCode, pickupWindow: optionalString(p.pickupWindow, "pickupWindow", 80), selfDropoffTrackingNo: trackingNo, selfDropoffCarrierCode: optionalString(p.selfDropoffCarrierCode, "selfDropoffCarrierCode", 32), standardSelfShipReimbFen, reviewSlaHours, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now }), "nextStatus reviewId duplicateFlagged bagQrCode expectedPickupText dispatchEligibleAt");
+    return pick(await fulfillment.submitFinishedWork(ctx.db, { packageId, weaverId: u._id, photoSlots, sealedPhotoFileId, imageHashes: optionalStringArray(p.imageHashes, "imageHashes", 8, 128), bagStickerCode, reviewSlaHours, ...shipArgs, nowUtcMs: now }), "nextStatus reviewId duplicateFlagged bagQrCode expectedPickupText dispatchEligibleAt");
   }),
   "weaver.sealAndSubmit": withWeaver(async ({ ctx, now }, p, u) => {
-    const packageId = reqPkgId(p), bagStickerCode = requireString(p.bagStickerCode, "bagStickerCode", 64), sealedPhotoFileId = requireString(p.sealedPhotoFileId, "sealedPhotoFileId");
-    const { trackingNo, standardSelfShipReimbFen } = await prepareShipmentSubmit(ctx, u, packageId, "awaiting_seal", "Package is not ready for sealing by this weaver", [sealedPhotoFileId], optionalString(p.selfDropoffTrackingNo, "selfDropoffTrackingNo", 64));
-    return pick(await fulfillment.sealAndSubmitShipment(ctx.db, { packageId, weaverId: u._id, bagStickerCode, sealedPhotoFileId, pickupWindow: optionalString(p.pickupWindow, "pickupWindow", 80), selfDropoffTrackingNo: trackingNo, selfDropoffCarrierCode: optionalString(p.selfDropoffCarrierCode, "selfDropoffCarrierCode", 32), standardSelfShipReimbFen, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now }), "status bagQrCode expectedPickupText dispatchEligibleAt");
+    const packageId = reqPkgId(p), bagStickerCode = reqS(p, "bagStickerCode", 64), sealedPhotoFileId = reqS(p, "sealedPhotoFileId");
+    const shipArgs = await prepareShipmentSubmit(ctx, u, packageId, "awaiting_seal", "Package is not ready for sealing by this weaver", [sealedPhotoFileId], p);
+    return pick(await fulfillment.sealAndSubmitShipment(ctx.db, { packageId, weaverId: u._id, bagStickerCode, sealedPhotoFileId, ...shipArgs, nowUtcMs: now }), "status bagQrCode expectedPickupText dispatchEligibleAt");
   }),
   "weaver.saveYarnDraft": withWeaver(async ({ ctx, now }, p, u) => {
     assertNotExiting(u, "预选毛线");
-    const items = parseYarnQtyItems(p.items, "items", 100);
+    const items = reqYarnItems(p);
     const res = await weaverPortal.saveWeaverYarnDraftPortal(ctx.db, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN, (skeinRedeemUnitFen) => supply.saveWeaverYarnDraft(ctx.db, { weaverId: u._id, items, skeinRedeemUnitFen, nowUtcMs: now }));
     return { redeemableSkeins: res.redeemableSkeins, savedYarnDraft: pickNumRecord(res.savedYarnDraft) };
   }),
   "weaver.submitYarnClaim": withWeaver(async ({ ctx, now }, p, u) => {
     assertNotExiting(u, "提交毛线申领");
-    const sendAddrId = asAddressId(requireString(p.sendAddrId, "sendAddrId", 80)), items = parseYarnQtyItems(p.items, "items", 100);
+    const sendAddrId = asAddressId(reqS(p, "sendAddrId", 80)), items = reqYarnItems(p);
     const res = await weaverPortal.submitWeaverYarnClaimPortal(ctx.db, u._id, sendAddrId, supply.DEFAULT_SKEIN_REDEEM_UNIT_FEN, supply.computeRedeemableSkeins, ({ shippingFeeFen, skeinRedeemUnitFen }) => supply.submitWeeklyYarnClaim(ctx.db, { weaverId: u._id, sendAddrId, items, shippingFeeFen, skeinRedeemUnitFen, nowUtcMs: now }));
     return { ...projectYarnClaim(res), redeemableSkeins: res.redeemableSkeins };
   }),
-  "weaver.cancelYarnClaim": withWeaver(async ({ ctx, now }, p, u) => projectYarnClaim(await supply.cancelWeeklyYarnClaim(ctx.db, { claimId: asYarnClaimId(requireString(p.claimId, "claimId", 100)), weaverId: u._id, nowUtcMs: now }))),
+  "weaver.cancelYarnClaim": withWeaver(async ({ ctx, now }, p, u) => projectYarnClaim(await supply.cancelWeeklyYarnClaim(ctx.db, { claimId: reqClaimId(p), weaverId: u._id, nowUtcMs: now }))),
   "weaver.confirmYarnReceived": withWeaver(async ({ ctx, now }, p, u) => {
-    const claimId = asYarnClaimId(requireString(p.claimId, "claimId", 100)), confirmPhotoFileId = optionalString(p.confirmPhotoFileId, "confirmPhotoFileId");
+    const claimId = reqClaimId(p), confirmPhotoFileId = optS(p, "confirmPhotoFileId");
     if (confirmPhotoFileId) { await weaverPortal.assertYarnClaimReadyForConfirm(ctx.db, u._id, claimId); await submitImageChecksBatch(ctx, [confirmPhotoFileId], 2, 1); }
     return projectYarnClaim(await supply.confirmYarnClaimReceived(ctx.db, { claimId, weaverId: u._id, confirmPhotoFileId, nowUtcMs: now }));
   }),

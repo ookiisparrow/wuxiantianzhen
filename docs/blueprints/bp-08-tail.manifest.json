@@ -67,7 +67,7 @@
       "id": "PR-20c",
       "title": "角色输出投影（盲审员端）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "dependsOn": ["PR-20a"],
       "touchPaths": [
         "packages/cloud/src/runtime/routes/reviewer.ts",
@@ -81,7 +81,10 @@
       "branch": "refactor/pr-20c-reviewer-output-projection",
       "requiresHumanGate": false,
       "specRef": "docs/08-模块解耦与局部开发长期蓝图.md §3.5 PR-20 (20c 盲审员端)",
-      "acceptanceSummary": "复用 projection.ts 将盲审员路由返回值与评审卡片嵌套对象改为显式白名单 DTO，严守双盲隔离且保留合法签名媒体 URL。"
+      "acceptanceSummary": "复用 projection.ts 将盲审员路由返回值与评审卡片嵌套对象改为显式白名单 DTO，严守双盲隔离且保留合法签名媒体 URL。",
+      "netProdLines": -52,
+      "cloudBundleBytes": 1564550,
+      "note": "5 路由全量显式白名单投影 + 盲审媒体 URL 抗 TOCTOU 清洗 + runtime 重复样板收口（生产净减 -52 行，包体 -23 B，当前余量 8.12 KiB）。"
     },
     {
       "id": "PR-20d",

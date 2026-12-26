@@ -54,12 +54,13 @@ export function constantTimePasscodeMatch(input: string, expected: string) {
   const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest();
   return crypto.timingSafeEqual(sha(input), sha(expected));
 }
+const fErr = (msg: string) => new AppError(ERROR_CODES.FORBIDDEN, msg);
 export function assertLoginNotRateLimited(ctx: Ctx, scope: LS, id: string, now: number) {
   if (ctx.invocationSource === "internal") return;
   if (scope === "admin" && pruneBucket(ADMIN_GLOBAL_LOGIN_KEY, now).length >= LOGIN_GLOBAL_MAX_FAILURES) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "全局登录失败次数过多，请 15 分钟后再试");
+    throw fErr("全局登录失败次数过多，请 15 分钟后再试");
   }
-  if (pruneBucket(loginKey(scope, id), now).length >= LOGIN_MAX_FAILURES) throw new AppError(ERROR_CODES.FORBIDDEN, "登录失败次数过多，请 15 分钟后再试");
+  if (pruneBucket(loginKey(scope, id), now).length >= LOGIN_MAX_FAILURES) throw fErr("登录失败次数过多，请 15 分钟后再试");
 }
 export function recordLoginFailure(ctx: Ctx, scope: LS, id: string, now: number) {
   if (ctx.invocationSource === "internal") return;
@@ -71,27 +72,27 @@ export function recordLoginFailure(ctx: Ctx, scope: LS, id: string, now: number)
 }
 export const clearLoginFailures = (scope: LS, id: string) => { loginFailureBuckets.delete(loginKey(scope, id)); };
 export function assertNotMiniProgramClient(ctx: Ctx) {
-  if (ctx.invocationSource === "mp_client" || Boolean(ctx.openid)) throw new AppError(ERROR_CODES.FORBIDDEN, "内部回调与定时任务禁止小程序客户端直接调用");
+  if (ctx.invocationSource === "mp_client" || Boolean(ctx.openid)) throw fErr("内部回调与定时任务禁止小程序客户端直接调用");
 }
 export async function assertCronCaller(ctx: Ctx, now: number) {
   assertNotMiniProgramClient(ctx);
   if (ctx.invocationSource === "timer" || ctx.invocationSource === "internal") return;
   if (ctx.invocationSource !== "http_gateway") {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "定时任务仅允许经定时器、内部通道或人工运营 HTTP 网关调用");
+    throw fErr("定时任务仅允许经定时器、内部通道或人工运营 HTTP 网关调用");
   }
   await requireAdminSession(ctx, now);
   if (parseAdminJwtExtraClaims(ctx.adminToken).deviceId) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "设备工作站凭证无权手动触发定时任务");
+    throw fErr("设备工作站凭证无权手动触发定时任务");
   }
 }
 export async function requireMiniProgramUser(ctx: Ctx, expectedApp?: MiniProgramApp): Promise<UserDoc> {
-  if (!ctx.openid || !ctx.app) throw new AppError(ERROR_CODES.FORBIDDEN, "请在微信小程序内打开");
-  if (expectedApp && ctx.app !== expectedApp) throw new AppError(ERROR_CODES.FORBIDDEN, "当前小程序端无权调用该接口");
+  if (!ctx.openid || !ctx.app) throw fErr("请在微信小程序内打开");
+  if (expectedApp && ctx.app !== expectedApp) throw fErr("当前小程序端无权调用该接口");
   return findMiniProgramUser(ctx.db, ctx.app, ctx.openid);
 }
 export function assertApprovedWeaver(user: UserDoc) {
-  if (user.funnelStage !== "approved") throw new AppError(ERROR_CODES.FORBIDDEN, "尚未通过接单考核认证，无权执行该操作");
-  if (user.exitStatus === "exiting" || user.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, "当前账号处于退出中或已退出状态，无权执行该操作");
+  if (user.funnelStage !== "approved") throw fErr("尚未通过接单考核认证，无权执行该操作");
+  if (user.exitStatus === "exiting" || user.exitStatus === "exited") throw fErr("当前账号处于退出中或已退出状态，无权执行该操作");
 }
 export async function requireApprovedWeaver(ctx: Ctx): Promise<UserDoc> {
   const user = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -99,8 +100,8 @@ export async function requireApprovedWeaver(ctx: Ctx): Promise<UserDoc> {
   return user;
 }
 export function assertReviewerChannel(ctx: Ctx) {
-  if (ctx.app !== "mp-weaver") throw new AppError(ERROR_CODES.FORBIDDEN, "审核工作台仅支持在织女端小程序进入");
-  if ((ctx.invocationSource === "mp_client" || process.env.NODE_ENV === "production") && !ctx.openid) throw new AppError(ERROR_CODES.FORBIDDEN, "审核工作台须在微信小程序登录态下访问");
+  if (ctx.app !== "mp-weaver") throw fErr("审核工作台仅支持在织女端小程序进入");
+  if ((ctx.invocationSource === "mp_client" || process.env.NODE_ENV === "production") && !ctx.openid) throw fErr("审核工作台须在微信小程序登录态下访问");
 }
 export interface VerifiedReviewerSession { reviewerId: string; claims: ReviewerTokenPayload; reviewer: ReviewerAccountDoc; callerWeaverUserId?: string }
 export async function requireReviewerSession(ctx: Ctx, payload: { readonly reviewerToken?: unknown }, now: number): Promise<VerifiedReviewerSession> {
@@ -116,10 +117,10 @@ export function requireAdmin(ctx: Ctx, now: number): AdminTokenPayload {
   if (extra.passcodeFp) {
     const expected = (ctx.adminPasscode ?? process.env.WXTZ_ADMIN_PASSCODE ?? "").trim();
     if (expected.length < 8 || !timingSafeHexEqual(computePasscodeFingerprint(expected, ctx.adminJwtSecret), extra.passcodeFp)) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令已变更或未配置，管理凭证已失效，请重新登录");
+      throw fErr("运营口令已变更或未配置，管理凭证已失效，请重新登录");
     }
   }
-  if (extra.deviceId && isAdminDeviceRevokedCached(ctx.db, extra.deviceId)) throw new AppError(ERROR_CODES.FORBIDDEN, "设备管理凭证已吊销，请重新登录");
+  if (extra.deviceId && isAdminDeviceRevokedCached(ctx.db, extra.deviceId)) throw fErr("设备管理凭证已吊销，请重新登录");
   return claims;
 }
 export async function requireAdminSession(ctx: Ctx, now: number): Promise<AdminTokenPayload> {

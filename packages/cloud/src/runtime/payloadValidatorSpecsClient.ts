@@ -23,6 +23,11 @@ export const YARN_QTY_ITEM = {
   objectSpec: { fields: { yarnCode: "string", qty: "number" }, required: ["yarnCode", "qty"] },
 } as const;
 
+export const LIMIT_SPEC = { fields: { limit: "number" } } as const;
+const REV_LIMIT_SPEC = { fields: { limit: "number", reviewerToken: "string" } } as const;
+const PKG_SKU_SPEC = { fields: { packageId: "string", skuCode: "string" }, required: ["packageId"] } as const;
+export const PKG_REASON_SPEC = { fields: { packageId: "string", reason: "string" }, required: ["packageId"] } as const;
+
 const PHOTO_SLOTS_SPEC = {
   fields: { frontOnScaleCard: "string", sidePlumpness: "string" },
   required: ["frontOnScaleCard", "sidePlumpness"],
@@ -63,7 +68,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
     fields: { trackingNo: "string", carrierCode: "string" },
     required: ["trackingNo"],
   },
-  "weaver.reportCourierNoShow": { fields: { packageId: "string", reason: "string" }, required: ["packageId"] },
+  "weaver.reportCourierNoShow": PKG_REASON_SPEC,
   "weaver.resolveEarlyRefundChoice": {
     fields: { packageId: "string", choice: "string" },
     required: ["packageId", "choice"],
@@ -74,9 +79,9 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
     required: ["packageId", "decision"],
     enums: { decision: ["accept", "reject"] },
   },
-  "weaver.getHeadPattern": { fields: { packageId: "string", skuCode: "string" }, required: ["packageId"] },
-  "weaver.getPatternSignedUrl": { fields: { packageId: "string", skuCode: "string" }, required: ["packageId"] },
-  "weaver.releaseOrder": { fields: { packageId: "string", reason: "string" }, required: ["packageId"] },
+  "weaver.getHeadPattern": PKG_SKU_SPEC,
+  "weaver.getPatternSignedUrl": PKG_SKU_SPEC,
+  "weaver.releaseOrder": PKG_REASON_SPEC,
   "weaver.submitFinishedWork": {
     fields: { packageId: "string", photoSlots: "object", sealedPhotoFileId: "string", imageHashes: "array", bagStickerCode: "string", pickupWindow: "string", selfDropoffTrackingNo: "string", selfDropoffCarrierCode: "string" },
     required: ["packageId", "photoSlots"],
@@ -98,9 +103,9 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   },
   "weaver.requestExit": EMPTY_SPEC,
   "weaver.submitTicket": TICKET_SPEC,
-  "weaver.myTickets": { fields: { limit: "number" } },
+  "weaver.myTickets": LIMIT_SPEC,
   "reviewer.login": { fields: { username: "string", password: "string" }, required: ["username", "password"] },
-  "reviewer.listPending": { fields: { limit: "number", reviewerToken: "string" } },
+  "reviewer.listPending": REV_LIMIT_SPEC,
   "reviewer.getCard": { fields: { reviewId: "string", reviewerToken: "string" }, required: ["reviewId"] },
   "reviewer.decide": {
     fields: { reviewId: "string", verdict: "string", partTags: "array", dwellMs: "number", reviewerToken: "string" },
@@ -108,7 +113,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
     enums: { verdict: ["exquisite", "pass", "reject"] },
     arrayItems: { partTags: STR_ITEM },
   },
-  "reviewer.listHistory": { fields: { limit: "number", reviewerToken: "string" } },
+  "reviewer.listHistory": REV_LIMIT_SPEC,
   "buyer.listCatalog": { fields: { includeSellability: "boolean" } },
   "buyer.saveAddress": ADDRESS_SPEC,
   "buyer.checkSellability": { fields: { productId: "string", qty: "number" }, required: ["productId"] },
@@ -116,7 +121,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
     fields: { productId: "string", receiverAddrId: "string", qty: "number", referrerCreatorId: "string", preferredWeaverShortCode: "string", idempotencyKey: "string" },
     required: ["productId", "receiverAddrId"],
   },
-  "buyer.listOrders": { fields: { limit: "number" } },
+  "buyer.listOrders": LIMIT_SPEC,
   "buyer.confirmReceipt": { fields: { packageId: "string", orderId: "string" }, required: ["packageId"] },
   "buyer.requestRefund": {
     fields: { orderId: "string", reason: "string", trigger: "string" },
@@ -125,7 +130,7 @@ export const CLIENT_ACTION_PAYLOAD_SPECS = {
   },
   "buyer.subscribeRestock": { fields: { productId: "string" }, required: ["productId"] },
   "buyer.submitTicket": TICKET_SPEC,
-  "buyer.myTickets": { fields: { limit: "number" } },
+  "buyer.myTickets": LIMIT_SPEC,
   "buyer.claimPassport": { fields: { bagQrCode: "string" }, required: ["bagQrCode"] },
   "system.health": EMPTY_SPEC,
   "webhook.wxpay": {
