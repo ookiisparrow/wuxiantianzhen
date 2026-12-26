@@ -2360,3 +2360,71 @@ test("Architecture guard: PR-20c enforces explicit allowlist projections on all 
   }
   assert.deepEqual(scan(liveReviewer), []);
 });
+
+test("Architecture guard: PR-20d enforces explicit allowlist projections across all admin routes without blacklist destructuring or raw spreads", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const ADMIN_FILES = [
+    "packages/cloud/src/runtime/routes/admin.ts",
+    "packages/cloud/src/runtime/routes/adminDispatch.ts",
+    "packages/cloud/src/runtime/routes/adminHealth.ts",
+  ] as const;
+  const ANY_REST_DESTRUCTURE_RE = /\{[^}]*,\s*\.\.\.[A-Za-z_$][\w$]*\s*\}/;
+  const PROJECTION_CALL_RE = /\b(?:pick|pickScalars|pickKeys|pickList|pickObjRecord|pickNumRecord|pickStrRecord|pickStrArr|pickOrNull|mapObjects|sanitizeAdminBag|sanitizeAdminBagOrNull|project[A-Z]\w*|loadSettings|catalogUpsert|pubUpsert)\s*\(/;
+
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = lexJsTs(content).codeNoComments;
+      if (
+        !clean.includes('from "../projection.ts"') ||
+        !/\bpick(?:Scalars|Keys)?\s*\(/.test(clean) ||
+        ANY_REST_DESTRUCTURE_RE.test(clean) ||
+        /\bsanitizeReviewerForClient\b|\bObject\.assign\b/.test(clean)
+      ) {
+        out.push(`${rel}: admin routes must project DTOs via ../projection.ts allowlist without sanitizeReviewerForClient, rest destructuring, or Object.assign`);
+      }
+      if (/data\s*:\s*sanitizeUserForClient\s*\(/.test(clean) || /user\s*:\s*sanitizeUserForClient\s*\(/.test(clean)) {
+        out.push(`${rel}: admin routes must wrap sanitizeUserForClient through explicit projectAdminUser allowlist`);
+      }
+      if (/return\s*\{\s*data\s*:\s*\{\s*\.\.\.res\b/.test(clean)) {
+        out.push(`${rel}: admin routes must not return raw { ...res } spread`);
+      }
+      const defIdx = clean.indexOf("defineRoutes(");
+      if (defIdx >= 0) {
+        const body = clean.slice(defIdx);
+        const matches = [...body.matchAll(/["'](admin\.[A-Za-z0-9_]+)["']\s*:/g)];
+        for (let i = 0; i < matches.length; i++) {
+          const action = matches[i]![1]!;
+          const start = matches[i]!.index!;
+          const end = matches[i + 1]?.index ?? body.length;
+          const slice = body.slice(start, end);
+          if (!PROJECTION_CALL_RE.test(slice)) {
+            out.push(`${rel}: route ${action} must explicitly project its return DTO`);
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const liveEntries = ADMIN_FILES.map((rel) => ({ rel, content: fs.readFileSync(path.join(ROOT, rel), "utf8") }));
+  assert.deepEqual(scan(liveEntries), []);
+
+  // Verify all registered admin.* actions in router.ts are covered by the 3 admin route files
+  const routerSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/cloud/src/runtime/router.ts"), "utf8")).codeNoComments;
+  const registeredAdmin = [...routerSrc.matchAll(/["'](admin\.[A-Za-z0-9_]+)["']/g)].map((m) => m[1]!);
+  const definedAdmin = new Set(liveEntries.flatMap(({ content }) => [...lexJsTs(content).codeNoComments.matchAll(/["'](admin\.[A-Za-z0-9_]+)["']\s*:/g)].map((m) => m[1]!)));
+  for (const act of registeredAdmin) {
+    assert.ok(definedAdmin.has(act), `PR-20d guard: registered action ${act} missing from admin route modules`);
+  }
+
+  const [liveAdmin, liveDispatch, liveHealth] = liveEntries;
+  for (const bad of [
+    { rel: liveAdmin!.rel, content: 'import { pickScalars } from "../projection.ts"; const f = (r) => { const { passwordHash, ...safe } = r; return safe; };' },
+    { rel: liveAdmin!.rel, content: liveAdmin!.content.replace("data: projectAdminUser(res)", "data: sanitizeUserForClient(res)") },
+    { rel: liveDispatch!.rel, content: liveDispatch!.content.replace("data: { ...projectDouyinCommit(res),", "data: { ...res,") },
+    { rel: liveHealth!.rel, content: liveHealth!.content.replace("return projectHealthCheck(await runAdminSystemHealthCheck(", "return (await runAdminSystemHealthCheck(").replace("computeCurrentMonthSalesFen(ctx.db, now, id) }));", "computeCurrentMonthSalesFen(ctx.db, now, id) });") },
+  ]) {
+    assert.ok(scan([bad]).length >= 1, `expected PR-20d guard violation for ${bad.rel}`);
+  }
+});
