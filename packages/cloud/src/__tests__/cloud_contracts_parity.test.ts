@@ -394,3 +394,36 @@ test("PR-20d: admin contract outputs exclude raw secrets and admin projection pr
   assert.deepEqual(sanitizeAdminBag(null), {});
   assert.deepEqual(sanitizeAdminBag(JSON.parse('{"__proto__":{"polluted":true},"ok":1}')), { ok: 1 });
 });
+
+test("PR-14: admin.ts and adminDispatch.ts are disjoint route chunks covering all registered admin.* actions and preserve exports", async () => {
+  const adminMod = await import("../runtime/routes/admin.ts");
+  const dispatchMod = await import("../runtime/routes/adminDispatch.ts");
+
+  assert.equal(dispatchMod.routes, dispatchMod.adminDispatchRoutes, "adminDispatch.ts must export routes aliasing adminDispatchRoutes");
+  for (const exportName of [
+    "reqS", "optS", "optB", "optI", "optPI", "optE", "adminRead", "auditedCall",
+    "projectAdminPackage", "projectAdminRefund", "projectDoudianDispatchGroup", "projectDoudianAddressTodo",
+  ] as const) {
+    assert.equal(typeof dispatchMod[exportName], "function", `adminDispatch.ts must preserve export ${exportName}`);
+  }
+
+  const adminKeys = Object.keys(adminMod.routes);
+  const dispatchKeys = Object.keys(dispatchMod.routes);
+  const adminSet = new Set(adminKeys);
+  const dispatchSet = new Set(dispatchKeys);
+
+  const overlap = dispatchKeys.filter((k) => adminSet.has(k));
+  assert.deepEqual(overlap, [], `Duplicate admin route definitions across admin.ts and adminDispatch.ts: ${overlap.join(", ")}`);
+  assert.equal(dispatchSet.has("admin.releaseCoolingPackage"), true, "admin.releaseCoolingPackage must live in adminDispatch chunk");
+  assert.equal(adminSet.has("admin.releaseCoolingPackage"), false, "admin.releaseCoolingPackage must not remain duplicated in admin.ts");
+  assert.equal(dispatchKeys.length, 19);
+  assert.equal(adminKeys.length, 62);
+
+  const registeredAdmin = REGISTERED_CLOUD_ACTIONS.filter((a) => a.startsWith("admin."));
+  assert.equal(new Set(REGISTERED_CLOUD_ACTIONS).size, REGISTERED_CLOUD_ACTIONS.length, "REGISTERED_CLOUD_ACTIONS must not contain duplicates");
+  assert.deepEqual(
+    [...adminKeys, ...dispatchKeys].sort(),
+    [...registeredAdmin].sort(),
+    "Disjoint union of admin.ts and adminDispatch.ts routes must match all registered admin.* actions 1:1",
+  );
+});

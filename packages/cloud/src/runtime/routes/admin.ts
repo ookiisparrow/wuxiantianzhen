@@ -5,7 +5,6 @@ import type {
   ProductDoc, RecruitFunnelDoc, SettlementBatchDoc, StyleDoc, SystemConfigDoc, TicketDoc, UserDoc, YarnCatalogDoc,
 } from "@wxtz/shared";
 import { getAnalyticsSummaryFast } from "../../kit/analytics.ts";
-import { getTypedConfig, resolveDispatchWindow } from "../../kit/config.ts";
 import { CLIENT_SAFE_USER_KEYS, sanitizeUserForClient } from "../../kit/crypto.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalStringArray, requireBoolean, requireEnum, requirePlainObject,
@@ -14,7 +13,6 @@ import * as adminConsole from "../../services/adminConsoleService.ts";
 import * as adminSession from "../../services/adminSessionService.ts";
 import * as mall from "../../services/buyerMall.ts";
 import * as catalog from "../../services/catalogAdmin.ts";
-import * as dispatch from "../../services/dispatch.ts";
 import * as douyin from "../../services/douyinCsv.ts";
 import * as fulfillment from "../../services/fulfillment.ts";
 import * as funnelSvc from "../../services/funnel.ts";
@@ -26,7 +24,7 @@ import {
   pickStrArr, pickStrRecord, sanitizeAdminBag, sanitizeMaskedCard,
 } from "../projection.ts";
 import {
-  adminDispatchRoutes, adminRead, auditedCall, optB, optE, optI, optPI, optS,
+  adminRead, auditedCall, optB, optE, optI, optPI, optS,
   projectAdminPackage, projectAdminRefund, projectDoudianAddressTodo, projectDoudianDispatchGroup, reqS,
 } from "./adminDispatch.ts";
 import { adminHealthRoutes } from "./adminHealth.ts";
@@ -334,18 +332,6 @@ export const routes = defineRoutes({
     const { view, cleared } = await adminSession.updateAlertWebhookConfig(ctx.db, { rawUrl: p.url, rawEnabled: p.enabled, now, adminSub: adm.sub });
     return { data: pickScalars(view, "enabled hasUrl maskedUrl source"), targetId: "alertWebhook", summary: cleared ? "已清空云端手机告警 Webhook" : `已更新云端手机告警 Webhook（enabled=${view.enabled}, hasUrl=${view.hasUrl}）` };
   }),
-  "admin.releaseCoolingPackage": auditedAdmin("releaseCoolingPackage", async ({ ctx, now }, p) => {
-    const packageId = asPackageId(reqS(p, "packageId"));
-    const tick = await adminConsole.releaseCoolingPackageForDispatch(ctx.db, {
-      packageId, now,
-      runDispatchTick: async () => {
-        const dc = await getTypedConfig(ctx.db, "dispatch"), dw = resolveDispatchWindow(dc);
-        return dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, ...(typeof dc.miniappHorizonDays === "number" ? { mpHorizonDays: dc.miniappHorizonDays } : {}), ...(typeof dc.douyinHorizonDays === "number" ? { liveHorizonDays: dc.douyinHorizonDays } : {}), ...(dw ? { dispatchWindow: dw } : {}) });
-      },
-    });
-    const safeTick = pickScalars(tick, "promotedConfirming dispatchedCount movedToManualHold outsideDispatchWindow lockContended");
-    return { data: { packageId, dispatchedCount: safeTick.dispatchedCount, tick: safeTick }, targetId: packageId, summary: `放行包裹 ${packageId} 冷静期并立即派单 (${safeTick.dispatchedCount})` };
-  }),
   "admin.promoteWeaverPool": auditedAdmin("promoteWeaverPool", async ({ ctx, now }, p) => {
     const pool = requireEnum(p.pool, "pool", ["live", "mp"] as const), doc = await catalog.promoteWeaverPoolService(ctx.db, { userId: asUserId(reqS(p, "userId")), pool, doudianShopId: optS(p, "doudianShopId", 32), markSynced: optB(p, "markSynced"), now });
     return { data: projectAdminUser(doc), targetId: doc._id, summary: `切换织女 ${doc.weaverNo ?? doc._id} 至 ${pool} 排产池` };
@@ -457,6 +443,5 @@ export const routes = defineRoutes({
       auditLogs: mapObjects(res.auditLogs, (a) => pickScalars(a, "_id actorUserId action targetId summary createdAt", true)),
     };
   }),
-  ...adminDispatchRoutes,
   ...adminHealthRoutes,
 });
