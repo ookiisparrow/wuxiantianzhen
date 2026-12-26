@@ -258,3 +258,49 @@ test("PR-20b: buyer contract outputs exclude weaver/stock/internal fields and pr
     { decryptFailedWeavers: [{ weaverId: "usr_pay_corrupt" }] },
   );
 });
+
+test("PR-20c: reviewer contract outputs exclude credentials/boundUserId/internal blind-QC metadata and error redaction strips reviewer secrets", () => {
+  type AssertExcluded<T, K extends PropertyKey> = Extract<keyof T, K> extends never ? true : false;
+  const _loginNoCred: AssertExcluded<CloudActionOutput<"reviewer.login">["reviewer"], "passwordHash" | "boundUserId" | "tokenVersion"> = true;
+  const _pendingRevNoCred: AssertExcluded<CloudActionOutput<"reviewer.listPending">["reviewer"], "passwordHash" | "boundUserId" | "tokenVersion"> = true;
+  const _pendingItemNoBlind: AssertExcluded<CloudActionOutput<"reviewer.listPending">["pendingReviews"][number], "weaverId" | "finalDecisionBy" | "exifMeta" | "imageHashes" | "duplicateFlag" | "isCalibrationSample" | "isPublicStandard" | "slaAlertedAt" | "claimedBy" | "avgScore" | "scoreSpread" | "version"> = true;
+  const _cardNoBlind: AssertExcluded<CloudActionOutput<"reviewer.getCard">, "weaverId" | "finalDecisionBy" | "exifMeta" | "imageHashes" | "duplicateFlag" | "isCalibrationSample" | "isPublicStandard" | "requiredVotes" | "voteCount" | "avgScore" | "scoreSpread" | "slaAlertedAt" | "claimedBy" | "claimedAt" | "claimExpireAt" | "verdict" | "rejectPartTags" | "rejectReason" | "decidedAt" | "version"> = true;
+  const _historyRevNoCred: AssertExcluded<CloudActionOutput<"reviewer.listHistory">["reviewer"], "passwordHash" | "boundUserId" | "tokenVersion"> = true;
+  const _historyDecNoBlind: AssertExcluded<CloudActionOutput<"reviewer.listHistory">["decisions"][number], "weaverId" | "boundUserId" | "passwordHash"> = true;
+  void [_loginNoCred, _pendingRevNoCred, _pendingItemNoBlind, _cardNoBlind, _historyRevNoCred, _historyDecNoBlind];
+
+  assert.deepEqual(
+    sanitizeErrorDetails({
+      reviewId: "rev_diag_20c",
+      weaverId: "usr_w_20c",
+      targetWeaverId: "usr_w_t_20c",
+      callerWeaverUserId: "usr_w_c_20c",
+      weaverNo: "ZJ26999",
+      boundUserId: "usr_bound_20c",
+      exifMeta: { gps: "120E" },
+      exif: { make: "Apple" },
+      finalDecisionBy: "usr_admin_1",
+      imageHashes: ["h1"],
+      claimedBy: "revacc_other",
+      claimedAt: 1798287246590,
+      claimExpireAt: 1798287246790,
+      duplicateFlag: true,
+      isCalibrationSample: true,
+      isPublicStandard: true,
+      slaAlertedAt: 1798287246190,
+      avgScore: 92.5,
+      scoreSpread: 4.1,
+      targetId: "funnel_usr_w_20c",
+      stockRef: "stock_w99_TZ-SASA-01",
+      passwordHash: "scrypt$aa$bb",
+      tokenVersion: 3,
+      rawPhoto: "cloud://env/qc.jpg",
+      __PROTO__: "drop_case_proto",
+    }, true),
+    { reviewId: "rev_diag_20c" },
+  );
+  assert.deepEqual(
+    sanitizeErrorDetails({ reviewId: "rev_diag_20c", claimedBy: "revacc_other" }, false),
+    { reviewId: "rev_diag_20c", claimedBy: "revacc_other" },
+  );
+});

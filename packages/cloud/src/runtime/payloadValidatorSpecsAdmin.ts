@@ -1,6 +1,8 @@
 import type { CloudActionInput, SharedCloudActionName } from "@wxtz/shared";
 import type { ActionPayloadSpec } from "./payloadValidatorTypes.ts";
-import { E_AFTERSALE_STAGE, E_FLAG_COLOR, E_SHIP_MODE, EMPTY_SPEC, STR_ITEM, YARN_QTY_ITEM } from "./payloadValidatorSpecsClient.ts";
+import { E_AFTERSALE_STAGE, E_FLAG_COLOR, E_SHIP_MODE, EMPTY_SPEC, LIMIT_SPEC, PKG_REASON_SPEC, STR_ITEM, YARN_QTY_ITEM } from "./payloadValidatorSpecsClient.ts";
+
+const USER_ID_SPEC = { fields: { userId: "string" }, required: ["userId"] } as const;
 
 const E_DEV_TYPE = ["win11_helper", "chrome_ext"] as const;
 const E_POOL = ["live", "mp"] as const;
@@ -74,6 +76,14 @@ const SHIP_MODE_SPEC = {
   enums: { kind: E_SALE_MODE },
 } as const;
 
+const STYLE_COMMON_FIELDS = {
+  skuCode: "string", name: "string", riskClass: "string", standardMin: "number", patternId: "string", yarnBom: "array",
+  wasteRateBp: "number", extraAccessoryCostFen: "number", yarnPoolAccrualFen: "number", craftFeeFen: "number",
+  weaverShipShareFen: "number", royaltyFen: "number", creatorQcFeeFen: "number", trafficCommissionBp: "number",
+  requiresEnrollment: "boolean", doudianProductId: "string", autoSyncDoudianStock: "boolean", isZeroProfitSku: "boolean",
+  customCraftBonusFen: "number",
+} as const;
+
 const SETTINGS_SECTIONS = {
   doudian: {
     fields: { driver: "string", shipPolicy: "string", presaleCoolMin: "number", spotCoolMin: "number" },
@@ -114,8 +124,8 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     required: ["userId", "trackingNo", "passed"],
     enums: { shippingModeConfirmed: E_SHIP_MODE },
   },
-  "admin.funnelReleaseWaitCapacity": { fields: { userId: "string" }, required: ["userId"] },
-  "admin.funnelPassTrialPhotos": { fields: { userId: "string" }, required: ["userId"] },
+  "admin.funnelReleaseWaitCapacity": USER_ID_SPEC,
+  "admin.funnelPassTrialPhotos": USER_ID_SPEC,
   "admin.arbitratePhotoReview": {
     fields: { reviewId: "string", approve: "boolean", rejectPartTags: "array", rejectReason: "string" },
     required: ["reviewId", "approve"],
@@ -126,9 +136,9 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     required: ["username", "displayName"],
     enums: { status: ["active", "disabled"] },
   },
-  "admin.listReviewers": { fields: { limit: "number" } },
+  "admin.listReviewers": LIMIT_SPEC,
   "admin.reassignManualHold": { fields: { packageId: "string", targetWeaverId: "string" }, required: ["packageId"] },
-  "admin.releaseManualHold": { fields: { packageId: "string", reason: "string" }, required: ["packageId"] },
+  "admin.releaseManualHold": PKG_REASON_SPEC,
   "admin.listTickets": {
     fields: { status: "string", userId: "string", role: "string", limit: "number" },
     enums: { status: ["open", "processing", "resolved"], role: ["buyer", "weaver"] },
@@ -181,7 +191,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     enums: { saleMode: E_SALE_MODE },
     arrayItems: { orderRows: ORDER_ROW_ITEM, refundRows: REFUND_ROW_ITEM, closedRefundExternalIds: STR_ITEM, closedRefundEntries: CLOSED_REFUND_ITEM },
   },
-  "admin.holdPackage": { fields: { packageId: "string", reason: "string" }, required: ["packageId"] },
+  "admin.holdPackage": PKG_REASON_SPEC,
   "admin.setAlertWebhook": { fields: { url: "string", enabled: "boolean" } },
   "admin.releaseCoolingPackage": { fields: { packageId: "string" }, required: ["packageId"] },
   "admin.promoteWeaverPool": {
@@ -289,7 +299,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
     mapValues: { colorSlotOverridesByModule: { kind: "map", valueSpec: "string" } },
   },
   "admin.upsertStyle": {
-    fields: { _id: "string", skuCode: "string", name: "string", riskClass: "string", standardMin: "number", patternId: "string", yarnBom: "array", wasteRateBp: "number", extraAccessoryCostFen: "number", yarnPoolAccrualFen: "number", craftFeeFen: "number", weaverShipShareFen: "number", ownerType: "string", creatorUserId: "string", tutorialVideoUrl: "string", qcOwner: "string", royaltyFen: "number", creatorQcFeeFen: "number", trafficCommissionBp: "number", requiresEnrollment: "boolean", enrollmentQuota: "number", enrollmentMinOrderCount: "number", licenseDocId: "string", doudianProductId: "string", autoSyncDoudianStock: "boolean", isZeroProfitSku: "boolean", customCraftBonusFen: "number", status: "string" },
+    fields: { ...STYLE_COMMON_FIELDS, _id: "string", ownerType: "string", creatorUserId: "string", tutorialVideoUrl: "string", qcOwner: "string", enrollmentQuota: "number", enrollmentMinOrderCount: "number", licenseDocId: "string", status: "string" },
     required: ["name", "standardMin", "patternId", "yarnBom", "yarnPoolAccrualFen", "craftFeeFen"],
     enums: { riskClass: E_RISK_CLASS, ownerType: ["platform", "creator"], qcOwner: ["reviewer_or_admin", "creator_led"], status: ["draft", "active", "archived"] },
     arrayItems: { yarnBom: YARN_BOM_ITEM },
@@ -303,7 +313,7 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
   },
   "admin.listCatalogStudioAssets": EMPTY_SPEC,
   "admin.publishUnifiedCatalogItem": {
-    fields: { skuCode: "string", name: "string", title: "string", patternId: "string", standardMin: "number", yarnBom: "array", wasteRateBp: "number", extraAccessoryCostFen: "number", craftFeeFen: "number", yarnPoolAccrualFen: "number", weaverShipShareFen: "number", platformOverheadFen: "number", priceFen: "number", doudianPriceFen: "number", buyerShipFeeFen: "number", saleType: "string", shipMode: "object", enableCustomEmbroiderySku: "boolean", customEmbroideryExtraFen: "number", coverFileIds: "array", detailFileIds: "array", mainImagePaths: "array", detailImagePaths: "array", etaText: "string", sortOrder: "number", isOnSale: "boolean", productId: "string", templateProductId: "string", leafCategoryId: "string", publishAction: "string", riskClass: "string", requiresEnrollment: "boolean", doudianProductId: "string", autoSyncDoudianStock: "boolean", isZeroProfitSku: "boolean", customCraftBonusFen: "number", isCreatorCollab: "boolean", creatorName: "string", royaltyFen: "number", creatorQcFeeFen: "number", trafficCommissionBp: "number", applicableAge: "string", horizonDays: "number", doudianShopId: "string" },
+    fields: { ...STYLE_COMMON_FIELDS, title: "string", platformOverheadFen: "number", priceFen: "number", doudianPriceFen: "number", buyerShipFeeFen: "number", saleType: "string", shipMode: "object", enableCustomEmbroiderySku: "boolean", customEmbroideryExtraFen: "number", coverFileIds: "array", detailFileIds: "array", mainImagePaths: "array", detailImagePaths: "array", etaText: "string", sortOrder: "number", isOnSale: "boolean", productId: "string", templateProductId: "string", leafCategoryId: "string", publishAction: "string", isCreatorCollab: "boolean", creatorName: "string", applicableAge: "string", horizonDays: "number", doudianShopId: "string" },
     required: ["skuCode", "title", "patternId", "craftFeeFen", "yarnPoolAccrualFen", "priceFen"],
     enums: { saleType: E_SALE_TYPE, publishAction: ["save_draft", "pause_before_publish", "submit_publish"], riskClass: E_RISK_CLASS },
     nestedObjects: { shipMode: SHIP_MODE_SPEC },
@@ -317,6 +327,6 @@ export const ADMIN_ACTION_PAYLOAD_SPECS = {
   "admin.workstationHeartbeat": {
     fields: { shopId: "string", phase: "string", autopilotEnabled: "boolean", running: "boolean", riskPaused: "boolean", riskPausedAt: "number", riskReason: "string", criticalHaltReason: "string", criticalHaltSinceAt: "number", hasAlertWebhook: "boolean", pendingHumanConfirmCount: "number", pendingHumanConfirmOldestAt: "number", alertDeliveryFailed: "boolean", alertDeliveryError: "string" },
   },
-  "admin.listDeadLetters": { fields: { limit: "number" } },
+  "admin.listDeadLetters": LIMIT_SPEC,
   "admin.resolveDeadLetter": { fields: { id: "string", note: "string" }, required: ["id"] },
 } as const satisfies { readonly [A in AdminAction]: ActionPayloadSpec<CloudActionInput<A>> };

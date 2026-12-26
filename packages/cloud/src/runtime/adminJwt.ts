@@ -17,24 +17,24 @@ function signHs256Jwt(payload: object, secret: string, label: string): string {
   const b = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${h}.${b}.${crypto.createHmac("sha256", assertJwtSecret(secret, label)).update(`${h}.${b}`).digest("base64url")}`;
 }
+const fErr = (msg: string) => new AppError(ERROR_CODES.FORBIDDEN, msg);
 function parseJsonB64Url(part: string, errMsg: string): Record<string, unknown> {
   try { const parsed = JSON.parse(Buffer.from(part, "base64url").toString("utf8")); if (isPlainRecord(parsed)) return parsed; } catch (err) { console.warn("[adminJwt] invalid JWT JSON segment:", err); }
-  throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
+  throw fErr(errMsg);
 }
 function verifyRoleJwt(token: string | undefined, secret: string, nowUtcMs: number, opts: { secretLabel: string; label: string; expectedRole: "admin" | "reviewer" }) {
   const cleanSecret = assertJwtSecret(secret, opts.secretLabel);
-  if (!token || typeof token !== "string") throw new AppError(ERROR_CODES.FORBIDDEN, `缺少${opts.label}登录凭证`);
-  if (token.length > 4096) throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证长度超限`);
+  if (!token || typeof token !== "string") throw fErr(`缺少${opts.label}登录凭证`);
+  if (token.length > 4096) throw fErr(`${opts.label}凭证长度超限`);
   const parts = token.split("."), [header, body, sig] = parts;
-  if (parts.length !== 3 || !header || !body || !sig) throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证格式非法`);
+  if (parts.length !== 3 || !header || !body || !sig) throw fErr(`${opts.label}凭证格式非法`);
   const sigBuf = Buffer.from(sig), expBuf = Buffer.from(crypto.createHmac("sha256", cleanSecret).update(`${header}.${body}`).digest("base64url"));
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证签名无效`);
-  let headerObj: unknown;
-  try { headerObj = JSON.parse(Buffer.from(header, "base64url").toString("utf8")); } catch { throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证头部非法`); }
-  if (!isPlainRecord(headerObj) || headerObj.alg !== "HS256") throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证签名算法非法`);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) throw fErr(`${opts.label}凭证签名无效`);
+  const headerObj = parseJsonB64Url(header, `${opts.label}凭证头部非法`);
+  if (headerObj.alg !== "HS256") throw fErr(`${opts.label}凭证签名算法非法`);
   const parsed = parseJsonB64Url(body, `${opts.label}凭证载荷非法`);
-  if (parsed.role !== opts.expectedRole || typeof parsed.sub !== "string" || !parsed.sub) throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}凭证无效`);
-  if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp) || parsed.exp <= nowUtcMs) throw new AppError(ERROR_CODES.FORBIDDEN, `${opts.label}登录已过期，请重新登录`);
+  if (parsed.role !== opts.expectedRole || typeof parsed.sub !== "string" || !parsed.sub) throw fErr(`${opts.label}凭证无效`);
+  if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp) || parsed.exp <= nowUtcMs) throw fErr(`${opts.label}登录已过期，请重新登录`);
   return { sub: parsed.sub, exp: parsed.exp, raw: parsed };
 }
 export const signAdminJwt = (payload: AdminTokenPayload, secret: string): string => signHs256Jwt(payload, secret, "Admin");
@@ -48,8 +48,8 @@ export function signReviewerJwt(payload: ReviewerTokenPayload, secret: string): 
 }
 export function verifyReviewerJwt(token: string | undefined, secret: string, nowUtcMs: number = Date.now()): ReviewerTokenPayload {
   const { sub, exp, raw } = verifyRoleJwt(token, secret, nowUtcMs, { secretLabel: "Reviewer", label: "审核员", expectedRole: "reviewer" });
-  if (typeof raw.username !== "string" || !raw.username || typeof raw.displayName !== "string" || !raw.displayName) throw new AppError(ERROR_CODES.FORBIDDEN, "审核员凭证无效");
-  if (raw.tv !== undefined && (typeof raw.tv !== "number" || !Number.isSafeInteger(raw.tv) || raw.tv < 0)) throw new AppError(ERROR_CODES.FORBIDDEN, "审核员凭证版本无效");
+  if (typeof raw.username !== "string" || !raw.username || typeof raw.displayName !== "string" || !raw.displayName) throw fErr("审核员凭证无效");
+  if (raw.tv !== undefined && (typeof raw.tv !== "number" || !Number.isSafeInteger(raw.tv) || raw.tv < 0)) throw fErr("审核员凭证版本无效");
   return { sub, username: raw.username, displayName: raw.displayName, role: "reviewer", exp, ...(raw.tv !== undefined ? { tv: raw.tv } : {}) };
 }
 export async function recordAdminAudit(db: DbAdapter, params: { actorUserId: string; action: string; targetId?: string; summary: string; nowUtcMs?: number }): Promise<void> {

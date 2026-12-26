@@ -2295,3 +2295,67 @@ test("Architecture guard: PR-20b enforces explicit allowlist projections on buye
 
   assert.deepEqual(scan([{ rel: BUYER_ROUTE, content: liveBuyer }, { rel: ROUTE_HELPERS, content: liveHelpers }]), []);
 });
+
+test("Architecture guard: PR-20c enforces explicit allowlist projections on all reviewer routes without blacklist destructuring or raw spreads", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const REVIEWER_ROUTE = "packages/cloud/src/runtime/routes/reviewer.ts";
+  const ANY_REST_DESTRUCTURE_RE = /\{[^}]*,\s*\.\.\.[A-Za-z_$][\w$]*\s*\}/;
+  const UNSAFE_OBJECT_SPREAD_RE = /\.\.\.(?!pick(?:Scalars)?\s*\(|projectReviewItem\s*\(|revAuth\s*\(|\(photoSlots\b)/;
+  const REVIEWER_ACTIONS = [
+    "reviewer.login", "reviewer.listPending", "reviewer.getCard", "reviewer.decide", "reviewer.listHistory",
+  ];
+
+  const scan = (content: string): string[] => {
+    const out: string[] = [];
+    const clean = lexJsTs(content).codeNoComments;
+    if (
+      !clean.includes('from "../projection.ts"') ||
+      !/\bpick(?:Scalars)?\s*\(/.test(clean) ||
+      ANY_REST_DESTRUCTURE_RE.test(clean) ||
+      UNSAFE_OBJECT_SPREAD_RE.test(clean) ||
+      /\bsanitizeReviewerForClient\b|\bObject\.assign\b/.test(clean)
+    ) {
+      out.push(`${REVIEWER_ROUTE}: reviewer routes must project DTOs via ../projection.ts allowlist without sanitizeReviewerForClient, rest destructuring, or raw spreads`);
+    }
+    if (clean.includes("defineRoutes(")) {
+      const routeIdx = REVIEWER_ACTIONS.map((a) => {
+        const m = clean.match(new RegExp(`["']${a.replace(".", "\\.")}["']\\s*:`));
+        return { a, i: m?.index ?? -1 };
+      }).filter((x) => x.i >= 0).sort((x, y) => x.i - y.i);
+      if (routeIdx.length !== REVIEWER_ACTIONS.length) {
+        out.push(`${REVIEWER_ROUTE}: expected all ${REVIEWER_ACTIONS.length} reviewer.* routes in defineRoutes`);
+      } else {
+        const header = clean.slice(0, routeIdx[0]!.i);
+        if (!/projectReviewer\s*=\s*[^;]*pickScalars\s*\(/.test(header) || !/projectReviewItem\s*=\s*[\s\S]*?pickScalars\s*\(/.test(header) || !/projectBlindCard\s*=\s*[\s\S]*?projectReviewItem\s*\(/.test(header)) {
+          out.push(`${REVIEWER_ROUTE}: reviewer projection helpers must delegate to pickScalars/projectReviewItem`);
+        }
+        const byAction = new Map(routeIdx.map((r, k) => [r.a, clean.slice(r.i, routeIdx[k + 1]?.i ?? clean.length)]));
+        if (!/projectReviewer\s*\(/.test(byAction.get("reviewer.login")!)) out.push(`${REVIEWER_ROUTE}: reviewer.login must project reviewer`);
+        const lp = byAction.get("reviewer.listPending")!;
+        if (!/projectReviewer\s*\(/.test(lp) || !/pickScalars\s*\(\s*res\.stats\b/.test(lp) || !/projectReviewItem\b/.test(lp)) out.push(`${REVIEWER_ROUTE}: reviewer.listPending must project reviewer, stats, and pendingReviews`);
+        if (!/projectBlindCard\s*\(/.test(byAction.get("reviewer.getCard")!)) out.push(`${REVIEWER_ROUTE}: reviewer.getCard must project via projectBlindCard`);
+        if (!/pickScalars\s*\(/.test(byAction.get("reviewer.decide")!)) out.push(`${REVIEWER_ROUTE}: reviewer.decide must project via pickScalars`);
+        const lh = byAction.get("reviewer.listHistory")!;
+        if (!/projectReviewer\s*\(/.test(lh) || !/pickScalars\s*\(\s*res\.stats\b/.test(lh) || !/mapObjects\s*\(\s*res\.decisions\b[\s\S]*?pickScalars\s*\(/.test(lh)) {
+          out.push(`${REVIEWER_ROUTE}: reviewer.listHistory must project reviewer, stats, and decisions`);
+        }
+      }
+    }
+    return out;
+  };
+
+  assert.equal(scan('import { pickScalars } from "../projection.ts"; export const r = () => pickScalars(doc, "_id");').length, 0);
+  const liveReviewer = fs.readFileSync(path.join(ROOT, REVIEWER_ROUTE), "utf8");
+  for (const bad of [
+    'import { pickScalars } from "../projection.ts"; const fn = (r) => { const { passwordHash, ...safe } = r; return safe; };',
+    liveReviewer.replace("const projectReviewer = (r: Omit<ReviewerAccountDoc, \"passwordHash\">): ReviewerSelfView => pickScalars(r, REVIEWER_SPEC);", "const projectReviewer = ({ passwordHash, ...safe }: ReviewerAccountDoc) => safe;"),
+    liveReviewer.replace("return { reviewer: projectReviewer(res.reviewer), stats: pickScalars(res.stats, `pendingCount ${STATS_SPEC}`), pendingReviews: await resolveReviewPhotos(ctx, mapObjects(res.pendingReviews, projectReviewItem).slice(0, limit)) };", "return { ...res, reviewer: projectReviewer(res.reviewer) };"),
+    liveReviewer.replace("return { reviewer: projectReviewer(res.reviewer), stats: pickScalars(res.stats, STATS_SPEC), decisions: mapObjects(res.decisions, (d: ReviewDecisionDoc) => ({ ...pickScalars(d, \"_id reviewId reviewerId reviewerName skuCode verdict dwellMs createdAt\"), partTags: pickStrArr(d.partTags) })) };", "return { reviewer: projectReviewer(res.reviewer), stats: res.stats, decisions: res.decisions };"),
+    liveReviewer.replace('"reviewer.decide":', "'reviewer.decide':").replace(/'reviewer\.decide':[\s\S]*?"reviewer\.listHistory":/, "'reviewer.decide': withReviewer(({ ctx }) => fulfillment.submitReviewerDecision(ctx.db, {} as never)),\n  \"reviewer.listHistory\":"),
+    liveReviewer.replace(/const projectBlindCard = [\s\S]*?\}\);/, "const projectBlindCard = (card: ReviewerBlindCardView) => card;"),
+    liveReviewer.replace("projectReviewer(acc)", "sanitizeReviewerForClient(acc)"),
+  ]) {
+    assert.ok(scan(bad).length >= 1, `expected PR-20c guard violation for: ${bad.slice(0, 120)}`);
+  }
+  assert.deepEqual(scan(liveReviewer), []);
+});

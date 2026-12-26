@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
+import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, asAddressId, asBagStickerBatchId, asBagStickerId, asFen, asNotificationId, asOrderId, asPackageId, asProductId, asReviewerAccountId, asSkuCode, asTicketId, asUserId, asYarnClaimId, asYarnCode, type BagStickerDoc, type BuyerRefundTrigger, type LedgerEntryDoc, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PatternDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ReviewerAccountDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type YarnCatalogDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
 import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
@@ -1320,5 +1320,247 @@ test("PR-20b: buyer.* routes project explicit DTO allowlists across nested objec
   if (!errRes.ok) {
     assertCleanBuyerDto(errRes, "buyer.listCatalog(error)");
     assert.deepEqual(errRes.details, { orderId: "ord_ok_20b" });
+  }
+});
+
+test("PR-20c: reviewer.* routes project explicit DTO allowlists, preserve signed media URLs & double-blind isolation, and reject unauthorized/self-review callers", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 21, 4, 0, 0) });
+  await seedCatalog(h.db, { now: h.now });
+
+  const encCard = encryptBankCard("6222021234567890321", TEST_BANK_KEY);
+  const w1Id = asUserId("usr_w_pr20c_1");
+  const w2Id = asUserId("usr_w_pr20c_2");
+  const injectedPii = {
+    passwordHash: "scrypt$deadbeef$0123456789abcdef",
+    bankCardEncrypted: encCard.encrypted,
+    idCardHash: "sha256_pr20c_secret_idcard",
+    antiSelfTokens: ["as1_pr20c_secret_tok"],
+    buyerOpenid: "oid_pr20c_secret_buyer",
+    weaverOpenid: "oid_pr20c_secret_weaver",
+    unionid: "uid_pr20c_secret_union",
+    receiverPhone: "13900009031",
+    receiverDetail: "买家隐私门牌20C",
+    injectedExtra: "SHOULD_NEVER_SERIALIZE_20C",
+  };
+  const forbiddenKeys = new Set([
+    "passwordHash", "boundUserId", "tokenVersion", "weaverId", "finalDecisionBy", "exifMeta", "imageHashes",
+    "duplicateFlag", "isCalibrationSample", "isPublicStandard", "requiredVotes", "voteCount", "avgScore",
+    "scoreSpread", "slaAlertedAt", "claimedBy", "claimedAt", "claimExpireAt", "version",
+    "bankCardEncrypted", "idCardHash", "antiSelfTokens", "buyerOpenid", "weaverOpenid", "unionid",
+    "receiverPhone", "receiverDetail", "injectedExtra",
+  ]);
+  const forbiddenValues = [
+    encCard.encrypted, "sha256_pr20c_secret_idcard", "as1_pr20c_secret_tok", "oid_pr20c_secret_buyer",
+    "oid_pr20c_secret_weaver", "uid_pr20c_secret_union", "13900009031", "买家隐私门牌20C",
+    w1Id, w2Id, "盲审织女真名陈某", "EXIF_GPS_120E_SECRET", "phash_secret_20c_1", "usr_admin_arb_20c",
+    "revacc_other_claim_20c", "SHOULD_NEVER_SERIALIZE_20C",
+  ];
+  const assertCleanReviewerDto = (data: unknown, label: string): void => {
+    const raw = JSON.stringify(data);
+    for (const secret of forbiddenValues) assert.equal(raw.includes(secret), false, `${label} leaked value "${secret}"`);
+    const visit = (node: unknown, p: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach((item, idx) => visit(item, `${p}[${idx}]`)); return; }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (v !== undefined) assert.equal(forbiddenKeys.has(k), false, `${label} leaked key "${p}.${k}"`);
+        visit(v, `${p}.${k}`);
+      }
+    };
+    visit(data, "$");
+  };
+
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, mkWeaver(w1Id, { weaverOpenid: "oid_w_pr20c_1", realName: "盲审织女真名陈某", weaverNo: "ZJ26901" })],
+    [COLLECTIONS.USERS, mkWeaver(w2Id, { weaverOpenid: "oid_w_pr20c_2", weaverNo: "ZJ26902" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_pr20c_1", { assignedWeaverId: w1Id, status: "photo_review" })],
+  ]);
+
+  const revCreated = await h.admin<{ _id: string }>("admin.upsertReviewer", {
+    username: "rev_pr20c_01", displayName: "盲审员20C", password: "Rev20cPassword!", boundUserId: w2Id,
+  }, h.now + 10);
+  const rawRevDoc = await h.db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, asReviewerAccountId(revCreated._id));
+  await h.db.put(COLLECTIONS.REVIEWERS, { ...rawRevDoc!, ...injectedPii, passwordHash: rawRevDoc!.passwordHash, tokenVersion: 3, boundUserId: w2Id });
+
+  const leakyPhotoSlots = {
+    frontOnScaleCard: "cloud://env/qc_20c_front.jpg",
+    sidePlumpness: "CLOUD://env/qc_20c_side.jpg",
+    weaverId: w1Id,
+    exifMeta: { gps: "EXIF_GPS_120E_SECRET" },
+    injectedExtra: "SHOULD_NEVER_SERIALIZE_20C",
+  } as unknown as { frontOnScaleCard: string; sidePlumpness: string };
+  await putMany(h.db, [
+    [COLLECTIONS.PHOTO_REVIEWS, {
+      ...injectedPii,
+      ...mkReview("rev_pr20c_qc", {
+        scene: "shipment_qc", targetId: "pkg_pr20c_1", weaverId: w1Id, skuCode: "TZ-SASA-01",
+        itemsSummary: "小萨萨 × 1", customEmbroideryText: "AB",
+        photoSlots: leakyPhotoSlots,
+        photoFileIds: ["cloud://env/qc_20c_front.jpg", "CLOUD://env/qc_20c_side.jpg", 99 as unknown as string, null as unknown as string],
+        imageHashes: ["phash_secret_20c_1"], duplicateFlag: false, isCalibrationSample: true, isPublicStandard: true,
+        exifMeta: { cameraOwner: "EXIF_GPS_120E_SECRET" }, slaAlertedAt: h.now - 100, avgScore: 95, scoreSpread: 2,
+        claimedBy: "revacc_other_claim_20c", claimedAt: h.now - 50, claimExpireAt: h.now + 50, finalDecisionBy: "usr_admin_arb_20c",
+        createdAt: h.now + 1, slaDeadlineAt: h.now + 2 * HOUR_MS,
+      }),
+    }],
+    [COLLECTIONS.PHOTO_REVIEWS, {
+      ...injectedPii,
+      ...mkReview("rev_pr20c_funnel", {
+        scene: "funnel_portfolio", targetId: `funnel_${w1Id}`, weaverId: w1Id, skuCode: "TZ-SASA-01",
+        photoSlots: undefined,
+        photoFileIds: ["cloud://env/port_20c_1.jpg", "toString", 123 as unknown as string],
+        exifMeta: { cameraOwner: "EXIF_GPS_120E_SECRET" },
+        createdAt: h.now + 2, slaDeadlineAt: h.now + 2 * HOUR_MS,
+      }),
+    }],
+    [COLLECTIONS.PHOTO_REVIEWS, {
+      ...injectedPii,
+      ...mkReview("rev_pr20c_stk", {
+        scene: "shipment_qc", targetId: `stock_${w1Id}_TZ-SASA-01`, weaverId: w1Id, skuCode: "TZ-SASA-01",
+        itemsSummary: { weaverId: w1Id, bankCardEncrypted: encCard.encrypted } as unknown as string,
+        customEmbroideryText: encCard.encrypted,
+        photoSlots: { frontOnScaleCard: "cloud://env/qc_20c_front.jpg", sidePlumpness: "" },
+        photoFileIds: ["cloud://env/qc_20c_front.jpg", "javascript:alert(1)", "   ", encCard.encrypted, "__proto__"],
+        createdAt: h.now + 3, slaDeadlineAt: h.now + 2 * HOUR_MS,
+      }),
+    }],
+    [COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_pr20c_self_bound", {
+      scene: "shipment_qc", targetId: "pkg_pr20c_self", weaverId: w2Id, skuCode: "TZ-SASA-01",
+      createdAt: h.now + 4, slaDeadlineAt: h.now + 2 * HOUR_MS,
+    })],
+    [COLLECTIONS.REVIEW_DECISIONS, {
+      ...injectedPii,
+      _id: "rdec_pr20c_seed", reviewId: "rev_pr20c_old", reviewerId: revCreated._id, reviewerName: "盲审员20C",
+      skuCode: "TZ-SASA-01", verdict: "reject", partTags: ["收口线头", 42 as unknown as string], dwellMs: 3200,
+      weaverId: w1Id, createdAt: h.now - 1000,
+    }],
+  ]);
+
+  const batchMedia = {
+    resolveMediaUrls: async (ids: readonly string[]) =>
+      Object.fromEntries(ids.filter((id) => /^cloud:\/\//i.test(id)).map((id) => [id, `https://cdn.wxtz.test/signed/${encodeURIComponent(id)}?sig=20c`])),
+  };
+  const singleMedia = {
+    resolveMediaUrl: async (fid: string) => `https://cdn.wxtz.test/single/${encodeURIComponent(fid)}?sig=20c`,
+  };
+
+  const login = await h.weaver<{ token: string; expiresAt: number; reviewer: Record<string, unknown> }>(
+    "oid_rev_staff_20c", "reviewer.login", { username: "rev_pr20c_01", password: "Rev20cPassword!" }, h.now + 20,
+  );
+  assertCleanReviewerDto(login, "reviewer.login");
+  assert.deepEqual([login.reviewer._id, login.reviewer.username, login.reviewer.displayName], [revCreated._id, "rev_pr20c_01", "盲审员20C"]);
+
+  const pending = await h.reviewer<{ reviewer: Record<string, unknown>; stats: Record<string, number>; pendingReviews: Array<{ _id: string; itemsSummary?: string; customEmbroideryText?: string; photoFileIds: string[]; photoSlots?: { frontOnScaleCard: string; sidePlumpness: string } }> }>(
+    "oid_rev_staff_20c", login.token, "reviewer.listPending", { limit: 20 }, { ...batchMedia, nowUtcMs: h.now + 30 },
+  );
+  assertCleanReviewerDto(pending, "reviewer.listPending");
+  assert.deepEqual(pending.pendingReviews.map((r) => r._id), ["rev_pr20c_qc", "rev_pr20c_funnel", "rev_pr20c_stk"]);
+  assert.equal(pending.stats.pendingCount, 3);
+  const qcItem = pending.pendingReviews[0]!;
+  assert.deepEqual([qcItem.itemsSummary, qcItem.customEmbroideryText], ["小萨萨 × 1", "AB"]);
+  assert.match(qcItem.photoSlots!.frontOnScaleCard, /^https:\/\/cdn\.wxtz\.test\/signed\/cloud/);
+  assert.match(qcItem.photoSlots!.sidePlumpness, /^https:\/\/cdn\.wxtz\.test\/signed\/CLOUD/);
+  assert.equal(qcItem.photoFileIds.length, 2);
+  assert.deepEqual(pending.pendingReviews[1]!.photoFileIds, [`https://cdn.wxtz.test/signed/${encodeURIComponent("cloud://env/port_20c_1.jpg")}?sig=20c`, "toString"]);
+
+  const pendingNoResolver = await h.reviewer<{ pendingReviews: Array<{ _id: string; photoSlots?: Record<string, unknown>; photoFileIds: string[] }> }>(
+    "oid_rev_staff_20c", login.token, "reviewer.listPending", { limit: 20 }, h.now + 35,
+  );
+  assertCleanReviewerDto(pendingNoResolver, "reviewer.listPending(noResolver)");
+  assert.deepEqual(Object.keys(pendingNoResolver.pendingReviews[0]!.photoSlots!).sort(), ["frontOnScaleCard", "sidePlumpness"]);
+
+  const qcCard = await h.reviewer<{ _id: string; targetId: string; status: string; skuName?: string; itemsSummary?: string; customEmbroideryText?: string; photoSlots?: { frontOnScaleCard: string; sidePlumpness: string }; photoFileIds: string[] }>(
+    "oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_qc" }, { ...singleMedia, nowUtcMs: h.now + 40 },
+  );
+  assertCleanReviewerDto(qcCard, "reviewer.getCard(shipment_qc)");
+  assert.deepEqual([qcCard._id, qcCard.targetId, qcCard.status, qcCard.itemsSummary, qcCard.customEmbroideryText], ["rev_pr20c_qc", "pkg_pr20c_1", "pending", "小萨萨 × 1", "AB"]);
+  assert.match(qcCard.photoSlots!.frontOnScaleCard, /^https:\/\/cdn\.wxtz\.test\/single\/cloud/);
+  assert.match(qcCard.photoSlots!.sidePlumpness, /^https:\/\/cdn\.wxtz\.test\/single\/CLOUD/);
+
+  const funnelCard = await h.reviewer<{ _id: string; targetId: string; photoFileIds: string[] }>(
+    "oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_funnel" }, { ...batchMedia, nowUtcMs: h.now + 45 },
+  );
+  assertCleanReviewerDto(funnelCard, "reviewer.getCard(funnel_portfolio)");
+  assert.equal(funnelCard.targetId, "funnel_redacted");
+  assert.match(funnelCard.photoFileIds[0]!, /^https:\/\/cdn\.wxtz\.test\/signed\/cloud/);
+
+  const stkCard = await h.reviewer<{ _id: string; targetId: string; itemsSummary?: unknown; customEmbroideryText?: unknown; photoSlots?: unknown; photoFileIds: string[] }>(
+    "oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_stk" }, { ...batchMedia, nowUtcMs: h.now + 48 },
+  );
+  assertCleanReviewerDto(stkCard, "reviewer.getCard(stk_redacted)");
+  assert.deepEqual([stkCard.targetId, stkCard.itemsSummary, stkCard.customEmbroideryText, stkCard.photoSlots], ["funnel_redacted", undefined, undefined, undefined]);
+  assert.equal(stkCard.photoFileIds.length, 1);
+  assert.match(stkCard.photoFileIds[0]!, /^https:\/\/cdn\.wxtz\.test\/signed\/cloud/);
+
+  let toctouReads = 0;
+  const toctouMedia = {
+    resolveMediaUrls: async () => {
+      const m: Record<string, string> = {};
+      Object.defineProperty(m, "cloud://env/qc_20c_front.jpg", {
+        enumerable: true,
+        get: () => (++toctouReads === 1 ? "https://cdn.wxtz.test/once.jpg" : ({ weaverId: w1Id } as unknown as string)),
+      });
+      return m;
+    },
+  };
+  const toctouCard = await h.reviewer<{ photoFileIds: string[]; photoSlots?: unknown }>(
+    "oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_qc" }, { ...toctouMedia, nowUtcMs: h.now + 49 },
+  );
+  assertCleanReviewerDto(toctouCard, "reviewer.getCard(toctou_and_failed_cloud)");
+  assert.deepEqual(toctouCard.photoFileIds, ["https://cdn.wxtz.test/once.jpg"]);
+  assert.equal(toctouCard.photoSlots, undefined);
+  assert.equal(JSON.stringify(toctouCard).toLowerCase().includes("cloud://"), false);
+
+  const nullMapCard = await h.reviewer<{ photoFileIds: string[]; photoSlots?: unknown }>(
+    "oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_qc" },
+    { resolveMediaUrls: async () => null as unknown as Record<string, string>, nowUtcMs: h.now + 50 },
+  );
+  assertCleanReviewerDto(nullMapCard, "reviewer.getCard(null_urlMap)");
+  assert.deepEqual([nullMapCard.photoFileIds, nullMapCard.photoSlots], [[], undefined]);
+
+  assert.equal((await h.reviewerErr("oid_rev_staff_20c", login.token, "reviewer.listPending", { limit: 0 }, h.now + 51)).code, ERROR_CODES.VALIDATION_ERROR);
+
+  const decide = await h.reviewer<Record<string, unknown>>(
+    "oid_rev_staff_20c", login.token, "reviewer.decide", { reviewId: "rev_pr20c_qc", verdict: "exquisite", dwellMs: 2500 }, h.now + 60,
+  );
+  assertCleanReviewerDto(decide, "reviewer.decide");
+  assert.deepEqual(Object.keys(decide).sort(), ["decisionId", "reviewStatus", "verdict"]);
+  assert.deepEqual([decide.reviewStatus, decide.verdict], ["approved", "exquisite"]);
+
+  const history = await h.reviewer<{ reviewer: Record<string, unknown>; stats: Record<string, number>; decisions: Array<{ _id: string; partTags: string[] }> }>(
+    "oid_rev_staff_20c", login.token, "reviewer.listHistory", { limit: 20 }, h.now + 70,
+  );
+  assertCleanReviewerDto(history, "reviewer.listHistory");
+  assert.deepEqual([history.stats.totalDone, history.stats.exquisiteCount, history.decisions.length], [1, 1, 2]);
+  const seedDec = history.decisions.find((d) => d._id === "rdec_pr20c_seed");
+  assert.deepEqual(seedDec?.partTags, ["收口线头"]);
+
+  assert.equal((await h.buyerErr("oid_b_pr20c", "reviewer.login", { username: "rev_pr20c_01", password: "Rev20cPassword!" }, h.now + 80)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.reviewerErr("oid_rev_staff_20c", h.adminToken, "reviewer.listPending", {}, h.now + 80)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.reviewerErr("oid_rev_staff_20c", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_self_bound" }, h.now + 80)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.reviewerErr("oid_w_pr20c_1", login.token, "reviewer.getCard", { reviewId: "rev_pr20c_funnel" }, h.now + 80)).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.reviewerErr("oid_w_pr20c_1", login.token, "reviewer.decide", { reviewId: "rev_pr20c_funnel", verdict: "pass", dwellMs: 2500 }, h.now + 80)).code, ERROR_CODES.FORBIDDEN);
+
+  const leakyRevDb = (): DbAdapter => {
+    const boom = async () => {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "盲审错误脱敏", {
+        reviewId: "rev_diag_ok_20c", weaverId: w1Id, targetWeaverId: w1Id, callerWeaverUserId: w2Id, weaverNo: "ZJ26901",
+        boundUserId: w2Id, exifMeta: { gps: "EXIF_GPS_120E_SECRET" }, exif: { gps: "EXIF_GPS_120E_SECRET" },
+        finalDecisionBy: "usr_admin_arb_20c", imageHashes: ["phash_secret_20c_1"], claimedBy: "revacc_other_claim_20c",
+        claimedAt: h.now, claimExpireAt: h.now + 100, duplicateFlag: true, isCalibrationSample: true, isPublicStandard: true,
+        slaAlertedAt: h.now, avgScore: 95, scoreSpread: 2, targetId: `funnel_${w1Id}`,
+        passwordHash: "scrypt$aa$bb", tokenVersion: 3, bankCardEncrypted: encCard.encrypted, rawUri: "cloud://env/raw.jpg",
+      });
+    };
+    return { get: boom, find: boom, findWhere: boom, insert: boom, put: boom, atomicUpdate: boom, remove: boom, transaction: boom };
+  };
+  const errRes = await dispatchCloudAction(
+    { db: leakyRevDb(), ports: h.ports, app: "mp-weaver", openid: "oid_rev_staff_20c", reviewerToken: login.token, adminJwtSecret: TEST_SECRET, nowUtcMs: h.now + 90 },
+    "reviewer.login",
+    { username: "rev_pr20c_01", password: "Rev20cPassword!" },
+  );
+  assert.equal(errRes.ok, false);
+  if (!errRes.ok) {
+    assertCleanReviewerDto(errRes, "reviewer.login(error)");
+    assert.deepEqual(errRes.details, { reviewId: "rev_diag_ok_20c" });
   }
 });
