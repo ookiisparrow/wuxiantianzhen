@@ -15,7 +15,7 @@ const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const SYNC_COMMIT = "e7871ad";
-export const SYNC_COVERED_SHA256 = "984a360193f7af1d569d506717227d83cdcc96d27eeff0998a20483e555a5b70";
+export const SYNC_COVERED_SHA256 = "9a1c6d9ed3a07de650bc1f5a8279b5d34267a411d801b62f35ecb6d7d02f29d5";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/systemOpsService.ts",
   "packages/cloud/src/runtime/wxCloudAdapter.ts",

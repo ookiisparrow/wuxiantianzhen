@@ -3,17 +3,19 @@ import test from "node:test";
 import {
   COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, ZERO_FEN,
   asFen, asLedgerEntryId, asNotificationId, asPackageId, asSettlementBatchId, asTicketId, asUserId, formatCstWeekKey,
-  type LedgerEntryDoc, type OrderPackageDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc,
+  type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc, type TicketDoc,
   type WeaverAccountDoc, type YarnClaimDoc,
 } from "@wxtz/shared";
 import {
   ALERT_OUTBOX_SCENE,
+  DLQ_RESOLVE_CLAIM_LEASE_MS,
   DLQ_SCENE,
   alertOutboxDocId,
   cancelWeeklyYarnClaim,
   confirmSettlementBatchPaid,
   confirmYarnClaimReceived,
   createSettlementBatchAndExportBankCsv,
+  drainAlertOutbox,
   encryptBankCard,
   encryptBankCardV2,
   exportSupplierCsvAndMarkDispatched,
@@ -24,13 +26,18 @@ import {
   recordDeadLetter,
   redownloadBankPayoutCsv,
   redownloadSupplierYarnCsv,
+  resolveDeadLetter,
   sendOperatorAlert,
   shipmentId,
+  signAdminJwt,
+  signReviewerJwt,
+  submitTicket,
   submitWeeklyYarnClaim,
   sweepSettleEligiblePackages,
   sweepStaleStates,
   voidSettlementBatch,
   weaverAccountId,
+  type AuditLogDoc,
 } from "../index.ts";
 import { syncWeChatShippingInfoBestEffort } from "../services/fulfillment/sharedHelpers.ts";
 import {
@@ -677,4 +684,309 @@ test("PR-09b: weekly yarn claim retry/cancel/reopen idempotency never double-deb
   const yarnOutEntries = await h.db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.eventType === "yarn_out" && e.bizId === claim1._id);
   assert.equal(yarnOutEntries.length, 2, "initial v1 + reopened v3 only (no extra retry debits)");
   assert.equal((await reconcileAllWeaverAccounts(h.db)).ok, true);
+});
+
+test("PR-07c: WeChat shipping replay keeps independent result check, blocks concurrent double-send, and stays idempotent", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  await putMany(h.db, [
+    [COLLECTIONS.USERS, mkWeaver("usr_07c_w", { weaverNo: "ZJ26701", pool: "mp" })],
+    [COLLECTIONS.USERS, mkWeaver("usr_07c_b", { buyerOpenid: "oid_b_07c", roles: ["buyer"], funnelStage: "none", acceptingOrders: false })],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_07c_recv", "usr_07c_b", "buyer_recv")],
+    [COLLECTIONS.ADDRESSES, mkAddr("addr_07c_send", "usr_07c_w", "weaver_send")],
+    [COLLECTIONS.ORDERS, mkOrder("ord_07c_ship", { channel: "mp_wechat", buyerUserId: "usr_07c_b", status: "paid", receiverAddrId: "addr_07c_recv" })],
+    [COLLECTIONS.PAYMENTS, mkPayment("ord_07c_ship", { status: "paid", wxTransactionId: "wx_tx_07c_01" })],
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_07c_ship", {
+      channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_07c_ship"], buyerUserId: "usr_07c_b",
+      assignedWeaverId: "usr_07c_w", status: "shipped", shippedAt: T_DEC_SECOND_HALF - 2 * DAY_MS,
+    })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_07c_ship", {
+      fulfillMode: "kuaidi100_pickup", status: "in_transit", trackingNo: "ZT070707001122", carrierCode: "zhongtong",
+      senderAddrId: "addr_07c_send", receiverAddrId: "addr_07c_recv", pickedUpAt: T_DEC_SECOND_HALF - 2 * DAY_MS,
+      wxShippingSyncStatus: "skipped", wxShippingRetryCount: 5,
+    })],
+  ]);
+  const shipDlq = await recordDeadLetter(h.db, {
+    service: "wechat_shipping",
+    operation: "upload_shipping_info",
+    targetId: "pkg_07c_ship",
+    errorMessage: "WX_503",
+    payload: { shipmentId: shipmentId("pkg_07c_ship"), trackingNo: "ZT070707001122" },
+    nowUtcMs: T_DEC_SECOND_HALF,
+  });
+
+  let uploadCalls = 0;
+  let uploadMode: "deferred" | "hold_once_ok" | "ok" = "deferred";
+  let heldOnce = false;
+  let releaseHold!: () => void;
+  const holdGate = new Promise<void>((r) => { releaseHold = r; });
+  let enteredHold!: () => void;
+  const waitHold = new Promise<void>((r) => { enteredHold = r; });
+  h.ports.shipping!.uploadMiniProgramShippingInfo = async () => {
+    uploadCalls++;
+    if (uploadMode === "deferred") return { uploaded: false, alreadyUploaded: false, deferredReason: "unresolved_carrier_auto" };
+    if (uploadMode === "hold_once_ok" && !heldOnce) {
+      heldOnce = true;
+      enteredHold();
+      await holdGate;
+      return { uploaded: true, alreadyUploaded: false };
+    }
+    return { uploaded: true, alreadyUploaded: false };
+  };
+
+  const skipErr = await h.adminErr("admin.resolveDeadLetter", { id: shipDlq.id, note: "deferred check" }, T_DEC_SECOND_HALF + 1000);
+  assert.equal(skipErr.code, ERROR_CODES.EXTERNAL_GATEWAY_ERROR);
+  assert.equal(uploadCalls, 1);
+  const dlqAfterSkip = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(shipDlq.id));
+  assert.equal(dlqAfterSkip?.status, "queued", "deferred/skipped WeChat replay must NOT mark DLQ resolved");
+  assert.equal(dlqAfterSkip?.payload?.resolveClaimToken, undefined, "failed replay must release claim token");
+  assert.equal((await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, (a) => a.action === "admin.resolveDeadLetter")).length, 0);
+
+  uploadMode = "hold_once_ok";
+  const pWinner = h.call("admin.resolveDeadLetter", { id: shipDlq.id, note: "click1" }, { adminToken: h.adminToken, nowUtcMs: T_DEC_SECOND_HALF + 2000 });
+  await waitHold;
+
+  const loserRes = await h.adminErr("admin.resolveDeadLetter", { id: shipDlq.id, note: "click2" }, T_DEC_SECOND_HALF + 2600);
+  assert.equal(loserRes.code, ERROR_CODES.CAS_CONFLICT);
+  assert.equal(uploadCalls, 2, "concurrent loser must NOT invoke shippingPort");
+
+  releaseHold();
+  assert.equal((await pWinner).ok, true);
+  assert.equal(uploadCalls, 2);
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_07c_ship")))?.wxShippingSyncStatus, "uploaded");
+  assert.equal((await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, (a) => a.action === "admin.resolveDeadLetter" && a.targetId === shipDlq.id)).length, 1);
+
+  uploadMode = "ok";
+  const repeatRes = await h.admin<{ status: string }>("admin.resolveDeadLetter", { id: shipDlq.id, note: "click3" }, T_DEC_SECOND_HALF + 3000);
+  assert.equal(repeatRes.status, "resolved");
+  assert.equal(uploadCalls, 2, "repeat click on resolved DLQ must execute 0 external calls");
+});
+
+test("PR-07c: resolveDeadLetter fences stale lease takeover, rejects committing over newer concurrent failures, and skips active claims in dlqWatch", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  const fenceDlq = await recordDeadLetter(h.db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: "tk_fence_1", errorMessage: "502", nowUtcMs: T_DEC_SECOND_HALF + 5000 });
+  let releaseStale!: () => void;
+  const staleGate = new Promise<void>((r) => { releaseStale = r; });
+  let staleEntered!: () => void;
+  const waitStale = new Promise<void>((r) => { staleEntered = r; });
+  const stalePromise = resolveDeadLetter(h.db, {
+    id: fenceDlq.id,
+    resolvedBy: "adm_stale",
+    nowUtcMs: T_DEC_SECOND_HALF + 5000,
+    onResolve: async () => {
+      staleEntered();
+      await staleGate;
+      throw new Error("STALE_TIMEOUT");
+    },
+  });
+  await waitStale;
+
+  const wdDuringClaim = await h.cron<{ dlqWatch: { alerted: number; smsEscalated: number } }>("cron.fiveMinuteWatchdog", {}, T_DEC_SECOND_HALF + 5500);
+  assert.equal(wdDuringClaim.dlqWatch.alerted, 0);
+  assert.equal(wdDuringClaim.dlqWatch.smsEscalated, 0);
+
+  await assert.rejects(
+    () => resolveDeadLetter(h.db, { id: fenceDlq.id, resolvedBy: "adm_early", nowUtcMs: T_DEC_SECOND_HALF + 5000 + DLQ_RESOLVE_CLAIM_LEASE_MS - 1, onResolve: async () => ({ mode: "verified_terminal", detail: "ok" }) }),
+    (err: { code?: string }) => err?.code === ERROR_CODES.CAS_CONFLICT,
+  );
+
+  let releaseFresh!: () => void;
+  const freshGate = new Promise<void>((r) => { releaseFresh = r; });
+  let freshEntered!: () => void;
+  const waitFresh = new Promise<void>((r) => { freshEntered = r; });
+  const freshPromise = resolveDeadLetter(h.db, {
+    id: fenceDlq.id,
+    resolvedBy: "adm_fresh",
+    nowUtcMs: T_DEC_SECOND_HALF + 5000 + DLQ_RESOLVE_CLAIM_LEASE_MS,
+    onResolve: async () => {
+      freshEntered();
+      await freshGate;
+      return { mode: "verified_terminal", detail: "fresh ok" };
+    },
+  });
+  await waitFresh;
+  const freshToken = (await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(fenceDlq.id)))?.payload?.resolveClaimToken;
+  assert.ok(typeof freshToken === "string" && freshToken.length > 0);
+
+  releaseStale();
+  await assert.rejects(() => stalePromise, /STALE_TIMEOUT/);
+  assert.equal((await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(fenceDlq.id)))?.payload?.resolveClaimToken, freshToken, "stale failure must not wipe fresh holder claim");
+
+  releaseFresh();
+  const freshRes = await freshPromise;
+  assert.equal(freshRes.status, "resolved");
+  assert.equal(freshRes.resolvedBy, "adm_fresh");
+
+  const staleOkDlq = await recordDeadLetter(h.db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: "tk_stale_ok", errorMessage: "v1", nowUtcMs: T_DEC_SECOND_HALF + 10_000 });
+  let releaseLateOk!: () => void;
+  const lateOkGate = new Promise<void>((r) => { releaseLateOk = r; });
+  let lateOkEntered!: () => void;
+  const waitLateOk = new Promise<void>((r) => { lateOkEntered = r; });
+  const lateOkPromise = resolveDeadLetter(h.db, {
+    id: staleOkDlq.id,
+    resolvedBy: "adm_late",
+    nowUtcMs: T_DEC_SECOND_HALF + 10_000,
+    onResolve: async () => {
+      lateOkEntered();
+      await lateOkGate;
+      return { mode: "verified_terminal", detail: "late ok" };
+    },
+  });
+  await waitLateOk;
+  await recordDeadLetter(h.db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: "tk_stale_ok", errorMessage: "v2_newer", nowUtcMs: T_DEC_SECOND_HALF + 11_000 });
+  releaseLateOk();
+  await assert.rejects(() => lateOkPromise, (err: { code?: string }) => err?.code === ERROR_CODES.CAS_CONFLICT);
+  const v2Doc = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(staleOkDlq.id));
+  assert.equal(v2Doc?.status, "queued", "newer concurrent failure must stay open");
+  assert.equal(v2Doc?.payload?.errorMessage, "v2_newer");
+  assert.equal(v2Doc?.payload?.resolveClaimToken, undefined, "stale commit miss must release own claim token");
+  assert.equal(v2Doc?.updatedAt, T_DEC_SECOND_HALF + 11_000, "stale commit must not rewind updatedAt");
+});
+
+test("PR-07c: alert outbox concurrent replay sends once, blocks clear during active lease, and prevents stale drain resurrection", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  const prevFetch = globalThis.fetch;
+  const prevSimOnly = process.env.WXTZ_SIM_ONLY;
+  process.env.WXTZ_SIM_ONLY = "0";
+
+  let webhookHits = 0;
+  let mode: "fail" | "hold_ok" | "hold_fail" = "fail";
+  let releaseWh!: () => void;
+  let whGate = new Promise<void>((r) => { releaseWh = r; });
+  let enteredWh!: () => void;
+  let waitWh = new Promise<void>((r) => { enteredWh = r; });
+  globalThis.fetch = (async () => {
+    webhookHits++;
+    if (mode === "fail") return new Response(JSON.stringify({ errcode: 500 }), { status: 500, headers: { "Content-Type": "application/json" } });
+    enteredWh();
+    await whGate;
+    return mode === "hold_ok"
+      ? new Response(JSON.stringify({ errcode: 0 }), { status: 200, headers: { "Content-Type": "application/json" } })
+      : new Response(JSON.stringify({ errcode: 500 }), { status: 500, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: "alertWebhook",
+      value: { enabled: true, url: "http://127.0.0.1:19999/webhook/pr07c" },
+      updatedAt: T_DEC_SECOND_HALF,
+    });
+    const outboxKey = "dailyReconcileWebhook_20261221";
+    const sent1 = await sendOperatorAlert({
+      db: h.db, nowUtcMs: T_DEC_SECOND_HALF, dedupKey: outboxKey, outboxConfigKey: outboxKey, persistOutbox: true,
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "PR07c测试告警", message: "race check", ts: T_DEC_SECOND_HALF },
+    });
+    assert.equal(sent1.sent, false);
+    assert.ok(sent1.dlqId);
+
+    const hitsBeforeConc = webhookHits;
+    mode = "hold_ok";
+    const pAlertWin = h.call("admin.resolveDeadLetter", { id: sent1.dlqId, note: "alert1" }, { adminToken: h.adminToken, nowUtcMs: T_DEC_SECOND_HALF + 10_000 });
+    await waitWh;
+    const alertLose = await h.adminErr("admin.resolveDeadLetter", { id: sent1.dlqId, note: "alert2" }, T_DEC_SECOND_HALF + 10_100);
+    assert.equal(alertLose.code, ERROR_CODES.CAS_CONFLICT);
+    releaseWh();
+    assert.equal((await pAlertWin).ok, true);
+    assert.equal(webhookHits - hitsBeforeConc, 1, "concurrent alert DLQ replay must POST webhook strictly once");
+
+    const staleKey = "dailyReconcileWebhook_20261222";
+    mode = "fail";
+    const sent2 = await sendOperatorAlert({
+      db: h.db, nowUtcMs: T_DEC_SECOND_HALF, dedupKey: staleKey, outboxConfigKey: staleKey, persistOutbox: true,
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "PR07c防复活", message: "stale drain", ts: T_DEC_SECOND_HALF },
+    });
+    assert.ok(sent2.dlqId);
+
+    whGate = new Promise<void>((r) => { releaseWh = r; });
+    waitWh = new Promise<void>((r) => { enteredWh = r; });
+    mode = "hold_fail";
+    const tDrain = T_DEC_SECOND_HALF + 10 * MINUTE_MS;
+    const pStaleDrain = drainAlertOutbox(h.db, tDrain);
+    await waitWh;
+
+    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: "alertWebhook",
+      value: { enabled: false, url: "" },
+      updatedAt: tDrain + 1000,
+    });
+    const clearDuringLease = await h.adminErr("admin.resolveDeadLetter", { id: sent2.dlqId, note: "clear too early" }, tDrain + 2000);
+    assert.equal(clearDuringLease.code, ERROR_CODES.CAS_CONFLICT);
+
+    const clearAfterLease = await h.admin<{ status: string }>("admin.resolveDeadLetter", { id: sent2.dlqId, note: "clear after lease" }, tDrain + 3 * MINUTE_MS);
+    assert.equal(clearAfterLease.status, "resolved");
+
+    releaseWh();
+    await pStaleDrain;
+    assert.equal((await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, alertOutboxDocId(staleKey)))?.status, "sent", "stale failed drain must not reopen cleared outbox");
+    assert.equal((await listOpenDeadLetters(h.db, 20)).length, 0, "stale failed drain must not resurrect resolved DLQ");
+
+    mode = "fail";
+    await h.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: "alertWebhook",
+      value: { enabled: true, url: "http://127.0.0.1:19999/webhook/pr07c" },
+      updatedAt: tDrain + 4 * MINUTE_MS,
+    });
+    await h.cron("cron.fiveMinuteWatchdog", {}, tDrain + 10 * MINUTE_MS);
+    assert.equal((await listOpenDeadLetters(h.db, 20)).length, 0);
+
+    const autoKey = "dailyReconcileWebhook_20261223";
+    const sentAuto = await sendOperatorAlert({
+      db: h.db, nowUtcMs: tDrain + 11 * MINUTE_MS, dedupKey: autoKey, outboxConfigKey: autoKey, persistOutbox: true,
+      payload: { kind: "daily_reconcile_mismatch", severity: "critical", title: "PR07c自动关闭", message: "auto settle", ts: tDrain + 11 * MINUTE_MS },
+    });
+    assert.ok(sentAuto.dlqId);
+    whGate = new Promise<void>((r) => { releaseWh = r; });
+    waitWh = new Promise<void>((r) => { enteredWh = r; });
+    mode = "hold_ok";
+    const pAutoDrain = drainAlertOutbox(h.db, tDrain + 20 * MINUTE_MS);
+    await waitWh;
+    releaseWh();
+    assert.equal((await pAutoDrain).deliveredCount, 1);
+    const autoDlq = await h.db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, asNotificationId(sentAuto.dlqId));
+    assert.equal(autoDlq?.status, "sent");
+    assert.equal(autoDlq?.payload?.resolutionNote, "[verified_terminal] alert webhook delivered via primary");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevSimOnly === undefined) delete process.env.WXTZ_SIM_ONLY;
+    else process.env.WXTZ_SIM_ONLY = prevSimOnly;
+  }
+});
+
+test("PR-07c: unauthorized callers are rejected on DLQ & ticket admin routes with zero side effects and consistent audit records", async () => {
+  const h = createHarness({ now: T_DEC_SECOND_HALF });
+  const dlq = await recordDeadLetter(h.db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: "tk_auth_1", errorMessage: "503", nowUtcMs: T_DEC_SECOND_HALF });
+  const ticket = await submitTicket(h.db, { userId: asUserId("usr_auth_b"), role: "buyer", type: "after_sale", relatedId: "ord_auth_1", content: "售后核查", nowUtcMs: T_DEC_SECOND_HALF });
+  const reviewerToken = signReviewerJwt({ sub: "rev_07c", username: "rev07c", displayName: "审照员", role: "reviewer", exp: T_DEC_SECOND_HALF + DAY_MS }, h.secret);
+  const expiredAdminToken = signAdminJwt({ sub: "admin_exp", role: "admin", exp: T_DEC_SECOND_HALF - 1000 }, h.secret);
+
+  const unauthorizedCalls: Array<[string, Record<string, unknown>, Parameters<typeof h.callErr>[2]]> = [
+    ["admin.listDeadLetters", {}, undefined],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "no auth" }, undefined],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "buyer" }, { app: "mp-buyer", openid: "oid_b_unauth" }],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "weaver" }, { app: "mp-weaver", openid: "oid_w_unauth" }],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "reviewer" }, { app: "mp-weaver", openid: "oid_rev", reviewerToken }],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "mp_client_with_admin_jwt" }, { invocationSource: "mp_client", adminToken: h.adminToken }],
+    ["admin.resolveDeadLetter", { id: dlq.id, note: "expired" }, { adminToken: expiredAdminToken }],
+    ["admin.listTickets", {}, { app: "mp-buyer", openid: "oid_b_unauth" }],
+    ["admin.resolveTicket", { ticketId: ticket._id, reply: "越权回复" }, { app: "mp-weaver", openid: "oid_w_unauth" }],
+    ["admin.resolveTicket", { ticketId: ticket._id, reply: "越权审照" }, { app: "mp-weaver", openid: "oid_rev", reviewerToken }],
+  ];
+  for (const [action, payload, extra] of unauthorizedCalls) {
+    const err = await h.callErr(action, payload, extra);
+    assert.equal(err.code, ERROR_CODES.FORBIDDEN, `${action} must reject unauthorized caller`);
+  }
+  assert.equal((await listOpenDeadLetters(h.db, 20)).length, 1, "unauthorized attempts must not resolve DLQ");
+  assert.equal((await h.db.get<TicketDoc>(COLLECTIONS.TICKETS, ticket._id))?.status, "open", "unauthorized attempts must not mutate ticket");
+  assert.equal((await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, () => true)).length, 0, "unauthorized attempts must not create audit logs");
+
+  const resolvedDlq = await h.admin<{ status: string; resolvedBy?: string }>("admin.resolveDeadLetter", { id: dlq.id, note: "核验放行" }, T_DEC_SECOND_HALF + 1000);
+  assert.equal(resolvedDlq.status, "resolved");
+  assert.equal(resolvedDlq.resolvedBy, "usr_admin_test");
+  const resolvedTkt = await h.admin<TicketDoc>("admin.resolveTicket", { ticketId: ticket._id, reply: "已核查处理" }, T_DEC_SECOND_HALF + 2000);
+  assert.equal(resolvedTkt.status, "resolved");
+  assert.equal(resolvedTkt.handlerId, "usr_admin_test");
+
+  const audits = await h.db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, () => true);
+  assert.equal(audits.length, 2);
+  assert.ok(audits.some((a) => a.action === "admin.resolveDeadLetter" && a.actorUserId === "usr_admin_test" && a.targetId === dlq.id));
+  assert.ok(audits.some((a) => a.action === "resolveTicket" && a.actorUserId === "usr_admin_test" && a.targetId === ticket._id));
 });
