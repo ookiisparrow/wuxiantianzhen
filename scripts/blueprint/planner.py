@@ -445,10 +445,6 @@ def evaluate_brakes(
 def resolve_merge_command(merge_mode: str, is_cloud_devbox: bool) -> str:
     if merge_mode == "cloud":
         return "./scripts/with-node.sh npm run pr:merge:cloud -- <pr>"
-    if merge_mode == "local":
-        return "./scripts/with-node.sh npm run pr:merge -- <pr>"
-    if is_cloud_devbox:
-        return "./scripts/with-node.sh npm run pr:merge:cloud -- <pr>"
     return "./scripts/with-node.sh npm run pr:merge -- <pr>"
 
 
@@ -476,14 +472,12 @@ def render_card_prompt(
         else "形式化模型：默认无；如触及监控文件或 Tier-2 壳层，仍须跑通 ./scripts/with-node.sh npm run check:formal-drift。"
     )
     review_line = (
-        "云端 Devbox 审查路径：跳过本地 Claude 审查，等待远端 3 项 Verify + DeepSeek 0 introduced blocker 后用下方 pr:merge:cloud 命令合入。"
-        if (manifest["mergeMode"] == "cloud" or (manifest["mergeMode"] == "auto" and is_cloud_devbox))
-        else "本机审查路径：运行 `./scripts/with-node.sh npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`，并等待远端 3 项 Verify + DeepSeek 0 introduced blocker。"
+        "统一审查路径：等待远端 3 项 Verify + 远端 DeepSeek 0 introduced blocker 后直接用下方 pr:merge 命令合入；本地 Claude（`./scripts/with-node.sh npm run review:ai -- --base origin/main --model claude-sonnet-5-5 --no-fallback`）仅在高危变更且额度充足时于远端全绿后按需加跑。"
     )
     tests_str = "\n".join(f"  - {t}" for t in card["localTests"])
     paths_str = "\n".join(f"  - {p}" for p in card["touchPaths"])
 
-    return f"""/poteto-mode 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。
+    return f"""先读取 `~/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。
 
 重要前置与隔离约束（你运行在临时 share 工作区，退出后会被自动删除）：
 1. 先同步远端主干并切目标分支：

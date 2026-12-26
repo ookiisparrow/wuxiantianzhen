@@ -537,11 +537,47 @@ test("runPrMerge enforces all gates, dry-run, SYNC_COMMIT merge strategy, and at
       prNumber: 42,
       ownerRepo: "ookiisparrow/wuxiantianzhen",
       requiredChecks,
+      requireClaude: true,
       execGh: execSyncGh,
     });
     assert.equal(blockedClaudeFallback.ok, false);
     assert.equal(blockedClaudeFallback.stage, "claude-review");
     assert.match(blockedClaudeFallback.summary, /--model claude-sonnet-5-5/);
+
+    // Optional mode ignores non-blocking degraded fallback receipt and keeps DeepSeek gate active.
+    const optionalDegraded = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: true,
+      execGh: execSyncGh,
+    });
+    assert.equal(optionalDegraded.ok, true);
+    assert.equal(optionalDegraded.reviewPolicy, "deepseek-only");
+    assert.equal(optionalDegraded.claude?.skipped, true);
+
+    // Optional mode STILL blocks when a fresh local receipt explicitly reports block.
+    writeAiReviewReceipt(
+      dir,
+      { status: "block", blockerCount: 1, warningCount: 0 },
+      {
+        baseRef: base1,
+        authorVendor: "google",
+        reviewerVendor: "anthropic",
+        reviewerModel: "claude-sonnet-5-5",
+        effort: "medium",
+      },
+    );
+    const blockedLocalBlocker = runPrMerge(dir, {
+      prNumber: 42,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      dryRun: true,
+      execGh: execSyncGh,
+    });
+    assert.equal(blockedLocalBlocker.ok, false);
+    assert.equal(blockedLocalBlocker.stage, "claude-review");
+    assert.match(blockedLocalBlocker.summary, /blocker/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -688,7 +724,7 @@ test("syncLocalMainAfterMerge switches clean checkout back to main, fast-forward
   }
 });
 
-test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Cloud Devbox while keeping DeepSeek and CI strict", () => {
+test("unified default gate and --require-claude work identically across macOS and Cloud Devbox while keeping DeepSeek and CI strict", () => {
   assert.equal(isCloudDevboxEnv({ WXTZ_CLOUD_DEVBOX: "1" }, { platform: "darwin", fsExists: () => false }), false);
   assert.equal(
     isCloudDevboxEnv(
@@ -716,6 +752,8 @@ test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Clou
   assert.equal(parsed.prNumber, 77);
   assert.equal(parsed.cloudDeepseekOnly, true);
   assert.equal(parsed.dryRun, true);
+  const parsedStrict = parsePrMergeArgs(["77", "--require-claude", "--dry-run"]);
+  assert.equal(parsedStrict.requireClaude, true);
 
   const { dir, base1, featSha } = initTempRepo();
   const requiredChecks = ["check-a", "check-b"];
@@ -748,49 +786,51 @@ test("isCloudDevboxEnv and --cloud-deepseek-only waive local Claude only on Clou
 
     const greenGh = makeMockGh([makeDeepseekComment(featSha, { verdict: "PASS", warnings: 0 })]);
 
-    // Non-cloud (e.g. local macOS) MUST reject --cloud-deepseek-only fail-closed even if env vars are set
-    const rejectedLocal = runPrMerge(dir, {
+    const localDefaultDryRun = runPrMerge(dir, {
       prNumber: 77,
       ownerRepo: "ookiisparrow/wuxiantianzhen",
       requiredChecks,
-      cloudDeepseekOnly: true,
       dryRun: true,
-      env: { WXTZ_CLOUD_DEVBOX: "1", ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
       platform: "darwin",
       fsExists: () => false,
       execGh: greenGh,
     });
-    assert.equal(rejectedLocal.ok, false);
-    assert.equal(rejectedLocal.stage, "claude-review");
-    assert.match(rejectedLocal.summary, /仅允许在云端 Devbox/);
+    assert.equal(localDefaultDryRun.ok, true, JSON.stringify(localDefaultDryRun));
+    assert.equal(localDefaultDryRun.reviewPolicy, "deepseek-only");
+    assert.equal(localDefaultDryRun.claude?.skipped, true);
+    assert.equal(localDefaultDryRun.deepseek?.status, "pass");
+    assert.match(localDefaultDryRun.summary, /本地 Claude 按需可选/);
 
-    // Cloud Devbox with --cloud-deepseek-only succeeds without local Claude receipt
-    const cloudDryRun = runPrMerge(dir, {
+    const legacyAliasDryRun = runPrMerge(dir, {
       prNumber: 77,
       ownerRepo: "ookiisparrow/wuxiantianzhen",
       requiredChecks,
       cloudDeepseekOnly: true,
       dryRun: true,
-      env: { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
-      platform: "linux",
-      fsExists: (p) => p === "/opt/antigravity/bin/run-repo-env.sh",
+      platform: "darwin",
+      fsExists: () => false,
       execGh: greenGh,
     });
-    assert.equal(cloudDryRun.ok, true, JSON.stringify(cloudDryRun));
-    assert.equal(cloudDryRun.reviewPolicy, "cloud-deepseek-only");
-    assert.equal(cloudDryRun.claude?.skipped, true);
-    assert.equal(cloudDryRun.deepseek?.status, "pass");
-    assert.match(cloudDryRun.summary, /云端模式免本地 Claude/);
+    assert.equal(legacyAliasDryRun.ok, true, JSON.stringify(legacyAliasDryRun));
+    assert.equal(legacyAliasDryRun.reviewPolicy, "deepseek-only");
 
-    // Cloud Devbox MUST still block when DeepSeek comment is missing or has blockers
+    const optInStrictMissing = runPrMerge(dir, {
+      prNumber: 77,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      requireClaude: true,
+      dryRun: true,
+      execGh: greenGh,
+    });
+    assert.equal(optInStrictMissing.ok, false);
+    assert.equal(optInStrictMissing.stage, "claude-review");
+
     const missingDsGh = makeMockGh([]);
     const blockedNoDs = runPrMerge(dir, {
       prNumber: 77,
       ownerRepo: "ookiisparrow/wuxiantianzhen",
       requiredChecks,
-      cloudDeepseekOnly: true,
       dryRun: true,
-      env: { ANTIGRAVITY_APP_DATA_DIR: "/opt/antigravity" },
       platform: "linux",
       fsExists: (p) => p === "/opt/antigravity/bin/run-repo-env.sh",
       execGh: missingDsGh,

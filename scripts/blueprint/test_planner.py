@@ -310,22 +310,24 @@ class TestPromptAndTsv(unittest.TestCase):
             is_cloud_devbox=False,
             last_bundle_bytes=1515 * 1024,
         )
+        self.assertIn("poteto-mode/SKILL.md", local_prompt)
         self.assertIn("/poteto-mode", local_prompt)
         self.assertIn("abc1234", local_prompt)
-        self.assertIn("claude-sonnet-5-5 --no-fallback", local_prompt)
         self.assertIn("npm run pr:merge -- <pr>", local_prompt)
+        self.assertIn("按需加跑", local_prompt)
         self.assertIn("git push -u origin refactor/pr-20b", local_prompt)
         self.assertIn("verify-order-split-stock-formal", local_prompt)
 
+        cloud_manifest = copy.deepcopy(m)
+        cloud_manifest["mergeMode"] = "cloud"
         cloud_prompt = planner.render_card_prompt(
-            m["cards"][0],
-            m,
+            cloud_manifest["cards"][0],
+            cloud_manifest,
             manifest_path="docs/blueprints/bp-08-tail.manifest.json",
             base_sha="abc1234",
             is_cloud_devbox=True,
         )
         self.assertIn("npm run pr:merge:cloud -- <pr>", cloud_prompt)
-        self.assertNotIn("claude-sonnet-5-5 --no-fallback", cloud_prompt)
 
     def test_append_run_tsv_writes_header_and_sanitizes_control_chars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

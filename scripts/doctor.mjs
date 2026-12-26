@@ -184,9 +184,7 @@ export function evaluateDevPlatformChecks({
   out.push({
     ok: true,
     label: "PR 合入策略",
-    detail: inCloud
-      ? "云端模式：远端 Verify (3/3) + DeepSeek（npm run pr:merge:cloud），免本地 Claude"
-      : "本地模式：远端 Verify (3/3) + 本地 Claude + 远端 DeepSeek（npm run pr:merge）",
+    detail: "统一模式：远端 Verify (3/3) + 远端 DeepSeek 0 blocker（npm run pr:merge）；本地 Claude（npm run review:ai）按需加跑（--require-claude 强检）",
   });
 
   return out;

@@ -174,6 +174,7 @@ export function parsePrMergeArgs(argv) {
     json: false,
     requestedMethod: null,
     claudeReceiptPath: null,
+    requireClaude: false,
     cloudDeepseekOnly: false,
     help: false,
   };
@@ -190,6 +191,8 @@ export function parsePrMergeArgs(argv) {
       opts.dryRun = true;
     } else if (arg === "--json") {
       opts.json = true;
+    } else if (arg === "--require-claude") {
+      opts.requireClaude = true;
     } else if (arg === "--cloud-deepseek-only") {
       opts.cloudDeepseekOnly = true;
     } else if (arg === "--merge") {
@@ -401,33 +404,18 @@ export function runPrMerge(rootDir, opts = {}) {
     return { ok: false, stage: "remote-ci", summary: ciRes.summary };
   }
 
-  const cloudDeepseekOnly = Boolean(opts.cloudDeepseekOnly);
+  const requireClaude = Boolean(opts.requireClaude || opts.claudeReceiptPath);
+  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
+  const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
+    headCommit: headSha,
+    baseCommit: baseSha,
+    receiptPath: opts.claudeReceiptPath ?? null,
+  });
   let claudePayload = null;
   let claudeWarnings = 0;
+  let reviewPolicy = "deepseek-only";
 
-  if (cloudDeepseekOnly) {
-    const inCloudDevbox = isCloudDevboxEnv(opts.env ?? process.env, {
-      platform: opts.platform,
-      fsExists: opts.fsExists,
-    });
-    if (!inCloudDevbox) {
-      return {
-        ok: false,
-        stage: "claude-review",
-        summary: "--cloud-deepseek-only 仅允许在云端 Devbox 环境使用；本地请保留 Claude + DeepSeek 双审。",
-      };
-    }
-    claudePayload = {
-      skipped: true,
-      reason: "cloud_devbox_deepseek_only",
-    };
-  } else {
-    const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
-      headCommit: headSha,
-      baseCommit: baseSha,
-      receiptPath: opts.claudeReceiptPath ?? null,
-    });
-    const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
+  if (requireClaude) {
     if (!claudeEval.ok) {
       return {
         ok: false,
@@ -444,12 +432,43 @@ export function runPrMerge(rootDir, opts = {}) {
       };
     }
     claudeWarnings = claudeEval.receipt.warningCount;
+    reviewPolicy = "dual-llm";
     claudePayload = {
       status: claudeEval.receipt.status,
       vendor: claudeEval.receipt.reviewerVendor,
       model: claudeEval.receipt.reviewerModel,
       warnings: claudeEval.receipt.warningCount,
       receiptPath: claudeEval.receiptPath,
+    };
+  } else if (claudeEval.ok) {
+    const r = claudeEval.receipt;
+    if (r?.status === "block" || (r?.blockerCount ?? 0) > 0) {
+      return {
+        ok: false,
+        stage: "claude-review",
+        summary: `检测到当前 HEAD 的本地审查回执报告 blocker（status=${r?.status}, blockers=${r?.blockerCount}, model=${r?.reviewerModel}），拒绝合入。修复后请重跑或清理过期回执。${remediation}`,
+      };
+    }
+    if (isGenuineClaudePassReceipt(r)) {
+      claudeWarnings = r.warningCount;
+      reviewPolicy = "dual-llm";
+      claudePayload = {
+        status: r.status,
+        vendor: r.reviewerVendor,
+        model: r.reviewerModel,
+        warnings: r.warningCount,
+        receiptPath: claudeEval.receiptPath,
+      };
+    } else {
+      claudePayload = {
+        skipped: true,
+        reason: "optional_claude_skipped",
+      };
+    }
+  } else {
+    claudePayload = {
+      skipped: true,
+      reason: "optional_claude_skipped",
     };
   }
 
@@ -500,16 +519,16 @@ export function runPrMerge(rootDir, opts = {}) {
     baseRef,
     mergeMethod,
     advancesSyncCommit,
-    reviewPolicy: cloudDeepseekOnly ? "cloud-deepseek-only" : "dual-llm",
+    reviewPolicy,
     warningTriageHint,
     claude: claudePayload,
     deepseek: deepseekRes,
   };
 
   if (opts.dryRun) {
-    const reviewSummary = cloudDeepseekOnly
-      ? `云端模式免本地 Claude、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
-      : `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`;
+    const reviewSummary = reviewPolicy === "dual-llm"
+      ? `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
+      : `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}（本地 Claude 按需可选）`;
     return {
       ...payload,
       summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、${reviewSummary}），将使用 --${mergeMethod} 合入`,
@@ -523,7 +542,7 @@ export function runPrMerge(rootDir, opts = {}) {
   }
 
   const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
-  const mergedReviewLabel = cloudDeepseekOnly ? "远端 DeepSeek 审查（云端免本地 Claude）" : "双第三方大模型审查";
+  const mergedReviewLabel = reviewPolicy === "dual-llm" ? "双第三方大模型审查" : "远端 DeepSeek 审查（本地 Claude 按需可选）";
   return {
     ...payload,
     merged: true,
@@ -539,8 +558,9 @@ Options:
   --dry-run                Validate all gates without merging
   --merge                  Merge with merge commit (forced automatically for SYNC_COMMIT PRs)
   --squash                 Merge with squash commit (default for non-SYNC_COMMIT PRs)
-  --claude-receipt <path>  Explicit local Claude v4 receipt path
-  --cloud-deepseek-only    Cloud Devbox only: skip local Claude receipt and require Verify + remote DeepSeek
+  --require-claude         Enforce local genuine Claude v4 receipt (dual-LLM mode)
+  --claude-receipt <path>  Explicit local Claude v4 receipt path (implies --require-claude)
+  --cloud-deepseek-only    Backward-compatible alias for default Verify + remote DeepSeek gate
   --json                   Output JSON result
   -h, --help               Show this help message
 `);

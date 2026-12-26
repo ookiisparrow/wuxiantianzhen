@@ -262,3 +262,52 @@ test("evaluateStopGuard passes baseRef only when turn created a new commit", () 
   assert.equal(seenCalls.length, 1);
   assert.equal(seenCalls[0]?.length, 2);
 });
+
+test("evaluateStopGuard allows missing/stale local review when verify passes, and still blocks on verify fail or review block", () => {
+  const complexClassifier = () => ({
+    isComplex: true,
+    prodCodeFiles: 2,
+    prodCodeChurn: 20,
+    touchedPackages: 1,
+    guardedConfigFiles: 0,
+    sampleFiles: ["packages/cloud/src/a.ts"],
+  });
+  const okVerify = () => ({
+    status: "valid_clean",
+    currentState: { ok: true, commit: "a".repeat(40), worktreeTreeHash: "1".repeat(40), worktreeClean: true },
+  });
+
+  assert.equal(
+    evaluateStopGuard("/tmp/fake", {
+      complexityClassifier: complexClassifier,
+      verifyEvaluator: okVerify,
+      reviewEvaluator: () => ({ status: "missing" }),
+    }).decision,
+    "allow",
+  );
+  assert.equal(
+    evaluateStopGuard("/tmp/fake", {
+      complexityClassifier: complexClassifier,
+      verifyEvaluator: okVerify,
+      reviewEvaluator: () => ({ status: "stale" }),
+    }).decision,
+    "allow",
+  );
+
+  const badVerify = evaluateStopGuard("/tmp/fake", {
+    complexityClassifier: complexClassifier,
+    verifyEvaluator: () => ({ status: "missing", currentState: { ok: true } }),
+    reviewEvaluator: () => ({ status: "missing" }),
+  });
+  assert.equal(badVerify.decision, "continue");
+  assert.match(badVerify.reason ?? "", /npm run verify/);
+  assert.doesNotMatch(badVerify.reason ?? "", /npm run review:ai/);
+
+  const localBlock = evaluateStopGuard("/tmp/fake", {
+    complexityClassifier: complexClassifier,
+    verifyEvaluator: okVerify,
+    reviewEvaluator: () => ({ status: "block", receipt: { blockerCount: 2 } }),
+  });
+  assert.equal(localBlock.decision, "continue");
+  assert.match(localBlock.reason ?? "", /2 个 blocker/);
+});
