@@ -5,7 +5,7 @@
   "docPath": "docs/08-模块解耦与局部开发长期蓝图.md",
   "mergeMode": "auto",
   "brakes": {
-    "minCloudBundleHeadroomKiB": 8,
+    "minCloudBundleHeadroomKiB": 15,
     "maxConsecutiveNetLineGrowth": 2,
     "maxAttemptsPerCard": 2,
     "maxCardsPerRun": 5,
@@ -100,7 +100,7 @@
       "title": "角色输出投影（运营端与总验收）",
       "mode": "required",
       "status": "todo",
-      "profile": "light",
+      "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": ["PR-20b", "PR-20c"],
       "touchPaths": [

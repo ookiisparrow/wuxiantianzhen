@@ -761,7 +761,7 @@ def render_card_prompt(
    基准 SHA 参考：`{base_sha}`（若远端已前进以最新 `origin/main` 为准）。
 2. 先确认隔离工作区依赖就绪：
    - 云端 Devbox：`./scripts/with-node.sh npm run bootstrap:cloud:check`（缺项跑 `bootstrap:cloud`）。
-   - 本机 macOS：检查 `node_modules` 与 `.tools/formal/tla2tools.jar`；缺 `node_modules` 时执行 `./scripts/with-node.sh pnpm install --prefer-offline --frozen-lockfile && ./scripts/with-node.sh npm run link:workspaces`。
+   - 本机 macOS：检查 `node_modules` 与 `.tools/formal/tla2tools.jar`；缺 `node_modules` 时执行 `./scripts/with-node.sh pnpm install --prefer-offline --frozen-lockfile && ./scripts/with-node.sh npm run link:workspaces`；缺 `.tools/formal/tla2tools.jar` 且主仓已有时执行 `MAIN_REPO=$(dirname "$(git rev-parse --git-common-dir)") && [ -d "$MAIN_REPO/.tools/formal" ] && mkdir -p .tools && ln -sfn "$MAIN_REPO/.tools/formal" .tools/formal`。
 3. **退出前必推送**：无论成功合入、遇到审核误报、还是失败，只要产生了有效提交，结束前必须 `git push -u origin {card['branch']}` 并保持 GitHub PR 存在（禁止丢代码在临时工作区）。
 
 任务范围与边界硬约束：

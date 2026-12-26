@@ -352,3 +352,32 @@ test("PR-33 review regressions: import.meta multi-var export, spread/paren dynam
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("compactCloudJs removes safe same-line punctuation spaces while preserving JS edge semantics and failing closed on parse error", async () => {
+  const { compactCloudJs } = (await import(pathToFileURL(path.resolve("scripts/cloud-minify.mjs")).href)) as {
+    compactCloudJs: (src: string, opts?: { isDivisionAt?: unknown; canParse?: (code: string) => boolean }) => string;
+  };
+  const sample = [
+    "export const calc = (a, b) => a + +b - -1;",
+    "export const numStr = () => 1 .toString();",
+    "export const divRe = (x) => x / /foo/g.source.length;",
+    "export const retRe = () => { return /abc/i; };",
+    "export const tpl = (a, b) => `hi ${a + b} bye`;",
+    "export class Box { #v = 1; has(o) { return #v in o; } }",
+    "export const obj = { a: 1, b: [2, 3] };",
+  ].join("\n");
+
+  const out = compactCloudJs(sample);
+  assert.ok(out.length < sample.length, `expected compaction: ${out.length} < ${sample.length}`);
+  assert.ok(out.includes("a + +b - -1") || out.includes("a+ +b- -1"), `must not merge unary +/-: ${out}`);
+  assert.ok(!out.includes("++") && !out.includes("--"), `must never emit ++/--: ${out}`);
+  assert.ok(out.includes("1 .toString()"), `must keep space before dot on integer literal: ${out}`);
+  assert.ok(out.includes("/ /foo/g"), `must not merge division slash with regex: ${out}`);
+  assert.ok(out.includes("return /abc/i"), `must keep space before regex after return: ${out}`);
+  assert.ok(out.includes("`hi ${a+b} bye`"), `must preserve template literal segments: ${out}`);
+  assert.ok(out.includes("return #v in o"), `must keep private_ident spacing: ${out}`);
+  assert.ok(out.includes("{a:1,b:[2,3]}"), `must compact delimiter spaces: ${out}`);
+
+  const fallback = compactCloudJs(sample, { canParse: () => false });
+  assert.ok(fallback.includes("export const obj = { a: 1, b: [2, 3] };"), "canParse=false must fall back to compactJsWhitespace");
+});
