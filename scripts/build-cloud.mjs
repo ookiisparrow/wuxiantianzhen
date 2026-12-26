@@ -6,13 +6,13 @@ import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import {
-  compactJsWhitespace,
   decodeJsStringLiteral,
   findMatchingTokenDelim as findMatchingDelim,
   scanJsTsModuleSpecifiers,
   tokenizeJsTs,
   unwrapParenTokens,
 } from "./audit/js-lexer.mjs";
+import { compactCloudJs } from "./cloud-minify.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
@@ -605,7 +605,7 @@ function compileTree(srcDir, outDir, outSubdir) {
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const rewritten = rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth);
-    fs.writeFileSync(dest, compactJsWhitespace(rewritten, { isDivisionAt: v8IsDivisionAt }), "utf8");
+    fs.writeFileSync(dest, compactCloudJs(rewritten, { isDivisionAt: v8IsDivisionAt, canParse: canParseEsm }), "utf8");
   }
 }
 
