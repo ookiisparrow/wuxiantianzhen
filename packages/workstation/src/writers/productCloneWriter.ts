@@ -80,6 +80,7 @@ export async function runProductCloneWriter(
       fallbackXlsxFileName: fallback.fileName, fallbackXlsxFilePath: filePath,
       warnings: [
         ...precheck.warnings,
+        ...(execRes.warnings ?? []),
         `读回硬断言未通过（标题:${titleMatched ? "✓" : "✗"} 全规格商家编码:${skuMatched ? "✓" : "✗"} 价格:${priceMatched ? "✓" : "✗"} 库存:${stockMatched ? "✓" : "✗"} 发货模式/预售天数:${shipModeMatched ? "✓" : "✗"}），已生成官方 .xlsx 兜底模板 ${fallback.fileName}（${filePath}）`,
       ],
     };

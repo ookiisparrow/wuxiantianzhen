@@ -12,6 +12,7 @@ import {
   evalEditAndSaveStockDrawer,
   evalFillAndReadbackCloneSkus,
   evalPrefillAddressModal,
+  evalSelectShipMode,
 } from "../ego/in-page/listingAndAddressDom.ts";
 import { createProductFromTemplateOp, syncCloudSettingsOp } from "../engine/scheduleAndDispatchOps.ts";
 import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
@@ -850,4 +851,122 @@ test("[PR06 review regression] OpenAPI skips empty-string fallback fields, clone
   assert.equal(refundOnlyCommits.length, 1, "Pending refundRows MUST commit before throwing on all-isolated orders");
   assert.equal((refundOnlyCommits[0]!.orderRows as unknown[]).length, 0);
   assert.equal((refundOnlyCommits[0]!.refundRows as unknown[]).length, 1);
+});
+
+test("evalSelectShipMode & evalFillAndReadbackCloneSkus support Doudian 2026 「预售」 label, detect disabled radio, and exclude 「现货预售混合」", async () => {
+  class ShipEl {
+    tagName: string;
+    type: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    className: string;
+    textContent: string;
+    attrs: Record<string, string>;
+    parentElement: ShipEl | null = null;
+    children: ShipEl[] = [];
+    clicked = 0;
+    onClick?: () => void;
+    constructor(tag: string, o: { type?: string; value?: string; checked?: boolean; disabled?: boolean; className?: string; text?: string; attrs?: Record<string, string> } = {}) {
+      this.tagName = tag.toUpperCase();
+      this.type = o.type ?? "";
+      this.value = o.value ?? "";
+      this.checked = o.checked ?? false;
+      this.disabled = o.disabled ?? false;
+      this.className = o.className ?? "";
+      this.textContent = o.text ?? "";
+      this.attrs = o.attrs ?? {};
+    }
+    append(...kids: ShipEl[]) { for (const k of kids) { k.parentElement = this; this.children.push(k); } }
+    getAttribute(k: string) { return this.attrs[k] ?? null; }
+    getBoundingClientRect() { return { width: 100, height: 24 }; }
+    scrollIntoView() {}
+    click() { this.clicked++; this.onClick?.(); }
+    dispatchEvent() { return true; }
+    matches(sel: string): boolean {
+      return sel.split(",").map((s) => s.trim()).some((part) => {
+        if (part === this.tagName.toLowerCase()) return true;
+        if (part === "input[type='radio']") return this.tagName === "INPUT" && this.type === "radio";
+        if (part === "input[type='radio']:checked") return this.tagName === "INPUT" && this.type === "radio" && this.checked;
+        if (part === "[class*='radio'][class*='checked']") return this.className.includes("radio") && this.className.includes("checked");
+        const attrEq = /^\[([a-z-]+)='([^']+)'\]$/i.exec(part);
+        if (attrEq) return this.getAttribute(attrEq[1]!) === attrEq[2];
+        const attrSub = /^\[([a-z-]+)\*='([^']+)'\]$/i.exec(part);
+        if (attrSub) return (attrSub[1] === "class" ? this.className : (this.getAttribute(attrSub[1]!) ?? "")).includes(attrSub[2]!);
+        return false;
+      });
+    }
+    closest(sel: string): ShipEl | null {
+      let cur: ShipEl | null = this;
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+      return null;
+    }
+    querySelectorAll(sel: string): ShipEl[] {
+      const out: ShipEl[] = [];
+      const walk = (n: ShipEl) => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): ShipEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+  }
+
+  const runVm = async (code: string, root: ShipEl, arg: unknown) =>
+    vm.runInNewContext(
+      `(async () => { const page = { evaluate: (fn, a) => fn(a) }; return await ${code}; })()`,
+      {
+        ARG: arg,
+        document: root,
+        window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }), HTMLInputElement: ShipEl, HTMLTextAreaElement: ShipEl },
+        HTMLElement: ShipEl,
+        HTMLInputElement: ShipEl,
+        HTMLTextAreaElement: ShipEl,
+        Event: class { constructor(_t: string, _o?: unknown) {} },
+        setTimeout,
+      },
+    );
+
+  // Case 1: Doudian 2026 disabled 「预售」 radio on restricted shop/category -> reports disabled=true immediately
+  const rootDisabled = new ShipEl("div");
+  const spotLbl = new ShipEl("label", { className: "ecom-g-radio-wrapper ecom-g-radio-wrapper-checked", text: "现货" });
+  spotLbl.append(new ShipEl("input", { type: "radio", checked: true }));
+  const preDisabledLbl = new ShipEl("label", { className: "ecom-g-radio-wrapper ecom-g-radio-wrapper-disabled", text: "预售" });
+  preDisabledLbl.append(new ShipEl("input", { type: "radio", checked: false, disabled: true }));
+  const mixedLbl = new ShipEl("label", { className: "ecom-g-radio-wrapper ecom-g-radio-wrapper-disabled", text: "现货预售混合" });
+  mixedLbl.append(new ShipEl("input", { type: "radio", checked: false, disabled: true }));
+  rootDisabled.append(spotLbl, preDisabledLbl, mixedLbl);
+
+  const disRes = (await runVm(evalSelectShipMode(DOM_HELPERS_JS, "ARG"), rootDisabled, { kind: "presale", presaleText: "全款预售", spotText: "现货" })) as { ok: boolean; disabled?: boolean; matchedLabel?: string };
+  assert.equal(disRes.ok, false);
+  assert.equal(disRes.disabled, true);
+  assert.equal(disRes.matchedLabel, "预售");
+  assert.equal(preDisabledLbl.clicked, 0, "Must not click a disabled presale radio");
+
+  // Case 2: Doudian 2026 enabled 「预售」 -> clicks 「预售」 and reveals/clicks sub-radio 「全款预售」, readback recognizes presale
+  const rootEnabled = new ShipEl("div");
+  const preLbl = new ShipEl("label", { className: "ecom-g-radio-wrapper", text: "预售" });
+  const preInp = new ShipEl("input", { type: "radio", checked: false });
+  preLbl.append(preInp);
+  const subFullLbl = new ShipEl("label", { className: "ecom-g-radio-wrapper", text: "全款预售" });
+  const subFullInp = new ShipEl("input", { type: "radio", checked: false });
+  subFullLbl.append(subFullInp);
+  preLbl.onClick = () => { preInp.checked = true; preLbl.className = "ecom-g-radio-wrapper ecom-g-radio-wrapper-checked"; rootEnabled.append(subFullLbl); };
+  subFullLbl.onClick = () => { subFullInp.checked = true; subFullLbl.className = "ecom-g-radio-wrapper ecom-g-radio-wrapper-checked"; };
+  rootEnabled.append(preLbl);
+
+  const enRes = (await runVm(evalSelectShipMode(DOM_HELPERS_JS, "ARG"), rootEnabled, { kind: "presale", presaleText: "全款预售", spotText: "现货" })) as { ok: boolean; matchedLabel?: string };
+  assert.equal(enRes.ok, true);
+  assert.equal(enRes.matchedLabel, "预售");
+  assert.equal(preLbl.clicked, 1);
+  assert.equal(subFullLbl.clicked, 1);
+
+  // Case 3: 「现货预售混合」 checked must NOT be misread as spot or presale
+  const rootMixed = new ShipEl("div");
+  const mixedChecked = new ShipEl("label", { className: "ecom-g-radio-wrapper ecom-g-radio-wrapper-checked", text: "现货预售混合" });
+  mixedChecked.append(new ShipEl("input", { type: "radio", checked: true }));
+  rootMixed.append(mixedChecked);
+  const mixedRb = (await runVm(evalFillAndReadbackCloneSkus(DOM_HELPERS_JS, "ARG"), rootMixed, {
+    titleSel: "[data-k='t']", erpSel: "[data-k='e']", priceSel: "[data-k='p']", stockSel: "[data-k='s']",
+    presaleText: "全款预售", spotText: "现货",
+  })) as { shipModeKind?: string };
+  assert.equal(mixedRb.shipModeKind, undefined, "Mixed spot+presale radio must never match spot or presale");
 });
