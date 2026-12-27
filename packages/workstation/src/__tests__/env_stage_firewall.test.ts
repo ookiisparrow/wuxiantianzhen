@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
   toOutboundDoudianOrderId,
@@ -13,6 +14,7 @@ import {
 } from "@wxtz/shared";
 import { loadEffectiveLocators, resolveLocatorsForShop } from "../ariaHealer.ts";
 import {
+  READ_PAGE_SHOP_ID_EVAL,
   RiskForensicsStore,
   assertLiveDoudianPullAllowed,
   assertLiveDoudianWriteAllowed,
@@ -831,4 +833,70 @@ test("ENV-02: dev-flever.mjs validates WXTZ_DOUDIAN_TEST_SHOP_ID, blocks D1/port
   assert.equal(parsed.workstationPort, 3991);
   assert.equal(parsed.runtimeMode, "test_shop");
   assert.equal(parsed.testShopId, "900012345");
+});
+
+test("READ_PAGE_SHOP_ID_EVAL extracts real Doudian fxg shop_id sources with priority and safe fallbacks", () => {
+  const runEval = (env: { window?: Record<string, unknown>; cookie?: string; search?: string } = {}): string => {
+    const warns: string[] = [];
+    const sandbox = {
+      page: { evaluate: (fn: () => unknown) => fn() },
+      window: env.window ?? {},
+      document: { cookie: env.cookie ?? "" },
+      location: { search: env.search ?? "" },
+      URLSearchParams,
+      console: { warn: (...args: unknown[]) => warns.push(args.map(String).join(" ")) },
+    };
+    return String(vm.runInNewContext(READ_PAGE_SHOP_ID_EVAL, sandbox));
+  };
+
+  assert.equal(runEval({ window: { __shop_id: "125434203" } }), "125434203");
+  assert.equal(runEval({ window: { __shop_id: 125434203 } }), "125434203");
+  assert.equal(runEval({ window: { __INITIAL_USER_INFO__: { data: { id: "125434203" } } } }), "125434203");
+  assert.equal(runEval({ window: { __STORE__GETTERS__: { user: { id: "125434203" } } } }), "125434203");
+  assert.equal(
+    runEval({ window: { __SSR_CONFIG_ECOM_FXG_ADMIN: { "fxg-admin": { userData: { user: { id: "125434203" } } } } } }),
+    "125434203",
+  );
+  assert.equal(runEval({ window: { SlardarConfigContext: { shop_id: "125434203" } } }), "125434203");
+  assert.equal(runEval({ window: { Mera: { shop_id: "125434203" } } }), "125434203");
+  assert.equal(runEval({ cookie: "foo=1; ecom_gray_shop_id=125434203; bar=2" }), "125434203");
+
+  // Explicit shop_id cookie beats ecom_gray_shop_id=0 and malformed percent-encoding still falls back cleanly
+  assert.equal(runEval({ cookie: "ecom_gray_shop_id=0; shop_id=125434203" }), "125434203");
+  assert.equal(
+    runEval({
+      cookie: "shop_id=%E0%A4%A",
+      window: { __INITIAL_USER_INFO__: { data: { id: "125434203" } } },
+    }),
+    "125434203",
+  );
+  assert.equal(
+    runEval({
+      window: { __shop_id: "125434203", __INITIAL_USER_INFO__: { data: { id: "999999" } } },
+      cookie: "ecom_gray_shop_id=888888",
+    }),
+    "125434203",
+  );
+  assert.equal(
+    runEval({
+      cookie: "ecom_gray_shop_id=125434203",
+      window: { __INITIAL_USER_INFO__: { data: { id: "999999" } } },
+    }),
+    "125434203",
+  );
+
+  // Rejects invalid / placeholder values and objects
+  assert.equal(
+    runEval({
+      window: {
+        __shop_id: "0",
+        __INITIAL_USER_INFO__: { data: { shop_id: "null", shopId: "undefined", id: { nested: 1 } } },
+        __STORE__GETTERS__: { user: { id: -5 } },
+        SlardarConfigContext: { shop_id: "NaN" },
+      },
+      cookie: "ecom_gray_shop_id=0; shop_id=undefined",
+      search: "?shop_id=0",
+    }),
+    "",
+  );
 });
