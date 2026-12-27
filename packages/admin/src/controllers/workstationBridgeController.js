@@ -16,7 +16,7 @@ import {
 } from "./uiFeedback.js";
 
 import {
-  SHOP_PROFILE_INPUT_IDS, handleOpenFleverPanel, handleRunFleverDrill, handleSaveShopProfiles,
+  handleOpenFleverPanel, handleRunFleverDrill, handleSaveShopProfiles,
   handleSwitchWorkstationShop,
 } from "./shopProfileController.js";
 
@@ -1047,9 +1047,6 @@ export const handleWorkstationWsUpdate = () => {
     lastWsExcSig = excSig;
     lastWsDualSig = dualSig;
     const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
-    const shopDrafts = editingShopCard
-      ? SHOP_PROFILE_INPUT_IDS.map((id) => /** @type {const} */ ([id, String($(id)?.value ?? "")]))
-      : [];
     const activeDraft = activeElBefore && root?.contains?.(activeElBefore) && activeElBefore.id && (activeElBefore.tagName === "INPUT" || activeElBefore.tagName === "TEXTAREA")
       ? { id: activeElBefore.id, value: activeElBefore.value, start: activeElBefore.selectionStart, end: activeElBefore.selectionEnd }
       : null;
@@ -1057,10 +1054,6 @@ export const handleWorkstationWsUpdate = () => {
     if (webhookDraft) {
       const nextWebhook = $("inpWsAlertWebhook");
       if (nextWebhook && !nextWebhook.value) nextWebhook.value = webhookDraft;
-    }
-    for (const [id, v] of shopDrafts) {
-      const nextInp = $(id);
-      if (nextInp && !nextInp.disabled) nextInp.value = v;
     }
     if (activeDraft) {
       const nextEl = $(activeDraft.id);

@@ -6,12 +6,6 @@ import { renderAll } from "../f3b3Views.js";
 import { $, runAction, safeRenderAll, showToast, switchTab, val } from "./uiFeedback.js";
 
 const NUMERIC_ID_RE = /^[1-9]\d{0,31}$/;
-export const SHOP_PROFILE_INPUT_IDS = /** @type {const} */ ([
-  "inpShopD1PlatformId",
-  "inpShopTestPlatformId",
-  "inpShopTestTemplateId",
-  "inpShopTestLeafCatId",
-]);
 
 /** @type {Record<string, string>} */
 const DRILL_TITLES = {

@@ -390,14 +390,19 @@ export class WorkstationAutopilotEngine {
     return inferEnvStageFromUrl(endpoint) === "prod" ? "prod" : "local";
   }
 
+  private liveShopProfiles?: Record<string, DoudianShopProfile>;
+
   getShopProfiles(): Readonly<Record<string, DoudianShopProfile>> {
     if (typeof this.opts.egoDriver.getShopProfiles === "function") return this.opts.egoDriver.getShopProfiles();
-    return this.opts.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+    return this.liveShopProfiles ?? this.opts.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
   }
 
   updateShopProfiles(next: Record<string, DoudianShopProfile>): WorkstationStateSnapshot {
     this.opts.egoDriver.setShopProfiles?.(next);
-    const updatedProfiles = { ...this.getShopProfiles() };
+    const updatedProfiles: Record<string, DoudianShopProfile> = {
+      ...(typeof this.opts.egoDriver.getShopProfiles === "function" ? this.opts.egoDriver.getShopProfiles() : next),
+    };
+    this.liveShopProfiles = updatedProfiles;
     const activeProfile = findDoudianShopProfile(this.st.config.doudianShopId, updatedProfiles);
     const effectiveTemplate = resolveDoudianGoldenTemplate(activeProfile, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE);
     let configChanged = false;

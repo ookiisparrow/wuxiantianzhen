@@ -781,17 +781,6 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
 
     const effectiveD1Pid = d1PlatformShopId !== undefined ? d1PlatformShopId : (existing.D1?.platformShopId ?? "");
     const effectiveTestPid = testPlatformShopId !== undefined ? testPlatformShopId : (existing[testSlot]?.platformShopId ?? "");
-    const prodIds = new Set<string>();
-    if (effectiveD1Pid) prodIds.add(effectiveD1Pid);
-    for (const [k, prof] of Object.entries(existing)) {
-      const slot = normalizeDoudianShopSlot(prof?.logicalShopId || k);
-      if (slot === "D1" || !prof || prof.role !== "prod_shop") continue;
-      const pid = normalizeDoudianPlatformShopId(prof.platformShopId);
-      if (pid) prodIds.add(pid);
-    }
-    if (effectiveTestPid && prodIds.has(effectiveTestPid)) {
-      return badReq(res, "测试备店店铺 ID 不能与正式主店店铺 ID 相同");
-    }
 
     const merged: Record<string, DoudianShopProfile> = {};
     for (const [k, prof] of Object.entries(existing)) {
@@ -822,6 +811,20 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       ...(nextTestTpl ? { templateProductId: nextTestTpl } : {}),
       ...(nextTestCat ? { leafCategoryId: nextTestCat } : {}),
     };
+
+    const prodIds = new Set<string>();
+    const testIds = new Set<string>();
+    for (const prof of Object.values(merged)) {
+      const pid = normalizeDoudianPlatformShopId(prof.platformShopId);
+      if (!pid) continue;
+      if (prof.role === "prod_shop") prodIds.add(pid);
+      else if (prof.role === "test_shop") testIds.add(pid);
+    }
+    for (const pid of testIds) {
+      if (prodIds.has(pid)) {
+        return badReq(res, "测试备店店铺 ID 不能与正式主店店铺 ID 相同");
+      }
+    }
 
     engine.updateShopProfiles(merged);
     return okJson(res, deps.buildStatePayload());

@@ -279,6 +279,13 @@ test("POST /api/workstation/shop-profiles validates boundaries, persists across 
         assert.equal(stJson.data.shopProfiles.FLEVER?.platformShopId, "900012345");
         assert.equal(stJson.data.shopProfiles.FLEVER?.templateProductId, "88880001");
         assert.equal(stJson.data.shopProfiles.FLEVER?.leafCategoryId, "20000088");
+
+        const crossSlotCollisionRes = await req("/api/workstation/shop-profiles", {
+          method: "POST",
+          body: { testShopSlot: "SANDBOX2", d1PlatformShopId: "900012345" },
+        });
+        assert.equal(crossSlotCollisionRes.status, 400);
+        assert.match(String(((await crossSlotCollisionRes.json()) as { message?: string }).message), /不能与正式主店/);
       },
     );
   });
