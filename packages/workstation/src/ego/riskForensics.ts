@@ -58,23 +58,81 @@ export function buildForensicsDrainParams(
   };
 }
 
-const READ_PAGE_SHOP_ID_EVAL = evalInPage(() => {
+export const READ_PAGE_SHOP_ID_EVAL = evalInPage(() => {
   try {
     const w = window as unknown as {
-      __INITIAL_USER_INFO__?: { shop_id?: unknown; shopId?: unknown; data?: { shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown } } };
-      __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { shop_id?: unknown; shopId?: unknown } };
+      __shop_id?: unknown;
+      __INITIAL_USER_INFO__?: {
+        shop_id?: unknown;
+        shopId?: unknown;
+        data?: { id?: unknown; shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown; id?: unknown } };
+      };
+      __STORE__GETTERS__?: { user?: { id?: unknown; shop_id?: unknown; shopId?: unknown } };
+      __SSR_CONFIG_ECOM_FXG_ADMIN?: Record<string, { userData?: { user?: { id?: unknown; shop_id?: unknown; shopId?: unknown } } }>;
+      __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { id?: unknown; shop_id?: unknown; shopId?: unknown } };
+      SlardarConfigContext?: { shop_id?: unknown; shopId?: unknown };
+      Mera?: { shop_id?: unknown; shopId?: unknown };
+    };
+    const pick = (list: unknown[]): string => {
+      for (const c of list) {
+        if (typeof c === "number") {
+          if (Number.isSafeInteger(c) && c > 0) return String(c);
+          continue;
+        }
+        if (typeof c !== "string") continue;
+        const s = c.trim(), lower = s.toLowerCase();
+        if (s && s !== "0" && lower !== "null" && lower !== "undefined" && lower !== "nan" && s.length <= 64) return s;
+      }
+      return "";
     };
     const ui = w.__INITIAL_USER_INFO__, st = w.__INITIAL_STATE__;
-    const candidates = [ui?.data?.shop_id, ui?.data?.shopId, ui?.data?.shop_info?.shop_id, ui?.shop_id, ui?.shopId, st?.user?.shop_id, st?.user?.shopId, st?.shop?.shop_id, st?.shop?.shopId];
-    for (const c of candidates) {
-      const s = String(c ?? "").trim();
-      if (s && s !== "0" && s !== "null" && s !== "undefined") return s;
-    }
+    const ssrUser = w.__SSR_CONFIG_ECOM_FXG_ADMIN?.["fxg-admin"]?.userData?.user;
+    const explicitHit = pick([
+      w.__shop_id,
+      ui?.data?.shop_id,
+      ui?.data?.shopId,
+      ui?.data?.shop_info?.shop_id,
+      ui?.shop_id,
+      ui?.shopId,
+      w.__STORE__GETTERS__?.user?.shop_id,
+      w.__STORE__GETTERS__?.user?.shopId,
+      ssrUser?.shop_id,
+      ssrUser?.shopId,
+      st?.user?.shop_id,
+      st?.user?.shopId,
+      st?.shop?.shop_id,
+      st?.shop?.shopId,
+      w.SlardarConfigContext?.shop_id,
+      w.SlardarConfigContext?.shopId,
+      w.Mera?.shop_id,
+      w.Mera?.shopId,
+    ]);
+    if (explicitHit) return explicitHit;
     const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
-    const m = /(?:^|;\s*)(?:shop_id|fxg_shop_id)=([^;\s]+)/i.exec(ck);
-    if (m?.[1] && m[1] !== "0") return decodeURIComponent(m[1]).trim();
-    const qs = (new URLSearchParams(String(location.search || "")).get("shop_id") || new URLSearchParams(String(location.search || "")).get("shopId") || "").trim();
-    if (qs && qs !== "0") return qs;
+    for (const key of ["shop_id", "fxg_shop_id", "ecom_gray_shop_id"]) {
+      const m = new RegExp(`(?:^|;\\s*)${key}=([^;\\s]+)`, "i").exec(ck);
+      if (!m?.[1]) continue;
+      let raw = "";
+      try {
+        raw = decodeURIComponent(m[1]);
+      } catch (err) {
+        console.warn("[forensics] decode cookie shop_id failed:", err instanceof Error ? err.message : String(err));
+        continue;
+      }
+      const hit = pick([raw]);
+      if (hit) return hit;
+    }
+    const qsParams = typeof location !== "undefined" ? new URLSearchParams(String(location.search || "")) : null;
+    const qs = pick([qsParams?.get("shop_id"), qsParams?.get("shopId")]);
+    if (qs) return qs;
+    const fallbackHit = pick([
+      ui?.data?.shop_info?.id,
+      ui?.data?.id,
+      w.__STORE__GETTERS__?.user?.id,
+      ssrUser?.id,
+      st?.shop?.id,
+    ]);
+    if (fallbackHit) return fallbackHit;
   } catch (err) {
     console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
   }
