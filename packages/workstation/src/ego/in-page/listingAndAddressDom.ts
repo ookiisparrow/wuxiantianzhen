@@ -37,12 +37,80 @@ export function evalVerifyInputSelector(selectorArgExpr: string): string {
   return evalInPage(verifySelector, selectorArgExpr);
 }
 
+export function evalSelectShipMode(domHelpersJs: string, argExpr: string): string {
+  const selectShipMode: (arg: { kind: "presale" | "spot"; presaleText?: string; spotText?: string }) => Promise<{
+    ok: boolean;
+    disabled?: boolean;
+    matchedLabel?: string;
+    alreadyChecked?: boolean;
+  }> = async ({ kind, presaleText, spotText }) => {
+    const preNorm = String(presaleText || "全款预售").replace(/\s+/g, "").trim();
+    const spotNorm = String(spotText || "现货").replace(/\s+/g, "").trim();
+    const isMixed = (t: string) => /现货预售|预售混合|阶梯/.test(t);
+    const matchTarget = (t: string, targetKind: "presale" | "spot") => {
+      if (!t || isMixed(t)) return false;
+      if (targetKind === "presale") {
+        return (Boolean(preNorm) && t.includes(preNorm)) || /^(?:全款预售|预售模式|预售)(?:$|[（(])/.test(t);
+      }
+      return (Boolean(spotNorm) && t.includes(spotNorm)) || /^现货(?:$|[（(])/.test(t);
+    };
+    const findRadio = (targetKind: "presale" | "spot") => {
+      const hosts = [...document.querySelectorAll("label, [class*='radio-wrapper'], [role='radio']")].filter((el) => isVis(el));
+      for (const host of hosts) {
+        const txt = norm(host, true);
+        if (!matchTarget(txt, targetKind)) continue;
+        const inp = host.querySelector("input[type='radio']");
+        const cls = String(host.className || "") + " " + String(inp?.parentElement?.className || "");
+        const disabled = Boolean(
+          (inp instanceof HTMLInputElement && inp.disabled)
+          || host.getAttribute("aria-disabled") === "true"
+          || /\bdisabled\b|radio(?:-wrapper)?-disabled/i.test(cls),
+        );
+        const checked = Boolean(
+          (inp instanceof HTMLInputElement && inp.checked)
+          || host.getAttribute("aria-checked") === "true"
+          || /radio(?:-wrapper)?-checked/i.test(cls),
+        );
+        return { host, txt, disabled, checked };
+      }
+      return null;
+    };
+    const hit = findRadio(kind);
+    if (!hit) return { ok: false };
+    if (hit.disabled) return { ok: false, disabled: true, matchedLabel: hit.txt };
+    if (!hit.checked && hit.host instanceof HTMLElement) {
+      hit.host.scrollIntoView({ block: "center" });
+      hit.host.click();
+      await sleepIn(300);
+    }
+    if (kind === "presale" && /^预售(?:$|[（(])/.test(hit.txt)) {
+      const subHosts = [...document.querySelectorAll("label, [class*='radio-wrapper'], [role='radio']")].filter((el) => isVis(el));
+      const subHit = subHosts.find((el) => el !== hit.host && /^全款预售(?:$|[（(])/.test(norm(el, true)));
+      if (subHit instanceof HTMLElement) {
+        const subInp = subHit.querySelector("input[type='radio']");
+        const subCls = String(subHit.className || "") + " " + String(subInp?.parentElement?.className || "");
+        const subDisabled = Boolean((subInp instanceof HTMLInputElement && subInp.disabled) || /disabled/i.test(subCls));
+        const subChecked = Boolean((subInp instanceof HTMLInputElement && subInp.checked) || /checked/i.test(subCls));
+        if (!subDisabled && !subChecked) {
+          subHit.click();
+          await sleepIn(250);
+        }
+      }
+    }
+    return { ok: true, matchedLabel: hit.txt, alreadyChecked: hit.checked };
+  };
+  return evalInPageWithPreamble(domHelpersJs, selectShipMode, argExpr);
+}
+
 export function evalFillPresaleDays(domHelpersJs: string, daysArgExpr: string): string {
   const fillPresaleDays: (days: number) => boolean = (days) => {
-    const el = [...document.querySelectorAll("input")].find(
-      (i) => /预售|天后发货|发货天数/.test(i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")
-        && /天|请输入/.test((i.getAttribute("placeholder") || "") + (i.closest("[class*='form-item'], [class*='presale'], div, label")?.textContent || "")),
-    );
+    const el = [...document.querySelectorAll("input")].find((i) => {
+      const t = String(i.type || "text").toLowerCase();
+      if (t === "radio" || t === "checkbox" || t === "hidden" || t === "file" || t === "button" || t === "submit") return false;
+      if (!isVis(i)) return false;
+      const hostText = i.closest(".auxo-form-item, .ant-form-item, [class$='-form-item'], [class*='presale'], div, label")?.textContent || "";
+      return /预售|天后发货|发货天数/.test(hostText) && /天|请输入/.test((i.getAttribute("placeholder") || "") + hostText);
+    });
     return el ? setNative(el, String(days), true) : false;
   };
   return evalInPageWithPreamble(domHelpersJs, fillPresaleDays, daysArgExpr);
@@ -118,8 +186,9 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
       pricesFen.push(Number.isFinite(p) && p > 0 ? p : 0);
       stocks.push(Number.isFinite(st) ? st : -1);
     }
-    const preLbl = String(presaleText || "全款预售").trim();
-    const spotLbl = String(spotText || "现货").trim();
+    const preNorm = String(presaleText || "全款预售").replace(/\s+/g, "").trim();
+    const spotNorm = String(spotText || "现货").replace(/\s+/g, "").trim();
+    const isMixed = (t: string) => /现货预售|预售混合|阶梯/.test(t);
     let shipModeKind: "spot" | "presale" | undefined;
     const checkedRadios = [...document.querySelectorAll("input[type='radio']:checked, [role='radio'][aria-checked='true'], [class*='radio'][class*='checked'], [aria-pressed='true']")];
     for (const el of checkedRadios) {
@@ -128,8 +197,9 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
         || el.parentElement
         || el;
       const txt = norm(labelHost, true);
-      if (preLbl && txt.includes(preLbl.replace(/\s+/g, ""))) { shipModeKind = "presale"; break; }
-      if (spotLbl && txt.includes(spotLbl.replace(/\s+/g, ""))) { shipModeKind = "spot"; }
+      if (!txt || isMixed(txt)) continue;
+      if ((preNorm && txt.includes(preNorm)) || /^(?:全款预售|预售模式|预售)(?:$|[（(])/.test(txt)) { shipModeKind = "presale"; break; }
+      if ((spotNorm && txt.includes(spotNorm)) || /^现货(?:$|[（(])/.test(txt)) { shipModeKind = "spot"; }
     }
     const daysEl = [...document.querySelectorAll("input")].find((i) => {
       const t = String(i.type || "text").toLowerCase();

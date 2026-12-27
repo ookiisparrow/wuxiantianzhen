@@ -21,6 +21,7 @@ import {
   evalPrefillAddressModal,
   evalReadStockAfterSave,
   evalSearchGoodsList,
+  evalSelectShipMode,
   evalVerifyInputSelector,
 } from "./in-page/listingAndAddressDom.ts";
 import { evalCheckPageRiskDom, evalLocationHref } from "./in-page/pageCommon.ts";
@@ -138,14 +139,26 @@ if (VERIFY_ONLY?.candidateSelector) {
 }
 const warnings = [], errText = (e) => (e?.message ? String(e.message).slice(0, 120) : String(e || "unknown"));
 await page.fill(LOC.titleInput, SPEC.title);
-if (SPEC.shipMode?.kind === "presale") {
-  try { await page.click("text=" + (LOC.shipPresaleText || "全款预售"), { timeout: 3000 }); } catch (e) { warnings.push("切换全款预售发货模式失败：" + errText(e)); }
+if (SPEC.shipMode?.kind === "presale" || SPEC.shipMode?.kind === "spot") {
+  const shipSelArg = { kind: SPEC.shipMode.kind, presaleText: LOC.shipPresaleText || "全款预售", spotText: LOC.shipSpotText || "现货" };
+  let selRes = { ok: false, disabled: false, matchedLabel: "" };
   try {
-    const okDays = await ${evalFillPresaleDays(DOM_HELPERS_JS, "SPEC.shipMode.days")};
-    if (!okDays) warnings.push("未找到预售发货天数输入框，未能写入预售天数（" + String(SPEC.shipMode.days ?? "") + "天）");
-  } catch (e) { warnings.push("填写预售发货天数失败：" + errText(e)); }
-} else if (SPEC.shipMode?.kind === "spot") {
-  try { await page.click("text=" + (LOC.shipSpotText || "现货"), { timeout: 3000 }); } catch (e) { warnings.push("切换现货发货模式失败：" + errText(e)); }
+    selRes = await ${evalSelectShipMode(DOM_HELPERS_JS, "shipSelArg")};
+  } catch (e) {
+    warnings.push("切换发货模式失败：" + errText(e));
+  }
+  if (selRes.disabled) {
+    warnings.push("当前店铺或类目禁用了「" + (selRes.matchedLabel || (SPEC.shipMode.kind === "presale" ? "预售" : "现货")) + "」发货模式（radio disabled）");
+  } else if (!selRes.ok) {
+    const fbLabel = SPEC.shipMode.kind === "presale" ? (LOC.shipPresaleText || "全款预售") : (LOC.shipSpotText || "现货");
+    try { await page.click("text=" + fbLabel, { timeout: 3000 }); } catch (e) { warnings.push("切换" + fbLabel + "发货模式失败：" + errText(e)); }
+  }
+  if (SPEC.shipMode.kind === "presale" && !selRes.disabled) {
+    try {
+      const okDays = await ${evalFillPresaleDays(DOM_HELPERS_JS, "SPEC.shipMode.days")};
+      if (!okDays) warnings.push("未找到预售发货天数输入框，未能写入预售天数（" + String(SPEC.shipMode.days ?? "") + "天）");
+    } catch (e) { warnings.push("填写预售发货天数失败：" + errText(e)); }
+  }
 }
 if (Array.isArray(SPEC.mainImagePaths) && SPEC.mainImagePaths.length > 0) {
   try {
