@@ -84,9 +84,9 @@
       "requiresHumanGate": false,
       "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-02",
       "acceptanceSummary": "将工作站防火墙升级为按店铺角色与实测 shop_id 精准放行（local 原生放行已锁定并实测匹配的 test_shop，严拦 prod_shop；prod 严拦 test_shop），支持按店铺隔离黄金母版与 status 上报 runtimeMode，并新增 scripts/dev-flever.mjs 与 npm run dev:flever 独立端口目录隔离启动脚本。",
-      "netProdLines": 674,
+      "netProdLines": 691,
       "cloudBundleBytes": 1495371,
-      "note": "完成工作站店铺角色×实测 shop_id 精准防火墙、ego/engine/openApi 全链路探测前移与按店黄金母版隔离、status 上报 runtimeMode/activeShopProfile，以及 dev:flever 独立端口目录沙箱脚本（+674 行），云包体保持 1460.32 KiB（余量 75.68 KiB）。"
+      "note": "完成工作站店铺角色×实测 shop_id 精准防火墙、ego/engine/openApi 全链路探测前移与按店黄金母版隔离、status 上报 runtimeMode/activeShopProfile，以及 dev:flever 独立端口目录沙箱脚本（+691 行），云包体保持 1460.32 KiB（余量 75.68 KiB）。"
     },
     {
       "id": "ENV-03",

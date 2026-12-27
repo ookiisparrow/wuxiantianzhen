@@ -295,10 +295,22 @@ function runFleverCli() {
     });
   };
 
+  const onChildExit = (name, code, sig) => {
+    if (shuttingDown) return;
+    const isGracefulStop = sig === "SIGINT" || sig === "SIGTERM";
+    const exitCode = isGracefulStop ? 0 : (sig ? 1 : (code ?? 0));
+    const reason = exitCode === 0
+      ? undefined
+      : `${name} 异常退出（code=${code ?? "-"} sig=${sig ?? "-"}），联动停止另一进程`;
+    shutdown(exitCode, reason);
+  };
+
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
-  devChild.on("exit", (code, sig) => shutdown(code || 1, `dev-server 已退出（code=${code ?? "-"} sig=${sig ?? "-"}），联动停止工作站`));
-  wsChild.on("exit", (code, sig) => shutdown(code || 1, `workstation 已退出（code=${code ?? "-"} sig=${sig ?? "-"}），联动停止 dev-server`));
+  devChild.on("error", (err) => shutdown(1, `dev-server 启动失败：${err instanceof Error ? err.message : String(err)}`));
+  wsChild.on("error", (err) => shutdown(1, `workstation 启动失败：${err instanceof Error ? err.message : String(err)}`));
+  devChild.on("exit", (code, sig) => onChildExit("dev-server", code, sig));
+  wsChild.on("exit", (code, sig) => onChildExit("workstation", code, sig));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

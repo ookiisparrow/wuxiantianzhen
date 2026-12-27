@@ -65,6 +65,7 @@ import {
   type WorkstationStateSnapshot,
 } from "./engine/autopilotTypes.ts";
 import {
+  assertEnginePullAllowed,
   clearResolvedDispatchWalCardsIfDiskCleanOp,
   getEngineKnownStagingUrls,
   getValidPendingExportTaskIdOp,
@@ -1083,6 +1084,7 @@ export class WorkstationAutopilotEngine {
   createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> { return createProductFromTemplateOp(this.ctx, spec); }
   executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> { return executeDispatchWaveOp(this.ctx, opts); }
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
+    if (this.getRuntimeMode() !== "test_shop") assertEnginePullAllowed(this.ctx, "reconcile_parcels");
     return reconcileParcelsAndBillsOp(this.ctx);
   }
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> { return prepareWeaverAddressSyncOp(this.ctx, action); }

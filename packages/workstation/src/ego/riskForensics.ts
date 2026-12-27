@@ -386,7 +386,10 @@ export const normalizeLogicalShopSlot = (raw?: string): string => normalizeDoudi
 export const normalizePlatformShopId = (raw: unknown): string | undefined => normalizeDoudianPlatformShopId(raw);
 export function loadDoudianShopBindingsFromEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [slot, profile] of Object.entries(loadDoudianShopProfilesFromEnv(env))) if (profile.platformShopId) out[slot] = profile.platformShopId;
+  for (const [slot, profile] of Object.entries(loadDoudianShopProfilesFromEnv(env))) {
+    const pid = normalizePlatformShopId(profile.platformShopId);
+    if (pid) out[normalizeLogicalShopSlot(slot)] = pid;
+  }
   return out;
 }
 
