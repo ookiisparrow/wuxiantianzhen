@@ -15,6 +15,7 @@ import {
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type DoudianOutboundOrderId,
+  type DoudianShopProfile,
   type EnvStage,
   type OrderFulfillmentCard,
   type OrdersPullResult,
@@ -138,6 +139,9 @@ export interface DoudianOpenApiDriverOptions {
   fetchImpl?: typeof fetch; getLiveShopId?: () => string | undefined;
   getCloudEndpointUrl?: () => string;
   getEnvStage?: () => EnvStage | undefined;
+  getShopProfiles?: () => Readonly<Record<string, DoudianShopProfile>> | undefined;
+  getShopBindings?: () => Readonly<Record<string, string>> | undefined;
+  getObservedShopId?: () => string | undefined;
   allowLocalDbWrite?: boolean;
 }
 type OpenApiPostAddrRaw = {
@@ -191,12 +195,19 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   private checkWriteAllowed(action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget): void {
     if (!this.usesHttpTransport && !this.opts.getCloudEndpointUrl && !this.opts.getEnvStage) return;
     const cloudUrl = this.opts.getCloudEndpointUrl?.()?.trim() ?? "";
+    const shopProfiles = this.opts.getShopProfiles?.();
+    const shopBindings = this.opts.getShopBindings?.();
+    const observedShopId = this.opts.getObservedShopId?.();
     assertLiveDoudianWriteAllowed({
       cloudEndpointUrl: cloudUrl,
       doudianOrigin: this.getBaseUrl(),
       action,
       allowOverride: this.opts.allowLocalDbWrite,
       envStage: this.opts.getEnvStage?.(),
+      logicalShopId: this.getCurrentShopId(),
+      ...(observedShopId ? { observedShopId } : {}),
+      ...(shopProfiles ? { shopProfiles } : {}),
+      ...(shopBindings ? { shopBindings } : {}),
       ...(target ? { target } : {}),
     });
   }

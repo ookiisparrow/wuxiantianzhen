@@ -9,11 +9,14 @@ import {
   DOUDIAN_ORIGIN,
   inferEnvStageFromUrl,
   isCloudAuthRejection,
+  normalizeDoudianShopSlot,
+  resolveDoudianGoldenTemplate,
   validateDoudianListingDraft,
   type ChannelDriverKind,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
   type DoudianListingDraftSpec,
+  type DoudianShopProfile,
 } from "@wxtz/shared";
 import { deriveWorktreePorts } from "@wxtz/shared/worktreePorts";
 import type { WorkstationAlertNotifier } from "./alertNotifier.ts";
@@ -27,7 +30,7 @@ import { BrowserSession } from "./browserSession.ts";
 import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
-import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
+import { RiskForensicsStore, findDoudianShopProfile, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { attachCliLifecycleGuards, recordBootAndCheckRestartStorm } from "./engine/processGuards.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
@@ -103,6 +106,7 @@ export interface WorkstationServerOptions {
   openApiConfig?: DoudianOpenApiConfig; initialConfig?: Partial<WorkstationConfig>; overridePath?: string;
   statePath?: string | null; queuePath?: string | null; dispatchCheckpointPath?: string | null;
   incidentsDir?: string | null; doudianOrigin?: string; workstationToken?: string; waybillRetryDelaysMs?: readonly number[];
+  shopProfiles?: Readonly<Record<string, DoudianShopProfile>>;
   deferAutostart?: boolean;
   nowFn?: () => number;
 }
@@ -426,6 +430,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const isLiveDoudianTarget = Boolean(resolvedDoudianOrigin && !isLoopbackHttpUrl(resolvedDoudianOrigin));
 
   const browserSession = new BrowserSession({ nowFn: opts.nowFn });
+  let egoDriverRef: DoudianEgoCdpDriver | undefined;
   const transport = opts.transport ?? createEgoCliTransport({
     spaceName: process.env.WXTZ_EGO_SPACE_NAME?.trim() || "wxtz-doudian-workstation",
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
@@ -439,6 +444,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     getSourceCloudEndpointUrl: () => engineRef?.getActiveRunCloudEndpointUrl(),
     getCloudEnvStage: () => engineRef?.getCloudEnvStage(),
     getSourceEnvStage: () => engineRef?.getActiveRunEnvStage(),
+    getLogicalShopId: () => engineRef?.getConfig().doudianShopId ?? mergedInit.doudianShopId ?? "D1",
+    getShopProfiles: () => egoDriverRef?.getShopProfiles(),
+    getShopBindings: () => egoDriverRef?.getShopBindings(),
+    getObservedShopId: () => egoDriverRef?.getObservedShopId() ?? forensics.getRecentObservedShopId(),
     getPendingCancelWeaverNo: () => engineRef?.getActiveCancelPickupWeaverNo(),
     shouldAbort: () => engineRef?.isAborting() ?? false,
   });
@@ -470,6 +479,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     getCloudEnvStage: () => engineRef?.getCloudEnvStage(),
     ...(opts.waybillRetryDelaysMs ? { waybillRetryDelaysMs: opts.waybillRetryDelaysMs } : {}),
   });
+  egoDriverRef = egoDriver;
+  if (opts.shopProfiles) egoDriver.setShopProfiles(opts.shopProfiles);
   egoDriver.setForensics(forensics);
   const mergedShopBindings = { ...state.platformShopIdByShop, ...egoDriver.getShopBindings() };
   if (Object.keys(mergedShopBindings).length > 0) {
@@ -495,6 +506,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       getLiveShopId: () => engineRef?.getConfig().doudianShopId,
       getCloudEndpointUrl: () => engineRef?.getConfig().cloudEndpointUrl ?? "",
       getEnvStage: () => engineRef?.getCloudEnvStage(),
+      getShopProfiles: () => egoDriver.getShopProfiles(),
+      getShopBindings: () => egoDriver.getShopBindings(),
+      getObservedShopId: () => egoDriver.getObservedShopId(),
     })
     : undefined;
   const initialDriver: ChannelDriverKind = mergedInit.channelDriver === "doudian_openapi" && openApiDriver ? "doudian_openapi" : "ego_cdp";
@@ -579,8 +593,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     shopBindings: egoDriver.getShopBindings(),
   });
 
+  const initialShopSlot = mergedInit.doudianShopId ?? "D1";
+  const initialGoldenTemplate = resolveDoudianGoldenTemplate(
+    findDoudianShopProfile(initialShopSlot, egoDriver.getShopProfiles()),
+    {
+      templateProductId: mergedInit.templateProductId ?? DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
+      leafCategoryId: mergedInit.leafCategoryId ?? DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
+    },
+  );
   const engine = new WorkstationAutopilotEngine({
     adapter, egoDriver, cloud, forensics, browserSession,
+    ...(opts.shopProfiles ? { shopProfiles: opts.shopProfiles } : {}),
     ...(opts.alertNotifier ? { alertNotifier: opts.alertNotifier } : {}),
     ...(opts.nowFn ? { nowFn: opts.nowFn } : {}),
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
@@ -599,10 +622,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(opts.deferAutostart ? { deferAutostart: true } : {}),
     defaultHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
     initialConfig: {
-      templateProductId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
-      leafCategoryId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
       csvHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
       ...mergedInit,
+      templateProductId: initialGoldenTemplate.templateProductId,
+      leafCategoryId: initialGoldenTemplate.leafCategoryId,
       cloudEndpointUrl,
       cloudAdminToken,
       ...(deviceId ? { deviceId } : {}),
@@ -713,10 +736,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
           return engine.prepareWeaverAddressSync(parsed.action);
         }
         case "create_product": {
-          const spec = (p.spec ?? p) as unknown as DoudianListingDraftSpec;
-          if (!spec || typeof spec !== "object" || !Array.isArray(spec.skus)) {
+          const rawSpec = (p.spec ?? p) as unknown as DoudianListingDraftSpec;
+          if (!rawSpec || typeof rawSpec !== "object" || !Array.isArray(rawSpec.skus)) {
             throw new Error("建品任务缺少合法的 spec 与 skus 数组");
           }
+          const spec = engine.resolveListingDraftTemplate(rawSpec);
           const check = validateDoudianListingDraft(spec);
           if (!check.valid) throw new Error(check.errors.join("；"));
           return engine.createProductFromTemplate(spec);
@@ -991,6 +1015,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ? `http://127.0.0.1:${effectiveDevPort}/wxtz-api`
     : undefined;
   const cliInitialConfig: Partial<WorkstationConfig> = {
+    ...(env.WXTZ_DOUDIAN_SHOP_ID?.trim() ? { doudianShopId: normalizeDoudianShopSlot(env.WXTZ_DOUDIAN_SHOP_ID) } : {}),
     ...(env.WXTZ_HOT_FOLDER_DIR?.trim() ? { csvHotFolderDir: env.WXTZ_HOT_FOLDER_DIR.trim() } : {}),
     ...(defaultCloudEndpointUrl ? { cloudEndpointUrl: defaultCloudEndpointUrl } : {}),
   };

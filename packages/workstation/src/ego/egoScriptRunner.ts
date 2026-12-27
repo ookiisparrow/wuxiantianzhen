@@ -23,6 +23,7 @@ import {
   assertLiveDoudianPullAllowed,
   assertLiveDoudianWriteAllowed,
   buildForensicsDrainParams,
+  normalizePlatformShopId,
   type DoudianOutboundReadAction,
   type DoudianOutboundWriteAction,
   type ForensicsCaptchaDetectMode,
@@ -447,17 +448,31 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
   const incidentsDir = opts.incidentsDir ?? forensics?.getIncidentsDir() ?? null;
   const inPageRateOpts = resolveInPageRateBudget(opts.rateBudget);
   const nodeLimiter = new DoudianOutboundLimiter(inPageRateOpts);
+  let lastRunnerObservedShop: { shopId: string; ts: number } | undefined;
+  const getRecentRunnerObservedShopId = (maxAgeMs = 120_000): string | undefined => {
+    const cur = lastRunnerObservedShop;
+    if (!cur) return undefined;
+    return Math.abs((opts.clock?.now ?? Date.now)() - cur.ts) <= maxAgeMs ? cur.shopId : undefined;
+  };
 
   const buildCloudEnvGuardContext = () => {
     const cloudEndpointUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
     const sourceCloudEndpointUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
     const envStage = opts.getCloudEnvStage?.();
     const sourceEnvStage = opts.getSourceEnvStage?.();
+    const logicalShopId = opts.getLogicalShopId?.()?.trim() || undefined;
+    const observedShopId = opts.getObservedShopId?.() ?? forensics?.getRecentObservedShopId() ?? getRecentRunnerObservedShopId();
+    const shopProfiles = opts.getShopProfiles?.();
+    const shopBindings = opts.getShopBindings?.();
     return {
       cloudEndpointUrl,
       ...(sourceCloudEndpointUrl ? { sourceCloudEndpointUrl } : {}),
       ...(envStage ? { envStage } : {}),
       ...(sourceEnvStage ? { sourceEnvStage } : {}),
+      ...(logicalShopId ? { logicalShopId } : {}),
+      ...(observedShopId ? { observedShopId } : {}),
+      ...(shopProfiles ? { shopProfiles } : {}),
+      ...(shopBindings ? { shopBindings } : {}),
       doudianOrigin,
     };
   };
@@ -483,10 +498,12 @@ export function createEgoScriptRuntime(opts: EgoCliTransportOptions): EgoScriptR
     riskFlags?: { captchaDetected?: boolean; authRedirected?: boolean },
   ): T => {
     const meta = raw?._forensics;
+    const observedPid = normalizePlatformShopId(meta?.observedShopId);
+    if (observedPid) {
+      lastRunnerObservedShop = { shopId: observedPid, ts: (opts.clock?.now ?? Date.now)() };
+      forensics?.recordObservedShopId(observedPid);
+    }
     if (meta && forensics) {
-      if (typeof meta.observedShopId === "string" && meta.observedShopId.trim()) {
-        forensics.recordObservedShopId(meta.observedShopId);
-      }
       if (Array.isArray(meta.flightLog) && meta.flightLog.length > 0) forensics.ingestFlightBatch(meta.flightLog);
       const isCap = Boolean(riskFlags?.captchaDetected), isAuth = Boolean(riskFlags?.authRedirected);
       if (isCap || isAuth) {

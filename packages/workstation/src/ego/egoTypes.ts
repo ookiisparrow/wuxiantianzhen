@@ -13,6 +13,7 @@ import {
   type DoudianListingDraftSpec,
   type DoudianListingReadback,
   type DoudianOutboundOrderId,
+  type DoudianShopProfile,
   type EnvStage,
   type ExpectedSenderAddress,
   type FrontierPushEvent,
@@ -370,6 +371,10 @@ export interface EgoCliTransportOptions {
   browserSession?: BrowserSession;
   getCloudEndpointUrl?: () => string; getSourceCloudEndpointUrl?: () => string | undefined;
   getCloudEnvStage?: () => EnvStage | undefined; getSourceEnvStage?: () => EnvStage | undefined;
+  getLogicalShopId?: () => string | undefined;
+  getShopProfiles?: () => Readonly<Record<string, DoudianShopProfile>> | undefined;
+  getShopBindings?: () => Readonly<Record<string, string>> | undefined;
+  getObservedShopId?: () => string | undefined;
   getPendingCancelWeaverNo?: () => string | undefined;
   shouldAbort?: () => boolean;
   rateBudget?: Partial<OutboundRateBudgetConfig>;
