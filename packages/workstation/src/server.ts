@@ -57,8 +57,6 @@ import {
   applyEnvSlotToTarget,
   buildEnvRuntimeSlotFromSource,
   buildProdProfile,
-  buildStagingProfile,
-  collectKnownStagingUrls,
   isLinkedWorktreeRoot,
   isPidAlive,
   loadWorkstationExtState,
@@ -68,7 +66,6 @@ import {
   toEnvSlotKey,
   type EnvSlotFieldKey,
   type ExtendedEnvRuntimeSlot,
-  type PersistedStagingCloudProfile,
 } from "./server/stateMigrationAndLock.ts";
 import { DEFAULT_HOT_FOLDER_STABILITY_MS } from "./engine/cruiseAndStockOps.ts";
 import {
@@ -178,19 +175,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ? opts.initialConfig!.alertWebhookUrl!.trim()
     : nonEmptyStr(mergedInit.alertWebhookUrl, process.env.WXTZ_ALERT_WEBHOOK_URL);
 
-  let initialStagingProfile: PersistedStagingCloudProfile | undefined = extPersisted.stagingProfile
-    ? { ...extPersisted.stagingProfile }
-    : undefined;
-  const initialKnownStagingUrls = collectKnownStagingUrls(initialStagingProfile);
-  const inferInitialStage = (rawUrl: string) =>
-    inferEnvStageFromUrl(rawUrl, initialKnownStagingUrls.length > 0 ? { stagingUrls: initialKnownStagingUrls } : undefined);
+  const inferStage = (rawUrl: string): EnvRuntimeSlotKey => (inferEnvStageFromUrl(rawUrl) === "prod" ? "prod" : "local");
 
   let initialProdProfile: PersistedProdCloudProfile | undefined = persisted.prodProfile
     ? { ...persisted.prodProfile }
     : undefined;
   let _hydratedProdProfile = false;
   if (!initialProdProfile) {
-    if (inferInitialStage(cloudEndpointUrl) === "prod") {
+    if (inferStage(cloudEndpointUrl) === "prod") {
       initialProdProfile = buildProdProfile({
         cloudEndpointUrl,
         cloudAdminToken,
@@ -198,7 +190,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         deviceRefreshToken,
       });
       _hydratedProdProfile = true;
-    } else if (inferInitialStage(cloudEndpointUrl) !== "staging" && deviceId && deviceRefreshToken) {
+    } else if (isLoopbackHttpUrl(cloudEndpointUrl) && deviceId && deviceRefreshToken) {
       initialProdProfile = buildProdProfile({
         cloudEndpointUrl: DEFAULT_PROD_CLOUD_ENDPOINT_URL,
         deviceId,
@@ -207,19 +199,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       _hydratedProdProfile = true;
     }
   }
-  if (!initialStagingProfile && inferInitialStage(cloudEndpointUrl) === "staging") {
-    initialStagingProfile = buildStagingProfile({
-      cloudEndpointUrl,
-      cloudAdminToken,
-      deviceId,
-      deviceRefreshToken,
-    });
-  }
 
-  const initialSlotKey = toEnvSlotKey(cloudEndpointUrl, collectKnownStagingUrls(initialStagingProfile));
+  const initialSlotKey = toEnvSlotKey(cloudEndpointUrl);
   const initialEnvSlots: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = { ...(persisted.envSlots ?? {}) };
+  const hasPersistedEnvSlots = Object.keys(initialEnvSlots).length > 0;
+  const isRetiredStagingBootUrl = inferEnvStageFromUrl(cloudEndpointUrl) === "staging";
   const legacyBootSlot: PersistedEnvRuntimeSlot = buildEnvRuntimeSlotFromSource(persisted);
-  const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? legacyBootSlot;
+  const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? (hasPersistedEnvSlots || isRetiredStagingBootUrl ? {} : legacyBootSlot);
   if (!initialEnvSlots[initialSlotKey] && Object.keys(activeBootSlot).length > 0) {
     initialEnvSlots[initialSlotKey] = activeBootSlot;
   }
@@ -240,14 +226,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     pendingExportTaskMeta: persisted.pendingExportTaskMeta,
     learnedProductIdBySku: persisted.learnedProductIdBySku,
   });
-  const activeBootExtSlot: ExtendedEnvRuntimeSlot = initialEnvExtSlots[initialSlotKey] ?? (hasPersistedExtSlots ? {} : legacyBootExtSlot);
+  const activeBootExtSlot: ExtendedEnvRuntimeSlot = initialEnvExtSlots[initialSlotKey] ?? (hasPersistedExtSlots || isRetiredStagingBootUrl ? {} : legacyBootExtSlot);
   if (!initialEnvExtSlots[initialSlotKey] && Object.keys(activeBootExtSlot).length > 0) {
     initialEnvExtSlots[initialSlotKey] = activeBootExtSlot;
   }
 
   const state = {
     prodProfile: initialProdProfile,
-    stagingProfile: initialStagingProfile,
     platformShopIdByShop: { ...(extPersisted.platformShopIdByShop ?? {}) } as Record<string, string>,
     envSlots: initialEnvSlots,
     envExtSlots: initialEnvExtSlots,
@@ -272,11 +257,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   applyEnvSlotToTarget(state as Record<EnvSlotFieldKey, unknown>, activeBootSlot);
   let engineRef: WorkstationAutopilotEngine | undefined;
   let preserveProdProfileCredsInPersist = false;
-  const getKnownStagingUrls = () => collectKnownStagingUrls(state.stagingProfile);
-  const inferStageWithKnown = (rawUrl: string) => {
-    const stagingUrls = getKnownStagingUrls();
-    return inferEnvStageFromUrl(rawUrl, stagingUrls.length > 0 ? { stagingUrls } : undefined);
-  };
 
   const ENV_EXT_SLOT_FIELD_KEYS = new Set<string>([
     "exportCooldownUntil",
@@ -286,7 +266,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   ]);
 
   const syncActiveEnvSlot = (explicitKey?: EnvRuntimeSlotKey) => {
-    const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl, getKnownStagingUrls());
+    const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl);
     const slot = buildEnvRuntimeSlotFromSource(state);
     if (Object.keys(slot).length > 0) state.envSlots[key] = slot;
     else delete state.envSlots[key];
@@ -307,7 +287,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     syncOpts?: { preserveRotatedCreds?: boolean },
   ) => {
     const ep = cfg.cloudEndpointUrl.trim();
-    if (inferStageWithKnown(ep) !== "prod") return;
+    if (inferStage(ep) !== "prod" || (engineRef && engineRef.getCloudEnvStage() !== "prod")) return;
     const keepProfileCreds = Boolean(
       syncOpts?.preserveRotatedCreds &&
       state.prodProfile &&
@@ -321,35 +301,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       deviceRefreshToken: keepProfileCreds ? state.prodProfile!.deviceRefreshToken : cfg.deviceRefreshToken,
       autopilotEnabled: typeof cfg.autopilotEnabled === "boolean" ? cfg.autopilotEnabled : state.prodProfile?.autopilotEnabled,
       autopilotMode: cfg.autopilotMode ?? state.prodProfile?.autopilotMode,
-    });
-  };
-
-  const syncStagingProfileFromLiveConfig = (
-    cfg: {
-      cloudEndpointUrl: string;
-      cloudAdminToken?: string;
-      deviceId?: string;
-      deviceRefreshToken?: string;
-      autopilotEnabled?: boolean;
-      autopilotMode?: WorkstationConfig["autopilotMode"];
-    },
-    syncOpts?: { preserveRotatedCreds?: boolean },
-  ) => {
-    const ep = cfg.cloudEndpointUrl.trim();
-    if (inferStageWithKnown(ep) !== "staging") return;
-    const keepProfileCreds = Boolean(
-      syncOpts?.preserveRotatedCreds &&
-      state.stagingProfile &&
-      state.stagingProfile.cloudEndpointUrl === ep &&
-      state.stagingProfile.deviceRefreshToken?.trim(),
-    );
-    state.stagingProfile = buildStagingProfile({
-      cloudEndpointUrl: ep,
-      cloudAdminToken: keepProfileCreds ? (state.stagingProfile!.cloudAdminToken ?? cfg.cloudAdminToken) : cfg.cloudAdminToken,
-      deviceId: keepProfileCreds ? (state.stagingProfile!.deviceId ?? cfg.deviceId) : cfg.deviceId,
-      deviceRefreshToken: keepProfileCreds ? state.stagingProfile!.deviceRefreshToken : cfg.deviceRefreshToken,
-      autopilotEnabled: typeof cfg.autopilotEnabled === "boolean" ? cfg.autopilotEnabled : state.stagingProfile?.autopilotEnabled,
-      autopilotMode: cfg.autopilotMode ?? state.stagingProfile?.autopilotMode,
     });
   };
 
@@ -376,7 +327,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     if (resolvedStatePath) {
       try {
         saveWorkstationExtState(resolvedStatePath, {
-          ...(state.stagingProfile ? { stagingProfile: state.stagingProfile } : {}),
           ...(Object.keys(state.platformShopIdByShop).length ? { platformShopIdByShop: state.platformShopIdByShop } : {}),
           ...(Object.keys(state.envExtSlots).length ? { envExtSlots: state.envExtSlots } : {}),
         });
@@ -410,7 +360,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       if (next.refreshToken) deviceRefreshToken = next.refreshToken;
       if (next.deviceId) deviceId = next.deviceId;
       syncProdProfileFromLiveConfig({ cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken });
-      syncStagingProfileFromLiveConfig({ cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken });
       if (engineRef) {
         engineRef.applyRefreshedCloudToken({
           cloudAdminToken: next.token,
@@ -517,7 +466,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const wsHub = new MinimalWsHub();
   let taskQueueRef: WorkstationTaskQueue | undefined;
   const buildProdSwitchStatus = (liveCfg: WorkstationConfig): ProdSwitchStatusSnapshot => {
-    const isCurrentlyProd = inferStageWithKnown(liveCfg.cloudEndpointUrl) === "prod";
+    const isCurrentlyProd = inferStage(liveCfg.cloudEndpointUrl) === "prod";
     const profile = state.prodProfile;
     const prodEndpointUrl =
       profile?.cloudEndpointUrl ||
@@ -545,38 +494,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       prodEndpointLocked: liveCfg.prodEndpointLocked !== false,
     };
   };
-  const buildStagingSwitchStatus = (liveCfg: WorkstationConfig) => {
-    const isCurrentlyStaging = inferStageWithKnown(liveCfg.cloudEndpointUrl) === "staging";
-    const profile = state.stagingProfile;
-    const stagingEndpointUrl =
-      profile?.cloudEndpointUrl ||
-      (isCurrentlyStaging ? liveCfg.cloudEndpointUrl.trim() : (process.env.WXTZ_STAGING_API_URL?.trim() || ""));
-    const stagingToken = profile
-      ? (profile.cloudAdminToken ?? "").trim()
-      : isCurrentlyStaging
-        ? liveCfg.cloudAdminToken.trim()
-        : "";
-    const stagingDevId = profile
-      ? (profile.deviceId ?? "").trim()
-      : isCurrentlyStaging
-        ? (liveCfg.deviceId ?? "").trim()
-        : "";
-    const stagingRefresh = profile
-      ? (profile.deviceRefreshToken ?? "").trim()
-      : isCurrentlyStaging
-        ? (liveCfg.deviceRefreshToken ?? "").trim()
-        : "";
-    return {
-      stagingEndpointUrl,
-      hasStagingToken: Boolean(stagingToken),
-      hasStagingDeviceRefreshToken: Boolean(stagingDevId && stagingRefresh),
-      ...(stagingDevId ? { stagingDeviceId: stagingDevId } : {}),
-    };
-  };
   const buildCombinedEnvSlots = () => {
-    const activeKey = toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl, getKnownStagingUrls());
+    const activeKey = toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl);
     const out: Record<string, Record<string, unknown>> = {};
-    for (const key of ["prod", "staging", "local"] as const) {
+    for (const key of ["prod", "local"] as const) {
       const base = key === activeKey ? buildEnvRuntimeSlotFromSource(state) : (state.envSlots[key] ?? {});
       const ext = key === activeKey ? buildExtSlotFromFields(state) : (state.envExtSlots[key] ?? {});
       const combined = { ...base, ...ext };
@@ -588,7 +509,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(snap ?? engine.getSnapshot()),
     ...(taskQueueRef ? { queue: taskQueueRef.getSnapshot() } : {}),
     prodSwitchStatus: buildProdSwitchStatus(engine.getConfig()),
-    stagingSwitchStatus: buildStagingSwitchStatus(engine.getConfig()),
     envSlots: buildCombinedEnvSlots(),
     shopBindings: egoDriver.getShopBindings(),
   });
@@ -635,7 +555,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     },
     onConfigPersist: (cfg) => {
       syncProdProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
-      syncStagingProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
       persistNow(cfg);
     },
     onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
@@ -681,7 +600,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   });
   engineRef = engine;
   engine.setHotFolderPolicy({ scopeByEnv: true, minFileStabilityMs: DEFAULT_HOT_FOLDER_STABILITY_MS });
-  engine.setKnownStagingUrls(getKnownStagingUrls());
   openApiDriver?.setShouldAbort(() => engine.isAborting());
   for (const errInfo of pendingStateSaveErrors.splice(0)) {
     engine.recordPersistenceFailure("state_save", errInfo.statePath, errInfo.reason);
@@ -836,18 +754,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     persistNow();
   };
 
-  const clearInvalidStagingProfileCreds = () => {
-    if (!state.stagingProfile) return;
-    state.stagingProfile = {
-      cloudEndpointUrl: state.stagingProfile.cloudEndpointUrl,
-      ...(state.stagingProfile.deviceId ? { deviceId: state.stagingProfile.deviceId } : {}),
-      ...(typeof state.stagingProfile.autopilotEnabled === "boolean" ? { autopilotEnabled: state.stagingProfile.autopilotEnabled } : {}),
-      ...(state.stagingProfile.autopilotMode ? { autopilotMode: state.stagingProfile.autopilotMode } : {}),
-      updatedAt: Date.now(),
-    };
-    persistNow();
-  };
-
   const routeDeps = {
     engine,
     taskQueue,
@@ -879,14 +785,6 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     setProdProfile: (profile: PersistedProdCloudProfile | undefined) => { state.prodProfile = profile; },
     clearInvalidProdProfileCreds,
     syncProdProfileFromLiveConfig,
-    getStagingProfile: () => state.stagingProfile,
-    setStagingProfile: (profile: PersistedStagingCloudProfile | undefined) => {
-      state.stagingProfile = profile;
-      engine.setKnownStagingUrls(getKnownStagingUrls());
-    },
-    clearInvalidStagingProfileCreds,
-    syncStagingProfileFromLiveConfig,
-    getKnownStagingUrls,
     setPreserveProdProfileCreds: (val: boolean) => { preserveProdProfileCredsInPersist = val; },
     swapEnvRuntimeSlot,
     persistNow,

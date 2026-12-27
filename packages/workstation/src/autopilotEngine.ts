@@ -35,7 +35,6 @@ import {
   findDoudianShopProfile,
   isLoopbackHttpUrl,
   redactSensitiveText,
-  resolveStagingUrlsFromEnv,
   resolveWorkstationRuntimeMode,
   type ActiveShopProfileSnapshot,
 } from "./ego/riskForensics.ts";
@@ -67,7 +66,6 @@ import {
 import {
   assertEnginePullAllowed,
   clearResolvedDispatchWalCardsIfDiskCleanOp,
-  getEngineKnownStagingUrls,
   getValidPendingExportTaskIdOp,
   processPendingAutoCancelsOp,
   resumePendingExportsAndScanOp,
@@ -76,7 +74,6 @@ import {
   runSafeStockCruiseOp,
   scanCsvHotFolderOp,
   setEngineHotFolderPolicy,
-  setEngineKnownStagingUrls,
   triggerExportAndIngestOp,
   type EngineHotFolderPolicy,
 } from "./engine/cruiseAndStockOps.ts";
@@ -307,7 +304,6 @@ export class WorkstationAutopilotEngine {
     };
 
     hydrateDailySlotFailuresOp(this.ctx, opts.initialDailySlotFailures);
-    setEngineKnownStagingUrls(this.st, resolveStagingUrlsFromEnv(process.env));
     const shouldAbort = () => this.isAborting();
     if (opts.shopProfiles) opts.egoDriver.setShopProfiles?.(opts.shopProfiles);
     opts.egoDriver.setShouldAbort(shouldAbort);
@@ -384,17 +380,14 @@ export class WorkstationAutopilotEngine {
   getActiveCancelPickupWeaverNo(): string | undefined { return this.st.activeCancelPickupWeaverNo; }
 
   setHotFolderPolicy(policy: EngineHotFolderPolicy): void { setEngineHotFolderPolicy(this.st, policy); }
-  setKnownStagingUrls(urls: readonly string[]): void {
-    setEngineKnownStagingUrls(this.st, [...resolveStagingUrlsFromEnv(process.env), ...urls]);
-    this.st.resolvedCloudEnvStage = undefined;
-  }
-  getKnownStagingUrls(): readonly string[] { return getEngineKnownStagingUrls(this.st); }
 
-  getCloudEnvStage(): EnvStage {
+  getCloudEnvStage(): "local" | "prod" {
     const endpoint = this.st.config.cloudEndpointUrl.trim();
     if (isLoopbackHttpUrl(endpoint)) return "local";
-    const stagingUrls = getEngineKnownStagingUrls(this.st);
-    return this.st.resolvedCloudEnvStage ?? inferEnvStageFromUrl(endpoint, stagingUrls.length > 0 ? { stagingUrls } : undefined);
+    if (this.st.resolvedCloudEnvStage) {
+      return this.st.resolvedCloudEnvStage === "prod" ? "prod" : "local";
+    }
+    return inferEnvStageFromUrl(endpoint) === "prod" ? "prod" : "local";
   }
 
   getShopProfiles(): Readonly<Record<string, DoudianShopProfile>> {
@@ -474,10 +467,11 @@ export class WorkstationAutopilotEngine {
     if (!overview || typeof overview !== "object") return;
     const parsed = parseEnvStage((overview as { envStage?: unknown }).envStage);
     if (!parsed) return;
+    const effectiveStage: "local" | "prod" = parsed === "prod" ? "prod" : "local";
     const wasUnknown = this.st.resolvedCloudEnvStage === undefined;
-    this.st.resolvedCloudEnvStage = parsed;
+    this.st.resolvedCloudEnvStage = effectiveStage;
     if (wasUnknown && this.st.running && (!expectedEndpoint || this.st.activeRunCloudEndpointUrl === expectedEndpoint)) {
-      this.st.activeRunEnvStage = parsed;
+      this.st.activeRunEnvStage = effectiveStage;
     }
   }
 
@@ -769,8 +763,8 @@ export class WorkstationAutopilotEngine {
   }
 
   resetEnvironmentTransientState(
-    targetStage: "prod" | "local" | "staging",
-    opts?: { fromStage?: "prod" | "local" | "staging"; deferScheduleWake?: boolean },
+    targetStage: "prod" | "local",
+    opts?: { fromStage?: "prod" | "local"; deferScheduleWake?: boolean },
   ): { clearedExceptionsCount: number; resetDailySlots: boolean } {
     const st = this.st;
     const hadSlotFailures = Object.keys(st.dailySlotFailures).length > 0;
@@ -797,7 +791,7 @@ export class WorkstationAutopilotEngine {
     const envScopedBizKinds = new Set<WorkstationExceptionCard["kind"]>([
       "making_refund_alert", "dispatch_ready", "awaiting_confirm", "freight_over_limit", "dispatch_blocked",
     ]);
-    if ((targetStage === "local" || targetStage === "staging") && opts?.fromStage === "prod") {
+    if (targetStage === "local" && opts?.fromStage === "prod") {
       st.stashedProdExceptions = st.exceptions.filter((e) => envScopedBizKinds.has(e.kind)).map((e) => ({ ...e }));
       st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
     } else if (targetStage === "prod" && st.stashedProdExceptions !== null) {
@@ -811,10 +805,6 @@ export class WorkstationAutopilotEngine {
         if (!existingIds.has(saved.id)) { st.exceptions.push({ ...saved }); existingIds.add(saved.id); }
       }
       st.stashedProdExceptions = null;
-    } else if (opts?.fromStage && opts.fromStage !== targetStage && opts.fromStage !== "prod" && targetStage !== "prod") {
-      const beforeCrossPrune = st.exceptions.length;
-      st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
-      clearedExceptionsCount += beforeCrossPrune - st.exceptions.length;
     }
     if (st.riskPaused?.source === "cloud") {
       const preservedCaptchas = st.exceptions.filter((e) => e.kind === "captcha");

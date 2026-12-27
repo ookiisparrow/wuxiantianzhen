@@ -186,7 +186,7 @@ test("#19 [P0]: Doudian shop_id identity lock blocks L2 selfCheck, recovery prob
   assert.equal(dispatchSubmits, 0, "must never dispatch on mismatched shop");
 });
 
-test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local & staging, isolates envSlots, and scopes hot-folder under <dir>/<envStage>/", async () => {
+test("#20 [P0]: 2-tier DB isolation blocks live Doudian pulls/downloads on local & legacy staging URLs, isolates envSlots, and scopes hot-folder under <dir>/<envStage>/", async () => {
   await withTempDir("wxtz-pr02-env20-", async (dir) => {
     const statePath = path.join(dir, "workstation-state.json");
     const hotDir = path.join(dir, "hotfolder");
@@ -249,7 +249,6 @@ test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local
       },
     );
 
-    // 2) Staging DB + live Doudian origin also blocks pulls, reconciles, and exports
     await withEngine(
       {
         cloud: makeMockCloud({ "admin.overview": () => ({ envStage: "staging", aftersaleCases: [] }) }),
@@ -262,9 +261,10 @@ test("#20 [P0]: 3-tier DB isolation blocks live Doudian pulls/downloads on local
         },
       },
       async ({ engine }) => {
-        await assert.rejects(() => engine.runOrdersAndStockCruise({ pullOnly: true }), /LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB/);
-        await assert.rejects(() => engine.reconcileParcelsAndBills(), /LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB/);
-        await assert.rejects(() => engine.triggerExportAndIngest("aftersales"), /LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB/);
+        assert.equal(engine.getCloudEnvStage(), "local");
+        await assert.rejects(() => engine.runOrdersAndStockCruise({ pullOnly: true }), /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/);
+        await assert.rejects(() => engine.reconcileParcelsAndBills(), /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/);
+        await assert.rejects(() => engine.triggerExportAndIngest("aftersales"), /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/);
       },
     );
 
@@ -709,26 +709,13 @@ await new AsyncFunction("listTaskSpaces", "taskSpace", "claimTaskSpace", "takeOv
   });
 });
 
-test("#23 [P1]: stagingProfile persists separately from prodProfile and custom staging URLs work on /api/workstation/switch-env without 400/409 or polluting prodProfile", async () => {
-  const prevAllowed = process.env.WXTZ_ALLOWED_CLOUD_ENDPOINTS;
-  process.env.WXTZ_ALLOWED_CLOUD_ENDPOINTS = CUSTOM_STAGING_DB;
-  try {
+test("#23 [P1]: switch-env rejects retired staging target and disk state load silently ignores legacy stagingProfile / envSlots.staging", async () => {
   await withTempDir("wxtz-pr02-stg23-", async (dir) => {
     const statePath = path.join(dir, "workstation-state.json");
-    const mockCloud = makeMockCloud({
-      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" } }),
-      "admin.workstationHeartbeat": () => ({ ok: true }),
-    });
-
-    await withWorkstationServer(
-      {
-        statePath,
-        queuePath: null,
-        dispatchCheckpointPath: null,
-        doudianOrigin: TWIN_DOUDIAN,
-        cloudClient: mockCloud,
-        transport: makeTransport(),
-        initialConfig: {
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        config: {
           cloudEndpointUrl: PROD_DB,
           cloudAdminToken: "jwt_prod_keep",
           deviceId: "dev_prod_keep",
@@ -736,47 +723,46 @@ test("#23 [P1]: stagingProfile persists separately from prodProfile and custom s
           prodEndpointLocked: true,
           autopilotEnabled: true,
         },
-      },
-      async ({ req }) => {
-        // Switch prod -> custom-domain staging via /api/workstation/switch-env
-        const swStg = await req("/api/workstation/switch-env", {
-          method: "POST",
-          body: {
-            target: "staging",
-            cloudEndpointUrl: CUSTOM_STAGING_DB,
-            cloudAdminToken: "jwt_stg_1",
-            deviceId: "dev_stg_1",
-            deviceRefreshToken: "ref_stg_1",
-            runSelfCheck: false,
-          },
-        });
-        assert.equal(swStg.status, 200, "switch-env to staging must return 200 (not 400/409)");
-        const stgJson = (await swStg.json()) as {
-          ok: boolean;
-          data: {
-            target: string;
-            cloudEndpointUrl: string;
-            snapshot: {
-              cloudEnvStage: string;
-              config: { cloudEndpointUrl: string };
-              prodSwitchStatus: { prodEndpointUrl: string; prodDeviceId?: string; hasProdDeviceRefreshToken: boolean };
-              stagingSwitchStatus?: { stagingEndpointUrl: string; hasStagingToken: boolean; hasStagingDeviceRefreshToken: boolean };
-            };
-          };
-        };
-        assert.equal(stgJson.ok, true);
-        assert.equal(stgJson.data.target, "staging");
-        assert.equal(stgJson.data.snapshot.cloudEnvStage, "staging", "custom staging URL must infer as staging, not prod");
-        assert.equal(stgJson.data.snapshot.config.cloudEndpointUrl, CUSTOM_STAGING_DB);
-        assert.equal(stgJson.data.snapshot.prodSwitchStatus.prodEndpointUrl, PROD_DB, "prodProfile must NOT be polluted by custom staging URL");
-        assert.equal(stgJson.data.snapshot.prodSwitchStatus.prodDeviceId, "dev_prod_keep");
-        assert.equal(stgJson.data.snapshot.prodSwitchStatus.hasProdDeviceRefreshToken, true);
-        assert.equal(stgJson.data.snapshot.stagingSwitchStatus?.stagingEndpointUrl, CUSTOM_STAGING_DB);
-        assert.equal(stgJson.data.snapshot.stagingSwitchStatus?.hasStagingToken, true);
-      },
+        prodProfile: {
+          cloudEndpointUrl: PROD_DB,
+          cloudAdminToken: "jwt_prod_keep",
+          deviceId: "dev_prod_keep",
+          deviceRefreshToken: "ref_prod_keep",
+          updatedAt: Date.now(),
+        },
+        envSlots: {
+          prod: { syncCursors: { aftersaleWatermarkSec: 1700000100 } },
+          staging: { syncCursors: { aftersaleWatermarkSec: 1700000200 } },
+          local: { syncCursors: { aftersaleWatermarkSec: 1700000300 } },
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      `${statePath}.ext.json`,
+      JSON.stringify({
+        stagingProfile: {
+          cloudEndpointUrl: CUSTOM_STAGING_DB,
+          cloudAdminToken: "jwt_stg_legacy",
+          deviceId: "dev_stg_legacy",
+          deviceRefreshToken: "ref_stg_legacy",
+          updatedAt: Date.now(),
+        },
+        platformShopIdByShop: { D1: "1110001" },
+        envExtSlots: {
+          prod: { learnedProductIdBySku: { "TZ-SASA-01": "prod_101" } },
+          staging: { learnedProductIdBySku: { "TZ-TEST-01": "stg_999" } },
+          local: { learnedProductIdBySku: { "TZ-SASA-01": "local_101" } },
+        },
+      }),
+      "utf8",
     );
 
-    // Restart server from disk -> must STILL recognize CUSTOM_STAGING_DB as "staging" (NOT prod!) and preserve prodProfile!
+    const mockCloud = makeMockCloud({
+      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" } }),
+      "admin.workstationHeartbeat": () => ({ ok: true }),
+    });
+
     await withWorkstationServer(
       {
         statePath,
@@ -792,33 +778,170 @@ test("#23 [P1]: stagingProfile persists separately from prodProfile and custom s
         const stJson = (await stRes.json()) as {
           data: {
             cloudEnvStage: string;
-            config: { cloudEndpointUrl: string };
-            prodSwitchStatus: { prodEndpointUrl: string; prodDeviceId?: string };
-            stagingSwitchStatus?: { stagingEndpointUrl: string; hasStagingToken: boolean };
+            prodSwitchStatus: { prodEndpointUrl: string; prodDeviceId?: string; hasProdDeviceRefreshToken: boolean };
+            stagingSwitchStatus?: unknown;
+            envSlots?: Record<string, unknown>;
+            shopBindings?: Record<string, string>;
           };
         };
-        assert.equal(stJson.data.config.cloudEndpointUrl, CUSTOM_STAGING_DB);
-        assert.equal(stJson.data.cloudEnvStage, "staging", "restarted server must infer persisted stagingProfile URL as staging");
+        assert.equal(stJson.data.cloudEnvStage, "prod");
         assert.equal(stJson.data.prodSwitchStatus.prodEndpointUrl, PROD_DB);
         assert.equal(stJson.data.prodSwitchStatus.prodDeviceId, "dev_prod_keep");
-        assert.equal(stJson.data.stagingSwitchStatus?.stagingEndpointUrl, CUSTOM_STAGING_DB);
+        assert.equal(stJson.data.prodSwitchStatus.hasProdDeviceRefreshToken, true);
+        assert.equal("stagingSwitchStatus" in stJson.data, false, "stagingSwitchStatus must be retired");
+        assert.equal("staging" in (stJson.data.envSlots ?? {}), false, "envSlots.staging must be ignored");
+        assert.equal(stJson.data.shopBindings?.D1, "1110001");
 
-        // Switch staging -> prod cleanly restores prodProfile
+        const swStg = await req("/api/workstation/switch-env", {
+          method: "POST",
+          body: {
+            target: "staging",
+            cloudEndpointUrl: CUSTOM_STAGING_DB,
+            cloudAdminToken: "jwt_stg_1",
+            runSelfCheck: false,
+          },
+        });
+        assert.equal(swStg.status, 400, "switch-env target=staging must be rejected with 400");
+        const stgErr = (await swStg.json()) as { ok: boolean; code: string; message: string };
+        assert.equal(stgErr.ok, false);
+        assert.equal(stgErr.code, "VALIDATION_ERROR");
+
+        const swLocal = await req("/api/workstation/switch-env", {
+          method: "POST",
+          body: { target: "local", cloudEndpointUrl: LOCAL_DB, runSelfCheck: false },
+        });
+        assert.equal(swLocal.status, 200);
         const swProd = await req("/api/workstation/switch-env", {
           method: "POST",
           body: { target: "prod", runSelfCheck: false },
         });
         assert.equal(swProd.status, 200);
-        const prodJson = (await swProd.json()) as {
-          data: { cloudEndpointUrl: string; snapshot: { cloudEnvStage: string } };
-        };
+        const prodJson = (await swProd.json()) as { data: { cloudEndpointUrl: string; snapshot: { cloudEnvStage: string } } };
         assert.equal(prodJson.data.cloudEndpointUrl, PROD_DB);
         assert.equal(prodJson.data.snapshot.cloudEnvStage, "prod");
       },
     );
+
+    const rewrittenState = JSON.parse(fs.readFileSync(statePath, "utf8")) as { envSlots?: Record<string, unknown> };
+    const rewrittenExt = JSON.parse(fs.readFileSync(`${statePath}.ext.json`, "utf8")) as Record<string, unknown>;
+    assert.equal("staging" in (rewrittenState.envSlots ?? {}), false);
+    assert.equal("stagingProfile" in rewrittenExt, false);
+    assert.equal("staging" in ((rewrittenExt.envExtSlots as Record<string, unknown>) ?? {}), false);
   });
-  } finally {
-    if (prevAllowed === undefined) delete process.env.WXTZ_ALLOWED_CLOUD_ENDPOINTS;
-    else process.env.WXTZ_ALLOWED_CLOUD_ENDPOINTS = prevAllowed;
-  }
+});
+
+test("[ENV-03] Non-prod overview stage never overwrites persisted prodProfile, and legacy staging mirror never leaks into envSlots.local", async () => {
+  await withTempDir("env03-nonprod-", async (dir) => {
+    const statePath = path.join(dir, "workstation-state.json");
+    const CUSTOM_NONPROD_URL = "https://pre-custom.example.com/wxtz-api";
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        config: {
+          cloudEndpointUrl: CUSTOM_NONPROD_URL,
+          cloudAdminToken: "jwt_nonprod",
+          deviceId: "dev_nonprod",
+          deviceRefreshToken: "ref_nonprod",
+          autopilotEnabled: false,
+          prodEndpointLocked: false,
+        },
+        prodProfile: {
+          cloudEndpointUrl: PROD_DB,
+          cloudAdminToken: "jwt_real_prod",
+          deviceId: "dev_real_prod",
+          deviceRefreshToken: "ref_real_prod",
+          updatedAt: Date.now(),
+        },
+        envSlots: {
+          prod: { syncCursors: { aftersaleWatermarkSec: 777 } },
+          staging: { syncCursors: { aftersaleWatermarkSec: 999 } },
+        },
+        syncCursors: { aftersaleWatermarkSec: 999 },
+      }),
+      "utf8",
+    );
+
+    const mockCloud = makeMockCloud({
+      "admin.overview": () => ({ envStage: "staging", aftersaleCases: [] }),
+      "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" } }),
+      "admin.workstationHeartbeat": () => ({ ok: true }),
+    });
+
+    await withWorkstationServer(
+      {
+        statePath,
+        queuePath: null,
+        dispatchCheckpointPath: null,
+        doudianOrigin: TWIN_DOUDIAN,
+        cloudClient: mockCloud,
+        transport: makeTransport(),
+      },
+      async ({ req, ws }) => {
+        await ws.engine.syncCloudSettings();
+        await ws.engine.runOrdersAndStockCruise({ pullOnly: true }).catch(() => {});
+        assert.equal(ws.engine.getCloudEnvStage(), "local");
+
+        const cfgRes = await req("/api/workstation/config", {
+          method: "POST",
+          body: { autopilotEnabled: false },
+        });
+        assert.equal(cfgRes.status, 200);
+
+        const swLocal = await req("/api/workstation/switch-env", {
+          method: "POST",
+          body: { target: "local", cloudEndpointUrl: LOCAL_DB, runSelfCheck: false },
+        });
+        assert.equal(swLocal.status, 200);
+
+        const stRes = await req("/api/workstation/status");
+        const stJson = (await stRes.json()) as {
+          data: {
+            prodSwitchStatus: { prodEndpointUrl: string; prodDeviceId?: string };
+            syncCursors?: { aftersaleWatermarkSec?: number };
+          };
+        };
+        assert.equal(stJson.data.prodSwitchStatus.prodEndpointUrl, PROD_DB);
+        assert.equal(stJson.data.prodSwitchStatus.prodDeviceId, "dev_real_prod");
+        assert.equal(stJson.data.syncCursors?.aftersaleWatermarkSec, undefined);
+      },
+    );
+  });
+
+  await withTempDir("env03-nonprod-", async (dir) => {
+    const statePath = path.join(dir, "workstation-state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        config: {
+          cloudEndpointUrl: "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api",
+          cloudAdminToken: "jwt_legacy_stg",
+          autopilotEnabled: false,
+        },
+        envSlots: {
+          prod: { syncCursors: { aftersaleWatermarkSec: 777 } },
+          staging: { syncCursors: { aftersaleWatermarkSec: 888 } },
+        },
+        syncCursors: { aftersaleWatermarkSec: 888 },
+      }),
+      "utf8",
+    );
+    await withWorkstationServer(
+      {
+        statePath,
+        queuePath: null,
+        dispatchCheckpointPath: null,
+        doudianOrigin: TWIN_DOUDIAN,
+        cloudClient: makeMockCloud({}),
+        transport: makeTransport(),
+      },
+      async ({ req }) => {
+        const stRes = await req("/api/workstation/status");
+        const stJson = (await stRes.json()) as {
+          data: { cloudEnvStage: string; syncCursors?: { aftersaleWatermarkSec?: number } };
+        };
+        assert.equal(stJson.data.cloudEnvStage, "local");
+        assert.equal(stJson.data.syncCursors?.aftersaleWatermarkSec, undefined);
+      },
+    );
+  });
 });

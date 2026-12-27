@@ -688,7 +688,7 @@ test("W2C-8 (S5-8): selfCheck escalates to allowAppRestart=true after stage-1 re
   );
 });
 
-test("W2C-9 (S5-9): prepareWeaverAddressSync resolves cloud envStage before checking staging allowlist", async () => {
+test("W2C-9 (S5-9): prepareWeaverAddressSync resolves cloud envStage before checking local/prod write firewall", async () => {
   let prefillCalled = false;
   const cloud = makeMockCloud({ "admin.overview": () => ({ envStage: "staging" }) });
   const transport = makeTransport({
@@ -722,7 +722,7 @@ test("W2C-9 (S5-9): prepareWeaverAddressSync resolves cloud envStage before chec
           detail: "文三路 1 号",
           smartFillLine: "林姨 13800138000 浙江省杭州市西湖区文三路 1 号",
         }),
-        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
+        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
       );
       assert.equal(prefillCalled, false);
     },

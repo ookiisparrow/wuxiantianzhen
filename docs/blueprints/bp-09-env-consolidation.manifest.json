@@ -92,7 +92,7 @@
       "id": "ENV-03",
       "title": "清理总控台与工作站僵尸 staging 逻辑",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": false,
       "dependsOn": ["ENV-02"],
@@ -132,7 +132,10 @@
       "branch": "refactor/env-03-retire-admin-workstation-staging",
       "requiresHumanGate": false,
       "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-03",
-      "acceptanceSummary": "总控台收口为本机演练与线上正式两档（历史 staging 存储安全回落 local，清晰显示本地仿真/备店实测/线上正式模式），工作站移除 stagingProfile/staging 白名单死代码并静默兼容旧状态文件，净减生产代码且相关测试全绿。"
+      "acceptanceSummary": "总控台收口为本机演练与线上正式两档（历史 staging 存储安全回落 local，清晰显示本地仿真/备店实测/线上正式模式），工作站移除 stagingProfile/staging 白名单死代码并静默兼容旧状态文件，净减生产代码且相关测试全绿。",
+      "netProdLines": -539,
+      "cloudBundleBytes": 1495371,
+      "note": "总控台收口为 local/prod 两档并清晰展示本地仿真/备店实测/线上正式运行模式，历史 staging/cloud 存储安全回落 local；工作站彻底删除 stagingProfile、switch-env staging 与 staging 白名单死代码并静默兼容旧状态文件（净减 -539 行），云包体保持 1460.32 KiB（余量 75.68 KiB）。"
     },
     {
       "id": "ENV-04",

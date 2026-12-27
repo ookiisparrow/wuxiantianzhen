@@ -382,43 +382,36 @@ test("[W-F4, W-F5, W-F6, W-F7ab, W-F10, W-F11b] Ambiguous RPC targets, WAL corru
     /售后分页采集不完整/,
   );
 
-  const prevAllowWeavers = process.env.WXTZ_STAGING_DOUDIAN_ALLOWLIST_WEAVER_NOS;
-  process.env.WXTZ_STAGING_DOUDIAN_ALLOWLIST_WEAVER_NOS = "ZJ26001";
-  try {
-    await withEngine(
-      {
-        cloud: makeMockCloud({
-          "admin.overview": () => ({ envStage: "staging" }),
-          "admin.listDoudianDispatchQueue": () => ({
-            groups: [
-              {
-                weaverId: "usr_missing_no",
-                weaverNo: "",
-                doudianAddrSyncState: "synced",
-                doudianAddressAlias: "天真发件-ZJ26001",
-                packageCount: 1,
-                unscheduledPackageCount: 1,
-                commaOrderIds: "6948000001",
-                unscheduledCommaOrderIds: "6948000001",
-              },
-            ],
-          }),
+  await withEngine(
+    {
+      cloud: makeMockCloud({
+        "admin.overview": () => ({ envStage: "staging" }),
+        "admin.listDoudianDispatchQueue": () => ({
+          groups: [
+            {
+              weaverId: "usr_missing_no",
+              weaverNo: "",
+              doudianAddrSyncState: "synced",
+              doudianAddressAlias: "天真发件-ZJ26001",
+              packageCount: 1,
+              unscheduledPackageCount: 1,
+              commaOrderIds: "6948000001",
+              unscheduledCommaOrderIds: "6948000001",
+            },
+          ],
         }),
-        initialConfig: {
-          cloudEndpointUrl: "https://staging-env.service.tcloudbase.com/wxtz-api",
-          cloudAdminToken: "jwt",
-          autoSkipBadAddress: true,
-        },
-        doudianOrigin: "https://fxg.jinritemai.com",
+      }),
+      initialConfig: {
+        cloudEndpointUrl: "https://staging-env.service.tcloudbase.com/wxtz-api",
+        cloudAdminToken: "jwt",
+        autoSkipBadAddress: true,
       },
-      async ({ engine }) => {
-        await assert.rejects(() => engine.executeDispatchWave({ mode: "full_auto" }), /白名单|staging|__MISSING_WEAVER_NO__|禁止/);
-      },
-    );
-  } finally {
-    if (prevAllowWeavers === undefined) delete process.env.WXTZ_STAGING_DOUDIAN_ALLOWLIST_WEAVER_NOS;
-    else process.env.WXTZ_STAGING_DOUDIAN_ALLOWLIST_WEAVER_NOS = prevAllowWeavers;
-  }
+      doudianOrigin: "https://fxg.jinritemai.com",
+    },
+    async ({ engine }) => {
+      await assert.rejects(() => engine.executeDispatchWave({ mode: "full_auto" }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);
+    },
+  );
 
   await withWorkstationServer({}, async ({ ws, req }) => {
     const origIsRunning = ws.engine.isRunning.bind(ws.engine);

@@ -746,17 +746,19 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   bOrd.onUnload();
 });
 
-test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI controls, disabled unconfigured prod & getActiveDbMode", async () => {
+test("Admin Console 2-tier DB switcher (local / prod) & runtimeMode display: syntax, UI controls, disabled unconfigured prod & getActiveDbMode", async () => {
   for (const rel of ["packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/console.js"]) {
     execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
   }
   const viewsSrc = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Views.js"), "utf8");
-  for (const attr of ['data-switch-db="local"', 'data-switch-db="staging"', 'data-switch-db="prod"']) {
+  for (const attr of ['data-switch-db="local"', 'data-switch-db="prod"']) {
     assert.ok(viewsSrc.includes(attr), `f3b3Views.js missing ${attr}`);
   }
+  assert.equal(viewsSrc.includes('data-switch-db="staging"'), false, "staging switch button must be retired");
   assert.match(viewsSrc, /本机测试/);
-  assert.match(viewsSrc, /线上测试/);
   assert.match(viewsSrc, /线上正式/);
+  assert.match(viewsSrc, /本地仿真/);
+  assert.match(viewsSrc, /备店实测/);
   assert.match(viewsSrc, /正式云环境尚未配置/);
 
   const prevLocation = (globalThis as any).location;
@@ -764,33 +766,24 @@ test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI cont
     const coreHref = pathToFileURL(path.join(ROOT, "packages/admin/src/f3b3Core.js")).href;
     const core = (await import(coreHref)) as {
       STATE: Record<string, any>;
-      DEFAULT_STAGING_API_URL: string;
+      DEFAULT_PROD_API_URL: string;
       getActiveDbMode: () => string;
     };
+    assert.equal("DEFAULT_STAGING_API_URL" in core, false, "DEFAULT_STAGING_API_URL must be retired");
+    assert.equal("STAGING_JWT_SESSION_KEY" in core, false, "STAGING_JWT_SESSION_KEY must be retired");
+    assert.equal("hasDistinctStagingEndpoint" in core, false, "hasDistinctStagingEndpoint must be retired");
+
     (globalThis as any).location = { protocol: "http:", hostname: "127.0.0.1", origin: "http://127.0.0.1:3880" };
     core.STATE.localDevApiUrl = "http://127.0.0.1:3880/wxtz-api";
-    core.STATE.stagingApiUrl = core.DEFAULT_STAGING_API_URL;
     core.STATE.prodApiUrl = "";
     core.STATE.serverEnvStage = "";
 
     core.STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
     assert.equal(core.getActiveDbMode(), "local");
 
-    core.STATE.endpointUrl = core.DEFAULT_STAGING_API_URL;
-    assert.equal(core.getActiveDbMode(), "staging");
-
     core.STATE.prodApiUrl = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
     core.STATE.endpointUrl = core.STATE.prodApiUrl;
     assert.equal(core.getActiveDbMode(), "prod");
-
-    (globalThis as any).location = {
-      protocol: "https:",
-      hostname: "wxtz-staging-disabled.tcloudbaseapp.com",
-      origin: "https://wxtz-staging-disabled.tcloudbaseapp.com",
-    };
-    core.STATE.serverEnvStage = "";
-    core.STATE.endpointUrl = core.DEFAULT_STAGING_API_URL;
-    assert.equal(core.getActiveDbMode(), "staging");
 
     (globalThis as any).location = {
       protocol: "https:",
@@ -800,8 +793,8 @@ test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI cont
     core.STATE.endpointUrl = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
     assert.equal(core.getActiveDbMode(), "prod");
 
-    core.STATE.serverEnvStage = "staging";
-    assert.equal(core.getActiveDbMode(), "staging");
+    core.STATE.serverEnvStage = "local";
+    assert.equal(core.getActiveDbMode(), "local");
   } finally {
     if (prevLocation === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLocation;

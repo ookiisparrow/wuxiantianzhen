@@ -8,11 +8,11 @@ const [coreMod, viewsMod, consoleMod] = await Promise.all([
 ].map((u) => import(new URL(u, import.meta.url).href)));
 
 const {
+  DB_MODE_STORAGE_KEY,
   DEFAULT_PROD_API_URL,
-  DEFAULT_STAGING_API_URL,
   STATE,
+  bootstrapEndpoint,
   computeDualEnvState,
-  hasDistinctStagingEndpoint,
   resetSensitiveAdminState,
   runWorkstationSelfCheckApi,
   syncCredentialsToWorkstation,
@@ -110,7 +110,6 @@ function resetEnvTestState() {
   STATE.localDevApiUrl = "http://127.0.0.1:3880/wxtz-api";
   STATE.localDevAdminToken = FAKE_LOCAL_JWT;
   STATE.prodApiUrl = DEFAULT_PROD_API_URL;
-  STATE.stagingApiUrl = DEFAULT_STAGING_API_URL;
   STATE.workstationToken = "ws_tok_valid_test";
   STATE.wsOnline = false;
   STATE.wsSnapshot = null;
@@ -125,7 +124,7 @@ function resetEnvTestState() {
   STATE.pendingProdSwitchAfterLogin = false;
 }
 
-test("computeDualEnvState() distinguishes all 6 dual-end states across HTTPS prod and local loopback origins", () => {
+test("computeDualEnvState() distinguishes dual-end states and workstation runtimeMode (dev_sim / test_shop / prod)", () => {
   const prevLoc = (globalThis as any).location;
   try {
     resetEnvTestState();
@@ -186,16 +185,24 @@ test("computeDualEnvState() distinguishes all 6 dual-end states across HTTPS pro
     STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
     STATE.wsSnapshot = {
       cloudEnvStage: "local",
+      runtimeMode: "dev_sim",
+      activeShopProfile: { logicalShopId: "D1", role: "sim", label: "D1（本地仿真）" },
       config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", prodEndpointLocked: true },
     };
     const localDrill = computeDualEnvState();
     assert.equal(localDrill.kind, "local_drill");
+    assert.equal(localDrill.runtimeMode, "dev_sim");
 
-    STATE.endpointUrl = DEFAULT_STAGING_API_URL;
-    STATE.wsOnline = false;
-    STATE.wsSnapshot = null;
-    const stagingDrill = computeDualEnvState();
-    assert.equal(stagingDrill.kind, "staging_drill");
+    STATE.wsSnapshot = {
+      cloudEnvStage: "local",
+      runtimeMode: "test_shop",
+      activeShopProfile: { logicalShopId: "FLEVER", role: "test_shop", label: "flever 备店" },
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", prodEndpointLocked: true },
+    };
+    const testShopDrill = computeDualEnvState();
+    assert.equal(testShopDrill.kind, "local_drill");
+    assert.equal(testShopDrill.runtimeMode, "test_shop");
+    assert.equal(testShopDrill.activeShopLabel, "flever 备店");
   } finally {
     if (prevLoc === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLoc;
@@ -535,30 +542,88 @@ test("Clicking #btnEnvCapsule toggles #envCapsulePopover, Escape closes it, and 
   }
 });
 
-test("Duplicate stagingApiUrl===prodApiUrl stays hidden, 4-gear pause/wake works in 1 click, and offline loopback auto-wakes :3881 on switch-to-prod", async () => {
+test("2-tier switcher omits staging, displays runtimeMode (dev_sim / test_shop / prod), falls back legacy staging storage to local, and 4-gear pause/wake + offline auto-wake work", async () => {
   const prevFetch = globalThis.fetch;
   const prevLoc = (globalThis as any).location;
+  const prevLocalStorage = (globalThis as any).localStorage;
+  const prevSessionStorage = (globalThis as any).sessionStorage;
   const dom = installDom();
   const calls: Array<{ url: string; method: string; body: any }> = [];
 
   try {
     resetEnvTestState();
-    (globalThis as any).location = { protocol: "http:", hostname: "127.0.0.1", origin: "http://127.0.0.1:3880" };
-    STATE.endpointUrl = DEFAULT_PROD_API_URL;
-    STATE.adminToken = FAKE_PROD_JWT;
-    STATE.stagingApiUrl = DEFAULT_PROD_API_URL;
-    STATE.prodApiUrl = DEFAULT_PROD_API_URL;
+    const lsMap = new Map<string, string>([[DB_MODE_STORAGE_KEY, "staging"]]);
+    const ssMap = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => lsMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { lsMap.set(k, String(v)); },
+      removeItem: (k: string) => { lsMap.delete(k); },
+    };
+    (globalThis as any).sessionStorage = {
+      getItem: (k: string) => ssMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { ssMap.set(k, String(v)); },
+      removeItem: (k: string) => { ssMap.delete(k); },
+    };
+    (globalThis as any).location = { protocol: "http:", hostname: "127.0.0.1", origin: "http://127.0.0.1:3880", port: "3880", search: "" };
+    STATE.endpointUrl = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
+    STATE.adminToken = "";
+    globalThis.fetch = (async (u: any) => {
+      const url = String(u);
+      if (url.endsWith("/__dev/bootstrap")) {
+        return jsonResp({
+          mode: "local-dev",
+          apiUrl: "http://127.0.0.1:3880/wxtz-api",
+          adminToken: FAKE_LOCAL_JWT,
+          prodApiUrl: DEFAULT_PROD_API_URL,
+        });
+      }
+      if (url.endsWith("/__dev/workstation-token")) return jsonResp({ token: "ws_tok_valid_test" });
+      return jsonResp({ ok: true, data: {} });
+    }) as typeof fetch;
+
+    await bootstrapEndpoint();
+    assert.equal(lsMap.get(DB_MODE_STORAGE_KEY), "local", "legacy staging localStorage must fall back to local");
+    assert.equal(STATE.endpointUrl, "http://127.0.0.1:3880/wxtz-api", "legacy staging endpoint must reset to local dev API");
+    assert.equal(STATE.adminToken, FAKE_LOCAL_JWT);
+
     STATE.wsOnline = true;
     STATE.wsSnapshot = {
       running: false,
+      cloudEnvStage: "local",
+      runtimeMode: "test_shop",
+      activeShopProfile: { logicalShopId: "FLEVER", role: "test_shop", label: "flever 备店" },
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", prodEndpointLocked: true, autopilotEnabled: true, autopilotMode: "confirm_once" },
+    };
+    renderAll();
+    assert.doesNotMatch(dom.appRoot.innerHTML, /data-switch-db="staging"/);
+    assert.match(dom.appRoot.innerHTML, /备店实测 · flever 备店/);
+    assert.match(dom.appRoot.innerHTML, /当前为备店实测模式（flever 备店）/);
+
+    STATE.wsSnapshot = {
+      running: false,
+      cloudEnvStage: "local",
+      runtimeMode: "dev_sim",
+      activeShopProfile: { logicalShopId: "D1", role: "sim", label: "D1（本地仿真）" },
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", prodEndpointLocked: true, autopilotEnabled: true, autopilotMode: "confirm_once" },
+    };
+    renderAll();
+    assert.match(dom.appRoot.innerHTML, /本地仿真 · 抖店禁写/);
+
+    STATE.endpointUrl = DEFAULT_PROD_API_URL;
+    STATE.adminToken = FAKE_PROD_JWT;
+    STATE.prodApiUrl = DEFAULT_PROD_API_URL;
+    STATE.wsSnapshot = {
+      running: false,
       cloudEnvStage: "prod",
+      runtimeMode: "prod",
+      activeShopProfile: { logicalShopId: "D1", role: "prod_shop", label: "D1（正式店铺）" },
       config: { cloudEndpointUrl: DEFAULT_PROD_API_URL, prodEndpointLocked: true, autopilotEnabled: true, autopilotMode: "confirm_once" },
       prodSwitchStatus: { prodEndpointUrl: DEFAULT_PROD_API_URL, hasProdToken: true, hasProdDeviceRefreshToken: true, prodEndpointLocked: true },
     };
 
-    assert.equal(hasDistinctStagingEndpoint(), false);
     renderAll();
-    assert.match(dom.appRoot.innerHTML, /data-switch-db="staging"[^>]*hidden disabled/);
+    assert.doesNotMatch(dom.appRoot.innerHTML, /data-switch-db="staging"/);
+    assert.match(dom.appRoot.innerHTML, /线上正式 · 助手同步/);
     assert.match(dom.appRoot.innerHTML, /data-mode="pause"/);
 
     globalThis.fetch = (async (u: any, init?: RequestInit) => {
@@ -648,6 +713,10 @@ test("Duplicate stagingApiUrl===prodApiUrl stays hidden, 4-gear pause/wake works
     globalThis.fetch = prevFetch;
     if (prevLoc === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLoc;
+    if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = prevLocalStorage;
+    if (prevSessionStorage === undefined) delete (globalThis as any).sessionStorage;
+    else (globalThis as any).sessionStorage = prevSessionStorage;
     dom.restore();
     resetEnvTestState();
   }
@@ -724,6 +793,80 @@ test("PROD_AUTH_REQUIRED and failed switch-env(local) never leak stale cross-env
     if (prevLoc === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLoc;
     dom.restore();
+    resetEnvTestState();
+  }
+});
+
+test("ENV-03 regression: multi-tab stale staging endpoint resets cleanly on loopback & tcloudbaseapp, and offline ws hides activeShopLabel", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevLoc = (globalThis as any).location;
+  const prevLs = (globalThis as any).localStorage;
+  const prevSs = (globalThis as any).sessionStorage;
+  const makeStore = (init: Record<string, string> = {}) => {
+    const map = new Map<string, string>(Object.entries(init));
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, String(v)); },
+      removeItem: (k: string) => { map.delete(k); },
+    };
+  };
+  const STALE_STAGING_URL = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
+  const STALE_STAGING_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdGdfdXNlciJ9.sig_stg";
+
+  try {
+    resetEnvTestState();
+    const ls = makeStore({ [DB_MODE_STORAGE_KEY]: "local" });
+    (globalThis as any).localStorage = ls;
+    (globalThis as any).sessionStorage = makeStore();
+    (globalThis as any).location = { protocol: "http:", hostname: "127.0.0.1", origin: "http://127.0.0.1:3880" };
+    STATE.endpointUrl = STALE_STAGING_URL;
+    STATE.adminToken = STALE_STAGING_JWT;
+    globalThis.fetch = (async (u: any) => {
+      if (String(u).includes("/__dev/bootstrap")) {
+        return jsonResp({ mode: "local-dev", apiUrl: "http://127.0.0.1:3880/wxtz-api", adminToken: FAKE_LOCAL_JWT });
+      }
+      return jsonResp({ token: "" });
+    }) as typeof fetch;
+
+    await bootstrapEndpoint();
+    assert.equal(STATE.endpointUrl, "http://127.0.0.1:3880/wxtz-api");
+    assert.equal(STATE.adminToken, FAKE_LOCAL_JWT);
+
+    resetEnvTestState();
+    const lsHosted = makeStore({ [DB_MODE_STORAGE_KEY]: "staging" });
+    (globalThis as any).localStorage = lsHosted;
+    (globalThis as any).sessionStorage = makeStore();
+    (globalThis as any).location = {
+      protocol: "https:",
+      hostname: "cloud1-d8g0zdtwsc86f0ed8-1557746601.tcloudbaseapp.com",
+      origin: "https://cloud1-d8g0zdtwsc86f0ed8-1557746601.tcloudbaseapp.com",
+    };
+    STATE.endpointUrl = STALE_STAGING_URL;
+    STATE.adminToken = STALE_STAGING_JWT;
+
+    await bootstrapEndpoint();
+    assert.equal(lsHosted.getItem(DB_MODE_STORAGE_KEY), "local");
+    assert.equal(STATE.endpointUrl, DEFAULT_PROD_API_URL);
+    assert.equal(STATE.adminToken, "");
+
+    STATE.wsOnline = false;
+    STATE.wsSnapshot = {
+      cloudEnvStage: "local",
+      runtimeMode: "test_shop",
+      activeShopProfile: { logicalShopId: "flever", role: "test_shop", label: "flever 备店", platformShopIdBound: true },
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api" },
+    };
+    const dualOffline = computeDualEnvState();
+    assert.equal(dualOffline.activeShopLabel, "");
+    assert.equal(dualOffline.runtimeMode, "prod");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevLoc === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLoc;
+    if (prevLs === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = prevLs;
+    if (prevSs === undefined) delete (globalThis as any).sessionStorage;
+    else (globalThis as any).sessionStorage = prevSs;
     resetEnvTestState();
   }
 });

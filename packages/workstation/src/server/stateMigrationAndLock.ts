@@ -8,7 +8,6 @@ import type { WorkstationConfig } from "../autopilotEngine.ts";
 import {
   normalizeLogicalShopSlot,
   normalizePlatformShopId,
-  resolveStagingUrlsFromEnv,
 } from "../ego/riskForensics.ts";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
 import {
@@ -256,13 +255,9 @@ export function applyEnvSlotToTarget(
   }
 }
 
-export function toEnvSlotKey(rawUrl: string, stagingUrls?: readonly string[]): EnvRuntimeSlotKey {
-  const effectiveStaging = stagingUrls?.length ? stagingUrls : resolveStagingUrlsFromEnv();
-  const stage = inferEnvStageFromUrl(rawUrl, effectiveStaging.length > 0 ? { stagingUrls: effectiveStaging } : undefined);
-  return stage === "prod" || stage === "staging" ? stage : "local";
+export function toEnvSlotKey(rawUrl: string): EnvRuntimeSlotKey {
+  return inferEnvStageFromUrl(rawUrl) === "prod" ? "prod" : "local";
 }
-
-export type PersistedStagingCloudProfile = PersistedProdCloudProfile;
 
 export interface ExtendedEnvRuntimeSlot {
   exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
@@ -272,34 +267,11 @@ export interface ExtendedEnvRuntimeSlot {
 }
 
 export interface WorkstationExtState {
-  stagingProfile?: PersistedStagingCloudProfile;
   platformShopIdByShop?: Record<string, string>;
   envExtSlots?: Partial<Record<EnvRuntimeSlotKey, ExtendedEnvRuntimeSlot>>;
 }
 
 const VALID_EXPORT_KINDS = new Set<DoudianExportReportKind>(["orders", "aftersales", "parcels", "shipping_bills"]);
-
-function sanitizeProfile(raw: unknown): PersistedStagingCloudProfile | undefined {
-  if (!isRecord(raw)) return undefined;
-  const cloudEndpointUrl = typeof raw.cloudEndpointUrl === "string" ? raw.cloudEndpointUrl.trim() : "";
-  if (!cloudEndpointUrl) return undefined;
-  const cloudAdminToken = typeof raw.cloudAdminToken === "string" ? raw.cloudAdminToken.trim() : "";
-  const deviceId = typeof raw.deviceId === "string" ? raw.deviceId.trim() : "";
-  const deviceRefreshToken = typeof raw.deviceRefreshToken === "string" ? raw.deviceRefreshToken.trim() : "";
-  const mode = raw.autopilotMode === "assist_fill" || raw.autopilotMode === "confirm_once" || raw.autopilotMode === "full_auto"
-    ? raw.autopilotMode
-    : undefined;
-  const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : Date.now();
-  return {
-    cloudEndpointUrl,
-    ...(cloudAdminToken ? { cloudAdminToken } : {}),
-    ...(deviceId ? { deviceId } : {}),
-    ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
-    ...(typeof raw.autopilotEnabled === "boolean" ? { autopilotEnabled: raw.autopilotEnabled } : {}),
-    ...(mode ? { autopilotMode: mode } : {}),
-    updatedAt,
-  };
-}
 
 function sanitizeExtSlot(raw: unknown): ExtendedEnvRuntimeSlot | undefined {
   if (!isRecord(raw)) return undefined;
@@ -356,8 +328,6 @@ export function loadWorkstationExtState(statePath?: string | null): WorkstationE
   const parsed = readJsonSafe(`${statePath}.ext.json`);
   if (!isRecord(parsed)) return {};
   const out: WorkstationExtState = {};
-  const sp = sanitizeProfile(parsed.stagingProfile);
-  if (sp) out.stagingProfile = sp;
   if (isRecord(parsed.platformShopIdByShop)) {
     const bindings: Record<string, string> = {};
     for (const [k, v] of Object.entries(parsed.platformShopIdByShop)) {
@@ -369,7 +339,7 @@ export function loadWorkstationExtState(statePath?: string | null): WorkstationE
   }
   if (isRecord(parsed.envExtSlots)) {
     const slots: Partial<Record<EnvRuntimeSlotKey, ExtendedEnvRuntimeSlot>> = {};
-    for (const k of ["prod", "staging", "local"] as const) {
+    for (const k of ["prod", "local"] as const) {
       const s = sanitizeExtSlot(parsed.envExtSlots[k]);
       if (s) slots[k] = s;
     }
@@ -381,33 +351,6 @@ export function loadWorkstationExtState(statePath?: string | null): WorkstationE
 export function saveWorkstationExtState(statePath: string | null | undefined, ext: WorkstationExtState): void {
   if (!statePath) return;
   writeFileAtomic0600(`${statePath}.ext.json`, `${JSON.stringify(ext, null, 2)}\n`);
-}
-
-export function collectKnownStagingUrls(
-  stagingProfile?: PersistedStagingCloudProfile,
-  extraUrls?: readonly string[],
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const out: string[] = [];
-  const add = (raw?: string) => {
-    const clean = String(raw ?? "").trim();
-    if (clean && !out.includes(clean)) out.push(clean);
-  };
-  add(stagingProfile?.cloudEndpointUrl);
-  for (const u of resolveStagingUrlsFromEnv(env)) add(u);
-  for (const u of extraUrls ?? []) add(u);
-  return out;
-}
-
-export function buildStagingProfile(input: {
-  cloudEndpointUrl: string;
-  cloudAdminToken?: string;
-  deviceId?: string;
-  deviceRefreshToken?: string;
-  autopilotEnabled?: boolean;
-  autopilotMode?: WorkstationConfig["autopilotMode"];
-}): PersistedStagingCloudProfile {
-  return buildProdProfile(input);
 }
 
 export function buildProdProfile(input: {

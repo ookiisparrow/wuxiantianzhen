@@ -1,9 +1,9 @@
 import { html, setHtml, setOuterHtml } from "./safeHtml.js";
 import {
-  APP_BUILD_DATE, APP_VERSION, DB_MODE_META, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
-  byteLen, calcProductEconomics, computeDualEnvState, fenToInputYuan, fenToYuan,
+  APP_BUILD_DATE, APP_VERSION, DB_MODE_META, FORBIDDEN_TITLE_WORDS, NAV_TABS, RUNTIME_MODE_META, STATE,
+  STITCH_VIDEOS, byteLen, calcProductEconomics, computeDualEnvState, fenToInputYuan, fenToYuan,
   formatCstDateTime, formatEndpointShort, getActiveDbMode, getParentNavKey, getYarnLib,
-  hasDistinctStagingEndpoint, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
+  isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
 } from "./f3b3Core.js";
 import {
   badge, btn, btnSet, byId, cardBox, copyPill, emptyRow, fldGrid, fldIn, foldBox, fx6, getActivePart,
@@ -581,12 +581,13 @@ const ICO_ALERT = html`<svg aria-hidden="true" width="14" height="14" viewBox="0
 const ICO_SHIELD = html`<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>`;
 const ICO_CHECK = html`<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M20 6 9 17l-5-5"/></svg>`;
 
-/** @param {import("./adminTypes.d.ts").DualEnvState} dual @param {boolean} hasProd @param {boolean} hasStaging @returns {SafeHtml} */
-function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
+/** @param {import("./adminTypes.d.ts").DualEnvState} dual @param {boolean} hasProd @returns {SafeHtml} */
+function renderEnvCapsuleAndPopover(dual, hasProd) {
   const dbMode = dual.webMode;
   const prodTitle = hasProd
     ? "线上正式库（生产环境，允许全部真实抖店写操作）"
     : "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
+  const runtimeMeta = RUNTIME_MODE_META[dual.runtimeMode] || RUNTIME_MODE_META.dev_sim;
   let capCls = "st-prod";
   let capLabel = dual.wsOnline ? "线上正式 · 助手同步" : "线上正式";
   if (STATE.envSwitching) {
@@ -601,12 +602,12 @@ function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
   } else if (dual.kind === "split_web_local_ws_prod") {
     capCls = "st-brand";
     capLabel = "网页本机 · 助手锁在正式";
+  } else if (dual.kind === "local_drill" && dual.runtimeMode === "test_shop") {
+    capCls = "st-brand";
+    capLabel = dual.activeShopLabel ? `备店实测 · ${dual.activeShopLabel}` : "备店实测 · 本机库";
   } else if (dual.kind === "local_drill") {
     capCls = "st-local";
-    capLabel = "本机测试 · 抖店禁写";
-  } else if (dual.kind === "staging_drill") {
-    capCls = "st-brand";
-    capLabel = "线上测试 · 云端预发";
+    capLabel = "本地仿真 · 抖店禁写";
   }
   const showLock = !STATE.envSwitching && dual.prodLocked && (dual.kind === "prod_synced" || dual.kind === "split_web_local_ws_prod");
   const webMeta = /** @type {Record<string, { shortLabel: string; label: string; badgeCls: string }>} */ (DB_MODE_META)[dbMode] || DB_MODE_META.local;
@@ -621,11 +622,11 @@ function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
   } else if (dual.kind === "split_ws_on_local") {
     wsBadgeCls = "b-err"; wsBadgeTxt = "脑裂异常";
   } else if (dual.wsStage === "prod") {
-    wsBadgeCls = "b-ok"; wsBadgeTxt = "正式在线";
+    wsBadgeCls = "b-ok"; wsBadgeTxt = "线上正式";
+  } else if (dual.runtimeMode === "test_shop") {
+    wsBadgeCls = "b-brand"; wsBadgeTxt = "备店实测";
   } else if (dual.wsStage === "local") {
-    wsBadgeCls = "b-warn"; wsBadgeTxt = "本机演练";
-  } else if (dual.wsStage === "staging") {
-    wsBadgeCls = "b-brand"; wsBadgeTxt = "线上测试";
+    wsBadgeCls = "b-warn"; wsBadgeTxt = "本地仿真";
   } else {
     wsBadgeCls = "b-ok"; wsBadgeTxt = "在线";
   }
@@ -640,8 +641,7 @@ function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
     : "";
   const switchGroupHtml = isLoopbackOriginPage()
     ? html`<div class="env-switch env-switch-full" id="envSwitchGroup" role="group" aria-label="切换数据库环境">
-        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local" ? "true" : "false"}" type="button" title="本机测试库（演练环境，严禁向真实抖店写操作）">本机测试</button>
-        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging" ? "true" : "false"}" type="button"${hasStaging ? "" : html` hidden disabled`} title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
+        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local" ? "true" : "false"}" type="button" title="本机测试库（支持本地仿真或已锁定测试备店实测，严禁操作主店）">本机测试</button>
         <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod" ? "true" : "false"}" type="button"${hasProd ? "" : html` disabled`} title="${prodTitle}">线上正式</button>
       </div>`
     : "";
@@ -711,6 +711,13 @@ function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
             <span class="mono-code">${dual.wsOnline ? (dual.wsEndpointShort || "未配置") : "未连接"}</span>
           </div>
         </div>
+        <div class="env-dual-row">
+          <span class="env-dual-k">运行模式</span>
+          <div class="env-dual-v">
+            ${badge(runtimeMeta.badgeCls, runtimeMeta.label)}
+            ${dual.activeShopLabel ? html`<span class="mono-code">${dual.activeShopLabel}</span>` : ""}
+          </div>
+        </div>
       </div>
       ${lockRow}
       ${switchGroupHtml}
@@ -752,9 +759,14 @@ function renderEnvRescueBanner(dual, hasProd) {
     </div>`;
   }
   if (dual.kind === "local_drill") {
-    return html`<div id="envRescueBanner" class="env-rescue-banner is-warn">
+    const isTestShop = dual.runtimeMode === "test_shop";
+    const bannerCls = isTestShop ? "is-brand" : "is-warn";
+    const bannerTitle = isTestShop
+      ? `当前为备店实测模式${dual.activeShopLabel ? `（${dual.activeShopLabel}）` : ""} · 数据落本机测试库，正式主店与正式云库已隔离`
+      : "当前为本地仿真演练 · 真实抖店巡航与写操作已自动暂停隔离（正式 30 天免密凭证独立保留）";
+    return html`<div id="envRescueBanner" class="env-rescue-banner ${bannerCls}">
       <div class="env-rescue-inner">
-        <div class="env-rescue-left">${ICO_SHIELD}<div class="env-rescue-text"><strong class="env-rescue-title">当前为本机测试演练 · 真实抖店巡航与写操作已自动暂停隔离（正式 30 天免密凭证独立保留）</strong></div></div>
+        <div class="env-rescue-left">${ICO_SHIELD}<div class="env-rescue-text"><strong class="env-rescue-title">${bannerTitle}</strong></div></div>
         ${hasProd ? html`<div class="fx g6 shrink0"><button class="btn btn-ok btn-xs tap-btn" id="btnOneClickSwitchProd" data-one-click-prod type="button">一键切回正式云端</button></div>` : ""}
       </div>
     </div>`;
@@ -797,9 +809,8 @@ export function renderAll() {
   const tabHtml = (tabs.get(STATE.tab) || renderSettingsHub)();
   const primaryTabs = NAV_TABS.filter((x) => x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
   const hasProd = Boolean(STATE.prodApiUrl);
-  const hasStaging = hasDistinctStagingEndpoint();
   const dual = computeDualEnvState();
-  const envHtml = renderEnvCapsuleAndPopover(dual, hasProd, hasStaging);
+  const envHtml = renderEnvCapsuleAndPopover(dual, hasProd);
   const rescueBannerHtml = renderEnvRescueBanner(dual, hasProd);
   const navBtns = primaryTabs.map((item) => {
     const act = activeParent === item.key, pill = item.key === "inbox" && openCnt > 0 ? html`<span class="nav-count-pill tabular">${openCnt}</span>` : "";

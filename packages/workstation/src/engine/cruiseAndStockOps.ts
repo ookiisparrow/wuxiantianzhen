@@ -31,7 +31,7 @@ import { isBrowserDisconnectError } from "./livenessGuard.ts";
 import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./poisonOrderAlerts.ts";
 import {
   buildHotFolderErrorAlert, computeExportWindowSec, computeSafeStockCruiseTargets,
-  filterStagingSafeStockTargets, resolveSafeStockCloudSettings,
+  resolveSafeStockCloudSettings,
 } from "./scheduleBoundary.ts";
 
 export const DEFAULT_HOT_FOLDER_STABILITY_MS = 2500;
@@ -42,23 +42,14 @@ export interface EngineHotFolderPolicy {
 }
 
 const engineHotFolderPolicyMap = new WeakMap<EngineMutableState, EngineHotFolderPolicy>();
-const engineKnownStagingUrlsMap = new WeakMap<EngineMutableState, readonly string[]>();
 
 export function setEngineHotFolderPolicy(st: EngineMutableState, policy: EngineHotFolderPolicy): void {
   engineHotFolderPolicyMap.set(st, { ...policy });
 }
 
-export function setEngineKnownStagingUrls(st: EngineMutableState, urls: readonly string[]): void {
-  engineKnownStagingUrlsMap.set(st, [...new Set(urls.map((u) => String(u ?? "").trim()).filter(Boolean))]);
-}
-
-export function getEngineKnownStagingUrls(st: EngineMutableState): readonly string[] {
-  return engineKnownStagingUrlsMap.get(st) ?? [];
-}
-
 function hasAnyEnvSubdirOnDisk(baseDir: string): boolean {
   if (!baseDir || !fs.existsSync(baseDir)) return false;
-  for (const stage of ["local", "staging", "prod"] as const) {
+  for (const stage of ["local", "prod"] as const) {
     const sub = path.join(baseDir, stage);
     if (!fs.existsSync(sub)) continue;
     try {
@@ -100,7 +91,6 @@ export function assertEnginePullAllowed(ctx: EngineContext, action: DoudianOutbo
     doudianOrigin: origin,
     action,
     envStage: ctx.getCloudEnvStage(),
-    stagingUrls: getEngineKnownStagingUrls(st),
     logicalShopId: st.config.doudianShopId,
     ...(observedShopId ? { observedShopId } : {}),
     shopProfiles: ctx.getShopProfiles(),
@@ -537,7 +527,6 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
         const msg = errMsg(fwErr);
         ctx.log("warn", `已按环境安全红线跳过自动取消抖店未揽收寄件单（${displayOid}）：${msg}`);
         anyRemainingOrFailed = true;
-        if (msg.startsWith("LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB")) continue;
         break;
       }
       try {
@@ -917,9 +906,8 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
   return ctx.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async (token) => {
     const planSrc = st.config.cloudEndpointUrl.trim(), initialStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
     const stockOrigin = ctx.resolveFirewallDoudianOrigin("stock_update");
-    const knownStagingUrls = getEngineKnownStagingUrls(st);
     await ctx.ensureLiveShopIdentity("安全库存巡航", token);
-    if (stockOrigin && !isLoopbackHttpUrl(stockOrigin) && resolveEffectiveWriteStage({ cloudEndpointUrl: planSrc, envStage: initialStage, stagingUrls: knownStagingUrls }) === "local") {
+    if (stockOrigin && !isLoopbackHttpUrl(stockOrigin) && resolveEffectiveWriteStage({ cloudEndpointUrl: planSrc, envStage: initialStage }) === "local") {
       ctx.assertEngineWriteAllowed("stock_update", { sourceCloudEndpointUrl: planSrc, sourceEnvStage: initialStage });
     }
     if (!st.cloud) throw new Error("未连接云端后台，无法获取安全库存水位");
@@ -947,24 +935,11 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       ctx.pushException({ kind: "tax_redline", severity: taxSeverity, title: "个体户月度免税红线自动刹车已触发", detail: brakeHitReason });
       ctx.notifyHumanAlert("tax_redline", "无限天真 · 月度免税红线自动刹车已触发", brakeHitReason, taxSeverity);
     }
-    let effectiveTargets = targets;
-    const effectiveStage = resolveEffectiveWriteStage({ cloudEndpointUrl: st.config.cloudEndpointUrl.trim(), sourceCloudEndpointUrl: planSrc, envStage: ctx.getCloudEnvStage(), sourceEnvStage: planSrcStage, stagingUrls: knownStagingUrls });
-    if (effectiveStage === "staging" && stockOrigin && !isLoopbackHttpUrl(stockOrigin)) {
-      const { allowed, skipped } = filterStagingSafeStockTargets(targets, process.env);
-      if (skipped.length > 0) ctx.log("warn", `线上测试库（staging）安全红线：已跳过 ${skipped.length} 款非白名单正式商品库存写入（${skipped.map((s) => s.skuCode).slice(0, 5).join("、")}）`);
-      if (allowed.length === 0) {
-        ctx.assertEngineWriteAllowed("stock_update", {
-          sourceCloudEndpointUrl: planSrc, sourceEnvStage: planSrcStage,
-          target: { productIds: targets.map((t) => t.productId).filter((s): s is string => Boolean(s)), skuCodes: targets.map((t) => t.skuCode).filter(Boolean) },
-        });
-      }
-      effectiveTargets = allowed;
-    }
     ctx.assertEngineWriteAllowed("stock_update", {
       sourceCloudEndpointUrl: planSrc, sourceEnvStage: planSrcStage,
-      target: { productIds: effectiveTargets.map((t) => t.productId).filter((s): s is string => Boolean(s)), skuCodes: effectiveTargets.map((t) => t.skuCode).filter(Boolean) },
+      target: { productIds: targets.map((t) => t.productId).filter((s): s is string => Boolean(s)), skuCodes: targets.map((t) => t.skuCode).filter(Boolean) },
     });
-    const res = await deps.opts.adapter.syncProductSafeStocks(effectiveTargets, { lockToken: token });
+    const res = await deps.opts.adapter.syncProductSafeStocks(targets, { lockToken: token });
     const syncedAt = deps.nowFn();
     st.lastStockSync = res; st.lastAutoStockCruiseAt = syncedAt;
     if (res.readbackMismatches.length > 0) {
@@ -974,13 +949,13 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       ctx.notifyHumanAlert("stock_mismatch", `无限天真 · 库存校准 ${res.readbackMismatches.length} 项未对齐`, mismatchDetail, "critical", [...res.readbackMismatches].sort().slice(0, 5).join(","));
       for (const d of res.details ?? []) {
         if (d.action === "updated" || d.action === "skipped_aligned") {
-          const target = effectiveTargets.find((t) => t.skuCode === d.skuCode);
+          const target = targets.find((t) => t.skuCode === d.skuCode);
           if (target) st.lastSyncedTargetStockBySku.set(target.skuCode, target.targetStock);
         }
       }
     } else {
       st.nextAutoStockCruiseAt = syncedAt + 60 * 60_000;
-      for (const t of effectiveTargets) st.lastSyncedTargetStockBySku.set(t.skuCode, t.targetStock);
+      for (const t of targets) st.lastSyncedTargetStockBySku.set(t.skuCode, t.targetStock);
     }
     deps.opts.onStockCruiseStatePersist?.({ lastAutoStockCruiseAt: st.lastAutoStockCruiseAt, lastSyncedTargetStockBySku: Object.fromEntries(st.lastSyncedTargetStockBySku.entries()) });
     ctx.log("ok", `安全库存巡航完成：更新 ${res.updated} 款，已对齐 ${res.skippedAligned} 款，异常 ${res.readbackMismatches.length} 项`);

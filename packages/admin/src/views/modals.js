@@ -107,7 +107,7 @@ export function renderAuthModalBody() {
   const el = byId("authModalBody"), cfg = getSettingsDefaults(), dbMode = getActiveDbMode();
   const modeMeta = DB_MODE_META[dbMode] || DB_MODE_META.local;
   const envBadge = badge(modeMeta.badgeCls, modeMeta.label);
-  const showPersist30d = dbMode !== "local" || STATE.pendingProdSwitchAfterLogin;
+  const showPersist30d = dbMode === "prod" || STATE.pendingProdSwitchAfterLogin;
   const errHtml = STATE.authInlineError
     ? html`<div id="authInlineError" class="field-error" role="alert">${STATE.authInlineError}</div>`
     : "";
