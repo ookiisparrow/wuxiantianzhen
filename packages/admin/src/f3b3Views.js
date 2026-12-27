@@ -645,6 +645,18 @@ function renderEnvCapsuleAndPopover(dual, hasProd) {
         <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod" ? "true" : "false"}" type="button"${hasProd ? "" : html` disabled`} title="${prodTitle}">线上正式</button>
       </div>`
     : "";
+  const activeShopSlot = String(STATE.wsSnapshot?.activeShopProfile?.logicalShopId || STATE.wsSnapshot?.config?.doudianShopId || "D1").trim().toUpperCase();
+  const isFleverActive = dual.runtimeMode === "test_shop" || activeShopSlot === "FLEVER";
+  const shopSwitchHtml = isLoopbackOriginPage() && dbMode === "local" && STATE.wsOnline
+    ? html`<div class="col g4">
+        <div class="kv-line"><span class="q-sub" style="font-size:11px;font-weight:600">切换操作抖店店铺</span><span class="q-sub" style="font-size:11px">${isFleverActive ? "真店实测已锁定备店" : "主店仅仿真禁写"}</span></div>
+        <div class="env-switch env-switch-full" id="envShopSwitchGroup" role="group" aria-label="切换操作抖店店铺">
+          <button class="env-btn is-local${!isFleverActive ? " active" : ""}" data-switch-shop="D1" aria-pressed="${!isFleverActive ? "true" : "false"}" type="button" title="主店 D1（本机测试库下严禁真实操作抖店）">主店 D1（本地仿真）</button>
+          <button class="env-btn${isFleverActive ? " active" : ""}" data-switch-shop="FLEVER" aria-pressed="${isFleverActive ? "true" : "false"}" type="button" title="切到已绑定数字店铺 ID 的备店 FLEVER 进行真店实测">备店 FLEVER（真店实测）</button>
+        </div>
+        <button class="btn btn-ghost btn-compact w100 tap-btn" data-open-flever-panel type="button">配置备店档案与实测台</button>
+      </div>`
+    : "";
   const curMode = STATE.mode === "full" ? "full" : STATE.mode === "assist" ? "assist" : "confirm";
   const wsAutoOn = STATE.wsSnapshot ? STATE.wsSnapshot.config?.autopilotEnabled !== false : true;
   const canClickGear = STATE.wsOnline || isLoopbackOriginPage();
@@ -721,6 +733,7 @@ function renderEnvCapsuleAndPopover(dual, hasProd) {
       </div>
       ${lockRow}
       ${switchGroupHtml}
+      ${shopSwitchHtml}
       ${modeSwitchHtml}
       ${oneClickCta}
       ${pairRow}

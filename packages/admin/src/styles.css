@@ -346,6 +346,7 @@ dialog.modal-dialog::backdrop { background: rgba(17, 24, 39, 0.56); }
 .yarn-grid-modal { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 9px; }
 .kpi-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .kpi-val { font-size: 18px; font-weight: 600; margin-top: 4px; letter-spacing: -0.02em; }
+.price-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .price-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .modal-dialog.modal-instant { margin-top: 10vh; padding: 0; background: transparent; border: none; max-width: 540px; width: calc(100vw - 24px); }
 .spotlight-card { padding: 0 !important; gap: 0 !important; overflow: hidden; border-radius: 20px !important; }
@@ -367,7 +368,7 @@ dialog.modal-dialog::backdrop { background: rgba(17, 24, 39, 0.56); }
 @media (max-width: 760px) {
   .glass-topbar-inner { grid-template-columns: 1fr auto; } .desktop-nav-seg { display: none; } .mobile-nav-row { display: flex; }
   .mobile-nav-row .seg-nav { width: 100%; } .mobile-nav-row .seg-nav-btn { flex: 1; justify-content: center; min-height: 36px; }
-  .price-grid-3 { grid-template-columns: 1fr; } .grouped-input, .grouped-select, .spotlight-bar input { font-size: 16px; min-height: 44px; }
+  .price-grid-2, .price-grid-3 { grid-template-columns: 1fr; } .grouped-input, .grouped-select, .spotlight-bar input { font-size: 16px; min-height: 44px; }
   .hide-sm { display: none !important; }
   .env-rescue-banner { padding: 8px 12px; }
   .env-capsule { max-width: 210px; }

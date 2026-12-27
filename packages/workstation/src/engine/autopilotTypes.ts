@@ -114,6 +114,7 @@ export interface WorkstationStateSnapshot {
   cloudEnvStage: EnvStage;
   runtimeMode: WorkstationRuntimeMode;
   activeShopProfile: ActiveShopProfileSnapshot;
+  shopProfiles?: Record<string, DoudianShopProfile>;
   config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken" | "alertWebhookUrl"> & {
     hasCloudToken: boolean;
     hasDeviceRefreshToken: boolean;
@@ -253,6 +254,7 @@ export interface WorkstationAutopilotEngineOptions {
   initialLastSyncedTargetStockBySku?: Record<string, number>;
   onStateChange?: (snap: WorkstationStateSnapshot) => void;
   onConfigPersist?: (cfg: WorkstationConfig) => void;
+  onShopProfilesPersist?: (next: Record<string, DoudianShopProfile>) => void;
   onCloudSettingsPersist?: (next: CloudWorkstationSettings | undefined) => void;
   onDailySchedulePersist?: (sched: DailySchedulePersist) => void;
   onDailySlotFailuresPersist?: (failures: PersistedDailySlotFailures) => void;

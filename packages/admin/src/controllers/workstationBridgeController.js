@@ -15,6 +15,15 @@ import {
   runAction, safeRenderAll, showToast, val, warnCatch,
 } from "./uiFeedback.js";
 
+import {
+  SHOP_PROFILE_INPUT_IDS, handleOpenFleverPanel, handleRunFleverDrill, handleSaveShopProfiles,
+  handleSwitchWorkstationShop,
+} from "./shopProfileController.js";
+
+export {
+  handleOpenFleverPanel, handleRunFleverDrill, handleSaveShopProfiles, handleSwitchWorkstationShop,
+};
+
 /** @type {Record<string, "assist_fill" | "confirm_once" | "full_auto">} */
 export const MODE_TO_WS = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
 
@@ -987,8 +996,14 @@ function isEditingTextInput(root) {
 function wsConfigSignature(snap) {
   const c = snap?.config;
   if (!c || typeof c !== "object") return "";
+  const sp = snap?.shopProfiles && typeof snap.shopProfiles === "object"
+    ? Object.keys(snap.shopProfiles).sort().map((k) => {
+      const p = snap.shopProfiles?.[k];
+      return `${k}:${p?.role ?? ""}:${p?.platformShopId ?? ""}:${p?.templateProductId ?? ""}:${p?.leafCategoryId ?? ""}:${p?.label ?? ""}`;
+    }).join(",")
+    : "";
   return [
-    c.autopilotEnabled, c.autopilotMode, c.syncMode,
+    c.autopilotEnabled, c.autopilotMode, c.syncMode, c.doudianShopId,
     c.primaryCarrier, c.fallbackCarrier, c.maxFreightFen,
     c.reconcileTimeCst, c.morningDispatchTimeCst, c.dispatchTimeCst,
     c.enableAutoStockCruise,
@@ -997,6 +1012,7 @@ function wsConfigSignature(snap) {
     c.alertWebhookEnabled, c.hasAlertWebhook, c.alertWebhookMasked,
     c.hasDeviceRefreshToken, c.deviceId,
     snap?.cloudEnvStage, snap?.runtimeMode, snap?.activeShopProfile?.logicalShopId, snap?.activeShopProfile?.role,
+    snap?.activeShopProfile?.platformShopIdBound, sp,
     c.cloudEndpointUrl, c.prodEndpointLocked,
     snap?.prodSwitchStatus?.prodEndpointLocked, snap?.prodSwitchStatus?.hasProdDeviceRefreshToken,
   ].map((v) => String(v ?? "")).join("|");
@@ -1016,9 +1032,13 @@ export const handleWorkstationWsUpdate = () => {
   const dualChanged = dualSig !== lastWsDualSig;
   const onWatchTab = STATE.tab === "inbox" || STATE.tab === "settings";
   const root = $("appRoot");
-  const editing = isEditingTextInput(root);
+  const activeElBefore = /** @type {(Element & import("../adminTypes.d.ts").AdminControlFields) | null} */ (
+    typeof document !== "undefined" ? document.activeElement : null
+  );
+  const editingShopCard = Boolean(activeElBefore?.closest?.("#shopProfilesCard") && isEditingTextInput(root));
+  const editing = isEditingTextInput(root) || editingShopCard;
   const needFullRender = (dualChanged && !editing) || (isAdminAuthed() && (
-    (onlineChanged && onWatchTab)
+    (onlineChanged && onWatchTab && !editingShopCard)
     || (!editing && onWatchTab && (cfgChanged || (excChanged && STATE.tab === "inbox")))
   ));
   if (needFullRender) {
@@ -1027,15 +1047,20 @@ export const handleWorkstationWsUpdate = () => {
     lastWsExcSig = excSig;
     lastWsDualSig = dualSig;
     const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
-    /** @type {(Element & import("../adminTypes.d.ts").AdminControlFields) | null} */
-    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-    const activeDraft = activeEl && root?.contains?.(activeEl) && activeEl.id && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
-      ? { id: activeEl.id, value: activeEl.value, start: activeEl.selectionStart, end: activeEl.selectionEnd }
+    const shopDrafts = editingShopCard
+      ? SHOP_PROFILE_INPUT_IDS.map((id) => /** @type {const} */ ([id, String($(id)?.value ?? "")]))
+      : [];
+    const activeDraft = activeElBefore && root?.contains?.(activeElBefore) && activeElBefore.id && (activeElBefore.tagName === "INPUT" || activeElBefore.tagName === "TEXTAREA")
+      ? { id: activeElBefore.id, value: activeElBefore.value, start: activeElBefore.selectionStart, end: activeElBefore.selectionEnd }
       : null;
     safeRenderAll();
     if (webhookDraft) {
       const nextWebhook = $("inpWsAlertWebhook");
       if (nextWebhook && !nextWebhook.value) nextWebhook.value = webhookDraft;
+    }
+    for (const [id, v] of shopDrafts) {
+      const nextInp = $(id);
+      if (nextInp && !nextInp.disabled) nextInp.value = v;
     }
     if (activeDraft) {
       const nextEl = $(activeDraft.id);

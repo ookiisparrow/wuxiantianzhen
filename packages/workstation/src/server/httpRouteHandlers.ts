@@ -1,18 +1,22 @@
 import type http from "node:http";
 import {
+  DEFAULT_TEST_SHOP_SLOT,
   inferEnvStageFromUrl,
   isAllowedExternalEndpointUrl,
+  normalizeDoudianPlatformShopId,
   normalizeDoudianShopId,
+  normalizeDoudianShopSlot,
   resolveDoudianShopRole,
   validateDoudianListingDraft,
   type DoudianExportReportKind,
   type DoudianListingDraftSpec,
+  type DoudianShopProfile,
   type StockSyncTarget,
   type WeaverAddressSyncAction,
 } from "@wxtz/shared";
 import type { WorkstationAutopilotEngine, WorkstationConfig } from "../autopilotEngine.ts";
 import type { WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
-import { isLoopbackHttpUrl, redactSensitiveText, type RiskForensicsStore } from "../ego/riskForensics.ts";
+import { findDoudianShopProfile, isLoopbackHttpUrl, redactSensitiveText, type RiskForensicsStore } from "../ego/riskForensics.ts";
 import { isBlockedProdCredentialWipe } from "../engine/livenessGuard.ts";
 import { errMsg, isRecord } from "../fsUtils.ts";
 import {
@@ -43,6 +47,7 @@ const BOOL_CONFIG_KEYS = [
 ] as const;
 const TIME_CST_CONFIG_KEYS = ["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"] as const;
 const TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const NUMERIC_DOUDIAN_ID_RE = /^[1-9]\d{0,31}$/;
 const POS_INT_CONFIG_KEYS = ["syncIntervalMin", "maxFreightFen"] as const;
 const VALID_AUTOPILOT_MODES = new Set<string>(["assist_fill", "confirm_once", "full_auto"]);
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
@@ -297,8 +302,19 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       const effectiveEndpoint = typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim()
         ? body.cloudEndpointUrl.trim()
         : liveBefore.cloudEndpointUrl.trim();
-      if (inferStage(effectiveEndpoint) === "prod" && resolveDoudianShopRole(String(body.doudianShopId), engine.getShopProfiles()) === "test_shop") {
+      const targetSlot = normalizeDoudianShopSlot(String(body.doudianShopId));
+      const currentProfiles = engine.getShopProfiles();
+      const targetProfile = findDoudianShopProfile(targetSlot, currentProfiles);
+      const targetRole = resolveDoudianShopRole(targetSlot, currentProfiles);
+      const isTestShopSlot = targetRole === "test_shop" || (targetSlot === DEFAULT_TEST_SHOP_SLOT && !targetProfile);
+      if (inferStage(effectiveEndpoint) === "prod" && isTestShopSlot) {
         return errJson(res, 409, "SHOP_MISMATCH", `当前连接线上正式库（prod），严禁切换至测试备店 ${String(body.doudianShopId).trim()}（role=test_shop）`);
+      }
+      if (isTestShopSlot) {
+        const boundPid = normalizeDoudianPlatformShopId(targetProfile?.platformShopId);
+        if (!boundPid || !NUMERIC_DOUDIAN_ID_RE.test(boundPid)) {
+          return badReq(res, "请先填写并保存测试备店的真实数字店铺 ID，再切换到备店实测");
+        }
       }
       if (switchEnvInFlight) {
         return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再切换抖店店铺");
@@ -725,11 +741,98 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     }
   };
 
+  const handleShopProfiles: RouteHandler = async (req, res) => {
+    if (switchEnvInFlight || engine.isRunning() || taskQueue.getSnapshot().counts.running > 0) {
+      return errJson(res, 409, "WORKSTATION_BUSY", "工作站正在执行任务或切换环境，请稍后再修改抖店店铺档案");
+    }
+    const body = await readJsonBody(req);
+    const stringFields = ["d1PlatformShopId", "testShopSlot", "testShopLabel", "testPlatformShopId", "testTemplateProductId", "testLeafCategoryId"] as const;
+    for (const k of stringFields) {
+      if (body[k] !== undefined && typeof body[k] !== "string") {
+        return badReq(res, `${k} 必须为字符串`);
+      }
+    }
+    const readTrimmed = (k: (typeof stringFields)[number]): string | undefined =>
+      typeof body[k] === "string" ? body[k].trim() : undefined;
+    const d1PlatformShopId = readTrimmed("d1PlatformShopId");
+    const testPlatformShopId = readTrimmed("testPlatformShopId");
+    const testTemplateProductId = readTrimmed("testTemplateProductId");
+    const testLeafCategoryId = readTrimmed("testLeafCategoryId");
+    const testShopLabel = readTrimmed("testShopLabel");
+    const rawTestSlot = readTrimmed("testShopSlot");
+
+    if (d1PlatformShopId && !NUMERIC_DOUDIAN_ID_RE.test(d1PlatformShopId)) {
+      return badReq(res, "主店 D1 店铺 ID 必须为正整数数字 ID");
+    }
+    if (testPlatformShopId && !NUMERIC_DOUDIAN_ID_RE.test(testPlatformShopId)) {
+      return badReq(res, "测试备店店铺 ID 必须为正整数数字 ID");
+    }
+    if (testTemplateProductId && !NUMERIC_DOUDIAN_ID_RE.test(testTemplateProductId)) {
+      return badReq(res, "备店黄金母版商品 ID 必须为正整数数字 ID");
+    }
+    if (testLeafCategoryId && !NUMERIC_DOUDIAN_ID_RE.test(testLeafCategoryId)) {
+      return badReq(res, "备店叶子类目 ID 必须为正整数数字 ID");
+    }
+    const testSlot = rawTestSlot ? normalizeDoudianShopSlot(rawTestSlot) : DEFAULT_TEST_SHOP_SLOT;
+    const existing = engine.getShopProfiles();
+    if (testSlot === "D1" || testSlot === "D2" || existing[testSlot]?.role === "prod_shop") {
+      return badReq(res, `测试备店槽位不能覆盖正式主店槽位（${testSlot}）`);
+    }
+
+    const effectiveD1Pid = d1PlatformShopId !== undefined ? d1PlatformShopId : (existing.D1?.platformShopId ?? "");
+    const effectiveTestPid = testPlatformShopId !== undefined ? testPlatformShopId : (existing[testSlot]?.platformShopId ?? "");
+    const prodIds = new Set<string>();
+    if (effectiveD1Pid) prodIds.add(effectiveD1Pid);
+    for (const [k, prof] of Object.entries(existing)) {
+      const slot = normalizeDoudianShopSlot(prof?.logicalShopId || k);
+      if (slot === "D1" || !prof || prof.role !== "prod_shop") continue;
+      const pid = normalizeDoudianPlatformShopId(prof.platformShopId);
+      if (pid) prodIds.add(pid);
+    }
+    if (effectiveTestPid && prodIds.has(effectiveTestPid)) {
+      return badReq(res, "测试备店店铺 ID 不能与正式主店店铺 ID 相同");
+    }
+
+    const merged: Record<string, DoudianShopProfile> = {};
+    for (const [k, prof] of Object.entries(existing)) {
+      if (!prof) continue;
+      const slot = normalizeDoudianShopSlot(prof.logicalShopId || k);
+      merged[slot] = { ...prof, logicalShopId: slot };
+    }
+    if (d1PlatformShopId !== undefined || merged.D1) {
+      const { platformShopId: _omitD1, ...d1Rest } = merged.D1 ?? { logicalShopId: "D1", role: "prod_shop" as const };
+      merged.D1 = {
+        ...d1Rest,
+        logicalShopId: "D1",
+        role: "prod_shop",
+        ...(effectiveD1Pid ? { platformShopId: effectiveD1Pid } : {}),
+      };
+    }
+    const prevTest = merged[testSlot];
+    const nextTestTpl = testTemplateProductId !== undefined ? testTemplateProductId : (prevTest?.templateProductId ?? "");
+    const nextTestCat = testLeafCategoryId !== undefined ? testLeafCategoryId : (prevTest?.leafCategoryId ?? "");
+    const nextTestLabel = testShopLabel !== undefined
+      ? (testShopLabel.slice(0, 80) || "flever 备店")
+      : (prevTest?.label || "flever 备店");
+    merged[testSlot] = {
+      logicalShopId: testSlot,
+      role: "test_shop",
+      label: nextTestLabel,
+      ...(effectiveTestPid ? { platformShopId: effectiveTestPid } : {}),
+      ...(nextTestTpl ? { templateProductId: nextTestTpl } : {}),
+      ...(nextTestCat ? { leafCategoryId: nextTestCat } : {}),
+    };
+
+    engine.updateShopProfiles(merged);
+    return okJson(res, deps.buildStatePayload());
+  };
+
   return {
     "GET /api/workstation/status": (_req, res) =>
       okJson(res, deps.buildStatePayload(), { service: "wxtz-workstation", wsClients: wsHub.clientCount, openApiConfigured: deps.hasOpenApiDriver }),
     "POST /api/workstation/config": handleConfig,
     "POST /api/config": handleConfig,
+    "POST /api/workstation/shop-profiles": handleShopProfiles,
     "POST /api/workstation/switch-env": handleSwitchEnv,
     "POST /api/workstation/alert/test": async (req, res) => {
       const body = await readJsonBody(req);

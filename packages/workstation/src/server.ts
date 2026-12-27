@@ -9,6 +9,7 @@ import {
   DOUDIAN_ORIGIN,
   inferEnvStageFromUrl,
   isCloudAuthRejection,
+  loadDoudianShopProfilesFromEnv,
   normalizeDoudianShopSlot,
   resolveDoudianGoldenTemplate,
   validateDoudianListingDraft,
@@ -245,6 +246,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const state = {
     prodProfile: initialProdProfile,
+    shopProfiles: persisted.shopProfiles ? { ...persisted.shopProfiles } : (undefined as Record<string, DoudianShopProfile> | undefined),
     platformShopIdByShop: { ...(extPersisted.platformShopIdByShop ?? {}) } as Record<string, string>,
     envSlots: initialEnvSlots,
     envExtSlots: initialEnvExtSlots,
@@ -321,6 +323,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     const ok = saveWorkstationState(resolvedStatePath, {
       config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
       ...(state.prodProfile ? { prodProfile: state.prodProfile } : {}),
+      ...(state.shopProfiles && Object.keys(state.shopProfiles).length ? { shopProfiles: state.shopProfiles } : {}),
       ...(Object.keys(state.envSlots).length ? { envSlots: state.envSlots } : {}),
       ...buildEnvRuntimeSlotFromSource(state),
       learnedProductIdBySku: state.learnedProductIdBySku,
@@ -441,7 +444,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(opts.waybillRetryDelaysMs ? { waybillRetryDelaysMs: opts.waybillRetryDelaysMs } : {}),
   });
   egoDriverRef = egoDriver;
-  if (opts.shopProfiles) egoDriver.setShopProfiles(opts.shopProfiles);
+  const bootShopProfiles: Record<string, DoudianShopProfile> = {
+    ...loadDoudianShopProfilesFromEnv(process.env),
+    ...(state.shopProfiles ?? {}),
+    ...(opts.shopProfiles ?? {}),
+  };
+  if (Object.keys(bootShopProfiles).length > 0) egoDriver.setShopProfiles(bootShopProfiles);
   egoDriver.setForensics(forensics);
   const mergedShopBindings = { ...state.platformShopIdByShop, ...egoDriver.getShopBindings() };
   if (Object.keys(mergedShopBindings).length > 0) {
@@ -522,6 +530,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(taskQueueRef ? { queue: taskQueueRef.getSnapshot() } : {}),
     prodSwitchStatus: buildProdSwitchStatus(engine.getConfig()),
     envSlots: buildCombinedEnvSlots(),
+    shopProfiles: engine.getShopProfiles(),
     shopBindings: egoDriver.getShopBindings(),
   });
 
@@ -535,7 +544,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   );
   const engine = new WorkstationAutopilotEngine({
     adapter, egoDriver, cloud, forensics, browserSession,
-    ...(opts.shopProfiles ? { shopProfiles: opts.shopProfiles } : {}),
+    ...(Object.keys(bootShopProfiles).length > 0 ? { shopProfiles: bootShopProfiles } : {}),
     ...(opts.alertNotifier ? { alertNotifier: opts.alertNotifier } : {}),
     ...(opts.nowFn ? { nowFn: opts.nowFn } : {}),
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
@@ -569,6 +578,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       syncProdProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
       persistNow(cfg);
     },
+    onShopProfilesPersist: (profiles) => patchState("shopProfiles", Object.keys(profiles).length ? { ...profiles } : undefined),
     onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
     onDailySchedulePersist: (s) => patchState("dailySchedule", { ...s }),
     onDailySlotFailuresPersist: (f) => patchState("dailySlotFailures", { ...f }),
