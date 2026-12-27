@@ -129,11 +129,16 @@ async def _execute_single_card(
     base_sha: str,
     is_cloud_devbox: bool,
     remaining_wall_seconds: int,
+    remaining_run_tokens: int | None = None,
 ) -> dict[str, Any]:
     profile = planner.get_card_profile(card)
     budget = planner.resolve_card_budget(card)
-    card_seconds = min(budget["maxSeconds"], max(60, remaining_wall_seconds))
-    card_tokens = budget["maxTokens"]
+    card_seconds = min(budget["maxSeconds"], max(1, remaining_wall_seconds))
+    card_tokens = (
+        min(budget["maxTokens"], max(1, remaining_run_tokens))
+        if remaining_run_tokens is not None
+        else budget["maxTokens"]
+    )
     prompt = planner.render_card_prompt(
         card,
         active_manifest,
@@ -207,15 +212,19 @@ async def _verify_wave_receipts(
             continue
 
         phase(f"Verify {receipt['cardId']} PR #{pr_num}")
+
+        def _make_verify_call(target_pr: int):
+            return lambda: agent(
+                _verify_merge_prompt(target_pr, prev_origin_main_sha),
+                schema=planner.VERIFY_MERGE_SCHEMA,
+                role=f"Verify PR #{target_pr}",
+                model="flash",
+                workspace="inherit",
+            )
+
         try:
             ver = await with_budget(
-                lambda pr=pr_num: agent(
-                    _verify_merge_prompt(pr, prev_origin_main_sha),
-                    schema=planner.VERIFY_MERGE_SCHEMA,
-                    role=f"Verify PR #{pr}",
-                    model="flash",
-                    workspace="inherit",
-                ),
+                _make_verify_call(pr_num),
                 max_agents=1,
                 max_seconds=180,
                 max_tokens=1_000_000,
@@ -239,6 +248,37 @@ async def _verify_wave_receipts(
     return verified_receipts
 
 
+def _check_run_budget(
+    run_started_at: float,
+    max_wall: int,
+    max_tok: int,
+) -> tuple[dict[str, Any] | None, int, int]:
+    elapsed_seconds = time.monotonic() - run_started_at
+    spent_tokens = int((tokens_used() or {}).get("total_tokens", 0))
+    remaining_wall = int(max_wall - elapsed_seconds)
+    remaining_tokens = max_tok - spent_tokens
+    if remaining_wall <= 0 or remaining_tokens <= 0:
+        return (
+            {
+                "stop": True,
+                "code": "RUN_BUDGET_REACHED",
+                "reason": (
+                    f"已达整轮预算上限（已用 {spent_tokens} / {max_tok} tokens，"
+                    f"{int(elapsed_seconds)}s / {max_wall}s），安全收尾不中断已完成记账。"
+                ),
+                "details": {
+                    "spentTokens": spent_tokens,
+                    "maxTotalTokens": max_tok,
+                    "elapsedSeconds": int(elapsed_seconds),
+                    "maxWallSeconds": max_wall,
+                },
+            },
+            max(0, remaining_wall),
+            max(0, remaining_tokens),
+        )
+    return None, remaining_wall, remaining_tokens
+
+
 async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> str:
     brakes_cfg = {**planner.DEFAULT_BRAKES, **(initial_manifest.get("brakes") or {})}
     max_cards = cfg["maxCards"] if cfg["maxCards"] is not None else int(brakes_cfg["maxCardsPerRun"])
@@ -254,23 +294,9 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
     run_started_at = time.monotonic()
 
     for step_idx in range(1, max_cards * max_attempts + 3):
-        elapsed_seconds = time.monotonic() - run_started_at
-        spent_tokens = int((tokens_used() or {}).get("total_tokens", 0))
-        if elapsed_seconds >= max_wall or spent_tokens >= max_tok:
-            brake = {
-                "stop": True,
-                "code": "RUN_BUDGET_REACHED",
-                "reason": (
-                    f"已达整轮预算上限（已用 {spent_tokens} / {max_tok} tokens，"
-                    f"{int(elapsed_seconds)}s / {max_wall}s），安全收尾不中断已完成记账。"
-                ),
-                "details": {
-                    "spentTokens": spent_tokens,
-                    "maxTotalTokens": max_tok,
-                    "elapsedSeconds": int(elapsed_seconds),
-                    "maxWallSeconds": max_wall,
-                },
-            }
+        budget_brake, _, _ = _check_run_budget(run_started_at, max_wall, max_tok)
+        if budget_brake is not None:
+            brake = budget_brake
             break
 
         phase(f"Preflight #{step_idx}")
@@ -286,6 +312,12 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             max_seconds=180,
             max_tokens=1_000_000,
         )
+        post_preflight_brake, remaining_wall, remaining_tokens = _check_run_budget(
+            run_started_at, max_wall, max_tok
+        )
+        if post_preflight_brake is not None:
+            brake = post_preflight_brake
+            break
         remote_manifest, remote_err = planner.parse_remote_manifest_json(preflight.get("manifestJson"))
         if remote_err is not None:
             brake = {
@@ -341,7 +373,10 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             card_attempts[c["id"]] = card_attempts.get(c["id"], 0) + 1
 
         phase(f"Execute {','.join(c['id'] for c in next_wave)}")
-        remaining_wall = max(60, int(max_wall - (time.monotonic() - run_started_at)))
+        exec_brake, remaining_wall, remaining_tokens = _check_run_budget(run_started_at, max_wall, max_tok)
+        if exec_brake is not None:
+            brake = exec_brake
+            break
 
         def _build_exec(card: dict[str, Any]):
             return _execute_single_card(
@@ -351,6 +386,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 base_sha=preflight["originMainSha"],
                 is_cloud_devbox=preflight["isCloudDevbox"],
                 remaining_wall_seconds=remaining_wall,
+                remaining_run_tokens=remaining_tokens,
             )
 
         if len(next_wave) == 1:

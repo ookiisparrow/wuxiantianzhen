@@ -371,6 +371,19 @@ def paths_overlap(paths_a: list[str], paths_b: list[str]) -> bool:
     return False
 
 
+def _allowed_test_roots(card: dict[str, Any]) -> set[tuple[str, ...]]:
+    roots: set[tuple[str, ...]] = set()
+    for raw in (*(card.get("touchPaths") or []), *(card.get("localTests") or [])):
+        parts = _normalize_parts(raw)
+        if not parts:
+            continue
+        if parts[0] == "packages" and len(parts) >= 2:
+            roots.add((parts[0], parts[1]))
+        else:
+            roots.add((parts[0],))
+    return roots
+
+
 def is_scope_whitelisted(
     file_path: str,
     card: dict[str, Any],
@@ -393,12 +406,13 @@ def is_scope_whitelisted(
             return True
 
     if "__tests__" in parts or "__repro__" in parts or TEST_BASENAME_RE.search(parts[-1]):
-        return True
+        if any(len(parts) >= len(root) and parts[: len(root)] == root for root in _allowed_test_roots(card)):
+            return True
 
     if _path_matches_prefix(file_path, "packages/shared/src/contracts"):
         return True
 
-    if _path_matches_prefix(file_path, "docs") or parts[-1].lower().endswith(".md"):
+    if _path_matches_prefix(file_path, "docs") or parts == ("CHANGELOG.md",):
         return True
 
     if manifest_doc_path and parts == _normalize_parts(manifest_doc_path):
@@ -406,9 +420,13 @@ def is_scope_whitelisted(
     if manifest_path and parts == _normalize_parts(manifest_path):
         return True
 
-    if card.get("formalModels"):
+    formal_models = card.get("formalModels") or []
+    if formal_models:
         if _path_matches_prefix(file_path, "formal") or _path_matches_prefix(file_path, "scripts/formal"):
             return True
+        for model in formal_models:
+            if parts == (".agents", "skills", f"verify-{model}-formal", "SKILL.md"):
+                return True
 
     return False
 

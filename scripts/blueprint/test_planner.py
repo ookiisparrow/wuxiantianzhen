@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import sys
 import tempfile
@@ -132,8 +133,19 @@ class TestValidateManifest(unittest.TestCase):
         self.assertEqual(by_id["PR-17"]["profile"], "heavy")
         self.assertEqual(by_id["PR-03"]["status"], "done")
 
+        status_by_id = {c["id"]: c["status"] for c in m["cards"]}
+        expected_next = next(
+            (
+                [c["id"]]
+                for c in m["cards"]
+                if c["mode"] == "required"
+                and c["status"] == "todo"
+                and all(status_by_id.get(dep) == "done" for dep in c["dependsOn"])
+            ),
+            [],
+        )
         next_wave = planner.select_next_wave(m)
-        self.assertEqual([c["id"] for c in next_wave], [])
+        self.assertEqual([c["id"] for c in next_wave], expected_next)
 
     def test_rejects_bad_profile_allow_net_growth_and_reference_files(self) -> None:
         m = _make_manifest([
@@ -305,6 +317,11 @@ class TestEvaluateBrakes(unittest.TestCase):
                 "packages/cloud/src/runtime/routes/buyer.ts",
                 "packages/cloud/src/services/douyinCsv.ts",
                 "scripts/formal/check-order-split-stock.mjs",
+                "AGENTS.md",
+                ".github/REVIEW_POLICY.md",
+                ".agents/skills/run-blueprint/SKILL.md",
+                ".agents/skills/verify-order-split-stock-formal/SKILL.md",
+                "packages/workstation/src/__tests__/unrelated.test.ts",
                 "../outside.ts",
             ],
         }
@@ -325,6 +342,11 @@ class TestEvaluateBrakes(unittest.TestCase):
                 "packages/cloud/src/runtime/routes/buyer.ts",
                 "packages/cloud/src/services/douyinCsv.ts",
                 "scripts/formal/check-order-split-stock.mjs",
+                "AGENTS.md",
+                ".github/REVIEW_POLICY.md",
+                ".agents/skills/run-blueprint/SKILL.md",
+                ".agents/skills/verify-order-split-stock-formal/SKILL.md",
+                "packages/workstation/src/__tests__/unrelated.test.ts",
                 "../outside.ts",
             ],
         )
@@ -339,6 +361,7 @@ class TestEvaluateBrakes(unittest.TestCase):
                 "packages/cloud/src/services/douyinCsv.ts",
                 "formal/order-split-stock/OrderSplitStock.tla",
                 "scripts/formal/check-order-split-stock.mjs",
+                ".agents/skills/verify-order-split-stock-formal/SKILL.md",
                 "packages/cloud/src/__tests__/wave3_ingest_and_cooling.test.ts",
                 "CHANGELOG.md",
             ],
@@ -780,6 +803,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "summary": "B done",
                 }
             if role == "Verify PR #301":
+                self.assertIn("gh pr view 301 ", prompt)
                 verify_calls.append(301)
                 return {
                     "verified": True,
@@ -790,6 +814,7 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                     "reason": "ok",
                 }
             if role == "Verify PR #302":
+                self.assertIn("gh pr view 302 ", prompt)
                 verify_calls.append(302)
                 return {
                     "verified": True,
@@ -801,12 +826,15 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected agent role: {role}")
 
+        class FakeBudgetScope:
+            pass
+
         async def fake_with_budget(fn: Any, *, max_agents: int | None = None, max_seconds: int | None = None, max_tokens: int | None = None) -> Any:
-            res = await fn()
+            params = inspect.signature(fn).parameters
+            res = await (fn(FakeBudgetScope()) if len(params) == 1 else fn())
             tag = res.get("cardId") if isinstance(res, dict) and "cardId" in res else "probe"
             recorded_budgets.append((str(tag), max_tokens, max_seconds))
             if tag == "A":
-                # Simulate post-turn token accounting breach after A already returned merged receipt
                 raise FakeBudgetExceeded("post-turn cache_read_tokens exceeded")
             return res
 
@@ -904,6 +932,111 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
             self.assertEqual(exec_count, 2)
             self.assertIn("CARD_RETRY_EXHAUSTED", summary)
             self.assertIn("Preflight 拦截", summary)
+
+    def test_workflow_live_rechecks_run_budget_after_preflight_and_clamps_card_tokens(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        class FakeBudgetScope:
+            pass
+
+        spent = {"total": 100_000}
+        exec_budgets: list[tuple[int | None, int | None]] = []
+        m = _make_manifest([_make_card("A", profile="light", touch_paths=["packages/cloud/src/a.ts"])])
+
+        async def fake_agent_exhaust(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            if role.startswith("Preflight"):
+                spent["total"] = 1_000_000
+                return {
+                    "originMainSha": "63f69e1",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                }
+            raise AssertionError(f"Execute must not launch when Preflight exhausts run budget: {role}")
+
+        async def fake_with_budget(fn: Any, *, max_agents: int | None = None, max_seconds: int | None = None, max_tokens: int | None = None) -> Any:
+            params = inspect.signature(fn).parameters
+            res = await (fn(FakeBudgetScope()) if len(params) == 1 else fn())
+            if isinstance(res, dict) and res.get("cardId") == "A":
+                exec_budgets.append((max_tokens, max_seconds))
+            return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_exhaust,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": spent["total"]},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 2,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 1_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertIn("RUN_BUDGET_REACHED", summary)
+
+        spent["total"] = 8_000_000
+
+        async def fake_agent_clamp(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            if role.startswith("Preflight"):
+                return {
+                    "originMainSha": "63f69e1",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                }
+            if role.startswith("A "):
+                spent["total"] = 20_000_000
+                return {
+                    "cardId": "A",
+                    "status": "merged",
+                    "prNumber": 501,
+                    "prUrl": "https://example/501",
+                    "headSha": "1111111",
+                    "mergedSha": "aaaa111",
+                    "netProdLines": 0,
+                    "cloudBundleBytes": 1480 * 1024,
+                    "summary": "A done",
+                }
+            if role == "Verify PR #501":
+                self.assertIn("gh pr view 501 ", prompt)
+                return {
+                    "verified": True,
+                    "prState": "MERGED",
+                    "mergeCommitSha": "aaaa111",
+                    "originMainSha": "aaaa111",
+                    "changedFiles": ["packages/cloud/src/a.ts"],
+                    "reason": "ok",
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_clamp,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": spent["total"]},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 2,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 20_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertEqual(exec_budgets, [(12_000_000, 1800)])
+            self.assertIn("RUN_BUDGET_REACHED", summary)
 
 
 if __name__ == "__main__":
