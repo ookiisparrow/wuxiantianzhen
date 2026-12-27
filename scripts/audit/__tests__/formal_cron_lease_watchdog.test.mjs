@@ -284,8 +284,8 @@ test("CronLeaseWatchdog dual-tier guards: zero false drift on benign/peripheral 
         "config_lease_sole_entry_cas_ttl_and_holder_fence",
       ],
       [
-        "db.ts MemoryDocBase.putDoc drops assertConfigLeaseWriteAllowed",
-        "packages/cloud/src/kit/db.ts",
+        "inMemoryDb.ts MemoryDocBase.putDoc drops assertConfigLeaseWriteAllowed",
+        "packages/cloud/src/kit/inMemoryDb.ts",
         "    assertSafeDocId(doc._id, col);\n    assertConfigLeaseWriteAllowed(col, doc._id);\n    this.ops.write(col, doc._id, cloneAndStripUndefined(doc));",
         "    assertSafeDocId(doc._id, col);\n    this.ops.write(col, doc._id, cloneAndStripUndefined(doc));",
         "in_memory_db_atomic_update_and_insert_cas_semantics",
@@ -354,8 +354,8 @@ test("CronLeaseWatchdog dual-tier guards: zero false drift on benign/peripheral 
         "merge_system_config_blocks_non_cron_lease_and_alert_writes",
       ],
       [
-        "db.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
-        "packages/cloud/src/kit/db.ts",
+        "inMemoryDb.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
+        "packages/cloud/src/kit/inMemoryDb.ts",
         "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
         "void guard;",
         "in_memory_db_atomic_update_and_insert_cas_semantics",

@@ -1,6 +1,6 @@
 import { ALL_COLLECTION_NAMES, AppError, ERROR_CODES, resolveEnvStageFromEnv } from "@wxtz/shared";
 import {
-  buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
+  buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, formatKuaidi100Ack, formatWxPayV3Ack, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
   loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type CloudTempFileRequestItem, type ExternalPorts, type MediaTempUrlOptions, type WxPayWebhookVerifierKey
 } from "./ports/index.ts";
@@ -66,7 +66,7 @@ export function createCloudMainHandler(deps: {
   wxpayMchId?: string; appByAppId?: Record<string, MiniProgramApp>; env?: Readonly<Record<string, string | undefined>>; fetchImpl?: typeof fetch;
 }): CloudMainHandler {
   const env = deps.env ?? process.env, sdkFlavor: CloudSdkFlavor = deps.sdkFlavor ?? "wx";
-  const isProd = env.NODE_ENV === "production", allowMockPortsInProd = env.WXTZ_ALLOW_MOCK_PORTS === "true";
+  const isProd = env.NODE_ENV === "production";
   const envStage = resolveEnvStageFromEnv(env, isProd ? "prod" : "local");
   const envId = pickNonEmptyString(env.WXTZ_TCB_ENV_ID, env.TCB_ENV, env.SCF_NAMESPACE) ?? (envStage === "local" ? "local-dev" : undefined);
   deps.wxCloud.init({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV });
@@ -96,7 +96,7 @@ export function createCloudMainHandler(deps: {
   let ports: ExternalPorts;
   if (deps.ports) ports = deps.ports;
   else {
-    ports = isProd && !allowMockPortsInProd ? createFailClosedExternalPorts("生产环境未配置对应外部网关凭证") : createMockExternalPorts();
+    ports = createFailClosedExternalPorts(isProd ? "生产环境未配置对应外部网关凭证" : "未注入外部网关或 Mock 端口");
     if (kdConfig) {
       const rawKd = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
       const kdB = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 5, cooldownMs: 45_000, shouldCountFailure: defaultShouldCountCircuitFailure });
@@ -108,7 +108,7 @@ export function createCloudMainHandler(deps: {
       ports.payment = { ...rawPay, createJsapiPrepay: (r) => payB.execute(() => rawPay.createJsapiPrepay(r)), initiateRefund: (r) => payB.execute(() => rawPay.initiateRefund(r)) };
     }
     if (wxOpenConfig) {
-      const smsFallback = isProd && !allowMockPortsInProd ? async () => ({ messageId: "", delivered: false }) : ports.notify.sendUrgentSms;
+      const smsFallback = async () => ({ messageId: "", delivered: false });
       Object.assign(ports, createWeChatOpenApiPorts(wxOpenConfig, { fetchImpl: deps.fetchImpl, smsFallback }));
     }
   }

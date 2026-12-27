@@ -1507,7 +1507,7 @@ test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks s
   const EXT_TOKEN_OWNERS = new Set([
     "packages/cloud/src/kit/orderLifecycle.ts",
     "packages/cloud/src/services/douyinCsv/shared.ts",
-    "packages/cloud/src/kit/db.ts",
+    "packages/cloud/src/kit/inMemoryDb.ts",
     "packages/cloud/src/kit/worldInvariants.ts",
     "packages/cloud/src/runtime/wxCloudAdapter.ts",
   ]);
@@ -1566,6 +1566,7 @@ test("Architecture guard: SETTLEMENT_BATCHES writes, transitions, and settlement
     SUPPLY_OWNER,
     TRANSITION_OWNER,
     DB_OWNER,
+    "packages/cloud/src/kit/inMemoryDb.ts",
     "packages/cloud/src/kit/resilience.ts",
     "packages/cloud/src/kit/stateWatch.ts",
     "packages/cloud/src/kit/worldInvariants.ts",

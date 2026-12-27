@@ -1,4 +1,5 @@
 export * from "./kit/db.ts";
+export * from "./kit/inMemoryDb.ts";
 export * from "./kit/ids.ts";
 export * from "./kit/parse.ts";
 export * from "./kit/transition.ts";
@@ -31,6 +32,7 @@ export {
   type DoudianTrackState,
 } from "./kit/worldInvariants.ts";
 export * from "./ports/index.ts";
+export * from "./ports/mockPorts.ts";
 export * from "./services/douyinCsv.ts";
 export * from "./services/dispatch.ts";
 export * from "./services/fulfillment.ts";

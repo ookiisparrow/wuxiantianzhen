@@ -37,6 +37,7 @@ test("WxCloudDbAdapter + createCloudMainHandler RPC integration and reviewerToke
   let wxCtx: { OPENID?: string; APPID?: string } = { OPENID: "oid_mp_buyer_1", APPID: "wxtz-mp-buyer-placeholder" };
   const main = createCloudMainHandler({
     wxCloud: makeMockWxCloud(db, () => wxCtx),
+    ports: createMockExternalPorts(),
     adminJwtSecret: TEST_SECRET,
     appByAppId: { "wxtz-mp-buyer-placeholder": "mp-buyer", "wxtz-mp-weaver-placeholder": "mp-weaver" },
   });

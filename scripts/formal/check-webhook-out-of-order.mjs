@@ -364,7 +364,7 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         ),
     ),
   ]),
-  tier2Shell("packages/cloud/src/kit/db.ts", [
+  tier2Shell("packages/cloud/src/kit/inMemoryDb.ts", [
     tier2Rule(
       "in_memory_db_insert_and_atomic_update_cas",
       "MemoryDocBase insertDoc rejects duplicates and atomicUpdateDoc evaluates guard on frozen snapshot before mutate",

@@ -1,10 +1,9 @@
 /// <reference path="./cloudSdk.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ALL_COLLECTION_NAMES, resolveEnvStageFromEnv, type EnvStage } from "@wxtz/shared";
-import { InMemoryDb } from "./kit/db.ts";
-import { createMockExternalPorts, type CloudTempFileRequestItem } from "./ports/index.ts";
+import type { CloudTempFileRequestItem } from "./ports/index.ts";
 import { pickNonEmptyString } from "./ports/http.ts";
-import { dispatchCloudAction, type ApiResponse } from "./runtime/router.ts";
+import { REGISTERED_CLOUD_ACTIONS, type ApiResponse } from "./runtime/router.ts";
 import type { CloudDatabaseLike } from "./runtime/wxCloudAdapter.ts";
 import { createCloudMainHandler, type CloudBaseEvent, type CloudBaseHttpEvent, type CloudBaseHttpResponse, type CloudBaseSdkLike, type CloudMainHandler } from "./main.ts";
 
@@ -62,8 +61,9 @@ export function createTcbCloudAdapter(
 }
 export async function doctor(env: Readonly<Record<string, string | undefined>> = process.env): Promise<{ ok: boolean; envStage: EnvStage; collections: number; catalogOk: boolean }> {
   const envStage = resolveEnvStageFromEnv(env);
-  const probe = await dispatchCloudAction({ db: new InMemoryDb(), ports: createMockExternalPorts(), app: "mp-buyer", openid: "oid_doctor", adminJwtSecret: "wxtz-doctor-ephemeral-secret-2026", envStage }, "buyer.listCatalog", {});
-  return { ok: probe.ok === true, envStage, collections: ALL_COLLECTION_NAMES.length, catalogOk: probe.ok };
+  const collections = ALL_COLLECTION_NAMES.length;
+  const catalogOk = REGISTERED_CLOUD_ACTIONS.length > 0 && REGISTERED_CLOUD_ACTIONS.includes("buyer.listCatalog");
+  return { ok: collections > 0 && catalogOk, envStage, collections, catalogOk };
 }
 export interface CloudEntryDeps {
   env?: Readonly<Record<string, string | undefined>>; loadTcbSdk?: () => Promise<TcbSdkLike>;

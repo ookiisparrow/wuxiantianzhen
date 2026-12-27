@@ -9,8 +9,8 @@ import {
   type SharedCloudActionName,
   type SystemConfigDoc,
 } from "@wxtz/shared";
-import { InMemoryDb } from "../kit/db.ts";
-import { createMockExternalPorts } from "../ports/index.ts";
+import { InMemoryDb } from "../kit/inMemoryDb.ts";
+import { createMockExternalPorts } from "../ports/mockPorts.ts";
 import { signAdminJwt } from "../runtime/adminJwt.ts";
 import {
   REGISTERED_CLOUD_ACTIONS,
@@ -307,8 +307,8 @@ test("PR-14: fresh cold-start processes execute Douyin and WeChat channel flows 
   const runColdProbe = (channel: "douyin" | "wechat") => {
     const script = `
       import { COLLECTIONS, asPackageId } from "@wxtz/shared";
-      import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";
-      import { createMockExternalPorts } from "./packages/cloud/src/ports/index.ts";
+      import { InMemoryDb } from "./packages/cloud/src/kit/inMemoryDb.ts";
+      import { createMockExternalPorts } from "./packages/cloud/src/ports/mockPorts.ts";
       import { signAdminJwt } from "./packages/cloud/src/runtime/adminJwt.ts";
       import { dispatchCloudAction } from "./packages/cloud/src/runtime/router.ts";
       import { computePasscodeFingerprint } from "./packages/cloud/src/runtime/routes/guards.ts";

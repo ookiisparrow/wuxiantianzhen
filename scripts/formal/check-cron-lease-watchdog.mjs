@@ -245,28 +245,6 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
         ]),
     ),
     tier2Rule(
-      "in_memory_db_atomic_update_and_insert_cas_semantics",
-      "MemoryDocBase insertDoc enforces duplicate rejection and atomicUpdateDoc freezes and evaluates guard before mutate",
-      (c) =>
-        inOrder(
-          sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
-          [
-            "protected async insertDoc<",
-            "assertConfigLeaseWriteAllowed(col, doc._id);",
-            "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
-            "protected async putDoc<",
-            "assertConfigLeaseWriteAllowed(col, doc._id);",
-            "protected async atomicUpdateDoc<",
-            "assertConfigLeaseWriteAllowed(col, id);",
-            "if (!existing) return { updated: false, doc: null };",
-            "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
-            "const next = mutate(structuredClone(existing));",
-            "protected async removeDoc(",
-            "assertConfigLeaseWriteAllowed(col, id);",
-          ],
-        ),
-    ),
-    tier2Rule(
       "config_lease_sole_entry_cas_ttl_and_holder_fence",
       "kit/db.ts sole config lease entry enforces TTL expiry check (<= now), atomicUpdate -> insert -> retry CAS, active renewal, holder-fenced release, and direct-write rejection",
       (c) =>
@@ -291,6 +269,30 @@ export const TIER2_SHELL_GUARDS = Object.freeze([
             "(cur) => readLeaseHolder(cur) === holderId && !isLeaseExpiredOrFree(cur, opts.nowUtcMs, opts.ttlMs),",
             "export async function releaseConfigLease<",
             "(cur) => readLeaseHolder(cur) === holderId,",
+          ],
+        ),
+    ),
+  ]),
+  tier2Shell("packages/cloud/src/kit/inMemoryDb.ts", [
+    tier2Rule(
+      "in_memory_db_atomic_update_and_insert_cas_semantics",
+      "MemoryDocBase insertDoc enforces duplicate rejection and atomicUpdateDoc freezes and evaluates guard before mutate",
+      (c) =>
+        inOrder(
+          sliceBetween(c, "class MemoryDocBase {", "const WORLD_INVARIANT_COLLECTIONS"),
+          [
+            "protected async insertDoc<",
+            "assertConfigLeaseWriteAllowed(col, doc._id);",
+            "if (this.ops.read(col, doc._id) !== null) return { inserted: false };",
+            "protected async putDoc<",
+            "assertConfigLeaseWriteAllowed(col, doc._id);",
+            "protected async atomicUpdateDoc<",
+            "assertConfigLeaseWriteAllowed(col, id);",
+            "if (!existing) return { updated: false, doc: null };",
+            "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
+            "const next = mutate(structuredClone(existing));",
+            "protected async removeDoc(",
+            "assertConfigLeaseWriteAllowed(col, id);",
           ],
         ),
     ),

@@ -5,7 +5,8 @@ import {
   type BagStickerDoc, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import { buildBuyerAntiSelfTokens } from "../kit/auth.ts";
-import { InMemoryDb, assertUniversalSingleDocInvariant, atomicPatchStateDoc, matchesDbFilter, type DbFilter } from "../kit/db.ts";
+import { assertUniversalSingleDocInvariant, atomicPatchStateDoc, matchesDbFilter, type DbFilter } from "../kit/db.ts";
+import { InMemoryDb } from "../kit/inMemoryDb.ts";
 import { WxCloudDbAdapter, type WxCloudDatabase, type WxCloudQuery } from "../runtime/wxCloudAdapter.ts";
 import { revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { generateBagStickerBatch } from "../services/catalogAdmin.ts";
