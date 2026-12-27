@@ -1013,16 +1013,15 @@ test("[M7-04] isBrowserNetworkHangError covers WebSocket/CDP/ECONNRESET/socket h
 // ---------------------------------------------------------------------------
 // M7-05: resolveEffectiveWriteStage strictness & executeAddressModalPrefill write firewall
 // ---------------------------------------------------------------------------
-test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/invalid URLs, enforces local > staging > prod, and executeAddressModalPrefill enforces address_sync", async () => {
+test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/invalid/legacy-staging URLs, enforces local > prod, and executeAddressModalPrefill enforces address_sync", async () => {
   assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: "", envStage: "prod" }), "local");
   assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: "http://192.168.1.50:3880/wxtz-api", envStage: "prod" }), "local");
   assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: "not-a-url", envStage: "prod" }), "local");
   assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: PROD_DB, sourceCloudEndpointUrl: "http://10.0.0.5:3880/wxtz-api", envStage: "prod", sourceEnvStage: "prod" }), "local");
-  assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: STAGING_DB, envStage: "prod" }), "staging");
-  assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: PROD_DB, envStage: "prod", sourceCloudEndpointUrl: STAGING_DB, sourceEnvStage: "prod" }), "staging");
+  assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: STAGING_DB, envStage: "prod" }), "local");
+  assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: PROD_DB, envStage: "prod", sourceCloudEndpointUrl: STAGING_DB, sourceEnvStage: "prod" }), "local");
   assert.equal(resolveEffectiveWriteStage({ cloudEndpointUrl: PROD_DB, envStage: "prod" }), "prod");
 
-  // executeAddressModalPrefill must block live Douyin writes on local DB and non-allowlisted weaver on staging DB
   const localTransport = createEgoCliTransport({
     doudianOrigin: LIVE_DOUDIAN,
     getCloudEndpointUrl: () => "http://127.0.0.1:3880/wxtz-api",
@@ -1047,14 +1046,14 @@ test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/inva
     /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB.*address_sync/,
   );
 
-  const stagingTransport = createEgoCliTransport({
+  const legacyStagingTransport = createEgoCliTransport({
     doudianOrigin: LIVE_DOUDIAN,
     getCloudEndpointUrl: () => STAGING_DB,
   });
   await assert.rejects(
     () =>
       withTestBrowserLock((lockToken) =>
-        stagingTransport.executeAddressModalPrefill({
+        legacyStagingTransport.executeAddressModalPrefill({
           input: {
             alias: "D1-ZJ26108-林姨",
             contactPhone: "13800001111",
@@ -1068,7 +1067,7 @@ test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/inva
           lockToken,
         }),
       ),
-    /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB.*ZJ26108/,
+    /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB.*address_sync/,
   );
 });
 

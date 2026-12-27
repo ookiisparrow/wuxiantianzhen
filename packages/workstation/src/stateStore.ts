@@ -53,7 +53,7 @@ export interface PersistedProdCloudProfile {
   updatedAt: number;
 }
 
-export type EnvRuntimeSlotKey = "prod" | "local" | "staging";
+export type EnvRuntimeSlotKey = "prod" | "local";
 export type PersistedDailySlotKey = "reconcile" | "morning_dispatch" | "dispatch";
 
 export interface PersistedDailySlotFailure {
@@ -345,7 +345,7 @@ function sanitizeProdCloudProfile(raw: unknown): PersistedProdCloudProfile | und
   };
 }
 
-const ENV_RUNTIME_SLOT_KEYS: readonly EnvRuntimeSlotKey[] = ["prod", "local", "staging"];
+const ENV_RUNTIME_SLOT_KEYS: readonly EnvRuntimeSlotKey[] = ["prod", "local"];
 const DAILY_SLOT_KEYS: readonly PersistedDailySlotKey[] = ["reconcile", "morning_dispatch", "dispatch"];
 
 function sanitizeDailySlotFailures(

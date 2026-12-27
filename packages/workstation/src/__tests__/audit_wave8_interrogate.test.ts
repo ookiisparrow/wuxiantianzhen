@@ -238,7 +238,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
   });
 });
 
-test("[A-F3] staging allowlist validates spec.skuCode plus all spec.skus[i].skuCode in both engine and egoDriver", async () => {
+test("[A-F3] legacy staging URL fails closed to local in both engine and egoDriver without spawning ego-browser", async () => {
   const mixedSpec: DoudianListingDraftSpec = makeDraftSpec("TZ-TEST-01", {
     skus: [
       { specLabel: "测试款", skuCode: "TZ-TEST-01", priceFen: 5800, initialSafeStock: 5 },
@@ -259,7 +259,7 @@ test("[A-F3] staging allowlist validates spec.skuCode plus all spec.skus[i].skuC
     async ({ engine }) => {
       await assert.rejects(
         () => engine.createProductFromTemplate(mixedSpec),
-        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB.*TZ-SASA-01/,
+        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
       );
     },
   );
@@ -276,7 +276,7 @@ test("[A-F3] staging allowlist validates spec.skuCode plus all spec.skus[i].skuC
       persistentSession: false,
       doudianOrigin: LIVE_DOUDIAN,
       getCloudEndpointUrl: () => STAGING_DB,
-      getCloudEnvStage: () => "staging",
+      getCloudEnvStage: () => "local",
     });
     await assert.rejects(
       () =>
@@ -288,7 +288,7 @@ test("[A-F3] staging allowlist validates spec.skuCode plus all spec.skus[i].skuC
             lockToken,
           }),
         ),
-      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB.*TZ-SASA-01/,
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
     );
     assert.equal(fs.existsSync(spawnLog), false);
   });
@@ -484,7 +484,7 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
   }
 });
 
-test("[A-F6] executeDispatchWave and createProductFromTemplate query admin.overview to resolve custom-domain staging and fail closed if overview fails", async () => {
+test("[A-F6] executeDispatchWave and createProductFromTemplate query admin.overview to resolve custom-domain non-prod stage and fail closed if overview fails", async () => {
   const CUSTOM_STAGING_URL = "https://pre-custom.example.com/wxtz-api";
   await withEngine(
     {
@@ -508,11 +508,11 @@ test("[A-F6] executeDispatchWave and createProductFromTemplate query admin.overv
     async ({ engine }) => {
       await assert.rejects(
         () => engine.executeDispatchWave({ mode: "full_auto" }),
-        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
+        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
       );
       await assert.rejects(
         () => engine.createProductFromTemplate(makeDraftSpec("TZ-SASA-01")),
-        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
+        /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
       );
     },
   );

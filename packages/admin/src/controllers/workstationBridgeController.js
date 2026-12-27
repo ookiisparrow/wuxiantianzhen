@@ -1,11 +1,10 @@
 import {
-  CLOUD_JWT_SESSION_KEY, DB_MODE_META, DB_MODE_STORAGE_KEY, DEFAULT_STAGING_API_URL, ENDPOINT_SESSION_KEY,
-  JWT_SESSION_KEY, PROD_JWT_SESSION_KEY, STAGING_JWT_SESSION_KEY, STATE, addLog, callAdmin, callWorkstation,
-  captureEnvGuard, computeDispatchWaveTimeoutMs, computeDualEnvState, connectWorkstationWs, errMsg,
-  formatWorkstationError, getActiveDbMode, getStoredStageJwt, getWorkstationWsBase, isAdminAuthed,
-  isLoopbackOriginPage, isValidHttpUrl, loadSettings, loadTabData, loadWorkstationRiskIncidents, localStorageSet,
-  refreshLoopbackWorkstationToken, refreshOverview, resetSensitiveAdminState, runWorkstationSelfCheckApi,
-  setWorkstationToken, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation,
+  DB_MODE_META, DB_MODE_STORAGE_KEY, ENDPOINT_SESSION_KEY, JWT_SESSION_KEY, PROD_JWT_SESSION_KEY, STATE,
+  addLog, callAdmin, callWorkstation, captureEnvGuard, computeDispatchWaveTimeoutMs, computeDualEnvState,
+  connectWorkstationWs, errMsg, formatWorkstationError, getActiveDbMode, getStoredStageJwt, getWorkstationWsBase,
+  isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl, loadSettings, loadTabData, loadWorkstationRiskIncidents,
+  localStorageSet, refreshLoopbackWorkstationToken, refreshOverview, resetSensitiveAdminState,
+  runWorkstationSelfCheckApi, setWorkstationToken, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation,
 } from "../f3b3Core.js";
 import {
   readyStats, renderAll, renderAuthModalBody, renderOfflineShipModalBody, renderSafeStockModalBody,
@@ -225,9 +224,9 @@ export async function performAdminLogout() {
   envSwitchSeq++;
   bumpAuthSessionEpoch();
   storageSet(JWT_SESSION_KEY, "");
-  storageSet(CLOUD_JWT_SESSION_KEY, "");
-  storageSet(STAGING_JWT_SESSION_KEY, "");
   storageSet(PROD_JWT_SESSION_KEY, "");
+  storageSet("wxtz_admin_staging_jwt_v2", "");
+  storageSet("wxtz_admin_cloud_jwt_v2", "");
   resetSensitiveAdminState();
   syncAdminUserFromToken();
   closeDialog("authModal");
@@ -267,7 +266,6 @@ async function fetchLoopbackDevBootstrap() {
   const i = r.ok ? await r.json() : null;
   if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
   if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
-  if (typeof i?.stagingApiUrl === "string" && isValidHttpUrl(i.stagingApiUrl)) { STATE.stagingApiUrl = i.stagingApiUrl; STATE.cloudApiUrl = i.stagingApiUrl; }
   if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
   return i;
 }
@@ -346,7 +344,7 @@ async function ensureLoopbackWorkstationOnline() {
   return wake;
 }
 
-/** @param {{ endpointUrl?: string; token: string; stageForToken?: "staging" | "prod" | ""; dbModeToPersist?: string; snapshot?: unknown; selfCheck?: unknown }} opts */
+/** @param {{ endpointUrl?: string; token: string; stageForToken?: "prod" | ""; dbModeToPersist?: string; snapshot?: unknown; selfCheck?: unknown }} opts */
 function applyStageSession({ endpointUrl, token, stageForToken = "", dbModeToPersist = "", snapshot = null, selfCheck = null }) {
   envSwitchSeq++;
   bumpAuthSessionEpoch();
@@ -358,8 +356,7 @@ function applyStageSession({ endpointUrl, token, stageForToken = "", dbModeToPer
   }
   STATE.adminToken = token;
   storageSet(JWT_SESSION_KEY, token);
-  if (stageForToken === "staging") storageSet(STAGING_JWT_SESSION_KEY, token);
-  else if (stageForToken === "prod") storageSet(PROD_JWT_SESSION_KEY, token);
+  if (stageForToken === "prod") storageSet(PROD_JWT_SESSION_KEY, token);
   if (snapshot && typeof snapshot === "object") STATE.wsSnapshot = /** @type {import("../adminTypes.d.ts").WorkstationSnapshot} */ (snapshot);
   if (selfCheck && typeof selfCheck === "object") STATE.selfCheckReport = /** @type {import("../adminTypes.d.ts").SelfCheckReport} */ (selfCheck);
   syncAdminUserFromToken();
@@ -483,13 +480,13 @@ export async function handleOneClickSwitchToProd() {
 export async function handleSwitchDbMode(targetMode) {
   if (STATE.envSwitching || STATE.busy) return;
   STATE.envPopoverOpen = false;
-  const nextMode = targetMode === "cloud" ? "staging" : targetMode;
-  if (nextMode !== "local" && nextMode !== "staging" && nextMode !== "prod") return;
+  if (targetMode !== "local" && targetMode !== "prod") return;
+  const nextMode = targetMode;
   if (nextMode === "prod" && !STATE.prodApiUrl) {
     return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
   }
   const switchSeq = envSwitchSeq;
-  if (!STATE.wsOnline && isLoopbackOriginPage() && (nextMode === "prod" || nextMode === "staging" || nextMode === "local")) {
+  if (!STATE.wsOnline && isLoopbackOriginPage()) {
     STATE.envSwitching = true;
     try { await ensureLoopbackWorkstationOnline(); }
     finally { STATE.envSwitching = false; }
@@ -503,7 +500,6 @@ export async function handleSwitchDbMode(targetMode) {
   const dual = computeDualEnvState();
   const nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
   const splitNeedsResync = (nextMode === "local" && (dual.kind === "split_web_local_ws_prod" || dual.kind === "split_ws_on_local"))
-    || (nextMode === "staging" && dual.wsOnline && dual.wsStage !== "staging")
     || (nextMode === "prod" && dual.wsOnline && dual.wsStage !== "prod");
   if (nextMode === curMode && isAdminAuthed() && !splitNeedsResync) {
     renderAll();
@@ -516,50 +512,35 @@ export async function handleSwitchDbMode(targetMode) {
     }
     const nextUrl = nextMode === "prod"
       ? STATE.prodApiUrl
-      : nextMode === "staging"
-        ? (STATE.stagingApiUrl || DEFAULT_STAGING_API_URL)
-        : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
-    let nextTok = getStoredStageJwt(nextMode) || "";
+      : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
+    const nextTok = getStoredStageJwt(nextMode) || "";
     let switchedWsViaEndpoint = false;
-    let stagingAuthRequired = false;
     let nextWsSnapshot = null;
-    if ((nextMode === "local" || nextMode === "staging") && STATE.wsOnline) {
+    if (nextMode === "local" && STATE.wsOnline) {
       STATE.envSwitching = true;
       try {
         const swRes = await callWorkstation(
           "/api/workstation/switch-env",
           {
-            target: nextMode,
+            target: "local",
             cloudEndpointUrl: nextUrl,
             ...(nextTok ? { cloudAdminToken: nextTok } : {}),
           },
-          nextMode === "staging" ? { timeoutMs: 25_000 } : undefined,
         );
         if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
-        if (nextMode === "staging" && typeof swRes?.cloudAdminToken === "string" && swRes.cloudAdminToken.trim()) {
-          nextTok = swRes.cloudAdminToken.trim();
-        }
         switchedWsViaEndpoint = true;
-      } catch (swErr) {
-        if (!(nextMode === "staging" && swErr && typeof swErr === "object" && "code" in swErr && swErr.code === "STAGING_AUTH_REQUIRED")) {
-          throw swErr;
-        }
-        stagingAuthRequired = true;
-        storageSet(STAGING_JWT_SESSION_KEY, "");
-        nextTok = "";
       } finally {
         STATE.envSwitching = false;
       }
       if (switchSeq !== envSwitchSeq) return;
     }
-    if (curMode === "staging" && STATE.adminToken && !stagingAuthRequired) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
     if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
     Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false, envRecoveredBannerText: "" });
     applyStageSession({ endpointUrl: nextUrl, token: nextTok, dbModeToPersist: nextMode, snapshot: nextWsSnapshot });
     if (isAdminAuthed()) {
       return finishAuthedSession(
         `已切换至「${nextMeta.label}」`,
-        nextMode === "local" ? "已切换至「本机测试」（不影响真实店铺）" : `已切换至「${nextMeta.shortLabel}」`,
+        nextMode === "local" ? "已切换至「本机测试」（不影响真实主店）" : `已切换至「${nextMeta.shortLabel}」`,
         { skipWsSync: switchedWsViaEndpoint },
       );
     }
@@ -605,7 +586,7 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
   const tok = String(data.token || "");
   applyStageSession({
     token: tok,
-    stageForToken: activeMode === "staging" || activeMode === "prod" ? activeMode : "",
+    stageForToken: activeMode === "prod" ? "prod" : "",
     dbModeToPersist: isLoopbackOriginPage() ? activeMode : "",
   });
   const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
@@ -647,24 +628,6 @@ export const handleAdminLoginSubmit = () => runAction(async () => {
         await syncCredentialsToWorkstation({ force: true, deviceId: data.deviceId, deviceRefreshToken: data.refreshToken });
       }
       showToast(`网页已登录，但切回助手失败：${errMsg(swErr)}`, 5000);
-    }
-  } else if (STATE.wsOnline && activeMode === "staging") {
-    try {
-      const swRes = await callWorkstation("/api/workstation/switch-env", {
-        target: "staging",
-        cloudEndpointUrl: STATE.endpointUrl,
-        cloudAdminToken: tok,
-        ...(data.deviceId ? { deviceId: data.deviceId } : {}),
-        ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}),
-      }, { timeoutMs: 25_000 });
-      if (loginSwitchSeq !== envSwitchSeq) return;
-      if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
-      await finishAuthedSession(`运营口令登录并切换至线上测试成功（${STATE.adminUser}）`, `欢迎回来，${STATE.adminUser} · 已切至线上测试`, { skipWsSync: true });
-      return;
-    } catch (swErr) {
-      if (loginSwitchSeq !== envSwitchSeq) return;
-      addLog(`登录后同步切换助手至线上测试失败：${errMsg(swErr)}`);
-      showToast(`网页已登录，但切换助手至线上测试失败：${errMsg(swErr)}`, 5000);
     }
   }
   if (loginSwitchSeq !== envSwitchSeq) return;
@@ -1033,7 +996,8 @@ function wsConfigSignature(snap) {
     c.autoReconcileDaily, c.desktopNotifyEnabled,
     c.alertWebhookEnabled, c.hasAlertWebhook, c.alertWebhookMasked,
     c.hasDeviceRefreshToken, c.deviceId,
-    snap?.cloudEnvStage, c.cloudEndpointUrl, c.prodEndpointLocked,
+    snap?.cloudEnvStage, snap?.runtimeMode, snap?.activeShopProfile?.logicalShopId, snap?.activeShopProfile?.role,
+    c.cloudEndpointUrl, c.prodEndpointLocked,
     snap?.prodSwitchStatus?.prodEndpointLocked, snap?.prodSwitchStatus?.hasProdDeviceRefreshToken,
   ].map((v) => String(v ?? "")).join("|");
 }
@@ -1045,7 +1009,7 @@ export const handleWorkstationWsUpdate = () => {
   const onlineNow = Boolean(STATE.wsOnline);
   const cfgSig = wsConfigSignature(STATE.wsSnapshot);
   const dual = computeDualEnvState();
-  const dualSig = `${dual.kind}|${dual.wsEndpointShort}|${dual.prodLocked}|${dual.hasProdRefresh}`;
+  const dualSig = `${dual.kind}|${dual.runtimeMode}|${dual.activeShopLabel}|${dual.wsEndpointShort}|${dual.prodLocked}|${dual.hasProdRefresh}`;
   const excChanged = excSig !== lastWsExcSig;
   const onlineChanged = lastWsOnline !== null ? onlineNow !== lastWsOnline : true;
   const cfgChanged = cfgSig !== lastWsCfgSig;
@@ -1087,6 +1051,8 @@ export const handleWorkstationWsUpdate = () => {
     if (!editing || !onWatchTab) {
       lastWsCfgSig = cfgSig;
       lastWsExcSig = excSig;
+    }
+    if (!editing) {
       lastWsDualSig = dualSig;
     }
     renderWorkstationRailOnly();

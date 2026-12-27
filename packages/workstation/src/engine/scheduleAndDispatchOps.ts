@@ -6,7 +6,6 @@ import {
 } from "@wxtz/shared";
 import { filterDispatchGroups } from "../domainHelpers.ts";
 import { buildWalStuckExceptionPayloads } from "../drivers/dispatchWalReconciler.ts";
-import { isLoopbackHttpUrl, resolveEffectiveWriteStage } from "../ego/riskForensics.ts";
 import { errMsg } from "../fsUtils.ts";
 import { DispatchWalStuckError, sanitizeCloudSettings, type PersistedDailySlotFailure } from "../stateStore.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
@@ -431,42 +430,30 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       await ctx.ensureCloudEnvStageResolved();
       await ctx.ensureLiveShopIdentity("执行发件波次", token);
     }
-    const dispatchSrcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage(), dispatchOrigin = ctx.resolveFirewallDoudianOrigin("dispatch_submit");
-    const isStagingLive = isLiveWrite && Boolean(dispatchOrigin) && !isLoopbackHttpUrl(dispatchOrigin!) && resolveEffectiveWriteStage({ cloudEndpointUrl: dispatchSrc, envStage: dispatchSrcStage }) === "staging";
-    if (isLiveWrite && !isStagingLive) ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage });
-    let queuedGroups: DoudianDispatchGroupItem[] | undefined;
-    if (st.cloud && (st.config.autoSkipBadAddress === false || isStagingLive)) {
+    const dispatchSrcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
+    if (isLiveWrite) ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage });
+    if (st.cloud && st.config.autoSkipBadAddress === false) {
       const qRes = await st.cloud.invoke("admin.listDoudianDispatchQueue", {
         ...(st.config.doudianShopId ? { doudianShopId: st.config.doudianShopId } : {}), onlyEligibleNow: !opts?.singleWeaverId && !opts?.urgentOnly,
       });
-      queuedGroups = filterDispatchGroups(qRes?.groups ?? [], opts ?? {}, deps.nowFn());
-      if (st.config.autoSkipBadAddress === false) {
-        const badGroups = queuedGroups.filter((g) => Boolean(g.blockedReason) || g.doudianAddrSyncState !== "synced" || !String(g.doudianAddressAlias ?? "").trim());
-        if (badGroups.length > 0) {
-          const details: NonNullable<DispatchWaveResult["details"]> = badGroups.map((g) => ({
-            weaverId: g.weaverId, weaverNo: g.weaverNo, outcome: "blocked",
-            reason: g.blockedReason === "dirty_addr_changed" || g.doudianAddrSyncState === "dirty_addr_changed"
-              ? "织女改址待同步，已按配置中止本波发件"
-              : !String(g.doudianAddressAlias ?? "").trim() ? "缺少抖店发件地址别名，已按配置中止本波发件" : "织女地址尚未同步到抖店，已按配置中止本波发件",
-          }));
-          const summary = details.map((d) => `${d.weaverNo}: ${d.reason}`).join("；");
-          const abortedRes: DispatchWaveResult = { driver: st.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: badGroups.length, haltedEarly: true, details };
-          st.lastDispatch = abortedRes;
-          ctx.pushException({ kind: "dispatch_blocked", severity: "warn", title: `检测到 ${badGroups.length} 位织女地址未就绪，已中止本波发件`, detail: `已关闭「有人地址不对时先发其他人」，本波未发出任何包裹：${summary}` });
-          ctx.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`, "warn", badGroups.map((g) => g.weaverId || g.weaverNo).sort().join(","));
-          ctx.log("warn", `已关闭自动跳过异常地址（autoSkipBadAddress=false），检测到 ${badGroups.length} 位织女地址异常，已中止整波发件：${summary}`);
-          return abortedRes;
-        }
+      const queuedGroups = filterDispatchGroups(qRes?.groups ?? [], opts ?? {}, deps.nowFn());
+      const badGroups = queuedGroups.filter((g) => Boolean(g.blockedReason) || g.doudianAddrSyncState !== "synced" || !String(g.doudianAddressAlias ?? "").trim());
+      if (badGroups.length > 0) {
+        const details: NonNullable<DispatchWaveResult["details"]> = badGroups.map((g) => ({
+          weaverId: g.weaverId, weaverNo: g.weaverNo, outcome: "blocked",
+          reason: g.blockedReason === "dirty_addr_changed" || g.doudianAddrSyncState === "dirty_addr_changed"
+            ? "织女改址待同步，已按配置中止本波发件"
+            : !String(g.doudianAddressAlias ?? "").trim() ? "缺少抖店发件地址别名，已按配置中止本波发件" : "织女地址尚未同步到抖店，已按配置中止本波发件",
+        }));
+        const summary = details.map((d) => `${d.weaverNo}: ${d.reason}`).join("；");
+        const abortedRes: DispatchWaveResult = { driver: st.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: badGroups.length, haltedEarly: true, details };
+        st.lastDispatch = abortedRes;
+        ctx.pushException({ kind: "dispatch_blocked", severity: "warn", title: `检测到 ${badGroups.length} 位织女地址未就绪，已中止本波发件`, detail: `已关闭「有人地址不对时先发其他人」，本波未发出任何包裹：${summary}` });
+        ctx.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`, "warn", badGroups.map((g) => g.weaverId || g.weaverNo).sort().join(","));
+        ctx.log("warn", `已关闭自动跳过异常地址（autoSkipBadAddress=false），检测到 ${badGroups.length} 位织女地址异常，已中止整波发件：${summary}`);
+        return abortedRes;
       }
-    }
-    if (isLiveWrite) {
-      if (isStagingLive && st.cloud && queuedGroups && queuedGroups.length === 0) {
-        const emptyRes: DispatchWaveResult = { driver: st.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 0, details: [] };
-        st.lastDispatch = emptyRes; ctx.log("info", "线上测试库（staging）当前无待发织女分组，已跳过抖店发件写操作"); return emptyRes;
-      }
-      const weaverNos = (queuedGroups ?? []).map((g) => String(g.weaverNo ?? "").trim()).filter(Boolean);
-      if (isStagingLive && (queuedGroups ?? []).some((g) => !String(g.weaverNo ?? "").trim())) weaverNos.push("__MISSING_WEAVER_NO__");
-      ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage, ...(weaverNos.length > 0 ? { target: { weaverNos } } : {}) });
+      if (isLiveWrite) ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage });
     }
     if (submitMode === "full_auto" && !opts?.dryRunReset) {
       const beforeLen = st.exceptions.length;

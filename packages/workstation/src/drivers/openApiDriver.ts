@@ -29,7 +29,7 @@ import {
 import type { BrowserLockToken } from "../browserSession.ts";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import { commitDouyinBatchToCloud, evaluateStockSyncNeed } from "../domainHelpers.ts";
-import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction, type LiveDoudianWriteTarget } from "../ego/riskForensics.ts";
+import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction } from "../ego/riskForensics.ts";
 import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
@@ -192,7 +192,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 
-  private checkWriteAllowed(action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget): void {
+  private checkWriteAllowed(action: DoudianOutboundWriteAction): void {
     if (!this.usesHttpTransport && !this.opts.getCloudEndpointUrl && !this.opts.getEnvStage) return;
     const cloudUrl = this.opts.getCloudEndpointUrl?.()?.trim() ?? "";
     const shopProfiles = this.opts.getShopProfiles?.();
@@ -208,7 +208,6 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       ...(observedShopId ? { observedShopId } : {}),
       ...(shopProfiles ? { shopProfiles } : {}),
       ...(shopBindings ? { shopBindings } : {}),
-      ...(target ? { target } : {}),
     });
   }
 
@@ -219,8 +218,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
-    const skus = [...new Set([spec.skuCode, ...spec.skus.map((s) => s.skuCode)].map((s) => s.trim()).filter(Boolean))];
-    this.checkWriteAllowed("product_clone", skus.length > 0 ? { skuCodes: skus } : undefined);
+    this.checkWriteAllowed("product_clone");
     const check = validateDoudianListingDraft(spec);
     if (!check.valid) throw new Error(`建品前置校验拦截：${check.errors.join("；")}`);
     const res = await this.callChecked<{ product_id?: string | number }>("product.addV2", {
@@ -275,10 +273,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
           continue;
         }
       }
-      this.checkWriteAllowed("stock_update", {
-        ...(t.productId ? { productIds: [t.productId] } : {}),
-        ...(t.skuCode ? { skuCodes: [t.skuCode] } : {}),
-      });
+      this.checkWriteAllowed("stock_update");
       await this.callChecked("sku.syncStockBatch", { product_id: t.productId ?? "", out_sku_id: t.skuCode, stock_num: t.targetStock });
       updated++;
       details.push({ skuCode: t.skuCode, ...(t.productId ? { productId: t.productId } : {}), ...(currentStock !== undefined ? { previousStock: currentStock } : {}), targetStock: t.targetStock, action: "updated" });
@@ -702,7 +697,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       const aliasCode = extractWeaverShortCode(action.alias ?? "");
       const cleanWeaverNo = String(action.weaverNo ?? "").trim().toUpperCase();
       const targetNos = [...new Set([cleanWeaverNo, aliasCode ?? ""].filter(Boolean))];
-      this.checkWriteAllowed("address_sync", targetNos.length > 0 ? { weaverNos: targetNos } : undefined);
+      this.checkWriteAllowed("address_sync");
       if (!aliasCode) {
         return { driver: "doudian_openapi", readyForSmsInput: false, blockReason: "新址联系人别名（alias）必须包含有效织女短码（如 8801），否则发件门禁无法精确匹配" };
       }

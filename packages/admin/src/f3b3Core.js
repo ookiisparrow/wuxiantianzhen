@@ -15,20 +15,19 @@ export const APP_VERSION = "1.1.0";
 export const APP_BUILD_DATE = "2026-12-27";
 export const DEFAULT_LOCAL_DEV_PORT = 3880;
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
-export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";
-export const STAGING_JWT_SESSION_KEY = "wxtz_admin_staging_jwt_v2";
 export const PROD_JWT_SESSION_KEY = "wxtz_admin_prod_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
 export const DB_MODE_STORAGE_KEY = "wxtz_admin_db_mode_v1";
 export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 export const DEFAULT_PROD_API_URL = `https://${DEFAULT_PROD_ENV_ID}-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api`;
-export const DEFAULT_STAGING_ENV_ID = "wxtz-staging-disabled";
-export const DEFAULT_STAGING_API_URL = `https://${DEFAULT_STAGING_ENV_ID}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
-export const DEFAULT_CLOUD_API_URL = DEFAULT_PROD_API_URL;
 export const DB_MODE_META = {
   local: { shortLabel: "本机测试", label: "本机测试库（演练环境）", badgeCls: "b-warn" },
-  staging: { shortLabel: "线上测试", label: "线上测试库（云端预发）", badgeCls: "b-brand" },
   prod: { shortLabel: "线上正式", label: "线上正式库（生产环境）", badgeCls: "b-ok" },
+};
+export const RUNTIME_MODE_META = {
+  dev_sim: { label: "本地仿真", badgeCls: "b-warn" },
+  test_shop: { label: "备店实测", badgeCls: "b-brand" },
+  prod: { label: "线上正式", badgeCls: "b-ok" },
 };
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const FORBIDDEN_TITLE_WORDS = DOUDIAN_FORBIDDEN_TITLE_WORDS;
@@ -329,7 +328,7 @@ function initialAuthedState() {
 export const STATE = {
   ...initialAuthedState(),
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY), adminToken: storageGet(JWT_SESSION_KEY),
-  localDevApiUrl: "", localDevAdminToken: "", localDevIsolated: false, stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: DEFAULT_PROD_API_URL, cloudApiUrl: DEFAULT_PROD_API_URL,
+  localDevApiUrl: "", localDevAdminToken: "", localDevIsolated: false, prodApiUrl: DEFAULT_PROD_API_URL,
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY), authEpoch: 0, tab: "inbox", busy: false,
   wsOnline: false, wsSnapshot: null, selfCheckRunning: false, selfCheckReport: null, selfCheckError: "",
   autoSelfCheckTriggered: false, showWeaverRows: false, mode: "confirm", inboxFilter: "all",
@@ -466,13 +465,6 @@ export function normalizeComparableEndpoint(/** @type {unknown} */ rawUrl) {
   } catch { return clean.toLowerCase().replace(/\/+$/, ""); }
 }
 
-export function hasDistinctStagingEndpoint() {
-  const st = String(STATE.stagingApiUrl || "").trim();
-  if (!isValidHttpUrl(st) || st.includes(DEFAULT_STAGING_ENV_ID)) return false;
-  const pr = String(STATE.prodApiUrl || DEFAULT_PROD_API_URL).trim();
-  return normalizeComparableEndpoint(st) !== normalizeComparableEndpoint(pr);
-}
-
 function isLoopbackApiUrl(/** @type {unknown} */ rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean || (typeof URL.canParse === "function" && !URL.canParse(clean))) return false;
@@ -483,28 +475,20 @@ function isLoopbackApiUrl(/** @type {unknown} */ rawUrl) {
 }
 
 export function getStoredStageJwt(/** @type {string} */ mode) {
-  if (mode === "staging") return storageGet(STAGING_JWT_SESSION_KEY) || storageGet(CLOUD_JWT_SESSION_KEY);
   if (mode === "prod") return storageGet(PROD_JWT_SESSION_KEY);
   return STATE.localDevAdminToken || "";
 }
 
+/** @returns {import("./adminTypes.d.ts").DbMode} */
 export function getActiveDbMode() {
-  const srv = STATE.serverEnvStage === "staging" || STATE.serverEnvStage === "prod" ? STATE.serverEnvStage : "";
   if (!isLoopbackOriginPage()) {
-    if (srv) return srv;
-    const host = typeof location !== "undefined" ? String(location.hostname || "").toLowerCase() : "";
-    const epLower = String(STATE.endpointUrl || "").toLowerCase();
-    return host.includes(DEFAULT_STAGING_ENV_ID) || epLower.includes(DEFAULT_STAGING_ENV_ID) ? "staging" : "prod";
+    return STATE.serverEnvStage === "local" ? "local" : "prod";
   }
   const ep = String(STATE.endpointUrl || "").trim();
   if (!ep) return "local";
+  if (STATE.prodApiUrl && normalizeComparableEndpoint(ep) === normalizeComparableEndpoint(STATE.prodApiUrl)) return "prod";
   const localRef = STATE.localDevApiUrl || (typeof location !== "undefined" ? `${location.origin}/wxtz-api` : "http://127.0.0.1:3880/wxtz-api");
-  if (isEquivalentLoopbackApi(ep, localRef) || isLoopbackApiUrl(ep)) return "local";
-  const normEp = normalizeComparableEndpoint(ep);
-  const normProd = normalizeComparableEndpoint(STATE.prodApiUrl);
-  if ((normProd && normEp === normProd) || srv === "prod") return "prod";
-  const normStaging = normalizeComparableEndpoint(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL);
-  if ((normStaging && normEp === normStaging) || normEp.includes(DEFAULT_STAGING_ENV_ID) || srv === "staging") return "staging";
+  if (isEquivalentLoopbackApi(ep, localRef) || isLoopbackApiUrl(ep) || STATE.serverEnvStage === "local") return "local";
   return "prod";
 }
 
@@ -529,11 +513,6 @@ export function inferEndpointStage(/** @type {unknown} */ rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "";
   if (isLoopbackApiUrl(clean)) return "local";
-  const norm = normalizeComparableEndpoint(clean);
-  const normProd = normalizeComparableEndpoint(STATE.prodApiUrl);
-  if (normProd && norm === normProd) return "prod";
-  const normStaging = normalizeComparableEndpoint(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL);
-  if (norm.includes(DEFAULT_STAGING_ENV_ID) || (normStaging && norm === normStaging && normStaging !== normProd)) return "staging";
   return isValidHttpUrl(clean) ? "prod" : "";
 }
 
@@ -544,6 +523,7 @@ export function isWorkstationProdLockedAgainstLocal() {
   return Boolean(locked && getActiveDbMode() !== "prod");
 }
 
+/** @returns {import("./adminTypes.d.ts").DualEnvState} */
 export function computeDualEnvState() {
   const webMode = getActiveDbMode();
   const wsOnline = Boolean(STATE.wsOnline);
@@ -551,9 +531,11 @@ export function computeDualEnvState() {
   const wsEndpointUrl = String(snap?.config?.cloudEndpointUrl || "").trim();
   const wsEndpointShort = wsEndpointUrl ? formatEndpointShort(wsEndpointUrl) : "";
   const rawStage = snap?.cloudEnvStage;
-  const wsStage = (rawStage === "prod" || rawStage === "staging" || rawStage === "local")
-    ? rawStage
-    : inferEndpointStage(wsEndpointUrl);
+  const wsStage = rawStage === "prod"
+    ? "prod"
+    : rawStage === "local" || rawStage === "staging"
+      ? "local"
+      : inferEndpointStage(wsEndpointUrl);
   const prodLocked = Boolean(snap?.prodSwitchStatus?.prodEndpointLocked ?? (snap?.config?.prodEndpointLocked !== false));
   const hasProdRefresh = Boolean(snap?.prodSwitchStatus?.hasProdDeviceRefreshToken || snap?.config?.hasDeviceRefreshToken);
   const hbCheck = STATE.health?.checks?.workstationHeartbeat;
@@ -563,6 +545,12 @@ export function computeDualEnvState() {
     || (typeof location !== "undefined" && isLoopbackOriginPage() ? `${location.origin}/wxtz-api` : "")
     || (isLoopbackApiUrl(STATE.endpointUrl) ? STATE.endpointUrl : "http://127.0.0.1:3880/wxtz-api");
   const hasWsInfo = wsOnline && Boolean(snap);
+  const rawRuntimeMode = snap?.runtimeMode;
+  /** @type {import("./adminTypes.d.ts").WorkstationRuntimeMode} */
+  const runtimeMode = hasWsInfo && (rawRuntimeMode === "dev_sim" || rawRuntimeMode === "test_shop" || rawRuntimeMode === "prod")
+    ? rawRuntimeMode
+    : (webMode === "prod" ? "prod" : "dev_sim");
+  const activeShopLabel = hasWsInfo ? String(snap?.activeShopProfile?.label || snap?.activeShopProfile?.logicalShopId || "").trim() : "";
   let kind = "local_drill";
   if (hasWsInfo && wsStage !== "prod" && (
     webMode === "prod"
@@ -575,13 +563,11 @@ export function computeDualEnvState() {
     kind = "prod_heartbeat_stale";
   } else if (webMode === "prod") {
     kind = "prod_synced";
-  } else if (webMode === "staging") {
-    kind = "staging_drill";
   } else {
     kind = "local_drill";
   }
   return {
-    kind, webMode, wsOnline, wsStage, wsEndpointUrl, wsEndpointShort,
+    kind, webMode, wsOnline, wsStage, wsEndpointUrl, wsEndpointShort, runtimeMode, activeShopLabel,
     prodLocked, hasProdRefresh, heartbeatStale, heartbeatAgeMin,
   };
 }
@@ -615,10 +601,20 @@ export const {
 
 export async function bootstrapEndpoint() {
   syncAdminUserFromToken();
+  const rawSavedMode = localStorageGet(DB_MODE_STORAGE_KEY);
+  const migratedToLocal = rawSavedMode === "staging" || rawSavedMode === "cloud";
+  const savedMode = migratedToLocal ? "local" : rawSavedMode;
+  if (migratedToLocal) localStorageSet(DB_MODE_STORAGE_KEY, "local");
   if (location.hostname.endsWith(".tcloudbaseapp.com")) {
-    if (!STATE.endpointUrl) {
-      STATE.endpointUrl = `https://${location.hostname.replace(/\.tcloudbaseapp\.com$/, "")}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+    const hostedApiUrl = `https://${location.hostname.replace(/\.tcloudbaseapp\.com$/, "")}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+    const mismatchAfterLocalFallback = savedMode === "local" && normalizeComparableEndpoint(STATE.endpointUrl) !== normalizeComparableEndpoint(hostedApiUrl);
+    if (!STATE.endpointUrl || migratedToLocal || mismatchAfterLocalFallback) {
+      STATE.endpointUrl = hostedApiUrl;
       storageSet(ENDPOINT_SESSION_KEY, STATE.endpointUrl);
+      if (migratedToLocal || mismatchAfterLocalFallback) {
+        STATE.adminToken = getStoredStageJwt("prod");
+        storageSet(JWT_SESSION_KEY, STATE.adminToken);
+      }
     }
     return syncAdminUserFromToken();
   }
@@ -637,15 +633,6 @@ export async function bootstrapEndpoint() {
         if (typeof info.prodApiUrl === "string" && isValidHttpUrl(info.prodApiUrl)) {
           STATE.prodApiUrl = info.prodApiUrl;
         }
-        const nextStaging = typeof info.stagingApiUrl === "string" && isValidHttpUrl(info.stagingApiUrl)
-          ? info.stagingApiUrl
-          : (typeof info.cloudApiUrl === "string" && isValidHttpUrl(info.cloudApiUrl) ? info.cloudApiUrl : "");
-        const prodRef = STATE.prodApiUrl || DEFAULT_PROD_API_URL;
-        if (nextStaging && normalizeComparableEndpoint(nextStaging) !== normalizeComparableEndpoint(prodRef)) {
-          STATE.stagingApiUrl = nextStaging; STATE.cloudApiUrl = nextStaging;
-        } else {
-          STATE.stagingApiUrl = DEFAULT_STAGING_API_URL; STATE.cloudApiUrl = prodRef;
-        }
       }
     } catch (err) { console.warn("[admin] dev bootstrap failed:", errMsg(err)); }
   }
@@ -654,17 +641,13 @@ export async function bootstrapEndpoint() {
     STATE.endpointUrl = url; STATE.adminToken = tok;
     storageSet(ENDPOINT_SESSION_KEY, url); storageSet(JWT_SESSION_KEY, tok); syncAdminUserFromToken();
   };
-  let savedMode = localStorageGet(DB_MODE_STORAGE_KEY);
-  if (savedMode === "cloud") {
-    savedMode = "staging";
-    localStorageSet(DB_MODE_STORAGE_KEY, "staging");
-  }
-  if (savedMode === "staging" && (!STATE.endpointUrl || !isAdminAuthed() || isLoop)) {
-    applyCreds(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL, getStoredStageJwt("staging") || (isLoop ? "" : STATE.adminToken));
-  } else if (savedMode === "prod" && STATE.prodApiUrl && (!STATE.endpointUrl || !isAdminAuthed() || isLoop)) {
-    applyCreds(STATE.prodApiUrl, getStoredStageJwt("prod") || (isLoop ? "" : STATE.adminToken));
-  } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && (isLoop || (savedMode === "prod" && !STATE.prodApiUrl))) {
+  const endpointMatchesProd = Boolean(STATE.prodApiUrl) && normalizeComparableEndpoint(STATE.endpointUrl) === normalizeComparableEndpoint(STATE.prodApiUrl);
+  if (savedMode === "prod" && STATE.prodApiUrl && (!endpointMatchesProd || !isAdminAuthed())) {
+    applyCreds(STATE.prodApiUrl, getStoredStageJwt("prod") || (endpointMatchesProd ? STATE.adminToken : ""));
+  } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && (isLoop || savedMode === "local" || (savedMode === "prod" && !STATE.prodApiUrl))) {
     applyCreds(STATE.localDevApiUrl, STATE.localDevAdminToken);
+  } else if (savedMode === "local" && !isLoop && isLoopbackOriginPage()) {
+    applyCreds(STATE.localDevApiUrl || `${location.origin}/wxtz-api`, STATE.localDevAdminToken || "");
   }
   if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) {
     const customWsPort = hasCustomLoopbackWorkstationPort();
@@ -804,7 +787,8 @@ async function authedLoad(fetchFn, applyFn, fallback = /** @type {F} */ (undefin
 }
 export const refreshOverview = () => authedLoad(() => callAdmin("admin.overview", {}), (ov) => {
   STATE.overview = ov;
-  if (ov?.envStage === "local" || ov?.envStage === "staging" || ov?.envStage === "prod") STATE.serverEnvStage = ov.envStage;
+  if (ov?.envStage === "local" || ov?.envStage === "prod") STATE.serverEnvStage = ov.envStage;
+  else if (ov?.envStage === "staging") STATE.serverEnvStage = "local";
   if (typeof ov?.d1SlotsUsed === "number") STATE.d1SlotsUsed = ov.d1SlotsUsed;
   if (typeof ov?.d2SlotsUsed === "number") STATE.d2SlotsUsed = ov.d2SlotsUsed;
   STATE.tasks = buildInboxTasksFromOverview(ov);

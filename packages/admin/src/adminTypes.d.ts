@@ -18,8 +18,9 @@ import type {
   TicketDoc,
 } from "@wxtz/shared";
 
-export type DbMode = "local" | "staging" | "prod";
+export type DbMode = "local" | "prod";
 export type AdminEnvStage = "" | DbMode;
+export type WorkstationRuntimeMode = "dev_sim" | "test_shop" | "prod";
 export type AutopilotUiMode = "assist" | "confirm" | "full";
 export type SettingsSection = "auto" | "weaver" | "money" | "device" | "more";
 
@@ -340,14 +341,27 @@ export interface DualEnvState {
   wsStage: AdminEnvStage | string;
   wsEndpointUrl: string;
   wsEndpointShort: string;
+  runtimeMode: WorkstationRuntimeMode;
+  activeShopLabel: string;
   prodLocked: boolean;
   hasProdRefresh: boolean;
   heartbeatStale: boolean;
   heartbeatAgeMin: number;
 }
 
+export interface WorkstationActiveShopProfile {
+  logicalShopId?: string;
+  role?: "sim" | "test_shop" | "prod_shop" | string;
+  label?: string;
+  platformShopIdBound?: boolean;
+  templateProductId?: string;
+  leafCategoryId?: string;
+}
+
 export interface WorkstationSnapshot {
-  cloudEnvStage?: AdminEnvStage;
+  cloudEnvStage?: AdminEnvStage | string;
+  runtimeMode?: WorkstationRuntimeMode | string;
+  activeShopProfile?: WorkstationActiveShopProfile | null;
   phase?: string;
   running?: boolean;
   config?: WorkstationConfig;
@@ -572,9 +586,7 @@ export interface AdminState {
   localDevApiUrl: string;
   localDevAdminToken: string;
   localDevIsolated: boolean;
-  stagingApiUrl: string;
   prodApiUrl: string;
-  cloudApiUrl: string;
   workstationToken: string;
   authEpoch: number;
   tab: string;

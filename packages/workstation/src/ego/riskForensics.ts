@@ -9,7 +9,6 @@ import {
   inferEnvStageFromUrl,
   isVerifiedTestShopTarget,
   loadDoudianShopProfilesFromEnv,
-  loadStagingDoudianAllowlistFromEnv,
   normalizeDoudianPlatformShopId,
   normalizeDoudianShopSlot,
   parseDoudianShopRole,
@@ -20,7 +19,6 @@ import {
   type DoudianShopProfile,
   type DoudianShopRole,
   type EnvStage,
-  type StagingDoudianAllowlist,
   type WorkstationRuntimeMode,
 } from "@wxtz/shared";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
@@ -286,47 +284,25 @@ function isValidHttpsUrl(rawUrl: string): boolean {
   return parsed.protocol === "https:" && Boolean(parsed.hostname);
 }
 
-export function resolveStagingUrlsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
-  const out: string[] = [];
-  const add = (raw?: string) => {
-    const clean = String(raw ?? "").trim();
-    if (clean && !out.includes(clean)) out.push(clean);
-  };
-  add(env.WXTZ_STAGING_API_URL);
-  for (const part of String(env.WXTZ_STAGING_API_URLS ?? "").split(",")) add(part);
-  return out;
-}
-
 export function resolveEffectiveWriteStage(input: {
   cloudEndpointUrl: string;
   sourceCloudEndpointUrl?: string;
   envStage?: EnvStage;
   sourceEnvStage?: EnvStage;
-  stagingUrls?: readonly string[];
-}): EnvStage {
+}): "local" | "prod" {
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
   const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
-  const stagingUrls = [...new Set([...resolveStagingUrlsFromEnv(), ...(input.stagingUrls ?? [])].map((u) => String(u ?? "").trim()).filter(Boolean))];
-  const inferOpts = stagingUrls.length > 0 ? { stagingUrls } : undefined;
-  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl, inferOpts);
-  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl, inferOpts) : undefined;
+  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl);
+  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl) : undefined;
   if (
     !isValidHttpsUrl(cloudUrl) ||
-    cloudUrlStage === "local" ||
+    cloudUrlStage !== "prod" ||
     isLoopbackHttpUrl(cloudUrl) ||
-    (Boolean(sourceUrl) && (!isValidHttpsUrl(sourceUrl) || sourceUrlStage === "local" || isLoopbackHttpUrl(sourceUrl))) ||
-    input.envStage === "local" ||
-    input.sourceEnvStage === "local"
+    (Boolean(sourceUrl) && (!isValidHttpsUrl(sourceUrl) || sourceUrlStage !== "prod" || isLoopbackHttpUrl(sourceUrl))) ||
+    (input.envStage !== undefined && input.envStage !== "prod") ||
+    (input.sourceEnvStage !== undefined && input.sourceEnvStage !== "prod")
   ) {
     return "local";
-  }
-  if (
-    input.envStage === "staging" ||
-    input.sourceEnvStage === "staging" ||
-    cloudUrlStage === "staging" ||
-    sourceUrlStage === "staging"
-  ) {
-    return "staging";
   }
   return "prod";
 }
@@ -360,26 +336,20 @@ function isLocalVerifiedTestShopAllowed(input: LiveDoudianShopGuardInput, profil
 
 export function assertLiveDoudianPullAllowed(input: {
   cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; doudianOrigin: string; action: DoudianOutboundReadAction;
-  allowOverride?: boolean; envStage?: EnvStage; sourceEnvStage?: EnvStage; stagingUrls?: readonly string[];
+  allowOverride?: boolean; envStage?: EnvStage; sourceEnvStage?: EnvStage;
 } & LiveDoudianShopGuardInput): void {
   const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
   const effectiveStage = resolveEffectiveWriteStage({
     cloudEndpointUrl: input.cloudEndpointUrl, ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
     ...(input.envStage ? { envStage: input.envStage } : {}), ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
-    ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
   });
   const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
   if (effectiveStage === "prod") { assertProdNotTargetingTestShop(input.action, input, profiles); return; }
   if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL === "1") return;
-  if (effectiveStage === "local") {
-    const check = isLocalVerifiedTestShopAllowed(input, profiles);
-    if (check.allowed) return;
-    throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local）${check.detail ? `，${check.detail}` : ""}，严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先确认已实测锁定测试备店或切回正式库/仿真抖店`);
-  }
-  if (effectiveStage === "staging") {
-    throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），严禁从真实抖店拉取真实订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`);
-  }
+  const check = isLocalVerifiedTestShopAllowed(input, profiles);
+  if (check.allowed) return;
+  throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local）${check.detail ? `，${check.detail}` : ""}，严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先确认已实测锁定测试备店或切回正式库/仿真抖店`);
 }
 
 export const normalizeLogicalShopSlot = (raw?: string): string => normalizeDoudianShopSlot(raw);
@@ -481,10 +451,6 @@ export function evaluateShopIdentityGuard(input: {
   return { ok: true, learned: { logicalShopId: slot, platformShopId: observed } };
 }
 
-function normalizeTargetTokens(items?: readonly string[]): string[] {
-  return [...new Set((items ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
-}
-
 export function assertLiveDoudianWriteAllowed(input: {
   cloudEndpointUrl: string;
   sourceCloudEndpointUrl?: string;
@@ -493,9 +459,7 @@ export function assertLiveDoudianWriteAllowed(input: {
   allowOverride?: boolean;
   envStage?: EnvStage;
   sourceEnvStage?: EnvStage;
-  stagingUrls?: readonly string[];
   target?: LiveDoudianWriteTarget;
-  stagingAllowlist?: StagingDoudianAllowlist;
 } & LiveDoudianShopGuardInput): void {
   const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
@@ -505,7 +469,6 @@ export function assertLiveDoudianWriteAllowed(input: {
     ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
     ...(input.envStage ? { envStage: input.envStage } : {}),
     ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
-    ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
   });
   const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
 
@@ -515,69 +478,11 @@ export function assertLiveDoudianWriteAllowed(input: {
   }
   if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
 
-  if (effectiveStage === "local") {
-    const check = isLocalVerifiedTestShopAllowed(input, profiles);
-    if (check.allowed) return;
-    throw new Error(
-      `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库${check.detail ? `（${check.detail}）` : ""}，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先确认已实测锁定测试备店或切回正式库/仿真抖店`,
-    );
-  }
-
-  if (effectiveStage === "staging") {
-    const allowlist = input.stagingAllowlist ?? loadStagingDoudianAllowlistFromEnv(process.env);
-    const productIds = normalizeTargetTokens(input.target?.productIds);
-    const skuCodes = normalizeTargetTokens(input.target?.skuCodes);
-    const weaverNos = normalizeTargetTokens(input.target?.weaverNos);
-
-    if (productIds.length === 0 && skuCodes.length === 0 && weaverNos.length === 0) {
-      throw new Error(
-        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），仅允许对白名单测试款/测试织女发起真实抖店写操作，已拦截未声明目标的写操作`,
-      );
-    }
-
-    const allowProducts = new Set(normalizeTargetTokens(allowlist.productIds));
-    const allowSkus = new Set(normalizeTargetTokens(allowlist.skuCodes).map((s) => s.toUpperCase()));
-    const allowWeavers = new Set(normalizeTargetTokens(allowlist.weaverNos).map((s) => s.toUpperCase()));
-
-    if (input.action === "stock_update" || input.action === "product_clone") {
-      if (productIds.length === 0 && skuCodes.length === 0) {
-        throw new Error(
-          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），缺少白名单测试商品或款号，已拦截真实抖店写操作`,
-        );
-      }
-      const badPid = productIds.find((id) => !allowProducts.has(id));
-      if (badPid) {
-        throw new Error(
-          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），商品 ID ${badPid} 不在测试白名单内，已禁止写入真实抖店`,
-        );
-      }
-      const badSku = skuCodes.find((code) => !allowSkus.has(code.toUpperCase()));
-      if (badSku) {
-        throw new Error(
-          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），款式编码 ${badSku} 不在测试白名单内，已禁止写入真实抖店`,
-        );
-      }
-      return;
-    }
-
-    if (weaverNos.length === 0) {
-      throw new Error(
-        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），缺少测试织女白名单编号，已拦截真实抖店写操作`,
-      );
-    }
-    const badWeaver = weaverNos.find((no) => !allowWeavers.has(no.toUpperCase()));
-    if (badWeaver) {
-      throw new Error(
-        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），织女编号 ${badWeaver} 不在测试白名单内，已禁止写入真实抖店`,
-      );
-    }
-    const badSku = skuCodes.find((code) => !allowSkus.has(code.toUpperCase()));
-    if (badSku) {
-      throw new Error(
-        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），款式编码 ${badSku} 不在测试白名单内，已禁止写入真实抖店`,
-      );
-    }
-  }
+  const check = isLocalVerifiedTestShopAllowed(input, profiles);
+  if (check.allowed) return;
+  throw new Error(
+    `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库${check.detail ? `（${check.detail}）` : ""}，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先确认已实测锁定测试备店或切回正式库/仿真抖店`,
+  );
 }
 
 export function redactSensitiveText(input: string): string {

@@ -1043,15 +1043,19 @@ test("Anti-storm hardening: daily 3-attempt cap, updateConfig no-op, riskPaused 
 test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound rate limiter, redacted blackbox forensics & HTTP /risk-incidents", async () => {
   const STAGING_DB = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
   const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
+  const fleverProfiles = {
+    D1: { logicalShopId: "D1", role: "prod_shop" as const, platformShopId: "1110001" },
+    FLEVER: { logicalShopId: "FLEVER", role: "test_shop" as const, platformShopId: "900012345" },
+  };
   for (const action of ["dispatch_submit", "cancel_pickup", "stock_update", "product_clone"] as const) {
     assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);
     assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "http://127.0.0.1:3905", action }));
     assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: PROD_DB, doudianOrigin: "https://fxg.jinritemai.com", action }));
-    assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: STAGING_DB, doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/);
-    const allowTarget = action === "stock_update" || action === "product_clone"
-      ? { productIds: ["3858465159429357869"], skuCodes: ["TZ-TEST-01"] }
-      : { weaverNos: ["ZJ26901"] };
-    assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: STAGING_DB, doudianOrigin: "https://fxg.jinritemai.com", action, target: allowTarget }));
+    assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: STAGING_DB, doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);
+    assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({
+      cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "https://fxg.jinritemai.com", action,
+      logicalShopId: "FLEVER", observedShopId: "900012345", shopProfiles: fleverProfiles,
+    }));
   }
 
   let clock = 1_770_000_000_000, totalSleptMs = 0;
