@@ -16,6 +16,7 @@ import {
   classifyRiskOrAuthError, isNotFoundErr, isPosNum,
   type CloudWorkstationSettings, type DailyScheduleSlot, type DailySlotFailureState, type EngineContext,
 } from "./autopilotTypes.ts";
+import { assertEnginePullAllowed } from "./cruiseAndStockOps.ts";
 import { filterActiveExceptionsAfterMaintenance } from "./livenessGuard.ts";
 import { evaluateDailyRelayPlan, isUrgentGroupEligibleNow, shouldMarkReconcileDayDone } from "./scheduleBoundary.ts";
 
@@ -383,11 +384,13 @@ async function ensureOpenApiAllowedForEntity(ctx: EngineContext): Promise<void> 
 export async function createProductFromTemplateOp(ctx: EngineContext, spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
   await ensureOpenApiAllowedForEntity(ctx);
   ctx.assertNotRiskPaused("product_clone");
-  return ctx.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async (token) => {
+  const resolvedSpec = ctx.resolveListingDraftTemplate(spec);
+  return ctx.runExclusive("creating_product", `正在克隆母版建品 ${resolvedSpec.skuCode}...`, async (token) => {
     await ctx.ensureCloudEnvStageResolved();
-    const skuCodes = [...new Set([spec.skuCode, ...(spec.skus ?? []).map((s) => s.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
+    await ctx.ensureLiveShopIdentity("商品模板新建", token);
+    const skuCodes = [...new Set([resolvedSpec.skuCode, ...(resolvedSpec.skus ?? []).map((s) => s.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
     ctx.assertEngineWriteAllowed("product_clone", { ...(skuCodes.length > 0 ? { target: { skuCodes } } : {}) });
-    const res = await ctx.deps.opts.adapter.createProductFromTemplate(spec, { lockToken: token });
+    const res = await ctx.deps.opts.adapter.createProductFromTemplate(resolvedSpec, { lockToken: token });
     if (!res.ok) {
       ctx.pushException({
         kind: "listing_fallback", severity: "warn", title: `自动建品 ${spec.skuCode} 已降级为官方 .xlsx 模板`,
@@ -424,7 +427,10 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       ? undefined
       : (opts?.collisionConfirmedWeaverId?.trim() || (opts?.singleWeaverId && opts?.humanConfirmed ? opts.singleWeaverId : undefined));
     const isLiveWrite = effectiveMode !== "assist_fill" && !opts?.dryRunReset;
-    if (isLiveWrite) await ctx.ensureCloudEnvStageResolved();
+    if (isLiveWrite) {
+      await ctx.ensureCloudEnvStageResolved();
+      await ctx.ensureLiveShopIdentity("执行发件波次", token);
+    }
     const dispatchSrcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage(), dispatchOrigin = ctx.resolveFirewallDoudianOrigin("dispatch_submit");
     const isStagingLive = isLiveWrite && Boolean(dispatchOrigin) && !isLoopbackHttpUrl(dispatchOrigin!) && resolveEffectiveWriteStage({ cloudEndpointUrl: dispatchSrc, envStage: dispatchSrcStage }) === "staging";
     if (isLiveWrite && !isStagingLive) ctx.assertEngineWriteAllowed("dispatch_submit", { sourceCloudEndpointUrl: dispatchSrc, sourceEnvStage: dispatchSrcStage });
@@ -587,6 +593,8 @@ export async function reconcileParcelsAndBillsOp(ctx: EngineContext): Promise<Pa
   await ensureOpenApiAllowedForEntity(ctx);
   if (!st.running && !st.riskProbeInFlight) ctx.assertNotRiskPaused("reconcile");
   return ctx.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async (token) => {
+    await ctx.ensureLiveShopIdentity("包裹与运费对账", token);
+    assertEnginePullAllowed(ctx, "reconcile_parcels");
     let res: ParcelsReconcileResult;
     try {
       res = await deps.opts.adapter.reconcileParcelsAndBills({ lockToken: token });
@@ -625,6 +633,7 @@ export async function prepareWeaverAddressSyncOp(ctx: EngineContext, action: Wea
     async (token) => {
       if (!String(action.kind).startsWith("verify_")) {
         await ctx.ensureCloudEnvStageResolved();
+        await ctx.ensureLiveShopIdentity("织女地址同步", token);
         const weaverNos = [...new Set([String(action.weaverNo ?? "").trim(), "alias" in action ? (extractWeaverShortCode(action.alias ?? "") ?? "") : ""].filter(Boolean))];
         ctx.assertEngineWriteAllowed("address_sync", { ...(weaverNos.length > 0 ? { target: { weaverNos } } : {}) });
       }

@@ -358,6 +358,10 @@ return {
         if (checkAborted()) return abortTrackB();
       }
 
+      if (input.mode !== "assist_fill" && !input.dryRunReset) {
+        const wNo = String(input.weaverNo ?? "").trim();
+        checkWriteAllowed("dispatch_submit", wNo ? { weaverNos: [wNo] } : undefined);
+      }
       return runOnlinePostDomPhase3(runtime, {
         input,
         locators,

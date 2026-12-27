@@ -7,10 +7,21 @@ import {
   DOUDIAN_ORIGIN,
   formatCstYmd,
   inferEnvStageFromUrl,
+  isVerifiedTestShopTarget,
+  loadDoudianShopProfilesFromEnv,
   loadStagingDoudianAllowlistFromEnv,
+  normalizeDoudianPlatformShopId,
+  normalizeDoudianShopSlot,
+  parseDoudianShopRole,
   redactSensitiveText as sharedRedactSensitiveText,
+  resolveDoudianGoldenTemplate,
+  resolveDoudianShopRole,
+  type DoudianGoldenTemplateTarget,
+  type DoudianShopProfile,
+  type DoudianShopRole,
   type EnvStage,
   type StagingDoudianAllowlist,
+  type WorkstationRuntimeMode,
 } from "@wxtz/shared";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
 import { evalForensicsDrain, evalInPage, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
@@ -199,10 +210,73 @@ export function isLoopbackHttpUrl(url: string): boolean {
   return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackOrUnspecifiedHostname(parsed.hostname);
 }
 
-export interface LiveDoudianWriteTarget {
-  readonly productIds?: readonly string[];
-  readonly skuCodes?: readonly string[];
-  readonly weaverNos?: readonly string[];
+export interface LiveDoudianWriteTarget { readonly productIds?: readonly string[]; readonly skuCodes?: readonly string[]; readonly weaverNos?: readonly string[]; }
+export interface LiveDoudianShopGuardInput {
+  readonly logicalShopId?: string; readonly observedShopId?: unknown;
+  readonly shopProfiles?: Readonly<Record<string, DoudianShopProfile>>; readonly shopBindings?: Readonly<Record<string, string>>;
+}
+export interface ActiveShopProfileSnapshot {
+  logicalShopId: string; role: DoudianShopRole; label: string;
+  platformShopIdBound: boolean; templateProductId: string; leafCategoryId: string;
+}
+
+export function findDoudianShopProfile(logicalShopId: string | undefined, profiles?: Readonly<Record<string, DoudianShopProfile>>): DoudianShopProfile | undefined {
+  if (!profiles) return undefined;
+  const targetSlot = normalizeDoudianShopSlot(logicalShopId);
+  let matched: DoudianShopProfile | undefined;
+  for (const [rawKey, profile] of Object.entries(profiles)) {
+    if (!profile) continue;
+    const keySlot = rawKey.trim() ? normalizeDoudianShopSlot(rawKey) : "";
+    const profSlot = typeof profile.logicalShopId === "string" && profile.logicalShopId.trim() ? normalizeDoudianShopSlot(profile.logicalShopId) : keySlot;
+    if (keySlot !== targetSlot && profSlot !== targetSlot) continue;
+    if ((parseDoudianShopRole(profile.role) ?? "prod_shop") === "prod_shop") return profile;
+    matched ??= profile;
+  }
+  return matched;
+}
+
+export function collectProdShopPlatformIds(profiles?: Readonly<Record<string, DoudianShopProfile>>, shopBindings?: Readonly<Record<string, string>>): Set<string> {
+  const prodIds = new Set<string>();
+  for (const profile of Object.values(profiles ?? {})) {
+    const pid = profile ? normalizeDoudianPlatformShopId(profile.platformShopId) : undefined;
+    if (profile && (parseDoudianShopRole(profile.role) ?? "prod_shop") === "prod_shop" && pid) prodIds.add(pid);
+  }
+  for (const [rawSlot, rawPid] of Object.entries(shopBindings ?? {})) {
+    const pid = normalizeDoudianPlatformShopId(rawPid);
+    if (pid && resolveDoudianShopRole(normalizeDoudianShopSlot(rawSlot), profiles) === "prod_shop") prodIds.add(pid);
+  }
+  return prodIds;
+}
+
+function findRegisteredTestShopByPlatformId(observedShopId: string, profiles?: Readonly<Record<string, DoudianShopProfile>>): DoudianShopProfile | undefined {
+  for (const [rawKey, profile] of Object.entries(profiles ?? {})) {
+    if (profile && parseDoudianShopRole(profile.role) === "test_shop" && normalizeDoudianPlatformShopId(profile.platformShopId) === observedShopId) {
+      return { ...profile, logicalShopId: normalizeDoudianShopSlot(profile.logicalShopId || rawKey) };
+    }
+  }
+  return undefined;
+}
+
+export function resolveWorkstationRuntimeMode(input: { cloudEnvStage: EnvStage; doudianOrigin?: string; logicalShopId?: string; shopProfiles?: Readonly<Record<string, DoudianShopProfile>> }): WorkstationRuntimeMode {
+  if (input.cloudEnvStage === "prod") return "prod";
+  const origin = String(input.doudianOrigin ?? "").trim();
+  if (origin && isLoopbackHttpUrl(origin)) return "dev_sim";
+  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  return resolveDoudianShopRole(input.logicalShopId, profiles, origin ? { doudianOrigin: origin } : undefined) === "test_shop" ? "test_shop" : "dev_sim";
+}
+
+export function buildActiveShopProfileSnapshot(input: {
+  logicalShopId?: string; doudianOrigin?: string; shopProfiles?: Readonly<Record<string, DoudianShopProfile>>;
+  shopBindings?: Readonly<Record<string, string>>; templateFallback?: Partial<DoudianGoldenTemplateTarget>;
+}): ActiveShopProfileSnapshot {
+  const logicalShopId = normalizeDoudianShopSlot(input.logicalShopId), origin = String(input.doudianOrigin ?? "").trim();
+  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  const profile = findDoudianShopProfile(logicalShopId, profiles);
+  const role = resolveDoudianShopRole(logicalShopId, profiles, origin ? { doudianOrigin: origin } : undefined);
+  const boundPid = normalizeDoudianPlatformShopId(profile?.platformShopId ?? input.shopBindings?.[logicalShopId]);
+  const template = resolveDoudianGoldenTemplate(profile, input.templateFallback);
+  const defaultLabel = role === "sim" ? `${logicalShopId}（本地仿真）` : role === "test_shop" ? `${logicalShopId}（测试备店）` : `${logicalShopId}（正式店铺）`;
+  return { logicalShopId, role, label: profile?.label?.trim() || defaultLabel, platformShopIdBound: Boolean(boundPid), templateProductId: template.templateProductId, leafCategoryId: template.leafCategoryId };
 }
 
 function isValidHttpsUrl(rawUrl: string): boolean {
@@ -257,76 +331,65 @@ export function resolveEffectiveWriteStage(input: {
   return "prod";
 }
 
+function assertProdNotTargetingTestShop(action: string, input: LiveDoudianShopGuardInput, profiles: Readonly<Record<string, DoudianShopProfile>>): void {
+  const rawSlot = typeof input.logicalShopId === "string" ? input.logicalShopId.trim() : "";
+  if (rawSlot && resolveDoudianShopRole(rawSlot, profiles) === "test_shop") {
+    throw new Error(`SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），严禁操作测试备店 ${normalizeDoudianShopSlot(rawSlot)}（role=test_shop），请切回正式主店（如 D1）或改连本机测试库`);
+  }
+  const observed = normalizeDoudianPlatformShopId(input.observedShopId);
+  const hitTest = observed ? findRegisteredTestShopByPlatformId(observed, profiles) : undefined;
+  if (hitTest) {
+    throw new Error(`SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），但浏览器实测 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防测试备店串入正式云库`);
+  }
+}
+
+function isLocalVerifiedTestShopAllowed(input: LiveDoudianShopGuardInput, profiles: Readonly<Record<string, DoudianShopProfile>>): { allowed: boolean; detail?: string } {
+  const extraProdShopIds = [...collectProdShopPlatformIds(profiles, input.shopBindings)];
+  if (isVerifiedTestShopTarget({ logicalShopId: input.logicalShopId, observedShopId: input.observedShopId, profiles, extraProdShopIds })) return { allowed: true };
+  const rawSlot = typeof input.logicalShopId === "string" ? input.logicalShopId.trim() : "";
+  if (rawSlot && resolveDoudianShopRole(rawSlot, profiles) === "test_shop") {
+    const slot = normalizeDoudianShopSlot(rawSlot), observed = normalizeDoudianPlatformShopId(input.observedShopId);
+    const boundPid = normalizeDoudianPlatformShopId(findDoudianShopProfile(slot, profiles)?.platformShopId);
+    if (!boundPid) return { allowed: false, detail: `测试备店 ${slot} 未锁定 platformShopId` };
+    if (extraProdShopIds.includes(boundPid)) return { allowed: false, detail: `测试备店 ${slot} 的 platformShopId=${boundPid} 与正式店冲突` };
+    if (!observed) return { allowed: false, detail: `测试备店 ${slot} 尚未完成浏览器 shop_id 实测校验` };
+    return { allowed: false, detail: `测试备店 ${slot} 锁定 shop_id=${boundPid} 与浏览器实测 shop_id=${observed} 不一致` };
+  }
+  return { allowed: false };
+}
+
 export function assertLiveDoudianPullAllowed(input: {
-  cloudEndpointUrl: string;
-  sourceCloudEndpointUrl?: string;
-  doudianOrigin: string;
-  action: DoudianOutboundReadAction;
-  allowOverride?: boolean;
-  envStage?: EnvStage;
-  sourceEnvStage?: EnvStage;
-  stagingUrls?: readonly string[];
-}): void {
-  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL === "1") return;
+  cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; doudianOrigin: string; action: DoudianOutboundReadAction;
+  allowOverride?: boolean; envStage?: EnvStage; sourceEnvStage?: EnvStage; stagingUrls?: readonly string[];
+} & LiveDoudianShopGuardInput): void {
   const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
-
   const effectiveStage = resolveEffectiveWriteStage({
-    cloudEndpointUrl: input.cloudEndpointUrl,
-    ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
-    ...(input.envStage ? { envStage: input.envStage } : {}),
-    ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
+    cloudEndpointUrl: input.cloudEndpointUrl, ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
+    ...(input.envStage ? { envStage: input.envStage } : {}), ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
     ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
   });
-
+  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  if (effectiveStage === "prod") { assertProdNotTargetingTestShop(input.action, input, profiles); return; }
+  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL === "1") return;
   if (effectiveStage === "local") {
-    throw new Error(
-      `LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local），严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`,
-    );
+    const check = isLocalVerifiedTestShopAllowed(input, profiles);
+    if (check.allowed) return;
+    throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local）${check.detail ? `，${check.detail}` : ""}，严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先确认已实测锁定测试备店或切回正式库/仿真抖店`);
   }
   if (effectiveStage === "staging") {
-    throw new Error(
-      `LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），严禁从真实抖店拉取真实订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`,
-    );
+    throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），严禁从真实抖店拉取真实订单/售后/包裹或下载真实报表写入测试库，请先切回正式库或连接仿真抖店`);
   }
 }
 
-export function normalizeLogicalShopSlot(raw?: string): string {
-  const clean = String(raw ?? "").trim().toUpperCase();
-  return clean || "D1";
-}
-
-export function normalizePlatformShopId(raw: unknown): string | undefined {
-  if (typeof raw === "number") {
-    return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : undefined;
-  }
-  if (typeof raw !== "string") return undefined;
-  const clean = raw.trim();
-  if (!clean || clean === "0" || clean === "null" || clean === "undefined" || clean.length > 64) return undefined;
-  return clean;
-}
-
+export const normalizeLogicalShopSlot = (raw?: string): string => normalizeDoudianShopSlot(raw);
+export const normalizePlatformShopId = (raw: unknown): string | undefined => normalizeDoudianPlatformShopId(raw);
 export function loadDoudianShopBindingsFromEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  const rawJson = String(env.WXTZ_DOUDIAN_SHOP_BINDINGS ?? "").trim();
-  if (rawJson) {
-    try {
-      const parsed = JSON.parse(rawJson) as unknown;
-      if (isRecord(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          const slot = normalizeLogicalShopSlot(k);
-          const pid = normalizePlatformShopId(v);
-          if (slot && pid) out[slot] = pid;
-        }
-      }
-    } catch (err) {
-      console.warn("[riskForensics] parse WXTZ_DOUDIAN_SHOP_BINDINGS failed:", errMsg(err));
-    }
+  for (const [slot, profile] of Object.entries(loadDoudianShopProfilesFromEnv(env))) {
+    const pid = normalizePlatformShopId(profile.platformShopId);
+    if (pid) out[normalizeLogicalShopSlot(slot)] = pid;
   }
-  const d1 = normalizePlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1 ?? env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID);
-  const d2 = normalizePlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D2);
-  if (d1) out.D1 = d1;
-  if (d2) out.D2 = d2;
   return out;
 }
 
@@ -368,42 +431,51 @@ export function extractPlatformShopIdFromPayload(body: unknown, maxDepth = 4): s
 }
 
 export function evaluateShopIdentityGuard(input: {
-  logicalShopId?: string;
-  observedShopId?: string;
-  bindings: Readonly<Record<string, string>>;
-  contextLabel: string;
+  logicalShopId?: string; observedShopId?: string; bindings: Readonly<Record<string, string>>;
+  contextLabel: string; envStage?: EnvStage; shopProfiles?: Readonly<Record<string, DoudianShopProfile>>;
 }):
   | { ok: true; learned?: { logicalShopId: string; platformShopId: string } }
   | { ok: false; code: "SHOP_MISMATCH"; message: string } {
+  const mismatch = (message: string) => ({ ok: false as const, code: "SHOP_MISMATCH" as const, message });
+  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  const slot = normalizeLogicalShopSlot(input.logicalShopId), slotRole = resolveDoudianShopRole(slot, profiles);
   const observed = normalizePlatformShopId(input.observedShopId);
-  if (!observed) return { ok: true };
-  const slot = normalizeLogicalShopSlot(input.logicalShopId);
-  let boundForSlot: string | undefined;
-  for (const [k, v] of Object.entries(input.bindings)) {
-    if (normalizeLogicalShopSlot(k) === slot) {
-      boundForSlot = normalizePlatformShopId(v);
-      if (boundForSlot) break;
-    }
+
+  if (input.envStage === "prod") {
+    if (slotRole === "test_shop") return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到线上正式库（prod）配置了测试备店 ${slot}（role=test_shop），已立即阻断防止测试备店串入正式云库`);
+    const hitTest = observed ? findRegisteredTestShopByPlatformId(observed, profiles) : undefined;
+    if (hitTest) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到线上正式库（prod）连接的浏览器页面 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防止测试备店串入正式云库`);
   }
-  if (boundForSlot) {
-    if (boundForSlot !== observed) {
-      return {
-        ok: false,
-        code: "SHOP_MISMATCH",
-        message: `SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 当前配置逻辑店铺 ${slot} 已锁定 platformShopId=${boundForSlot}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断操作防止跨店串单/误发件`,
-      };
-    }
+  if (!observed) return { ok: true };
+
+  const effectiveBindings: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input.bindings)) {
+    const pid = normalizePlatformShopId(v);
+    if (pid) effectiveBindings[normalizeLogicalShopSlot(k)] = pid;
+  }
+  for (const [k, profile] of Object.entries(profiles)) {
+    const pid = profile ? normalizePlatformShopId(profile.platformShopId) : undefined;
+    if (profile && pid) effectiveBindings[normalizeLogicalShopSlot(profile.logicalShopId || k)] ??= pid;
+  }
+
+  if (slotRole === "test_shop") {
+    const boundForTest = normalizePlatformShopId(findDoudianShopProfile(slot, profiles)?.platformShopId ?? effectiveBindings[slot]);
+    const prodIds = collectProdShopPlatformIds(profiles, input.bindings);
+    if (!boundForTest) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到测试备店 ${slot} 未锁定 platformShopId，禁止自动学习或放行（observed=${observed}）`);
+    if (prodIds.has(boundForTest) || prodIds.has(observed)) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到测试备店 ${slot}（platformShopId=${boundForTest} / observed=${observed}）与正式店铺 ID 碰撞，已立即阻断`);
+    if (boundForTest !== observed) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 测试备店 ${slot} 已锁定 platformShopId=${boundForTest}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断`);
     return { ok: true };
   }
-  for (const [otherSlot, otherPid] of Object.entries(input.bindings)) {
-    const normSlot = normalizeLogicalShopSlot(otherSlot);
-    const normPid = normalizePlatformShopId(otherPid);
-    if (normSlot !== slot && normPid && normPid === observed) {
-      return {
-        ok: false,
-        code: "SHOP_MISMATCH",
-        message: `SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份冲突 — 当前页面 shop_id=${observed} 已锁定归属逻辑店铺 ${normSlot}，禁止在逻辑店铺 ${slot} 下操作`,
-      };
+
+  const boundForSlot = effectiveBindings[slot];
+  if (boundForSlot) {
+    return boundForSlot === observed
+      ? { ok: true }
+      : mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 当前配置逻辑店铺 ${slot} 已锁定 platformShopId=${boundForSlot}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断操作防止跨店串单/误发件`);
+  }
+  for (const [otherSlot, otherPid] of Object.entries(effectiveBindings)) {
+    if (otherSlot !== slot && otherPid === observed) {
+      return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份冲突 — 当前页面 shop_id=${observed} 已锁定归属逻辑店铺 ${otherSlot}，禁止在逻辑店铺 ${slot} 下操作`);
     }
   }
   return { ok: true, learned: { logicalShopId: slot, platformShopId: observed } };
@@ -424,8 +496,7 @@ export function assertLiveDoudianWriteAllowed(input: {
   stagingUrls?: readonly string[];
   target?: LiveDoudianWriteTarget;
   stagingAllowlist?: StagingDoudianAllowlist;
-}): void {
-  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
+} & LiveDoudianShopGuardInput): void {
   const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
   if (isLoopbackHttpUrl(origin)) return;
 
@@ -436,10 +507,19 @@ export function assertLiveDoudianWriteAllowed(input: {
     ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
     ...(input.stagingUrls?.length ? { stagingUrls: input.stagingUrls } : {}),
   });
+  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+
+  if (effectiveStage === "prod") {
+    assertProdNotTargetingTestShop(input.action, input, profiles);
+    return;
+  }
+  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
 
   if (effectiveStage === "local") {
+    const check = isLocalVerifiedTestShopAllowed(input, profiles);
+    if (check.allowed) return;
     throw new Error(
-      `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先切回正式库或连接仿真抖店`,
+      `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库${check.detail ? `（${check.detail}）` : ""}，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先确认已实测锁定测试备店或切回正式库/仿真抖店`,
     );
   }
 
@@ -765,6 +845,10 @@ export class RiskForensicsStore {
     const cur = this.lastObservedShop;
     if (!cur) return undefined;
     return Math.abs(this.nowFn() - cur.ts) <= maxAgeMs ? cur.shopId : undefined;
+  }
+
+  clearObservedShopId(): void {
+    this.lastObservedShop = undefined;
   }
 
   recordLastRiskContext(ctx: Omit<TransientRiskContext, "ts"> & { ts?: number }): void {

@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts",
     "dev:reset": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts --reset",
+    "dev:flever": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-flever.mjs",
     "workstation": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local packages/workstation/src/server.ts",
     "daemon:install": "node scripts/manage-daemons.mjs install",
     "daemon:restart": "node scripts/manage-daemons.mjs restart",

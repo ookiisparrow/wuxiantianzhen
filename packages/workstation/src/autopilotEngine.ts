@@ -1,16 +1,21 @@
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
   inferEnvStageFromUrl,
+  loadDoudianShopProfilesFromEnv,
   maskAlertWebhookUrl,
   normalizeDoudianShopId,
   parseEnvStage,
+  resolveDoudianGoldenTemplate,
+  resolveDoudianShopRole,
   type AlertWebhookSeverity,
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
   type DoudianExportTriggerResult,
+  type DoudianGoldenTemplateTarget,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
+  type DoudianShopProfile,
   type EnvStage,
   type FrontierPushEvent,
   type OrdersPullResult,
@@ -18,13 +23,22 @@ import {
   type StockSyncResult,
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
+  type WorkstationRuntimeMode,
 } from "@wxtz/shared";
 import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from "./alertNotifier.ts";
 import { BrowserSession, type BrowserLockToken } from "./browserSession.ts";
 import type { CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { buildWalStuckExceptionPayloads } from "./drivers/dispatchWalReconciler.ts";
 import type { ReadonlyAuditSummary, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
-import { isLoopbackHttpUrl, redactSensitiveText, resolveStagingUrlsFromEnv } from "./ego/riskForensics.ts";
+import {
+  buildActiveShopProfileSnapshot,
+  findDoudianShopProfile,
+  isLoopbackHttpUrl,
+  redactSensitiveText,
+  resolveStagingUrlsFromEnv,
+  resolveWorkstationRuntimeMode,
+  type ActiveShopProfileSnapshot,
+} from "./ego/riskForensics.ts";
 import { createAddressAutoSyncState } from "./engine/addressAutoSync.ts";
 import {
   BOOL_CONFIG_KEY_SET,
@@ -252,6 +266,12 @@ export class WorkstationAutopilotEngine {
       isAborting: () => this.isAborting(),
       getCloudEnvStage: () => this.getCloudEnvStage(),
       getConfig: () => this.getConfig(),
+      getShopProfiles: () => this.getShopProfiles(),
+      getShopBindings: () => this.getShopBindings(),
+      getObservedShopId: () => this.getObservedShopId(),
+      getEffectiveGoldenTemplate: (logicalShopId) => this.getEffectiveGoldenTemplate(logicalShopId),
+      resolveListingDraftTemplate: (spec) => this.resolveListingDraftTemplate(spec),
+      ensureLiveShopIdentity: (label, token) => this.ensureLiveShopIdentity(label, token),
       recordOverviewEnvStage: (ov, ep) => this.recordOverviewEnvStage(ov, ep),
       syncHeartbeatAfterCriticalClear: () => this.syncHeartbeatAfterCriticalClear(),
       fireOnIdleIfReady: (wasAborted) => this.fireOnIdleIfReady(wasAborted),
@@ -289,6 +309,7 @@ export class WorkstationAutopilotEngine {
     hydrateDailySlotFailuresOp(this.ctx, opts.initialDailySlotFailures);
     setEngineKnownStagingUrls(this.st, resolveStagingUrlsFromEnv(process.env));
     const shouldAbort = () => this.isAborting();
+    if (opts.shopProfiles) opts.egoDriver.setShopProfiles?.(opts.shopProfiles);
     opts.egoDriver.setShouldAbort(shouldAbort);
     opts.egoDriver.setCloudEnvStageProvider?.(() => this.getCloudEnvStage());
     if (typeof opts.adapter.setOpenApiShouldAbort === "function") opts.adapter.setOpenApiShouldAbort(shouldAbort);
@@ -376,6 +397,78 @@ export class WorkstationAutopilotEngine {
     return this.st.resolvedCloudEnvStage ?? inferEnvStageFromUrl(endpoint, stagingUrls.length > 0 ? { stagingUrls } : undefined);
   }
 
+  getShopProfiles(): Readonly<Record<string, DoudianShopProfile>> {
+    if (typeof this.opts.egoDriver.getShopProfiles === "function") return this.opts.egoDriver.getShopProfiles();
+    return this.opts.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  }
+
+  getShopBindings(): Readonly<Record<string, string>> {
+    return typeof this.opts.egoDriver.getShopBindings === "function" ? this.opts.egoDriver.getShopBindings() : {};
+  }
+
+  getObservedShopId(): string | undefined {
+    return this.opts.egoDriver.getObservedShopId?.() ?? this.opts.forensics?.getRecentObservedShopId();
+  }
+
+  getRuntimeMode(): WorkstationRuntimeMode {
+    return resolveWorkstationRuntimeMode({
+      cloudEnvStage: this.getCloudEnvStage(),
+      doudianOrigin: this.doudianOrigin,
+      logicalShopId: this.st.config.doudianShopId,
+      shopProfiles: this.getShopProfiles(),
+    });
+  }
+
+  getEffectiveGoldenTemplate(logicalShopId?: string): DoudianGoldenTemplateTarget {
+    const slot = logicalShopId ?? this.st.config.doudianShopId;
+    const profile = findDoudianShopProfile(slot, this.getShopProfiles());
+    return resolveDoudianGoldenTemplate(profile, {
+      templateProductId: this.st.config.templateProductId,
+      leafCategoryId: this.st.config.leafCategoryId,
+    });
+  }
+
+  getActiveShopProfile(): ActiveShopProfileSnapshot {
+    return buildActiveShopProfileSnapshot({
+      logicalShopId: this.st.config.doudianShopId,
+      doudianOrigin: this.doudianOrigin,
+      shopProfiles: this.getShopProfiles(),
+      shopBindings: this.getShopBindings(),
+      templateFallback: {
+        templateProductId: this.st.config.templateProductId,
+        leafCategoryId: this.st.config.leafCategoryId,
+      },
+    });
+  }
+
+  resolveListingDraftTemplate(spec: DoudianListingDraftSpec): DoudianListingDraftSpec {
+    const profile = findDoudianShopProfile(this.st.config.doudianShopId, this.getShopProfiles());
+    const effective = this.getEffectiveGoldenTemplate();
+    const rawTpl = String(spec.templateProductId ?? "").trim();
+    const rawCat = String(spec.leafCategoryId ?? "").trim();
+    const useProfileTpl = Boolean(profile?.templateProductId?.trim()) && (!rawTpl || rawTpl === DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId);
+    const useProfileCat = Boolean(profile?.leafCategoryId?.trim()) && (!rawCat || rawCat === DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId);
+    const templateProductId = useProfileTpl ? profile!.templateProductId!.trim() : (rawTpl || effective.templateProductId);
+    const leafCategoryId = useProfileCat ? profile!.leafCategoryId!.trim() : (rawCat || effective.leafCategoryId);
+    if (templateProductId === spec.templateProductId && leafCategoryId === spec.leafCategoryId) return spec;
+    return { ...spec, templateProductId, leafCategoryId };
+  }
+
+  async ensureLiveShopIdentity(contextLabel: string, token?: BrowserLockToken): Promise<void> {
+    if (this.st.config.channelDriver !== "ego_cdp" && !this.usesBrowserForDispatch) return;
+    const origin = this.doudianOrigin?.trim();
+    if (!origin || isLoopbackHttpUrl(origin)) return;
+    const stage = this.getCloudEnvStage();
+    const profiles = this.getShopProfiles();
+    const slotRole = resolveDoudianShopRole(this.st.config.doudianShopId, profiles);
+    const shouldVerify =
+      (stage === "local" && slotRole === "test_shop" && !this.getObservedShopId()) ||
+      (stage === "prod" && slotRole === "test_shop");
+    if (shouldVerify && typeof this.opts.egoDriver.ensureActiveShopIdentity === "function") {
+      await this.opts.egoDriver.ensureActiveShopIdentity(contextLabel, token);
+    }
+  }
+
   private recordOverviewEnvStage(overview: unknown, expectedEndpoint?: string): void {
     if (expectedEndpoint && this.st.config.cloudEndpointUrl.trim() !== expectedEndpoint) return;
     if (!overview || typeof overview !== "object") return;
@@ -402,6 +495,8 @@ export class WorkstationAutopilotEngine {
       phase: st.phase,
       currentTaskText: st.currentTaskText,
       cloudEnvStage: this.getCloudEnvStage(),
+      runtimeMode: this.getRuntimeMode(),
+      activeShopProfile: this.getActiveShopProfile(),
       config: {
         ...safeCfg,
         hasCloudToken: Boolean(cloudAdminToken.trim()),
@@ -484,6 +579,8 @@ export class WorkstationAutopilotEngine {
       if (this.opts.egoDriver?.hasPendingDispatchCheckpoint?.()) {
         throw new Error("DISPATCH_WAL_STUCK: 当前店铺存在未核销或异常的发件 WAL 检查点，请先在原店铺查证恢复后再切换店铺");
       }
+      this.opts.egoDriver.clearObservedShopId?.();
+      this.opts.forensics?.clearObservedShopId();
     }
     const wasAutopilot = st.config.autopilotEnabled;
     const prevMode = st.config.autopilotMode;
@@ -987,7 +1084,7 @@ export class WorkstationAutopilotEngine {
   createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> { return createProductFromTemplateOp(this.ctx, spec); }
   executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> { return executeDispatchWaveOp(this.ctx, opts); }
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
-    assertEnginePullAllowed(this.ctx, "reconcile_parcels");
+    if (this.getRuntimeMode() !== "test_shop") assertEnginePullAllowed(this.ctx, "reconcile_parcels");
     return reconcileParcelsAndBillsOp(this.ctx);
   }
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> { return prepareWeaverAddressSyncOp(this.ctx, action); }

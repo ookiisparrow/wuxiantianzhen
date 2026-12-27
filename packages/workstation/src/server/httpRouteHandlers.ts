@@ -3,6 +3,7 @@ import {
   inferEnvStageFromUrl,
   isAllowedExternalEndpointUrl,
   normalizeDoudianShopId,
+  resolveDoudianShopRole,
   validateDoudianListingDraft,
   type DoudianExportReportKind,
   type DoudianListingDraftSpec,
@@ -314,6 +315,12 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
       body.doudianShopId.trim() !== "" &&
       normalizeDoudianShopId(body.doudianShopId) !== normalizeDoudianShopId(liveBefore.doudianShopId);
     if (shopChanged) {
+      const effectiveEndpoint = typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim()
+        ? body.cloudEndpointUrl.trim()
+        : liveBefore.cloudEndpointUrl.trim();
+      if (inferStage(effectiveEndpoint) === "prod" && resolveDoudianShopRole(String(body.doudianShopId), engine.getShopProfiles()) === "test_shop") {
+        return errJson(res, 409, "SHOP_MISMATCH", `当前连接线上正式库（prod），严禁切换至测试备店 ${String(body.doudianShopId).trim()}（role=test_shop）`);
+      }
       if (switchEnvInFlight) {
         return errJson(res, 409, "SWITCH_ENV_IN_PROGRESS", "正在切换云端环境，请稍候完成后再切换抖店店铺");
       }
@@ -979,8 +986,9 @@ export function createWorkstationRoutes(deps: WorkstationHttpRoutesDeps): Record
     "POST /api/workstation/reconcile": async (_req, res) => okJson(res, await engine.reconcileParcelsAndBills()),
     "POST /api/workstation/create-product": async (req, res) => {
       const body = await readJsonBody(req);
-      const spec = (body.spec ?? body) as unknown as DoudianListingDraftSpec;
-      if (!spec || typeof spec !== "object" || !Array.isArray(spec.skus)) return badReq(res, "建品请求缺少合法的 spec 与 skus 数组");
+      const rawSpec = (body.spec ?? body) as unknown as DoudianListingDraftSpec;
+      if (!rawSpec || typeof rawSpec !== "object" || !Array.isArray(rawSpec.skus)) return badReq(res, "建品请求缺少合法的 spec 与 skus 数组");
+      const spec = engine.resolveListingDraftTemplate(rawSpec);
       const check = validateDoudianListingDraft(spec);
       if (!check.valid) return badReq(res, check.errors.join("；"));
       okJson(res, await engine.createProductFromTemplate(spec));

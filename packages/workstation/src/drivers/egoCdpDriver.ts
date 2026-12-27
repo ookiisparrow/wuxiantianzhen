@@ -2,7 +2,9 @@ import fs from "node:fs";
 import {
   DOUDIAN_API_ENDPOINTS,
   classifyWorkstationFault,
+  loadDoudianShopProfilesFromEnv,
   parseDoudianExternalOrderId,
+  resolveDoudianShopRole,
   toOutboundDoudianOrderId,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
@@ -11,6 +13,7 @@ import {
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type DoudianOutboundOrderId,
+  type DoudianShopProfile,
   type DispatchWaveResult,
   type EnvStage,
   type FrontierPushEvent,
@@ -102,6 +105,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   private syncCursors: SyncCursorsState;
   private completedInitialAftersalePull = false;
   private shouldAbortFn?: () => boolean;
+  private shopProfiles: Record<string, DoudianShopProfile>;
   private shopBindings: Record<string, string>;
   private lastObservedShopId: string | undefined;
   private forensics?: RiskForensicsStore;
@@ -118,6 +122,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     this.locatorsOverrideMtimeMs = opts.overridePath ? this.readOverrideMtimeMs() : null;
     this.locators = this.buildEffectiveLocators();
     this.syncCursors = { ...(opts.initialSyncCursors ?? {}) };
+    this.shopProfiles = loadDoudianShopProfilesFromEnv(process.env);
     this.shopBindings = loadDoudianShopBindingsFromEnv(process.env);
     for (const [k, v] of Object.entries(opts.initialLearnedProductIds ?? {})) {
       const sku = k.trim().toUpperCase(), pid = String(v ?? "").trim();
@@ -187,6 +192,27 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (sku && pid) this.learnedProductIdBySku.set(sku, pid);
     }
   }
+  getShopProfiles(): Record<string, DoudianShopProfile> { return { ...this.shopProfiles }; }
+  setShopProfiles(next?: Readonly<Record<string, DoudianShopProfile>>): void {
+    const clean: Record<string, DoudianShopProfile> = {};
+    const mergedBindings: Record<string, string> = { ...this.shopBindings };
+    for (const [k, profile] of Object.entries(next ?? {})) {
+      if (!profile) continue;
+      const slot = normalizeLogicalShopSlot(profile.logicalShopId || k);
+      const pid = normalizePlatformShopId(profile.platformShopId);
+      clean[slot] = { ...profile, logicalShopId: slot, ...(pid ? { platformShopId: pid } : {}) };
+      if (pid) mergedBindings[slot] = pid;
+    }
+    this.shopProfiles = clean;
+    this.shopBindings = mergedBindings;
+  }
+  getObservedShopId(): string | undefined {
+    return this.forensics?.getRecentObservedShopId() ?? this.lastObservedShopId;
+  }
+  clearObservedShopId(): void {
+    this.lastObservedShopId = undefined;
+    this.forensics?.clearObservedShopId();
+  }
   getShopBindings(): Record<string, string> { return { ...this.shopBindings }; }
   setShopBindings(next?: Record<string, string>): void {
     const clean: Record<string, string> = {};
@@ -230,18 +256,22 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   private verifyObservedShopId(observedShopId: string | undefined, contextLabel: string): void {
     const normalized = normalizePlatformShopId(observedShopId);
-    if (!normalized) return;
+    if (normalized) this.forensics?.recordObservedShopId(normalized);
+    const envStage = this.getCurrentEnvStage();
+    if (!normalized && envStage !== "prod") return;
     const verdict = evaluateShopIdentityGuard({
       logicalShopId: this.getCurrentShopId(),
-      observedShopId: normalized,
+      ...(normalized ? { observedShopId: normalized } : {}),
       bindings: this.shopBindings,
       contextLabel,
+      ...(envStage ? { envStage } : {}),
+      shopProfiles: this.shopProfiles,
     });
     if (!verdict.ok) {
       this.lastObservedShopId = undefined;
       throw new Error(verdict.message);
     }
-    this.lastObservedShopId = normalized;
+    if (normalized) this.lastObservedShopId = normalized;
     if (verdict.learned) {
       this.shopBindings = { ...this.shopBindings, [verdict.learned.logicalShopId]: verdict.learned.platformShopId };
       this.onShopBindingsChange?.(this.getShopBindings());
@@ -253,24 +283,40 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     this.verifyObservedShopId(this.extractObservedShopIdFromCapture(cap), contextLabel);
   }
 
-  private async ensureActiveShopIdentity(contextLabel: string, lockToken?: BrowserLockToken): Promise<void> {
+  async ensureActiveShopIdentity(contextLabel: string, lockToken?: BrowserLockToken): Promise<string | undefined> {
+    const envStage = this.getCurrentEnvStage();
+    if (envStage === "prod") {
+      const preVerdict = evaluateShopIdentityGuard({
+        logicalShopId: this.getCurrentShopId(),
+        bindings: this.shopBindings,
+        contextLabel,
+        envStage,
+        shopProfiles: this.shopProfiles,
+      });
+      if (!preVerdict.ok) {
+        this.lastObservedShopId = undefined;
+        throw new Error(preVerdict.message);
+      }
+    }
     const freshObserved = this.forensics?.getRecentObservedShopId();
     if (freshObserved) {
       this.verifyObservedShopId(freshObserved, contextLabel);
-      return;
+      return freshObserved;
     }
     const slot = normalizeLogicalShopSlot(this.getCurrentShopId());
+    const slotRole = resolveDoudianShopRole(slot, this.shopProfiles);
     const hasConfiguredBinding = Object.entries(this.shopBindings).some(
       ([k, v]) => normalizeLogicalShopSlot(k) === slot && Boolean(normalizePlatformShopId(v)),
-    );
-    if (hasConfiguredBinding && typeof this.opts.transport.runDeltaProbe === "function") {
+    ) || Boolean(normalizePlatformShopId(this.shopProfiles[slot]?.platformShopId));
+    if ((hasConfiguredBinding || slotRole === "test_shop") && typeof this.opts.transport.runDeltaProbe === "function") {
       const snap = await this.runDeltaProbe(lockToken ? { lockToken } : undefined);
       if (snap && typeof snap.errorDetail === "string" && /SHOP_MISMATCH/.test(snap.errorDetail)) {
         throw new Error(snap.errorDetail);
       }
-      return;
+      return this.getObservedShopId();
     }
     this.verifyActiveShopIdentity(contextLabel);
+    return this.getObservedShopId();
   }
 
   private getDispatchConfig(): CdpDispatchConfig {
@@ -432,8 +478,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async syncProductSafeStocks(targets: StockSyncTarget[], opts?: { lockToken?: BrowserLockToken }): Promise<StockSyncResult> {
-    return this.withBrowserLock("sync_stock", opts?.lockToken, (lockToken) =>
-      syncProductSafeStocksOp(
+    return this.withBrowserLock("sync_stock", opts?.lockToken, async (lockToken) => {
+      if (resolveDoudianShopRole(this.getCurrentShopId(), this.shopProfiles) === "test_shop" || this.getCurrentEnvStage() === "prod") {
+        await this.ensureActiveShopIdentity("库存同步", lockToken);
+      }
+      return syncProductSafeStocksOp(
         {
           transport: this.opts.transport,
           nowFn: this.opts.nowFn ?? Date.now,
@@ -450,8 +499,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         },
         targets,
         lockToken,
-      ),
-    );
+      );
+    });
   }
 
   async pullOrdersAndAftersales(opts?: {
@@ -463,8 +512,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     onSyncedDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
     lockToken?: BrowserLockToken;
   }): Promise<OrdersPullResult> {
-    return this.withBrowserLock("pull_orders", opts?.lockToken, (lockToken) =>
-      pullOrdersAndAftersalesOp(
+    return this.withBrowserLock("pull_orders", opts?.lockToken, (lockToken) => {
+      if (this.getCurrentEnvStage() === "prod") this.verifyObservedShopId(undefined, "订单售后抓单");
+      return pullOrdersAndAftersalesOp(
         {
           transport: this.opts.transport,
           cloud: this.opts.cloud,
@@ -482,8 +532,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           verifyActiveShopIdentity: (label) => this.verifyActiveShopIdentity(label),
         },
         opts,
-      ),
-    );
+      );
+    });
   }
 
   async reconcilePendingDispatchWal(forceReconcile = false, opts?: { lockToken?: BrowserLockToken }): Promise<void> {

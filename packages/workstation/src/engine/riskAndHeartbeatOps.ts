@@ -409,9 +409,14 @@ export function assertEngineWriteAllowedOp(
   const curStage = ctx.getCloudEnvStage(), srcStage = parsedOpts.sourceEnvStage ?? st.activeRunEnvStage;
   const firewallOrigin = ctx.resolveFirewallDoudianOrigin(action);
   if (firewallOrigin) {
+    const observedShopId = ctx.getObservedShopId();
     assertLiveDoudianWriteAllowed({
       cloudEndpointUrl: currentEndpoint, ...(provenance ? { sourceCloudEndpointUrl: provenance } : {}),
       envStage: curStage, ...(srcStage ? { sourceEnvStage: srcStage } : {}), doudianOrigin: firewallOrigin,
+      logicalShopId: st.config.doudianShopId,
+      ...(observedShopId ? { observedShopId } : {}),
+      shopProfiles: ctx.getShopProfiles(),
+      shopBindings: ctx.getShopBindings(),
       action, ...(parsedOpts.target ? { target: parsedOpts.target } : {}),
     });
   }

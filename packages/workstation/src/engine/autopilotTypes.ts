@@ -4,12 +4,16 @@ import {
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
+  type DoudianGoldenTemplateTarget,
+  type DoudianListingDraftSpec,
   type DoudianOutboundOrderId,
+  type DoudianShopProfile,
   type EnvStage,
   type FrontierPushEvent,
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type StockSyncResult,
+  type WorkstationRuntimeMode,
   type WorkstationSyncMode,
 } from "@wxtz/shared";
 import type { WorkstationAlertNotifier } from "../alertNotifier.ts";
@@ -17,7 +21,7 @@ import type { BrowserLockToken, BrowserSession } from "../browserSession.ts";
 import type { SalesChannelAdapter } from "../channelRouter.ts";
 import type { CsvHotFolderScanResult } from "../csvHotFolder.ts";
 import type { DoudianEgoCdpDriver, ReadonlyAuditSummary, WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
-import type { DoudianOutboundWriteAction, LiveDoudianWriteTarget, RiskForensicsStore } from "../ego/riskForensics.ts";
+import type { ActiveShopProfileSnapshot, DoudianOutboundWriteAction, LiveDoudianWriteTarget, RiskForensicsStore } from "../ego/riskForensics.ts";
 import { errMsg } from "../fsUtils.ts";
 import type { SelfCheckReport } from "../selfCheck.ts";
 import type { DispatchWalStuckEntry, PersistedDailySchedule, PersistedDailySlotFailures } from "../stateStore.ts";
@@ -108,6 +112,8 @@ export interface WorkstationStateSnapshot {
   phase: "idle" | "self_check" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
   currentTaskText: string;
   cloudEnvStage: EnvStage;
+  runtimeMode: WorkstationRuntimeMode;
+  activeShopProfile: ActiveShopProfileSnapshot;
   config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken" | "alertWebhookUrl"> & {
     hasCloudToken: boolean;
     hasDeviceRefreshToken: boolean;
@@ -265,6 +271,7 @@ export interface WorkstationAutopilotEngineOptions {
   usesBrowserForDispatch?: boolean;
   forensics?: RiskForensicsStore;
   doudianOrigin?: string;
+  shopProfiles?: Readonly<Record<string, DoudianShopProfile>>;
   deferAutostart?: boolean;
 }
 
@@ -321,6 +328,12 @@ export interface EngineContext {
   notifyHumanAlert(kind: string, title: string, message: string, severity?: "info" | "warn" | "critical", entityKey?: string): void;
   emit(): void; hasCloudCredentials(): boolean; isRunning(): boolean; isAborting(): boolean;
   getCloudEnvStage(): EnvStage; getConfig(): WorkstationConfig;
+  getShopProfiles(): Readonly<Record<string, DoudianShopProfile>>;
+  getShopBindings(): Readonly<Record<string, string>>;
+  getObservedShopId(): string | undefined;
+  getEffectiveGoldenTemplate(logicalShopId?: string): DoudianGoldenTemplateTarget;
+  resolveListingDraftTemplate(spec: DoudianListingDraftSpec): DoudianListingDraftSpec;
+  ensureLiveShopIdentity(contextLabel: string, token?: BrowserLockToken): Promise<void>;
   recordOverviewEnvStage(overview: unknown, expectedEndpoint?: string): void;
   syncHeartbeatAfterCriticalClear(): void; fireOnIdleIfReady(wasAborted?: boolean): void;
   runExclusive<T>(phase: WorkstationStateSnapshot["phase"], taskText: string, fn: (token: BrowserLockToken) => Promise<T>, opts?: { suppressOnIdleOnSuccess?: boolean }): Promise<T>;

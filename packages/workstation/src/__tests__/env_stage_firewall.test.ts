@@ -1,19 +1,61 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_STAGING_API_URL, toOutboundDoudianOrderId, type StockSyncTarget } from "@wxtz/shared";
-import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction } from "../ego/riskForensics.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  DEFAULT_STAGING_API_URL,
+  toOutboundDoudianOrderId,
+  type DoudianShopProfile,
+  type StockSyncTarget,
+} from "@wxtz/shared";
+import { loadEffectiveLocators, resolveLocatorsForShop } from "../ariaHealer.ts";
+import {
+  RiskForensicsStore,
+  assertLiveDoudianPullAllowed,
+  assertLiveDoudianWriteAllowed,
+  evaluateShopIdentityGuard,
+  type DoudianOutboundReadAction,
+  type DoudianOutboundWriteAction,
+} from "../ego/riskForensics.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
 import {
   createFakeEgoBin,
+  makeDeltaProbe,
   makeDispatchGroup,
   makeDraftSpec,
   makeMockCloud,
+  makeOkCap,
+  makeTransport,
   withEngine,
   withTempDir,
   withTestBrowserLock,
+  withWorkstationServer,
 } from "./_helpers.ts";
+
+interface FleverSandboxPlan {
+  dryRun: boolean;
+  runtimeMode: string;
+  devPort: number;
+  workstationPort: number;
+  testShopSlot: string;
+  testShopId: string;
+  templateProductId: string;
+  leafCategoryId: string;
+  sandboxDir: string;
+  childEnv: Record<string, string>;
+}
+
+interface DevFleverModule {
+  resolveFleverSandboxPlan(opts: {
+    env?: Record<string, string | undefined>;
+    argv?: string[];
+    repoRoot?: string;
+  }): FleverSandboxPlan;
+}
 
 const LOCAL_DB = "http://127.0.0.1:3880/wxtz-api";
 const STAGING_DB = DEFAULT_STAGING_API_URL;
@@ -383,4 +425,377 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
     assert.equal(allowedCancel.outcome, "cancelled");
     assert.equal(fs.readFileSync(spawnLog, "utf8").trim(), "spawned");
   });
+});
+
+const FLEVER_PROFILES: Readonly<Record<string, DoudianShopProfile>> = {
+  D1: { logicalShopId: "D1", role: "prod_shop", platformShopId: "1110001", label: "主店 D1" },
+  FLEVER: {
+    logicalShopId: "FLEVER",
+    role: "test_shop",
+    platformShopId: "900012345",
+    templateProductId: "88880001",
+    leafCategoryId: "20000088",
+    label: "flever 备店",
+  },
+};
+
+test("ENV-02: precision shop firewall allows verified test_shop on local, blocks prod_shop/unverified/collisions, and blocks test_shop on prod", () => {
+  const readActions: readonly DoudianOutboundReadAction[] = ["pull_orders", "reconcile_parcels", "export_report"];
+  const writeActions: readonly DoudianOutboundWriteAction[] = [...ALL_ACTIONS, "address_sync"];
+
+  for (const action of readActions) {
+    assert.doesNotThrow(() =>
+      assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "900012345", shopProfiles: FLEVER_PROFILES,
+      }),
+    );
+    assert.throws(
+      () => assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", shopProfiles: FLEVER_PROFILES,
+      }),
+      /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/,
+      `unverified test_shop pull (${action}) must Fail-Closed`,
+    );
+    assert.throws(
+      () => assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "1110001", shopProfiles: FLEVER_PROFILES,
+      }),
+      /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/,
+      `mismatched prod shop_id pull (${action}) must Fail-Closed`,
+    );
+    assert.throws(
+      () => assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "D1", observedShopId: "1110001", shopProfiles: FLEVER_PROFILES,
+      }),
+      /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/,
+      `prod_shop pull (${action}) on local must stay blocked`,
+    );
+    assert.throws(
+      () => assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: PROD_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "900012345", shopProfiles: FLEVER_PROFILES,
+      }),
+      /SHOP_MISMATCH/,
+      `prod DB must block logical test_shop pull (${action})`,
+    );
+    assert.throws(
+      () => assertLiveDoudianPullAllowed({
+        cloudEndpointUrl: PROD_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "D1", observedShopId: "900012345", shopProfiles: FLEVER_PROFILES,
+      }),
+      /SHOP_MISMATCH/,
+      `prod DB must block browser observed test_shop pull (${action})`,
+    );
+  }
+
+  for (const action of writeActions) {
+    assert.doesNotThrow(() =>
+      assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "900012345", shopProfiles: FLEVER_PROFILES,
+      }),
+    );
+    assert.throws(
+      () => assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "900012345",
+        shopProfiles: { ...FLEVER_PROFILES, FLEVER: { ...FLEVER_PROFILES.FLEVER!, platformShopId: "1110001" } },
+      }),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+      `colliding test_shop == prod_shop write (${action}) must Fail-Closed`,
+    );
+    assert.throws(
+      () => assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: LOCAL_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", observedShopId: "900012345",
+        shopProfiles: { FLEVER: FLEVER_PROFILES.FLEVER! },
+        shopBindings: { D1: "900012345" },
+      }),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+      `persisted prod shopBinding collision (${action}) must Fail-Closed`,
+    );
+    assert.throws(
+      () => assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: PROD_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "FLEVER", shopProfiles: FLEVER_PROFILES,
+      }),
+      /SHOP_MISMATCH/,
+      `prod DB must block logical test_shop write (${action})`,
+    );
+    assert.throws(
+      () => assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: PROD_DB, doudianOrigin: LIVE_DOUDIAN, action,
+        logicalShopId: "D1", observedShopId: "900012345", shopProfiles: FLEVER_PROFILES,
+      }),
+      /SHOP_MISMATCH/,
+      `prod DB must block observed test_shop write (${action})`,
+    );
+  }
+
+  assert.equal(
+    evaluateShopIdentityGuard({ logicalShopId: "FLEVER", bindings: {}, contextLabel: "测试", envStage: "prod", shopProfiles: FLEVER_PROFILES }).ok,
+    false,
+  );
+  assert.equal(
+    evaluateShopIdentityGuard({ logicalShopId: "D1", observedShopId: "900012345", bindings: {}, contextLabel: "测试", envStage: "prod", shopProfiles: FLEVER_PROFILES }).ok,
+    false,
+  );
+  const unboundTest = evaluateShopIdentityGuard({
+    logicalShopId: "FLEVER", observedShopId: "900012345", bindings: {}, contextLabel: "测试", envStage: "local",
+    shopProfiles: { FLEVER: { logicalShopId: "FLEVER", role: "test_shop" } },
+  });
+  assert.equal(unboundTest.ok, false, "unbound test_shop must never auto-learn");
+  const verifiedTest = evaluateShopIdentityGuard({
+    logicalShopId: "FLEVER", observedShopId: "900012345", bindings: {}, contextLabel: "测试", envStage: "local",
+    shopProfiles: FLEVER_PROFILES,
+  });
+  assert.deepEqual(verifiedTest, { ok: true });
+});
+
+test("ENV-02: egoScriptRunner requires observedShopId before local test_shop reads/writes, allows probe first, and blocks on mismatch", async () => {
+  await withTempDir("wxtz-env02-ego-", async (tmpDir) => {
+    const spawnLog = path.join(tmpDir, "spawns.log");
+    const fakeBin = createFakeEgoBin(tmpDir, "ego-browser", `
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(spawnLog)}, "spawned\\n");
+let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", () => {
+  const out = (s.match(/[^"'\\s]*wxtz-ego-res-[^"'\\s]*\\.json/) || [])[0];
+  if (out) fs.writeFileSync(out, JSON.stringify({ outcome: "cancelled", detail: "ok", _forensics: { observedShopId: "900012345" } }));
+});
+`);
+    const forensics = new RiskForensicsStore({ incidentsDir: null });
+    const transport = createEgoCliTransport({
+      egoBinPath: fakeBin,
+      persistentSession: false,
+      doudianOrigin: LIVE_DOUDIAN,
+      forensics,
+      getCloudEndpointUrl: () => LOCAL_DB,
+      getCloudEnvStage: () => "local",
+      getLogicalShopId: () => "FLEVER",
+      getShopProfiles: () => FLEVER_PROFILES,
+    });
+
+    await assert.rejects(
+      () => withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
+        externalOrderId: toOutboundDoudianOrderId("6948123456789012345"), weaverNo: "ZJ26108", locators: {} as never, lockToken,
+      })),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+      "must block write before observedShopId is verified",
+    );
+    await assert.rejects(
+      () => transport.capturePassiveJson({ pageUrl: `${LIVE_DOUDIAN}/ffa/morder/order/list`, urlPatterns: ["/api/order/searchlist"], directFetchKind: "orderList" }),
+      /LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB/,
+      "must block orderList pull before observedShopId is verified",
+    );
+    assert.equal(fs.existsSync(spawnLog), false, "blocked pre-probe calls must never spawn ego-browser");
+
+    forensics.recordObservedShopId("900012345");
+    const okCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
+      externalOrderId: toOutboundDoudianOrderId("6948123456789012345"), weaverNo: "ZJ26108", locators: {} as never, lockToken,
+    }));
+    assert.equal(okCancel.outcome, "cancelled");
+    assert.equal(fs.readFileSync(spawnLog, "utf8").trim(), "spawned");
+
+    forensics.recordObservedShopId("1110001");
+    await assert.rejects(
+      () => withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
+        externalOrderId: toOutboundDoudianOrderId("6948123456789012345"), weaverNo: "ZJ26108", locators: {} as never, lockToken,
+      })),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+      "switching browser to prod shop D1 must immediately block local writes",
+    );
+  });
+});
+
+test("ENV-02: engine & HTTP status expose runtimeMode, activeShopProfile, per-shop golden template, and prod/test_shop guards", async () => {
+  const locatorsForFlever = resolveLocatorsForShop(loadEffectiveLocators(), FLEVER_PROFILES.FLEVER);
+  assert.equal(locatorsForFlever.goldenTemplate.templateProductId, "88880001");
+  assert.equal(locatorsForFlever.goldenTemplate.leafCategoryId, "20000088");
+
+  let observedFromBrowser = "900012345";
+  const clonedSpecs: Array<{ templateProductId: string; leafCategoryId: string; skuCode: string }> = [];
+  const cloud = makeMockCloud({
+    "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp" } }),
+    "admin.overview": () => ({ envStage: "local", currentMonthSalesFen: 0, aftersaleCases: [] }),
+    "admin.commitDouyinCsv": () => ({ createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 }),
+    "admin.bindStyleDoudianProduct": () => ({ ok: true }),
+    "admin.listDoudianDispatchQueue": () => ({ groups: [makeDispatchGroup({ weaverNo: "ZJ26108" })] }),
+  });
+
+  await withWorkstationServer(
+    {
+      statePath: null,
+      queuePath: null,
+      dispatchCheckpointPath: null,
+      doudianOrigin: LIVE_DOUDIAN,
+      shopProfiles: FLEVER_PROFILES,
+      cloudClient: cloud,
+      initialConfig: {
+        doudianShopId: "FLEVER",
+        cloudEndpointUrl: LOCAL_DB,
+        cloudAdminToken: "tok_local",
+        autopilotMode: "full_auto",
+        enableAutoStockCruise: false,
+      },
+      transport: makeTransport({
+        async runDeltaProbe() {
+          return makeDeltaProbe({ ok: true, stockUpOrders: 0, observedShopId: observedFromBrowser });
+        },
+        async capturePassiveJson(p) {
+          if (p.directFetchKind === "orderList") return makeOkCap(`${LIVE_DOUDIAN}/api/order/searchlist?shop_id=${observedFromBrowser}`, { code: 0, total: 0, data: [] });
+          if (p.directFetchKind === "aftersaleList") return makeOkCap(`${LIVE_DOUDIAN}/after_sale/pc/list?shop_id=${observedFromBrowser}`, { code: 0, data: { total: 0, items: [] } });
+          if (p.directFetchKind === "parcelCenter") return makeOkCap(`${LIVE_DOUDIAN}/shopuser/power/getPackageList?shop_id=${observedFromBrowser}`, { code: 0, data: { total: 0, list: [] } });
+          if (p.directFetchKind === "shippingBill") return makeOkCap(`${LIVE_DOUDIAN}/shopuser/bill?shop_id=${observedFromBrowser}`, { code: 0, data: { total: 0, list: [] } });
+          return makeOkCap(`${LIVE_DOUDIAN}/ok?shop_id=${observedFromBrowser}`, { code: 0, data: {} });
+        },
+        async executeCloneListing({ spec }) {
+          clonedSpecs.push({ templateProductId: spec.templateProductId, leafCategoryId: spec.leafCategoryId, skuCode: spec.skuCode });
+          return {
+            ok: true,
+            mode: "SaveDraft",
+            productId: "999888777",
+            readback: {
+              title: spec.title,
+              skuCodes: spec.skus.map((s) => s.skuCode),
+              pricesFen: spec.skus.map((s) => s.priceFen),
+              stocks: spec.skus.map((s) => s.initialSafeStock),
+              shipModeKind: spec.shipMode.kind,
+              presaleDays: spec.shipMode.kind === "presale" ? spec.shipMode.days : null,
+            },
+            checkPassed: true,
+            checkMessages: [],
+          };
+        },
+      }),
+    },
+    async ({ ws, req }) => {
+      const stRes = await req("/api/workstation/status");
+      assert.equal(stRes.status, 200);
+      const stJson = (await stRes.json()) as {
+        data: {
+          cloudEnvStage: string;
+          runtimeMode: string;
+          activeShopProfile: { logicalShopId: string; role: string; label: string; platformShopIdBound: boolean; templateProductId: string; leafCategoryId: string };
+          config: { templateProductId: string; leafCategoryId: string };
+        };
+      };
+      assert.equal(stJson.data.cloudEnvStage, "local");
+      assert.equal(stJson.data.runtimeMode, "test_shop");
+      assert.deepEqual(stJson.data.activeShopProfile, {
+        logicalShopId: "FLEVER",
+        role: "test_shop",
+        label: "flever 备店",
+        platformShopIdBound: true,
+        templateProductId: "88880001",
+        leafCategoryId: "20000088",
+      });
+      assert.equal(stJson.data.config.templateProductId, "88880001");
+      assert.equal(stJson.data.config.leafCategoryId, "20000088");
+
+      const pullRes = await ws.engine.runOrdersAndStockCruise({ pullOnly: true, forceFull: true });
+      assert.equal(pullRes.orders.ordersCount, 0);
+
+      const createRes = await req("/api/workstation/create-product", {
+        method: "POST",
+        body: {
+          spec: makeDraftSpec("TZ-FLEVER-01", {
+            templateProductId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
+            leafCategoryId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
+          }),
+        },
+      });
+      assert.equal(createRes.status, 200);
+      assert.deepEqual(clonedSpecs, [{ templateProductId: "88880001", leafCategoryId: "20000088", skuCode: "TZ-FLEVER-01" }]);
+
+      observedFromBrowser = "1110001";
+      ws.egoDriver.clearObservedShopId();
+      await assert.rejects(() => ws.engine.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }), /SHOP_MISMATCH/);
+
+      ws.engine.updateConfig({ doudianShopId: "D1", cloudEndpointUrl: PROD_DB });
+      assert.equal(ws.engine.getSnapshot().runtimeMode, "prod");
+      assert.equal(ws.engine.getSnapshot().activeShopProfile.role, "prod_shop");
+      const badCfg = await req("/api/workstation/config", { method: "POST", body: { doudianShopId: "FLEVER" } });
+      assert.equal(badCfg.status, 409);
+      const badCfgJson = (await badCfg.json()) as { code?: string };
+      assert.equal(badCfgJson.code, "SHOP_MISMATCH");
+    },
+  );
+
+  await withEngine(
+    {
+      doudianOrigin: TWIN_DOUDIAN,
+      shopProfiles: FLEVER_PROFILES,
+      initialConfig: { doudianShopId: "D1", cloudEndpointUrl: LOCAL_DB },
+    },
+    async ({ engine }) => {
+      assert.equal(engine.getSnapshot().runtimeMode, "dev_sim");
+      assert.equal(engine.getSnapshot().activeShopProfile.role, "sim");
+    },
+  );
+});
+
+test("ENV-02: dev-flever.mjs validates WXTZ_DOUDIAN_TEST_SHOP_ID, blocks D1/port/dir collisions, and supports --dry-run", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+  const scriptPath = path.join(repoRoot, "scripts", "dev-flever.mjs");
+  const { resolveFleverSandboxPlan } = (await import(pathToFileURL(scriptPath).href)) as DevFleverModule;
+
+  assert.throws(() => resolveFleverSandboxPlan({ env: {}, repoRoot }), /WXTZ_DOUDIAN_TEST_SHOP_ID/);
+  assert.throws(() => resolveFleverSandboxPlan({ env: { WXTZ_DOUDIAN_TEST_SHOP_ID: "not_a_number" }, repoRoot }), /合法正整数数字/);
+  assert.throws(
+    () => resolveFleverSandboxPlan({ env: { WXTZ_DOUDIAN_TEST_SHOP_ID: "1110001", WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1: "1110001" }, repoRoot }),
+    /碰撞/,
+  );
+  assert.throws(
+    () => resolveFleverSandboxPlan({ env: { WXTZ_DOUDIAN_TEST_SHOP_ID: "900012345", WXTZ_FLEVER_DEV_PORT: "3880" }, repoRoot }),
+    /3880/,
+  );
+  assert.throws(
+    () => resolveFleverSandboxPlan({ env: { WXTZ_DOUDIAN_TEST_SHOP_ID: "900012345", WXTZ_FLEVER_SANDBOX_DIR: path.join(os.homedir(), ".wxtz-workstation") }, repoRoot }),
+    /隔离拦截/,
+  );
+
+  const plan = resolveFleverSandboxPlan({
+    env: {
+      WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1: "1110001",
+      WXTZ_DOUDIAN_TEST_SHOP_ID: "900012345",
+      WXTZ_DOUDIAN_TEST_TEMPLATE_PRODUCT_ID: "88880001",
+      WXTZ_DOUDIAN_TEST_LEAF_CATEGORY_ID: "20000088",
+      WXTZ_DEV_PORT: "3880",
+      WXTZ_WORKSTATION_PORT: "3881",
+    },
+    argv: ["--dry-run"],
+    repoRoot,
+  });
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.runtimeMode, "test_shop");
+  assert.equal(plan.devPort, 3890);
+  assert.equal(plan.workstationPort, 3891);
+  assert.equal(plan.testShopSlot, "FLEVER");
+  assert.equal(plan.testShopId, "900012345");
+  assert.equal(plan.templateProductId, "88880001");
+  assert.equal(plan.leafCategoryId, "20000088");
+  assert.equal(plan.sandboxDir, path.join(repoRoot, ".local-dev", "flever-sandbox"));
+  assert.equal(plan.childEnv.WXTZ_DOUDIAN_SHOP_ID, "FLEVER");
+  assert.equal(plan.childEnv.WXTZ_ENV_STAGE, "local");
+
+  const dryOut = execFileSync(process.execPath, [scriptPath, "--dry-run", "--dev-port", "3990", "--ws-port", "3991"], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1: "1110001",
+      WXTZ_DOUDIAN_TEST_SHOP_ID: "900012345",
+    },
+    encoding: "utf8",
+  });
+  const parsed = JSON.parse(dryOut) as { ok: boolean; dryRun: boolean; devPort: number; workstationPort: number; runtimeMode: string; testShopId: string };
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.dryRun, true);
+  assert.equal(parsed.devPort, 3990);
+  assert.equal(parsed.workstationPort, 3991);
+  assert.equal(parsed.runtimeMode, "test_shop");
+  assert.equal(parsed.testShopId, "900012345");
 });

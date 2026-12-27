@@ -8,6 +8,9 @@ import {
   findFirstNonZeroDoudianBizCode,
   isAllowedExternalEndpointUrl,
   redactSensitiveText,
+  resolveDoudianGoldenTemplate,
+  type DoudianGoldenTemplateTarget,
+  type DoudianShopProfile,
 } from "@wxtz/shared";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
@@ -87,6 +90,25 @@ export function loadEffectiveLocators(overridePath?: string): DoudianLocatorsCon
     }
   }
   return merged;
+}
+
+export function resolveLocatorsForShop(
+  locators: DoudianLocatorsConfig,
+  profile?: Pick<DoudianShopProfile, "templateProductId" | "leafCategoryId">,
+  fallback?: Partial<DoudianGoldenTemplateTarget>,
+): DoudianLocatorsConfig {
+  const resolved = resolveDoudianGoldenTemplate(profile, {
+    templateProductId: fallback?.templateProductId?.trim() || locators.goldenTemplate.templateProductId,
+    leafCategoryId: fallback?.leafCategoryId?.trim() || locators.goldenTemplate.leafCategoryId,
+  });
+  return {
+    ...locators,
+    goldenTemplate: {
+      ...locators.goldenTemplate,
+      templateProductId: resolved.templateProductId,
+      leafCategoryId: resolved.leafCategoryId,
+    },
+  };
 }
 
 export function sanitizeAriaSnapshot(rawAria: string, maxChars = 12_000): string {

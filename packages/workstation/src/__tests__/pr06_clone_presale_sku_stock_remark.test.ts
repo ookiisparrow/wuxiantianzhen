@@ -276,6 +276,8 @@ test("[PR06 #5 & #8] productCloneWriter enforces presale shipMode + days readbac
       assertNotRiskPaused: () => undefined,
       runExclusive: async (_p: string, _t: string, fn: (tok: unknown) => Promise<unknown>) => fn({ __brand: "BrowserLockToken" }),
       ensureCloudEnvStageResolved: async () => undefined,
+      ensureLiveShopIdentity: async () => undefined,
+      resolveListingDraftTemplate: (draft: DoudianListingDraftSpec) => draft,
       assertEngineWriteAllowed: () => undefined,
       pushException: () => undefined,
       log: () => undefined,

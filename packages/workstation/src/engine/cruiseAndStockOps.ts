@@ -94,12 +94,17 @@ export function assertEnginePullAllowed(ctx: EngineContext, action: DoudianOutbo
   if (st.config.channelDriver !== "ego_cdp") return;
   const origin = deps.doudianOrigin?.trim();
   if (!origin) return;
+  const observedShopId = ctx.getObservedShopId();
   assertLiveDoudianPullAllowed({
     cloudEndpointUrl: st.config.cloudEndpointUrl.trim(),
     doudianOrigin: origin,
     action,
     envStage: ctx.getCloudEnvStage(),
     stagingUrls: getEngineKnownStagingUrls(st),
+    logicalShopId: st.config.doudianShopId,
+    ...(observedShopId ? { observedShopId } : {}),
+    shopProfiles: ctx.getShopProfiles(),
+    shopBindings: ctx.getShopBindings(),
   });
 }
 
@@ -286,6 +291,7 @@ export async function runExportAndIngestInternalOp(
 ): Promise<DoudianExportTriggerResult> {
   const { st, deps } = ctx;
   if (st.riskPaused) return makeRiskPausedExportResult(ctx, reportKind);
+  await ctx.ensureLiveShopIdentity("抖店导出中心", token);
   assertEnginePullAllowed(ctx, "export_report");
   const resumeTaskId = opts?.resumeTaskId?.trim() || undefined;
   const nowMs = deps.nowFn(), cooldownUntil = st.exportCooldownUntil[reportKind] ?? 0;
@@ -433,6 +439,7 @@ export async function runAutoReshipIfEligibleOp(
   if (typeof driver?.executeAutoReshipTasks !== "function") return null;
   try {
     await ctx.ensureCloudEnvStageResolved();
+    await ctx.ensureLiveShopIdentity("自动换快递", lockToken);
     const srcEndpoint = st.config.cloudEndpointUrl.trim(), srcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
     const srcShopId = normalizeDoudianShopId(st.config.doudianShopId);
     const checkSameCloudEnv = () =>
@@ -524,6 +531,7 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
       if (itemAction.kind === "skip_empty_targets") continue;
       const targetOids = itemAction.targetOrderIds, displayOid = targetOids[0]!, weaverNo = String(item.weaverNo ?? "").trim();
       try {
+        await ctx.ensureLiveShopIdentity("自动撤件", _token);
         ctx.assertEngineWriteAllowed("cancel_pickup", { sourceCloudEndpointUrl: srcEndpoint, sourceEnvStage: srcStage, ...(weaverNo ? { target: { weaverNos: [weaverNo] } } : {}) });
       } catch (fwErr) {
         const msg = errMsg(fwErr);
@@ -766,6 +774,7 @@ export async function runOrdersAndStockCruiseOp(
         if (!aftersalesCsvSynced) {
           ctx.log("warn", "售后导出通道本轮未完成同步（排队/冷却/验证降级），按 Fail-Closed 暂缓本轮订单分页入库防漏拦退单");
         } else if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+          await ctx.ensureLiveShopIdentity("订单售后抓单", token);
           assertEnginePullAllowed(ctx, "pull_orders");
           let preWalOk = false;
           if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
@@ -821,6 +830,7 @@ export async function runOrdersAndStockCruiseOp(
     } else {
       try {
         if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+          await ctx.ensureLiveShopIdentity("订单售后抓单", token);
           assertEnginePullAllowed(ctx, "pull_orders");
           let preWalOk = false;
           if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
@@ -908,6 +918,7 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
     const planSrc = st.config.cloudEndpointUrl.trim(), initialStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
     const stockOrigin = ctx.resolveFirewallDoudianOrigin("stock_update");
     const knownStagingUrls = getEngineKnownStagingUrls(st);
+    await ctx.ensureLiveShopIdentity("安全库存巡航", token);
     if (stockOrigin && !isLoopbackHttpUrl(stockOrigin) && resolveEffectiveWriteStage({ cloudEndpointUrl: planSrc, envStage: initialStage, stagingUrls: knownStagingUrls }) === "local") {
       ctx.assertEngineWriteAllowed("stock_update", { sourceCloudEndpointUrl: planSrc, sourceEnvStage: initialStage });
     }
