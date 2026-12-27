@@ -404,7 +404,10 @@ export class WorkstationAutopilotEngine {
     };
     this.liveShopProfiles = updatedProfiles;
     const activeProfile = findDoudianShopProfile(this.st.config.doudianShopId, updatedProfiles);
-    const effectiveTemplate = resolveDoudianGoldenTemplate(activeProfile, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE);
+    const effectiveTemplate = resolveDoudianGoldenTemplate(activeProfile, {
+      templateProductId: this.st.config.templateProductId || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
+      leafCategoryId: this.st.config.leafCategoryId || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
+    });
     let configChanged = false;
     if (this.st.config.templateProductId !== effectiveTemplate.templateProductId) {
       this.st.config.templateProductId = effectiveTemplate.templateProductId;

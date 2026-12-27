@@ -42,6 +42,10 @@ export async function handleSaveShopProfiles() {
     showToast("本机电脑助手未连接，无法保存店铺档案");
     return;
   }
+  if (STATE.fleverDrillRunning) {
+    showToast("正在执行实测演练，请等待完成后再修改店铺档案");
+    return;
+  }
   const d1PlatformShopId = val("inpShopD1PlatformId");
   const testPlatformShopId = val("inpShopTestPlatformId");
   const testTemplateProductId = val("inpShopTestTemplateId");
@@ -97,6 +101,11 @@ export async function handleSwitchWorkstationShop(targetSlot) {
   if (!STATE.wsOnline) {
     renderAll();
     showToast("本机电脑助手未连接，无法切换操作店铺");
+    return;
+  }
+  if (STATE.fleverDrillRunning) {
+    renderAll();
+    showToast("正在执行实测演练，请等待完成后再切换操作店铺");
     return;
   }
   if (slot === "FLEVER") {
@@ -205,9 +214,9 @@ export async function handleRunFleverDrill(kind) {
     addLog(`${title}失败：${msg}`);
     showToast(`${title}失败：${msg}`, 5200);
   } finally {
-    if (guard.isCurrent()) {
+    if (STATE.fleverDrillRunning === kind) {
       STATE.fleverDrillRunning = "";
-      safeRenderAll();
     }
+    safeRenderAll();
   }
 }
