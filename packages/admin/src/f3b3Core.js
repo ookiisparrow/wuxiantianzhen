@@ -11,8 +11,8 @@ export {
   buildWorkstationHttpUrl, computeDispatchWaveTimeoutMs, escHtml, formatWorkstationError,
   getWorkstationHttpBase, getWorkstationWsBase, hasCustomLoopbackWorkstationPort, resolveLoopbackWorkstationPort,
 };
-export const APP_VERSION = "1.0.9";
-export const APP_BUILD_DATE = "2026-12-15";
+export const APP_VERSION = "1.1.0";
+export const APP_BUILD_DATE = "2026-12-27";
 export const DEFAULT_LOCAL_DEV_PORT = 3880;
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";

@@ -418,13 +418,21 @@ if (PROD_MODE) {
     const envMatch = /\bcloudEnvId\s*:\s*["'`]([^"'`]*)["'`]/.exec(appSrc);
     const cloudEnvId = (envMatch?.[1] ?? "").trim();
     const placeholders = ["TPL_WEAVER_OFFER_PLACEHOLDER", "TPL_WEAVER_REVIEW_PLACEHOLDER", "TPL_WEAVER_YARN_PLACEHOLDER"].filter((t) => appSrc.includes(t));
+    const tplVals = ["dispatchOffer", "reviewResult", "yarnDispatched"].map((k) => {
+      const m = new RegExp(`\\b${k}\\s*:\\s*["'\`]([^"'\`]*)["'\`]`).exec(appSrc);
+      return (m?.[1] ?? "").trim();
+    });
+    const configuredTplCount = tplVals.filter((v) => v.length > 0 && !v.endsWith("_PLACEHOLDER")).length;
     const issues = [];
     if (!cloudEnvId) issues.push("cloudEnvId 为空");
     if (placeholders.length) issues.push(`残留订阅模板占位符：${placeholders.join("、")}`);
+    const tplDetail = configuredTplCount === 3
+      ? "订阅消息模板已配置（3/3）"
+      : `订阅消息模板已配置 ${configuredTplCount}/3（未配置项走短信兜底）`;
     record(
       issues.length === 0,
       "[prod] 织女端入口配置",
-      issues.length === 0 ? `cloudEnvId=${cloudEnvId}，订阅消息模板已替换` : issues.join("；"),
+      issues.length === 0 ? `cloudEnvId=${cloudEnvId}，${tplDetail}` : issues.join("；"),
       "在 packages/mp-weaver/app.ts 填写真实 cloudEnvId 并替换 3 个订阅消息模板 ID",
     );
   }
