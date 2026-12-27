@@ -101,7 +101,7 @@ test("node scripts/doctor.mjs --prod validates prod cloudbaserc/AppID and detect
   assert.match(out, /\[prod\] 生产密钥/);
   assert.match(out, /\[prod\] 手机告警推送/);
   assert.match(out, /\[prod\] 织女端 AppID.*wx54503a5b14130683/);
-  assert.match(out, /\[prod\] 织女端入口配置.*TPL_WEAVER_OFFER_PLACEHOLDER/);
+  assert.match(out, /\[prod\] 织女端入口配置.*cloudEnvId=cloud1-d8g0zdtwsc86f0ed8/);
 });
 
 test("f3b3Views.js, console.js and controllers pass node --check", () => {

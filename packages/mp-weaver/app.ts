@@ -4,7 +4,7 @@ App({
   globalData: {
     cloudEnvId: "cloud1-d8g0zdtwsc86f0ed8", cloudResourceAppid: "", _cloudInstance: null as WxCloudInstance | null, _cloudInitPromise: null as Promise<WxCloudInstance> | null,
     localDev: { enabled: false, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", lanOrigin: "", openid: "oid_w_live_01" },
-    subscribeTemplates: { dispatchOffer: "TPL_WEAVER_OFFER_PLACEHOLDER", reviewResult: "TPL_WEAVER_REVIEW_PLACEHOLDER", yarnDispatched: "TPL_WEAVER_YARN_PLACEHOLDER" },
+    subscribeTemplates: { dispatchOffer: "", reviewResult: "", yarnDispatched: "" },
     user: null,
   },
   onLaunch() {

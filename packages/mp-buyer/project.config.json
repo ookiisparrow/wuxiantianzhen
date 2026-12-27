@@ -5,7 +5,7 @@
   "appid": "wx41dd81830eafbaaa",
   "projectname": "wxtz-mp-buyer",
   "setting": {
-    "urlCheck": false,
+    "urlCheck": true,
     "es6": true,
     "enhance": true,
     "postcss": true,

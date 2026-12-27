@@ -5,7 +5,7 @@
   "appid": "wx54503a5b14130683",
   "projectname": "wxtz-mp-weaver",
   "setting": {
-    "urlCheck": false,
+    "urlCheck": true,
     "es6": true,
     "enhance": true,
     "postcss": true,
