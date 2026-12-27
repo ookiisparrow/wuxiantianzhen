@@ -1,0 +1,166 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-09-env-consolidation",
+  "docPath": "docs/09-环境架构整合与备店实测蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 5,
+    "maxWallSeconds": 14400,
+    "maxTotalTokens": 150000000
+  },
+  "cards": [
+    {
+      "id": "ENV-01",
+      "title": "共享环境模型与测试备店档案原语",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/shared/src/envStage.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/channelPort.ts"
+      ],
+      "referenceFiles": [
+        "packages/workstation/src/ego/riskForensics.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/envStage.test.ts",
+        "packages/shared/src/__tests__/shared.test.ts"
+      ],
+      "branch": "feat/env-01-shared-shop-profiles",
+      "requiresHumanGate": false,
+      "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-01",
+      "acceptanceSummary": "在 packages/shared/src/envStage.ts 新增 DoudianShopRole（sim/test_shop/prod_shop）、DoudianShopProfile、WorkstationRuntimeMode、loadDoudianShopProfilesFromEnv 与 isVerifiedTestShopTarget 精准放行纯函数并保持既有 staging 导出向后兼容，补齐共享包单测且全仓 verify 全绿。"
+    },
+    {
+      "id": "ENV-02",
+      "title": "工作站店铺身份精准防火墙与 dev:flever 隔离启动",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["ENV-01"],
+      "touchPaths": [
+        "packages/workstation/src/ego/riskForensics.ts",
+        "packages/workstation/src/ego/egoScriptRunner.ts",
+        "packages/workstation/src/ego/egoTypes.ts",
+        "packages/workstation/src/egoDriver.ts",
+        "packages/workstation/src/engine/autopilotTypes.ts",
+        "packages/workstation/src/engine/cruiseAndStockOps.ts",
+        "packages/workstation/src/engine/riskAndHeartbeatOps.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts",
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/server/httpRouteHandlers.ts",
+        "packages/workstation/src/drivers/egoCdpDriver.ts",
+        "packages/workstation/src/drivers/openApiDriver.ts",
+        "packages/workstation/src/ariaHealer.ts",
+        "scripts/dev-flever.mjs",
+        "package.json",
+        ".env.example"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/envStage.ts",
+        "scripts/dev-server.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/env_stage_firewall.test.ts",
+        "packages/workstation/src/__tests__/pr02_shop_guard_env_isolation_hotfolder.test.ts",
+        "packages/workstation/src/__tests__/audit_wave5.test.ts"
+      ],
+      "branch": "feat/env-02-workstation-shop-firewall-flever",
+      "requiresHumanGate": false,
+      "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-02",
+      "acceptanceSummary": "将工作站防火墙升级为按店铺角色与实测 shop_id 精准放行（local 原生放行已锁定并实测匹配的 test_shop，严拦 prod_shop；prod 严拦 test_shop），支持按店铺隔离黄金母版与 status 上报 runtimeMode，并新增 scripts/dev-flever.mjs 与 npm run dev:flever 独立端口目录隔离启动脚本。"
+    },
+    {
+      "id": "ENV-03",
+      "title": "清理总控台与工作站僵尸 staging 逻辑",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": false,
+      "dependsOn": ["ENV-02"],
+      "touchPaths": [
+        "packages/admin/src/f3b3Core.js",
+        "packages/admin/src/f3b3Views.js",
+        "packages/admin/src/styles.css",
+        "packages/admin/src/adminTypes.d.ts",
+        "packages/admin/src/console.js",
+        "packages/admin/src/views/modals.js",
+        "packages/admin/src/controllers/workstationBridgeController.js",
+        "packages/workstation/src/server/stateMigrationAndLock.ts",
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/server/httpRouteHandlers.ts",
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/ego/riskForensics.ts",
+        "packages/workstation/src/engine/cruiseAndStockOps.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts",
+        "packages/workstation/src/drivers/openApiDriver.ts"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/envStage.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/admin/src/__tests__/adminAndClients.test.ts",
+        "packages/admin/src/__tests__/cloud_switch_ui.test.ts",
+        "packages/workstation/src/__tests__/env_stage_firewall.test.ts",
+        "packages/workstation/src/__tests__/audit_wave5.test.ts",
+        "packages/workstation/src/__tests__/audit_wave8_interrogate.test.ts",
+        "packages/workstation/src/__tests__/auto_ship_fix_c_w2c.test.ts",
+        "packages/workstation/src/__tests__/auto_ship_swarm_r3_drivers.test.ts",
+        "packages/workstation/src/__tests__/health_audit_1213_regression.test.ts",
+        "packages/workstation/src/__tests__/pr02_shop_guard_env_isolation_hotfolder.test.ts"
+      ],
+      "branch": "refactor/env-03-retire-admin-workstation-staging",
+      "requiresHumanGate": false,
+      "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-03",
+      "acceptanceSummary": "总控台收口为本机演练与线上正式两档（历史 staging 存储安全回落 local，清晰显示本地仿真/备店实测/线上正式模式），工作站移除 stagingProfile/staging 白名单死代码并静默兼容旧状态文件，净减生产代码且相关测试全绿。"
+    },
+    {
+      "id": "ENV-04",
+      "title": "共享包与运维脚本两档终态收口",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": ["ENV-03"],
+      "touchPaths": [
+        "packages/shared/src/envStage.ts",
+        "packages/shared/src/index.ts",
+        "packages/cloud/src/main.ts",
+        "packages/cloud/src/cloudEntry.ts",
+        "scripts/dev-server.ts",
+        "scripts/testdb-tool.mjs",
+        "scripts/seed-e2e-experiment.mjs",
+        "scripts/cloud-smoke.mjs",
+        "package.json",
+        ".env.example"
+      ],
+      "referenceFiles": [
+        "scripts/guard-env.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/envStage.test.ts",
+        "packages/cloud/src/__tests__/env_stage_isolation.test.ts",
+        "packages/cloud/src/__tests__/cli_verify_workflow.test.ts"
+      ],
+      "branch": "refactor/env-04-retire-shared-scripts-staging",
+      "requiresHumanGate": false,
+      "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-04",
+      "acceptanceSummary": "将 packages/shared/src/envStage.ts 收口为 local/prod 两档并删除 wxtz-staging-disabled 与 staging 白名单，清理 dev-server/testdb-tool/seed-e2e-experiment/cloud-smoke/package.json/.env.example 中的僵尸 staging，保留 assertNonProdTarget 保护，全量 12 道门禁与云产物校验全绿。"
+    }
+  ]
+}
