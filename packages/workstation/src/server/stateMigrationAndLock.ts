@@ -11,6 +11,7 @@ import {
 } from "../ego/riskForensics.ts";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
 import {
+  DEFAULT_PROD_CLOUD_ENDPOINT_URL,
   DispatchWalStuckError,
   type EnvRuntimeSlotKey,
   type PersistedEnvRuntimeSlot,
@@ -321,6 +322,26 @@ function sanitizeExtSlot(raw: unknown): ExtendedEnvRuntimeSlot | undefined {
     if (Object.keys(lp).length > 0) out.learnedProductIdBySku = lp;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function isLegacyStagingBootUrl(
+  statePath: string | null | undefined,
+  candidateUrl: string,
+  prodProfileUrl?: string,
+): boolean {
+  const norm = (raw: string | undefined) => String(raw ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  const target = norm(candidateUrl);
+  if (!target || target === norm(DEFAULT_PROD_CLOUD_ENDPOINT_URL)) return false;
+  if (prodProfileUrl && norm(prodProfileUrl) === target) return false;
+  if (inferEnvStageFromUrl(candidateUrl) === "staging") return true;
+  const envStaging = norm(process.env.WXTZ_STAGING_API_URL);
+  if (envStaging && envStaging === target) return true;
+  if (!statePath) return false;
+  const parsed = readJsonSafe(`${statePath}.ext.json`);
+  const legacyUrl = isRecord(parsed) && isRecord(parsed.stagingProfile) && typeof parsed.stagingProfile.cloudEndpointUrl === "string"
+    ? norm(parsed.stagingProfile.cloudEndpointUrl)
+    : "";
+  return Boolean(legacyUrl && legacyUrl === target);
 }
 
 export function loadWorkstationExtState(statePath?: string | null): WorkstationExtState {

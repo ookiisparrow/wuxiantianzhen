@@ -486,6 +486,7 @@ export function getActiveDbMode() {
   }
   const ep = String(STATE.endpointUrl || "").trim();
   if (!ep) return "local";
+  if (STATE.prodApiUrl && normalizeComparableEndpoint(ep) === normalizeComparableEndpoint(STATE.prodApiUrl)) return "prod";
   const localRef = STATE.localDevApiUrl || (typeof location !== "undefined" ? `${location.origin}/wxtz-api` : "http://127.0.0.1:3880/wxtz-api");
   if (isEquivalentLoopbackApi(ep, localRef) || isLoopbackApiUrl(ep) || STATE.serverEnvStage === "local") return "local";
   return "prod";

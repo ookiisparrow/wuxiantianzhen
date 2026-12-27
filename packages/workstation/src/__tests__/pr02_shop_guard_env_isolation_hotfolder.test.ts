@@ -796,7 +796,7 @@ test("#23 [P1]: switch-env rejects retired staging target and disk state load si
           method: "POST",
           body: {
             target: "staging",
-            cloudEndpointUrl: CUSTOM_STAGING_DB,
+            cloudEndpointUrl: PROD_DB,
             cloudAdminToken: "jwt_stg_1",
             runSelfCheck: false,
           },
@@ -805,6 +805,7 @@ test("#23 [P1]: switch-env rejects retired staging target and disk state load si
         const stgErr = (await swStg.json()) as { ok: boolean; code: string; message: string };
         assert.equal(stgErr.ok, false);
         assert.equal(stgErr.code, "VALIDATION_ERROR");
+        assert.match(stgErr.message, /仅支持 prod \/ local/);
 
         const swLocal = await req("/api/workstation/switch-env", {
           method: "POST",
@@ -940,6 +941,66 @@ test("[ENV-03] Non-prod overview stage never overwrites persisted prodProfile, a
           data: { cloudEnvStage: string; syncCursors?: { aftersaleWatermarkSec?: number } };
         };
         assert.equal(stJson.data.cloudEnvStage, "local");
+        assert.equal(stJson.data.syncCursors?.aftersaleWatermarkSec, undefined);
+      },
+    );
+  });
+
+  await withTempDir("env03-custom-stg-boot-", async (dir) => {
+    const statePath = path.join(dir, "workstation-state.json");
+    const CUSTOM_STG_URL = "https://pre-custom-retired.example.com/wxtz-api";
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        config: {
+          cloudEndpointUrl: CUSTOM_STG_URL,
+          cloudAdminToken: "jwt_stg_custom",
+          deviceId: "dev_stg_custom",
+          deviceRefreshToken: "ref_stg_custom",
+          autopilotEnabled: false,
+        },
+        syncCursors: { aftersaleWatermarkSec: 555 },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      `${statePath}.ext.json`,
+      JSON.stringify({
+        stagingProfile: {
+          cloudEndpointUrl: CUSTOM_STG_URL,
+          cloudAdminToken: "jwt_stg_custom",
+          deviceId: "dev_stg_custom",
+          deviceRefreshToken: "ref_stg_custom",
+          updatedAt: Date.now(),
+        },
+      }),
+      "utf8",
+    );
+    await withWorkstationServer(
+      {
+        statePath,
+        queuePath: null,
+        dispatchCheckpointPath: null,
+        doudianOrigin: TWIN_DOUDIAN,
+        cloudClient: makeMockCloud({}),
+        transport: makeTransport(),
+      },
+      async ({ req }) => {
+        const stRes = await req("/api/workstation/status");
+        const stJson = (await stRes.json()) as {
+          data: {
+            cloudEnvStage: string;
+            config: { cloudEndpointUrl: string; hasDeviceRefreshToken?: boolean };
+            prodSwitchStatus: { prodEndpointUrl: string; hasProdToken: boolean; hasProdDeviceRefreshToken: boolean };
+            syncCursors?: { aftersaleWatermarkSec?: number };
+          };
+        };
+        assert.equal(stJson.data.cloudEnvStage, "local");
+        assert.equal(stJson.data.config.cloudEndpointUrl, "http://127.0.0.1:3880/wxtz-api");
+        assert.equal(stJson.data.config.hasDeviceRefreshToken, false);
+        assert.equal(stJson.data.prodSwitchStatus.hasProdToken, false);
+        assert.equal(stJson.data.prodSwitchStatus.hasProdDeviceRefreshToken, false);
+        assert.notEqual(stJson.data.prodSwitchStatus.prodEndpointUrl, CUSTOM_STG_URL);
         assert.equal(stJson.data.syncCursors?.aftersaleWatermarkSec, undefined);
       },
     );

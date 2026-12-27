@@ -59,6 +59,7 @@ import {
   buildProdProfile,
   isLinkedWorktreeRoot,
   isPidAlive,
+  isLegacyStagingBootUrl,
   loadWorkstationExtState,
   migrateLegacyWorkstationStateIfNeeded,
   resolveWorkstationStatePath,
@@ -175,6 +176,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ? opts.initialConfig!.alertWebhookUrl!.trim()
     : nonEmptyStr(mergedInit.alertWebhookUrl, process.env.WXTZ_ALERT_WEBHOOK_URL);
 
+  const isRetiredStagingBootUrl = !hasExplicitEndpoint && isLegacyStagingBootUrl(
+    resolvedStatePath,
+    cloudEndpointUrl,
+    persisted.prodProfile?.cloudEndpointUrl,
+  );
+  if (isRetiredStagingBootUrl) {
+    cloudEndpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    cloudAdminToken = "";
+    deviceId = "";
+    deviceRefreshToken = "";
+  }
   const inferStage = (rawUrl: string): EnvRuntimeSlotKey => (inferEnvStageFromUrl(rawUrl) === "prod" ? "prod" : "local");
 
   let initialProdProfile: PersistedProdCloudProfile | undefined = persisted.prodProfile
@@ -203,9 +215,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const initialSlotKey = toEnvSlotKey(cloudEndpointUrl);
   const initialEnvSlots: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = { ...(persisted.envSlots ?? {}) };
   const hasPersistedEnvSlots = Object.keys(initialEnvSlots).length > 0;
-  const isRetiredStagingBootUrl = inferEnvStageFromUrl(cloudEndpointUrl) === "staging";
+  const isRetiredStagingEndpoint = isRetiredStagingBootUrl || inferEnvStageFromUrl(cloudEndpointUrl) === "staging";
   const legacyBootSlot: PersistedEnvRuntimeSlot = buildEnvRuntimeSlotFromSource(persisted);
-  const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? (hasPersistedEnvSlots || isRetiredStagingBootUrl ? {} : legacyBootSlot);
+  const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? (hasPersistedEnvSlots || isRetiredStagingEndpoint ? {} : legacyBootSlot);
   if (!initialEnvSlots[initialSlotKey] && Object.keys(activeBootSlot).length > 0) {
     initialEnvSlots[initialSlotKey] = activeBootSlot;
   }
@@ -226,7 +238,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     pendingExportTaskMeta: persisted.pendingExportTaskMeta,
     learnedProductIdBySku: persisted.learnedProductIdBySku,
   });
-  const activeBootExtSlot: ExtendedEnvRuntimeSlot = initialEnvExtSlots[initialSlotKey] ?? (hasPersistedExtSlots || isRetiredStagingBootUrl ? {} : legacyBootExtSlot);
+  const activeBootExtSlot: ExtendedEnvRuntimeSlot = initialEnvExtSlots[initialSlotKey] ?? (hasPersistedExtSlots || isRetiredStagingEndpoint ? {} : legacyBootExtSlot);
   if (!initialEnvExtSlots[initialSlotKey] && Object.keys(activeBootExtSlot).length > 0) {
     initialEnvExtSlots[initialSlotKey] = activeBootExtSlot;
   }
@@ -548,8 +560,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       leafCategoryId: initialGoldenTemplate.leafCategoryId,
       cloudEndpointUrl,
       cloudAdminToken,
-      ...(deviceId ? { deviceId } : {}),
-      ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
+      deviceId,
+      deviceRefreshToken,
       alertWebhookUrl: initialAlertWebhookUrl,
       channelDriver: initialDriver,
     },

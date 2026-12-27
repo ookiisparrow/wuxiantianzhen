@@ -268,6 +268,24 @@ test("WorkstationAutopilotEngine enforces 2-tier stage & test_shop rules", async
       assert.equal(okRes.dispatchedWeavers, 1);
       assert.equal(dispatchCalls, 1);
     });
+
+    await withEngine({
+      cloud: makeMockCloud({ "admin.listDoudianDispatchQueue": () => ({ groups: [] }) }),
+      doudianOrigin: LIVE_DOUDIAN,
+      shopProfiles: FLEVER_PROFILES,
+      initialConfig: { cloudEndpointUrl: LOCAL_DB, cloudAdminToken: "tok", autopilotMode: "full_auto", doudianShopId: "FLEVER", autoSkipBadAddress: false },
+      adapterOverrides: {
+        async executeDispatchWave() {
+          return { driver: "ego_cdp", dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 0, details: [] };
+        },
+      },
+    }, async ({ engine, egoDriver }) => {
+      const f = new RiskForensicsStore({ incidentsDir: null });
+      f.recordObservedShopId("900012345");
+      egoDriver.setForensics(f);
+      const emptyRes = await engine.executeDispatchWave({ mode: "full_auto" });
+      assert.equal(emptyRes.dispatchedWeavers, 0);
+    });
   });
 
   await t.test("mid-run local/legacy-staging to prod flip during executeDispatchWave stays blocked", async () => {
@@ -324,6 +342,39 @@ test("WorkstationAutopilotEngine enforces 2-tier stage & test_shop rules", async
         return { outcome: "cancelled" as const, detail: "ok" };
       },
     };
+    await withEngine({
+      cloud: makeMockCloud({
+        "admin.overview": () => ({
+          envStage: "local",
+          aftersaleCases: [
+            { packageId: "pkg_prod_1", doudianShopId: "D1", aftersaleState: "cancel_pickup_pending", externalOrderIds: ["6941000000000000101"], trackingNo: "YD101", weaverNo: "ZJ26108" },
+          ],
+        }),
+        "admin.confirmDouyinPickupCancelled": (p) => {
+          confirmedPkgIds.push(String(p.packageId ?? ""));
+          return { ok: true };
+        },
+      }),
+      doudianOrigin: LIVE_DOUDIAN,
+      shopProfiles: FLEVER_PROFILES,
+      initialConfig: { cloudEndpointUrl: LOCAL_DB, cloudAdminToken: "tok", doudianShopId: "D1", syncMode: "page_json", autoCancelUnpickedRefunds: true },
+      transport: cancelTransport,
+      adapterOverrides: {
+        async pullOrdersAndAftersales() {
+          return { highRiskMakingRefunds: [], captureMetrics: {}, committedSummary: { cancelPickupPendingPackageIds: ["pkg_prod_1"] } };
+        },
+      },
+    }, async ({ engine }) => {
+      await engine.runOrdersAndStockCruise({ pullOnly: true });
+      assert.deepEqual(cancelledOids, []);
+      assert.deepEqual(confirmedPkgIds, []);
+      assert.equal(
+        engine.getSnapshot().recentLogs.some((l) => /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/.test(l.text)),
+        true,
+        "prod_shop auto-cancel on local must log LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB",
+      );
+    });
+
     await withEngine({
       cloud: cancelCloud,
       doudianOrigin: LIVE_DOUDIAN,

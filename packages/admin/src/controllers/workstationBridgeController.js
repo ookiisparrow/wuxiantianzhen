@@ -225,6 +225,8 @@ export async function performAdminLogout() {
   bumpAuthSessionEpoch();
   storageSet(JWT_SESSION_KEY, "");
   storageSet(PROD_JWT_SESSION_KEY, "");
+  storageSet("wxtz_admin_staging_jwt_v2", "");
+  storageSet("wxtz_admin_cloud_jwt_v2", "");
   resetSensitiveAdminState();
   syncAdminUserFromToken();
   closeDialog("authModal");
