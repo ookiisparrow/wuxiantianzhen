@@ -17,7 +17,7 @@
       "id": "ENV-01",
       "title": "共享环境模型与测试备店档案原语",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -37,7 +37,10 @@
       "branch": "feat/env-01-shared-shop-profiles",
       "requiresHumanGate": false,
       "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-01",
-      "acceptanceSummary": "在 packages/shared/src/envStage.ts 新增 DoudianShopRole（sim/test_shop/prod_shop）、DoudianShopProfile、WorkstationRuntimeMode、loadDoudianShopProfilesFromEnv 与 isVerifiedTestShopTarget 精准放行纯函数并保持既有 staging 导出向后兼容，补齐共享包单测且全仓 verify 全绿。"
+      "acceptanceSummary": "在 packages/shared/src/envStage.ts 新增 DoudianShopRole（sim/test_shop/prod_shop）、DoudianShopProfile、WorkstationRuntimeMode、loadDoudianShopProfilesFromEnv 与 isVerifiedTestShopTarget 精准放行纯函数并保持既有 staging 导出向后兼容，补齐共享包单测且全仓 verify 全绿。",
+      "netProdLines": 252,
+      "cloudBundleBytes": 1495371,
+      "note": "新增店铺角色/档案解析与 Fail-Closed 碰撞拦截原语及按店黄金母版解析（+252 行），云包体 1460.32 KiB（余量 75.68 KiB），保留 staging 向后兼容。"
     },
     {
       "id": "ENV-02",

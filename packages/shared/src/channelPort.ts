@@ -3,6 +3,7 @@ import { DOUDIAN_FORBIDDEN_TITLE_WORDS, computeDoudianTitleByteLength, findForbi
 import { AppError, ERROR_CODES } from "./errors.ts";
 import type { DoudianOutboundOrderId } from "./doudian/orderIdentity.ts";
 import type { OrderFulfillmentCard } from "./doudian/types.ts";
+import type { DoudianShopProfile } from "./envStage.ts";
 export type ChannelDriverKind = "ego_cdp" | "doudian_openapi";
 export type WorkstationSyncMode = "auto" | "page_json" | "scheduled_csv";
 export type DoudianExportReportKind = "orders" | "aftersales" | "parcels" | "shipping_bills";
@@ -124,6 +125,24 @@ export interface SalesChannelPort {
 export const DEFAULT_DOUDIAN_GOLDEN_TEMPLATE = Object.freeze({
   templateProductId: "3858030749064233873", leafCategoryId: "1000005698", markerTag: "[母版勿删]",
 });
+export interface DoudianGoldenTemplateTarget {
+  readonly templateProductId: string;
+  readonly leafCategoryId: string;
+}
+export function resolveDoudianGoldenTemplate(
+  profile?: Pick<DoudianShopProfile, "templateProductId" | "leafCategoryId">,
+  fallback?: Partial<DoudianGoldenTemplateTarget>,
+): DoudianGoldenTemplateTarget {
+  const templateProductId =
+    profile?.templateProductId?.trim() ||
+    fallback?.templateProductId?.trim() ||
+    DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId;
+  const leafCategoryId =
+    profile?.leafCategoryId?.trim() ||
+    fallback?.leafCategoryId?.trim() ||
+    DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId;
+  return { templateProductId, leafCategoryId };
+}
 export const DOUDIAN_TITLE_MIN_BYTES = 15;
 export const DOUDIAN_TITLE_MAX_BYTES = 60;
 export const MAX_DOUDIAN_PRESALE_DAYS = 14;
