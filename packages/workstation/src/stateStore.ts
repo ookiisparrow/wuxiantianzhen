@@ -2,10 +2,14 @@ import fs from "node:fs";
 import {
   DEFAULT_PROD_API_URL,
   inferEnvStageFromUrl,
+  normalizeDoudianPlatformShopId,
   normalizeDoudianShopId,
+  normalizeDoudianShopSlot,
+  parseDoudianShopRole,
   parseEnvStage,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
+  type DoudianShopProfile,
   type EnvStage,
 } from "@wxtz/shared";
 import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
@@ -84,6 +88,7 @@ export interface PersistedEnvRuntimeSlot {
 export interface PersistedWorkstationState {
   config?: Partial<WorkstationConfig>;
   prodProfile?: PersistedProdCloudProfile;
+  shopProfiles?: Record<string, DoudianShopProfile>;
   envSlots?: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>>;
   cloudSettings?: CloudWorkstationSettings;
   learnedProductIdBySku?: Record<string, string>;
@@ -408,10 +413,37 @@ function sanitizeEnvRuntimeSlots(raw: unknown): Partial<Record<EnvRuntimeSlotKey
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+export function sanitizeShopProfiles(raw: unknown): Record<string, DoudianShopProfile> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, DoudianShopProfile> = {};
+  for (const [, entry] of Object.entries(raw)) {
+    if (!isRecord(entry)) continue;
+    const rawSlot = optTrimmed(entry.logicalShopId, 32);
+    if (!rawSlot) continue;
+    const role = parseDoudianShopRole(entry.role);
+    if (!role) continue;
+    const logicalShopId = normalizeDoudianShopSlot(rawSlot);
+    const platformShopId = entry.platformShopId !== undefined ? normalizeDoudianPlatformShopId(entry.platformShopId) : undefined;
+    const templateProductId = optTrimmed(entry.templateProductId, 64);
+    const leafCategoryId = optTrimmed(entry.leafCategoryId, 64);
+    const label = optTrimmed(entry.label, 80);
+    out[logicalShopId] = {
+      logicalShopId,
+      role,
+      ...(platformShopId ? { platformShopId } : {}),
+      ...(templateProductId ? { templateProductId } : {}),
+      ...(leafCategoryId ? { leafCategoryId } : {}),
+      ...(label ? { label } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {
   const fields: Partial<PersistedWorkstationState> = {
     config: sanitizeWorkstationConfig(obj.config),
     prodProfile: sanitizeProdCloudProfile(obj.prodProfile),
+    shopProfiles: sanitizeShopProfiles(obj.shopProfiles),
     envSlots: sanitizeEnvRuntimeSlots(obj.envSlots),
     cloudSettings: sanitizeCloudSettings(obj.cloudSettings),
     learnedProductIdBySku: sanitizeLearnedProductIds(obj.learnedProductIdBySku),

@@ -390,9 +390,40 @@ export class WorkstationAutopilotEngine {
     return inferEnvStageFromUrl(endpoint) === "prod" ? "prod" : "local";
   }
 
+  private liveShopProfiles?: Record<string, DoudianShopProfile>;
+
   getShopProfiles(): Readonly<Record<string, DoudianShopProfile>> {
     if (typeof this.opts.egoDriver.getShopProfiles === "function") return this.opts.egoDriver.getShopProfiles();
-    return this.opts.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+    return this.liveShopProfiles ?? this.opts.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  }
+
+  updateShopProfiles(next: Record<string, DoudianShopProfile>): WorkstationStateSnapshot {
+    this.opts.egoDriver.setShopProfiles?.(next);
+    const updatedProfiles: Record<string, DoudianShopProfile> = {
+      ...(typeof this.opts.egoDriver.getShopProfiles === "function" ? this.opts.egoDriver.getShopProfiles() : next),
+    };
+    this.liveShopProfiles = updatedProfiles;
+    const activeProfile = findDoudianShopProfile(this.st.config.doudianShopId, updatedProfiles);
+    const effectiveTemplate = resolveDoudianGoldenTemplate(activeProfile, {
+      templateProductId: this.st.config.templateProductId || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
+      leafCategoryId: this.st.config.leafCategoryId || DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
+    });
+    let configChanged = false;
+    if (this.st.config.templateProductId !== effectiveTemplate.templateProductId) {
+      this.st.config.templateProductId = effectiveTemplate.templateProductId;
+      configChanged = true;
+    }
+    if (this.st.config.leafCategoryId !== effectiveTemplate.leafCategoryId) {
+      this.st.config.leafCategoryId = effectiveTemplate.leafCategoryId;
+      configChanged = true;
+    }
+    if (configChanged) {
+      this.opts.onConfigPersist?.(this.getConfig());
+    }
+    this.opts.onShopProfilesPersist?.(updatedProfiles);
+    this.log("info", "抖店店铺档案已更新");
+    this.emit();
+    return this.getSnapshot();
   }
 
   getShopBindings(): Readonly<Record<string, string>> {
@@ -491,6 +522,7 @@ export class WorkstationAutopilotEngine {
       cloudEnvStage: this.getCloudEnvStage(),
       runtimeMode: this.getRuntimeMode(),
       activeShopProfile: this.getActiveShopProfile(),
+      shopProfiles: { ...this.getShopProfiles() },
       config: {
         ...safeCfg,
         hasCloudToken: Boolean(cloudAdminToken.trim()),
@@ -575,6 +607,10 @@ export class WorkstationAutopilotEngine {
       }
       this.opts.egoDriver.clearObservedShopId?.();
       this.opts.forensics?.clearObservedShopId();
+      const targetProfile = findDoudianShopProfile(nextPatch.doudianShopId, this.getShopProfiles());
+      const targetTemplate = resolveDoudianGoldenTemplate(targetProfile, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE);
+      if (nextPatch.templateProductId === undefined) nextPatch.templateProductId = targetTemplate.templateProductId;
+      if (nextPatch.leafCategoryId === undefined) nextPatch.leafCategoryId = targetTemplate.leafCategoryId;
     }
     const wasAutopilot = st.config.autopilotEnabled;
     const prevMode = st.config.autopilotMode;

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const [coreMod, viewsMod, consoleMod] = await Promise.all([
+const [coreMod, viewsMod, consoleMod, bridgeMod] = await Promise.all([
   "../f3b3Core.js",
   "../f3b3Views.js",
   "../console.js",
+  "../controllers/workstationBridgeController.js",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 
 const {
@@ -19,6 +20,7 @@ const {
 } = coreMod;
 const { renderAll, renderAuthModalBody } = viewsMod;
 const { handleGlobalClick, handleGlobalKeydown } = consoleMod;
+const { handleWorkstationWsUpdate, resetWsUpdateTracking } = bridgeMod;
 
 const FAKE_LOCAL_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfYWRtaW5fbG9jYWwiLCJyb2xlIjoiYWRtaW4ifQ.sig_local_123";
 const FAKE_PROD_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfYWRtaW5fcHJvZCIsInJvbGUiOiJhZG1pbiJ9.sig_prod_456";
@@ -867,6 +869,221 @@ test("ENV-03 regression: multi-tab stale staging endpoint resets cleanly on loop
     else (globalThis as any).localStorage = prevLs;
     if (prevSs === undefined) delete (globalThis as any).sessionStorage;
     else (globalThis as any).sessionStorage = prevSs;
+    resetEnvTestState();
+  }
+});
+
+test("Web one-click FLEVER console: #envShopSwitchGroup, #shopProfilesCard, save/switch guards, WS input preservation, and drill results", async () => {
+  const dom = installDom();
+  const prevFetch = globalThis.fetch;
+  const prevLoc = (globalThis as any).location;
+  const calls: Array<{ url: string; method: string; body?: any }> = [];
+
+  try {
+    (globalThis as any).location = {
+      origin: "http://127.0.0.1:3880",
+      hostname: "127.0.0.1",
+      protocol: "http:",
+      href: "http://127.0.0.1:3880/",
+      search: "",
+    };
+    resetEnvTestState();
+    resetWsUpdateTracking();
+    STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    STATE.adminToken = FAKE_LOCAL_JWT;
+    STATE.wsOnline = true;
+    STATE.tab = "settings";
+    STATE.settingsSection = "device";
+    STATE.envPopoverOpen = true;
+    STATE.wsSnapshot = {
+      running: false,
+      cloudEnvStage: "local",
+      runtimeMode: "dev_sim",
+      activeShopProfile: { logicalShopId: "D1", role: "sim", label: "主店 D1", platformShopIdBound: false },
+      shopProfiles: {},
+      config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianShopId: "D1", prodEndpointLocked: true },
+      exceptions: [],
+    };
+
+    renderAll();
+    const simHtml = dom.appRoot.innerHTML;
+    assert.match(simHtml, /id="envShopSwitchGroup"/);
+    assert.match(simHtml, /data-open-flever-panel/);
+    assert.match(simHtml, /id="shopProfilesCard"/);
+    assert.match(simHtml, /本地仿真 · 抖店禁写/);
+    assert.match(simHtml, /id="fleverDrillBar"/);
+    assert.match(simHtml, /data-flever-drill="readonly_sweep" disabled/);
+    assert.match(simHtml, /data-flever-drill="export_parcels" disabled/);
+    assert.match(simHtml, /data-flever-drill="sync_stock" disabled/);
+    assert.match(simHtml, /切到「本机测试 \+ 备店实测」后解锁以下真店实测按钮/);
+
+    const d1Inp = dom.makeEl("inpShopD1PlatformId", { tagName: "INPUT", type: "text", value: "" });
+    const testInp = dom.makeEl("inpShopTestPlatformId", { tagName: "INPUT", type: "text", value: "" });
+    const tplInp = dom.makeEl("inpShopTestTemplateId", { tagName: "INPUT", type: "text", value: "" });
+    const catInp = dom.makeEl("inpShopTestLeafCatId", { tagName: "INPUT", type: "text", value: "" });
+
+    globalThis.fetch = (async (u: any, init?: RequestInit) => {
+      const url = String(u);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method: String(init?.method || "GET"), body });
+      if (url.includes("/api/workstation/shop-profiles")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            running: false,
+            cloudEnvStage: "local",
+            runtimeMode: "dev_sim",
+            activeShopProfile: { logicalShopId: "D1", role: "sim", label: "主店 D1", platformShopIdBound: true },
+            shopProfiles: {
+              D1: { logicalShopId: "D1", role: "prod_shop", platformShopId: body.d1PlatformShopId },
+              FLEVER: {
+                logicalShopId: "FLEVER",
+                role: "test_shop",
+                label: "flever 备店",
+                platformShopId: body.testPlatformShopId,
+                templateProductId: body.testTemplateProductId,
+                leafCategoryId: body.testLeafCategoryId,
+              },
+            },
+            config: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianShopId: "D1", prodEndpointLocked: true },
+            exceptions: [],
+          },
+        });
+      }
+      if (url.includes("/api/workstation/config")) {
+        const isFlever = body?.doudianShopId === "FLEVER";
+        return jsonResp({
+          ok: true,
+          data: {
+            running: false,
+            cloudEnvStage: "local",
+            runtimeMode: isFlever ? "test_shop" : "dev_sim",
+            activeShopProfile: isFlever
+              ? { logicalShopId: "FLEVER", role: "test_shop", label: "flever 备店", platformShopIdBound: true }
+              : { logicalShopId: "D1", role: "sim", label: "主店 D1", platformShopIdBound: true },
+            shopProfiles: STATE.wsSnapshot?.shopProfiles || {},
+            config: {
+              cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api",
+              doudianShopId: body?.doudianShopId || "D1",
+              prodEndpointLocked: true,
+            },
+            exceptions: [],
+          },
+        });
+      }
+      if (url.includes("/api/workstation/sync-readonly")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            products: [{ productId: "p1" }, { productId: "p2" }],
+            ordersCount: 4,
+            aftersalesCount: 1,
+            parcelsCount: 3,
+            addressBook: { normalAddressCount: 12 },
+            billsCount: 2,
+            authRedirectedPages: [],
+            captchaPages: [],
+          },
+        });
+      }
+      if (url.includes("/api/workstation/export/trigger")) {
+        return jsonResp({ ok: true, data: { status: "downloaded", fileName: "parcels_flever.xlsx", taskId: "exp_01" } });
+      }
+      if (url.includes("/api/workstation/sync-stock")) {
+        return jsonResp({ ok: true, data: { updated: 2, skippedAligned: 3, readbackMismatches: [] } });
+      }
+      return jsonResp({ ok: true, data: { envStage: "local", status: "green", checks: {} } });
+    }) as typeof fetch;
+
+    STATE.tab = "inbox";
+    await clickElement({ attrs: { "data-switch-shop": "FLEVER" }, inEnvWrap: true });
+    assert.equal(STATE.tab, "settings");
+    assert.equal(STATE.settingsSection, "device");
+    assert.equal(testInp.focused, true);
+    assert.match(dom.toastText.textContent, /数字店铺 ID/);
+    assert.equal(calls.some((c) => c.url.includes("/api/workstation/config")), false);
+
+    dom.appRoot.contains = (el: unknown) => el === testInp;
+    testInp.closest = (sel: string) => (sel === "#shopProfilesCard" ? { id: "shopProfilesCard" } : null);
+    (globalThis as any).document.activeElement = testInp;
+    testInp.value = "9000123";
+    const beforeHtml = dom.appRoot.innerHTML;
+    STATE.wsSnapshot.shopProfiles = { D1: { logicalShopId: "D1", role: "prod_shop", platformShopId: "1110001" } };
+    handleWorkstationWsUpdate();
+    assert.equal(testInp.value, "9000123");
+    assert.equal(dom.appRoot.innerHTML, beforeHtml);
+    (globalThis as any).document.activeElement = null;
+
+    d1Inp.value = "1110001";
+    testInp.value = "900012345";
+    tplInp.value = "88880001";
+    catInp.value = "20000088";
+    await clickElement({ id: "btnSaveShopProfiles" });
+    const saveCall = calls.find((c) => c.url.includes("/api/workstation/shop-profiles"));
+    assert.ok(saveCall);
+    assert.equal(saveCall!.body.d1PlatformShopId, "1110001");
+    assert.equal(saveCall!.body.testPlatformShopId, "900012345");
+    assert.equal(saveCall!.body.testTemplateProductId, "88880001");
+    assert.equal(saveCall!.body.testLeafCategoryId, "20000088");
+    assert.equal(STATE.wsSnapshot.shopProfiles.FLEVER.platformShopId, "900012345");
+
+    await clickElement({ attrs: { "data-switch-shop": "FLEVER" } });
+    assert.equal(STATE.wsSnapshot.runtimeMode, "test_shop");
+    assert.equal(STATE.wsSnapshot.config.doudianShopId, "FLEVER");
+    const testShopHtml = dom.appRoot.innerHTML;
+    assert.match(testShopHtml, /备店实测 · FLEVER/);
+    assert.doesNotMatch(testShopHtml, /data-flever-drill="readonly_sweep" disabled/);
+    assert.doesNotMatch(testShopHtml, /data-flever-drill="export_parcels" disabled/);
+    assert.doesNotMatch(testShopHtml, /data-flever-drill="sync_stock" disabled/);
+
+    await clickElement({ attrs: { "data-flever-drill": "readonly_sweep" } });
+    assert.equal(STATE.fleverDrillResult?.kind, "readonly_sweep");
+    assert.equal(STATE.fleverDrillResult?.ok, true);
+    assert.match(dom.appRoot.innerHTML, /id="fleverDrillResult"/);
+    assert.match(dom.appRoot.innerHTML, /商品 2 · 订单 4 · 售后 1 · 包裹 3 · 地址 12 · 账单 2/);
+
+    await clickElement({ attrs: { "data-flever-drill": "export_parcels" } });
+    assert.equal(STATE.fleverDrillResult?.kind, "export_parcels");
+    assert.equal(STATE.fleverDrillResult?.ok, true);
+    assert.match(dom.appRoot.innerHTML, /parcels_flever\.xlsx/);
+
+    await clickElement({ attrs: { "data-flever-drill": "sync_stock" } });
+    assert.equal(STATE.fleverDrillResult?.kind, "sync_stock");
+    assert.equal(STATE.fleverDrillResult?.ok, true);
+    assert.match(dom.appRoot.innerHTML, /已改库存 2 款 · 已对齐跳过 3 款 · 回读不一致 0 款/);
+
+    await clickElement({ attrs: { "data-switch-shop": "D1" } });
+    assert.equal(STATE.wsSnapshot.runtimeMode, "dev_sim");
+    assert.equal(STATE.wsSnapshot.config.doudianShopId, "D1");
+
+    STATE.endpointUrl = DEFAULT_PROD_API_URL;
+    STATE.adminToken = FAKE_PROD_JWT;
+    STATE.wsSnapshot = {
+      running: false,
+      cloudEnvStage: "prod",
+      runtimeMode: "prod",
+      activeShopProfile: { logicalShopId: "D1", role: "prod_shop", label: "主店 D1", platformShopIdBound: true },
+      shopProfiles: STATE.wsSnapshot.shopProfiles,
+      config: { cloudEndpointUrl: DEFAULT_PROD_API_URL, doudianShopId: "D1", prodEndpointLocked: true },
+      exceptions: [],
+    };
+    renderAll();
+    const prodHtml = dom.appRoot.innerHTML;
+    assert.doesNotMatch(prodHtml, /id="envShopSwitchGroup"/);
+    assert.match(prodHtml, /线上正式 · 主店 D1/);
+    assert.match(prodHtml, /备店实测仅支持在「本机测试」下开启/);
+    assert.match(prodHtml, /data-switch-shop="FLEVER" disabled/);
+    assert.match(prodHtml, /data-flever-drill="readonly_sweep" disabled/);
+
+    calls.length = 0;
+    await clickElement({ attrs: { "data-switch-shop": "FLEVER" } });
+    assert.equal(calls.length, 0);
+    assert.match(dom.toastText.textContent, /本机测试/);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevLoc === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLoc;
+    dom.restore();
     resetEnvTestState();
   }
 });

@@ -302,6 +302,7 @@ export interface WorkstationExceptionCard {
 
 export interface WorkstationConfig {
   cloudEndpointUrl?: string;
+  doudianShopId?: string;
   prodEndpointLocked?: boolean;
   hasDeviceRefreshToken?: boolean;
   deviceId?: string;
@@ -358,10 +359,29 @@ export interface WorkstationActiveShopProfile {
   leafCategoryId?: string;
 }
 
+export interface WorkstationShopProfileItem {
+  logicalShopId?: string;
+  role?: "sim" | "test_shop" | "prod_shop" | string;
+  platformShopId?: string;
+  templateProductId?: string;
+  leafCategoryId?: string;
+  label?: string;
+}
+
+export interface FleverDrillResult {
+  kind: string;
+  ok: boolean;
+  title: string;
+  summary: string;
+  detail?: string;
+  at: number;
+}
+
 export interface WorkstationSnapshot {
   cloudEnvStage?: AdminEnvStage | string;
   runtimeMode?: WorkstationRuntimeMode | string;
   activeShopProfile?: WorkstationActiveShopProfile | null;
+  shopProfiles?: Record<string, WorkstationShopProfileItem>;
   phase?: string;
   running?: boolean;
   config?: WorkstationConfig;
@@ -648,6 +668,8 @@ export interface AdminState {
   authIssue30dDevice: boolean;
   authInlineError: string;
   pendingProdSwitchAfterLogin: boolean;
+  fleverDrillRunning: string;
+  fleverDrillResult: FleverDrillResult | null;
 }
 
 export interface AdminControlFields {

@@ -1,5 +1,5 @@
 import {
-  DEVICE_TYPE_LABELS, STATE, fenToInputYuan, fenToYuan, formatCstDateTime,
+  DEVICE_TYPE_LABELS, STATE, computeDualEnvState, fenToInputYuan, fenToYuan, formatCstDateTime,
   getActiveDbMode, isAdminAuthed, isLoopbackOriginPage,
 } from "../f3b3Core.js";
 import { html } from "../safeHtml.js";
@@ -217,6 +217,76 @@ function renderSettingsMoneySection(cfg) {
   </div>`;
 }
 
+/** @returns {SafeHtml} */
+function renderShopProfilesCard() {
+  const dual = computeDualEnvState();
+  const dbMode = getActiveDbMode();
+  const snap = STATE.wsSnapshot;
+  const profiles = snap?.shopProfiles || {};
+  const d1Prof = profiles.D1 || null;
+  const fleverProf = profiles.FLEVER || null;
+  const activeSlot = String(snap?.activeShopProfile?.logicalShopId || snap?.config?.doudianShopId || "D1").trim().toUpperCase();
+  const isProdMode = dbMode === "prod" || dual.runtimeMode === "prod";
+  const isTestShop = !isProdMode && dual.runtimeMode === "test_shop";
+  const modeBadge = isProdMode
+    ? badge("b-ok", "线上正式 · 主店 D1")
+    : isTestShop
+      ? badge("b-brand", `备店实测 · ${activeSlot || "FLEVER"}`)
+      : badge("b-warn", "本地仿真 · 抖店禁写");
+  const wsOff = !STATE.wsOnline;
+  const wsDis = wsOff ? html` disabled` : "";
+  const switchFleverDis = wsOff || dbMode === "prod" || isTestShop ? html` disabled` : "";
+  const switchD1Dis = wsOff || activeSlot === "D1" ? html` disabled` : "";
+  const canRunLiveDrill = Boolean(STATE.wsOnline && dbMode === "local" && dual.runtimeMode === "test_shop");
+  const drillRunning = String(STATE.fleverDrillRunning || "");
+  const selfCheckDis = wsOff || Boolean(drillRunning) ? html` disabled` : "";
+  const liveDrillDis = !canRunLiveDrill || Boolean(drillRunning) ? html` disabled` : "";
+  const drillRes = STATE.fleverDrillResult;
+  const drillResultHtml = drillRunning
+    ? subBox(html`<div class="fx g6">${badge("b-brand", "实测执行中")}<span class="q-sub">正在运行备店实测项目（${drillRunning}），请稍候…</span></div>`, html`id="fleverDrillResult"`)
+    : drillRes
+      ? subBox(html`<div class="fx-b g6">
+          <div class="fx g6">${badge(drillRes.ok ? "b-ok" : "b-err", drillRes.ok ? "通过" : "失败")}<strong class="fs-sm">${drillRes.title}</strong></div>
+          <span class="q-sub tabular">${formatCstDateTime(drillRes.at)}</span></div>
+        <div class="fs-xs" style="line-height:1.5">${drillRes.summary}</div>
+        ${drillRes.detail ? html`<div class="q-sub break" style="line-height:1.45">${drillRes.detail}</div>` : ""}`, html`id="fleverDrillResult"`)
+      : "";
+  return cardBox(html`<div class="fx-b g10">
+      <div><div class="fx g6"><strong class="fs-md">抖店店铺档案与备店实测台</strong>${modeBadge}</div>
+        <div class="q-sub" style="margin-top:3px">免改环境变量，直接在网页填一次数字店铺 ID 即可一键切换备店实测与跑通联调项</div></div>
+      <div class="fx g6 shrink0">
+        ${btn("btn-primary btn-xs tap-btn", "切到备店实测", html`data-switch-shop="FLEVER"${switchFleverDis}`)}
+        ${btn("btn-ghost btn-xs tap-btn", "切回主店 D1", html`data-switch-shop="D1"${switchD1Dis}`)}
+      </div></div>
+    ${dbMode === "prod" ? html`<div class="q-sub c-warn">备店实测仅支持在「本机测试」下开启，请先在顶部切到本机测试</div>` : ""}
+    <div class="price-grid-2">
+      <label class="fld"><span class="q-sub">主店 D1 店铺 ID（选填，填后防误操作主店）</span>
+        <input id="inpShopD1PlatformId" class="grouped-input tabular" value="${d1Prof?.platformShopId || ""}" placeholder="例如 1110001（选填）"${wsDis} /></label>
+      <label class="fld"><span class="q-sub">备店 FLEVER 店铺 ID（必填，数字 ID）</span>
+        <input id="inpShopTestPlatformId" class="grouped-input tabular" value="${fleverProf?.platformShopId || ""}" placeholder="例如 900012345（纯数字）"${wsDis} /></label>
+      <label class="fld"><span class="q-sub">备店黄金母版商品 ID（选填，克隆建品用）</span>
+        <input id="inpShopTestTemplateId" class="grouped-input tabular" value="${fleverProf?.templateProductId || ""}" placeholder="留空则沿用默认黄金母版"${wsDis} /></label>
+      <label class="fld"><span class="q-sub">备店叶子类目 ID（选填，克隆建品用）</span>
+        <input id="inpShopTestLeafCatId" class="grouped-input tabular" value="${fleverProf?.leafCategoryId || ""}" placeholder="留空则沿用默认叶子类目"${wsDis} /></label>
+    </div>
+    <div class="fx-b g10">
+      <span class="q-sub">${wsOff ? "连接本机电脑助手后可保存店铺档案并切换备店" : "保存后自动持久化到本机工作站状态文件，重启助手不丢失"}</span>
+      ${btn("btn-primary btn-sm tap-btn shrink0", "保存店铺档案", html`id="btnSaveShopProfiles"${wsDis}`)}
+    </div>
+    <div class="bt col g10" style="padding-top:10px">
+      <div class="fx-b g6"><strong class="fs-sm">一键备店实测演练</strong>
+        <div class="fx g6">${btn("btn-ghost btn-xs tap-btn", "去产品页测克隆草稿", html`data-tab="product"`)}${btn("btn-ghost btn-xs tap-btn", "去织女页测地址预填", html`data-settings-sec="weaver"`)}</div></div>
+      ${!canRunLiveDrill ? html`<div class="q-sub c-warn">切到「本机测试 + 备店实测」后解锁以下真店实测按钮，防止误触主店</div>` : ""}
+      <div id="fleverDrillBar" class="fx g6" style="flex-wrap:wrap">
+        ${btn("btn-card btn-xs tap-btn", drillRunning === "self_check" ? "① 体检中…" : "① 全量体检与控件核对", html`data-flever-drill="self_check"${selfCheckDis}`)}
+        ${btn("btn-card btn-xs tap-btn", drillRunning === "readonly_sweep" ? "② 巡航抓数中…" : "② 6 页只读巡航抓数", html`data-flever-drill="readonly_sweep"${liveDrillDis}`)}
+        ${btn("btn-card btn-xs tap-btn", drillRunning === "export_parcels" ? "③ 导出包裹表中…" : "③ 试跑包裹表导出", html`data-flever-drill="export_parcels"${liveDrillDis}`)}
+        ${btn("btn-card btn-xs tap-btn", drillRunning === "sync_stock" ? "④ 试跑改库存中…" : "④ 试跑免审改库存", html`data-flever-drill="sync_stock"${liveDrillDis}`)}
+      </div>
+      ${drillResultHtml}
+    </div>`, "p16 col g12", html`id="shopProfilesCard"`);
+}
+
 /** @param {SettingsDefaults} cfg @returns {SafeHtml} */
 function renderSettingsDeviceSection(cfg) {
   const devices = cfg.devices || [], has30d = Boolean(STATE.wsSnapshot?.config?.hasDeviceRefreshToken);
@@ -256,6 +326,7 @@ function renderSettingsDeviceSection(cfg) {
     : "";
   return html`<div class="col g16">
     <h2 class="type-title">本机与表格</h2>
+    ${renderShopProfilesCard()}
     <div class="grouped-list">
       ${grpRow(html`<div><span class="grouped-row-label">本机自动登录</span><span class="grouped-row-desc ${STATE.wsOnline ? "c-ok" : "c-warn"}">${devStatus}</span></div>`,
         html`<div class="fx g6">${STATE.wsOnline && getActiveDbMode() !== "local" ? btn("btn-primary btn-sm tap-btn", has30d ? "续期 30 天" : "授权 30 天", html`id="btnDevGrantWorkstation30d"`) : ""}

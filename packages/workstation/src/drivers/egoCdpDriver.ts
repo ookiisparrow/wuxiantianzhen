@@ -194,17 +194,36 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
   getShopProfiles(): Record<string, DoudianShopProfile> { return { ...this.shopProfiles }; }
   setShopProfiles(next?: Readonly<Record<string, DoudianShopProfile>>): void {
+    const activeSlot = normalizeLogicalShopSlot(this.getCurrentShopId());
+    const prevProfile = this.shopProfiles[activeSlot];
+    const prevActivePid = normalizePlatformShopId(prevProfile?.platformShopId ?? this.shopBindings[activeSlot]);
+    const prevActiveRole = prevProfile?.role;
+    const prevBindings = this.shopBindings;
     const clean: Record<string, DoudianShopProfile> = {};
-    const mergedBindings: Record<string, string> = { ...this.shopBindings };
+    const mergedBindings: Record<string, string> = { ...prevBindings };
     for (const [k, profile] of Object.entries(next ?? {})) {
       if (!profile) continue;
       const slot = normalizeLogicalShopSlot(profile.logicalShopId || k);
       const pid = normalizePlatformShopId(profile.platformShopId);
-      clean[slot] = { ...profile, logicalShopId: slot, ...(pid ? { platformShopId: pid } : {}) };
+      const { platformShopId: _omitPid, ...rest } = profile;
+      clean[slot] = { ...rest, logicalShopId: slot, ...(pid ? { platformShopId: pid } : {}) };
       if (pid) mergedBindings[slot] = pid;
+      else delete mergedBindings[slot];
     }
     this.shopProfiles = clean;
     this.shopBindings = mergedBindings;
+    const nextProfile = this.shopProfiles[activeSlot];
+    const nextActivePid = normalizePlatformShopId(nextProfile?.platformShopId ?? this.shopBindings[activeSlot]);
+    const nextActiveRole = nextProfile?.role;
+    if (prevActivePid !== nextActivePid || prevActiveRole !== nextActiveRole) {
+      this.clearObservedShopId();
+    }
+    const bindingsChanged =
+      Object.keys(prevBindings).length !== Object.keys(mergedBindings).length ||
+      Object.entries(mergedBindings).some(([k, v]) => prevBindings[k] !== v);
+    if (bindingsChanged) {
+      this.onShopBindingsChange?.(this.getShopBindings());
+    }
   }
   getObservedShopId(): string | undefined {
     return this.forensics?.getRecentObservedShopId() ?? this.lastObservedShopId;

@@ -344,6 +344,7 @@ export const STATE = {
   lbTaskId: "", lbPhotoIdx: 0, lbCompareRef: false, wsSyncWarning: "", healthError: "",
   envPopoverOpen: false, envSwitching: false, envSwitchStepText: "", envRecoveredBannerText: "",
   authIssue30dDevice: true, authInlineError: "", pendingProdSwitchAfterLogin: false,
+  fleverDrillRunning: "", fleverDrillResult: null,
 };
 
 export function addLog(/** @type {string} */ txt) { STATE.logs.unshift({ t: formatCstHHMM(Date.now()), txt }); if (STATE.logs.length > 20) STATE.logs.length = 20; }
@@ -371,6 +372,7 @@ export function resetSensitiveAdminState() {
   STATE.wsRiskIncidentsLoading = next.wsRiskIncidentsLoading; STATE.logs = next.logs;
   STATE.rejectChips.clear(); STATE.pickupChoices.clear(); STATE.settleFailedMap.clear();
   STATE.safeStock.plan = null; STATE.safeStock.pushedSummary = "";
+  STATE.fleverDrillRunning = ""; STATE.fleverDrillResult = null;
 }
 const AUTH_FAILURE_CODES = new Set(["UNAUTHORIZED", "AUTH_EXPIRED", "TOKEN_EXPIRED"]);
 const AUTH_FAILURE_MSG_RE = /未登录|登录已过期|登录状态已失效|令牌无效|JWT|已吊销|缺少.*登录凭证|管理凭证已失效|凭证无效|凭证签名|凭证格式|凭证头部|凭证长度|请重新登录/i;
