@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_STAGING_API_URL, toOutboundDoudianOrderId, type DoudianDispatchGroupItem, type DoudianOutboundOrderId } from "@wxtz/shared";
+import { toOutboundDoudianOrderId, type DoudianDispatchGroupItem, type DoudianOutboundOrderId } from "@wxtz/shared";
 import { persistLocatorOverride } from "../ariaHealer.ts";
 import { scanAndIngestCsvHotFolder } from "../csvHotFolder.ts";
 import {
@@ -45,7 +45,7 @@ import {
 } from "./_helpers.ts";
 
 const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
-const STAGING_DB = DEFAULT_STAGING_API_URL;
+const STAGING_DB = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
 const LIVE_DOUDIAN = "https://fxg.jinritemai.com";
 
 // ---------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 import { isRecord, readErrorMessage } from "./clientPrimitives.ts";
 
-export const ENV_STAGES = ["local", "staging", "prod"] as const;
+export const ENV_STAGES = ["local", "prod"] as const;
 export type EnvStage = (typeof ENV_STAGES)[number];
 
-export type LiveDoudianWritePolicy = "deny" | "allowlist" | "allow_all";
+export type LiveDoudianWritePolicy = "deny" | "allow_all";
 
 export interface EnvStageMeta {
   readonly stage: EnvStage;
@@ -21,13 +21,6 @@ export const ENV_STAGE_META: Readonly<Record<EnvStage, EnvStageMeta>> = Object.f
     allowsTestSeed: true,
     liveDoudianWritePolicy: "deny",
   },
-  staging: {
-    stage: "staging",
-    label: "线上测试库（云端预发）",
-    shortLabel: "线上测试",
-    allowsTestSeed: true,
-    liveDoudianWritePolicy: "allowlist",
-  },
   prod: {
     stage: "prod",
     label: "线上正式库（生产环境）",
@@ -40,26 +33,14 @@ export const ENV_STAGE_META: Readonly<Record<EnvStage, EnvStageMeta>> = Object.f
 export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 export const DEFAULT_PROD_API_URL =
   `https://${DEFAULT_PROD_ENV_ID}-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api`;
-export const DEFAULT_STAGING_ENV_ID = "wxtz-staging-disabled";
-export const DEFAULT_STAGING_API_URL =
-  `https://${DEFAULT_STAGING_ENV_ID}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
 
-export interface StagingDoudianAllowlist {
-  readonly productIds: readonly string[];
-  readonly skuCodes: readonly string[];
-  readonly weaverNos: readonly string[];
-}
-
-export const DEFAULT_STAGING_DOUDIAN_ALLOWLIST: StagingDoudianAllowlist = Object.freeze({
-  productIds: Object.freeze(["3858465159429357869"]),
-  skuCodes: Object.freeze(["TZ-TEST-01"]),
-  weaverNos: Object.freeze(["ZJ26901", "ZJ26902", "熊妈妈", "猫三的小花园"]),
-});
+const LEGACY_STAGING_TOKEN_RE = /(?:^|[-_.])staging(?:$|[-_.])/;
 
 export function parseEnvStage(raw: unknown): EnvStage | undefined {
   if (typeof raw !== "string") return undefined;
   const norm = raw.trim().toLowerCase();
-  if (norm === "local" || norm === "staging" || norm === "prod") return norm;
+  if (norm === "local" || norm === "prod") return norm;
+  if (norm === "staging") return "local";
   return undefined;
 }
 
@@ -71,8 +52,8 @@ export function resolveEnvStageFromEnv(
   const explicit = parseEnvStage(rawExplicit);
   if (explicit) return explicit;
   if (rawExplicit) return "local";
-  const tcbEnvId = String(env.WXTZ_TCB_ENV_ID ?? env.TCB_ENV ?? env.SCF_NAMESPACE ?? "").trim();
-  if (tcbEnvId && tcbEnvId === DEFAULT_STAGING_ENV_ID) return "staging";
+  const tcbEnvId = String(env.WXTZ_TCB_ENV_ID ?? env.TCB_ENV ?? env.SCF_NAMESPACE ?? "").trim().toLowerCase();
+  if (tcbEnvId && LEGACY_STAGING_TOKEN_RE.test(tcbEnvId)) return "local";
   if (fallback) return fallback;
   return String(env.NODE_ENV ?? "").trim().toLowerCase() === "production" ? "prod" : "local";
 }
@@ -138,9 +119,7 @@ function normalizeComparableUrl(rawUrl: string): string {
 export function inferEnvStageFromUrl(
   url: string,
   opts?: {
-    readonly stagingUrls?: readonly string[];
     readonly prodUrls?: readonly string[];
-    readonly stagingEnvIds?: readonly string[];
   },
 ): EnvStage {
   const clean = String(url ?? "").trim();
@@ -149,32 +128,9 @@ export function inferEnvStageFromUrl(
   if (isLoopbackHostname(parsed.hostname)) return "local";
   const norm = normalizeComparableUrl(clean);
   if (opts?.prodUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "prod";
-  if (opts?.stagingUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "staging";
   if (parsed.protocol !== "https:" || !parsed.hostname || isPrivateOrTunnelHostname(parsed.hostname)) return "local";
-  const host = parsed.hostname.toLowerCase();
-  const stagingIds = [DEFAULT_STAGING_ENV_ID, ...(opts?.stagingEnvIds ?? [])]
-    .map((id) => id.trim().toLowerCase())
-    .filter(Boolean);
-  if (stagingIds.some((id) => host.includes(id))) return "staging";
+  if (LEGACY_STAGING_TOKEN_RE.test(parsed.hostname.toLowerCase())) return "local";
   return "prod";
-}
-
-function parseCsvTokens(raw: string | undefined, fallback: readonly string[]): readonly string[] {
-  if (raw === undefined) return fallback;
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-export function loadStagingDoudianAllowlistFromEnv(
-  env: Readonly<Record<string, string | undefined>> = {},
-): StagingDoudianAllowlist {
-  return {
-    productIds: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_PRODUCT_IDS, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.productIds),
-    skuCodes: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_SKU_CODES, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.skuCodes),
-    weaverNos: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_WEAVER_NOS, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.weaverNos),
-  };
 }
 
 export interface TestFixtureContaminationHit {

@@ -333,9 +333,10 @@ export function isLegacyStagingBootUrl(
   const target = norm(candidateUrl);
   if (!target || target === norm(DEFAULT_PROD_CLOUD_ENDPOINT_URL)) return false;
   if (prodProfileUrl && norm(prodProfileUrl) === target) return false;
-  if (inferEnvStageFromUrl(candidateUrl) === "staging") return true;
-  const envStaging = norm(process.env.WXTZ_STAGING_API_URL);
-  if (envStaging && envStaging === target) return true;
+  if (URL.canParse(candidateUrl)) {
+    const parsedUrl = new URL(candidateUrl);
+    if (parsedUrl.protocol === "https:" && /(?:^|[-_.])staging(?:$|[-_.])/i.test(parsedUrl.hostname)) return true;
+  }
   if (!statePath) return false;
   const parsed = readJsonSafe(`${statePath}.ext.json`);
   const legacyUrl = isRecord(parsed) && isRecord(parsed.stagingProfile) && typeof parsed.stagingProfile.cloudEndpointUrl === "string"

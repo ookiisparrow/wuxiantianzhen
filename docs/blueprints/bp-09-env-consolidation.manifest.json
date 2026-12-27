@@ -141,7 +141,7 @@
       "id": "ENV-04",
       "title": "共享包与运维脚本两档终态收口",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
       "dependsOn": ["ENV-03"],
@@ -169,7 +169,10 @@
       "branch": "refactor/env-04-retire-shared-scripts-staging",
       "requiresHumanGate": false,
       "specRef": "docs/09-环境架构整合与备店实测蓝图.md §2 ENV-04",
-      "acceptanceSummary": "将 packages/shared/src/envStage.ts 收口为 local/prod 两档并删除 wxtz-staging-disabled 与 staging 白名单，清理 dev-server/testdb-tool/seed-e2e-experiment/cloud-smoke/package.json/.env.example 中的僵尸 staging，保留 assertNonProdTarget 保护，全量 12 道门禁与云产物校验全绿。"
+      "acceptanceSummary": "将 packages/shared/src/envStage.ts 收口为 local/prod 两档并删除 wxtz-staging-disabled 与 staging 白名单，清理 dev-server/testdb-tool/seed-e2e-experiment/cloud-smoke/package.json/.env.example 中的僵尸 staging，保留 assertNonProdTarget 保护，全量 12 道门禁与云产物校验全绿。",
+      "netProdLines": -280,
+      "cloudBundleBytes": 1494097,
+      "note": "共享包 envStage 收口为 local/prod 两档并移除 wxtz-staging-disabled 与 staging 白名单导出（历史 staging 字符串/域名统一 fail-safe 回落 local），清理 dev-server/testdb-tool/seed-e2e-experiment/cloud-smoke/package.json/.env.example 僵尸 staging 并保留 assertNonProdTarget 铁锁死，同时清理工作站 3 处直连旧导出/类型的编译依赖与对应单测（净减 -280 行），云包体降至 1459.08 KiB（余量 76.92 KiB）。"
     }
   ]
 }

@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  ALL_COLLECTION_NAMES, COLLECTIONS, DEFAULT_STAGING_ENV_ID, ERROR_CODES,
+  ALL_COLLECTION_NAMES, COLLECTIONS, ERROR_CODES,
   asAddressId, asPatternId, asProductId, asSkuCode, asUserId,
   type AddressDoc, type BagStickerDoc, type PatternDoc, type ProductDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
@@ -28,7 +29,7 @@ interface TestDbToolModule {
   runTestDbTool: (argv?: string[]) => Promise<{ ok: boolean; results: Array<{ target: string; status: string }> }>;
 }
 
-test("main.ts GET /wxtz-api/health reports explicit envStage, envId, and collections for local, staging, and prod", async () => {
+test("main.ts GET /wxtz-api/health reports 2-tier envStage (local/prod) and falls back legacy staging env to local", async () => {
   const cases = [
     {
       name: "local",
@@ -37,16 +38,16 @@ test("main.ts GET /wxtz-api/health reports explicit envStage, envId, and collect
       expectedEnvId: "local-dev",
     },
     {
-      name: "staging explicit",
-      env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
-      expectedStage: "staging",
-      expectedEnvId: DEFAULT_STAGING_ENV_ID,
+      name: "legacy staging env stage falls back to local",
+      env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: "legacy-staging-env", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "local",
+      expectedEnvId: "legacy-staging-env",
     },
     {
-      name: "staging inferred from TCB envId",
-      env: { NODE_ENV: "production", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
-      expectedStage: "staging",
-      expectedEnvId: DEFAULT_STAGING_ENV_ID,
+      name: "legacy staging TCB envId falls back to local",
+      env: { NODE_ENV: "production", WXTZ_TCB_ENV_ID: "wxtz-staging-disabled", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "local",
+      expectedEnvId: "wxtz-staging-disabled",
     },
     {
       name: "prod",
@@ -85,12 +86,12 @@ test("main.ts GET /wxtz-api/health reports explicit envStage, envId, and collect
   }
 });
 
-test("admin.overview and admin.systemHealthCheck include envStage and envId from request context", async () => {
+test("admin.overview and admin.systemHealthCheck include 2-tier envStage and envId from request context", async () => {
   const db = new InMemoryDb();
   const handler = createCloudMainHandler({
     wxCloud: makeMockWxCloud(db),
     ports: createMockExternalPorts(),
-    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: "legacy-staging-env", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
   });
   const token = signAdminJwt({ sub: "usr_admin_stage_test", role: "admin", exp: Date.now() + 3_600_000 }, TEST_SECRET);
 
@@ -102,8 +103,8 @@ test("admin.overview and admin.systemHealthCheck include envStage and envId from
   });
   const ovBody = JSON.parse(ovRes.body) as { ok: boolean; data: { envStage?: string; envId?: string } };
   assert.equal(ovBody.ok, true);
-  assert.equal(ovBody.data.envStage, "staging");
-  assert.equal(ovBody.data.envId, DEFAULT_STAGING_ENV_ID);
+  assert.equal(ovBody.data.envStage, "local");
+  assert.equal(ovBody.data.envId, "legacy-staging-env");
 
   const hcRes = await handler({
     httpMethod: "POST",
@@ -113,21 +114,21 @@ test("admin.overview and admin.systemHealthCheck include envStage and envId from
   });
   const hcBody = JSON.parse(hcRes.body) as { ok: boolean; data: { envStage?: string; envId?: string } };
   assert.equal(hcBody.ok, true);
-  assert.equal(hcBody.data.envStage, "staging");
-  assert.equal(hcBody.data.envId, DEFAULT_STAGING_ENV_ID);
+  assert.equal(hcBody.data.envStage, "local");
+  assert.equal(hcBody.data.envId, "legacy-staging-env");
 });
 
-test("cloudEntry.ts allows __doctor on staging even when NODE_ENV=production and blocks __doctor on prod", async () => {
+test("cloudEntry.ts allows __doctor on local (including legacy staging fallback) and blocks __doctor on prod", async () => {
   const db = new InMemoryDb();
-  const stagingEntry = createCloudEntryMain({
-    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+  const localEntry = createCloudEntryMain({
+    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
     loadWxSdk: async () => makeMockWxCloud(db),
   });
-  const stagingDoc = await stagingEntry({ action: "__doctor" });
-  assert.equal("ok" in stagingDoc && stagingDoc.ok, true);
-  if ("ok" in stagingDoc && stagingDoc.ok) {
-    const data = stagingDoc.data as { ok: boolean; envStage: string; collections: number; catalogOk: boolean };
-    assert.deepEqual(data, { ok: true, envStage: "staging", collections: ALL_COLLECTION_NAMES.length, catalogOk: true });
+  const localDoc = await localEntry({ action: "__doctor" });
+  assert.equal("ok" in localDoc && localDoc.ok, true);
+  if ("ok" in localDoc && localDoc.ok) {
+    const data = localDoc.data as { ok: boolean; envStage: string; collections: number; catalogOk: boolean };
+    assert.deepEqual(data, { ok: true, envStage: "local", collections: ALL_COLLECTION_NAMES.length, catalogOk: true });
   }
 
   const prodEntry = createCloudEntryMain({
@@ -139,20 +140,14 @@ test("cloudEntry.ts allows __doctor on staging even when NODE_ENV=production and
   if ("ok" in prodDoc && !prodDoc.ok) assert.equal(prodDoc.code, ERROR_CODES.NOT_FOUND);
 });
 
-test("seed-e2e-experiment assertNonProdTarget and testdb-tool prepare hard-block prod and allow local/staging", async () => {
-  const { assertNonProdTarget } = (await import(pathToFileURL(path.join(REPO_ROOT, "scripts/seed-e2e-experiment.mjs")).href)) as SeedE2eModule;
+test("seed-e2e-experiment, testdb-tool, cloud-smoke, and package.json enforce 2-tier isolation and retire staging", async () => {
+  const seedMod = (await import(pathToFileURL(path.join(REPO_ROOT, "scripts/seed-e2e-experiment.mjs")).href)) as SeedE2eModule & Record<string, unknown>;
+  const { assertNonProdTarget } = seedMod;
   const { runTestDbTool } = (await import(pathToFileURL(path.join(REPO_ROOT, "scripts/testdb-tool.mjs")).href)) as TestDbToolModule;
+  assert.equal("readConfiguredStagingApiUrl" in seedMod, false, "readConfiguredStagingApiUrl must be retired");
   assert.equal(
     assertNonProdTarget({ apiUrl: "http://127.0.0.1:3880/wxtz-api", health: { envStage: "local" }, overview: { envStage: "local" } }).envStage,
     "local",
-  );
-  assert.equal(
-    assertNonProdTarget({
-      apiUrl: `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`,
-      health: { envStage: "staging" },
-      overview: { envStage: "staging" },
-    }).envStage,
-    "staging",
   );
 
   assert.throws(
@@ -160,7 +155,7 @@ test("seed-e2e-experiment assertNonProdTarget and testdb-tool prepare hard-block
     /HARD BLOCK.*envStage=prod/,
   );
   assert.throws(
-    () => assertNonProdTarget({ apiUrl: "https://example.com/wxtz-api", health: { envStage: "staging" }, overview: { envStage: "prod" } }),
+    () => assertNonProdTarget({ apiUrl: "https://example.com/wxtz-api", health: { envStage: "local" }, overview: { envStage: "prod" } }),
     /HARD BLOCK.*envStage=prod/,
   );
   assert.throws(
@@ -174,6 +169,33 @@ test("seed-e2e-experiment assertNonProdTarget and testdb-tool prepare hard-block
 
   await assert.rejects(() => runTestDbTool(["prepare", "--target=prod"]), /HARD BLOCK/);
   await assert.rejects(() => runTestDbTool(["prepare", "--target=all"]), /HARD BLOCK/);
+  await assert.rejects(() => runTestDbTool(["prepare", "--target=staging"]), /staging 已退役|仅支持 --target=local/);
+  await assert.rejects(() => runTestDbTool(["check", "--target=staging"]), /Invalid check --target=staging/);
+
+  const seedStaging = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts/seed-e2e-experiment.mjs"), "--target=staging"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  assert.notEqual(seedStaging.status, 0);
+  assert.match(seedStaging.stderr, /staging 已退役|仅支持 --target=local/);
+
+  const seedProd = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts/seed-e2e-experiment.mjs"), "--target=prod"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  assert.notEqual(seedProd.status, 0);
+  assert.match(seedProd.stderr, /HARD BLOCK/);
+
+  const smokeMissingUrl = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts/cloud-smoke.mjs")], {
+    cwd: REPO_ROOT,
+    env: { PATH: process.env.PATH ?? "" },
+    encoding: "utf8",
+  });
+  assert.notEqual(smokeMissingUrl.status, 0);
+  assert.match(smokeMissingUrl.stderr, /WXTZ_SMOKE_API_URL/);
+
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { scripts?: Record<string, string> };
+  assert.equal("testdb:prepare:staging" in (pkgJson.scripts ?? {}), false, "testdb:prepare:staging script must be retired");
 
   const mainManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.json"), "utf8")) as { envId?: string; functions: Array<{ envVariables?: Record<string, string> }> };
   const prodManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.prod.json"), "utf8")) as { envId?: string; functions: Array<{ envVariables?: Record<string, string> }> };

@@ -7,7 +7,6 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
-  DEFAULT_STAGING_API_URL,
   toOutboundDoudianOrderId,
   type DoudianShopProfile,
   type StockSyncTarget,
@@ -58,7 +57,7 @@ interface DevFleverModule {
 }
 
 const LOCAL_DB = "http://127.0.0.1:3880/wxtz-api";
-const STAGING_DB = DEFAULT_STAGING_API_URL;
+const STAGING_DB = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
 const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
 const LIVE_DOUDIAN = "https://fxg.jinritemai.com";
 const TWIN_DOUDIAN = "http://127.0.0.1:3905";
@@ -104,7 +103,7 @@ test("2-tier write firewall matrix: local & legacy staging fail closed unless ve
   assert.throws(
     () => assertLiveDoudianWriteAllowed({
       cloudEndpointUrl: "https://custom-pre.example.com/wxtz-api",
-      envStage: "staging",
+      envStage: "local",
       doudianOrigin: LIVE_DOUDIAN,
       action: "dispatch_submit",
       target: { weaverNos: ["ZJ26901"] },
@@ -116,7 +115,7 @@ test("2-tier write firewall matrix: local & legacy staging fail closed unless ve
       cloudEndpointUrl: PROD_DB,
       envStage: "prod",
       sourceCloudEndpointUrl: STAGING_DB,
-      sourceEnvStage: "staging",
+      sourceEnvStage: "local",
       doudianOrigin: LIVE_DOUDIAN,
       action: "stock_update",
       target: { skuCodes: ["TZ-SASA-01"] },

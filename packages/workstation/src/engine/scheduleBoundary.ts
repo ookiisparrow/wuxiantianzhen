@@ -5,7 +5,6 @@ import {
   formatCstHm,
   isUrgentRelayAllowed,
   isWithinPickupHoursCst,
-  loadStagingDoudianAllowlistFromEnv,
   type DoudianDispatchGroupItem,
   type StockSyncTarget,
 } from "@wxtz/shared";
@@ -189,24 +188,4 @@ export function computeSafeStockCruiseTargets(params: {
     });
   }
   return { targets, ...(brakeHitReason ? { brakeHitReason } : {}) };
-}
-
-export function filterStagingSafeStockTargets(
-  targets: readonly StockSyncTarget[],
-  env: NodeJS.ProcessEnv = process.env,
-): { allowed: StockSyncTarget[]; skipped: StockSyncTarget[] } {
-  const allowlist = loadStagingDoudianAllowlistFromEnv(env);
-  const allowProducts = new Set(allowlist.productIds.map((s) => s.trim()).filter(Boolean));
-  const allowSkus = new Set(allowlist.skuCodes.map((s) => s.trim().toUpperCase()).filter(Boolean));
-  const allowed: StockSyncTarget[] = [];
-  const skipped: StockSyncTarget[] = [];
-  for (const t of targets) {
-    const sku = String(t.skuCode ?? "").trim();
-    const pid = String(t.productId ?? "").trim();
-    const skuOk = !sku || allowSkus.has(sku.toUpperCase());
-    const pidOk = !pid || allowProducts.has(pid);
-    if ((sku || pid) && skuOk && pidOk) allowed.push(t);
-    else skipped.push(t);
-  }
-  return { allowed, skipped };
 }

@@ -10,7 +10,7 @@ import {
   resolveSafeFile, sendStaticFile, writeFileAtomic,
 } from "./preview-html.mjs";
 import {
-  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_PROD_API_URL, DEFAULT_STAGING_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
+  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_PROD_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
   type CollectionName, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
 } from "@wxtz/shared";
 import {
@@ -292,44 +292,19 @@ function readEnvUrlFromFile(filePath: string, keys: readonly string[]): string {
   return "";
 }
 
-function normalizeEndpointKey(rawUrl: string): string {
-  const clean = String(rawUrl || "").trim();
-  if (!clean) return "";
-  try {
-    const u = new URL(clean);
-    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    return clean.toLowerCase().replace(/\/+$/, "");
-  }
-}
-
-function readConfiguredEnvUrls(): { stagingApiUrl: string; prodApiUrl: string } {
+function readConfiguredProdApiUrl(): string {
   const cloudFile = path.join(REPO_ROOT, ".env.cloud.local");
   const prodFile = path.join(REPO_ROOT, ".env.prod.local");
-  const pickUrl = (candidates: ReadonlyArray<string | undefined>): string => {
-    for (const raw of candidates) {
-      const v = raw?.trim();
-      if (v && /^https?:\/\//i.test(v)) return v;
-    }
-    return "";
-  };
-  const prodApiUrl = pickUrl([
+  const candidates = [
     process.env.WXTZ_PROD_API_URL,
     readEnvUrlFromFile(prodFile, ["WXTZ_PROD_API_URL"]),
     readEnvUrlFromFile(cloudFile, ["WXTZ_PROD_API_URL", "WXTZ_CLOUD_API_URL"]),
-  ]) || DEFAULT_PROD_API_URL;
-  const rawStagingApiUrl = pickUrl([
-    process.env.WXTZ_STAGING_API_URL,
-    readEnvUrlFromFile(cloudFile, ["WXTZ_STAGING_API_URL"]),
-  ]);
-  const normRawStaging = normalizeEndpointKey(rawStagingApiUrl);
-  const stagingApiUrl =
-    !rawStagingApiUrl
-    || normRawStaging === normalizeEndpointKey(prodApiUrl)
-    || normRawStaging === normalizeEndpointKey(DEFAULT_PROD_API_URL)
-      ? DEFAULT_STAGING_API_URL
-      : rawStagingApiUrl;
-  return { stagingApiUrl, prodApiUrl };
+  ];
+  for (const raw of candidates) {
+    const v = raw?.trim();
+    if (v && /^https?:\/\//i.test(v)) return v;
+  }
+  return DEFAULT_PROD_API_URL;
 }
 
 const { jwtSecret: JWT_SECRET, internalKey: INTERNAL_KEY } = resolveDevSecrets(process.env);
@@ -797,13 +772,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 
   if (req.method === "GET" && p === "/__dev/bootstrap") {
     const counts = await persistDb(), freshToken = signCurrentAdminToken();
-    const { stagingApiUrl, prodApiUrl } = readConfiguredEnvUrls();
+    const prodApiUrl = readConfiguredProdApiUrl();
     const reqHost = req.headers.host || `127.0.0.1:${ARGS.port}`;
     const origin = /^localhost(:\d+)?$/i.test(reqHost) ? `http://localhost:${ARGS.port}` : /^127\.0\.0\.1(:\d+)?$/.test(reqHost) ? `http://127.0.0.1:${ARGS.port}` : `http://${reqHost}`;
     return sendJson(res, 200, {
       ok: true, mode: "local-dev", envStage: "local", runId: ARGS.runId, mockPorts: ARGS.mockPorts,
       isolated: currentDevInstanceIsolated(), apiUrl: `${origin}/wxtz-api`,
-      stagingApiUrl, prodApiUrl: prodApiUrl || null, cloudApiUrl: stagingApiUrl,
+      prodApiUrl: prodApiUrl || null,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
       devPanelUrl: `${origin}/dev`, adminToken: freshToken, ports: portModes(), counts,
     });

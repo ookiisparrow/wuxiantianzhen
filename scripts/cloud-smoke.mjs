@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
 import { isLoopbackHostname } from "@wxtz/shared";
-import { assertNonProdTarget, fetchHealth, readConfiguredStagingApiUrl } from "./seed-e2e-experiment.mjs";
+import { assertNonProdTarget, fetchHealth } from "./seed-e2e-experiment.mjs";
 
 const flagOrEnv = (flag, ...envKeys) => {
   const fromArg = process.argv.find((a) => a.startsWith(`${flag}=`))?.slice(flag.length + 1);
@@ -10,12 +10,12 @@ const flagOrEnv = (flag, ...envKeys) => {
   return "";
 };
 
-const apiUrl = (flagOrEnv("--url", "WXTZ_STAGING_API_URL", "WXTZ_CLOUD_API_URL") || readConfiguredStagingApiUrl()).replace(/\/+$/, "");
+const apiUrl = flagOrEnv("--url", "WXTZ_SMOKE_API_URL").replace(/\/+$/, "");
 const passcode = flagOrEnv("--passcode", "WXTZ_ADMIN_PASSCODE");
 const kdSalt = process.env.WXTZ_KD100_SALT || "";
 
 if (!apiUrl) {
-  console.error("Missing --url=<https://.../wxtz-api> or WXTZ_STAGING_API_URL / WXTZ_CLOUD_API_URL");
+  console.error("Missing --url=<http(s)://.../wxtz-api> or WXTZ_SMOKE_API_URL");
   process.exit(1);
 }
 
@@ -132,7 +132,7 @@ try {
 
   const smokeSku = "TZ-SMOKE-01";
   await step("Real DB write/read: config + yarn + pattern + style + product", async () => {
-    const envLabel = isLocalTarget ? "local" : "staging";
+    const envLabel = isLocalTarget ? "local" : "nonprod";
     await callOk("admin.setConfig", { key: "smoke_probe", value: { checkedAt: Date.now(), env: envLabel } }, token);
     const gotCfg = await callOk("admin.getConfig", { key: "smoke_probe" }, token);
     assert(gotCfg?.value?.env === envLabel, `getConfig mismatch: ${JSON.stringify(gotCfg)}`);

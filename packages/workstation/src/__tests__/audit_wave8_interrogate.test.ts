@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, asSkuCode, asTrackingNo } from "@wxtz/shared";
+import { COLLECTIONS, asFen, asOrderId, asPackageId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, asSkuCode, asTrackingNo } from "@wxtz/shared";
 import { shipmentId } from "@wxtz/cloud";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
@@ -43,7 +43,7 @@ import {
 } from "./_helpers.ts";
 
 const LOCAL_DB = "http://127.0.0.1:3880/wxtz-api";
-const STAGING_DB = DEFAULT_STAGING_API_URL;
+const STAGING_DB = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
 const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
 const LIVE_DOUDIAN = "https://fxg.jinritemai.com";
 const TWIN_DOUDIAN = "http://127.0.0.1:3905";
