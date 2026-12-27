@@ -1,0 +1,401 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-10-runtime-cage",
+  "docPath": "docs/10-运行时铁笼与跨代边界自治蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 5,
+    "maxWallSeconds": 14400,
+    "maxTotalTokens": 150000000
+  },
+  "cards": [
+    {
+      "id": "BP10-01",
+      "title": "云包 esbuild 换装大瘦身与测试内存库死代码剥离",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/cloud/src/kit/db.ts",
+        "packages/cloud/src/kit/inMemoryDb.ts",
+        "packages/cloud/src/ports/index.ts",
+        "packages/cloud/src/ports/mockPorts.ts",
+        "packages/cloud/src/cloudEntry.ts",
+        "packages/cloud/src/main.ts",
+        "packages/cloud/src/index.ts",
+        "packages/shared/package.json",
+        "tsconfig.base.json",
+        "scripts/build-cloud.mjs",
+        "scripts/build-cloud.d.mts",
+        "scripts/cloud-minify.mjs",
+        "scripts/smoke-cloud-artifact.mjs",
+        "package.json",
+        "pnpm-lock.yaml"
+      ],
+      "referenceFiles": [
+        "scripts/dev-server.ts",
+        "packages/cloud/src/runtime/router.ts",
+        "cloudbaserc.prod.json"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/core.test.ts",
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts",
+        "packages/cloud/src/__tests__/pr31_build_cloud_scanner.test.ts",
+        "packages/cloud/src/__tests__/correct_phase2_guards.test.ts",
+        "packages/cloud/src/__tests__/ci_workflow_guards.test.ts"
+      ],
+      "branch": "refactor/bp10-01-esbuild-cloud-bundle-slim",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-01",
+      "acceptanceSummary": "将 InMemoryDb、worldInvariants 与 createMockExternalPorts 移出 cloudEntry.ts 生产可达图并重导出保测试零改动，引入 devDependency esbuild 替换 1286 行手写 build-cloud.mjs/cloud-minify.mjs，保留 7 路由懒加载分片、Node 20.19 smoke:cloud 与未声明外部包拦截，使 dist/cloud/wxtz-api 降至 1000 KiB 以下且冷启动 <= 150ms。"
+    },
+    {
+      "id": "BP10-02",
+      "title": "底层 IO 四处真隐患清扫与门禁解析器正规化",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": ["BP10-01"],
+      "touchPaths": [
+        "packages/shared/src/doudian/csvParsers.ts",
+        "packages/shared/src/worktreePorts.ts",
+        "packages/admin/src/sharedDoudianCsvParse.js",
+        "packages/admin/src/sharedDoudianCsvParse.d.ts",
+        "packages/admin/src/f3b3Core.js",
+        "packages/cloud/src/ports/http.ts",
+        "packages/workstation/src/csvHotFolder.ts",
+        "scripts/audit/js-lexer.mjs",
+        "scripts/audit/ratchet.mjs",
+        "scripts/audit/test-hygiene.mjs",
+        "scripts/audit/suppression-guard.mjs",
+        "scripts/lint/wxtz-oxlint-plugin.mjs",
+        "scripts/check-html-preview.mjs",
+        ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs",
+        "scripts/guard-env.mjs",
+        "scripts/ensure-indexes.mjs",
+        "scripts/smoke-cloud-artifact.mjs",
+        "scripts/clean-merged-branches.mjs",
+        "scripts/formal",
+        "package.json",
+        "pnpm-lock.yaml"
+      ],
+      "referenceFiles": [
+        "scripts/sync-shared-browser.mjs",
+        "scripts/audit/bypass-range.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/shared/src/__tests__/pr05_carrier_shortcode_and_csv_parsers.test.ts",
+        "packages/shared/src/__tests__/shared.test.ts",
+        "packages/cloud/src/__tests__/auto_ship_swarm_r4.test.ts",
+        "packages/admin/src/__tests__/adminAndClients.test.ts",
+        "scripts/audit/__tests__/js_lexer.test.mjs",
+        "scripts/audit/__tests__/js_lexer_lineterminator.test.mjs"
+      ],
+      "branch": "fix/bp10-02-io-hazards-and-oxc-gates",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-02",
+      "acceptanceSummary": "修补 csvParsers.ts 嵌套压缩包共享 50MB ZipBudget 与原生 DecompressionStream/inflateRawSync 解压、http.ts AbortSignal.any+timeout、worktreePorts TextEncoder 与 decodeJwtSubject TextDecoder；在 devDependencies 引入 oxc-parser/parse5/postcss 收口手写词法与 HTML/CSS 正则检查器，并对静默吞未知参数的门禁脚本启用 util.parseArgs({ strict: true })。"
+    },
+    {
+      "id": "BP10-03",
+      "title": "线上 WxCloudDbAdapter 事务提交前 5 法则增量守恒铁笼",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP10-01"],
+      "touchPaths": [
+        "packages/cloud/src/kit/txInvariantCage.ts",
+        "packages/cloud/src/runtime/wxCloudAdapter.ts",
+        "packages/shared/src/errors.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/kit/db.ts",
+        "packages/cloud/src/kit/worldInvariants.ts",
+        "packages/cloud/src/kit/ledger.ts",
+        "packages/shared/src/packageInvariants.ts"
+      ],
+      "formalModels": ["cron-lease-watchdog"],
+      "localTests": [
+        "packages/cloud/src/__tests__/adapters_and_upgrade.test.ts",
+        "packages/cloud/src/__tests__/wave1_t05_db_invariants_security.test.ts",
+        "packages/cloud/src/__tests__/wave4a_db_security.test.ts"
+      ],
+      "branch": "feat/bp10-03-tx-commit-invariant-cage",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-03",
+      "acceptanceSummary": "新增 txInvariantCage.ts 并在 WxCloudDbAdapter.transaction 提交落库前基于事务读写前后像（O(k) 零范围查询）强制校验账本与织女余额增量守恒、批内包裹唯一、终态单释锁、拆合包守恒及邀约/袋码双向排他 5 条铁律，违例抛 INVARIANT_CAGE_TRIPPED 零脏写回滚，同步推进 cron-lease-watchdog 模型。"
+    },
+    {
+      "id": "BP10-04",
+      "title": "批处理单单毒丸死信隔离与云端/工作站持久化出站爆炸熔断闸",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP10-02", "BP10-03"],
+      "touchPaths": [
+        "packages/cloud/src/kit/resilience.ts",
+        "packages/cloud/src/kit/config.ts",
+        "packages/cloud/src/kit/orderLifecycle.ts",
+        "packages/cloud/src/kit/alerts.ts",
+        "packages/cloud/src/main.ts",
+        "packages/cloud/src/services/douyinCsv.ts",
+        "packages/cloud/src/services/dispatch.ts",
+        "packages/cloud/src/services/systemOpsService.ts",
+        "packages/cloud/src/services/adminHealthService.ts",
+        "packages/cloud/src/services/fulfillment/sweeps.ts",
+        "packages/cloud/src/services/fulfillment/pickupOps.ts",
+        "packages/cloud/src/services/buyerMall/sweeps.ts",
+        "packages/admin/src/f3b3Views.js",
+        "packages/workstation/src/engine/blastBreaker.ts",
+        "packages/workstation/src/engine/autopilotTypes.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts",
+        "packages/workstation/src/engine/cruiseAndStockOps.ts",
+        "packages/workstation/src/writers/dispatchWriter.ts",
+        "packages/workstation/src/stateStore.ts",
+        "packages/shared/src/errors.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/runtime/wxCloudAdapter.ts",
+        "packages/workstation/src/ego/riskGuard.ts"
+      ],
+      "formalModels": [
+        "dispatch-reship",
+        "order-split-stock",
+        "cron-lease-watchdog",
+        "webhook-out-of-order",
+        "blind-qc-sla"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/p0_cron_and_alert_chain.test.ts",
+        "packages/cloud/src/__tests__/correct_aftersale_reversal_invariants.test.ts",
+        "packages/workstation/src/__tests__/wave3_poison_and_hotfolder.test.ts",
+        "packages/workstation/src/__tests__/wave5_dispatch_reconcile_stock.test.ts"
+      ],
+      "branch": "feat/bp10-04-poison-quarantine-and-blast-breakers",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-04",
+      "acceptanceSummary": "为导单、派单与巡检循环接入 runQuarantinedEntityStep 单单隔离（异常单回滚入幂等死信与 manual_hold，不炸整批不逼停全局定时器）；在云端 config 集合与工作站 stateStore 落地跨实例/跨重启的自动退款金额笔数、快递100 约件、单波寄件上限及 >=50% 款式库存断崖清零硬熔断与连续读回异常自动降档 confirm_once。"
+    },
+    {
+      "id": "BP10-05",
+      "title": "四端 N-2 协议世代握手、薄边界载荷升版与 oxc-parser 契约门禁",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP10-02"],
+      "touchPaths": [
+        "packages/shared/src/contracts/metaContracts.ts",
+        "packages/shared/src/errors.ts",
+        "packages/cloud/src/runtime/payloadValidatorTypes.ts",
+        "packages/cloud/src/runtime/payloadValidator.ts",
+        "packages/cloud/src/runtime/router.ts",
+        "packages/cloud/src/main.ts",
+        "packages/cloud/src/runtime/wxCloudAdapter.ts",
+        "packages/mp-weaver/utils/cloud.ts",
+        "packages/mp-weaver/app.ts",
+        "packages/mp-buyer/utils/cloud.ts",
+        "packages/mp-buyer/app.ts",
+        "packages/workstation/src/server/cloudHttpClient.ts",
+        "packages/admin/src/f3b3Core.js",
+        "scripts/check-contract-compat.mjs",
+        "scripts/verify-receipt.mjs",
+        "scripts/audit/bypass-range-cases.mjs",
+        "package.json"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/contracts/cloudContracts.ts",
+        ".github/REVIEW_POLICY.md",
+        "AGENTS.md",
+        "CLAUDE.md"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts",
+        "packages/cloud/src/__tests__/wave1_t06_payload_validator_security.test.ts",
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/shared/src/__tests__/wave2c_t13_bypass_range_gate12.test.ts"
+      ],
+      "branch": "feat/bp10-05-protocol-epoch-and-contract-gate",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-05",
+      "acceptanceSummary": "落地 CONTRACT_EPOCH 四端协议世代握手、payloadValidator 薄边界 deprecatedFields/upcastPayload 老载荷平滑升版、wxCloudAdapter 合成历史缺省字段规整及 mp-weaver 适老单按钮更新引导；新增基于 oxc-parser 对比最新发版 Tag 的只增不删跨版本契约兼容门禁。"
+    },
+    {
+      "id": "BP10-06",
+      "title": "纯数据声明式抖店规则包与住宅网 flever 发件前只读漂移哨兵",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP10-02", "BP10-04"],
+      "touchPaths": [
+        "packages/shared/src/doudian/edgePackSchema.ts",
+        "packages/shared/src/index.ts",
+        "packages/workstation/src/playbooks/doudian-locators.json",
+        "packages/workstation/src/edgePackLoader.ts",
+        "packages/workstation/src/ariaHealer.ts",
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/ego/riskForensics.ts",
+        "packages/workstation/src/ego/in-page/listingAndAddressDom.ts",
+        "scripts/dev-flever.mjs",
+        "scripts/flever-drift-sentinel.mjs",
+        "scripts/manage-daemons.mjs",
+        "scripts/sim/digitalTwinHtml.ts",
+        "package.json",
+        "pnpm-lock.yaml"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/envStage.ts",
+        "packages/workstation/src/xlsxFallback.ts",
+        "packages/workstation/src/alertNotifier.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/env_stage_firewall.test.ts",
+        "packages/workstation/src/__tests__/pr06_clone_presale_sku_stock_remark.test.ts",
+        "packages/workstation/src/__tests__/wave8_export_reconcile_healer.test.ts",
+        "packages/workstation/src/__tests__/doudian_auth_recovery.test.ts"
+      ],
+      "branch": "feat/bp10-06-declarative-doudian-pack-and-flever-sentinel",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-06",
+      "acceptanceSummary": "将抖店 shop_id 全局变量路径、2026 预售单选框规则与定位器收口至零可执行 JS 的声明式规则包并用 safe-regex2 拦截回溯正则；扩展 dev:flever --canary-pack 实测与住宅网 ego-browser 每日发件波峰前只读哨兵（遇滑块被动停机告警，检出漂移先写断路器将主店 D1 自动降级至 .xlsx/confirm_once 保发件）。"
+    },
+    {
+      "id": "BP10-07",
+      "title": "工作站迁出开发目录、总控台版本化托管与三端 10 秒零编译回滚",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": ["BP10-05", "BP10-06"],
+      "touchPaths": [
+        "scripts/manage-daemons.mjs",
+        "scripts/build-admin-dist.mjs",
+        "scripts/release-deploy.mjs",
+        "scripts/release-rollback.mjs",
+        "scripts/hooks/pre-commit-verify-guard.mjs",
+        ".agents/skills/release-wxtz/SKILL.md",
+        "package.json"
+      ],
+      "referenceFiles": [
+        "packages/admin/index.html",
+        "scripts/link-workspaces.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts",
+        "packages/cloud/src/__tests__/cli_verify_workflow.test.ts",
+        "scripts/hooks/__tests__/pre-commit-verify-guard.test.mjs"
+      ],
+      "branch": "feat/bp10-07-isolated-workstation-and-instant-rollback",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-07",
+      "acceptanceSummary": "将线上 com.wxtz.workstation 守护进程迁至 ~/.wxtz-workstation/current 只读分离工作树软链（彻底解耦 REPO_ROOT 且空闲无未决 WAL 时才原子切链）；总控台输出不可变 /admin/releases/<ver>-<sha>/ 目录与 2 KiB 顶层入口；修正 release-deploy.mjs 为 indexes->fn->hosting->workstation 顺序并落地 release:rollback 10 秒零编译回推。"
+    },
+    {
+      "id": "BP10-08",
+      "title": "发版后 25 秒确定性只读探针自动回滚联锁、白天发布窗与 09:15 单条经营早报",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP10-04", "BP10-07"],
+      "touchPaths": [
+        "scripts/post-deploy-probe.mjs",
+        "scripts/release-deploy.mjs",
+        "packages/cloud/src/services/systemOpsService.ts",
+        ".agents/skills/release-wxtz/SKILL.md",
+        "package.json"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/kit/alertExit.ts",
+        "packages/cloud/src/services/adminHealthService.ts"
+      ],
+      "formalModels": ["cron-lease-watchdog"],
+      "localTests": [
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts",
+        "packages/cloud/src/__tests__/p0_cron_and_alert_chain.test.ts",
+        "packages/cloud/src/__tests__/wave1_keepalive_and_alerts.test.ts"
+      ],
+      "branch": "feat/bp10-08-post-deploy-probe-and-morning-digest",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-08",
+      "acceptanceSummary": "在 release:deploy 切流节点焊入正式库零写操作的 25 秒确定性只读探针（失败当场自动回推上一版冻结包并阻断后续切流），默认锁定 10:00-16:00 CST 白天安全发布窗，并复用 alertExit.ts 将轻微单单隔离死信合并为每日 09:15 CST 单条经营早报，同步推进 cron-lease-watchdog 模型。"
+    },
+    {
+      "id": "BP10-09",
+      "title": "Python sqlite3 蓝图断点续跑解自锁、fix 先红后绿反哺闸与文档白名单门禁",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": ["BP10-02"],
+      "touchPaths": [
+        "scripts/blueprint/planner.py",
+        "scripts/blueprint/run_blueprint_workflow.py",
+        "scripts/check-fix-feedback.mjs",
+        "scripts/check-pr-metadata.mjs",
+        "scripts/guard-env.mjs",
+        ".github/workflows/verify.yml",
+        "package.json"
+      ],
+      "referenceFiles": [
+        "scripts/diff-base.mjs",
+        "docs/blueprints/README.md"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/blueprint/test_planner.py",
+        "scripts/audit/__tests__/check_pr_metadata.test.mjs",
+        "packages/cloud/src/__tests__/ci_workflow_guards.test.ts",
+        "packages/shared/src/__tests__/wave0_t04_ssot_and_env_guard.test.ts"
+      ],
+      "branch": "feat/bp10-09-sqlite-blueprint-resume-and-fix-gate",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-09",
+      "acceptanceSummary": "用 Python 内置 sqlite3 持久化蓝图跨轮重试与连续膨胀计数并支持流水线自有分支 Open PR 幂等续接（消除跨轮失忆与 OPEN_PR_EXISTS 自锁）；新增 check-fix-feedback.mjs 强制 fix: PR 新增测试在 merge-base 旧代码上必红、HEAD 上必绿；在 guard-env.mjs 增加跟踪 Markdown 路径白名单拦截未授权乱建总结文档。"
+    },
+    {
+      "id": "BP10-10",
+      "title": "防注水 0.5% 变更可靠性账单与单事故自动收紧晋升阀门",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": false,
+      "dependsOn": ["BP10-08", "BP10-09"],
+      "touchPaths": [
+        "scripts/release-governor.mjs",
+        "scripts/release-deploy.mjs",
+        "scripts/release-rollback.mjs",
+        ".agents/skills/release-wxtz/SKILL.md",
+        "package.json"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/services/adminHealthService.ts",
+        "docs/06-人力成本节点台账.md"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts",
+        "packages/cloud/src/__tests__/solo_workflow_guards.test.ts"
+      ],
+      "branch": "feat/bp10-10-earned-autonomy-release-governor",
+      "requiresHumanGate": false,
+      "specRef": "docs/10-运行时铁笼与跨代边界自治蓝图.md §2 BP10-10",
+      "acceptanceSummary": "新增 scripts/release-governor.mjs 严格按防注水分母（仅计真实生产产物推进，剔除纯文档测试与 flever 预检拦截项）与 72h 逃逸分子统计变更可靠性，落地 Stage 0/1/2 白天自动发布晋升阶梯、human_red_line 永久人工锁，以及任一回滚或逃逸事故立即退回 Stage 0 人工确认的瞬时熔断阀。"
+    }
+  ]
+}
