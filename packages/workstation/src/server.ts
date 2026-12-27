@@ -215,7 +215,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const initialSlotKey = toEnvSlotKey(cloudEndpointUrl);
   const initialEnvSlots: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = { ...(persisted.envSlots ?? {}) };
   const hasPersistedEnvSlots = Object.keys(initialEnvSlots).length > 0;
-  const isRetiredStagingEndpoint = isRetiredStagingBootUrl || inferEnvStageFromUrl(cloudEndpointUrl) === "staging";
+  const isRetiredStagingEndpoint = isRetiredStagingBootUrl;
   const legacyBootSlot: PersistedEnvRuntimeSlot = buildEnvRuntimeSlotFromSource(persisted);
   const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? (hasPersistedEnvSlots || isRetiredStagingEndpoint ? {} : legacyBootSlot);
   if (!initialEnvSlots[initialSlotKey] && Object.keys(activeBootSlot).length > 0) {

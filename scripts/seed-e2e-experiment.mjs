@@ -1,18 +1,15 @@
 #!/usr/bin/env node
 /**
- * Idempotent E2E real-automation experiment seeder for staging CloudBase and local :3880.
- * Usage: node scripts/seed-e2e-experiment.mjs --target=local|staging|cloud|both [--allow-cloud-seed] [--mark-synced=...] [--pause]
+ * Idempotent E2E experiment seeder for local :3880 dev server.
+ * Usage: node scripts/seed-e2e-experiment.mjs [--target=local] [--mark-synced=...] [--pause]
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_STAGING_API_URL } from "@wxtz/shared";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./dev/catalog.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_DOUDIAN_PRODUCT_ID = "3858465159429357869";
-const LEGACY_STAGING_DIRTY_WEAVER_IDS = new Set(["usr_0mx5sbaq4ab9c1354ca"]);
-const LEGACY_STAGING_DIRTY_WEAVER_NOS = new Set(["WV-JZH-54CA"]);
 
 export function parseEnvFile(filePath) {
   const out = {};
@@ -59,20 +56,6 @@ export function readConfiguredProdApiUrl() {
     if (v && /^https?:\/\//i.test(v)) return v.replace(/\/+$/, "");
   }
   return "";
-}
-
-export function readConfiguredStagingApiUrl() {
-  const cloudEnv = parseEnvFile(path.join(REPO_ROOT, ".env.cloud.local"));
-  for (const raw of [
-    process.env.WXTZ_STAGING_API_URL,
-    process.env.WXTZ_CLOUD_API_URL,
-    cloudEnv.WXTZ_STAGING_API_URL,
-    cloudEnv.WXTZ_CLOUD_API_URL,
-  ]) {
-    const v = String(raw || "").trim();
-    if (v && /^https?:\/\//i.test(v)) return v.replace(/\/+$/, "");
-  }
-  return DEFAULT_STAGING_API_URL.replace(/\/+$/, "");
 }
 
 export function assertNonProdTarget({ apiUrl = "", health, overview, prodEnvId, prodApiUrl } = {}) {
@@ -201,29 +184,14 @@ export const E2E_WEAVERS = [
   }),
 ];
 
-async function createAdminClient(target) {
-  if (target === "local") {
-    const baseUrl = (process.env.WXTZ_LOCAL_API_URL || "http://127.0.0.1:3880").replace(/\/+$/, "");
-    const apiUrl = `${baseUrl}/wxtz-api`;
-    const health = await fetchHealth(apiUrl);
-    assertNonProdTarget({ apiUrl, health });
-    const boot = await (await fetch(`${baseUrl}/__dev/bootstrap`, { signal: AbortSignal.timeout(15_000) })).json();
-    if (!boot?.adminToken) throw new Error(`Local bootstrap missing adminToken on ${baseUrl}`);
-    return { label: `LOCAL (${baseUrl})`, apiUrl, token: boot.adminToken, health };
-  }
-  const cloudEnv = parseEnvFile(path.join(REPO_ROOT, ".env.cloud.local"));
-  const apiUrl = readConfiguredStagingApiUrl();
-  const passcode = process.env.WXTZ_ADMIN_PASSCODE || cloudEnv.WXTZ_ADMIN_PASSCODE || "";
-  if (!apiUrl || !passcode) throw new Error("Missing WXTZ_STAGING_API_URL/WXTZ_CLOUD_API_URL or WXTZ_ADMIN_PASSCODE in .env.cloud.local");
+async function createLocalAdminClient() {
+  const baseUrl = (process.env.WXTZ_LOCAL_API_URL || "http://127.0.0.1:3880").replace(/\/+$/, "");
+  const apiUrl = `${baseUrl}/wxtz-api`;
   const health = await fetchHealth(apiUrl);
   assertNonProdTarget({ apiUrl, health });
-  const loginJson = await (await fetch(apiUrl, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "admin.login", payload: { passcode, operatorId: "usr_admin_e2e_seed", persistDevice: false } }),
-    signal: AbortSignal.timeout(30_000),
-  })).json();
-  if (!loginJson?.ok || !loginJson?.data?.token) throw new Error(`Staging admin.login failed: ${JSON.stringify(loginJson)}`);
-  return { label: `STAGING (${new URL(apiUrl).host})`, apiUrl, token: loginJson.data.token, health };
+  const boot = await (await fetch(`${baseUrl}/__dev/bootstrap`, { signal: AbortSignal.timeout(15_000) })).json();
+  if (!boot?.adminToken) throw new Error(`Local bootstrap missing adminToken on ${baseUrl}`);
+  return { label: `LOCAL (${baseUrl})`, apiUrl, token: boot.adminToken, health };
 }
 
 async function callAdmin(client, action, payload = {}) {
@@ -238,8 +206,8 @@ async function callAdmin(client, action, payload = {}) {
   return json.data;
 }
 
-async function seedTarget(target, opts) {
-  const client = await createAdminClient(target);
+async function seedLocal(opts) {
+  const client = await createLocalAdminClient();
   console.log(`\n=== ${client.label} ===`);
 
   const overview = await callAdmin(client, "admin.overview", {});
@@ -334,21 +302,6 @@ async function seedTarget(target, opts) {
     console.log(`  [ok] weaver ${userSnap.weaverNo} (${userSnap.realName || userSnap.name || w.realName}) pool=${userSnap.pool} sync=${userSnap.doudianAddrSyncState ?? "-"} accepting=${userSnap.acceptingOrders} alias=${userSnap.doudianAddressAlias ?? "-"} stock=${stockCount} stickers=+${stk.createdCount}/skip:${stk.skippedCount}`);
   }
 
-  if (target === "staging") {
-    for (const u of existingWeavers) {
-      const uid = String(u.userId ?? u._id ?? "").trim();
-      const wno = String(u.weaverNo ?? "").trim();
-      if (!uid) continue;
-      if (!LEGACY_STAGING_DIRTY_WEAVER_IDS.has(uid) && !LEGACY_STAGING_DIRTY_WEAVER_NOS.has(wno)) continue;
-      if (u.acceptingOrders === false) {
-        console.log(`  [ok] legacy dirty weaver already paused: ${wno || uid}`);
-        continue;
-      }
-      await callAdmin(client, "admin.manageWeaverStatus", { userId: uid, acceptingOrders: false });
-      console.log(`  [paused] legacy dirty weaver ${wno || uid} -> acceptingOrders=false`);
-    }
-  }
-
   const plan = await callAdmin(client, "admin.liveSafeStockPlan", {});
   const testSafeQty = Number(plan?.["TZ-TEST-01"]?.totalSafeQty ?? 0);
   console.log(`  [summary] liveSafeStockPlan: TZ-TEST-01=${JSON.stringify(plan["TZ-TEST-01"])}, TZ-SASA-01=${JSON.stringify(plan["TZ-SASA-01"])}, TZ-PAPA-01=${JSON.stringify(plan["TZ-PAPA-01"])}`);
@@ -361,17 +314,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const targetArg = parseFlag("target", "local").trim().toLowerCase();
   const pause = parseFlag("pause") === "true";
   const markSyncedNos = parseFlag("mark-synced", "").split(",").map((s) => s.trim()).filter(Boolean);
-  const normalizeTarget = (raw) => (raw === "cloud" ? "staging" : raw);
-  const targets = targetArg === "both" ? ["staging", "local"] : [normalizeTarget(targetArg)];
-  if (targets.includes("prod")) {
+  if (targetArg === "prod") {
     throw new Error("HARD BLOCK: prod 正式库严禁写入 E2E/种子数据！");
   }
-  if (targets.includes("staging") && !process.argv.includes("--allow-cloud-seed")) {
-    throw new Error("Refusing to seed staging CloudBase without explicit --allow-cloud-seed flag (use --target=local for safe local seeding).");
+  if (targetArg !== "local") {
+    throw new Error(`Invalid --target=${targetArg}; staging 已退役，仅支持 --target=local`);
   }
-  for (const t of targets) {
-    if (t !== "staging" && t !== "local") throw new Error(`Invalid --target=${t}; expected local, staging, cloud, or both`);
-    await seedTarget(t, { pause, markSyncedNos });
-  }
+  await seedLocal({ pause, markSyncedNos });
   console.log("\n✅ E2E experiment seed operation finished.");
 }
