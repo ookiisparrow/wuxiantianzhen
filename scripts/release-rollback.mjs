@@ -440,6 +440,7 @@ export function runReleaseRollback(opts = {}) {
     steps.push({ name: item.name, status: "passed" });
   }
 
+  const rolledBackAt = new Date().toISOString();
   appendReleaseHistory(releasesRoot, {
     kind: "rollback",
     releaseId,
@@ -447,8 +448,24 @@ export function runReleaseRollback(opts = {}) {
     envId,
     workstationReleaseId: wsReleaseId,
     durationMs: Date.now() - startedAtMs,
-    rolledBackAt: new Date().toISOString(),
+    rolledBackAt,
   });
+  if (opts.recordLedger !== false && (!opts.runCmd || typeof opts.recordLedgerFn === "function")) {
+    const ledgerEntry = {
+      kind: "rollback",
+      releaseId,
+      target,
+      envId,
+      source: opts.rollbackSource ?? "release-rollback",
+      timestamp: rolledBackAt,
+    };
+    if (typeof opts.recordLedgerFn === "function") {
+      opts.recordLedgerFn(releasesRoot, ledgerEntry);
+    } else {
+      fs.mkdirSync(releasesRoot, { recursive: true });
+      fs.appendFileSync(path.join(releasesRoot, "release-ledger.jsonl"), `${JSON.stringify(ledgerEntry)}\n`, "utf8");
+    }
+  }
 
   return { ok: true, blockedAt: null, releaseId, archiveDir, target, envId, dryRun: false, confirmed: true, steps, plan, executed, durationMs: Date.now() - startedAtMs };
 }

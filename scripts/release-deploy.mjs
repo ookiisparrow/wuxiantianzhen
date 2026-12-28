@@ -21,6 +21,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { runPostDeployProbe } from "./post-deploy-probe.mjs";
 import {
+  appendReleaseLedger,
+  authorizeRelease,
+  classifyReleaseRisk,
+  evaluateReleaseGovernor,
+  getGitChangedFiles,
+  readReleaseLedger,
+} from "./release-governor.mjs";
+import {
   RELEASES_ROOT_REL,
   appendReleaseHistory,
   archiveReleaseArtifacts,
@@ -249,6 +257,8 @@ export async function runReleaseDeploy(opts = {}) {
   const checkDeployConfigExists = opts.checkDeployConfigExists ?? ((dir) => fs.existsSync(path.join(dir, PROD_DEPLOY_CONFIG_REL)));
   const archiveReleaseFn = opts.archiveReleaseFn ?? (opts.runCmd ? null : archiveReleaseArtifacts);
   const recordHistoryFn = opts.recordHistoryFn ?? (opts.runCmd ? null : appendReleaseHistory);
+  const readLedgerFn = opts.readLedgerFn ?? (opts.runCmd ? (() => []) : readReleaseLedger);
+  const recordLedgerFn = opts.recordLedgerFn ?? (opts.runCmd ? null : appendReleaseLedger);
   const recordWindowAuditFn = opts.recordWindowAuditFn ?? (opts.runCmd ? null : (dir, entry) => {
     fs.mkdirSync(dir, { recursive: true });
     fs.appendFileSync(path.join(dir, WINDOW_OVERRIDE_AUDIT_FILE), `${JSON.stringify(entry)}\n`, "utf8");
@@ -257,6 +267,9 @@ export async function runReleaseDeploy(opts = {}) {
   const probeFn = typeof opts.probeFn === "function" ? opts.probeFn : (opts.runCmd ? null : runPostDeployProbe);
   const rollbackFn = typeof opts.rollbackFn === "function" ? opts.rollbackFn : (opts.runCmd ? null : runReleaseRollback);
   const releaseMeta = resolveReleaseMeta(rootDir, opts.releaseMeta);
+  const changedFiles = opts.changedFiles !== undefined
+    ? opts.changedFiles
+    : (opts.runCmd ? [] : getGitChangedFiles(rootDir, opts.diffBaseRef, releaseMeta.gitSha === "0000000" ? "HEAD" : releaseMeta.gitSha));
 
   if (!VALID_TARGETS.has(target)) {
     return { ok: false, blockedAt: "args", target, envId, dryRun, confirmed: confirmProdRelease, steps: [], plan: [], executed: [], error: `非法 --target "${target}"，仅支持 fn|hosting|indexes|workstation|all` };
@@ -327,15 +340,59 @@ export async function runReleaseDeploy(opts = {}) {
     steps.push({ name: gate.name, status: "passed" });
   }
 
+  const archiveTargets = target === "all" ? ["fn", "hosting", "workstation"] : [target];
+  const governorEntries = readLedgerFn(releasesRoot);
+  const governorEval = evaluateReleaseGovernor(governorEntries);
+  const riskInfo = classifyReleaseRisk(changedFiles, archiveTargets);
+  const governorAuth = authorizeRelease({
+    evaluation: governorEval,
+    riskClass: riskInfo.riskClass,
+    touchesLedger: riskInfo.touchesLedger,
+    insideWindow,
+    confirmProdRelease,
+  });
+
   if (dryRun) {
     steps.push({ name: "confirm_prod_release", status: "skipped_dry_run" });
-    return { ok: true, blockedAt: null, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: true, confirmed: confirmProdRelease, steps, plan, executed };
+    return {
+      ok: true,
+      blockedAt: null,
+      releaseId: releaseMeta.releaseId,
+      gitSha: releaseMeta.gitSha,
+      target,
+      envId,
+      dryRun: true,
+      confirmed: confirmProdRelease,
+      governor: { stage: governorEval.stage, riskClass: riskInfo.riskClass, touchesLedger: riskInfo.touchesLedger, pureDocsOrTest: riskInfo.pureDocsOrTest, auth: governorAuth },
+      steps,
+      plan,
+      executed,
+    };
   }
-  if (!confirmProdRelease) {
-    steps.push({ name: "confirm_prod_release", status: "failed" });
-    return { ok: false, blockedAt: "confirm_prod_release", releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: false, steps, plan, executed, error: "正式部署需要显式传入 --confirm-prod-release；未执行任何 tcb 或索引写操作。" };
+  if (!governorAuth.allowed) {
+    steps.push({ name: "confirm_prod_release", status: "failed", mode: governorAuth.mode, stage: governorEval.stage });
+    return {
+      ok: false,
+      blockedAt: "confirm_prod_release",
+      releaseId: releaseMeta.releaseId,
+      gitSha: releaseMeta.gitSha,
+      target,
+      envId,
+      dryRun: false,
+      confirmed: confirmProdRelease,
+      governor: { stage: governorEval.stage, riskClass: riskInfo.riskClass, touchesLedger: riskInfo.touchesLedger, pureDocsOrTest: riskInfo.pureDocsOrTest, auth: governorAuth },
+      steps,
+      plan,
+      executed,
+      error: `${governorAuth.reason} 未执行任何 tcb 或索引写操作。`,
+    };
   }
-  steps.push({ name: "confirm_prod_release", status: "passed" });
+  steps.push({
+    name: "confirm_prod_release",
+    status: governorAuth.autoApproved ? "auto_approved_governor" : "passed",
+    mode: governorAuth.mode,
+    stage: governorEval.stage,
+  });
 
   if ((target === "fn" || target === "all") && !checkDeployConfigExists(rootDir)) {
     steps.push({ name: "prod_deploy_config", status: "failed" });
@@ -354,7 +411,6 @@ export async function runReleaseDeploy(opts = {}) {
     });
   }
 
-  const archiveTargets = target === "all" ? ["fn", "hosting", "workstation"] : [target];
   const resolvePrevWorkstationId = (hist) => {
     const nonRollback = hist.filter((h) => h && h.kind !== "rollback");
     for (let i = nonRollback.length - 1; i >= 0; i -= 1) {
@@ -409,6 +465,7 @@ export async function runReleaseDeploy(opts = {}) {
             target: stage,
             envId,
             confirmRollback: true,
+            recordLedger: false,
             ...(targetTo ? { to: targetTo } : {}),
             nodeBin,
             tcbBin,
@@ -432,6 +489,21 @@ export async function runReleaseDeploy(opts = {}) {
     const rbNote = rollbackFn
       ? (rolledBack ? `；已自动回滚 ${stagesToRollback.join(", ")} 至上一版冻结归档` : `；自动回滚失败（${rollbackErrors.join("；") || "unknown"}）`)
       : "";
+    if (recordLedgerFn) {
+      const reasonText = probeErr instanceof Error ? probeErr.message : String(probeErr || `probe_failed:${stepName}`);
+      recordLedgerFn(releasesRoot, {
+        kind: "rollback",
+        releaseId: releaseMeta.releaseId,
+        target: rollbackTarget,
+        envId,
+        source: "auto_rollback",
+        status: rolledBack ? "succeeded" : "failed",
+        rolledBack: Boolean(rolledBack),
+        errors: rollbackErrors,
+        reason: reasonText,
+        timestamp: new Date(nowUtcMs).toISOString(),
+      });
+    }
     return {
       ok: false,
       blockedAt: stepName,
@@ -542,7 +614,25 @@ export async function runReleaseDeploy(opts = {}) {
     });
   }
 
-  return { ok: true, blockedAt: null, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed };
+  if (recordLedgerFn) {
+    recordLedgerFn(releasesRoot, {
+      kind: "promotion",
+      releaseId: releaseMeta.releaseId,
+      version: releaseMeta.version,
+      gitSha: releaseMeta.gitSha,
+      targets: archiveTargets,
+      riskClass: riskInfo.riskClass,
+      touchesLedger: riskInfo.touchesLedger,
+      pureDocsOrTest: riskInfo.pureDocsOrTest,
+      artifactChanged: target !== "indexes" && !riskInfo.pureDocsOrTest,
+      autoApproved: governorAuth.autoApproved,
+      envId,
+      source: "release-deploy",
+      timestamp: new Date(nowUtcMs).toISOString(),
+    });
+  }
+
+  return { ok: true, blockedAt: null, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: confirmProdRelease, autoApproved: governorAuth.autoApproved, governor: { stage: governorEval.stage, riskClass: riskInfo.riskClass, touchesLedger: riskInfo.touchesLedger, pureDocsOrTest: riskInfo.pureDocsOrTest, auth: governorAuth }, steps, plan, executed };
 }
 
 async function main() {
