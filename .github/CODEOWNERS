@@ -9,6 +9,8 @@
 /scripts/pre-push-guard.mjs @ookiisparrow
 /scripts/pr-merge.mjs @ookiisparrow
 /scripts/stitch-auto-merge.mjs @ookiisparrow
+/scripts/check-remote-ci.mjs @ookiisparrow
+/scripts/check-pr-metadata.mjs @ookiisparrow
 /.github/workflows/verify.yml @ookiisparrow
 /.github/workflows/ai-review.yml @ookiisparrow
 /.github/workflows/stitch-auto-merge.yml @ookiisparrow

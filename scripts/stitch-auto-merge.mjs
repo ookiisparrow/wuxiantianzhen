@@ -62,6 +62,11 @@ export const PROTECTED_EXACT_PATHS = Object.freeze([
   "scripts/audit/ratchet-baseline.json",
   "scripts/stitch-auto-merge.mjs",
   "scripts/pr-merge.mjs",
+  "scripts/check-remote-ci.mjs",
+  "scripts/check-pr-metadata.mjs",
+  "scripts/verify-receipt.mjs",
+  "scripts/ci-ai-review.mjs",
+  "scripts/ai-review-receipt.mjs",
   ...CORE_DOMAIN_PROTECTED_FILES,
 ]);
 
