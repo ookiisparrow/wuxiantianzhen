@@ -41,11 +41,13 @@ git tag vX.Y.Z
 
 确认 `tcb env list` 可见 `cloud1-d8g0zdtwsc86f0ed8`（否则 `tcb logout && tcb login` 扫码 `wx54503a5b14130683`）。
 
-1. **云端、总控台与本机工作站**（`release:deploy` 自动校验干净工作区、`guard:env --release`、`check:remote-ci`、`ensure-indexes --dry-run` 及 `--confirm-prod-release`；`--target all` 先冻结 SHA-256 归档至 `.local-dev/releases/<ver>-<sha>/`，再按 **`apply_indexes → deploy_fn → deploy_hosting_release → deploy_hosting_entry → deploy_workstation`** 顺序切流）：
+1. **云端、总控台与本机工作站**（`release:deploy` 自动校验干净工作区、白天安全发布窗 `10:00–16:00 CST`、`guard:env --release`、`check:remote-ci`、`ensure-indexes --dry-run` 及 `--confirm-prod-release`；`--target all` 先冻结 SHA-256 归档至 `.local-dev/releases/<ver>-<sha>/`，再按 **`apply_indexes → deploy_fn → post_fn_probe → deploy_hosting_release → deploy_hosting_entry → post_hosting_probe → deploy_workstation → post_workstation_probe`** 顺序切流；任意 25 秒零写只读探针失败会立即阻断后续切流并自动调用 `release:rollback` 回推上一版冻结归档）：
    ```bash
    ./scripts/with-node.sh npm run release:deploy -- --target all --dry-run
-   # 确认计划与模块清单后执行：
+   # 确认计划与模块清单后执行（非 10:00–16:00 CST 应急发布须显式传入 --emergency-window-reason <原因> 并留审计）：
    ./scripts/with-node.sh npm run release:deploy -- --target all --confirm-prod-release
+   # 单独执行发版后 25 秒零写只读探针：
+   ./scripts/with-node.sh npm run probe:post-deploy -- --phase all --expected-sha "$(git rev-parse HEAD)"
    ```
    仅改总控台传 `--target hosting`（`release:bump` 后必发，先传不可变 `/admin/releases/<ver>-<sha>/` 子目录，最后覆盖 2 KiB 顶层 `index.html` 与 `release.json`）；仅改云端传 `--target fn`（先确认 `.local-dev/cloudbaserc.prod.deploy.json` 与 [cloudbaserc.prod.json](../../../cloudbaserc.prod.json) 的 `runtime`/`triggers` 一致）；改集合/索引传 `--target indexes`；仅更新本机工作站分离快照传 `--target workstation`。
 2. **本机工作站（独立只读快照 `~/.wxtz-workstation/current`）**：

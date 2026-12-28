@@ -32,19 +32,23 @@ type ReleaseDeployResult = {
   envId: string;
   dryRun: boolean;
   confirmed: boolean;
-  steps: Array<{ name: string; status: string; exitCode?: number }>;
+  rolledBack?: boolean;
+  rollbackTarget?: string | null;
+  steps: Array<{ name: string; status: string; exitCode?: number; cstTime?: string; reason?: string }>;
   plan: Array<{ name: string; target: string; cmd: string; args: string[]; mutatesCloud: boolean }>;
   executed: Array<{ name: string; cmd: string; args: string[]; status: number }>;
   error?: string;
 };
 
 type ReleaseDeployModule = {
+  isWithinSafeReleaseWindowCst: (nowUtcMs: number) => boolean;
   parseCliArgs: (argv: string[]) => {
     target: string;
     dryRun: boolean;
     confirmProdRelease: boolean;
     envId: string;
     allowUnverifiedCi: string | null;
+    emergencyWindowReason: string | null;
     help: boolean;
   };
   runReleaseDeploy: (opts: {
@@ -54,15 +58,20 @@ type ReleaseDeployModule = {
     confirmProdRelease?: boolean;
     envId?: string;
     allowUnverifiedCi?: string | null;
+    emergencyWindowReason?: string | null;
+    nowUtcMs?: number;
     nodeBin?: string;
     tcbBin?: string;
     releaseMeta?: { version: string; gitSha: string; releaseId: string };
-    afterFnDeployHook?: (ctx: { envId: string; target: string }) => { ok: boolean; error?: string };
+    afterFnDeployHook?: (ctx: { envId: string; target: string }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+    probeFn?: (ctx: { phase: string; envId: string; expectedGitSha?: string; checkHosting?: boolean; checkWorkstation?: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+    rollbackFn?: (ctx: { target: string; envId: string; confirmRollback: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
     archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
     recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
+    recordWindowAuditFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
-  }) => ReleaseDeployResult;
+  }) => Promise<ReleaseDeployResult>;
 };
 
 type RollbackModule = {
@@ -237,12 +246,29 @@ test("ensure-indexes --dry-run validates spec and prints JSON plan without invok
 
 test("release-deploy interlock blocks each failing gate before any tcb execution", async () => {
   const { releaseMod } = await loadModules();
+  const daytime = Date.parse("2026-12-28T14:00:00+08:00");
+  const night0130 = Date.parse("2026-12-28T01:30:00+08:00");
 
-  const dirty = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M foo.ts\n" } });
-  const rDirty = releaseMod.runReleaseDeploy({
+  const nightRunner = makeFakeRunner();
+  const rNight = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     confirmProdRelease: true,
+    nowUtcMs: night0130,
+    nodeBin: "node",
+    tcbBin: "tcb",
+    runCmd: nightRunner.runCmd,
+  });
+  assert.equal(rNight.ok, false);
+  assert.equal(rNight.blockedAt, "release_window");
+  assert.equal(nightRunner.calls.some((c) => c.cmd === "tcb"), false);
+
+  const dirty = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M foo.ts\n" } });
+  const rDirty = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "all",
+    confirmProdRelease: true,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     runCmd: dirty.runCmd,
@@ -252,10 +278,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
   assert.equal(dirty.calls.some((c) => c.cmd === "tcb"), false);
 
   const badEnv = makeFakeRunner({ "scripts/guard-env.mjs": { status: 1, stderr: "legacy id" } });
-  const rEnv = releaseMod.runReleaseDeploy({
+  const rEnv = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     runCmd: badEnv.runCmd,
@@ -265,10 +292,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
   assert.equal(badEnv.calls.some((c) => c.cmd === "tcb"), false);
 
   const badCi = makeFakeRunner({ "scripts/check-remote-ci.mjs": { status: 1, stderr: "ci red" } });
-  const rCi = releaseMod.runReleaseDeploy({
+  const rCi = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "fn",
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     runCmd: badCi.runCmd,
@@ -278,10 +306,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
   assert.equal(badCi.calls.some((c) => c.cmd === "tcb"), false);
 
   const badIdx = makeFakeRunner({ "scripts/ensure-indexes.mjs --dry-run": { status: 1, stderr: "index drift" } });
-  const rIdx = releaseMod.runReleaseDeploy({
+  const rIdx = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "indexes",
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     runCmd: badIdx.runCmd,
@@ -291,10 +320,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
   assert.equal(badIdx.calls.some((c) => c.args.includes("--apply")), false);
 
   const noConfirm = makeFakeRunner();
-  const rNoConfirm = releaseMod.runReleaseDeploy({
+  const rNoConfirm = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     confirmProdRelease: false,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     runCmd: noConfirm.runCmd,
@@ -306,10 +336,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
   assert.equal(noConfirm.calls.some((c) => c.args.includes("--apply")), false);
 
   const noCfg = makeFakeRunner();
-  const rNoCfg = releaseMod.runReleaseDeploy({
+  const rNoCfg = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "fn",
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     nodeBin: "node",
     tcbBin: "tcb",
     checkDeployConfigExists: () => false,
@@ -323,10 +354,11 @@ test("release-deploy interlock blocks each failing gate before any tcb execution
 test("release-deploy dry-run skips clean worktree check and returns full plan without running tcb", async () => {
   const { releaseMod } = await loadModules();
   const runner = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M dirty.ts\n" } });
-  const res = releaseMod.runReleaseDeploy({
+  const res = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     dryRun: true,
+    nowUtcMs: Date.parse("2026-12-28T14:00:00+08:00"),
     envId: "cloud1-d8g0zdtwsc86f0ed8",
     allowUnverifiedCi: "dry-run smoke",
     nodeBin: "node",
@@ -345,13 +377,15 @@ test("release-deploy dry-run skips clean worktree check and returns full plan wi
 
 test("release-deploy executes ordered indexes->fn->hosting->workstation deploy commands and honors probe hook", async () => {
   const { releaseMod } = await loadModules();
+  const daytime = Date.parse("2026-12-28T14:00:00+08:00");
   const runner = makeFakeRunner();
   const releaseMeta = { version: "1.1.0", gitSha: "abc1234000000000", releaseId: "1.1.0-abc1234" };
-  const res = releaseMod.runReleaseDeploy({
+  const res = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     dryRun: false,
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     envId: "cloud1-d8g0zdtwsc86f0ed8",
     releaseMeta,
     nodeBin: "node",
@@ -377,23 +411,31 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
     "node scripts/manage-daemons.mjs deploy-release --ref abc1234000000000 --release-id 1.1.0-abc1234",
   ]);
 
-  // Post-fn probe failure stops hosting and workstation rollout
+  // Post-fn probe failure stops hosting and workstation rollout and auto-rolls back fn
   const probeRunner = makeFakeRunner();
-  const probeFail = releaseMod.runReleaseDeploy({
+  const rollbackCalls: Array<{ target: string; confirmRollback: boolean }> = [];
+  const probeFail = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     dryRun: false,
     confirmProdRelease: true,
+    nowUtcMs: daytime,
     envId: "cloud1-d8g0zdtwsc86f0ed8",
     releaseMeta,
     nodeBin: "node",
     tcbBin: "tcb",
     checkDeployConfigExists: () => true,
     afterFnDeployHook: () => ({ ok: false, error: "probe red" }),
+    rollbackFn: (ctx) => {
+      rollbackCalls.push({ target: ctx.target, confirmRollback: ctx.confirmRollback });
+      return { ok: true };
+    },
     runCmd: probeRunner.runCmd,
   });
   assert.equal(probeFail.ok, false);
   assert.equal(probeFail.blockedAt, "post_fn_probe");
+  assert.equal(probeFail.rolledBack, true);
+  assert.deepEqual(rollbackCalls, [{ target: "fn", confirmRollback: true }]);
   assert.equal(probeRunner.calls.some((c) => c.args.includes("hosting")), false);
   assert.equal(probeRunner.calls.some((c) => c.args.includes("deploy-release")), false);
 
@@ -408,10 +450,11 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
       { target: "workstation", meta: { version: "1.1.0", gitSha: "ccc3333", releaseId: "1.1.0-ccc3333" } },
     ];
     for (const s of stepMeta) {
-      const r = releaseMod.runReleaseDeploy({
+      const r = await releaseMod.runReleaseDeploy({
         rootDir: histTmp,
         target: s.target,
         confirmProdRelease: true,
+        nowUtcMs: daytime,
         envId: "cloud1-d8g0zdtwsc86f0ed8",
         releaseMeta: s.meta,
         nodeBin: "node",
@@ -436,13 +479,15 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
 
   assert.throws(() => releaseMod.parseCliArgs(["--target", "bogus"]));
   assert.throws(() => releaseMod.parseCliArgs(["--allow-unverified-ci"]));
+  assert.throws(() => releaseMod.parseCliArgs(["--emergency-window-reason"]));
   assert.throws(() => releaseMod.parseCliArgs(["--unknown-flag"]));
-  assert.deepEqual(releaseMod.parseCliArgs(["--target", "hosting", "--dry-run", "--env-id", "env-1"]), {
+  assert.deepEqual(releaseMod.parseCliArgs(["--target", "hosting", "--dry-run", "--env-id", "env-1", "--emergency-window-reason", "P0 incident"]), {
     target: "hosting",
     dryRun: true,
     confirmProdRelease: false,
     envId: "env-1",
     allowUnverifiedCi: null,
+    emergencyWindowReason: "P0 incident",
     help: false,
   });
 
