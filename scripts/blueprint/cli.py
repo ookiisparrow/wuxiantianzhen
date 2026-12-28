@@ -515,6 +515,27 @@ def prepare_worktree(
             raise RuntimeError(f"git fetch origin {branch} failed: {fetch_res.stderr.strip() or fetch_res.stdout.strip()}")
         start_point = f"origin/{branch}"
     else:
+        local_ref = f"refs/heads/{branch}"
+        ref_res = runner(["git", "show-ref", "--verify", "--quiet", local_ref], repo_root)
+        if ref_res.returncode == 0:
+            ahead_res = runner(["git", "rev-list", "--count", f"origin/main..{local_ref}"], repo_root)
+            if not ahead_res.ok:
+                detail = ahead_res.stderr.strip() or ahead_res.stdout.strip() or f"exit={ahead_res.returncode}"
+                raise RuntimeError(f"Failed to check local branch {branch!r} ahead of origin/main: {detail}")
+            try:
+                ahead_count = int(ahead_res.stdout.strip())
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Unexpected git rev-list output for local branch {branch!r}: {ahead_res.stdout.strip()!r}"
+                ) from exc
+            if ahead_count > 0:
+                raise RuntimeError(
+                    f"Local branch {branch!r} already exists with {ahead_count} unpushed commit(s) ahead of origin/main; "
+                    "refusing to reset with -B."
+                )
+        elif ref_res.returncode != 1:
+            detail = ref_res.stderr.strip() or ref_res.stdout.strip() or f"exit={ref_res.returncode}"
+            raise RuntimeError(f"Failed to inspect local ref {local_ref!r}: {detail}")
         start_point = "origin/main"
 
     wt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -634,7 +655,12 @@ def verify_merged_receipt(
         elif anc_res.returncode == 1:
             advanced = False
         else:
-            advanced = bool(prev_origin_main_sha and new_origin_main and new_origin_main != prev_origin_main_sha)
+            updated["status"] = "failed"
+            detail = anc_res.stderr.strip() or anc_res.stdout.strip() or f"exit={anc_res.returncode}"
+            updated["blockedReason"] = (
+                f"独立复核未通过：git merge-base --is-ancestor 异常退出（rc={anc_res.returncode}）：{detail}"
+            )
+            return updated
     elif prev_origin_main_sha:
         advanced = bool(new_origin_main and new_origin_main != prev_origin_main_sha)
     else:
@@ -1113,7 +1139,13 @@ def record_card_result(
     _save_session(_session_path(repo_root, blueprint_id), session)
 
     removed_worktrees: list[str] = []
-    if cleanup_wt and isinstance(verified.get("cardId"), str) and SAFE_ID_RE.match(verified["cardId"]):
+    if (
+        cleanup_wt
+        and verified.get("status") == "merged"
+        and not brake.get("stop")
+        and isinstance(verified.get("cardId"), str)
+        and SAFE_ID_RE.match(verified["cardId"])
+    ):
         removed_worktrees = cleanup_worktree(repo_root, blueprint_id, card_id=verified["cardId"], runner=runner)
 
     done_count, total_required = planner.compute_progress(active_manifest)

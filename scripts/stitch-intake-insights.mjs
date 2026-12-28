@@ -58,22 +58,39 @@ function slugifyId(raw, idx) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
+    .slice(0, 32)
+    .replace(/-+$/g, "");
   return `stitch-${cleaned || `insight-${idx + 1}`}`;
+}
+
+function uniqueCardId(baseId, usedIds) {
+  if (!usedIds.has(baseId)) {
+    usedIds.add(baseId);
+    return baseId;
+  }
+  let suffix = 2;
+  while (usedIds.has(`${baseId}-${suffix}`)) suffix += 1;
+  const candidate = `${baseId}-${suffix}`;
+  usedIds.add(candidate);
+  return candidate;
 }
 
 export function buildBlueprintCardsFromInsights(rootDir, insights = [], opts = {}) {
   const modelMap = opts.modelFilesMap ?? loadFormalModelFileMap(rootDir);
+  const hasIncompleteModelMap = [...modelMap.values()].some((covered) => !(covered instanceof Set) || covered.size === 0);
+  const usedIds = new Set();
   const cards = [];
   for (let i = 0; i < insights.length; i += 1) {
     const item = insights[i];
     if (!item || typeof item !== "object") continue;
     const touchPaths = [...new Set((Array.isArray(item.files) ? item.files : []).map(normalizeTerritoryPath).filter(Boolean))];
     if (touchPaths.length === 0) continue;
-    const category = String(item.category ?? "entropy").toLowerCase();
+    const category = String(item.category ?? "entropy").trim().toLowerCase() || "entropy";
     const isEntropy = category.includes("entropy") || category.includes("cleanup") || category.includes("dead") || category.includes("slim");
     const formalModels = inferFormalModelsForFiles(touchPaths, modelMap);
-    const id = slugifyId(item.id ?? item.title, i);
+    const idSource =
+      item.id !== null && item.id !== undefined && String(item.id).trim() !== "" ? item.id : item.title;
+    const id = uniqueCardId(slugifyId(idSource, i), usedIds);
     cards.push({
       id,
       title: String(item.title ?? id).trim(),
@@ -85,10 +102,10 @@ export function buildBlueprintCardsFromInsights(rootDir, insights = [], opts = {
       localTests: [],
       formalModels,
       allowNetGrowth: !isEntropy,
-      requiresHumanGate: formalModels.length > 0,
+      requiresHumanGate: formalModels.length > 0 || hasIncompleteModelMap,
       goal: String(item.summary ?? item.title ?? "").trim(),
       sourceInsightId: String(item.id ?? ""),
-      category: isEntropy ? "entropy" : "security",
+      category,
     });
   }
   return cards;

@@ -481,10 +481,10 @@ def _extract_pr_file_paths(pr: dict[str, Any]) -> list[str] | None:
 def is_verified_territory_s_stitch_pr(pr: Any, territory: dict[str, Any] | None) -> bool:
     if not isinstance(pr, dict) or not territory:
         return False
-    if pr.get("isCrossRepository") is True:
+    if pr.get("isCrossRepository") is not False:
         return False
     base_ref = pr.get("baseRefName")
-    if isinstance(base_ref, str) and base_ref.strip() and base_ref.strip() != "main":
+    if not isinstance(base_ref, str) or base_ref.strip() != "main":
         return False
     author_raw = pr.get("authorLogin")
     if not isinstance(author_raw, str) or not author_raw.strip():
