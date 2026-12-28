@@ -6,7 +6,7 @@ import { html } from "../safeHtml.js";
 import {
   badge, btn, btnSet, cardBox, carrierOptionsWithCurrent, emptyRow, fldGrid, fldIn, foldBox, fx6,
   getSettingsDefaults, getTaxMetrics, getWsScheduleDefaults, grpRow, isPackageEligibleForManualHold,
-  optList, pillBar, plainAddrSyncLabel, renderUnauthedCard, ri, selBox, subBox, swBtn,
+  labeledInput, optList, pillBar, plainAddrSyncLabel, renderUnauthedCard, ri, selBox, subBox, swBtn,
 } from "./viewHelpers.js";
 
 /** @typedef {import("../safeHtml.d.ts").SafeHtml} SafeHtml */
@@ -135,8 +135,8 @@ function renderSettingsWeaverSection(cfg) {
   ]))}</div>` : "";
   return html`<div class="col g16">
     <div class="fx-b g10"><h2 class="type-title">织女与袋码</h2>
-      <div class="fx">${selBox("selPeoplePool", [["all", `全部织女（${weavers.length}）`], ["live", "可接抖店"], ["mp", "仅小程序"], ["cold_evicted", "很久没接单"]], STATE.peoplePoolFilter, html`aria-label="按接单渠道筛选"`)}
-        <input id="inpPeopleSearch" class="grouped-input" value="${STATE.peopleSearch}" placeholder="搜姓名或编号…" style="width:160px" /></div></div>
+      <div class="fx inline-fld-row">${selBox("selPeoplePool", [["all", `全部织女（${weavers.length}）`], ["live", "可接抖店"], ["mp", "仅小程序"], ["cold_evicted", "很久没接单"]], STATE.peoplePoolFilter, html`aria-label="按接单渠道筛选"`)}
+        ${labeledInput("inpPeopleSearch", "搜索织女", html`<input id="inpPeopleSearch" class="grouped-input" value="${STATE.peopleSearch}" placeholder="搜姓名或编号…" style="width:160px" />`)}</div></div>
     <div class="grouped-list">${pageItems.length ? pageItems.map((w) => grpRow(
       html`<button type="button" data-open-weaver-drawer="${w.userId}" class="fx g10 f1 min0 link-row-btn"><strong class="fs-md" style="color:var(--ink)">${w.name || w.weaverNo}</strong>
         <span class="q-sub">${w.doudianAddrSyncState === "synced" ? (w.pool === "live" ? "可接抖店" : "仅小程序") : plainAddrSyncLabel(w.doudianAddrSyncState)}</span>
@@ -203,14 +203,14 @@ function renderSettingsMoneySection(cfg) {
       ${returns.map((r) => {
         const rid = r._id;
         return ri(html`<div><strong>退货待重售 ${rid}</strong><div class="q-sub">待补织女尾款 ¥${fenToYuan(r.returnBalanceFen || 0)}</div></div>`,
-          fx6(html`<input id="inpResale_${rid}" class="grouped-input" placeholder="重售新订单号" style="width:150px" />${btn("btn-primary btn-xs", "补发尾款", html`data-resale-settle="${rid}"`)}`));
+          html`<div class="fx g6 inline-fld-row">${labeledInput(`inpResale_${rid}`, "重售新订单号", html`<input id="inpResale_${rid}" class="grouped-input" placeholder="重售新订单号" style="width:150px" />`)}${btn("btn-primary btn-xs", "补发尾款", html`data-resale-settle="${rid}"`)}</div>`);
       })}
       ${claims.map((c) => {
         const cid = c._id;
         return ri(html`<div><strong>快递理赔 ${cid}</strong><div class="q-sub">包裹 ${c.packageId || ""}</div></div>`,
-          fx6(html`<input id="inpClaim_${cid}" class="grouped-input" type="number" step="1" placeholder="赔付元" style="width:82px" />
-            <input id="inpClaimRef_${cid}" class="grouped-input" placeholder="理赔单号" style="width:120px" />
-            ${btnSet([["btn-ok", "登记到账", html`data-claim-recover="${cid}"`], ["btn-ghost", "记坏账", html`data-claim-bad="${cid}"`]])}`));
+          html`<div class="fx g6 inline-fld-row">${labeledInput(`inpClaim_${cid}`, "赔付（元）", html`<input id="inpClaim_${cid}" class="grouped-input" type="number" step="1" placeholder="赔付元" style="width:82px" />`)}
+            ${labeledInput(`inpClaimRef_${cid}`, "理赔单号", html`<input id="inpClaimRef_${cid}" class="grouped-input" placeholder="理赔单号" style="width:120px" />`)}
+            ${btnSet([["btn-ok", "登记到账", html`data-claim-recover="${cid}"`], ["btn-ghost", "记坏账", html`data-claim-bad="${cid}"`]])}</div>`);
       })}
       ${refunds.map((rf) => ri(html`<div><strong>小程序退款 ${rf._id}</strong> · ¥${fenToYuan(rf.amountFen || 0)}<div class="q-sub">${rf.reason || ""}</div></div>`,
         fx6(btnSet([["btn-primary", "同意退款", html`data-rf-op="approve:${rf._id}"`], ["btn-danger", "驳回", html`data-rf-op="reject:${rf._id}"`]]))))}`, "p16 col g12 tabular") : ""}
@@ -343,8 +343,8 @@ function renderSettingsDeviceSection(cfg) {
       ${btn("btn-card tap-btn", "检查系统状态", html`id="btnRunFullSelfCheck"`)}${btn("btn-card tap-btn", "手动导入表格", html`data-tab="csv"`)}
     </div>
     ${cardBox(html`<div class="fx-b"><strong class="fs-md">30 天免登录设备授权（生效中 ${activeDevices.length} 台）</strong>${canPruneDevices ? btn("btn-soft btn-xs tap-btn", curWsDeviceId ? "一键清理其他设备" : "一键清理全部旧设备", html`id="btnPruneOtherDevices"`) : ""}</div>
-      <div class="fx">
-        <input id="inpDevName" class="grouped-input f1" value="${STATE.newDeviceName || ""}" placeholder="设备备注，如 工作室主电脑" style="min-width:170px" />
+      <div class="fx inline-fld-row">
+        ${labeledInput("inpDevName", "设备备注", html`<input id="inpDevName" class="grouped-input w100" value="${STATE.newDeviceName || ""}" placeholder="设备备注，如 工作室主电脑" style="min-width:170px" />`, { wrapCls: "f1" })}
         <button class="btn btn-primary btn-sm tap-btn" id="btnIssueDevice" type="button">生成 30 天配对码</button></div>
       ${STATE.issuedDeviceBanner ? subBox(html`<div class="kv-line"><strong>新配对码（${STATE.issuedDeviceBanner.label}）</strong><div class="fx g6">
           ${btn("btn-primary btn-xs", "复制配对码", html`data-copy-txt="${STATE.issuedDeviceBanner.pairingCode}" data-copy-lbl="配对码"`)}
