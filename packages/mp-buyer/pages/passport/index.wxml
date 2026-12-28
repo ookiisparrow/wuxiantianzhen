@@ -12,8 +12,8 @@
       bindconfirm="onClaimPassport"
     />
     <view class="btn-row">
-      <a11y-action className="btn-ghost action-btn" label="扫码识别袋卡二维码" bind:action="onScanBagQrCode">📷 扫码识别</a11y-action>
-      <a11y-action className="btn-primary action-btn" label="{{submitting ? '正在认领护照' : '立即认领护照'}}" disabled="{{submitting}}" bind:action="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</a11y-action>
+      <a11y-action class-name="btn-ghost action-btn" label="扫码识别袋卡二维码" bind:action="onScanBagQrCode">📷 扫码识别</a11y-action>
+      <a11y-action class-name="btn-primary action-btn" label="{{submitting ? '正在认领护照' : '立即认领护照'}}" disabled="{{submitting}}" bind:action="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</a11y-action>
     </view>
     <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
     <button
@@ -40,7 +40,7 @@
     </view>
     <a11y-action
       wx:if="{{passport.canRepeatOrder}}"
-      className="btn-primary repeat-btn"
+      class-name="btn-primary repeat-btn"
       label="指定这位手艺人复购下一件"
       bind:action="onRepeatOrder"
     >

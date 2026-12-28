@@ -174,3 +174,27 @@ test("mp-weaver WXML a11y: all 7 modal/popover pages use a11y-sheet and hide bac
     assert.match(src, /aria-hidden=/, `${rel} must set aria-hidden on background content while sheet is open`);
   }
 });
+
+test("mp-weaver WXML a11y: all <a11y-*> custom component attributes use kebab-case (no uppercase letters)", () => {
+  const files = [
+    ...collectWxmlFiles(path.join(PKG_ROOT, "pages")),
+    ...collectWxmlFiles(path.join(PKG_ROOT, "components")),
+  ];
+  assert.ok(files.length > 0, "Expected WXML files in packages/mp-weaver");
+
+  const violations: string[] = [];
+  for (const file of files) {
+    const rel = path.relative(PKG_ROOT, file);
+    const tags = parseOpeningTags(fs.readFileSync(file, "utf8"));
+    for (const tag of tags) {
+      if (!tag.name.startsWith("a11y-")) continue;
+      for (const attrName of Object.keys(tag.attrs)) {
+        if (/[A-Z]/.test(attrName)) {
+          violations.push(`${rel}:${tag.line} <${tag.name}> uses non-kebab-case attribute "${attrName}"`);
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Found camelCase attributes on <a11y-*> tags:\n${violations.join("\n")}`);
+});

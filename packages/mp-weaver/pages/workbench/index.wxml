@@ -2,12 +2,12 @@
   <view class="bar-head shrink-0 {{acceptingOrders ? '' : 'l0-paused'}}" aria-hidden="{{showKeepPicker || showPausePicker || showDevSheet ? 'true' : 'false'}}">
     <view class="row-between status-banner">
       <view class="row-center gap-12 flex-1-w">
-        <a11y-action className="inline-center shrink-0" label="{{acceptingOrders ? '接单状态：接单中' : '接单状态：已暂停'}}" bind:action="onTapStatusDot">
+        <a11y-action class-name="inline-center shrink-0" label="{{acceptingOrders ? '接单状态：接单中' : '接单状态：已暂停'}}" bind:action="onTapStatusDot">
           <view class="status-dot shrink-0 {{acceptingOrders ? '' : 'paused'}}" aria-hidden="true"></view>
         </a11y-action>
         <text class="t-md status-main shrink-0">{{acceptingOrders ? '接单中' : '已暂停'}}</text>
         <text class="t-cap ellipsis" wx:if="{{!acceptingOrders && pauseLabel}}">· {{pauseLabel}}</text>
-        <a11y-action className="limit-pill-btn inline-center shrink-0" label="{{'手里最多同时留' + maxKeepOrders + '单，点击调整上限'}}" bind:action="onToggleKeepPicker">
+        <a11y-action class-name="limit-pill-btn inline-center shrink-0" label="{{'手里最多同时留' + maxKeepOrders + '单，点击调整上限'}}" bind:action="onToggleKeepPicker">
           <view class="limit-pill-inner inline-center tnum"><text>最多留 {{maxKeepOrders}} 单</text><image class="ico-24" src="/assets/icons/chev-down.png" mode="aspectFit" aria-hidden="true" /></view>
         </a11y-action>
       </view>
@@ -29,14 +29,14 @@
       <button class="v10-cta wx-cta resume-btn" bindtap="onResumeAccepting" disabled="{{submitting}}">恢复接单</button>
     </view>
     <view class="flex-1 col-stack offer-stack" wx:else>
-      <a11y-action className="strip-bar strip-ok kit-strip" wx:if="{{starterKitStatus === 'shipped'}}" label="新手材料包已寄出，点击确认收到" bind:action="onConfirmStarterKitReceived">
+      <a11y-action class-name="strip-bar strip-ok kit-strip" wx:if="{{starterKitStatus === 'shipped'}}" label="新手材料包已寄出，点击确认收到" bind:action="onConfirmStarterKitReceived">
         <text class="ellipsis">新手材料包已寄出（{{starterKitTrackingNo || '运送中'}}）</text><text class="fw-600 shrink-0">确认收到 ›</text>
       </a11y-action>
       <view class="strip-bar strip-calm limit-notice-strip" wx:if="{{atKeepLimit && primaryOffer}}">
         <text>已满 {{maxKeepOrders}} 单，寄走 1 单后可继续接</text><text class="detail-link c-brand shrink-0">可先看详情</text>
       </view>
       <view class="offer-hero-card card-elev col-stack shrink-0" wx:if="{{primaryOffer}}">
-        <a11y-action className="col-stack gap-12" label="{{'查看' + primaryOffer.title + '订单详情，手工费' + primaryOffer.craftYuanShort + '元'}}" value="{{primaryOffer._id}}" bind:action="onOpenOfferDetail">
+        <a11y-action class-name="col-stack gap-12" label="{{'查看' + primaryOffer.title + '订单详情，手工费' + primaryOffer.craftYuanShort + '元'}}" value="{{primaryOffer._id}}" bind:action="onOpenOfferDetail">
           <view class="offer-row-top">
             <text class="offer-name flex-1-w">{{primaryOffer.title}}{{primaryOffer.totalQty > 1 ? '（' + primaryOffer.totalQty + ' 个装）' : ''}}</text>
             <text class="offer-fee c-brand tnum shrink-0">¥{{primaryOffer.craftYuanShort}}</text>
@@ -56,7 +56,7 @@
           <button class="offer-primary-btn flex-center" data-id="{{primaryOffer._id}}" data-decision="accept" bindtap="onRespondOffer" disabled="{{submitting}}">{{submitting ? '正在接单...' : (primaryOffer.isReadyStockReuse ? '接下直接装袋' : '有线，接这单')}}</button>
         </view>
       </view>
-      <a11y-action className="l2-card row-between offer-sub-card shrink-0" wx:for="{{otherOffers}}" wx:key="_id" label="{{'查看' + item.title + '订单详情，手工费' + item.craftYuanShort + '元'}}" value="{{item._id}}" bind:action="onOpenOfferDetail">
+      <a11y-action class-name="l2-card row-between offer-sub-card shrink-0" wx:for="{{otherOffers}}" wx:key="_id" label="{{'查看' + item.title + '订单详情，手工费' + item.craftYuanShort + '元'}}" value="{{item._id}}" bind:action="onOpenOfferDetail">
         <view class="flex-1-w col-stack offer-sub-hit">
           <view class="offer-sub-title"><text class="t-md offer-sub-name ellipsis">{{item.title}}</text><text class="t-body c-brand tnum shrink-0">¥{{item.craftYuanShort}}</text></view>
           <text class="t-cap ellipsis tnum">{{item.isReadyStockReuse ? '现成款式直接装袋 · 今天内装袋寄出' : ('用线：' + item.yarnNamesText + ' · ' + item.dueText)}}</text>
@@ -71,12 +71,12 @@
       </view>
     </view>
   </view>
-  <a11y-sheet open="{{showKeepPicker}}" variant="popover" boxClass="origin-popover" label="手里最多同时留几单？" dismissLabel="关闭单量上限选择" bind:close="onClosePopovers">
+  <a11y-sheet open="{{showKeepPicker}}" variant="popover" box-class="origin-popover" label="手里最多同时留几单？" dismiss-label="关闭单量上限选择" bind:close="onClosePopovers">
     <text class="pop-head block">手里最多同时留几单？</text>
     <view aria-role="radiogroup" aria-label="手里最多同时留几单">
       <a11y-choice
         mode="radio"
-        className="pop-item {{maxKeepOrders === item ? 'selected' : ''}}"
+        class-name="pop-item {{maxKeepOrders === item ? 'selected' : ''}}"
         wx:for="{{keepOptions}}"
         wx:key="*this"
         checked="{{maxKeepOrders === item}}"
@@ -89,12 +89,12 @@
       </a11y-choice>
     </view>
   </a11y-sheet>
-  <a11y-sheet open="{{showPausePicker}}" label="想休息多久？" dismissLabel="关闭休息时长选择" bind:close="onClosePopovers">
+  <a11y-sheet open="{{showPausePicker}}" label="想休息多久？" dismiss-label="关闭休息时长选择" bind:close="onClosePopovers">
     <text class="sheet-title">想休息多久？</text>
     <button class="sheet-opt" wx:for="{{pauseOptions}}" wx:key="days" data-days="{{item.days}}" data-label="{{item.shortLabel}}" bindtap="onPickPauseDays">{{item.label}}</button>
     <button class="v10-ghost" style="margin-top: 12rpx;" bindtap="onClosePopovers">先不关</button>
   </a11y-sheet>
-  <a11y-sheet open="{{showDevSheet}}" label="本机联调账号切换" dismissLabel="关闭联调账号切换" bind:close="onClosePopovers">
+  <a11y-sheet open="{{showDevSheet}}" label="本机联调账号切换" dismiss-label="关闭联调账号切换" bind:close="onClosePopovers">
     <text class="sheet-title">本机联调账号（{{localOpenid}}）</text>
     <button class="sheet-opt" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧（主力接单）</button>
     <button class="sheet-opt" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手（在制）</button>

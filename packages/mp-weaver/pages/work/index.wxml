@@ -1,15 +1,15 @@
 <view class="screen-col">
   <view class="row-between paused-band shrink-0" wx:if="{{!acceptingOrders}}" aria-hidden="{{showQueueDrawer || showAbandonSheet || (showEarlyRefundSheet && earlyRefundPkg) ? 'true' : 'false'}}">
     <view class="row-center gap-12 flex-1-w"><view class="paused-dot"></view><text class="t-md">休息中</text><text class="t-cap">· 不会发新单打扰你</text></view>
-    <a11y-action inline="{{true}}" className="t-sm c-warn shrink-0" label="恢复接单" bind:action="onResumeAccepting">恢复接单 ›</a11y-action>
+    <a11y-action inline="{{true}}" class-name="t-sm c-warn shrink-0" label="恢复接单" bind:action="onResumeAccepting">恢复接单 ›</a11y-action>
   </view>
   <view class="v10-screen is-tab flex-1 work-body" aria-hidden="{{showQueueDrawer || showAbandonSheet || (showEarlyRefundSheet && earlyRefundPkg) ? 'true' : 'false'}}">
     <view class="inline-err" wx:if="{{loadError}}" style="margin: 0 0 16rpx;">{{loadError}}</view>
-    <a11y-action className="strip-bar strip-warn mb-16" wx:if="{{earlyRefundPkg && !showEarlyRefundSheet}}" label="{{earlyRefundPkg.title + '买家刚退单，去选择处理方式'}}" bind:action="onOpenEarlyRefundSheet">
+    <a11y-action class-name="strip-bar strip-warn mb-16" wx:if="{{earlyRefundPkg && !showEarlyRefundSheet}}" label="{{earlyRefundPkg.title + '买家刚退单，去选择处理方式'}}" bind:action="onOpenEarlyRefundSheet">
       <text class="t-sm flex-1-w">「{{earlyRefundPkg.title}}」买家刚退单，请选处理方式</text><text class="t-sm fw-600 shrink-0">去选择 ›</text>
     </a11y-action>
     <view class="strip-bar strip-warn mb-16" wx:if="{{headWork && headWork.aftersaleNoticeText}}"><text class="t-sm flex-1-w">{{headWork.aftersaleNoticeText}}</text></view>
-    <a11y-action className="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.isStallPrompted}}" label="确认还在做，继续看图解" bind:action="onOpenPattern">
+    <a11y-action class-name="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.isStallPrompted}}" label="确认还在做，继续看图解" bind:action="onOpenPattern">
       <text class="t-sm flex-1-w">这单有一阵子没更新啦，点一下确认还在做，免得被自动转走</text><text class="t-sm fw-600 shrink-0">继续看图解 ›</text>
     </a11y-action>
     <view class="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.hasRejectionHint}}">
@@ -19,7 +19,7 @@
       <view>
         <view class="row-between">
           <text class="badge-pill {{headWork.status === 'awaiting_seal' || headWork.status === 'ready_to_ship' ? 'ok' : 'brand'}}">{{headWork.status === 'awaiting_seal' ? '可以装袋寄出啦' : headWork.status === 'photo_review' ? '等待看照片' : headWork.status === 'ready_to_ship' ? '等快递员拿走' : headWork.status === 'cancelled_made' ? '待交图留存' : '正在做'}}</text>
-          <a11y-action inline="{{true}}" className="t-cap ret-link" wx:if="{{headWork.status === 'making' && !headWork.isFrozen}}" label="有急事退回这一单" value="{{headWork._id}}" bind:action="onOpenAbandon">有急事退回 ›</a11y-action>
+          <a11y-action inline="{{true}}" class-name="t-cap ret-link" wx:if="{{headWork.status === 'making' && !headWork.isFrozen}}" label="有急事退回这一单" value="{{headWork._id}}" bind:action="onOpenAbandon">有急事退回 ›</a11y-action>
         </view>
         <text class="focus-title block">{{headWork.title}}</text>
         <text class="t-sub block tnum" wx:if="{{headWork.status === 'making'}}">正在钩 第 1 圈 · {{headWork.dueText}} · 到手 ¥{{headWork.craftYuanShort}}</text>
@@ -29,15 +29,15 @@
         <text class="t-sub block tnum" wx:else>{{headWork.bagShortDisplay && headWork.bagShortDisplay !== '待贴号' ? ('袋 ' + headWork.bagShortDisplay + ' · ') : ''}}{{headWork.channel === 'douyin_online' ? (headWork.expectedPickupText ? headWork.expectedPickupText + ' · 到手 ¥' + headWork.craftYuanShort : (headWork.labelVerified ? '快递面单已核对 · 到手 ¥' + headWork.craftYuanShort : '快递上门时扫面单核对 · 到手 ¥' + headWork.craftYuanShort)) : '已预约上门取件 · 到手 ¥' + headWork.craftYuanShort}}</text>
         <view class="prog-track" wx:if="{{headWork.status === 'making'}}"><view class="prog-fill" style="width: 38%;"></view></view>
         <view class="work-steps">
-          <a11y-action className="work-step flex-center {{headWork.stepIndex > 1 ? 'done' : headWork.stepIndex === 1 ? 'cur' : ''}}" label="第1步：钩织，打开图解" bind:action="onOpenPattern">
+          <a11y-action class-name="work-step flex-center {{headWork.stepIndex > 1 ? 'done' : headWork.stepIndex === 1 ? 'cur' : ''}}" label="第1步：钩织，打开图解" bind:action="onOpenPattern">
             <view class="work-step-dot inline-center"><image wx:if="{{headWork.stepIndex > 1}}" class="dot-chk" src="/assets/icons/check-white.png" mode="aspectFit" aria-hidden="true" /><text wx:else>1</text></view>
             <text>钩织</text>
           </a11y-action>
-          <a11y-action className="work-step flex-center {{headWork.stepIndex > 2 ? 'done' : headWork.stepIndex === 2 ? 'cur' : ''}}" label="第2步：拍成品照" value="{{headWork._id}}" bind:action="onOpenSubmit">
+          <a11y-action class-name="work-step flex-center {{headWork.stepIndex > 2 ? 'done' : headWork.stepIndex === 2 ? 'cur' : ''}}" label="第2步：拍成品照" value="{{headWork._id}}" bind:action="onOpenSubmit">
             <view class="work-step-dot inline-center"><image wx:if="{{headWork.stepIndex > 2}}" class="dot-chk" src="/assets/icons/check-white.png" mode="aspectFit" aria-hidden="true" /><text wx:else>2</text></view>
             <text>拍成品</text>
           </a11y-action>
-          <a11y-action className="work-step flex-center {{headWork.stepIndex === 3 ? 'cur' : ''}}" label="第3步：装袋寄走" value="{{headWork._id}}" bind:action="onOpenSubmit">
+          <a11y-action class-name="work-step flex-center {{headWork.stepIndex === 3 ? 'cur' : ''}}" label="第3步：装袋寄走" value="{{headWork._id}}" bind:action="onOpenSubmit">
             <view class="work-step-dot inline-center"><text>3</text></view><text>装袋寄走</text>
           </a11y-action>
         </view>
@@ -57,7 +57,7 @@
     <view class="queued-stack shrink-0 {{otherWork.length >= 2 ? 'depth-2' : 'depth-1'}}" wx:if="{{otherWork.length > 0}}">
       <view class="deck-back-2" wx:if="{{otherWork.length >= 2}}"></view>
       <view class="deck-back-1"></view>
-      <a11y-action className="row-between queued-dock" label="{{'查看后面排队的' + otherWork.length + '单，点击查看或退回'}}" bind:action="onToggleQueueDrawer">
+      <a11y-action class-name="row-between queued-dock" label="{{'查看后面排队的' + otherWork.length + '单，点击查看或退回'}}" bind:action="onToggleQueueDrawer">
         <view class="row-center flex-1-w">
           <view class="lock-ico inline-center"><image class="ico-32" src="/assets/icons/lock.png" mode="aspectFit" aria-hidden="true" /></view>
           <text class="t-sm ellipsis flex-1-w">后面排 {{otherWork.length}} 单 · {{otherWork[0].title}}</text>
@@ -66,7 +66,7 @@
       </a11y-action>
     </view>
   </view>
-  <a11y-sheet open="{{showQueueDrawer}}" label="后面排队的订单" dismissLabel="关闭排队订单列表" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showQueueDrawer}}" label="后面排队的订单" dismiss-label="关闭排队订单列表" bind:close="onCloseSheets">
     <text class="sheet-title">后面排队的订单</text>
     <text class="v10-lead" style="margin-bottom: 20rpx;">前 1 单交完照片或装袋约好快递后，下一单立即自动解锁；接单 12 小时内有急事可免费退回。</text>
     <view class="col-stack gap-16 mb-24">
@@ -85,7 +85,7 @@
     </view>
     <button class="v10-ghost" bindtap="onCloseSheets">关闭</button>
   </a11y-sheet>
-  <a11y-sheet open="{{showAbandonSheet}}" label="临时有事退回这一单？" dismissLabel="关闭退回确认弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showAbandonSheet}}" label="临时有事退回这一单？" dismiss-label="关闭退回确认弹窗" bind:close="onCloseSheets">
     <text class="sheet-title">临时有事退回这一单？</text>
     <text class="v10-lead" style="margin-bottom: 20rpx;">接单 12 小时内退回完全免费，系统会立即转给其他有空的姐妹。</text>
     <view class="sheet-btn-pair">
@@ -93,7 +93,7 @@
       <button class="sheet-btn-allow danger-allow" bindtap="onConfirmRelease" disabled="{{submitting}}">{{submitting ? '退回中...' : '确认退回'}}</button>
     </view>
   </a11y-sheet>
-  <a11y-sheet open="{{showEarlyRefundSheet && !!earlyRefundPkg}}" label="这单买家刚退单了" dismissLabel="关闭退单处理弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showEarlyRefundSheet && !!earlyRefundPkg}}" label="这单买家刚退单了" dismiss-label="关闭退单处理弹窗" bind:close="onCloseSheets">
     <text class="sheet-title">这单买家刚退单了</text>
     <text class="v10-lead" style="margin-bottom: 24rpx;">「{{earlyRefundPkg.title}}」你刚接单不久，可以选直接换新单；如果已经开工，也可以继续做好，后续有买家下单时优先寄出。</text>
     <view class="col-stack gap-16">

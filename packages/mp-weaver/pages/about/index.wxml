@@ -5,16 +5,16 @@
       <text class="t-desc block intro-body">按件承揽手工钩织，时间自由、随时开关接单，毛线按单免费申领，每两周自动打款到本人储蓄卡。</text>
     </view>
     <view class="cell-group">
-      <a11y-action className="cell-row" label="合作协议要点" value="contract" bind:action="onOpenDoc"><text class="cell-title">合作协议要点</text><text class="cell-arrow">›</text></a11y-action>
-      <a11y-action className="cell-row" label="隐私与地址保护说明" value="privacy" bind:action="onOpenDoc"><text class="cell-title">隐私与地址保护说明</text><text class="cell-arrow">›</text></a11y-action>
-      <a11y-action className="cell-row" label="联系客服协助" bind:action="onOpenTickets"><text class="cell-title">联系客服协助</text><text class="cell-arrow">›</text></a11y-action>
+      <a11y-action class-name="cell-row" label="合作协议要点" value="contract" bind:action="onOpenDoc"><text class="cell-title">合作协议要点</text><text class="cell-arrow">›</text></a11y-action>
+      <a11y-action class-name="cell-row" label="隐私与地址保护说明" value="privacy" bind:action="onOpenDoc"><text class="cell-title">隐私与地址保护说明</text><text class="cell-arrow">›</text></a11y-action>
+      <a11y-action class-name="cell-row" label="联系客服协助" bind:action="onOpenTickets"><text class="cell-title">联系客服协助</text><text class="cell-arrow">›</text></a11y-action>
     </view>
-    <a11y-action className="version-footer" label="{{versionText}}" bind:action="onTapVersionFooter">
+    <a11y-action class-name="version-footer" label="{{versionText}}" bind:action="onTapVersionFooter">
       <text class="version-text">{{versionText}}</text>
       <text class="version-hint" wx:if="{{tapHint}}">{{tapHint}}</text>
     </a11y-action>
   </view>
-  <a11y-sheet open="{{!!activeDoc}}" label="{{activeDoc === 'contract' ? '手工合作协议要点' : '隐私与地址保护说明'}}" dismissLabel="关闭说明弹窗" bind:close="onCloseDoc">
+  <a11y-sheet open="{{!!activeDoc}}" label="{{activeDoc === 'contract' ? '手工合作协议要点' : '隐私与地址保护说明'}}" dismiss-label="关闭说明弹窗" bind:close="onCloseDoc">
     <block wx:if="{{activeDoc === 'contract'}}">
       <text class="sheet-title">手工合作协议要点</text>
       <text class="doc-item">1. 全程不收押金与会员费，按合格完工数量足额结算手工费。</text>

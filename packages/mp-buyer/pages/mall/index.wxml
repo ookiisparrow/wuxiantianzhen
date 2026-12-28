@@ -5,16 +5,16 @@
   </view>
   <a11y-tabs
     items="{{tabItems}}"
-    activeKey="{{tab}}"
+    active-key="{{tab}}"
     label="商品专区切换"
-    containerClass="tabs"
-    itemClass="tab-item"
-    activeClass="tab-active"
+    container-class="tabs"
+    item-class="tab-item"
+    active-class="tab-active"
     bind:change="onSwitchTab"
   />
   <view wx:if="{{loadError}}" class="card err-card">
     <view class="err-msg">{{loadError}}</view>
-    <a11y-action className="btn-primary retry-btn" label="重试加载商品" bind:action="onRetryLoad">重试</a11y-action>
+    <a11y-action class-name="btn-primary retry-btn" label="重试加载商品" bind:action="onRetryLoad">重试</a11y-action>
   </view>
   <view wx:if="{{loading && visibleProducts.length === 0}}" class="card empty-card"><text class="empty-txt">正在加载手作款式…</text></view>
   <block wx:for="{{visibleProducts}}" wx:key="_id">
@@ -30,7 +30,7 @@
           <text class="prod-cap"> · {{item.capacityLabel}}</text>
         </view>
         <a11y-action
-          className="{{item.sellable ? 'btn-primary' : 'btn-disabled'}}"
+          class-name="{{item.sellable ? 'btn-primary' : 'btn-disabled'}}"
           label="{{(item.title || item.skuCode) + (item.sellable ? '，立即结缘' : '，暂时售罄，登记到货提醒')}}"
           value="{{item._id}}"
           flag="{{item.sellable}}"

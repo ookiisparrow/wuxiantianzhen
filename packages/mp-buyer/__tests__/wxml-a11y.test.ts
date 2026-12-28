@@ -153,3 +153,27 @@ test("mp-buyer WXML a11y: shared components registered in app.json with virtualH
   assert.match(actionWxss, /min-height:\s*48rpx/, "a11y-action must enforce min-height: 48rpx");
   assert.match(actionWxss, /min-width:\s*48rpx/, "a11y-action must enforce min-width: 48rpx");
 });
+
+test("mp-buyer WXML a11y: all <a11y-*> custom component attributes use kebab-case (no uppercase letters)", () => {
+  const files = [
+    ...collectWxmlFiles(path.join(PKG_ROOT, "pages")),
+    ...collectWxmlFiles(path.join(PKG_ROOT, "components")),
+  ];
+  assert.ok(files.length > 0, "Expected WXML files in packages/mp-buyer");
+
+  const violations: string[] = [];
+  for (const file of files) {
+    const rel = path.relative(PKG_ROOT, file);
+    const tags = parseOpeningTags(fs.readFileSync(file, "utf8"));
+    for (const tag of tags) {
+      if (!tag.name.startsWith("a11y-")) continue;
+      for (const attrName of Object.keys(tag.attrs)) {
+        if (/[A-Z]/.test(attrName)) {
+          violations.push(`${rel}:${tag.line} <${tag.name}> uses non-kebab-case attribute "${attrName}"`);
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Found camelCase attributes on <a11y-*> tags:\n${violations.join("\n")}`);
+});
