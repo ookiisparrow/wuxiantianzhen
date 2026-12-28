@@ -36,14 +36,16 @@
 |---|---|
 | `archive/` 只读禁改/禁引用；禁用旧环境 ID；敏感文件禁入库 | `npm run guard:env`（[guard-env.mjs](scripts/guard-env.mjs)） |
 | 跨端版本号与 `CHANGELOG.md` 同步 | `npm run check:version`（[bump-version.mjs](scripts/bump-version.mjs)） |
+| 跨版本接口契约只增不删（兼容窗口禁删 Action/字段或收窄枚举） | `npm run check:contract-compat`（[check-contract-compat.mjs](scripts/check-contract-compat.mjs)，纳入 `verify` / `verify:fast`） |
 | 抖店规则与 CSV 解析三端同源 | `npm run check:shared-browser`（[sync-shared-browser.mjs](scripts/sync-shared-browser.mjs)） |
 | 吞错计数、单文件 `<= 1200` 行、叙事注释 `<= 39` 行、R6 禁用类 | `npm run audit:ratchet`（[ratchet.mjs](scripts/audit/ratchet.mjs)） |
 | 禁跳过/弱化/现状固化测试与无 CI 分档裸墙钟超时断言 | `npm run check:test-hygiene`（[test-hygiene.mjs](scripts/audit/test-hygiene.mjs)） |
-| 禁 `as any`/循环依赖/丢弃 CAS/路由直连 DB/账本非仅追加/客户端直连 DB/坏链接/高危依赖/未注册云端 action | `npm run lint`（[.oxlintrc.json](.oxlintrc.json)）、`npm run test`（[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)） |
+| 禁 `as any`/循环依赖/丢弃 CAS/路由直连 DB/账本非仅追加/客户端直连 DB/工作站与共享包生产零外部 npm 依赖/坏链接/高危依赖/未注册云端 action | `npm run lint`（[.oxlintrc.json](.oxlintrc.json)、[wxtz-oxlint-plugin.mjs](scripts/lint/wxtz-oxlint-plugin.mjs)）、`npm run test`（[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)、[edgePackSchema.ts](packages/shared/src/doudian/edgePackSchema.ts)） |
 | 云库集合索引与防冲突 | `npm run check:indexes`（[ensure-indexes.mjs](scripts/ensure-indexes.mjs)） |
 | HTML 预览视口 / 触控 / 手机去壳 / `design/*weaver*.html` 静态检查 | `npm run check:html-preview`（[check-html-preview.mjs](scripts/check-html-preview.mjs)） |
 | 门禁防绕过负向回归 | `npm run audit:bypass-range`（[bypass-range.mjs](scripts/audit/bypass-range.mjs)） |
-| 12 道门禁全绿回执、禁 `--no-verify`、禁直推 `main` 与禁 `gh pr merge --admin` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)（[pre-push-guard.mjs](scripts/pre-push-guard.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 13 道门禁全绿回执、禁 `--no-verify`、禁直推 `main` 与禁 `gh pr merge --admin` | `npm run verify`（[run-verify.mjs](scripts/run-verify.mjs)）、[.githooks/pre-commit](.githooks/pre-commit)、[.githooks/pre-push](.githooks/pre-push)（[pre-push-guard.mjs](scripts/pre-push-guard.mjs)）、[pre-commit-verify-guard.mjs](scripts/hooks/pre-commit-verify-guard.mjs) |
+| 形式化验证 JDK 与 `tla2tools.jar` 单一真源定位（兼容 macOS `.tools/formal/jdk` 与多 worktree） | [java-locator.mjs](scripts/formal/java-locator.mjs)、[bootstrap-cloud-dev.mjs](scripts/bootstrap-cloud-dev.mjs)、[cloud_dev_bootstrap.test.mjs](scripts/audit/__tests__/cloud_dev_bootstrap.test.mjs) |
 | 堆叠/普通 PR 防冲突推送联锁与自动触发全量远端 CI | [.githooks/pre-push](.githooks/pre-push)（[pre-push-guard.mjs](scripts/pre-push-guard.mjs)）、`npm run check:remote-ci`（[check-remote-ci.mjs](scripts/check-remote-ci.mjs)）、[verify.yml](.github/workflows/verify.yml)、[correct_phase2_guards.test.ts](packages/cloud/src/__tests__/correct_phase2_guards.test.ts) |
 | PR 标题 Conventional Commits 与模板必填章节校验 | `npm run check:pr-metadata`（[check-pr-metadata.mjs](scripts/check-pr-metadata.mjs)、[verify.yml](.github/workflows/verify.yml)） |
 | 词法器支持 `U+2028`/`U+2029`/`\r` 行终止符与设备会话单一真源解析 | `npm run test`（[js-lexer.mjs](scripts/audit/js-lexer.mjs)、[architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts)） |
