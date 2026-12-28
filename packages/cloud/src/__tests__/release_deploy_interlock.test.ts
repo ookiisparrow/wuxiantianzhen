@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const RELEASE_SCRIPT = path.join(ROOT, "scripts/release-deploy.mjs");
+const ROLLBACK_SCRIPT = path.join(ROOT, "scripts/release-rollback.mjs");
+const DAEMON_SCRIPT = path.join(ROOT, "scripts/manage-daemons.mjs");
 const CHECK_CI_SCRIPT = path.join(ROOT, "scripts/check-remote-ci.mjs");
 const ENSURE_INDEXES_SCRIPT = path.join(ROOT, "scripts/ensure-indexes.mjs");
 
@@ -54,9 +56,55 @@ type ReleaseDeployModule = {
     allowUnverifiedCi?: string | null;
     nodeBin?: string;
     tcbBin?: string;
+    releaseMeta?: { version: string; gitSha: string; releaseId: string };
+    afterFnDeployHook?: (ctx: { envId: string; target: string }) => { ok: boolean; error?: string };
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
   }) => ReleaseDeployResult;
+};
+
+type RollbackModule = {
+  archiveReleaseArtifacts: (opts: {
+    rootDir?: string;
+    releaseMeta: { version: string; gitSha: string; shortSha?: string; releaseId: string };
+    targets: string[];
+    envId: string;
+    workstationReleaseId?: string | null;
+    adminDistDir?: string;
+    cloudDistDir?: string;
+    releasesRoot: string;
+  }) => { archiveDir: string; manifest: Record<string, unknown> };
+  verifyReleaseArchive: (archiveDir: string) => { ok: boolean; error: string | null; manifest: Record<string, unknown> | null };
+  parseRollbackCliArgs: (argv: string[]) => Record<string, unknown>;
+  runReleaseRollback: (opts: {
+    rootDir?: string;
+    releasesRoot?: string;
+    to?: string | null;
+    target?: string;
+    envId?: string;
+    dryRun?: boolean;
+    confirmRollback?: boolean;
+    cloudDistDir?: string;
+    adminDistDir?: string;
+    nodeBin?: string;
+    tcbBin?: string;
+    checkDeployConfigExists?: (dir: string) => boolean;
+    runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
+  }) => ReleaseDeployResult & { releaseId?: string };
+};
+
+type DaemonModule = {
+  buildPlist: (svc: Record<string, unknown>, opts?: { workstationHome?: string; repoRoot?: string; nodeBin?: string; logDir?: string }) => string;
+  evaluateWorkstationDrainSafety: (opts: {
+    statusPayload?: Record<string, unknown> | null;
+    walEntries?: Array<Record<string, unknown>> | null;
+    statusHttpOk?: boolean;
+    walError?: string | null;
+    allowOffline?: boolean;
+  }) => { ok: boolean; reason: string };
+  atomicSwitchSymlink: (linkPath: string, targetDir: string) => { linkPath: string; targetDir: string };
+  deployWorkstationRelease: (opts: Record<string, unknown>) => Promise<{ ok: boolean; releaseId: string; currentLink: string; releaseDir: string; previousTarget: string | null }>;
+  rollbackWorkstationRelease: (opts: Record<string, unknown>) => Promise<{ ok: boolean; releaseId: string; targetDir: string }>;
 };
 
 type RemoteCiModule = {
@@ -82,8 +130,10 @@ type RemoteCiModule = {
 
 async function loadModules() {
   const releaseMod = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as ReleaseDeployModule;
+  const rollbackMod = (await import(pathToFileURL(ROLLBACK_SCRIPT).href)) as RollbackModule;
+  const daemonMod = (await import(pathToFileURL(DAEMON_SCRIPT).href)) as DaemonModule;
   const remoteCiMod = (await import(pathToFileURL(CHECK_CI_SCRIPT).href)) as RemoteCiModule;
-  return { releaseMod, remoteCiMod };
+  return { releaseMod, rollbackMod, daemonMod, remoteCiMod };
 }
 
 function makeFakeRunner(overrides: Record<string, Partial<CmdResult>> = {}) {
@@ -282,42 +332,66 @@ test("release-deploy dry-run skips clean worktree check and returns full plan wi
   assert.equal(res.ok, true);
   assert.equal(res.dryRun, true);
   assert.equal(res.executed.length, 0);
-  assert.equal(res.plan.length, 6);
+  assert.equal(res.plan.length, 8);
   assert.equal(runner.calls.some((c) => c.cmd === "git"), false);
   assert.equal(runner.calls.some((c) => c.cmd === "tcb"), false);
   const ciCall = runner.calls.find((c) => c.args[0] === "scripts/check-remote-ci.mjs");
   assert.deepEqual(ciCall?.args, ["scripts/check-remote-ci.mjs", "--allow-unverified-ci", "dry-run smoke"]);
 });
 
-test("release-deploy executes ordered deploy commands only with --confirm-prod-release and parses CLI flags strictly", async () => {
+test("release-deploy executes ordered indexes->fn->hosting->workstation deploy commands and honors probe hook", async () => {
   const { releaseMod } = await loadModules();
   const runner = makeFakeRunner();
+  const releaseMeta = { version: "1.1.0", gitSha: "abc1234000000000", releaseId: "1.1.0-abc1234" };
   const res = releaseMod.runReleaseDeploy({
     rootDir: ROOT,
     target: "all",
     dryRun: false,
     confirmProdRelease: true,
     envId: "cloud1-d8g0zdtwsc86f0ed8",
+    releaseMeta,
     nodeBin: "node",
     tcbBin: "tcb",
     checkDeployConfigExists: () => true,
     runCmd: runner.runCmd,
   });
   assert.equal(res.ok, true);
-  assert.equal(res.executed.length, 6);
+  assert.equal(res.executed.length, 8);
   const order = runner.calls.map((c) => `${c.cmd} ${c.args.join(" ")}`);
   assert.deepEqual(order, [
     "git status --porcelain",
     "node scripts/guard-env.mjs --release",
     "node scripts/check-remote-ci.mjs",
     "node scripts/ensure-indexes.mjs --dry-run",
-    "node scripts/build-admin-dist.mjs",
-    "tcb hosting deploy .local-dev/admin-dist /admin -e cloud1-d8g0zdtwsc86f0ed8",
+    "node scripts/ensure-indexes.mjs --apply --env-id cloud1-d8g0zdtwsc86f0ed8",
     "node scripts/link-workspaces.mjs",
     "node scripts/build-cloud.mjs",
+    "node scripts/build-admin-dist.mjs",
     "tcb --config-file .local-dev/cloudbaserc.prod.deploy.json fn deploy wxtz-api --force --json",
-    "node scripts/ensure-indexes.mjs --apply --env-id cloud1-d8g0zdtwsc86f0ed8",
+    "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-release /admin/releases/1.1.0-abc1234 -e cloud1-d8g0zdtwsc86f0ed8",
+    "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-entry /admin -e cloud1-d8g0zdtwsc86f0ed8",
+    "node scripts/manage-daemons.mjs deploy-release --ref abc1234000000000 --release-id 1.1.0-abc1234",
   ]);
+
+  // Post-fn probe failure stops hosting and workstation rollout
+  const probeRunner = makeFakeRunner();
+  const probeFail = releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "all",
+    dryRun: false,
+    confirmProdRelease: true,
+    envId: "cloud1-d8g0zdtwsc86f0ed8",
+    releaseMeta,
+    nodeBin: "node",
+    tcbBin: "tcb",
+    checkDeployConfigExists: () => true,
+    afterFnDeployHook: () => ({ ok: false, error: "probe red" }),
+    runCmd: probeRunner.runCmd,
+  });
+  assert.equal(probeFail.ok, false);
+  assert.equal(probeFail.blockedAt, "post_fn_probe");
+  assert.equal(probeRunner.calls.some((c) => c.args.includes("hosting")), false);
+  assert.equal(probeRunner.calls.some((c) => c.args.includes("deploy-release")), false);
 
   assert.throws(() => releaseMod.parseCliArgs(["--target", "bogus"]));
   assert.throws(() => releaseMod.parseCliArgs(["--allow-unverified-ci"]));
@@ -335,4 +409,170 @@ test("release-deploy executes ordered deploy commands only with --confirm-prod-r
     scripts?: Record<string, string>;
   };
   assert.equal(pkg.scripts?.["release:deploy"], "node scripts/release-deploy.mjs");
+  assert.equal(pkg.scripts?.["release:rollback"], "node scripts/release-rollback.mjs");
+  assert.equal(pkg.scripts?.["daemon:deploy-release"], "node scripts/manage-daemons.mjs deploy-release");
+});
+
+test("release-rollback verifies archive SHA-256, rejects tampering, and restores cloud bundle on deploy failure", async () => {
+  const { rollbackMod } = await loadModules();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-rollback-"));
+  try {
+    const releasesRoot = path.join(tmp, "releases");
+    const cloudSrc = path.join(tmp, "cloud-src");
+    const adminDist = path.join(tmp, "admin-dist");
+    const liveCloud = path.join(tmp, "dist/cloud/wxtz-api");
+    fs.mkdirSync(cloudSrc, { recursive: true });
+    fs.writeFileSync(path.join(cloudSrc, "index.js"), "export const v = 'old';\n", "utf8");
+    fs.mkdirSync(path.join(adminDist, "releases/1.1.0-aaaa111/src"), { recursive: true });
+    fs.writeFileSync(path.join(adminDist, "releases/1.1.0-aaaa111/index.html"), "<html>old</html>\n", "utf8");
+    fs.writeFileSync(path.join(adminDist, "releases/1.1.0-aaaa111/src/console.js"), "// old\n", "utf8");
+    fs.writeFileSync(path.join(adminDist, "index.html"), "<!doctype html><script>location.replace('./releases/1.1.0-aaaa111/index.html')</script>\n", "utf8");
+    fs.writeFileSync(path.join(adminDist, "release.json"), JSON.stringify({ releaseId: "1.1.0-aaaa111" }), "utf8");
+
+    const { archiveDir } = rollbackMod.archiveReleaseArtifacts({
+      rootDir: tmp,
+      releaseMeta: { version: "1.1.0", gitSha: "aaaa1111111", releaseId: "1.1.0-aaaa111" },
+      targets: ["fn", "hosting", "workstation"],
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      workstationReleaseId: "1.1.0-aaaa111",
+      adminDistDir: adminDist,
+      cloudDistDir: cloudSrc,
+      releasesRoot,
+    });
+    assert.equal(rollbackMod.verifyReleaseArchive(archiveDir).ok, true);
+
+    // Live cloud holds newer build
+    fs.mkdirSync(liveCloud, { recursive: true });
+    fs.writeFileSync(path.join(liveCloud, "index.js"), "export const v = 'new';\n", "utf8");
+
+    // Dry-run succeeds without touching liveCloud
+    const dry = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "all", dryRun: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+    });
+    assert.equal(dry.ok, true);
+    assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'new';\n");
+
+    // Without confirm flag -> blocked
+    const noCfm = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "all", confirmRollback: false,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+    });
+    assert.equal(noCfm.ok, false);
+    assert.equal(noCfm.blockedAt, "confirm_rollback");
+
+    // tcb failure restores original liveCloud directory
+    const failRunner = makeFakeRunner({ "fn deploy": { status: 1, stderr: "network error" } });
+    const failedRb = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "fn", confirmRollback: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+      checkDeployConfigExists: () => true, runCmd: failRunner.runCmd,
+    });
+    assert.equal(failedRb.ok, false);
+    assert.equal(failedRb.blockedAt, "rollback_fn");
+    assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'new';\n");
+
+    // Successful rollback executes hosting entry -> fn -> workstation
+    const okRunner = makeFakeRunner();
+    const okRb = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "all", confirmRollback: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+      checkDeployConfigExists: () => true, runCmd: okRunner.runCmd,
+    });
+    assert.equal(okRb.ok, true);
+    assert.deepEqual(okRb.executed.map((e) => e.name), ["rollback_hosting_entry", "rollback_fn", "rollback_workstation"]);
+    assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'old';\n");
+
+    // Tampering with archived cloud file causes verify_archive fail-closed
+    fs.writeFileSync(path.join(archiveDir, "cloud/index.js"), "export const v = 'tampered';\n", "utf8");
+    const tampered = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "all", confirmRollback: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+      checkDeployConfigExists: () => true, runCmd: okRunner.runCmd,
+    });
+    assert.equal(tampered.ok, false);
+    assert.equal(tampered.blockedAt, "verify_archive");
+
+    // Unknown flag rejected strictly
+    assert.throws(() => rollbackMod.parseRollbackCliArgs(["--bogus"]));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("manage-daemons decouples workstation plist, blocks unsafe WAL/busy switches, and atomically deploys/rolls back detached worktrees", async () => {
+  const { daemonMod } = await loadModules();
+  const plist = daemonMod.buildPlist(
+    { key: "workstation", label: "com.wxtz.workstation", scriptRel: "packages/workstation/src/server.ts", isolatedRelease: true, env: {} },
+    { workstationHome: "/tmp/ws-home", repoRoot: "/tmp/dev-repo", nodeBin: "/usr/bin/node", logDir: "/tmp/ws-home/logs" },
+  );
+  assert.match(plist, /<key>WorkingDirectory<\/key><string>\/tmp\/ws-home\/current<\/string>/);
+  assert.match(plist, /--env-file-if-exists=\/tmp\/ws-home\/\.env\.local/);
+  assert.equal(plist.includes("/tmp/dev-repo"), false);
+
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ walEntries: [{ status: "submitting" }] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ walEntries: [{ status: "pending_waybill_upload" }] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ walError: "corrupt json" }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ statusPayload: { running: true }, walEntries: [] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ statusPayload: { running: false, queue: { counts: { running: 1 } } }, walEntries: [] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ statusPayload: { running: false, dispatchWalStuck: [{ weaverId: "w1" }] }, walEntries: [] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ statusHttpOk: false, allowOffline: false, walEntries: [] }).ok, false);
+  assert.equal(daemonMod.evaluateWorkstationDrainSafety({ statusPayload: { running: false, queue: { counts: { running: 0 } } }, walEntries: [{ status: "submitted" }] }).ok, true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ws-release-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    const wsHome = path.join(tmp, "ws-home");
+    fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "packages/shared"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "packages/workstation"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "1.1.0" }), "utf8");
+    fs.copyFileSync(path.join(ROOT, "scripts/link-workspaces.mjs"), path.join(repo, "scripts/link-workspaces.mjs"));
+    fs.writeFileSync(path.join(repo, "packages/shared/package.json"), JSON.stringify({ name: "@wxtz/shared" }), "utf8");
+    fs.writeFileSync(path.join(repo, "packages/workstation/package.json"), JSON.stringify({ name: "@wxtz/workstation" }), "utf8");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v1"], { cwd: repo, stdio: "ignore" });
+    const sha1 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    fs.writeFileSync(path.join(repo, "packages/workstation/marker.txt"), "v2\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    const sha2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    const idleFetch = async () => ({ ok: true, json: async () => ({ running: false, queue: { counts: { running: 0 } } }) });
+    const walPath = path.join(wsHome, "workstation-state.json.dispatch-wal.json");
+    fs.mkdirSync(wsHome, { recursive: true });
+    fs.writeFileSync(walPath, "[]", "utf8");
+
+    const d1 = await daemonMod.deployWorkstationRelease({
+      repoRoot: repo, workstationHome: wsHome, ref: sha1, walPath, fetchFn: idleFetch, skipRestart: true,
+    });
+    assert.equal(d1.ok, true);
+    assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d1.releaseDir));
+
+    // Pending WAL blocks second deploy
+    fs.writeFileSync(walPath, JSON.stringify([{ status: "submitting", weaverId: "w1", targetOrderIds: ["o1"] }]), "utf8");
+    await assert.rejects(
+      () => daemonMod.deployWorkstationRelease({ repoRoot: repo, workstationHome: wsHome, ref: sha2, walPath, fetchFn: idleFetch, skipRestart: true }),
+      /WORKSTATION_NOT_DRAINED/,
+    );
+    assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d1.releaseDir));
+
+    // Clear WAL -> deploy v2 -> rollback to v1
+    fs.writeFileSync(walPath, "[]", "utf8");
+    const d2 = await daemonMod.deployWorkstationRelease({
+      repoRoot: repo, workstationHome: wsHome, ref: sha2, walPath, fetchFn: idleFetch, skipRestart: true,
+    });
+    assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d2.releaseDir));
+    const rb = await daemonMod.rollbackWorkstationRelease({
+      workstationHome: wsHome, to: d1.releaseId, walPath, fetchFn: idleFetch, skipRestart: true,
+    });
+    assert.equal(rb.releaseId, d1.releaseId);
+    assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d1.releaseDir));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

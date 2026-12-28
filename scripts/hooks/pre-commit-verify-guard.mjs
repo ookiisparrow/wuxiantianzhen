@@ -929,6 +929,22 @@ function resolveTargetRepo(parsed, currentCwd) {
   return resolveGitToplevel(targetDir);
 }
 
+const SYMLINK_MUTATION_CMDS = new Set(["ln", "rm", "unlink", "mv"]);
+
+function parseBareWorkstationSymlinkMutation(tokens) {
+  let { idx } = consumeWrapperPrefix(tokens);
+  if (idx >= tokens.length) return null;
+  const cmdBase = path.basename(tokens[idx]).toLowerCase();
+  if (!SYMLINK_MUTATION_CMDS.has(cmdBase)) return null;
+  for (let i = idx + 1; i < tokens.length; i += 1) {
+    const norm = tokens[i].replace(/\\/g, "/").replace(/\/+$/, "");
+    if (/(?:^|\/)\.wxtz-workstation\/current$/.test(norm)) {
+      return cmdBase;
+    }
+  }
+  return null;
+}
+
 export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.cwd()) {
   if (typeof commandLine !== "string" || commandLine.trim().length === 0) {
     return { decision: "allow" };
@@ -981,7 +997,19 @@ export function inspectCommandForHookBypass(commandLine, fallbackCwd = process.c
       if (cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs"))) {
         return {
           decision: "deny",
-          reason: `禁止直接执行裸 \`tcb ${tcbDeploy}\`，请统一通过 \`npm run release:deploy\` 联锁流程执行部署。`,
+          reason: `禁止直接执行裸 \`tcb ${tcbDeploy}\`，请统一通过 \`npm run release:deploy\` 或 \`npm run release:rollback\` 联锁流程执行部署或回滚。`,
+        };
+      }
+      continue;
+    }
+
+    const wsSymlinkCmd = parseBareWorkstationSymlinkMutation(seg);
+    if (wsSymlinkCmd) {
+      const cwdRepo = resolveGitToplevel(trackedCwd);
+      if (cwdRepo && fs.existsSync(path.join(cwdRepo, "scripts/verify-receipt.mjs"))) {
+        return {
+          decision: "deny",
+          reason: `禁止直接执行 \`${wsSymlinkCmd}\` 修改 \`~/.wxtz-workstation/current\` 软链，请统一通过 \`npm run daemon:deploy-release\` 或 \`npm run release:rollback\` 在空闲且无未决 WAL 时原子切链。`,
         };
       }
       continue;

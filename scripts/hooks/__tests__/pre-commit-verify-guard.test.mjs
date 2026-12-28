@@ -220,10 +220,26 @@ test("pre-commit-verify-guard blocks bare tcb/cloudbase deploy commands and poin
       const dec = inspectCommandForHookBypass(cmd, guarded);
       assert.equal(dec.decision, "deny", `expected deny for "${cmd}"`);
       assert.match(String(dec.reason), /npm run release:deploy/);
+      assert.match(String(dec.reason), /npm run release:rollback/);
+    }
+
+    const symlinkDenied = [
+      "ln -sfn /tmp/evil ~/.wxtz-workstation/current",
+      "rm -rf /Users/sparrow/.wxtz-workstation/current",
+      "unlink /Users/sparrow/.wxtz-workstation/current",
+      "mv ~/.wxtz-workstation/current /tmp/old",
+    ];
+    for (const cmd of symlinkDenied) {
+      const dec = inspectCommandForHookBypass(cmd, guarded);
+      assert.equal(dec.decision, "deny", `expected deny for "${cmd}"`);
+      assert.match(String(dec.reason), /daemon:deploy-release/);
     }
 
     const allowed = [
       "node scripts/release-deploy.mjs --dry-run",
+      "node scripts/release-rollback.mjs --dry-run",
+      "npm run release:rollback -- --dry-run",
+      "npm run daemon:deploy-release",
       "tcb env list",
       "tcb fn invoke wxtz-api -e cloud1-d8g0zdtwsc86f0ed8",
       "echo 'tcb fn deploy wxtz-api'",
