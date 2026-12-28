@@ -34,6 +34,10 @@ FAILED_RECEIPT_STATUSES = frozenset({"failed", "error"})
 BLUEPRINT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 TEST_BASENAME_RE = re.compile(r"(?:\.(?:test|spec)\.[^./]+$|^test_.+\.py$)")
+COVERED_FILES_BLOCK_RE = re.compile(r"COVERED_FILES\s*=\s*Object\.freeze\(\[(.*?)\]\)", re.S)
+QUOTED_STR_RE = re.compile(r"""["']([^"']+)["']""")
+TIER2_SHELL_RE = re.compile(r"""tier2Shell\(\s*["']([^"']+)["']""")
+TRANSITIVE_SHARED_RE = re.compile(r"""TRANSITIVE_COVERED_PREFIXES\s*=\s*Object\.freeze\(\[[^\]]*["']packages/shared/src/["']""", re.S)
 
 TSV_COLUMNS = (
     "timestampUtc",
@@ -346,14 +350,52 @@ def save_run_event(
         conn.close()
 
 
+def _read_existing_tsv_rows(tsv_path: Path) -> list[dict[str, str]]:
+    if not tsv_path.is_file():
+        return []
+    raw_lines = tsv_path.read_text(encoding="utf-8").splitlines()
+    if not raw_lines:
+        return []
+    header = raw_lines[0].split("\t")
+    rows: list[dict[str, str]] = []
+    for line in raw_lines[1:]:
+        if not line.strip():
+            continue
+        cells = line.split("\t")
+        row = {col: (cells[idx] if idx < len(cells) else "") for idx, col in enumerate(header)}
+        rows.append(row)
+    return rows
+
+
 def export_run_tsv(db_path: Path, blueprint_id: str, tsv_path: Path) -> None:
     if not db_path.is_file():
         return
     state = load_blueprint_state(db_path, blueprint_id, create_if_missing=False)
+    existing_rows = _read_existing_tsv_rows(tsv_path)
+    db_keys = {
+        (
+            _sanitize_tsv_cell(r.get("timestampUtc")),
+            _sanitize_tsv_cell(r.get("cardId")),
+            _sanitize_tsv_cell(r.get("attempt")),
+            _sanitize_tsv_cell(r.get("status")),
+        )
+        for r in state["events"]
+    }
+    legacy_rows = [
+        row
+        for row in existing_rows
+        if (
+            _sanitize_tsv_cell(row.get("timestampUtc")),
+            _sanitize_tsv_cell(row.get("cardId")),
+            _sanitize_tsv_cell(row.get("attempt")),
+            _sanitize_tsv_cell(row.get("status")),
+        )
+        not in db_keys
+    ]
     tsv_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = tsv_path.with_suffix(f"{tsv_path.suffix}.tmp")
     lines = ["\t".join(TSV_COLUMNS)]
-    for row in state["events"]:
+    for row in (*legacy_rows, *state["events"]):
         lines.append("\t".join(_sanitize_tsv_cell(row.get(col)) for col in TSV_COLUMNS))
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, tsv_path)
@@ -428,10 +470,12 @@ def compute_growth_streak(
     for receipt in receipts:
         if receipt.get("status") != "merged":
             continue
-        if _is_unexpected_growth(receipt, cards_by_id):
-            streak += 1
-        else:
+        cid = str(receipt.get("cardId", ""))
+        card = cards_by_id.get(cid)
+        if card is not None and card.get("allowNetGrowth") is True:
             streak = 0
+        elif _is_int(receipt.get("netProdLines")):
+            streak = (streak + 1) if receipt["netProdLines"] > 0 else 0
     return streak
 
 
@@ -529,6 +573,50 @@ def _find_cycle(deps_by_id: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
+def discover_formal_model_coverage(repo_root: Path) -> dict[str, set[str]]:
+    formal_dir = repo_root / "scripts" / "formal"
+    if not formal_dir.is_dir():
+        return {}
+    coverage: dict[str, set[str]] = {}
+    for script_path in sorted(formal_dir.glob("check-*.mjs")):
+        slug = script_path.name[len("check-") : -len(".mjs")]
+        src = script_path.read_text(encoding="utf-8")
+        files: set[str] = set()
+        block_match = COVERED_FILES_BLOCK_RE.search(src)
+        if block_match:
+            for item in QUOTED_STR_RE.findall(block_match.group(1)):
+                files.add(item.strip().replace("\\", "/"))
+        for item in TIER2_SHELL_RE.findall(src):
+            files.add(item.strip().replace("\\", "/"))
+        if TRANSITIVE_SHARED_RE.search(src):
+            files.add("packages/shared/src/index.ts")
+        if files:
+            coverage[slug] = files
+    return coverage
+
+
+def infer_formal_models_for_card(
+    card: dict[str, Any],
+    repo_root: Path | None,
+    *,
+    formal_coverage: dict[str, set[str]] | None = None,
+) -> set[str]:
+    if formal_coverage is None:
+        if repo_root is None:
+            return set()
+        formal_coverage = discover_formal_model_coverage(repo_root)
+    touch_paths = [p for p in (card.get("touchPaths") or []) if _is_nonempty_str(p)]
+    matched: set[str] = set()
+    for slug, covered_files in formal_coverage.items():
+        if any(
+            _path_matches_prefix(covered, tp) or _path_matches_prefix(tp, covered)
+            for covered in covered_files
+            for tp in touch_paths
+        ):
+            matched.add(slug)
+    return matched
+
+
 def validate_manifest(manifest: dict[str, Any], repo_root: Path | None = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(manifest, dict):
@@ -576,6 +664,7 @@ def validate_manifest(manifest: dict[str, Any], repo_root: Path | None = None) -
 
     seen_ids: set[str] = set()
     deps_by_id: dict[str, list[str]] = {}
+    formal_coverage = discover_formal_model_coverage(repo_root) if repo_root is not None else None
     for idx, card in enumerate(cards):
         prefix = f"cards[{idx}]"
         if not isinstance(card, dict):
@@ -630,6 +719,15 @@ def validate_manifest(manifest: dict[str, Any], repo_root: Path | None = None) -
 
         if not _is_str_list(card.get("formalModels"), allow_empty=True):
             errors.append(f"{prefix}.formalModels must be a string array")
+        elif repo_root is not None and card.get("status") == "todo":
+            inferred_models = infer_formal_models_for_card(
+                card, repo_root, formal_coverage=formal_coverage
+            )
+            missing_models = sorted(inferred_models - set(card["formalModels"]))
+            if missing_models:
+                errors.append(
+                    f"{prefix}.touchPaths intersects formal model(s) {', '.join(missing_models)} — add them to {prefix}.formalModels"
+                )
         if not _is_str_list(card.get("localTests"), allow_empty=False):
             errors.append(f"{prefix}.localTests must be a non-empty string array")
         elif repo_root is not None:
@@ -693,7 +791,11 @@ def paths_overlap(paths_a: list[str], paths_b: list[str]) -> bool:
 
 def _allowed_test_roots(card: dict[str, Any]) -> set[tuple[str, ...]]:
     roots: set[tuple[str, ...]] = set()
-    for raw in (*(card.get("touchPaths") or []), *(card.get("localTests") or [])):
+    for raw in (
+        *(card.get("touchPaths") or []),
+        *(card.get("localTests") or []),
+        *(card.get("referenceFiles") or []),
+    ):
         parts = _normalize_parts(raw)
         if not parts:
             continue
@@ -710,6 +812,7 @@ def is_scope_whitelisted(
     *,
     manifest_doc_path: str | None = None,
     manifest_path: str | None = None,
+    repo_root: Path | None = None,
 ) -> bool:
     if not _is_nonempty_str(file_path) or not _is_safe_rel_path(file_path):
         return False
@@ -725,8 +828,14 @@ def is_scope_whitelisted(
         if parts == _normalize_parts(test_path):
             return True
 
-    if "__tests__" in parts or "__repro__" in parts or TEST_BASENAME_RE.search(parts[-1]):
-        if any(len(parts) >= len(root) and parts[: len(root)] == root for root in _allowed_test_roots(card)):
+    allowed_roots = _allowed_test_roots(card)
+    if (
+        "__tests__" in parts
+        or "__repro__" in parts
+        or TEST_BASENAME_RE.search(parts[-1])
+        or parts[-1].endswith((".d.ts", ".d.mts"))
+    ):
+        if any(len(parts) >= len(root) and parts[: len(root)] == root for root in allowed_roots):
             return True
 
     if _path_matches_prefix(file_path, "packages/shared/src/contracts"):
@@ -740,12 +849,20 @@ def is_scope_whitelisted(
     if manifest_path and parts == _normalize_parts(manifest_path):
         return True
 
-    formal_models = card.get("formalModels") or []
-    if formal_models:
+    declared_models = set(card.get("formalModels") or [])
+    inferred_models = infer_formal_models_for_card(card, repo_root) if repo_root is not None else set()
+    effective_formal = declared_models | inferred_models
+    if declared_models:
         if _path_matches_prefix(file_path, "formal") or _path_matches_prefix(file_path, "scripts/formal"):
             return True
-        for model in formal_models:
-            if parts == (".agents", "skills", f"verify-{model}-formal", "SKILL.md"):
+    if effective_formal:
+        for model in effective_formal:
+            if (
+                _path_matches_prefix(file_path, f"formal/{model}")
+                or parts == ("scripts", "formal", f"check-{model}.mjs")
+                or parts == (".agents", "skills", f"verify-{model}-formal", "SKILL.md")
+                or parts == ("scripts", "audit", "__tests__", f"formal_{model.replace('-', '_')}.test.mjs")
+            ):
                 return True
 
     return False
@@ -757,6 +874,7 @@ def find_scope_drift_files(
     *,
     manifest_doc_path: str | None = None,
     manifest_path: str | None = None,
+    repo_root: Path | None = None,
 ) -> list[str]:
     drift: list[str] = []
     seen: set[str] = set()
@@ -772,6 +890,7 @@ def find_scope_drift_files(
             card,
             manifest_doc_path=manifest_doc_path,
             manifest_path=manifest_path,
+            repo_root=repo_root,
         ):
             drift.append(cleaned)
     return drift
@@ -853,6 +972,7 @@ def evaluate_brakes(
     manifest_path: str | None = None,
     persisted_growth_streak: int = 0,
     allow_merge_resume_ids: set[str] | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     brakes = {**DEFAULT_BRAKES, **(manifest.get("brakes") or {})}
     max_cards = max_cards_override if max_cards_override is not None else int(brakes["maxCardsPerRun"])
@@ -935,6 +1055,7 @@ def evaluate_brakes(
                 last_receipt["changedFiles"],
                 manifest_doc_path=manifest.get("docPath"),
                 manifest_path=manifest_path,
+                repo_root=repo_root,
             )
             if drift_files:
                 return {
@@ -971,6 +1092,11 @@ def evaluate_brakes(
                 },
             }
 
+    has_remaining_required = any(
+        c.get("mode") == "required" and c.get("status") == "todo"
+        for c in manifest.get("cards", [])
+        if isinstance(c, dict)
+    )
     merged_receipts = [r for r in completed_receipts if r.get("status") == "merged"]
     streak_limit = int(brakes["maxConsecutiveNetLineGrowth"])
     growth_streak = compute_growth_streak(
@@ -978,7 +1104,7 @@ def evaluate_brakes(
         cards_by_id,
         initial_streak=persisted_growth_streak,
     )
-    if growth_streak >= streak_limit:
+    if has_remaining_required and growth_streak >= streak_limit:
         tail = [
             r for r in merged_receipts[-streak_limit:] if _is_unexpected_growth(r, cards_by_id)
         ]
@@ -992,7 +1118,7 @@ def evaluate_brakes(
             "details": {"cards": detail_pairs, "consecutiveNetLineGrowth": growth_streak},
         }
 
-    if len(merged_receipts) >= max_cards:
+    if has_remaining_required and len(merged_receipts) >= max_cards:
         return {
             "stop": True,
             "code": "RUN_CARD_LIMIT_REACHED",
@@ -1014,6 +1140,7 @@ def record_wave_receipts(
     persisted_growth_streak: int = 0,
     max_cards_override: int | None = None,
     manifest_path: str | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     cards_by_id = {c["id"]: c for c in manifest.get("cards", []) if isinstance(c, dict) and "id" in c}
     first_brake: dict[str, Any] = {"stop": False, "code": None, "reason": "ok", "details": {}}
@@ -1032,6 +1159,10 @@ def record_wave_receipts(
             "blockedReason": receipt.get("blockedReason"),
         }
         completed_receipts.append(receipt)
+        if receipt.get("status") == "merged":
+            card_obj = cards_by_id.get(str(receipt.get("cardId", "")))
+            if card_obj is not None:
+                card_obj["status"] = "done"
         current_streak = compute_growth_streak(
             completed_receipts,
             cards_by_id,
@@ -1054,6 +1185,7 @@ def record_wave_receipts(
             max_cards_override=max_cards_override,
             manifest_path=manifest_path,
             persisted_growth_streak=persisted_growth_streak,
+            repo_root=repo_root,
         )
         if not first_brake["stop"] and current_brake["stop"]:
             first_brake = current_brake
@@ -1158,7 +1290,7 @@ def render_card_prompt(
 验证、审查与合入：
 - {_render_profile_workflow_line(profile)}
 - 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（12 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
-- 创建或查询 PR 时优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行，与 `scripts/check-remote-ci.mjs` 的 `resolveGhBinary` 一致；否则回退 `gh`），避免本机插件 shim 触发 TLS 证书报错。
+- 创建或查询 PR 时统一运行 `./scripts/with-node.sh gh ...`（自动优先 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`，避免本机插件 shim 触发 TLS 证书报错）。
 - {review_line}
 - 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。
 - 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，先在 PR 评论贴出 `decisions.tsv` 反证，再通过 `finish` 返回 `status: "needs_human_merge"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。
@@ -1177,8 +1309,8 @@ def render_merge_owned_pr_prompt(
     merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox).replace("<pr>", str(pr_num))
     return f"""蓝图卡片 {card['id']} 的自有分支 Open PR #{pr_num}（`{card['branch']}`）经预检确认远端门禁与审查已全绿。
 禁止修改任何代码或创建新分支，直接执行幂等收尾：
-1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `{merge_cmd}` 完成合入（严禁跳过门禁或使用 `--admin`）。
-2. 如合入成功，从 `gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，立刻调用 `finish` 返回 `status: "merged"`。
+1. 运行 `{merge_cmd}` 完成合入（严禁跳过门禁或使用 `--admin`）。
+2. 如合入成功，运行 `./scripts/with-node.sh gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，立刻调用 `finish` 返回 `status: "merged"`。
 3. 如 `pr:merge` 拒绝（fail-closed），不要绕过，调用 `finish` 返回 `status: "needs_human_merge"` 或 `"failed"` 并写清真实报错。"""
 
 
