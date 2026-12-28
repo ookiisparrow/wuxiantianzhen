@@ -1077,13 +1077,36 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
         )
         preflight_prompt = ns["_preflight_prompt"]("docs/blueprints/test.manifest.json", dry_run=False)
         verify_prompt = ns["_verify_merge_prompt"](123, "deadbeef")
+        inspect_prompt = ns["_inspect_owned_pr_prompt"](123, "feat/c1")
+        merge_prompt = planner.render_merge_owned_pr_prompt(
+            manifest["cards"][0], manifest, {"number": 123, "url": "https://example/123"}
+        )
         for label, prompt in [
             ("card", card_prompt),
             ("preflight", preflight_prompt),
             ("verify", verify_prompt),
+            ("inspect", inspect_prompt),
+            ("merge", merge_prompt),
         ]:
-            self.assertIn("$WXTZ_GH_BIN", prompt, label)
-            self.assertIn("$HOME/.local/node/bin/gh", prompt, label)
+            self.assertIn("./scripts/with-node.sh gh", prompt, label)
+
+        import os
+        import stat
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_gh = Path(tmp) / "fake-gh"
+            fake_gh.write_text("#!/bin/sh\necho fake-gh-ok:$*\n", encoding="utf-8")
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+            env = {**os.environ, "WXTZ_GH_BIN": str(fake_gh)}
+            res = subprocess.run(
+                [str(REPO_ROOT / "scripts" / "with-node.sh"), "gh", "--version"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res.stdout.strip(), "fake-gh-ok:--version")
 
 
 class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
@@ -1597,6 +1620,151 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             self.assertIn("CONSECUTIVE_NET_LINE_GROWTH", summary)
             state = planner.load_blueprint_state(db, "test-bp", create_if_missing=False)
             self.assertEqual(state["consecutiveNetLineGrowth"], 2)
+
+    def test_validate_manifest_requires_formal_models_for_todo_cards(self) -> None:
+        bp10_05_like = _make_card(
+            "BP10-05-LIKE",
+            touch_paths=["packages/cloud/src/runtime/wxCloudAdapter.ts"],
+            formal_models=[],
+            status="todo",
+        )
+        m1 = _make_manifest([bp10_05_like])
+        errs1 = planner.validate_manifest(m1, REPO_ROOT)
+        self.assertTrue(any("cron-lease-watchdog" in e for e in errs1), errs1)
+
+        bp10_06_like = _make_card(
+            "BP10-06-LIKE",
+            touch_paths=["packages/shared/src/index.ts"],
+            formal_models=[],
+            status="todo",
+        )
+        m2 = _make_manifest([bp10_06_like])
+        errs2 = planner.validate_manifest(m2, REPO_ROOT)
+        self.assertTrue(any("blind-qc-sla" in e for e in errs2), errs2)
+
+        # Already-done cards stay valid so historical manifests never break.
+        done_card = _make_card(
+            "BP10-05-DONE",
+            touch_paths=["packages/cloud/src/runtime/wxCloudAdapter.ts"],
+            formal_models=[],
+            status="done",
+        )
+        self.assertEqual(planner.validate_manifest(_make_manifest([done_card]), REPO_ROOT), [])
+
+    def test_scope_whitelist_allows_formal_tests_typings_and_ref_package_tests_without_weakening_drift(self) -> None:
+        card = _make_card(
+            "BP10-MIX",
+            touch_paths=[
+                "packages/cloud/src/runtime/wxCloudAdapter.ts",
+                "packages/shared/src/index.ts",
+                "packages/mp-buyer/app.ts",
+            ],
+            formal_models=["webhook-out-of-order"],
+            reference_files=["packages/admin/index.html", "packages/cloud/src/runtime/routes/buyer.ts"],
+        )
+        allowed = [
+            "scripts/audit/__tests__/formal_webhook_out_of_order.test.mjs",
+            "packages/mp-buyer/typings/wx.d.ts",
+            "packages/admin/src/__tests__/safeHtml.test.ts",
+            "scripts/formal/check-cron-lease-watchdog.mjs",
+            ".agents/skills/verify-cron-lease-watchdog-formal/SKILL.md",
+            "scripts/formal/check-blind-qc-sla.mjs",
+            ".agents/skills/verify-blind-qc-sla-formal/SKILL.md",
+        ]
+        self.assertEqual(
+            planner.find_scope_drift_files(card, allowed, repo_root=REPO_ROOT),
+            [],
+        )
+        # Unrelated prod files, referenced prod files, and unrelated package tests remain blocked.
+        blocked = [
+            "packages/cloud/src/runtime/adminJwt.ts",
+            "packages/cloud/src/runtime/routes/buyer.ts",
+            "packages/workstation/src/__tests__/unrelated.test.ts",
+        ]
+        self.assertEqual(
+            planner.find_scope_drift_files(card, blocked, repo_root=REPO_ROOT),
+            blocked,
+        )
+
+    def test_final_card_merge_reports_100_percent_without_spurious_growth_brake(self) -> None:
+        m = _make_manifest([
+            _make_card("C1", status="done"),
+            _make_card("C2", status="todo"),
+        ])
+        receipt = {
+            "cardId": "C2",
+            "status": "merged",
+            "prNumber": 171,
+            "prUrl": "https://example/171",
+            "mergedSha": "9bdf1a5",
+            "netProdLines": 611,
+            "cloudBundleBytes": 1023850,
+            "changedFiles": ["packages/cloud/src/services/c2.ts"],
+            "summary": "final card merged",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = Path(tmp) / "run.tsv"
+            brake = planner.record_wave_receipts(
+                manifest=m,
+                wave_receipts=[receipt],
+                completed_receipts=[],
+                card_attempts={"C2": 1},
+                tsv_path=tsv,
+                persisted_growth_streak=1,
+            )
+            self.assertFalse(brake["stop"])
+            self.assertEqual(m["cards"][1]["status"], "done")
+            summary = planner.format_ketchup_summary(m, [receipt], brake)
+            self.assertIn("2 / 2（100.0%）", summary)
+            self.assertNotIn("CONSECUTIVE_NET_LINE_GROWTH", summary)
+
+    def test_unmeasured_merge_preserves_growth_streak_and_export_tsv_preserves_legacy_rows(self) -> None:
+        cards_by_id = {
+            "A": _make_card("A"),
+            "B": _make_card("B"),
+        }
+        streak = planner.compute_growth_streak(
+            [
+                {"cardId": "A", "status": "merged", "netProdLines": 10},
+                {"cardId": "B", "status": "merged", "netProdLines": None},
+            ],
+            cards_by_id,
+            initial_streak=0,
+        )
+        self.assertEqual(streak, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = Path(tmp) / "bp.tsv"
+            db = planner.default_state_db_path(tsv)
+            planner.append_run_tsv(
+                tsv,
+                {
+                    "timestampUtc": "2026-12-27T00:00:00+00:00",
+                    "blueprintId": "test-bp",
+                    "cardId": "LEGACY-01",
+                    "attempt": 1,
+                    "status": "merged",
+                    "prNumber": 100,
+                },
+            )
+            planner.save_run_event(
+                db,
+                "test-bp",
+                {
+                    "timestampUtc": "2026-12-28T00:00:00+00:00",
+                    "blueprintId": "test-bp",
+                    "cardId": "NEW-01",
+                    "attempt": 1,
+                    "status": "merged",
+                    "prNumber": 101,
+                },
+                consecutive_net_line_growth=1,
+            )
+            planner.export_run_tsv(db, "test-bp", tsv)
+            lines = tsv.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("\tLEGACY-01\t", lines[1])
+            self.assertIn("\tNEW-01\t", lines[2])
 
 
 if __name__ == "__main__":

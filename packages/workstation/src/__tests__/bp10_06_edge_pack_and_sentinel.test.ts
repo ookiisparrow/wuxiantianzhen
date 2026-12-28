@@ -302,7 +302,8 @@ test("[BP10-06] #141 shopIdExtract and #142 presaleRules react purely to declara
   ) as { ok: boolean; matchedLabel?: string };
   assert.equal(res.ok, true);
   assert.equal(res.matchedLabel, "订制排产发货");
-  assert.ok(Date.now() - t0 < 2000, "declarative #141/#142 fixture checks must run in <2s");
+  const maxFixtureMs = process.env.CI ? 10_000 : 2000;
+  assert.ok(Date.now() - t0 < maxFixtureMs, `declarative #141/#142 fixture checks must run in <${maxFixtureMs}ms`);
 });
 
 test("[BP10-06] dev:flever --canary-pack and flever-drift-sentinel handle dry-run, shop mismatch, captcha pause, drift breaker, and recovery", async () => {

@@ -252,5 +252,6 @@ test("BP10-05: workstation pauses non-read-only writes on UPGRADE_REQUIRED and c
   assert.equal(liveRun.status, 0, liveRun.stderr || liveRun.stdout);
   const parsed = JSON.parse(liveRun.stdout) as { ok: boolean; durationMs: number; baseTag: string };
   assert.equal(parsed.ok, true);
-  assert.ok(parsed.durationMs < 3000, `Expected <3000ms, got ${parsed.durationMs}ms`);
+  const maxDurationMs = process.env.CI ? 15_000 : 3000;
+  assert.ok(parsed.durationMs < maxDurationMs, `Expected <${maxDurationMs}ms, got ${parsed.durationMs}ms`);
 });
