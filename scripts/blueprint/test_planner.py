@@ -1038,6 +1038,53 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
             self.assertEqual(exec_budgets, [(12_000_000, 1800)])
             self.assertIn("RUN_BUDGET_REACHED", summary)
 
+    def test_prompts_prefer_local_gh_binary(self) -> None:
+        manifest = {
+            "schemaVersion": 1,
+            "blueprintId": "bp-test-gh",
+            "docPath": "docs/test.md",
+            "mergeMode": "auto",
+            "cards": [
+                {
+                    "id": "C1",
+                    "title": "Test card",
+                    "mode": "required",
+                    "status": "todo",
+                    "dependsOn": [],
+                    "touchPaths": ["packages/cloud/src/a.ts"],
+                    "formalModels": [],
+                    "localTests": ["packages/cloud/src/__tests__/a.test.ts"],
+                    "branch": "feat/c1",
+                    "requiresHumanGate": False,
+                    "specRef": "docs/test.md §1",
+                    "acceptanceSummary": "ok",
+                }
+            ],
+        }
+        card_prompt = planner.render_card_prompt(
+            manifest["cards"][0],
+            manifest,
+            manifest_path="docs/blueprints/test.manifest.json",
+            base_sha="deadbeef",
+            is_cloud_devbox=False,
+        )
+        ns = _load_workflow_namespace(
+            repo_root=Path("."),
+            agent_fn=lambda *a, **kw: None,
+            with_budget_fn=lambda fn, **kw: fn(),
+            budget_exc_cls=RuntimeError,
+            tokens_fn=lambda: {"total_tokens": 0},
+        )
+        preflight_prompt = ns["_preflight_prompt"]("docs/blueprints/test.manifest.json", dry_run=False)
+        verify_prompt = ns["_verify_merge_prompt"](123, "deadbeef")
+        for label, prompt in [
+            ("card", card_prompt),
+            ("preflight", preflight_prompt),
+            ("verify", verify_prompt),
+        ]:
+            self.assertIn("$WXTZ_GH_BIN", prompt, label)
+            self.assertIn("$HOME/.local/node/bin/gh", prompt, label)
+
 
 if __name__ == "__main__":
     unittest.main()

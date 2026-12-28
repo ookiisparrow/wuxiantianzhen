@@ -799,6 +799,7 @@ def render_card_prompt(
 验证、审查与合入：
 - {_render_profile_workflow_line(profile)}
 - 迭代期快检：改码与修测期间优先使用 `./scripts/with-node.sh npm run verify:fast -- {tests_cli}` 快速闭环；最终提交前只跑 1 次全量 `./scripts/with-node.sh npm run verify`（12 道门禁），并跑通 `./scripts/with-node.sh npm run build:cloud` 与 `./scripts/with-node.sh npm run smoke:cloud`。
+- 创建或查询 PR 时优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行，与 `scripts/check-remote-ci.mjs` 的 `resolveGhBinary` 一致；否则回退 `gh`），避免本机插件 shim 触发 TLS 证书报错。
 - {review_line}
 - 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。
 - 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，先在 PR 评论贴出 `decisions.tsv` 反证，再通过 `finish` 返回 `status: "needs_human_merge"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。
