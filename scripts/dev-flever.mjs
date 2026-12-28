@@ -426,6 +426,13 @@ export async function runDefaultEgoCanaryProbe(opts) {
 export async function runCanaryPackCheck(opts = {}) {
   const env = opts.env ?? process.env;
   const plan = opts.plan ?? resolveFleverSandboxPlan({ env, repoRoot: opts.repoRoot ?? REPO_ROOT, argv: opts.argv ?? [] });
+  if (!plan || plan.ok === false || !plan.testShopSlot || !plan.testShopId) {
+    return {
+      ok: false,
+      status: "invalid_plan",
+      errors: Array.isArray(plan?.errors) ? plan.errors : ["备店测试计划无效（缺少 testShopSlot / testShopId）"],
+    };
+  }
   const basePath = opts.basePath ?? getBaseEdgePackPath();
   const packCheck = validateLocalEdgePackWithSafeRegex(basePath);
   if (!packCheck.ok) {
@@ -447,7 +454,9 @@ export async function runCanaryPackCheck(opts = {}) {
     env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1,
     env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D2,
     env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID,
-  ].filter(Boolean);
+  ]
+    .map((v) => normalizeDoudianPlatformShopId(v))
+    .filter(Boolean);
 
   // Offline dry-run validates schema + safe-regex2 + target lock plan without launching browser.
   if (opts.dryRun ?? plan.dryRun) {
@@ -525,28 +534,37 @@ export async function runCanaryPackCheck(opts = {}) {
 
   const driftedModules = Array.isArray(rawProbe.driftedModules) ? rawProbe.driftedModules : [];
   if (driftedModules.length > 0) {
-    let ariaSnapshotPath;
-    if (rawProbe.ariaSnapshot) {
-      const snapDir = opts.snapshotDir ?? DEFAULT_DRIFT_SNAPSHOT_DIR;
-      const sanitized = sanitizeAriaSnapshot(rawProbe.ariaSnapshot);
-      ariaSnapshotPath = path.join(snapDir, `drift_${Date.now()}.aria.txt`);
-      writeFileAtomic0600(ariaSnapshotPath, sanitized, { throwOnError: true });
-    }
     let breakerPath;
+    let savedBreaker = null;
     if (opts.writeBreaker ?? plan.writeBreaker) {
       const existing = readDriftBreakerState(opts.breakerPath);
       const nextBreaker = createDriftBreakerState({
         source: existing?.active && existing.source === "manual" ? "manual" : (opts.breakerSource ?? "canary_pack"),
         shopSlot: existing?.active && existing.source === "manual" ? existing.shopSlot : plan.testShopSlot,
         driftedModules,
-        ...(ariaSnapshotPath ? { lastAriaSnapshotPath: ariaSnapshotPath } : {}),
       });
       if (existing?.active && existing.source === "manual") {
-        // Preserve all manual holds verbatim across sentinel/canary drift updates.
         nextBreaker.modules = { ...nextBreaker.modules, ...existing.modules };
         nextBreaker.active = true;
       }
       breakerPath = writeDriftBreakerState(nextBreaker, opts.breakerPath);
+      savedBreaker = nextBreaker;
+    }
+    let ariaSnapshotPath;
+    if (rawProbe.ariaSnapshot) {
+      try {
+        const snapDir = opts.snapshotDir ?? DEFAULT_DRIFT_SNAPSHOT_DIR;
+        const sanitized = sanitizeAriaSnapshot(rawProbe.ariaSnapshot);
+        ariaSnapshotPath = path.join(snapDir, `drift_${Date.now()}.aria.txt`);
+        writeFileAtomic0600(ariaSnapshotPath, sanitized, { throwOnError: true });
+        if (savedBreaker && breakerPath) {
+          savedBreaker.lastAriaSnapshotPath = ariaSnapshotPath;
+          writeDriftBreakerState(savedBreaker, opts.breakerPath);
+        }
+      } catch (err) {
+        console.warn("[dev:flever] persist redacted ARIA snapshot failed (breaker already written):", err instanceof Error ? err.message : String(err));
+        ariaSnapshotPath = undefined;
+      }
     }
     return {
       ok: false,

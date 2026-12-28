@@ -142,8 +142,12 @@ export function evaluateDaemonPortStatus({ launchdPid, listeningPids, httpOk, po
   return { state: "FAILED", conflictPids: [], warning: launchdPid === null ? "LaunchAgent 未运行" : "健康检查未通过或进程未监听目标端口" };
 }
 
-function selectTargets(raw) {
-  if (!raw || raw === "all") return [SERVICES.workstation, SERVICES.admin];
+function selectTargets(raw, action = "status") {
+  if (!raw || raw === "all") {
+    return action === "status" || action === "uninstall"
+      ? [SERVICES.workstation, SERVICES.admin, SERVICES.sentinel]
+      : [SERVICES.workstation, SERVICES.admin];
+  }
   if (raw === "workstation" || raw === "admin" || raw === "sentinel") return [SERVICES[raw]];
   throw new Error(`未知目标 "${raw}"，可选：all | workstation | admin | sentinel`);
 }
@@ -262,7 +266,7 @@ async function cmdUninstall(targets) {
 
 if ((process.argv[1] ? path.resolve(process.argv[1]) : "") === fileURLToPath(import.meta.url)) {
   const [action = "status", targetArg = "all"] = process.argv.slice(2);
-  const targets = selectTargets(targetArg);
+  const targets = selectTargets(targetArg, action);
   if (action === "install") await cmdInstall(targets);
   else if (action === "restart") await cmdRestart(targets);
   else if (action === "status") await cmdStatus(targets);

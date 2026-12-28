@@ -104,7 +104,7 @@ export function evalSelectShipMode(domHelpersJs: string, argExpr: string, presal
     alreadyChecked?: boolean;
   }> = async ({ kind, presaleText, spotText, presaleRules: argRules }) => {
     const compileRule = (val: unknown, fb: string, flags?: string): RegExp => {
-      if (typeof val === "string" && val.trim()) {
+      if (typeof val === "string" && val.length <= 260 && val.trim()) {
         try { return new RegExp(val.trim(), flags); } catch (err) { console.warn("[ego] invalid presale regex:", err instanceof Error ? err.message : String(err)); }
       }
       return new RegExp(fb, flags);
@@ -177,7 +177,7 @@ export function evalSelectShipMode(domHelpersJs: string, argExpr: string, presal
 export function evalFillPresaleDays(domHelpersJs: string, daysArgExpr: string, presaleRules?: Partial<InPagePresaleRadioRules>): string {
   const fillPresaleDays: (days: number) => boolean = (days) => {
     const compileRule = (val: unknown, fb: string): RegExp => {
-      if (typeof val === "string" && val.trim()) {
+      if (typeof val === "string" && val.length <= 260 && val.trim()) {
         try { return new RegExp(val.trim()); } catch (err) { console.warn("[ego] invalid presale regex:", err instanceof Error ? err.message : String(err)); }
       }
       return new RegExp(fb);
@@ -225,7 +225,7 @@ export function evalFillAndReadbackCloneSkus(domHelpersJs: string, argExpr: stri
     presaleRules: argRules,
   }) => {
     const compileRule = (val: unknown, fb: string): RegExp => {
-      if (typeof val === "string" && val.trim()) {
+      if (typeof val === "string" && val.length <= 260 && val.trim()) {
         try { return new RegExp(val.trim()); } catch (err) { console.warn("[ego] invalid presale regex:", err instanceof Error ? err.message : String(err)); }
       }
       return new RegExp(fb);

@@ -131,6 +131,13 @@ test("[BP10-06] declarative edge pack passes safe-regex2 and blocks ReDoS, JS ve
   const tabJs = structuredClone(baseRaw) as { writers: { onlinePost: Record<string, string> } };
   tabJs.writers.onlinePost.searchButtonText = "java\tscript:alert(1)";
   assert.equal(validateDoudianEdgePack(tabJs).ok, false);
+
+  // 7) DeepSeek F01: safe non-capturing/named/lookahead groups pass hasObviousReDoS
+  const safeGroups = structuredClone(baseRaw) as { presaleRules: Record<string, string> };
+  for (const pat of ["(?:foo|bar)+", "(?<id>\\d+)", "(?=预售)预售", "(?:全款预售|预售)+"]) {
+    safeGroups.presaleRules.mixedExcludeRegex = pat;
+    assert.equal(validateDoudianEdgePack(safeGroups).ok, true, `safe group pattern should pass: ${pat}`);
+  }
 });
 
 test("[BP10-06] ariaHealer rejects executable JS, ReDoS regex, proto section, and overlong overrides", async () => {
@@ -156,6 +163,18 @@ test("[BP10-06] ariaHealer rejects executable JS, ReDoS regex, proto section, an
     fs.writeFileSync(overridePath, JSON.stringify({ writers: { onlinePost: "corrupt" } }), "utf8");
     persistLocatorOverride(overridePath, "onlinePost", "searchButtonText", "查询");
     assert.equal(loadValidatedEdgePack({ overridePath }).writers.onlinePost.searchButtonText, "查询");
+
+    // Override rewrite preserves string[] entries (DeepSeek F02)
+    fs.writeFileSync(
+      overridePath,
+      JSON.stringify({ writers: { stockDrawer: { openTriggerTexts: ["补充库存", "修改库存"] } } }),
+      "utf8",
+    );
+    persistLocatorOverride(overridePath, "onlinePost", "searchButtonText", "查询");
+    assert.deepEqual(
+      loadValidatedEdgePack({ overridePath }).writers.stockDrawer.openTriggerTexts,
+      ["补充库存", "修改库存"],
+    );
 
     // Override cannot replace URL/template keys
     fs.writeFileSync(overridePath, JSON.stringify({ writers: { productClone: { cloneUrlTemplate: "https://evil.example.com/x" } } }), "utf8");
@@ -445,6 +464,45 @@ test("[BP10-06] dev:flever --canary-pack and flever-drift-sentinel handle dry-ru
       probeRunner: async () => ({ status: "paused_human_verify", verifyType: "captcha", reason: "cap" }),
     });
     assert.equal((failAlertRes as { alertSent?: boolean }).alertSent, false);
+
+    // DeepSeek F04/F05/F07: invalid plan short-circuits before probe; unwritable snapshot does not skip breaker write; probe error alerts
+    const invalidPlanRes = await runCanaryPackCheck({
+      env: TEST_ENV,
+      plan: { ok: false, errors: ["missing shop"] },
+      probeRunner: async () => { throw new Error("must not be called"); },
+    });
+    assert.equal(invalidPlanRes.ok, false);
+    assert.equal(invalidPlanRes.status, "invalid_plan");
+
+    const errAlerts: string[] = [];
+    const thrownRes = await runFleverDriftSentinel({
+      env: TEST_ENV,
+      breakerPath,
+      snapshotDir,
+      alertNotifier: { send: async (p: { kind: string }) => { errAlerts.push(p.kind); return { sent: true }; } },
+      probeRunner: async () => { throw new Error("ego-browser timeout"); },
+    });
+    assert.equal(thrownRes.exitCode, 1);
+    assert.equal(thrownRes.status, "probe_error");
+    assert.deepEqual(errAlerts, ["flever_sentinel_error"]);
+
+    const blockerFileAsDir = path.join(dir, "not-a-dir");
+    fs.writeFileSync(blockerFileAsDir, "file", "utf8");
+    const breakerOnlyPath = path.join(dir, "breaker-first.json");
+    const snapFailRes = await runCanaryPackCheck({
+      env: TEST_ENV,
+      breakerPath: breakerOnlyPath,
+      snapshotDir: blockerFileAsDir,
+      writeBreaker: true,
+      probeRunner: async () => ({
+        status: "drift_detected",
+        observedShopId: "999888777",
+        driftedModules: [{ module: "onlinePost", reason: "missing input" }],
+        ariaSnapshot: "snapshot content",
+      }),
+    });
+    assert.equal(snapFailRes.status, "drift_detected");
+    assert.equal(readDriftBreakerState(breakerOnlyPath)?.active, true, "breaker must be written even when snapshot write fails");
   });
 });
 

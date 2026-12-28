@@ -152,6 +152,22 @@ export function hasObviousReDoS(pattern: string): boolean {
     if (ch === "[") { inCharClass = true; continue; }
     if (ch === "(") {
       stack.push({ hasQuantifier: false, hasAlternation: false });
+      if (pattern[i + 1] === "?") {
+        const rest = pattern.slice(i + 2);
+        const namedMatch = /^<(?!=|!)[^>]+>/.exec(rest);
+        if (namedMatch) {
+          i += 1 + namedMatch[0].length;
+        } else if (rest.startsWith(":")) {
+          i += 2;
+        } else if (rest.startsWith("=") || rest.startsWith("!")) {
+          i += 2;
+        } else if (rest.startsWith("<=") || rest.startsWith("<!")) {
+          i += 3;
+        } else {
+          const flagsMatch = /^[imsux-]+:/.exec(rest);
+          if (flagsMatch) i += 1 + flagsMatch[0].length;
+        }
+      }
       continue;
     }
     if (ch === "|") {

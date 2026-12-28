@@ -18,18 +18,32 @@ export async function runFleverDriftSentinel(opts = {}) {
   const webhookUrl = opts.webhookUrl ?? env.WXTZ_ALERT_WEBHOOK_URL ?? "";
   const clearOnPass = opts.clearOnPass ?? true;
 
-  const res = await runCanaryPackCheck({
-    plan,
-    env,
-    dryRun: opts.dryRun ?? false,
-    writeBreaker: true,
-    breakerSource: "flever_sentinel",
-    ...(opts.breakerPath ? { breakerPath: opts.breakerPath } : {}),
-    ...(opts.snapshotDir ? { snapshotDir: opts.snapshotDir } : {}),
-    ...(opts.probeRunner ? { probeRunner: opts.probeRunner } : {}),
-    ...(opts.origin ? { origin: opts.origin } : {}),
-    ...(opts.basePath ? { basePath: opts.basePath } : {}),
-  });
+  let res;
+  try {
+    res = await runCanaryPackCheck({
+      plan,
+      env,
+      dryRun: opts.dryRun ?? false,
+      writeBreaker: true,
+      breakerSource: "flever_sentinel",
+      ...(opts.breakerPath ? { breakerPath: opts.breakerPath } : {}),
+      ...(opts.snapshotDir ? { snapshotDir: opts.snapshotDir } : {}),
+      ...(opts.probeRunner ? { probeRunner: opts.probeRunner } : {}),
+      ...(opts.origin ? { origin: opts.origin } : {}),
+      ...(opts.basePath ? { basePath: opts.basePath } : {}),
+    });
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    const delivery = await notifier.send({
+      webhookUrl,
+      kind: "flever_sentinel_error",
+      severity: "critical",
+      title: "无限天真 · flever 哨兵运行异常",
+      message: `flever 只读哨兵执行失败（${errText.slice(0, 180)}），请尽快检查住宅网 ego-browser 与备店配置。`,
+      shopId: plan?.testShopSlot ?? "FLEVER",
+    });
+    return { ok: false, status: "probe_error", reason: errText, alertSent: Boolean(delivery?.sent), exitCode: 1 };
+  }
 
   if (res.status === "paused_human_verify") {
     const verifyLabel = res.verifyType === "auth_expired" ? "登录态过期" : "滑块/人机验证";
@@ -58,7 +72,16 @@ export async function runFleverDriftSentinel(opts = {}) {
   }
 
   if (!res.ok) {
-    return { ...res, alertSent: false, exitCode: 1 };
+    const detail = res.reason || (Array.isArray(res.errors) ? res.errors.join("；") : res.status);
+    const delivery = await notifier.send({
+      webhookUrl,
+      kind: "flever_sentinel_error",
+      severity: "critical",
+      title: `无限天真 · flever 哨兵异常（${res.status}）`,
+      message: `flever 只读哨兵未能完成校验：${String(detail).slice(0, 180)}。`,
+      shopId: plan?.testShopSlot ?? "FLEVER",
+    });
+    return { ...res, alertSent: Boolean(delivery?.sent), exitCode: 1 };
   }
 
   let clearedBreaker = false;

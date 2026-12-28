@@ -138,14 +138,16 @@ export function persistLocatorOverride(
     }
   }
   const parsed = readJsonSafe(overridePath);
-  const writers: Record<string, Record<string, string>> = {};
+  const writers: Record<string, Record<string, string | string[]>> = {};
   if (isRecord(parsed) && isRecord(parsed.writers)) {
     for (const sec of WRITER_SECTION_KEYS) {
       const rawSec = parsed.writers[sec];
       if (!isRecord(rawSec)) continue;
-      const copy: Record<string, string> = {};
+      const copy: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(rawSec)) {
-        if (!FORBIDDEN_OVERRIDE_KEYS.has(k) && typeof v === "string") copy[k] = v;
+        if (FORBIDDEN_OVERRIDE_KEYS.has(k)) continue;
+        if (typeof v === "string") copy[k] = v;
+        else if (Array.isArray(v) && v.every((x) => typeof x === "string")) copy[k] = [...v];
       }
       writers[sec] = copy;
     }
