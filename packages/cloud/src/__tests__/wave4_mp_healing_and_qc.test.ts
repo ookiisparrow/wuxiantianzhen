@@ -415,3 +415,82 @@ test("PR-16b.3: Douyin packages never trigger MP pickup/hold/WeChat sync; MP pic
   assert.deepEqual(uploadedTrackings, ["SF1600000000002"], "WeChat shipping retry must upload MP shipment and skip Douyin");
   assert.equal((await hSync.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, mpShipSync._id))?.wxShippingSyncStatus, "uploaded");
 });
+
+test("BP11-06 (#121): unpaid sweep, overdue MP pickup sweep, and courier no-show enforce strict mp_wechat channel isolation", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: T0 });
+  const { buyerId, addrId } = await seedBuyerWithAddr(h, "oid_b_bp11_06_121", "13900061211");
+  const weaver = mkWeaver("usr_w_bp11_06_121", { pool: "live", weaverNo: "ZJ26121", defaultSendAddrId: "addr_w_bp11_06_121" });
+  await h.db.put(COLLECTIONS.ADDRESSES, {
+    _id: asAddressId("addr_w_bp11_06_121"), ownerUserId: weaver._id, type: "weaver_send",
+    contactName: "张织女", contactPhone: "13800061211", province: "浙江省", city: "杭州市", district: "西湖区", detail: "学院路121号",
+    isDefault: true, createdAt: T0, updatedAt: T0,
+  });
+
+  // 1) sweepExpiredUnpaidOrders ignores unpaid douyin_online orders (never calls WeChat queryOrder or escalates heal failure)
+  const dyUnpaid = mkOrder("ord_dy_unpaid_121", { channel: "douyin_online", buyerUserId: buyerId, status: "unpaid", totalPaidFen: asFen(5800), createdAt: T0 - 40 * MINUTE_MS });
+  const mpUnpaid = mkOrder("ord_mp_unpaid_121", { channel: "mp_wechat", buyerUserId: buyerId, status: "unpaid", totalPaidFen: asFen(5800), createdAt: T0 - 40 * MINUTE_MS });
+  const mpPay: PaymentDoc = { _id: paymentId(mpUnpaid._id), orderId: mpUnpaid._id, buyerUserId: buyerId, mchId: "MCH_121", outTradeNo: mpUnpaid._id, amountFen: asFen(5800), status: "init" };
+  await putMany(h.db, [[COLLECTIONS.USERS, weaver], [COLLECTIONS.ORDERS, dyUnpaid], [COLLECTIONS.ORDERS, mpUnpaid], [COLLECTIONS.PAYMENTS, mpPay]]);
+
+  const queriedTradeNos: string[] = [];
+  const unpaidSweepRes = await sweepExpiredUnpaidOrders(h.db, T0, {
+    paymentPort: {
+      queryOrder: async ({ outTradeNo }: { outTradeNo: string }) => {
+        queriedTradeNos.push(outTradeNo);
+        return { tradeState: "SUCCESS" as const, wxTransactionId: `WX_${outTradeNo}`, paidFen: asFen(5800) };
+      },
+    },
+  });
+  assert.deepEqual(queriedTradeNos, [mpUnpaid._id], "sweepExpiredUnpaidOrders must query WeChat Pay strictly for mp_wechat orders");
+  assert.equal(unpaidSweepRes.healedPaidOrders, 1);
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, dyUnpaid._id))?.status, "unpaid");
+  assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, mpUnpaid._id))?.status, "paid");
+
+  // 2) sweepOverdueMpPickups skips mismatched douyin_online package with fulfillMode="kuaidi100_pickup"
+  const cst1500 = Date.parse("2026-12-15T15:00:00+08:00");
+  const dyOvOrd = mkOrder("ord_dy_ov_121", { channel: "douyin_online", status: "paid", totalPaidFen: asFen(5800) });
+  const dyOvPkg = mkPkg("pkg_dy_ov_121", {
+    channel: "douyin_online", poolTarget: "live", orderIds: [dyOvOrd._id], externalOrderIds: ["DY_OV_121"],
+    assignedWeaverId: weaver._id, status: "ready_to_ship",
+  });
+  const dyOvShip: ShipmentDoc = {
+    _id: shipmentId(dyOvPkg._id), packageId: dyOvPkg._id, fulfillMode: "kuaidi100_pickup",
+    senderAddrId: asAddressId("addr_w_bp11_06_121"), receiverAddrId: addrId,
+    kuaidi100TaskId: "kd_dy_ov_121", trackingNo: asTrackingNo("YD1210001"),
+    pickupRetryCount: 0, pickupScheduledAt: cst1500 - 7 * HOUR_MS, status: "pickup_scheduled", version: 1, updatedAt: cst1500 - 7 * HOUR_MS,
+  };
+  await putMany(h.db, [[COLLECTIONS.ORDERS, dyOvOrd], [COLLECTIONS.ORDER_PACKAGES, dyOvPkg], [COLLECTIONS.SHIPMENTS, dyOvShip]]);
+
+  let cancelCalls = 0;
+  const ovRes = await sweepOverdueMpPickups(h.db, {
+    ...h.ports.logistics,
+    cancelPickup: async () => { cancelCalls++; },
+  }, cst1500);
+  assert.equal(ovRes.reshippedCount, 0);
+  assert.equal(ovRes.escalatedCount, 0);
+  assert.equal(ovRes.skippedCount, 1);
+  assert.equal(cancelCalls, 0);
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, dyOvShip._id))?.trackingNo, "YD1210001");
+
+  // 3) weaverReportCourierNoShow rejects mismatched channel/fulfillMode and weaver_self_ship even when autoReshipCount >= max
+  await patchDoc<ShipmentDoc>(h.db, COLLECTIONS.SHIPMENTS, dyOvShip._id, { autoReshipCount: 2 });
+  await assert.rejects(
+    () => weaverReportCourierNoShow(h.db, { packageId: dyOvPkg._id, weaverId: weaver._id, reason: "测试越权", logisticsPort: h.ports.logistics, nowUtcMs: cst1500 + 1000 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, dyOvShip._id))?.reshipRequestedAt, undefined);
+  await patchDoc<ShipmentDoc>(h.db, COLLECTIONS.SHIPMENTS, dyOvShip._id, { fulfillMode: "weaver_self_ship" });
+  await assert.rejects(
+    () => weaverReportCourierNoShow(h.db, { packageId: dyOvPkg._id, weaverId: weaver._id, reason: "自寄越权", logisticsPort: h.ports.logistics, nowUtcMs: cst1500 + 1000 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  await patchDoc<OrderPackageDoc>(h.db, COLLECTIONS.ORDER_PACKAGES, dyOvPkg._id, { channel: "mp_wechat" });
+  await patchDoc<ShipmentDoc>(h.db, COLLECTIONS.SHIPMENTS, dyOvShip._id, { fulfillMode: "douyin_online" });
+  await assert.rejects(
+    () => weaverReportCourierNoShow(h.db, { packageId: dyOvPkg._id, weaverId: weaver._id, reason: "混渠越权", logisticsPort: h.ports.logistics, nowUtcMs: cst1500 + 1000 }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVALID_STATE_TRANSITION,
+  );
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, dyOvShip._id))?.reshipRequestedAt, undefined);
+});
+

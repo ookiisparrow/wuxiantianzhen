@@ -44,6 +44,7 @@ import {
   dispatchCloudAction,
   dispatchOfferId,
   handleWxPaySuccessWebhook,
+  listBuyerOrders,
   paymentId,
   reconcileStuckRefundingDocs,
   reconcileWeaverAccount,
@@ -1123,3 +1124,58 @@ test("PR-16b.2: passport TOCTOU/split-owner guards, concurrent refund/pickup CAS
   assert.equal(reopenedPkg?.status, "waiting_dispatch");
   assert.equal(reopenedPkg?.isReadyStockReuse, true);
 });
+
+test("BP11-06 (#121): direct listBuyerOrders excludes douyin_online orders/packages and strips reservedStockDocId and preferredWeaverId", async () => {
+  const h = createHarness({ now: T0 });
+  const { buyerId } = await seedBuyerWithAddr(h, "oid_b_bp11_06_list", "13900061219", h.now);
+  const stkId = weaverStockId("usr_w_secret_121", "TZ-SASA-01");
+  const mpOrd = mkOrder("ord_mp_list_121", {
+    channel: "mp_wechat",
+    buyerUserId: buyerId,
+    status: "paid",
+    preferredWeaverId: "usr_w_secret_121" as UserDoc["_id"],
+    reservedStockDocId: stkId,
+  });
+  const stk = mkStock("usr_w_secret_121", "TZ-SASA-01", {
+    availableQty: 0,
+    reservedQty: 1,
+    reservations: [{ orderId: mpOrd._id, qty: 1, expireAt: h.now + DAY_MS, paid: true }],
+  });
+  const dyOrd = mkOrder("ord_dy_list_121", {
+    channel: "douyin_online",
+    buyerUserId: buyerId,
+    status: "paid",
+  });
+  const dyPkgCross = mkPkg("pkg_dy_cross_121", {
+    channel: "douyin_online",
+    poolTarget: "live",
+    buyerUserId: buyerId,
+    orderIds: [mpOrd._id],
+    externalOrderIds: ["DY_CROSS_121"],
+    status: "shipped",
+    shippedAt: h.now,
+  });
+  const dyShipCross = mkShipment("pkg_dy_cross_121", {
+    fulfillMode: "douyin_online",
+    status: "in_transit",
+    trackingNo: "ZT_DY_CROSS_121",
+    pickedUpAt: h.now,
+  });
+  await putMany(h.db, [
+    [COLLECTIONS.WEAVER_STOCK, stk],
+    [COLLECTIONS.ORDERS, mpOrd],
+    [COLLECTIONS.ORDERS, dyOrd],
+    [COLLECTIONS.ORDER_PACKAGES, dyPkgCross],
+    [COLLECTIONS.SHIPMENTS, dyShipCross],
+  ]);
+
+  const items = await listBuyerOrders(h.db, buyerId, 50, h.now + 100);
+  assert.equal(items.length, 1, "listBuyerOrders must return only mp_wechat orders");
+  assert.equal(items[0]!.order._id, mpOrd._id);
+  assert.equal(items[0]!.packageId, undefined, "listBuyerOrders must not attach douyin_online packages");
+  assert.equal("reservedStockDocId" in items[0]!.order, false, "listBuyerOrders must strip reservedStockDocId");
+  assert.equal("preferredWeaverId" in items[0]!.order, false, "listBuyerOrders must strip preferredWeaverId");
+  assert.equal(items[0]!.order.reservedStockDocId, undefined);
+  assert.equal(items[0]!.order.preferredWeaverId, undefined);
+});
+

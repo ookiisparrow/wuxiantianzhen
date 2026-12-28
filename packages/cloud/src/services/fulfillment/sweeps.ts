@@ -70,7 +70,7 @@ export async function sweepOverdueMpPickups(
   const faultTracker = new BatchSystemicFaultTracker();
   await runBounded(overdueShips, 4, async (ship) => {
     const pkg = pkgMap.get(ship.packageId);
-    if (!pkg || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
+    if (!pkg || pkg.channel !== "mp_wechat" || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
       skippedCount++;
       return;
     }
