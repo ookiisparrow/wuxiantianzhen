@@ -28,6 +28,12 @@ const SERVICES = {
     port: 3880, scriptRel: "scripts/dev-server.ts", healthUrl: "http://127.0.0.1:3880/",
     env: { WXTZ_DEV_HOST: process.env.WXTZ_DEV_HOST?.trim() || "127.0.0.1", WXTZ_DEV_AUTO_CRON: "1" },
   },
+  sentinel: {
+    key: "sentinel", label: "com.wxtz.flever-sentinel", title: "备店 flever 只读漂移哨兵 (07:30/19:30)",
+    port: null, scriptRel: "scripts/flever-drift-sentinel.mjs", healthUrl: null,
+    calendarIntervals: [{ Hour: 7, Minute: 30 }, { Hour: 19, Minute: 30 }],
+    env: {},
+  },
 };
 
 const escXml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -36,6 +42,9 @@ const plistPathFor = (svc) => path.join(LAUNCH_AGENTS_DIR, `${svc.label}.plist`)
 function buildPlist(svc) {
   const args = [NODE_BIN, "--env-file-if-exists=.env.local", path.join(REPO_ROOT, svc.scriptRel)];
   const envEntries = { HOME, PATH: DAEMON_PATH_ENV, ...svc.env };
+  const scheduleBlock = Array.isArray(svc.calendarIntervals)
+    ? `<key>RunAtLoad</key><false/><key>KeepAlive</key><false/><key>StartCalendarInterval</key><array>${svc.calendarIntervals.map((it) => `<dict><key>Hour</key><integer>${it.Hour}</integer><key>Minute</key><integer>${it.Minute}</integer></dict>`).join("")}</array>`
+    : `<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer>`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -43,7 +52,7 @@ function buildPlist(svc) {
   <key>ProgramArguments</key><array>${args.map((a) => `<string>${escXml(a)}</string>`).join("")}</array>
   <key>WorkingDirectory</key><string>${escXml(REPO_ROOT)}</string>
   <key>EnvironmentVariables</key><dict>${Object.entries(envEntries).map(([k, v]) => `<key>${escXml(k)}</key><string>${escXml(v)}</string>`).join("")}</dict>
-  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer>
+  ${scheduleBlock}
   <key>StandardOutPath</key><string>${escXml(path.join(LOG_DIR, `${svc.key}.out.log`))}</string>
   <key>StandardErrorPath</key><string>${escXml(path.join(LOG_DIR, `${svc.key}.err.log`))}</string>
 </dict></plist>\n`;
@@ -133,13 +142,21 @@ export function evaluateDaemonPortStatus({ launchdPid, listeningPids, httpOk, po
   return { state: "FAILED", conflictPids: [], warning: launchdPid === null ? "LaunchAgent 未运行" : "健康检查未通过或进程未监听目标端口" };
 }
 
-function selectTargets(raw) {
-  if (!raw || raw === "all") return [SERVICES.workstation, SERVICES.admin];
-  if (raw === "workstation" || raw === "admin") return [SERVICES[raw]];
-  throw new Error(`未知目标 "${raw}"，可选：all | workstation | admin`);
+function selectTargets(raw, action = "status") {
+  if (!raw || raw === "all") {
+    return action === "status" || action === "uninstall"
+      ? [SERVICES.workstation, SERVICES.admin, SERVICES.sentinel]
+      : [SERVICES.workstation, SERVICES.admin];
+  }
+  if (raw === "workstation" || raw === "admin" || raw === "sentinel") return [SERVICES[raw]];
+  throw new Error(`未知目标 "${raw}"，可选：all | workstation | admin | sentinel`);
 }
 
 async function verifyServiceOnline(svc, verb, suffix = "") {
+  if (!svc.healthUrl) {
+    console.log(`[daemon] ${verb}${svc.title} -> SCHEDULED (StartCalendarInterval 07:30/19:30 CST${suffix})`);
+    return;
+  }
   const probe = await waitForHealth(svc.healthUrl, 12_000);
   const pid = getLaunchdPid(svc.label), listeningPids = getListeningPidsOnPort(svc.port);
   const evalRes = evaluateDaemonPortStatus({ launchdPid: pid, listeningPids, httpOk: probe.ok, port: svc.port });
@@ -153,7 +170,7 @@ async function waitForServiceStopped(svc, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const pid = getLaunchdPid(svc.label);
-    const listening = getListeningPidsOnPort(svc.port);
+    const listening = svc.port ? getListeningPidsOnPort(svc.port) : [];
     const portFree = listening === null || listening.length === 0;
     if (pid === null && portFree) return true;
     await new Promise((r) => setTimeout(r, 200));
@@ -208,7 +225,14 @@ async function cmdRestart(targets) {
 
 async function cmdStatus(targets) {
   for (const svc of targets) {
-    const installed = fs.existsSync(plistPathFor(svc)), pid = getLaunchdPid(svc.label), listeningPids = getListeningPidsOnPort(svc.port);
+    const installed = fs.existsSync(plistPathFor(svc)), pid = getLaunchdPid(svc.label);
+    if (!svc.healthUrl) {
+      const printOut = runLaunchctl(["print", `gui/${UID}/${svc.label}`], true);
+      const loaded = /\b(?:state|pid|path)\s*=/.test(printOut);
+      console.log(`[daemon] ${svc.label} | ${svc.title} | state=${loaded ? "SCHEDULED" : "UNLOADED"} | plist=${installed ? "yes" : "no"} | launchdPid=${pid ?? "idle"}`);
+      continue;
+    }
+    const listeningPids = getListeningPidsOnPort(svc.port);
     let httpStatus = 0;
     try { httpStatus = (await fetch(svc.healthUrl, { signal: AbortSignal.timeout(1500) })).status; } catch {}
     const evalRes = evaluateDaemonPortStatus({ launchdPid: pid, listeningPids, httpOk: httpStatus >= 200 && httpStatus < 400, port: svc.port });
@@ -242,10 +266,10 @@ async function cmdUninstall(targets) {
 
 if ((process.argv[1] ? path.resolve(process.argv[1]) : "") === fileURLToPath(import.meta.url)) {
   const [action = "status", targetArg = "all"] = process.argv.slice(2);
-  const targets = selectTargets(targetArg);
+  const targets = selectTargets(targetArg, action);
   if (action === "install") await cmdInstall(targets);
   else if (action === "restart") await cmdRestart(targets);
   else if (action === "status") await cmdStatus(targets);
   else if (action === "uninstall") await cmdUninstall(targets);
-  else { console.error("Usage: node scripts/manage-daemons.mjs <install|restart|status|uninstall> [all|workstation|admin]"); process.exit(1); }
+  else { console.error("Usage: node scripts/manage-daemons.mjs <install|restart|status|uninstall> [all|workstation|admin|sentinel]"); process.exit(1); }
 }

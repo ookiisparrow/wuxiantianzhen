@@ -1,95 +1,24 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
-  DOUDIAN_HOSTNAME,
-  DOUDIAN_ORIGIN,
-  DOUDIAN_ROOT_DOMAIN,
+  WRITER_SECTION_KEYS,
+  containsExecutableJsVector,
   findFirstNonZeroDoudianBizCode,
+  hasObviousReDoS,
   isAllowedExternalEndpointUrl,
   redactSensitiveText,
   resolveDoudianGoldenTemplate,
+  type DoudianEdgePack,
   type DoudianGoldenTemplateTarget,
   type DoudianShopProfile,
+  type EdgePackWriterSectionKey,
 } from "@wxtz/shared";
+import { loadValidatedEdgePack } from "./edgePackLoader.ts";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
-const BASE_LOCATORS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "playbooks", "doudian-locators.json");
-const WRITER_SECTIONS = ["productClone", "stockDrawer", "onlinePost", "addressModal"] as const;
-
-export interface DoudianLocatorsConfig {
-  version: string;
-  goldenTemplate: { templateProductId: string; leafCategoryId: string; markerTag: string };
-  passiveJsonEndpoints: Record<string, { pageUrl: string; urlPatterns: string[] }>;
-  writers: {
-    productClone: Record<string, string>;
-    stockDrawer: Record<string, string | string[]>;
-    onlinePost: Record<string, string>;
-    addressModal: Record<string, string>;
-  };
-}
-
-export type WriterSectionKey = keyof DoudianLocatorsConfig["writers"];
-
-function isAllowedLocatorUrl(rawUrl: string): boolean {
-  const clean = rawUrl.trim();
-  if (!clean) return false;
-  try {
-    const u = new URL(clean);
-    if (u.protocol === "https:") return u.hostname === DOUDIAN_HOSTNAME || u.hostname.endsWith(`.${DOUDIAN_ROOT_DOMAIN}`);
-    if (u.protocol === "http:") return u.hostname === "127.0.0.1" || u.hostname === "localhost";
-    return false;
-  } catch (err) {
-    console.warn("[ariaHealer] invalid locator URL:", clean, errMsg(err));
-    return false;
-  }
-}
-
-function isValidLocatorPatchValue(key: string, baseVal: unknown, patchVal: unknown): boolean {
-  if (Array.isArray(baseVal)) {
-    return Array.isArray(patchVal) && patchVal.length > 0 && patchVal.every((x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200);
-  }
-  if (typeof patchVal !== "string") return false;
-  const clean = patchVal.trim();
-  if (!clean || clean.length > 260) return false;
-  if (/url$/i.test(key)) return isAllowedLocatorUrl(clean);
-  if (/regex$/i.test(key)) {
-    try { new RegExp(clean); return true; } catch (err) { console.warn("[ariaHealer] invalid locator regex:", key, errMsg(err)); return false; }
-  }
-  return true;
-}
-
-function resolveRelativeDoudianUrl(val: string): string {
-  return val.startsWith("/") ? `${DOUDIAN_ORIGIN}${val}` : val;
-}
+export type DoudianLocatorsConfig = DoudianEdgePack;
+export type WriterSectionKey = EdgePackWriterSectionKey;
 
 export function loadEffectiveLocators(overridePath?: string): DoudianLocatorsConfig {
-  const base = JSON.parse(fs.readFileSync(BASE_LOCATORS_PATH, "utf8")) as DoudianLocatorsConfig;
-  for (const ep of Object.values(base.passiveJsonEndpoints)) {
-    if (typeof ep.pageUrl === "string") ep.pageUrl = resolveRelativeDoudianUrl(ep.pageUrl);
-  }
-  for (const section of WRITER_SECTIONS) {
-    const sec = base.writers[section] as Record<string, unknown>;
-    for (const [k, v] of Object.entries(sec)) {
-      if (typeof v === "string" && (/(?:url|template)$/i.test(k) && v.startsWith("/"))) {
-        sec[k] = resolveRelativeDoudianUrl(v);
-      }
-    }
-  }
-  const raw = readJsonSafe(overridePath);
-  if (!isRecord(raw) || !isRecord(raw.writers)) return base;
-  const merged = structuredClone(base);
-  for (const section of WRITER_SECTIONS) {
-    const patch = raw.writers[section];
-    const baseSection = merged.writers[section] as Record<string, unknown>;
-    if (!isRecord(patch)) continue;
-    for (const [k, v] of Object.entries(patch)) {
-      if (!Object.prototype.hasOwnProperty.call(baseSection, k)) continue;
-      if (!isValidLocatorPatchValue(k, baseSection[k], v)) continue;
-      baseSection[k] = v;
-    }
-  }
-  return merged;
+  return loadValidatedEdgePack({ overridePath });
 }
 
 export function resolveLocatorsForShop(
@@ -123,6 +52,7 @@ export interface AriaHealOptions {
   healerUrl?: string; healerApiKey?: string; overridePath?: string; section: WriterSectionKey;
   fieldKey: string; failedSelector: string; ariaSnapshot: string;
   verifyCandidate: (candidateSelector: string) => Promise<boolean>; fetchImpl?: typeof fetch;
+  isSafeRegex?: (pattern: string) => boolean;
 }
 export interface AriaHealResult { healed: boolean; disabled?: boolean; selector?: string; reason: string; }
 
@@ -136,7 +66,7 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
   if (!isAriaHealerConfigured(url)) {
     return { healed: false, disabled: true, reason: "未配置自愈模型接口，已触发 Fail-Closed 降级至官方 .xlsx / 人工接管" };
   }
-  if (/url$/i.test(opts.fieldKey)) {
+  if (/(?:url|template)$/i.test(opts.fieldKey)) {
     return { healed: false, reason: `禁止通过自愈模型覆盖 URL 配置键 ${opts.fieldKey}` };
   }
   try {
@@ -158,22 +88,71 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
     if (badCode) return { healed: false, reason: `自愈接口返回业务异常码 ${badCode}` };
     const candidate = typeof body.selector === "string" ? body.selector.trim() : "";
     if (!candidate || candidate.length > 200) return { healed: false, reason: "自愈模型未返回有效候选定位器" };
+    if (containsExecutableJsVector(candidate)) {
+      return { healed: false, reason: "候选定位器包含可执行脚本特征，已按零 JS 规则包边界拒绝" };
+    }
     if (/regex$/i.test(opts.fieldKey)) {
       try { new RegExp(candidate); } catch (err) { return { healed: false, reason: `候选定位器正则语法无效（${errMsg(err)}），已丢弃` }; }
+      if (hasObviousReDoS(candidate) || (opts.isSafeRegex && !opts.isSafeRegex(candidate))) {
+        return { healed: false, reason: "候选定位器正则存在回溯风险（ReDoS），已丢弃" };
+      }
     }
     if (!(await opts.verifyCandidate(candidate))) return { healed: false, reason: `候选定位器「${candidate}」未通过 L0 读回硬断言，已丢弃` };
-    if (opts.overridePath) persistLocatorOverride(opts.overridePath, opts.section, opts.fieldKey, candidate);
+    if (opts.overridePath) persistLocatorOverride(opts.overridePath, opts.section, opts.fieldKey, candidate, { isSafeRegex: opts.isSafeRegex });
     return { healed: true, selector: candidate, reason: `自愈定位器「${candidate}」已通过 L0 硬断言并写入本地覆盖表` };
   } catch (err) {
     return { healed: false, reason: `自愈请求失败：${errMsg(err)}` };
   }
 }
 
-export function persistLocatorOverride(overridePath: string, section: WriterSectionKey, fieldKey: string, selector: string): void {
+const FORBIDDEN_OVERRIDE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_WRITER_SECTIONS = new Set<string>(WRITER_SECTION_KEYS);
+
+export function persistLocatorOverride(
+  overridePath: string,
+  section: WriterSectionKey,
+  fieldKey: string,
+  selector: string,
+  opts?: { isSafeRegex?: (pattern: string) => boolean },
+): void {
+  if (!ALLOWED_WRITER_SECTIONS.has(section) || FORBIDDEN_OVERRIDE_KEYS.has(section)) {
+    throw new Error(`EDGE_PACK_INVALID: 非法定位器分组 ${String(section)}`);
+  }
+  if (typeof fieldKey !== "string" || !fieldKey.trim() || FORBIDDEN_OVERRIDE_KEYS.has(fieldKey)) {
+    throw new Error(`EDGE_PACK_INVALID: 非法定位器键名 ${String(fieldKey)}`);
+  }
+  if (/(?:url|template)$/i.test(fieldKey)) {
+    throw new Error(`EDGE_PACK_INVALID: 禁止覆盖 URL 配置键 ${fieldKey}`);
+  }
+  if (typeof selector !== "string" || selector.length > 260 || !selector.trim()) {
+    throw new Error(`EDGE_PACK_INVALID: 定位器值必须为非空字符串且 <= 260 字符 (${section}.${fieldKey})`);
+  }
+  const cleanSelector = selector.trim();
+  if (containsExecutableJsVector(cleanSelector)) {
+    throw new Error(`EDGE_PACK_INVALID: 禁止写入包含可执行脚本特征的定位器 (${section}.${fieldKey})`);
+  }
+  if (/regex$/i.test(fieldKey)) {
+    new RegExp(cleanSelector);
+    if (hasObviousReDoS(cleanSelector) || (opts?.isSafeRegex && !opts.isSafeRegex(cleanSelector))) {
+      throw new Error(`EDGE_PACK_INVALID: 禁止写入存在回溯风险的正则定位器 (${section}.${fieldKey})`);
+    }
+  }
   const parsed = readJsonSafe(overridePath);
-  const writers: Record<string, Record<string, string>> =
-    isRecord(parsed) && isRecord(parsed.writers) ? structuredClone(parsed.writers) as Record<string, Record<string, string>> : {};
+  const writers: Record<string, Record<string, string | string[]>> = {};
+  if (isRecord(parsed) && isRecord(parsed.writers)) {
+    for (const sec of WRITER_SECTION_KEYS) {
+      const rawSec = parsed.writers[sec];
+      if (!isRecord(rawSec)) continue;
+      const copy: Record<string, string | string[]> = {};
+      for (const [k, v] of Object.entries(rawSec)) {
+        if (FORBIDDEN_OVERRIDE_KEYS.has(k)) continue;
+        if (typeof v === "string") copy[k] = v;
+        else if (Array.isArray(v) && v.every((x) => typeof x === "string")) copy[k] = [...v];
+      }
+      writers[sec] = copy;
+    }
+  }
   writers[section] ??= {};
-  writers[section]![fieldKey] = selector;
+  writers[section]![fieldKey] = cleanSelector;
   writeFileAtomic0600(overridePath, JSON.stringify({ updatedAt: new Date().toISOString(), writers }, null, 2), { throwOnError: true });
 }

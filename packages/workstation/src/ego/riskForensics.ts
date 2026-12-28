@@ -19,10 +19,12 @@ import {
   type DoudianShopProfile,
   type DoudianShopRole,
   type EnvStage,
+  type ShopIdExtractRules,
   type WorkstationRuntimeMode,
 } from "@wxtz/shared";
+import { loadValidatedEdgePack } from "../edgePackLoader.ts";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
-import { evalForensicsDrain, evalInPage, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
+import { evalForensicsDrain, evalInPageWithPreamble, serializeSafeEvalArg } from "./in-page/pageCommon.ts";
 
 export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
 export type DoudianOutboundReadAction = "pull_orders" | "reconcile_parcels" | "export_report";
@@ -36,6 +38,7 @@ export function isStealthSessionStateEnabled(): boolean {
 }
 
 export type ForensicsCaptchaDetectMode = "none" | "out" | "error_text" | "detail_text" | "rpc_booking" | "export_verify";
+declare const __SHOP_ID_RULES: ShopIdExtractRules;
 const VALID_CAPTCHA_MODES = new Set<string>(["none", "out", "error_text", "detail_text", "rpc_booking", "export_verify"]);
 export interface ForensicsDrainRuntimeParams {
   incidentsDir: string; captchaMode: ForensicsCaptchaDetectMode; captchaErrRe: string;
@@ -58,86 +61,96 @@ export function buildForensicsDrainParams(
   };
 }
 
-export const READ_PAGE_SHOP_ID_EVAL = evalInPage(() => {
-  try {
-    const w = window as unknown as {
-      __shop_id?: unknown;
-      __INITIAL_USER_INFO__?: {
-        shop_id?: unknown;
-        shopId?: unknown;
-        data?: { id?: unknown; shop_id?: unknown; shopId?: unknown; shop_info?: { shop_id?: unknown; id?: unknown } };
-      };
-      __STORE__GETTERS__?: { user?: { id?: unknown; shop_id?: unknown; shopId?: unknown } };
-      __SSR_CONFIG_ECOM_FXG_ADMIN?: Record<string, { userData?: { user?: { id?: unknown; shop_id?: unknown; shopId?: unknown } } }>;
-      __INITIAL_STATE__?: { user?: { shop_id?: unknown; shopId?: unknown }; shop?: { id?: unknown; shop_id?: unknown; shopId?: unknown } };
-      SlardarConfigContext?: { shop_id?: unknown; shopId?: unknown };
-      Mera?: { shop_id?: unknown; shopId?: unknown };
-    };
-    const pick = (list: unknown[]): string => {
-      for (const c of list) {
-        if (typeof c === "number") {
-          if (Number.isSafeInteger(c) && c > 0) return String(c);
-          continue;
+export function buildReadPageShopIdEval(rules: ShopIdExtractRules): string {
+  const safeKeyRe = /^[A-Za-z0-9_-]{1,64}$/;
+  const safeSegRe = /^[A-Za-z_$][A-Za-z0-9_$-]{0,63}$/;
+  const forbiddenSegs = new Set(["__proto__", "constructor", "prototype", "eval", "Function", "process", "require", "global", "globalThis", "window", "document"]);
+  const filterPaths = (paths: unknown): string[][] =>
+    Array.isArray(paths)
+      ? paths.filter(
+          (p): p is string[] =>
+            Array.isArray(p) && p.length > 0 && p.length <= 8 && p.every((s) => typeof s === "string" && safeSegRe.test(s) && !forbiddenSegs.has(s)),
+        )
+      : [];
+  const sanitizedRules: ShopIdExtractRules = {
+    primaryGlobalPaths: filterPaths(rules?.primaryGlobalPaths),
+    fallbackGlobalPaths: filterPaths(rules?.fallbackGlobalPaths),
+    cookieKeys: Array.isArray(rules?.cookieKeys) ? rules.cookieKeys.filter((k) => typeof k === "string" && safeKeyRe.test(k)) : [],
+    queryKeys: Array.isArray(rules?.queryKeys) ? rules.queryKeys.filter((k) => typeof k === "string" && safeKeyRe.test(k)) : [],
+    invalidLiterals: Array.isArray(rules?.invalidLiterals)
+      ? rules.invalidLiterals.filter((v) => typeof v === "string" && v.trim().length > 0 && v.length <= 32).map((v) => v.trim().toLowerCase())
+      : ["0", "null", "undefined", "nan"],
+    maxLength: typeof rules?.maxLength === "number" && Number.isInteger(rules.maxLength) && rules.maxLength >= 8 && rules.maxLength <= 128 ? rules.maxLength : 64,
+  };
+  const preamble = `const __SHOP_ID_RULES = ${serializeSafeEvalArg(sanitizedRules)};`;
+  const readShopIdFn = (): string => {
+    try {
+      const cfg = __SHOP_ID_RULES;
+      const invalidSet = new Set((cfg.invalidLiterals || []).map((x) => String(x).toLowerCase()));
+      const maxLen = Number.isInteger(cfg.maxLength) && cfg.maxLength > 0 ? cfg.maxLength : 64;
+      const pick = (list: unknown[]): string => {
+        for (const c of list) {
+          if (typeof c === "number") {
+            if (Number.isSafeInteger(c) && c > 0) return String(c);
+            continue;
+          }
+          if (typeof c !== "string") continue;
+          const s = c.trim(), lower = s.toLowerCase();
+          if (s && !invalidSet.has(lower) && s.length <= maxLen) return s;
         }
-        if (typeof c !== "string") continue;
-        const s = c.trim(), lower = s.toLowerCase();
-        if (s && s !== "0" && lower !== "null" && lower !== "undefined" && lower !== "nan" && s.length <= 64) return s;
+        return "";
+      };
+      const walkPath = (root: unknown, segs: readonly string[]): unknown => {
+        let cur: unknown = root;
+        for (const seg of segs) {
+          if (!cur || typeof cur !== "object") return undefined;
+          if (seg === "__proto__" || seg === "constructor" || seg === "prototype") return undefined;
+          if (!Object.prototype.hasOwnProperty.call(cur, seg)) return undefined;
+          cur = (cur as Record<string, unknown>)[seg];
+        }
+        return cur;
+      };
+      const w: unknown = window;
+      const explicitHit = pick((cfg.primaryGlobalPaths || []).map((segs) => walkPath(w, segs)));
+      if (explicitHit) return explicitHit;
+      const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
+      if (ck) {
+        const cookieMap = new Map<string, string>();
+        for (const part of ck.split(";")) {
+          const eqIdx = part.indexOf("=");
+          if (eqIdx <= 0) continue;
+          const name = part.slice(0, eqIdx).trim().toLowerCase();
+          const val = part.slice(eqIdx + 1).trim();
+          if (name && val && !cookieMap.has(name)) cookieMap.set(name, val);
+        }
+        for (const key of cfg.cookieKeys || []) {
+          const rawVal = cookieMap.get(String(key).toLowerCase());
+          if (!rawVal) continue;
+          let decoded = "";
+          try {
+            decoded = decodeURIComponent(rawVal);
+          } catch (err) {
+            console.warn("[forensics] decode cookie shop_id failed:", err instanceof Error ? err.message : String(err));
+            continue;
+          }
+          const hit = pick([decoded]);
+          if (hit) return hit;
+        }
       }
-      return "";
-    };
-    const ui = w.__INITIAL_USER_INFO__, st = w.__INITIAL_STATE__;
-    const ssrUser = w.__SSR_CONFIG_ECOM_FXG_ADMIN?.["fxg-admin"]?.userData?.user;
-    const explicitHit = pick([
-      w.__shop_id,
-      ui?.data?.shop_id,
-      ui?.data?.shopId,
-      ui?.data?.shop_info?.shop_id,
-      ui?.shop_id,
-      ui?.shopId,
-      w.__STORE__GETTERS__?.user?.shop_id,
-      w.__STORE__GETTERS__?.user?.shopId,
-      ssrUser?.shop_id,
-      ssrUser?.shopId,
-      st?.user?.shop_id,
-      st?.user?.shopId,
-      st?.shop?.shop_id,
-      st?.shop?.shopId,
-      w.SlardarConfigContext?.shop_id,
-      w.SlardarConfigContext?.shopId,
-      w.Mera?.shop_id,
-      w.Mera?.shopId,
-    ]);
-    if (explicitHit) return explicitHit;
-    const ck = typeof document !== "undefined" ? String(document.cookie || "") : "";
-    for (const key of ["shop_id", "fxg_shop_id", "ecom_gray_shop_id"]) {
-      const m = new RegExp(`(?:^|;\\s*)${key}=([^;\\s]+)`, "i").exec(ck);
-      if (!m?.[1]) continue;
-      let raw = "";
-      try {
-        raw = decodeURIComponent(m[1]);
-      } catch (err) {
-        console.warn("[forensics] decode cookie shop_id failed:", err instanceof Error ? err.message : String(err));
-        continue;
-      }
-      const hit = pick([raw]);
-      if (hit) return hit;
+      const qsParams = typeof location !== "undefined" ? new URLSearchParams(String(location.search || "")) : null;
+      const qs = pick((cfg.queryKeys || []).map((k) => qsParams?.get(k)));
+      if (qs) return qs;
+      const fallbackHit = pick((cfg.fallbackGlobalPaths || []).map((segs) => walkPath(w, segs)));
+      if (fallbackHit) return fallbackHit;
+    } catch (err) {
+      console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
     }
-    const qsParams = typeof location !== "undefined" ? new URLSearchParams(String(location.search || "")) : null;
-    const qs = pick([qsParams?.get("shop_id"), qsParams?.get("shopId")]);
-    if (qs) return qs;
-    const fallbackHit = pick([
-      ui?.data?.shop_info?.id,
-      ui?.data?.id,
-      w.__STORE__GETTERS__?.user?.id,
-      ssrUser?.id,
-      st?.shop?.id,
-    ]);
-    if (fallbackHit) return fallbackHit;
-  } catch (err) {
-    console.warn("[forensics] read shop_id failed:", err instanceof Error ? err.message : String(err));
-  }
-  return "";
-});
+    return "";
+  };
+  return evalInPageWithPreamble(preamble, readShopIdFn);
+}
+
+export const READ_PAGE_SHOP_ID_EVAL = buildReadPageShopIdEval(loadValidatedEdgePack().shopIdExtract);
 
 function renderForensicsDrainBody(cfgExpr: string): string {
   return `
