@@ -15,7 +15,7 @@ description: Run a machine-readable blueprint manifest via Antigravity run_workf
 1. **确认参数与清单**：
    - 清单路径默认为用户指定的仓库相对路径（例如 `docs/blueprints/bp-08-tail.manifest.json`）。
    - 未明确要求正式修改业务代码前，先以 `dryRun: true` 跑一次只读预检，确认下一张就绪卡、远端无挂起 Open PR 及刹车线状态。
-   - 核查本轮参数：`maxCards`（默认沿用清单内 `maxCardsPerRun`，通常 `5`）、`maxParallel`（默认 `1` 严格串行）、可选 `onlyCardIds`。
+   - 核查本轮参数：`maxCards`（默认沿用清单内 `maxCardsPerRun`，通常 `5`；若用户要求跑完剩余全部必做卡，设为剩余必做卡数，并按各卡 `profile` 预算之和校准 `maxTotalTokens` 与 `maxWallSeconds`）、`maxParallel`（默认 `1` 严格串行）、可选 `onlyCardIds`。
 2. **调用 `run_workflow`**：
    - `ScriptPath`：`<repo-root>/scripts/blueprint/run_blueprint_workflow.py`
    - `Cwd`：`<repo-root>`

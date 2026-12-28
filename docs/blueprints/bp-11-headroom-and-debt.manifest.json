@@ -52,7 +52,7 @@
       "id": "BP11-02",
       "title": "云端蓝图驱动 cli.py/planner.py 与 stitch-intake-insights 加固",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": true,
       "dependsOn": ["BP11-01"],
@@ -74,7 +74,10 @@
       "branch": "fix/bp11-02-blueprint-cli-and-stitch-intake",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-02",
-      "acceptanceSummary": "Closes #191, Closes #194：cli.py verify_merged_receipt 对 rc not in (0, 1) 执行 Fail-Closed，record_card_result 在未合入或刹车时保留 worktree，prepare_worktree 拦截本地未推送分支，SKILL.md 补回模式 A 预算提醒；planner.py 强校验 isCrossRepository is False 与 baseRefName == \"main\"；stitch-intake-insights.mjs 做 id/branch 去重、0 覆盖路径 Fail-Closed、保留归一化 category。补齐先红后绿回归单测。"
+      "acceptanceSummary": "Closes #191, Closes #194：cli.py verify_merged_receipt 对 rc not in (0, 1) 执行 Fail-Closed，record_card_result 在未合入或刹车时保留 worktree，prepare_worktree 拦截本地未推送分支，SKILL.md 补回模式 A 预算提醒；planner.py 强校验 isCrossRepository is False 与 baseRefName == \"main\"；stitch-intake-insights.mjs 做 id/branch 去重、0 覆盖路径 Fail-Closed、保留归一化 category。补齐先红后绿回归单测。",
+      "netProdLines": 49,
+      "cloudBundleBytes": 1004717,
+      "note": "netProdLines +49 (cli.py +32, planner.py 0, stitch-intake-insights.mjs +17; SKILL.md +1/-1). dist/cloud/wxtz-api unchanged at 1,004,717 B (981.17 KiB). check-fix-feedback verified 3/3 test files red on 4bc7038 and green on HEAD."
     },
     {
       "id": "BP11-03",

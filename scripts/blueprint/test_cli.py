@@ -747,6 +747,147 @@ class TestBlueprintCloudCli(unittest.TestCase):
             self.assertFalse(summary["brake"]["stop"])
             self.assertNotIn("OPEN_PR_EXISTS", summary["summary"])
 
+    def test_verify_merged_receipt_fails_closed_on_unexpected_merge_base_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def corrupt_runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if "view" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "state": "MERGED",
+                        "mergeCommit": {"oid": "deadbeef"},
+                        "files": [{"path": "scripts/blueprint/c1.py"}],
+                    }), "")
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "99999999\n", "")
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return cli.CmdResult(128, "", "fatal: Not a valid object name deadbeef")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            ver = cli.verify_merged_receipt(
+                root,
+                {"cardId": "C1", "status": "merged", "prNumber": 61, "summary": "claimed merged"},
+                prev_origin_main_sha="00000000",
+                runner=corrupt_runner,
+            )
+            self.assertEqual(ver["status"], "failed")
+            self.assertIn("rc=128", ver["blockedReason"])
+            self.assertIn("Not a valid object name", ver["blockedReason"])
+
+    def test_record_card_result_preserves_worktree_on_failure_or_brake_and_cleans_on_clean_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = _make_manifest([_make_card("C1", touch_paths=["scripts/blueprint/c1.py"])])
+            _setup_fake_repo(root, manifest)
+            wt_dir = root / ".local-dev" / "blueprint-worktrees" / "bp-cloud-test" / "C1"
+            wt_dir.mkdir(parents=True, exist_ok=True)
+            marker = wt_dir / "debug.log"
+            marker.write_text("keep on fail/brake", encoding="utf-8")
+
+            mode = {"state": "drift"}
+
+            def runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if "view" in cmd:
+                    files = (
+                        [{"path": "scripts/blueprint/c1.py"}, {"path": "packages/cloud/src/runtime/router.ts"}]
+                        if mode["state"] == "drift"
+                        else [{"path": "scripts/blueprint/c1.py"}]
+                    )
+                    return cli.CmdResult(0, json.dumps({
+                        "state": "MERGED",
+                        "mergeCommit": {"oid": "eeee5555"},
+                        "files": files,
+                    }), "")
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "eeee5555\n", "")
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "show"]:
+                    return cli.CmdResult(0, json.dumps(manifest), "")
+                if cmd[:3] == ["git", "worktree", "remove"]:
+                    return cli.CmdResult(1, "", "not a real worktree")
+                if cmd[:3] == ["git", "worktree", "prune"]:
+                    return cli.CmdResult(0, "", "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            rec_failed = cli.record_card_result(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                receipt_raw=json.dumps({"cardId": "C1", "status": "failed", "blockedReason": "test red", "summary": "failed"}),
+                cleanup_wt=True,
+                runner=runner,
+            )
+            self.assertEqual(rec_failed["removedWorktrees"], [])
+            self.assertTrue(marker.is_file())
+
+            rec_drift = cli.record_card_result(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                receipt_raw=json.dumps({"cardId": "C1", "status": "merged", "prNumber": 70, "netProdLines": -1, "summary": "merged"}),
+                prev_origin_main_sha="aaaa1111",
+                cleanup_wt=True,
+                runner=runner,
+            )
+            self.assertTrue(rec_drift["brake"]["stop"])
+            self.assertEqual(rec_drift["removedWorktrees"], [])
+            self.assertTrue(marker.is_file())
+
+            mode["state"] = "clean"
+            rec_clean = cli.record_card_result(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                receipt_raw=json.dumps({"cardId": "C1", "status": "merged", "prNumber": 71, "netProdLines": -1, "summary": "merged"}),
+                prev_origin_main_sha="aaaa1111",
+                cleanup_wt=True,
+                runner=runner,
+            )
+            self.assertFalse(rec_clean["brake"]["stop"])
+            self.assertEqual(rec_clean["removedWorktrees"], [str(wt_dir)])
+            self.assertFalse(wt_dir.exists())
+
+    def test_prepare_worktree_refuses_to_reset_local_branch_ahead_of_origin_main(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            origin_bare = base / "origin.git"
+            repo = base / "repo"
+            subprocess.run(["git", "init", "--bare", str(origin_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin_bare)], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "feat/unpushed"], cwd=repo, check=True, capture_output=True)
+            (repo / "wip.txt").write_text("keep me\n", encoding="utf-8")
+            subprocess.run(["git", "add", "wip.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "wip"], cwd=repo, check=True, capture_output=True)
+            wip_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
+
+            card_unpushed = _make_card("C1", branch="feat/unpushed")
+            with self.assertRaisesRegex(RuntimeError, "ahead of origin/main"):
+                cli.prepare_worktree(repo, "bp-wt", card_unpushed, resume_branch=False)
+
+            after_sha = subprocess.run(
+                ["git", "rev-parse", "refs/heads/feat/unpushed"], cwd=repo, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(after_sha, wip_sha)
+
+            subprocess.run(["git", "branch", "feat/stale", "origin/main"], cwd=repo, check=True)
+            card_stale = _make_card("C2", branch="feat/stale")
+            wt_path = cli.prepare_worktree(repo, "bp-wt", card_stale, resume_branch=False)
+            self.assertTrue(wt_path.is_dir())
+            cli.cleanup_worktree(repo, "bp-wt", card_id="C2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -281,6 +281,82 @@ test("stitch-intake-insights infers formalModels and sets allowNetGrowth=false f
   assert.ok(cards[0].formalModels.includes("webhook-out-of-order"));
 });
 
+test("stitch-intake-insights deduplicates ids/branches, fails closed on zero-path formal scripts, and preserves normalized category", () => {
+  const modelMap = loadFormalModelFileMap(ROOT);
+  const cards = buildBlueprintCardsFromInsights(
+    ROOT,
+    [
+      { id: "dup", title: "First dup", files: ["packages/admin/src/styles.css"], category: "  Performance  " },
+      { id: "dup", title: "Second dup", files: ["packages/admin/src/styles.css"], category: "Cleanup" },
+      {
+        id: "shared-prefix-1234567890-abcdefgh-one",
+        title: "Long one",
+        files: ["packages/admin/src/styles.css"],
+        category: "Security",
+      },
+      {
+        id: "shared-prefix-1234567890-abcdefgh-two",
+        title: "Long two",
+        files: ["packages/admin/src/styles.css"],
+        category: "   ",
+      },
+      { id: "insight-5", title: "Explicit fallback name", files: ["packages/admin/src/styles.css"], category: "a11y" },
+      { id: "", title: "中文标题一", files: ["packages/admin/src/styles.css"], category: "ux" },
+      { title: "中文标题二", files: ["packages/admin/src/styles.css"], category: "ux" },
+    ],
+    { modelFilesMap: modelMap },
+  );
+  assert.equal(cards.length, 7);
+  assert.equal(new Set(cards.map((c) => c.id)).size, 7, `IDs must be unique: ${cards.map((c) => c.id).join(", ")}`);
+  assert.equal(new Set(cards.map((c) => c.branch)).size, 7, `Branches must be unique: ${cards.map((c) => c.branch).join(", ")}`);
+  for (const card of cards) {
+    assert.ok(!card.id.endsWith("-"), `ID must not end with trailing hyphen: ${card.id}`);
+  }
+
+  assert.equal(cards[0].category, "performance");
+  assert.equal(cards[0].allowNetGrowth, true);
+  assert.ok(cards[0].branch.startsWith("fix/"));
+  assert.equal(cards[1].category, "cleanup");
+  assert.equal(cards[1].allowNetGrowth, false);
+  assert.ok(cards[1].branch.startsWith("refactor/"));
+  assert.equal(cards[2].category, "security");
+  assert.equal(cards[3].category, "entropy");
+  assert.equal(cards[4].id, "stitch-insight-5");
+  assert.equal(cards[5].id, "stitch-insight-6");
+  assert.equal(cards[6].id, "stitch-insight-7");
+
+  // Colliding explicit id matching a later non-ASCII fallback slot
+  const cjkCollision = buildBlueprintCardsFromInsights(
+    ROOT,
+    [
+      { id: "insight-2", title: "Preoccupied", files: ["packages/admin/src/styles.css"], category: "a11y" },
+      { title: "无编号中文标题", files: ["packages/admin/src/styles.css"], category: "a11y" },
+    ],
+    { modelFilesMap: modelMap },
+  );
+  assert.equal(new Set(cjkCollision.map((c) => c.id)).size, 2);
+  assert.equal(new Set(cjkCollision.map((c) => c.branch)).size, 2);
+
+  // Zero-path scripts/formal/check-*.mjs must fail closed with requiresHumanGate=true
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stitch-empty-formal-"));
+  try {
+    const formalDir = path.join(tmpDir, "scripts/formal");
+    fs.mkdirSync(formalDir, { recursive: true });
+    fs.writeFileSync(path.join(formalDir, "check-empty-model.mjs"), "export const NOTE = 'no paths';\n");
+    const emptyMap = loadFormalModelFileMap(tmpDir);
+    assert.equal(emptyMap.get("empty-model")?.size, 0);
+    const gated = buildBlueprintCardsFromInsights(
+      tmpDir,
+      [{ id: "ui-1", title: "Adjust button", files: ["packages/admin/src/styles.css"], category: "a11y" }],
+    );
+    assert.equal(gated.length, 1);
+    assert.equal(gated[0].requiresHumanGate, true);
+    assert.equal(gated[0].category, "a11y");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("verify.yml and ai-review.yml wire Gate 0 before install/review while keeping Ruleset job names stable", () => {
   const verifyYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
   assert.equal((verifyYaml.match(/node scripts\/check-stitch-territory\.mjs/g) ?? []).length, 3);

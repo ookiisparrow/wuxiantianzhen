@@ -1930,6 +1930,36 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         self.assertTrue(brake_bad["stop"])
         self.assertEqual(brake_bad["code"], "OPEN_PR_EXISTS")
 
+    def test_stitch_pr_requires_explicit_same_repo_and_main_base_ref(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        territory = planner.load_stitch_territory(repo_root)
+        valid_stitch_pr = {
+            "number": 502,
+            "title": "fix(admin): add aria label",
+            "url": "https://example/502",
+            "headRefName": "stitch/fix-admin-aria",
+            "baseRefName": "main",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "authorLogin": "google-labs-stitch[bot]",
+            "changedFilesCount": 1,
+            "changedFiles": ["packages/admin/src/views/settingsViews.js"],
+        }
+        self.assertTrue(planner.is_verified_territory_s_stitch_pr(valid_stitch_pr, territory))
+
+        invalid_variants = [
+            {k: v for k, v in valid_stitch_pr.items() if k != "isCrossRepository"},
+            {**valid_stitch_pr, "isCrossRepository": None},
+            {**valid_stitch_pr, "isCrossRepository": True},
+            {k: v for k, v in valid_stitch_pr.items() if k != "baseRefName"},
+            {**valid_stitch_pr, "baseRefName": None},
+            {**valid_stitch_pr, "baseRefName": ""},
+            {**valid_stitch_pr, "baseRefName": "   "},
+            {**valid_stitch_pr, "baseRefName": "release/v1"},
+        ]
+        for variant in invalid_variants:
+            self.assertFalse(planner.is_verified_territory_s_stitch_pr(variant, territory), variant)
+
 
 if __name__ == "__main__":
     unittest.main()
