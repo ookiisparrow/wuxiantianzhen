@@ -98,14 +98,31 @@ function Page<
 >(
   opts: T & { data?: D } & ThisType<T & { data: D; setData(patch: Record<string, unknown>, cb?: () => void): void }>,
 ): void;
-interface WxComponentOptions {
-  multipleSlots?: boolean;
-  styleIsolation?: "isolated" | "apply-shared" | "shared" | "page-isolated" | "page-apply-shared" | "page-shared";
-  virtualHost?: boolean;
+interface WxComponentPropertyOption<T = unknown> {
+  type: StringConstructor | NumberConstructor | BooleanConstructor | ArrayConstructor | ObjectConstructor | null;
+  value?: T;
 }
-interface WxComponentPropertyDef {
-  type: StringConstructor | NumberConstructor | BooleanConstructor | ObjectConstructor | ArrayConstructor | null;
-  value?: unknown;
+interface WxComponentOptions<
+  P extends Record<string, unknown> = Record<string, unknown>,
+  D extends Record<string, unknown> = Record<string, unknown>,
+  M extends Record<string, (...args: never[]) => unknown> = Record<string, (...args: never[]) => unknown>,
+> {
+  options?: {
+    multipleSlots?: boolean;
+    styleIsolation?: "isolated" | "apply-shared" | "shared" | "page-isolated" | "page-apply-shared" | "page-shared";
+    virtualHost?: boolean;
+  };
+  externalClasses?: string[];
+  properties?: { [K in keyof P]: WxComponentPropertyOption<P[K]> };
+  data?: D;
+  lifetimes?: {
+    created?: () => void;
+    attached?: () => void;
+    ready?: () => void;
+    detached?: () => void;
+  };
+  observers?: Record<string, (...args: unknown[]) => void>;
+  methods?: M & ThisType<WxComponentInstance<P, D> & M>;
 }
 interface WxComponentInstance<
   P extends Record<string, unknown> = Record<string, unknown>,
@@ -113,19 +130,15 @@ interface WxComponentInstance<
 > {
   properties: P;
   data: D & P;
-  setData(patch: Record<string, unknown>, cb?: () => void): void;
+  setData(patch: Partial<D> & Record<string, unknown>, cb?: () => void): void;
   triggerEvent(name: string, detail?: Record<string, unknown>, options?: { bubbles?: boolean; composed?: boolean; capturePhase?: boolean }): void;
 }
 function Component<
   P extends Record<string, unknown> = Record<string, unknown>,
   D extends Record<string, unknown> = Record<string, unknown>,
   M extends Record<string, (...args: never[]) => unknown> = Record<string, (...args: never[]) => unknown>,
->(opts: {
-  options?: WxComponentOptions;
-  externalClasses?: string[];
-  properties?: Record<string, WxComponentPropertyDef>;
-  data?: D;
-  methods?: M & ThisType<WxComponentInstance<P, D> & M>;
-}): void;
+>(
+  opts: WxComponentOptions<P, D, M> & ThisType<WxComponentInstance<P, D> & M>,
+): void;
 function getApp<T = { globalData?: BuyerGlobalData }>(): T;
 }

@@ -2,20 +2,23 @@
   <view class="card">
     <view class="sec-title">🎫 扫码认领手作作品护照</view>
     <view class="muted-note">扫描包装袋卡二维码或输入袋卡编号，点亮您的专属手工收藏护照，并可指定同一位手艺人复购。</view>
-    <view class="input-label">袋卡编号</view>
-    <input
-      class="code-input"
+    <form-field
+      control-id="bagQrCode"
+      field="bagQrCode"
+      label="袋卡编号"
+      label-class="input-label"
+      input-class="code-input"
       value="{{bagQrCode}}"
       placeholder="例如 ZJ26101-B261220-001"
-      bindinput="onInputBagQrCode"
       confirm-type="done"
-      bindconfirm="onClaimPassport"
+      bind:input="onInputBagQrCode"
+      bind:confirm="onClaimPassport"
     />
     <view class="btn-row">
       <a11y-action class-name="btn-ghost action-btn" label="扫码识别袋卡二维码" bind:action="onScanBagQrCode">📷 扫码识别</a11y-action>
       <a11y-action class-name="btn-primary action-btn" label="{{submitting ? '正在认领护照' : '立即认领护照'}}" disabled="{{submitting}}" bind:action="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</a11y-action>
     </view>
-    <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
+    <form-field wx:if="{{inlineError}}" mode="status" status-tone="error" status-class="err-note" status-text="{{inlineError}}" />
     <button
       wx:if="{{needsPhoneAuth && !isLocalDev}}"
       class="btn-primary auth-btn"
