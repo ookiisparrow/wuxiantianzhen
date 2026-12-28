@@ -450,7 +450,7 @@ export function runReleaseRollback(opts = {}) {
     durationMs: Date.now() - startedAtMs,
     rolledBackAt,
   });
-  if (opts.recordLedger !== false && (!opts.runCmd || typeof opts.recordLedgerFn === "function")) {
+  if (opts.recordLedger !== false) {
     const ledgerEntry = {
       kind: "rollback",
       releaseId,

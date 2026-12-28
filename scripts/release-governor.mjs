@@ -339,7 +339,7 @@ export function detectIncidentsFromHealthCheck(healthJson, nowUtcMs = Date.now()
     found.push({ category: "ledger_mismatch", summary: String(checks.ledgerReconcile.summary ?? "复式账本对账差额 > 0"), detectedAt: ts });
   }
   if (checks.privacyGuard?.status === "red" || checks.blindPrivacy?.status === "red") {
-    const src = checks.privacyGuard ?? checks.blindPrivacy;
+    const src = checks.privacyGuard?.status === "red" ? checks.privacyGuard : checks.blindPrivacy;
     found.push({ category: "blind_privacy_alert", summary: String(src.summary ?? "双盲隐私脱敏告警"), detectedAt: ts });
   }
   if (checks.cloudCrons?.status === "red") {

@@ -14,7 +14,7 @@
  *   apply_indexes -> build_cloud / build_admin -> archive_release -> deploy_fn -> post_fn_probe
  *   -> deploy_hosting_release -> deploy_hosting_entry -> post_hosting_probe
  *   -> deploy_workstation -> post_workstation_probe
- *   (any probe failure immediately blocks downstream rollout and auto-rolls back that stage)
+ *   (any probe failure immediately blocks downstream rollout and auto-rolls back all deployedStages in reverse order, falling back to that stage)
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -110,7 +110,7 @@ export function buildDeployPlan({ target = "all", envId, releaseId = "current", 
       name: "apply_indexes",
       target: "indexes",
       cmd: nodeBin,
-      args: ["scripts/ensure-indexes.mjs", "--apply", "--env-id", envId],
+      args: ["scripts/ensure-indexes.mjs", "--apply", "--no-sparse-unique", "--env-id", envId],
       mutatesCloud: true,
     });
   }
@@ -259,6 +259,7 @@ export async function runReleaseDeploy(opts = {}) {
   const recordHistoryFn = opts.recordHistoryFn ?? (opts.runCmd ? null : appendReleaseHistory);
   const readLedgerFn = opts.readLedgerFn ?? (opts.runCmd ? (() => []) : readReleaseLedger);
   const recordLedgerFn = opts.recordLedgerFn ?? (opts.runCmd ? null : appendReleaseLedger);
+  const authorizeReleaseFn = typeof opts.authorizeReleaseFn === "function" ? opts.authorizeReleaseFn : authorizeRelease;
   const recordWindowAuditFn = opts.recordWindowAuditFn ?? (opts.runCmd ? null : (dir, entry) => {
     fs.mkdirSync(dir, { recursive: true });
     fs.appendFileSync(path.join(dir, WINDOW_OVERRIDE_AUDIT_FILE), `${JSON.stringify(entry)}\n`, "utf8");
@@ -344,7 +345,7 @@ export async function runReleaseDeploy(opts = {}) {
   const governorEntries = readLedgerFn(releasesRoot);
   const governorEval = evaluateReleaseGovernor(governorEntries);
   const riskInfo = classifyReleaseRisk(changedFiles, archiveTargets);
-  const governorAuth = authorizeRelease({
+  const governorAuth = authorizeReleaseFn({
     evaluation: governorEval,
     riskClass: riskInfo.riskClass,
     touchesLedger: riskInfo.touchesLedger,
@@ -370,10 +371,11 @@ export async function runReleaseDeploy(opts = {}) {
     };
   }
   if (!governorAuth.allowed) {
-    steps.push({ name: "confirm_prod_release", status: "failed", mode: governorAuth.mode, stage: governorEval.stage });
+    const blockedAt = confirmProdRelease ? "release_governor" : "confirm_prod_release";
+    steps.push({ name: blockedAt, status: "failed", mode: governorAuth.mode, stage: governorEval.stage });
     return {
       ok: false,
-      blockedAt: "confirm_prod_release",
+      blockedAt,
       releaseId: releaseMeta.releaseId,
       gitSha: releaseMeta.gitSha,
       target,
