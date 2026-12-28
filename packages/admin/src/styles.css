@@ -327,8 +327,10 @@ dialog.modal-dialog::backdrop { background: rgba(17, 24, 39, 0.56); }
 .grouped-row:last-child { border-bottom: none; }
 .grouped-row label, .grouped-row-label { font-size: 14px; font-weight: 500; color: var(--ink); display: block; }
 .grouped-row-desc { display: block; font-size: 12px; color: var(--ink-sub); margin-top: 2px; }
-.grouped-input, .grouped-select { height: 36px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink); font-size: 13px; font-weight: 500; }
-.round-simple-row { display: flex; align-items: center; gap: 8px; }
+.grouped-input, .grouped-select { height: 36px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink); font-size: 13px; font-weight: 500; min-width: 0; max-width: 100%; }
+.round-simple-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.round-simple-row .grouped-input { flex: 1 1 160px; min-width: 0; }
+.round-simple-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .round-simple-label { width: 50px; flex-shrink: 0; font-size: 12px; font-weight: 500; color: var(--ink-sub); }
 .ios-switch {
   appearance: none; position: relative; width: 44px; height: 26px; border-radius: 999px; background: rgba(17,24,39,0.16);
@@ -385,6 +387,7 @@ dialog.modal-dialog::backdrop { background: rgba(17, 24, 39, 0.56); }
   .env-capsule-wrap { position: static; }
   .env-capsule { max-width: 100%; padding: 0 8px; gap: 4px; }
   .env-popover.glass-popover { width: min(344px, calc(100vw - 20px)); left: auto; right: 0; transform-origin: top right; }
+  .round-simple-actions { margin-left: auto; justify-content: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
 @media (prefers-reduced-transparency: reduce) { .glass-topbar, .glass-popover { background: var(--card) !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; } }

@@ -125,25 +125,32 @@ const EXECUTABLE_JS_VECTOR_RE =
 
 const BACKREFERENCE_RE = /\\[1-9]/;
 const COMPACT_URI_SCHEME_RE = /(?:javascript:|vbscript:|data:text\/javascript|data:application\/javascript|data:text\/html|data:image\/svg\+xml|data:application\/xhtml\+xml)/i;
+export const MAX_SAFE_REGEX_REPETITIONS = 25;
 
 export function hasObviousReDoS(pattern: string): boolean {
   if (typeof pattern !== "string" || !pattern || pattern.length > 260) return true;
   if (BACKREFERENCE_RE.test(pattern)) return true;
   let inCharClass = false;
-  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let totalRepetitions = 0;
+  const stack: Array<{ hasQuantifier: boolean }> = [];
   const readQuantifier = (startIdx: number): { isMulti: boolean; endIdx: number } | null => {
     const ch = pattern[startIdx];
-    if (ch === "+" || ch === "*") return { isMulti: true, endIdx: startIdx };
-    if (ch === "?") return { isMulti: false, endIdx: startIdx };
-    if (ch === "{") {
+    let res: { isMulti: boolean; endIdx: number } | null = null;
+    if (ch === "+" || ch === "*") res = { isMulti: true, endIdx: startIdx };
+    else if (ch === "?") res = { isMulti: false, endIdx: startIdx };
+    else if (ch === "{") {
       const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(startIdx));
       if (!m) return null;
       const min = Number(m[1]);
       const hasComma = m[0].includes(",");
       const max = hasComma ? (m[2] ? Number(m[2]) : Number.POSITIVE_INFINITY) : min;
-      return { isMulti: max > 1, endIdx: startIdx + m[0].length - 1 };
+      res = { isMulti: max > 1, endIdx: startIdx + m[0].length - 1 };
     }
-    return null;
+    if (!res) return null;
+    if (pattern[res.endIdx + 1] === "?") {
+      res = { isMulti: res.isMulti, endIdx: res.endIdx + 1 };
+    }
+    return res;
   };
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
@@ -151,7 +158,7 @@ export function hasObviousReDoS(pattern: string): boolean {
     if (inCharClass) { if (ch === "]") inCharClass = false; continue; }
     if (ch === "[") { inCharClass = true; continue; }
     if (ch === "(") {
-      stack.push({ hasQuantifier: false, hasAlternation: false });
+      stack.push({ hasQuantifier: false });
       if (pattern[i + 1] === "?") {
         const rest = pattern.slice(i + 2);
         const namedMatch = /^<(?!=|!)[^>]+>/.exec(rest);
@@ -170,16 +177,13 @@ export function hasObviousReDoS(pattern: string): boolean {
       }
       continue;
     }
-    if (ch === "|") {
-      const top = stack[stack.length - 1];
-      if (top) top.hasAlternation = true;
-      continue;
-    }
     if (ch === ")") {
       const closed = stack.pop();
       if (!closed) return true;
       const q = readQuantifier(i + 1);
       if (q) {
+        totalRepetitions += 1;
+        if (totalRepetitions > MAX_SAFE_REGEX_REPETITIONS) return true;
         if (q.isMulti && closed.hasQuantifier) return true;
         const parent = stack[stack.length - 1];
         if (parent) parent.hasQuantifier = true;
@@ -192,6 +196,8 @@ export function hasObviousReDoS(pattern: string): boolean {
     }
     const q = readQuantifier(i);
     if (q) {
+      totalRepetitions += 1;
+      if (totalRepetitions > MAX_SAFE_REGEX_REPETITIONS) return true;
       const top = stack[stack.length - 1];
       if (top) top.hasQuantifier = true;
       i = q.endIdx;
