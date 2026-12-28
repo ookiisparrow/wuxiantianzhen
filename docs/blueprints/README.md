@@ -1,17 +1,22 @@
 # 蓝图自动推进清单与运行说明
 
-本目录保存蓝图的**机读排班清单**（`*.manifest.json`），与对应中文蓝图（如 [08-模块解耦与局部开发长期蓝图.md](../08-模块解耦与局部开发长期蓝图.md)）配套使用：中文蓝图负责给人和审稿人讲清楚业务与验收背景，清单 JSON 负责给 [planner.py](../../scripts/blueprint/planner.py) 和 [run_blueprint_workflow.py](../../scripts/blueprint/run_blueprint_workflow.py) 做确定性排班、并发冲突检查、单卡分级预算和刹车线拦截。
+本目录保存蓝图的**机读排班清单**（`*.manifest.json`），与对应中文蓝图（如 [08-模块解耦与局部开发长期蓝图.md](../08-模块解耦与局部开发长期蓝图.md)）配套使用：中文蓝图负责给人和审稿人讲清楚业务与验收背景，清单 JSON 负责给 [planner.py](../../scripts/blueprint/planner.py)、[run_blueprint_workflow.py](../../scripts/blueprint/run_blueprint_workflow.py)（桌面端 `run_workflow`）与 [cli.py](../../scripts/blueprint/cli.py)（云端 Devbox CLI）做确定性排班、并发冲突检查、单卡分级预算和刹车线拦截。
 
 ## 1. 启动方式
 
-在 Antigravity 对话里使用 [run-blueprint](../../.agents/skills/run-blueprint/SKILL.md) 技能触发：
+在 Antigravity 对话里使用 [run-blueprint](../../.agents/skills/run-blueprint/SKILL.md) 技能触发，按环境自动择路：
 
-- 先干跑预检（只校验清单、查远端挂起 PR、输出下一波计划，不改任何文件）：
-  `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "dryRun": true}`
-- 正式自动推进（默认 `maxParallel = 1` 严格串行，每张卡在独立 `workspace="share"` 副本中按 `/poteto-mode` 执行、按分级套独立预算、过 12 道门禁与远端复核后合入 `main`）：
-  `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "maxCards": 5}`
+- **桌面端（支持 `run_workflow`）**：
+  - 干跑预检（只校验清单、查远端挂起 PR、输出下一波计划，不改任何文件）：
+    `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "dryRun": true}`
+  - 正式自动推进（默认 `maxParallel = 1` 严格串行，每张卡在独立 `workspace="share"` 副本中执行）：
+    `Args: {"manifestPath": "docs/blueprints/bp-08-tail.manifest.json", "maxCards": 5}`
+- **云端 Devbox（无 `run_workflow`，通过 `cli.py` + 隔离 `git worktree` + `invoke_subagent` 驱动，多卡托管推荐配合 `/goal`）**：
+  - 干跑预检：`./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest docs/blueprints/bp-10-runtime-cage.manifest.json --dry-run`
+  - 正式取卡并准备隔离工作树：`./scripts/with-node.sh npm run blueprint:cloud -- plan --manifest <rel-path> --new-run --prepare-worktree`
+  - 独立 GitHub 核验落盘并清理工作树：`./scripts/with-node.sh npm run blueprint:cloud -- record --manifest <rel-path> --prev-sha <sha> --cleanup-worktree --receipt-file -`
 
-运行日志仅追加写入已忽略的 `.local-dev/blueprint-runs/<blueprintId>.tsv`，不污染工作区；合入后的只读 `Verify` 复核与 TSV 写盘独立于单卡 `Execute` 预算之外，绝不被单卡预算中途掐断。
+运行日志（`.tsv`、`.sqlite`、`.session.json`）与临时 worktree 仅写入已忽略的 `.local-dev/`，不污染工作区；合入后的独立 GitHub 复核与状态落盘均在单卡执行之外完成。
 
 ## 2. 清单写法、卡片分级与同步规则
 

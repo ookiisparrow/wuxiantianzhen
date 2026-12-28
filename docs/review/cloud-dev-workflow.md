@@ -81,6 +81,7 @@ git push -u origin <type>/<short-kebab>
 | 能力项 | 云端 Devbox | 本地 macOS | 说明 |
 |---|---|---|---|
 | 12 道 `verify`、`test:fuzz`、`sim:soak`、6 套 TLA+ | 支持 | 支持 | 完全对齐 GitHub Actions `verify` 与 `formal` 任务 |
+| 蓝图队列自动推进（`/run-blueprint`） | 支持（`cli.py` + `git worktree` + `invoke_subagent`） | 支持（`run_workflow` + `share`） | 均复用 `scripts/blueprint/planner.py` 7 条硬刹车线与 SQLite/TSV；云端无单卡 token 硬熔断，多卡托管推荐配合 `/goal` |
 | 云函数 `Node 20.19` 产物冒烟 | 远端 CI 兜底 | 远端 CI / 本地 nvm | 云端 VM 用 Node 22 快速预检，精确 20.19 由 GitHub Actions `cloud-node20` 把关 |
 | PR 审查与直合 | 远端 `Verify` + DeepSeek（`pr:merge`） | 远端 `Verify` + DeepSeek（`pr:merge`，可选 `--require-claude`） | 均禁 `--admin`、禁裸 `gh pr merge`、均自动强制 `SYNC_COMMIT` 用 `--merge` |
 | 微信开发者工具（`verify:mp` / 真机提审） | 不支持 | 支持 | 仅 macOS 客户端可用 |
