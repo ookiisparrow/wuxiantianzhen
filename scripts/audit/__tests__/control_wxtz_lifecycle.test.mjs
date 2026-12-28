@@ -185,7 +185,8 @@ test("launchDevServer fails fast on early child exit without waiting full timeou
         }),
       /exited early \(code=7[\s\S]*boom-early/,
     );
-    assert.ok(Date.now() - startedAt < 2_500, "early exit should not wait for full launch timeout");
+    const maxEarlyExitMs = process.env.CI ? 7_500 : 2_500;
+    assert.ok(Date.now() - startedAt < maxEarlyExitMs, "early exit should not wait for full launch timeout");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

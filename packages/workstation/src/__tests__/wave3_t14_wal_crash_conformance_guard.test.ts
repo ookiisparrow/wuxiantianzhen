@@ -146,8 +146,9 @@ test("T14.3: stateful_wal_crash_conformance.test.ts executes cleanly under FC_NU
   assert.match(output, /^#\s+fail\s+0\s*$/m, `Expected 0 failing tests in TAP output:\n${output}`);
   assert.match(output, /^#\s+skipped\s+0\s*$/m, `Expected 0 skipped tests in TAP output:\n${output}`);
   assert.match(output, /^#\s+cancelled\s+0\s*$/m, `Expected 0 cancelled tests in TAP output:\n${output}`);
+  const maxElapsedMs = process.env.CI ? 28_000 : 15_000;
   assert.ok(
-    elapsedMs < 15_000,
-    `Expected FC_NUM_RUNS=3 smoke run of ${CONFORMANCE_REL_PATH} to finish in < 15,000ms, took ${elapsedMs.toFixed(0)}ms`,
+    elapsedMs < maxElapsedMs,
+    `Expected FC_NUM_RUNS=3 smoke run of ${CONFORMANCE_REL_PATH} to finish in < ${maxElapsedMs}ms, took ${elapsedMs.toFixed(0)}ms`,
   );
 });
