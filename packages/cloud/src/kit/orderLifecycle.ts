@@ -7,6 +7,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
 import { STATE_MACHINE_COLLECTIONS, atomicPatchStateDoc, findWhereChunked, getManyByIds, type CollectionDocMap, type DbAdapter, type DbReadWrite, type PuttableCollectionName, type StateMachineCollectionName, type TxDbAdapter, type WritableCollectionName } from "./db.ts";
 import { bagStickerId, externalOrderIndexId, newPackageId, paymentId, shipmentId, weaverStockId } from "./ids.ts";
 import { accrueYarnOnShippedTx, refundWeaverDeposit } from "./ledger.ts";
+import { consumeOutboundBlastBudget } from "./config.ts";
 import { findStockDocIdsForOrderReservation, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx } from "./stockLock.ts";
 import { claimPackageReversalCapability, revokePackageActiveOfferTx, transitionDoc, transitionOrderStatus, transitionPackageCancellationTx, transitionPaymentStatus, transitionPhotoReviewTx, type StatusPatchInput } from "./transition.ts";
 import type { PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
@@ -253,12 +254,39 @@ export const raiseRefundFailedAlert = (db: DbAdapter, refDoc: RefundDoc, reason:
   });
 export async function callWxInitiateRefund(
   db: DbAdapter, paymentPort: Pick<PaymentPort, "initiateRefund">,
-  p: { orderId: string; outRefundNo: string; refundFen: Fen; totalFen: Fen; reason: string; errorPrefix?: string; paymentDoc?: PaymentDoc | null },
+  p: { orderId: string; outRefundNo: string; refundFen: Fen; totalFen: Fen; reason: string; errorPrefix?: string; paymentDoc?: PaymentDoc | null; isManualAdminRescue?: boolean; nowUtcMs?: number },
 ): Promise<{ wxRefundId?: string; status?: PaymentRefundStatus }> {
+  if (!Number.isSafeInteger(p.refundFen) || p.refundFen <= 0 || !Number.isSafeInteger(p.totalFen) || p.totalFen <= 0 || p.refundFen > p.totalFen) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退款金额不得超过原支付总额");
+  }
+  if (!p.isManualAdminRescue) {
+    await consumeOutboundBlastBudget(db, { channel: "wx_refund_auto", amountFen: p.refundFen, dedupKey: p.outRefundNo, nowUtcMs: p.nowUtcMs });
+  }
   const payDoc = p.paymentDoc !== undefined ? p.paymentDoc : await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(p.orderId));
   const gw = await paymentPort.initiateRefund({ mchId: payDoc?.mchId ?? "MCH_DEFAULT", outTradeNo: payDoc?.outTradeNo ?? `WXTZ_${p.orderId}`, outRefundNo: p.outRefundNo, refundFen: p.refundFen, totalFen: p.totalFen, reason: p.reason });
   if (gw.status === "ABNORMAL" || gw.status === "CLOSED") throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `${p.errorPrefix ?? "微信退款网关返回异常状态"}：${gw.status}`, { status: gw.status, definitiveFailure: true });
   return { wxRefundId: gw.wxRefundId ?? gw.refundId, status: gw.status };
+}
+export async function tryHoldUnpickedPackageForQuarantine(
+  db: DbAdapter,
+  packageId: string,
+  reason: string,
+  nowUtcMs: number,
+): Promise<boolean> {
+  const pkgId = asPackageId(packageId);
+  return db.transaction(async (tx) => {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+    if (!pkg || TERMINAL_PACKAGE_STATUSES.has(pkg.status) || pkg.status === "manual_hold") return false;
+    if (pkg.status === "shipped" || pkg.status === "signed" || pkg.status === "settled_ready") return false;
+    if (!canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) return false;
+    const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    if (ship && (ship.status === "pickup_scheduled" || ship.status === "in_transit" || ship.status === "signed")) return false;
+    const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", {
+      preHoldStatus: pkg.status,
+      pendingRiskHoldReason: reason.slice(0, 240),
+    }, nowUtcMs);
+    return tr.moved;
+  });
 }
 export async function saveRefundingWxIdIfPresent(db: DbAdapter, refDoc: RefundDoc, wxRefundId: string | undefined): Promise<RefundDoc> {
   if (!wxRefundId || wxRefundId === refDoc.wxRefundId) return (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, refDoc._id)) ?? refDoc;

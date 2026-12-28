@@ -7,7 +7,7 @@ import {
 import { isPlainRecord, pickNonEmptyString } from "./ports/http.ts";
 import { dispatchCloudAction, type ApiResponse, type CloudActionName, type CloudRequestContext, type WebhookSecretsConfig } from "./runtime/router.ts";
 import { WxCloudDbAdapter, type CloudDatabaseLike, type CloudSdkFlavor } from "./runtime/wxCloudAdapter.ts";
-import { CircuitBreaker, defaultShouldCountCircuitFailure } from "./kit/resilience.ts";
+import { CircuitBreaker, consumeOutboundBlastBudget, defaultShouldCountCircuitFailure } from "./kit/resilience.ts";
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
@@ -100,7 +100,14 @@ export function createCloudMainHandler(deps: {
     if (kdConfig) {
       const rawKd = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
       const kdB = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 5, cooldownMs: 45_000, shouldCountFailure: defaultShouldCountCircuitFailure });
-      ports.logistics = { ...rawKd, scheduleDoorstepPickup: (r) => kdB.execute(() => rawKd.scheduleDoorstepPickup(r)), cancelPickup: (...a) => kdB.execute(() => rawKd.cancelPickup(...a)) };
+      ports.logistics = {
+        ...rawKd,
+        scheduleDoorstepPickup: async (r) => {
+          await consumeOutboundBlastBudget(db, { channel: "kuaidi100_pickup_auto", dedupKey: r.thirdOrderId });
+          return kdB.execute(() => rawKd.scheduleDoorstepPickup(r));
+        },
+        cancelPickup: (...a) => kdB.execute(() => rawKd.cancelPickup(...a)),
+      };
     }
     if (wxpayConfig) {
       const rawPay = createWxPayV3PaymentPort(wxpayConfig, { fetchImpl: deps.fetchImpl });
@@ -109,7 +116,16 @@ export function createCloudMainHandler(deps: {
     }
     if (wxOpenConfig) {
       const smsFallback = async () => ({ messageId: "", delivered: false });
-      Object.assign(ports, createWeChatOpenApiPorts(wxOpenConfig, { fetchImpl: deps.fetchImpl, smsFallback }));
+      const wxOpen = createWeChatOpenApiPorts(wxOpenConfig, { fetchImpl: deps.fetchImpl, smsFallback });
+      Object.assign(ports, wxOpen);
+      const rawSms = ports.notify.sendUrgentSms;
+      ports.notify = {
+        ...ports.notify,
+        sendUrgentSms: async (p) => {
+          await consumeOutboundBlastBudget(db, { channel: "urgent_sms" });
+          return rawSms(p);
+        },
+      };
     }
   }
   let cachedWebhookEnvSig: string | undefined, cachedWebhookSecrets: WebhookSecretsConfig | undefined = deps.webhookSecrets;

@@ -550,6 +550,7 @@ function restoreActiveFocus(snap) {
 function computeUnifiedStatus() {
   const recon = STATE.overview?.latestReconcileStatus, reconOk = !recon || (recon.ok === true && Number(recon.mismatchCount ?? 0) === 0);
   const hs = STATE.health?.status || "unknown", dlq = STATE.deadLetters?.length || Number(STATE.health?.checks?.deadLetters?.metrics?.openCount ?? 0);
+  const iqCnt = Number(STATE.health?.checks?.deadLetters?.metrics?.quarantineOpenCount ?? 0);
   const sc = STATE.selfCheckReport || STATE.wsSnapshot?.lastSelfCheck || null, rp = STATE.wsSnapshot?.riskPaused || null;
   const exc = Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions : [];
   if (rp) return { cls: "is-err", label: rp.source === "cloud" ? "后台掉登录" : rp.kind === "auth_expired" ? "抖店掉登录" : "待人工验证", title: rp.reason || (rp.source === "cloud" ? "运营后台登录已过期，请重新登录" : "抖店触发验证，点开查看并恢复") };
@@ -557,7 +558,11 @@ function computeUnifiedStatus() {
     return { cls: "is-err", label: !reconOk ? "账本有差" : sc?.status === "red" ? "体检异常" : exc.length ? `拦截 ${exc.length}` : "云端异常", title: "存在需要查看的运行异常，点开总览处理" };
   }
   if (!STATE.wsOnline) return { cls: "is-offline", label: "助手离线", title: "本机电脑助手未连接，点开查看状态或一键重启" };
-  if (hs === "yellow" || dlq > 0 || sc?.status === "yellow") return { cls: "is-offline", label: dlq > 0 ? `预警(${dlq})` : "有预警", title: "运行存在提醒项，点开查看详情" };
+  if (hs === "yellow" || dlq > 0 || sc?.status === "yellow") {
+    const lbl = iqCnt > 0 && dlq === iqCnt ? `隔离(${iqCnt})` : dlq > 0 ? `预警(${dlq})` : "有预警";
+    const ttl = iqCnt > 0 ? `运行存在 ${iqCnt} 条单单隔离死信（已保护健康订单），点开查看详情` : "运行存在提醒项，点开查看详情";
+    return { cls: "is-offline", label: lbl, title: ttl };
+  }
   return { cls: "", label: "运行正常", title: "云端账本、抖店会话与本机助手均运行正常，点开查看体检总览" };
 }
 

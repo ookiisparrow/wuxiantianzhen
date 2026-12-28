@@ -16,6 +16,7 @@ import {
   type CloudWorkstationSettings, type DailyScheduleSlot, type DailySlotFailureState, type EngineContext,
 } from "./autopilotTypes.ts";
 import { assertEnginePullAllowed } from "./cruiseAndStockOps.ts";
+import { consumeEngineBlastQuota, getEngineRemainingWaveAndHourQuota, recordEngineReadbackOutcome } from "./blastBreaker.ts";
 import { filterActiveExceptionsAfterMaintenance } from "./livenessGuard.ts";
 import { evaluateDailyRelayPlan, isUrgentGroupEligibleNow, shouldMarkReconcileDayDone } from "./scheduleBoundary.ts";
 
@@ -460,6 +461,17 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       st.exceptions = st.exceptions.filter((e) => e.kind !== "dispatch_ready");
       if (st.exceptions.length !== beforeLen) ctx.emit();
     }
+    const maxSubmissionsPerWave = isLiveWrite && submitMode === "full_auto" ? getEngineRemainingWaveAndHourQuota(ctx, "dispatch_submit") : undefined;
+    if (maxSubmissionsPerWave === 0) {
+      const blockedRes: DispatchWaveResult = {
+        driver: st.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 1, haltedEarly: true,
+        details: [{ weaverId: "blast_breaker", weaverNo: "熔断保护", outcome: "blocked", reason: "已达每小时在线寄件上限，本波已熔断跳过", blockKind: "blast_breaker_open" }],
+      };
+      st.lastDispatch = blockedRes;
+      ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "发件出站配额熔断已触发", detail: "本小时在线寄件数量已达上限，已拦停本波自动寄件，请核查订单异常后恢复。" });
+      ctx.notifyHumanAlert("dispatch_blast_breaker", "无限天真 · 发件配额熔断", "本小时在线寄件数量已达上限，已拦停自动寄件", "critical");
+      return blockedRes;
+    }
     let res: DispatchWaveResult;
     try {
       const adapterOpts: WorkstationDispatchWaveOptions = {
@@ -469,6 +481,7 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
           (Boolean(st.activeRunEnvStage) && ctx.getCloudEnvStage() !== st.activeRunEnvStage) ||
           (Boolean(st.activeRunDoudianShopId) && normalizeDoudianShopId(st.config.doudianShopId) !== st.activeRunDoudianShopId),
         ...opts,
+        ...(maxSubmissionsPerWave !== undefined ? { maxSubmissionsPerWave } : {}),
         mode: submitMode,
         lockToken: token,
       };
@@ -489,6 +502,23 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
       throw err;
     }
     st.lastDispatch = res;
+    if (isLiveWrite && res.dispatchedWeavers > 0) {
+      consumeEngineBlastQuota(ctx, { kind: "dispatch_submit", count: res.dispatchedWeavers });
+    }
+    if (isLiveWrite && !opts?.dryRunReset) {
+      const readbackWarnings = (res.details ?? []).filter((d) => d.outcome === "submitted" && /双快照告警|发后校验告警/.test(d.reason ?? ""));
+      const unresolvedCnt = res.unresolvedWaybillOrderIds?.length ?? 0;
+      const failCnt = unresolvedCnt + readbackWarnings.length;
+      if (failCnt > 0) {
+        recordEngineReadbackOutcome(ctx, {
+          ok: false,
+          failureCount: failCnt,
+          reason: unresolvedCnt > 0 ? `已发 ${unresolvedCnt} 笔订单未回读到运单` : readbackWarnings[0]?.reason,
+        });
+      } else if (res.dispatchedWeavers > 0) {
+        recordEngineReadbackOutcome(ctx, { ok: true });
+      }
+    }
     ctx.clearResolvedDispatchWalCardsIfDiskClean();
     if (!opts?.dryRunReset) {
       const submittedWeaverIds = new Set<string>(), submittedWeaverNos = new Set<string>();

@@ -59,6 +59,7 @@ export interface DispatchWriterOptions {
   groups: readonly DoudianDispatchGroupItem[]; liveRefundedOrderIds: readonly string[];
   primaryCarrier: string; fallbackCarrier: string; maxFreightFen: number;
   l1MinConfidence?: number; nowFn?: () => number; interWeaverDelayMs?: number; shouldAbort?: () => boolean;
+  maxSubmissionsPerWave?: number;
   onBeforeWeaverSubmit?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onWeaverNotSubmitted?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onBeforeSubmitClick?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
@@ -179,6 +180,11 @@ export async function runDispatchWaveWriter(
       }
 
       let beforeSubmitCalled = false;
+      if (effectiveMode === "full_auto" && opts.maxSubmissionsPerWave !== undefined && dispatchedWeavers >= opts.maxSubmissionsPerWave) {
+        block(`出站发件熔断：已达本波次/每小时发件上限（${opts.maxSubmissionsPerWave} 单），已中止后续织女发件`, { blockKind: "blast_breaker_open" });
+        haltedEarly = true;
+        break;
+      }
       if (effectiveMode === "full_auto" && !pipelinedSubmit) {
         if (shouldAbort?.()) { haltedEarly = true; break; }
         await opts.onBeforeWeaverSubmit?.(submitHookInfo);
