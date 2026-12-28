@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isBuiltin } from "node:module";
 import path from "node:path";
 import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 import {
@@ -843,6 +844,13 @@ const packageBoundaryRule = {
             });
             return;
           }
+          if (!spec.startsWith(".") && !spec.startsWith("/") && !isBuiltin(spec)) {
+            context.report({
+              node: sourceNode,
+              message: `Package boundary violation: packages/shared production code cannot import external npm package "${spec}". Keep @wxtz/shared zero-dependency so cloud, workstation, admin, and mini-programs share it safely.`,
+            });
+            return;
+          }
         } else if (sourcePkg === "cloud") {
           if (target && target.pkg !== "shared" && target.pkg !== "cloud") {
             context.report({
@@ -856,6 +864,13 @@ const packageBoundaryRule = {
             context.report({
               node: sourceNode,
               message: `Package boundary violation: packages/workstation cannot import "${spec}" (${target.pkg}). Move shared types/utilities to @wxtz/shared (packages/shared/src/index.ts) or call cloud via HTTP API.`,
+            });
+            return;
+          }
+          if (!spec.startsWith(".") && !spec.startsWith("/") && !spec.startsWith("@wxtz/shared") && !isBuiltin(spec)) {
+            context.report({
+              node: sourceNode,
+              message: `Package boundary violation: packages/workstation production code cannot import external npm package "${spec}" because isolated daemon releases (~/.wxtz-workstation/releases/*) only link @wxtz/* workspaces without third-party node_modules. Implement zero-dep logic in @wxtz/shared or keep third-party checks in scripts/ and __tests__/.`,
             });
             return;
           }

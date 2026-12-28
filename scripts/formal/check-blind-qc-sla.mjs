@@ -18,6 +18,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { findFormalToolchain, findJavaInDir, parseJavaMajorVersion } from "./java-locator.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/blind-qc-sla";
@@ -30,7 +31,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-blind-qc-sla-formal/SKILL.md
 export const SYNC_COMMIT = "f0b3e77";
-export const SYNC_COVERED_SHA256 = "fe0ce8fa7539a73e00f380d8d85f0bed5f0276a17a4594c44b5c8a27433c7c49";
+export const SYNC_COVERED_SHA256 = "670d0c015ba6e7f8653ecbe9a52517df0ff5f0341a4876df5f1df70989c71ab9";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/fulfillment/photoReviewOps.ts",
   "packages/cloud/src/services/fulfillment.ts",
@@ -109,6 +110,7 @@ const UNRELATED_HUB_IMPORTS = new Set([
   "packages/shared/src/doudian/autonomy.ts",
   "packages/shared/src/doudian/bizCode.ts",
   "packages/shared/src/doudian/csvParsers.ts",
+  "packages/shared/src/doudian/edgePackSchema.ts",
   "packages/shared/src/doudian/endpoints.ts",
   "packages/shared/src/doudian/extractors.ts",
   "packages/shared/src/doudian/faultClassifier.ts",
@@ -136,78 +138,8 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
-function parseJavaMajorVersion(javaBin) {
-  const res = spawnSync(javaBin, ["-version"], { encoding: "utf8", timeout: 10_000 });
-  if (res.status !== 0) return null;
-  const text = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-  const m = text.match(/version\s+"(\d+)(?:\.(\d+))?/);
-  if (!m) return null;
-  const major = Number(m[1]);
-  return major === 1 && m[2] ? Number(m[2]) : (Number.isFinite(major) ? major : null);
-}
-
-function findJavaInDir(dir) {
-  if (!fs.existsSync(dir)) return null;
-  const exe = process.platform === "win32" ? "java.exe" : "java";
-  for (const c of [path.join(dir, "bin", exe), path.join(dir, "Contents/Home/bin/java")]) {
-    if (fs.existsSync(c)) return c;
-  }
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    for (const rel of [path.join("bin", exe), "Contents/Home/bin/java"]) {
-      const p = path.join(dir, entry.name, rel);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
-function candidateToolsDirs(rootDir) {
-  const dirs = [path.join(rootDir, ".tools/formal")];
-  try {
-    const commonGit = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (commonGit) {
-      const commonRoot = path.resolve(rootDir, commonGit, "..");
-      const fallback = path.join(commonRoot, ".tools/formal");
-      if (!dirs.includes(fallback)) dirs.push(fallback);
-    }
-  } catch { /* non-git temp dir in unit tests */ }
-  return dirs;
-}
-
 export function findToolchain(rootDir = ROOT) {
-  let javaBin = null, javaSource = null, tlaJar = null, jarSha256 = null, jarValid = false;
-  for (const toolsDir of candidateToolsDirs(rootDir)) {
-    const relLabel = toolsDir === path.join(rootDir, ".tools/formal") ? ".tools/formal" : "main worktree .tools/formal";
-    if (!javaBin) {
-      const localJava = findJavaInDir(path.join(toolsDir, "jdk"));
-      const localVer = localJava ? parseJavaMajorVersion(localJava) : null;
-      if (localJava && localVer !== null && localVer >= 11) {
-        javaBin = localJava;
-        javaSource = `${relLabel}/jdk (JDK ${localVer})`;
-      }
-    }
-    if (!jarValid) {
-      const jar = path.join(toolsDir, "tla2tools.jar");
-      if (fs.existsSync(jar) && fs.statSync(jar).isFile()) {
-        const hash = sha256File(jar);
-        if (!tlaJar) { tlaJar = jar; jarSha256 = hash; }
-        if (hash === TLA_SHA256) { tlaJar = jar; jarSha256 = hash; jarValid = true; }
-      }
-    }
-  }
-  if (!javaBin && process.env.JAVA_HOME) {
-    const envJava = findJavaInDir(process.env.JAVA_HOME);
-    const envVer = envJava ? parseJavaMajorVersion(envJava) : null;
-    if (envJava && envVer !== null && envVer >= 11) { javaBin = envJava; javaSource = `JAVA_HOME (JDK ${envVer})`; }
-  }
-  if (!javaBin) {
-    const pathVer = parseJavaMajorVersion("java");
-    if (pathVer !== null && pathVer >= 11) { javaBin = "java"; javaSource = `PATH (JDK ${pathVer})`; }
-  }
-  return { available: Boolean(javaBin && jarValid), javaBin, javaSource, tlaJar, jarSha256, jarValid };
+  return findFormalToolchain(rootDir, { expectedSha256: TLA_SHA256 });
 }
 
 async function downloadFile(url, destPath) {

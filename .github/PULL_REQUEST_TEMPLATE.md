@@ -13,7 +13,7 @@
 - Rollback: <!-- `git revert <sha>` or prior tag/config recovery step; note any DB/migration impact. -->
 
 ## Verification
-- [ ] `./scripts/with-node.sh npm run verify` (all 12 gates green)
+- [ ] `./scripts/with-node.sh npm run verify` (all 13 gates green)
 - [ ] `./scripts/with-node.sh npm run review:ai -- --base origin/main --author-vendor <vendor>` (per [REVIEW_POLICY.md](REVIEW_POLICY.md): no unresolved introduced blockers; `preexisting` → Issue; false positives recorded per `decisions.tsv`)
 - [ ] If touching formal-covered files: `./scripts/with-node.sh npm run formal:<slug>`
 - [ ] If touching `packages/admin`, `router.ts`, or core flows: `verify-wxtz` E2E evidence

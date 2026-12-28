@@ -503,9 +503,8 @@ function renderProductStudioView() {
           <div class="col">${(part.rounds || []).map((rd, i) => {
             const vObj = rd.videoId ? STITCH_VIDEOS.find((v) => v.id === rd.videoId) : null;
             return html`<div class="round-simple-row"><span class="round-simple-label tabular">第 ${i + 1} 圈</span>
-              <input class="grouped-input f1" value="${rd.text}" data-rd-f="${i}:text" data-rd-enter="${i === part.rounds.length - 1 ? "1" : "0"}" placeholder="写这一圈怎么钩…" aria-label="第 ${i + 1} 圈钩法" />
-              ${btn("btn-ghost btn-xs tap-btn", vObj ? "▶ 视频" : "+ 视频", html`data-open-vid-pick="${i}"`)}
-              ${part.rounds.length > 1 ? btn("btn-ghost btn-xs tap-btn", "删除", html`data-rd-op="del:${i}" aria-label="删除第 ${i + 1} 圈"`) : ""}</div>`;
+              <input class="grouped-input f1 min0" value="${rd.text}" data-rd-f="${i}:text" data-rd-enter="${i === part.rounds.length - 1 ? "1" : "0"}" placeholder="写这一圈怎么钩…" aria-label="第 ${i + 1} 圈钩法" />
+              <div class="round-simple-actions">${btn("btn-ghost btn-xs tap-btn", vObj ? "▶ 视频" : "+ 视频", html`data-open-vid-pick="${i}"`)}${part.rounds.length > 1 ? btn("btn-ghost btn-xs tap-btn", "删除", html`data-rd-op="del:${i}" aria-label="删除第 ${i + 1} 圈"`) : ""}</div></div>`;
           })}</div><div class="q-sub">在最后一圈按回车可直接加下一圈</div>`)}
         ${foldBox("抖店发布参数与成本明细（默认继承全店设置）", html`<div id="marginBarMount" class="tabular q-sub fx-b g6">
             <strong class="${marginWarn ? "c-err" : "c-ok"}">${p.isZeroProfitSku ? `零利润款结余 ¥${eco.netProfit.toFixed(2)}` : `每件毛利 ¥${eco.netProfit.toFixed(2)}（${eco.marginPct.toFixed(1)}%）`}</strong>
