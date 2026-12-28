@@ -37,6 +37,27 @@ const TRACKED_SENSITIVE_FILES = [
   ".env.cloud.local",
   ".local-dev/cloudbaserc.prod.deploy.json",
 ];
+const ALLOWED_TRACKED_MD_EXACT = new Set([
+  "AGENTS.md",
+  "CHANGELOG.md",
+  "CLAUDE.md",
+  "README.md",
+  "design/DESIGN.md",
+]);
+const ALLOWED_TRACKED_MD_PATTERNS = [
+  /^\.github\/.+\.md$/i,
+  /^\.agents\/.+\.md$/i,
+  /^docs\/\d{2}-[^/]+\.md$/i,
+  /^docs\/(?:blueprints|research|review)\/.+\.md$/i,
+  /^formal\/[^/]+\/README\.md$/i,
+];
+
+function isAllowedTrackedMarkdownPath(relPath) {
+  const norm = String(relPath ?? "").replace(/\\/g, "/");
+  if (!/\.md$/i.test(norm) || norm.startsWith("archive/")) return true;
+  if (ALLOWED_TRACKED_MD_EXACT.has(norm)) return true;
+  return ALLOWED_TRACKED_MD_PATTERNS.some((re) => re.test(norm));
+}
 const EXPECTED_PROD_WEAVER_APPID = "wx54503a5b14130683";
 const EXPECTED_PROD_CLOUDBASE_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
 
@@ -171,6 +192,27 @@ if (fs.existsSync(path.join(ROOT, ".git"))) {
   } catch (err) {
     const detail = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
     console.error(`[guard:env] FAILED — git ls-files tracked-secret check errored (fail-closed): ${detail}`);
+    process.exit(1);
+  }
+  try {
+    const trackedOut = execFileSync("git", ["-c", "core.quotepath=false", "ls-files", "-z"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    for (const trackedPath of trackedOut.split("\0").filter(Boolean)) {
+      if (!isAllowedTrackedMarkdownPath(trackedPath)) {
+        hits.push({
+          file: trackedPath,
+          label: "Unauthorized tracked Markdown path (allowed: root AGENTS/CHANGELOG/CLAUDE/README, design/DESIGN.md, .github/, .agents/, docs/NN-*.md, docs/{blueprints,research,review}/, formal/*/README.md)",
+          token: trackedPath,
+        });
+      }
+    }
+  } catch (err) {
+    const detail = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+    console.error(`[guard:env] FAILED — git ls-files tracked-markdown whitelist check errored (fail-closed): ${detail}`);
     process.exit(1);
   }
 }

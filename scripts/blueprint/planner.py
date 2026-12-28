@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -113,6 +115,324 @@ VERIFY_MERGE_SCHEMA: dict[str, Any] = {
     },
     "additionalProperties": False,
 }
+
+PR_RESUME_STATUS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["prNumber", "readyToMerge", "ciState", "reviewState", "reason"],
+    "properties": {
+        "prNumber": {"type": "integer"},
+        "headSha": {"type": ["string", "null"]},
+        "readyToMerge": {"type": "boolean"},
+        "ciState": {"type": "string"},
+        "reviewState": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+    "additionalProperties": False,
+}
+
+
+def default_state_db_path(tsv_path: Path) -> Path:
+    return tsv_path.with_suffix(".sqlite")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _connect_state_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            blueprint_id TEXT PRIMARY KEY,
+            consecutive_net_line_growth INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS card_attempts (
+            blueprint_id TEXT NOT NULL,
+            card_id TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_status TEXT,
+            last_pr_number INTEGER,
+            last_pr_url TEXT,
+            last_blocked_reason TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (blueprint_id, card_id)
+        );
+        CREATE TABLE IF NOT EXISTS run_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp_utc TEXT NOT NULL,
+            blueprint_id TEXT NOT NULL,
+            card_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            pr_number INTEGER,
+            pr_url TEXT,
+            merged_sha TEXT,
+            net_prod_lines INTEGER,
+            cloud_bundle_bytes INTEGER,
+            blocked_reason TEXT
+        );
+        """
+    )
+    return conn
+
+
+def load_blueprint_state(
+    db_path: Path,
+    blueprint_id: str,
+    *,
+    create_if_missing: bool = True,
+) -> dict[str, Any]:
+    if not create_if_missing and not db_path.is_file():
+        return {"cardAttempts": {}, "consecutiveNetLineGrowth": 0, "events": []}
+    conn = _connect_state_db(db_path)
+    try:
+        meta_row = conn.execute(
+            "SELECT consecutive_net_line_growth FROM meta WHERE blueprint_id = ?",
+            (blueprint_id,),
+        ).fetchone()
+        streak = int(meta_row["consecutive_net_line_growth"]) if meta_row is not None else 0
+        attempt_rows = conn.execute(
+            "SELECT card_id, attempts FROM card_attempts WHERE blueprint_id = ?",
+            (blueprint_id,),
+        ).fetchall()
+        card_attempts = {str(r["card_id"]): int(r["attempts"]) for r in attempt_rows}
+        event_rows = conn.execute(
+            """
+            SELECT timestamp_utc, blueprint_id, card_id, attempt, status,
+                   pr_number, pr_url, merged_sha, net_prod_lines,
+                   cloud_bundle_bytes, blocked_reason
+            FROM run_events
+            WHERE blueprint_id = ?
+            ORDER BY id ASC
+            """,
+            (blueprint_id,),
+        ).fetchall()
+        events = [
+            {
+                "timestampUtc": r["timestamp_utc"],
+                "blueprintId": r["blueprint_id"],
+                "cardId": r["card_id"],
+                "attempt": r["attempt"],
+                "status": r["status"],
+                "prNumber": r["pr_number"],
+                "prUrl": r["pr_url"],
+                "mergedSha": r["merged_sha"],
+                "netProdLines": r["net_prod_lines"],
+                "cloudBundleBytes": r["cloud_bundle_bytes"],
+                "blockedReason": r["blocked_reason"],
+            }
+            for r in event_rows
+        ]
+        return {
+            "cardAttempts": card_attempts,
+            "consecutiveNetLineGrowth": streak,
+            "events": events,
+        }
+    finally:
+        conn.close()
+
+
+def record_card_attempt(
+    db_path: Path,
+    blueprint_id: str,
+    card_id: str,
+    attempts: int,
+    *,
+    status: str | None = None,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
+    blocked_reason: str | None = None,
+) -> None:
+    now = _utc_now_iso()
+    conn = _connect_state_db(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO card_attempts (
+                    blueprint_id, card_id, attempts, last_status,
+                    last_pr_number, last_pr_url, last_blocked_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(blueprint_id, card_id) DO UPDATE SET
+                    attempts = excluded.attempts,
+                    last_status = COALESCE(excluded.last_status, card_attempts.last_status),
+                    last_pr_number = COALESCE(excluded.last_pr_number, card_attempts.last_pr_number),
+                    last_pr_url = COALESCE(excluded.last_pr_url, card_attempts.last_pr_url),
+                    last_blocked_reason = COALESCE(excluded.last_blocked_reason, card_attempts.last_blocked_reason),
+                    updated_at = excluded.updated_at
+                """,
+                (blueprint_id, card_id, int(attempts), status, pr_number, pr_url, blocked_reason, now),
+            )
+    finally:
+        conn.close()
+
+
+def save_run_event(
+    db_path: Path,
+    blueprint_id: str,
+    row: dict[str, Any],
+    *,
+    consecutive_net_line_growth: int,
+) -> None:
+    now = _utc_now_iso()
+    ts = str(row.get("timestampUtc") or now)
+    card_id = str(row.get("cardId") or "")
+    attempt = int(row.get("attempt") or 0)
+    status = str(row.get("status") or "")
+    pr_number = row.get("prNumber") if _is_int(row.get("prNumber")) else None
+    pr_url = str(row["prUrl"]) if row.get("prUrl") is not None else None
+    merged_sha = str(row["mergedSha"]) if row.get("mergedSha") is not None else None
+    net_prod_lines = row.get("netProdLines") if _is_int(row.get("netProdLines")) else None
+    cloud_bundle_bytes = row.get("cloudBundleBytes") if _is_int(row.get("cloudBundleBytes")) else None
+    blocked_reason = str(row["blockedReason"]) if row.get("blockedReason") is not None else None
+
+    conn = _connect_state_db(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO run_events (
+                    timestamp_utc, blueprint_id, card_id, attempt, status,
+                    pr_number, pr_url, merged_sha, net_prod_lines,
+                    cloud_bundle_bytes, blocked_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    blueprint_id,
+                    card_id,
+                    attempt,
+                    status,
+                    pr_number,
+                    pr_url,
+                    merged_sha,
+                    net_prod_lines,
+                    cloud_bundle_bytes,
+                    blocked_reason,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO card_attempts (
+                    blueprint_id, card_id, attempts, last_status,
+                    last_pr_number, last_pr_url, last_blocked_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(blueprint_id, card_id) DO UPDATE SET
+                    attempts = MAX(card_attempts.attempts, excluded.attempts),
+                    last_status = excluded.last_status,
+                    last_pr_number = COALESCE(excluded.last_pr_number, card_attempts.last_pr_number),
+                    last_pr_url = COALESCE(excluded.last_pr_url, card_attempts.last_pr_url),
+                    last_blocked_reason = excluded.last_blocked_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (blueprint_id, card_id, attempt, status, pr_number, pr_url, blocked_reason, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO meta (blueprint_id, consecutive_net_line_growth, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(blueprint_id) DO UPDATE SET
+                    consecutive_net_line_growth = excluded.consecutive_net_line_growth,
+                    updated_at = excluded.updated_at
+                """,
+                (blueprint_id, max(0, int(consecutive_net_line_growth)), now),
+            )
+    finally:
+        conn.close()
+
+
+def export_run_tsv(db_path: Path, blueprint_id: str, tsv_path: Path) -> None:
+    if not db_path.is_file():
+        return
+    state = load_blueprint_state(db_path, blueprint_id, create_if_missing=False)
+    tsv_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = tsv_path.with_suffix(f"{tsv_path.suffix}.tmp")
+    lines = ["\t".join(TSV_COLUMNS)]
+    for row in state["events"]:
+        lines.append("\t".join(_sanitize_tsv_cell(row.get(col)) for col in TSV_COLUMNS))
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, tsv_path)
+
+
+def classify_open_prs(
+    open_prs: list[dict[str, Any]],
+    next_cards: list[dict[str, Any]] | None,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]]]:
+    if not open_prs:
+        return [], []
+    if not next_cards:
+        return [], list(open_prs)
+
+    cards_by_branch = {
+        str(c["branch"]).strip(): c
+        for c in next_cards
+        if isinstance(c, dict) and _is_nonempty_str(c.get("branch"))
+    }
+    branch_counts: dict[str, int] = {}
+    for pr in open_prs:
+        head = pr.get("headRefName") if isinstance(pr, dict) else None
+        if _is_nonempty_str(head):
+            key = str(head).strip()
+            branch_counts[key] = branch_counts.get(key, 0) + 1
+
+    owned: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    foreign: list[dict[str, Any]] = []
+    for pr in open_prs:
+        head = pr.get("headRefName") if isinstance(pr, dict) else None
+        key = str(head).strip() if _is_nonempty_str(head) else ""
+        card = cards_by_branch.get(key) if key else None
+        if card is not None and branch_counts.get(key, 0) == 1:
+            owned.append((card, pr))
+        else:
+            foreign.append(pr)
+    return owned, foreign
+
+
+def decide_owned_pr_action(
+    pr_status: dict[str, Any],
+    *,
+    attempts: int,
+    max_attempts: int,
+) -> str:
+    if (
+        pr_status.get("readyToMerge") is True
+        and pr_status.get("ciState") == "success"
+        and pr_status.get("reviewState") == "clean"
+    ):
+        return "merge"
+    if attempts < max_attempts:
+        return "repair"
+    return "stop_exhausted"
+
+
+def _is_unexpected_growth(receipt: dict[str, Any], cards_by_id: dict[str, dict[str, Any]]) -> bool:
+    cid = str(receipt.get("cardId", ""))
+    card = cards_by_id.get(cid)
+    if card is not None and card.get("allowNetGrowth") is True:
+        return False
+    return _is_int(receipt.get("netProdLines")) and receipt["netProdLines"] > 0
+
+
+def compute_growth_streak(
+    receipts: list[dict[str, Any]],
+    cards_by_id: dict[str, dict[str, Any]],
+    *,
+    initial_streak: int = 0,
+) -> int:
+    streak = max(0, int(initial_streak))
+    for receipt in receipts:
+        if receipt.get("status") != "merged":
+            continue
+        if _is_unexpected_growth(receipt, cards_by_id):
+            streak += 1
+        else:
+            streak = 0
+    return streak
 
 
 def _is_int(value: Any) -> bool:
@@ -531,6 +851,8 @@ def evaluate_brakes(
     last_receipt: dict[str, Any] | None = None,
     max_cards_override: int | None = None,
     manifest_path: str | None = None,
+    persisted_growth_streak: int = 0,
+    allow_merge_resume_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     brakes = {**DEFAULT_BRAKES, **(manifest.get("brakes") or {})}
     max_cards = max_cards_override if max_cards_override is not None else int(brakes["maxCardsPerRun"])
@@ -538,13 +860,15 @@ def evaluate_brakes(
     cards_by_id = {c["id"]: c for c in manifest.get("cards", []) if isinstance(c, dict) and "id" in c}
 
     if open_prs:
-        pr_nums = [str(p.get("number", "?")) for p in open_prs]
-        return {
-            "stop": True,
-            "code": "OPEN_PR_EXISTS",
-            "reason": f"检测到远端存在未合 Open PR（#{', #'.join(pr_nums)}），已停机防止分支碰撞。",
-            "details": {"openPrs": open_prs},
-        }
+        _, foreign_prs = classify_open_prs(open_prs, next_cards)
+        if foreign_prs:
+            pr_nums = [str(p.get("number", "?")) for p in foreign_prs]
+            return {
+                "stop": True,
+                "code": "OPEN_PR_EXISTS",
+                "reason": f"检测到远端存在非当前待跑卡的未合 Open PR（#{', #'.join(pr_nums)}），已停机防止分支碰撞。",
+                "details": {"openPrs": foreign_prs},
+            }
 
     if last_receipt and last_receipt.get("status") in HUMAN_GATE_RECEIPT_STATUSES:
         return {
@@ -572,7 +896,12 @@ def evaluate_brakes(
                 "details": {"cardIds": gated},
             }
 
-        exhausted_next = [c["id"] for c in next_cards if card_attempts.get(c["id"], 0) >= max_attempts]
+        merge_resume_set = allow_merge_resume_ids or set()
+        exhausted_next = [
+            c["id"]
+            for c in next_cards
+            if c["id"] not in merge_resume_set and card_attempts.get(c["id"], 0) >= max_attempts
+        ]
         if exhausted_next:
             return {
                 "stop": True,
@@ -644,24 +973,24 @@ def evaluate_brakes(
 
     merged_receipts = [r for r in completed_receipts if r.get("status") == "merged"]
     streak_limit = int(brakes["maxConsecutiveNetLineGrowth"])
-    if len(merged_receipts) >= streak_limit:
-        tail = merged_receipts[-streak_limit:]
-
-        def _is_unexpected_growth(receipt: dict[str, Any]) -> bool:
-            cid = str(receipt.get("cardId", ""))
-            card = cards_by_id.get(cid)
-            if card is not None and card.get("allowNetGrowth") is True:
-                return False
-            return _is_int(receipt.get("netProdLines")) and receipt["netProdLines"] > 0
-
-        if all(_is_unexpected_growth(r) for r in tail):
-            detail_pairs = [f"{r.get('cardId')}(+{r.get('netProdLines')})" for r in tail]
-            return {
-                "stop": True,
-                "code": "CONSECUTIVE_NET_LINE_GROWTH",
-                "reason": f"连续 {streak_limit} 张已合入卡片净增生产代码（{', '.join(detail_pairs)}），触发防膨胀停机。",
-                "details": {"cards": detail_pairs},
-            }
+    growth_streak = compute_growth_streak(
+        merged_receipts,
+        cards_by_id,
+        initial_streak=persisted_growth_streak,
+    )
+    if growth_streak >= streak_limit:
+        tail = [
+            r for r in merged_receipts[-streak_limit:] if _is_unexpected_growth(r, cards_by_id)
+        ]
+        detail_pairs = [f"{r.get('cardId')}(+{r.get('netProdLines')})" for r in tail]
+        if persisted_growth_streak > 0 and len(detail_pairs) < streak_limit:
+            detail_pairs.insert(0, f"历史连续+{persisted_growth_streak}")
+        return {
+            "stop": True,
+            "code": "CONSECUTIVE_NET_LINE_GROWTH",
+            "reason": f"连续 {streak_limit} 张已合入卡片净增生产代码（{', '.join(detail_pairs)}），触发防膨胀停机。",
+            "details": {"cards": detail_pairs, "consecutiveNetLineGrowth": growth_streak},
+        }
 
     if len(merged_receipts) >= max_cards:
         return {
@@ -681,27 +1010,41 @@ def record_wave_receipts(
     completed_receipts: list[dict[str, Any]],
     card_attempts: dict[str, int],
     tsv_path: Path,
+    db_path: Path | None = None,
+    persisted_growth_streak: int = 0,
     max_cards_override: int | None = None,
     manifest_path: str | None = None,
 ) -> dict[str, Any]:
+    cards_by_id = {c["id"]: c for c in manifest.get("cards", []) if isinstance(c, dict) and "id" in c}
     first_brake: dict[str, Any] = {"stop": False, "code": None, "reason": "ok", "details": {}}
     for receipt in wave_receipts:
-        append_run_tsv(
-            tsv_path,
-            {
-                "blueprintId": manifest["blueprintId"],
-                "cardId": receipt.get("cardId"),
-                "attempt": card_attempts.get(str(receipt.get("cardId", "")), 1),
-                "status": receipt.get("status"),
-                "prNumber": receipt.get("prNumber"),
-                "prUrl": receipt.get("prUrl"),
-                "mergedSha": receipt.get("mergedSha"),
-                "netProdLines": receipt.get("netProdLines"),
-                "cloudBundleBytes": receipt.get("cloudBundleBytes"),
-                "blockedReason": receipt.get("blockedReason"),
-            },
-        )
+        row = {
+            "timestampUtc": _utc_now_iso(),
+            "blueprintId": manifest["blueprintId"],
+            "cardId": receipt.get("cardId"),
+            "attempt": card_attempts.get(str(receipt.get("cardId", "")), 1),
+            "status": receipt.get("status"),
+            "prNumber": receipt.get("prNumber"),
+            "prUrl": receipt.get("prUrl"),
+            "mergedSha": receipt.get("mergedSha"),
+            "netProdLines": receipt.get("netProdLines"),
+            "cloudBundleBytes": receipt.get("cloudBundleBytes"),
+            "blockedReason": receipt.get("blockedReason"),
+        }
         completed_receipts.append(receipt)
+        current_streak = compute_growth_streak(
+            completed_receipts,
+            cards_by_id,
+            initial_streak=persisted_growth_streak,
+        )
+        if db_path is not None:
+            save_run_event(
+                db_path,
+                manifest["blueprintId"],
+                row,
+                consecutive_net_line_growth=current_streak,
+            )
+        append_run_tsv(tsv_path, row)
         current_brake = evaluate_brakes(
             manifest=manifest,
             open_prs=[],
@@ -710,6 +1053,7 @@ def record_wave_receipts(
             last_receipt=receipt,
             max_cards_override=max_cards_override,
             manifest_path=manifest_path,
+            persisted_growth_streak=persisted_growth_streak,
         )
         if not first_brake["stop"] and current_brake["stop"]:
             first_brake = current_brake
@@ -746,6 +1090,8 @@ def render_card_prompt(
     manifest_path: str,
     base_sha: str,
     is_cloud_devbox: bool = False,
+    resume_pr: dict[str, Any] | None = None,
+    resume_reason: str | None = None,
 ) -> str:
     merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox)
     profile = get_card_profile(card)
@@ -770,13 +1116,26 @@ def render_card_prompt(
         if ref_files
         else ""
     )
+    if resume_pr is not None:
+        pr_num = resume_pr.get("number")
+        pr_url = resume_pr.get("url") or ""
+        reason_line = f"（原因：{resume_reason}）" if resume_reason else ""
+        branch_step = (
+            f"1. **续接已有 Open PR #{pr_num}**{reason_line}（{pr_url}），切勿重置丢弃已有提交：\n"
+            f"   `git fetch origin main {card['branch']} && git checkout -B {card['branch']} origin/{card['branch']}`\n"
+            f"   基准 SHA 参考：`{base_sha}`（先查看 PR #{pr_num} 失败日志与审查评论，最小改动修复并推回同分支）。"
+        )
+    else:
+        branch_step = (
+            f"1. 先同步远端主干并切目标分支：\n"
+            f"   `git fetch origin main && git checkout -B {card['branch']} origin/main`\n"
+            f"   基准 SHA 参考：`{base_sha}`（若远端已前进以最新 `origin/main` 为准）。"
+        )
 
     return f"""先读取 `~/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。
 
 重要前置与隔离约束（你运行在临时 share 工作区，退出后会被自动删除）：
-1. 先同步远端主干并切目标分支：
-   `git fetch origin main && git checkout -B {card['branch']} origin/main`
-   基准 SHA 参考：`{base_sha}`（若远端已前进以最新 `origin/main` 为准）。
+{branch_step}
 2. 先确认隔离工作区依赖就绪：
    - 云端 Devbox：`./scripts/with-node.sh npm run bootstrap:cloud:check`（缺项跑 `bootstrap:cloud`）。
    - 本机 macOS：检查 `node_modules` 与 `.tools/formal/tla2tools.jar`；缺 `node_modules` 时执行 `./scripts/with-node.sh pnpm install --prefer-offline --frozen-lockfile && ./scripts/with-node.sh npm run link:workspaces`；缺 `.tools/formal/tla2tools.jar` 且主仓已有时执行 `MAIN_REPO=$(dirname "$(git rev-parse --git-common-dir)") && [ -d "$MAIN_REPO/.tools/formal" ] && mkdir -p .tools && ln -sfn "$MAIN_REPO/.tools/formal" .tools/formal`。
@@ -805,6 +1164,22 @@ def render_card_prompt(
 - 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，先在 PR 评论贴出 `decisions.tsv` 反证，再通过 `finish` 返回 `status: "needs_human_merge"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。
 
 最终必须调用 `finish` 工具返回符合 schema 的 JSON 回执（`cardId: "{card['id']}"`，准确填报实测 `prNumber`/`prUrl`/`headSha`/`mergedSha`/`netProdLines`/`cloudBundleBytes` 与简短中文 `summary`）。"""
+
+
+def render_merge_owned_pr_prompt(
+    card: dict[str, Any],
+    manifest: dict[str, Any],
+    pr: dict[str, Any],
+    *,
+    is_cloud_devbox: bool = False,
+) -> str:
+    pr_num = pr.get("number")
+    merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox).replace("<pr>", str(pr_num))
+    return f"""蓝图卡片 {card['id']} 的自有分支 Open PR #{pr_num}（`{card['branch']}`）经预检确认远端门禁与审查已全绿。
+禁止修改任何代码或创建新分支，直接执行幂等收尾：
+1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `{merge_cmd}` 完成合入（严禁跳过门禁或使用 `--admin`）。
+2. 如合入成功，从 `gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，立刻调用 `finish` 返回 `status: "merged"`。
+3. 如 `pr:merge` 拒绝（fail-closed），不要绕过，调用 `finish` 返回 `status: "needs_human_merge"` 或 `"failed"` 并写清真实报错。"""
 
 
 def _sanitize_tsv_cell(value: Any) -> str:
