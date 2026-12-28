@@ -82,12 +82,14 @@ type GovernorModule = {
   MAX_INCIDENT_RATE: number;
   STAGE_1_CLEAN_STREAK: number;
   STAGE_2_CLEAN_STREAK: number;
-  classifyReleaseRisk: (changedFiles: string[], targets?: string[]) => {
+  classifyReleaseRisk: (changedFiles: string[] | null, targets?: string[]) => {
     riskClass: "low_static" | "routine_service" | "human_red_line";
     touchesLedger: boolean;
     pureDocsOrTest: boolean;
+    unknownDiff?: boolean;
     reasons: string[];
   };
+  getGitChangedFiles: (rootDir: string, baseRef?: string, headRef?: string) => string[] | null;
   evaluateReleaseGovernor: (entries: Array<Record<string, unknown>>) => {
     stage: number;
     prodArtifactPromotions: number;
@@ -866,6 +868,16 @@ test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 /
   assert.equal(governorMod.classifyReleaseRisk(["packages/cloud/src/services/supplyAndPayout.ts"]).riskClass, "human_red_line");
   assert.equal(governorMod.classifyReleaseRisk([".env.prod"]).riskClass, "human_red_line");
   assert.equal(governorMod.classifyReleaseRisk(["packages/admin/src/styles.css"], ["mp-weaver"]).riskClass, "human_red_line");
+  // Fail-closed: null or empty changedFiles MUST classify as human_red_line + touchesLedger
+  const nullRisk = governorMod.classifyReleaseRisk(null, ["fn"]);
+  assert.equal(nullRisk.riskClass, "human_red_line");
+  assert.equal(nullRisk.touchesLedger, true);
+  assert.equal(nullRisk.unknownDiff, true);
+  const emptyRisk = governorMod.classifyReleaseRisk([], ["fn"]);
+  assert.equal(emptyRisk.riskClass, "human_red_line");
+  assert.equal(emptyRisk.touchesLedger, true);
+  assert.equal(governorMod.getGitChangedFiles(ROOT, "HEAD", "HEAD"), null);
+  assert.equal(governorMod.getGitChangedFiles(ROOT, "nonexistent-ref-bp10-10", "HEAD"), null);
 
   assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "human_red_line", touchesLedger: false, insideWindow: true, confirmProdRelease: false }).allowed, false);
   assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "human_red_line", touchesLedger: false, insideWindow: true, confirmProdRelease: true }).allowed, true);
@@ -922,7 +934,28 @@ test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 /
   });
   assert.equal(probeRb.ok, false);
   assert.equal(probeRb.rolledBack, true);
-  assert.equal(rbLedger.some((e) => e.kind === "rollback"), true);
+  assert.equal(rbLedger.some((e) => e.kind === "rollback" && e.status === "succeeded" && e.rolledBack === true), true);
+
+  // Failed auto-rollback still records rollback outcome truthfully and coerces Error reason
+  const failedRbLedger: Array<Record<string, unknown>> = [];
+  const probeRbFail = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "fn",
+    confirmProdRelease: true,
+    nowUtcMs: daytime,
+    changedFiles: ["packages/cloud/src/services/dispatch.ts"],
+    readLedgerFn: () => p50,
+    recordLedgerFn: (_dir, entry) => { failedRbLedger.push(entry); },
+    probeFn: async () => ({ ok: false, error: new Error("probe boom") as unknown as string }),
+    rollbackFn: async () => ({ ok: false, error: "tcb down" }),
+    checkDeployConfigExists: () => true,
+    runCmd: makeFakeRunner().runCmd,
+  });
+  assert.equal(probeRbFail.ok, false);
+  assert.equal(probeRbFail.rolledBack, false);
+  assert.equal(failedRbLedger[0]?.status, "failed");
+  assert.equal(failedRbLedger[0]?.rolledBack, false);
+  assert.equal(failedRbLedger[0]?.reason, "probe boom");
 
   // 7) release-rollback writes rollback entry to release-ledger.jsonl
   const rbTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-gov-rb-"));

@@ -267,7 +267,7 @@ export async function runReleaseDeploy(opts = {}) {
   const probeFn = typeof opts.probeFn === "function" ? opts.probeFn : (opts.runCmd ? null : runPostDeployProbe);
   const rollbackFn = typeof opts.rollbackFn === "function" ? opts.rollbackFn : (opts.runCmd ? null : runReleaseRollback);
   const releaseMeta = resolveReleaseMeta(rootDir, opts.releaseMeta);
-  const changedFiles = Array.isArray(opts.changedFiles)
+  const changedFiles = opts.changedFiles !== undefined
     ? opts.changedFiles
     : (opts.runCmd ? [] : getGitChangedFiles(rootDir, opts.diffBaseRef, releaseMeta.gitSha === "0000000" ? "HEAD" : releaseMeta.gitSha));
 
@@ -379,7 +379,7 @@ export async function runReleaseDeploy(opts = {}) {
       target,
       envId,
       dryRun: false,
-      confirmed: false,
+      confirmed: confirmProdRelease,
       governor: { stage: governorEval.stage, riskClass: riskInfo.riskClass, touchesLedger: riskInfo.touchesLedger, pureDocsOrTest: riskInfo.pureDocsOrTest, auth: governorAuth },
       steps,
       plan,
@@ -490,13 +490,17 @@ export async function runReleaseDeploy(opts = {}) {
       ? (rolledBack ? `；已自动回滚 ${stagesToRollback.join(", ")} 至上一版冻结归档` : `；自动回滚失败（${rollbackErrors.join("；") || "unknown"}）`)
       : "";
     if (recordLedgerFn) {
+      const reasonText = probeErr instanceof Error ? probeErr.message : String(probeErr || `probe_failed:${stepName}`);
       recordLedgerFn(releasesRoot, {
         kind: "rollback",
         releaseId: releaseMeta.releaseId,
         target: rollbackTarget,
         envId,
         source: "auto_rollback",
-        reason: probeErr || `probe_failed:${stepName}`,
+        status: rolledBack ? "succeeded" : "failed",
+        rolledBack: Boolean(rolledBack),
+        errors: rollbackErrors,
+        reason: reasonText,
         timestamp: new Date(nowUtcMs).toISOString(),
       });
     }

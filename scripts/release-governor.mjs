@@ -108,9 +108,29 @@ function normalizePath(p) {
   return String(p ?? "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
 }
 
-export function classifyReleaseRisk(changedFiles = [], targets = []) {
-  const files = [...new Set(changedFiles.map(normalizePath).filter(Boolean))];
+export function classifyReleaseRisk(changedFiles = null, targets = []) {
   const targetList = Array.isArray(targets) ? targets.map((t) => String(t ?? "").trim()).filter(Boolean) : [];
+  if (!Array.isArray(changedFiles)) {
+    return {
+      riskClass: "human_red_line",
+      touchesLedger: true,
+      pureDocsOrTest: false,
+      unknownDiff: true,
+      reasons: ["无法确定改动文件列表（Fail-Closed 视为人工红线）"],
+      files: [],
+    };
+  }
+  const files = [...new Set(changedFiles.map(normalizePath).filter(Boolean))];
+  if (files.length === 0) {
+    return {
+      riskClass: "human_red_line",
+      touchesLedger: true,
+      pureDocsOrTest: false,
+      unknownDiff: true,
+      reasons: ["改动文件列表为空，无法排除红线/账本风险（Fail-Closed 视为人工红线）"],
+      files: [],
+    };
+  }
   const reasons = [];
 
   if (targetList.some((t) => t === "mp-weaver" || t === "mp-buyer")) {
@@ -341,14 +361,27 @@ export function getGitChangedFiles(rootDir, baseRef, headRef = "HEAD") {
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     }
-    const out = execFileSync("git", ["diff", "--name-only", `${resolvedBase}..${headRef}`], {
+    if (!resolvedBase) return null;
+    const baseSha = execFileSync("git", ["rev-parse", "--verify", `${resolvedBase}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const headSha = execFileSync("git", ["rev-parse", "--verify", `${headRef}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (!baseSha || !headSha || baseSha === headSha) return null;
+    const out = execFileSync("git", ["diff", "--name-only", `${baseSha}..${headSha}`], {
       cwd: rootDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const files = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return files.length > 0 ? files : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
