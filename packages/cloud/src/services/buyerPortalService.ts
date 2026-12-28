@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, classifyGatewayError } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, PACKAGE_STATUS_GROUPS, asOrderId, asPackageId, asPaymentId, asProductId, classifyGatewayError } from "@wxtz/shared";
 import type { Fen, OrderDoc, PaymentDoc, ProductDoc, UserDoc } from "@wxtz/shared";
 import { pickDefaultAddress } from "../kit/address.ts";
 import type { MiniProgramApp } from "../kit/auth.ts";
@@ -30,37 +30,44 @@ export async function listBuyerCatalog(
   db: Db,
   params: { includeSellability: boolean; app?: MP; openid?: string; nowUtcMs: number; isSellableWeaver: (weaver: UserDoc | undefined, nowMs: number) => boolean },
 ): Promise<BuyerCatalogResult> {
-  const { includeSellability, app, openid, nowUtcMs } = params, isAnonSellable = includeSellability && !(openid && app === "mp-buyer");
-  if (isAnonSellable) { const hit = anonCatalogCacheByDb.get(db); if (hit && hit.expiresAt > nowUtcMs) return hit.payload; }
-  const products = (await db.findWhere(COLLECTIONS.PRODUCTS, { isOnSale: true })).sort((a, b) => a.sortOrder - b.sortOrder);
-  const skuCodes = [...new Set(products.map((prod) => prod.skuCode).filter(Boolean))];
-  const rawStocks = await findWhereChunked(db, COLLECTIONS.WEAVER_STOCK, "skuCode", skuCodes, { availableQty: { $gt: 0 } });
-  const stockWeaverMap = await getManyByIds(db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId));
-  const stocks = rawStocks.filter((s) => params.isSellableWeaver(stockWeaverMap.get(s.weaverId), nowUtcMs));
+  const { includeSellability: inc, app, openid, nowUtcMs } = params, C = COLLECTIONS, isAnon = inc && !(openid && app === "mp-buyer");
+  if (isAnon) { const hit = anonCatalogCacheByDb.get(db); if (hit && hit.expiresAt > nowUtcMs) return hit.payload; }
+  const [rawProds, buyer, rawWvs, inFlightPkgs, horizonDays] = await Promise.all([
+    db.findWhere(C.PRODUCTS, { isOnSale: true }),
+    inc ? findOptionalMpBuyer(db, app, openid) : null,
+    inc ? db.findWhere(C.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }) : ([] as UserDoc[]),
+    inc ? db.findWhere(C.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }) : [],
+    inc ? readMiniappHorizon(db) : 3,
+  ]);
+  const products = rawProds.sort((a, b) => a.sortOrder - b.sortOrder);
+  const skus = [...new Set(products.map((p) => p.skuCode).filter(Boolean))];
+  const [rawStocks, styleMap] = await Promise.all([
+    findWhereChunked(db, C.WEAVER_STOCK, "skuCode", skus, { availableQty: { $gt: 0 } }),
+    getManyByIds(db, C.STYLES, inc ? skus : []),
+  ]);
+  const wMap = new Map<string, UserDoc>(rawWvs.map((w) => [w._id, w]));
+  const eSkus = inc ? skus.filter((sku) => styleMap.get(sku)?.requiresEnrollment) : [];
+  const [mMap, enrollments] = await Promise.all([
+    getManyByIds(db, C.USERS, rawStocks.map((s) => s.weaverId).filter((id) => !wMap.has(id))),
+    eSkus.length ? db.findWhere(C.STYLE_ENROLLMENTS, { status: "certified", skuCode: { $in: eSkus } }) : [],
+  ]);
+  const stocks = rawStocks.filter((s) => params.isSellableWeaver(wMap.get(s.weaverId) ?? mMap.get(s.weaverId), nowUtcMs));
   const readyStockBySku: Record<string, number> = {};
   for (const s of stocks) readyStockBySku[s.skuCode] = (readyStockBySku[s.skuCode] ?? 0) + s.availableQty;
-  if (!includeSellability) return { products, readyStockBySku };
-  const [buyer, styleMap, rawWeavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
-    findOptionalMpBuyer(db, app, openid), getManyByIds(db, COLLECTIONS.STYLES, skuCodes),
-    db.findWhere(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-    db.findWhere(COLLECTIONS.ORDER_PACKAGES, { status: { $in: PACKAGE_STATUS_GROUPS.PRE_SEAL_CAPACITY_PIPELINE } }),
-    readMiniappHorizon(db),
-  ]);
-  const weavers = rawWeavers.filter((w) => (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE), enrollSkus = skuCodes.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
-  const enrollments = enrollSkus.length > 0 ? await db.findWhere(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified", skuCode: { $in: enrollSkus } }) : [];
-  const batch = evaluateStyleSellabilityBatch({ products, styleMap, weavers, inFlightPkgs, stocks, enrollments, buyerUserId: buyer?._id, qty: 1, horizonDays: mpHorizonDays, nowUtcMs });
-  const sellabilityByProductId = Object.fromEntries(Object.entries(batch).map(([id, r]) => [id, { sellable: r.sellable, availableReadyUnits: r.availableReadyUnits, ...(r.reason ? { reason: r.reason } : {}) }]));
-  const out: BuyerCatalogResult = { products, readyStockBySku, sellabilityByProductId };
-  if (isAnonSellable) anonCatalogCacheByDb.set(db, { expiresAt: nowUtcMs + 15_000, payload: out });
+  if (!inc) return { products, readyStockBySku };
+  const batch = evaluateStyleSellabilityBatch({ products, styleMap, weavers: rawWvs.filter((w) => (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE), inFlightPkgs, stocks, enrollments, buyerUserId: buyer?._id, qty: 1, horizonDays, nowUtcMs });
+  const out: BuyerCatalogResult = { products, readyStockBySku, sellabilityByProductId: Object.fromEntries(Object.entries(batch).map(([id, r]) => [id, { sellable: r.sellable, availableReadyUnits: r.availableReadyUnits, ...(r.reason && { reason: r.reason }) }])) };
+  if (isAnon) anonCatalogCacheByDb.set(db, { expiresAt: nowUtcMs + 15_000, payload: out });
   return out;
 }
 export async function checkBuyerProductSellability<T>(
   db: Db,
   params: { productId: string; qty: number; app?: MP; openid?: string; nowUtcMs: number },
-  checkFn: (p: { productId: string; buyerUserId?: string; qty: number; mpHorizonDays: number; nowUtcMs: number }) => Promise<T>,
+  checkFn: (p: { productId: string; buyerUserId?: string; qty: number; mpHorizonDays: number; nowUtcMs: number; product?: ProductDoc | null }) => Promise<T>,
 ): Promise<T> {
-  const [buyer, mpHorizonDays] = await Promise.all([findOptionalMpBuyer(db, params.app, params.openid), readMiniappHorizon(db)]);
-  return checkFn({ productId: params.productId, buyerUserId: buyer?._id, qty: params.qty, mpHorizonDays, nowUtcMs: params.nowUtcMs });
+  const { productId, qty, app, openid, nowUtcMs } = params;
+  const [buyer, mpHorizonDays, product] = await Promise.all([findOptionalMpBuyer(db, app, openid), readMiniappHorizon(db), db.get(COLLECTIONS.PRODUCTS, asProductId(productId))]);
+  return checkFn({ productId, buyerUserId: buyer?._id, qty, mpHorizonDays, nowUtcMs, product });
 }
 const pickCfgStr = (raw: unknown, fb?: string) => (typeof raw === "string" && raw.trim() ? raw.trim() : typeof fb === "string" && fb.trim() ? fb.trim() : undefined);
 export async function createBuyerOrderWithPrepay<TCreated extends { reused: boolean; timeExpireIso: string; order: { _id: string; channel?: OrderDoc["channel"]; skuCode: string; createdAt: number; reservedStockDocId?: string }; payment: { _id: string; mchId: string; outTradeNo: string; amountFen: Fen; status?: PaymentDoc["status"]; prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number } }>(
