@@ -114,7 +114,7 @@
       "id": "BP11-04",
       "title": "工作站漂移断路器旁路、出站爆炸熔断持久化与预售禁用态闭环",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": ["BP11-03"],
@@ -141,7 +141,10 @@
       "branch": "fix/bp11-04-workstation-breakers-and-presale",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-04",
-      "acceptanceSummary": "Closes #161, Closes #154, Closes #143, Refs #155（排除 Territory S 的 packages/admin/src/f3b3Views.js）：修复自动同步地址绕过 addressModal 断路器与 awaitingConfirm 误标当日完成；SKU 大小写归一化、waveUsed 透传、tx 内紧急短信预算守卫、系统性 DB IO 低阈值结构化 warn、将 createFileBlastBreakerPersistence 接入 server.ts/autopilotEngine.ts；evalSelectShipMode 透传二级全款预售 disabled。补齐先红后绿回归单测，同步 cron-lease-watchdog 并以 Merge commit 合入。"
+      "acceptanceSummary": "Closes #161, Closes #154, Closes #143, Refs #155（排除 Territory S 的 packages/admin/src/f3b3Views.js）：修复自动同步地址绕过 addressModal 断路器与 awaitingConfirm 误标当日完成；SKU 大小写归一化、waveUsed 透传、tx 内紧急短信预算守卫、系统性 DB IO 低阈值结构化 warn、将 createFileBlastBreakerPersistence 接入 server.ts/autopilotEngine.ts；evalSelectShipMode 透传二级全款预售 disabled。补齐先红后绿回归单测，同步 cron-lease-watchdog 并以 Merge commit 合入。",
+      "netProdLines": 96,
+      "cloudBundleBytes": 1005085,
+      "note": "netProdLines +96 (alerts.ts +3, resilience.ts +11, autopilotEngine.ts -11, listingAndAddressDom.ts +28, blastBreaker.ts +33, cruiseAndStockOps.ts +18, scheduleAndDispatchOps.ts +2, server.ts +12). dist/cloud/wxtz-api 1,004,717 B -> 1,005,085 B (+368 B, 981.53 KiB, 18.47 KiB headroom vs 1,024,000 B). isDispatchWaveCompletedCleanly preserves PR-04 #16 (893adcf) when dispatchedWeavers > 0 while blocking zero-dispatch awaitingConfirm waves. formal:cron-lease-watchdog zero drift (SYNC_COMMIT=f967703); formal:blind-qc-sla synced for transitive alerts.ts change (SYNC_COMMIT=7876128, SYNC_COVERED_SHA256=38c96e9a03ba...)."
     },
     {
       "id": "BP11-05",
