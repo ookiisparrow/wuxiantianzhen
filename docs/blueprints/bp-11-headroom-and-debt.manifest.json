@@ -17,7 +17,7 @@
       "id": "BP11-01",
       "title": "云包契约与索引表字面量减熵破顶",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": false,
       "dependsOn": [],
@@ -43,7 +43,10 @@
       "branch": "refactor/bp11-01-cloud-bundle-slim",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-01",
-      "acceptanceSummary": "紧凑化 indexes.ts 强类型构造函数（保持运行时 CLOUD_INDEX_SPEC 深相等与 IndexedFieldFor<C> 字面量联合类型）；metaContracts.ts 抽取顶层 const 预设 Identifier（保留 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[0]）；payloadValidatorSpecsAdmin/Client.ts 抽取 S/N/B/A/O 与复用 spec Identifier（保留 payloadValidatorSpecsClient.ts 中 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[1]）；压回 dist/cloud/wxtz-api <= 1,005,000 B（腾出 >= 18 KiB 余量），netProdLines < 0，同步 blind-qc-sla 形式化模型并以 Merge commit 合入。"
+      "acceptanceSummary": "紧凑化 indexes.ts 强类型构造函数（保持运行时 CLOUD_INDEX_SPEC 深相等与 IndexedFieldFor<C> 字面量联合类型）；metaContracts.ts 抽取顶层 const 预设 Identifier（保留 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[0]）；payloadValidatorSpecsAdmin/Client.ts 抽取 S/N/B/A/O 与复用 spec Identifier（保留 payloadValidatorSpecsClient.ts 中 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[1]）；压回 dist/cloud/wxtz-api <= 1,005,000 B（腾出 >= 18 KiB 余量），netProdLines < 0，同步 blind-qc-sla 形式化模型并以 Merge commit 合入。",
+      "netProdLines": -185,
+      "cloudBundleBytes": 1004717,
+      "note": "dist/cloud/wxtz-api 1,023,850 B -> 1,004,717 B (-19,133 B, 18.83 KiB headroom). formal:blind-qc-sla passed 5 invariants + 4/4 mutants; indexes.ts and metaContracts.ts are in UNRELATED_HUB_IMPORTS in scripts/formal/check-blind-qc-sla.mjs so SYNC_COMMIT=f0b3e77 and coveredSha256 remain zero-drift."
     },
     {
       "id": "BP11-02",
