@@ -88,7 +88,9 @@ export function decodeJwtSubject(/** @type {string | null | undefined} */ token)
     const p = String(token || "").split(".");
     if (p.length !== 3) return "";
     const b64 = (p[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
-    const parsed = JSON.parse(decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)))));
+    const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     return typeof parsed?.sub === "string" ? parsed.sub : "";
   } catch (err) { console.warn("[admin] decodeJwtSubject failed:", errMsg(err)); return ""; }
 }

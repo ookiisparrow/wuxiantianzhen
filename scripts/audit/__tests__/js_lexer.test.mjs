@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { compactJsWhitespace, decodeJsStringLiteral, lexJsTs, scanJsTsModuleSpecifiers, tokenizeJsTs } from "../js-lexer.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 test("lexJsTs preserves exact UTF-16 length alignment across comments, regexes, templates, shebangs, and CRLF continuations", () => {
   const samples = [
@@ -221,4 +226,26 @@ test("scanJsTsModuleSpecifiers extracts static, dynamic, parenthesized, spread, 
   const withTypes = scanJsTsModuleSpecifiers(sample, { includeRequire: true, includeTypeOnly: true });
   assert.equal(withTypes.specifiers[0]?.cleanSpec, "./type-only.ts");
   assert.equal(withTypes.specifiers[0]?.isTypeOnly, true);
+});
+
+test("BP10-02: gate CLI scripts reject unknown flags via strict util.parseArgs", () => {
+  const cases = [
+    ["scripts/guard-env.mjs", "--relase"],
+    ["scripts/ensure-indexes.mjs", "--unrecognized"],
+    ["scripts/smoke-cloud-artifact.mjs", "--bad-flag"],
+    ["scripts/clean-merged-branches.mjs", "--bad-flag"],
+    ["scripts/formal/check-blind-qc-sla.mjs", "--bad-flag"],
+    ["scripts/formal/check-cron-lease-watchdog.mjs", "--bad-flag"],
+    ["scripts/formal/check-dispatch-reship.mjs", "--bad-flag"],
+    ["scripts/formal/check-order-split-stock.mjs", "--bad-flag"],
+    ["scripts/formal/check-payout-settlement.mjs", "--bad-flag"],
+    ["scripts/formal/check-webhook-out-of-order.mjs", "--bad-flag"],
+  ];
+  for (const [scriptRel, badFlag] of cases) {
+    const res = spawnSync(process.execPath, [path.join(REPO_ROOT, scriptRel), badFlag], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    assert.notEqual(res.status, 0, `${scriptRel} ${badFlag} must exit non-zero under parseArgs({ strict: true })`);
+  }
 });

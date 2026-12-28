@@ -13,6 +13,7 @@ import {
   confirmDouyinPickupCancelled,
   createWeChatOpenApiPorts,
   dispatchOfferId,
+  fetchWithTimeoutAndRetry,
   handleKuaidi100Webhook,
   importDouyinLogisticsCsv,
   mapCarrierToWeChatExpressCompany,
@@ -344,4 +345,37 @@ test("R4-M4-04 & M5-07 & M7-07 & M8-01..05 & M8-09: cancel-only demotion, refund
   );
   assert.equal(ltdPlan.totalSafeQty, 13);
   assert.equal(ltdPlan.taxBrake?.brakeLevel, "normal");
+});
+
+test("BP10-02: fetchWithTimeoutAndRetry short-circuits aborted callerSignal and throws TimeoutError via AbortSignal.timeout", async () => {
+  let called = 0;
+  const aborted = AbortSignal.abort(new DOMException("caller cancelled", "AbortError"));
+  await assert.rejects(
+    () =>
+      fetchWithTimeoutAndRetry(
+        (async () => {
+          called += 1;
+          return new Response("ok", { status: 200 });
+        }) as typeof fetch,
+        "https://example.invalid/ping",
+        { signal: aborted },
+        { idempotent: true, maxRetries: 2, timeoutMs: 200 },
+      ),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+  );
+  assert.equal(called, 0, "must not call fetchImpl when callerSignal is already aborted");
+
+  await assert.rejects(
+    () =>
+      fetchWithTimeoutAndRetry(
+        ((_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+          })) as typeof fetch,
+        "https://example.invalid/slow",
+        {},
+        { timeoutMs: 25, idempotent: false },
+      ),
+    (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+  );
 });

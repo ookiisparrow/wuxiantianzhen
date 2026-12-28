@@ -862,3 +862,19 @@ test("Architecture guard: mp-weaver and mp-buyer never redefine clientPrimitives
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+test("BP10-02: decodeJwtSubject decodes UTF-8 subjects via TextDecoder and rejects malformed UTF-8", async () => {
+  const { decodeJwtSubject } = (await import(new URL("../f3b3Core.js", import.meta.url).href)) as {
+    decodeJwtSubject: (token: string | null | undefined) => string;
+  };
+  const makeJwt = (payloadBytes: Buffer) =>
+    `hdr.${payloadBytes.toString("base64url")}.sig`;
+  assert.equal(
+    decodeJwtSubject(makeJwt(Buffer.from(JSON.stringify({ sub: "林阿姨-管理员" }), "utf8"))),
+    "林阿姨-管理员",
+  );
+  assert.equal(
+    decodeJwtSubject(makeJwt(Buffer.concat([Buffer.from('{"sub":"', "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from('"}', "utf8")]))),
+    "",
+  );
+});

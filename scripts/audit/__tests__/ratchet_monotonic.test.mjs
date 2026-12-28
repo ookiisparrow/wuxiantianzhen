@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { checkRatchet, compareBaselinesMonotonic } from "../ratchet.mjs";
 
 const AUDIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = path.resolve(AUDIT_DIR, "../..");
 const AUDIT_FILES = ["ratchet.mjs", "suppression-guard.mjs", "test-hygiene.mjs", "js-lexer.mjs"];
 
 function runGit(cwd, args) {
@@ -53,6 +54,10 @@ function initRatchetTempRepo(initialBaseline, opts = {}) {
   fs.mkdirSync(path.join(dir, "scripts/audit"), { recursive: true });
   for (const name of AUDIT_FILES) {
     fs.copyFileSync(path.join(AUDIT_DIR, name), path.join(dir, "scripts/audit", name));
+  }
+  const srcNm = path.join(REPO_ROOT, "node_modules");
+  if (fs.existsSync(srcNm)) {
+    fs.symlinkSync(srcNm, path.join(dir, "node_modules"), "dir");
   }
   if (opts.includeBaselineInInit !== false) {
     fs.writeFileSync(

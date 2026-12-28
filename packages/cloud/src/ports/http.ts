@@ -61,18 +61,17 @@ export async function fetchWithTimeoutAndRetry(fetchImpl: typeof fetch, url: str
   const baseDelay = typeof opts?.retryDelayMs === "number" && Number.isFinite(opts.retryDelayMs) && opts.retryDelayMs >= 0 ? opts.retryDelayMs : DEFAULT_HTTP_RETRY_DELAY_MS;
   const callerSignal = init?.signal ?? undefined;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
-    let onCallerAbort: (() => void) | undefined;
-    if (callerSignal) {
-      if (callerSignal.aborted) { clearTimeout(timer); controller.abort(callerSignal.reason); }
-      else { onCallerAbort = () => controller.abort(callerSignal.reason); callerSignal.addEventListener("abort", onCallerAbort, { once: true }); }
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     }
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+    const keepAlive = setTimeout(() => {}, timeoutMs + 50);
     try {
-      const response = await fetchImpl(url, { ...init, signal: controller.signal });
+      const response = await fetchImpl(url, { ...init, signal });
       const rawText = await response.text();
       if (idempotent && RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < maxRetries && !callerSignal?.aborted) {
-        clearTimeout(timer);
-        if (callerSignal && onCallerAbort) callerSignal.removeEventListener("abort", onCallerAbort);
+        clearTimeout(keepAlive);
         await sleepMs(computeRetryDelayMs(baseDelay, attempt));
         continue;
       }
@@ -81,10 +80,10 @@ export async function fetchWithTimeoutAndRetry(fetchImpl: typeof fetch, url: str
         : response;
     } catch (err: unknown) {
       if (!idempotent || attempt >= maxRetries || callerSignal?.aborted) throw err;
+      clearTimeout(keepAlive);
       await sleepMs(computeRetryDelayMs(baseDelay, attempt));
     } finally {
-      clearTimeout(timer);
-      if (callerSignal && onCallerAbort) callerSignal.removeEventListener("abort", onCallerAbort);
+      clearTimeout(keepAlive);
     }
   }
   throw new Error("fetchWithTimeoutAndRetry exhausted attempts unexpectedly");

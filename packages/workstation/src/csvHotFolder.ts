@@ -23,6 +23,10 @@ export const MAX_CSV_HOT_FOLDER_CHUNK_SIZE = 250;
 export const MAX_CLOUD_SHIPPING_BILL_BATCH_SIZE = 5000;
 export const UNPAIRED_ORDERS_DEFER_REASON = "未检测到同批次售后导出表（2 跳），按 Fail-Closed 暂缓订单入库防漏拦退单";
 
+const MAX_XLSX_INFLATE_BYTES = 50 * 1024 * 1024;
+const inflateZipRaw = (buf: Uint8Array, maxBytes?: number) =>
+  zlib.inflateRawSync(buf, { maxOutputLength: Math.max(1, maxBytes ?? MAX_XLSX_INFLATE_BYTES) });
+
 const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
 const SUPPORTED_EXTS = new Set([".csv", ".xlsx", ".zip"]);
 const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|数量非法|金额非法|时间格式非法|运单号为空|缺少账单流水号/;
@@ -264,7 +268,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     const isDuplicateHash = Object.prototype.hasOwnProperty.call(workingHashes, sha256);
     let bundle;
-    try { bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf, maxBytes) => zlib.inflateRawSync(buf, { maxOutputLength: maxBytes ?? 50 * 1024 * 1024 })); }
+    try { bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, inflateZipRaw); }
     catch (err) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
       recordQuarantine(c.filePath, c.fileName, sha256, `解析表格失败 (${errMsg(err)})`);
@@ -326,7 +330,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
         const bytes = fs.readFileSync(c.filePath);
         const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
         if (seenRefundHashes.has(sha256)) continue;
-        const bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf, maxBytes) => zlib.inflateRawSync(buf, { maxOutputLength: maxBytes ?? 50 * 1024 * 1024 }));
+        const bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, inflateZipRaw);
         if (bundle.kind !== "refunds") continue;
         const bundleErrors = Array.isArray((bundle as { errors?: unknown }).errors) ? ((bundle as { errors?: unknown[] }).errors ?? []).map(String).filter(Boolean) : [];
         if (bundleErrors.length > 0 || bundle.warnings.some((w) => FATAL_WARN_RE.test(w))) continue;

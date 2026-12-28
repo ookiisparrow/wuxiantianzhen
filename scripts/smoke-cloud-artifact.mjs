@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scanJsTsModuleSpecifiers } from "./audit/js-lexer.mjs";
 
@@ -127,14 +128,23 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
 
 const isCli = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
-  const args = process.argv.slice(2);
-  let targetDir = DEFAULT_OUT_DIR;
-  let maxColdStartMs = 500;
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--dir" && args[i + 1]) targetDir = args[i + 1];
-    if (args[i]?.startsWith("--dir=")) targetDir = args[i].slice("--dir=".length);
-    if (args[i] === "--max-cold-ms" && args[i + 1]) maxColdStartMs = Number(args[i + 1]);
+  let cli;
+  try {
+    cli = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        dir: { type: "string" },
+        "max-cold-ms": { type: "string" },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+  } catch (err) {
+    console.error(`[smoke:cloud] Invalid CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
+  const targetDir = cli.values.dir ?? DEFAULT_OUT_DIR;
+  const maxColdStartMs = cli.values["max-cold-ms"] !== undefined ? Number(cli.values["max-cold-ms"]) : 500;
   smokeCloudArtifact(targetDir, { maxColdStartMs })
     .then((result) => {
       console.log(JSON.stringify(result, null, 2));

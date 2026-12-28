@@ -2,8 +2,27 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { collectChangedRepoFiles, parseBaseFlag } from "./diff-base.mjs";
+
+let parsedCli;
+try {
+  parsedCli = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      release: { type: "boolean", default: false },
+      base: { type: "string" },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+} catch (err) {
+  console.error(`[guard:env] Invalid CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+const releaseMode = Boolean(parsedCli.values.release);
+const explicitBaseArgs = parsedCli.values.base !== undefined ? ["--base", parsedCli.values.base] : [];
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".zip"]);
@@ -157,7 +176,7 @@ if (fs.existsSync(path.join(ROOT, ".git"))) {
 }
 
 if (fs.existsSync(path.join(ROOT, ".git")) && fs.existsSync(path.join(ROOT, "archive"))) {
-  const explicitBase = parseBaseFlag(process.argv.slice(2), process.env);
+  const explicitBase = parseBaseFlag(explicitBaseArgs, process.env);
   const archiveChanged = collectChangedRepoFiles(ROOT, {
     explicitBase,
     env: process.env,
@@ -174,7 +193,6 @@ if (fs.existsSync(path.join(ROOT, ".git")) && fs.existsSync(path.join(ROOT, "arc
   }
 }
 
-const releaseMode = process.argv.includes("--release");
 const releaseIssues = [];
 
 if (releaseMode) {

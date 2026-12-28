@@ -3,7 +3,14 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
+import {
+  extractBalancedAligned,
+  lexJsTs,
+  lineNumberAtOffset,
+  parseJsTsAst,
+  unwrapAstExpr,
+  walkAst,
+} from "./js-lexer.mjs";
 import { checkSuppressionGuard, isForbiddenApprover } from "./suppression-guard.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
@@ -72,438 +79,187 @@ function addDaysIso(iso, days) {
   return dt.toISOString().slice(0, 10);
 }
 
-function lineNumberAt(src, idx) {
-  let line = 1;
-  for (let i = 0; i < idx && i < src.length; i += 1) {
-    if (src[i] === "\n") line += 1;
-  }
-  return line;
-}
+const NOOP_HANDLER_NAME_RE = /^(?:noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i;
+const TRIVIAL_IDENT_NAMES = new Set(["undefined", "NaN", "Infinity"]);
+const WRAPPER_GLOBAL_NAMES = new Set(["Number", "String", "Boolean", "BigInt", "Object", "Array", "Symbol"]);
+const BUILTIN_NAMESPACE_NAMES = new Set(["Math", "JSON", "Array", "Object"]);
+const PARTIAL_IF_ERR_RE = /error|err\b|fault|abort|cancel|stale|unloaded|seq/i;
 
-function trimAligned(codeOnly, raw) {
-  let start = 0;
-  let end = codeOnly.length;
-  while (start < end && /\s/.test(codeOnly[start])) start += 1;
-  while (end > start && /\s/.test(codeOnly[end - 1])) end -= 1;
-  return { codeOnly: codeOnly.slice(start, end), raw: raw.slice(start, end) };
-}
-
-function stripOuterParensAndTsCasts(codeOnly, raw) {
-  let cur = trimAligned(codeOnly, raw);
-  while (true) {
-    let changed = false;
-    while (cur.codeOnly.startsWith("(") && cur.codeOnly.endsWith(")")) {
-      const b = extractBalancedAligned(cur.codeOnly, cur.raw, 0, "(", ")");
-      if (b && b.endIdx === cur.codeOnly.length - 1) {
-        cur = trimAligned(b.bodyCodeOnly, b.bodyRaw);
-        changed = true;
-      } else {
-        break;
-      }
-    }
-    // Strip trailing top-level TypeScript `as <Type>` or `satisfies <Type>`
-    let depthParen = 0;
-    let depthBrace = 0;
-    let depthBracket = 0;
-    let castIdx = -1;
-    for (let i = 0; i < cur.codeOnly.length; i += 1) {
-      const ch = cur.codeOnly[i];
-      if (ch === "(") depthParen += 1;
-      else if (ch === ")") depthParen -= 1;
-      else if (ch === "{") depthBrace += 1;
-      else if (ch === "}") depthBrace -= 1;
-      else if (ch === "[") depthBracket += 1;
-      else if (ch === "]") depthBracket -= 1;
-      else if (depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
-        const tail = cur.codeOnly.slice(i);
-        const m = tail.match(/^\s+(?:as|satisfies)\s+\S/);
-        if (m && i > 0) {
-          castIdx = i;
-          break;
-        }
-      }
-    }
-    if (castIdx > 0) {
-      cur = trimAligned(cur.codeOnly.slice(0, castIdx), cur.raw.slice(0, castIdx));
-      changed = true;
-    }
-    if (!changed) break;
-  }
+function unwrapExpr(node) {
+  let cur = unwrapAstExpr(node).node;
+  while (cur?.type === "ChainExpression") cur = unwrapAstExpr(cur.expression).node;
   return cur;
 }
 
-const BINARY_OP_GROUPS = Object.freeze([
-  new Set(["??", "||", "&&"]),
-  new Set(["|"]),
-  new Set(["^"]),
-  new Set(["&"]),
-  new Set(["===", "!==", "==", "!="]),
-  new Set(["<=", ">=", "<", ">"]),
-  new Set([">>>", ">>", "<<"]),
-  new Set(["+", "-"]),
-  new Set(["*", "/", "%"]),
-  new Set(["**"]),
-]);
-
-const ALL_BINARY_OPS_SORTED = Object.freeze([
-  "===", "!==", ">>>", "&&=", "||=", "??=", "**=", "<<=", ">>=",
-  "==", "!=", "<=", ">=", ">>", "<<", "&&", "||", "??", "**", "=>",
-  "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?.",
-  "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=",
-]);
-
-function isValueEndChar(ch) {
-  return /[A-Za-z0-9_$)\]}'"`/]/.test(ch);
+function getIdentName(node) {
+  const cur = unwrapExpr(node);
+  return cur?.type === "Identifier" ? cur.name : null;
 }
 
-function findTopLevelBinarySplit(c, r, groupOps) {
-  let dp = 0;
-  let db = 0;
-  let dk = 0;
-  const tokens = [];
-  for (let i = 0; i < c.length; i += 1) {
-    const ch = c[i];
-    if (ch === "(") { dp += 1; continue; }
-    if (ch === ")") { dp -= 1; continue; }
-    if (ch === "{") { db += 1; continue; }
-    if (ch === "}") { db -= 1; continue; }
-    if (ch === "[") { dk += 1; continue; }
-    if (ch === "]") { dk -= 1; continue; }
-    if (dp !== 0 || db !== 0 || dk !== 0) continue;
-    const matched = ALL_BINARY_OPS_SORTED.find((op) => c.startsWith(op, i));
-    if (!matched) continue;
-    if (groupOps.has(matched)) {
-      let prevIdx = i - 1;
-      while (prevIdx >= 0 && /\s/.test(c[prevIdx])) prevIdx -= 1;
-      const isBinaryAddSub = (matched !== "+" && matched !== "-") || (prevIdx >= 0 && isValueEndChar(c[prevIdx]));
-      if (isBinaryAddSub && i > 0 && i + matched.length < c.length) {
-        tokens.push({ start: i, end: i + matched.length });
-      }
-    }
-    i += matched.length - 1;
-  }
-  if (tokens.length === 0) return null;
-  const last = tokens[tokens.length - 1];
-  return {
-    leftCode: c.slice(0, last.start),
-    leftRaw: r.slice(0, last.start),
-    rightCode: c.slice(last.end),
-    rightRaw: r.slice(last.end),
-  };
-}
-
-function findTopLevelTernarySplit(c, r) {
-  let dp = 0;
-  let db = 0;
-  let dk = 0;
-  let qIdx = -1;
-  let qDepth = 0;
-  for (let i = 0; i < c.length; i += 1) {
-    const ch = c[i];
-    if (ch === "(") { dp += 1; continue; }
-    if (ch === ")") { dp -= 1; continue; }
-    if (ch === "{") { db += 1; continue; }
-    if (ch === "}") { db -= 1; continue; }
-    if (ch === "[") { dk += 1; continue; }
-    if (ch === "]") { dk -= 1; continue; }
-    if (dp !== 0 || db !== 0 || dk !== 0) continue;
-    if (ch === "?") {
-      if (c[i + 1] === "?" || c[i + 1] === ".") { i += 1; continue; }
-      if (qIdx < 0) qIdx = i;
-      qDepth += 1;
-    } else if (ch === ":" && qIdx >= 0) {
-      qDepth -= 1;
-      if (qDepth === 0) {
-        return {
-          condCode: c.slice(0, qIdx),
-          condRaw: r.slice(0, qIdx),
-          consCode: c.slice(qIdx + 1, i),
-          consRaw: r.slice(qIdx + 1, i),
-          altCode: c.slice(i + 1),
-          altRaw: r.slice(i + 1),
-        };
-      }
-    }
-  }
-  return null;
-}
-
-function isTrivialTemplateLiteralAligned(c, r, trivialVars = null) {
-  if (!c.startsWith("`") || !c.endsWith("`") || c.length < 2) return false;
-  let i = 1;
-  const end = c.length - 1;
-  while (i < end) {
-    if (c[i] === "$" && c[i + 1] === "{") {
-      const b = extractBalancedAligned(c, r, i + 1, "{", "}");
-      if (!b || b.endIdx >= end) return false;
-      if (!isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, 0, trivialVars)) return false;
-      i = b.endIdx + 1;
-      continue;
-    }
-    if (c[i] !== " " && c[i] !== "\n" && c[i] !== "\r" && c[i] !== "\t") return false;
-    i += 1;
-  }
-  return true;
-}
-
-function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned, depth = 0, trivialVars = null) {
-  if (depth > 16) return false;
-  const cur = stripOuterParensAndTsCasts(codeOnlyRaw, rawAligned);
-  const c = cur.codeOnly;
-  const r = cur.raw;
-  if (!c) return true;
-  if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|void\s+0|void\s+[A-Za-z_$][\w$]*)$/.test(c)) return true;
-  if (trivialVars && trivialVars.has(c)) return true;
-  // Quoted string or no-substitution template literal (codeOnly has quotes with spaces inside)
-  if (/^(?:' *'|" *"|` *`)$/.test(c)) return true;
-  if (isTrivialTemplateLiteralAligned(c, r, trivialVars)) return true;
-  // Promise.resolve(<trivial>)
-  const prMatch = c.match(/^Promise\s*\.\s*resolve\s*\(/);
-  if (prMatch) {
-    const openIdx = prMatch[0].length - 1;
-    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
-    if (b && b.endIdx === c.length - 1) {
-      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw, depth + 1, trivialVars);
-    }
-  }
-  // Primitive coercion wrappers of trivial values: Number(0), String(""), Boolean(0), Object(null)
-  const wrapMatch = c.match(/^(?:Number|String|Boolean|BigInt|Object|Array|Symbol)\s*\(/);
-  if (wrapMatch) {
-    const openIdx = wrapMatch[0].length - 1;
-    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
-    if (b && b.endIdx === c.length - 1) {
-      if (!b.bodyCodeOnly.trim()) return true;
-      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
-    }
-  }
-  const builtinCallMatch = c.match(/^(?:Math|JSON|Array|Object)\s*\.\s*[A-Za-z_$][\w$]*\s*\(/);
-  if (builtinCallMatch) {
-    const openIdx = builtinCallMatch[0].length - 1;
-    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
-    if (b && b.endIdx === c.length - 1) {
-      if (!b.bodyCodeOnly.trim()) return true;
-      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
-    }
-  }
-  // Array literal of trivial literals: [], [null], [0, ""]
-  if (c.startsWith("[") && c.endsWith("]")) {
-    const b = extractBalancedAligned(c, r, 0, "[", "]");
-    if (b && b.endIdx === c.length - 1) {
-      if (!b.bodyCodeOnly.trim()) return true;
-      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
-    }
-  }
-  // Object literal (nested allowed) of trivial literals: { ok: false, result: { stage: "skipped" } }
-  if (c.startsWith("{") && c.endsWith("}")) {
-    const b = extractBalancedAligned(c, r, 0, "{", "}");
-    if (b && b.endIdx === c.length - 1) {
-      if (!b.bodyCodeOnly.trim()) return true;
-      const props = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
-      return props.every((p) => {
-        const trimmed = trimAligned(p.codeOnly, p.raw);
-        let colonIdx = -1;
-        let dp = 0;
-        let db = 0;
-        let dk = 0;
-        for (let i = 0; i < trimmed.codeOnly.length; i += 1) {
-          const ch = trimmed.codeOnly[i];
-          if (ch === "(") dp += 1;
-          else if (ch === ")") dp -= 1;
-          else if (ch === "{") db += 1;
-          else if (ch === "}") db -= 1;
-          else if (ch === "[") dk += 1;
-          else if (ch === "]") dk -= 1;
-          else if (ch === ":" && dp === 0 && db === 0 && dk === 0) {
-            colonIdx = i;
-            break;
-          }
-        }
-        if (colonIdx < 0) return false;
-        const keyCode = trimmed.codeOnly.slice(0, colonIdx).trim();
-        if (!/^(?:[A-Za-z_$][\w$]*|' *'|" *")$/.test(keyCode)) return false;
-        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1), depth + 1, trivialVars);
-      });
-    }
-  }
-  // Comma sequence expression of trivial expressions: (0, 0)
-  const commaParts = splitTopLevelCommasAligned(c, r);
-  if (commaParts.length > 1) {
-    return commaParts.every((p) => p.codeOnly.trim().length > 0 && isTrivialLiteralExprAligned(p.codeOnly, p.raw, depth + 1, trivialVars));
-  }
-  // Ternary expression of trivial expressions: true ? 0 : 1
-  const tern = findTopLevelTernarySplit(c, r);
-  if (tern) {
-    return (
-      isTrivialLiteralExprAligned(tern.condCode, tern.condRaw, depth + 1, trivialVars)
-      && isTrivialLiteralExprAligned(tern.consCode, tern.consRaw, depth + 1, trivialVars)
-      && isTrivialLiteralExprAligned(tern.altCode, tern.altRaw, depth + 1, trivialVars)
-    );
-  }
-  // Binary constant expression of trivial expressions: 0 + 0, "" + "", null ?? []
-  for (const groupOps of BINARY_OP_GROUPS) {
-    const bin = findTopLevelBinarySplit(c, r, groupOps);
-    if (bin) {
-      return (
-        isTrivialLiteralExprAligned(bin.leftCode, bin.leftRaw, depth + 1, trivialVars)
-        && isTrivialLiteralExprAligned(bin.rightCode, bin.rightRaw, depth + 1, trivialVars)
+function isTrivialLiteralAst(node, trivialVars = null, depth = 0) {
+  if (!node || depth > 16) return false;
+  const cur = unwrapExpr(node);
+  if (!cur) return false;
+  switch (cur.type) {
+    case "Literal":
+      return true;
+    case "Identifier":
+      return TRIVIAL_IDENT_NAMES.has(cur.name) || Boolean(trivialVars?.has(cur.name));
+    case "TemplateLiteral":
+      return (cur.expressions ?? []).every((e) => isTrivialLiteralAst(e, trivialVars, depth + 1));
+    case "ArrayExpression":
+      return (cur.elements ?? []).every((el) => !el || (el.type !== "SpreadElement" && isTrivialLiteralAst(el, trivialVars, depth + 1)));
+    case "ObjectExpression":
+      return (cur.properties ?? []).every((prop) =>
+        prop?.type === "Property" && !prop.computed && isTrivialLiteralAst(prop.value, trivialVars, depth + 1),
       );
+    case "SequenceExpression":
+      return (cur.expressions ?? []).every((e) => isTrivialLiteralAst(e, trivialVars, depth + 1));
+    case "ConditionalExpression":
+      return (
+        isTrivialLiteralAst(cur.test, trivialVars, depth + 1) &&
+        isTrivialLiteralAst(cur.consequent, trivialVars, depth + 1) &&
+        isTrivialLiteralAst(cur.alternate, trivialVars, depth + 1)
+      );
+    case "BinaryExpression":
+    case "LogicalExpression":
+      return (
+        isTrivialLiteralAst(cur.left, trivialVars, depth + 1) &&
+        isTrivialLiteralAst(cur.right, trivialVars, depth + 1)
+      );
+    case "UnaryExpression":
+      return (
+        (cur.operator === "!" || cur.operator === "~" || cur.operator === "+" || cur.operator === "-" || cur.operator === "typeof" || cur.operator === "void") &&
+        isTrivialLiteralAst(cur.argument, trivialVars, depth + 1)
+      );
+    case "CallExpression": {
+      const callee = unwrapExpr(cur.callee);
+      const args = cur.arguments ?? [];
+      if (args.some((a) => a?.type === "SpreadElement")) return false;
+      const argsTrivial = args.every((a) => isTrivialLiteralAst(a, trivialVars, depth + 1));
+      if (!argsTrivial) return false;
+      if (callee?.type === "Identifier" && WRAPPER_GLOBAL_NAMES.has(callee.name)) return true;
+      if (callee?.type === "MemberExpression" && !callee.computed && callee.object?.type === "Identifier" && callee.property?.type === "Identifier") {
+        if (callee.object.name === "Promise" && callee.property.name === "resolve") return true;
+        if (BUILTIN_NAMESPACE_NAMES.has(callee.object.name)) return true;
+      }
+      return false;
     }
+    default:
+      return false;
   }
-  // Unary prefix expression of trivial expression: !0, ~0, +0, -0, typeof null, void (0 + 0)
-  const unaryM = c.match(/^(?:!|~|\+(?!\+)|-(?!-)|typeof\s+|void\s+)/);
-  if (unaryM) {
-    const restC = c.slice(unaryM[0].length);
-    const restR = r.slice(unaryM[0].length);
-    if (restC.trim().length > 0) {
-      return isTrivialLiteralExprAligned(restC, restR, depth + 1, trivialVars);
-    }
+}
+
+function isFalseOrNullishLiteralAst(node) {
+  const cur = unwrapExpr(node);
+  if (!cur) return false;
+  if (cur.type === "Literal") {
+    return cur.value === false || cur.value === 0 || cur.value === null || cur.value === "" || Number.isNaN(cur.value);
+  }
+  if (cur.type === "Identifier") return cur.name === "undefined" || cur.name === "NaN";
+  if (cur.type === "TemplateLiteral") return (cur.expressions ?? []).length === 0 && (cur.quasis?.[0]?.value?.cooked ?? "") === "";
+  if (cur.type === "UnaryExpression" && cur.operator === "!") {
+    const inner = unwrapExpr(cur.argument);
+    return inner?.type === "Literal" && (inner.value === true || inner.value === 1);
   }
   return false;
 }
 
-function splitTopLevelStatementsAligned(codeOnly, raw) {
-  const stmts = [];
-  let dp = 0;
-  let db = 0;
-  let dk = 0;
-  let start = 0;
-  for (let i = 0; i < codeOnly.length; i += 1) {
-    const ch = codeOnly[i];
-    if (ch === "(") dp += 1;
-    else if (ch === ")") dp -= 1;
-    else if (ch === "{") db += 1;
-    else if (ch === "}") db -= 1;
-    else if (ch === "[") dk += 1;
-    else if (ch === "]") dk -= 1;
-    else if (ch === ";" && dp === 0 && db === 0 && dk === 0) {
-      const seg = trimAligned(codeOnly.slice(start, i), raw.slice(start, i));
-      if (seg.codeOnly.length > 0) stmts.push(seg);
-      start = i + 1;
+function astMentionsIdent(node, targetName) {
+  if (!node || !targetName) return false;
+  let found = false;
+  walkAst(node, (n, parent) => {
+    if (found) return false;
+    if (n.type === "Identifier" && n.name === targetName) {
+      if (parent?.type === "MemberExpression" && !parent.computed && parent.property === n) return;
+      if (parent?.type === "Property" && !parent.computed && !parent.shorthand && parent.key === n) return;
+      found = true;
+      return false;
     }
-  }
-  const tail = trimAligned(codeOnly.slice(start), raw.slice(start));
-  if (tail.codeOnly.length > 0) stmts.push(tail);
-  return stmts;
+  });
+  return found;
 }
 
-function isConsequentOnlyThrowOrSilent(codeOnly, raw, catchParamName) {
-  let innerCode = codeOnly;
-  let innerRaw = raw;
-  if (innerCode.startsWith("{") && innerCode.endsWith("}")) {
-    const b = extractBalancedAligned(innerCode, innerRaw, 0, "{", "}");
-    if (!b || b.endIdx !== innerCode.length - 1) return false;
-    innerCode = b.bodyCodeOnly;
-    innerRaw = b.bodyRaw;
-  }
-  const stmts = splitTopLevelStatementsAligned(innerCode, innerRaw);
+function unwrapStatements(stmtOrBlock) {
+  if (!stmtOrBlock) return [];
+  if (stmtOrBlock.type === "BlockStatement") return stmtOrBlock.body ?? [];
+  return [stmtOrBlock];
+}
+
+function isConsequentOnlyThrowOrSilentAst(node, catchParamName) {
+  const stmts = unwrapStatements(node);
   if (stmts.length === 0) return true;
-  return stmts.every(
-    (s) => /^throw\b/.test(s.codeOnly) || isSilentCatchBodyAligned(s.codeOnly, s.raw, catchParamName) !== null,
-  );
+  return stmts.every((s) => s.type === "ThrowStatement" || isSilentStmtListAst([s], catchParamName) !== null);
 }
 
-function isSingleBranchIfSilent(codeOnly, raw, catchParamName) {
-  const m = codeOnly.match(/^if\s*\(/);
-  if (!m) return false;
-  const condBal = extractBalancedAligned(codeOnly, raw, m[0].length - 1, "(", ")");
-  if (!condBal) return false;
-  const afterCond = trimAligned(codeOnly.slice(condBal.endIdx + 1), raw.slice(condBal.endIdx + 1));
-  if (!afterCond.codeOnly) return false;
-  let consCode;
-  let consRaw;
-  if (afterCond.codeOnly.startsWith("{")) {
-    const bodyBal = extractBalancedAligned(afterCond.codeOnly, afterCond.raw, 0, "{", "}");
-    if (!bodyBal) return false;
-    const tail = afterCond.codeOnly.slice(bodyBal.endIdx + 1).trim();
-    if (tail.length > 0) return false;
-    consCode = afterCond.codeOnly.slice(0, bodyBal.endIdx + 1);
-    consRaw = afterCond.raw.slice(0, bodyBal.endIdx + 1);
-  } else {
-    if (/\belse\b/.test(afterCond.codeOnly)) return false;
-    consCode = afterCond.codeOnly;
-    consRaw = afterCond.raw;
-  }
-  if (!isConsequentOnlyThrowOrSilent(consCode, consRaw, catchParamName)) return false;
-  const cond = stripOuterParensAndTsCasts(condBal.bodyCodeOnly, condBal.bodyRaw).codeOnly;
-  if (/^(?:false|0|null|undefined|NaN|' *'|" *"|` *`|!\s*true|!\s*1)$/.test(cond)) return true;
+function isSingleBranchIfSilentAst(ifNode, catchParamName, rawSrc) {
+  if (!ifNode || ifNode.type !== "IfStatement" || ifNode.alternate) return false;
+  if (!isConsequentOnlyThrowOrSilentAst(ifNode.consequent, catchParamName)) return false;
+  if (isFalseOrNullishLiteralAst(ifNode.test)) return true;
   if (!catchParamName) return true;
-  const mentionsParam = new RegExp(`\\b${catchParamName}\\b`).test(cond);
-  if (mentionsParam) return false;
-  return !/error|err\b|fault|abort|cancel|stale|unloaded|seq/i.test(cond);
+  if (astMentionsIdent(ifNode.test, catchParamName)) return false;
+  const condText = rawSrc ? rawSrc.slice(ifNode.test.start, ifNode.test.end) : "";
+  return !PARTIAL_IF_ERR_RE.test(condText);
 }
 
-function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) {
-  const stmts = splitTopLevelStatementsAligned(bodyCodeOnly, bodyRaw);
-  if (stmts.length === 0) return "empty_catch";
+function isSilentStmtListAst(stmts, catchParamName = null, rawSrc = "") {
+  const meaningful = (stmts ?? []).filter((s) => s && s.type !== "EmptyStatement");
+  if (meaningful.length === 0) return "empty_catch";
 
   const trivialVars = new Set();
   let lastKind = null;
-  for (const s of stmts) {
-    const c = s.codeOnly;
-    const r = s.raw;
-    if (/^(?:continue|break)$/.test(c)) {
+  for (const s of meaningful) {
+    if (s.type === "ContinueStatement" || s.type === "BreakStatement") {
       lastKind = "silent_jump";
       continue;
     }
-    if (/^void\s+(?:0|[A-Za-z_$][\w$]*)$/.test(c)) {
-      lastKind = "silent_void";
-      continue;
-    }
-    if (
-      c !== "return" &&
-      c !== "throw" &&
-      c !== "debugger" &&
-      (isTrivialLiteralExprAligned(c, r, 0, trivialVars) || /^[A-Za-z_$][\w$]*$/.test(c))
-    ) {
-      lastKind = "silent_noop_expr";
-      continue;
-    }
-    const declM = c.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*/);
-    if (declM) {
-      const rhsCode = c.slice(declM[0].length);
-      const rhsRaw = r.slice(declM[0].length);
-      const rhsStripped = stripOuterParensAndTsCasts(rhsCode, rhsRaw);
-      if (isTrivialLiteralExprAligned(rhsCode, rhsRaw, 0, trivialVars)) {
-        trivialVars.add(declM[1]);
+    if (s.type === "ExpressionStatement") {
+      const expr = unwrapExpr(s.expression);
+      if (expr?.type === "UnaryExpression" && expr.operator === "void" && (expr.argument?.type === "Identifier" || (expr.argument?.type === "Literal" && expr.argument.value === 0))) {
         lastKind = "silent_void";
         continue;
       }
-      if (/^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)) {
-        if (trivialVars.has(rhsStripped.codeOnly)) trivialVars.add(declM[1]);
-        lastKind = "silent_void";
+      if (expr && (isTrivialLiteralAst(expr, trivialVars) || expr.type === "Identifier")) {
+        lastKind = "silent_noop_expr";
         continue;
+      }
+      if (expr?.type === "AssignmentExpression" && expr.operator === "=" && isTrivialLiteralAst(expr.right, trivialVars)) {
+        const left = unwrapExpr(expr.left);
+        if (left?.type === "Identifier" || left?.type === "MemberExpression") {
+          lastKind = "silent_assign_literal";
+          continue;
+        }
       }
       return null;
     }
-    if (isSingleBranchIfSilent(c, r, catchParamName)) {
+    if (s.type === "VariableDeclaration" && (s.declarations ?? []).length > 0) {
+      let ok = true;
+      for (const d of s.declarations) {
+        if (d.id?.type !== "Identifier") { ok = false; break; }
+        if (!d.init) { trivialVars.add(d.id.name); continue; }
+        const init = unwrapExpr(d.init);
+        if (isTrivialLiteralAst(init, trivialVars)) {
+          trivialVars.add(d.id.name);
+          continue;
+        }
+        if (init?.type === "Identifier") {
+          if (trivialVars.has(init.name)) trivialVars.add(d.id.name);
+          continue;
+        }
+        ok = false;
+        break;
+      }
+      if (ok) { lastKind = "silent_void"; continue; }
+      return null;
+    }
+    if (s.type === "IfStatement" && isSingleBranchIfSilentAst(s, catchParamName, rawSrc)) {
       lastKind = "silent_partial_if";
       continue;
     }
-    const assignM = c.match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=\s*([\s\S]+)$/);
-    if (assignM) {
-      const eqIdx = c.indexOf("=");
-      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1), 0, trivialVars)) {
-        lastKind = "silent_assign_literal";
-        continue;
-      }
-      return null;
-    }
-    const retM = c.match(/^return(?:\s+([\s\S]*))?$/);
-    if (retM) {
-      const restCode = c.slice("return".length);
-      const restRaw = r.slice("return".length);
-      if (!restCode.trim()) {
-        lastKind = "silent_return_void";
-        continue;
-      }
-      const restStripped = stripOuterParensAndTsCasts(restCode, restRaw);
-      if (
-        isTrivialLiteralExprAligned(restCode, restRaw, 0, trivialVars) ||
-        /^[A-Za-z_$][\w$]*$/.test(restStripped.codeOnly)
-      ) {
+    if (s.type === "ReturnStatement") {
+      if (!s.argument) { lastKind = "silent_return_void"; continue; }
+      const arg = unwrapExpr(s.argument);
+      if (isTrivialLiteralAst(arg, trivialVars) || arg?.type === "Identifier") {
         lastKind = "silent_return_literal";
         continue;
       }
@@ -514,235 +270,124 @@ function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw, catchParamName = null) 
   return lastKind;
 }
 
-function findLocalHandlerDefAligned(ident, fileCodeOnly, fileRaw) {
-  if (!fileCodeOnly) return null;
-  // function ident(...) { ... }
-  const fnRe = new RegExp(`\\bfunction\\s+${ident}\\s*\\(`, "g");
-  const fm = fnRe.exec(fileCodeOnly);
-  if (fm) {
-    const pBal = extractBalancedAligned(fileCodeOnly, fileRaw, fm.index + fm[0].length - 1, "(", ")");
-    if (pBal) {
-      const openBrace = fileCodeOnly.indexOf("{", pBal.endIdx + 1);
-      if (openBrace >= 0) {
-        const bBal = extractBalancedAligned(fileCodeOnly, fileRaw, openBrace, "{", "}");
-        if (bBal) {
-          return { kind: "block", codeOnly: bBal.bodyCodeOnly, raw: bBal.bodyRaw };
-        }
+function collectLocalDefs(program) {
+  const fnDefs = new Map();
+  const promiseMethodVars = new Map();
+  const stringTypeAliases = new Map();
+  const addDef = (map, name, node) => {
+    if (!map.has(name)) map.set(name, node);
+  };
+  walkAst(program, (node) => {
+    if (node.type === "FunctionDeclaration" && node.id?.type === "Identifier") {
+      addDef(fnDefs, node.id.name, node);
+    } else if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      addDef(fnDefs, node.id.name, node.init);
+      const init = unwrapExpr(node.init);
+      if (init?.type === "Literal" && (init.value === "catch" || init.value === "then")) {
+        addDef(promiseMethodVars, node.id.name, init.value);
+      } else if (init?.type === "TemplateLiteral" && (init.expressions ?? []).length === 0) {
+        const cooked = init.quasis?.[0]?.value?.cooked;
+        if (cooked === "catch" || cooked === "then") addDef(promiseMethodVars, node.id.name, cooked);
+      }
+    } else if (node.type === "TSTypeAliasDeclaration" && node.id?.type === "Identifier") {
+      const ta = node.typeAnnotation;
+      if (ta?.type === "TSLiteralType" && ta.literal?.type === "Literal" && (ta.literal.value === "catch" || ta.literal.value === "then")) {
+        addDef(stringTypeAliases, node.id.name, ta.literal.value);
+      }
+    } else if (node.type === "Identifier" && node.typeAnnotation?.typeAnnotation) {
+      const ta = node.typeAnnotation.typeAnnotation;
+      if (ta?.type === "TSLiteralType" && ta.literal?.type === "Literal" && (ta.literal.value === "catch" || ta.literal.value === "then")) {
+        addDef(promiseMethodVars, node.name, ta.literal.value);
+      } else if (ta?.type === "TSTypeReference" && ta.typeName?.type === "Identifier") {
+        addDef(promiseMethodVars, node.name, { typeRef: ta.typeName.name });
+      }
+    } else if (node.type === "TSTypeParameter" && node.name?.type === "Identifier" && node.constraint) {
+      const c = node.constraint;
+      if (c?.type === "TSLiteralType" && c.literal?.type === "Literal" && (c.literal.value === "catch" || c.literal.value === "then")) {
+        addDef(stringTypeAliases, node.name.name, c.literal.value);
       }
     }
+  });
+  return { fnDefs, promiseMethodVars, stringTypeAliases };
+}
+
+function resolveMemberPromiseMethod(memberNode, defs) {
+  if (!memberNode || memberNode.type !== "MemberExpression") return null;
+  if (!memberNode.computed) {
+    const name = memberNode.property?.type === "Identifier" ? memberNode.property.name : null;
+    return name === "catch" || name === "then" ? name : null;
   }
-  // const/let/var ident = <expr>;
-  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${ident}\\b[^=;]*=`, "g");
-  const vm = varRe.exec(fileCodeOnly);
-  if (vm) {
-    const start = vm.index + vm[0].length;
-    let dp = 0;
-    let db = 0;
-    let dk = 0;
-    let end = fileCodeOnly.length;
-    for (let i = start; i < fileCodeOnly.length; i += 1) {
-      const ch = fileCodeOnly[i];
-      if (ch === "(") dp += 1;
-      else if (ch === ")") dp -= 1;
-      else if (ch === "{") db += 1;
-      else if (ch === "}") {
-        if (db === 0) {
-          end = i;
-          break;
-        }
-        db -= 1;
-        if (db === 0 && dp === 0 && dk === 0) {
-          end = i + 1;
-          break;
-        }
-      } else if (ch === "[") dk += 1;
-      else if (ch === "]") dk -= 1;
-      else if ((ch === ";" || ch === "\n") && dp === 0 && db === 0 && dk === 0) {
-        const seg = fileCodeOnly.slice(start, i).trim();
-        if (seg.length > 0 && !seg.endsWith("=>")) {
-          end = i;
-          break;
-        }
-      }
+  const prop = unwrapExpr(memberNode.property);
+  if (prop?.type === "Literal" && (prop.value === "catch" || prop.value === "then")) return prop.value;
+  if (prop?.type === "TemplateLiteral" && (prop.expressions ?? []).length === 0) {
+    const cooked = prop.quasis?.[0]?.value?.cooked;
+    return cooked === "catch" || cooked === "then" ? cooked : null;
+  }
+  if (prop?.type === "Identifier") {
+    const mapped = defs.promiseMethodVars.get(prop.name);
+    if (mapped === "catch" || mapped === "then") return mapped;
+    if (mapped && typeof mapped === "object" && mapped.typeRef) {
+      return defs.stringTypeAliases.get(mapped.typeRef) ?? null;
     }
-    return { kind: "expr", codeOnly: fileCodeOnly.slice(start, end), raw: fileRaw.slice(start, end) };
   }
   return null;
 }
 
-function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw, fileCodeOnly = "", fileRaw = "", visitedIdents = new Set()) {
-  const cur = stripOuterParensAndTsCasts(argCodeOnly, argRaw);
-  const c = cur.codeOnly;
-  const r = cur.raw;
-  if (!c) return null;
+function isPureDecodeUriFallbackAst(tryBlock, catchBody) {
+  const tryStmts = unwrapStatements(tryBlock).filter((s) => s.type !== "EmptyStatement");
+  const catchStmts = unwrapStatements(catchBody).filter((s) => s.type !== "EmptyStatement");
+  if (tryStmts.length !== 1 || catchStmts.length !== 1) return false;
+  if (tryStmts[0].type !== "ReturnStatement" || catchStmts[0].type !== "ReturnStatement") return false;
+  const retArg = unwrapExpr(catchStmts[0].argument);
+  const tryArg = unwrapExpr(tryStmts[0].argument);
+  if (retArg?.type !== "Identifier" || tryArg?.type !== "CallExpression") return false;
+  const callee = unwrapExpr(tryArg.callee);
+  return (
+    callee?.type === "Identifier" &&
+    callee.name === "decodeURIComponent" &&
+    tryArg.arguments?.length === 1 &&
+    getIdentName(tryArg.arguments[0]) === retArg.name
+  );
+}
 
-  // Bare identifier callback (e.g. `.catch(noop)`, `.catch(ignoreErr)`, or local silent function alias)
-  if (/^[A-Za-z_$][\w$]*$/.test(c)) {
-    if (/^(?:noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(c)) {
-      return "dot_catch_noop";
-    }
-    if (fileCodeOnly && !visitedIdents.has(c)) {
-      visitedIdents.add(c);
-      const def = findLocalHandlerDefAligned(c, fileCodeOnly, fileRaw);
-      if (def?.kind === "block") {
-        return isSilentCatchBodyAligned(def.codeOnly, def.raw);
-      }
-      if (def?.kind === "expr") {
-        return classifyPromiseRejectionHandlerAligned(def.codeOnly, def.raw, fileCodeOnly, fileRaw, visitedIdents);
-      }
+function isIdenticalNonTrivialIdentArrowAst(arg0, arg1) {
+  const a0 = unwrapExpr(arg0);
+  const a1 = unwrapExpr(arg1);
+  if (a0?.type !== "ArrowFunctionExpression" || a1?.type !== "ArrowFunctionExpression") return false;
+  if ((a0.params ?? []).length !== 0 || (a1.params ?? []).length !== 0) return false;
+  if (a0.expression !== true || a1.expression !== true) return false;
+  const id0 = getIdentName(a0.body);
+  const id1 = getIdentName(a1.body);
+  if (!id0 || id0 !== id1) return false;
+  return !TRIVIAL_IDENT_NAMES.has(id0) && !["undefined", "null", "true", "false"].includes(id0) && !NOOP_HANDLER_NAME_RE.test(id0);
+}
+
+function classifyPromiseRejectionHandlerAst(node, defs, rawSrc, visited = new Set()) {
+  const cur = unwrapExpr(node);
+  if (!cur) return null;
+  if (cur.type === "Identifier") {
+    if (NOOP_HANDLER_NAME_RE.test(cur.name)) return "dot_catch_noop";
+    if (!visited.has(cur.name) && defs.fnDefs.has(cur.name)) {
+      visited.add(cur.name);
+      return classifyPromiseRejectionHandlerAst(defs.fnDefs.get(cur.name), defs, rawSrc, visited);
     }
     return null;
   }
-
-  // Arrow function: `(async )? ( (...) | ident ) ( : ReturnType )? => body`
-  let idx = 0;
-  const asyncM = c.match(/^async\s+/);
-  if (asyncM) idx = asyncM[0].length;
-
-  let afterParamsIdx = -1;
-  if (c[idx] === "(") {
-    const pBal = extractBalancedAligned(c, r, idx, "(", ")");
-    if (pBal) afterParamsIdx = pBal.endIdx + 1;
-  } else {
-    const idM = c.slice(idx).match(/^[A-Za-z_$][\w$]*/);
-    if (idM) afterParamsIdx = idx + idM[0].length;
+  if (cur.type === "ArrowFunctionExpression") {
+    if (cur.body?.type === "BlockStatement") return isSilentStmtListAst(cur.body.body, null, rawSrc);
+    const expr = unwrapExpr(cur.body);
+    return expr && (isTrivialLiteralAst(expr) || expr.type === "Identifier") ? "dot_catch_literal" : null;
   }
-  if (afterParamsIdx >= 0) {
-    // Find top-level `=>` after optional TS return type annotation `: ...`
-    let dp = 0;
-    let db = 0;
-    let dk = 0;
-    let da = 0;
-    let arrowIdx = -1;
-    for (let j = afterParamsIdx; j < c.length - 1; j += 1) {
-      const ch = c[j];
-      if (ch === "(") dp += 1;
-      else if (ch === ")") dp -= 1;
-      else if (ch === "{") db += 1;
-      else if (ch === "}") db -= 1;
-      else if (ch === "[") dk += 1;
-      else if (ch === "]") dk -= 1;
-      else if (ch === "<") da += 1;
-      else if (ch === ">" && c[j - 1] !== "=") da = Math.max(0, da - 1);
-      else if (ch === "=" && c[j + 1] === ">" && dp === 0 && db === 0 && dk === 0 && da === 0) {
-        arrowIdx = j;
-        break;
-      }
-    }
-    if (arrowIdx >= 0) {
-      const rhs = trimAligned(c.slice(arrowIdx + 2), r.slice(arrowIdx + 2));
-      if (rhs.codeOnly.startsWith("{") && rhs.codeOnly.endsWith("}")) {
-        const b = extractBalancedAligned(rhs.codeOnly, rhs.raw, 0, "{", "}");
-        if (b && b.endIdx === rhs.codeOnly.length - 1) return isSilentCatchBodyAligned(b.bodyCodeOnly, b.bodyRaw);
-      } else {
-        const rhsStripped = stripOuterParensAndTsCasts(rhs.codeOnly, rhs.raw);
-        if (
-          isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw) ||
-          /^[A-Za-z_$][\w$]*$/.test(rhsStripped.codeOnly)
-        ) {
-          return "dot_catch_literal";
-        }
-      }
-      return null;
-    }
-  }
-
-  // Function expression: `(async )? function [name](...) [ : ReturnType ] { ... }`
-  const fnHead = c.match(/^(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\(/);
-  if (fnHead) {
-    const pBal = extractBalancedAligned(c, r, fnHead[0].length - 1, "(", ")");
-    if (pBal) {
-      const openBrace = c.indexOf("{", pBal.endIdx + 1);
-      if (openBrace >= 0) {
-        const bBal = extractBalancedAligned(c, r, openBrace, "{", "}");
-        if (bBal && bBal.endIdx === c.length - 1) {
-          return isSilentCatchBodyAligned(bBal.bodyCodeOnly, bBal.bodyRaw);
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-function findEnclosingTryInfo(codeOnly, catchIdx) {
-  // Walk backwards over whitespace to find the `}` closing the `try { ... }` block
-  let i = catchIdx - 1;
-  while (i >= 0 && /\s/.test(codeOnly[i])) i -= 1;
-  if (i < 0 || codeOnly[i] !== "}") return null;
-  // Find matching `{`
-  let depth = 0;
-  let openBraceIdx = -1;
-  for (let j = i; j >= 0; j -= 1) {
-    if (codeOnly[j] === "}") depth += 1;
-    else if (codeOnly[j] === "{") {
-      depth -= 1;
-      if (depth === 0) {
-        openBraceIdx = j;
-        break;
-      }
-    }
-  }
-  if (openBraceIdx < 0) return null;
-  const beforeBrace = codeOnly.slice(0, openBraceIdx);
-  const tryMatch = beforeBrace.match(/\btry\s*$/);
-  if (!tryMatch) return null;
-  const tryIdx = openBraceIdx - tryMatch[0].length;
-  return {
-    line: lineNumberAt(codeOnly, tryIdx),
-    bodyCodeOnly: codeOnly.slice(openBraceIdx + 1, i).trim(),
-  };
-}
-
-function isPureDecodeUriFallback(tryBodyCodeOnly, catchBodyCodeOnly) {
-  const retIdent = catchBodyCodeOnly.trim().match(/^return\s+([A-Za-z_$][\w$]*)\s*;?$/);
-  if (!retIdent) return false;
-  const ident = retIdent[1];
-  const tryM = tryBodyCodeOnly.match(/^return\s+decodeURIComponent\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*;?$/);
-  return Boolean(tryM && tryM[1] === ident);
-}
-
-function isIdenticalNonTrivialIdentArrow(arg0, arg1) {
-  const c0 = arg0.codeOnly.trim();
-  const c1 = arg1.codeOnly.trim();
-  if (!c0 || c0 !== c1) return false;
-  const m = c0.match(/^\(\s*\)\s*=>\s*([A-Za-z_$][\w$]*)$/);
-  if (!m) return false;
-  return !/^(?:undefined|null|NaN|Infinity|true|false|noop|ignore\w*|swallow\w*|silence\w*|eat\w*|drop\w*|discard\w*|empty\w*)$/i.test(m[1]);
-}
-
-function resolvePromiseMethodKey(rawKey, codeNoComments, searchBeforeIdx) {
-  const trimmed = rawKey.trim();
-  const litM = trimmed.match(/^(["'`])(catch|then)\1$/);
-  if (litM) return litM[2];
-  if (!/^[A-Za-z_$][\w$]*$/.test(trimmed)) return null;
-  const prefix = codeNoComments.slice(0, searchBeforeIdx);
-  const esc = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const varRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(["'\`])(catch|then)\\1`, "g");
-  let lastMethod = null;
-  let vm;
-  while ((vm = varRe.exec(prefix)) !== null) lastMethod = vm[2];
-  if (lastMethod) return lastMethod;
-  const paramLitRe = new RegExp(`\\b${esc}\\s*:\\s*(["'])(catch|then)\\1`, "g");
-  while ((vm = paramLitRe.exec(prefix)) !== null) lastMethod = vm[2];
-  if (lastMethod) return lastMethod;
-  const paramTypeRe = new RegExp(`\\b${esc}\\s*:\\s*([A-Za-z_$][\\w$]*)`, "g");
-  let typeName = null;
-  while ((vm = paramTypeRe.exec(prefix)) !== null) typeName = vm[1];
-  if (typeName) {
-    const tEsc = typeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const genRe = new RegExp(`\\b${tEsc}\\s+extends\\s+(["'])(catch|then)\\1`, "g");
-    while ((vm = genRe.exec(prefix)) !== null) lastMethod = vm[2];
-    if (lastMethod) return lastMethod;
-    const aliasRe = new RegExp(`\\btype\\s+${tEsc}\\s*=\\s*(["'])(catch|then)\\1`, "g");
-    while ((vm = aliasRe.exec(prefix)) !== null) lastMethod = vm[2];
-    if (lastMethod) return lastMethod;
+  if ((cur.type === "FunctionExpression" || cur.type === "FunctionDeclaration") && cur.body?.type === "BlockStatement") {
+    return isSilentStmtListAst(cur.body.body, null, rawSrc);
   }
   return null;
 }
 
-function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
-  const { codeOnly, codeNoComments } = lex;
+function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath = "module.ts") {
+  const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
+  if (parsed.errors.length > 0 && baseLineOffset > 1) return;
+  const defs = collectLocalDefs(parsed.program);
 
   const consumeExemption = (candidateLines) => {
     for (const ex of validExemptions) {
@@ -755,143 +400,92 @@ function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
     return false;
   };
 
-  // 1. try { ... } catch (...) { ... }
-  const catchRe = /\bcatch\b/g;
-  let m;
-  while ((m = catchRe.exec(codeOnly)) !== null) {
-    const before = codeOnly.slice(Math.max(0, m.index - 2), m.index);
-    if (before.endsWith(".")) continue;
-    const tryInfo = findEnclosingTryInfo(codeOnly, m.index);
-    if (tryInfo === null) continue; // skips object/class methods like `{ catch() {} }`
-    const tryLineLocal = tryInfo.line;
-
-    let braceSearchStart = m.index + m[0].length;
-    while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
-    let catchParamName = null;
-    if (codeOnly[braceSearchStart] === "(") {
-      const pBal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "(", ")");
-      if (!pBal) continue;
-      const pm = pBal.bodyCodeOnly.trim().match(/^([A-Za-z_$][\w$]*)/);
-      if (pm) catchParamName = pm[1];
-      braceSearchStart = pBal.endIdx + 1;
-      while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
+  walkAst(parsed.program, (node, parent) => {
+    if (node.type === "CatchClause" && parent?.type === "TryStatement") {
+      if (isPureDecodeUriFallbackAst(parent.block, node.body)) return;
+      const catchParamName = node.param?.type === "Identifier" ? node.param.name : null;
+      const kind = isSilentStmtListAst(node.body?.body, catchParamName, rawSrc);
+      if (kind) {
+        const catchLine = baseLineOffset + lineNumberAtOffset(rawSrc, node.start) - 1;
+        const tryLine = baseLineOffset + lineNumberAtOffset(rawSrc, parent.start) - 1;
+        if (!consumeExemption([catchLine, catchLine - 1, tryLine, tryLine - 1])) {
+          hits.push({
+            line: catchLine,
+            kind,
+            snippet: rawSrc.slice(node.start, node.end).replace(/\s+/g, " ").slice(0, 90),
+          });
+        }
+      }
+      return;
     }
-    if (codeOnly[braceSearchStart] !== "{") continue;
-    const bal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "{", "}");
-    if (!bal) continue;
-    if (isPureDecodeUriFallback(tryInfo.bodyCodeOnly, bal.bodyCodeOnly)) continue;
-    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw, catchParamName);
-    if (kind) {
-      const catchLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
-      const tryLine = baseLineOffset + tryLineLocal - 1;
-      if (!consumeExemption([catchLine, catchLine - 1, tryLine, tryLine - 1])) {
-        hits.push({
-          line: catchLine,
-          kind,
-          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
-        });
+
+    if (node.type === "CallExpression") {
+      const callee = unwrapExpr(node.callee);
+      let method = null;
+      let callArgs = node.arguments ?? [];
+
+      if (callee?.type === "MemberExpression") {
+        method = resolveMemberPromiseMethod(callee, defs);
+        if (
+          !method &&
+          !callee.computed &&
+          callee.object?.type === "Identifier" &&
+          callee.object.name === "Reflect" &&
+          callee.property?.type === "Identifier" &&
+          callee.property.name === "apply" &&
+          callArgs.length >= 3
+        ) {
+          const target = unwrapExpr(callArgs[0]);
+          const third = unwrapExpr(callArgs[2]);
+          if (target?.type === "MemberExpression" && third?.type === "ArrayExpression") {
+            method = resolveMemberPromiseMethod(target, defs);
+            callArgs = third.elements ?? [];
+          }
+        }
+      }
+
+      if (!method) return;
+      if (method === "then" && callArgs.length >= 2 && isIdenticalNonTrivialIdentArrowAst(callArgs[0], callArgs[1])) {
+        return;
+      }
+      const handlerArg = method === "catch" ? callArgs[0] : callArgs.length >= 2 ? callArgs[1] : null;
+      if (!handlerArg) return;
+      const kind = classifyPromiseRejectionHandlerAst(handlerArg, defs, rawSrc);
+      if (kind) {
+        const hitLine = baseLineOffset + lineNumberAtOffset(rawSrc, callee?.property?.start ?? node.start) - 1;
+        if (!consumeExemption([hitLine, hitLine - 1])) {
+          hits.push({
+            line: hitLine,
+            kind,
+            snippet: rawSrc.slice(node.start, node.end).replace(/\s+/g, " ").slice(0, 90),
+          });
+        }
+      }
+      return;
+    }
+
+    if (node.type === "TemplateLiteral") {
+      for (const q of node.quasis ?? []) {
+        const raw = q?.value?.raw ?? "";
+        if (!/\bcatch\b|\.\s*then\b/.test(raw)) continue;
+        scanAstSwallowed(raw, baseLineOffset + lineNumberAtOffset(rawSrc, q.start) - 1, validExemptions, hits, relPath);
       }
     }
-  }
-
-  // 2. .catch<...>(handler), .then<...>(onFulfilled, onRejected), and computed p[c](...)
-  const promiseHandlerRe = /\.\s*(catch|then)\s*(?:<[^>()]*>)?\s*\(/g;
-  while ((m = promiseHandlerRe.exec(codeOnly)) !== null) {
-    const method = m[1];
-    const parenIdx = m.index + m[0].length - 1;
-    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
-    if (!bal) continue;
-    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
-    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
-      continue;
-    }
-    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
-    if (!handlerArg) continue;
-    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
-    if (kind) {
-      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
-      if (!consumeExemption([hitLine, hitLine - 1])) {
-        hits.push({
-          line: hitLine,
-          kind,
-          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
-        });
-      }
-    }
-  }
-
-  const computedCallRe = /(?<=[A-Za-z0-9_$)\]])\s*\[\s*([^\]\r\n]+)\s*\]\s*(?:<[^>()]*>)?\s*\(/g;
-  while ((m = computedCallRe.exec(codeOnly)) !== null) {
-    const rawKey = codeNoComments.slice(m.index + m[0].indexOf("[") + 1, m.index + m[0].lastIndexOf("]"));
-    const method = resolvePromiseMethodKey(rawKey, codeNoComments, m.index);
-    if (!method) continue;
-    const parenIdx = m.index + m[0].length - 1;
-    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
-    if (!bal) continue;
-    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
-    if (method === "then" && args.length >= 2 && isIdenticalNonTrivialIdentArrow(args[0], args[1])) {
-      continue;
-    }
-    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
-    if (!handlerArg) continue;
-    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
-    if (kind) {
-      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
-      if (!consumeExemption([hitLine, hitLine - 1])) {
-        hits.push({
-          line: hitLine,
-          kind,
-          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
-        });
-      }
-    }
-  }
-
-  const reflectApplyRe = /\bReflect\s*\.\s*apply\s*(?:<[^>()]*>)?\s*\(/g;
-  while ((m = reflectApplyRe.exec(codeOnly)) !== null) {
-    const parenIdx = m.index + m[0].length - 1;
-    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
-    if (!bal) continue;
-    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
-    if (args.length < 3) continue;
-    const targetStripped = stripOuterParensAndTsCasts(args[0].codeOnly, args[0].raw).codeOnly;
-    const targetMethodM = targetStripped.match(/(?:\.\s*(catch|then)|\[\s*(["'`])(catch|then)\2\s*\])\s*$/);
-    const method = targetMethodM ? (targetMethodM[1] ?? targetMethodM[3]) : null;
-    if (!method) continue;
-    const argList = stripOuterParensAndTsCasts(args[2].codeOnly, args[2].raw);
-    if (!argList.codeOnly.startsWith("[") || !argList.codeOnly.endsWith("]")) continue;
-    const arrBal = extractBalancedAligned(argList.codeOnly, argList.raw, 0, "[", "]");
-    if (!arrBal || arrBal.endIdx !== argList.codeOnly.length - 1) continue;
-    const callArgs = splitTopLevelCommasAligned(arrBal.bodyCodeOnly, arrBal.bodyRaw);
-    if (method === "then" && callArgs.length >= 2 && isIdenticalNonTrivialIdentArrow(callArgs[0], callArgs[1])) {
-      continue;
-    }
-    const handlerArg = method === "catch" ? callArgs[0] : callArgs.length >= 2 ? callArgs[1] : null;
-    if (!handlerArg) continue;
-    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw, codeOnly, codeNoComments);
-    if (kind) {
-      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
-      if (!consumeExemption([hitLine, hitLine - 1])) {
-        hits.push({
-          line: hitLine,
-          kind,
-          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
-        });
-      }
-    }
-  }
+  });
 }
 
 export function scanSwallowedErrors(rawSrc, opts = {}) {
   const todayIso = opts.todayIso ?? new Date().toISOString().slice(0, 10);
   const maxIso = addDaysIso(todayIso, MAX_SWALLOW_EXEMPTION_DAYS);
-  const lex = lexJsTs(rawSrc);
+  const parsed = parseJsTsAst(rawSrc, "module.ts", { sourceType: "module" });
+  const comments = parsed.errors.length === 0
+    ? parsed.comments.map((c) => ({ line: lineNumberAtOffset(rawSrc, c.start), text: rawSrc.slice(c.start, c.end) }))
+    : lexJsTs(rawSrc).comments;
   const hits = [];
   const invalidExemptions = [];
   const validExemptions = [];
 
-  // Parse @wxtz-allow-swallow STRICTLY inside real JS/TS comments (every occurrence per comment)
-  for (const c of lex.comments) {
+  for (const c of comments) {
     ALLOW_SWALLOW_MARKER_RE.lastIndex = 0;
     let m;
     while ((m = ALLOW_SWALLOW_MARKER_RE.exec(c.text)) !== null) {
@@ -934,14 +528,7 @@ export function scanSwallowedErrors(rawSrc, opts = {}) {
     }
   }
 
-  scanLexedSwallowed(lex, 1, validExemptions, hits);
-
-  // Also scan JS embedded inside template literals (e.g. in-page ego browser scripts) with full comment stripping
-  for (const tpl of lex.templateBodies) {
-    if (!/\bcatch\b|\.\s*then\b/.test(tpl.raw)) continue;
-    const innerLex = lexJsTs(tpl.raw);
-    scanLexedSwallowed(innerLex, tpl.startLine, validExemptions, hits);
-  }
+  scanAstSwallowed(rawSrc, 1, validExemptions, hits);
 
   hits.sort((a, b) => a.line - b.line);
   return { hits, invalidExemptions };

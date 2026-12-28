@@ -14,6 +14,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -377,14 +378,29 @@ export const MUTANT_EXPECTATIONS = Object.freeze({
   no_skip_voided_track_on_active: ["NoSilentLiveBooking"],
 });
 
-const args = new Set(process.argv.slice(2));
-const bootstrapOnly = args.has("--bootstrap-only");
-const driftOnly = args.has("--drift-only");
-const allowDrift = args.has("--allow-drift");
-const mainOnly = args.has("--main-only");
-const showTrace = args.has("--trace");
-const mutantArgIdx = process.argv.indexOf("--mutant");
-const onlyMutant = mutantArgIdx >= 0 ? process.argv[mutantArgIdx + 1] : null;
+function parseCliArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      "bootstrap-only": { type: "boolean", default: false },
+      "drift-only": { type: "boolean", default: false },
+      "allow-drift": { type: "boolean", default: false },
+      "main-only": { type: "boolean", default: false },
+      trace: { type: "boolean", default: false },
+      mutant: { type: "string" },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  return {
+    bootstrapOnly: Boolean(values["bootstrap-only"]),
+    driftOnly: Boolean(values["drift-only"]),
+    allowDrift: Boolean(values["allow-drift"]),
+    mainOnly: Boolean(values["main-only"]),
+    showTrace: Boolean(values.trace),
+    onlyMutant: values.mutant ?? null,
+  };
+}
 
 function parseJavaMajorVersion(javaBin) {
   const res = spawnSync(javaBin, ["-version"], { encoding: "utf8", timeout: 10_000 });
@@ -1000,6 +1016,7 @@ function makeSingleInvariantCfg(baseCfgPath, invName, outPath) {
 }
 
 async function main() {
+  const { bootstrapOnly, driftOnly, allowDrift, mainOnly, showTrace, onlyMutant } = parseCliArgs(process.argv.slice(2));
   if (driftOnly) {
     const driftReport = printDriftReport();
     if (!driftReport.ok) {
