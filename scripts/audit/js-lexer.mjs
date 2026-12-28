@@ -1168,6 +1168,22 @@ export function scanJsTsModuleSpecifiers(src, { includeRequire = false, includeT
       return;
     }
 
+    if (includeTypeOnly && node.type === "TSImportType") {
+      const arg = node.argument ?? node.source;
+      const lit =
+        arg?.type === "TSLiteralType"
+          ? isStaticStringAstNode(arg.literal)
+          : isStaticStringAstNode(unwrapAstExpr(arg).node);
+      if (lit) pushSpec("dynamic", lit, { isTypeOnly: true });
+      return;
+    }
+
+    if (includeRequire && node.type === "TSImportEqualsDeclaration" && node.moduleReference?.type === "TSExternalModuleReference") {
+      const lit = isStaticStringAstNode(node.moduleReference.expression);
+      if (lit) pushSpec("require", lit);
+      return;
+    }
+
     if (includeRequire && node.type === "CallExpression") {
       const { node: callee } = unwrapAstExpr(node.callee);
       if (callee?.type === "Identifier" && callee.name === "require" && Array.isArray(node.arguments) && node.arguments.length > 0) {

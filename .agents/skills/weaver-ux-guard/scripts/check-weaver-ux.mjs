@@ -158,7 +158,13 @@ export function parseHtmlAndStyles(src) {
     if (getAttr(node, "id") === "phoneRoot" || hasClass(node, /\b(?:phone|device-frame)\b/)) {
       hasPhoneShellDom = true;
     }
-    for (const attr of node.attrs ?? []) nonCommentHtmlText += ` ${attr.value ?? ""}`;
+    for (const attr of node.attrs ?? []) {
+      const val = attr.value ?? "";
+      nonCommentHtmlText += ` ${val}`;
+      if (!nextReviewer && /^(?:placeholder|aria-label|title|alt|value|label)$/i.test(attr.name)) {
+        weaverTextParts.push(val);
+      }
+    }
     for (const child of node.childNodes ?? []) walk(child, nextReviewer);
   };
   walk(document, false);
@@ -357,7 +363,7 @@ export function checkWeaverUxStaticSource(src) {
       );
     }
   }
-  if (parsed.hasWeaverSelect) {
+  if (parsed.hasWeaverSelect || /<select\b/i.test(weaverScriptClean)) {
     failures.push(
       "STATIC_SELECT_BANNED: Found '<select>' dropdown in weaver-facing UI; replace with flat radio cards or buttons (<=6 options)."
     );

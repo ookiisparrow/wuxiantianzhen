@@ -249,3 +249,31 @@ test("BP10-02: gate CLI scripts reject unknown flags via strict util.parseArgs",
     assert.notEqual(res.status, 0, `${scriptRel} ${badFlag} must exit non-zero under parseArgs({ strict: true })`);
   }
 });
+
+test("BP10-02 review regressions: TS import forms, nested catch partial-if, template offset, suppression parity, chained expect", async () => {
+  const { scanSwallowedErrors } = await import("../ratchet.mjs");
+  const { scanSourceSuppressions } = await import("../suppression-guard.mjs");
+  const { scanTestFileHygiene } = await import("../test-hygiene.mjs");
+
+  const tsImportType = scanJsTsModuleSpecifiers('type T = import("./x").T;', { includeTypeOnly: true });
+  assert.deepEqual(tsImportType.specifiers.map((s) => `${s.kind}:${s.cleanSpec}:${s.isTypeOnly}`), ["dynamic:./x:true"]);
+  const tsImportEq = scanJsTsModuleSpecifiers('import x = require("./y");', { includeRequire: true });
+  assert.deepEqual(tsImportEq.specifiers.map((s) => `${s.kind}:${s.cleanSpec}`), ["require:./y"]);
+
+  const nestedIf = scanSwallowedErrors("try { work(); } catch (err) { if (shouldRetry) { if (ctx.aborted) {} } }");
+  assert.equal(nestedIf.hits.length, 0, "nested if mentioning abort must not be classified as silent catch");
+
+  const tplSwallow = scanSwallowedErrors("const a = 1;\nconst s = `p.catch(() => {})`;\n");
+  assert.equal(tplSwallow.hits.length, 1);
+  assert.equal(tplSwallow.hits[0]?.line, 2);
+
+  const parseErr = scanSwallowedErrors("const broken = (1 + 2;");
+  assert.equal(parseErr.hits.some((h) => h.kind === "parse_error"), true);
+
+  const supp = scanSourceSuppressions("#!/usr/bin/env node\n// eslint-disable-next-line\n/* oxlint-disable no-console */\nconst x = 1;\n", "a.ts");
+  assert.ok(supp.violations.length >= 2);
+  assert.equal(supp.violations.some((v) => v.line === 1), false);
+
+  const chainedExpect = scanTestFileHygiene('test("chained", () => { expect(value).toBe(1); });', "sample.test.ts");
+  assert.deepEqual(chainedExpect, []);
+});

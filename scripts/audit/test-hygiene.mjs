@@ -305,6 +305,7 @@ function bodyGuaranteesAssertionAst(node, localFnDefs, visited = new Set()) {
       const prop = getMemberPropName(callee);
       if (callee.object?.type === "Identifier" && (callee.object.name === "assert" || callee.object.name === "expect")) return true;
       if (prop === "assert" || prop === "expect") return true;
+      if (bodyGuaranteesAssertionAst(callee.object, localFnDefs, visited)) return true;
     }
     return (node.arguments ?? []).some((a) => bodyGuaranteesAssertionAst(a, localFnDefs, visited));
   }

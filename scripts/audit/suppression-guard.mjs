@@ -389,10 +389,18 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
   const scope = opts.scope ?? (relPath.startsWith("scripts/") ? "scripts" : "prod");
   const isProd = scope === "prod";
 
+  const lexComments = lexJsTs(rawSrc).comments;
   const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
-  const comments = parsed.errors.length === 0
-    ? parsed.comments.map((c) => ({ line: lineNumberAtOffset(rawSrc, c.start), text: rawSrc.slice(c.start, c.end) }))
-    : lexJsTs(rawSrc).comments;
+  const commentsByKey = new Map();
+  for (const c of lexComments) commentsByKey.set(`${c.line}:${c.text}`, c);
+  if (parsed.errors.length === 0) {
+    for (const c of parsed.comments) {
+      const entry = { line: lineNumberAtOffset(rawSrc, c.start), text: rawSrc.slice(c.start, c.end) };
+      const key = `${entry.line}:${entry.text}`;
+      if (!commentsByKey.has(key)) commentsByKey.set(key, entry);
+    }
+  }
+  const comments = [...commentsByKey.values()].sort((a, b) => a.line - b.line);
   const violations = [];
   let proseCommentLines = 0;
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { ALL_COLLECTION_NAMES, CLOUD_INDEX_SPEC } from "@wxtz/shared";
 
@@ -104,8 +107,18 @@ export function buildIndexPlan(specMap = CLOUD_INDEX_SPEC, opts = {}) {
   };
 }
 
-const isCli = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
-if (isCli) {
+function isCliEntrypoint() {
+  if (!process.argv[1]) return false;
+  const argPath = path.resolve(process.argv[1]);
+  const modPath = fileURLToPath(import.meta.url);
+  if (argPath === modPath) return true;
+  try {
+    return fs.realpathSync(argPath) === fs.realpathSync(modPath);
+  } catch {
+    return false;
+  }
+}
+if (isCliEntrypoint() || process.argv.includes("--check")) {
   let cli;
   try {
     cli = parseArgs({
@@ -130,7 +143,7 @@ if (isCli) {
   } else if (cli.values.apply) {
     const envId = cli.values["env-id"] || process.env.WXTZ_TCB_ENV_ID || "";
     console.log(JSON.stringify(applyIndexesToCloudBase({ envId, includeSparseUnique }), null, 2));
-  } else {
+  } else if (cli.values.check || isCliEntrypoint()) {
     const summary = validateIndexSpec();
     console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);
   }

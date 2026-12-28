@@ -186,19 +186,20 @@ function unwrapStatements(stmtOrBlock) {
   return [stmtOrBlock];
 }
 
-function isConsequentOnlyThrowOrSilentAst(node, catchParamName) {
+function isConsequentOnlyThrowOrSilentAst(node, catchParamName, rawSrc) {
   const stmts = unwrapStatements(node);
   if (stmts.length === 0) return true;
-  return stmts.every((s) => s.type === "ThrowStatement" || isSilentStmtListAst([s], catchParamName) !== null);
+  return stmts.every((s) => s.type === "ThrowStatement" || isSilentStmtListAst([s], catchParamName, rawSrc) !== null);
 }
 
 function isSingleBranchIfSilentAst(ifNode, catchParamName, rawSrc) {
   if (!ifNode || ifNode.type !== "IfStatement" || ifNode.alternate) return false;
-  if (!isConsequentOnlyThrowOrSilentAst(ifNode.consequent, catchParamName)) return false;
+  if (!isConsequentOnlyThrowOrSilentAst(ifNode.consequent, catchParamName, rawSrc)) return false;
   if (isFalseOrNullishLiteralAst(ifNode.test)) return true;
   if (!catchParamName) return true;
   if (astMentionsIdent(ifNode.test, catchParamName)) return false;
-  const condText = rawSrc ? rawSrc.slice(ifNode.test.start, ifNode.test.end) : "";
+  if (!rawSrc) return false;
+  const condText = rawSrc.slice(ifNode.test.start, ifNode.test.end);
   return !PARTIAL_IF_ERR_RE.test(condText);
 }
 
@@ -386,7 +387,7 @@ function classifyPromiseRejectionHandlerAst(node, defs, rawSrc, visited = new Se
 
 function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath = "module.ts") {
   const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
-  if (parsed.errors.length > 0 && baseLineOffset > 1) return;
+  const hitsBefore = hits.length;
   const defs = collectLocalDefs(parsed.program);
 
   const consumeExemption = (candidateLines) => {
@@ -466,12 +467,31 @@ function scanAstSwallowed(rawSrc, baseLineOffset, validExemptions, hits, relPath
 
     if (node.type === "TemplateLiteral") {
       for (const q of node.quasis ?? []) {
-        const raw = q?.value?.raw ?? "";
+        const innerStart = rawSrc[q.start] === "`" || rawSrc[q.start] === "}" ? q.start + 1 : q.start;
+        const innerEnd =
+          rawSrc[q.end - 1] === "`" ? q.end - 1 : rawSrc.slice(q.end - 2, q.end) === "${" ? q.end - 2 : q.end;
+        if (innerEnd <= innerStart) continue;
+        const raw = rawSrc.slice(innerStart, innerEnd);
         if (!/\bcatch\b|\.\s*then\b/.test(raw)) continue;
-        scanAstSwallowed(raw, baseLineOffset + lineNumberAtOffset(rawSrc, q.start) - 1, validExemptions, hits, relPath);
+        scanAstSwallowed(raw, baseLineOffset + lineNumberAtOffset(rawSrc, innerStart) - 1, validExemptions, hits, relPath);
       }
     }
   });
+
+  if (parsed.errors.length > 0 && baseLineOffset === 1 && hits.length === hitsBefore) {
+    const structuralErrors = parsed.errors.filter(
+      (e) => !/'return' statement can only be used within a function body|outside.*function|await.*async/i.test(String(e?.message ?? "")),
+    );
+    if (structuralErrors.length > 0) {
+      const firstErr = structuralErrors[0];
+      const errStart = firstErr?.labels?.[0]?.start ?? 0;
+      hits.push({
+        line: lineNumberAtOffset(rawSrc, errStart),
+        kind: "parse_error",
+        snippet: `AST parse error (fail-closed): ${firstErr?.message ?? "unknown syntax error"}`.slice(0, 90),
+      });
+    }
+  }
 }
 
 export function scanSwallowedErrors(rawSrc, opts = {}) {
