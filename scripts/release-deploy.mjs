@@ -307,17 +307,6 @@ export async function runReleaseDeploy(opts = {}) {
     };
   } else if (!insideWindow && emergencyWindowReason) {
     steps.push({ name: "release_window", status: "emergency_override", cstTime: cstLabel, reason: emergencyWindowReason });
-    if (recordWindowAuditFn) {
-      recordWindowAuditFn(releasesRoot, {
-        timestamp: new Date(nowUtcMs).toISOString(),
-        cstTime: cstLabel,
-        releaseId: releaseMeta.releaseId,
-        gitSha: releaseMeta.gitSha,
-        target,
-        envId,
-        reason: emergencyWindowReason,
-      });
-    }
   } else {
     steps.push({ name: "release_window", status: "passed", cstTime: cstLabel });
   }
@@ -351,6 +340,18 @@ export async function runReleaseDeploy(opts = {}) {
   if ((target === "fn" || target === "all") && !checkDeployConfigExists(rootDir)) {
     steps.push({ name: "prod_deploy_config", status: "failed" });
     return { ok: false, blockedAt: "prod_deploy_config", releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `缺少 ${PROD_DEPLOY_CONFIG_REL}（0600）；未执行任何 tcb 或索引写操作。` };
+  }
+
+  if (!insideWindow && emergencyWindowReason && recordWindowAuditFn) {
+    recordWindowAuditFn(releasesRoot, {
+      timestamp: new Date(nowUtcMs).toISOString(),
+      cstTime: cstLabel,
+      releaseId: releaseMeta.releaseId,
+      gitSha: releaseMeta.gitSha,
+      target,
+      envId,
+      reason: emergencyWindowReason,
+    });
   }
 
   const archiveTargets = target === "all" ? ["fn", "hosting", "workstation"] : [target];
@@ -388,28 +389,48 @@ export async function runReleaseDeploy(opts = {}) {
     }
   };
 
+  const deployedStages = [];
   const triggerAutoRollback = async (stepName, rollbackTarget, probeErr) => {
     let rollbackResult = null;
     let rolledBack = false;
+    const stagesToRollback = deployedStages.length > 0 ? [...deployedStages].reverse() : [rollbackTarget];
+    const priorHistory = readReleaseHistory(releasesRoot);
+    const prevDeploy = priorHistory.filter((h) => h && h.kind !== "rollback" && h.releaseId !== releaseMeta.releaseId).at(-1);
+    const prevWorkstationId = resolvePrevWorkstationId(priorHistory);
+    const rollbackErrors = [];
     if (rollbackFn) {
-      try {
-        rollbackResult = await rollbackFn({
-          rootDir,
-          releasesRoot,
-          target: rollbackTarget,
-          envId,
-          confirmRollback: true,
-          nodeBin,
-          tcbBin,
-        });
-        rolledBack = Boolean(rollbackResult?.ok);
-      } catch (err) {
-        rollbackResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      rolledBack = true;
+      for (const stage of stagesToRollback) {
+        const targetTo = stage === "workstation" ? (prevWorkstationId ?? prevDeploy?.releaseId) : prevDeploy?.releaseId;
+        try {
+          const res = await rollbackFn({
+            rootDir,
+            releasesRoot,
+            target: stage,
+            envId,
+            confirmRollback: true,
+            ...(targetTo ? { to: targetTo } : {}),
+            nodeBin,
+            tcbBin,
+          });
+          rollbackResult = res;
+          const ok = Boolean(res?.ok);
+          steps.push({ name: `auto_rollback_${stage}`, status: ok ? "passed" : "failed" });
+          if (!ok) {
+            rolledBack = false;
+            rollbackErrors.push(`${stage}: ${res?.error ?? "unknown"}`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          rollbackResult = { ok: false, error: msg };
+          rolledBack = false;
+          steps.push({ name: `auto_rollback_${stage}`, status: "failed" });
+          rollbackErrors.push(`${stage}: ${msg}`);
+        }
       }
-      steps.push({ name: `auto_rollback_${rollbackTarget}`, status: rolledBack ? "passed" : "failed" });
     }
     const rbNote = rollbackFn
-      ? (rolledBack ? `；已自动回滚 ${rollbackTarget} 至上一版冻结归档` : `；自动回滚 ${rollbackTarget} 失败：${rollbackResult?.error ?? "unknown"}`)
+      ? (rolledBack ? `；已自动回滚 ${stagesToRollback.join(", ")} 至上一版冻结归档` : `；自动回滚失败（${rollbackErrors.join("；") || "unknown"}）`)
       : "";
     return {
       ok: false,
@@ -422,6 +443,7 @@ export async function runReleaseDeploy(opts = {}) {
       confirmed: true,
       rolledBack,
       rollbackTarget: rollbackFn ? rollbackTarget : null,
+      ...(rollbackFn ? { rolledBackStages: stagesToRollback } : {}),
       ...(rollbackResult ? { rollbackResult } : {}),
       steps,
       plan,
@@ -450,6 +472,9 @@ export async function runReleaseDeploy(opts = {}) {
       return { ok: false, blockedAt: item.name, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `部署步骤 ${item.name} 失败：${formatStepFailure(res)}` };
     }
     steps.push({ name: item.name, status: "passed" });
+    if (item.name === "deploy_fn") deployedStages.push("fn");
+    if (item.name === "deploy_hosting_entry") deployedStages.push("hosting");
+    if (item.name === "deploy_workstation") deployedStages.push("workstation");
 
     if (item.name === "deploy_fn" && (afterFnDeployHook || probeFn)) {
       const probeRes = await runProbeSafe(() => afterFnDeployHook

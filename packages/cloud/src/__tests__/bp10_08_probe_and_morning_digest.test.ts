@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -266,7 +268,7 @@ test("BP10-08: release-deploy enforces 10:00-16:00 CST window, audits emergency 
   assert.deepEqual(throwRbTargets, ["fn"]);
   assert.equal(throwProbe.executed.some((e) => e.name === "deploy_hosting_release"), false);
 
-  // Probe failure at hosting blocks workstation and auto-rolls back hosting
+  // Probe failure at hosting blocks workstation and auto-rolls back hosting AND previously deployed fn
   const rolledBackTargets: string[] = [];
   const hostingFail = await releaseMod.runReleaseDeploy({
     rootDir: ROOT,
@@ -287,8 +289,39 @@ test("BP10-08: release-deploy enforces 10:00-16:00 CST window, audits emergency 
   assert.equal(hostingFail.ok, false);
   assert.equal(hostingFail.blockedAt, "post_hosting_probe");
   assert.equal(hostingFail.rolledBack, true);
-  assert.deepEqual(rolledBackTargets, ["hosting"]);
+  assert.deepEqual(rolledBackTargets, ["hosting", "fn"]);
   assert.equal(hostingFail.executed.some((e) => e.name === "deploy_workstation"), false);
+
+  // When history contains [R1, R2] and unrecorded R3 fails probe, rollback MUST target R2 (not R1)
+  const histTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp10-08-rb-"));
+  try {
+    const relRoot = path.join(histTmp, ".local-dev/releases");
+    fs.mkdirSync(relRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(relRoot, "history.jsonl"),
+      `${JSON.stringify({ kind: "deploy", releaseId: "1.1.0-r111111", previousReleaseId: null })}\n${JSON.stringify({ kind: "deploy", releaseId: "1.1.0-r222222", previousReleaseId: "1.1.0-r111111" })}\n`,
+      "utf8",
+    );
+    const rbTargets: Array<{ target: string; to?: string }> = [];
+    const r3Fail = await releaseMod.runReleaseDeploy({
+      rootDir: histTmp,
+      target: "fn",
+      confirmProdRelease: true,
+      nowUtcMs: day1000,
+      releaseMeta: { version: "1.1.0", gitSha: "r333333", releaseId: "1.1.0-r333333" },
+      checkDeployConfigExists: () => true,
+      runCmd: runCmdOk,
+      probeFn: async () => ({ ok: false, error: "500" }),
+      rollbackFn: async (ctx: { target: string; to?: string }) => {
+        rbTargets.push({ target: ctx.target, to: ctx.to });
+        return { ok: true };
+      },
+    });
+    assert.equal(r3Fail.ok, false);
+    assert.deepEqual(rbTargets, [{ target: "fn", to: "1.1.0-r222222" }]);
+  } finally {
+    fs.rmSync(histTmp, { recursive: true, force: true });
+  }
 });
 
 test("BP10-08: minor quarantine DLQs (<5), non-overdue manual_hold, and workstation confirm_once downgrade merge into single 09:15 CST morning digest", async () => {

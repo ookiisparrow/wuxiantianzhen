@@ -4,7 +4,7 @@
  *
  * Stages:
  *   - fn:   GET /wxtz-api/health, POST buyer.listCatalog, POST admin.systemHealthCheck
- *           (asserts ledgerReconcile !== "red" && cloudCrons !== "red")
+ *           (asserts ledgerReconcile & cloudCrons are explicitly "green" or "yellow")
  *   - edge: GET /admin/release.json (asserts gitSha matches expected) and
  *           GET <wsUrl>/health (+ /api/workstation/status when runtimeMode is not on /health,
  *           asserts runtimeMode === "prod")
