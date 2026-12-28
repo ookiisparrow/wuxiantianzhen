@@ -171,7 +171,11 @@ test("mp-weaver WXML a11y: all 7 modal/popover pages use a11y-sheet and hide bac
   for (const rel of modalPages) {
     const src = fs.readFileSync(path.join(PKG_ROOT, rel), "utf8");
     assert.match(src, /<a11y-sheet\b/, `${rel} must use <a11y-sheet>`);
-    assert.match(src, /aria-hidden=/, `${rel} must set aria-hidden on background content while sheet is open`);
+    assert.match(
+      src,
+      /aria-hidden=["']\{\{[^}]+\}\}["']/,
+      `${rel} must bind dynamic aria-hidden="{{...}}" on background content while sheet is open`,
+    );
   }
 });
 
