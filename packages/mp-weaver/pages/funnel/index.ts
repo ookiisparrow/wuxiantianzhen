@@ -43,14 +43,19 @@ createWeaverPage({
   onUnload() { reviewerEntry.reset(this); },
   onTapVersionFooter() { reviewerEntry.tap(this); },
 
-  onSetState(e: WxEvent) {
-    const ds = e?.currentTarget?.dataset, key = String(ds?.k || "");
+  onSetState(e: WxEvent<{ value?: string; extra?: string; secondaryKey?: string; secondaryValue?: string }>) {
+    const ds = e?.currentTarget?.dataset;
+    const key = String(e?.detail?.value || ds?.k || "");
     if (!key) return;
-    const val = ds?.v === "true" ? true : ds?.v === "false" ? false : ds?.v;
+    const rawVal = e?.detail?.value ? e.detail.extra : ds?.v;
+    const val = rawVal === "true" ? true : rawVal === "false" ? false : rawVal;
     const patch: Record<string, unknown> = { [key]: val, inlineError: "" };
-    if (ds?.k2) patch[String(ds.k2)] = ds.v2 === "false" ? false : ds.v2;
+    const k2 = e?.detail?.secondaryKey || ds?.k2;
+    const v2 = e?.detail?.secondaryKey ? e.detail.secondaryValue : ds?.v2;
+    if (k2) patch[String(k2)] = v2 === "false" ? false : v2 === "true" ? true : v2;
     this.setData(patch);
   },
+  onCloseFullContract() { this.setData({ showFullContract: false, inlineError: "" }); },
 
   async syncStage(opts?: { useCache?: boolean } | WxEvent) {
     const isStale = nextReqSeq(this);
@@ -145,8 +150,8 @@ createWeaverPage({
     if (!this.data.province || !this.data.city) return this.setData({ inlineError: "请先选择你所在的省和市。" });
     this.goStep("years");
   },
-  onSelectYears(e: WxDatasetEvent<{ val?: string }>) { this.goStep("daily_time", { crochetYears: String(e.currentTarget?.dataset?.val || "") }); },
-  onSelectDailyTime(e: WxDatasetEvent<{ min?: string | number }>) { this.goStep("portfolio", { dailyCapacityMin: Number(e.currentTarget?.dataset?.min || 240) }); },
+  onSelectYears(e: WxEvent<{ value?: string }>) { this.goStep("daily_time", { crochetYears: String(e?.detail?.value || e.currentTarget?.dataset?.val || "") }); },
+  onSelectDailyTime(e: WxEvent<{ value?: string | number }>) { this.goStep("portfolio", { dailyCapacityMin: Number(e?.detail?.value || e.currentTarget?.dataset?.min || 240) }); },
 
   async onUploadPortfolio() {
     const ts = Date.now();
@@ -169,8 +174,8 @@ createWeaverPage({
     }, { fallbackErr: "提交失败，已保留照片请重试。" });
   },
 
-  async onPickTrialPhoto(e: WxDatasetEvent<{ slot?: string }>) {
-    const slot = String(e.currentTarget?.dataset?.slot || "front");
+  async onPickTrialPhoto(e: WxEvent<{ value?: string }>) {
+    const slot = String(e?.detail?.value || e.currentTarget?.dataset?.slot || "front");
     const up = await chooseAndUploadPhoto(this, { makeCloudPath: () => `funnel-trial/${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.jpg` });
     if (up?.fileIds[0]) this.setData(slot === "front" ? { trialFrontPhoto: up.fileIds[0] } : { trialSidePhoto: up.fileIds[0] });
   },

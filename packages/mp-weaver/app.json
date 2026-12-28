@@ -53,6 +53,14 @@
       }
     ]
   },
+  "usingComponents": {
+    "a11y-action": "/components/a11y-action/index",
+    "a11y-stepper": "/components/a11y-stepper/index",
+    "a11y-switch": "/components/a11y-switch/index",
+    "a11y-tabs": "/components/a11y-tabs/index",
+    "a11y-choice": "/components/a11y-choice/index",
+    "a11y-sheet": "/components/a11y-sheet/index"
+  },
   "style": "v2",
   "sitemapLocation": "sitemap.json"
 }

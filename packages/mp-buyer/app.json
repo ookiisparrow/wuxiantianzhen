@@ -26,6 +26,10 @@
       }
     ]
   },
+  "usingComponents": {
+    "a11y-action": "/components/a11y-action/index",
+    "a11y-tabs": "/components/a11y-tabs/index"
+  },
   "style": "v2",
   "sitemapLocation": "sitemap.json"
 }

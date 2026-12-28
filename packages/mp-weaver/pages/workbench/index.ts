@@ -84,8 +84,8 @@ createWeaverPage({
   },
 
   onToggleKeepPicker() { this.setData({ showKeepPicker: !this.data.showKeepPicker, showPausePicker: false }); },
-  onPickKeepMax(e: WxEvent) {
-    const raw = Number(e?.currentTarget?.dataset?.count || 3), count = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
+  onPickKeepMax(e: WxEvent<{ value?: string | number }>) {
+    const raw = Number(e?.detail?.value || e?.currentTarget?.dataset?.count || 3), count = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
     try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch (err) { console.warn("[workbench] saveMaxKeep failed:", err); }
     this.setData({ maxKeepOrders: count, atKeepLimit: this.data.workCount >= count, showKeepPicker: false });
     wx?.showToast?.({ title: `手里最多留 ${count} 单`, icon: "none" });
@@ -140,6 +140,6 @@ createWeaverPage({
     }, { errKey: "loadError", fallbackErr: "操作失败，请稍后重试。" });
   },
 
-  onOpenOfferDetail(e: WxEvent) { const id = String(e?.currentTarget?.dataset?.id || ""); if (id) wx?.navigateTo?.({ url: `/pages/offer-detail/index?packageId=${encodeURIComponent(id)}` }); },
+  onOpenOfferDetail(e: WxEvent<{ value?: string }>) { const id = String(e?.detail?.value || e?.currentTarget?.dataset?.id || ""); if (id) wx?.navigateTo?.({ url: `/pages/offer-detail/index?packageId=${encodeURIComponent(id)}` }); },
   onGoFunnel() { this.setData({ showDevSheet: false }); wx?.navigateTo?.({ url: "/pages/funnel/index" }); },
 });

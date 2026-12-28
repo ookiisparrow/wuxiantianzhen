@@ -252,8 +252,8 @@ Page({
       await this._invokePay(entry);
     }, "下单失败，请稍后重试");
   },
-  async onRetryUnpaidOrder(e: WxEvent) {
-    const orderId = String(e?.currentTarget?.dataset?.orderId || this.data.pendingRetryOrderId || "");
+  async onRetryUnpaidOrder(e: WxEvent<{ value?: string }>) {
+    const orderId = String(e?.detail?.value || e?.currentTarget?.dataset?.orderId || this.data.pendingRetryOrderId || "");
     const entry = this._pendingPayByOrder[orderId];
     const clear = () => { delete this._pendingPayByOrder[orderId]; if (this.data.pendingRetryOrderId === orderId) this.setData({ pendingRetryOrderId: "" }); };
     if (!entry || Date.now() - entry.createdAt >= PENDING_PAY_TTL_MS) { if (entry) clear(); void this.loadOrderHistory(); return toast("待支付订单已超时，请重新下单"); }
@@ -271,9 +271,9 @@ Page({
       if (opts.awaitReload) await this.loadOrderHistory(); else void this.loadOrderHistory();
     }, opts.fallbackErr);
   },
-  onConfirmReceipt(e?: WxEvent) {
+  onConfirmReceipt(e?: WxEvent<{ value?: string; extra?: string }>) {
     const ds = e?.currentTarget?.dataset;
-    const packageId = String(ds?.packageId || this.data.activeOrder?.packageId || ""), orderId = String(ds?.orderId || this.data.currentOrderId || "");
+    const packageId = String(e?.detail?.value || ds?.packageId || this.data.activeOrder?.packageId || ""), orderId = String(e?.detail?.extra || ds?.orderId || this.data.currentOrderId || "");
     if (!packageId) return;
     return this._callOrderAction({
       action: "buyer.confirmReceipt", payload: { packageId, ...(orderId ? { orderId } : {}) },
@@ -301,19 +301,19 @@ Page({
       },
     });
   },
-  onInstantCancelPreDispatch(e?: WxEvent) {
-    return this._submitRefund(String(e?.currentTarget?.dataset?.orderId || this.data.currentOrderId || ""), "buyer_pre_dispatch", this.data.refundReason);
+  onInstantCancelPreDispatch(e?: WxEvent<{ value?: string }>) {
+    return this._submitRefund(String(e?.detail?.value || e?.currentTarget?.dataset?.orderId || this.data.currentOrderId || ""), "buyer_pre_dispatch", this.data.refundReason);
   },
   onClearPreferredWeaver() {
     this.setData({ preferredWeaverShortCode: "" });
   },
-  onOpenPassport(e?: WxEvent) {
-    const code = String(e?.currentTarget?.dataset?.code || "").trim();
+  onOpenPassport(e?: WxEvent<{ value?: string }>) {
+    const code = String(e?.detail?.value || e?.currentTarget?.dataset?.code || "").trim();
     wx?.navigateTo?.({ url: code ? `/pages/passport/index?code=${encodeURIComponent(code)}` : "/pages/passport/index" });
   },
-  onAfterSaleApply(e?: WxEvent) {
-    const ds = e?.currentTarget?.dataset, orderId = String(ds?.orderId || this.data.currentOrderId || "");
-    const raw = String(ds?.trigger || "") as BuyerRefundTrigger, pkgStatus = String(ds?.pkgStatus ?? this.data.activeOrder?.packageStatus ?? "");
+  onAfterSaleApply(e?: WxEvent<{ value?: string; extra?: string; meta?: string }>) {
+    const ds = e?.currentTarget?.dataset, orderId = String(e?.detail?.value || ds?.orderId || this.data.currentOrderId || "");
+    const raw = String(e?.detail?.extra || ds?.trigger || "") as BuyerRefundTrigger, pkgStatus = String(e?.detail?.meta || ds?.pkgStatus || this.data.activeOrder?.packageStatus || "");
     const trigger: BuyerRefundTrigger = VALID_TRIGGERS.has(raw) ? raw : PRE_DISPATCH.has(pkgStatus) ? "buyer_pre_dispatch" : POST_SHIP.has(pkgStatus) ? "buyer_return_7d" : pkgStatus === "shipped" ? "in_transit_intercept" : "buyer_in_making";
     return this._submitRefund(orderId, trigger, trigger === "quality_defect" ? "质量问题申请售后" : trigger === "buyer_return_7d" ? "7天无理由退货" : trigger === "in_transit_intercept" ? "在途申请拦截退货退款" : this.data.refundReason);
   },

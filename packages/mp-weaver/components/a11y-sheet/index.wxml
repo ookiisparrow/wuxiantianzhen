@@ -1,0 +1,17 @@
+<view
+  wx:if="{{open}}"
+  class="{{maskClass || (variant === 'popover' ? 'pop-mask' : 'sheet-mask')}}"
+>
+  <view
+    class="a11y-sheet-backdrop"
+    aria-role="button"
+    aria-label="{{dismissLabel}}"
+    bindtap="onDismiss"
+  ></view>
+  <view
+    class="a11y-sheet-dialog {{variant === 'popover' ? 'pop-box' : 'sheet-box'}} {{boxClass}}"
+    aria-role="dialog"
+    aria-modal="true"
+    aria-label="{{label}}"
+  ><slot /></view>
+</view>

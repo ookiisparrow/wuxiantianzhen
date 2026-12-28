@@ -40,5 +40,5 @@ createWeaverPage({
       if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: readErrorMessage(err, "暂时无法加载收入明细，请稍后重试。") } : {}) });
     }
   },
-  onOpenPage(e: WxEvent) { const url = String(e?.currentTarget?.dataset?.url || ""); if (url) wx?.navigateTo?.({ url }); },
+  onOpenPage(e: WxEvent<{ value?: string }>) { const url = String(e?.detail?.value || e?.currentTarget?.dataset?.url || ""); if (url) wx?.navigateTo?.({ url }); },
 });

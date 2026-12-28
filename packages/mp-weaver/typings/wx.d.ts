@@ -134,5 +134,34 @@ function Page<
 >(
   opts: T & { data?: D } & ThisType<T & { data: D; setData(patch: Record<string, unknown>, cb?: () => void): void }>,
 ): void;
+interface WxComponentOptions {
+  multipleSlots?: boolean;
+  styleIsolation?: "isolated" | "apply-shared" | "shared" | "page-isolated" | "page-apply-shared" | "page-shared";
+  virtualHost?: boolean;
+}
+interface WxComponentPropertyDef {
+  type: StringConstructor | NumberConstructor | BooleanConstructor | ObjectConstructor | ArrayConstructor | null;
+  value?: unknown;
+}
+interface WxComponentInstance<
+  P extends Record<string, unknown> = Record<string, unknown>,
+  D extends Record<string, unknown> = Record<string, unknown>,
+> {
+  properties: P;
+  data: D & P;
+  setData(patch: Record<string, unknown>, cb?: () => void): void;
+  triggerEvent(name: string, detail?: Record<string, unknown>, options?: { bubbles?: boolean; composed?: boolean; capturePhase?: boolean }): void;
+}
+function Component<
+  P extends Record<string, unknown> = Record<string, unknown>,
+  D extends Record<string, unknown> = Record<string, unknown>,
+  M extends Record<string, (...args: never[]) => unknown> = Record<string, (...args: never[]) => unknown>,
+>(opts: {
+  options?: WxComponentOptions;
+  externalClasses?: string[];
+  properties?: Record<string, WxComponentPropertyDef>;
+  data?: D;
+  methods?: M & ThisType<WxComponentInstance<P, D> & M>;
+}): void;
 function getApp<T = { globalData?: WeaverGlobalData }>(): T;
 }

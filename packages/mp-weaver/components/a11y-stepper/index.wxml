@@ -1,0 +1,31 @@
+<button
+  wx:if="{{qty <= 0}}"
+  class="a11y-stepper-btn yarn-add-btn inline-center {{disabledPlus ? 'at-cap' : ''}}"
+  aria-role="button"
+  aria-label="增加{{itemLabel}}毛线数量"
+  aria-disabled="{{disabledPlus ? 'true' : 'false'}}"
+  catchtap="onPlus"
+>
+  <image class="ico-32" src="/assets/icons/{{disabledPlus ? 'plus-muted' : 'plus-brand'}}.png" mode="aspectFit" aria-hidden="true" />
+</button>
+<view wx:else class="inline-center gap-8 shrink-0">
+  <button
+    class="a11y-stepper-btn yarn-step-btn inline-center minus {{disabledMinus ? 'disabled' : ''}}"
+    aria-role="button"
+    aria-label="减少{{itemLabel}}毛线数量，当前{{qty}}团"
+    aria-disabled="{{disabledMinus ? 'true' : 'false'}}"
+    catchtap="onMinus"
+  >
+    <image class="ico-32" src="/assets/icons/minus-ink.png" mode="aspectFit" aria-hidden="true" />
+  </button>
+  <text class="yarn-step-qty t-md c-brand tnum" aria-label="{{itemLabel}}已选{{qty}}团">{{qty}}团</text>
+  <button
+    class="a11y-stepper-btn yarn-step-btn inline-center plus {{disabledPlus ? 'disabled' : ''}}"
+    aria-role="button"
+    aria-label="增加{{itemLabel}}毛线数量，当前{{qty}}团"
+    aria-disabled="{{disabledPlus ? 'true' : 'false'}}"
+    catchtap="onPlus"
+  >
+    <image class="ico-32" src="/assets/icons/{{disabledPlus ? 'plus-muted' : 'plus-white'}}.png" mode="aspectFit" aria-hidden="true" />
+  </button>
+</view>

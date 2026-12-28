@@ -11,13 +11,13 @@
   </view>
 </template>
 <template name="photoUpload">
-  <view class="upload-area flex-center {{uploaded ? 'done compact-done' : ''}}" data-slot="{{slot}}" bindtap="onPickPhoto">
+  <a11y-action className="upload-area flex-center {{uploaded ? 'done compact-done' : ''}}" label="{{uploaded ? '已拍好，点这里重拍' : '点这里拍照'}}" value="{{slot}}" bind:action="onPickPhoto">
     <view class="center-col gap-12 upload-inner">
       <view wx:if="{{uploaded}}" class="done-circle"><image class="ico-32" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
       <image wx:else class="cam-ico" src="/assets/icons/camera.png" mode="aspectFit" />
       <text class="t-body">{{uploaded ? '已拍好，点这里重拍' : '点这里拍照'}}</text>
     </view>
-  </view>
+  </a11y-action>
 </template>
 <view class="v10-screen">
   <block wx:if="{{step === 'front' || step === 'side'}}">
@@ -37,7 +37,7 @@
       <template is="photoUpload" data="{{slot: 'frontOnScaleCard', uploaded: frontOnScaleCard}}" />
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       <button wx:if="{{frontOnScaleCard}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextFromFront">继续拍下一张</button>
-      <view wx:else class="paper-toggle flex-center" data-flag="usePaperFallback" bindtap="onToggleFlag"><text>{{usePaperFallback ? '已收到纸卡片？切回纸卡片拍法' : '新手包还没寄到？改用白纸尺子拍 ›'}}</text></view>
+      <a11y-action wx:else className="paper-toggle flex-center" label="{{usePaperFallback ? '切回纸卡片拍法' : '改用白纸尺子拍'}}" value="usePaperFallback" bind:action="onToggleFlag"><text>{{usePaperFallback ? '已收到纸卡片？切回纸卡片拍法' : '新手包还没寄到？改用白纸尺子拍 ›'}}</text></a11y-action>
     </block>
     <block wx:else>
       <text class="v10-h1">侧面轻捏拍一张</text>
@@ -48,7 +48,7 @@
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       <button wx:if="{{sidePlumpness && reviewMode === 'skip'}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextToSealFromSide" disabled="{{submitting || aftersaleFrozen}}">下一步，去装袋封口</button>
       <button wx:elif="{{sidePlumpness}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onSubmitBareWorkOrMerged" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中，暂不可提交' : (submitting ? '正在提交...' : '提交 2 张成品照')}}</button>
-      <view class="v10-link-btn full brand" data-step="front" bindtap="onGoStep"><text>重拍正面</text></view>
+      <a11y-action className="v10-link-btn full brand" label="重拍正面" value="front" bind:action="onGoStep"><text>重拍正面</text></a11y-action>
     </block>
   </block>
   <block wx:elif="{{step === 'photo_wait'}}">
@@ -83,31 +83,31 @@
   <block wx:elif="{{step === 'seal'}}">
     <view class="row-between mb-24">
       <text class="v10-h1" style="margin: 0;">装袋并封口</text>
-      <view class="pill-btn refill-pill" bindtap="onRequestBagRefill"><text>{{bagRefillRequested ? '新包装袋寄送中' : '免费补领包装袋'}}</text></view>
+      <a11y-action inline="{{true}}" className="pill-btn refill-pill" label="{{bagRefillRequested ? '新包装袋寄送中' : '免费补领包装袋'}}" bind:action="onRequestBagRefill"><text>{{bagRefillRequested ? '新包装袋寄送中' : '免费补领包装袋'}}</text></a11y-action>
     </view>
-    <view class="action-card {{bagStickerCode ? 'done' : 'active-step'}}" data-kind="bag" bindtap="onScan">
+    <a11y-action className="action-card {{bagStickerCode ? 'done' : 'active-step'}}" label="{{bagStickerCode ? '第 1 步：二维码已扫好' : '第 1 步：扫一扫二维码包装袋'}}" value="bag" bind:action="onScan">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{bagStickerCode}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
         <image wx:else class="ico-56" src="/assets/icons/scan.png" mode="aspectFit" />
         <text class="t-body act-title">{{bagStickerCode ? '第 1 步：二维码已扫好（' + bagStickerCode + '）' : '第 1 步：扫一扫二维码包装袋'}}</text>
       </view>
       <text class="brand-act {{bagStickerCode ? 'is-ok' : ''}}">{{bagStickerCode ? '已完成' : '去扫码 ›'}}</text>
-    </view>
-    <view class="action-card {{sealedPhotoFileId ? 'done' : (bagStickerCode ? 'active-step' : '')}}" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
+    </a11y-action>
+    <a11y-action className="action-card {{sealedPhotoFileId ? 'done' : (bagStickerCode ? 'active-step' : '')}}" label="{{sealedPhotoFileId ? '第 2 步：封口照已拍好' : '第 2 步：贴封口贴并拍照'}}" value="sealedPhotoFileId" bind:action="onPickPhoto">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{sealedPhotoFileId}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
         <image wx:else class="ico-56" src="/assets/icons/camera.png" mode="aspectFit" />
         <text class="t-body act-title">{{sealedPhotoFileId ? '第 2 步：封口照已拍好' : '第 2 步：贴封口贴并拍照'}}</text>
       </view>
       <text class="brand-act {{sealedPhotoFileId ? 'is-ok' : ''}}">{{sealedPhotoFileId ? '已完成' : '去拍照 ›'}}</text>
-    </view>
-    <view class="paper-toggle flex-center" wx:if="{{!showManualBag}}" data-flag="showManualBag" bindtap="onToggleFlag"><text>包装袋还没寄到或用完了？先手写编号 ›</text></view>
+    </a11y-action>
+    <a11y-action className="paper-toggle flex-center" wx:if="{{!showManualBag}}" label="包装袋还没寄到或用完了？先手写编号" value="showManualBag" bind:action="onToggleFlag"><text>包装袋还没寄到或用完了？先手写编号 ›</text></a11y-action>
     <view class="manual-bag-box" wx:if="{{showManualBag}}">
       <text class="field-label">手写编号（没收到包装袋时填，每袋不重复）</text>
       <input class="big-input" value="{{bagStickerCode}}" data-field="bagStickerCode" bindinput="onFieldInput" placeholder="例如 BAG-001" />
       <view class="demo-row" wx:if="{{isLocalDev}}">
-        <view class="demo-chip flex-center c-brand" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">BAG-DEV-001</view>
-        <view class="demo-chip flex-center c-brand" data-code="BAG-DEV-002" bindtap="onUseDemoBagCode">BAG-DEV-002</view>
+        <a11y-action inline="{{true}}" className="demo-chip flex-center c-brand" label="填入示例编号 BAG-DEV-001" value="BAG-DEV-001" bind:action="onUseDemoBagCode">BAG-DEV-001</a11y-action>
+        <a11y-action inline="{{true}}" className="demo-chip flex-center c-brand" label="填入示例编号 BAG-DEV-002" value="BAG-DEV-002" bind:action="onUseDemoBagCode">BAG-DEV-002</a11y-action>
       </view>
     </view>
     <view class="col-stack gap-8 mt-auto shrink-0">
@@ -121,21 +121,21 @@
   <block wx:elif="{{step === 'pickup'}}">
     <text class="v10-h1">预约上门取件</text>
     <text class="v10-lead mb-16">不用写面单也不用现付邮费，约好立即解锁下一单。</text>
-    <view class="choice-row mb-16" bindtap="onOpenAddress">
+    <a11y-action className="choice-row mb-16" label="修改取件地址 {{pickupAddrText}}" bind:action="onOpenAddress">
       <view class="addr-pick-left flex-1-w"><image class="ico-32 pin-ico" src="/assets/icons/pin.png" mode="aspectFit" /><text class="addr-pick-txt">{{pickupAddrText}}</text></view>
       <text class="brand-act">修改</text>
-    </view>
-    <view class="col-stack gap-12 mb-16">
-      <view class="choice-row {{pickupWindow === item ? 'selected' : ''}}" wx:for="{{windowOptions}}" wx:key="*this" data-win="{{item}}" bindtap="onSelectWindow">
+    </a11y-action>
+    <view class="col-stack gap-12 mb-16" aria-role="radiogroup" aria-label="选择上门取件时间">
+      <a11y-choice mode="radio" className="choice-row {{pickupWindow === item ? 'selected' : ''}}" wx:for="{{windowOptions}}" wx:key="*this" checked="{{pickupWindow === item}}" label="{{item}}" value="{{item}}" bind:select="onSelectWindow">
         <text class="slot-txt tnum">{{item}}</text>
         <view class="radio-dot {{pickupWindow === item ? 'on' : ''}}"><image wx:if="{{pickupWindow === item}}" class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
-      </view>
+      </a11y-choice>
     </view>
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
     <view class="col-stack gap-8 mt-auto shrink-0">
       <button class="v10-cta" data-way="pickup" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在预约...' : '立即预约')}}</button>
-      <view wx:if="{{shippingMode === 'self_dropoff'}}" class="v10-link-btn full" bindtap="onGoSelfShip"><text>快递不上门？自己去驿站寄并填单号</text></view>
-      <view wx:else class="v10-link-btn full" bindtap="onOpenCourierHelp"><text>快递不上门？联系客服处理</text></view>
+      <a11y-action wx:if="{{shippingMode === 'self_dropoff'}}" className="v10-link-btn full" label="快递不上门？自己去驿站寄并填单号" bind:action="onGoSelfShip"><text>快递不上门？自己去驿站寄并填单号</text></a11y-action>
+      <a11y-action wx:else className="v10-link-btn full" label="快递不上门？联系客服处理" bind:action="onOpenCourierHelp"><text>快递不上门？联系客服处理</text></a11y-action>
     </view>
   </block>
   <block wx:elif="{{step === 'self_ship'}}">
@@ -144,30 +144,30 @@
     <view class="l2-card mb-16 shrink-0">
       <view class="row-between">
         <text class="t-md tnum">驿站寄件码：YT-{{weaverShortCode}}</text>
-        <view class="pill-btn copy-btn" bindtap="onCopyShipCode"><image class="ico-28" src="/assets/icons/copy.png" mode="aspectFit" /><text>{{codeCopied ? '已复制' : '复制寄件码'}}</text></view>
+        <a11y-action inline="{{true}}" className="pill-btn copy-btn" label="{{codeCopied ? '已复制寄件码' : '复制寄件码'}}" bind:action="onCopyShipCode"><image class="ico-28" src="/assets/icons/copy.png" mode="aspectFit" /><text>{{codeCopied ? '已复制' : '复制寄件码'}}</text></a11y-action>
       </view>
       <text class="t-desc block code-sub">直寄地区：{{destArea}}（隐私面单自动出单）</text>
     </view>
-    <view class="action-card compact-act {{selfDropoffTrackingNo ? 'done' : 'active-step'}}" data-kind="waybill" bindtap="onScan">
+    <a11y-action className="action-card compact-act {{selfDropoffTrackingNo ? 'done' : 'active-step'}}" label="{{selfDropoffTrackingNo ? '重扫快递单号' : '扫一扫快递单号'}}" value="waybill" bind:action="onScan">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{selfDropoffTrackingNo}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
         <image wx:else class="ico-56" src="/assets/icons/scan.png" mode="aspectFit" />
         <text class="t-md">{{selfDropoffTrackingNo || '扫一扫快递单号'}}</text>
       </view>
       <text class="brand-act {{selfDropoffTrackingNo ? 'is-ok' : ''}}">{{selfDropoffTrackingNo ? '重扫 ›' : '打开扫码 ›'}}</text>
-    </view>
+    </a11y-action>
     <view wx:if="{{manualTrackingOpen || selfDropoffTrackingNo}}" class="mb-16">
       <text class="field-label">手填快递单号</text>
       <input class="big-input input-sm" value="{{selfDropoffTrackingNo}}" data-field="selfDropoffTrackingNo" bindinput="onFieldInput" placeholder="例如 788901234561" />
     </view>
-    <view wx:else class="v10-link-btn full brand" data-flag="manualTrackingOpen" data-val="true" bindtap="onToggleFlag"><text>条码扫不出？手动输入快递单号</text></view>
+    <a11y-action wx:else className="v10-link-btn full brand" label="手动输入快递单号" value="manualTrackingOpen" extra="true" bind:action="onToggleFlag"><text>条码扫不出？手动输入快递单号</text></a11y-action>
     <view class="mb-16">
       <text class="field-label">选快递公司</text>
-      <view class="carrier-grid">
-        <view wx:for="{{carrierOptions}}" wx:key="code" class="carrier-chip {{selfDropoffCarrierCode === item.code ? 'on' : ''}}" data-code="{{item.code}}" bindtap="onSelectCarrier">
+      <view class="carrier-grid" aria-role="radiogroup" aria-label="选快递公司">
+        <a11y-choice mode="radio" wx:for="{{carrierOptions}}" wx:key="code" className="carrier-chip {{selfDropoffCarrierCode === item.code ? 'on' : ''}}" checked="{{selfDropoffCarrierCode === item.code}}" label="{{item.label}}" value="{{item.code}}" bind:select="onSelectCarrier">
           <image wx:if="{{selfDropoffCarrierCode === item.code}}" class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" />
           <text>{{item.label}}</text>
-        </view>
+        </a11y-choice>
       </view>
     </view>
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
@@ -187,10 +187,10 @@
       <view class="kv-list" style="margin-top: 16rpx;">
         <view class="kv-row"><text class="kv-key">里面款式</text><text class="kv-val">{{packageTitle}}</text></view>
         <view class="kv-row"><text class="kv-key">上门时间</text><text class="kv-val">{{expectedPickupText || douyinSealEtaText || '正在为您安排上门时间'}}</text></view>
-        <view class="kv-row courier-call-row" wx:if="{{courierPhone}}" bindtap="onCallCourier">
+        <a11y-action className="kv-row courier-call-row" wx:if="{{courierPhone}}" label="给快递员打电话 {{courierPhone}}" bind:action="onCallCourier">
           <text class="kv-key">快递员</text>
           <view class="row-between flex-1-w"><text class="kv-val tnum">{{courierName ? (courierName + ' ' + courierPhone) : courierPhone}}</text><text class="brand-act">打电话 ›</text></view>
-        </view>
+        </a11y-action>
         <view class="kv-row" wx:else><text class="kv-key">快递员</text><text class="kv-val">{{courierName || '正在为您安排快递员'}}</text></view>
         <view class="kv-row"><text class="kv-key">快递单号</text><text class="kv-val tnum {{trackingLast4 ? 'c-brand fw-600' : ''}}">{{trackingLast4 ? ('后 4 位 ' + trackingLast4) : '安排中'}}</text></view>
       </view>
@@ -203,18 +203,18 @@
     <view class="col-stack gap-8 mt-auto shrink-0">
       <block wx:if="{{labelVerified}}">
         <button class="v10-cta" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
-        <view class="v10-link-btn full" bindtap="onOpenCourierHelp"><text>快递没来？找客服</text></view>
+        <a11y-action className="v10-link-btn full" label="快递没来？找客服" bind:action="onOpenCourierHelp"><text>快递没来？找客服</text></a11y-action>
       </block>
       <block wx:elif="{{showManualDouyinTrack}}">
         <button class="v10-cta {{douyinScanInput.length >= 6 ? '' : 'muted-cta'}}" bindtap="onSubmitManualDouyinTrack" disabled="{{submitting}}">{{submitting ? '正在核对...' : '确认核对单号'}}</button>
-        <view class="v10-link-btn full" data-flag="showManualDouyinTrack" bindtap="onToggleFlag"><text>返回扫码核对</text></view>
+        <a11y-action className="v10-link-btn full" label="返回扫码核对" value="showManualDouyinTrack" bind:action="onToggleFlag"><text>返回扫码核对</text></a11y-action>
       </block>
       <block wx:else>
         <button class="v10-cta" data-kind="douyin" bindtap="onScan" disabled="{{submitting}}">{{submitting ? '正在核对...' : '扫一扫快递面单'}}</button>
         <view class="row-between">
-          <view class="v10-link-btn brand" data-flag="showManualDouyinTrack" bindtap="onToggleFlag">扫不出？手填单号</view>
-          <view wx:if="{{boundTrackingNo && !reshipRequested}}" class="v10-link-btn brand" bindtap="onReportCourierNoShow">快递没来，换一家</view>
-          <view wx:else class="v10-link-btn" bindtap="onOpenCourierHelp">{{reshipRequested ? '换快递中 · 找客服' : '快递没来？找客服'}}</view>
+          <a11y-action inline="{{true}}" className="v10-link-btn brand" label="扫不出？手填单号" value="showManualDouyinTrack" bind:action="onToggleFlag">扫不出？手填单号</a11y-action>
+          <a11y-action wx:if="{{boundTrackingNo && !reshipRequested}}" inline="{{true}}" className="v10-link-btn brand" label="快递没来，换一家" bind:action="onReportCourierNoShow">快递没来，换一家</a11y-action>
+          <a11y-action wx:else inline="{{true}}" className="v10-link-btn" label="{{reshipRequested ? '换快递中，找客服' : '快递没来？找客服'}}" bind:action="onOpenCourierHelp">{{reshipRequested ? '换快递中 · 找客服' : '快递没来？找客服'}}</a11y-action>
         </view>
       </block>
     </view>
@@ -230,10 +230,10 @@
           <view class="kv-row" wx:else><text class="kv-key">{{shipWay === 'self' ? '快递单号' : '上门时间'}}</text><text class="kv-val">{{shipWay === 'self' ? (selfDropoffTrackingNo || '已登记') : (expectedPickupText || pickupWindow)}}</text></view>
           <view class="kv-row" wx:if="{{shipWay !== 'self' && pickupCode}}"><text class="kv-key">取件码</text><text class="kv-val tnum c-brand fw-600">{{pickupCode}}</text></view>
           <view class="kv-row" wx:if="{{shipWay !== 'self' && trackingLast4}}"><text class="kv-key">快递单号</text><text class="kv-val tnum">后 4 位 {{trackingLast4}}</text></view>
-          <view class="kv-row courier-call-row" wx:if="{{shipWay !== 'self' && courierPhone}}" bindtap="onCallCourier">
+          <a11y-action className="kv-row courier-call-row" wx:if="{{shipWay !== 'self' && courierPhone}}" label="给快递员打电话 {{courierPhone}}" bind:action="onCallCourier">
             <text class="kv-key">快递员</text>
             <view class="row-between flex-1-w"><text class="kv-val tnum">{{courierName ? (courierName + ' ' + courierPhone) : courierPhone}}</text><text class="brand-act">打电话 ›</text></view>
-          </view>
+          </a11y-action>
           <view class="kv-row"><text class="kv-key">下一单</text><text class="kv-val">{{nextOrderTitle ? '「' + nextOrderTitle + '」已解锁，现在可钩' : '当前无排队订单，可去接新单'}}</text></view>
         </view>
       </view>
@@ -242,9 +242,9 @@
       <button wx:if="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && boundTrackingNo && !labelVerified}}" class="v10-cta" data-kind="douyin" bindtap="onScan" disabled="{{submitting}}">{{submitting ? '正在核对...' : '扫一扫快递面单核对'}}</button>
       <button class="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && boundTrackingNo && !labelVerified ? 'v10-ghost' : 'v10-cta'}}" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
       <view class="row-between">
-        <view class="v10-link-btn brand" bindtap="onReopenPickup">修改寄件信息</view>
-        <view wx:if="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && !reshipRequested}}" class="v10-link-btn brand" bindtap="onReportCourierNoShow">快递没来，换一家</view>
-        <view wx:else class="v10-link-btn" bindtap="onOpenCourierHelp">{{reshipRequested ? '换快递中 · 找客服' : '快递没来？找客服'}}</view>
+        <a11y-action inline="{{true}}" className="v10-link-btn brand" label="修改寄件信息" bind:action="onReopenPickup">修改寄件信息</a11y-action>
+        <a11y-action wx:if="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && !reshipRequested}}" inline="{{true}}" className="v10-link-btn brand" label="快递没来，换一家" bind:action="onReportCourierNoShow">快递没来，换一家</a11y-action>
+        <a11y-action wx:else inline="{{true}}" className="v10-link-btn" label="{{reshipRequested ? '换快递中，找客服' : '快递没来？找客服'}}" bind:action="onOpenCourierHelp">{{reshipRequested ? '换快递中 · 找客服' : '快递没来？找客服'}}</a11y-action>
       </view>
     </view>
   </block>

@@ -128,8 +128,9 @@ createWeaverPage({
     wx?.setNavigationBarColor?.({ frontColor: darkMode ? "#ffffff" : "#000000", backgroundColor: darkMode ? "#151922" : "#F5F6F8" });
   },
 
-  onStepDelta(e: WxEvent) {
-    const delta = Number(e?.currentTarget?.dataset?.delta ?? 1), parts = this._parts, { partIdx, stepIdx } = this.data, curPart = parts[partIdx];
+  onStepDelta(e: WxEvent<{ value?: string | number }>) {
+    const rawDelta = e?.detail?.value !== undefined && e?.detail?.value !== "" ? e.detail.value : e?.currentTarget?.dataset?.delta;
+    const delta = Number(rawDelta ?? 1), parts = this._parts, { partIdx, stepIdx } = this.data, curPart = parts[partIdx];
     if (!Number.isFinite(delta) || delta === 0 || !curPart) return;
     let nextPart = partIdx, nextStep = stepIdx + delta;
     if (nextStep >= curPart.steps.length) {

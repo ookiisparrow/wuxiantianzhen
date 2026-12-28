@@ -1,34 +1,34 @@
 <view class="v10-screen pat-screen {{darkMode ? 'theme-dark' : 'theme-light'}}">
-  <view class="row-center pip-safe-bar shrink-0">
-    <view class="pattern-more-btn inline-center" bindtap="onToggleDarkMode">
+  <view class="row-center pip-safe-bar shrink-0" aria-hidden="{{showDrawer || showTipSheet ? 'true' : 'false'}}">
+    <a11y-action inline="{{true}}" className="pattern-more-btn inline-center" label="{{darkMode ? '切换白底显示' : '切换黑底护眼'}}" bind:action="onToggleDarkMode">
       <image class="ico-32" src="/assets/icons/{{darkMode ? 'moon-dark' : 'moon-light'}}.png" mode="aspectFit" /><text>{{darkMode ? '白底显示' : '黑底护眼'}}</text>
-    </view>
-    <view class="pattern-more-btn inline-center" bindtap="onToggleDrawer">
+    </a11y-action>
+    <a11y-action inline="{{true}}" className="pattern-more-btn inline-center" label="打开退单与客服菜单" bind:action="onToggleDrawer">
       <image class="ico-32" src="/assets/icons/{{darkMode ? 'sliders-dark' : 'sliders-light'}}.png" mode="aspectFit" /><text>退单/客服</text>
-    </view>
+    </a11y-action>
   </view>
-  <view class="pattern-stage col-stack flex-1">
+  <view class="pattern-stage col-stack flex-1" aria-hidden="{{showDrawer || showTipSheet ? 'true' : 'false'}}">
     <view class="wm-layer" wx:if="{{watermarkText}}"><text class="wm-item t-md" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text></view>
     <view class="pattern-top-meta shrink-0">
       <view class="meta-row"><text class="t-md meta-title ellipsis">{{currentPartName || styleTitle}}</text><text class="meta-prog tnum shrink-0">{{progressText}}</text></view>
       <view class="meta-track"><view class="meta-fill" style="width: {{progressPct}}%;"></view></view>
     </view>
     <view class="lyric-stack col-stack gap-16" wx:if="{{!loadError}}">
-      <view class="lyric-row adj" wx:if="{{prevStep}}" data-delta="-1" bindtap="onStepDelta">
+      <a11y-action className="lyric-row adj" wx:if="{{prevStep}}" label="返回上一圈，第 {{prevStep.rowNo}} 圈" value="-1" bind:action="onStepDelta">
         <text class="lyric-r t-sm tnum shrink-0">第 {{prevStep.rowNo}} 圈</text><text class="lyric-t">{{prevStep.text}}</text>
-      </view>
+      </a11y-action>
       <view class="lyric-row cur" wx:if="{{currStep}}">
         <view class="row-between">
           <text class="lyric-r t-sm tnum">第 {{currStep.rowNo}} 圈 · 当前圈</text>
-          <view class="video-pill inline-center shrink-0" wx:if="{{hasCurrTip}}" bindtap="onOpenTipSheet">
+          <a11y-action inline="{{true}}" className="video-pill inline-center shrink-0" wx:if="{{hasCurrTip}}" label="{{currStep.videoId ? '查看本圈讲解' : '查看本圈提示'}}" bind:action="onOpenTipSheet">
             <image class="ico-24" src="/assets/icons/play-blue.png" mode="aspectFit" /><text>{{currStep.videoId ? '本圈讲解' : '本圈提示'}}</text>
-          </view>
+          </a11y-action>
         </view>
         <text class="lyric-t">{{currStep.text}}</text>
       </view>
-      <view class="lyric-row adj" wx:if="{{nextStep}}" data-delta="1" bindtap="onStepDelta">
+      <a11y-action className="lyric-row adj" wx:if="{{nextStep}}" label="前往下一圈，第 {{nextStep.rowNo}} 圈" value="1" bind:action="onStepDelta">
         <text class="lyric-r t-sm tnum shrink-0">第 {{nextStep.rowNo}} 圈</text><text class="lyric-t">{{nextStep.text}}</text>
-      </view>
+      </a11y-action>
     </view>
     <view class="lyric-stack" wx:else>
       <view class="inline-err">{{loadError}}</view>
@@ -41,20 +41,16 @@
       <button wx:else class="next-round-btn flex-center done-btn" bindtap="onGoSubmit">钩好了，去拍成品照</button>
     </view>
   </view>
-  <view class="pop-mask" wx:if="{{showDrawer}}" bindtap="onCloseDrawer">
-    <view class="pop-box pat-popover" catchtap="onNoop">
-      <view class="pop-item" bindtap="onGoSubmit"><text>钩好了，直接去拍成品照</text><text class="t-desc">去交片 ›</text></view>
-      <view class="pat-pop-div"></view>
-      <view class="pop-item" bindtap="onGoTicket"><text>图解看不懂找客服</text><text class="brand-act">求助 ›</text></view>
-      <view class="pat-pop-div"></view>
-      <view class="pop-item" bindtap="onReleaseOrder"><text>临时做不了，退回这一单</text><text class="t-desc">退单 ›</text></view>
-    </view>
-  </view>
-  <view class="sheet-mask" wx:if="{{showTipSheet}}" bindtap="onCloseDrawer">
-    <view class="sheet-box" catchtap="onNoop">
-      <text class="sheet-title">{{currTipTitle || '本圈提示'}}</text>
-      <text class="v10-lead" style="margin: 20rpx 0 24rpx;">{{currTipNote || '按照当前圈文字说明勾织，拉紧线头、保持针目均匀即可。'}}</text>
-      <button class="v10-cta" bindtap="onCloseDrawer">知道了，继续钩</button>
-    </view>
-  </view>
+  <a11y-sheet open="{{showDrawer}}" variant="popover" boxClass="pat-popover" label="图解操作菜单" dismissLabel="关闭图解操作菜单" bind:close="onCloseDrawer">
+    <a11y-action className="pop-item" label="钩好了，直接去拍成品照" bind:action="onGoSubmit"><text>钩好了，直接去拍成品照</text><text class="t-desc">去交片 ›</text></a11y-action>
+    <view class="pat-pop-div"></view>
+    <a11y-action className="pop-item" label="图解看不懂找客服" bind:action="onGoTicket"><text>图解看不懂找客服</text><text class="brand-act">求助 ›</text></a11y-action>
+    <view class="pat-pop-div"></view>
+    <a11y-action className="pop-item" label="临时做不了，退回这一单" bind:action="onReleaseOrder"><text>临时做不了，退回这一单</text><text class="t-desc">退单 ›</text></a11y-action>
+  </a11y-sheet>
+  <a11y-sheet open="{{showTipSheet}}" label="{{currTipTitle || '本圈提示'}}" dismissLabel="关闭本圈提示弹窗" bind:close="onCloseDrawer">
+    <text class="sheet-title">{{currTipTitle || '本圈提示'}}</text>
+    <text class="v10-lead" style="margin: 20rpx 0 24rpx;">{{currTipNote || '按照当前圈文字说明勾织，拉紧线头、保持针目均匀即可。'}}</text>
+    <button class="v10-cta" bindtap="onCloseDrawer">知道了，继续钩</button>
+  </a11y-sheet>
 </view>

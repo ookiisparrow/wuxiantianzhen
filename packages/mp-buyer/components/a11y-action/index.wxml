@@ -1,0 +1,7 @@
+<button
+  class="a11y-action-btn {{inline ? 'is-inline' : ''}} {{className}}"
+  aria-label="{{label}}"
+  aria-disabled="{{disabled || ariaDisabled ? 'true' : 'false'}}"
+  disabled="{{disabled}}"
+  catchtap="onTap"
+><slot /></button>
