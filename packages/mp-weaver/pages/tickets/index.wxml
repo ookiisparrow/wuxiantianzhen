@@ -13,11 +13,15 @@
     </view>
     <text class="brand-act {{voiceSec > 0 ? 'is-ok' : ''}}">{{recording ? '停止' : voiceSec > 0 ? '重录' : '录音 ›'}}</text>
   </view>
-  <view>
-    <text class="field-label">{{voiceAvailable ? '或打字补充（选填）' : '写下遇到的问题'}}</text>
-    <input class="big-input" value="{{content}}" bindinput="onContentInput" placeholder="例如 奶白线少了一团" />
-  </view>
-  <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
+  <form-field
+    control-id="content"
+    field="content"
+    label="{{voiceAvailable ? '或打字补充（选填）' : '写下遇到的问题'}}"
+    value="{{content}}"
+    placeholder="例如 奶白线少了一团"
+    bind:input="onContentInput"
+  />
+  <form-field wx:if="{{inlineError}}" mode="status" status-tone="error" status-text="{{inlineError}}" />
   <scroll-view wx:if="{{tickets.length > 0}}" class="ticket-history flex-1" scroll-y="{{true}}">
     <text class="field-label">我提交的反馈记录</text>
     <view class="l1-card compact-card col-stack gap-8 ticket-hist-card" wx:for="{{tickets}}" wx:key="_id">
