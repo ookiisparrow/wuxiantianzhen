@@ -6,7 +6,14 @@ import {
   type EnvStage, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc,
   type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
-import { ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
+import {
+  ADMIN_DEVICE_SESSION_KIND, ADMIN_DEVICE_SESSION_PREFIX, DEFAULT_SETTINGS_VALUES,
+  computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow,
+} from "./config.ts";
+export {
+  DEFAULT_OUTBOUND_BLAST_RULES, consumeOutboundBlastBudget, outboundBlastDocId, runWithOutboundBlastChecked,
+  type OutboundBlastChannel, type OutboundBlastEvent, type OutboundBlastLimitRule,
+} from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
 import type { DbAdapter, DbReadWrite } from "./db.ts";
 
@@ -77,9 +84,13 @@ export class CircuitBreaker {
   }
 }
 export const DLQ_SCENE = "dlq_external_call";
+export const DLQ_INVARIANT_QUARANTINE_SCENE = "dlq_invariant_quarantine";
+export type DeadLetterScene = typeof DLQ_SCENE | typeof DLQ_INVARIANT_QUARANTINE_SCENE;
+export const isDeadLetterScene = (scene: unknown): scene is DeadLetterScene =>
+  scene === DLQ_SCENE || scene === DLQ_INVARIANT_QUARANTINE_SCENE;
 export const DLQ_RESOLVE_CLAIM_LEASE_MS = 2 * MINUTE_MS;
 export interface DeadLetterRecord {
-  id: string; service: string; operation: string; targetId?: string; errorMessage: string; retryCount: number;
+  id: string; scene?: DeadLetterScene; service: string; operation: string; targetId?: string; errorMessage: string; retryCount: number;
   status: "open" | "resolved"; payload?: Record<string, unknown>; createdAt: number; updatedAt: number;
   resolvedBy?: string; resolvedAt?: number; resolutionNote?: string;
 }
@@ -115,28 +126,37 @@ function sanitizeIdPart(raw: string): string {
   return clean.length <= 32 ? clean : `${clean.slice(0, 23)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
 }
 export async function recordDeadLetter(db: DbReadWrite, p: {
-  id?: string; service: string; operation: string; targetId?: string; errorMessage: string; payload?: Record<string, unknown>; nowUtcMs?: number;
+  id?: string; scene?: DeadLetterScene; service: string; operation: string; targetId?: string; errorMessage: string; payload?: Record<string, unknown>; nowUtcMs?: number;
 }): Promise<{ id: string; retryCount: number; created: boolean }> {
   const now = p.nowUtcMs ?? Date.now();
-  const id = asNotificationId(p.id?.trim() || (p.targetId ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}` : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`));
+  const targetScene: DeadLetterScene = p.scene === DLQ_INVARIANT_QUARANTINE_SCENE ? DLQ_INVARIANT_QUARANTINE_SCENE : DLQ_SCENE;
+  const prefix = targetScene === DLQ_INVARIANT_QUARANTINE_SCENE ? "dlq_iq" : "dlq";
+  const id = asNotificationId(p.id?.trim() || (p.targetId ? `${prefix}_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}` : `${prefix}_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`));
   const writeEntry = async (store: DbReadWrite) => {
     const existing = await store.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
     const basePayload = { service: p.service, operation: p.operation, ...(p.targetId ? { targetId: p.targetId } : {}), errorMessage: p.errorMessage.slice(0, 500), ...(p.payload ? { meta: p.payload } : {}) };
-    if (existing && existing.scene === DLQ_SCENE) {
+    if (existing && isDeadLetterScene(existing.scene)) {
       const retryCount = dlqRetryCountOf(existing.payload) + 1;
       const prevPayload = existing.status === "queued" ? { ...(existing.payload ?? {}) } : stripDlqPayloadKeys(existing.payload, DLQ_REOPEN_CLEAR_KEYS);
-      await store.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, status: "queued", payload: { ...prevPayload, ...basePayload, retryCount }, updatedAt: now });
+      await store.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, scene: targetScene, status: "queued", payload: { ...prevPayload, ...basePayload, retryCount }, updatedAt: now });
       return { id, retryCount, created: false };
     }
-    await store.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: id, userId: "usr_admin", channel: "system_alert", scene: DLQ_SCENE, status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: now, updatedAt: now });
+    await store.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: id, userId: "usr_admin", channel: "system_alert", scene: targetScene, status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: now, updatedAt: now });
     return { id, retryCount: 1, created: true };
   };
   return typeof db.transaction === "function" ? db.transaction(writeEntry) : writeEntry(db);
 }
+export function recordInvariantQuarantineDeadLetter(
+  db: DbReadWrite,
+  p: { service: string; operation: string; targetId: string; errorMessage: string; payload?: Record<string, unknown>; nowUtcMs?: number },
+): Promise<{ id: string; retryCount: number; created: boolean }> {
+  return recordDeadLetter(db, { ...p, scene: DLQ_INVARIANT_QUARANTINE_SCENE });
+}
 function toDeadLetterRecord(doc: NotificationDoc): DeadLetterRecord {
   const pl = (doc.payload ?? {}) as Record<string, unknown>;
   return {
-    id: doc._id, service: typeof pl.service === "string" ? pl.service : "unknown", operation: typeof pl.operation === "string" ? pl.operation : "unknown",
+    id: doc._id, ...(isDeadLetterScene(doc.scene) ? { scene: doc.scene } : {}),
+    service: typeof pl.service === "string" ? pl.service : "unknown", operation: typeof pl.operation === "string" ? pl.operation : "unknown",
     ...(typeof pl.targetId === "string" ? { targetId: pl.targetId } : {}), errorMessage: typeof pl.errorMessage === "string" ? pl.errorMessage : "",
     retryCount: dlqRetryCountOf(pl), status: doc.status === "queued" ? "open" : "resolved",
     ...(pl.meta && typeof pl.meta === "object" ? { payload: pl.meta as Record<string, unknown> } : {}), createdAt: doc.createdAt, updatedAt: doc.updatedAt,
@@ -145,8 +165,12 @@ function toDeadLetterRecord(doc: NotificationDoc): DeadLetterRecord {
   };
 }
 export async function listOpenDeadLetters(db: DbAdapter, limit = 50): Promise<DeadLetterRecord[]> {
-  const docs = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: Math.max(1, Math.min(200, Math.floor(limit))) });
-  return docs.map(toDeadLetterRecord);
+  const cap = Math.max(1, Math.min(200, Math.floor(limit)));
+  const [extDocs, iqDocs] = await Promise.all([
+    db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: cap }),
+    db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_INVARIANT_QUARANTINE_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: cap }),
+  ]);
+  return [...extDocs, ...iqDocs].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, cap).map(toDeadLetterRecord);
 }
 export interface DeadLetterResolveOutcome {
   mode: "replayed" | "cleared_outbox" | "verified_terminal";
@@ -192,7 +216,7 @@ export async function settleVerifiedDeadLetter(
   return (await db.atomicUpdate<NotificationDoc>(
     COLLECTIONS.NOTIFICATIONS,
     asNotificationId(p.id),
-    (cur) => cur.scene === DLQ_SCENE && cur.status === "queued",
+    (cur) => isDeadLetterScene(cur.scene) && cur.status === "queued",
     (cur) => buildResolvedDlqDoc(cur, { resolvedBy: p.resolvedBy, now, resolutionNote, mode: "verified_terminal" }),
   )).updated;
 }
@@ -206,16 +230,16 @@ export async function resolveDeadLetter(
   const claim = await db.atomicUpdate<NotificationDoc>(
     COLLECTIONS.NOTIFICATIONS,
     docId,
-    (cur) => cur.scene === DLQ_SCENE && cur.status === "queued" && !isDeadLetterReplayClaimActive(cur.payload, now),
+    (cur) => isDeadLetterScene(cur.scene) && cur.status === "queued" && !isDeadLetterReplayClaimActive(cur.payload, now),
     (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), resolveClaimToken: claimToken, resolveClaimedAt: now, resolveClaimedBy: p.resolvedBy }, updatedAt: Math.max(cur.updatedAt, now) }),
   );
   if (!claim.updated || !claim.doc) {
-    if (!claim.doc || claim.doc.scene !== DLQ_SCENE) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
+    if (!claim.doc || !isDeadLetterScene(claim.doc.scene)) throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
     if (claim.doc.status !== "queued") return toDeadLetterRecord(claim.doc);
     throw casConflict(`死信 ${p.id} 正在重放处理中，请稍后刷新核对`);
   }
   const claimedRetryCount = dlqRetryCountOf(claim.doc.payload);
-  const ownClaimGuard = (cur: NotificationDoc) => cur.scene === DLQ_SCENE && cur.status === "queued" && cur.payload?.resolveClaimToken === claimToken;
+  const ownClaimGuard = (cur: NotificationDoc) => isDeadLetterScene(cur.scene) && cur.status === "queued" && cur.payload?.resolveClaimToken === claimToken;
   const releaseOwnClaim = async () => {
     const logRel = (action: string, extra?: Record<string, unknown>) =>
       console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action, dlqId: p.id, ...extra }));
@@ -534,7 +558,16 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   };
   const ledgerReconcile: HealthCheckItem = { status: ledgerStatus, summary: ledgerSummary, metrics: ledgerMetrics };
   const dlqCount = openDlq.length;
-  const deadLetters: HealthCheckItem = { status: dlqCount >= 10 ? "red" : dlqCount > 0 ? "yellow" : "green", summary: dlqCount === 0 ? "外部调用死信队列为空" : `存在 ${dlqCount} 条待处理外部调用死信`, metrics: { openCount: dlqCount } };
+  const quarantineOpenCount = openDlq.filter((d) => d.scene === DLQ_INVARIANT_QUARANTINE_SCENE).length;
+  const deadLetters: HealthCheckItem = {
+    status: dlqCount >= 10 ? "red" : dlqCount > 0 ? "yellow" : "green",
+    summary: dlqCount === 0
+      ? "外部调用死信队列为空"
+      : quarantineOpenCount > 0
+        ? `存在 ${dlqCount} 条待处理死信（其中守恒隔离 ${quarantineOpenCount} 条）`
+        : `存在 ${dlqCount} 条待处理外部调用死信`,
+    metrics: { openCount: dlqCount, quarantineOpenCount },
+  };
   const overdueManualHoldIds = manualHoldPkgs.filter((p) => checkManualHoldOverdue(p, now).overdue).map((p) => p._id);
   const overdueNeedsAdminIds = needsAdminReviews.filter((r) => isNeedsAdminReviewOverdue(r, now)).map((r) => r._id);
   const staleSettlementBatchIds = openSettlementBatches.filter((b) => isSettlementBatchOverdue(b, now)).map((b) => b._id);
@@ -623,4 +656,124 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   const checks = { ledgerReconcile, cloudCrons, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom, workstationHeartbeat };
   const status = Object.values(checks).map((c) => c.status).reduce<HealthSeverity>((w, s) => (SEVERITY_RANK[s] > SEVERITY_RANK[w] ? s : w), "green");
   return { healthy: status !== "red", status, checkedAt: now, checks };
+}
+
+export const SYSTEMIC_DB_IO_FAILURE_THRESHOLD = 5;
+const ENTITY_NON_SYSTEMIC_ERROR_CODES: ReadonlySet<string> = new Set([
+  ERROR_CODES.CAS_CONFLICT,
+  ERROR_CODES.INVARIANT_CAGE_TRIPPED,
+  ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN,
+  ERROR_CODES.VALIDATION_ERROR,
+  ERROR_CODES.INVALID_AMOUNT,
+  ERROR_CODES.INVALID_STATE_TRANSITION,
+  ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY,
+  ERROR_CODES.LEDGER_UNBALANCED,
+  ERROR_CODES.INSUFFICIENT_YARN_POOL,
+  ERROR_CODES.INSUFFICIENT_ACCOUNT_BALANCE,
+  ERROR_CODES.INSUFFICIENT_STOCK,
+  ERROR_CODES.YARN_CLAIM_MIN_QTY,
+  ERROR_CODES.SELF_ORDER_FORBIDDEN,
+  ERROR_CODES.PHONE_REQUIRED,
+  ERROR_CODES.NOT_FOUND,
+  ERROR_CODES.FORBIDDEN,
+  ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+]);
+const SYSTEMIC_DB_IO_MSG_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|EPIPE|NETWORK_ERROR|CONNECTION_LOST|CONNECTION_CLOSED|DATABASE_CONNECT|SOCKET_HANG_UP|SERVICE_UNAVAILABLE|DB_OUTAGE|TIMEOUT|TIMED\s*OUT|-501001|-502003|DATABASE_REQUEST_FAIL|INTERNAL_SERVER_ERROR/i;
+export function isSystemicDbIoError(err: unknown): boolean {
+  if (err instanceof AppError && ENTITY_NON_SYSTEMIC_ERROR_CODES.has(err.code)) return false;
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; errCode?: unknown; name?: unknown; message?: unknown };
+  const codeText = `${typeof rec.code === "string" ? rec.code : ""} ${typeof rec.errCode === "string" ? rec.errCode : ""} ${typeof rec.name === "string" ? rec.name : ""} ${typeof rec.message === "string" ? rec.message : ""}`;
+  return SYSTEMIC_DB_IO_MSG_RE.test(codeText);
+}
+export class BatchSystemicFaultTracker {
+  private consecutiveDbIoFailures = 0;
+  readonly threshold: number;
+  constructor(threshold = SYSTEMIC_DB_IO_FAILURE_THRESHOLD) {
+    this.threshold = Math.max(1, Math.floor(threshold));
+  }
+  getConsecutiveDbIoFailures(): number { return this.consecutiveDbIoFailures; }
+  recordSuccess(): void { this.consecutiveDbIoFailures = 0; }
+  recordDbIoFailure(err: unknown): void {
+    this.consecutiveDbIoFailures += 1;
+    if (this.consecutiveDbIoFailures >= this.threshold) throw err;
+  }
+}
+export type QuarantinedEntityStepResult<T> =
+  | { readonly status: "ok"; readonly value: T }
+  | { readonly status: "cas_skipped"; readonly error: unknown }
+  | { readonly status: "quarantined"; readonly dlqId: string; readonly error: unknown; readonly heldPackage: boolean };
+export interface RunQuarantinedEntityStepOptions {
+  readonly db: DbAdapter;
+  readonly service: string;
+  readonly operation: string;
+  readonly entityId: string;
+  readonly packageId?: string;
+  readonly nowUtcMs?: number;
+  readonly payload?: Record<string, unknown>;
+  readonly tracker?: BatchSystemicFaultTracker;
+  readonly onHoldPackage?: (reason: string) => Promise<boolean>;
+}
+export async function runQuarantinedEntityStep<T>(
+  opts: RunQuarantinedEntityStepOptions,
+  fn: () => Promise<T>,
+): Promise<QuarantinedEntityStepResult<T>> {
+  try {
+    const value = await fn();
+    opts.tracker?.recordSuccess();
+    return { status: "ok", value };
+  } catch (err: unknown) {
+    if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT) {
+      return { status: "cas_skipped", error: err };
+    }
+    if (isSystemicDbIoError(err)) {
+      if (opts.tracker) {
+        opts.tracker.recordDbIoFailure(err);
+        return { status: "cas_skipped", error: err };
+      }
+      throw err;
+    }
+    opts.tracker?.recordSuccess();
+    const now = opts.nowUtcMs ?? Date.now();
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const errCode = err instanceof AppError ? err.code : undefined;
+    let dlqId = `dlq_iq_${sanitizeIdPart(opts.service)}_${sanitizeIdPart(opts.operation)}_${sanitizeIdPart(opts.entityId)}`;
+    try {
+      const dlqRes = await recordInvariantQuarantineDeadLetter(opts.db, {
+        service: opts.service,
+        operation: opts.operation,
+        targetId: opts.entityId,
+        errorMessage: errCode ? `[${errCode}] ${errMsg}` : errMsg,
+        payload: {
+          ...(opts.packageId ? { packageId: opts.packageId } : {}),
+          ...(errCode ? { errorCode: errCode } : {}),
+          ...(opts.payload ?? {}),
+        },
+        nowUtcMs: now,
+      });
+      dlqId = dlqRes.id;
+    } catch (dlqErr: unknown) {
+      console.error(JSON.stringify({
+        level: "error", service: "wxtz-api", action: "runQuarantinedEntityStep.recordDlqFailed",
+        entityId: opts.entityId, message: dlqErr instanceof Error ? dlqErr.message : String(dlqErr),
+      }));
+    }
+    let heldPackage = false;
+    if (opts.onHoldPackage) {
+      try {
+        heldPackage = await opts.onHoldPackage(`批处理单单隔离(${opts.operation}): ${errCode ? `[${errCode}] ` : ""}${errMsg}`.slice(0, 220));
+      } catch (holdErr: unknown) {
+        console.warn(JSON.stringify({
+          level: "warn", service: "wxtz-api", action: "runQuarantinedEntityStep.holdPackageFailed",
+          entityId: opts.entityId, packageId: opts.packageId, message: holdErr instanceof Error ? holdErr.message : String(holdErr),
+        }));
+      }
+    }
+    console.warn(JSON.stringify({
+      level: "warn", service: "wxtz-api", action: "runQuarantinedEntityStep.quarantined",
+      stepService: opts.service, operation: opts.operation, entityId: opts.entityId, dlqId, heldPackage,
+      ...(errCode ? { errorCode: errCode } : {}), message: errMsg.slice(0, 300),
+    }));
+    return { status: "quarantined", dlqId, error: err, heldPackage };
+  }
 }

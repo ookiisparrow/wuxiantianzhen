@@ -28,6 +28,7 @@ import {
   type EgoDriverWithR3Extensions, type EngineContext, type EngineMutableState, type WorkstationAutopilotMode,
 } from "./autopilotTypes.ts";
 import { isBrowserDisconnectError } from "./livenessGuard.ts";
+import { consumeEngineBlastQuota, evaluateStockCliffProtection, recordEngineReadbackOutcome, recordEngineStockCliffBlocked, WorkstationBlastBreakerError } from "./blastBreaker.ts";
 import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./poisonOrderAlerts.ts";
 import {
   buildHotFolderErrorAlert, computeExportWindowSec, computeSafeStockCruiseTargets,
@@ -428,6 +429,17 @@ export async function runAutoReshipIfEligibleOp(
   const driver = deps.opts.egoDriver as EgoDriverWithR3Extensions;
   if (typeof driver?.executeAutoReshipTasks !== "function") return null;
   try {
+    consumeEngineBlastQuota(ctx, { kind: "reship", count: 1 });
+  } catch (blastErr) {
+    if (blastErr instanceof WorkstationBlastBreakerError) {
+      ctx.log("warn", blastErr.message);
+      ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "自动换快递出站配额熔断", detail: blastErr.message, sourcePhase: "auto_reship" });
+      ctx.notifyHumanAlert("reship_blast_breaker", "无限天真 · 自动换快递熔断", blastErr.message, "critical");
+      return null;
+    }
+    throw blastErr;
+  }
+  try {
     await ctx.ensureCloudEnvStageResolved();
     await ctx.ensureLiveShopIdentity("自动换快递", lockToken);
     const srcEndpoint = st.config.cloudEndpointUrl.trim(), srcStage = st.activeRunEnvStage ?? ctx.getCloudEnvStage();
@@ -507,7 +519,7 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
       c.aftersaleState === "cancel_pickup_pending" && (c.channel === undefined || c.channel === "douyin_online") &&
       (!filterSet || filterSet.has(c.packageId)) && normalizeDoudianShopId(c.doudianShopId) === targetShopId,
     );
-    let skippedCooldown = 0, anyRemainingOrFailed = false;
+    let skippedCooldown = 0, anyRemainingOrFailed = false, cancelledInWave = 0;
     const cancelledTrackingNos = new Map<string, string>();
     for (const item of list) {
       const cleanTrackingNo = String(item.trackingNo ?? "").trim();
@@ -523,9 +535,17 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
       try {
         await ctx.ensureLiveShopIdentity("自动撤件", _token);
         ctx.assertEngineWriteAllowed("cancel_pickup", { sourceCloudEndpointUrl: srcEndpoint, sourceEnvStage: srcStage, ...(weaverNo ? { target: { weaverNos: [weaverNo] } } : {}) });
+        if (itemAction.kind !== "reuse_cancelled_tracking") {
+          consumeEngineBlastQuota(ctx, { kind: "cancel_pickup", count: 1, waveUsed: cancelledInWave, ref: item.packageId });
+          cancelledInWave++;
+        }
       } catch (fwErr) {
         const msg = errMsg(fwErr);
-        ctx.log("warn", `已按环境安全红线跳过自动取消抖店未揽收寄件单（${displayOid}）：${msg}`);
+        ctx.log("warn", `已按环境安全红线或出站熔断跳过自动取消抖店未揽收寄件单（${displayOid}）：${msg}`);
+        if (fwErr instanceof WorkstationBlastBreakerError) {
+          ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "自动撤件出站配额熔断", detail: msg, externalOrderId: displayOid });
+          ctx.notifyHumanAlert("cancel_blast_breaker", "无限天真 · 自动撤件熔断", msg, "critical");
+        }
         anyRemainingOrFailed = true;
         break;
       }
@@ -939,6 +959,18 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       sourceCloudEndpointUrl: planSrc, sourceEnvStage: planSrcStage,
       target: { productIds: targets.map((t) => t.productId).filter((s): s is string => Boolean(s)), skuCodes: targets.map((t) => t.skuCode).filter(Boolean) },
     });
+    const cliff = evaluateStockCliffProtection({
+      targets, prevTargetBySku: st.lastSyncedTargetStockBySku, taxBrakeHit: Boolean(brakeHitReason),
+    });
+    if (cliff.blocked && cliff.reason) {
+      recordEngineStockCliffBlocked(ctx, cliff.reason);
+      const blockedRes: StockSyncResult = { driver: st.config.channelDriver, updated: 0, skippedAligned: 0, readbackMismatches: [cliff.reason], details: [] };
+      st.lastStockSync = blockedRes;
+      ctx.log("error", cliff.reason);
+      ctx.pushException({ kind: "stock_mismatch", severity: "critical", title: "安全库存断崖清零保护已拦停写入", detail: cliff.reason, fallbackXlsxAction: "stock" });
+      ctx.notifyHumanAlert("stock_cliff_blocked", "无限天真 · 库存断崖清零熔断", cliff.reason, "critical");
+      return blockedRes;
+    }
     const res = await deps.opts.adapter.syncProductSafeStocks(targets, { lockToken: token });
     const syncedAt = deps.nowFn();
     st.lastStockSync = res; st.lastAutoStockCruiseAt = syncedAt;
@@ -947,6 +979,7 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       const mismatchDetail = res.readbackMismatches.slice(0, 3).join("；");
       ctx.pushException({ kind: "stock_mismatch", severity: "warn", title: `库存自动校准存在 ${res.readbackMismatches.length} 项未对齐`, detail: mismatchDetail, fallbackXlsxAction: "stock" });
       ctx.notifyHumanAlert("stock_mismatch", `无限天真 · 库存校准 ${res.readbackMismatches.length} 项未对齐`, mismatchDetail, "critical", [...res.readbackMismatches].sort().slice(0, 5).join(","));
+      recordEngineReadbackOutcome(ctx, { ok: false, failureCount: res.readbackMismatches.length, reason: mismatchDetail });
       for (const d of res.details ?? []) {
         if (d.action === "updated" || d.action === "skipped_aligned") {
           const target = targets.find((t) => t.skuCode === d.skuCode);
@@ -955,6 +988,7 @@ export async function runSafeStockCruiseOp(ctx: EngineContext, opts?: { horizonD
       }
     } else {
       st.nextAutoStockCruiseAt = syncedAt + 60 * 60_000;
+      recordEngineReadbackOutcome(ctx, { ok: true });
       for (const t of targets) st.lastSyncedTargetStockBySku.set(t.skuCode, t.targetStock);
     }
     deps.opts.onStockCruiseStatePersist?.({ lastAutoStockCruiseAt: st.lastAutoStockCruiseAt, lastSyncedTargetStockBySku: Object.fromEntries(st.lastSyncedTargetStockBySku.entries()) });

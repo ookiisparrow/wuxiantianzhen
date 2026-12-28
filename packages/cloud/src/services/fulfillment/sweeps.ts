@@ -4,7 +4,8 @@ import {
 } from "@wxtz/shared";
 import { runBounded } from "../../kit/concurrency.ts";
 import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
-import { hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
+import { hasActiveAftersaleFreeze, tryHoldUnpickedPackageForQuarantine } from "../../kit/orderLifecycle.ts";
+import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../../kit/resilience.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
 import { confirmPackageSigned, weaverReportCourierNoShow } from "../fulfillment.ts";
 
@@ -27,19 +28,19 @@ export async function sweepOverdueSelfShipAutoConfirm(
   if (candidates.length === 0) return { checkedCount: 0, confirmedCount: 0, skippedCount: 0 };
   const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, candidates.map((s) => s.packageId));
   let confirmedCount = 0, skippedCount = 0;
+  const faultTracker = new BatchSystemicFaultTracker();
   await runBounded(candidates, 8, async (ship) => {
     const pkg = pkgMap.get(ship.packageId);
     if (!pkg || pkg.status !== "shipped" || hasActiveAftersaleFreeze(pkg) || (pkg.shippedAt ?? nowUtcMs) > cutoff) {
       skippedCount++;
       return;
     }
-    try {
-      await confirmPackageSigned(db, { packageId: pkg._id, signedAtMs: nowUtcMs, operatorId: "system_self_ship_10d_fallback", now: nowUtcMs });
-      confirmedCount++;
-    } catch (err: unknown) {
-      console.warn("[sweepOverdueSelfShipAutoConfirm] skip:", pkg._id, err instanceof Error ? err.message : String(err));
-      skippedCount++;
-    }
+    const step = await runQuarantinedEntityStep(
+      { db, service: "fulfillment_sweep", operation: "self_ship_auto_confirm", entityId: pkg._id, packageId: pkg._id, nowUtcMs, tracker: faultTracker },
+      () => confirmPackageSigned(db, { packageId: pkg._id, signedAtMs: nowUtcMs, operatorId: "system_self_ship_10d_fallback", now: nowUtcMs }),
+    );
+    if (step.status === "ok") confirmedCount++;
+    else skippedCount++;
   });
   return { checkedCount: candidates.length, confirmedCount, skippedCount };
 }
@@ -66,26 +67,30 @@ export async function sweepOverdueMpPickups(
   if (overdueShips.length === 0) return { checkedCount: 0, reshippedCount: 0, escalatedCount: 0, skippedCount: 0 };
   const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, overdueShips.map((s) => s.packageId));
   let reshippedCount = 0, escalatedCount = 0, skippedCount = 0;
+  const faultTracker = new BatchSystemicFaultTracker();
   await runBounded(overdueShips, 4, async (ship) => {
     const pkg = pkgMap.get(ship.packageId);
     if (!pkg || pkg.status !== "ready_to_ship" || !pkg.assignedWeaverId || hasActiveAftersaleFreeze(pkg)) {
       skippedCount++;
       return;
     }
-    try {
-      const res = await weaverReportCourierNoShow(db, {
+    const weaverId = pkg.assignedWeaverId;
+    const step = await runQuarantinedEntityStep(
+      {
+        db, service: "fulfillment_sweep", operation: "overdue_mp_pickup_reship", entityId: pkg._id, packageId: pkg._id, nowUtcMs, tracker: faultTracker,
+        onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, reason, nowUtcMs),
+      },
+      () => weaverReportCourierNoShow(db, {
         packageId: pkg._id,
-        weaverId: pkg.assignedWeaverId,
+        weaverId,
         reason: "超过6小时未揽收自动换约快递100上门",
         logisticsPort,
         nowUtcMs,
-      });
-      if (res.mode === "auto_reship_queued") reshippedCount++;
-      else escalatedCount++;
-    } catch (err: unknown) {
-      console.warn("[sweepOverdueMpPickups] skip:", pkg._id, err instanceof Error ? err.message : String(err));
-      skippedCount++;
-    }
+      }),
+    );
+    if (step.status !== "ok") skippedCount++;
+    else if (step.value.mode === "auto_reship_queued") reshippedCount++;
+    else escalatedCount++;
   });
   return { checkedCount: overdueShips.length, reshippedCount, escalatedCount, skippedCount };
 }

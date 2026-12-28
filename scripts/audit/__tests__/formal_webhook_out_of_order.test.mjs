@@ -70,7 +70,7 @@ test("WebhookOutOfOrder configs, mutant registration, SKILL parity, and non-tran
   );
   assert.equal(drift.effectiveCoveredFiles.length, 13);
   assert.equal(drift.tier2CheckedFiles.length, TIER2_SHELL_GUARDS.length);
-  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 19);
+  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 20);
   assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.has("packages/cloud/src/kit/funnelTransition.ts"), true);
 
   for (const dropped of [
@@ -153,8 +153,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "pickupOps.ts drop _rN generation suffix on scheduleDoorstepPickup",
         "packages/cloud/src/services/fulfillment/pickupOps.ts",
-        "thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount)",
-        "thirdOrderId: `${pkg._id}`",
+        "const thirdOrderId = formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount);",
+        "const thirdOrderId = `${pkg._id}`;",
       ],
       [
         "buyerMall/sweeps.ts skip releasing stock reservations on close",

@@ -24,7 +24,7 @@ import type { DoudianEgoCdpDriver, ReadonlyAuditSummary, WorkstationCloudClient 
 import type { ActiveShopProfileSnapshot, DoudianOutboundWriteAction, LiveDoudianWriteTarget, RiskForensicsStore } from "../ego/riskForensics.ts";
 import { errMsg } from "../fsUtils.ts";
 import type { SelfCheckReport } from "../selfCheck.ts";
-import type { DispatchWalStuckEntry, PersistedDailySchedule, PersistedDailySlotFailures } from "../stateStore.ts";
+import type { DispatchWalStuckEntry, PersistedDailySchedule, PersistedDailySlotFailures, PersistedWorkstationBlastState } from "../stateStore.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import type { AddressAutoSyncState } from "./addressAutoSync.ts";
 
@@ -252,6 +252,8 @@ export interface WorkstationAutopilotEngineOptions {
   initialRiskPaused?: WorkstationStateSnapshot["riskPaused"];
   initialLastAutoStockCruiseAt?: number;
   initialLastSyncedTargetStockBySku?: Record<string, number>;
+  initialBlastBreakerState?: PersistedWorkstationBlastState;
+  onBlastBreakerStatePersist?: (next: PersistedWorkstationBlastState) => void;
   onStateChange?: (snap: WorkstationStateSnapshot) => void;
   onConfigPersist?: (cfg: WorkstationConfig) => void;
   onShopProfilesPersist?: (next: Record<string, DoudianShopProfile>) => void;

@@ -1,4 +1,5 @@
-import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, HOUR_MS, MINUTE_MS, PACKAGE_STATUS_GROUPS, REGION_LABELS, asNotificationId, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type NotificationDoc, type OrderPackageDoc, type RegionCode, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -197,7 +198,7 @@ const HARD_EXACT_CATEGORY: Readonly<Record<string, ReservedConfigCategory>> = {
 const HARD_PREFIX_CATEGORY: ReadonlyArray<readonly [string, ReservedConfigCategory]> = [
   [ADMIN_DEVICE_SESSION_PREFIX, "device_session"],
   ["weaverNo_", "sequence"], ["weaverSeq_", "sequence"], ["yarn_prepaid_", "legacy_capital"],
-  ["bag_sticker_replenish:", SYS], ["yarnExport_", SYS], ["samplePickupResched_", SYS],
+  ["bag_sticker_replenish:", SYS], ["yarnExport_", SYS], ["samplePickupResched_", SYS], ["outboundBlast_", SYS],
 ];
 const SCOPED_EXACT_WRITERS: Readonly<Record<string, readonly string[]>> = {
   dailyReconcile: CRON_WRITERS, recruitGate: CRON_WRITERS, workstationHeartbeat: ["workstation", "system_cron"],
@@ -349,4 +350,174 @@ export async function evaluateLiveRecruitGate(db: DbAdapter, nowUtcMs: number = 
   const effectiveWeeklyDemand = activeWeaverCount > 0 ? avgWeeklyOrdersPerWeaver : Number((recent4WeekPackages / 4).toFixed(2));
   const recommendOpenRecruitment = recent4WeekPackages > 0 && effectiveWeeklyDemand >= minWeeklyOrdersPerWeaver;
   return { activeWeaverCount, recent4WeekPackages, avgWeeklyOrdersPerWeaver, minWeeklyOrdersPerWeaver, recommendOpenRecruitment, inFlightPkgs };
+}
+
+export type OutboundBlastChannel = "wx_refund_auto" | "kuaidi100_pickup_auto" | "urgent_sms";
+export interface OutboundBlastLimitRule {
+  readonly maxCount15m: number;
+  readonly maxCount24h: number;
+  readonly maxAmountFen15m?: number;
+  readonly maxAmountFen24h?: number;
+}
+export const DEFAULT_OUTBOUND_BLAST_RULES: Readonly<Record<OutboundBlastChannel, OutboundBlastLimitRule>> = Object.freeze({
+  wx_refund_auto: Object.freeze({ maxCount15m: 5, maxCount24h: 25, maxAmountFen15m: 100_000, maxAmountFen24h: 500_000 }),
+  kuaidi100_pickup_auto: Object.freeze({ maxCount15m: 20, maxCount24h: 120 }),
+  urgent_sms: Object.freeze({ maxCount15m: 10, maxCount24h: 40 }),
+});
+const BLAST_WINDOW_15M_MS = 15 * MINUTE_MS;
+const BLAST_WINDOW_24H_MS = 24 * HOUR_MS;
+const blastCheckedStorage = new AsyncLocalStorage<OutboundBlastChannel>();
+export const runWithOutboundBlastChecked = <T>(channel: OutboundBlastChannel, fn: () => Promise<T>): Promise<T> =>
+  blastCheckedStorage.run(channel, fn);
+export interface OutboundBlastEvent { readonly ts: number; readonly amt: number; readonly ref?: string }
+export const outboundBlastDocId = (channel: OutboundBlastChannel): string => `outboundBlast_${channel}`;
+function sanitizeBlastEvents(raw: unknown, cutoff24h: number): OutboundBlastEvent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OutboundBlastEvent[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const ts = typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : 0;
+    const amt = typeof item.amt === "number" && Number.isSafeInteger(item.amt) && item.amt >= 0 ? item.amt : 0;
+    if (ts <= 0 || ts < cutoff24h) continue;
+    const ref = typeof item.ref === "string" && item.ref.trim() ? item.ref.trim().slice(0, 128) : undefined;
+    out.push({ ts, amt, ...(ref ? { ref } : {}) });
+  }
+  return out;
+}
+function evaluateOutboundBlastWindow(
+  events: readonly OutboundBlastEvent[],
+  rule: OutboundBlastLimitRule,
+  requestedAmt: number,
+  now: number,
+): { allowed: true } | { allowed: false; window: "15m" | "24h"; metric: "count" | "amount"; limit: number; current: number } {
+  const cut15m = now - BLAST_WINDOW_15M_MS;
+  const ev15 = events.filter((e) => e.ts >= cut15m);
+  const sum15 = ev15.reduce((s, e) => s + e.amt, 0);
+  const sum24 = events.reduce((s, e) => s + e.amt, 0);
+  if (ev15.length + 1 > rule.maxCount15m) return { allowed: false, window: "15m", metric: "count", limit: rule.maxCount15m, current: ev15.length };
+  if (events.length + 1 > rule.maxCount24h) return { allowed: false, window: "24h", metric: "count", limit: rule.maxCount24h, current: events.length };
+  if (rule.maxAmountFen15m !== undefined && sum15 + requestedAmt > rule.maxAmountFen15m) return { allowed: false, window: "15m", metric: "amount", limit: rule.maxAmountFen15m, current: sum15 };
+  if (rule.maxAmountFen24h !== undefined && sum24 + requestedAmt > rule.maxAmountFen24h) return { allowed: false, window: "24h", metric: "amount", limit: rule.maxAmountFen24h, current: sum24 };
+  return { allowed: true };
+}
+async function recordBlastDeadLetterAndAlert(
+  db: DbAdapter,
+  p: { channel: OutboundBlastChannel; dedupKey?: string; window: "15m" | "24h"; metric: "count" | "amount"; limit: number; current: number; reqAmt: number; msg: string; now: number },
+): Promise<void> {
+  const safeTarget = (p.dedupKey ?? `${p.channel}_${p.window}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
+  const dlqId = asNotificationId(`dlq_${p.channel}_outbound_blast_breaker_${safeTarget}`);
+  const meta = { channel: p.channel, window: p.window, metric: p.metric, limit: p.limit, current: p.current, requestedAmountFen: p.reqAmt };
+  try {
+    const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlqId);
+    const basePayload = { service: p.channel, operation: "outbound_blast_breaker", targetId: p.dedupKey ?? `${p.channel}_${p.window}`, errorMessage: p.msg.slice(0, 500), meta };
+    if (existing && existing.scene === "dlq_external_call") {
+      const retryCount = (typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1) + 1;
+      await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { ...existing, status: "queued", payload: { ...(existing.payload ?? {}), ...basePayload, retryCount }, updatedAt: p.now });
+    } else {
+      await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { _id: dlqId, userId: "usr_admin", channel: "system_alert", scene: "dlq_external_call", status: "queued", payload: { ...basePayload, retryCount: 1 }, createdAt: p.now, updatedAt: p.now });
+    }
+  } catch (dlqErr: unknown) {
+    console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "outboundBlast.recordDlqFailed", channel: p.channel, message: dlqErr instanceof Error ? dlqErr.message : String(dlqErr) }));
+  }
+  const alertId = asNotificationId(`alert_blast_${p.channel}_${Math.floor(p.now / BLAST_WINDOW_15M_MS)}`);
+  await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: alertId, userId: "usr_admin", channel: "system_alert", scene: "outbound_blast_breaker_open", status: "sent",
+    payload: { ...meta, message: p.msg }, createdAt: p.now, updatedAt: p.now,
+  }).catch((alErr: unknown) => {
+    console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "outboundBlast.alertSkipped", channel: p.channel, message: alErr instanceof Error ? alErr.message : String(alErr) }));
+  });
+}
+export async function consumeOutboundBlastBudget(
+  db: DbAdapter,
+  p: {
+    channel: OutboundBlastChannel;
+    amountFen?: number;
+    dedupKey?: string;
+    nowUtcMs?: number;
+    ruleOverride?: OutboundBlastLimitRule;
+  },
+): Promise<{ allowed: true; deduped: boolean; count15m: number; count24h: number; amountFen15m: number; amountFen24h: number }> {
+  if (blastCheckedStorage.getStore() === p.channel) {
+    return { allowed: true, deduped: true, count15m: 0, count24h: 0, amountFen15m: 0, amountFen24h: 0 };
+  }
+  const now = p.nowUtcMs ?? Date.now();
+  const rule = p.ruleOverride ?? DEFAULT_OUTBOUND_BLAST_RULES[p.channel];
+  const reqAmt = p.amountFen !== undefined && Number.isSafeInteger(p.amountFen) && p.amountFen > 0 ? p.amountFen : 0;
+  const dedupKey = p.dedupKey?.trim() ? p.dedupKey.trim().slice(0, 128) : undefined;
+  const docId = outboundBlastDocId(p.channel);
+  const cutoff24h = now - BLAST_WINDOW_24H_MS;
+  const cutoff15m = now - BLAST_WINDOW_15M_MS;
+  type BlastRejection = { window: "15m" | "24h"; metric: "count" | "amount"; limit: number; current: number };
+  type BlastStats = { deduped: boolean; count15m: number; count24h: number; amountFen15m: number; amountFen24h: number };
+  let rejectionBox: BlastRejection | undefined;
+  let statsBox: BlastStats | undefined;
+  const setRejection = (r: BlastRejection) => { rejectionBox = r; };
+  const setStats = (s: BlastStats) => { statsBox = s; };
+  const getRejection = (): BlastRejection | undefined => rejectionBox;
+  const getStats = (): BlastStats | undefined => statsBox;
+  const readEvents = (doc: SystemConfigDoc | null): OutboundBlastEvent[] => {
+    const valObj = isPlainRecord(doc?.value) ? doc.value : null;
+    const raw = valObj?.events ?? (isPlainRecord(doc) ? doc.events : undefined);
+    return sanitizeBlastEvents(raw, cutoff24h);
+  };
+  const toStats = (events: readonly OutboundBlastEvent[], deduped: boolean): BlastStats => {
+    const ev15 = events.filter((e) => e.ts >= cutoff15m);
+    return {
+      deduped, count15m: ev15.length, count24h: events.length,
+      amountFen15m: ev15.reduce((s, e) => s + e.amt, 0), amountFen24h: events.reduce((s, e) => s + e.amt, 0),
+    };
+  };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    rejectionBox = undefined;
+    statsBox = undefined;
+    const upd = await db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      docId,
+      (cur) => {
+        const events = readEvents(cur);
+        if (dedupKey && events.some((e) => e.ref === dedupKey)) return true;
+        const verdict = evaluateOutboundBlastWindow(events, rule, reqAmt, now);
+        if (!verdict.allowed) {
+          setRejection({ window: verdict.window, metric: verdict.metric, limit: verdict.limit, current: verdict.current });
+          return false;
+        }
+        return true;
+      },
+      (cur) => {
+        const events = readEvents(cur);
+        if (dedupKey && events.some((e) => e.ref === dedupKey)) {
+          setStats(toStats(events, true));
+          return cur;
+        }
+        const nextEvents = [...events, { ts: now, amt: reqAmt, ...(dedupKey ? { ref: dedupKey } : {}) }];
+        setStats(toStats(nextEvents, false));
+        return { _id: docId, value: { channel: p.channel, events: nextEvents, lastConsumedAt: now }, updatedBy: "system_blast_breaker", updatedAt: now };
+      },
+    );
+    const committedStats = getStats();
+    if (upd.updated && committedStats) return { allowed: true, ...committedStats };
+    if (getRejection()) break;
+    if (!upd.doc) {
+      const verdict = evaluateOutboundBlastWindow([], rule, reqAmt, now);
+      if (!verdict.allowed) {
+        setRejection({ window: verdict.window, metric: verdict.metric, limit: verdict.limit, current: verdict.current });
+        break;
+      }
+      const nextEvents: OutboundBlastEvent[] = [{ ts: now, amt: reqAmt, ...(dedupKey ? { ref: dedupKey } : {}) }];
+      const freshDoc: SystemConfigDoc = { _id: docId, value: { channel: p.channel, events: nextEvents, lastConsumedAt: now }, updatedBy: "system_blast_breaker", updatedAt: now };
+      if ((await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, freshDoc)).inserted) {
+        return { allowed: true, ...toStats(nextEvents, false) };
+      }
+      continue;
+    }
+  }
+  const rej = getRejection();
+  if (rej) {
+    const msg = rej.metric === "amount"
+      ? `出站熔断器 ${p.channel} 已触发（${rej.window} 窗口累计金额 ¥${(rej.current / 100).toFixed(2)} + 本笔 ¥${(reqAmt / 100).toFixed(2)} 超上限 ¥${(rej.limit / 100).toFixed(2)}）`
+      : `出站熔断器 ${p.channel} 已触发（${rej.window} 窗口累计 ${rej.current} 笔，已达上限 ${rej.limit} 笔）`;
+    await recordBlastDeadLetterAndAlert(db, { channel: p.channel, dedupKey, window: rej.window, metric: rej.metric, limit: rej.limit, current: rej.current, reqAmt, msg, now });
+    throw new AppError(ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN, msg, { channel: p.channel, window: rej.window, metric: rej.metric, limit: rej.limit, current: rej.current, requestedAmountFen: reqAmt });
+  }
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, `出站熔断器 ${p.channel} 并发计数冲突，请稍后重试`, { channel: p.channel });
 }

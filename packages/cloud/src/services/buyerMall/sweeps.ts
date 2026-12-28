@@ -4,7 +4,7 @@ import { runBounded } from "../../kit/concurrency.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { closeUnpaidOrderWithStockRelease } from "../../kit/orderLifecycle.ts";
-import { recordDeadLetter } from "../../kit/resilience.ts";
+import { BatchSystemicFaultTracker, recordDeadLetter, runQuarantinedEntityStep } from "../../kit/resilience.ts";
 import { STOCK_RESERVE_TTL_MS } from "../../kit/stockLock.ts";
 import type { PaymentPort } from "../../ports/index.ts";
 
@@ -27,6 +27,7 @@ export async function sweepExpiredUnpaidOrdersCore(
   const targetLimit = Math.max(1, Math.trunc(opts.limit ?? 100));
   const maxScan = Math.min(Math.max(targetLimit * 5, 200), 1000);
   let closedOrders = 0, releasedStockUnits = 0, healedPaidOrders = 0, healFailedOrders = 0, queryFailedOrders = 0;
+  const faultTracker = new BatchSystemicFaultTracker();
   const healErrors: string[] = [];
   const seenOrderIds = new Set<string>();
   let cursorCreatedAt: number | undefined;
@@ -95,16 +96,19 @@ export async function sweepExpiredUnpaidOrdersCore(
         }
         if (q.tradeState === "USERPAYING") return;
       }
-      const outcome = await closeUnpaidOrderWithStockRelease(db, {
-        orderId: ord._id,
-        paymentId: ord.paymentId,
-        reservedStockDocId: ord.reservedStockDocId,
-        cutoffMs: cutoff,
-        nowUtcMs,
-      });
-      if (!outcome.closed) return;
+      const closeStep = await runQuarantinedEntityStep(
+        { db, service: "buyer_sweep", operation: "close_expired_unpaid", entityId: ord._id, nowUtcMs, tracker: faultTracker },
+        () => closeUnpaidOrderWithStockRelease(db, {
+          orderId: ord._id,
+          paymentId: ord.paymentId,
+          reservedStockDocId: ord.reservedStockDocId,
+          cutoffMs: cutoff,
+          nowUtcMs,
+        }),
+      );
+      if (closeStep.status !== "ok" || !closeStep.value.closed) return;
       closedOrders++;
-      releasedStockUnits += outcome.releasedUnits;
+      releasedStockUnits += closeStep.value.releasedUnits;
     });
     if (page.length < targetLimit) break;
   }

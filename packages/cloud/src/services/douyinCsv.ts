@@ -21,9 +21,10 @@ import {
   hasActiveAftersaleFreeze, insertFulfillmentExternalOrderIndex,
   isFulfillmentExternalOrderIndex, markPackageOrdersRefundedTx, mustCasPatchDoc, pushToMapList,
   rebindFulfillmentExternalOrderIndexTx, reportAmbiguousExternalOrderIndices, reversePackageInTx,
-  splitPackageForPartialReturnTx,
+  splitPackageForPartialReturnTx, tryHoldUnpickedPackageForQuarantine,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
+import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../kit/resilience.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { atomicSpecValidatedTransition } from "../kit/transition.ts";
@@ -226,6 +227,8 @@ export async function commitDouyinImport(
   const alertAdmin = (id: string, type: "after_sale" | "order_issue", relatedId: string, content: string) =>
     ensureCriticalAlertTicket(db, { _id: id, userId: "admin", role: "admin", type, relatedId, nowUtcMs: now, content });
   const maxMin = params.maxSingleCustomerMin ?? await resolvePoolMergeMin(db, now, DEFAULT_MAX_SINGLE_CUSTOMER_MIN, params.doudianShopId);
+  const faultTracker = new BatchSystemicFaultTracker();
+  const quarantinedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }> = [];
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, cancelledInMake = 0;
   let earlyRefundChoiceQueued = 0, heldForRiskReview = 0, pendingReviewHeld = 0, autoUnfrozenCount = 0;
   const logCounts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };
@@ -295,7 +298,10 @@ export async function commitDouyinImport(
       const pkgHasOtherActiveRefund = activeRefundPkgIds.has(pkgId);
       const canCloseOnPkg = (cur: OrderPackageDoc, id: string, st: string): boolean =>
         closedSet.has(id) && !isProtectedActiveRefundId(id) && (st === "pending_review" || (cur.status === "signed" && cur.aftersaleState === "signed_return_pending" && st === "confirmed"));
-      const unfrozen = await db.transaction(async (tx) => {
+      const unfreezeStep = await runQuarantinedEntityStep({
+        db, service: "douyin_csv", operation: "unfreeze_closed_refund", entityId: pkgId, packageId: pkgId, nowUtcMs: now, tracker: faultTracker,
+        onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkgId, reason, now),
+      }, () => db.transaction(async (tx) => {
         const shipStatus = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId)))?.status;
         const buildClosedAftersalePatch = (cur: OrderPackageDoc, note?: string) =>
           buildNormalizedPackageAftersalePatch({
@@ -328,8 +334,8 @@ export async function commitDouyinImport(
           },
         );
         return Boolean(upd.updated && !upd.doc?.aftersaleState);
-      });
-      if (unfrozen) autoUnfrozenCount++;
+      }));
+      if (unfreezeStep.status === "ok" && unfreezeStep.value) autoUnfrozenCount++;
     }
   }
   const refundTargetEntries: Array<{ ref: DouyinRefundCsvRow; requestedExtId: string; preIdx: ExternalOrderIndexDoc; childExtId: string }> = [];
@@ -410,7 +416,10 @@ export async function commitDouyinImport(
   for (const { ref, requestedExtId, preIdx, childExtId } of refundTargetEntries) {
     const preOpenRevIds = openReviewsByPkg.get(preIdx.packageId) ?? [];
     const cleanRetTrack = safeTrimStr(ref.returnTrackingNo) || undefined, cleanReason = safeTrimStr(ref.reason) || undefined;
-    const refundOutcome = await db.transaction(async (tx): Promise<{
+    const refundStep = await runQuarantinedEntityStep({
+      db, service: "douyin_csv", operation: "apply_refund_row", entityId: childExtId, packageId: preIdx.packageId, nowUtcMs: now, tracker: faultTracker,
+      onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, preIdx.packageId, reason, now),
+    }, () => db.transaction(async (tx): Promise<{
       kind: "none" | "pre" | "post" | "early_choice" | "pending_hold" | "cancel_pickup" | "needs_admin";
       compactWeaverId?: string; pkgId?: string; pkgStatus?: OrderPackageDoc["status"]; weaverId?: OrderPackageDoc["assignedWeaverId"]; splitSealedHoldPkgId?: string;
     }> => {
@@ -500,7 +509,15 @@ export async function commitDouyinImport(
       if (!rev.moved) return { kind: "none" };
       if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, pkg, isRestockableItem, now);
       return { kind: isPreMake ? "pre" : "post", compactWeaverId: isPreMake ? undefined : pkg.assignedWeaverId };
-    });
+    }));
+      if (refundStep.status !== "ok") {
+        if (refundStep.status === "quarantined") {
+          const rMsg = refundStep.error instanceof Error ? refundStep.error.message : String(refundStep.error);
+          quarantinedOrderErrors.push({ externalOrderId: childExtId, reason: `退单单单隔离(${refundStep.dlqId}): ${rMsg.slice(0, 180)}` });
+        }
+        continue;
+      }
+      const refundOutcome = refundStep.value;
       let compactWeaverId: string | undefined;
       if (refundOutcome.kind === "pre") cancelledPreMake++;
       else if (refundOutcome.kind === "early_choice") { earlyRefundChoiceQueued++; compactWeaverId = refundOutcome.weaverId; }
@@ -721,7 +738,10 @@ export async function commitDouyinImport(
             ? `多SKU合成子单局部退单待核对（真实退单 ${safeTrimStr(pendingRefundRow.externalOrderId)}，父单 ${cleanParentExtId}）：已人工挂起冻结防错发与防误杀`
             : (safeTrimStr(pendingRefundRow.reason) || "买家发起抖店退款待商家审核，已冻结派单"))
         : undefined;
-      const rowResult = await db.transaction(async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean }> => {
+      const rowStep = await runQuarantinedEntityStep({
+        db, service: "douyin_csv", operation: "commit_order_row", entityId: extId, nowUtcMs: now, tracker: faultTracker,
+        payload: cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : undefined,
+      }, () => db.transaction(async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean }> => {
         const existingTxIdx = await getExternalOrderIndex(tx, extId, "dedup");
         if (existingTxIdx) return { outcome: "skipped", idxDoc: existingTxIdx };
         const ordId = newOrderId();
@@ -795,7 +815,18 @@ export async function commitDouyinImport(
         const pkgDoc = buildFreshPkg(newPkgStatus);
         const [idxDoc] = await Promise.all([linkIdx(pkgDoc._id), tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDoc)]);
         return { outcome: needsRiskHold ? "held_risk" : "created", idxDoc, pkgDoc, overBudgetHold: overBudgetSingle };
-      });
+      }));
+      if (rowStep.status !== "ok") {
+        if (rowStep.status === "quarantined") {
+          const rMsg = rowStep.error instanceof Error ? rowStep.error.message : String(rowStep.error);
+          quarantinedOrderErrors.push({
+            externalOrderId: extId, ...(cleanParentExtId ? { parentExternalOrderId: cleanParentExtId } : {}),
+            reason: `单单隔离(${rowStep.dlqId}): ${rMsg.slice(0, 180)}`,
+          });
+        }
+        continue;
+      }
+      const rowResult = rowStep.value;
       if (rowResult.idxDoc) existingIdxMap.set(extId, rowResult.idxDoc);
       if (rowResult.pkgDoc && (!hasActiveAftersaleFreeze(rowResult.pkgDoc) || (sameParent && rowResult.pkgDoc.aftersaleState === "pending_review")) && (rowResult.pkgDoc.status === "confirming" || (sameParent && rowResult.pkgDoc.status === "manual_hold" && !rowResult.pkgDoc.assignedWeaverId))) {
         const bucket = confirmingByMergeKey.get(mergeKey) ?? confirmingByMergeKey.set(mergeKey, []).get(mergeKey)!;
@@ -855,10 +886,11 @@ export async function commitDouyinImport(
       await emitAdminSystemAlert(db, { alertId: `alrt_dy_poison_sku_${parentKey}`, scene: "douyin_poison_sku", payload: { relatedId: parentKey, isolatedCount: items.length, detail: sample }, nowUtcMs: now });
     });
   }
+  const allSkippedOrderErrors = [...(preview.skippedOrderErrors ?? []), ...quarantinedOrderErrors];
   return {
     createdPackages, mergedOrders, cancelledPreMake, cancelledInMake, earlyRefundChoiceQueued, heldForRiskReview, pendingReviewHeld, autoUnfrozenCount,
     cancelPickupPendingPackageIds: [...new Set(cancelPickupPendingPackageIds)], inTransitInterceptPackageIds: [...new Set(inTransitInterceptPackageIds)],
     signedReturnPendingPackageIds: [...new Set(signedReturnPendingPackageIds)], ...logCounts, needsAdminRefundExternalIds,
-    ...(preview.skippedOrderErrors?.length ? { skippedOrderErrors: preview.skippedOrderErrors } : {}),
+    ...(allSkippedOrderErrors.length > 0 ? { skippedOrderErrors: allSkippedOrderErrors } : {}),
   };
 }

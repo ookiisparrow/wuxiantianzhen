@@ -85,6 +85,25 @@ export interface PersistedEnvRuntimeSlot {
   processedCsvHashes?: Record<string, number>;
 }
 
+export type WorkstationBlastActionKind = "dispatch_submit" | "cancel_pickup" | "reship";
+
+export interface PersistedWorkstationBlastQuotaEvent {
+  ts: number;
+  kind: WorkstationBlastActionKind;
+  count: number;
+  ref?: string;
+}
+
+export interface PersistedWorkstationBlastState {
+  events?: PersistedWorkstationBlastQuotaEvent[];
+  consecutiveReadbackFailures?: number;
+  lastReadbackFailureReason?: string;
+  lastReadbackFailureAt?: number;
+  autoDowngradedAt?: number;
+  lastStockCliffBlockedAt?: number;
+  lastStockCliffReason?: string;
+}
+
 export interface PersistedWorkstationState {
   config?: Partial<WorkstationConfig>;
   prodProfile?: PersistedProdCloudProfile;
@@ -104,6 +123,7 @@ export interface PersistedWorkstationState {
   riskPaused?: PersistedRiskPauseState;
   lastAutoStockCruiseAt?: number;
   lastSyncedTargetStockBySku?: Record<string, number>;
+  blastBreaker?: PersistedWorkstationBlastState;
   bootTimestamps?: number[];
   updatedAt?: number;
 }
@@ -312,6 +332,42 @@ function sanitizeSyncedTargetStockBySku(raw: unknown): Record<string, number> | 
   return entries.length > 0 ? Object.fromEntries(entries.slice(-MAX_LEARNED_PRODUCT_IDS)) : undefined;
 }
 
+const VALID_BLAST_ACTION_KINDS = new Set<string>(["dispatch_submit", "cancel_pickup", "reship"]);
+const MAX_PERSISTED_BLAST_EVENTS = 500;
+
+function sanitizeBlastBreakerState(raw: unknown): PersistedWorkstationBlastState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const events: PersistedWorkstationBlastQuotaEvent[] = [];
+  if (Array.isArray(raw.events)) {
+    for (const item of raw.events) {
+      if (!isRecord(item)) continue;
+      const ts = asPosInt(item.ts);
+      const count = asPosInt(item.count);
+      const kind = typeof item.kind === "string" && VALID_BLAST_ACTION_KINDS.has(item.kind) ? (item.kind as WorkstationBlastActionKind) : undefined;
+      if (ts === undefined || count === undefined || !kind) continue;
+      const ref = optTrimmed(item.ref, 128);
+      events.push({ ts, kind, count, ...(ref ? { ref } : {}) });
+    }
+  }
+  const clippedEvents = events.length > MAX_PERSISTED_BLAST_EVENTS ? events.slice(-MAX_PERSISTED_BLAST_EVENTS) : events;
+  const consecutiveReadbackFailures = asNonNegInt(raw.consecutiveReadbackFailures);
+  const lastReadbackFailureReason = typeof raw.lastReadbackFailureReason === "string" ? redactSensitiveText(raw.lastReadbackFailureReason).trim().slice(0, 300) : undefined;
+  const lastReadbackFailureAt = asPosInt(raw.lastReadbackFailureAt);
+  const autoDowngradedAt = asPosInt(raw.autoDowngradedAt);
+  const lastStockCliffBlockedAt = asPosInt(raw.lastStockCliffBlockedAt);
+  const lastStockCliffReason = typeof raw.lastStockCliffReason === "string" ? redactSensitiveText(raw.lastStockCliffReason).trim().slice(0, 300) : undefined;
+  const out: PersistedWorkstationBlastState = {
+    ...(clippedEvents.length > 0 ? { events: clippedEvents } : {}),
+    ...(consecutiveReadbackFailures !== undefined && consecutiveReadbackFailures > 0 ? { consecutiveReadbackFailures } : {}),
+    ...(lastReadbackFailureReason ? { lastReadbackFailureReason } : {}),
+    ...(lastReadbackFailureAt !== undefined ? { lastReadbackFailureAt } : {}),
+    ...(autoDowngradedAt !== undefined ? { autoDowngradedAt } : {}),
+    ...(lastStockCliffBlockedAt !== undefined ? { lastStockCliffBlockedAt } : {}),
+    ...(lastStockCliffReason ? { lastStockCliffReason } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizePendingExportTaskMeta(raw: unknown): Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>> | undefined {
   if (!isRecord(raw)) return undefined;
   const out: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>> = {};
@@ -459,6 +515,7 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
     riskPaused: sanitizeRiskPaused(obj.riskPaused),
     lastAutoStockCruiseAt: asPosInt(obj.lastAutoStockCruiseAt),
     lastSyncedTargetStockBySku: sanitizeSyncedTargetStockBySku(obj.lastSyncedTargetStockBySku),
+    blastBreaker: sanitizeBlastBreakerState(obj.blastBreaker),
     bootTimestamps: sanitizeBootTimestamps(obj.bootTimestamps),
     updatedAt: includeUpdatedAt ? Date.now() : typeof obj.updatedAt === "number" ? obj.updatedAt : undefined,
   };

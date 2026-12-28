@@ -7,7 +7,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/ale
 import type { DbAdapter } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
 import { casPatchDoc, formatPickupThirdOrderId, hasActiveAftersaleFreeze, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
-import { recordDeadLetter } from "../../kit/resilience.ts";
+import { consumeOutboundBlastBudget, recordDeadLetter } from "../../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
 import { CLEAR_PICKUP_TASK_PATCH, mergeCarrierCode } from "./sharedHelpers.ts";
@@ -104,9 +104,17 @@ export async function scheduleMpPickupForShipment(
   if (!lockUpd.updated || !lockUpd.doc) return failRes(ship.pickupRetryCount);
   const lockedShip = lockUpd.doc;
   const toPortAddr = ({ contactName, contactPhone, province, city, district, detail }: AddressDoc) => ({ contactName, contactPhone, province, city, district, detail });
+  const thirdOrderId = formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount);
+  try {
+    await consumeOutboundBlastBudget(db, { channel: "kuaidi100_pickup_auto", dedupKey: thirdOrderId, nowUtcMs });
+  } catch (blastErr: unknown) {
+    const unlockOnBlast = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, lockedShip, { pickupSchedulingLockAt: undefined }, nowUtcMs);
+    if (!unlockOnBlast.updated) console.warn("[pickupOps] unlockOnBlast: concurrent change");
+    throw blastErr;
+  }
   let outcome: Outcome<Awaited<ReturnType<LogisticsPort["scheduleDoorstepPickup"]>>>;
   try {
-    outcome = okOutcome(await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount), sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" }));
+    outcome = okOutcome(await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId, sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" }));
   } catch (err: unknown) {
     outcome = outcomeFromGatewayError(err);
   }

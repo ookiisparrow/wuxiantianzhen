@@ -1,6 +1,7 @@
-import { COLLECTIONS, HOUR_MS, asNotificationId, asTicketId, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, asNotificationId, asTicketId, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
 import type { NotificationPort } from "../ports/index.ts";
-import type { DbReadWrite } from "./db.ts";
+import type { DbAdapter, DbReadWrite } from "./db.ts";
+import { consumeOutboundBlastBudget, runWithOutboundBlastChecked } from "./config.ts";
 import { reopenAlertTicketDoc } from "./transition.ts";
 
 const insertAdminNotice = (
@@ -82,7 +83,10 @@ export async function sendDedupAdminUrgentSms(
   const dedupNotifId = asNotificationId(p.dedupId);
   if (!(await insertAdminNotice(db, dedupNotifId, "sms", p.scene, "queued", p.payload, p.nowUtcMs)).inserted) return false;
   try {
-    const res = await p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams });
+    if (!db.isTransaction) {
+      await consumeOutboundBlastBudget(db as DbAdapter, { channel: "urgent_sms", dedupKey: p.dedupId, nowUtcMs: p.nowUtcMs });
+    }
+    const res = await runWithOutboundBlastChecked("urgent_sms", () => p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams }));
     if (res.delivered !== false) {
       const upd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dedupNotifId, () => true, (n) => ({
         ...n, status: "sent", payload: { ...(n.payload ?? {}), messageId: res.messageId }, updatedAt: p.nowUtcMs,
@@ -92,7 +96,11 @@ export async function sendDedupAdminUrgentSms(
     }
     await db.remove(COLLECTIONS.NOTIFICATIONS, dedupNotifId);
   } catch (err: unknown) {
-    console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "sendDedupAdminUrgentSms", dedupId: p.dedupId, scene: p.scene, message: err instanceof Error ? err.message : String(err) }));
+    if (err instanceof AppError && err.code === ERROR_CODES.OUTBOUND_BLAST_BREAKER_OPEN) {
+      console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "sendDedupAdminUrgentSms.blastBreakerOpen", dedupId: p.dedupId, scene: p.scene, message: err.message }));
+    } else {
+      console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "sendDedupAdminUrgentSms", dedupId: p.dedupId, scene: p.scene, message: err instanceof Error ? err.message : String(err) }));
+    }
     await db.remove(COLLECTIONS.NOTIFICATIONS, dedupNotifId);
   }
   return false;

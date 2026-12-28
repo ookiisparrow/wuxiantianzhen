@@ -13,8 +13,9 @@ import { acquireConfigLease, atomicPatchStateDoc, findWhereChunked, getManyByIds
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage, resolveWeaverOfferWindowMin } from "../kit/eligibility.ts";
 import { dispatchOfferId, newNotificationId } from "../kit/ids.ts";
-import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList, reversePackageInTx } from "../kit/orderLifecycle.ts";
+import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList, reversePackageInTx, tryHoldUnpickedPackageForQuarantine } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
+import { BatchSystemicFaultTracker, runQuarantinedEntityStep } from "../kit/resilience.ts";
 import { resolveEffectiveQcTier } from "../kit/speed.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releasePackageStockReservationsTx, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
 import { acceptPackageDispatchOfferTx, cancelStalePendingOfferTx, mustTransitionDoc, revokePackageActiveOfferTx, transitionDoc } from "../kit/transition.ts";
@@ -234,25 +235,32 @@ async function dispatchPoolTickLocked(db: DbAdapter, params: DispatchPoolTickPar
   const maxOffersPerWeaver = params.maxSimultaneousOffersPerWeaver ?? 3, maxAttempts = params.maxDispatchAttempts ?? 5, maxWaiting = params.maxWaitingPerTick ?? DEFAULT_MAX_WAITING_PER_TICK;
   const baseOfferWindowMin = typeof params.offerWindowMin === "number" && Number.isSafeInteger(params.offerWindowMin) && params.offerWindowMin >= 15 && params.offerWindowMin <= 60 ? params.offerWindowMin : 60;
   const todayCstYmd = formatCstYmd(now);
+  const faultTracker = new BatchSystemicFaultTracker();
   let promotedConfirming = 0, dispatchedCount = 0, movedToManualHold = 0;
   await resumeExpiredTimedPauses(db, now);
   const isDispatchEligiblePkg = (pkg: OrderPackageDoc): boolean => !hasActiveAftersaleFreeze(pkg);
   const confirming = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming", dispatchableAt: { $lte: now } }, isDispatchEligiblePkg, { orderBy: { field: "dispatchableAt", direction: "asc" }, limit: maxWaiting });
   await runBounded(confirming, BATCH_CONCURRENCY, async (pkg) => {
-    if (!isDispatchEligiblePkg(pkg)) return;
-    if (hasEmptyOrderIds(pkg)) {
-      const clearStockPatch = {
-        ...(pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
-        ...(Array.isArray(pkg.orderIds) ? {} : { orderIds: [] }),
-      };
-      if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
-        movedToManualHold++;
-        await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
-        await emitDispatchHoldAlert(db, pkg, EMPTY_ORDER_IDS_HOLD_REASON, now);
+    const step = await runQuarantinedEntityStep({
+      db, service: "dispatch", operation: "promote_confirming", entityId: pkg._id, packageId: pkg._id, nowUtcMs: now, tracker: faultTracker,
+      onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, reason, now),
+    }, async () => {
+      if (!isDispatchEligiblePkg(pkg)) return;
+      if (hasEmptyOrderIds(pkg)) {
+        const clearStockPatch = {
+          ...(pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
+          ...(Array.isArray(pkg.orderIds) ? {} : { orderIds: [] }),
+        };
+        if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
+          movedToManualHold++;
+          await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
+          await emitDispatchHoldAlert(db, pkg, EMPTY_ORDER_IDS_HOLD_REASON, now);
+        }
+        return;
       }
-      return;
-    }
-    if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", undefined, now)).moved) promotedConfirming++;
+      if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", undefined, now)).moved) promotedConfirming++;
+    });
+    if (step.status === "quarantined" && step.heldPackage) movedToManualHold++;
   });
   if (params.dispatchWindow && !isWithinDispatchWindowCst(now, params.dispatchWindow.start, params.dispatchWindow.end)) {
     return { promotedConfirming, dispatchedCount: 0, movedToManualHold, outsideDispatchWindow: true };
@@ -262,12 +270,18 @@ async function dispatchPoolTickLocked(db: DbAdapter, params: DispatchPoolTickPar
   const exhausted: OrderPackageDoc[] = [], allDispatchable: OrderPackageDoc[] = [];
   for (const pkg of waiting) if (isDispatchEligiblePkg(pkg)) (pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0) >= maxAttempts ? exhausted : allDispatchable).push(pkg);
   await runBounded(exhausted, BATCH_CONCURRENCY, async (pkg) => {
-    const clearStockPatch = pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
-    if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
-      movedToManualHold++;
-      await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
-      await emitDispatchHoldAlert(db, pkg, `连续 ${pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0)} 次派单均未成单（已达上限 ${maxAttempts} 次）`, now);
-    }
+    const step = await runQuarantinedEntityStep({
+      db, service: "dispatch", operation: "hold_exhausted", entityId: pkg._id, packageId: pkg._id, nowUtcMs: now, tracker: faultTracker,
+      onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, reason, now),
+    }, async () => {
+      const clearStockPatch = pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+      if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
+        movedToManualHold++;
+        await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
+        await emitDispatchHoldAlert(db, pkg, `连续 ${pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0)} 次派单均未成单（已达上限 ${maxAttempts} 次）`, now);
+      }
+    });
+    if (step.status === "quarantined" && step.heldPackage) movedToManualHold++;
   });
   if (allDispatchable.length === 0) return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
   allDispatchable.sort((a, b) =>
@@ -551,49 +565,57 @@ async function dispatchPoolTickLocked(db: DbAdapter, params: DispatchPoolTickPar
   for (const plan of plannedDispatches) pushToMapList(dispatchWriteGroups, plan.chosen.isStockReuse && plan.chosen.stockDocId ? `stock:${plan.chosen.stockDocId}` : `pkg:${plan.pkg._id}`, plan);
   await runBounded([...dispatchWriteGroups.values()], 16, async (group) => {
     for (const { pkg, pkgOrderSet, singleItem, channelPolicy, requiredEnrollmentSkus, plannedBacklogAfter, chosen, nextAttempt, offerDoc } of group) {
-      let moved = false;
-      try {
-        moved = await db.transaction(async (tx) => {
-          const freshWeaver = await tx.get<UserDoc>(COLLECTIONS.USERS, chosen.weaver._id);
-          const freshRestingToday = Boolean(freshWeaver && Array.isArray(freshWeaver.restDays) && freshWeaver.restDays.includes(todayCstYmd));
-          const freshBudget = freshWeaver && !chosen.isStockReuse
-            ? computeWeaverFreeMin(toCapacityWeaverInput(freshWeaver, 0), { nowUtcMs: now, horizonDays: channelPolicy.horizonDays, precomputedHorizonDates: channelPolicy.horizonDates })
-            : 0;
-          if (
-            !freshWeaver
-            || (chosen.isStockReuse ? freshRestingToday : freshBudget < plannedBacklogAfter)
-            || !isWeaverReadyForPackage(freshWeaver, pkg, {
-              nowUtcMs: now, isStalledHead: false,
-              certifiedStyleCodes: certifiedByWeaver.get(freshWeaver._id),
-              requiredEnrollmentSkus: requiredEnrollmentSkus.length > 0 ? requiredEnrollmentSkus : undefined,
-              skipEnrollmentCheck: chosen.isStockReuse,
-              weaverAntiSelfTokens: buildWeaverAntiSelfTokens(freshWeaver, addrsByWeaver.get(freshWeaver._id) ?? []),
-            })
-          ) {
-            return false;
-          }
-          if (singleItem) {
-            const staleStockDocIds = (paidReservedStocksBySku.get(singleItem.skuCode) ?? [])
-              .filter((s) => s.weaverId !== chosen.weaver._id && s._id !== chosen.stockDocId && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)))
-              .map((s) => s._id);
-            if (staleStockDocIds.length > 0) {
-              await releaseReservationsByDocIdsTx(tx, staleStockDocIds, (r) => pkgOrderSet.has(r.orderId) || r.packageId === pkg._id, now);
+      const step = await runQuarantinedEntityStep({
+        db, service: "dispatch", operation: "assign_offer", entityId: pkg._id, packageId: pkg._id, nowUtcMs: now, tracker: faultTracker,
+        onHoldPackage: (reason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, reason, now),
+      }, async () => {
+        try {
+          return await db.transaction(async (tx) => {
+            const freshWeaver = await tx.get<UserDoc>(COLLECTIONS.USERS, chosen.weaver._id);
+            const freshRestingToday = Boolean(freshWeaver && Array.isArray(freshWeaver.restDays) && freshWeaver.restDays.includes(todayCstYmd));
+            const freshBudget = freshWeaver && !chosen.isStockReuse
+              ? computeWeaverFreeMin(toCapacityWeaverInput(freshWeaver, 0), { nowUtcMs: now, horizonDays: channelPolicy.horizonDays, precomputedHorizonDates: channelPolicy.horizonDates })
+              : 0;
+            if (
+              !freshWeaver
+              || (chosen.isStockReuse ? freshRestingToday : freshBudget < plannedBacklogAfter)
+              || !isWeaverReadyForPackage(freshWeaver, pkg, {
+                nowUtcMs: now, isStalledHead: false,
+                certifiedStyleCodes: certifiedByWeaver.get(freshWeaver._id),
+                requiredEnrollmentSkus: requiredEnrollmentSkus.length > 0 ? requiredEnrollmentSkus : undefined,
+                skipEnrollmentCheck: chosen.isStockReuse,
+                weaverAntiSelfTokens: buildWeaverAntiSelfTokens(freshWeaver, addrsByWeaver.get(freshWeaver._id) ?? []),
+              })
+            ) {
+              return false;
             }
-          }
-          if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
-            const primaryOrderId = pkg.orderIds[0];
-            if (!primaryOrderId) throw new TxAbortSentinel();
-            if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();
-          }
-          const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {
-            assignedWeaverId: chosen.weaver._id, attemptCount: nextAttempt, isReadyStockReuse: chosen.isStockReuse,
-            reservedStockDocId: chosen.isStockReuse ? chosen.stockDocId : undefined, reviewMode: resolveEffectiveQcTier(freshWeaver),
-          }, now);
-          if (!tr.moved || !(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new TxAbortSentinel();
-          return true;
-        });
-      } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
-      if (!moved) continue;
+            if (singleItem) {
+              const staleStockDocIds = (paidReservedStocksBySku.get(singleItem.skuCode) ?? [])
+                .filter((s) => s.weaverId !== chosen.weaver._id && s._id !== chosen.stockDocId && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)))
+                .map((s) => s._id);
+              if (staleStockDocIds.length > 0) {
+                await releaseReservationsByDocIdsTx(tx, staleStockDocIds, (r) => pkgOrderSet.has(r.orderId) || r.packageId === pkg._id, now);
+              }
+            }
+            if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
+              const primaryOrderId = pkg.orderIds[0];
+              if (!primaryOrderId) throw new TxAbortSentinel();
+              if ((await commitPaidStockReservationStrict(tx, { orderId: primaryOrderId, packageId: pkg._id, stockDocId: chosen.stockDocId, qty: singleItem.qty, nowUtcMs: now })).status === "exhausted") throw new TxAbortSentinel();
+            }
+            const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered", {
+              assignedWeaverId: chosen.weaver._id, attemptCount: nextAttempt, isReadyStockReuse: chosen.isStockReuse,
+              reservedStockDocId: chosen.isStockReuse ? chosen.stockDocId : undefined, reviewMode: resolveEffectiveQcTier(freshWeaver),
+            }, now);
+            if (!tr.moved || !(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new TxAbortSentinel();
+            return true;
+          });
+        } catch (err: unknown) {
+          if (isCasAbort(err)) return false;
+          throw err;
+        }
+      });
+      if (step.status === "quarantined" && step.heldPackage) movedToManualHold++;
+      if (step.status !== "ok" || !step.value) continue;
       dispatchedCount++;
       if (params.notifyPort) {
         const skuTitle = pkg.itemsSnapshot[0]?.skuName || pkg.itemsSnapshot[0]?.skuCode || "手工挂件";
@@ -611,22 +633,28 @@ async function dispatchPoolTickLocked(db: DbAdapter, params: DispatchPoolTickPar
     }
   });
   await runBounded(holdPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
-    let moved = false;
-    try {
-      moved = await db.transaction(async (tx) => {
-        const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-        if (!freshPkg || freshPkg.status !== "waiting_dispatch" || hasActiveAftersaleFreeze(freshPkg)) return false;
-        const clearStockPatch = {
-          ...(freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
-          ...(Array.isArray(freshPkg.orderIds) ? {} : { orderIds: [] }),
-        };
-        return (await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, now)).moved;
-      });
-    } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
-    if (!moved) return;
-    movedToManualHold++;
-    await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
-    await emitDispatchHoldAlert(db, pkg, reason, now);
+    const step = await runQuarantinedEntityStep({
+      db, service: "dispatch", operation: "apply_hold_plan", entityId: pkg._id, packageId: pkg._id, nowUtcMs: now, tracker: faultTracker,
+      onHoldPackage: (qReason) => tryHoldUnpickedPackageForQuarantine(db, pkg._id, qReason, now),
+    }, async () => {
+      let moved = false;
+      try {
+        moved = await db.transaction(async (tx) => {
+          const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+          if (!freshPkg || freshPkg.status !== "waiting_dispatch" || hasActiveAftersaleFreeze(freshPkg)) return false;
+          const clearStockPatch = {
+            ...(freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : {}),
+            ...(Array.isArray(freshPkg.orderIds) ? {} : { orderIds: [] }),
+          };
+          return (await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, now)).moved;
+        });
+      } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
+      if (!moved) return;
+      movedToManualHold++;
+      await releaseStockReservationForOrderOrPackage(db, { orderIds: normalizeOrderIdList(pkg.orderIds), packageId: pkg._id, nowUtcMs: now });
+      await emitDispatchHoldAlert(db, pkg, reason, now);
+    });
+    if (step.status === "quarantined" && step.heldPackage) movedToManualHold++;
   });
   await runBounded(waitAlertPlans, BATCH_CONCURRENCY, ({ pkg, reason }) => emitDispatchPkgAlert(db, pkg, {
     ticketId: `tkt_dispatch_wait_${pkg._id}`, alertId: `alert_dispatch_wait_${pkg._id}`, scene: "dispatch_wait_alert",
