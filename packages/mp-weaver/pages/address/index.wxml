@@ -1,3 +1,4 @@
+<!-- form-field is registered in ./index.json usingComponents -->
 <view class="addr-page col-stack gap-24">
   <view class="l1-card">
     <text class="v10-h1">收货与取件地址</text>
