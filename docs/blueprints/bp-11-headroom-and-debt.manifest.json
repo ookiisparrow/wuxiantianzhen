@@ -150,7 +150,7 @@
       "id": "BP11-05",
       "title": "projection.ts 动态键名 PII 脱敏与工单排除内部 alertSeverity 单",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": ["BP11-01"],
@@ -170,7 +170,10 @@
       "branch": "fix/bp11-05-projection-pii-keys-and-ticket-isolation",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-05",
-      "acceptanceSummary": "Closes #105, Closes #103：projection.ts 在 scrubDetailValue、isSafeMapKey 与 isSafeMediaMapKey 拦截匹配 PII 值模式（手机号/证件/JWT/卡号）的对象键名；governance.ts listTickets 对非运营角色排除带 alertSeverity 的内部运维告警工单。补齐先红后绿回归单测。"
+      "acceptanceSummary": "Closes #105, Closes #103：projection.ts 在 scrubDetailValue、isSafeMapKey 与 isSafeMediaMapKey 拦截匹配 PII 值模式（手机号/证件/JWT/卡号）的对象键名；governance.ts listTickets 对非运营角色排除带 alertSeverity 的内部运维告警工单。补齐先红后绿回归单测。",
+      "netProdLines": 1,
+      "cloudBundleBytes": 1005180,
+      "note": "netProdLines +1 (projection.ts +3/-3, governance.ts +2/-1). dist/cloud/wxtz-api 1,005,085 B -> 1,005,180 B (+95 B, 981.62 KiB, 18.38 KiB headroom vs 1,024,000 B). check-fix-feedback verified 2/2 test files red on 0e054c1 and green on HEAD; check:formal-drift 6/6 zero drift."
     },
     {
       "id": "BP11-06",

@@ -42,6 +42,7 @@ import {
   handleWxPaySuccessWebhook,
   importDouyinLogisticsCsv,
   listPendingReviewsForReviewer,
+  listTickets,
   lookupDoudianOrderFulfillmentCard,
   passPortfolioAndUnlockExamSample,
   previewDouyinImport,
@@ -1069,4 +1070,107 @@ test("PR-08b: pre-printed bag sticker duplicate claim & cross-owner address over
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_bag_dup_1")))?.status, "ready_to_ship");
   assert.equal((await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, asAddressId(w1Addr._id)))?.ownerUserId, w1.userId);
   assert.equal(w2.userId.startsWith("usr_"), true);
+});
+
+test("BP11-05 (#103): listTickets, weaver.myTickets, and buyer.myTickets exclude internal alertSeverity ops tickets while admin.listTickets retains them", async () => {
+  const h = createHarness({ now: T0 });
+  const w = await onboardWeaver(h, {
+    openid: "oid_w_bp1105_tkt",
+    phone: "13600001031",
+    weaverNo: "ZJ26103",
+    province: "浙江省",
+    city: "杭州市",
+    realName: "周织女",
+    pool: "live",
+    markSynced: true,
+  });
+  const buyerId = (await h.buyer("oid_b_bp1105_tkt", "auth.login", { phone: "13900001032" }, T0 + 100)).user._id as string;
+
+  const wOwn = await h.weaver<{ _id: string }>("oid_w_bp1105_tkt", "weaver.submitTicket", {
+    type: "yarn_issue",
+    content: "线团颜色核对",
+  }, T0 + 200);
+  const bOwn = await h.buyer<{ _id: string }>("oid_b_bp1105_tkt", "buyer.submitTicket", {
+    type: "after_sale",
+    content: "包装盒压扁反馈",
+  }, T0 + 300);
+
+  await putMany(h.db, [
+    [COLLECTIONS.TICKETS, {
+      _id: asTicketId("tkt_alert_w_crit_103"),
+      userId: w.userId,
+      role: "weaver",
+      type: "order_issue",
+      relatedId: "funnel_103",
+      content: "内部告警：kuaidi100TaskId=kd_task_secret_103w 取消失败",
+      photoFileIds: [],
+      status: "open",
+      alertSeverity: "critical",
+      version: 1,
+      createdAt: T0 + 9000,
+      updatedAt: T0 + 9000,
+    } as TicketDoc],
+    [COLLECTIONS.TICKETS, {
+      _id: asTicketId("tkt_alert_w_warn_103"),
+      userId: w.userId,
+      role: "weaver",
+      type: "order_issue",
+      relatedId: "pkg_103",
+      content: "内部告警：kuaidi100TaskId=kd_task_secret_103wr 已关闭",
+      photoFileIds: [],
+      status: "resolved",
+      alertSeverity: "warn",
+      version: 2,
+      createdAt: T0 + 8000,
+      updatedAt: T0 + 8000,
+    } as TicketDoc],
+    [COLLECTIONS.TICKETS, {
+      _id: asTicketId("tkt_alert_b_crit_103"),
+      userId: asUserId(buyerId),
+      role: "buyer",
+      type: "order_issue",
+      relatedId: "pkg_103b",
+      content: "内部告警：kuaidi100TaskId=kd_task_secret_103b 回传失败",
+      photoFileIds: [],
+      status: "open",
+      alertSeverity: "critical",
+      version: 1,
+      createdAt: T0 + 9500,
+      updatedAt: T0 + 9500,
+    } as TicketDoc],
+  ]);
+
+  // Filtering must run before limit so newer internal alert tickets never starve user tickets.
+  const wList = await h.weaver<Array<{ _id: string; content: string }>>("oid_w_bp1105_tkt", "weaver.myTickets", { limit: 1 }, T0 + 10_000);
+  const bList = await h.buyer<Array<{ _id: string; content: string }>>("oid_b_bp1105_tkt", "buyer.myTickets", { limit: 1 }, T0 + 10_000);
+  assert.deepEqual(wList.map((t) => t._id), [wOwn._id]);
+  assert.deepEqual(bList.map((t) => t._id), [bOwn._id]);
+  for (const leaked of ["kd_task_secret_103w", "kd_task_secret_103wr", "kd_task_secret_103b", "kuaidi100TaskId"]) {
+    assert.equal(JSON.stringify(wList).includes(leaked), false, `weaver.myTickets leaked ${leaked}`);
+    assert.equal(JSON.stringify(bList).includes(leaked), false, `buyer.myTickets leaked ${leaked}`);
+  }
+
+  // Explicit status branch in listTickets must exclude alertSeverity tickets too.
+  assert.deepEqual(
+    (await listTickets(h.db, { userId: w.userId, role: "weaver", status: "open" })).map((t) => t._id),
+    [wOwn._id],
+  );
+  assert.deepEqual(
+    (await listTickets(h.db, { userId: buyerId, role: "buyer", status: "open" })).map((t) => t._id),
+    [bOwn._id],
+  );
+  assert.deepEqual(
+    await listTickets(h.db, { userId: w.userId, role: "weaver", status: "resolved" }),
+    [],
+  );
+
+  // Admin unfiltered queries must continue returning internal ops alert tickets.
+  const adminAllIds = (await h.admin<Array<{ _id: string }>>("admin.listTickets", {}, T0 + 10_000)).map((t) => t._id);
+  const adminOpenIds = (await h.admin<Array<{ _id: string }>>("admin.listTickets", { status: "open" }, T0 + 10_000)).map((t) => t._id);
+  for (const id of ["tkt_alert_w_crit_103", "tkt_alert_w_warn_103", "tkt_alert_b_crit_103", wOwn._id, bOwn._id]) {
+    assert.equal(adminAllIds.includes(id), true, `admin.listTickets({}) missing ${id}`);
+  }
+  for (const id of ["tkt_alert_w_crit_103", "tkt_alert_b_crit_103", wOwn._id, bOwn._id]) {
+    assert.equal(adminOpenIds.includes(id), true, `admin.listTickets({ status: "open" }) missing ${id}`);
+  }
 });

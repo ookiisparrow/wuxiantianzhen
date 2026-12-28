@@ -87,8 +87,8 @@ function mapRecord<V>(src: unknown, checkKey: (k: string) => boolean, mapVal: (v
   return out;
 }
 
-const isSafeMapKey = (k: string): boolean => !isProtoKey(k) && !MAP_SENSITIVE_KEY_RE.test(k);
-const isSafeMediaMapKey = (k: string): boolean => !isProtoKey(k) && (k.includes("://") || k.includes("/") || isSafeMapKey(k));
+const isSafeMapKey = (k: string): boolean => !isProtoKey(k) && !MAP_SENSITIVE_KEY_RE.test(k) && !ERROR_SENSITIVE_VALUE_RE.test(k);
+const isSafeMediaMapKey = (k: string): boolean => !isProtoKey(k) && !ERROR_SENSITIVE_VALUE_RE.test(k) && (k.includes("://") || k.includes("/") || !MAP_SENSITIVE_KEY_RE.test(k));
 
 export const pickNumRecord = (src: unknown, allowedKeys?: Iterable<string>): Record<string, number> =>
   mapRecord(src, isSafeMapKey, (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined), allowedKeys);
@@ -119,7 +119,7 @@ function isSensitiveStringForMode(val: string, mode: ScrubMode, key?: string): b
 function isSensitiveKeyForMode(k: string, mode: ScrubMode): boolean {
   if (isProtoKey(k)) return true;
   if (mode === "admin_bag") return ADMIN_BAG_SENSITIVE_KEY_RE.test(k);
-  return ERROR_SENSITIVE_KEY_RE.test(k) || (mode === "err_client" && NON_ADMIN_ERR_KEY_RE.test(k));
+  return ERROR_SENSITIVE_KEY_RE.test(k) || ERROR_SENSITIVE_VALUE_RE.test(k) || CARD_DIGIT_VALUE_RE.test(k) || (mode === "err_client" && NON_ADMIN_ERR_KEY_RE.test(k));
 }
 
 function scrubValue(val: unknown, depth: number, seen: WeakSet<object>, mode: ScrubMode, key?: string): unknown {

@@ -66,8 +66,9 @@ export async function listTickets(
   const role = filter.role !== undefined ? requireEnum(filter.role, "role", TICKET_ROLES) : undefined;
   if (filter.userId !== undefined && typeof filter.userId !== "string") throw valErr("参数 userId 须为字符串");
   const max = clampLimit(filter.limit);
+  const refine = role !== undefined ? (t: TicketDoc) => t.alertSeverity === undefined : undefined;
   const query = (q: Record<string, unknown>, limit: number) =>
-    db.findWhere<TicketDoc>(C.TICKETS, q, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit });
+    db.findWhere<TicketDoc>(C.TICKETS, q, refine, { orderBy: { field: "createdAt", direction: "desc" }, limit });
   if (status !== undefined) return query({ userId: filter.userId, status, role }, max);
   const active = await query({ userId: filter.userId, role, status: { $in: ["open", "processing"] } }, max);
   return active.length >= max ? active : [...active, ...(await query({ userId: filter.userId, role, status: "resolved" }, max - active.length))];

@@ -8,6 +8,7 @@ import { AppError, BUYER_REFUND_TRIGGERS, CLOUD_ACTION_META, COLLECTIONS, DAY_MS
 } from "@wxtz/shared";
 import { ADMIN_DEVICE_SESSION_PREFIX, InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, reconcileWeaverAccount, recordDeadLetter, requestContextStorage, requestMpBuyerRefund, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, weaverAccountId, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
 import { assertAdminDeviceSessionActive } from "../kit/routeAuth.ts";
+import { pickNumRecord, pickObjRecord, pickStrRecord, sanitizeErrorDetails } from "../runtime/projection.ts";
 import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkProduct, mkReview, mkShipment, mkStock, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc , patchDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
@@ -887,8 +888,13 @@ test("PR-20a: weaver.* routes project explicit DTO allowlists across nested obje
     } as ShipmentDoc],
     [COLLECTIONS.TICKETS, {
       _id: asTicketId("tkt_pr20a_1"), userId: wId, role: "weaver", type: "yarn_issue", content: "补发线材测试",
-      photoFileIds: ["cloud://env/tkt/1.jpg"], status: "open", handlerId: "usr_secret_handler_pr20a", alertSeverity: "warn",
+      photoFileIds: ["cloud://env/tkt/1.jpg"], status: "open", handlerId: "usr_secret_handler_pr20a",
       version: 1, createdAt: h.now - 1000, updatedAt: h.now - 1000, ...injectedPii,
+    } as TicketDoc],
+    [COLLECTIONS.TICKETS, {
+      _id: asTicketId("tkt_pr20a_alert"), userId: wId, role: "weaver", type: "order_issue", content: "内部告警：kuaidi100TaskId=kd_secret_task_pr20a",
+      photoFileIds: [], status: "open", handlerId: "usr_secret_handler_pr20a", alertSeverity: "warn",
+      version: 1, createdAt: h.now - 500, updatedAt: h.now - 500, ...injectedPii,
     } as TicketDoc],
     [COLLECTIONS.BAG_STICKERS, {
       _id: asBagStickerId("stk_BAG-PR20A-SEAL"), code: "BAG-PR20A-SEAL", weaverId: wId, batchId: asBagStickerBatchId("B_20A"), status: "unused", version: 1,
@@ -1152,10 +1158,16 @@ test("PR-20b: buyer.* routes project explicit DTO allowlists across nested objec
     [COLLECTIONS.WEAVER_STOCK, mkStock(wId, "TZ-SASA-01", { availableQty: 2, oldestCreatedAt: h.now, updatedAt: h.now })],
     [COLLECTIONS.WEAVER_STOCK, mkStock(wId, "COOKIE-BEAR-01", { availableQty: 3, oldestCreatedAt: h.now, updatedAt: h.now })],
     [COLLECTIONS.TICKETS, {
-      ...injectedPii,
+      ...(() => { const { alertSeverity: _omit, ...rest } = injectedPii; return rest; })(),
       _id: asTicketId("tkt_pr20b_1"), userId: b1Id, role: "buyer", type: "after_sale", content: "咨询包装盒",
       photoFileIds: ["cloud://env/b_tkt/1.jpg", 99 as unknown as string], status: "open",
-      handlerId: "usr_handler_secret_20b", alertSeverity: "critical", version: 1, createdAt: h.now - 1000, updatedAt: h.now - 1000,
+      handlerId: "usr_handler_secret_20b", version: 1, createdAt: h.now - 1000, updatedAt: h.now - 1000,
+    } as TicketDoc],
+    [COLLECTIONS.TICKETS, {
+      ...injectedPii,
+      _id: asTicketId("tkt_pr20b_alert"), userId: b1Id, role: "buyer", type: "order_issue", content: "内部告警：kuaidi100TaskId=kd_secret_task_pr20b",
+      photoFileIds: [], status: "open",
+      handlerId: "usr_handler_secret_20b", alertSeverity: "critical", version: 1, createdAt: h.now - 500, updatedAt: h.now - 500,
     } as TicketDoc],
   ]);
 
@@ -1287,6 +1299,7 @@ test("PR-20b: buyer.* routes project explicit DTO allowlists across nested objec
   assertCleanBuyerDto(myTickets, "buyer.myTickets");
   const seededTkt = myTickets.find((t) => t._id === "tkt_pr20b_1");
   assert.ok(seededTkt, "seeded buyer ticket must be present");
+  assert.equal(myTickets.some((t) => t._id === "tkt_pr20b_alert"), false, "internal alertSeverity ticket must be excluded from buyer.myTickets");
   assert.deepEqual([seededTkt.content, "userId" in seededTkt, "role" in seededTkt, seededTkt.photoFileIds], ["咨询包装盒", false, false, ["cloud://env/b_tkt/1.jpg"]]);
   const newTicket = await h.buyer<Record<string, unknown>>(
     "oid_b_pr20b_1", "buyer.submitTicket", { type: "after_sale", content: "新增买家工单", photoFileIds: ["cloud://env/b_tkt/2.jpg"] }, h.now + 120,
@@ -1803,5 +1816,105 @@ test("PR-20d: admin.* routes project explicit DTO allowlists, preserve authorize
   if (!admErr.ok) {
     assertCleanAdminDto(admErr, "admin.listTickets(error)");
     assert.deepEqual(admErr.details, { decryptFailedWeavers: [{ weaverId: wId, reason: "密钥不匹配" }] });
+  }
+});
+
+test("BP11-05 (#105): projection scrubs PII value patterns and card-digit runs in dynamic map and error-detail keys while preserving valid IDs", async () => {
+  const phoneKey = "13912349876";
+  const prefixedPhoneKey = "u_13912349876";
+  const idCardKey = "33010619900101123X";
+  const jwtKey = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature12345";
+  const cardKey = "6222021234567890123";
+  const asTokenKey = "as1_secret_tok99";
+  const pemKey = "-----BEGIN PRIVATE KEY-----";
+
+  const dirtyDetails = {
+    contactMap: { [phoneKey]: 2, [prefixedPhoneKey]: 1 },
+    idMap: { [idCardKey]: 1, [jwtKey]: 1, [cardKey]: 1, [asTokenKey]: 1, [pemKey]: 1 },
+    okMap: { [phoneKey]: 9, [cardKey]: 8, "TZ-SASA-01": 2, SKU_OK: 3 },
+    orderId: "ord_ok_105",
+    externalOrderId: "6900123456789012345",
+  };
+  for (const redactNonAdmin of [true, false]) {
+    assert.deepEqual(
+      sanitizeErrorDetails(dirtyDetails, redactNonAdmin),
+      redactNonAdmin
+        ? { okMap: { "TZ-SASA-01": 2, SKU_OK: 3 }, orderId: "ord_ok_105" }
+        : { okMap: { "TZ-SASA-01": 2, SKU_OK: 3 }, orderId: "ord_ok_105", externalOrderId: "6900123456789012345" },
+    );
+  }
+
+  assert.deepEqual(
+    pickNumRecord({
+      [phoneKey]: 2,
+      [prefixedPhoneKey]: 1,
+      [idCardKey]: 1,
+      [jwtKey]: 1,
+      [asTokenKey]: 1,
+      [pemKey]: 1,
+      "TZ-SASA-01": 2,
+      "SKU-1": 4,
+      "wb:7881234567890123456": 280,
+    }),
+    { "TZ-SASA-01": 2, "SKU-1": 4, "wb:7881234567890123456": 280 },
+  );
+
+  assert.deepEqual(
+    pickObjRecord(
+      { [phoneKey]: { count: 2 }, [idCardKey]: { count: 1 }, "TZ-SASA-01": { count: 3 } },
+      (v: { count: number }) => v,
+    ),
+    { "TZ-SASA-01": { count: 3 } },
+  );
+
+  assert.deepEqual(
+    pickStrRecord({
+      [phoneKey]: "https://cdn.example.com/a.png",
+      [`https://cdn.example.com/${phoneKey}.png`]: "https://cdn.example.com/signed-a.png",
+      [`cloud://env/pat/${asTokenKey}.png`]: "https://cdn.example.com/signed-b.png",
+      [`https://cdn.example.com/${jwtKey}`]: "https://cdn.example.com/signed-c.png",
+      [`cloud://env/${idCardKey}.jpg`]: "https://cdn.example.com/signed-d.png",
+      "cloud://env/pat/1760000000000.png": "https://cdn.example.com/signed-ts.png",
+      "https://cdn.example.com/ok.png": "https://cdn.example.com/signed-ok.png",
+      "SKU-1": "ok",
+    }),
+    {
+      "cloud://env/pat/1760000000000.png": "https://cdn.example.com/signed-ts.png",
+      "https://cdn.example.com/ok.png": "https://cdn.example.com/signed-ok.png",
+      "SKU-1": "ok",
+    },
+  );
+
+  const h = createHarness();
+  const boomDb: DbAdapter = {
+    get: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    find: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    findWhere: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    insert: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    put: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    atomicUpdate: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    remove: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+    transaction: async () => { throw new AppError(ERROR_CODES.VALIDATION_ERROR, "动态键脱敏", dirtyDetails); },
+  };
+  const buyerErr = await dispatchCloudAction(
+    { db: boomDb, ports: h.ports, app: "mp-buyer", openid: "oid_b_bp1105_k", adminJwtSecret: TEST_SECRET, nowUtcMs: h.now },
+    "buyer.listCatalog",
+    {},
+  );
+  assert.equal(buyerErr.ok, false);
+  if (!buyerErr.ok) {
+    assert.deepEqual(buyerErr.details, { okMap: { "TZ-SASA-01": 2, SKU_OK: 3 }, orderId: "ord_ok_105" });
+    for (const secret of [phoneKey, idCardKey, jwtKey, cardKey, asTokenKey, pemKey]) {
+      assert.equal(JSON.stringify(buyerErr).includes(secret), false, `buyer error leaked key ${secret}`);
+    }
+  }
+  const adminErr = await dispatchCloudAction(
+    { db: boomDb, ports: h.ports, adminJwtSecret: TEST_SECRET, adminToken: h.adminToken, nowUtcMs: h.now },
+    "admin.listTickets",
+    {},
+  );
+  assert.equal(adminErr.ok, false);
+  if (!adminErr.ok) {
+    assert.deepEqual(adminErr.details, { okMap: { "TZ-SASA-01": 2, SKU_OK: 3 }, orderId: "ord_ok_105", externalOrderId: "6900123456789012345" });
   }
 });
