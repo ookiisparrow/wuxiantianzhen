@@ -1,9 +1,60 @@
 {
-  "version": "2026.12.07-v1",
+  "schemaVersion": 1,
+  "version": "2026.12.28-v2",
   "goldenTemplate": {
     "templateProductId": "3858030749064233873",
     "leafCategoryId": "1000005698",
     "markerTag": "[母版勿删]"
+  },
+  "shopIdExtract": {
+    "primaryGlobalPaths": [
+      ["__shop_id"],
+      ["__INITIAL_USER_INFO__", "data", "shop_id"],
+      ["__INITIAL_USER_INFO__", "data", "shopId"],
+      ["__INITIAL_USER_INFO__", "data", "shop_info", "shop_id"],
+      ["__INITIAL_USER_INFO__", "shop_id"],
+      ["__INITIAL_USER_INFO__", "shopId"],
+      ["__STORE__GETTERS__", "user", "shop_id"],
+      ["__STORE__GETTERS__", "user", "shopId"],
+      ["__SSR_CONFIG_ECOM_FXG_ADMIN", "fxg-admin", "userData", "user", "shop_id"],
+      ["__SSR_CONFIG_ECOM_FXG_ADMIN", "fxg-admin", "userData", "user", "shopId"],
+      ["__INITIAL_STATE__", "user", "shop_id"],
+      ["__INITIAL_STATE__", "user", "shopId"],
+      ["__INITIAL_STATE__", "shop", "shop_id"],
+      ["__INITIAL_STATE__", "shop", "shopId"],
+      ["SlardarConfigContext", "shop_id"],
+      ["SlardarConfigContext", "shopId"],
+      ["Mera", "shop_id"],
+      ["Mera", "shopId"]
+    ],
+    "cookieKeys": ["shop_id", "fxg_shop_id", "ecom_gray_shop_id"],
+    "queryKeys": ["shop_id", "shopId"],
+    "fallbackGlobalPaths": [
+      ["__INITIAL_USER_INFO__", "data", "shop_info", "id"],
+      ["__INITIAL_USER_INFO__", "data", "id"],
+      ["__STORE__GETTERS__", "user", "id"],
+      ["__SSR_CONFIG_ECOM_FXG_ADMIN", "fxg-admin", "userData", "user", "id"],
+      ["__INITIAL_STATE__", "shop", "id"]
+    ],
+    "invalidLiterals": ["0", "null", "undefined", "nan"],
+    "maxLength": 64
+  },
+  "presaleRules": {
+    "mixedExcludeRegex": "现货预售|预售混合|阶梯",
+    "presaleLabelRegex": "^(?:全款预售|预售模式|预售)(?:$|[（(])",
+    "presaleParentOnlyRegex": "^预售(?:$|[（(])",
+    "presaleSubLabelRegex": "^全款预售(?:$|[（(])",
+    "spotLabelRegex": "^现货(?:$|[（(])",
+    "disabledClassRegex": "\\bdisabled\\b|radio(?:-wrapper)?-disabled",
+    "checkedClassRegex": "radio(?:-wrapper)?-checked",
+    "presaleDaysHostRegex": "预售|天后发货|发货天数",
+    "presaleDaysHintRegex": "天|请输入"
+  },
+  "exportHeaderAliases": {
+    "orders": ["子订单编号", "主订单编号", "商家编码", "选购商品", "商品数量", "订单应付金额", "订单状态", "收件人", "省", "市"],
+    "aftersales": ["售后单号", "订单号", "售后状态", "售后类型", "退货物流单号", "退款金额"],
+    "parcels": ["订单号", "运单号", "快递公司", "包裹状态", "揽收时间"],
+    "shippingBills": ["运单号", "计费时间", "账单类型", "结算金额(元)"]
   },
   "passiveJsonEndpoints": {
     "goodsList": {
@@ -69,7 +120,7 @@
       "senderAddressTrigger": ".aurora-select, [class*=\"address\"] .auxo-select, [class*=\"sender\"] .auxo-select, input.aurora-select-input",
       "carrierCardSelector": "[class*=\"expressCard__\"], [class*=\"express-card\"], [class*=\"carrier\"], [class*=\"logistics-item\"]",
       "submitButtonText": "寄件并发货",
-      "submitButtonRegex": "^(?:寄件并发货|确认寄件并发货|立即下单)(?:[（(]\\d+[）)])?$",
+      "submitButtonRegex": "^(?:寄件并发货|确认寄件并发货|立即下单)(?:$|[（(]\\d+[）)])$",
       "shippedTabText": "已寄件"
     },
     "addressModal": {

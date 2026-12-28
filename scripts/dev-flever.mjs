@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,11 +7,26 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TEST_SHOP_SLOT,
   DOUDIAN_ORIGIN,
+  collectEdgePackRegexEntries,
+  createDriftBreakerState,
+  isVerifiedTestShopTarget,
   loadDoudianShopProfilesFromEnv,
   normalizeDoudianPlatformShopId,
   normalizeDoudianShopSlot,
   parseDoudianShopRole,
+  validateDoudianEdgePack,
 } from "@wxtz/shared";
+import safeRegex from "safe-regex2";
+import {
+  DEFAULT_DRIFT_SNAPSHOT_DIR,
+  getBaseEdgePackPath,
+  loadValidatedEdgePack,
+  readDriftBreakerState,
+  writeDriftBreakerState,
+} from "../packages/workstation/src/edgePackLoader.ts";
+import { sanitizeAriaSnapshot } from "../packages/workstation/src/ariaHealer.ts";
+import { READ_PAGE_SHOP_ID_EVAL } from "../packages/workstation/src/ego/riskForensics.ts";
+import { writeFileAtomic0600 } from "../packages/workstation/src/fsUtils.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_FLEVER_DEV_PORT = 3890;
@@ -92,8 +107,11 @@ export function resolveFleverSandboxPlan(opts = {}) {
 
   const profiles = loadDoudianShopProfilesFromEnv(env);
   const prodIds = new Map();
-  const d1Id = normalizeDoudianPlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1 ?? env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID);
+  const d1Id = normalizeDoudianPlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1);
   if (d1Id) prodIds.set("D1", d1Id);
+  const legacyD1Id = normalizeDoudianPlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID);
+  if (legacyD1Id && !prodIds.has("D1")) prodIds.set("D1", legacyD1Id);
+  else if (legacyD1Id && legacyD1Id !== d1Id) prodIds.set("D1_LEGACY", legacyD1Id);
   const d2Id = normalizeDoudianPlatformShopId(env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D2);
   if (d2Id) prodIds.set("D2", d2Id);
   for (const [slot, profile] of Object.entries(profiles)) {
@@ -189,6 +207,8 @@ export function resolveFleverSandboxPlan(opts = {}) {
   return {
     ok: true,
     dryRun: flags.get("dry-run") === "true",
+    canaryPack: flags.get("canary-pack") === "true",
+    writeBreaker: flags.get("write-breaker") === "true",
     json: flags.get("json") === "true",
     reset: flags.get("reset") === "true",
     runtimeMode: "test_shop",
@@ -214,18 +234,379 @@ export function resolveFleverSandboxPlan(opts = {}) {
   };
 }
 
+export function validateLocalEdgePackWithSafeRegex(basePath = getBaseEdgePackPath()) {
+  const raw = JSON.parse(fs.readFileSync(basePath, "utf8"));
+  const res = validateDoudianEdgePack(raw, {
+    isSafeRegex: (pattern) => safeRegex(pattern),
+    allowLoopbackUrls: true,
+  });
+  if (!res.ok) return { ok: false, errors: res.errors, regexEntries: [] };
+  const regexEntries = collectEdgePackRegexEntries(res.pack);
+  const unsafe = regexEntries.filter((e) => !safeRegex(e.pattern));
+  if (unsafe.length > 0) {
+    return {
+      ok: false,
+      errors: unsafe.map((u) => `${u.path}: safe-regex2 rejected pattern "${u.pattern}"`),
+      regexEntries,
+    };
+  }
+  return { ok: true, pack: res.pack, regexCount: regexEntries.length, regexEntries };
+}
+
+function buildCanaryEgoScript(opts) {
+  const { spaceName, origin, pack, templateProductId, leafCategoryId, expectedTestShopId = "", prodShopIds = [] } = opts;
+  const clonePath = String(pack.writers.productClone.cloneUrlTemplate || "")
+    .replace("{templateProductId}", templateProductId || pack.goldenTemplate.templateProductId)
+    .replace("{leafCategoryId}", leafCategoryId || pack.goldenTemplate.leafCategoryId);
+  const cfg = {
+    spaceName,
+    origin,
+    expectedTestShopId,
+    prodShopIds,
+    goodsListUrl: `${origin}/ffa/g/list`,
+    onlinePostUrl: `${origin}/ffa/morder/logistics/online-post`,
+    addressListUrl: `${origin}/ffa/morder/logistics/address-list`,
+    cloneUrl: clonePath.startsWith("http") ? clonePath : `${origin}${clonePath}`,
+    presaleRules: pack.presaleRules,
+    writers: {
+      productClone: pack.writers.productClone,
+      stockDrawer: pack.writers.stockDrawer,
+      onlinePost: pack.writers.onlinePost,
+      addressModal: pack.writers.addressModal,
+    },
+  };
+  return `
+const CFG = ${JSON.stringify(cfg)};
+const existingSpaces = await listTaskSpaces();
+const found = existingSpaces.find((s) => s.name === CFG.spaceName);
+const task = !found ? await taskSpace(CFG.spaceName)
+  : found.ownership === "user" ? await claimTaskSpace(found.id)
+  : found.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(found.id)
+  : await taskSpace(CFG.spaceName);
+const pages = await task.pages();
+const page = pages[0] ?? (await task.adopt((await task.tabs())[0].page));
+
+const checkRisk = async () => await page.evaluate(() => {
+  const href = String(location.href || "");
+  const isVerifyUrl = /verifycenter|bdturing/i.test(href);
+  const isAuthUrl = !isVerifyUrl && /\\/login|passport\\.jinritemai/i.test(href);
+  const hasVc = window.__vc_is_render__ === true || Boolean(document.querySelector("#captcha_container, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing']"));
+  const txt = String(document.body?.innerText || "").slice(0, 1500);
+  return {
+    href,
+    authRedirected: isAuthUrl || /扫码登录|账号登录|手机号登录/.test(txt),
+    captchaDetected: isVerifyUrl || hasVc || /请完成滑块|安全验证|人机验证/.test(txt),
+  };
+});
+
+const snapAria = async () => {
+  try { return String(await page.snapshot()).slice(0, 8000); } catch { return ""; }
+};
+
+await page.goto(CFG.goodsListUrl, { timeout: 35000 });
+const risk0 = await checkRisk();
+if (risk0.authRedirected || risk0.captchaDetected) {
+  console.log(JSON.stringify({
+    status: "paused_human_verify",
+    verifyType: risk0.authRedirected ? "auth_expired" : "captcha",
+    reason: risk0.authRedirected ? "flever 登录态已过期，请人工扫码登录" : "flever 触发滑块/安全验证，已被动停机零点击",
+  }));
+  return;
+}
+
+const observedShopId = String(await ${READ_PAGE_SHOP_ID_EVAL}).trim();
+if (
+  !observedShopId
+  || (CFG.expectedTestShopId && observedShopId !== CFG.expectedTestShopId)
+  || (Array.isArray(CFG.prodShopIds) && CFG.prodShopIds.includes(observedShopId))
+) {
+  console.log(JSON.stringify({
+    status: "shop_mismatch",
+    observedShopId,
+    reason: !observedShopId ? "未能从页面提取 shop_id，按 Fail-Closed 中止后续导航" : "实测 shop_id 与测试备店不匹配或命中正式店，立即中止后续导航",
+  }));
+  return;
+}
+const driftedModules = [];
+const pushDrift = (module, reason, failedChecks) => driftedModules.push({ module, reason, failedChecks });
+
+const goodsCheck = await page.evaluate((sel) => ({
+  hasSearch: Boolean(document.querySelector(sel.searchInput)),
+}), CFG.writers.stockDrawer);
+if (!goodsCheck.hasSearch) {
+  pushDrift("stockDrawer", "商品列表搜索框定位器失效", [CFG.writers.stockDrawer.searchInput]);
+}
+
+await page.goto(CFG.onlinePostUrl, { timeout: 35000 });
+const risk1 = await checkRisk();
+if (risk1.authRedirected || risk1.captchaDetected) {
+  console.log(JSON.stringify({
+    status: "paused_human_verify",
+    verifyType: risk1.authRedirected ? "auth_expired" : "captcha",
+    reason: risk1.authRedirected ? "在线寄件页登录态失效" : "在线寄件页触发安全验证，已被动停机零点击",
+    observedShopId,
+  }));
+  return;
+}
+const opCheck = await page.evaluate((sel) => ({
+  hasOrderInput: Boolean(document.querySelector(sel.orderIdInput) || document.querySelector(sel.orderSearchTextarea)),
+  hasAftersale: Boolean(document.querySelector(sel.aftersaleStatusInput)),
+}), CFG.writers.onlinePost);
+const opMiss = [];
+if (!opCheck.hasOrderInput) opMiss.push(CFG.writers.onlinePost.orderIdInput);
+if (!opCheck.hasAftersale) opMiss.push(CFG.writers.onlinePost.aftersaleStatusInput);
+if (opMiss.length > 0) pushDrift("onlinePost", "在线寄件页核心定位器失效", opMiss);
+
+await page.goto(CFG.cloneUrl, { timeout: 35000 });
+const risk2 = await checkRisk();
+if (risk2.authRedirected || risk2.captchaDetected) {
+  console.log(JSON.stringify({
+    status: "paused_human_verify",
+    verifyType: risk2.authRedirected ? "auth_expired" : "captcha",
+    reason: risk2.authRedirected ? "建品母版页登录态失效" : "建品母版页触发安全验证，已被动停机零点击",
+    observedShopId,
+  }));
+  return;
+}
+const cloneCheck = await page.evaluate(({ sel, pr }) => {
+  const hasTitle = Boolean(document.querySelector(sel.titleInput));
+  const mixedRe = new RegExp(pr.mixedExcludeRegex);
+  const preRe = new RegExp(pr.presaleLabelRegex);
+  const labels = [...document.querySelectorAll("label, [role='radio'], [class*='radio-wrapper']")]
+    .map((el) => String(el.textContent || "").replace(/\\s+/g, "").trim())
+    .filter((t) => t && !mixedRe.test(t));
+  const hasPresaleRadio = labels.some((t) => preRe.test(t));
+  return { hasTitle, hasPresaleRadio };
+}, { sel: CFG.writers.productClone, pr: CFG.presaleRules });
+if (!cloneCheck.hasTitle) pushDrift("productClone", "建品标题输入框定位器失效", [CFG.writers.productClone.titleInput]);
+if (!cloneCheck.hasPresaleRadio) pushDrift("presaleRules", "预售单选框文案/结构漂移", [CFG.presaleRules.presaleLabelRegex]);
+
+await page.goto(CFG.addressListUrl, { timeout: 35000 });
+const risk3 = await checkRisk();
+if (risk3.authRedirected || risk3.captchaDetected) {
+  console.log(JSON.stringify({
+    status: "paused_human_verify",
+    verifyType: risk3.authRedirected ? "auth_expired" : "captcha",
+    reason: risk3.authRedirected ? "地址库页登录态失效" : "地址库页触发安全验证，已被动停机零点击",
+    observedShopId,
+  }));
+  return;
+}
+const addrCheck = await page.evaluate((btnText) => {
+  const hasNewBtn = [...document.querySelectorAll("button, a, span")].some((el) => String(el.textContent || "").trim().includes(btnText));
+  return { hasNewBtn };
+}, CFG.writers.addressModal.newAddressButtonText);
+if (!addrCheck.hasNewBtn) pushDrift("addressModal", "地址库新建地址入口定位器失效", [CFG.writers.addressModal.newAddressButtonText]);
+
+const ariaSnapshot = driftedModules.length > 0 ? await snapAria() : "";
+console.log(JSON.stringify({
+  status: driftedModules.length > 0 ? "drift_detected" : "ok",
+  observedShopId,
+  driftedModules,
+  ariaSnapshot,
+}));
+`;
+}
+
+export async function runDefaultEgoCanaryProbe(opts) {
+  const egoBin = process.env.EGO_BROWSER_BIN?.trim() || path.join(os.homedir(), ".local", "bin", "ego-browser");
+  const script = buildCanaryEgoScript(opts);
+  const rawOut = execFileSync(egoBin, ["eval", "-"], {
+    input: script,
+    encoding: "utf8",
+    timeout: 120_000,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const lines = String(rawOut ?? "").trim().split(/\r?\n/).filter(Boolean);
+  const lastJson = [...lines].reverse().find((l) => l.trim().startsWith("{"));
+  if (!lastJson) throw new Error(`ego-browser 未返回结构化 JSON（输出尾行：${lines.slice(-1)[0] ?? ""}）`);
+  return JSON.parse(lastJson);
+}
+
+export async function runCanaryPackCheck(opts = {}) {
+  const env = opts.env ?? process.env;
+  const plan = opts.plan ?? resolveFleverSandboxPlan({ env, repoRoot: opts.repoRoot ?? REPO_ROOT, argv: opts.argv ?? [] });
+  const basePath = opts.basePath ?? getBaseEdgePackPath();
+  const packCheck = validateLocalEdgePackWithSafeRegex(basePath);
+  if (!packCheck.ok) {
+    return {
+      ok: false,
+      status: "invalid_pack",
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+      errors: packCheck.errors,
+    };
+  }
+  const effectivePack = loadValidatedEdgePack({
+    basePath,
+    overridePath: opts.overridePath ?? plan.overridePath,
+    isSafeRegex: (p) => safeRegex(p),
+  });
+  const profiles = loadDoudianShopProfilesFromEnv(env);
+  const extraProdShopIds = [
+    env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D1,
+    env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID_D2,
+    env.WXTZ_DOUDIAN_PLATFORM_SHOP_ID,
+  ].filter(Boolean);
+
+  // Offline dry-run validates schema + safe-regex2 + target lock plan without launching browser.
+  if (opts.dryRun ?? plan.dryRun) {
+    const planLockOk = isVerifiedTestShopTarget({
+      logicalShopId: plan.testShopSlot,
+      observedShopId: plan.testShopId,
+      profiles,
+      extraProdShopIds,
+    });
+    if (!planLockOk) {
+      return {
+        ok: false,
+        status: "shop_mismatch",
+        testShopSlot: plan.testShopSlot,
+        testShopId: plan.testShopId,
+        errors: [`isVerifiedTestShopTarget 拒绝目标槽位 ${plan.testShopSlot} (shop_id=${plan.testShopId})`],
+      };
+    }
+    return {
+      ok: true,
+      status: "ok",
+      mode: "dry_run",
+      version: effectivePack.version,
+      schemaVersion: effectivePack.schemaVersion,
+      regexCount: packCheck.regexCount,
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+    };
+  }
+
+  const probeRunner = opts.probeRunner ?? runDefaultEgoCanaryProbe;
+  const rawProbe = await probeRunner({
+    spaceName: plan.egoSpaceName,
+    origin: opts.origin ?? plan.doudianOrigin,
+    pack: effectivePack,
+    templateProductId: plan.templateProductId,
+    leafCategoryId: plan.leafCategoryId,
+    expectedTestShopId: plan.testShopId,
+    prodShopIds: extraProdShopIds,
+  });
+
+  if (rawProbe.status === "paused_human_verify") {
+    return {
+      ok: false,
+      status: "paused_human_verify",
+      verifyType: rawProbe.verifyType ?? "captcha",
+      reason: rawProbe.reason ?? "flever 触发登录过期或安全验证，已被动停机零点击",
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+      ...(rawProbe.observedShopId ? { observedShopId: rawProbe.observedShopId } : {}),
+    };
+  }
+
+  const observedShopId = String(rawProbe.observedShopId ?? "").trim();
+  if (
+    !observedShopId
+    || !isVerifiedTestShopTarget({
+      logicalShopId: plan.testShopSlot,
+      observedShopId,
+      profiles,
+      extraProdShopIds,
+    })
+  ) {
+    return {
+      ok: false,
+      status: "shop_mismatch",
+      reason: !observedShopId
+        ? `未获取实测 shop_id，按 Fail-Closed 拒绝放行或清理断路器（槽位 ${plan.testShopSlot} 绑定 ${plan.testShopId}）`
+        : `实测 shop_id=${observedShopId} 未通过 isVerifiedTestShopTarget 硬锁（槽位 ${plan.testShopSlot} 绑定 ${plan.testShopId}）`,
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+      ...(observedShopId ? { observedShopId } : {}),
+    };
+  }
+
+  const driftedModules = Array.isArray(rawProbe.driftedModules) ? rawProbe.driftedModules : [];
+  if (driftedModules.length > 0) {
+    let ariaSnapshotPath;
+    if (rawProbe.ariaSnapshot) {
+      const snapDir = opts.snapshotDir ?? DEFAULT_DRIFT_SNAPSHOT_DIR;
+      const sanitized = sanitizeAriaSnapshot(rawProbe.ariaSnapshot);
+      ariaSnapshotPath = path.join(snapDir, `drift_${Date.now()}.aria.txt`);
+      writeFileAtomic0600(ariaSnapshotPath, sanitized, { throwOnError: true });
+    }
+    let breakerPath;
+    if (opts.writeBreaker ?? plan.writeBreaker) {
+      const existing = readDriftBreakerState(opts.breakerPath);
+      const nextBreaker = createDriftBreakerState({
+        source: existing?.active && existing.source === "manual" ? "manual" : (opts.breakerSource ?? "canary_pack"),
+        shopSlot: existing?.active && existing.source === "manual" ? existing.shopSlot : plan.testShopSlot,
+        driftedModules,
+        ...(ariaSnapshotPath ? { lastAriaSnapshotPath: ariaSnapshotPath } : {}),
+      });
+      if (existing?.active && existing.source === "manual") {
+        // Preserve all manual holds verbatim across sentinel/canary drift updates.
+        nextBreaker.modules = { ...nextBreaker.modules, ...existing.modules };
+        nextBreaker.active = true;
+      }
+      breakerPath = writeDriftBreakerState(nextBreaker, opts.breakerPath);
+    }
+    return {
+      ok: false,
+      status: "drift_detected",
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+      observedShopId,
+      driftedModules,
+      ...(ariaSnapshotPath ? { ariaSnapshotPath } : {}),
+      ...(breakerPath ? { breakerPath } : {}),
+    };
+  }
+
+  if (rawProbe.status !== "ok") {
+    return {
+      ok: false,
+      status: "probe_error",
+      reason: rawProbe.reason ?? `探针返回非健康状态 "${String(rawProbe.status)}"，按 Fail-Closed 中止`,
+      testShopSlot: plan.testShopSlot,
+      testShopId: plan.testShopId,
+      observedShopId,
+    };
+  }
+
+  return {
+    ok: true,
+    status: "ok",
+    mode: "live",
+    version: effectivePack.version,
+    schemaVersion: effectivePack.schemaVersion,
+    regexCount: packCheck.regexCount,
+    testShopSlot: plan.testShopSlot,
+    testShopId: plan.testShopId,
+    ...(observedShopId ? { observedShopId } : {}),
+  };
+}
+
 function summarizePlan(plan) {
   const { childEnv: _omitEnv, ...safe } = plan;
   return safe;
 }
 
-function runFleverCli() {
+async function runFleverCli() {
   let plan;
   try {
     plan = resolveFleverSandboxPlan({ argv: process.argv.slice(2), env: process.env, repoRoot: REPO_ROOT });
   } catch (err) {
     console.error(`[dev:flever] ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
+  }
+
+  if (plan.canaryPack) {
+    try {
+      const res = await runCanaryPackCheck({ plan });
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.ok ? 0 : res.status === "paused_human_verify" ? 2 : 3);
+    } catch (err) {
+      console.error(`[dev:flever --canary-pack] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
   }
 
   if (plan.dryRun) {
@@ -314,5 +695,5 @@ function runFleverCli() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runFleverCli();
+  void runFleverCli();
 }

@@ -11,6 +11,7 @@
     "dev": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts",
     "dev:reset": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts --reset",
     "dev:flever": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-flever.mjs",
+    "sentinel:flever": "node --env-file-if-exists=.env.local scripts/flever-drift-sentinel.mjs",
     "workstation": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local packages/workstation/src/server.ts",
     "daemon:install": "node scripts/manage-daemons.mjs install",
     "daemon:restart": "node scripts/manage-daemons.mjs restart",
@@ -77,6 +78,7 @@
     "oxlint-tsgolint": "^7.0.2009",
     "parse5": "^8.1.1",
     "postcss": "^8.5.35",
+    "safe-regex2": "5.1.2",
     "typescript": "^7.0.2"
   }
 }

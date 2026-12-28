@@ -467,6 +467,7 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
   const csrfToken = params.csrfToken || "twin_csrf_initial";
   const shopId = params.shopId || "D1", shopName = params.shopName || "小花园里(仿真孪生)";
   const isOnlinePost = pathname.includes("/logistics/online-post"), isAddressList = pathname.includes("/address-list");
+  const isGoodsCreate = pathname.includes("/ffa/g/create"), isGoodsList = pathname.includes("/ffa/g/list");
   const initialUserInfo = { data: { token: csrfToken, shop_id: shopId, shop_name: shopName } };
 
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" />
@@ -584,7 +585,7 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
   window.frontierInstance = { fws: createFrontierSocket() };
 })();
 </script>
-${isOnlinePost ? renderOnlinePostBody() : isAddressList ? renderAddressListBody() : `<div class="generic-shell"><h1>抖店仿真孪生壳页</h1><p>当前路由：<code>${escapeHtml(pathname)}</code></p><p>店铺：${escapeHtml(shopName)} (${escapeHtml(shopId)})</p></div>`}
+${isOnlinePost ? renderOnlinePostBody() : isAddressList ? renderAddressListBody() : isGoodsCreate ? `<div id="twin-goods-create" class="generic-shell"><h1>建品母版 · 抖店仿真孪生</h1><label>标题<input id="pg-title-input" type="text" value="" /></label><div class="ship-mode-group"><label class="auxo-radio-wrapper"><input type="radio" name="ship_mode" value="spot" />现货</label><label class="auxo-radio-wrapper"><input type="radio" name="ship_mode" value="presale" checked />全款预售</label><input type="text" placeholder="请输入" value="14" /></div><input type="text" placeholder="请输入库存" value="4" /><input type="text" placeholder="请输入erp编码" value="" /><input class="ecom-g-input-number-input" placeholder="请输入" value="58" /><button type="button">填写检查</button><button type="button">保存草稿</button><button type="button">发布商品</button></div>` : isGoodsList ? `<div id="twin-goods-list" class="generic-shell"><h1>商品列表 · 抖店仿真孪生</h1><input type="text" placeholder="请输入商家编码/商品名称/商品ID" /><button type="button">补充库存</button><div class="auxo-drawer-content" style="display:none;"><table><tbody><tr><td><input class="optimus_fems-input-number-input" type="number" value="0" /></td></tr></tbody></table><button type="button">保 存</button><button type="button">取 消</button></div></div>` : `<div class="generic-shell"><h1>抖店仿真孪生壳页</h1><p>当前路由：<code>${escapeHtml(pathname)}</code></p><p>店铺：${escapeHtml(shopName)} (${escapeHtml(shopId)})</p></div>`}
 ${isOnlinePost ? `<script>${renderOnlinePostScript()}</script>` : isAddressList ? `<script>${renderAddressListScript()}</script>` : ""}
 </body></html>`;
 }

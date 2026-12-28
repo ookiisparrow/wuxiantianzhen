@@ -10,12 +10,14 @@ import {
   type AlertWebhookSeverity,
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
+  type DoudianDriftBreakerModuleEntry,
   type DoudianExportReportKind,
   type DoudianExportTriggerResult,
   type DoudianGoldenTemplateTarget,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type DoudianShopProfile,
+  type DriftModuleKey,
   type EnvStage,
   type FrontierPushEvent,
   type OrdersPullResult,
@@ -112,7 +114,9 @@ import {
   tickDailyScheduleOp,
 } from "./engine/scheduleAndDispatchOps.ts";
 import { errMsg } from "./fsUtils.ts";
+import { getActiveDriftBreakerEntry } from "./edgePackLoader.ts";
 import { collectExpiredCooldownKeys } from "./kernel/dispatchReship.kernel.ts";
+import { generateProductImportXlsx, writeFallbackXlsxToDisk } from "./xlsxFallback.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import type { SelfCheckMode, SelfCheckReport } from "./selfCheck.ts";
 import { DispatchWalStuckError, sanitizeCloudSettings, type DispatchWalStuckEntry, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
@@ -1106,13 +1110,79 @@ export class WorkstationAutopilotEngine {
   tickDailySchedule(nowMs?: number, opts?: { requireInitialCruise?: boolean }): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> { return tickDailyScheduleOp(this.ctx, nowMs, opts); }
   runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> { return runReadonlySixPageSweepOp(this.ctx); }
   runOrdersAndStockCruise(opts?: { pullOnly?: boolean; forceFull?: boolean }): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> { return runOrdersAndStockCruiseOp(this.ctx, opts); }
-  runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> { return runSafeStockCruiseOp(this.ctx, opts); }
-  createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> { return createProductFromTemplateOp(this.ctx, spec); }
-  executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> { return executeDispatchWaveOp(this.ctx, opts); }
+  private findProdDriftDegrade(...modules: DriftModuleKey[]): DoudianDriftBreakerModuleEntry | null {
+    if (this.st.riskPaused || this.st.config.channelDriver !== "ego_cdp") return null;
+    const origin = this.doudianOrigin?.trim();
+    if (origin && isLoopbackHttpUrl(origin)) return null;
+    if (resolveDoudianShopRole(this.st.config.doudianShopId, this.getShopProfiles()) !== "prod_shop") return null;
+    for (const mod of modules) {
+      const hit = getActiveDriftBreakerEntry(mod);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> {
+    const hit = this.findProdDriftDegrade("stockDrawer");
+    if (hit) {
+      const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已自动暂停主店 ${this.st.config.doudianShopId} 改库存写入并降级至 .xlsx 导出兜底`;
+      this.log("warn", detail);
+      this.pushException({ kind: "stock_mismatch", severity: "critical", title: "抖店结构漂移断路器已拦停改库存", detail, fallbackXlsxAction: "stock" });
+      this.notifyHumanAlert("doudian_drift_breaker", "无限天真 · 抖店漂移断路器已拦停改库存", detail, "critical", `drift:${hit.module}`);
+      const res: StockSyncResult = { driver: this.st.config.channelDriver, updated: 0, skippedAligned: 0, readbackMismatches: [detail], details: [] };
+      this.st.lastStockSync = res;
+      this.emit();
+      return Promise.resolve(res);
+    }
+    return runSafeStockCruiseOp(this.ctx, opts);
+  }
+  createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
+    const hit = this.findProdDriftDegrade("productClone", "presaleRules");
+    if (hit) {
+      const resolvedSpec = this.resolveListingDraftTemplate(spec);
+      const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已自动将主店 ${this.st.config.doudianShopId} 建品 ${resolvedSpec.skuCode} 降级至官方 .xlsx 模板`;
+      const xlsx = Array.isArray(resolvedSpec.skus) && resolvedSpec.skus.length > 0 ? generateProductImportXlsx([resolvedSpec]) : null;
+      if (xlsx) writeFallbackXlsxToDisk(xlsx);
+      this.log("warn", detail);
+      this.pushException({ kind: "listing_fallback", severity: "warn", title: `抖店结构漂移：建品 ${resolvedSpec.skuCode} 已降级 .xlsx`, detail, fallbackXlsxAction: "product", skuCode: resolvedSpec.skuCode });
+      this.notifyHumanAlert("doudian_drift_breaker", "无限天真 · 抖店漂移断路器已降级建品", detail, "warn", `drift:${hit.module}`);
+      this.emit();
+      return Promise.resolve({
+        ok: false, driver: this.st.config.channelDriver, mode: "XlsxFallback",
+        readbackVerified: { title: "", skuCodes: [], pricesFen: [], stocks: [] },
+        warnings: [detail], ...(xlsx ? { fallbackXlsxFileName: xlsx.fileName } : {}),
+      });
+    }
+    return createProductFromTemplateOp(this.ctx, spec);
+  }
+  async executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> {
+    const hit = !opts?.dryRunReset ? this.findProdDriftDegrade("onlinePost", "shopIdExtract") : null;
+    const requestedMode = opts?.mode ?? this.st.config.autopilotMode;
+    if (hit && requestedMode === "full_auto" && !opts?.humanConfirmed) {
+      const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已将主店 ${this.st.config.doudianShopId} 本波自动发件降级为「确认后发」防盲点`;
+      this.log("warn", detail);
+      this.pushException({ kind: "dispatch_ready", severity: "critical", title: "抖店结构漂移：发件已自动降级为「确认后发」", detail });
+      this.notifyHumanAlert("doudian_drift_breaker", "无限天真 · 抖店漂移断路器已降级发件", detail, "critical", `drift:${hit.module}`);
+      this.emit();
+      const res = await executeDispatchWaveOp(this.ctx, { ...opts, mode: "confirm_once" });
+      return (res.awaitingConfirmWeaverIds?.length ?? 0) > 0 || res.awaitingConfirmWeaverId ? { ...res, haltedEarly: true } : res;
+    }
+    return executeDispatchWaveOp(this.ctx, opts);
+  }
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
     if (this.getRuntimeMode() !== "test_shop") assertEnginePullAllowed(this.ctx, "reconcile_parcels");
     return reconcileParcelsAndBillsOp(this.ctx);
   }
-  prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> { return prepareWeaverAddressSyncOp(this.ctx, action); }
+  prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
+    const hit = action.kind === "prefill_new" ? this.findProdDriftDegrade("addressModal") : null;
+    if (hit) {
+      const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已暂停自动预填新地址等待规则包修复`;
+      this.log("warn", detail);
+      this.pushException({ kind: "system_error", severity: "warn", title: "抖店结构漂移：地址预填已暂停", detail });
+      this.emit();
+      return Promise.resolve({ driver: this.st.config.channelDriver, readyForSmsInput: false, blockReason: detail });
+    }
+    return prepareWeaverAddressSyncOp(this.ctx, action);
+  }
   runSelfCheck(opts?: { mode?: SelfCheckMode; force?: boolean; queueSnapshot?: TaskQueueSnapshot; healedNotes?: string[]; nowFn?: () => number }): Promise<SelfCheckReport> { return runSelfCheckOp(this.ctx, opts); }
 }

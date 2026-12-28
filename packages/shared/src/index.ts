@@ -37,5 +37,6 @@ export * from "./doudian/packageAftersale.ts";
 export * from "./doudian/extractors.ts";
 export * from "./doudian/autonomy.ts";
 export * from "./doudian/alertWebhook.ts";
+export * from "./doudian/edgePackSchema.ts";
 export * from "./doudian/csvParsers.ts";
 export * from "./contracts/cloudContracts.ts";
