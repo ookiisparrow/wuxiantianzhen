@@ -48,7 +48,7 @@
     <view class="pat-pop-div"></view>
     <a11y-action class-name="pop-item" label="临时做不了，退回这一单" bind:action="onReleaseOrder"><text>临时做不了，退回这一单</text><text class="t-desc">退单 ›</text></a11y-action>
   </a11y-sheet>
-  <a11y-sheet open="{{showTipSheet}}" label="{{currTipTitle || '本圈提示'}}" dismiss-label="关闭本圈提示弹窗" bind:close="onCloseDrawer">
+  <a11y-sheet open="{{showTipSheet}}" label="{{currTipTitle || '本圈提示'}}" dismiss-label="关闭本圈提示" bind:close="onCloseDrawer">
     <text class="sheet-title">{{currTipTitle || '本圈提示'}}</text>
     <text class="v10-lead" style="margin: 20rpx 0 24rpx;">{{currTipNote || '按照当前圈文字说明勾织，拉紧线头、保持针目均匀即可。'}}</text>
     <button class="v10-cta" bindtap="onCloseDrawer">知道了，继续钩</button>

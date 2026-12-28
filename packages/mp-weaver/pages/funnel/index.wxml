@@ -177,7 +177,7 @@
         <text class="t-desc">装好小蘑菇，运费当面付给快递员（寄出后不退实物不报邮费）。</text>
       </view>
       <view wx:if="{{hasSavedAddress}}" class="mb-16">
-        <a11y-action class-name="strip-bar strip-calm" label="上门取件地址，微信重选" bind:action="onChooseWeChatAddressForSample">
+        <a11y-action class-name="strip-bar strip-calm" label="{{addrSummaryLine ? '上门取件地址：' + addrSummaryLine + '，点这里微信重选' : '上门取件地址，点这里微信重选'}}" bind:action="onChooseWeChatAddressForSample">
           <view class="col-stack flex-1-w"><text class="t-cap">上门取件地址（同步用于后续寄新手包和毛线）</text><text class="t-sm">{{addrSummaryLine}}</text></view>
           <text class="brand-act">微信重选 ›</text>
         </a11y-action>
@@ -286,7 +286,7 @@
           <view class="clause-item"><text class="t-body">3. 接单 12 小时内家里有急事，点一下就能免费退回。</text></view>
           <a11y-action class-name="v10-link-btn brand full-left" label="查看完整合作协议" value="showFullContract" extra="true" bind:action="onSetState">查看完整合作协议 ›</a11y-action>
         </view>
-        <a11y-action class-name="strip-bar strip-calm review-strip" label="修改新手包寄送地址" value="onboardStep" extra="address" secondary-key="manualAddrMode" secondary-value="false" bind:action="onSetState">
+        <a11y-action class-name="strip-bar strip-calm review-strip" label="{{addrSummaryLine ? '新手包寄送地址：' + addrSummaryLine + '，点这里修改' : '修改新手包寄送地址'}}" value="onboardStep" extra="address" secondary-key="manualAddrMode" secondary-value="false" bind:action="onSetState">
           <view class="col-stack flex-1-w"><text class="t-cap">{{startedWithoutAddress ? '新手包寄送与上门取件' : '新手包寄送地址（沿用寄样时填写）'}}</text><text class="t-sm">{{addrSummaryLine}}</text></view>
           <text class="brand-act">修改 ›</text>
         </a11y-action>
@@ -325,7 +325,7 @@
   </block>
   <template wx:elif="{{funnelStage === 'rejected'}}" is="statusPane" data="{{pill: canReapply ? '已满 30 天' : '本次暂未通过', pillTone: canReapply ? 'ok' : 'warn', title: canReapply ? '冷却期已结束，可以重新报名' : '先歇一阵子，30 天后可重新报名', desc: canReapply ? '重新核对常住城市和作品照片即可再次申请接单。' : (trialRejectReason || '感谢认真试钩，多练熟常见针法后欢迎下次再来。'), btnClass: canReapply ? 'v10-cta' : 'v10-ghost', btnTap: canReapply ? 'onReapplyFunnel' : 'syncStage', btnText: canReapply ? '重新报名' : '刷新状态', submitting}}" />
   </view>
-  <a11y-sheet open="{{showFullContract}}" label="无限天真手工合作协议" dismiss-label="关闭合作协议弹窗" bind:close="onCloseFullContract">
+  <a11y-sheet open="{{showFullContract}}" label="无限天真手工合作协议" dismiss-label="关闭合作协议" bind:close="onCloseFullContract">
     <text class="v10-h1">无限天真手工合作协议</text>
     <view class="clause-item"><text class="t-body">1. 不收任何押金与会员费，按完成的合格件数足额结算手工费。</text></view>
     <view class="clause-item"><text class="t-body">2. 新手包与后续做单用线均免费申领寄出，不从手工费里扣钱。</text></view>

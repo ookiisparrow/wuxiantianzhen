@@ -82,7 +82,7 @@
       <view class="yarn-prog-fill inset-0 flex-center tnum" style="clip-path: inset(0 {{100 - progressPct}}% 0 0);" aria-hidden="true"><text>{{ctaLabel}}</text></view>
     </a11y-action>
   </view>
-  <a11y-sheet open="{{showConfirmSheet}}" label="核对毛线收货地址" dismiss-label="关闭收货地址确认弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showConfirmSheet}}" label="核对毛线收货地址" dismiss-label="关闭核对收货地址" bind:close="onCloseSheets">
     <text class="sheet-title">核对毛线收货地址</text>
     <view class="calm-card mb-24">
       <view class="kv-list">
@@ -96,7 +96,7 @@
       <button class="sheet-btn-allow" bindtap="onSubmitWeeklyClaim" disabled="{{submitting}}">{{submitting ? '提交中...' : '确认免费寄出'}}</button>
     </view>
   </a11y-sheet>
-  <a11y-sheet open="{{showArriveSheet}}" label="确认收到毛线" dismiss-label="关闭确认收货弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showArriveSheet}}" label="确认收到毛线" dismiss-label="关闭确认收货" bind:close="onCloseSheets">
     <text class="sheet-title">这批毛线已经寄到你手里了吗？</text>
     <text class="v10-lead mb-24">请收到包裹清点无误后再点已收到。</text>
     <view class="sheet-btn-pair">

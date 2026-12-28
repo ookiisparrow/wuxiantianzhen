@@ -85,7 +85,7 @@
     </view>
     <button class="v10-ghost" bindtap="onCloseSheets">关闭</button>
   </a11y-sheet>
-  <a11y-sheet open="{{showAbandonSheet}}" label="临时有事退回这一单？" dismiss-label="关闭退回确认弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showAbandonSheet}}" label="临时有事退回这一单？" dismiss-label="关闭退回确认" bind:close="onCloseSheets">
     <text class="sheet-title">临时有事退回这一单？</text>
     <text class="v10-lead" style="margin-bottom: 20rpx;">接单 12 小时内退回完全免费，系统会立即转给其他有空的姐妹。</text>
     <view class="sheet-btn-pair">
@@ -93,7 +93,7 @@
       <button class="sheet-btn-allow danger-allow" bindtap="onConfirmRelease" disabled="{{submitting}}">{{submitting ? '退回中...' : '确认退回'}}</button>
     </view>
   </a11y-sheet>
-  <a11y-sheet open="{{showEarlyRefundSheet && !!earlyRefundPkg}}" label="这单买家刚退单了" dismiss-label="关闭退单处理弹窗" bind:close="onCloseSheets">
+  <a11y-sheet open="{{showEarlyRefundSheet && !!earlyRefundPkg}}" label="这单买家刚退单了" dismiss-label="关闭退单处理" bind:close="onCloseSheets">
     <text class="sheet-title">这单买家刚退单了</text>
     <text class="v10-lead" style="margin-bottom: 24rpx;">「{{earlyRefundPkg.title}}」你刚接单不久，可以选直接换新单；如果已经开工，也可以继续做好，后续有买家下单时优先寄出。</text>
     <view class="col-stack gap-16">

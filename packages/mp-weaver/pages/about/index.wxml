@@ -14,7 +14,7 @@
       <text class="version-hint" wx:if="{{tapHint}}">{{tapHint}}</text>
     </a11y-action>
   </view>
-  <a11y-sheet open="{{!!activeDoc}}" label="{{activeDoc === 'contract' ? '手工合作协议要点' : '隐私与地址保护说明'}}" dismiss-label="关闭说明弹窗" bind:close="onCloseDoc">
+  <a11y-sheet open="{{!!activeDoc}}" label="{{activeDoc === 'contract' ? '手工合作协议要点' : '隐私与地址保护说明'}}" dismiss-label="关闭说明" bind:close="onCloseDoc">
     <block wx:if="{{activeDoc === 'contract'}}">
       <text class="sheet-title">手工合作协议要点</text>
       <text class="doc-item">1. 全程不收押金与会员费，按合格完工数量足额结算手工费。</text>

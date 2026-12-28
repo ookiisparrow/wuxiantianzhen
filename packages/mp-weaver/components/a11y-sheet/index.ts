@@ -16,7 +16,7 @@ Component<{
     label: { type: String, value: "" },
     maskClass: { type: String, value: "" },
     boxClass: { type: String, value: "" },
-    dismissLabel: { type: String, value: "关闭弹窗" },
+    dismissLabel: { type: String, value: "关闭" },
   },
   methods: {
     onDismiss() {
