@@ -1,0 +1,68 @@
+<block wx:if="{{mode === 'status'}}">
+  <view
+    wx:if="{{statusText}}"
+    class="{{resolvedStatusClass}}"
+    aria-role="{{statusTone === 'ok' ? 'status' : 'alert'}}"
+    aria-live="polite"
+  >{{statusText}}</view>
+</block>
+<view wx:else class="{{wrapperClass}}">
+  <label id="{{labelId}}" for="{{resolvedControlId}}" class="{{labelClass}}">{{label}}</label>
+  <textarea
+    wx:if="{{mode === 'textarea'}}"
+    id="{{resolvedControlId}}"
+    class="{{textareaClass}}"
+    value="{{value}}"
+    placeholder="{{placeholder}}"
+    maxlength="{{maxlength}}"
+    disabled="{{disabled}}"
+    bindinput="onNativeInput"
+    bindconfirm="onNativeConfirm"
+    aria-label="{{resolvedAriaLabel}}"
+    aria-labelledby="{{labelId}}"
+    aria-describedby="{{describedBy}}"
+    aria-invalid="{{error ? true : false}}"
+  />
+  <picker
+    wx:elif="{{mode === 'region'}}"
+    mode="region"
+    id="{{resolvedControlId}}"
+    value="{{regionValue}}"
+    disabled="{{disabled}}"
+    bindchange="onNativeChange"
+    aria-label="{{resolvedAriaLabel}}"
+    aria-labelledby="{{labelId}}"
+    aria-describedby="{{describedBy}}"
+  >
+    <view class="{{pickerBoxClass}}">
+      <text class="{{pickerTextClass}}">{{regionDisplay}}</text>
+      <text class="t-sub" aria-hidden="true">›</text>
+    </view>
+  </picker>
+  <input
+    wx:else
+    id="{{resolvedControlId}}"
+    class="{{inputClass}}"
+    type="{{inputType}}"
+    password="{{password}}"
+    value="{{value}}"
+    placeholder="{{placeholder}}"
+    maxlength="{{maxlength}}"
+    confirm-type="{{confirmType}}"
+    disabled="{{disabled}}"
+    bindinput="onNativeInput"
+    bindconfirm="onNativeConfirm"
+    aria-label="{{resolvedAriaLabel}}"
+    aria-labelledby="{{labelId}}"
+    aria-describedby="{{describedBy}}"
+    aria-invalid="{{error ? true : false}}"
+  />
+  <text id="{{hintId}}" class="{{hintClass}}" wx:if="{{hint || reserveHintSpace}}">{{hint}}</text>
+  <view
+    id="{{errorId}}"
+    class="{{errorClass}}"
+    wx:if="{{error}}"
+    aria-role="alert"
+    aria-live="polite"
+  >{{error}}</view>
+</view>

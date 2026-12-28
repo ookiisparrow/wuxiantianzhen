@@ -1,3 +1,6 @@
 {
-  "navigationBarTitleText": "作品护照认领"
+  "navigationBarTitleText": "作品护照认领",
+  "usingComponents": {
+    "form-field": "/components/form-field/index"
+  }
 }
