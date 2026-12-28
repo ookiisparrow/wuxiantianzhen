@@ -71,6 +71,7 @@ type ReleaseDeployModule = {
     recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     readLedgerFn?: (releasesRoot: string) => Array<Record<string, unknown>>;
     recordLedgerFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
+    authorizeReleaseFn?: (opts: Record<string, unknown>) => { allowed: boolean; autoApproved: boolean; mode: string; reason: string };
     changedFiles?: string[];
     recordWindowAuditFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
@@ -138,6 +139,7 @@ type RollbackModule = {
     envId?: string;
     dryRun?: boolean;
     confirmRollback?: boolean;
+    recordLedger?: boolean;
     cloudDistDir?: string;
     adminDistDir?: string;
     nodeBin?: string;
@@ -289,200 +291,304 @@ test("ensure-indexes --dry-run validates spec and prints JSON plan without invok
   assert.ok(plan.totalIndexes > 0);
 });
 
+test("BP11-07: ensure-indexes --apply degrades sparse+unique indexes to MgoIsUnique:false on CloudBase UpdateTable while keeping non-sparse unique indexes", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp11-07-idx-"));
+  try {
+    const logPath = path.join(tmp, "tcb-calls.jsonl");
+    const fakeTcb = path.join(tmp, "fake-tcb");
+    fs.writeFileSync(
+      fakeTcb,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const bodyIdx = args.indexOf("--body");
+const payload = bodyIdx >= 0 ? JSON.parse(args[bodyIdx + 1]) : {};
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ action: args[2], payload }) + "\\n");
+process.stdout.write("{}");
+`,
+      { mode: 0o755 },
+    );
+    const res = spawnSync(process.execPath, [ENSURE_INDEXES_SCRIPT, "--apply", "--env-id", "test-env-123"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: { ...process.env, WXTZ_TCB_BIN: fakeTcb },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout) as { ok: boolean; degradedSparseUniqueIndexes: string[] };
+    assert.equal(out.ok, true);
+    assert.ok(out.degradedSparseUniqueIndexes.includes("users.uk_buyerOpenid"));
+    assert.ok(out.degradedSparseUniqueIndexes.includes("users.uk_weaverOpenid"));
+    assert.ok(out.degradedSparseUniqueIndexes.includes("users.uk_weaverNo"));
+    assert.ok(out.degradedSparseUniqueIndexes.includes("payments.uk_wxTransactionId"));
+    assert.ok(out.degradedSparseUniqueIndexes.includes("weaverAccounts.uk_userId"));
+
+    const calls = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l) as {
+      action: string;
+      payload: { TableName?: string; CreateIndexes?: Array<{ IndexName?: string; MgoKeySchema?: { MgoIsUnique?: boolean } }> };
+    });
+    const findIsUnique = (table: string, index: string) =>
+      calls.find((c) => c.action === "UpdateTable" && c.payload.TableName === table && c.payload.CreateIndexes?.[0]?.IndexName === index)
+        ?.payload.CreateIndexes?.[0]?.MgoKeySchema?.MgoIsUnique;
+
+    assert.equal(findIsUnique("users", "uk_buyerOpenid"), false);
+    assert.equal(findIsUnique("users", "uk_weaverOpenid"), false);
+    assert.equal(findIsUnique("users", "uk_weaverNo"), false);
+    assert.equal(findIsUnique("payments", "uk_wxTransactionId"), false);
+    assert.equal(findIsUnique("weaverAccounts", "uk_userId"), false);
+    assert.equal(findIsUnique("users", "uk_phone"), true);
+    assert.equal(findIsUnique("reviewers", "uk_username"), true);
+    assert.equal(findIsUnique("payments", "uk_outTradeNo"), true);
+    assert.match(res.stderr, /UpdateTable lacks Sparse:true/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("release-deploy interlock blocks each failing gate before any tcb execution", async () => {
   const { releaseMod } = await loadModules();
   const daytime = Date.parse("2026-12-28T14:00:00+08:00");
   const night0130 = Date.parse("2026-12-28T01:30:00+08:00");
+  const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-interlock-gates-"));
+  try {
+    const nightRunner = makeFakeRunner();
+    const rNight = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      confirmProdRelease: true,
+      nowUtcMs: night0130,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: nightRunner.runCmd,
+    });
+    assert.equal(rNight.ok, false);
+    assert.equal(rNight.blockedAt, "release_window");
+    assert.equal(nightRunner.calls.some((c) => c.cmd === "tcb"), false);
 
-  const nightRunner = makeFakeRunner();
-  const rNight = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    confirmProdRelease: true,
-    nowUtcMs: night0130,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: nightRunner.runCmd,
-  });
-  assert.equal(rNight.ok, false);
-  assert.equal(rNight.blockedAt, "release_window");
-  assert.equal(nightRunner.calls.some((c) => c.cmd === "tcb"), false);
+    // Positive --emergency-window-reason unblocks outside-window deploy and writes audit record
+    const windowAudits: Array<Record<string, unknown>> = [];
+    const nightOverrideRunner = makeFakeRunner();
+    const rNightOk = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "hosting",
+      confirmProdRelease: true,
+      nowUtcMs: night0130,
+      emergencyWindowReason: "P0 rollback fix",
+      recordWindowAuditFn: (_dir, entry) => { windowAudits.push(entry); },
+      checkDeployConfigExists: () => true,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: nightOverrideRunner.runCmd,
+    });
+    assert.equal(rNightOk.ok, true);
+    assert.equal(rNightOk.steps.some((s) => s.name === "release_window" && s.status === "emergency_override" && s.reason === "P0 rollback fix"), true);
+    assert.equal(windowAudits.length, 1);
+    assert.equal(windowAudits[0]?.reason, "P0 rollback fix");
 
-  const dirty = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M foo.ts\n" } });
-  const rDirty = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: dirty.runCmd,
-  });
-  assert.equal(rDirty.ok, false);
-  assert.equal(rDirty.blockedAt, "clean_worktree");
-  assert.equal(dirty.calls.some((c) => c.cmd === "tcb"), false);
+    const dirty = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M foo.ts\n" } });
+    const rDirty = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: dirty.runCmd,
+    });
+    assert.equal(rDirty.ok, false);
+    assert.equal(rDirty.blockedAt, "clean_worktree");
+    assert.equal(dirty.calls.some((c) => c.cmd === "tcb"), false);
 
-  const badEnv = makeFakeRunner({ "scripts/guard-env.mjs": { status: 1, stderr: "legacy id" } });
-  const rEnv = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: badEnv.runCmd,
-  });
-  assert.equal(rEnv.ok, false);
-  assert.equal(rEnv.blockedAt, "guard_env");
-  assert.equal(badEnv.calls.some((c) => c.cmd === "tcb"), false);
+    const badEnv = makeFakeRunner({ "scripts/guard-env.mjs": { status: 1, stderr: "legacy id" } });
+    const rEnv = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: badEnv.runCmd,
+    });
+    assert.equal(rEnv.ok, false);
+    assert.equal(rEnv.blockedAt, "guard_env");
+    assert.equal(badEnv.calls.some((c) => c.cmd === "tcb"), false);
 
-  const badCi = makeFakeRunner({ "scripts/check-remote-ci.mjs": { status: 1, stderr: "ci red" } });
-  const rCi = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "fn",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: badCi.runCmd,
-  });
-  assert.equal(rCi.ok, false);
-  assert.equal(rCi.blockedAt, "check_remote_ci");
-  assert.equal(badCi.calls.some((c) => c.cmd === "tcb"), false);
+    const badCi = makeFakeRunner({ "scripts/check-remote-ci.mjs": { status: 1, stderr: "ci red" } });
+    const rCi = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "fn",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: badCi.runCmd,
+    });
+    assert.equal(rCi.ok, false);
+    assert.equal(rCi.blockedAt, "check_remote_ci");
+    assert.equal(badCi.calls.some((c) => c.cmd === "tcb"), false);
 
-  const badIdx = makeFakeRunner({ "scripts/ensure-indexes.mjs --dry-run": { status: 1, stderr: "index drift" } });
-  const rIdx = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "indexes",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: badIdx.runCmd,
-  });
-  assert.equal(rIdx.ok, false);
-  assert.equal(rIdx.blockedAt, "ensure_indexes_dry_run");
-  assert.equal(badIdx.calls.some((c) => c.args.includes("--apply")), false);
+    const badIdx = makeFakeRunner({ "scripts/ensure-indexes.mjs --dry-run": { status: 1, stderr: "index drift" } });
+    const rIdx = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "indexes",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: badIdx.runCmd,
+    });
+    assert.equal(rIdx.ok, false);
+    assert.equal(rIdx.blockedAt, "ensure_indexes_dry_run");
+    assert.equal(badIdx.calls.some((c) => c.args.includes("--apply")), false);
 
-  const noConfirm = makeFakeRunner();
-  const rNoConfirm = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    confirmProdRelease: false,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: noConfirm.runCmd,
-  });
-  assert.equal(rNoConfirm.ok, false);
-  assert.equal(rNoConfirm.blockedAt, "confirm_prod_release");
-  assert.equal(rNoConfirm.executed.length, 0);
-  assert.equal(noConfirm.calls.some((c) => c.cmd === "tcb"), false);
-  assert.equal(noConfirm.calls.some((c) => c.args.includes("--apply")), false);
+    const noConfirm = makeFakeRunner();
+    const rNoConfirm = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      confirmProdRelease: false,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: noConfirm.runCmd,
+    });
+    assert.equal(rNoConfirm.ok, false);
+    assert.equal(rNoConfirm.blockedAt, "confirm_prod_release");
+    assert.equal(rNoConfirm.executed.length, 0);
+    assert.equal(noConfirm.calls.some((c) => c.cmd === "tcb"), false);
+    assert.equal(noConfirm.calls.some((c) => c.args.includes("--apply")), false);
 
-  const noCfg = makeFakeRunner();
-  const rNoCfg = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "fn",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    checkDeployConfigExists: () => false,
-    runCmd: noCfg.runCmd,
-  });
-  assert.equal(rNoCfg.ok, false);
-  assert.equal(rNoCfg.blockedAt, "prod_deploy_config");
-  assert.equal(noCfg.calls.some((c) => c.cmd === "tcb"), false);
+    // When authorizeRelease denies a confirmed release, blockedAt reports release_governor
+    const govDenied = makeFakeRunner();
+    const rGovDenied = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      authorizeReleaseFn: () => ({ allowed: false, autoApproved: false, mode: "blocked_policy", reason: "policy deny" }),
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: govDenied.runCmd,
+    });
+    assert.equal(rGovDenied.ok, false);
+    assert.equal(rGovDenied.blockedAt, "release_governor");
+    assert.equal(rGovDenied.steps.at(-1)?.name, "release_governor");
+    assert.equal(govDenied.calls.some((c) => c.cmd === "tcb"), false);
+
+    const noCfg = makeFakeRunner();
+    const rNoCfg = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "fn",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      checkDeployConfigExists: () => false,
+      runCmd: noCfg.runCmd,
+    });
+    assert.equal(rNoCfg.ok, false);
+    assert.equal(rNoCfg.blockedAt, "prod_deploy_config");
+    assert.equal(noCfg.calls.some((c) => c.cmd === "tcb"), false);
+  } finally {
+    fs.rmSync(deployTmp, { recursive: true, force: true });
+  }
 });
 
 test("release-deploy dry-run skips clean worktree check and returns full plan without running tcb", async () => {
   const { releaseMod } = await loadModules();
-  const runner = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M dirty.ts\n" } });
-  const res = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    dryRun: true,
-    nowUtcMs: Date.parse("2026-12-28T14:00:00+08:00"),
-    envId: "cloud1-d8g0zdtwsc86f0ed8",
-    allowUnverifiedCi: "dry-run smoke",
-    nodeBin: "node",
-    tcbBin: "tcb",
-    runCmd: runner.runCmd,
-  });
-  assert.equal(res.ok, true);
-  assert.equal(res.dryRun, true);
-  assert.equal(res.executed.length, 0);
-  assert.equal(res.plan.length, 8);
-  assert.equal(runner.calls.some((c) => c.cmd === "git"), false);
-  assert.equal(runner.calls.some((c) => c.cmd === "tcb"), false);
-  const ciCall = runner.calls.find((c) => c.args[0] === "scripts/check-remote-ci.mjs");
-  assert.deepEqual(ciCall?.args, ["scripts/check-remote-ci.mjs", "--allow-unverified-ci", "dry-run smoke"]);
+  const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-interlock-dry-"));
+  try {
+    const runner = makeFakeRunner({ "git status --porcelain": { status: 0, stdout: " M dirty.ts\n" } });
+    const res = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      dryRun: true,
+      nowUtcMs: Date.parse("2026-12-28T14:00:00+08:00"),
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      allowUnverifiedCi: "dry-run smoke",
+      nodeBin: "node",
+      tcbBin: "tcb",
+      runCmd: runner.runCmd,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.dryRun, true);
+    assert.equal(res.executed.length, 0);
+    assert.equal(res.plan.length, 8);
+    assert.equal(runner.calls.some((c) => c.cmd === "git"), false);
+    assert.equal(runner.calls.some((c) => c.cmd === "tcb"), false);
+    const ciCall = runner.calls.find((c) => c.args[0] === "scripts/check-remote-ci.mjs");
+    assert.deepEqual(ciCall?.args, ["scripts/check-remote-ci.mjs", "--allow-unverified-ci", "dry-run smoke"]);
+  } finally {
+    fs.rmSync(deployTmp, { recursive: true, force: true });
+  }
 });
 
 test("release-deploy executes ordered indexes->fn->hosting->workstation deploy commands and honors probe hook", async () => {
   const { releaseMod } = await loadModules();
   const daytime = Date.parse("2026-12-28T14:00:00+08:00");
-  const runner = makeFakeRunner();
-  const releaseMeta = { version: "1.1.0", gitSha: "abc1234000000000", releaseId: "1.1.0-abc1234" };
-  const res = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    dryRun: false,
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    envId: "cloud1-d8g0zdtwsc86f0ed8",
-    releaseMeta,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    checkDeployConfigExists: () => true,
-    runCmd: runner.runCmd,
-  });
-  assert.equal(res.ok, true);
-  assert.equal(res.executed.length, 8);
-  const order = runner.calls.map((c) => `${c.cmd} ${c.args.join(" ")}`);
-  assert.deepEqual(order, [
-    "git status --porcelain",
-    "node scripts/guard-env.mjs --release",
-    "node scripts/check-remote-ci.mjs",
-    "node scripts/ensure-indexes.mjs --dry-run",
-    "node scripts/ensure-indexes.mjs --apply --env-id cloud1-d8g0zdtwsc86f0ed8",
-    "node scripts/link-workspaces.mjs",
-    "node scripts/build-cloud.mjs",
-    "node scripts/build-admin-dist.mjs",
-    "tcb --config-file .local-dev/cloudbaserc.prod.deploy.json fn deploy wxtz-api --force --json",
-    "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-release /admin/releases/1.1.0-abc1234 -e cloud1-d8g0zdtwsc86f0ed8",
-    "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-entry /admin -e cloud1-d8g0zdtwsc86f0ed8",
-    "node scripts/manage-daemons.mjs deploy-release --ref abc1234000000000 --release-id 1.1.0-abc1234",
-  ]);
+  const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-interlock-exec-"));
+  try {
+    const runner = makeFakeRunner();
+    const releaseMeta = { version: "1.1.0", gitSha: "abc1234000000000", releaseId: "1.1.0-abc1234" };
+    const res = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      dryRun: false,
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      releaseMeta,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      checkDeployConfigExists: () => true,
+      runCmd: runner.runCmd,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.executed.length, 8);
+    const order = runner.calls.map((c) => `${c.cmd} ${c.args.join(" ")}`);
+    assert.deepEqual(order, [
+      "git status --porcelain",
+      "node scripts/guard-env.mjs --release",
+      "node scripts/check-remote-ci.mjs",
+      "node scripts/ensure-indexes.mjs --dry-run",
+      "node scripts/ensure-indexes.mjs --apply --no-sparse-unique --env-id cloud1-d8g0zdtwsc86f0ed8",
+      "node scripts/link-workspaces.mjs",
+      "node scripts/build-cloud.mjs",
+      "node scripts/build-admin-dist.mjs",
+      "tcb --config-file .local-dev/cloudbaserc.prod.deploy.json fn deploy wxtz-api --force --json",
+      "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-release /admin/releases/1.1.0-abc1234 -e cloud1-d8g0zdtwsc86f0ed8",
+      "tcb hosting deploy .local-dev/releases/1.1.0-abc1234/admin-entry /admin -e cloud1-d8g0zdtwsc86f0ed8",
+      "node scripts/manage-daemons.mjs deploy-release --ref abc1234000000000 --release-id 1.1.0-abc1234",
+    ]);
 
-  // Post-fn probe failure stops hosting and workstation rollout and auto-rolls back fn
-  const probeRunner = makeFakeRunner();
-  const rollbackCalls: Array<{ target: string; confirmRollback: boolean }> = [];
-  const probeFail = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "all",
-    dryRun: false,
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    envId: "cloud1-d8g0zdtwsc86f0ed8",
-    releaseMeta,
-    nodeBin: "node",
-    tcbBin: "tcb",
-    checkDeployConfigExists: () => true,
-    afterFnDeployHook: () => ({ ok: false, error: "probe red" }),
-    rollbackFn: (ctx) => {
-      rollbackCalls.push({ target: ctx.target, confirmRollback: ctx.confirmRollback });
-      return { ok: true };
-    },
-    runCmd: probeRunner.runCmd,
-  });
-  assert.equal(probeFail.ok, false);
-  assert.equal(probeFail.blockedAt, "post_fn_probe");
-  assert.equal(probeFail.rolledBack, true);
-  assert.deepEqual(rollbackCalls, [{ target: "fn", confirmRollback: true }]);
-  assert.equal(probeRunner.calls.some((c) => c.args.includes("hosting")), false);
-  assert.equal(probeRunner.calls.some((c) => c.args.includes("deploy-release")), false);
+    // Post-fn probe failure stops hosting and workstation rollout and auto-rolls back fn
+    const probeRunner = makeFakeRunner();
+    const rollbackCalls: Array<{ target: string; confirmRollback: boolean }> = [];
+    const probeFail = await releaseMod.runReleaseDeploy({
+      rootDir: deployTmp,
+      target: "all",
+      dryRun: false,
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      releaseMeta,
+      nodeBin: "node",
+      tcbBin: "tcb",
+      checkDeployConfigExists: () => true,
+      afterFnDeployHook: () => ({ ok: false, error: "probe red" }),
+      rollbackFn: (ctx) => {
+        rollbackCalls.push({ target: ctx.target, confirmRollback: ctx.confirmRollback });
+        return { ok: true };
+      },
+      runCmd: probeRunner.runCmd,
+    });
+    assert.equal(probeFail.ok, false);
+    assert.equal(probeFail.blockedAt, "post_fn_probe");
+    assert.equal(probeFail.rolledBack, true);
+    assert.deepEqual(rollbackCalls, [{ target: "fn", confirmRollback: true }]);
+    assert.equal(probeRunner.calls.some((c) => c.args.includes("hosting")), false);
+    assert.equal(probeRunner.calls.some((c) => c.args.includes("deploy-release")), false);
+  } finally {
+    fs.rmSync(deployTmp, { recursive: true, force: true });
+  }
 
   // Non-workstation deploy carries forward workstationReleaseId across A -> fn(B) -> workstation(C)
   const histTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ws-carry-"));
@@ -631,7 +737,7 @@ test("release-rollback verifies archive SHA-256, rejects tampering, and restores
     assert.equal(noWs.ok, false);
     assert.equal(noWs.blockedAt, "archive_missing_target");
 
-    // Successful rollback executes hosting entry -> fn -> workstation
+    // Successful rollback executes hosting entry -> fn -> workstation and appends release-ledger.jsonl even with custom runCmd
     const okRunner = makeFakeRunner();
     const okRb = rollbackMod.runReleaseRollback({
       rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "all", confirmRollback: true,
@@ -641,6 +747,18 @@ test("release-rollback verifies archive SHA-256, rejects tampering, and restores
     assert.equal(okRb.ok, true);
     assert.deepEqual(okRb.executed.map((e) => e.name), ["rollback_hosting_entry", "rollback_fn", "rollback_workstation"]);
     assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'old';\n");
+    const ledgerAfterOk = fs.readFileSync(path.join(releasesRoot, "release-ledger.jsonl"), "utf8").trim().split(/\r?\n/);
+    assert.equal(ledgerAfterOk.length, 1);
+    assert.equal((JSON.parse(ledgerAfterOk[0] ?? "") as { kind?: string }).kind, "rollback");
+
+    // Explicit recordLedger: false skips appending another ledger entry
+    const okRbNoLedger = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "hosting", confirmRollback: true, recordLedger: false,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+      checkDeployConfigExists: () => true, runCmd: okRunner.runCmd,
+    });
+    assert.equal(okRbNoLedger.ok, true);
+    assert.equal(fs.readFileSync(path.join(releasesRoot, "release-ledger.jsonl"), "utf8").trim().split(/\r?\n/).length, 1);
 
     // Tampering with archived cloud file causes verify_archive fail-closed
     fs.writeFileSync(path.join(archiveDir, "cloud/index.js"), "export const v = 'tampered';\n", "utf8");
@@ -888,74 +1006,79 @@ test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 /
 
   // 6) release-deploy integration: Stage 1 auto-approves non-ledger daytime deploy, blocks human_red_line, records auto-rollback in ledger
   const daytime = Date.parse("2026-12-28T14:00:00+08:00");
-  const recorded: Array<Record<string, unknown>> = [];
-  const autoOk = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "hosting",
-    confirmProdRelease: false,
-    nowUtcMs: daytime,
-    changedFiles: ["packages/admin/src/styles.css"],
-    readLedgerFn: () => p20,
-    recordLedgerFn: (_dir, entry) => { recorded.push(entry); },
-    checkDeployConfigExists: () => true,
-    runCmd: makeFakeRunner().runCmd,
-  });
-  assert.equal(autoOk.ok, true);
-  assert.equal(autoOk.autoApproved, true);
-  assert.equal(recorded.at(-1)?.kind, "promotion");
+  const govDeployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-gov-deploy-"));
+  try {
+    const recorded: Array<Record<string, unknown>> = [];
+    const autoOk = await releaseMod.runReleaseDeploy({
+      rootDir: govDeployTmp,
+      target: "hosting",
+      confirmProdRelease: false,
+      nowUtcMs: daytime,
+      changedFiles: ["packages/admin/src/styles.css"],
+      readLedgerFn: () => p20,
+      recordLedgerFn: (_dir, entry) => { recorded.push(entry); },
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(autoOk.ok, true);
+    assert.equal(autoOk.autoApproved, true);
+    assert.equal(recorded.at(-1)?.kind, "promotion");
 
-  const redBlocked = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "fn",
-    confirmProdRelease: false,
-    nowUtcMs: daytime,
-    changedFiles: ["packages/cloud/src/services/supplyAndPayout.ts"],
-    readLedgerFn: () => p50,
-    checkDeployConfigExists: () => true,
-    runCmd: makeFakeRunner().runCmd,
-  });
-  assert.equal(redBlocked.ok, false);
-  assert.equal(redBlocked.blockedAt, "confirm_prod_release");
-  assert.match(redBlocked.error ?? "", /human_red_line/);
+    const redBlocked = await releaseMod.runReleaseDeploy({
+      rootDir: govDeployTmp,
+      target: "fn",
+      confirmProdRelease: false,
+      nowUtcMs: daytime,
+      changedFiles: ["packages/cloud/src/services/supplyAndPayout.ts"],
+      readLedgerFn: () => p50,
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(redBlocked.ok, false);
+    assert.equal(redBlocked.blockedAt, "confirm_prod_release");
+    assert.match(redBlocked.error ?? "", /human_red_line/);
 
-  const rbLedger: Array<Record<string, unknown>> = [];
-  const probeRb = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "fn",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    changedFiles: ["packages/cloud/src/services/dispatch.ts"],
-    readLedgerFn: () => p50,
-    recordLedgerFn: (_dir, entry) => { rbLedger.push(entry); },
-    probeFn: async () => ({ ok: false, error: "500" }),
-    rollbackFn: async () => ({ ok: true }),
-    checkDeployConfigExists: () => true,
-    runCmd: makeFakeRunner().runCmd,
-  });
-  assert.equal(probeRb.ok, false);
-  assert.equal(probeRb.rolledBack, true);
-  assert.equal(rbLedger.some((e) => e.kind === "rollback" && e.status === "succeeded" && e.rolledBack === true), true);
+    const rbLedger: Array<Record<string, unknown>> = [];
+    const probeRb = await releaseMod.runReleaseDeploy({
+      rootDir: govDeployTmp,
+      target: "fn",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      changedFiles: ["packages/cloud/src/services/dispatch.ts"],
+      readLedgerFn: () => p50,
+      recordLedgerFn: (_dir, entry) => { rbLedger.push(entry); },
+      probeFn: async () => ({ ok: false, error: "500" }),
+      rollbackFn: async () => ({ ok: true }),
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(probeRb.ok, false);
+    assert.equal(probeRb.rolledBack, true);
+    assert.equal(rbLedger.some((e) => e.kind === "rollback" && e.status === "succeeded" && e.rolledBack === true), true);
 
-  // Failed auto-rollback still records rollback outcome truthfully and coerces Error reason
-  const failedRbLedger: Array<Record<string, unknown>> = [];
-  const probeRbFail = await releaseMod.runReleaseDeploy({
-    rootDir: ROOT,
-    target: "fn",
-    confirmProdRelease: true,
-    nowUtcMs: daytime,
-    changedFiles: ["packages/cloud/src/services/dispatch.ts"],
-    readLedgerFn: () => p50,
-    recordLedgerFn: (_dir, entry) => { failedRbLedger.push(entry); },
-    probeFn: async () => ({ ok: false, error: new Error("probe boom") as unknown as string }),
-    rollbackFn: async () => ({ ok: false, error: "tcb down" }),
-    checkDeployConfigExists: () => true,
-    runCmd: makeFakeRunner().runCmd,
-  });
-  assert.equal(probeRbFail.ok, false);
-  assert.equal(probeRbFail.rolledBack, false);
-  assert.equal(failedRbLedger[0]?.status, "failed");
-  assert.equal(failedRbLedger[0]?.rolledBack, false);
-  assert.equal(failedRbLedger[0]?.reason, "probe boom");
+    // Failed auto-rollback still records rollback outcome truthfully and coerces Error reason
+    const failedRbLedger: Array<Record<string, unknown>> = [];
+    const probeRbFail = await releaseMod.runReleaseDeploy({
+      rootDir: govDeployTmp,
+      target: "fn",
+      confirmProdRelease: true,
+      nowUtcMs: daytime,
+      changedFiles: ["packages/cloud/src/services/dispatch.ts"],
+      readLedgerFn: () => p50,
+      recordLedgerFn: (_dir, entry) => { failedRbLedger.push(entry); },
+      probeFn: async () => ({ ok: false, error: new Error("probe boom") as unknown as string }),
+      rollbackFn: async () => ({ ok: false, error: "tcb down" }),
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner().runCmd,
+    });
+    assert.equal(probeRbFail.ok, false);
+    assert.equal(probeRbFail.rolledBack, false);
+    assert.equal(failedRbLedger[0]?.status, "failed");
+    assert.equal(failedRbLedger[0]?.rolledBack, false);
+    assert.equal(failedRbLedger[0]?.reason, "probe boom");
+  } finally {
+    fs.rmSync(govDeployTmp, { recursive: true, force: true });
+  }
 
   // 7) release-rollback writes rollback entry to release-ledger.jsonl
   const rbTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-gov-rb-"));
@@ -999,6 +1122,14 @@ test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 /
   });
   assert.equal(hcIncidents.length, 1);
   assert.equal(hcIncidents[0]?.category, "ledger_mismatch");
+
+  // Green privacyGuard must not mask red blindPrivacy summary
+  const privIncidents = governorMod.detectIncidentsFromHealthCheck({
+    data: { checks: { privacyGuard: { status: "green", summary: "ok" }, blindPrivacy: { status: "red", summary: "pii leak detected" } } },
+  });
+  assert.equal(privIncidents.length, 1);
+  assert.equal(privIncidents[0]?.category, "blind_privacy_alert");
+  assert.equal(privIncidents[0]?.summary, "pii leak detected");
 
   const cliOk = spawnSync(process.execPath, [GOVERNOR_SCRIPT, "--status", "--dry-run"], { cwd: ROOT, encoding: "utf8" });
   assert.equal(cliOk.status, 0, cliOk.stderr);

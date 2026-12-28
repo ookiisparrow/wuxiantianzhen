@@ -219,7 +219,7 @@
       "id": "BP11-07",
       "title": "CloudBase 稀疏唯一索引、回滚可靠性账单与 09:15 早报/探针收口",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": ["BP11-02"],
@@ -247,7 +247,10 @@
       "branch": "fix/bp11-07-release-indexes-and-governor-hardening",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-07",
-      "acceptanceSummary": "Closes #132, Closes #172, Closes #175, Closes #168, Closes #173：安全处理 CloudBase UpdateTable 缺少 Sparse 选项；release-rollback.mjs 默认落盘账本；release-governor.mjs 选取真实 red privacy 检查；release-deploy.mjs 精确标记 blockedAt 与逆序回滚注释；runDailyMorningDigest 增设窗口上界与空告警日完成标记；resolveProbeTokens 仅正式 envId 且无自定义 host 时回落本机正式凭证；单测隔离 temp rootDir 并补齐 --emergency-window-reason 正向断言。同步 4 套 TLA+ 模型并以 Merge commit 合入。"
+      "acceptanceSummary": "Closes #132, Closes #172, Closes #175, Closes #168, Closes #173：安全处理 CloudBase UpdateTable 缺少 Sparse 选项；release-rollback.mjs 默认落盘账本；release-governor.mjs 选取真实 red privacy 检查；release-deploy.mjs 精确标记 blockedAt 与逆序回滚注释；runDailyMorningDigest 增设窗口上界与空告警日完成标记；resolveProbeTokens 仅正式 envId 且无自定义 host 时回落本机正式凭证；单测隔离 temp rootDir 并补齐 --emergency-window-reason 正向断言。同步 4 套 TLA+ 模型并以 Merge commit 合入。",
+      "netProdLines": 49,
+      "cloudBundleBytes": 1006345,
+      "note": "netProdLines +49 (systemOpsService.ts +31, ensure-indexes.mjs +6, post-deploy-probe.mjs +10, release-deploy.mjs +2, release-governor.mjs 0, release-rollback.mjs 0). dist/cloud/wxtz-api 1,005,614 B -> 1,006,345 B (+731 B, 982.76 KiB, 17.24 KiB headroom vs 1,024,000 B). smoke:cloud OK (coldStartMs 0.64ms). check-fix-feedback verified 2/2 test files red on c590749 and green on HEAD. Formal TLC: cron-lease-watchdog (7/7 + 5/5 + view OK, SYNC_COMMIT=fb82394, SYNC_COVERED_SHA256=a10b2e3f098e...), order-split-stock (5/5 + 4/4 zero drift, SYNC_COMMIT=cc4c995), payout-settlement (5/5 + 5/5 zero drift, SYNC_COMMIT=d3fe314), webhook-out-of-order (5/5 + 6/6 zero drift, SYNC_COMMIT=cc4c995)."
     }
   ]
 }

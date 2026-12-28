@@ -54,10 +54,16 @@ function readLocalWorkstationState(env = process.env) {
   return null;
 }
 
-function resolveProbeTokens({ adminToken, wsToken, env = process.env, readLocalState = true }) {
+function resolveProbeTokens({ adminToken, wsToken, env = process.env, envId = DEFAULT_PROD_ENV_ID, apiUrl = "", wsUrl = "", readLocalState = true }) {
   let resolvedAdminToken = String(adminToken ?? env.WXTZ_ADMIN_TOKEN ?? "").trim();
   let resolvedWsToken = String(wsToken ?? env.WXTZ_WORKSTATION_TOKEN ?? "").trim();
-  if (readLocalState && (!resolvedAdminToken || !resolvedWsToken)) {
+  const normEnvId = String(envId ?? DEFAULT_PROD_ENV_ID).trim() || DEFAULT_PROD_ENV_ID;
+  const normApiUrl = trimSlash(apiUrl);
+  const normWsUrl = trimSlash(wsUrl);
+  const isProdApiHost = !normApiUrl || normApiUrl === DEFAULT_PROD_API_URL;
+  const isProdWsHost = !normWsUrl || normWsUrl === DEFAULT_WORKSTATION_URL;
+  const allowLocalFallback = readLocalState && normEnvId === DEFAULT_PROD_ENV_ID && isProdApiHost && isProdWsHost;
+  if (allowLocalFallback && (!resolvedAdminToken || !resolvedWsToken)) {
     const st = readLocalWorkstationState(env);
     if (!resolvedAdminToken) {
       const candidate = st?.prodProfile?.cloudAdminToken ?? st?.config?.prodProfile?.cloudAdminToken;
@@ -137,10 +143,11 @@ export async function runPostDeployProbe(opts = {}) {
   const envId = String(opts.envId ?? env.WXTZ_TCB_ENV_ID ?? DEFAULT_PROD_ENV_ID).trim() || DEFAULT_PROD_ENV_ID;
   const explicitApiUrl = trimSlash(opts.apiUrl ?? env.WXTZ_CLOUD_ENDPOINT_URL ?? "");
   const explicitAdminUrl = trimSlash(opts.adminUrl ?? env.WXTZ_ADMIN_PUBLIC_URL ?? "");
+  const explicitWsUrl = trimSlash(opts.wsUrl ?? env.WXTZ_WORKSTATION_URL ?? "");
   const isCustomEnv = envId !== DEFAULT_PROD_ENV_ID;
   const apiUrl = explicitApiUrl || (isCustomEnv ? `https://${envId}.service.tcloudbase.com/wxtz-api` : DEFAULT_PROD_API_URL);
   const adminUrl = explicitAdminUrl || (isCustomEnv ? "" : DEFAULT_PROD_ADMIN_URL);
-  const wsUrl = trimSlash(opts.wsUrl ?? env.WXTZ_WORKSTATION_URL ?? DEFAULT_WORKSTATION_URL);
+  const wsUrl = explicitWsUrl || DEFAULT_WORKSTATION_URL;
   const expectedGitSha = normalizeSha(opts.expectedGitSha ?? "");
   const checkHosting = opts.checkHosting !== false;
   const checkWorkstation = opts.checkWorkstation !== false;
@@ -148,6 +155,9 @@ export async function runPostDeployProbe(opts = {}) {
     adminToken: opts.adminToken,
     wsToken: opts.wsToken,
     env,
+    envId,
+    apiUrl: explicitApiUrl,
+    wsUrl: explicitWsUrl,
     readLocalState: opts.readLocalState !== false,
   });
 

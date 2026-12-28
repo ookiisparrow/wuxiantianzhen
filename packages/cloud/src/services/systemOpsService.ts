@@ -490,7 +490,9 @@ async function runCriticalTicketAlertsWatchdog(db: DbAdapter, now: number, alert
 }
 export const MORNING_DIGEST_HOUR_CST = 9;
 export const MORNING_DIGEST_MINUTE_CST = 15;
+export const MORNING_DIGEST_END_HOUR_CST = 12;
 export const QUARANTINE_REALTIME_ALERT_THRESHOLD = 5;
+const MORNING_DIGEST_STATE_KEY = "morningDigestState";
 
 export interface DailyMorningDigestSummary {
   ymd: string;
@@ -537,8 +539,36 @@ export async function runDailyMorningDigest(db: DbAdapter, nowUtcMs: number, opt
   if (!opts.force && cstMin < windowMin) {
     return { sent: false, deduped: false, skippedBeforeWindow: true as const, itemCount: 0 };
   }
+  if (!opts.force && cstMin >= MORNING_DIGEST_END_HOUR_CST * 60) {
+    return { sent: false, deduped: false, skippedAfterWindow: true as const, itemCount: 0 };
+  }
+  const ymd = formatCstCompactYmd(nowUtcMs);
+  if (!opts.force) {
+    const stateDoc = await db.get<SystemConfigDoc>(C.CONFIG, MORNING_DIGEST_STATE_KEY);
+    if (cfgStr(stateDoc, "ymd") === ymd) {
+      return readConfigValue<boolean>(stateDoc, "empty", false)
+        ? { sent: false, deduped: false, skippedEmpty: true as const, ymd, itemCount: 0 }
+        : { sent: false, deduped: true, ymd, itemCount: 0 };
+    }
+  }
+  const markDone = async (empty: boolean) => {
+    const isBlocked = (c: SystemConfigDoc | null) =>
+      Boolean(c && cfgStr(c, "ymd") === ymd && (empty || !readConfigValue<boolean>(c, "empty", false)));
+    const canWrite = (c: SystemConfigDoc | null) => !isBlocked(c);
+    const build = (c: SystemConfigDoc | null) =>
+      c && isBlocked(c) ? c : mkCfgDoc(MORNING_DIGEST_STATE_KEY, { ymd, empty, completedAt: nowUtcMs }, nowUtcMs);
+    const upd = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, MORNING_DIGEST_STATE_KEY, canWrite, build);
+    if (!upd.updated && !upd.doc) {
+      const ins = await db.insert<SystemConfigDoc>(C.CONFIG, build(null));
+      if (!ins.inserted && !empty) {
+        const retry = await db.atomicUpdate<SystemConfigDoc>(C.CONFIG, MORNING_DIGEST_STATE_KEY, canWrite, build);
+        if (!retry.updated && canWrite(retry.doc)) warnLog("morningDigest.markDoneMissed", { ymd });
+      }
+    }
+  };
   const summary = await buildDailyMorningDigest(db, nowUtcMs);
   if (summary.itemCount === 0) {
+    if (!opts.force) await markDone(true);
     return { sent: false, deduped: false, skippedEmpty: true as const, ...summary };
   }
   const lines: string[] = [];
@@ -556,6 +586,7 @@ export async function runDailyMorningDigest(db: DbAdapter, nowUtcMs: number, opt
     `无限天真 · 每日经营早报（${summary.ymd} 09:15）`, lines.join("\n"),
     { ymd: summary.ymd, quarantineDlqCount: summary.quarantineDlqCount, nonOverdueManualHoldCount: summary.nonOverdueManualHoldCount, workstationDowngradedConfirmOnce: summary.workstationDowngradedConfirmOnce },
   );
+  if (res.sent || res.deduped || res.queuedForRetry) await markDone(false);
   return {
     sent: res.sent,
     deduped: res.deduped,

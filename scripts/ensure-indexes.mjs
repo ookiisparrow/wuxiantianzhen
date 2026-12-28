@@ -60,6 +60,7 @@ export function applyIndexesToCloudBase(opts) {
     }
   };
 
+  const includeSparseUnique = opts.includeSparseUnique !== false;
   for (const [tableName, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
     const cr = callTcb("CreateTable", { EnvId: envId, TableName: tableName });
     if (cr.ok) createdTables++;
@@ -67,9 +68,11 @@ export function applyIndexesToCloudBase(opts) {
     else throw new Error(`CreateTable(${tableName}) failed: ${cr.out}`);
 
     for (const spec of indexes) {
-      const includeSparseUnique = opts.includeSparseUnique !== false;
-      const isUnique = Boolean(spec.unique && (!spec.sparse || includeSparseUnique));
-      if (spec.unique && spec.sparse && !includeSparseUnique) degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
+      const isSparseUnique = Boolean(spec.unique && spec.sparse);
+      // CloudBase UpdateTable (MgoKeySchema) has no Sparse option; sending MgoIsUnique:true
+      // on nullable sparse fields causes IndexOptionsConflict or E11000 duplicate-null collisions.
+      const isUnique = Boolean(spec.unique && !spec.sparse);
+      if (isSparseUnique) degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
       const ir = callTcb("UpdateTable", {
         EnvId: envId, TableName: tableName,
         CreateIndexes: [{ IndexName: spec.name, MgoKeySchema: { MgoIsUnique: isUnique, MgoIndexKeys: spec.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })) } }],
@@ -80,7 +83,10 @@ export function applyIndexesToCloudBase(opts) {
     }
   }
   if (degradedSparseUniqueIndexes.length) {
-    console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique for CloudBase pgdoc (${degradedSparseUniqueIndexes.join(", ")}); omit --no-sparse-unique to enforce MgoIsUnique:true.`);
+    const reason = includeSparseUnique
+      ? "CloudBase UpdateTable lacks Sparse:true (auto-degraded to avoid IndexOptionsConflict/E11000)"
+      : "--no-sparse-unique";
+    console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique (${reason}): ${degradedSparseUniqueIndexes.join(", ")}.`);
   }
   return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, degradedSparseUniqueIndexes };
 }
