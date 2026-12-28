@@ -89,15 +89,15 @@ test("killPidOrGroup targets process group first and falls back to single PID", 
 
 test("terminateProcessGroup escalates from SIGTERM to SIGKILL when process stays alive", async () => {
   const signals = [];
-  let checks = 0;
+  let forceKilled = false;
   const res = await terminateProcessGroup(7777, {
     graceMs: 60,
     pollMs: 20,
-    isPidAliveFn: () => {
-      checks += 1;
-      return checks <= 5;
+    isPidAliveFn: () => !forceKilled,
+    killFn: (pid, sig) => {
+      signals.push([pid, sig]);
+      if (sig === "SIGKILL") forceKilled = true;
     },
-    killFn: (pid, sig) => { signals.push([pid, sig]); },
   });
   assert.deepEqual(res, { killed: true, forced: true });
   assert.equal(signals[0][0], -7777);
