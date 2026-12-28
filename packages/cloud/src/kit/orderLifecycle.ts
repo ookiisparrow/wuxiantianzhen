@@ -58,7 +58,10 @@ export const isVoidedTrackingNo = (
   const clean = trackingNo?.trim();
   return Boolean(clean && ship?.voidedTrackingNos?.includes(clean) && ship.trackingNo !== clean);
 };
-export const formatPickupThirdOrderId = (packageId: string, retryCount: number): string => `${packageId}_r${retryCount}`;
+export const getPickupGeneration = (
+  ship: Pick<ShipmentDoc, "pickupRetryCount" | "pickupGenerationOffset">,
+): number => (ship.pickupGenerationOffset ?? 0) + ship.pickupRetryCount;
+export const formatPickupThirdOrderId = (packageId: string, generation: number): string => `${packageId}_r${generation}`;
 export function parsePickupGeneration(thirdOrderId?: string): number | undefined {
   const m = /_r(\d+)$/.exec(thirdOrderId?.trim() ?? "");
   if (!m?.[1]) return undefined;
@@ -66,17 +69,18 @@ export function parsePickupGeneration(thirdOrderId?: string): number | undefined
   return Number.isInteger(gen) ? gen : undefined;
 }
 export function isStaleCourierCallback(
-  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "anomalyTypes" | "trackingNo" | "voidedTrackingNos">,
+  ship: Pick<ShipmentDoc, "status" | "kuaidi100TaskId" | "kuaidi100OrderId" | "pickupRetryCount" | "pickupGenerationOffset" | "anomalyTypes" | "trackingNo" | "voidedTrackingNos">,
   params: { thirdOrderId?: string; taskId?: string; orderId?: string; trackingNo?: string; state: string },
 ): boolean {
   if (ship.status === "cancelled" && (params.state === "picked_up" || params.state === "signed")) return false;
   if (isVoidedTrackingNo(ship, params.trackingNo)) return true;
   if (params.taskId && ship.kuaidi100TaskId && params.taskId !== ship.kuaidi100TaskId) return true;
   if (params.orderId && ship.kuaidi100OrderId && params.orderId !== ship.kuaidi100OrderId) return true;
+  const curGen = getPickupGeneration(ship);
   const cbGen = parsePickupGeneration(params.thirdOrderId);
-  if (cbGen !== undefined && cbGen !== ship.pickupRetryCount) {
+  if (cbGen !== undefined && cbGen !== curGen) {
     const isReconciledTaskMatch =
-      cbGen < ship.pickupRetryCount &&
+      cbGen < curGen &&
       (ship.status === "in_transit" || ship.status === "signed") &&
       Boolean(ship.anomalyTypes?.includes("picked_up_after_cancelled")) &&
       Boolean(

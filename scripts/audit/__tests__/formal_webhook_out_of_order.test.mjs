@@ -123,8 +123,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "orderLifecycle.ts drop _rN stale generation check",
         "packages/cloud/src/kit/orderLifecycle.ts",
-        "if (cbGen !== undefined && cbGen !== ship.pickupRetryCount) {",
-        "if (false && cbGen !== undefined && cbGen !== ship.pickupRetryCount) {",
+        "if (cbGen !== undefined && cbGen !== curGen) {",
+        "if (false && cbGen !== undefined && cbGen !== curGen) {",
       ],
       [
         "orderLifecycle.ts drop taskId mismatch guard",
@@ -153,7 +153,7 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
       [
         "pickupOps.ts drop _rN generation suffix on scheduleDoorstepPickup",
         "packages/cloud/src/services/fulfillment/pickupOps.ts",
-        "const thirdOrderId = formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount);",
+        "const thirdOrderId = formatPickupThirdOrderId(pkg._id, getPickupGeneration(lockedShip));",
         "const thirdOrderId = `${pkg._id}`;",
       ],
       [

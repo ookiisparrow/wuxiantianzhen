@@ -11,7 +11,7 @@ import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { bagStickerId, shipmentId } from "../kit/ids.ts";
 import { accrueSettledPackage, accrueYarnOnShippedTx } from "../kit/ledger.ts";
 import {
-  advanceShipmentToSignedTx, casPatchDoc, escalateAftersaleOnLogisticsAdvance, hasActiveAftersaleFreeze, isKeptStockQcPkg,
+  advanceShipmentToSignedTx, casPatchDoc, escalateAftersaleOnLogisticsAdvance, getPickupGeneration, hasActiveAftersaleFreeze, isKeptStockQcPkg,
   isVoidedTrackingNo, markPackageOrdersFulfilledTx, mustCasPatchDoc, reversePackageInTx, sumPackageCraftAndYarn, voidedTrackingPatch,
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
@@ -177,7 +177,11 @@ async function finalizeSealAndDispatchShipment(
     const readyPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "ready_to_ship", { bagQrCode: finalBagCode, queueSeq: undefined, ...p.extraPkgPatch }, p.now, p.conflictMsg);
     if (p.archivedReview) await insertPhotoReviewTx(tx, p.archivedReview, p.conflictMsg);
     const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);
-    const finalShipDoc: ShipmentDoc = { ...shipDoc, ...voidedTrackingPatch(prevShip, { activeTrackingNo: shipDoc.trackingNo, extraVoided: shipDoc.voidedTrackingNos }) };
+    const finalShipDoc: ShipmentDoc = {
+      ...shipDoc,
+      ...(prevShip ? { pickupGenerationOffset: getPickupGeneration(prevShip) + 1 } : {}),
+      ...voidedTrackingPatch(prevShip, { activeTrackingNo: shipDoc.trackingNo, extraVoided: shipDoc.voidedTrackingNos }),
+    };
     const targetShipDoc: ShipmentDoc = freshPkg.pendingRiskHoldReason && spec.isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
     const shipOk = prevShip
       ? await replaceShipmentOnResealTx(tx, prevShip.version, targetShipDoc)
@@ -478,6 +482,10 @@ export async function weaverReportCourierNoShow(
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹");
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可自动换快递");
   if (pkg.status !== "ready_to_ship" || !ship || ship.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前包裹不在待上门取件状态，无法自动换快递");
+  if (ship.fulfillMode === "weaver_self_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "自寄运单不支持上门取件爽约重约");
+  if (ship.fulfillMode === "kuaidi100_pickup" ? pkg.channel !== "mp_wechat" : ship.fulfillMode !== "douyin_online" || pkg.channel !== "douyin_online") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, ship.fulfillMode === "kuaidi100_pickup" ? "非小程序包裹不支持快递100爽约重约" : "当前渠道或运单模式不支持抖店自动换快递");
+  }
   const cleanReason = (params.reason ?? "").trim() || "快递员未按时上门";
   if ((ship.autoReshipCount ?? 0) >= AUTO_RESHIP_MAX_COUNT) {
     const escalatedPatch = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: cleanReason, expectedPickupText: COURIER_NOSHOW_ADMIN_TEXT }, now);
@@ -489,9 +497,7 @@ export async function weaverReportCourierNoShow(
     });
     return { mode: "escalated_to_admin", expectedPickupText: COURIER_NOSHOW_ADMIN_TEXT };
   }
-  if (ship.fulfillMode === "weaver_self_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "自寄运单不支持上门取件爽约重约");
   if (ship.fulfillMode === "kuaidi100_pickup") {
-    if (pkg.channel !== "mp_wechat") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "非小程序包裹不支持快递100爽约重约");
     const nextRetry = ship.pickupRetryCount + 1;
     if (nextRetry > 2) {
       await cancelShipmentAndEscalateManualHold(db, { ship, pkg, expectedShipStatus: "pickup_scheduled", nextRetry, reason: `织女反馈快递爽约且已达重试上限：${cleanReason}`, now });
@@ -556,9 +562,6 @@ export async function weaverReportCourierNoShow(
     return escalated
       ? { mode: "escalated_to_admin", expectedPickupText: COURIER_NOSHOW_ADMIN_TEXT }
       : { mode: "auto_reship_queued", expectedPickupText: "已为您取消原约件并重新安排上门取件" };
-  }
-  if (pkg.channel !== "douyin_online" || ship.fulfillMode !== "douyin_online") {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前渠道或运单模式不支持抖店自动换快递");
   }
   await db.transaction(async (tx) => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);

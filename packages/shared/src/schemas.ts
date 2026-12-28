@@ -190,7 +190,7 @@ export interface ShipmentDoc {
   reshipRequestedAt?: number; reshipReason?: string; autoReshipCount?: number; excludedCarriers?: string[];
   doudianFlagColor?: "none" | "yellow" | "red" | "green"; pickupScheduledAt?: number; pickedUpAt?: number; labelVerifiedAt?: number;
   anomalyTypes?: string[]; shippingCostFen?: Fen; selfShipReimbFen?: Fen; insuredFeeFen?: Fen;
-  pickupRetryCount: number; pickupAmbiguousRetryCount?: number; pickupSchedulingLockAt?: number; reconciledBillKeys?: string[];
+  pickupRetryCount: number; pickupGenerationOffset?: number; pickupAmbiguousRetryCount?: number; pickupSchedulingLockAt?: number; reconciledBillKeys?: string[];
   voidedTrackingNos?: string[]; reconciledWaybillNetFen?: number; reconciledBillAmountsByKey?: Record<string, number>;
   shipFeeLedgerSeq?: number; shipFeeLedgerNetFen?: Fen;
   wxShippingUploadedAt?: number; wxShippingSyncStatus?: "pending" | "uploaded" | "skipped" | "failed";

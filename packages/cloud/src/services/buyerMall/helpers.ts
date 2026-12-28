@@ -507,7 +507,7 @@ export interface BuyerOrderHistoryItem {
 export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit: number = 50, nowUtcMs: number = Date.now()): Promise<BuyerOrderHistoryItem[]> {
   const cleanBuyerId = String(buyerUserId ?? "").trim();
   if (!cleanBuyerId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "buyerUserId 不能为空");
-  const orders = await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { buyerUserId: cleanBuyerId }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: Math.min(Math.max(Math.trunc(limit), 1), 100) });
+  const orders = await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { buyerUserId: cleanBuyerId, channel: "mp_wechat" }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: Math.min(Math.max(Math.trunc(limit), 1), 100) });
   if (orders.length === 0) return [];
   const unpaidPayIds = orders.filter((o) => o.status === "unpaid").map((o) => o.paymentId ?? paymentId(o._id));
   const [pkgs, refunds, unpaidPayMap] = await Promise.all([
@@ -516,7 +516,7 @@ export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit:
     unpaidPayIds.length > 0 ? getManyByIds<PaymentDoc>(db, COLLECTIONS.PAYMENTS, unpaidPayIds) : Promise.resolve(new Map<string, PaymentDoc>()),
   ]);
   const pkgByOrderId = new Map<string, OrderPackageDoc>(), latestRefundByOrderId = new Map<string, RefundDoc>();
-  for (const pkg of pkgs) for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
+  for (const pkg of pkgs) if (pkg.channel === "mp_wechat") for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
   const relevantPkgs = [...new Set(pkgByOrderId.values())];
   const relevantPkgIds = relevantPkgs.map((p) => p._id);
   const weaverIds = [...new Set(relevantPkgs.map((p) => p.assignedWeaverId).filter((id): id is NonNullable<OrderPackageDoc["assignedWeaverId"]> => Boolean(id)))];
@@ -531,7 +531,12 @@ export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit:
     const payDoc = order.status === "unpaid" ? unpaidPayMap.get(order.paymentId ?? paymentId(order._id)) : undefined;
     const payTs = payDoc?.prepayCreatedAt ?? order.createdAt;
     const validPrepay = payDoc?.status === "init" && payDoc.prepayPayParams && nowUtcMs - payTs < 15 * MINUTE_MS;
-    const safeOrder: OrderDoc = order.preferredWeaverId ? { ...order, preferredWeaverId: undefined } : order;
+    let safeOrder: OrderDoc = order;
+    if ("preferredWeaverId" in order || "reservedStockDocId" in order) {
+      safeOrder = { ...order };
+      delete safeOrder.preferredWeaverId;
+      delete safeOrder.reservedStockDocId;
+    }
     return {
       order: safeOrder,
       ...(pkg ? { packageId: pkg._id, packageStatus: pkg.status, dueAt: pkg.dueAt, shippedAt: pkg.shippedAt, signedAt: pkg.signedAt, ...(pkg.bagQrCode ? { bagQrCode: pkg.bagQrCode } : {}), ...(pkg.passportClaimedAt ? { passportClaimedAt: pkg.passportClaimedAt } : {}) } : {}),

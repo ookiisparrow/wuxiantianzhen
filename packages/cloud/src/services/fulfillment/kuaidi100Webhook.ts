@@ -76,7 +76,7 @@ export async function handleKuaidi100Webhook(
   if (params.state === "pickup_failed" || params.state === "cancelled") {
     let curFailShip = ship;
     for (let attempt = 0; attempt < 5; attempt++) {
-      if (isStaleCourierCallback(curFailShip, staleMeta)) return staleResult(curFailShip, pkg);
+      if (isStaleCourierCallback(curFailShip, staleMeta) || pkg.channel !== "mp_wechat" || curFailShip.fulfillMode !== "kuaidi100_pickup") return staleResult(curFailShip, pkg);
       if (curFailShip.status !== "pickup_scheduled") {
         return { packageId: pkg._id, shipmentStatus: curFailShip.status, packageStatus: pkg.status, retries: curFailShip.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
       }
@@ -316,8 +316,10 @@ export async function handleKuaidi100Webhook(
               })
             : undefined;
           const parsedTrack = cleanTrack ? asTrackingNo(cleanTrack) : undefined;
+          const nextTrack = parsedTrack ?? freshShip.trackingNo;
           const updated = await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
-            shippingCostFen: costFen, trackingNo: parsedTrack ?? freshShip.trackingNo,
+            shippingCostFen: costFen, trackingNo: nextTrack,
+            ...(parsedTrack && parsedTrack !== freshShip.trackingNo ? voidedTrackingPatch(freshShip, { activeTrackingNo: nextTrack }) : {}),
             carrierCode: mergeCarrierCode(params.carrierCode, freshShip.carrierCode),
             ...(led ? { shipFeeLedgerSeq: led.nextSeq, shipFeeLedgerNetFen: led.nextNetFen } : {}),
             ...wxPatch,
@@ -383,6 +385,7 @@ export async function handleKuaidi100Webhook(
     if (!changed) break;
     const metaPatch = {
       trackingNo: nextTrack,
+      ...(nextTrack && nextTrack !== curMetaShip.trackingNo ? voidedTrackingPatch(curMetaShip, { activeTrackingNo: nextTrack }) : {}),
       carrierCode: nextCarrier,
       kuaidi100TaskId: nextTaskId,
       kuaidi100OrderId: nextOrderId,

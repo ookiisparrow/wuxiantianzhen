@@ -39,7 +39,7 @@ export async function sweepExpiredUnpaidOrdersCore(
       : { $lte: cutoff };
     const page = await db.findWhere<OrderDoc>(
       COLLECTIONS.ORDERS,
-      { status: "unpaid", createdAt: createdAtFilter },
+      { channel: "mp_wechat", status: "unpaid", createdAt: createdAtFilter },
       undefined,
       { orderBy: { field: "createdAt", direction: "asc" }, limit: targetLimit },
     );

@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  COLLECTIONS, asAddressId, asFen, asNotificationId, asOrderId, asPackageId, asSkuCode, asTicketId, asTrackingNo, asUserId,
-  type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc,
+  COLLECTIONS, asAddressId, asBagStickerBatchId, asFen, asNotificationId, asOrderId, asPackageId, asSkuCode, asTicketId, asTrackingNo, asUserId,
+  type BagStickerDoc, type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc,
 } from "@wxtz/shared";
 import { InMemoryDb } from "../kit/inMemoryDb.ts";
-import { shipmentId } from "../kit/ids.ts";
+import { bagStickerId, shipmentId } from "../kit/ids.ts";
 import { casPatchDoc } from "../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { transitionDoc } from "../kit/transition.ts";
 import { createKuaidi100LogisticsPort } from "../ports/kuaidi100.ts";
+import { releaseAftersaleHold } from "../services/buyerMall/douyinAftersaleOps.ts";
+import { sealAndSubmitShipment } from "../services/fulfillment.ts";
 import { handleKuaidi100Webhook, isStaleCourierCallback } from "../services/fulfillment/kuaidi100Webhook.ts";
 import { scheduleMpPickupForShipment } from "../services/fulfillment/pickupOps.ts";
 import { makeJsonResponse, mkAddr, mkWeaver } from "./_helpers.ts";
@@ -476,3 +478,161 @@ test("PR-06: pickup_failed rebook unknown outcome, fast webhook race, aftersale 
     assert.deepEqual([fastRes.scheduled, fastRes.taskId, fastCancels], [true, "t_fast_wh", []]);
   });
 });
+
+test("BP11-06 (#71): settled_fee and metadata trackingNo replacements record old trackingNo into voidedTrackingNos", async () => {
+  const db = new InMemoryDb();
+
+  // 1) settled_fee replacing trackingNo records old trackingNo in voidedTrackingNos
+  await seedPickupPkg(db, "pkg_71_fee", {
+    status: "pickup_scheduled", trackingNo: asTrackingNo("KD_FEE_OLD"), carrierCode: "zhongtong",
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_71_fee", thirdOrderId: "pkg_71_fee_r0", taskId: "t0", orderId: "o0",
+    state: "picked_up", trackingNo: "KD_FEE_OLD", carrierCode: "zhongtong", nowUtcMs: T0 + 50,
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_71_fee", thirdOrderId: "pkg_71_fee_r0", taskId: "t0", orderId: "o0",
+    state: "settled_fee", trackingNo: "KD_FEE_NEW", shippingCostFen: 750, nowUtcMs: T0 + 100,
+  });
+  const feeShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_71_fee"));
+  assert.equal(feeShip?.trackingNo, "KD_FEE_NEW");
+  assert.deepEqual(feeShip?.voidedTrackingNos, ["KD_FEE_OLD"]);
+  const staleFeeTrack = await handleKuaidi100Webhook(db, {
+    trackingNo: "KD_FEE_OLD", state: "picked_up", nowUtcMs: T0 + 150,
+  });
+  assert.equal(staleFeeTrack.handled, false);
+
+  // 2) default metadata branch replacing trackingNo pre-pickup records old trackingNo in voidedTrackingNos
+  await seedPickupPkg(db, "pkg_71_meta", {
+    status: "pickup_scheduled", trackingNo: asTrackingNo("KD_META_OLD"), carrierCode: "zhongtong",
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_71_meta", thirdOrderId: "pkg_71_meta_r0", taskId: "t0", orderId: "o0",
+    state: "in_progress", trackingNo: "KD_META_NEW", nowUtcMs: T0 + 200,
+  });
+  const metaShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_71_meta"));
+  assert.equal(metaShip?.trackingNo, "KD_META_NEW");
+  assert.deepEqual(metaShip?.voidedTrackingNos, ["KD_META_OLD"]);
+  const staleMetaTrack = await handleKuaidi100Webhook(db, {
+    trackingNo: "KD_META_OLD", state: "picked_up", nowUtcMs: T0 + 250,
+  });
+  assert.equal(staleMetaTrack.handled, false);
+
+  // 3) default metadata branch on in_transit that keeps existing trackingNo must NOT void it
+  await seedPickupPkg(db, "pkg_71_keep", {
+    status: "pickup_scheduled", trackingNo: asTrackingNo("KD_KEEP_OLD"), carrierCode: "zhongtong",
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_71_keep", thirdOrderId: "pkg_71_keep_r0", taskId: "t0", orderId: "o0",
+    state: "picked_up", trackingNo: "KD_KEEP_OLD", carrierCode: "zhongtong", nowUtcMs: T0 + 280,
+  });
+  await handleKuaidi100Webhook(db, {
+    packageId: "pkg_71_keep", thirdOrderId: "pkg_71_keep_r0", taskId: "t0", orderId: "o0",
+    state: "in_progress", trackingNo: "KD_KEEP_IGNORED", courierName: "王师傅", nowUtcMs: T0 + 300,
+  });
+  const keepShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_71_keep"));
+  assert.equal(keepShip?.trackingNo, "KD_KEEP_OLD");
+  assert.equal(keepShip?.voidedTrackingNos, undefined);
+});
+
+test("BP11-06 (#123): pickup generation stays strictly monotonic across reseals without colliding with retry ceiling", async () => {
+  const db = new InMemoryDb();
+  await db.insert(COLLECTIONS.USERS, mkWeaver("u_w", { pool: "mp", defaultSendAddrId: asAddressId("a_s") }));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_s", "u_w", "weaver_send"));
+  await db.insert(COLLECTIONS.ADDRESSES, mkAddr("a_r", "u_b", "buyer_recv"));
+  await db.insert(COLLECTIONS.BAG_STICKERS, {
+    _id: bagStickerId("BAG-123-RESEAL"), code: "BAG-123-RESEAL", weaverId: asUserId("u_w"),
+    batchId: asBagStickerBatchId("B123"), status: "unused", version: 1,
+  } satisfies BagStickerDoc);
+  await seedPickupPkg(db, "pkg_123_gen", {
+    status: "cancelled", kuaidi100TaskId: undefined, kuaidi100OrderId: undefined,
+    trackingNo: undefined, voidedTrackingNos: ["KD_123_OLD"], pickupRetryCount: 3,
+  }, { status: "awaiting_seal" });
+
+  const sentThirdOrderIds: string[] = [];
+  let seq = 0;
+  const kdPort = {
+    async scheduleDoorstepPickup(p: { thirdOrderId?: string }) {
+      sentThirdOrderIds.push(p.thirdOrderId ?? "");
+      seq++;
+      return { taskId: `t_123_${seq}`, orderId: `o_123_${seq}`, carrierCode: "zhongtong", trackingNo: `KD_123_NEW_${seq}` };
+    },
+    async cancelPickup() {},
+  };
+
+  const reseal = await sealAndSubmitShipment(db, {
+    packageId: "pkg_123_gen", weaverId: "u_w", bagStickerCode: "BAG-123-RESEAL",
+    sealedPhotoFileId: "cloud://seal_123.jpg", logisticsPort: kdPort, nowUtcMs: T0 + 100,
+  });
+  assert.equal(reseal.status, "ready_to_ship");
+  assert.deepEqual(sentThirdOrderIds, ["pkg_123_gen_r4"]);
+  const shipAfterReseal = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_123_gen"));
+  assert.equal(shipAfterReseal?.pickupRetryCount, 0);
+  assert.deepEqual(shipAfterReseal?.voidedTrackingNos, ["KD_123_OLD"]);
+
+  // Stale _r0.._r3 webhooks must all be ignored against resealed _r4
+  for (const staleGen of [0, 1, 2, 3]) {
+    const res = await handleKuaidi100Webhook(db, {
+      packageId: "pkg_123_gen", thirdOrderId: `pkg_123_gen_r${staleGen}`, state: "picked_up", nowUtcMs: T0 + 150 + staleGen,
+    });
+    assert.equal(res.handled, false);
+  }
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_123_gen")))?.status, "pickup_scheduled");
+
+  // First pickup_failed on _r4 keeps full retry budget (pickupRetryCount: 1, NOT cancelled) and advances generation to _r5
+  const failR4 = await handleKuaidi100Webhook(db, {
+    packageId: "pkg_123_gen", thirdOrderId: "pkg_123_gen_r4", taskId: "t_123_1", orderId: "o_123_1",
+    state: "pickup_failed", logisticsPort: kdPort, nowUtcMs: T0 + 200,
+  });
+  assert.equal(failR4.movedToManualHold, false);
+  assert.equal(failR4.retries, 1);
+  assert.deepEqual(sentThirdOrderIds, ["pkg_123_gen_r4", "pkg_123_gen_r5"]);
+  assert.equal((await handleKuaidi100Webhook(db, {
+    packageId: "pkg_123_gen", thirdOrderId: "pkg_123_gen_r4", state: "picked_up", nowUtcMs: T0 + 210,
+  })).handled, false);
+
+  // Untouched douyinAftersaleOps.releaseAftersaleHold bumping pickupRetryCount still keeps generation monotonic (5 -> 6)
+  const pkgR5 = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_123_gen")))!;
+  await casPatchDoc(db, COLLECTIONS.ORDER_PACKAGES, pkgR5, { aftersaleState: "cancel_pickup_pending" }, T0 + 220);
+  await releaseAftersaleHold(db, {
+    packageId: "pkg_123_gen", adminUserId: "usr_admin", resetScheduledWaybill: true, logisticsPort: kdPort, nowUtcMs: T0 + 230,
+  });
+  const schedR6 = await scheduleMpPickupForShipment(db, "pkg_123_gen", kdPort, T0 + 240);
+  assert.equal(schedR6.scheduled, true);
+  assert.deepEqual(sentThirdOrderIds, ["pkg_123_gen_r4", "pkg_123_gen_r5", "pkg_123_gen_r6"]);
+  const shipR6 = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_123_gen"));
+  assert.equal(shipR6?.pickupRetryCount, 2);
+});
+
+test("BP11-06 (#121): handleKuaidi100Webhook pickup_failed/cancelled isolates non-mp_wechat and non-kuaidi100_pickup shipments", async () => {
+  const db = new InMemoryDb();
+  let cancelCalls = 0;
+  const port = {
+    async scheduleDoorstepPickup() { throw new Error("must not schedule"); },
+    async cancelPickup() { cancelCalls++; },
+  };
+  await seedPickupPkg(db, "pkg_121_dy", {
+    trackingNo: asTrackingNo("KD_121_DY"), carrierCode: "zhongtong", kuaidi100TaskId: "t_dy",
+  }, { channel: "douyin_online", poolTarget: "live", externalOrderIds: ["DY_121"] });
+  for (const state of ["pickup_failed", "cancelled"] as const) {
+    const res = await handleKuaidi100Webhook(db, {
+      packageId: "pkg_121_dy", thirdOrderId: "pkg_121_dy_r0", taskId: "t_dy", state, logisticsPort: port, nowUtcMs: T0 + 100,
+    });
+    assert.equal(res.handled, false);
+  }
+  const dyShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_121_dy"));
+  assert.equal(dyShip?.status, "pickup_scheduled");
+  assert.equal(dyShip?.trackingNo, "KD_121_DY");
+  assert.equal(dyShip?.voidedTrackingNos, undefined);
+  assert.equal(cancelCalls, 0);
+
+  await seedPickupPkg(db, "pkg_121_self", {
+    fulfillMode: "weaver_self_ship", trackingNo: asTrackingNo("SF_121_SELF"), carrierCode: "shunfeng", kuaidi100TaskId: "t_self",
+  });
+  const selfRes = await handleKuaidi100Webhook(db, {
+    packageId: "pkg_121_self", thirdOrderId: "pkg_121_self_r0", taskId: "t_self", state: "pickup_failed", logisticsPort: port, nowUtcMs: T0 + 200,
+  });
+  assert.equal(selfRes.handled, false);
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_121_self")))?.trackingNo, "SF_121_SELF");
+});
+

@@ -6,7 +6,7 @@ import { resolveDefaultWeaverSendAddress } from "../../kit/address.ts";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
 import type { DbAdapter } from "../../kit/db.ts";
 import { shipmentId } from "../../kit/ids.ts";
-import { casPatchDoc, formatPickupThirdOrderId, hasActiveAftersaleFreeze, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
+import { casPatchDoc, formatPickupThirdOrderId, getPickupGeneration, hasActiveAftersaleFreeze, voidedTrackingPatch } from "../../kit/orderLifecycle.ts";
 import { consumeOutboundBlastBudget, recordDeadLetter } from "../../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
@@ -104,7 +104,7 @@ export async function scheduleMpPickupForShipment(
   if (!lockUpd.updated || !lockUpd.doc) return failRes(ship.pickupRetryCount);
   const lockedShip = lockUpd.doc;
   const toPortAddr = ({ contactName, contactPhone, province, city, district, detail }: AddressDoc) => ({ contactName, contactPhone, province, city, district, detail });
-  const thirdOrderId = formatPickupThirdOrderId(pkg._id, lockedShip.pickupRetryCount);
+  const thirdOrderId = formatPickupThirdOrderId(pkg._id, getPickupGeneration(lockedShip));
   try {
     await consumeOutboundBlastBudget(db, { channel: "kuaidi100_pickup_auto", dedupKey: thirdOrderId, nowUtcMs });
   } catch (blastErr: unknown) {
