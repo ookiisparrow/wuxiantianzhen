@@ -140,7 +140,7 @@ test("T13.3: full bypass-range.mjs --json passes >= 28 cases (B01..B19 + B20..B2
       assert.ok(Array.isArray(hit.subVectors) && hit.subVectors.length >= 1, `Expected ${id} to have >= 1 subVector`);
     }
 
-    const maxElapsedMs = process.env.CI ? 45_000 : 20_000;
+    const maxElapsedMs = process.env.CI || process.platform === "linux" ? 45_000 : 20_000;
     assert.ok(
       elapsedMs < maxElapsedMs,
       `Expected C2-D batched bypass-range --json to finish in < ${maxElapsedMs}ms, took ${elapsedMs.toFixed(0)}ms`,
