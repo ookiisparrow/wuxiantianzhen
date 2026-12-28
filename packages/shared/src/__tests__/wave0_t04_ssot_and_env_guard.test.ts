@@ -231,3 +231,60 @@ test("T04-5: scripts/guard-env.mjs enforces concrete prod IDs in normal mode (wi
     fs.rmSync(baseRepo, { recursive: true, force: true });
   }
 });
+
+test("T04-6: scripts/guard-env.mjs enforces tracked Markdown path whitelist and allows approved docs", () => {
+  const repo = createGuardEnvFixtureRepo();
+  try {
+    const runGuard = () =>
+      spawnSync(process.execPath, [path.join(repo, "scripts/guard-env.mjs")], {
+        cwd: repo,
+        encoding: "utf8",
+      });
+
+    // Allowed paths pass
+    const allowedDocs = [
+      "CHANGELOG.md",
+      "CLAUDE.md",
+      "design/DESIGN.md",
+      ".github/PULL_REQUEST_TEMPLATE.md",
+      ".agents/skills/demo/SKILL.md",
+      "docs/01-spec.md",
+      "docs/review/notes.md",
+      "docs/blueprints/README.md",
+      "formal/demo-model/README.md",
+    ];
+    for (const rel of allowedDocs) {
+      const dst = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, "# ok\n", "utf8");
+    }
+    execFileSync("git", ["add", ...allowedDocs], { cwd: repo });
+    assert.equal(runGuard().status, 0, "Whitelisted tracked markdown paths must pass guard:env");
+
+    // Untracked temp markdown is ignored by tracked whitelist
+    fs.writeFileSync(path.join(repo, "TEMP_NOTES.md"), "# temp\n", "utf8");
+    assert.equal(runGuard().status, 0, "Untracked markdown must not fail tracked whitelist");
+
+    // Unauthorized tracked root SUMMARY.md must fail
+    fs.writeFileSync(path.join(repo, "SUMMARY.md"), "# rogue summary\n", "utf8");
+    execFileSync("git", ["add", "SUMMARY.md"], { cwd: repo });
+    const badRoot = runGuard();
+    assert.notEqual(badRoot.status, 0, "Tracked root SUMMARY.md must be blocked by guard:env");
+    assert.match(badRoot.stderr, /SUMMARY\.md/);
+
+    // Remove rogue root doc, verify unnumbered docs/NOTES.md and unknown docs/random/REPORT.md fail
+    execFileSync("git", ["rm", "-f", "SUMMARY.md"], { cwd: repo });
+    for (const rogue of ["docs/NOTES.md", "docs/random/REPORT.md"]) {
+      const dst = path.join(repo, rogue);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, "# rogue\n", "utf8");
+      execFileSync("git", ["add", rogue], { cwd: repo });
+      const res = runGuard();
+      assert.notEqual(res.status, 0, `Tracked ${rogue} must be blocked by guard:env`);
+      assert.match(res.stderr, new RegExp(rogue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      execFileSync("git", ["rm", "-f", rogue], { cwd: repo });
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

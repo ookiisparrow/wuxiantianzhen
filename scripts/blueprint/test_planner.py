@@ -1086,5 +1086,386 @@ class TestIssue107AndWorkflowRuntime(unittest.TestCase):
             self.assertIn("$HOME/.local/node/bin/gh", prompt, label)
 
 
+class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
+    def test_sqlite_persists_attempts_and_growth_streak_and_exports_tsv(self) -> None:
+        m = _make_manifest([
+            _make_card("A", status="done"),
+            _make_card("B", status="todo"),
+            _make_card("C", status="todo"),
+            _make_card("D", status="todo", allow_net_growth=True),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = Path(tmp) / "bp.tsv"
+            db = planner.default_state_db_path(tsv)
+
+            completed_1: list[dict[str, Any]] = []
+            attempts_1 = {"A": 1, "B": 1}
+            planner.record_card_attempt(db, m["blueprintId"], "B", 1, status="failed")
+            brake_1 = planner.record_wave_receipts(
+                manifest=m,
+                wave_receipts=[
+                    {
+                        "cardId": "A",
+                        "status": "merged",
+                        "prNumber": 601,
+                        "mergedSha": "aaaa111",
+                        "netProdLines": 5,
+                        "cloudBundleBytes": 1000 * 1024,
+                    },
+                    {
+                        "cardId": "B",
+                        "status": "failed",
+                        "blockedReason": "timeout",
+                    },
+                ],
+                completed_receipts=completed_1,
+                card_attempts=attempts_1,
+                tsv_path=tsv,
+                db_path=db,
+            )
+            self.assertFalse(brake_1["stop"])
+
+            # Simulate restart: delete TSV and reload from SQLite only
+            tsv.unlink()
+            reloaded = planner.load_blueprint_state(db, m["blueprintId"], create_if_missing=False)
+            self.assertEqual(reloaded["cardAttempts"], {"A": 1, "B": 1})
+            self.assertEqual(reloaded["consecutiveNetLineGrowth"], 1)
+            planner.export_run_tsv(db, m["blueprintId"], tsv)
+            tsv_lines = tsv.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(tsv_lines), 3)
+            self.assertIn("\tA\t", tsv_lines[1])
+            self.assertIn("\tB\t", tsv_lines[2])
+
+            # Second merged positive-growth card after restart must trip CONSECUTIVE_NET_LINE_GROWTH
+            brake_2 = planner.record_wave_receipts(
+                manifest=m,
+                wave_receipts=[
+                    {
+                        "cardId": "C",
+                        "status": "merged",
+                        "prNumber": 602,
+                        "mergedSha": "cccc333",
+                        "netProdLines": 3,
+                        "cloudBundleBytes": 1000 * 1024,
+                    }
+                ],
+                completed_receipts=[],
+                card_attempts={"C": 1},
+                tsv_path=tsv,
+                db_path=db,
+                persisted_growth_streak=reloaded["consecutiveNetLineGrowth"],
+            )
+            self.assertTrue(brake_2["stop"])
+            self.assertEqual(brake_2["code"], "CONSECUTIVE_NET_LINE_GROWTH")
+            reloaded_2 = planner.load_blueprint_state(db, m["blueprintId"], create_if_missing=False)
+            self.assertEqual(reloaded_2["consecutiveNetLineGrowth"], 2)
+
+            # Merging an allowNetGrowth card resets streak to 0
+            brake_3 = planner.record_wave_receipts(
+                manifest=m,
+                wave_receipts=[
+                    {
+                        "cardId": "D",
+                        "status": "merged",
+                        "prNumber": 603,
+                        "mergedSha": "dddd444",
+                        "netProdLines": 40,
+                        "cloudBundleBytes": 1000 * 1024,
+                    }
+                ],
+                completed_receipts=[],
+                card_attempts={"D": 1},
+                tsv_path=tsv,
+                db_path=db,
+                persisted_growth_streak=reloaded_2["consecutiveNetLineGrowth"],
+            )
+            self.assertFalse(brake_3["stop"])
+            reloaded_3 = planner.load_blueprint_state(db, m["blueprintId"], create_if_missing=False)
+            self.assertEqual(reloaded_3["consecutiveNetLineGrowth"], 0)
+
+    def test_classify_open_prs_and_decide_owned_pr_action(self) -> None:
+        card_a = _make_card("A", touch_paths=["packages/cloud/src/a.ts"])
+        owned_pr = {"number": 701, "title": "feat: A", "url": "https://example/701", "headRefName": "refactor/a"}
+        foreign_pr = {"number": 702, "title": "feat: X", "url": "https://example/702", "headRefName": "feat/other"}
+        no_head_pr = {"number": 703, "title": "feat: ?"}
+
+        owned, foreign = planner.classify_open_prs([owned_pr], [card_a])
+        self.assertEqual(owned, [(card_a, owned_pr)])
+        self.assertEqual(foreign, [])
+
+        owned_f, foreign_f = planner.classify_open_prs([owned_pr, foreign_pr, no_head_pr], [card_a])
+        self.assertEqual(owned_f, [(card_a, owned_pr)])
+        self.assertEqual(foreign_f, [foreign_pr, no_head_pr])
+
+        # Duplicate open PRs on same head branch fail closed to foreign
+        dup_pr = {"number": 704, "title": "dup", "url": "https://example/704", "headRefName": "refactor/a"}
+        owned_d, foreign_d = planner.classify_open_prs([owned_pr, dup_pr], [card_a])
+        self.assertEqual(owned_d, [])
+        self.assertEqual(len(foreign_d), 2)
+
+        self.assertEqual(
+            planner.decide_owned_pr_action(
+                {"readyToMerge": True, "ciState": "success", "reviewState": "clean"},
+                attempts=2,
+                max_attempts=2,
+            ),
+            "merge",
+        )
+        self.assertEqual(
+            planner.decide_owned_pr_action(
+                {"readyToMerge": False, "ciState": "failure", "reviewState": "clean"},
+                attempts=1,
+                max_attempts=2,
+            ),
+            "repair",
+        )
+        self.assertEqual(
+            planner.decide_owned_pr_action(
+                {"readyToMerge": False, "ciState": "failure", "reviewState": "clean"},
+                attempts=2,
+                max_attempts=2,
+            ),
+            "stop_exhausted",
+        )
+
+    def test_workflow_live_resumes_attempts_across_restarts_and_stops_when_exhausted(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        m = _make_manifest([_make_card("A", profile="light")], brakes={"maxAttemptsPerCard": 2})
+        exec_calls = 0
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            nonlocal exec_calls
+            if role.startswith("Preflight"):
+                return {
+                    "originMainSha": "1111111",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                }
+            if role.startswith("A "):
+                exec_calls += 1
+                return {
+                    "cardId": "A",
+                    "status": "failed",
+                    "prNumber": None,
+                    "prUrl": None,
+                    "headSha": None,
+                    "mergedSha": None,
+                    "netProdLines": None,
+                    "cloudBundleBytes": None,
+                    "changedFiles": None,
+                    "blockedReason": f"fail #{exec_calls}",
+                    "decisionsTsv": None,
+                    "summary": "failed",
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 1,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 150_000_000,
+            }
+            # Run 1: exhausts attempt 1 & 2 across loop -> stops
+            ns1 = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            summary1 = asyncio.run(ns1["_run_live"](cfg, m))
+            self.assertIn("CARD_RETRY_EXHAUSTED", summary1)
+            self.assertEqual(exec_calls, 2)
+
+            # Run 2 (fresh restart, empty in-memory dict): SQLite stops immediately at Preflight
+            ns2 = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            summary2 = asyncio.run(ns2["_run_live"](cfg, m))
+            self.assertIn("CARD_RETRY_EXHAUSTED", summary2)
+            self.assertEqual(exec_calls, 2)
+
+    def test_workflow_live_resumes_owned_green_pr_and_repairs_failing_pr(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        m_todo = _make_manifest([_make_card("A", profile="light")], brakes={"maxAttemptsPerCard": 2})
+        m_done = copy.deepcopy(m_todo)
+        m_done["cards"][0]["status"] = "done"
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        # Case 1: owned green PR merges idempotently even when attempts == maxAttemptsPerCard
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / ".local-dev" / "blueprint-runs" / "test-bp.sqlite"
+            planner.record_card_attempt(db, "test-bp", "A", 2, status="failed")
+            roles_seen: list[str] = []
+
+            async def fake_agent_green(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+                roles_seen.append(role)
+                if role.startswith("Preflight"):
+                    done = any(r.startswith("Verify PR #801") for r in roles_seen)
+                    return {
+                        "originMainSha": "bbbb222" if done else "aaaa111",
+                        "isCloudDevbox": False,
+                        "openPrs": [] if done else [{"number": 801, "title": "feat: A", "url": "https://example/801", "headRefName": "refactor/a"}],
+                        "manifestJson": json.dumps(m_done if done else m_todo),
+                    }
+                if role == "Inspect PR #801":
+                    return {
+                        "prNumber": 801,
+                        "headSha": "cccc333",
+                        "readyToMerge": True,
+                        "ciState": "success",
+                        "reviewState": "clean",
+                        "reason": "all green",
+                    }
+                if role == "Merge A PR #801":
+                    self.assertIn("pr:merge -- 801", prompt)
+                    return {
+                        "cardId": "A",
+                        "status": "merged",
+                        "prNumber": 801,
+                        "prUrl": "https://example/801",
+                        "headSha": "cccc333",
+                        "mergedSha": "bbbb222",
+                        "netProdLines": -2,
+                        "cloudBundleBytes": 1000 * 1024,
+                        "changedFiles": ["packages/cloud/src/services/a.ts"],
+                        "summary": "merged owned PR",
+                    }
+                if role == "Verify PR #801":
+                    return {
+                        "verified": True,
+                        "prState": "MERGED",
+                        "mergeCommitSha": "bbbb222",
+                        "originMainSha": "bbbb222",
+                        "changedFiles": ["packages/cloud/src/services/a.ts"],
+                        "reason": "ok",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_green,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 2,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m_todo))
+            self.assertNotIn("OPEN_PR_EXISTS", summary)
+            self.assertNotIn("CARD_RETRY_EXHAUSTED", summary)
+            self.assertIn("PR #801", summary)
+            self.assertIn("Merge A PR #801", roles_seen)
+
+        # Case 2: owned failing PR with attempts < max dispatches repair on existing branch
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / ".local-dev" / "blueprint-runs" / "test-bp.sqlite"
+            planner.record_card_attempt(db, "test-bp", "A", 1, status="failed")
+            repair_prompt_seen: list[str] = []
+
+            async def fake_agent_repair(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+                if role.startswith("Preflight"):
+                    done = bool(repair_prompt_seen)
+                    return {
+                        "originMainSha": "dddd444" if done else "aaaa111",
+                        "isCloudDevbox": False,
+                        "openPrs": [] if done else [{"number": 802, "title": "feat: A", "url": "https://example/802", "headRefName": "refactor/a"}],
+                        "manifestJson": json.dumps(m_done if done else m_todo),
+                    }
+                if role == "Inspect PR #802":
+                    return {
+                        "prNumber": 802,
+                        "headSha": "eeee555",
+                        "readyToMerge": False,
+                        "ciState": "failure",
+                        "reviewState": "clean",
+                        "reason": "verify failed",
+                    }
+                if role.startswith("A "):
+                    repair_prompt_seen.append(prompt)
+                    return {
+                        "cardId": "A",
+                        "status": "merged",
+                        "prNumber": 802,
+                        "prUrl": "https://example/802",
+                        "headSha": "eeee555",
+                        "mergedSha": "dddd444",
+                        "netProdLines": -1,
+                        "cloudBundleBytes": 1000 * 1024,
+                        "changedFiles": ["packages/cloud/src/services/a.ts"],
+                        "summary": "repaired and merged",
+                    }
+                if role == "Verify PR #802":
+                    return {
+                        "verified": True,
+                        "prState": "MERGED",
+                        "mergeCommitSha": "dddd444",
+                        "originMainSha": "dddd444",
+                        "changedFiles": ["packages/cloud/src/services/a.ts"],
+                        "reason": "ok",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_repair,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            summary = asyncio.run(ns["_run_live"](cfg, m_todo))
+            self.assertEqual(len(repair_prompt_seen), 1)
+            self.assertIn("续接已有 Open PR #802", repair_prompt_seen[0])
+            self.assertIn("origin/refactor/a", repair_prompt_seen[0])
+            self.assertNotIn("OPEN_PR_EXISTS", summary)
+            self.assertIn("PR #802", summary)
+
+        # Case 3: foreign open PR still brakes with OPEN_PR_EXISTS
+        with tempfile.TemporaryDirectory() as tmp:
+            async def fake_agent_foreign(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+                return {
+                    "originMainSha": "aaaa111",
+                    "isCloudDevbox": False,
+                    "openPrs": [{"number": 803, "title": "other", "url": "https://example/803", "headRefName": "feat/unrelated"}],
+                    "manifestJson": json.dumps(m_todo),
+                }
+
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_foreign,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            summary = asyncio.run(ns["_run_live"](cfg, m_todo))
+            self.assertIn("OPEN_PR_EXISTS", summary)
+            self.assertIn("#803", summary)
+
+
 if __name__ == "__main__":
     unittest.main()

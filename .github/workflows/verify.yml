@@ -43,6 +43,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check fix PR red-then-green feedback
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          WXTZ_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/link-workspaces.mjs && node scripts/check-fix-feedback.mjs
+
       - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v5
         with:

@@ -60,6 +60,16 @@ def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
 4. 立刻调用 `finish` 返回 verified/prState/mergeCommitSha/originMainSha/changedFiles/reason（其中 `changedFiles` 为 `files[].path` 字符串数组）。"""
 
 
+def _inspect_owned_pr_prompt(pr_number: int, branch: str) -> str:
+    return f"""你是蓝图流水线的只读 Open PR 状态探针，禁止修改任何文件、禁止合并或关闭 PR。
+1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `gh pr view {pr_number} --json number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,comments`。
+2. 核对 `headRefName` 是否为 `{branch}`，并汇总：
+   - `ciState`: 全部必需检查（含远端 3 项 Verify）已完成且通过为 `"success"`，仍在运行为 `"pending"`，有失败为 `"failure"`，否则 `"unknown"`。
+   - `reviewState`: 针对当前 `headRefOid` 存在 `github-actions[bot]` `deepseek-*` 完整评论且 0 introduced blocker（`PASS` 或 `WARN`）为 `"clean"`，有 blocker/截断为 `"blocked"`，暂无对应评论为 `"pending"`，否则 `"unknown"`。
+   - `readyToMerge`: 仅当非 Draft、无冲突（`mergeable != "CONFLICTING"`）、`ciState == "success"` 且 `reviewState == "clean"` 时为 `true`。
+3. 立刻调用 `finish` 返回符合 schema 的对象。"""
+
+
 async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
     phase("Preflight (Dry-Run)")
     preflight = await with_budget(
@@ -81,23 +91,29 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
     elif remote_err is not None:
         log(f"remote manifest skipped in dry-run: {remote_err}")
 
+    tsv_path = _REPO_ROOT / ".local-dev" / "blueprint-runs" / f"{active_manifest['blueprintId']}.tsv"
+    db_path = planner.default_state_db_path(tsv_path)
+    persisted = planner.load_blueprint_state(db_path, active_manifest["blueprintId"], create_if_missing=False)
     next_wave = planner.select_next_wave(
         active_manifest,
         max_parallel=cfg["maxParallel"],
         only_ids=cfg["onlyCardIds"],
     )
+    owned_prs, foreign_prs = planner.classify_open_prs(preflight["openPrs"], next_wave)
     brake = planner.evaluate_brakes(
         manifest=active_manifest,
         open_prs=preflight["openPrs"],
         completed_receipts=[],
-        card_attempts={},
+        card_attempts=persisted["cardAttempts"],
         next_cards=next_wave,
         max_cards_override=cfg["maxCards"],
         manifest_path=cfg["manifestPath"],
+        persisted_growth_streak=persisted["consecutiveNetLineGrowth"],
     )
     log(f"origin/main SHA: {preflight['originMainSha']}")
     log(f"isCloudDevbox: {preflight['isCloudDevbox']}")
-    log(f"openPrs: {len(preflight['openPrs'])}")
+    log(f"openPrs: {len(preflight['openPrs'])} (owned={len(owned_prs)}, foreign={len(foreign_prs)})")
+    log(f"persistedState: attempts={persisted['cardAttempts']}, growthStreak={persisted['consecutiveNetLineGrowth']}")
     log(
         "nextWave:",
         [
@@ -130,6 +146,8 @@ async def _execute_single_card(
     is_cloud_devbox: bool,
     remaining_wall_seconds: int,
     remaining_run_tokens: int | None = None,
+    resume_pr: dict[str, Any] | None = None,
+    resume_reason: str | None = None,
 ) -> dict[str, Any]:
     profile = planner.get_card_profile(card)
     budget = planner.resolve_card_budget(card)
@@ -145,6 +163,8 @@ async def _execute_single_card(
         manifest_path=manifest_rel,
         base_sha=base_sha,
         is_cloud_devbox=is_cloud_devbox,
+        resume_pr=resume_pr,
+        resume_reason=resume_reason,
     )
     captured: list[dict[str, Any]] = []
 
@@ -279,6 +299,54 @@ def _check_run_budget(
     return None, remaining_wall, remaining_tokens
 
 
+async def _execute_merge_owned_pr(
+    card: dict[str, Any],
+    pr: dict[str, Any],
+    *,
+    active_manifest: dict[str, Any],
+    is_cloud_devbox: bool,
+    remaining_wall_seconds: int,
+    remaining_run_tokens: int | None = None,
+) -> dict[str, Any]:
+    pr_num = int(pr["number"])
+    prompt = planner.render_merge_owned_pr_prompt(
+        card,
+        active_manifest,
+        pr,
+        is_cloud_devbox=is_cloud_devbox,
+    )
+    call_seconds = min(600, max(1, remaining_wall_seconds))
+    call_tokens = min(2_000_000, max(1, remaining_run_tokens)) if remaining_run_tokens is not None else 2_000_000
+    try:
+        return await with_budget(
+            lambda: agent(
+                prompt,
+                schema=planner.CARD_RECEIPT_SCHEMA,
+                role=f"Merge {card['id']} PR #{pr_num}",
+                model="inherit",
+                workspace="inherit",
+            ),
+            max_agents=1,
+            max_seconds=call_seconds,
+            max_tokens=call_tokens,
+        )
+    except BudgetExceeded as exc:
+        return {
+            "cardId": card["id"],
+            "status": "failed",
+            "prNumber": pr_num,
+            "prUrl": pr.get("url"),
+            "headSha": None,
+            "mergedSha": None,
+            "netProdLines": None,
+            "cloudBundleBytes": None,
+            "changedFiles": None,
+            "blockedReason": f"自有 PR #{pr_num} 幂等收尾触发预算上限：{exc}",
+            "decisionsTsv": None,
+            "summary": f"自有 PR #{pr_num} 自动合入超时中止。",
+        }
+
+
 async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> str:
     brakes_cfg = {**planner.DEFAULT_BRAKES, **(initial_manifest.get("brakes") or {})}
     max_cards = cfg["maxCards"] if cfg["maxCards"] is not None else int(brakes_cfg["maxCardsPerRun"])
@@ -286,9 +354,12 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
     max_tok = cfg["maxTotalTokens"] if cfg["maxTotalTokens"] is not None else int(brakes_cfg["maxTotalTokens"])
     max_attempts = int(brakes_cfg["maxAttemptsPerCard"])
     tsv_path = _REPO_ROOT / ".local-dev" / "blueprint-runs" / f"{initial_manifest['blueprintId']}.tsv"
+    db_path = planner.default_state_db_path(tsv_path)
+    persisted = planner.load_blueprint_state(db_path, initial_manifest["blueprintId"], create_if_missing=True)
 
     completed_receipts: list[dict[str, Any]] = []
-    card_attempts: dict[str, int] = {}
+    card_attempts: dict[str, int] = dict(persisted["cardAttempts"])
+    persisted_growth_streak = int(persisted["consecutiveNetLineGrowth"])
     active_manifest = initial_manifest
     brake: dict[str, Any] = {"stop": False, "code": None, "reason": "ok", "details": {}}
     run_started_at = time.monotonic()
@@ -330,15 +401,168 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
         if remote_manifest is not None:
             active_manifest = remote_manifest
 
+        active_max_attempts = int(
+            {**planner.DEFAULT_BRAKES, **(active_manifest.get("brakes") or {})}["maxAttemptsPerCard"]
+        )
+        next_wave_all = planner.select_next_wave(
+            active_manifest,
+            max_parallel=cfg["maxParallel"],
+            only_ids=cfg["onlyCardIds"],
+        )
+        owned_prs, foreign_prs = planner.classify_open_prs(preflight["openPrs"], next_wave_all)
+        if foreign_prs:
+            brake = planner.evaluate_brakes(
+                manifest=active_manifest,
+                open_prs=preflight["openPrs"],
+                completed_receipts=completed_receipts,
+                card_attempts=card_attempts,
+                next_cards=next_wave_all,
+                last_receipt=None,
+                max_cards_override=max_cards,
+                manifest_path=cfg["manifestPath"],
+                persisted_growth_streak=persisted_growth_streak,
+            )
+            break
+
+        if owned_prs:
+            card, owned_pr = owned_prs[0]
+            pr_num = int(owned_pr["number"])
+            phase(f"Inspect {card['id']} PR #{pr_num}")
+
+            def _make_inspect_call(target_pr: int, target_branch: str):
+                return lambda: agent(
+                    _inspect_owned_pr_prompt(target_pr, target_branch),
+                    schema=planner.PR_RESUME_STATUS_SCHEMA,
+                    role=f"Inspect PR #{target_pr}",
+                    model="flash",
+                    workspace="inherit",
+                )
+
+            try:
+                pr_status = await with_budget(
+                    _make_inspect_call(pr_num, card["branch"]),
+                    max_agents=1,
+                    max_seconds=180,
+                    max_tokens=1_000_000,
+                )
+            except BudgetExceeded as exc:
+                brake = {
+                    "stop": True,
+                    "code": "HUMAN_GATE_REQUIRED",
+                    "reason": f"检查自有 PR #{pr_num} 状态超预算：{exc}",
+                    "details": {"cardId": card["id"], "prNumber": pr_num, "prUrl": owned_pr.get("url")},
+                }
+                break
+
+            action = planner.decide_owned_pr_action(
+                pr_status,
+                attempts=card_attempts.get(card["id"], 0),
+                max_attempts=active_max_attempts,
+            )
+            if action == "stop_exhausted":
+                brake = {
+                    "stop": True,
+                    "code": "CARD_RETRY_EXHAUSTED",
+                    "reason": (
+                        f"自有 PR #{pr_num}（{card['id']}）未全绿且已达重试上限"
+                        f"（{card_attempts.get(card['id'], 0)} / {active_max_attempts} 次），已停机。"
+                    ),
+                    "details": {
+                        "cardId": card["id"],
+                        "prNumber": pr_num,
+                        "prUrl": owned_pr.get("url"),
+                        "reason": pr_status.get("reason"),
+                    },
+                }
+                break
+
+            resume_brake = planner.evaluate_brakes(
+                manifest=active_manifest,
+                open_prs=preflight["openPrs"],
+                completed_receipts=completed_receipts,
+                card_attempts=card_attempts,
+                next_cards=[card],
+                last_receipt=None,
+                max_cards_override=max_cards,
+                manifest_path=cfg["manifestPath"],
+                persisted_growth_streak=persisted_growth_streak,
+                allow_merge_resume_ids={card["id"]} if action == "merge" else None,
+            )
+            if resume_brake["stop"]:
+                brake = resume_brake
+                break
+
+            exec_brake, remaining_wall, remaining_tokens = _check_run_budget(run_started_at, max_wall, max_tok)
+            if exec_brake is not None:
+                brake = exec_brake
+                break
+
+            if action == "merge":
+                phase(f"Resume-Merge {card['id']} PR #{pr_num}")
+                wave_receipts = [
+                    await _execute_merge_owned_pr(
+                        card,
+                        owned_pr,
+                        active_manifest=active_manifest,
+                        is_cloud_devbox=preflight["isCloudDevbox"],
+                        remaining_wall_seconds=remaining_wall,
+                        remaining_run_tokens=remaining_tokens,
+                    )
+                ]
+            else:
+                next_attempt = card_attempts.get(card["id"], 0) + 1
+                card_attempts[card["id"]] = next_attempt
+                planner.record_card_attempt(
+                    db_path,
+                    active_manifest["blueprintId"],
+                    card["id"],
+                    next_attempt,
+                    status="resuming_pr",
+                    pr_number=pr_num,
+                    pr_url=owned_pr.get("url"),
+                    blocked_reason=str(pr_status.get("reason") or ""),
+                )
+                phase(f"Resume-Repair {card['id']} PR #{pr_num}")
+                wave_receipts = [
+                    await _execute_single_card(
+                        card,
+                        active_manifest=active_manifest,
+                        manifest_rel=cfg["manifestPath"],
+                        base_sha=preflight["originMainSha"],
+                        is_cloud_devbox=preflight["isCloudDevbox"],
+                        remaining_wall_seconds=remaining_wall,
+                        remaining_run_tokens=remaining_tokens,
+                        resume_pr=owned_pr,
+                        resume_reason=str(pr_status.get("reason") or ""),
+                    )
+                ]
+
+            verified_receipts = await _verify_wave_receipts(
+                wave_receipts,
+                prev_origin_main_sha=preflight["originMainSha"],
+            )
+            wave_brake = planner.record_wave_receipts(
+                manifest=active_manifest,
+                wave_receipts=verified_receipts,
+                completed_receipts=completed_receipts,
+                card_attempts=card_attempts,
+                tsv_path=tsv_path,
+                db_path=db_path,
+                persisted_growth_streak=persisted_growth_streak,
+                max_cards_override=max_cards,
+                manifest_path=cfg["manifestPath"],
+            )
+            if wave_brake["stop"]:
+                brake = wave_brake
+                break
+            continue
+
         exhausted_ids = planner.find_exhausted_cards(
             active_manifest,
             card_attempts,
             only_ids=cfg["onlyCardIds"],
         )
         if exhausted_ids:
-            active_max_attempts = int(
-                {**planner.DEFAULT_BRAKES, **(active_manifest.get("brakes") or {})}["maxAttemptsPerCard"]
-            )
             brake = {
                 "stop": True,
                 "code": "CARD_RETRY_EXHAUSTED",
@@ -365,12 +589,21 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             last_receipt=None,
             max_cards_override=max_cards,
             manifest_path=cfg["manifestPath"],
+            persisted_growth_streak=persisted_growth_streak,
         )
         if brake["stop"] or not next_wave:
             break
 
         for c in next_wave:
-            card_attempts[c["id"]] = card_attempts.get(c["id"], 0) + 1
+            next_attempt = card_attempts.get(c["id"], 0) + 1
+            card_attempts[c["id"]] = next_attempt
+            planner.record_card_attempt(
+                db_path,
+                active_manifest["blueprintId"],
+                c["id"],
+                next_attempt,
+                status="running",
+            )
 
         phase(f"Execute {','.join(c['id'] for c in next_wave)}")
         exec_brake, remaining_wall, remaining_tokens = _check_run_budget(run_started_at, max_wall, max_tok)
@@ -404,6 +637,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             completed_receipts=completed_receipts,
             card_attempts=card_attempts,
             tsv_path=tsv_path,
+            db_path=db_path,
+            persisted_growth_streak=persisted_growth_streak,
             max_cards_override=max_cards,
             manifest_path=cfg["manifestPath"],
         )
@@ -411,6 +646,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             brake = wave_brake
             break
 
+    if db_path.is_file():
+        planner.export_run_tsv(db_path, initial_manifest["blueprintId"], tsv_path)
     summary = planner.format_ketchup_summary(
         active_manifest, completed_receipts, brake, dry_run=False, next_wave=[]
     )

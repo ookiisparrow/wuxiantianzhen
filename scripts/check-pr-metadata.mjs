@@ -16,6 +16,11 @@ const DEFAULT_TEMPLATE_PATH = path.join(ROOT, ".github/PULL_REQUEST_TEMPLATE.md"
 
 export const CONVENTIONAL_PR_TITLE_RE =
   /^(feat|fix|refactor|docs|test|chore|ci|perf|build)(\([A-Za-z0-9_.,/\s-]+\))?!?:\s+\S/;
+export const FIX_PR_TITLE_RE = /^fix(\([A-Za-z0-9_.,/\s-]+\))?!?:\s+\S/;
+
+export function isFixPrTitle(title) {
+  return FIX_PR_TITLE_RE.test(String(title ?? "").trim());
+}
 
 export function extractRequiredTemplateSections(templateText) {
   const sections = [];
