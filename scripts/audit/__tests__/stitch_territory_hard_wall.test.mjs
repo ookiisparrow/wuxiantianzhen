@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
+const territoryMod = await import(pathToFileURL(path.join(ROOT, "scripts/check-stitch-territory.mjs")).href);
+const autoMergeMod = await import(pathToFileURL(path.join(ROOT, "scripts/stitch-auto-merge.mjs")).href);
+const hygieneMod = await import(pathToFileURL(path.join(ROOT, "scripts/audit/test-hygiene.mjs")).href);
+const insightsMod = await import(pathToFileURL(path.join(ROOT, "scripts/stitch-intake-insights.mjs")).href);
+
+const {
+  classifyPrActorAndBranch,
+  evaluateStitchTerritoryDiff,
+  isTerritorySAllowedPath,
+  loadStitchTerritoryConfig,
+} = territoryMod;
+const { compileCodeownersPattern, parseCodeownersPatterns } = autoMergeMod;
+const { EXACT_SYNCED_GENERATED_FILES } = hygieneMod;
+const { buildBlueprintCardsFromInsights, loadFormalModelFileMap } = insightsMod;
+
+function resolveLocalImport(fromFile, spec) {
+  if (!spec.startsWith(".")) return null;
+  const base = path.resolve(path.dirname(path.join(ROOT, fromFile)), spec);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.js`,
+    `${base}.mjs`,
+    path.join(base, "index.ts"),
+    path.join(base, "index.js"),
+    base.replace(/\.js$/, ".ts"),
+    base.replace(/\.mjs$/, ".ts"),
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      return path.relative(ROOT, cand).replace(/\\/g, "/");
+    }
+  }
+  return null;
+}
+
+function collectFormalWatchedFiles() {
+  const formalDir = path.join(ROOT, "scripts/formal");
+  const watched = new Set();
+  const seed = new Set();
+  for (const name of fs.readdirSync(formalDir).sort()) {
+    if (!/^check-[a-z0-9-]+\.mjs$/.test(name)) continue;
+    const src = fs.readFileSync(path.join(formalDir, name), "utf8");
+    for (const blockMatch of src.matchAll(/(?:COVERED_FILES|TIER1_ALLOWED_SUPPORT_IMPORTS)\s*=[\s\S]*?\[([\s\S]*?)\]/g)) {
+      for (const strMatch of blockMatch[1].matchAll(/"([^"]+)"/g)) {
+        watched.add(strMatch[1]);
+        seed.add(strMatch[1]);
+      }
+    }
+    for (const tier2Match of src.matchAll(/file\s*:\s*"([^"]+)"/g)) {
+      watched.add(tier2Match[1]);
+      seed.add(tier2Match[1]);
+    }
+  }
+
+  const queue = [...seed];
+  const visited = new Set();
+  const importRe = /(?:from\s+["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']\s*\))/g;
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur || visited.has(cur)) continue;
+    visited.add(cur);
+    if (!cur.startsWith("packages/cloud/src/") && !cur.startsWith("packages/shared/src/")) continue;
+    const abs = path.join(ROOT, cur);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const text = fs.readFileSync(abs, "utf8");
+    for (const m of text.matchAll(importRe)) {
+      const target = resolveLocalImport(cur, m[1] || m[2]);
+      if (target && (target.startsWith("packages/cloud/src/") || target.startsWith("packages/shared/src/"))) {
+        watched.add(target);
+        if (!visited.has(target)) queue.push(target);
+      }
+    }
+  }
+  return watched;
+}
+
+test("Territory S is strictly disjoint from all 6 formal models (incl. transitive closures), synced generated files, and CODEOWNERS", () => {
+  const config = loadStitchTerritoryConfig(ROOT);
+  const codeownersText = fs.readFileSync(path.join(ROOT, ".github/CODEOWNERS"), "utf8");
+  const codeownersMatchers = parseCodeownersPatterns(codeownersText).map((pattern) => ({
+    pattern,
+    re: compileCodeownersPattern(pattern),
+  }));
+  const matchesCodeowners = (relPath) => codeownersMatchers.some((m) => m.re.test(relPath));
+
+  const formalWatched = collectFormalWatchedFiles();
+  assert.ok(formalWatched.size >= 30, `Expected >= 30 formal watched files, got ${formalWatched.size}`);
+  for (const rel of formalWatched) {
+    assert.equal(isTerritorySAllowedPath(rel, config), false, `Formal watched file must NOT be in Territory S: ${rel}`);
+    assert.equal(matchesCodeowners(rel), true, `Formal watched file must be covered by CODEOWNERS: ${rel}`);
+  }
+
+  for (const rel of EXACT_SYNCED_GENERATED_FILES) {
+    assert.equal(isTerritorySAllowedPath(rel, config), false, `Synced generated file must NOT be in Territory S: ${rel}`);
+    assert.equal(matchesCodeowners(rel), true, `Synced generated file must be covered by CODEOWNERS: ${rel}`);
+  }
+
+  const tracked = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" })
+    .split(/\r?\n/)
+    .filter(Boolean);
+  let allowedCount = 0;
+  for (const rel of tracked) {
+    if (!isTerritorySAllowedPath(rel, config)) continue;
+    allowedCount += 1;
+    assert.equal(
+      matchesCodeowners(rel),
+      false,
+      `Territory S file must NOT be blocked by CODEOWNERS so auto-merge works: ${rel}`,
+    );
+  }
+  assert.ok(allowedCount > 20, `Expected >20 tracked Territory S files, got ${allowedCount}`);
+});
+
+test("Gate-0 stitch territory evaluator enforces identity binding, allowlist, immutable baseline tests, budgets, and forbidden tokens", () => {
+  const config = loadStitchTerritoryConfig(ROOT);
+
+  // Non-Stitch PR passes through untouched
+  const nonStitch = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "feat(cloud): add route",
+    authorLogin: "ookiisparrow",
+    headRef: "feat/my-change",
+    files: [{ filename: "packages/cloud/src/kit/ledger.ts", status: "modified", additions: 100, deletions: 0 }],
+    config,
+  });
+  assert.equal(nonStitch.ok, true);
+  assert.equal(nonStitch.isStitch, false);
+
+  // Identity spoofing / preserved branch rejections
+  assert.equal(
+    classifyPrActorAndBranch({ authorLogin: "evil-user", headRef: "stitch/fake", config }).ok,
+    false,
+  );
+  assert.equal(
+    classifyPrActorAndBranch({ authorLogin: "google-labs-stitch[bot]", headRef: "feat/sneaky", config }).ok,
+    false,
+  );
+  assert.equal(
+    classifyPrActorAndBranch({ authorLogin: "google-labs-stitch[bot]", headRef: "stitch/pr-assets", config }).ok,
+    false,
+  );
+
+  // Valid Territory S PR with newly added test file passes
+  const valid = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "fix(admin): add accessible label",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/fix-admin-a11y",
+    files: [
+      { filename: "packages/admin/src/views/settingsViews.js", status: "modified", additions: 6, deletions: 2, patch: "+// label" },
+      { filename: "packages/admin/src/__tests__/new_a11y.test.ts", status: "added", additions: 80, deletions: 0, patch: "+test('a', () => {});" },
+    ],
+    changedFilesCount: 2,
+    config,
+  });
+  assert.equal(valid.ok, true, JSON.stringify(valid));
+  assert.equal(valid.netProdLines, 4);
+
+  // Modifying baseline existing test file is rejected
+  const modTest = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "fix(admin): adjust test",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/mod-test",
+    files: [
+      { filename: "packages/admin/src/__tests__/adminAndClients.test.ts", status: "modified", additions: 1, deletions: 1, patch: "+// edit" },
+    ],
+    config,
+  });
+  assert.equal(modTest.ok, false);
+  assert.ok(modTest.violations.some((v) => v.rule === "existing-test-immutable"));
+
+  // Embedded admin security/bridge files are outside Territory S
+  for (const denied of [
+    "packages/admin/src/safeHtml.js",
+    "packages/admin/src/workstationClient.js",
+    "packages/admin/src/controllers/workstationBridgeController.js",
+    "packages/admin/src/sharedDoudianRules.js",
+    "package.json",
+    "packages/cloud/src/services/buyerMall.ts",
+    "scripts/formal/check-order-split-stock.mjs",
+  ]) {
+    const res = evaluateStitchTerritoryDiff({
+      rootDir: ROOT,
+      title: "fix(ui): touch denied",
+      authorLogin: "google-labs-stitch[bot]",
+      headRef: "stitch/touch-denied",
+      files: [{ filename: denied, status: "modified", additions: 1, deletions: 1, patch: "+x" }],
+      config,
+    });
+    assert.equal(res.ok, false, `Expected ${denied} to be blocked`);
+    assert.ok(res.violations.some((v) => v.rule === "outside-territory-s"));
+  }
+
+  // Entropy refactor PR enforces netProdLines <= 0
+  const badRefactor = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "refactor(admin): tidy css",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/refactor-css",
+    files: [{ filename: "packages/admin/src/styles.css", status: "modified", additions: 5, deletions: 2, patch: "+.a {}" }],
+    config,
+  });
+  assert.equal(badRefactor.ok, false);
+  assert.ok(badRefactor.violations.some((v) => v.rule === "entropy-net-growth"));
+
+  const goodRefactor = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "refactor(admin): remove dead css",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/refactor-dead-css",
+    files: [{ filename: "packages/admin/src/styles.css", status: "modified", additions: 0, deletions: 10, patch: "-.dead {}" }],
+    config,
+  });
+  assert.equal(goodRefactor.ok, true, JSON.stringify(goodRefactor));
+
+  // Forbidden suppression and formal pin tokens
+  const badPatch = evaluateStitchTerritoryDiff({
+    rootDir: ROOT,
+    title: "fix(admin): suppress",
+    authorLogin: "google-labs-stitch[bot]",
+    headRef: "stitch/bad-patch",
+    files: [
+      {
+        filename: "packages/admin/src/styles.css",
+        status: "modified",
+        additions: 6,
+        deletions: 0,
+        patch: [
+          "+// oxlint-disable-next-line",
+          "+// @ts-ignore",
+          "+// @wxtz-allow-swallow",
+          "+const x = y as any;",
+          "+test.skip('x', () => {});",
+          "+export const SYNC_COMMIT = 'abc1234';",
+        ].join("\n"),
+      },
+    ],
+    config,
+  });
+  assert.equal(badPatch.ok, false);
+  const rules = new Set(badPatch.violations.map((v) => v.rule));
+  assert.ok(rules.has("forbidden-lint-suppression"));
+  assert.ok(rules.has("forbidden-ts-suppression"));
+  assert.ok(rules.has("forbidden-swallow-suppression"));
+  assert.ok(rules.has("forbidden-as-any"));
+  assert.ok(rules.has("forbidden-test-skip"));
+  assert.ok(rules.has("forbidden-formal-sync-pin"));
+});
+
+test("stitch-intake-insights infers formalModels and sets allowNetGrowth=false for entropy cards", () => {
+  const modelMap = loadFormalModelFileMap(ROOT);
+  const cards = buildBlueprintCardsFromInsights(
+    ROOT,
+    [
+      {
+        id: "ent-1",
+        title: "Remove dead helpers in buyerMall",
+        summary: "Shrink wxtz-api bundle",
+        files: ["packages/cloud/src/services/buyerMall.ts"],
+        category: "entropy",
+      },
+    ],
+    { modelFilesMap: modelMap },
+  );
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].allowNetGrowth, false);
+  assert.equal(cards[0].requiresHumanGate, true);
+  assert.ok(cards[0].formalModels.includes("order-split-stock"));
+  assert.ok(cards[0].formalModels.includes("webhook-out-of-order"));
+});
+
+test("verify.yml and ai-review.yml wire Gate 0 before install/review while keeping Ruleset job names stable", () => {
+  const verifyYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
+  assert.equal((verifyYaml.match(/node scripts\/check-stitch-territory\.mjs/g) ?? []).length, 3);
+  const aiYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/ai-review.yml"), "utf8");
+  assert.equal((aiYaml.match(/node scripts\/check-stitch-territory\.mjs/g) ?? []).length, 1);
+});

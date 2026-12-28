@@ -49,7 +49,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
 2. 先运行 `./scripts/with-node.sh gh auth status` 校验 GitHub CLI 鉴权与 TLS 连通性（严禁用 `curl` 等绕过 `gh` 来掩盖失败）：
    - 退出码为 0 时记 `ghAuthOk: true`、`ghAuthError: null`；
    - 退出码非 0 时记 `ghAuthOk: false`、`ghAuthError` 填真实 stderr 摘要，可直接令 `openPrs: []` 并继续收集其余只读字段后立刻 `finish`。
-3. 仅当 `ghAuthOk` 为 `true` 时，运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
+3. 仅当 `ghAuthOk` 为 `true` 时，运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,files` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
 4. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
 5. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
 6. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""
@@ -101,8 +101,12 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
         active_manifest,
         max_parallel=cfg["maxParallel"],
         only_ids=cfg["onlyCardIds"],
+        open_prs=preflight["openPrs"],
+        repo_root=_REPO_ROOT,
     )
-    owned_prs, foreign_prs = planner.classify_open_prs(preflight["openPrs"], next_wave)
+    owned_prs, isolated_stitch, foreign_prs = planner.classify_open_prs_for_brakes(
+        preflight["openPrs"], next_wave, repo_root=_REPO_ROOT
+    )
     brake = planner.evaluate_brakes(
         manifest=active_manifest,
         open_prs=preflight["openPrs"],
@@ -119,7 +123,7 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
     log(f"origin/main SHA: {preflight['originMainSha']}")
     log(f"isCloudDevbox: {preflight['isCloudDevbox']}")
     log(f"ghAuthOk: {preflight.get('ghAuthOk', True)}")
-    log(f"openPrs: {len(preflight['openPrs'])} (owned={len(owned_prs)}, foreign={len(foreign_prs)})")
+    log(f"openPrs: {len(preflight['openPrs'])} (owned={len(owned_prs)}, isolatedStitch={len(isolated_stitch)}, foreign={len(foreign_prs)})")
     log(f"persistedState: attempts={persisted['cardAttempts']}, growthStreak={persisted['consecutiveNetLineGrowth']}")
     log(
         "nextWave:",
@@ -429,8 +433,12 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             active_manifest,
             max_parallel=cfg["maxParallel"],
             only_ids=cfg["onlyCardIds"],
+            open_prs=preflight["openPrs"],
+            repo_root=_REPO_ROOT,
         )
-        owned_prs, foreign_prs = planner.classify_open_prs(preflight["openPrs"], next_wave_all)
+        owned_prs, _, foreign_prs = planner.classify_open_prs_for_brakes(
+            preflight["openPrs"], next_wave_all, repo_root=_REPO_ROOT
+        )
         if foreign_prs:
             brake = planner.evaluate_brakes(
                 manifest=active_manifest,
@@ -630,6 +638,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             max_parallel=cfg["maxParallel"],
             only_ids=cfg["onlyCardIds"],
             exclude_ids=set(exhausted_ids),
+            open_prs=preflight["openPrs"],
+            repo_root=_REPO_ROOT,
         )
         brake = planner.evaluate_brakes(
             manifest=active_manifest,

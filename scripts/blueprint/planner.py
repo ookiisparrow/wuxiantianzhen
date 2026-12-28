@@ -95,6 +95,26 @@ PREFLIGHT_SCHEMA: dict[str, Any] = {
                     "title": {"type": "string"},
                     "url": {"type": "string"},
                     "headRefName": {"type": "string"},
+                    "baseRefName": {"type": "string"},
+                    "isDraft": {"type": "boolean"},
+                    "isCrossRepository": {"type": "boolean"},
+                    "authorLogin": {"type": "string"},
+                    "author": {
+                        "type": "object",
+                        "properties": {
+                            "login": {"type": "string"},
+                        },
+                    },
+                    "changedFiles": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": ["object", "string"],
+                        },
+                    },
                 },
             },
         },
@@ -401,6 +421,130 @@ def export_run_tsv(db_path: Path, blueprint_id: str, tsv_path: Path) -> None:
         lines.append("\t".join(_sanitize_tsv_cell(row.get(col)) for col in TSV_COLUMNS))
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, tsv_path)
+
+
+def load_stitch_territory(repo_root: Path | None) -> dict[str, Any] | None:
+    if repo_root is None:
+        return None
+    cfg_path = repo_root / "scripts" / "stitch-territory.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) and parsed.get("schemaVersion") == 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _normalize_territory_path(raw_path: Any) -> str:
+    if not isinstance(raw_path, str):
+        return ""
+    cleaned = raw_path.strip().replace("\\", "/")
+    while cleaned.startswith("./") or cleaned.startswith("/"):
+        cleaned = cleaned[2:] if cleaned.startswith("./") else cleaned[1:]
+    while "//" in cleaned:
+        cleaned = cleaned.replace("//", "/")
+    if not cleaned:
+        return ""
+    parts = cleaned.split("/")
+    if any(p in ("..", ".git", "") for p in parts):
+        return ""
+    return cleaned
+
+
+def is_territory_s_allowed_path(raw_path: Any, territory: dict[str, Any] | None) -> bool:
+    if not territory:
+        return False
+    rel = _normalize_territory_path(raw_path)
+    if not rel:
+        return False
+    denied_exact = territory.get("deniedExactPaths") or []
+    denied_prefixes = territory.get("deniedPrefixes") or []
+    if rel in denied_exact or any(rel.startswith(p) for p in denied_prefixes):
+        return False
+    allowed_exact = territory.get("allowedExactPaths") or []
+    allowed_prefixes = territory.get("allowedPrefixes") or []
+    return rel in allowed_exact or any(rel.startswith(p) for p in allowed_prefixes)
+
+
+def _extract_pr_file_paths(pr: dict[str, Any]) -> list[str] | None:
+    raw = pr.get("changedFiles") if isinstance(pr.get("changedFiles"), list) else pr.get("files")
+    if not isinstance(raw, list):
+        return None
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("path"), str):
+            out.append(item["path"])
+        elif isinstance(item, dict) and isinstance(item.get("filename"), str):
+            out.append(item["filename"])
+        else:
+            return None
+    return out
+
+
+def is_verified_territory_s_stitch_pr(pr: Any, territory: dict[str, Any] | None) -> bool:
+    if not isinstance(pr, dict) or not territory:
+        return False
+    if pr.get("isCrossRepository") is True:
+        return False
+    base_ref = pr.get("baseRefName")
+    if isinstance(base_ref, str) and base_ref.strip() and base_ref.strip() != "main":
+        return False
+    author_raw = pr.get("authorLogin")
+    if not isinstance(author_raw, str) or not author_raw.strip():
+        author_obj = pr.get("author")
+        author_raw = author_obj.get("login") if isinstance(author_obj, dict) else ""
+    author_norm = str(author_raw or "").strip().lower()
+    bot_logins = [str(s).lower() for s in (territory.get("stitchBotLogins") or [])]
+    if author_norm not in bot_logins:
+        return False
+    head_ref = str(pr.get("headRefName") or "").strip()
+    prefix = str(territory.get("stitchBranchPrefix") or "stitch/")
+    preserved = territory.get("preservedStitchBranches") or []
+    if not head_ref.startswith(prefix) or head_ref in preserved:
+        return False
+    files = _extract_pr_file_paths(pr)
+    max_files = int((territory.get("budgets") or {}).get("maxChangedFiles", 8))
+    if not files or len(files) > max_files:
+        return False
+    return all(is_territory_s_allowed_path(p, territory) for p in files)
+
+
+def _card_overlaps_stitch_pr(card: dict[str, Any], pr_files: list[str]) -> bool:
+    card_paths = [
+        *[p for p in (card.get("touchPaths") or []) if _is_nonempty_str(p)],
+        *[p for p in (card.get("localTests") or []) if _is_nonempty_str(p)],
+    ]
+    return paths_overlap(card_paths, pr_files)
+
+
+def classify_open_prs_for_brakes(
+    open_prs: list[dict[str, Any]],
+    next_cards: list[dict[str, Any]] | None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
+    owned, foreign = classify_open_prs(open_prs, next_cards)
+    if not foreign:
+        return owned, [], []
+    territory = load_stitch_territory(repo_root)
+    if not territory:
+        return owned, [], foreign
+    isolated_stitch: list[dict[str, Any]] = []
+    blocking_foreign: list[dict[str, Any]] = []
+    cards_to_check = next_cards or []
+    for pr in foreign:
+        if not is_verified_territory_s_stitch_pr(pr, territory):
+            blocking_foreign.append(pr)
+            continue
+        pr_files = _extract_pr_file_paths(pr) or []
+        if any(_card_overlaps_stitch_pr(card, pr_files) for card in cards_to_check):
+            blocking_foreign.append(pr)
+        else:
+            isolated_stitch.append(pr)
+    return owned, isolated_stitch, blocking_foreign
 
 
 def classify_open_prs(
@@ -931,6 +1075,8 @@ def select_next_wave(
     max_parallel: int = 1,
     only_ids: set[str] | None = None,
     exclude_ids: set[str] | None = None,
+    open_prs: list[dict[str, Any]] | None = None,
+    repo_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     errors = validate_manifest(manifest)
     if errors:
@@ -950,7 +1096,22 @@ def select_next_wave(
         if all(status_by_id.get(dep) == "done" for dep in card["dependsOn"]):
             candidates.append(card)
 
-    if not candidates or max_parallel == 1:
+    if not candidates:
+        return []
+
+    if open_prs:
+        territory = load_stitch_territory(repo_root)
+        stitch_files: list[str] = []
+        if territory:
+            for pr in open_prs:
+                if is_verified_territory_s_stitch_pr(pr, territory):
+                    stitch_files.extend(_extract_pr_file_paths(pr) or [])
+        if stitch_files:
+            disjoint = [c for c in candidates if not _card_overlaps_stitch_pr(c, stitch_files)]
+            overlapping = [c for c in candidates if _card_overlaps_stitch_pr(c, stitch_files)]
+            candidates = disjoint if disjoint else overlapping[:1]
+
+    if max_parallel == 1:
         return candidates[:1]
 
     selected: list[dict[str, Any]] = []
@@ -996,7 +1157,7 @@ def evaluate_brakes(
     cards_by_id = {c["id"]: c for c in manifest.get("cards", []) if isinstance(c, dict) and "id" in c}
 
     if open_prs:
-        _, foreign_prs = classify_open_prs(open_prs, next_cards)
+        _, _, foreign_prs = classify_open_prs_for_brakes(open_prs, next_cards, repo_root=repo_root)
         if foreign_prs:
             pr_nums = [str(p.get("number", "?")) for p in foreign_prs]
             return {

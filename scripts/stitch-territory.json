@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "stitchBotLogins": [
+    "google-labs-stitch[bot]",
+    "app/google-labs-stitch",
+    "google-labs-stitch"
+  ],
+  "stitchBranchPrefix": "stitch/",
+  "preservedStitchBranches": [
+    "stitch/pr-assets"
+  ],
+  "allowedExactPaths": [
+    "packages/admin/index.html",
+    "packages/mp-weaver/app.wxss",
+    "packages/mp-weaver/utils/format.ts",
+    "packages/mp-weaver/utils/pageKit.ts",
+    "packages/mp-buyer/app.wxss"
+  ],
+  "allowedPrefixes": [
+    "packages/admin/src/",
+    "packages/mp-weaver/pages/",
+    "packages/mp-weaver/components/",
+    "packages/mp-weaver/assets/",
+    "packages/mp-weaver/__tests__/",
+    "packages/mp-buyer/pages/",
+    "packages/mp-buyer/components/",
+    "packages/mp-buyer/__tests__/"
+  ],
+  "deniedExactPaths": [
+    "packages/admin/src/safeHtml.js",
+    "packages/admin/src/safeHtml.d.ts",
+    "packages/admin/src/workstationClient.js",
+    "packages/admin/src/adminTypes.d.ts",
+    "packages/admin/src/douyinCsvParse.d.ts",
+    "packages/admin/src/sharedDoudianRules.js",
+    "packages/admin/src/sharedDoudianRules.d.ts",
+    "packages/admin/src/sharedDoudianCsvParse.js",
+    "packages/admin/src/sharedDoudianCsvParse.d.ts",
+    "packages/admin/src/controllers/workstationBridgeController.js"
+  ],
+  "deniedPrefixes": [],
+  "testDirPrefixes": [
+    "packages/admin/src/__tests__/",
+    "packages/mp-weaver/__tests__/",
+    "packages/mp-buyer/__tests__/"
+  ],
+  "budgets": {
+    "maxChangedFiles": 8,
+    "maxNetProdLinesDefault": 40,
+    "maxNetProdLinesEntropyTypes": 0,
+    "entropyCommitTypes": ["refactor", "chore"]
+  }
+}

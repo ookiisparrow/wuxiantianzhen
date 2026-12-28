@@ -1833,6 +1833,79 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             self.assertIn("x509", summary)
             self.assertEqual(exec_calls, 0)
 
+    def test_territory_s_stitch_pr_coexists_and_routes_around_overlapping_card(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        card_admin = _make_card("C-ADMIN", touch_paths=["packages/admin/src/views/settingsViews.js"])
+        card_cloud = _make_card("C-CLOUD", touch_paths=["packages/cloud/src/services/dispatch.ts"])
+        manifest = _make_manifest([card_admin, card_cloud])
+
+        valid_stitch_pr = {
+            "number": 501,
+            "title": "fix(admin): add aria label",
+            "url": "https://example/501",
+            "headRefName": "stitch/fix-admin-aria",
+            "baseRefName": "main",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "author": {"login": "google-labs-stitch[bot]"},
+            "files": [{"path": "packages/admin/src/views/settingsViews.js"}],
+        }
+
+        # Valid Territory-S Stitch PR causes select_next_wave to route around C-ADMIN and pick C-CLOUD
+        picked = planner.select_next_wave(
+            manifest,
+            max_parallel=1,
+            open_prs=[valid_stitch_pr],
+            repo_root=repo_root,
+        )
+        self.assertEqual([c["id"] for c in picked], ["C-CLOUD"])
+        brake = planner.evaluate_brakes(
+            manifest=manifest,
+            open_prs=[valid_stitch_pr],
+            completed_receipts=[],
+            card_attempts={},
+            next_cards=picked,
+            repo_root=repo_root,
+        )
+        self.assertFalse(brake["stop"])
+
+        # When only the overlapping card is ready, evaluate_brakes stops with OPEN_PR_EXISTS
+        only_admin = _make_manifest([card_admin])
+        picked_overlap = planner.select_next_wave(
+            only_admin,
+            max_parallel=1,
+            open_prs=[valid_stitch_pr],
+            repo_root=repo_root,
+        )
+        self.assertEqual([c["id"] for c in picked_overlap], ["C-ADMIN"])
+        brake_overlap = planner.evaluate_brakes(
+            manifest=only_admin,
+            open_prs=[valid_stitch_pr],
+            completed_receipts=[],
+            card_attempts={},
+            next_cards=picked_overlap,
+            repo_root=repo_root,
+        )
+        self.assertTrue(brake_overlap["stop"])
+        self.assertEqual(brake_overlap["code"], "OPEN_PR_EXISTS")
+
+        # Out-of-bounds Stitch PR (like #178) ALWAYS stops with OPEN_PR_EXISTS
+        bad_stitch_pr = {
+            **valid_stitch_pr,
+            "number": 178,
+            "files": [{"path": "packages/cloud/src/services/buyerMall.ts"}],
+        }
+        brake_bad = planner.evaluate_brakes(
+            manifest=manifest,
+            open_prs=[bad_stitch_pr],
+            completed_receipts=[],
+            card_attempts={},
+            next_cards=[card_cloud],
+            repo_root=repo_root,
+        )
+        self.assertTrue(brake_bad["stop"])
+        self.assertEqual(brake_bad["code"], "OPEN_PR_EXISTS")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,10 @@ jobs:
         with:
           node-version-file: ".nvmrc"
 
+      - name: Enforce Stitch Loop territory hard-wall (Gate 0)
+        if: steps.check-secret.outputs.skip != 'true'
+        run: node scripts/check-stitch-territory.mjs
+
       - name: Run AI PR review
         if: steps.check-secret.outputs.skip != 'true'
         continue-on-error: true

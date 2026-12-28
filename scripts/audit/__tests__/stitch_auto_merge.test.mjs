@@ -14,8 +14,10 @@ const prMergeMod = await import(pathToFileURL(path.join(ROOT, "scripts/pr-merge.
 
 const {
   CORE_DOMAIN_PROTECTED_FILES,
+  deleteRemoteStitchBranch,
   evaluateAndMaybeMergePr,
   evaluateProtectedChanges,
+  maybeSyncOldestBehindStitchPr,
   parseCodeownersPatterns,
   parseStitchAutoMergeArgs,
   resolveCandidatePrNumbers,
@@ -60,9 +62,10 @@ function makePr(overrides = {}) {
     mergeable: true,
     mergeable_state: "clean",
     changed_files: 1,
+    user: { login: "google-labs-stitch[bot]", type: "Bot" },
     head: {
       sha: HEAD_SHA,
-      ref: "feat/stitch-polish-table",
+      ref: "stitch/polish-table",
       repo: { full_name: OWNER_REPO, fork: false },
     },
     base: {
@@ -118,7 +121,7 @@ function makeDeepseekComment(headSha = HEAD_SHA, overrides = {}) {
 
 function createMockGh({
   prResponses,
-  files = [{ filename: "packages/admin/src/views/demo.js", patch: "+const x = 1;" }],
+  files = [{ filename: "packages/admin/src/views/demo.js", status: "modified", additions: 1, deletions: 0, patch: "+const x = 1;" }],
   checkRuns = makeAllGreenCheckRuns(),
   comments = [makeDeepseekComment()],
   mergeError = null,
@@ -132,6 +135,9 @@ function createMockGh({
     if (args[0] === "pr" && args[1] === "merge") {
       if (mergeError) throw mergeError;
       return "Merged";
+    }
+    if (args[0] === "api" && args[1] === "-X") {
+      return "{}";
     }
     const endpoint = args[args.length - 1];
     if (endpoint.includes("/pulls/") && endpoint.includes("/files")) {
@@ -260,20 +266,47 @@ test("evaluateProtectedChanges blocks all CODEOWNERS paths, archive, ratchet bas
     false,
   );
 
-  // Regular low-risk files pass
+  // Regular Territory-S low-risk files pass
   const okRes = evaluateProtectedChanges({
     rootDir: ROOT,
     files: [
       { filename: "packages/admin/src/views/demo.js", patch: "+export const ok = true;" },
       { filename: "packages/mp-weaver/pages/home/index.ts", patch: "+export const label = 'ok';" },
-      { filename: "scripts/audit-prepaid-yarn.ts", patch: "+// sibling file outside scripts/audit/" },
+      { filename: "packages/admin/src/styles.css", patch: "+.demo { color: inherit; }" },
     ],
     changedFilesCount: 3,
   });
   assert.equal(okRes.ok, true, JSON.stringify(okRes));
+
+  // Sibling scripts outside scripts/audit/ are now blocked via CODEOWNERS /scripts/
+  const scriptRes = evaluateProtectedChanges({
+    rootDir: ROOT,
+    files: [{ filename: "scripts/audit-prepaid-yarn.ts", patch: "+// edit" }],
+    changedFilesCount: 1,
+  });
+  assert.equal(scriptRes.ok, false);
 });
 
-test("resolveCandidatePrNumbers skips forks/non-success/non-PR events and falls back to pulls API when pull_requests is empty", () => {
+test("resolveCandidatePrNumbers accepts success/failure workflow_run, skips forks/cancelled/non-PR events, and falls back to pulls API", () => {
+  const cancelledRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "Verify",
+        conclusion: "cancelled",
+        event: "pull_request",
+        head_sha: HEAD_SHA,
+        head_repository: { full_name: OWNER_REPO },
+      },
+    },
+    execGh: () => {
+      throw new Error("should not call gh");
+    },
+  });
+  assert.deepEqual(cancelledRun.prNumbers, []);
+  assert.match(cancelledRun.skipReason ?? "", /非 success\/failure/);
+
   const failedRun = resolveCandidatePrNumbers({
     ownerRepo: OWNER_REPO,
     eventName: "workflow_run",
@@ -284,14 +317,14 @@ test("resolveCandidatePrNumbers skips forks/non-success/non-PR events and falls 
         event: "pull_request",
         head_sha: HEAD_SHA,
         head_repository: { full_name: OWNER_REPO },
+        pull_requests: [{ number: 399, head: { sha: HEAD_SHA } }],
       },
     },
     execGh: () => {
       throw new Error("should not call gh");
     },
   });
-  assert.deepEqual(failedRun.prNumbers, []);
-  assert.match(failedRun.skipReason ?? "", /非 success/);
+  assert.deepEqual(failedRun.prNumbers, [399]);
 
   const forkRun = resolveCandidatePrNumbers({
     ownerRepo: OWNER_REPO,
@@ -406,11 +439,6 @@ test("evaluateAndMaybeMergePr skips cleanly on draft, fork, conflict, pending Ve
       expectedStage: "stale-event",
     },
     {
-      label: "protected core ledger file",
-      mock: { files: [{ filename: "packages/cloud/src/kit/ledger.ts", patch: "+// touch" }] },
-      expectedStage: "protected-path",
-    },
-    {
       label: "incomplete Verify jobs (2/3)",
       mock: { checkRuns: makeAllGreenCheckRuns().filter((r) => r.name !== REQUIRED_VERIFY_CHECKS[2]) },
       expectedStage: "verify-ci",
@@ -462,4 +490,74 @@ test("evaluateAndMaybeMergePr skips cleanly on draft, fork, conflict, pending Ve
       );
     }
   }
+});
+
+test("evaluateAndMaybeMergePr enforces Stitch identity, auto-closes violations, preserves stitch/pr-assets, yields to primary PRs, and FIFO-syncs behind PRs via sync token", () => {
+  // Non-Stitch PR is skipped cleanly
+  const nonStitchMock = createMockGh({
+    prResponses: makePr({ user: { login: "ookiisparrow", type: "User" }, head: { sha: HEAD_SHA, ref: "feat/mainline", repo: { full_name: OWNER_REPO, fork: false } } }),
+  });
+  const nonStitchRes = evaluateAndMaybeMergePr(ROOT, { ownerRepo: OWNER_REPO, prNumber: 201, execGh: nonStitchMock.execGh, sleep: () => {} });
+  assert.equal(nonStitchRes.action, "skip");
+  assert.equal(nonStitchRes.stage, "not-stitch-pr");
+
+  // Out-of-bounds Stitch PR is closed and its stitch/* branch deleted even when CI failed
+  const badMock = createMockGh({
+    files: [{ filename: "packages/cloud/src/services/buyerMall.ts", status: "modified", additions: 2, deletions: 2, patch: "+// touch" }],
+  });
+  const badRes = evaluateAndMaybeMergePr(ROOT, { ownerRepo: OWNER_REPO, prNumber: 178, execGh: badMock.execGh, sleep: () => {} });
+  assert.equal(badRes.action, "closed-violation");
+  assert.equal(badRes.stage, "territory-violation");
+  assert.equal(badRes.deletedBranch, true);
+  assert.ok(badMock.calls.some((c) => c[0] === "api" && c[1] === "-X" && c[2] === "PATCH" && c[3].includes("/pulls/178")));
+  assert.ok(badMock.calls.some((c) => c[0] === "api" && c[1] === "-X" && c[2] === "DELETE" && c[3].includes("stitch%2Fpolish-table")));
+
+  // Preserved branch stitch/pr-assets is never deleted
+  const assetDel = deleteRemoteStitchBranch({
+    execGh: () => {
+      throw new Error("must not delete stitch/pr-assets");
+    },
+    ownerRepo: OWNER_REPO,
+    headRef: "stitch/pr-assets",
+    config: { stitchBranchPrefix: "stitch/", preservedStitchBranches: ["stitch/pr-assets"] },
+  });
+  assert.equal(assetDel.deleted, false);
+
+  // Yield to active primary PR
+  const yieldMock = createMockGh();
+  const yieldRes = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    openPrimaryPrs: [{ number: 305 }],
+    execGh: yieldMock.execGh,
+    sleep: () => {},
+  });
+  assert.equal(yieldRes.action, "skip");
+  assert.equal(yieldRes.stage, "yield-to-primary");
+
+  // Single-head FIFO sync uses execSyncGh only when no primary PR is open
+  const syncCalls = [];
+  const baseCalls = [];
+  const syncRes = maybeSyncOldestBehindStitchPr({
+    ownerRepo: OWNER_REPO,
+    behindCandidates: [
+      { prNumber: 209, headSha: HEAD_SHA, headRef: "stitch/b" },
+      { prNumber: 204, headSha: BASE_SHA, headRef: "stitch/a" },
+    ],
+    openPrimaryPrs: [],
+    execGh: (args) => {
+      baseCalls.push(args);
+      if (args[args.length - 1].includes("/comments")) return JSON.stringify([[]]);
+      return "{}";
+    },
+    execSyncGh: (args) => {
+      syncCalls.push(args);
+      return "{}";
+    },
+  });
+  assert.equal(syncRes.synced, true);
+  assert.equal(syncRes.prNumber, 204);
+  assert.equal(syncCalls.length, 1);
+  assert.ok(syncCalls[0][3].includes("/pulls/204/update-branch"));
+  assert.ok(baseCalls.some((c) => c[1] === "-X" && c[2] === "POST"));
 });
