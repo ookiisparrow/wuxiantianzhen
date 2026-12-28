@@ -1,0 +1,235 @@
+{
+  "$schema": "./blueprint-manifest.schema.json",
+  "schemaVersion": 1,
+  "blueprintId": "bp-11-headroom-and-debt",
+  "docPath": "docs/11-容量破顶与核心债务清零蓝图.md",
+  "mergeMode": "auto",
+  "brakes": {
+    "minCloudBundleHeadroomKiB": 15,
+    "maxConsecutiveNetLineGrowth": 2,
+    "maxAttemptsPerCard": 2,
+    "maxCardsPerRun": 7,
+    "maxWallSeconds": 21600,
+    "maxTotalTokens": 250000000
+  },
+  "cards": [
+    {
+      "id": "BP11-01",
+      "title": "云包契约与索引表字面量减熵破顶",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": false,
+      "dependsOn": [],
+      "touchPaths": [
+        "packages/shared/src/indexes.ts",
+        "packages/shared/src/contracts/metaContracts.ts",
+        "packages/cloud/src/runtime/payloadValidatorSpecsAdmin.ts",
+        "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts"
+      ],
+      "referenceFiles": [
+        "scripts/check-contract-compat.mjs",
+        "scripts/build-cloud.mjs",
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts"
+      ],
+      "formalModels": ["blind-qc-sla"],
+      "localTests": [
+        "packages/cloud/src/__tests__/pr00_role_baseline_and_build.test.ts",
+        "packages/cloud/src/__tests__/cloud_contracts_parity.test.ts",
+        "packages/cloud/src/__tests__/architecture-guards.test.ts",
+        "packages/cloud/src/__tests__/wave1_t06_payload_validator_security.test.ts",
+        "packages/cloud/src/__tests__/bp10_05_protocol_epoch_and_contract_gate.test.ts"
+      ],
+      "branch": "refactor/bp11-01-cloud-bundle-slim",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-01",
+      "acceptanceSummary": "紧凑化 indexes.ts 强类型构造函数（保持运行时 CLOUD_INDEX_SPEC 深相等与 IndexedFieldFor<C> 字面量联合类型）；metaContracts.ts 抽取顶层 const 预设 Identifier（保留 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[0]）；payloadValidatorSpecsAdmin/Client.ts 抽取 S/N/B/A/O 与复用 spec Identifier（保留 payloadValidatorSpecsClient.ts 中 buyer.claimPassport 原文字面量行以兼容 CONTRACT_COMPAT_BYPASS_PROBES[1]）；压回 dist/cloud/wxtz-api <= 1,005,000 B（腾出 >= 18 KiB 余量），netProdLines < 0，同步 blind-qc-sla 形式化模型并以 Merge commit 合入。"
+    },
+    {
+      "id": "BP11-02",
+      "title": "云端蓝图驱动 cli.py/planner.py 与 stitch-intake-insights 加固",
+      "mode": "required",
+      "status": "todo",
+      "profile": "light",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP11-01"],
+      "touchPaths": [
+        "scripts/blueprint/cli.py",
+        "scripts/blueprint/planner.py",
+        "scripts/stitch-intake-insights.mjs",
+        ".agents/skills/run-blueprint/SKILL.md"
+      ],
+      "referenceFiles": [
+        "scripts/check-fix-feedback.mjs"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "scripts/blueprint/test_cli.py",
+        "scripts/blueprint/test_planner.py",
+        "scripts/audit/__tests__/stitch_territory_hard_wall.test.mjs"
+      ],
+      "branch": "fix/bp11-02-blueprint-cli-and-stitch-intake",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-02",
+      "acceptanceSummary": "Closes #191, Closes #194：cli.py verify_merged_receipt 对 rc not in (0, 1) 执行 Fail-Closed，record_card_result 在未合入或刹车时保留 worktree，prepare_worktree 拦截本地未推送分支，SKILL.md 补回模式 A 预算提醒；planner.py 强校验 isCrossRepository is False 与 baseRefName == \"main\"；stitch-intake-insights.mjs 做 id/branch 去重、0 覆盖路径 Fail-Closed、保留归一化 category。补齐先红后绿回归单测。"
+    },
+    {
+      "id": "BP11-03",
+      "title": "工作站 autopilotEngine.ts 减负破顶",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": false,
+      "dependsOn": ["BP11-01"],
+      "touchPaths": [
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/engine/riskAndHeartbeatOps.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts"
+      ],
+      "referenceFiles": [
+        "packages/workstation/src/engine/autopilotTypes.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/workstation/src/__tests__/workstation_resilience_regression.test.ts",
+        "packages/workstation/src/__tests__/auto_ship_swarm_r3_engine.test.ts",
+        "packages/workstation/src/__tests__/bp10_06_edge_pack_and_sentinel.test.ts",
+        "packages/workstation/src/__tests__/pr21a_wal_mutex_and_isolation.test.ts"
+      ],
+      "branch": "refactor/bp11-03-autopilot-engine-slim",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-03",
+      "acceptanceSummary": "消除 autopilotEngine.ts 内单用私有 this.st.* getter/setter 样板与薄透传包装（直接读写 this.st.* 或并入既有 riskAndHeartbeatOps.ts/scheduleAndDispatchOps.ts），不新增文件、不压单行凑行数，将 autopilotEngine.ts 从 1,188 行压至 <= 1,030 行且 netProdLines < 0。"
+    },
+    {
+      "id": "BP11-04",
+      "title": "工作站漂移断路器旁路、出站爆炸熔断持久化与预售禁用态闭环",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP11-03"],
+      "touchPaths": [
+        "packages/workstation/src/autopilotEngine.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/engine/blastBreaker.ts",
+        "packages/workstation/src/engine/cruiseAndStockOps.ts",
+        "packages/workstation/src/engine/scheduleAndDispatchOps.ts",
+        "packages/workstation/src/ego/in-page/listingAndAddressDom.ts",
+        "packages/cloud/src/kit/alerts.ts",
+        "packages/cloud/src/kit/resilience.ts"
+      ],
+      "referenceFiles": [
+        "packages/workstation/src/engine/autopilotTypes.ts"
+      ],
+      "formalModels": ["cron-lease-watchdog"],
+      "localTests": [
+        "packages/workstation/src/__tests__/bp10_04_workstation_blast_breaker.test.ts",
+        "packages/workstation/src/__tests__/bp10_06_edge_pack_and_sentinel.test.ts",
+        "packages/workstation/src/__tests__/pr06_clone_presale_sku_stock_remark.test.ts",
+        "packages/cloud/src/__tests__/bp10_04_quarantine_and_blast_breaker.test.ts"
+      ],
+      "branch": "fix/bp11-04-workstation-breakers-and-presale",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-04",
+      "acceptanceSummary": "Closes #161, Closes #154, Closes #143, Refs #155（排除 Territory S 的 packages/admin/src/f3b3Views.js）：修复自动同步地址绕过 addressModal 断路器与 awaitingConfirm 误标当日完成；SKU 大小写归一化、waveUsed 透传、tx 内紧急短信预算守卫、系统性 DB IO 低阈值结构化 warn、将 createFileBlastBreakerPersistence 接入 server.ts/autopilotEngine.ts；evalSelectShipMode 透传二级全款预售 disabled。补齐先红后绿回归单测，同步 cron-lease-watchdog 并以 Merge commit 合入。"
+    },
+    {
+      "id": "BP11-05",
+      "title": "projection.ts 动态键名 PII 脱敏与工单排除内部 alertSeverity 单",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP11-01"],
+      "touchPaths": [
+        "packages/cloud/src/runtime/projection.ts",
+        "packages/cloud/src/services/governance.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/runtime/routes/weaver.ts",
+        "packages/cloud/src/runtime/routes/buyer.ts"
+      ],
+      "formalModels": [],
+      "localTests": [
+        "packages/cloud/src/__tests__/router_and_security.test.ts",
+        "packages/cloud/src/__tests__/pr07_double_blind_emergency_bag_antiself_resale.test.ts"
+      ],
+      "branch": "fix/bp11-05-projection-pii-keys-and-ticket-isolation",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-05",
+      "acceptanceSummary": "Closes #105, Closes #103：projection.ts 在 scrubDetailValue、isSafeMapKey 与 isSafeMediaMapKey 拦截匹配 PII 值模式（手机号/证件/JWT/卡号）的对象键名；governance.ts listTickets 对非运营角色排除带 alertSeverity 的内部运维告警工单。补齐先红后绿回归单测。"
+    },
+    {
+      "id": "BP11-06",
+      "title": "微信渠道硬隔离、重新封袋取件世代单调递增与替换单号作废登记",
+      "mode": "required",
+      "status": "todo",
+      "profile": "heavy",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP11-01", "BP11-05"],
+      "touchPaths": [
+        "packages/shared/src/schemas.ts",
+        "packages/cloud/src/kit/orderLifecycle.ts",
+        "packages/cloud/src/services/buyerMall/sweeps.ts",
+        "packages/cloud/src/services/buyerMall/helpers.ts",
+        "packages/cloud/src/services/fulfillment.ts",
+        "packages/cloud/src/services/fulfillment/kuaidi100Webhook.ts",
+        "packages/cloud/src/services/fulfillment/pickupOps.ts",
+        "packages/cloud/src/services/fulfillment/sweeps.ts"
+      ],
+      "referenceFiles": [
+        "packages/cloud/src/services/buyerPortalService.ts"
+      ],
+      "formalModels": [
+        "blind-qc-sla",
+        "order-split-stock",
+        "payout-settlement",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/kuaidi100_stale_generation.test.ts",
+        "packages/cloud/src/__tests__/wave4_mp_healing_and_qc.test.ts",
+        "packages/cloud/src/__tests__/pr10_buyer_passport_repeat_intercept_pattern_ttl.test.ts"
+      ],
+      "branch": "fix/bp11-06-mp-channel-isolation-and-pickup-generation",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-06",
+      "acceptanceSummary": "Closes #121, Closes #123, Closes #71：未支付超时巡检、快递100 回调/超时巡检/报未上门与 listBuyerOrders 强隔离 mp_wechat（并从 listBuyerOrders 剥离 reservedStockDocId）；解耦取件世代与重试上限使 reseal 后世代单调递增不复用 _r0；kuaidi100Webhook settled_fee 与元数据替换单号记入 voidedTrackingNos。补齐先红后绿回归单测，同步 4 套 TLA+ 模型并以 Merge commit 合入。"
+    },
+    {
+      "id": "BP11-07",
+      "title": "CloudBase 稀疏唯一索引、回滚可靠性账单与 09:15 早报/探针收口",
+      "mode": "required",
+      "status": "todo",
+      "profile": "standard",
+      "allowNetGrowth": true,
+      "dependsOn": ["BP11-02"],
+      "touchPaths": [
+        "scripts/ensure-indexes.mjs",
+        "scripts/release-deploy.mjs",
+        "scripts/release-rollback.mjs",
+        "scripts/release-governor.mjs",
+        "scripts/post-deploy-probe.mjs",
+        "packages/cloud/src/services/systemOpsService.ts"
+      ],
+      "referenceFiles": [
+        "packages/shared/src/indexes.ts"
+      ],
+      "formalModels": [
+        "cron-lease-watchdog",
+        "order-split-stock",
+        "payout-settlement",
+        "webhook-out-of-order"
+      ],
+      "localTests": [
+        "packages/cloud/src/__tests__/release_deploy_interlock.test.ts",
+        "packages/cloud/src/__tests__/bp10_08_probe_and_morning_digest.test.ts"
+      ],
+      "branch": "fix/bp11-07-release-indexes-and-governor-hardening",
+      "requiresHumanGate": false,
+      "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-07",
+      "acceptanceSummary": "Closes #132, Closes #172, Closes #175, Closes #168, Closes #173：安全处理 CloudBase UpdateTable 缺少 Sparse 选项；release-rollback.mjs 默认落盘账本；release-governor.mjs 选取真实 red privacy 检查；release-deploy.mjs 精确标记 blockedAt 与逆序回滚注释；runDailyMorningDigest 增设窗口上界与空告警日完成标记；resolveProbeTokens 仅正式 envId 且无自定义 host 时回落本机正式凭证；单测隔离 temp rootDir 并补齐 --emergency-window-reason 正向断言。同步 4 套 TLA+ 模型并以 Merge commit 合入。"
+    }
+  ]
+}
