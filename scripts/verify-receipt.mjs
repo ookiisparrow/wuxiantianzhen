@@ -24,6 +24,7 @@ export const REQUIRED_VERIFY_STEPS = Object.freeze([
   "guard:env",
   "check:version",
   "check:shared-browser",
+  "check:contract-compat",
   "audit:ratchet",
   "check:test-hygiene",
   "check:formal-drift",
