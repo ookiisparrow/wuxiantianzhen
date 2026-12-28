@@ -183,10 +183,10 @@ test("W2C-1 (S4-1/S5-1/S8-1): re-enabling autopilot after stop() restarts all ti
 
     engine.updateConfig({ autopilotEnabled: true });
     assert.equal(engine.getSnapshot().config.autopilotEnabled, true);
-    const intern = engine as unknown as { timer?: unknown; dailyClockTimer?: unknown; heartbeatTimer?: unknown };
-    assert.ok(intern.timer);
-    assert.ok(intern.dailyClockTimer);
-    assert.ok(intern.heartbeatTimer);
+    const intern = engine as unknown as { st: { timer?: unknown; dailyClockTimer?: unknown; heartbeatTimer?: unknown } };
+    assert.ok(intern.st.timer);
+    assert.ok(intern.st.dailyClockTimer);
+    assert.ok(intern.st.heartbeatTimer);
 
     nowMs = Date.parse("2026-12-11T15:35:00+08:00");
     for (let m = 0; m < 10; m++) {
@@ -565,7 +565,7 @@ test("W2C-6 (S5-3): non-DOM riskPaused sets manualOnly=true, persists, and block
       const expRes = await engine.triggerExportAndIngest("orders");
       assert.equal(expRes.status, "needs_human_verify");
       assert.equal(engine.getSnapshot().riskPaused?.manualOnly, true);
-      assert.equal((engine as unknown as { riskRecoveryTimer?: unknown }).riskRecoveryTimer, undefined);
+      assert.equal((engine as unknown as { st: { riskRecoveryTimer?: unknown } }).st.riskRecoveryTimer, undefined);
       const probeRes = await engine.probeRiskRecovery();
       assert.deepEqual(probeRes, { recovered: false, reason: "manual_verify_required" });
       assert.ok(engine.getSnapshot().riskPaused);
@@ -587,7 +587,7 @@ test("W2C-6 (S5-3): non-DOM riskPaused sets manualOnly=true, persists, and block
     async ({ engine }) => {
       await assert.rejects(() => engine.executeDispatchWave(), /400012/);
       assert.equal(engine.getSnapshot().riskPaused?.manualOnly, true);
-      assert.equal((engine as unknown as { riskRecoveryTimer?: unknown }).riskRecoveryTimer, undefined);
+      assert.equal((engine as unknown as { st: { riskRecoveryTimer?: unknown } }).st.riskRecoveryTimer, undefined);
       assert.deepEqual(await engine.probeRiskRecovery(), { recovered: false, reason: "manual_verify_required" });
     },
   );

@@ -206,9 +206,9 @@ test("Wave 2 [M5-05 & M4-02]: pullOrdersAndAftersales and processPendingAutoCanc
       async ({ engine }) => {
         // Seed an in-memory dispatch_wal_stuck card as if an earlier attempt had failed before Parcel Center indexed it.
         const intern = engine as unknown as {
-          exceptions: Array<{ id: string; kind: string; severity: string; title: string; detail: string; createdAt: number; checkpointKey?: string }>;
+          st: { exceptions: Array<{ id: string; kind: string; severity: string; title: string; detail: string; createdAt: number; checkpointKey?: string }> };
         };
-        intern.exceptions.push({
+        intern.st.exceptions.push({
           id: "exc_wal_old",
           kind: "dispatch_wal_stuck",
           severity: "critical",

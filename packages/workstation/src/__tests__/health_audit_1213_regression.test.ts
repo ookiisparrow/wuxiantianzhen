@@ -529,7 +529,7 @@ test("Resolving a daily_slot_exhausted card immediately fires a heartbeat cleari
       usesBrowserForDispatch: false,
     },
     async ({ engine }) => {
-      (engine as unknown as { exceptions: Array<{ id: string; kind: string; severity: string; title: string; detail: string; createdAt: number }> }).exceptions.push({
+      (engine as unknown as { st: { exceptions: Array<{ id: string; kind: string; severity: string; title: string; detail: string; createdAt: number }> } }).st.exceptions.push({
         id: "exc_slot_1",
         kind: "daily_slot_exhausted",
         severity: "critical",
