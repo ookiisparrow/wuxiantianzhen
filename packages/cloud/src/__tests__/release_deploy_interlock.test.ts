@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const RELEASE_SCRIPT = path.join(ROOT, "scripts/release-deploy.mjs");
 const ROLLBACK_SCRIPT = path.join(ROOT, "scripts/release-rollback.mjs");
+const GOVERNOR_SCRIPT = path.join(ROOT, "scripts/release-governor.mjs");
 const DAEMON_SCRIPT = path.join(ROOT, "scripts/manage-daemons.mjs");
 const CHECK_CI_SCRIPT = path.join(ROOT, "scripts/check-remote-ci.mjs");
 const ENSURE_INDEXES_SCRIPT = path.join(ROOT, "scripts/ensure-indexes.mjs");
@@ -68,10 +69,50 @@ type ReleaseDeployModule = {
     rollbackFn?: (ctx: { target: string; envId: string; confirmRollback: boolean }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
     archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
     recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
+    readLedgerFn?: (releasesRoot: string) => Array<Record<string, unknown>>;
+    recordLedgerFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
+    changedFiles?: string[];
     recordWindowAuditFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
-  }) => Promise<ReleaseDeployResult>;
+  }) => Promise<ReleaseDeployResult & { autoApproved?: boolean; governor?: { stage: number; riskClass: string; touchesLedger: boolean; pureDocsOrTest: boolean; auth: { allowed: boolean; autoApproved: boolean; mode: string } } }>;
+};
+
+type GovernorModule = {
+  MAX_INCIDENT_RATE: number;
+  STAGE_1_CLEAN_STREAK: number;
+  STAGE_2_CLEAN_STREAK: number;
+  classifyReleaseRisk: (changedFiles: string[], targets?: string[]) => {
+    riskClass: "low_static" | "routine_service" | "human_red_line";
+    touchesLedger: boolean;
+    pureDocsOrTest: boolean;
+    reasons: string[];
+  };
+  evaluateReleaseGovernor: (entries: Array<Record<string, unknown>>) => {
+    stage: number;
+    prodArtifactPromotions: number;
+    prodRollbacks: number;
+    escapedProdIncidents: number;
+    numeratorEvents: number;
+    incidentOrRollbackRate: number;
+    withinBudget: boolean;
+    consecutiveCleanPromotions: number;
+    excludedDocsOrTestCount: number;
+    excludedFleverBlockedCount: number;
+    excludedNonArtifactCount: number;
+    ignoredOutOfWindowIncidentsCount: number;
+    breakerActive: boolean;
+    recoveryFixRequired: boolean;
+  };
+  authorizeRelease: (opts: {
+    evaluation: { stage: number; consecutiveCleanPromotions: number; recoveryFixRequired: boolean };
+    riskClass: string;
+    touchesLedger: boolean;
+    insideWindow: boolean;
+    confirmProdRelease: boolean;
+  }) => { allowed: boolean; autoApproved: boolean; mode: string; reason: string };
+  detectIncidentsFromHealthCheck: (healthJson: Record<string, unknown>, nowUtcMs?: number) => Array<{ category: string; summary: string }>;
+  parseGovernorCliArgs: (argv: string[]) => Record<string, unknown>;
 };
 
 type RollbackModule = {
@@ -101,6 +142,7 @@ type RollbackModule = {
     tcbBin?: string;
     archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
     recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
+    recordLedgerFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
   }) => ReleaseDeployResult & { releaseId?: string };
@@ -144,9 +186,10 @@ type RemoteCiModule = {
 async function loadModules() {
   const releaseMod = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as ReleaseDeployModule;
   const rollbackMod = (await import(pathToFileURL(ROLLBACK_SCRIPT).href)) as RollbackModule;
+  const governorMod = (await import(pathToFileURL(GOVERNOR_SCRIPT).href)) as GovernorModule;
   const daemonMod = (await import(pathToFileURL(DAEMON_SCRIPT).href)) as DaemonModule;
   const remoteCiMod = (await import(pathToFileURL(CHECK_CI_SCRIPT).href)) as RemoteCiModule;
-  return { releaseMod, rollbackMod, daemonMod, remoteCiMod };
+  return { releaseMod, rollbackMod, governorMod, daemonMod, remoteCiMod };
 }
 
 function makeFakeRunner(overrides: Record<string, Partial<CmdResult>> = {}) {
@@ -702,4 +745,230 @@ test("manage-daemons decouples workstation plist, blocks unsafe WAL/busy switche
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("BP10-10: release-governor enforces anti-inflation <= 0.5% budget, 19->20 / 49->50 ladder, human_red_line lock, and single-incident Stage 0 reset", async () => {
+  const { governorMod, releaseMod, rollbackMod } = await loadModules();
+  const baseMs = Date.parse("2026-10-01T12:00:00+08:00");
+  const makePromo = (i: number, extra: Record<string, unknown> = {}) => ({
+    kind: "promotion",
+    releaseId: `1.1.0-p${String(i).padStart(4, "0")}`,
+    targets: ["fn"],
+    artifactChanged: true,
+    timestamp: new Date(baseMs + i * 3600_000).toISOString(),
+    ...extra,
+  });
+
+  // 1) Anti-inflation: docs/test, flever_blocked, and indexes-only do NOT count in denominator
+  const noiseEntries = [
+    ...Array.from({ length: 10 }, (_, i) => makePromo(i, { pureDocsOrTest: true })),
+    ...Array.from({ length: 5 }, (_, i) => ({ kind: "flever_blocked", summary: "drift", timestamp: new Date(baseMs + i * 1000).toISOString() })),
+    makePromo(99, { fleverBlocked: true }),
+    makePromo(100, { targets: ["indexes"], artifactChanged: false }),
+  ];
+  const onlyNoise = governorMod.evaluateReleaseGovernor(noiseEntries);
+  assert.equal(onlyNoise.stage, 0);
+  assert.equal(onlyNoise.prodArtifactPromotions, 0);
+  assert.equal(onlyNoise.excludedDocsOrTestCount, 10);
+  assert.equal(onlyNoise.excludedFleverBlockedCount, 6);
+  assert.equal(onlyNoise.excludedNonArtifactCount, 1);
+
+  // 2) Promotion ladder boundaries: 19 -> Stage 0, 20 -> Stage 1, 49 -> Stage 1, 50 -> Stage 2
+  const p19 = Array.from({ length: 19 }, (_, i) => makePromo(i + 1));
+  const e19 = governorMod.evaluateReleaseGovernor([...noiseEntries, ...p19]);
+  assert.equal(e19.prodArtifactPromotions, 19);
+  assert.equal(e19.stage, 0);
+
+  const p20 = [...p19, makePromo(20)];
+  const e20 = governorMod.evaluateReleaseGovernor(p20);
+  assert.equal(e20.prodArtifactPromotions, 20);
+  assert.equal(e20.stage, 1);
+
+  const p49 = Array.from({ length: 49 }, (_, i) => makePromo(i + 1));
+  assert.equal(governorMod.evaluateReleaseGovernor(p49).stage, 1);
+
+  const p50 = Array.from({ length: 50 }, (_, i) => makePromo(i + 1));
+  const e50 = governorMod.evaluateReleaseGovernor(p50);
+  assert.equal(e50.prodArtifactPromotions, 50);
+  assert.equal(e50.stage, 2);
+  assert.equal(e50.withinBudget, true);
+
+  // 3) Single rollback drops Stage 2 IMMEDIATELY back to Stage 0 and requires BP10-09 recovery fix
+  const withRollback = [
+    ...p50,
+    { kind: "rollback", releaseId: "1.1.0-p0050", target: "fn", timestamp: new Date(baseMs + 51 * 3600_000).toISOString() },
+  ];
+  const afterRb = governorMod.evaluateReleaseGovernor(withRollback);
+  assert.equal(afterRb.stage, 0);
+  assert.equal(afterRb.consecutiveCleanPromotions, 0);
+  assert.equal(afterRb.breakerActive, true);
+  assert.equal(afterRb.recoveryFixRequired, true);
+  assert.equal(afterRb.prodRollbacks, 1);
+
+  // Even 20 more clean promos stay at Stage 0 WITHOUT recovery_fix
+  const afterRbNoFix20 = governorMod.evaluateReleaseGovernor([
+    ...withRollback,
+    ...Array.from({ length: 20 }, (_, i) => makePromo(60 + i)),
+  ]);
+  assert.equal(afterRbNoFix20.stage, 0);
+  assert.equal(afterRbNoFix20.recoveryFixRequired, true);
+
+  // WITH BP10-09 recovery_fix + 20 clean promos -> Stage 1 (still not Stage 2 while rate > 0.5%)
+  const withRecovery = [
+    ...withRollback,
+    { kind: "recovery_fix", prNumber: 201, fixFeedbackVerified: true, timestamp: new Date(baseMs + 52 * 3600_000).toISOString() },
+  ];
+  const afterFix20 = governorMod.evaluateReleaseGovernor([
+    ...withRecovery,
+    ...Array.from({ length: 20 }, (_, i) => makePromo(60 + i)),
+  ]);
+  assert.equal(afterFix20.stage, 1);
+  assert.equal(afterFix20.recoveryFixRequired, false);
+
+  // 1 rollback in 100 total promotions (1.0% > 0.5%) stays Stage 1; 1 in 200 (0.5% <= 0.5%) returns to Stage 2
+  const afterFix50 = governorMod.evaluateReleaseGovernor([
+    ...withRecovery,
+    ...Array.from({ length: 50 }, (_, i) => makePromo(60 + i)),
+  ]);
+  assert.equal(afterFix50.stage, 1);
+  assert.equal(afterFix50.withinBudget, false);
+  const afterFix150 = governorMod.evaluateReleaseGovernor([
+    ...withRecovery,
+    ...Array.from({ length: 150 }, (_, i) => makePromo(60 + i)),
+  ]);
+  assert.equal(afterFix150.prodArtifactPromotions, 200);
+  assert.equal(afterFix150.incidentOrRollbackRate, 0.005);
+  assert.equal(afterFix150.stage, 2);
+
+  // 4) 72h escaped incident counts & resets Stage 2 -> Stage 0; >72h incident is ignored
+  const outOfWin = governorMod.evaluateReleaseGovernor([
+    ...p50,
+    { kind: "escaped_incident", category: "cron_missed_twice", timestamp: new Date(baseMs + (50 + 73) * 3600_000).toISOString() },
+  ]);
+  assert.equal(outOfWin.stage, 2);
+  assert.equal(outOfWin.escapedProdIncidents, 0);
+  assert.equal(outOfWin.ignoredOutOfWindowIncidentsCount, 1);
+
+  const inWin = governorMod.evaluateReleaseGovernor([
+    ...p50,
+    { kind: "escaped_incident", category: "ledger_mismatch", timestamp: new Date(baseMs + (50 + 12) * 3600_000).toISOString() },
+  ]);
+  assert.equal(inWin.stage, 0);
+  assert.equal(inWin.escapedProdIncidents, 1);
+  assert.equal(inWin.breakerActive, true);
+
+  // 5) Risk classification & permanent human_red_line lock
+  assert.equal(governorMod.classifyReleaseRisk(["docs/10-foo.md", "packages/cloud/src/__tests__/a.test.ts"]).pureDocsOrTest, true);
+  assert.equal(governorMod.classifyReleaseRisk(["packages/admin/src/styles.css", "packages/admin/src/views/home.js"], ["hosting"]).riskClass, "low_static");
+  assert.equal(governorMod.classifyReleaseRisk(["packages/cloud/src/services/dispatch.ts"], ["fn"]).riskClass, "routine_service");
+  assert.equal(governorMod.classifyReleaseRisk(["packages/cloud/src/kit/ledger.ts"], ["fn"]).touchesLedger, true);
+  assert.equal(governorMod.classifyReleaseRisk(["packages/mp-weaver/pages/index.ts"]).riskClass, "human_red_line");
+  assert.equal(governorMod.classifyReleaseRisk(["packages/cloud/src/services/supplyAndPayout.ts"]).riskClass, "human_red_line");
+  assert.equal(governorMod.classifyReleaseRisk([".env.prod"]).riskClass, "human_red_line");
+  assert.equal(governorMod.classifyReleaseRisk(["packages/admin/src/styles.css"], ["mp-weaver"]).riskClass, "human_red_line");
+
+  assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "human_red_line", touchesLedger: false, insideWindow: true, confirmProdRelease: false }).allowed, false);
+  assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "human_red_line", touchesLedger: false, insideWindow: true, confirmProdRelease: true }).allowed, true);
+  assert.equal(governorMod.authorizeRelease({ evaluation: e20, riskClass: "routine_service", touchesLedger: true, insideWindow: true, confirmProdRelease: false }).allowed, false);
+  assert.equal(governorMod.authorizeRelease({ evaluation: e20, riskClass: "routine_service", touchesLedger: false, insideWindow: true, confirmProdRelease: false }).autoApproved, true);
+  assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "routine_service", touchesLedger: true, insideWindow: true, confirmProdRelease: false }).autoApproved, true);
+  assert.equal(governorMod.authorizeRelease({ evaluation: e50, riskClass: "low_static", touchesLedger: false, insideWindow: false, confirmProdRelease: false }).allowed, false);
+
+  // 6) release-deploy integration: Stage 1 auto-approves non-ledger daytime deploy, blocks human_red_line, records auto-rollback in ledger
+  const daytime = Date.parse("2026-12-28T14:00:00+08:00");
+  const recorded: Array<Record<string, unknown>> = [];
+  const autoOk = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "hosting",
+    confirmProdRelease: false,
+    nowUtcMs: daytime,
+    changedFiles: ["packages/admin/src/styles.css"],
+    readLedgerFn: () => p20,
+    recordLedgerFn: (_dir, entry) => { recorded.push(entry); },
+    checkDeployConfigExists: () => true,
+    runCmd: makeFakeRunner().runCmd,
+  });
+  assert.equal(autoOk.ok, true);
+  assert.equal(autoOk.autoApproved, true);
+  assert.equal(recorded.at(-1)?.kind, "promotion");
+
+  const redBlocked = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "fn",
+    confirmProdRelease: false,
+    nowUtcMs: daytime,
+    changedFiles: ["packages/cloud/src/services/supplyAndPayout.ts"],
+    readLedgerFn: () => p50,
+    checkDeployConfigExists: () => true,
+    runCmd: makeFakeRunner().runCmd,
+  });
+  assert.equal(redBlocked.ok, false);
+  assert.equal(redBlocked.blockedAt, "confirm_prod_release");
+  assert.match(redBlocked.error ?? "", /human_red_line/);
+
+  const rbLedger: Array<Record<string, unknown>> = [];
+  const probeRb = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "fn",
+    confirmProdRelease: true,
+    nowUtcMs: daytime,
+    changedFiles: ["packages/cloud/src/services/dispatch.ts"],
+    readLedgerFn: () => p50,
+    recordLedgerFn: (_dir, entry) => { rbLedger.push(entry); },
+    probeFn: async () => ({ ok: false, error: "500" }),
+    rollbackFn: async () => ({ ok: true }),
+    checkDeployConfigExists: () => true,
+    runCmd: makeFakeRunner().runCmd,
+  });
+  assert.equal(probeRb.ok, false);
+  assert.equal(probeRb.rolledBack, true);
+  assert.equal(rbLedger.some((e) => e.kind === "rollback"), true);
+
+  // 7) release-rollback writes rollback entry to release-ledger.jsonl
+  const rbTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-gov-rb-"));
+  try {
+    const releasesRoot = path.join(rbTmp, "releases");
+    const cloudSrc = path.join(rbTmp, "cloud-src");
+    fs.mkdirSync(cloudSrc, { recursive: true });
+    fs.writeFileSync(path.join(cloudSrc, "index.js"), "export const v = 1;\n", "utf8");
+    rollbackMod.archiveReleaseArtifacts({
+      rootDir: rbTmp,
+      releaseMeta: { version: "1.1.0", gitSha: "abc1234", releaseId: "1.1.0-abc1234" },
+      targets: ["fn"],
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      cloudDistDir: cloudSrc,
+      releasesRoot,
+    });
+    const rbOk = rollbackMod.runReleaseRollback({
+      rootDir: rbTmp,
+      releasesRoot,
+      to: "1.1.0-abc1234",
+      target: "fn",
+      confirmRollback: true,
+      cloudDistDir: path.join(rbTmp, "dist/cloud/wxtz-api"),
+      checkDeployConfigExists: () => true,
+      runCmd: makeFakeRunner().runCmd,
+      recordLedgerFn: (dir, entry) => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.appendFileSync(path.join(dir, "release-ledger.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
+      },
+    });
+    assert.equal(rbOk.ok, true);
+    const ledgerLines = fs.readFileSync(path.join(releasesRoot, "release-ledger.jsonl"), "utf8").trim().split(/\r?\n/);
+    assert.equal(JSON.parse(ledgerLines[0] ?? "").kind, "rollback");
+  } finally {
+    fs.rmSync(rbTmp, { recursive: true, force: true });
+  }
+
+  // 8) Health check detector & CLI strict parsing
+  const hcIncidents = governorMod.detectIncidentsFromHealthCheck({
+    data: { checks: { ledgerReconcile: { status: "red", summary: "diff 100" }, cloudCrons: { status: "green" } } },
+  });
+  assert.equal(hcIncidents.length, 1);
+  assert.equal(hcIncidents[0]?.category, "ledger_mismatch");
+
+  const cliOk = spawnSync(process.execPath, [GOVERNOR_SCRIPT, "--status", "--dry-run"], { cwd: ROOT, encoding: "utf8" });
+  assert.equal(cliOk.status, 0, cliOk.stderr);
+  assert.equal(JSON.parse(cliOk.stdout).ok, true);
+  assert.throws(() => governorMod.parseGovernorCliArgs(["--unknown-flag"]));
 });

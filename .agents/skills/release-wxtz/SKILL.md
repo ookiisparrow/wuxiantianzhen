@@ -48,7 +48,10 @@ git tag vX.Y.Z
    ./scripts/with-node.sh npm run release:deploy -- --target all --confirm-prod-release
    # 单独执行发版后 25 秒零写只读探针：
    ./scripts/with-node.sh npm run probe:post-deploy -- --phase all --expected-sha "$(git rev-parse HEAD)"
+   # 查看防注水 <= 0.5% 变更可靠性账单与晋升阀门（Stage 0/1/2）：
+   ./scripts/with-node.sh npm run release:governor -- --status --dry-run
    ```
+   变更可靠性阀门：`Stage 0`（连续干净发版 `< 20` 次）必传 `--confirm-prod-release`；`Stage 1`（连续 `>= 20` 次）白天 `10:00–16:00 CST` 可自动放行 `low_static` 与非账本 `routine_service`；`Stage 2`（连续 `>= 50` 次且滚动故障/回滚率 `<= 0.5%`）白天自动放行全部常规发布；`human_red_line`（小程序正式发版、网银结款加密/CSV、密钥配置）永久锁定人工确认；任一 `release-rollback` 或 72h 逃逸事故立即熔断退回 `Stage 0`，直至关联 `BP10-09` 先红后绿修复 PR 合入并重新累计满 20 次干净发版。
    仅改总控台传 `--target hosting`（`release:bump` 后必发，先传不可变 `/admin/releases/<ver>-<sha>/` 子目录，最后覆盖 2 KiB 顶层 `index.html` 与 `release.json`）；仅改云端传 `--target fn`（先确认 `.local-dev/cloudbaserc.prod.deploy.json` 与 [cloudbaserc.prod.json](../../../cloudbaserc.prod.json) 的 `runtime`/`triggers` 一致）；改集合/索引传 `--target indexes`；仅更新本机工作站分离快照传 `--target workstation`。
 2. **本机工作站（独立只读快照 `~/.wxtz-workstation/current`）**：
    ```bash
