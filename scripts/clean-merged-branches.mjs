@@ -15,6 +15,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { inspectWorktreeActivePids, isPidAlive } from "./worktree-env.mjs";
 
@@ -390,10 +391,27 @@ export function formatCleanupReport(result, opts = {}) {
 
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isEntrypoint) {
-  const apply = process.argv.includes("--apply");
-  const withWorktrees = process.argv.includes("--with-worktrees");
-  const includeMergedPrs = process.argv.includes("--include-merged-prs");
-  const asJson = process.argv.includes("--json");
+  let cli;
+  try {
+    cli = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        apply: { type: "boolean", default: false },
+        "with-worktrees": { type: "boolean", default: false },
+        "include-merged-prs": { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+  } catch (err) {
+    console.error(`[branches:clean] Invalid CLI arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  const apply = Boolean(cli.values.apply);
+  const withWorktrees = Boolean(cli.values["with-worktrees"]);
+  const includeMergedPrs = Boolean(cli.values["include-merged-prs"]);
+  const asJson = Boolean(cli.values.json);
   const result = executeBranchCleanup(ROOT, { apply, withWorktrees, includeMergedPrs });
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));

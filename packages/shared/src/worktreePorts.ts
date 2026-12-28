@@ -22,33 +22,10 @@ const FNV_OFFSET_BASIS = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
 
 function fnv1a32(input: string): number {
+  const bytes = new TextEncoder().encode(input);
   let hash = FNV_OFFSET_BASIS;
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    if (code < 0x80) {
-      hash = Math.imul(hash ^ code, FNV_PRIME);
-    } else if (code < 0x800) {
-      hash = Math.imul(hash ^ (0xc0 | (code >> 6)), FNV_PRIME);
-      hash = Math.imul(hash ^ (0x80 | (code & 0x3f)), FNV_PRIME);
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
-      const next = input.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
-        i++;
-        hash = Math.imul(hash ^ (0xf0 | (cp >> 18)), FNV_PRIME);
-        hash = Math.imul(hash ^ (0x80 | ((cp >> 12) & 0x3f)), FNV_PRIME);
-        hash = Math.imul(hash ^ (0x80 | ((cp >> 6) & 0x3f)), FNV_PRIME);
-        hash = Math.imul(hash ^ (0x80 | (cp & 0x3f)), FNV_PRIME);
-      } else {
-        hash = Math.imul(hash ^ 0xef, FNV_PRIME);
-        hash = Math.imul(hash ^ 0xbf, FNV_PRIME);
-        hash = Math.imul(hash ^ 0xbd, FNV_PRIME);
-      }
-    } else {
-      hash = Math.imul(hash ^ (0xe0 | (code >> 12)), FNV_PRIME);
-      hash = Math.imul(hash ^ (0x80 | ((code >> 6) & 0x3f)), FNV_PRIME);
-      hash = Math.imul(hash ^ (0x80 | (code & 0x3f)), FNV_PRIME);
-    }
+  for (let i = 0; i < bytes.length; i++) {
+    hash = Math.imul(hash ^ bytes[i]!, FNV_PRIME);
   }
   return hash >>> 0;
 }

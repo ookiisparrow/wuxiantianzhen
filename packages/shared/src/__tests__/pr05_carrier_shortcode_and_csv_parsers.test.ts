@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import zlib from "node:zlib";
 import {
   decideDispatchRecovery,
   evaluateFourDispatchGates,
@@ -10,7 +11,9 @@ import {
   matchesWeaverAddressOption,
   parseCsvText,
   parseDouyinCsvText,
+  parseSpreadsheetBytes,
 } from "../index.ts";
+import { deriveWorktreePorts } from "../worktreePorts.ts";
 
 test("PR-05 #11: Gate 3 enforces 1-primary + 1-fallback carrier tier and blocks third-party scatter while primary/fallback remain reachable", () => {
   const baseInput = {
@@ -210,4 +213,77 @@ test("PR-05 #38: shipping bill parser supports Doudian header aliases and fails 
   assert.equal(bundleMissing.kind, "shipping_bills");
   assert.equal(bundleMissing.shippingBillRows?.length, 0);
   assert.ok(bundleMissing.warnings.length > 0);
+});
+
+function buildDeflatedZip(entries: ReadonlyArray<{ name: string; data: Uint8Array }>): Uint8Array {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, "utf8");
+    const comp = zlib.deflateRawSync(e.data);
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(comp.byteLength, 18);
+    lfh.writeUInt32LE(e.data.byteLength, 22);
+    lfh.writeUInt16LE(nameBuf.byteLength, 26);
+    localParts.push(lfh, nameBuf, comp);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt32LE(comp.byteLength, 20);
+    cdh.writeUInt32LE(e.data.byteLength, 24);
+    cdh.writeUInt16LE(nameBuf.byteLength, 28);
+    cdh.writeUInt32LE(offset, 42);
+    cdParts.push(cdh, nameBuf);
+    offset += 30 + nameBuf.byteLength + comp.byteLength;
+  }
+  const cdSize = cdParts.reduce((s, b) => s + b.byteLength, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, ...cdParts, eocd]);
+}
+
+test("BP10-02: parseSpreadsheetBytes shares cumulative 50MB ZipBudget across nested .zip -> .xlsx shards via DecompressionStream", async () => {
+  const sheet28Mb = Buffer.alloc(28 * 1024 * 1024, 0x20);
+  const subXlsx1 = buildDeflatedZip([{ name: "xl/worksheets/sheet1.xml", data: sheet28Mb }]);
+  const subXlsx2 = buildDeflatedZip([{ name: "xl/worksheets/sheet1.xml", data: sheet28Mb }]);
+  const outerZip = buildDeflatedZip([
+    { name: "part1.xlsx", data: subXlsx1 },
+    { name: "part2.xlsx", data: subXlsx2 },
+  ]);
+  await assert.rejects(
+    () => parseSpreadsheetBytes(outerZip),
+    /50MB/,
+    "nested .xlsx shards exceeding cumulative 50MB must be rejected by shared ZipBudget",
+  );
+
+  const validSheet = Buffer.from(
+    '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>订单号</t></is></c></row></sheetData></worksheet>',
+    "utf8",
+  );
+  const validOuter = buildDeflatedZip([
+    { name: "ok.xlsx", data: buildDeflatedZip([{ name: "xl/worksheets/sheet1.xml", data: validSheet }]) },
+  ]);
+  assert.deepEqual(await parseSpreadsheetBytes(validOuter), [["订单号"]]);
+});
+
+test("BP10-02: deriveWorktreePorts stays deterministic across UTF-8 and lone surrogate paths", () => {
+  const p1 = deriveWorktreePorts("/Users/dev/无限天真/wt-a", true);
+  const p2 = deriveWorktreePorts("/Users/dev/无限天真/wt-a/", true);
+  assert.deepEqual(p1, p2);
+  assert.ok(p1.slot >= 1 && p1.slot <= 400);
+
+  const lone = deriveWorktreePorts("/tmp/\ud800-wt", true);
+  const repl = deriveWorktreePorts("/tmp/\ufffd-wt", true);
+  assert.equal(lone.slot, repl.slot);
 });

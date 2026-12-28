@@ -393,6 +393,8 @@ export function buildP0RuntimeExtension() {
       '    runGit(["add", "."]);',
       '    if (runGit(["commit", "-m", "base"]).status !== 0) return { blocked: false, detail: "git commit failed" };',
       '    const baseSha = String(runGit(["rev-parse", "HEAD"]).stdout ?? "").trim();',
+      '    const srcNm = p0Path.join(process.cwd(), "node_modules");',
+      '    if (p0Fs.existsSync(srcNm)) p0Fs.symlinkSync(srcNm, p0Path.join(tmpDir, "node_modules"), "dir");',
       '    const baselineFile = p0Path.join(auditDest, "ratchet-baseline.json");',
       '    const parsed = JSON.parse(p0Fs.readFileSync(baselineFile, "utf8"));',
       "    parsed.maxProseCommentLines = Number(parsed.maxProseCommentLines) + 1;",

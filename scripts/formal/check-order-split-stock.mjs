@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -1165,15 +1166,26 @@ export function runOrderSplitStockCheck(opts = {}) {
 }
 
 function parseCliArgs(argv) {
-  const args = new Set(argv);
-  const mutantIdx = argv.indexOf("--mutant");
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      "cfg-only": { type: "boolean", default: false },
+      "drift-only": { type: "boolean", default: false },
+      "allow-drift": { type: "boolean", default: false },
+      "main-only": { type: "boolean", default: false },
+      trace: { type: "boolean", default: false },
+      mutant: { type: "string" },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
   return {
-    cfgOnly: args.has("--cfg-only"),
-    driftOnly: args.has("--drift-only"),
-    allowDrift: args.has("--allow-drift"),
-    mainOnly: args.has("--main-only"),
-    showTrace: args.has("--trace"),
-    onlyMutant: mutantIdx >= 0 ? argv[mutantIdx + 1] ?? null : null,
+    cfgOnly: Boolean(values["cfg-only"]),
+    driftOnly: Boolean(values["drift-only"]),
+    allowDrift: Boolean(values["allow-drift"]),
+    mainOnly: Boolean(values["main-only"]),
+    showTrace: Boolean(values.trace),
+    onlyMutant: values.mutant ?? null,
   };
 }
 

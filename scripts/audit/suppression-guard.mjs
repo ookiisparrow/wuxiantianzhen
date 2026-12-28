@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { lexJsTs } from "./js-lexer.mjs";
+import { lexJsTs, lineNumberAtOffset, parseJsTsAst } from "./js-lexer.mjs";
 import {
   CANONICAL_REPRO_DIR_SET,
   CANONICAL_TEST_DIR_SET,
@@ -389,11 +389,22 @@ export function scanSourceSuppressions(rawSrc, relPath = "<memory>", opts = {}) 
   const scope = opts.scope ?? (relPath.startsWith("scripts/") ? "scripts" : "prod");
   const isProd = scope === "prod";
 
-  const lex = lexJsTs(rawSrc);
+  const lexComments = lexJsTs(rawSrc).comments;
+  const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
+  const commentsByKey = new Map();
+  for (const c of lexComments) commentsByKey.set(`${c.line}:${c.text}`, c);
+  if (parsed.errors.length === 0) {
+    for (const c of parsed.comments) {
+      const entry = { line: lineNumberAtOffset(rawSrc, c.start), text: rawSrc.slice(c.start, c.end) };
+      const key = `${entry.line}:${entry.text}`;
+      if (!commentsByKey.has(key)) commentsByKey.set(key, entry);
+    }
+  }
+  const comments = [...commentsByKey.values()].sort((a, b) => a.line - b.line);
   const violations = [];
   let proseCommentLines = 0;
 
-  for (const comment of lex.comments) {
+  for (const comment of comments) {
     if (comment.text.trimStart().startsWith("#!")) continue;
 
     const isLintDisable = LINT_DISABLE_TEST_RE.test(comment.text);

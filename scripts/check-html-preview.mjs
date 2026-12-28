@@ -2,7 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkWeaverUxStaticSource } from "../.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs";
+import {
+  checkWeaverUxStaticSource,
+  parseHtmlAndStyles,
+} from "../.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs";
 import { collectChangedRepoFiles, parseBaseFlag } from "./diff-base.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,33 +35,25 @@ export function collectChangedHtmlFiles(rootDir = ROOT, opts = {}) {
 export function checkHtmlPreviewFile(absPath) {
   const rel = path.relative(ROOT, absPath).replace(/\\/g, "/");
   const src = fs.readFileSync(absPath, "utf8");
+  const parsed = parseHtmlAndStyles(src);
   const issues = [];
 
-  if (!/<meta\b[^>]*name=["']viewport["'][^>]*viewport-fit=cover/i.test(src) &&
-      !/<meta\b[^>]*viewport-fit=cover[^>]*name=["']viewport["']/i.test(src)) {
+  if (!parsed.hasViewportFitCover) {
     issues.push(
       `${rel}: HTML_VIEWPORT_FIT_COVER — 缺少手机端安全区视口声明，请加入 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />`
     );
   }
 
-  const styleBlocks = [...src.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)]
-    .map((m) => m[1])
-    .join("\n")
-    .replace(/\/\*[\s\S]*?\*\//g, "");
-
-  if (!/touch-action\s*:\s*manipulation/i.test(styleBlocks)) {
+  if (!parsed.hasTouchActionManipulation) {
     issues.push(
       `${rel}: HTML_TOUCH_ACTION — 缺少 touch-action: manipulation，请在可点控件样式中声明以消除移动端双击缩放延迟`
     );
   }
 
-  const hasPhoneShell = /\.(?:phone|device-frame)\b|#phoneRoot\b/.test(src);
-  if (rel.startsWith("design/") && hasPhoneShell) {
-    if (!/@media[^{]*max-width\s*:\s*460px/i.test(styleBlocks)) {
-      issues.push(
-        `${rel}: HTML_PHONE_SHELL_MOBILE_ADAPT — 含手机壳的 design/*.html 缺少 @media (max-width: 460px) 真机全屏去壳去评审栏适配`
-      );
-    }
+  if (rel.startsWith("design/") && parsed.hasPhoneShell && !parsed.hasMobile460Media) {
+    issues.push(
+      `${rel}: HTML_PHONE_SHELL_MOBILE_ADAPT — 含手机壳的 design/*.html 缺少 @media (max-width: 460px) 真机全屏去壳去评审栏适配`
+    );
   }
 
   if (/^design\/[^/]*weaver[^/]*\.html$/i.test(rel)) {

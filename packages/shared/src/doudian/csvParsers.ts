@@ -599,12 +599,15 @@ interface ZipBudget {
 }
 const MAX_NESTED_ZIP_DEPTH = 2;
 
-function readZipEntriesSync(
+interface ZipDirEntry {
+  name: string;
+  method: number;
+  rawSlice: Uint8Array;
+}
+function listZipDirectoryEntries(
   u8: Uint8Array,
-  inflateRaw?: (buf: Uint8Array, maxBytes?: number) => Uint8Array,
-  budget?: ZipBudget,
   opts?: { xlOnly?: boolean; allowTxt?: boolean },
-): Map<string, Uint8Array> {
+): ZipDirEntry[] {
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const u16 = (o: number) => view.getUint16(o, true), u32 = (o: number) => view.getUint32(o, true);
   let eocd = -1;
@@ -614,8 +617,7 @@ function readZipEntriesSync(
   if (cdSize === 0xffffffff || cdOffset === 0xffffffff) throw new Error("暂不支持 ZIP64 格式 .xlsx 文件");
   if (cdOffset + cdSize > u8.byteLength) throw new Error("无效的 .xlsx 文件（ZIP 中央目录越界）");
 
-  const dec = new TextDecoder("utf-8"), files = new Map<string, Uint8Array>();
-  const sharedBudget = budget ?? { remainingBytes: MAX_XLSX_INFLATE_BYTES };
+  const dec = new TextDecoder("utf-8"), entries: ZipDirEntry[] = [];
   let pos = cdOffset;
   while (pos + 46 <= cdOffset + cdSize && pos + 46 <= u8.byteLength && u32(pos) === 0x02014b50) {
     const flags = u16(pos + 8), method = u16(pos + 10), compSize = u32(pos + 20), uncompSize = u32(pos + 24), nameLen = u16(pos + 28), localOff = u32(pos + 42);
@@ -631,19 +633,84 @@ function readZipEntriesSync(
     if (localOff + 30 > u8.byteLength || u32(localOff) !== 0x04034b50) throw new Error("无效的 .xlsx 文件（本地文件头损坏或越界）");
     const dataStart = localOff + 30 + u16(localOff + 26) + u16(localOff + 28);
     if (dataStart < localOff + 30 || dataStart + compSize > u8.byteLength) throw new Error("无效的 .xlsx 文件（ZIP 数据区越界）");
-    const rawSlice = u8.subarray(dataStart, dataStart + compSize);
-    const remaining = Math.max(0, sharedBudget.remainingBytes);
-    if (method === 0 && rawSlice.byteLength > remaining) {
+    entries.push({ name, method, rawSlice: u8.subarray(dataStart, dataStart + compSize) });
+  }
+  return entries;
+}
+function consumeZipBudget(budget: ZipBudget, method: number, bytesLen: number): void {
+  if (bytesLen > budget.remainingBytes) {
+    throw new Error(`${method === 0 ? "未压缩" : "解压后"} .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+  }
+  budget.remainingBytes -= bytesLen;
+}
+async function inflateRawWithBudgetAsync(src: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+  if (typeof DecompressionStream !== "function") return inflateRawPure(src, maxBytes);
+  const copy = new Uint8Array(src.byteLength);
+  copy.set(src);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("zip budget exceeded").catch((err: unknown) => {
+          console.warn("[csvParsers] cancel reader failed:", err instanceof Error ? err.message : String(err));
+        });
+        throw new Error(`解压后 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+async function readZipEntriesAsync(
+  u8: Uint8Array,
+  budget: ZipBudget,
+  opts?: { xlOnly?: boolean; allowTxt?: boolean },
+): Promise<Map<string, Uint8Array>> {
+  const files = new Map<string, Uint8Array>();
+  for (const entry of listZipDirectoryEntries(u8, opts)) {
+    const remaining = Math.max(0, budget.remainingBytes);
+    if (entry.method === 0 && entry.rawSlice.byteLength > remaining) {
       throw new Error(`未压缩 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
     }
-    const bytes = method === 0
-      ? rawSlice
-      : (inflateRaw ? inflateRaw(rawSlice, remaining) : inflateRawPure(rawSlice, remaining));
-    if (bytes.byteLength > sharedBudget.remainingBytes) {
-      throw new Error(`${method === 0 ? "未压缩" : "解压后"} .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+    const bytes = entry.method === 0
+      ? entry.rawSlice
+      : await inflateRawWithBudgetAsync(entry.rawSlice, remaining);
+    consumeZipBudget(budget, entry.method, bytes.byteLength);
+    files.set(entry.name, bytes);
+  }
+  return files;
+}
+function readZipEntriesSync(
+  u8: Uint8Array,
+  inflateRaw?: (buf: Uint8Array, maxBytes?: number) => Uint8Array,
+  budget?: ZipBudget,
+  opts?: { xlOnly?: boolean; allowTxt?: boolean },
+): Map<string, Uint8Array> {
+  const files = new Map<string, Uint8Array>();
+  const sharedBudget = budget ?? { remainingBytes: MAX_XLSX_INFLATE_BYTES };
+  for (const entry of listZipDirectoryEntries(u8, opts)) {
+    const remaining = Math.max(0, sharedBudget.remainingBytes);
+    if (entry.method === 0 && entry.rawSlice.byteLength > remaining) {
+      throw new Error(`未压缩 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
     }
-    sharedBudget.remainingBytes -= bytes.byteLength;
-    files.set(name, bytes);
+    const bytes = entry.method === 0
+      ? entry.rawSlice
+      : (inflateRaw ? inflateRaw(entry.rawSlice, remaining > 0 ? remaining : 1) : inflateRawPure(entry.rawSlice, remaining));
+    consumeZipBudget(sharedBudget, entry.method, bytes.byteLength);
+    files.set(entry.name, bytes);
   }
   return files;
 }
@@ -698,15 +765,31 @@ function parseXlsxFromEntries(files: ReadonlyMap<string, Uint8Array>): string[][
   if (sheetKeys.length === 0) throw new Error("未在 .xlsx 中找到工作表 xl/worksheets/sheet1.xml");
   return mergeTableShards(sheetKeys.map((sk) => parseWorksheetXml(dec.decode(files.get(sk)!), ss)));
 }
-export async function parseXlsxBytes(bytes: BinarySpreadsheetInput): Promise<string[][]> {
-  return parseXlsxFromEntries(readZipEntriesSync(toUint8(bytes), undefined, undefined, { xlOnly: true }));
+async function parseXlsxBytesInternal(
+  u8: Uint8Array,
+  budget: ZipBudget,
+  depth: number,
+): Promise<string[][]> {
+  if (depth > MAX_NESTED_ZIP_DEPTH) {
+    throw new Error(`压缩包嵌套层级超过 ${MAX_NESTED_ZIP_DEPTH} 层限制，按 Fail-Closed 拦截`);
+  }
+  return parseXlsxFromEntries(await readZipEntriesAsync(u8, budget, { xlOnly: true }));
 }
-export async function parseSpreadsheetBytes(bytes: BinarySpreadsheetInput): Promise<string[][]> {
-  const u8 = toUint8(bytes);
+export async function parseXlsxBytes(bytes: BinarySpreadsheetInput): Promise<string[][]> {
+  return parseXlsxBytesInternal(toUint8(bytes), { remainingBytes: MAX_XLSX_INFLATE_BYTES }, 0);
+}
+async function parseSpreadsheetBytesInternal(
+  u8: Uint8Array,
+  budget: ZipBudget,
+  depth: number,
+): Promise<string[][]> {
   if (!(u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) {
     return parseCsvText(decodeCsvBytes(u8).text);
   }
-  const files = readZipEntriesSync(u8, undefined, undefined, { allowTxt: true });
+  if (depth > MAX_NESTED_ZIP_DEPTH) {
+    throw new Error(`压缩包嵌套层级超过 ${MAX_NESTED_ZIP_DEPTH} 层限制，按 Fail-Closed 拦截`);
+  }
+  const files = await readZipEntriesAsync(u8, budget, { allowTxt: true });
   if ([...files.keys()].some((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))) return parseXlsxFromEntries(files);
   const shardKeys = [...files.keys()].filter((k) => /\.(?:csv|xlsx|txt)$/i.test(k)).sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   if (shardKeys.length === 0) throw new Error("压缩包内未找到可解析的 .csv / .xlsx / .txt 表格文件");
@@ -715,9 +798,12 @@ export async function parseSpreadsheetBytes(bytes: BinarySpreadsheetInput): Prom
     const data = files.get(k);
     if (!data) continue;
     const isSubZip = data.byteLength >= 4 && data[0] === 0x50 && data[1] === 0x4b && data[2] === 0x03 && data[3] === 0x04;
-    tables.push(isSubZip ? await parseXlsxBytes(data) : parseCsvText(decodeCsvBytes(data).text));
+    tables.push(isSubZip ? await parseXlsxBytesInternal(data, budget, depth + 1) : parseCsvText(decodeCsvBytes(data).text));
   }
   return mergeTableShards(tables);
+}
+export async function parseSpreadsheetBytes(bytes: BinarySpreadsheetInput): Promise<string[][]> {
+  return parseSpreadsheetBytesInternal(toUint8(bytes), { remainingBytes: MAX_XLSX_INFLATE_BYTES }, 0);
 }
 function parseDecodedCsvBytes(bytes: Uint8Array, fileName?: string): ParsedDouyinCsvBundle {
   const decoded = decodeCsvBytes(bytes);

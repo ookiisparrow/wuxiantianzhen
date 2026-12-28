@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import * as parse5 from "parse5";
+import postcss from "postcss";
 
 export const FORBIDDEN_WEAVER_COPY = [
   { term: "织女入驻", replace: "报名接单" },
@@ -101,124 +103,249 @@ export function findWeaverMetricUnitLeaks(text) {
   ].map((m) => m[1] || m[2]);
 }
 
-function stripHoverMediaBlocks(css) {
-  let out = "";
-  let i = 0;
-  while (i < css.length) {
-    const m = css.slice(i).match(/^@media[^{]*hover:\s*hover[^{]*\{/i);
-    if (m) {
-      let depth = 1;
-      i += m[0].length;
-      while (i < css.length && depth > 0) {
-        if (css[i] === "{") depth++;
-        else if (css[i] === "}") depth--;
-        i++;
+function getAttr(node, name) {
+  const lower = name.toLowerCase();
+  return (node.attrs ?? []).find((a) => a.name.toLowerCase() === lower)?.value ?? null;
+}
+
+function hasClass(node, classRe) {
+  const cls = getAttr(node, "class");
+  return cls !== null && classRe.test(cls);
+}
+
+function isInsideMediaParam(node, paramRe) {
+  let cur = node.parent;
+  while (cur) {
+    if (cur.type === "atrule" && cur.name.toLowerCase() === "media" && paramRe.test(cur.params)) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+export function parseHtmlAndStyles(src) {
+  const document = parse5.parse(String(src ?? ""));
+  const metaNodes = [];
+  const styleTexts = [];
+  const weaverScriptTexts = [];
+  const weaverTextParts = [];
+  let hasPhoneShellDom = false;
+  let hasWeaverSelect = false;
+  let nonCommentHtmlText = "";
+
+  const walk = (node, inReviewer) => {
+    if (!node || node.nodeName === "#comment") return;
+    if (node.nodeName === "#text") {
+      const val = node.value ?? "";
+      nonCommentHtmlText += val;
+      if (!inReviewer) weaverTextParts.push(val);
+      return;
+    }
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    const nextReviewer = inReviewer || (tag === "aside" && hasClass(node, /\breviewer\b/i));
+    if (tag === "meta") metaNodes.push(node);
+    if (tag === "style") {
+      const txt = (node.childNodes ?? []).map((c) => c.value ?? "").join("");
+      styleTexts.push(txt);
+      return;
+    }
+    if (tag === "script") {
+      if (!nextReviewer) {
+        weaverScriptTexts.push((node.childNodes ?? []).map((c) => c.value ?? "").join(""));
       }
-    } else {
-      out += css[i++];
+      return;
+    }
+    if (tag === "select" && !nextReviewer) hasWeaverSelect = true;
+    if (getAttr(node, "id") === "phoneRoot" || hasClass(node, /\b(?:phone|device-frame)\b/)) {
+      hasPhoneShellDom = true;
+    }
+    for (const attr of node.attrs ?? []) {
+      const val = attr.value ?? "";
+      nonCommentHtmlText += ` ${val}`;
+      if (!nextReviewer && /^(?:placeholder|aria-label|title|alt|value|label)$/i.test(attr.name)) {
+        weaverTextParts.push(val);
+      }
+    }
+    for (const child of node.childNodes ?? []) walk(child, nextReviewer);
+  };
+  walk(document, false);
+
+  const hasViewportFitCover = metaNodes.some((m) => {
+    const name = getAttr(m, "name");
+    const content = getAttr(m, "content");
+    return name?.toLowerCase() === "viewport" && content !== null && /viewport-fit\s*=\s*cover/i.test(content);
+  });
+
+  const cssRoots = [];
+  for (const css of styleTexts) {
+    try {
+      cssRoots.push(postcss.parse(css));
+    } catch {
+      cssRoots.push(postcss.parse(css.replace(/\/\*[\s\S]*?\*\//g, "")));
     }
   }
-  return out;
+
+  let hasTouchActionManipulation = false;
+  let hasReducedMotion = false;
+  let hasMobile460Media = false;
+  let hasPhoneShellCss = false;
+  let hasEaseIn = false;
+  let hasScaleZero = false;
+  let hasUnprotectedHover = false;
+  let smallInputFontSize = null;
+  let hasFontBody17 = false;
+  let hasFontH122 = false;
+  let hasScreenCtaRule = false;
+  let screenCtaHasFlexShrinkZero = false;
+  let hasPhoneRule = false;
+  let phoneHasOverflowClip = false;
+  let hasTranslate100 = false;
+
+  for (const root of cssRoots) {
+    root.walkAtRules("media", (at) => {
+      if (/prefers-reduced-motion\s*:\s*reduce/i.test(at.params)) hasReducedMotion = true;
+      if (/max-width\s*:\s*460px/i.test(at.params)) hasMobile460Media = true;
+    });
+    root.walkRules((rule) => {
+      const sel = rule.selector ?? "";
+      if (/\.(?:phone|device-frame)\b|#phoneRoot\b/.test(sel)) hasPhoneShellCss = true;
+      if (/:hover\b/i.test(sel) && !isInsideMediaParam(rule, /hover\s*:\s*hover/i)) {
+        hasUnprotectedHover = true;
+      }
+      const targetsInput = rule.selectors?.some((s) => /\binput\b/i.test(s)) ?? false;
+      const targetsCta = rule.selectors?.some((s) => s.trim() === ".screen-cta") ?? false;
+      const targetsPhone = rule.selectors?.some((s) => s.trim() === ".phone") ?? false;
+      if (targetsCta) hasScreenCtaRule = true;
+      if (targetsPhone) hasPhoneRule = true;
+
+      rule.walkDecls((decl) => {
+        const prop = decl.prop.toLowerCase();
+        const val = decl.value ?? "";
+        if (prop === "touch-action" && /\bmanipulation\b/i.test(val)) hasTouchActionManipulation = true;
+        if (/\bease-in\b(?![-a-z])/i.test(val)) hasEaseIn = true;
+        if (/\bscale\(\s*0(?:\.0+)?\s*\)/i.test(val)) hasScaleZero = true;
+        if (/translate(?:Y|3d)\([^)]*100%/i.test(val)) hasTranslate100 = true;
+        if (prop === "--font-body" && /^\s*17px\s*$/i.test(val)) hasFontBody17 = true;
+        if (prop === "--font-h1" && /^\s*22px\s*$/i.test(val)) hasFontH122 = true;
+        if (targetsCta && prop === "flex-shrink" && /^\s*0\s*$/.test(val)) screenCtaHasFlexShrinkZero = true;
+        if (targetsPhone && prop === "overflow" && /\bclip\b/i.test(val)) phoneHasOverflowClip = true;
+        if (targetsInput && prop === "font-size" && smallInputFontSize === null) {
+          const fsMatch = val.match(/^(\d+(?:\.\d+)?)px$/i);
+          if (fsMatch && parseFloat(fsMatch[1]) < 16) smallInputFontSize = fsMatch[1];
+        }
+      });
+    });
+  }
+
+  return {
+    hasViewportFitCover,
+    hasTouchActionManipulation,
+    hasReducedMotion,
+    hasMobile460Media,
+    hasPhoneShell: hasPhoneShellDom || hasPhoneShellCss,
+    hasEaseIn,
+    hasScaleZero,
+    hasUnprotectedHover,
+    smallInputFontSize,
+    hasFontBody17,
+    hasFontH122,
+    hasScreenCtaRule,
+    screenCtaHasFlexShrinkZero,
+    hasPhoneRule,
+    phoneHasOverflowClip,
+    hasTranslate100,
+    hasWeaverSelect,
+    nonCommentHtmlText,
+    weaverText: weaverTextParts.join("\n"),
+    weaverScriptText: weaverScriptTexts.join("\n"),
+  };
 }
 
 export function checkWeaverUxStaticSource(src) {
   const failures = [];
-  const styleBlocks = [...src.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]).join("\n");
-  const cssNoComments = styleBlocks.replace(/\/\*[\s\S]*?\*\//g, "");
+  const parsed = parseHtmlAndStyles(src);
 
-  if (/\bease-in\b(?![-a-z])/i.test(cssNoComments)) {
+  if (parsed.hasEaseIn) {
     failures.push("STATIC_EASE_IN: Found forbidden 'ease-in' timing function; use custom ease-out (<300ms).");
   }
-  if (/\bscale\(\s*0(?:\.0+)?\s*\)/i.test(cssNoComments)) {
+  if (parsed.hasScaleZero) {
     failures.push("STATIC_SCALE_ZERO: Found forbidden 'scale(0)'; start from scale(0.92..0.96) instead.");
   }
-  if (/:hover\b/.test(stripHoverMediaBlocks(cssNoComments))) {
+  if (parsed.hasUnprotectedHover) {
     failures.push("STATIC_UNPROTECTED_HOVER: Found ':hover' outside '@media (hover: hover)', which sticks on touch screens.");
   }
-  if (!/prefers-reduced-motion:\s*reduce/i.test(cssNoComments)) {
+  if (!parsed.hasReducedMotion) {
     failures.push("STATIC_REDUCED_MOTION: Missing '@media (prefers-reduced-motion: reduce)' rule.");
   }
-  if (!/<meta\b[^>]*name=["']viewport["'][^>]*viewport-fit=cover/i.test(src) &&
-      !/<meta\b[^>]*viewport-fit=cover[^>]*name=["']viewport["']/i.test(src)) {
+  if (!parsed.hasViewportFitCover) {
     failures.push(
       "STATIC_VIEWPORT_FIT_COVER: Missing viewport-fit=cover; add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover\" />."
     );
   }
-  if (/\.(?:phone|device-frame)\b|#phoneRoot\b/.test(src) && !/@media[^{]*max-width\s*:\s*460px/i.test(cssNoComments)) {
+  if (parsed.hasPhoneShell && !parsed.hasMobile460Media) {
     failures.push(
       "STATIC_MOBILE_FULLSCREEN_SHELL: Phone-frame prototype missing '@media (max-width: 460px)' full-screen rule (hide desktop phone border & reviewer sidebar on real phones)."
     );
   }
-  if (!/touch-action:\s*manipulation/i.test(cssNoComments)) {
+  if (!parsed.hasTouchActionManipulation) {
     failures.push("STATIC_TOUCH_ACTION: Missing 'touch-action: manipulation' on interactive controls.");
   }
-  const inputFontMatches = [...cssNoComments.matchAll(/\binput\b[^{]*\{([^}]*)\}/gi)];
-  for (const m of inputFontMatches) {
-    const fsMatch = m[1].match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
-    if (fsMatch && parseFloat(fsMatch[1]) < 16) {
-      failures.push(
-        `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${fsMatch[1]}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
-      );
-      break;
-    }
+  if (parsed.smallInputFontSize !== null) {
+    failures.push(
+      `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${parsed.smallInputFontSize}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
+    );
   }
-  const srcNoComments = src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
-  if (/[\u{1F300}-\u{1FAFF}]/u.test(srcNoComments)) {
+  if (/[\u{1F300}-\u{1FAFF}]/u.test(`${parsed.nonCommentHtmlText}\n${parsed.weaverScriptText}`)) {
     failures.push("STATIC_EMOJI_BAN: Found pictographic emoji in UI source; use clean SVG strokes instead.");
   }
-  if (!/--font-body:\s*17px/i.test(cssNoComments) || !/--font-h1:\s*22px/i.test(cssNoComments)) {
+  if (!parsed.hasFontBody17 || !parsed.hasFontH122) {
     failures.push("STATIC_WEUI_TOKENS: Missing WeUI font scale tokens (--font-h1: 22px, --font-body: 17px).");
   }
-  const ctaBlocks = [...cssNoComments.matchAll(/\.screen-cta\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
-  if (ctaBlocks && !/flex-shrink\s*:\s*0\b/i.test(ctaBlocks)) {
+  if (parsed.hasScreenCtaRule && !parsed.screenCtaHasFlexShrinkZero) {
     failures.push(
       "STATIC_FLEX_SHRINK_CTA: '.screen-cta' must declare 'flex-shrink: 0' so short viewports never crush primary buttons below 48px."
     );
   }
-  const phoneBlocks = [...cssNoComments.matchAll(/\.phone\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
-  if (phoneBlocks && /translate(?:Y|3d)\([^)]*100%/i.test(cssNoComments) && !/overflow\s*:\s*clip\b/i.test(phoneBlocks)) {
+  if (parsed.hasPhoneRule && parsed.hasTranslate100 && !parsed.phoneHasOverflowClip) {
     failures.push(
       "STATIC_PHONE_OVERFLOW_CLIP: '.phone' with off-screen bottom sheets (translateY(100%)) must declare 'overflow: clip' so programmatic focus() never scrolls #phoneRoot.scrollTop and clips the top half of the screen."
     );
   }
 
-  const weaverFacingRaw = src
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<aside[^>]*class=["'][^"']*reviewer[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "")
-    .replace(/\/\*\s*Reviewer Simulators[\s\S]*?(?=<\/script>|$)/g, "");
-  const weaverFacingSrc = weaverFacingRaw
+  const weaverScriptClean = parsed.weaverScriptText
+    .replace(/\/\*\s*Reviewer Simulators[\s\S]*$/g, "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/function\s+renderReviewer\s*\([\s\S]*?(?=\nfunction\s+(?!renderReviewer))/g, "")
     .replace(/function\s+switchScreenFromRev\s*\([\s\S]*?(?=\nfunction\s+(?!switchScreenFromRev))/g, "")
     .replace(/const\s+SCREENS\s*=\s*\[[\s\S]*?\];/g, "")
     .replace(/const\s+POOL_MODES\s*=\s*\[[\s\S]*?\];/g, "");
+  const weaverFacingSrc = `${parsed.weaverText}\n${weaverScriptClean}`;
 
-  const simLeakMatch = weaverFacingSrc.match(/\bsim[A-Z]\w*\s*\(/g);
+  const simLeakMatch = weaverScriptClean.match(/\bsim[A-Z]\w*\s*\(/g);
   if (simLeakMatch) {
     failures.push(
       `STATIC_SIM_LEAK_IN_UI: Found reviewer simulator call(s) leaked into weaver-facing UI: ${[...new Set(simLeakMatch)].join(", ")}`
     );
   }
-  if (/Escape[\s\S]{0,180}?document\.querySelector\(\s*["'][^"']*\.open/.test(weaverFacingSrc)) {
+  if (/Escape[\s\S]{0,180}?document\.querySelector\(\s*["'][^"']*\.open/.test(weaverScriptClean)) {
     failures.push(
       "STATIC_OVERLAY_TOP_CLOSE: Escape handler uses document.querySelector('.open') which closes the first DOM overlay instead of the topmost open layer; use an explicit stack or [...document.querySelectorAll(...)].pop()."
     );
   }
-  const screensDeclMatch = srcNoComments.match(/const\s+SCREENS\s*=\s*\[([\s\S]*?)\];/);
+  const screensDeclMatch = parsed.weaverScriptText.match(/const\s+SCREENS\s*=\s*\[([\s\S]*?)\];/);
   if (screensDeclMatch) {
     const declaredIds = [...screensDeclMatch[1].matchAll(/\bid\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]);
     const entryIds = new Set();
     if (declaredIds[0]) entryIds.add(declaredIds[0]);
-    const initViewMatch = weaverFacingSrc.match(/\bview\s*:\s*["']([^"']+)["']/);
+    const initViewMatch = weaverScriptClean.match(/\bview\s*:\s*["']([^"']+)["']/);
     if (initViewMatch) entryIds.add(initViewMatch[1]);
-    const rootTabsMatch = weaverFacingSrc.match(/const\s+ROOT_TABS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
+    const rootTabsMatch = weaverScriptClean.match(/const\s+ROOT_TABS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
     if (rootTabsMatch) {
       for (const m of rootTabsMatch[1].matchAll(/["']([^"']+)["']/g)) entryIds.add(m[1]);
     }
-    let reachableSrc = weaverFacingSrc.replace(
+    let reachableSrc = weaverScriptClean.replace(
       /\nfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[\s\S]*?\n\}/g,
       (block, fnName) => {
-        const calls = weaverFacingSrc.match(new RegExp(`\\b${fnName}\\s*\\(`, "g")) || [];
+        const calls = weaverScriptClean.match(new RegExp(`\\b${fnName}\\s*\\(`, "g")) || [];
         return calls.length <= 1 ? "\n" : block;
       }
     );
@@ -236,7 +363,7 @@ export function checkWeaverUxStaticSource(src) {
       );
     }
   }
-  if (/<select\b/i.test(weaverFacingSrc)) {
+  if (parsed.hasWeaverSelect || /<select\b/i.test(weaverScriptClean)) {
     failures.push(
       "STATIC_SELECT_BANNED: Found '<select>' dropdown in weaver-facing UI; replace with flat radio cards or buttons (<=6 options)."
     );
