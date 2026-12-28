@@ -1,6 +1,6 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, asOrderId, asPaymentId, asRefundId, formatCstCompactYmd, toCstDate,
-  type AlertWebhookPayloadInput, type NotificationDoc, type OrderDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, asOrderId, asPaymentId, asRefundId, checkManualHoldOverdue, formatCstCompactYmd, toCstDate,
+  type AlertWebhookPayloadInput, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../kit/alerts.ts";
 import { drainAlertOutbox, evaluateIncidentAlert, resolveAlertWebhookChannels, sendOperatorAlert } from "../kit/alertExit.ts";
@@ -15,7 +15,7 @@ import { paymentId } from "../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { readPlainRecord, requirePlainObject, requireString } from "../kit/parse.ts";
 import {
-  DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS,
+  DISPATCH_TICK_STALE_MS, DLQ_INVARIANT_QUARANTINE_SCENE, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS,
   findAdminDeviceSessionDocs, isActiveAdminDeviceSession, isDeadLetterReplayClaimActive, readDeviceSessionCreatedAt, recordDeadLetter,
 } from "../kit/resilience.ts";
 export { isActiveAdminDeviceSession, readDeviceSessionCreatedAt };
@@ -76,6 +76,30 @@ export async function resolveAdminAlertPhone(db: DbAdapter): Promise<string> {
 export function logSystemError(action: string, subtask: string, err: unknown, extra: Obj = {}): void {
   console.error(JSON.stringify({ level: "error", service: "wxtz-api", action, subtask, message: errMsgOf(err), ...extra, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
 }
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const emitSysAlert = (db: DbAdapter, alertId: string, scene: string, nowUtcMs: number, payload: Obj) =>
+  emitAdminSystemAlert(db, { alertId, scene, nowUtcMs, payload });
+const sendSms = (db: DbAdapter, nowUtcMs: number, dedupId: string, scene: string, payload: Obj, phone: string, templateCode: string, smsParams: StrMap, notifyPort: SmsPort) =>
+  sendDedupAdminUrgentSms(db, { dedupId, scene, payload, phone, templateCode, smsParams, notifyPort, nowUtcMs });
+const sendWh = (
+  db: DbAdapter,
+  now: number,
+  dedupKey: string,
+  kind: string,
+  severity: AlertWebhookPayloadInput["severity"],
+  title: string,
+  message: string,
+  meta?: Obj,
+  opts?: { persistOutbox?: boolean; outboxConfigKey?: string; outboxExtra?: Obj },
+) => sendOperatorAlert({
+  db, nowUtcMs: now, dedupKey, persistOutbox: opts?.persistOutbox ?? true,
+  ...(opts?.outboxConfigKey ? { outboxConfigKey: opts.outboxConfigKey } : {}),
+  ...(opts?.outboxExtra ? { outboxExtra: opts.outboxExtra } : {}),
+  payload: { kind, severity, title, message, ts: now },
+  ...(meta ? { meta } : {}),
+});
+const findOpenNotifsByScene = (db: DbAdapter, scene: string) =>
+  db.findWhere<NotificationDoc>(C.NOTIFICATIONS, { channel: "system_alert", scene, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 });
 async function sendCronEscalationAlerts(
   db: DbAdapter,
   p: {
@@ -85,17 +109,14 @@ async function sendCronEscalationAlerts(
     smsDedupId: string; smsScene: string; smsTemplateCode: string; smsParams: StrMap; onWebhookErr?: (msg: string) => void;
   },
 ) {
-  await emitAdminSystemAlert(db, { alertId: p.alertId, scene: p.scene, nowUtcMs: p.now, payload: p.alertPayload }).catch((e: unknown) => logSystemError(p.action, `${p.subtaskPrefix}emitAdminSystemAlert`, e, { jobKey: p.jobKey }));
+  await emitSysAlert(db, p.alertId, p.scene, p.now, p.alertPayload).catch((e: unknown) => logSystemError(p.action, `${p.subtaskPrefix}emitAdminSystemAlert`, e, { jobKey: p.jobKey }));
   try {
-    const whRes = await sendOperatorAlert({
-      db, nowUtcMs: p.now, dedupKey: p.outboxDedupKey, outboxConfigKey: p.outboxConfigKey, persistOutbox: true, outboxExtra: p.outboxExtra,
-      payload: { kind: p.webhookKind, severity: "critical", title: p.webhookTitle, message: p.webhookMessage, ts: p.now }, meta: p.meta,
-    });
+    const whRes = await sendWh(db, p.now, p.outboxDedupKey, p.webhookKind, "critical", p.webhookTitle, p.webhookMessage, p.meta, { outboxConfigKey: p.outboxConfigKey, outboxExtra: p.outboxExtra });
     if (whRes.error) p.onWebhookErr?.(whRes.error);
   } catch (e: unknown) { logSystemError(p.action, `${p.subtaskPrefix}sendOperatorAlert`, e, { jobKey: p.jobKey }); p.onWebhookErr?.(errMsgOf(e)); }
   try {
     const phone = await resolveAdminAlertPhone(db);
-    if (phone) await sendDedupAdminUrgentSms(db, { dedupId: p.smsDedupId, scene: p.smsScene, payload: p.alertPayload, phone, templateCode: p.smsTemplateCode, smsParams: p.smsParams, notifyPort: p.notifyPort, nowUtcMs: p.now });
+    if (phone) await sendSms(db, p.now, p.smsDedupId, p.smsScene, p.alertPayload, phone, p.smsTemplateCode, p.smsParams, p.notifyPort);
   } catch (e: unknown) { logSystemError(p.action, `${p.subtaskPrefix}sendDedupAdminUrgentSms`, e, { jobKey: p.jobKey }); }
 }
 export async function runTrackedCronJob<T>(
@@ -159,25 +180,28 @@ export async function executeDailySettleAndReconcile<TSettle extends SettleRes>(
   try { await computeAndPersistAnalyticsSnapshot(db, now); }
   catch (err: unknown) {
     analyticsError = errMsgOf(err); logSystemError("cron.dailySettleAndReconcile", "computeAndPersistAnalyticsSnapshot", err, { ymd });
-    await emitAdminSystemAlert(db, { alertId: `alert_analytics_snapshot_fail_${ymd}`, scene: "analytics_snapshot_failed", nowUtcMs: now, payload: { ymd, error: analyticsError } });
-    await sendOperatorAlert({ db, nowUtcMs: now, dedupKey: `analyticsSnapshotFail_${ymd}`, persistOutbox: true, payload: { kind: "analytics_snapshot_failed", severity: "warn", title: `无限天真 · 经营快照生成失败（${ymd}）`, message: `日终经营快照生成异常：${analyticsError}`, ts: now }, meta: { ymd } });
+    await emitSysAlert(db, `alert_analytics_snapshot_fail_${ymd}`, "analytics_snapshot_failed", now, { ymd, error: analyticsError });
+    await sendWh(db, now, `analyticsSnapshotFail_${ymd}`, "analytics_snapshot_failed", "warn", `无限天真 · 经营快照生成失败（${ymd}）`, `日终经营快照生成异常：${analyticsError}`, { ymd });
   }
   const hasRec = !rec.ok || rec.mismatches.length > 0, hasSettleFail = settle.failedCount > 0;
   await mergeSystemConfig(db, "dailyReconcile", { ymd, reconciledAt: now, ok: rec.ok && !hasSettleFail, settledReadyCount: settle.settledReadyCount, failedCount: settle.failedCount, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches }, now, undefined, "system_cron");
   let alertNotificationId: string | undefined, alertSmsSent = false, alertWebhookSent = false;
   if (hasRec || hasSettleFail) {
-    alertNotificationId = await emitAdminSystemAlert(db, { alertId: `alert_reconcile_${ymd}`, scene: hasRec ? "daily_reconcile_mismatch" : "daily_settle_failed", nowUtcMs: now, payload: { ymd, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches, settleFailedCount: settle.failedCount } });
+    alertNotificationId = await emitSysAlert(db, `alert_reconcile_${ymd}`, hasRec ? "daily_reconcile_mismatch" : "daily_settle_failed", now, { ymd, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches, settleFailedCount: settle.failedCount });
     if (hasSettleFail) await ensureIdempotentAlertTicket(db, { _id: `tkt_daily_settle_fail_${ymd}`, userId: "usr_admin", role: "weaver", type: "order_issue", relatedId: `dailySettle_${ymd}`, content: `日终结算（${ymd}）存在 ${settle.failedCount} 个签收包裹结算失败，请立即核查织女账户与包裹状态`, nowUtcMs: now, alertSeverity: "critical" });
     const phone = await resolveAdminAlertPhone(db);
-    if (phone) alertSmsSent = await sendDedupAdminUrgentSms(db, { dedupId: `alert_reconcile_sms_${ymd}`, scene: hasRec ? "daily_reconcile_mismatch_sms" : "daily_settle_failed_sms", payload: { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount }, phone, templateCode: "SMS_LEDGER_RECONCILE_MISMATCH", smsParams: { ymd, mismatchCount: String(hasRec ? rec.mismatches.length : settle.failedCount) }, notifyPort: opts.notifyPort, nowUtcMs: now });
+    if (phone) alertSmsSent = await sendSms(db, now, `alert_reconcile_sms_${ymd}`, hasRec ? "daily_reconcile_mismatch_sms" : "daily_settle_failed_sms", { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount }, phone, "SMS_LEDGER_RECONCILE_MISMATCH", { ymd, mismatchCount: String(hasRec ? rec.mismatches.length : settle.failedCount) }, opts.notifyPort);
     const dedupKey = `dailyReconcileWebhook_${ymd}`, msgParts: string[] = [];
     if (hasRec) msgParts.push(`检测到 ${rec.mismatches.length} 位织女账户复式账本存在差异（涉及：${rec.mismatches.slice(0, 5).join("、")}）`);
     if (hasSettleFail) msgParts.push(`有 ${settle.failedCount} 个已签收包裹结算失败`);
-    alertWebhookSent = (await sendOperatorAlert({
-      db, nowUtcMs: now, dedupKey, outboxConfigKey: dedupKey, persistOutbox: true, outboxExtra: { ymd },
-      payload: { kind: hasRec ? "daily_reconcile_mismatch" : "daily_settle_failed", severity: "critical", title: hasRec ? `无限天真 · 每日复式账本对账差异告警（${ymd}）` : `无限天真 · 每日织女结算失败告警（${ymd}）`, message: `${msgParts.join("；")}，请立即核查账本与结算明细`, ts: now },
-      meta: { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount },
-    })).sent;
+    alertWebhookSent = (await sendWh(
+      db, now, dedupKey,
+      hasRec ? "daily_reconcile_mismatch" : "daily_settle_failed", "critical",
+      hasRec ? `无限天真 · 每日复式账本对账差异告警（${ymd}）` : `无限天真 · 每日织女结算失败告警（${ymd}）`,
+      `${msgParts.join("；")}，请立即核查账本与结算明细`,
+      { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount },
+      { outboxConfigKey: dedupKey, outboxExtra: { ymd } },
+    )).sent;
   }
   return { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches, ...(analyticsError ? { analyticsError } : {}), ...(alertNotificationId ? { alertNotificationId } : {}), ...(alertSmsSent ? { alertSmsSent } : {}), ...(alertWebhookSent ? { alertWebhookSent } : {}) };
 }
@@ -194,8 +218,8 @@ export async function executeDailyDueAndStockAlert<TAlerts extends DueAlertsRes,
   if (rwErr || restockWatch.failedCount > 0) {
     const errDetail = rwErr ?? `共 ${restockWatch.failedCount} 条补货提醒发送失败`;
     if (!rwErr) logSystemError("cron.dailyDueAndStockAlert", "sweepRestockWatchNotifications", new Error(errDetail), { ymd, failedCount: restockWatch.failedCount });
-    await emitAdminSystemAlert(db, { alertId: `alert_restock_watch_fail_${ymd}`, scene: "restock_watch_failed", nowUtcMs: now, payload: { ymd, failedCount: restockWatch.failedCount, error: errDetail } });
-    await sendOperatorAlert({ db, nowUtcMs: now, dedupKey: `restockWatchFail_${ymd}`, persistOutbox: true, payload: { kind: "restock_watch_failed", severity: "warn", title: `无限天真 · 补货提醒发送异常（${ymd}）`, message: `每日补货提醒任务失败：${errDetail}`, ts: now }, meta: { ymd, failedCount: restockWatch.failedCount } });
+    await emitSysAlert(db, `alert_restock_watch_fail_${ymd}`, "restock_watch_failed", now, { ymd, failedCount: restockWatch.failedCount, error: errDetail });
+    await sendWh(db, now, `restockWatchFail_${ymd}`, "restock_watch_failed", "warn", `无限天真 · 补货提醒发送异常（${ymd}）`, `每日补货提醒任务失败：${errDetail}`, { ymd, failedCount: restockWatch.failedCount });
   }
   let alertWebhookSent = false;
   if (alerts.taxAlertTriggered || alerts.nearDuePackageIds.length > 0 || alerts.staleStockDocIds.length > 0) {
@@ -203,8 +227,8 @@ export async function executeDailyDueAndStockAlert<TAlerts extends DueAlertsRes,
     if (alerts.taxAlertTriggered) parts.push("月度销售额已触发税务/额度预警红线");
     if (alerts.nearDuePackageIds.length > 0) parts.push(`有 ${alerts.nearDuePackageIds.length} 个包裹临近发货截止时间`);
     if (alerts.staleStockDocIds.length > 0) parts.push(`有 ${alerts.staleStockDocIds.length} 项织女在手库存超过 7 天滞留`);
-    const wp: AlertWebhookPayloadInput = { kind: alerts.taxAlertTriggered ? "tax_redline" : "near_due_packages", severity: alerts.taxAlertTriggered ? "critical" : "warn", title: alerts.taxAlertTriggered ? "无限天真 · 税务红线与临期发货告警" : "无限天真 · 每日临期发货与滞留库存预警", message: parts.join("；"), ts: now };
-    alertWebhookSent = (await sendOperatorAlert({ db, nowUtcMs: now, dedupKey, outboxConfigKey: dedupKey, persistOutbox: true, outboxExtra: { ymd }, payload: wp, meta: { ymd } })).sent;
+    const wpTitle = alerts.taxAlertTriggered ? "无限天真 · 税务红线与临期发货告警" : "无限天真 · 每日临期发货与滞留库存预警";
+    alertWebhookSent = (await sendWh(db, now, dedupKey, alerts.taxAlertTriggered ? "tax_redline" : "near_due_packages", alerts.taxAlertTriggered ? "critical" : "warn", wpTitle, parts.join("；"), { ymd }, { outboxConfigKey: dedupKey, outboxExtra: { ymd } })).sent;
   }
   return { ...alerts, restockWatch, ...(alertWebhookSent ? { alertWebhookSent } : {}) };
 }
@@ -290,7 +314,7 @@ export function verifyAndNormalizeKuaidi100Webhook(opts: { invocationSource?: st
 export async function runDispatchTickCron<TTick>(
   db: DbAdapter, opts: { now: number; maxWaitingPerTick?: number; notifyPort: NotificationPort; dispatchTick: (params: { nowUtcMs: number; notifyPort: NotificationPort; mpHorizonDays?: number; liveHorizonDays?: number; offerWindowMin?: number; maxWaitingPerTick?: number; dispatchWindow?: DispatchWin }) => Promise<TTick> },
 ): Promise<TTick> {
-  const cst = toCstDate(opts.now), periodKey = `${formatCstCompactYmd(opts.now)}H${String(cst.getUTCHours()).padStart(2, "0")}M${String(Math.floor(cst.getUTCMinutes() / 5) * 5).padStart(2, "0")}`;
+  const cst = toCstDate(opts.now), periodKey = `${formatCstCompactYmd(opts.now)}H${pad2(cst.getUTCHours())}M${pad2(Math.floor(cst.getUTCMinutes() / 5) * 5)}`;
   return runTrackedCronJob(db, { now: opts.now, notifyPort: opts.notifyPort, jobKey: "dispatchTick", periodKey }, async () => {
     const dc = await getTypedConfig(db, "dispatch"), dw = resolveDispatchWindow(dc);
     return opts.dispatchTick({
@@ -300,6 +324,8 @@ export async function runDispatchTickCron<TTick>(
     });
   });
 }
+const hbMeta = (p: string, idPrefix: string, scene: string, smsTpl: string, whKind: string, sfx = "AlertedAt") =>
+  [p, `${p}${sfx}`, `${p}Sms${sfx}`, `${p}Webhook${sfx}`, idPrefix, scene, smsTpl, whKind] as const;
 async function deliverHbAlert(
   opts: { deliverIncidentAlert: (i: HbAlertIn) => Promise<HbAlertOut>; alertErrs: Record<string, string> },
   meta: readonly [string, string, string, string, string, string, string, string],
@@ -330,7 +356,7 @@ async function runWorkstationHeartbeatWatchdog(
     const ageMs = Math.max(0, now - firstExp);
     if (ageMs <= STALE_MS) return { checked: true, stale: false, neverSeen: true, alerted: false };
     const ageMin = Number((ageMs / 60_000).toFixed(1));
-    const res = await deliverHbAlert(opts, ["neverSeen", "neverSeenAlertedAt", "neverSeenSmsAlertedAt", "neverSeenWebhookAlertedAt", "alert_ws_never_seen", "workstation_heartbeat_never_seen", "SMS_WORKSTATION_OFFLINE", "heartbeat_never_seen"],
+    const res = await deliverHbAlert(opts, hbMeta("neverSeen", "alert_ws_never_seen", "workstation_heartbeat_never_seen", "SMS_WORKSTATION_OFFLINE", "heartbeat_never_seen"),
       hb, firstExp, `ws_never_seen_${firstExp}`, shopId, "无限天真 · 发件工作站首次接入超时未上报心跳",
       `工作站（${shopId}）自部署接入起已超过 ${ageMin} 分钟未收到首次心跳，请检查常驻电脑与本机助手是否已正常启动`, { shopId, firstExpectedAt: firstExp, ageMin }, { shopId, ageMin: String(ageMin) });
     return res.deduped ? { checked: true, stale: true, neverSeen: true, ageMin, alerted: false, deduped: true } : { checked: true, stale: true, neverSeen: true, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
@@ -340,7 +366,7 @@ async function runWorkstationHeartbeatWatchdog(
   const critReason = tStr(hb.criticalHaltReason), critAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
   let critRes: HbAlertOut | undefined;
   if (critReason && critAt !== undefined) {
-    critRes = await deliverHbAlert(opts, ["criticalHalt", "criticalHaltAlertedAt", "criticalHaltSmsAlertedAt", "criticalHaltWebhookAlertedAt", "alert_ws_critical_halt", "workstation_critical_halt", "SMS_WORKSTATION_CRITICAL_HALT", "critical_halt"],
+    critRes = await deliverHbAlert(opts, hbMeta("criticalHalt", "alert_ws_critical_halt", "workstation_critical_halt", "SMS_WORKSTATION_CRITICAL_HALT", "critical_halt"),
       hb, critAt, `ws_critical_halt_${critAt}`, shopId, "无限天真 · 工作站严重异常停机告警",
       `工作站（${shopId}）触发严重异常熔断停机（原因：${critReason}），自动化发货已停止，请立即核查`, { shopId, criticalHaltAt: critAt, criticalHaltReason: critReason }, { shopId, criticalHaltReason: critReason });
     if (ageMs <= STALE_MS) return critRes.deduped ? { checked: true, stale: false, ageMin, criticalHalt: true, alerted: pulseRes.alerted, deduped: !pulseRes.alerted } : { checked: true, stale: false, ageMin, criticalHalt: true, alerted: true, smsSent: critRes.smsSent, webhookSent: critRes.webhookSent };
@@ -351,7 +377,7 @@ async function runWorkstationHeartbeatWatchdog(
     const rpAt = typeof hb.riskPausedSinceAt === "number" ? hb.riskPausedSinceAt : undefined;
     if (hb.riskPaused === true && rpAt !== undefined && now - rpAt >= 30 * MINUTE_MS) {
       const pausedMin = Number((Math.max(0, now - rpAt) / 60_000).toFixed(1)), riskReason = tStr(hb.riskReason) || "风控熔断";
-      const res = await deliverHbAlert(opts, ["riskPause", "riskPauseAlertedSinceAt", "riskPauseSmsAlertedSinceAt", "riskPauseWebhookAlertedSinceAt", "alert_ws_risk_pause", "workstation_risk_pause_prolonged", "SMS_WORKSTATION_RISK_PAUSED", "risk_pause_prolonged"],
+      const res = await deliverHbAlert(opts, hbMeta("riskPause", "alert_ws_risk_pause", "workstation_risk_pause_prolonged", "SMS_WORKSTATION_RISK_PAUSED", "risk_pause_prolonged", "AlertedSinceAt"),
         hb, rpAt, `ws_risk_pause_${rpAt}`, shopId, "无限天真 · 工作站长期风控熔断告警",
         `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`, { shopId, riskPausedSinceAt: rpAt, pausedMin, riskReason }, { shopId, pausedMin: String(pausedMin), riskReason });
       return res.deduped ? { checked: true, stale: false, ageMin, riskPaused: true, alerted: pulseRes.alerted, deduped: !pulseRes.alerted } : { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
@@ -378,7 +404,7 @@ async function runScheduledCronCatchupWatchdog<TDt, TS extends SettleRes, TA ext
   const ymd = formatCstCompactYmd(now), cst = toCstDate(now), cstMin = cst.getUTCHours() * 60 + cst.getUTCMinutes(), dow = cst.getUTCDay(), weekYmd = currentCstMondayCompactYmd(now);
   const dailyRecYmd = cfgStr(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"), "ymd");
   const dw = resolveDispatchWindow(dispCfg) ?? { start: D.dispatch.dispatchStart, end: D.dispatch.dispatchEnd };
-  const dtPk = `${ymd}H${String(cst.getUTCHours()).padStart(2, "0")}M${String(Math.floor(cst.getUTCMinutes() / 5) * 5).padStart(2, "0")}`;
+  const dtPk = `${ymd}H${pad2(cst.getUTCHours())}M${pad2(Math.floor(cst.getUTCMinutes() / 5) * 5)}`;
   const dtDue = isWithinDispatchWindowCst(now, dw.start, dw.end) && (cfgStr(preDtDoc, "status") === "failed" || (opts.envStage === "prod" && typeof preDtLastOk === "number" && Number.isFinite(preDtLastOk) && now - preDtLastOk >= 10 * MINUTE_MS));
   const runSpec = async <T>(jobKey: TrackedCronJobKey, periodKey: string, run: () => Promise<T>, partialFailureReason?: (r: T) => string | undefined) => {
     const res = await runTrackedCronJob(db, { now, notifyPort: opts.notifyPort, jobKey, periodKey, ...(partialFailureReason ? { partialFailureReason } : {}) }, run);
@@ -447,20 +473,13 @@ async function runCriticalTicketAlertsWatchdog(db: DbAdapter, now: number, alert
   if (claimed.length > 5) {
     const lines = claimed.slice(0, 8).map((t, i) => `${i + 1}. [${t.relatedId ?? t._id}] ${t.content.slice(0, 120)}`);
     if (claimed.length > 8) lines.push(`... 其余 ${claimed.length - 8} 条高危工单请登录总控台查看`);
-    const res = await sendOperatorAlert({
-      db, nowUtcMs: now, dedupKey: `critical_ticket_batch_${claimed.map((t) => `${t._id}:${t.lastAlertedAt ?? t.pushedAt ?? 0}`).sort().join(",")}`, persistOutbox: false,
-      payload: { kind: "critical_ticket", severity: "critical", title: `无限天真 · 高危工单批量告警（共 ${claimed.length} 条）`, message: lines.join("\n"), ts: now }, meta: { count: claimed.length, ticketIds: claimed.map((t) => t._id).slice(0, 10) },
-    });
+    const res = await sendWh(db, now, `critical_ticket_batch_${claimed.map((t) => `${t._id}:${t.lastAlertedAt ?? t.pushedAt ?? 0}`).sort().join(",")}`, "critical_ticket", "critical", `无限天真 · 高危工单批量告警（共 ${claimed.length} 条）`, lines.join("\n"), { count: claimed.length, ticketIds: claimed.map((t) => t._id).slice(0, 10) }, { persistOutbox: false });
     pushed = await ackOrReleaseTickets(db, claimed, res.sent, now);
     if (!res.sent && !res.deduped) { failed = claimed.length; if (res.error) errs.push(res.error); }
   } else {
     await runBounded(claimed, 6, async (tkt) => {
       const dec = evaluateIncidentAlert({ incidentKey: `critical_ticket_${tkt._id}`, lastAlertedAt: tkt.lastAlertedAt ?? tkt.pushedAt, nowUtcMs: now });
-      const res = await sendOperatorAlert({
-        db, nowUtcMs: now, dedupKey: dec.dedupKey, persistOutbox: false,
-        payload: { kind: "critical_ticket", severity: "critical", title: dec.isRealert ? `无限天真 · 高危工单持续未处理提醒（${tkt.relatedId ?? tkt._id}）` : `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`, message: tkt.content, ts: now },
-        meta: { ticketId: tkt._id, relatedId: tkt.relatedId, realert: dec.isRealert },
-      });
+      const res = await sendWh(db, now, dec.dedupKey, "critical_ticket", "critical", dec.isRealert ? `无限天真 · 高危工单持续未处理提醒（${tkt.relatedId ?? tkt._id}）` : `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`, tkt.content, { ticketId: tkt._id, relatedId: tkt.relatedId, realert: dec.isRealert }, { persistOutbox: false });
       const n = await ackOrReleaseTickets(db, [tkt], res.sent, now);
       pushed += n;
       if (!res.sent && !res.deduped) { failed++; if (res.error) errs.push(`${tkt._id}: ${res.error}`); }
@@ -469,9 +488,89 @@ async function runCriticalTicketAlertsWatchdog(db: DbAdapter, now: number, alert
   if (errs.length > 0) alertErrs.criticalTicketAlerts = errs.join("; ").slice(0, 500);
   return { scanned: openCrit.length, pushed, failed, ...(claimed.length > 5 ? { batched: true as const } : {}) };
 }
+export const MORNING_DIGEST_HOUR_CST = 9;
+export const MORNING_DIGEST_MINUTE_CST = 15;
+export const QUARANTINE_REALTIME_ALERT_THRESHOLD = 5;
+
+export interface DailyMorningDigestSummary {
+  ymd: string;
+  quarantineDlqCount: number;
+  quarantineDlqIds: string[];
+  nonOverdueManualHoldCount: number;
+  nonOverdueManualHoldIds: string[];
+  workstationDowngradedConfirmOnce: boolean;
+  workstationDowngradeReason: string | null;
+  itemCount: number;
+}
+
+export async function buildDailyMorningDigest(db: DbAdapter, nowUtcMs: number): Promise<DailyMorningDigestSummary> {
+  const ymd = formatCstCompactYmd(nowUtcMs);
+  const [quarantineDocs, manualHoldPkgs, hbDoc] = await Promise.all([
+    findOpenNotifsByScene(db, DLQ_INVARIANT_QUARANTINE_SCENE),
+    db.findWhere<OrderPackageDoc>(C.ORDER_PACKAGES, { status: "manual_hold" }, undefined, { limit: 100 }),
+    db.get<SystemConfigDoc>(C.CONFIG, "workstationHeartbeat"),
+  ]);
+  const nonOverdueHolds = manualHoldPkgs.filter((pkg) => !checkManualHoldOverdue(pkg, nowUtcMs).overdue);
+  const hb = readObj(hbDoc?.value) ?? readObj(hbDoc) ?? {};
+  const autoDowngradedAt = finNum(hb.autoDowngradedAt);
+  const downgradeReason = tStr(hb.downgradeReason) || tStr(hb.blastBreakerDowngradeReason);
+  const downgraded = hb.autoDowngradedToConfirmOnce === true
+    || (hb.autopilotMode === "confirm_once" && autoDowngradedAt !== undefined && autoDowngradedAt > 0)
+    || Boolean(downgradeReason);
+  const itemCount = quarantineDocs.length + nonOverdueHolds.length + (downgraded ? 1 : 0);
+  return {
+    ymd,
+    quarantineDlqCount: quarantineDocs.length,
+    quarantineDlqIds: quarantineDocs.slice(0, 10).map((d) => d._id),
+    nonOverdueManualHoldCount: nonOverdueHolds.length,
+    nonOverdueManualHoldIds: nonOverdueHolds.slice(0, 10).map((p) => p._id),
+    workstationDowngradedConfirmOnce: downgraded,
+    workstationDowngradeReason: downgraded ? (downgradeReason || "读回异常自动降档 confirm_once") : null,
+    itemCount,
+  };
+}
+
+export async function runDailyMorningDigest(db: DbAdapter, nowUtcMs: number, opts: { force?: boolean } = {}) {
+  const cst = toCstDate(nowUtcMs);
+  const cstMin = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  const windowMin = MORNING_DIGEST_HOUR_CST * 60 + MORNING_DIGEST_MINUTE_CST;
+  if (!opts.force && cstMin < windowMin) {
+    return { sent: false, deduped: false, skippedBeforeWindow: true as const, itemCount: 0 };
+  }
+  const summary = await buildDailyMorningDigest(db, nowUtcMs);
+  if (summary.itemCount === 0) {
+    return { sent: false, deduped: false, skippedEmpty: true as const, ...summary };
+  }
+  const lines: string[] = [];
+  if (summary.quarantineDlqCount > 0) {
+    lines.push(`• 单单隔离死信：${summary.quarantineDlqCount} 条（示例：${summary.quarantineDlqIds.slice(0, 3).join("、")}）`);
+  }
+  if (summary.nonOverdueManualHoldCount > 0) {
+    lines.push(`• 未超时人工滞留单：${summary.nonOverdueManualHoldCount} 笔（示例：${summary.nonOverdueManualHoldIds.slice(0, 3).join("、")}）`);
+  }
+  if (summary.workstationDowngradedConfirmOnce) {
+    lines.push(`• 工作站自动降档 confirm_once：${summary.workstationDowngradeReason}`);
+  }
+  const res = await sendWh(
+    db, nowUtcMs, `morning_digest_${summary.ymd}`, "morning_digest", "info",
+    `无限天真 · 每日经营早报（${summary.ymd} 09:15）`, lines.join("\n"),
+    { ymd: summary.ymd, quarantineDlqCount: summary.quarantineDlqCount, nonOverdueManualHoldCount: summary.nonOverdueManualHoldCount, workstationDowngradedConfirmOnce: summary.workstationDowngradedConfirmOnce },
+  );
+  return {
+    sent: res.sent,
+    deduped: res.deduped,
+    ...(res.queuedForRetry ? { queuedForRetry: true } : {}),
+    ...(res.error ? { error: res.error } : {}),
+    ...summary,
+  };
+}
+
 async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, alertErrs: Record<string, string>) {
   const LEASE = 2 * MINUTE_MS;
-  const openDlq = await db.findWhere<NotificationDoc>(C.NOTIFICATIONS, { channel: "system_alert", scene: DLQ_SCENE, status: "queued" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 });
+  const [openDlq, openQuarantine] = await Promise.all([
+    findOpenNotifsByScene(db, DLQ_SCENE),
+    findOpenNotifsByScene(db, DLQ_INVARIANT_QUARANTINE_SCENE),
+  ]);
   const phone = await resolveAdminAlertPhone(db), channels = await resolveAlertWebhookChannels(db);
   const claimDlqAlert = (doc: NotificationDoc, doneKey: "smsEscalatedAt" | "alertedAt") => db.atomicUpdate<NotificationDoc>(
     C.NOTIFICATIONS,
@@ -494,7 +593,7 @@ async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, a
     const claimedAt = typeof pl.alertClaimedAt === "number" ? pl.alertClaimedAt : 0;
     if (isDeadLetterReplayClaimActive(pl, now) || (claimedAt > 0 && now - claimedAt < LEASE)) continue;
     const sendDlqSms = (dedupId: string, scene: string, templateCode: string, smsParams: Record<string, string>) =>
-      phone ? sendDedupAdminUrgentSms(db, { dedupId, scene, payload: { dlqId: doc._id, service, operation, errorMessage }, phone, templateCode, smsParams, notifyPort, nowUtcMs: now }) : Promise.resolve(false);
+      phone ? sendSms(db, now, dedupId, scene, { dlqId: doc._id, service, operation, errorMessage }, phone, templateCode, smsParams, notifyPort) : Promise.resolve(false);
     if (service === "alert_webhook") {
       if (pl.smsEscalatedAt || !phone || !(await claimDlqAlert(doc, "smsEscalatedAt")).updated) continue;
       const sent = await sendDlqSms(`alert_dlq_wh_sms_${doc._id}`, "dlq_alert_webhook_sms", "SMS_ALERT_WEBHOOK_DLQ", { dlqId: doc._id, operation });
@@ -504,11 +603,7 @@ async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, a
     if (pl.alertedAt || (!channels.hasActiveChannel && !phone) || !(await claimDlqAlert(doc, "alertedAt")).updated) continue;
     let ok = false;
     if (channels.hasActiveChannel) {
-      const wh = await sendOperatorAlert({
-        db, nowUtcMs: now, dedupKey: `dlq_new_${doc._id}`, persistOutbox: true,
-        payload: { kind: "dlq_external_call", severity: "critical", title: `无限天真 · 外部调用死信告警（${service} / ${operation}）`, message: `检测到新增外部调用死信 ${doc._id}（通道：${service}，操作：${operation}，错误：${errorMessage}），请及时核查并处理`, ts: now },
-        meta: { dlqId: doc._id, service, operation },
-      });
+      const wh = await sendWh(db, now, `dlq_new_${doc._id}`, "dlq_external_call", "critical", `无限天真 · 外部调用死信告警（${service} / ${operation}）`, `检测到新增外部调用死信 ${doc._id}（通道：${service}，操作：${operation}，错误：${errorMessage}），请及时核查并处理`, { dlqId: doc._id, service, operation });
       if (wh.sent || wh.queuedForRetry || wh.deduped) ok = true;
       if (wh.error) alertErrs[`dlqWatch_${doc._id}`] = wh.error;
     }
@@ -517,7 +612,23 @@ async function runDlqWatchdog(db: DbAdapter, now: number, notifyPort: SmsPort, a
     if (ok && upd.updated) alerted += 1;
     else if (!ok && !upd.updated) warnLog("dlqWatch.releaseClaimMissed", { docId: doc._id });
   }
-  return { scanned: openDlq.length, alerted, smsEscalated };
+  const quarantineOpenCount = openQuarantine.length;
+  let quarantineBurstAlerted = false;
+  if (quarantineOpenCount >= QUARANTINE_REALTIME_ALERT_THRESHOLD && channels.hasActiveChannel) {
+    const cstHour = pad2(toCstDate(now).getUTCHours());
+    const wh = await sendWh(db, now, `dlq_quarantine_burst_${formatCstCompactYmd(now)}_${cstHour}`, "dlq_quarantine_burst", "critical", `无限天真 · 守恒隔离死信集中爆发（${quarantineOpenCount} 条）`, `当前待处理单单隔离死信已达 ${quarantineOpenCount} 条（阈值 ${QUARANTINE_REALTIME_ALERT_THRESHOLD} 条），请及时登录总控台排查。`, { quarantineOpenCount });
+    if (wh.sent) { alerted += 1; quarantineBurstAlerted = true; }
+    if (wh.error) alertErrs.dlqQuarantineBurst = wh.error;
+  }
+  const quarantineDeferredCount = quarantineOpenCount > 0 && quarantineOpenCount < QUARANTINE_REALTIME_ALERT_THRESHOLD ? quarantineOpenCount : 0;
+  return {
+    scanned: openDlq.length,
+    alerted,
+    smsEscalated,
+    ...(quarantineOpenCount > 0 ? { quarantineOpenCount } : {}),
+    ...(quarantineDeferredCount > 0 ? { quarantineDeferredCount } : {}),
+    ...(quarantineBurstAlerted ? { quarantineBurstAlerted: true as const } : {}),
+  };
 }
 export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrders?: number; healErrors?: string[] }, TSms, TP, TOv, TSc, TWx, TSt, TDt, TSet extends SettleRes, TAl extends DueAlertsRes, TR extends { failedCount: number }, TW>(
   db: DbAdapter,
@@ -554,16 +665,14 @@ export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrd
   ]);
   const criticalTicketAlerts = await sub("criticalTicketAlerts", () => runCriticalTicketAlertsWatchdog(db, now, alertErrs));
   const dlqWatch = await sub("dlqWatch", () => runDlqWatchdog(db, now, opts.notifyPort, alertErrs));
+  const morningDigest = await sub("morningDigest", () => runDailyMorningDigest(db, now));
   try {
     const dw = resolveDispatchWindow(dispCfg) ?? { start: D.dispatch.dispatchStart, end: D.dispatch.dispatchEnd };
     if (isWithinDispatchWindowCst(now, dw.start, dw.end)) {
       const effLastOk = typeof preDtLastOk === "number" && Number.isFinite(preDtLastOk) ? Math.max(preDtLastOk, computeTodayDispatchWindowStartUtcMs(now, dw.start)) : null;
       if (effLastOk !== null && now - effLastOk > DISPATCH_TICK_STALE_MS) {
-        const staleMin = Number(((now - effLastOk) / MINUTE_MS).toFixed(1)), wh = await sendOperatorAlert({
-          db, nowUtcMs: now, dedupKey: `dispatch_tick_stale_${preDtLastOk}_${Math.floor(now / (2 * 60 * MINUTE_MS))}`, persistOutbox: true,
-          payload: { kind: "dispatch_tick_stale", severity: "critical", title: "无限天真 · 云端整点派单任务停滞告警", message: `派单窗口（${dw.start}-${dw.end} CST）内 cron.dispatchTick 已超过 ${staleMin} 分钟未成功执行，请立即检查云函数定时触发器`, ts: now },
-          meta: { lastSucceededAt: preDtLastOk, staleMin },
-        });
+        const staleMin = Number(((now - effLastOk) / MINUTE_MS).toFixed(1));
+        const wh = await sendWh(db, now, `dispatch_tick_stale_${preDtLastOk}_${Math.floor(now / (2 * 60 * MINUTE_MS))}`, "dispatch_tick_stale", "critical", "无限天真 · 云端整点派单任务停滞告警", `派单窗口（${dw.start}-${dw.end} CST）内 cron.dispatchTick 已超过 ${staleMin} 分钟未成功执行，请立即检查云函数定时触发器`, { lastSucceededAt: preDtLastOk, staleMin });
         if (wh.error) alertErrs.dispatchTickStaleAlert = wh.error;
       }
     }
@@ -571,10 +680,10 @@ export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrd
   if (Object.keys(subErrs).length > 0) {
     const failedKeys = Object.keys(subErrs).sort(), errSummary = failedKeys.map((k) => `${k}: ${subErrs[k]}`).join("；").slice(0, 400);
     const dedupKey = `watchdog_subtask_err_${formatCstCompactYmd(now)}_${Math.floor(now / (30 * MINUTE_MS))}_${failedKeys.join("_")}`;
-    try { await emitAdminSystemAlert(db, { alertId: `alert_${dedupKey}`, scene: "watchdog_subtask_failed", nowUtcMs: now, payload: { failedSubtasks: failedKeys, errors: subErrs } }); }
+    try { await emitSysAlert(db, `alert_${dedupKey}`, "watchdog_subtask_failed", now, { failedSubtasks: failedKeys, errors: subErrs }); }
     catch (e: unknown) { logSystemError("cron.fiveMinuteWatchdog", "subtaskErrorAlert.emitAdmin", e, { requestId }); }
     try {
-      const wh = await sendOperatorAlert({ db, nowUtcMs: now, dedupKey, persistOutbox: true, payload: { kind: "watchdog_subtask_failed", severity: "critical", title: `无限天真 · 云端 5 分钟巡检子任务异常（${failedKeys.join(", ")}）`, message: `cron.fiveMinuteWatchdog 出现子任务异常：${errSummary}`, ts: now }, meta: { failedSubtasks: failedKeys } });
+      const wh = await sendWh(db, now, dedupKey, "watchdog_subtask_failed", "critical", `无限天真 · 云端 5 分钟巡检子任务异常（${failedKeys.join(", ")}）`, `cron.fiveMinuteWatchdog 出现子任务异常：${errSummary}`, { failedSubtasks: failedKeys });
       if (wh.error) alertErrs.watchdogSubtaskAlert = wh.error;
     } catch (e: unknown) { logSystemError("cron.fiveMinuteWatchdog", "subtaskErrorAlert.sendOperatorAlert", e, { requestId }); alertErrs.watchdogSubtaskAlert = errMsgOf(e); }
   }
@@ -584,6 +693,6 @@ export async function runFiveMinuteWatchdog<TO, TSla, TU extends { healFailedOrd
   } catch (e: unknown) { logSystemError("cron.fiveMinuteWatchdog", "persistWatchdogTimestamp", e, { requestId }); errors.persistWatchdogTimestamp = errMsgOf(e); }
   return {
     offers, stock, sla, unpaidOrders, smsReminders, pickupRetries, overdueMpPickups, selfShipAutoConfirm, wxShippingRetries, stuckRefunds,
-    stateWatch, workstationHeartbeat, scheduledCronCatchup, pendingAlertWebhooks, criticalTicketAlerts, dlqWatch, ...(Object.keys(errors).length > 0 ? { errors } : {}),
+    stateWatch, workstationHeartbeat, scheduledCronCatchup, pendingAlertWebhooks, criticalTicketAlerts, dlqWatch, morningDigest, ...(Object.keys(errors).length > 0 ? { errors } : {}),
   };
 }

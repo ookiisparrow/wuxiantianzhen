@@ -4,30 +4,54 @@
  *
  * Pre-flight gates:
  *   (a) clean git worktree (skipped only when `--dry-run` is set)
- *   (b) `scripts/guard-env.mjs --release`
- *   (c) `scripts/check-remote-ci.mjs` (forwarding `--allow-unverified-ci` if given)
- *   (d) `scripts/ensure-indexes.mjs --dry-run`
- *   (e) explicit `--confirm-prod-release` (unless `--dry-run`)
+ *   (b) daytime safe release window `10:00–16:00 CST` (unless `--dry-run` or `--emergency-window-reason`)
+ *   (c) `scripts/guard-env.mjs --release`
+ *   (d) `scripts/check-remote-ci.mjs` (forwarding `--allow-unverified-ci` if given)
+ *   (e) `scripts/ensure-indexes.mjs --dry-run`
+ *   (f) explicit `--confirm-prod-release` (unless `--dry-run`)
  *
  * Ordered rollout for `target === "all"`:
- *   apply_indexes -> build_cloud / build_admin -> archive_release -> deploy_fn -> (probe hook)
- *   -> deploy_hosting_release -> deploy_hosting_entry -> deploy_workstation
+ *   apply_indexes -> build_cloud / build_admin -> archive_release -> deploy_fn -> post_fn_probe
+ *   -> deploy_hosting_release -> deploy_hosting_entry -> post_hosting_probe
+ *   -> deploy_workstation -> post_workstation_probe
+ *   (any probe failure immediately blocks downstream rollout and auto-rolls back that stage)
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { runPostDeployProbe } from "./post-deploy-probe.mjs";
 import {
   RELEASES_ROOT_REL,
   appendReleaseHistory,
   archiveReleaseArtifacts,
   readReleaseHistory,
+  runReleaseRollback,
   sanitizeReleaseId,
 } from "./release-rollback.mjs";
 import { ROOT, isMainModule } from "./verify-receipt.mjs";
 
 const VALID_TARGETS = new Set(["fn", "hosting", "indexes", "workstation", "all"]);
 const PROD_DEPLOY_CONFIG_REL = ".local-dev/cloudbaserc.prod.deploy.json";
+const WINDOW_OVERRIDE_AUDIT_FILE = "window-override-audit.jsonl";
 const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
+export const RELEASE_WINDOW_START_HOUR_CST = 10;
+export const RELEASE_WINDOW_END_HOUR_CST = 16;
+
+export function formatCstTimeLabel(nowUtcMs) {
+  const cst = new Date(nowUtcMs + 8 * 3600_000);
+  const yyyy = cst.getUTCFullYear();
+  const mm = String(cst.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(cst.getUTCDate()).padStart(2, "0");
+  const hh = String(cst.getUTCHours()).padStart(2, "0");
+  const min = String(cst.getUTCMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${min} CST`;
+}
+
+export function isWithinSafeReleaseWindowCst(nowUtcMs) {
+  const cst = new Date(nowUtcMs + 8 * 3600_000);
+  const hour = cst.getUTCHours();
+  return hour >= RELEASE_WINDOW_START_HOUR_CST && hour < RELEASE_WINDOW_END_HOUR_CST;
+}
 
 function readDefaultEnvId(rootDir) {
   const rcPath = path.join(rootDir, "cloudbaserc.prod.json");
@@ -151,6 +175,8 @@ export function parseCliArgs(argv) {
   let envId = "";
   let allowUnverifiedCi = null;
   let allowCiFlagSeen = false;
+  let emergencyWindowReason = null;
+  let emergencyWindowFlagSeen = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -177,6 +203,13 @@ export function parseCliArgs(argv) {
     } else if (arg.startsWith("--allow-unverified-ci=")) {
       allowCiFlagSeen = true;
       allowUnverifiedCi = arg.slice("--allow-unverified-ci=".length);
+    } else if (arg === "--emergency-window-reason") {
+      emergencyWindowFlagSeen = true;
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) { emergencyWindowReason = next; i += 1; } else emergencyWindowReason = "";
+    } else if (arg.startsWith("--emergency-window-reason=")) {
+      emergencyWindowFlagSeen = true;
+      emergencyWindowReason = arg.slice("--emergency-window-reason=".length);
     } else throw new Error(`未知参数：${arg}`);
   }
 
@@ -184,10 +217,14 @@ export function parseCliArgs(argv) {
   if (allowCiFlagSeen && (!allowUnverifiedCi || !allowUnverifiedCi.trim())) {
     throw new Error("使用 --allow-unverified-ci 应急放行时必须提供非空原因说明。");
   }
+  if (emergencyWindowFlagSeen && (!emergencyWindowReason || !emergencyWindowReason.trim())) {
+    throw new Error("使用 --emergency-window-reason 豁免白天发布窗时必须提供非空原因说明。");
+  }
   return {
     target, dryRun, confirmProdRelease,
     envId: envId.trim(),
     allowUnverifiedCi: allowUnverifiedCi && allowUnverifiedCi.trim() ? allowUnverifiedCi.trim() : null,
+    emergencyWindowReason: emergencyWindowReason && emergencyWindowReason.trim() ? emergencyWindowReason.trim() : null,
     help,
   };
 }
@@ -197,20 +234,28 @@ function formatStepFailure(res) {
   return detail || `exit=${res.status}`;
 }
 
-export function runReleaseDeploy(opts = {}) {
+export async function runReleaseDeploy(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const target = opts.target ?? "all";
   const dryRun = Boolean(opts.dryRun);
   const confirmProdRelease = Boolean(opts.confirmProdRelease);
   const envId = String(opts.envId || process.env.WXTZ_TCB_ENV_ID || readDefaultEnvId(rootDir)).trim();
   const allowUnverifiedCi = typeof opts.allowUnverifiedCi === "string" && opts.allowUnverifiedCi.trim() ? opts.allowUnverifiedCi.trim() : null;
+  const emergencyWindowReason = typeof opts.emergencyWindowReason === "string" && opts.emergencyWindowReason.trim() ? opts.emergencyWindowReason.trim() : null;
+  const nowUtcMs = typeof opts.nowUtcMs === "number" && Number.isFinite(opts.nowUtcMs) ? opts.nowUtcMs : Date.now();
   const nodeBin = opts.nodeBin ?? process.execPath;
   const tcbBin = opts.tcbBin ?? (process.env.WXTZ_TCB_BIN || "tcb");
   const runCmd = opts.runCmd ?? defaultRunCmd;
   const checkDeployConfigExists = opts.checkDeployConfigExists ?? ((dir) => fs.existsSync(path.join(dir, PROD_DEPLOY_CONFIG_REL)));
   const archiveReleaseFn = opts.archiveReleaseFn ?? (opts.runCmd ? null : archiveReleaseArtifacts);
   const recordHistoryFn = opts.recordHistoryFn ?? (opts.runCmd ? null : appendReleaseHistory);
+  const recordWindowAuditFn = opts.recordWindowAuditFn ?? (opts.runCmd ? null : (dir, entry) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, WINDOW_OVERRIDE_AUDIT_FILE), `${JSON.stringify(entry)}\n`, "utf8");
+  });
   const afterFnDeployHook = typeof opts.afterFnDeployHook === "function" ? opts.afterFnDeployHook : null;
+  const probeFn = typeof opts.probeFn === "function" ? opts.probeFn : (opts.runCmd ? null : runPostDeployProbe);
+  const rollbackFn = typeof opts.rollbackFn === "function" ? opts.rollbackFn : (opts.runCmd ? null : runReleaseRollback);
   const releaseMeta = resolveReleaseMeta(rootDir, opts.releaseMeta);
 
   if (!VALID_TARGETS.has(target)) {
@@ -237,6 +282,44 @@ export function runReleaseDeploy(opts = {}) {
       return { ok: false, blockedAt: "clean_worktree", target, envId, dryRun, confirmed: confirmProdRelease, steps, plan, executed, error: "工作区存在未提交改动，正式部署已拦截；请先提交或清理工作区（或使用 --dry-run 预览计划）。" };
     }
     steps.push({ name: "clean_worktree", status: "passed" });
+  }
+
+  const insideWindow = isWithinSafeReleaseWindowCst(nowUtcMs);
+  const cstLabel = formatCstTimeLabel(nowUtcMs);
+  const releasesRoot = path.join(rootDir, RELEASES_ROOT_REL);
+  if (dryRun) {
+    steps.push({ name: "release_window", status: insideWindow ? "passed" : "outside_window_dry_run", cstTime: cstLabel });
+  } else if (!insideWindow && !emergencyWindowReason) {
+    steps.push({ name: "release_window", status: "failed", cstTime: cstLabel });
+    return {
+      ok: false,
+      blockedAt: "release_window",
+      releaseId: releaseMeta.releaseId,
+      gitSha: releaseMeta.gitSha,
+      target,
+      envId,
+      dryRun: false,
+      confirmed: confirmProdRelease,
+      steps,
+      plan,
+      executed,
+      error: `当前时间 ${cstLabel} 不在白天安全发布窗（${RELEASE_WINDOW_START_HOUR_CST}:00–${RELEASE_WINDOW_END_HOUR_CST}:00 CST）内，已硬拦截；应急发布须显式传入 --emergency-window-reason <原因>。`,
+    };
+  } else if (!insideWindow && emergencyWindowReason) {
+    steps.push({ name: "release_window", status: "emergency_override", cstTime: cstLabel, reason: emergencyWindowReason });
+    if (recordWindowAuditFn) {
+      recordWindowAuditFn(releasesRoot, {
+        timestamp: new Date(nowUtcMs).toISOString(),
+        cstTime: cstLabel,
+        releaseId: releaseMeta.releaseId,
+        gitSha: releaseMeta.gitSha,
+        target,
+        envId,
+        reason: emergencyWindowReason,
+      });
+    }
+  } else {
+    steps.push({ name: "release_window", status: "passed", cstTime: cstLabel });
   }
 
   const ciArgs = ["scripts/check-remote-ci.mjs"];
@@ -270,7 +353,6 @@ export function runReleaseDeploy(opts = {}) {
     return { ok: false, blockedAt: "prod_deploy_config", releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `缺少 ${PROD_DEPLOY_CONFIG_REL}（0600）；未执行任何 tcb 或索引写操作。` };
   }
 
-  const releasesRoot = path.join(rootDir, RELEASES_ROOT_REL);
   const archiveTargets = target === "all" ? ["fn", "hosting", "workstation"] : [target];
   const resolvePrevWorkstationId = (hist) => {
     const nonRollback = hist.filter((h) => h && h.kind !== "rollback");
@@ -306,6 +388,48 @@ export function runReleaseDeploy(opts = {}) {
     }
   };
 
+  const triggerAutoRollback = async (stepName, rollbackTarget, probeErr) => {
+    let rollbackResult = null;
+    let rolledBack = false;
+    if (rollbackFn) {
+      try {
+        rollbackResult = await rollbackFn({
+          rootDir,
+          releasesRoot,
+          target: rollbackTarget,
+          envId,
+          confirmRollback: true,
+          nodeBin,
+          tcbBin,
+        });
+        rolledBack = Boolean(rollbackResult?.ok);
+      } catch (err) {
+        rollbackResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      steps.push({ name: `auto_rollback_${rollbackTarget}`, status: rolledBack ? "passed" : "failed" });
+    }
+    const rbNote = rollbackFn
+      ? (rolledBack ? `；已自动回滚 ${rollbackTarget} 至上一版冻结归档` : `；自动回滚 ${rollbackTarget} 失败：${rollbackResult?.error ?? "unknown"}`)
+      : "";
+    return {
+      ok: false,
+      blockedAt: stepName,
+      releaseId: releaseMeta.releaseId,
+      gitSha: releaseMeta.gitSha,
+      target,
+      envId,
+      dryRun: false,
+      confirmed: true,
+      rolledBack,
+      rollbackTarget: rollbackFn ? rollbackTarget : null,
+      ...(rollbackResult ? { rollbackResult } : {}),
+      steps,
+      plan,
+      executed,
+      error: `${probeErr || "部署后探针未通过"}${rbNote}`,
+    };
+  };
+
   for (const item of plan) {
     if (item.name === "deploy_fn" || item.name === "deploy_hosting_release" || item.name === "deploy_workstation") {
       const archErr = runArchiveIfReady();
@@ -318,13 +442,50 @@ export function runReleaseDeploy(opts = {}) {
       return { ok: false, blockedAt: item.name, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `部署步骤 ${item.name} 失败：${formatStepFailure(res)}` };
     }
     steps.push({ name: item.name, status: "passed" });
-    if (item.name === "deploy_fn" && afterFnDeployHook) {
-      const probeRes = afterFnDeployHook({ envId, releaseMeta, target, dryRun });
+
+    if (item.name === "deploy_fn" && (afterFnDeployHook || probeFn)) {
+      const probeRes = afterFnDeployHook
+        ? await afterFnDeployHook({ envId, releaseMeta, target, dryRun })
+        : await probeFn({
+          phase: "fn",
+          envId,
+          expectedGitSha: releaseMeta.gitSha,
+        });
       if (probeRes && probeRes.ok === false) {
         steps.push({ name: "post_fn_probe", status: "failed" });
-        return { ok: false, blockedAt: "post_fn_probe", releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: probeRes.error || "部署后探针未通过" };
+        return await triggerAutoRollback("post_fn_probe", "fn", probeRes.error);
       }
       steps.push({ name: "post_fn_probe", status: "passed" });
+    }
+
+    if (item.name === "deploy_hosting_entry" && probeFn) {
+      const probeRes = await probeFn({
+        phase: "edge",
+        envId,
+        expectedGitSha: releaseMeta.gitSha,
+        checkHosting: true,
+        checkWorkstation: false,
+      });
+      if (probeRes && probeRes.ok === false) {
+        steps.push({ name: "post_hosting_probe", status: "failed" });
+        return await triggerAutoRollback("post_hosting_probe", "hosting", probeRes.error);
+      }
+      steps.push({ name: "post_hosting_probe", status: "passed" });
+    }
+
+    if (item.name === "deploy_workstation" && probeFn) {
+      const probeRes = await probeFn({
+        phase: "edge",
+        envId,
+        expectedGitSha: releaseMeta.gitSha,
+        checkHosting: false,
+        checkWorkstation: true,
+      });
+      if (probeRes && probeRes.ok === false) {
+        steps.push({ name: "post_workstation_probe", status: "failed" });
+        return await triggerAutoRollback("post_workstation_probe", "workstation", probeRes.error);
+      }
+      steps.push({ name: "post_workstation_probe", status: "passed" });
     }
   }
 
@@ -343,14 +504,15 @@ export function runReleaseDeploy(opts = {}) {
       previousReleaseId: prev?.releaseId ?? null,
       workstationPrevReleaseId: prevWorkstationId,
       workstationReleaseId: archiveTargets.includes("workstation") ? releaseMeta.releaseId : prevWorkstationId,
-      deployedAt: new Date().toISOString(),
+      ...(emergencyWindowReason ? { windowOverrideReason: emergencyWindowReason } : {}),
+      deployedAt: new Date(nowUtcMs).toISOString(),
     });
   }
 
   return { ok: true, blockedAt: null, releaseId: releaseMeta.releaseId, gitSha: releaseMeta.gitSha, target, envId, dryRun: false, confirmed: true, steps, plan, executed };
 }
 
-function main() {
+async function main() {
   let parsed;
   try {
     parsed = parseCliArgs(process.argv.slice(2));
@@ -359,10 +521,10 @@ function main() {
     process.exit(2);
   }
   if (parsed.help) {
-    console.log("Usage: node scripts/release-deploy.mjs [--target <fn|hosting|indexes|workstation|all>] [--dry-run] [--confirm-prod-release] [--env-id <id>] [--allow-unverified-ci <reason>]");
+    console.log("Usage: node scripts/release-deploy.mjs [--target <fn|hosting|indexes|workstation|all>] [--dry-run] [--confirm-prod-release] [--env-id <id>] [--allow-unverified-ci <reason>] [--emergency-window-reason <reason>]");
     process.exit(0);
   }
-  const result = runReleaseDeploy(parsed);
+  const result = await runReleaseDeploy(parsed);
   if (result.ok) {
     console.log(JSON.stringify(result, null, 2));
     process.exit(0);
@@ -373,5 +535,5 @@ function main() {
 }
 
 if (isMainModule(import.meta.url)) {
-  main();
+  await main();
 }
