@@ -31,6 +31,7 @@ const CARRIER_OPTIONS: ReadonlyArray<{ code: string; label: string }> = [
   { code: "ems", label: "邮政" },
   { code: "jd", label: "京东" },
 ];
+const ALLOWED_CARRIERS = new Set(CARRIER_OPTIONS.map((c) => c.code));
 
 function inferCarrierCodeFromTracking(rawTrackingNo: string): string {
   const clean = String(rawTrackingNo || "").trim().toUpperCase();
@@ -181,8 +182,10 @@ createWeaverPage({
   },
 
   onToggleFlag(e: WxEvent<{ value?: string; extra?: string }>) {
-    const flag = String(e?.detail?.value || e?.currentTarget?.dataset?.flag || "");
-    const forcedVal = e?.detail?.value ? e.detail.extra : e?.currentTarget?.dataset?.val;
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value : "";
+    const useDetail = isToggleFlag(fromDetail);
+    const flag = useDetail ? fromDetail : String(e?.currentTarget?.dataset?.flag || "");
+    const forcedVal = useDetail ? e?.detail?.extra : e?.currentTarget?.dataset?.val;
     if (isToggleFlag(flag)) this.setData({ [flag]: forcedVal === "true" ? true : !this.data[flag], inlineError: "" });
   },
   onFieldInput(e: WxEvent<{ value?: string }>) {
@@ -197,10 +200,15 @@ createWeaverPage({
     });
   },
   onSelectCarrier(e: WxEvent<{ value?: string }>) {
-    const code = String(e?.detail?.value || e?.currentTarget?.dataset?.code || "").trim();
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value.trim() : "";
+    const code = ALLOWED_CARRIERS.has(fromDetail) ? fromDetail : String(e?.currentTarget?.dataset?.code || "").trim();
     if (code) this.setData({ selfDropoffCarrierCode: code, inlineError: "" });
   },
-  onGoStep(e: WxEvent<{ value?: string }>) { const step = String(e?.detail?.value || e?.currentTarget?.dataset?.step || "") as SubmitStep; if (STEP_TITLES[step]) this.setStep(step); },
+  onGoStep(e: WxEvent<{ value?: string }>) {
+    const fromDetail = typeof e?.detail?.value === "string" ? (e.detail.value as SubmitStep) : ("" as SubmitStep);
+    const step = (STEP_TITLES[fromDetail] ? fromDetail : String(e?.currentTarget?.dataset?.step || "")) as SubmitStep;
+    if (STEP_TITLES[step]) this.setStep(step);
+  },
 
   onRequestBagRefill() {
     if (this.data.bagRefillRequested) return;
@@ -213,7 +221,8 @@ createWeaverPage({
   },
 
   async onPickPhoto(e: WxEvent<{ value?: string }>) {
-    const slotKey = String(e?.detail?.value || e?.currentTarget?.dataset?.slot || "");
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value : "";
+    const slotKey = ALLOWED_SLOTS.has(fromDetail as PhotoSlotKey) ? fromDetail : String(e?.currentTarget?.dataset?.slot || "");
     if (!ALLOWED_SLOTS.has(slotKey as PhotoSlotKey)) return;
     const up = await chooseAndUploadPhoto(this, { makeCloudPath: () => `weaver-qc/${this.data.packageId}/${slotKey}-${Date.now()}.jpg`, withHash: slotKey !== "sealedPhotoFileId" });
     const fileID = up?.fileIds[0];
@@ -248,7 +257,9 @@ createWeaverPage({
   onOpenAddress() { wx?.navigateTo?.({ url: "/pages/address/index" }); },
 
   onScan(e: WxEvent<{ value?: string }>) {
-    const cfg = SCAN_CFG[String(e?.detail?.value || e?.currentTarget?.dataset?.kind || "")];
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value : "";
+    const kind = SCAN_CFG[fromDetail] ? fromDetail : String(e?.currentTarget?.dataset?.kind || "");
+    const cfg = SCAN_CFG[kind];
     if (!cfg) return;
     scanCodeWithFallback(this, {
       onResult: (code) => {
@@ -265,7 +276,10 @@ createWeaverPage({
       onFail: () => this.setData({ [cfg.fallback]: true }),
     });
   },
-  onUseDemoBagCode(e: WxEvent<{ value?: string }>) { this.setData({ bagStickerCode: String(e?.detail?.value || e?.currentTarget?.dataset?.code || "BAG-DEV-001"), inlineError: "" }); },
+  onUseDemoBagCode(e: WxEvent<{ value?: string }>) {
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value.trim() : "";
+    this.setData({ bagStickerCode: fromDetail || String(e?.currentTarget?.dataset?.code || "").trim() || "BAG-DEV-001", inlineError: "" });
+  },
 
   async onNextToShip() {
     if (this.data.aftersaleFrozen) return this.setData({ inlineError: this.data.aftersaleNoticeText || "买家已申请售后，暂不可封好寄出" });
@@ -325,7 +339,11 @@ createWeaverPage({
     }, { fallbackErr: "面单核对失败，请核对后再贴。" });
   },
 
-  onSelectWindow(e: WxEvent<{ value?: string }>) { const win = String(e?.detail?.value || e?.currentTarget?.dataset?.win || ""); if (win) this.setData({ pickupWindow: win, inlineError: "" }); },
+  onSelectWindow(e: WxEvent<{ value?: string }>) {
+    const fromDetail = typeof e?.detail?.value === "string" ? e.detail.value : "";
+    const win = this.data.windowOptions.includes(fromDetail) ? fromDetail : String(e?.currentTarget?.dataset?.win || "");
+    if (win) this.setData({ pickupWindow: win, inlineError: "" });
+  },
   onGoSelfShip() { if (this.data.shippingMode !== "self_dropoff") return this.onOpenCourierHelp(); this.setStep("self_ship", { shipWay: "self" }); },
   onCopyShipCode() {
     const code = this.data.weaverShortCode ? `YT-${this.data.weaverShortCode}` : "";

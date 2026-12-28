@@ -77,7 +77,7 @@
         <image class="ico-28 chev-up {{basketOpen ? 'flip' : ''}}" src="/assets/icons/chev-up.png" mode="aspectFit" aria-hidden="true" />
       </a11y-action>
     </view>
-    <a11y-action className="yarn-prog-cta {{readyToShip ? 'is-full' : ''}}" label="{{ctaLabel}}" ariaDisabled="{{!readyToShip}}" bind:action="onTapYarnCta">
+    <a11y-action className="yarn-prog-cta {{readyToShip ? 'is-full' : ''}}" label="{{ctaLabel}}" bind:action="onTapYarnCta">
       <view class="yarn-prog-base flex-center tnum"><text>{{ctaLabel}}</text></view>
       <view class="yarn-prog-fill inset-0 flex-center tnum" style="clip-path: inset(0 {{100 - progressPct}}% 0 0);" aria-hidden="true"><text>{{ctaLabel}}</text></view>
     </a11y-action>

@@ -1,4 +1,4 @@
-.a11y-action-btn {
+button {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -14,7 +14,7 @@
   border-radius: 0;
   text-align: inherit;
 }
-.a11y-action-btn::after {
+button::after {
   border: none;
 }
 .a11y-action-btn.is-inline {

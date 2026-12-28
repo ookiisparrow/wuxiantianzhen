@@ -32,7 +32,6 @@
         <a11y-action
           className="{{item.sellable ? 'btn-primary' : 'btn-disabled'}}"
           label="{{(item.title || item.skuCode) + (item.sellable ? '，立即结缘' : '，暂时售罄，登记到货提醒')}}"
-          ariaDisabled="{{!item.sellable}}"
           value="{{item._id}}"
           flag="{{item.sellable}}"
           bind:action="onBuyProduct"

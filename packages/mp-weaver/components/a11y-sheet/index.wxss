@@ -11,5 +11,6 @@
   z-index: 1;
 }
 .a11y-sheet-dialog.pop-box {
+  position: absolute;
   z-index: 1;
 }

@@ -30,7 +30,7 @@ Component<{
   },
   methods: {
     onTap() {
-      if (this.properties.disabled) return;
+      if (this.properties.disabled || this.properties.ariaDisabled) return;
       this.triggerEvent("action", {
         value: this.properties.value,
         extra: this.properties.extra,

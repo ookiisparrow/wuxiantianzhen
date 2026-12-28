@@ -34,15 +34,23 @@
         </view>
         <view class="l1-card col-stack gap-16 photo-stack-card">
           <view class="row-between card-meta-row"><text class="t-md flex-1-w">{{activeCard.displayTitle}}</text><text class="badge-pill brand">{{activeCard.sceneLabel}}</text></view>
-          <a11y-action className="rev-photo-slot flex-center" wx:for="{{activeCard.photos}}" wx:key="key" label="{{item.label}}，点图放大" value="{{item.key}}" bind:action="onPreviewPhoto">
-            <text class="slot-badge">{{item.label}}</text>
-            <a11y-action wx:if="{{photoFailed[item.key]}}" className="center-col gap-12 slot-empty" label="{{item.failText}}，重新加载图片" bind:action="onRetryCardPhotos">
-              <text class="t-desc">{{item.failText}}</text><text class="slot-retry-btn">重新加载图片</text>
+          <block wx:for="{{activeCard.photos}}" wx:key="key">
+            <a11y-action wx:if="{{photoFailed[item.key]}}" className="rev-photo-slot flex-center" label="{{item.label}}，{{item.failText}}，重新加载图片" bind:action="onRetryCardPhotos">
+              <text class="slot-badge">{{item.label}}</text>
+              <view class="center-col gap-12 slot-empty">
+                <text class="t-desc">{{item.failText}}</text><text class="slot-retry-btn">重新加载图片</text>
+              </view>
             </a11y-action>
-            <image wx:elif="{{item.url}}" class="slot-img" src="{{item.url}}" mode="aspectFill" lazy-load="{{item.lazy}}" data-key="{{item.key}}" binderror="onPhotoError" />
-            <view wx:else class="center-col slot-empty"><text class="t-desc">{{item.emptyText}}</text></view>
-            <text class="slot-zoom c-brand" wx:if="{{item.url && !photoFailed[item.key]}}">点图放大</text>
-          </a11y-action>
+            <a11y-action wx:elif="{{item.url}}" className="rev-photo-slot flex-center" label="{{item.label}}，点图放大" value="{{item.key}}" bind:action="onPreviewPhoto">
+              <text class="slot-badge">{{item.label}}</text>
+              <image class="slot-img" src="{{item.url}}" mode="aspectFill" lazy-load="{{item.lazy}}" data-key="{{item.key}}" binderror="onPhotoError" />
+              <text class="slot-zoom c-brand">点图放大</text>
+            </a11y-action>
+            <view wx:else class="rev-photo-slot flex-center">
+              <text class="slot-badge">{{item.label}}</text>
+              <view class="center-col slot-empty"><text class="t-desc">{{item.emptyText}}</text></view>
+            </view>
+          </block>
         </view>
         <view class="reject-sheet" wx:if="{{rejectPanelOpen}}">
           <view class="row-between mb-16"><text class="t-md c-bad">选择问题部位（可多选）</text><a11y-action inline="{{true}}" className="t-desc reject-close" label="收起问题部位选择" bind:action="onCloseRejectPanel">收起</a11y-action></view>
