@@ -1,4 +1,4 @@
-import { initBuyerCloudRuntime } from "./utils/cloud";
+import { initBuyerCloudRuntime, registerBuyerUpdateManager } from "./utils/cloud";
 
 App({
   globalData: {
@@ -13,6 +13,7 @@ App({
     try { platform = wx?.getDeviceInfo?.()?.platform || wx?.getSystemInfoSync?.()?.platform || ""; } catch (err) { console.warn("[mp-buyer] getDeviceInfo failed:", err); platform = ""; }
     if (dev.enabled && platform && platform !== "devtools" && dev.lanOrigin) { dev.devOrigin = dev.lanOrigin; dev.apiUrl = `${dev.lanOrigin}/wxtz-api`; }
     if (!dev.enabled && wx.cloud) initBuyerCloudRuntime(this.globalData);
+    if (!dev.enabled) registerBuyerUpdateManager();
     if (opts?.query?.ref) this.globalData.referrerCreatorId = String(opts.query.ref);
   },
 });

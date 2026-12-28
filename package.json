@@ -22,6 +22,7 @@
     "guard:env": "node scripts/guard-env.mjs",
     "sync:shared-browser": "node scripts/sync-shared-browser.mjs",
     "check:shared-browser": "node scripts/sync-shared-browser.mjs --check",
+    "check:contract-compat": "node scripts/check-contract-compat.mjs",
     "check:version": "node scripts/bump-version.mjs --check",
     "release:bump": "node scripts/bump-version.mjs",
     "release:deploy": "node scripts/release-deploy.mjs",

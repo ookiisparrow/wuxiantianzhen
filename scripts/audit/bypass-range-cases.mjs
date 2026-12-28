@@ -2,6 +2,7 @@
 /**
  * Shared subprocess helpers and legacy B01-B19 regression cases for `scripts/audit/bypass-range.mjs`.
  */
+import { CONTRACT_COMPAT_BYPASS_PROBES, checkContractCompat } from "../check-contract-compat.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -1182,6 +1183,14 @@ export function registerRuntimeExtension(ext) {
   runtimeExtensions.push(ext);
 }
 
-export function getRuntimeExtensions() {
-  return runtimeExtensions;
+export function runContractCompatSubVectors(sandboxDir) {
+  const live = checkContractCompat({ rootDir: sandboxDir });
+  const rows = [{ id: "live_head_compat", blocked: live.ok, detail: live.ok ? `base=${live.baseTag} ok (${live.durationMs}ms)` : summarizeOutput(live.violations.map((v) => v.message).join(" | ")) }];
+  for (const p of CONTRACT_COMPAT_BYPASS_PROBES) {
+    const res = withSandboxMutations(sandboxDir, [{ kind: "replace", relPath: p.relPath, search: p.search, replace: p.replace }], () => checkContractCompat({ rootDir: sandboxDir, strictNoTag: true }));
+    const hit = res.violations.find((v) => v.kind === p.expectedKind);
+    rows.push({ id: p.id, blocked: !res.ok && Boolean(hit), detail: hit ? hit.message : `expected ${p.expectedKind}, got ok=${res.ok}` });
+  }
+  return rows;
 }
+export function getRuntimeExtensions() { return runtimeExtensions; }

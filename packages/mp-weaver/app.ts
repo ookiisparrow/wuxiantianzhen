@@ -1,4 +1,4 @@
-import { initWeaverCloudRuntime, refreshWeaverSubscribeState } from "./utils/cloud";
+import { initWeaverCloudRuntime, refreshWeaverSubscribeState, registerWeaverUpdateManager } from "./utils/cloud";
 
 App({
   globalData: {
@@ -14,6 +14,7 @@ App({
     try { platform = wx?.getDeviceInfo?.()?.platform || wx?.getSystemInfoSync?.()?.platform || ""; } catch (err) { console.warn("[mp-weaver] getDeviceInfo failed:", err); platform = ""; }
     if (dev.enabled && platform && platform !== "devtools" && dev.lanOrigin) { dev.devOrigin = dev.lanOrigin; dev.apiUrl = `${dev.lanOrigin}/wxtz-api`; }
     if (!dev.enabled && wx.cloud) initWeaverCloudRuntime(this.globalData);
+    if (!dev.enabled) registerWeaverUpdateManager();
     void refreshWeaverSubscribeState();
   },
   onShow() { void refreshWeaverSubscribeState(); },

@@ -1,8 +1,69 @@
 import type { EnvStage } from "../envStage.ts";
+import { AppError, ERROR_CODES } from "../errors.ts";
 import type { Fen } from "../money.ts";
 import type { ShipmentDoc } from "../schemas.ts";
 import type { OrderPackageStatus, RefundStatus, ShipmentStatus } from "../status.ts";
 import type { CloudEmptyPayload, DispatchPoolTickResultView } from "./sharedContractTypes.ts";
+
+export const CONTRACT_EPOCH = 3 as const;
+export const MIN_SUPPORTED_CONTRACT_EPOCH = 1 as const;
+export const MAX_CONTRACT_COMPAT_WINDOW = 2 as const;
+
+export type ClientAppKind = "mp-weaver" | "mp-buyer" | "admin" | "workstation" | "unknown";
+
+export interface ClientProtocolMeta {
+  readonly epoch: number;
+  readonly clientApp?: ClientAppKind;
+  readonly appVersion?: string;
+}
+
+export interface ServerProtocolMeta {
+  readonly epoch: number;
+  readonly minSupportedEpoch: number;
+  readonly upgradeRecommended?: boolean;
+}
+
+const VALID_CLIENT_APPS = new Set<string>(["mp-weaver", "mp-buyer", "admin", "workstation", "unknown"]);
+const FORBIDDEN_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function parseClientProtocolMeta(raw: unknown): ClientProtocolMeta | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "clientMeta 必须是对象");
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "clientMeta 必须是纯对象");
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const k of Object.getOwnPropertyNames(rec)) {
+    if (FORBIDDEN_META_KEYS.has(k)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `clientMeta 禁止字段：${k}`);
+    }
+  }
+  const epoch = rec.epoch;
+  if (typeof epoch !== "number" || !Number.isInteger(epoch) || epoch < 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "clientMeta.epoch 必须是非负整数");
+  }
+  const rawApp = rec.clientApp;
+  const clientApp: ClientAppKind | undefined =
+    typeof rawApp === "string" && VALID_CLIENT_APPS.has(rawApp) ? (rawApp as ClientAppKind) : undefined;
+  const appVersion = typeof rec.appVersion === "string" && rec.appVersion.trim() ? rec.appVersion.trim().slice(0, 32) : undefined;
+  return {
+    epoch,
+    ...(clientApp ? { clientApp } : {}),
+    ...(appVersion ? { appVersion } : {}),
+  };
+}
+
+export function buildServerProtocolMeta(clientEpoch?: number): ServerProtocolMeta {
+  const upgradeRecommended = typeof clientEpoch === "number" && clientEpoch < CONTRACT_EPOCH;
+  return {
+    epoch: CONTRACT_EPOCH,
+    minSupportedEpoch: MIN_SUPPORTED_CONTRACT_EPOCH,
+    ...(upgradeRecommended ? { upgradeRecommended: true } : {}),
+  };
+}
 
 export type CloudActionDomain =
   | "auth"

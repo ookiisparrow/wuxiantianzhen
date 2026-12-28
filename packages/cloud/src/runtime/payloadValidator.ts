@@ -1,10 +1,10 @@
-import { AppError, ERROR_CODES, type SharedCloudActionName } from "@wxtz/shared";
+import { AppError, CONTRACT_EPOCH, ERROR_CODES, type SharedCloudActionName } from "@wxtz/shared";
 import { isPlainObject, requirePlainObject } from "../kit/parse.ts";
 import { ADMIN_ACTION_PAYLOAD_SPECS } from "./payloadValidatorSpecsAdmin.ts";
 import { CLIENT_ACTION_PAYLOAD_SPECS } from "./payloadValidatorSpecsClient.ts";
-import type { ActionPayloadRegistry, ActionPayloadSpec, MapValueSpec, NestedArrayItemSpec, NestedObjectPayloadSpec, PayloadFieldKind } from "./payloadValidatorTypes.ts";
+import type { ActionPayloadRegistry, ActionPayloadSpec, MapValueSpec, NestedArrayItemSpec, NestedObjectPayloadSpec, PayloadFieldKind, PayloadUpcastFn } from "./payloadValidatorTypes.ts";
 
-export type { ActionPayloadSpec, PayloadFieldKind };
+export type { ActionPayloadSpec, PayloadFieldKind, PayloadUpcastFn };
 
 export const ACTION_PAYLOAD_SPECS: ActionPayloadRegistry = { ...CLIENT_ACTION_PAYLOAD_SPECS, ...ADMIN_ACTION_PAYLOAD_SPECS };
 
@@ -71,8 +71,44 @@ function validateObjectBySpec(action: SharedCloudActionName, prefix: string, obj
   }
 }
 
-export function validateCloudActionPayload(action: SharedCloudActionName, payload: Record<string, unknown>): void {
+export function applyPayloadUpcast(
+  raw: Record<string, unknown>,
+  clientEpoch: number,
+  spec: Pick<ActionPayloadSpec, "deprecatedFields" | "upcast">,
+  action: string,
+): Record<string, unknown> {
+  requirePlainObject(raw, action);
+  if (clientEpoch >= CONTRACT_EPOCH) return raw;
+  let next: Record<string, unknown> = { ...raw };
+  if (spec.upcast) {
+    next = spec.upcast(next, clientEpoch);
+    requirePlainObject(next, action);
+  }
+  if (spec.deprecatedFields && spec.deprecatedFields.length > 0) {
+    for (const key of spec.deprecatedFields) {
+      if (Object.hasOwn(next, key)) delete next[key];
+    }
+  }
+  return next;
+}
+
+export function upcastPayload(
+  action: SharedCloudActionName,
+  raw: Record<string, unknown>,
+  clientEpoch: number = CONTRACT_EPOCH,
+): Record<string, unknown> {
   if (!Object.hasOwn(ACTION_PAYLOAD_SPECS, action)) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-  requirePlainObject(payload, action);
-  validateObjectBySpec(action, "", payload, ACTION_PAYLOAD_SPECS[action] as NestedObjectPayloadSpec);
+  return applyPayloadUpcast(raw, clientEpoch, ACTION_PAYLOAD_SPECS[action] as Pick<ActionPayloadSpec, "deprecatedFields" | "upcast">, action);
+}
+
+export function validateCloudActionPayload(
+  action: SharedCloudActionName,
+  payload: Record<string, unknown>,
+  clientEpoch: number = CONTRACT_EPOCH,
+): Record<string, unknown> {
+  if (!Object.hasOwn(ACTION_PAYLOAD_SPECS, action)) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
+  const spec = ACTION_PAYLOAD_SPECS[action] as NestedObjectPayloadSpec & Pick<ActionPayloadSpec, "deprecatedFields" | "upcast">;
+  const upcasted = applyPayloadUpcast(payload, clientEpoch, spec, action);
+  validateObjectBySpec(action, "", upcasted, spec);
+  return upcasted;
 }

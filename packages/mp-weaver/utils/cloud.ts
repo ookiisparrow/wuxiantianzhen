@@ -39,10 +39,44 @@ export type WeaverCloudRuntimeHost = Pick<WeaverGlobalData, "cloudEnvId" | "clou
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 type SubscribeState = WxSubscribeState;
 
+export const CLIENT_CONTRACT_EPOCH = 3;
+export const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(READ_ONLY_WEAVER_ACTIONS);
+let upgradeModalShowing = false;
+let updateManagerBound = false;
+
+export function registerWeaverUpdateManager(): void {
+  if (updateManagerBound || typeof wx?.getUpdateManager !== "function") return;
+  updateManagerBound = true;
+  const um = wx.getUpdateManager();
+  um.onUpdateReady(() => promptWeaverMiniProgramUpgrade(um));
+  um.onUpdateFailed(() => wx?.showToast?.({ title: "更新还没准备好，请稍后再试", icon: "none", duration: 2600 }));
+}
+
+export function promptWeaverMiniProgramUpgrade(existingUm?: WxUpdateManager): void {
+  if (upgradeModalShowing) return;
+  const um = existingUm ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+  if (!um) {
+    wx?.showToast?.({ title: UPGRADE_PROMPT_COPY, icon: "none", duration: 2600 });
+    return;
+  }
+  upgradeModalShowing = true;
+  if (wx?.showModal) {
+    wx.showModal({
+      title: "发现新版本",
+      content: UPGRADE_PROMPT_COPY,
+      showCancel: false,
+      confirmText: "立即更新",
+      success: (res) => { if (res?.confirm) um.applyUpdate(); },
+      fail: () => { upgradeModalShowing = false; },
+    });
+    return;
+  }
+  um.onUpdateReady(() => { upgradeModalShowing = false; um.applyUpdate(); });
+}
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});
@@ -89,14 +123,21 @@ function postLocalDev<T>(apiUrl: string, data: Record<string, unknown>): Promise
 
 async function dispatchApi<T>(action: string, payload: Record<string, unknown>, opts: { silent?: boolean }, extra: Record<string, unknown> = {}): Promise<T> {
   const dev = getGd()?.localDev;
+  const clientMeta = { epoch: CLIENT_CONTRACT_EPOCH, clientApp: "mp-weaver" };
   const fail = (msg: string, code?: string): never => { if (!opts.silent) wx?.showToast?.({ title: msg, icon: "none", duration: 2600 }); throw apiErr(msg, code); };
   let body: CloudResult<T>;
   try {
     body = dev?.enabled && dev.apiUrl
-      ? await postLocalDev<T>(dev.apiUrl, { action, app: "mp-weaver", openid: dev.openid || "oid_w_live_01", ...extra, payload })
-      : (((await (await getCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-weaver", ...extra, payload } }))?.result || {}) as CloudResult<T>);
+      ? await postLocalDev<T>(dev.apiUrl, { action, app: "mp-weaver", openid: dev.openid || "oid_w_live_01", clientMeta, ...extra, payload })
+      : (((await (await getCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-weaver", clientMeta, ...extra, payload } }))?.result || {}) as CloudResult<T>);
   } catch (err: unknown) { return fail(readErrorMessage(err, "网络异常，请稍后重试"), readErrorCode(err) || "NETWORK_ERROR"); }
-  if (!body.ok) return fail(body.message || "请求失败，请稍后重试", body.code);
+  if (!body.ok) {
+    if (body.code === "UPGRADE_REQUIRED") {
+      promptWeaverMiniProgramUpgrade();
+      throw apiErr(UPGRADE_PROMPT_COPY, "UPGRADE_REQUIRED");
+    }
+    return fail(body.message || "请求失败，请稍后重试", body.code);
+  }
   return body.data as T;
 }
 

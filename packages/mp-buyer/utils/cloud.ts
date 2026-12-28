@@ -32,6 +32,38 @@ export type BuyerProductView = {
 export type BuyerCloudRuntimeHost = Pick<BuyerGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 
+export const CLIENT_CONTRACT_EPOCH = 3;
+const UPGRADE_PROMPT_COPY = "小程序有新功能啦，点一下马上更新";
+let upgradeModalShowing = false;
+let updateManagerBound = false;
+
+export function registerBuyerUpdateManager(): void {
+  if (updateManagerBound || typeof wx?.getUpdateManager !== "function") return;
+  updateManagerBound = true;
+  const um = wx.getUpdateManager();
+  um.onUpdateReady(() => promptBuyerMiniProgramUpgrade(um));
+  um.onUpdateFailed(() => wx?.showToast?.({ title: "更新还没准备好，请稍后再试", icon: "none", duration: 2600 }));
+}
+
+function promptBuyerMiniProgramUpgrade(existingUm?: WxUpdateManager): void {
+  if (upgradeModalShowing) return;
+  const um = existingUm ?? (typeof wx?.getUpdateManager === "function" ? wx.getUpdateManager() : undefined);
+  if (!um) { wx?.showToast?.({ title: UPGRADE_PROMPT_COPY, icon: "none", duration: 2600 }); return; }
+  upgradeModalShowing = true;
+  if (wx?.showModal) {
+    wx.showModal({
+      title: "发现新版本",
+      content: UPGRADE_PROMPT_COPY,
+      showCancel: false,
+      confirmText: "立即更新",
+      success: (res) => { if (res?.confirm) um.applyUpdate(); },
+      fail: () => { upgradeModalShowing = false; },
+    });
+    return;
+  }
+  um.onUpdateReady(() => { upgradeModalShowing = false; um.applyUpdate(); });
+}
+
 export const getAppGlobal = (): BuyerGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (message: string, code?: string): Error & { code?: string } => Object.assign(new Error(message), code ? { code } : {});
 export const isBuyerLocalDev = (): boolean => Boolean(getAppGlobal()?.localDev?.enabled);
@@ -80,13 +112,20 @@ export async function callBuyerCloud<A extends BuyerCloudAction>(
     throw apiErr(msg, code);
   };
   const reqPayload: Record<string, unknown> = isRecord(payload) ? payload : {};
+  const clientMeta = { epoch: CLIENT_CONTRACT_EPOCH, clientApp: "mp-buyer" };
   let body: CloudResult<CloudActionOutput<A>>;
   try {
     body = localDev?.enabled && localDev.apiUrl
-      ? await postLocalJson<CloudActionOutput<A>>(localDev.apiUrl, { action, app: "mp-buyer", openid: localDev.openid || "oid_b_demo_01", payload: reqPayload })
-      : (((await (await getBuyerCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-buyer", payload: reqPayload } }))?.result || {}) as CloudResult<CloudActionOutput<A>>);
+      ? await postLocalJson<CloudActionOutput<A>>(localDev.apiUrl, { action, app: "mp-buyer", openid: localDev.openid || "oid_b_demo_01", clientMeta, payload: reqPayload })
+      : (((await (await getBuyerCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-buyer", clientMeta, payload: reqPayload } }))?.result || {}) as CloudResult<CloudActionOutput<A>>);
   } catch (err: unknown) { return fail(readErrorMessage(err, "网络异常，请稍后重试"), readErrorCode(err) || "NETWORK_ERROR"); }
-  if (!body.ok) return fail(body.message || "请求失败，请稍后重试", body.code);
+  if (!body.ok) {
+    if (body.code === "UPGRADE_REQUIRED") {
+      promptBuyerMiniProgramUpgrade();
+      throw apiErr(UPGRADE_PROMPT_COPY, "UPGRADE_REQUIRED");
+    }
+    return fail(body.message || "请求失败，请稍后重试", body.code);
+  }
   return body.data as CloudActionOutput<A>;
 }
 

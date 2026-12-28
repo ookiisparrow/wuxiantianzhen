@@ -11,7 +11,7 @@ import { CircuitBreaker, consumeOutboundBlastBudget, defaultShouldCountCircuitFa
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
-  httpMethod?: never; action?: string; payload?: Record<string, unknown>; app?: MiniProgramApp;
+  httpMethod?: never; action?: string; payload?: Record<string, unknown>; clientMeta?: unknown; app?: MiniProgramApp;
   adminToken?: string; reviewerToken?: string; Type?: string; TriggerName?: string; Time?: string;
 }
 export interface CloudBaseHttpEvent {
@@ -194,6 +194,7 @@ export function createCloudMainHandler(deps: {
           const apiRes = await dispatchCloudAction(
             buildCtx({ adminToken: pickNonEmptyString(parsedBody.adminToken) ?? readBearerToken(maybeHttp.headers), reviewerToken: pickNonEmptyString(parsedBody.reviewerToken) }),
             typeof parsedBody.action === "string" ? parsedBody.action : "", isPlainRecord(parsedBody.payload) ? parsedBody.payload : {},
+            parsedBody.clientMeta !== undefined ? { clientMeta: parsedBody.clientMeta } : undefined,
           );
           return jsonHttp(200, apiRes);
         }
@@ -230,6 +231,7 @@ export function createCloudMainHandler(deps: {
       const apiRes = await dispatchCloudAction(
         buildCtx({ app: resolvedApp, openid: resolvedOpenid, unionid: resolvedUnionid, invocationSource: hasMpContext ? "mp_client" : isVerifiedTimer ? "timer" : "http_gateway", adminToken: maybeRpc?.adminToken, reviewerToken: maybeRpc?.reviewerToken }),
         resolvedAction, (maybeRpc?.payload as Record<string, unknown>) ?? {},
+        maybeRpc?.clientMeta !== undefined ? { clientMeta: maybeRpc.clientMeta } : undefined,
       );
       if (isVerifiedTimer) {
         const hasSubtaskErrors = apiRes.ok && isPlainRecord(apiRes.data) && isPlainRecord(apiRes.data.errors) && Object.keys(apiRes.data.errors).length > 0;

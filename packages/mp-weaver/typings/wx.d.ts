@@ -74,11 +74,18 @@ interface WeaverGlobalData {
   _lastSubscribePromptAt?: number;
 }
 type WxGlobalData = WeaverGlobalData;
+interface WxUpdateManager {
+  onCheckForUpdate(cb: (res: { hasUpdate: boolean }) => void): void;
+  onUpdateReady(cb: () => void): void;
+  onUpdateFailed(cb: () => void): void;
+  applyUpdate(): void;
+}
 interface WxApi {
   cloud?: WxCloudApi;
   request(opts: { url: string; method?: string; header?: Record<string, string>; data?: unknown; timeout?: number; success?: (res: { statusCode?: number; data?: unknown }) => void; fail?: (err: WxErrorLike) => void }): void;
   showToast?(opts: { title: string; icon?: "success" | "error" | "loading" | "none"; duration?: number }): void;
-  showModal?(opts: { title?: string; content?: string; confirmText?: string; cancelText?: string; success?: (res: { confirm?: boolean; cancel?: boolean }) => void; fail?: (err: WxErrorLike) => void }): void;
+  showModal?(opts: { title?: string; content?: string; showCancel?: boolean; confirmText?: string; cancelText?: string; success?: (res: { confirm?: boolean; cancel?: boolean }) => void; fail?: (err: WxErrorLike) => void }): void;
+  getUpdateManager?(): WxUpdateManager;
   chooseAddress?(opts: { success?: (res: WxChooseAddressSuccess) => void; fail?: (err: WxErrorLike) => void }): void;
   chooseMedia?(opts: { count?: number; mediaType?: string[]; sizeType?: string[] }): Promise<{ tempFiles?: Array<{ tempFilePath?: string; size?: number }> }>;
   scanCode?(opts: { onlyFromCamera?: boolean; success?: (res: { result?: string }) => void; fail?: (err: WxErrorLike) => void; complete?: () => void }): void;

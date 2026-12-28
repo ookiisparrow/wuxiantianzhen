@@ -13,6 +13,7 @@ export {
 };
 export const APP_VERSION = "1.1.0";
 export const APP_BUILD_DATE = "2026-12-27";
+export const CONTRACT_EPOCH = 3;
 export const DEFAULT_LOCAL_DEV_PORT = 3880;
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const PROD_JWT_SESSION_KEY = "wxtz_admin_prod_jwt_v2";
@@ -408,12 +409,14 @@ export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ 
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify({ action, ...(opts.skipAuth ? {} : { adminToken: token }), payload }),
+    body: JSON.stringify({ action, ...(opts.skipAuth ? {} : { adminToken: token }), clientMeta: { epoch: CONTRACT_EPOCH, clientApp: "admin", appVersion: APP_VERSION }, payload }),
     ...(signal ? { signal } : {}),
   });
   const json = await parseJsonResponse(res);
   if (!json.ok) {
-    if (token && isAuthFailureResponse(json)) {
+    if (json.code === "UPGRADE_REQUIRED") {
+      addLog("管理台版本过旧，请刷新页面后重试");
+    } else if (token && isAuthFailureResponse(json)) {
       STATE.authEpoch++; resetSensitiveAdminState(); storageSet(JWT_SESSION_KEY, ""); syncAdminUserFromToken();
     }
     throw new Error(`[${json.code || "ERROR"}] ${json.message || "后台请求失败"}`);

@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { registerHooks } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  AppError,
+  COLLECTIONS,
+  CONTRACT_EPOCH,
+  ERROR_CODES,
+  MIN_SUPPORTED_CONTRACT_EPOCH,
+  asOrderId,
+  asPackageId,
+  asSkuCode,
+  asUserId,
+  buildServerProtocolMeta,
+  parseClientProtocolMeta,
+} from "@wxtz/shared";
+import { InMemoryDb, createMockExternalPorts } from "../index.ts";
+import { createCloudMainHandler } from "../main.ts";
+import { applyPayloadUpcast, validateCloudActionPayload } from "../runtime/payloadValidator.ts";
+import { dispatchCloudAction } from "../runtime/router.ts";
+import { WxCloudDbAdapter, normalizeLegacyCloudDoc } from "../runtime/wxCloudAdapter.ts";
+import { TEST_SECRET, createHarness, makeMockWxCloud, makeMockWxDb } from "./_helpers.ts";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+let mpHooksReady = false;
+let mpSeq = 0;
+
+function ensureMpHooks() {
+  if (mpHooksReady) return;
+  mpHooksReady = true;
+  registerHooks({
+    resolve(spec, ctx, next) {
+      if (spec.startsWith(".") && !path.extname(spec) && ctx.parentURL) {
+        const tsPath = path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), `${spec}.ts`);
+        if (fs.existsSync(tsPath)) return next(pathToFileURL(tsPath).href, ctx);
+      }
+      return next(spec, ctx);
+    },
+  });
+}
+
+test("BP10-05: CONTRACT_EPOCH parity and protocol handshake across router and HTTP/RPC gateways", async () => {
+  assert.equal(CONTRACT_EPOCH, 3);
+  assert.equal(MIN_SUPPORTED_CONTRACT_EPOCH, 1);
+
+  assert.equal(parseClientProtocolMeta(undefined), undefined);
+  assert.equal(parseClientProtocolMeta(null), undefined);
+  assert.deepEqual(parseClientProtocolMeta({ epoch: 1, clientApp: "mp-weaver", appVersion: "1.1.0" }), {
+    epoch: 1,
+    clientApp: "mp-weaver",
+    appVersion: "1.1.0",
+  });
+  for (const bad of ["bad", 123, [], { epoch: -1 }, { epoch: 1.5 }, { epoch: "1" }, JSON.parse('{"epoch":3,"__proto__":{"x":1}}')]) {
+    assert.throws(
+      () => parseClientProtocolMeta(bad),
+      (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+    );
+  }
+  assert.deepEqual(buildServerProtocolMeta(3), { epoch: 3, minSupportedEpoch: 1 });
+  assert.deepEqual(buildServerProtocolMeta(1), { epoch: 3, minSupportedEpoch: 1, upgradeRecommended: true });
+
+  const h = createHarness();
+  const baseCtx = { db: h.db, ports: h.ports, adminJwtSecret: h.secret, adminToken: h.adminToken, nowUtcMs: h.now };
+
+  const legacyNoMeta = await dispatchCloudAction(baseCtx, "system.health", {});
+  assert.equal(legacyNoMeta.ok, true);
+  assert.equal("serverMeta" in legacyNoMeta, false);
+
+  const cur = await dispatchCloudAction(baseCtx, "system.health", {}, { clientMeta: { epoch: CONTRACT_EPOCH, clientApp: "admin" } });
+  assert.equal(cur.ok, true);
+  assert.deepEqual(cur.serverMeta, { epoch: 3, minSupportedEpoch: 1 });
+
+  const nMinus2 = await dispatchCloudAction(baseCtx, "system.health", {}, { clientMeta: { epoch: MIN_SUPPORTED_CONTRACT_EPOCH, clientApp: "mp-weaver" } });
+  assert.equal(nMinus2.ok, true);
+  assert.deepEqual(nMinus2.serverMeta, { epoch: 3, minSupportedEpoch: 1, upgradeRecommended: true });
+
+  const tooOld = await dispatchCloudAction(baseCtx, "system.health", {}, { clientMeta: { epoch: 0, clientApp: "mp-weaver" } });
+  assert.equal(tooOld.ok, false);
+  if (!tooOld.ok) assert.equal(tooOld.code, ERROR_CODES.UPGRADE_REQUIRED);
+  assert.deepEqual(tooOld.serverMeta, { epoch: 3, minSupportedEpoch: 1, upgradeRecommended: true });
+
+  const db = new InMemoryDb();
+  const handler = createCloudMainHandler({ wxCloud: makeMockWxCloud(db), ports: createMockExternalPorts(), adminJwtSecret: TEST_SECRET });
+  const httpOld = await handler({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    body: JSON.stringify({ action: "system.health", clientMeta: { epoch: 0, clientApp: "workstation" }, payload: {} }),
+  });
+  assert.equal(JSON.parse(httpOld.body).code, ERROR_CODES.UPGRADE_REQUIRED);
+  const rpcOld = await handler({ action: "system.health", clientMeta: { epoch: 0, clientApp: "mp-buyer" }, payload: {} });
+  assert.equal(!rpcOld.ok && rpcOld.code, ERROR_CODES.UPGRADE_REQUIRED);
+
+  const adminMod = (await import(pathToFileURL(path.join(ROOT, "packages/admin/src/f3b3Core.js")).href)) as { CONTRACT_EPOCH: number };
+  assert.equal(adminMod.CONTRACT_EPOCH, CONTRACT_EPOCH);
+  const weaverSrc = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/utils/cloud.ts"), "utf8");
+  const buyerSrc = fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8");
+  assert.match(weaverSrc, new RegExp(`CLIENT_CONTRACT_EPOCH\\s*=\\s*${CONTRACT_EPOCH}\\b`));
+  assert.match(buyerSrc, new RegExp(`CLIENT_CONTRACT_EPOCH\\s*=\\s*${CONTRACT_EPOCH}\\b`));
+});
+
+test("BP10-05: payload upcast migrates N-2 payloads, strips declared deprecatedFields, and rejects wild keys & __proto__", () => {
+  const spec = {
+    deprecatedFields: ["legacyHint"],
+    upcast: (raw: Record<string, unknown>, epoch: number) => {
+      if (epoch <= 1 && typeof raw.oldBagCode === "string" && raw.bagQrCode === undefined) {
+        const { oldBagCode, ...rest } = raw;
+        return { ...rest, bagQrCode: oldBagCode };
+      }
+      return raw;
+    },
+  };
+  const up = applyPayloadUpcast({ oldBagCode: "BAG-N2-01", legacyHint: "old" }, 1, spec, "buyer.claimPassport");
+  assert.deepEqual(up, { bagQrCode: "BAG-N2-01" });
+
+  assert.throws(
+    () => validateCloudActionPayload("buyer.claimPassport", { bagQrCode: "BAG-1", wildUnknown: "nope" }, 1),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  const protoRaw = JSON.parse('{"bagQrCode":"BAG-1","__proto__":{"isAdmin":true}}') as Record<string, unknown>;
+  assert.throws(
+    () => applyPayloadUpcast(protoRaw, 1, spec, "buyer.claimPassport"),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  assert.throws(
+    () => validateCloudActionPayload("buyer.claimPassport", protoRaw, 1),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+});
+
+test("BP10-05: wxCloudAdapter fills synthetic missing defaults for legacy docs on single and batch reads", async () => {
+  const normPkg = normalizeLegacyCloudDoc(COLLECTIONS.ORDER_PACKAGES, { _id: "pkg_old", status: "waiting_dispatch" });
+  assert.deepEqual(normPkg.orderIds, []);
+  assert.deepEqual(normPkg.externalOrderIds, []);
+  assert.deepEqual(normPkg.itemsSnapshot, []);
+  assert.equal(normPkg.version, 1);
+
+  const db = new InMemoryDb();
+  const rawDb = db as unknown as { store: Map<string, Map<string, Record<string, unknown>>> };
+  const ordBucket = new Map<string, Record<string, unknown>>();
+  ordBucket.set("ord_legacy_1", { _id: asOrderId("ord_legacy_1"), channel: "douyin_online", buyerUserId: asUserId("usr_b"), skuCode: asSkuCode("TZ-1"), status: "paid", updatedAt: 100 });
+  rawDb.store.set(COLLECTIONS.ORDERS, ordBucket);
+  const pkgBucket = new Map<string, Record<string, unknown>>();
+  pkgBucket.set("pkg_legacy_1", { _id: asPackageId("pkg_legacy_1"), channel: "douyin_online", status: "waiting_dispatch", updatedAt: 100 });
+  rawDb.store.set(COLLECTIONS.ORDER_PACKAGES, pkgBucket);
+
+  const adapter = new WxCloudDbAdapter(makeMockWxDb(db));
+  const gotPkg = await adapter.get(COLLECTIONS.ORDER_PACKAGES, asPackageId("pkg_legacy_1"));
+  assert.deepEqual([gotPkg?.orderIds, gotPkg?.externalOrderIds, gotPkg?.itemsSnapshot, gotPkg?.version], [[], [], [], 1]);
+  const foundOrders = await adapter.findWhere(COLLECTIONS.ORDERS, { status: "paid" });
+  assert.equal(foundOrders[0]?.qty, 1);
+});
+
+test("BP10-05: mp-weaver & mp-buyer send clientMeta and show elder-friendly single-button upgrade prompt", async () => {
+  ensureMpHooks();
+  const uxGuardMod = (await import(pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href)) as {
+    findWeaverCopyLeaks: (t: string) => unknown[];
+    findWeaverLogicContradictions: (t: string) => unknown[];
+  };
+  const modals: Array<{ title?: string; content?: string; showCancel?: boolean; confirmText?: string }> = [];
+  const sentData: Array<Record<string, unknown>> = [];
+  let applied = 0;
+
+  (globalThis as unknown as { getApp: () => unknown }).getApp = () => ({ globalData: { localDev: { enabled: false } } });
+  (globalThis as unknown as { wx: Record<string, unknown> }).wx = {
+    showModal: (o: { title?: string; content?: string; showCancel?: boolean; confirmText?: string; success?: (r: { confirm: boolean }) => void }) => {
+      modals.push(o);
+      o.success?.({ confirm: true });
+    },
+    showToast: () => {},
+    getUpdateManager: () => ({ onCheckForUpdate: () => {}, onUpdateReady: () => {}, onUpdateFailed: () => {}, applyUpdate: () => { applied += 1; } }),
+    cloud: {
+      callFunction: async ({ data }: { data: Record<string, unknown> }) => {
+        sentData.push(data);
+        return { result: { ok: false, code: "UPGRADE_REQUIRED", message: "client too old" } };
+      },
+    },
+  };
+
+  const wCloudUrl = `${pathToFileURL(path.join(ROOT, "packages/mp-weaver/utils/cloud.ts")).href}?t=${++mpSeq}`;
+  const bCloudUrl = `${pathToFileURL(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts")).href}?t=${++mpSeq}`;
+  const wCloud = (await import(wCloudUrl)) as { UPGRADE_PROMPT_COPY: string; callWeaverCloud: (a: string, p?: Record<string, unknown>) => Promise<unknown> };
+  const bCloud = (await import(bCloudUrl)) as { callBuyerCloud: (a: string, p?: Record<string, unknown>) => Promise<unknown> };
+
+  assert.deepEqual(uxGuardMod.findWeaverCopyLeaks(wCloud.UPGRADE_PROMPT_COPY), []);
+  assert.deepEqual(uxGuardMod.findWeaverLogicContradictions(wCloud.UPGRADE_PROMPT_COPY), []);
+
+  await assert.rejects(() => wCloud.callWeaverCloud("weaver.dashboard", {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+  assert.deepEqual(sentData[0]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: "mp-weaver" });
+  assert.equal(modals[0]?.showCancel, false);
+  assert.equal(modals[0]?.content, "小程序有新功能啦，点一下马上更新");
+  assert.equal(applied, 1);
+
+  await assert.rejects(() => bCloud.callBuyerCloud("buyer.listCatalog", {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+  assert.deepEqual(sentData[1]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: "mp-buyer" });
+  assert.equal(modals[1]?.showCancel, false);
+  assert.equal(applied, 2);
+});
+
+test("BP10-05: workstation pauses non-read-only writes on UPGRADE_REQUIRED and check-contract-compat enforces strict flags", async () => {
+  const { createHttpCloudClient, createSharedRefreshRunner } = await import("../../../workstation/src/server/cloudHttpClient.ts");
+  const origFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  try {
+    globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: false, code: "UPGRADE_REQUIRED", message: "please upgrade daemon" }),
+      } as Response;
+    }) as typeof fetch;
+
+    const client = createHttpCloudClient({
+      getEndpoint: () => "https://example.invalid/wxtz-api",
+      getToken: () => "tok",
+      getDeviceId: () => "dev_1",
+      getRefreshToken: () => "rt_1",
+      runSharedRefreshSession: createSharedRefreshRunner(),
+      onTokenRefreshed: () => {},
+    });
+
+    assert.equal(client.isUpgradeRequiredPaused(), false);
+    await assert.rejects(() => client.invoke("admin.commitDouyinCsv", { orderRows: [] }), /UPGRADE_REQUIRED/);
+    assert.equal(client.isUpgradeRequiredPaused(), true);
+    assert.deepEqual(bodies[0]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: "workstation" });
+
+    // Second write fails fast without hitting network.
+    await assert.rejects(() => client.invoke("admin.commitDouyinCsv", { orderRows: [] }), /UPGRADE_REQUIRED/);
+    assert.equal(bodies.length, 1);
+
+    // Read-only health check is still allowed through.
+    await assert.rejects(() => client.invoke("admin.systemHealthCheck"), /UPGRADE_REQUIRED/);
+    assert.equal(bodies.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const badFlag = spawnSync(process.execPath, [path.join(ROOT, "scripts/check-contract-compat.mjs"), "--unknown-flag"], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.notEqual(badFlag.status, 0);
+
+  const liveRun = spawnSync(process.execPath, [path.join(ROOT, "scripts/check-contract-compat.mjs"), "--json"], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.equal(liveRun.status, 0, liveRun.stderr || liveRun.stdout);
+  const parsed = JSON.parse(liveRun.stdout) as { ok: boolean; durationMs: number; baseTag: string };
+  assert.equal(parsed.ok, true);
+  assert.ok(parsed.durationMs < 3000, `Expected <3000ms, got ${parsed.durationMs}ms`);
+});
