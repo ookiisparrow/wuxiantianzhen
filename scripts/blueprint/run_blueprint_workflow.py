@@ -46,7 +46,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
     )
     return f"""你是蓝图流水线的只读 Preflight 探针，严格禁止修改、新建或删除任何文件，禁止 checkout 分支。
 {fetch_line}
-2. 运行 `gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表。
+2. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行，与 `scripts/check-remote-ci.mjs` 的 `resolveGhBinary` 一致；否则回退 `gh`），运行 `gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表。
 3. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
 4. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
 5. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""
@@ -54,7 +54,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
 
 def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
     return f"""你是蓝图流水线的独立只读合入复核探针，禁止修改任何文件或 checkout 分支。
-1. 运行 `gh pr view {pr_number} --json state,mergeCommit,files`。
+1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `gh pr view {pr_number} --json state,mergeCommit,files`。
 2. 运行 `git fetch origin main && git rev-parse origin/main`。
 3. 核验：PR 的 `state` 是否严格等于 `"MERGED"`，且最新 `origin/main` SHA 是否不同于 `{prev_sha}`（或已包含 `mergeCommit.oid`）。
 4. 立刻调用 `finish` 返回 verified/prState/mergeCommitSha/originMainSha/changedFiles/reason（其中 `changedFiles` 为 `files[].path` 字符串数组）。"""
