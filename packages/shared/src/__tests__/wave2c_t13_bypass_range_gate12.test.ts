@@ -38,7 +38,7 @@ function withIsolatedTmpDir<T>(fn: (tmpDir: string) => T): T {
   }
 }
 
-test("T13.1: package.json defines audit:bypass-range and scripts/verify-receipt.mjs wires audit:bypass-range as Gate #12", async () => {
+test("T13.1: package.json defines audit:bypass-range and scripts/verify-receipt.mjs wires check:contract-compat before test and audit:bypass-range as final gate", async () => {
   const pkgJson = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8")) as {
     scripts?: Record<string, string>;
   };
@@ -53,13 +53,16 @@ test("T13.1: package.json defines audit:bypass-range and scripts/verify-receipt.
   };
   assert.equal(
     receiptMod.REQUIRED_VERIFY_STEPS.length,
-    12,
-    `Expected REQUIRED_VERIFY_STEPS in scripts/verify-receipt.mjs to have 12 gates, got ${receiptMod.REQUIRED_VERIFY_STEPS.length}: [${receiptMod.REQUIRED_VERIFY_STEPS.join(", ")}]`,
+    13,
+    `Expected REQUIRED_VERIFY_STEPS in scripts/verify-receipt.mjs to have 13 gates, got ${receiptMod.REQUIRED_VERIFY_STEPS.length}: [${receiptMod.REQUIRED_VERIFY_STEPS.join(", ")}]`,
   );
+  const compatIdx = receiptMod.REQUIRED_VERIFY_STEPS.indexOf("check:contract-compat");
+  const testIdx = receiptMod.REQUIRED_VERIFY_STEPS.indexOf("test");
+  assert.ok(compatIdx >= 0 && compatIdx < testIdx, `Expected check:contract-compat (${compatIdx}) to run before test (${testIdx})`);
   assert.equal(
-    receiptMod.REQUIRED_VERIFY_STEPS[11],
+    receiptMod.REQUIRED_VERIFY_STEPS[receiptMod.REQUIRED_VERIFY_STEPS.length - 1],
     "audit:bypass-range",
-    `Expected Gate #12 (REQUIRED_VERIFY_STEPS[11]) to be "audit:bypass-range", got "${String(receiptMod.REQUIRED_VERIFY_STEPS[11])}"`,
+    `Expected final gate to be "audit:bypass-range", got "${String(receiptMod.REQUIRED_VERIFY_STEPS[receiptMod.REQUIRED_VERIFY_STEPS.length - 1])}"`,
   );
 });
 
