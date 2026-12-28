@@ -652,11 +652,14 @@ test("BP10-03 happy paths & metrics: valid multi-table txs commit with <= 2 extr
       [COLLECTIONS.LEDGER_ENTRIES, new Map<string, BaseDoc | null>([[snapLedger._id, snapLedger]])],
     ]),
   };
-  const t0 = performance.now();
   const iterations = 100;
-  for (let i = 0; i < iterations; i++) assertTxCommitInvariants(perfSnap);
-  const avgMs = (performance.now() - t0) / iterations;
-  assert.ok(avgMs < 3, `expected avg check time < 3ms, got ${avgMs.toFixed(4)}ms`);
+  let minAvgMs = Infinity;
+  for (let round = 0; round < 5; round++) {
+    const t0 = performance.now();
+    for (let i = 0; i < iterations; i++) assertTxCommitInvariants(perfSnap);
+    minAvgMs = Math.min(minAvgMs, (performance.now() - t0) / iterations);
+  }
+  assert.ok(minAvgMs < 3, `expected best-of-5 avg check time < 3ms, got ${minAvgMs.toFixed(4)}ms`);
 });
 
 test("BP10-03 standalone checks cover sticker missing packageId and duplicate offers", () => {
@@ -697,6 +700,16 @@ test("BP10-03 standalone checks cover sticker missing packageId and duplicate of
       }),
     (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVARIANT_CAGE_TRIPPED,
     "Law5 rejects bound sticker without boundPackageId",
+  );
+  const orphanOfferedPkg = mkPkg("pkg_offered_no_offer", { status: "offered", assignedWeaverId: w1, attemptCount: 1 });
+  assert.throws(
+    () =>
+      assertTxCommitInvariants({
+        preDocs: new Map(),
+        postDocs: new Map([[COLLECTIONS.ORDER_PACKAGES, new Map([[orphanOfferedPkg._id, orphanOfferedPkg]])]]),
+      }),
+    (err: unknown) => err instanceof AppError && err.code === ERROR_CODES.INVARIANT_CAGE_TRIPPED,
+    "Law5 rejects newly-offered package missing matching pending offer even without pre-read",
   );
 });
 

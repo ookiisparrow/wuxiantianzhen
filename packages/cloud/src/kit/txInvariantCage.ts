@@ -929,7 +929,7 @@ function checkLaw5OffersAndBagStickers(snap: TxMutationSnapshot, violations: str
       if (pkg.status === "offered" && (!pre || pre.status !== "offered" || pre.attemptCount !== pkg.attemptCount || pre.assignedWeaverId !== pkg.assignedWeaverId)) {
         const expectedOfferId = dispatchOfferId(pkg._id, pkg.attemptCount);
         const offer = readPost<DispatchOfferDoc>(snap, COLLECTIONS.DISPATCH_OFFERS, expectedOfferId);
-        if (offer !== undefined && (!offer || offer.status !== "pending" || offer.weaverId !== pkg.assignedWeaverId || offer.attemptNo !== pkg.attemptCount)) {
+        if (!offer || offer.status !== "pending" || offer.weaverId !== pkg.assignedWeaverId || offer.attemptNo !== pkg.attemptCount) {
           violations.push(`Law5: offered package ${pkgId} lacks matching pending dispatch offer ${expectedOfferId}`);
         }
       }
@@ -947,7 +947,7 @@ function checkLaw5OffersAndBagStickers(snap: TxMutationSnapshot, violations: str
         }
         const stkId = bagStickerId(pkg.bagQrCode);
         const stk = readPost<BagStickerDoc>(snap, COLLECTIONS.BAG_STICKERS, stkId);
-        if (stk !== undefined && (!stk || stk.status !== "bound" || stk.boundPackageId !== pkg._id || stk.code !== pkg.bagQrCode)) {
+        if (!stk || stk.status !== "bound" || stk.boundPackageId !== pkg._id || stk.code !== pkg.bagQrCode) {
           violations.push(`Law5: package ${pkgId} bagQrCode ${pkg.bagQrCode} lacks matching bound bag sticker ${stkId}`);
         }
       }

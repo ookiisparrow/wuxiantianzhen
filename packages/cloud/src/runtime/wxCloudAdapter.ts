@@ -88,6 +88,7 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   private recordTxPre(col: CollectionName, id: string, doc: BaseDoc | null): void {
     if (!this.isTransaction || !CAGE_CONTROLLED_COLLECTIONS.has(col)) return;
+    if (this.txPostDocs.get(col)?.has(id)) return;
     const bucket = getOrCreateMap(this.txPreDocs, col);
     if (!bucket.has(id)) bucket.set(id, doc ? structuredClone(doc) : null);
   }
@@ -449,7 +450,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (!this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
       throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct put to "${col}" outside transaction is forbidden`, { col, id: doc._id });
     }
-    if (this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
+    if (this.isTransaction && CAGE_CONTROLLED_COLLECTIONS.has(col)) {
       await this.ensureTxPreRead(col, doc._id);
     }
     return this.serializeIfTx(async () => {
@@ -518,7 +519,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (!this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
       throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct remove on "${col}" outside transaction is forbidden`, { col, id });
     }
-    if (this.isTransaction && (col === COLLECTIONS.WEAVER_ACCOUNTS || col === COLLECTIONS.ORDER_PACKAGES)) {
+    if (this.isTransaction && CAGE_CONTROLLED_COLLECTIONS.has(col)) {
       await this.ensureTxPreRead(col, id);
     }
     return this.serializeIfTx(async () => {
