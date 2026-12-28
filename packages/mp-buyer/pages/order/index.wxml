@@ -1,13 +1,13 @@
 <template name="orderActions">
   <view class="refund-actions {{compact ? 'actions-compact' : ''}}">
-    <view wx:if="{{canRetryPay}}" class="btn-primary" data-order-id="{{orderId}}" bindtap="onRetryUnpaidOrder">继续支付</view>
-    <view wx:if="{{canConfirmReceipt}}" class="btn-primary" data-package-id="{{packageId}}" data-order-id="{{orderId}}" bindtap="onConfirmReceipt">确认收货</view>
-    <view wx:if="{{canPreDispatchCancel}}" class="btn-ghost" data-order-id="{{orderId}}" bindtap="onInstantCancelPreDispatch">{{compact ? '一键秒退' : '未接单前 · 一键秒退'}}</view>
-    <view wx:if="{{canInMakingRefund}}" class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_in_making" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '申请售后' : '制作中协商售后'}}</view>
-    <view wx:if="{{canInTransitAfterSale}}" class="btn-ghost" data-order-id="{{orderId}}" data-trigger="in_transit_intercept" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">在途申请拦截退款</view>
+    <a11y-action wx:if="{{canRetryPay}}" class-name="btn-primary" label="继续支付" value="{{orderId}}" bind:action="onRetryUnpaidOrder">继续支付</a11y-action>
+    <a11y-action wx:if="{{canConfirmReceipt}}" class-name="btn-primary" label="确认收货" value="{{packageId}}" extra="{{orderId}}" bind:action="onConfirmReceipt">确认收货</a11y-action>
+    <a11y-action wx:if="{{canPreDispatchCancel}}" class-name="btn-ghost" label="{{compact ? '一键秒退' : '未接单前一键秒退'}}" value="{{orderId}}" bind:action="onInstantCancelPreDispatch">{{compact ? '一键秒退' : '未接单前 · 一键秒退'}}</a11y-action>
+    <a11y-action wx:if="{{canInMakingRefund}}" class-name="btn-ghost" label="{{compact ? '申请售后' : '制作中协商售后'}}" value="{{orderId}}" extra="buyer_in_making" meta="{{packageStatus}}" bind:action="onAfterSaleApply">{{compact ? '申请售后' : '制作中协商售后'}}</a11y-action>
+    <a11y-action wx:if="{{canInTransitAfterSale}}" class-name="btn-ghost" label="在途申请拦截退款" value="{{orderId}}" extra="in_transit_intercept" meta="{{packageStatus}}" bind:action="onAfterSaleApply">在途申请拦截退款</a11y-action>
     <block wx:if="{{canPostShipAfterSale}}">
-      <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="quality_defect" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '质量问题' : '质量问题售后'}}</view>
-      <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_return_7d" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">7天无理由退货</view>
+      <a11y-action class-name="btn-ghost" label="质量问题售后" value="{{orderId}}" extra="quality_defect" meta="{{packageStatus}}" bind:action="onAfterSaleApply">{{compact ? '质量问题' : '质量问题售后'}}</a11y-action>
+      <a11y-action class-name="btn-ghost" label="7天无理由退货" value="{{orderId}}" extra="buyer_return_7d" meta="{{packageStatus}}" bind:action="onAfterSaleApply">7天无理由退货</a11y-action>
     </block>
   </view>
 </template>
@@ -22,13 +22,13 @@
     <view class="sec-title">🧾 结算款式：{{productId}}</view>
     <view wx:if="{{preferredWeaverShortCode}}" class="flex-between muted-note">
       <text>优先指派手艺人：{{preferredWeaverShortCode}}（忙时自动回退省内同池）</text>
-      <text bindtap="onClearPreferredWeaver">清除</text>
+      <a11y-action inline="{{true}}" class-name="muted-note" label="清除优先指派手艺人" bind:action="onClearPreferredWeaver">清除</a11y-action>
     </view>
-    <view class="btn-ghost" bindtap="onChooseWechatAddress">{{receiverAddrId ? ('📍 已选收货地址：' + (addr.province || '') + (addr.city || '') + (addr.detail || '')) : '+ 选择微信收货地址'}}</view>
-    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" bindtap="onFillLocalDemoAddress">本机测试：一键填入演示收货地址</view>
+    <a11y-action class-name="btn-ghost" label="{{receiverAddrId ? '更换微信收货地址' : '选择微信收货地址'}}" bind:action="onChooseWechatAddress">{{receiverAddrId ? ('📍 已选收货地址：' + (addr.province || '') + (addr.city || '') + (addr.detail || '')) : '+ 选择微信收货地址'}}</a11y-action>
+    <a11y-action wx:if="{{isLocalDev && !receiverAddrId}}" class-name="btn-ghost demo-addr-btn" label="本机测试：一键填入演示收货地址" bind:action="onFillLocalDemoAddress">本机测试：一键填入演示收货地址</a11y-action>
     <view class="muted-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
     <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
-    <view wx:if="{{!needsPhoneAuth || isLocalDev}}" class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}</view>
+    <a11y-action wx:if="{{!needsPhoneAuth || isLocalDev}}" class-name="btn-primary pay-btn" label="{{submitting ? '正在提交订单' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}" disabled="{{submitting}}" bind:action="onPayOrder">{{submitting ? '提交中…' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}</a11y-action>
   </view>
   <view wx:elif="{{inlineError}}" class="card"><view class="err-note err-flat">{{inlineError}}</view></view>
   <view wx:if="{{currentOrderId && activeOrder}}" class="card">
@@ -55,7 +55,7 @@
   </view>
   <view class="card cs-card">
     <view class="muted-note">收到作品袋卡？扫码认领专属手艺人护照并支持复购指定</view>
-    <view class="btn-ghost contact-btn" bindtap="onOpenPassport">🎫 扫码认领作品护照</view>
+    <a11y-action class-name="btn-ghost contact-btn" label="扫码认领作品护照" bind:action="onOpenPassport">🎫 扫码认领作品护照</a11y-action>
     <view class="muted-note" style="margin-top: 20rpx;">遇到物流异常、线头修补或定制咨询？</view>
     <button class="btn-ghost contact-btn" open-type="contact">💬 联系无限天真微信人工客服</button>
   </view>

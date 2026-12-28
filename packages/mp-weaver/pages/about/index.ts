@@ -12,7 +12,7 @@ createWeaverPage({
   },
   onHide() { reviewerEntry.reset(this); },
   onUnload() { reviewerEntry.reset(this); },
-  onOpenDoc(e: WxEvent) { const doc = String(e?.currentTarget?.dataset?.doc || ""); if (doc === "contract" || doc === "privacy") this.setData({ activeDoc: doc }); },
+  onOpenDoc(e: WxEvent<{ value?: string }>) { const doc = String(e?.detail?.value || e?.currentTarget?.dataset?.doc || ""); if (doc === "contract" || doc === "privacy") this.setData({ activeDoc: doc }); },
   onCloseDoc() { this.setData({ activeDoc: "" }); },
   onOpenTickets() { wx?.navigateTo?.({ url: "/pages/tickets/index" }); },
   onTapVersionFooter() { reviewerEntry.tap(this); },

@@ -15,8 +15,8 @@
       bind:confirm="onClaimPassport"
     />
     <view class="btn-row">
-      <view class="btn-ghost action-btn" bindtap="onScanBagQrCode">📷 扫码识别</view>
-      <view class="btn-primary action-btn" bindtap="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</view>
+      <a11y-action class-name="btn-ghost action-btn" label="扫码识别袋卡二维码" bind:action="onScanBagQrCode">📷 扫码识别</a11y-action>
+      <a11y-action class-name="btn-primary action-btn" label="{{submitting ? '正在认领护照' : '立即认领护照'}}" disabled="{{submitting}}" bind:action="onClaimPassport">{{submitting ? '认领中…' : '立即认领护照'}}</a11y-action>
     </view>
     <form-field wx:if="{{inlineError}}" mode="status" status-tone="error" status-class="err-note" status-text="{{inlineError}}" />
     <button
@@ -41,13 +41,14 @@
       <view class="meta-line">作品内容：{{passport.itemsSummary || '手作挂件'}}</view>
       <view class="meta-line">唯一袋卡号：{{passport.bagQrCode}}</view>
     </view>
-    <view
+    <a11y-action
       wx:if="{{passport.canRepeatOrder}}"
-      class="btn-primary repeat-btn"
-      bindtap="onRepeatOrder"
+      class-name="btn-primary repeat-btn"
+      label="指定这位手艺人复购下一件"
+      bind:action="onRepeatOrder"
     >
       ✨ 指定这位手艺人复购下一件
-    </view>
+    </a11y-action>
     <view wx:else class="muted-note repeat-note">该手艺人当前暂休中，下单将为您优先安排同省优质手艺人。</view>
   </view>
 </view>

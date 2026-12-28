@@ -52,7 +52,7 @@ createWeaverPage({
     }
   },
 
-  onPickType(e: WxDatasetEvent<{ val?: string }>) { this.setData({ ticketType: normalizeType(String(e.currentTarget?.dataset?.val || "other")), inlineError: "" }); },
+  onPickType(e: WxEvent<{ value?: string }>) { this.setData({ ticketType: normalizeType(String(e?.detail?.value || e.currentTarget?.dataset?.val || "other")), inlineError: "" }); },
   onContentInput(e: WxInputEvent) { this.setData({ content: String(e.detail?.value || ""), inlineError: "" }); },
 
   _ensureRecorder() {

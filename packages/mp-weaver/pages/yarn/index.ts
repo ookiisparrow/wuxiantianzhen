@@ -97,9 +97,10 @@ createWeaverPage({
     }
   },
 
-  onAdjustClaimQty(e: WxEvent) {
+  onAdjustClaimQty(e: WxEvent<{ idx?: number; delta?: number }>) {
     if (this._busy) return;
-    const ds = e?.currentTarget?.dataset, rowIdx = Number(ds?.idx), step = Number(ds?.delta);
+    const ds = e?.currentTarget?.dataset;
+    const rowIdx = Number(e?.detail?.idx ?? ds?.idx), step = Number(e?.detail?.delta ?? ds?.delta);
     const list = this.data.colorList as YarnRow[], row = Number.isInteger(rowIdx) && Number.isFinite(step) && step !== 0 ? list[rowIdx] : undefined;
     if (!row) return;
     const otherTotal = list.reduce((s, r, i) => (i === rowIdx ? s : s + Number(r.claimQty || 0)), 0);
@@ -158,8 +159,8 @@ createWeaverPage({
     }, { startPatch: { showConfirmSheet: false }, ignoreCancel: true, fallbackErr: "提交失败，已保留所选颜色请重试。" });
   },
 
-  async onCancelPendingClaim(e: WxEvent) {
-    const id = String(e?.currentTarget?.dataset?.id || this.data.pendingClaim?._id || "");
+  async onCancelPendingClaim(e: WxEvent<{ value?: string }>) {
+    const id = String(e?.detail?.value || e?.currentTarget?.dataset?.id || this.data.pendingClaim?._id || "");
     if (this._busy || !id) return;
     const exec = () => runBusy(this, async () => {
       await callWeaverCloud("weaver.cancelYarnClaim", { claimId: id });

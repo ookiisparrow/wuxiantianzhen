@@ -47,8 +47,8 @@ createWeaverPage({
     if (pkg?.isHeadMaking) wx?.navigateTo?.({ url: `/pages/pattern/index?packageId=${encodeURIComponent(pkg._id)}` });
   },
 
-  onOpenSubmit(e?: WxEvent) {
-    const ds = e?.currentTarget?.dataset, targetId = String(ds?.id || "");
+  onOpenSubmit(e?: WxEvent<{ value?: string }>) {
+    const ds = e?.currentTarget?.dataset, targetId = String(e?.detail?.value || ds?.id || "");
     const allWork = [this.data.headWork, ...this.data.otherWork].filter(Boolean) as FormattedPackage[];
     const pkg = targetId ? allWork.find((p) => p._id === targetId) || null : (this.data.headWork as FormattedPackage | null);
     if (!pkg) return;
@@ -83,8 +83,8 @@ createWeaverPage({
     }, { errKey: "loadError", clearError: false, fallbackErr: "操作失败，请稍后重试。" });
   },
 
-  onOpenAbandon(e: WxEvent) {
-    const id = String(e?.currentTarget?.dataset?.id || this.data.headWork?._id || "");
+  onOpenAbandon(e: WxEvent<{ value?: string }>) {
+    const id = String(e?.detail?.value || e?.currentTarget?.dataset?.id || this.data.headWork?._id || "");
     const allWork = [this.data.headWork, ...this.data.otherWork].filter(Boolean) as FormattedPackage[];
     const target = allWork.find((p) => p._id === id);
     if (target?.isFrozen) {

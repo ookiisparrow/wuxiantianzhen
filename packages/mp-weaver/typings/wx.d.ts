@@ -137,6 +137,7 @@ function Page<
 interface WxComponentPropertyOption<T = unknown> {
   type: StringConstructor | NumberConstructor | BooleanConstructor | ArrayConstructor | ObjectConstructor | null;
   value?: T;
+  observer?: string | ((newVal: T, oldVal: T, changedPath?: Array<string | number>) => void);
 }
 interface WxComponentOptions<
   P extends Record<string, unknown> = Record<string, unknown>,
@@ -146,17 +147,33 @@ interface WxComponentOptions<
   options?: {
     multipleSlots?: boolean;
     styleIsolation?: "isolated" | "apply-shared" | "shared" | "page-isolated" | "page-apply-shared" | "page-shared";
+    virtualHost?: boolean;
   };
+  externalClasses?: string[];
+  behaviors?: Array<string | Record<string, unknown>>;
   properties?: { [K in keyof P]: WxComponentPropertyOption<P[K]> };
   data?: D;
   lifetimes?: {
     created?: () => void;
     attached?: () => void;
     ready?: () => void;
+    moved?: () => void;
     detached?: () => void;
+    error?: (err: Error) => void;
   };
+  pageLifetimes?: {
+    show?: () => void;
+    hide?: () => void;
+    resize?: (size: Record<string, unknown>) => void;
+    routeDone?: () => void;
+  };
+  created?: () => void;
+  attached?: () => void;
+  ready?: () => void;
+  moved?: () => void;
+  detached?: () => void;
   observers?: Record<string, (...args: unknown[]) => void>;
-  methods?: M;
+  methods?: M & ThisType<WxComponentInstance<P, D> & M>;
 }
 interface WxComponentInstance<
   P extends Record<string, unknown> = Record<string, unknown>,

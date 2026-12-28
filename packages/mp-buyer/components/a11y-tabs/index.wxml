@@ -1,0 +1,15 @@
+<view class="{{containerClass}}" aria-role="tablist" aria-label="{{label}}">
+  <view
+    wx:for="{{items}}"
+    wx:key="key"
+    class="{{itemClass}} {{activeKey === item.key ? activeClass : ''}}"
+    aria-role="tab"
+    aria-selected="{{activeKey === item.key ? 'true' : 'false'}}"
+    aria-label="{{item.count > 0 ? (item.label + '，' + item.count + '项') : item.label}}"
+    data-key="{{item.key}}"
+    bindtap="onSelectTab"
+  >
+    <text class="{{textClass}}">{{item.label}}</text>
+    <text wx:if="{{item.count > 0}}" class="{{countClass}}">{{item.count}}</text>
+  </view>
+</view>

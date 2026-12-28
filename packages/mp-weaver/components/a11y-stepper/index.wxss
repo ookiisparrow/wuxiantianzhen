@@ -1,0 +1,10 @@
+.a11y-stepper-btn {
+  margin: 0;
+  padding: 0;
+  min-width: 48rpx;
+  min-height: 48rpx;
+  line-height: 1;
+}
+.a11y-stepper-btn::after {
+  border: none;
+}

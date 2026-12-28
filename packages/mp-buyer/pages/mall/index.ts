@@ -17,7 +17,14 @@ function toProductView(p: BuyerProductRaw, sell: BuyerSellability | undefined, r
 
 Page({
   _reqSeq: 0, _unloaded: false, _restockBusy: false,
-  data: { tab: "made_to_order" as SaleTab, loading: false, loadError: "", versionText: BUYER_APP_VERSION_TEXT, products: [] as MallProductView[], visibleProducts: [] as MallProductView[] },
+  data: {
+    tab: "made_to_order" as SaleTab,
+    tabItems: [
+      { key: "made_to_order", label: "手艺人现钩（3–5天发）" },
+      { key: "ready_stock", label: "48小时闪发余货专区" },
+    ],
+    loading: false, loadError: "", versionText: BUYER_APP_VERSION_TEXT, products: [] as MallProductView[], visibleProducts: [] as MallProductView[],
+  },
   onShow() {
     this._unloaded = false;
     this.setData({ versionText: `${BUYER_APP_VERSION_TEXT} · ${isBuyerLocalDev() ? "开发版" : "正式版"}` });
@@ -60,17 +67,18 @@ Page({
     }
   },
 
-  onSwitchTab(e: WxEvent) {
-    const tab = String(e?.currentTarget?.dataset?.tab || "");
+  onSwitchTab(e: WxEvent<{ key?: string }>) {
+    const tab = String(e?.detail?.key || e?.currentTarget?.dataset?.tab || "");
     if ((tab === "made_to_order" || tab === "ready_stock") && tab !== this.data.tab) {
       this.setData({ tab, visibleProducts: (this.data.products as MallProductView[]).filter((p) => p.saleType === tab) });
     }
   },
 
-  async onBuyProduct(e: WxEvent) {
-    const ds = e?.currentTarget?.dataset, id = String(ds?.id || "");
+  async onBuyProduct(e: WxEvent<{ value?: string; flag?: boolean }>) {
+    const ds = e?.currentTarget?.dataset, id = String(e?.detail?.value || ds?.id || "");
+    const sellable = e?.detail?.flag !== undefined ? Boolean(e.detail.flag) : Boolean(ds?.sellable);
     if (!id) return;
-    if (!ds?.sellable) {
+    if (!sellable) {
       if (this._restockBusy) return;
       this._restockBusy = true;
       try {

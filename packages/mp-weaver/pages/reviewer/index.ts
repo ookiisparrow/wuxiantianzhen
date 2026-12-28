@@ -72,7 +72,12 @@ createWeaverPage({
   _nextCardSeq() { const s = ++this._cardReqSeq; return () => this._unloaded || s !== this._cardReqSeq; },
 
   data: {
-    activeTab: "queue" as ReviewerTab, reviewerName: "", loading: false, submitting: false, loadError: "", inlineError: "",
+    activeTab: "queue" as ReviewerTab,
+    tabItems: [
+      { key: "queue", label: "待审队列", count: 0 },
+      { key: "history", label: "审核记录" },
+    ] as Array<{ key: string; label: string; count?: number }>,
+    reviewerName: "", loading: false, submitting: false, loadError: "", inlineError: "",
     stats: { ...EMPTY_STATS }, pendingReviews: [] as ReturnType<typeof enrichQueue>[], activeCard: null as ActiveReviewCardView | null,
     cardOpenedAt: 0, minDwellReady: false, rejectPanelOpen: false, selectedPartTags: [] as string[], partTagOptions: buildPartTagOptions(),
     photoFailed: {} as Record<string, boolean>, hasPhotoError: false,
@@ -102,6 +107,10 @@ createWeaverPage({
     const s = res?.stats || {};
     return {
       reviewerName: res?.reviewer?.displayName || res?.reviewer?.username || this.data.reviewerName,
+      tabItems: [
+        { key: "queue", label: "待审队列", count: pendingCount },
+        { key: "history", label: "审核记录" },
+      ],
       stats: { pendingCount, todayDone: Number(s.todayDone ?? 0), totalDone: Number(s.totalDone ?? 0), exquisiteCount: Number(s.exquisiteCount ?? 0), passCount: Number(s.passCount ?? 0), rejectCount: Number(s.rejectCount ?? 0) },
     };
   },
@@ -132,8 +141,8 @@ createWeaverPage({
     });
   },
 
-  onSwitchTab(e: WxEvent) {
-    const tab = String(e?.currentTarget?.dataset?.tab || "") as ReviewerTab;
+  onSwitchTab(e: WxEvent<{ key?: string }>) {
+    const tab = String(e?.detail?.key || e?.currentTarget?.dataset?.tab || "") as ReviewerTab;
     if ((tab !== "queue" && tab !== "history") || tab === this.data.activeTab) return;
     if (tab === "history") { this._exitedCardSeq++; this._timer = clearTimer(this._timer); }
     this.setData({ activeTab: tab, loadError: "", inlineError: "" });
@@ -181,7 +190,7 @@ createWeaverPage({
     });
   },
 
-  async onOpenCard(e: WxEvent) { const id = String(e?.currentTarget?.dataset?.id || ""); if (id && !this._openingCard) await this.openReviewCard(id); },
+  async onOpenCard(e: WxEvent<{ value?: string }>) { const id = String(e?.detail?.value || e?.currentTarget?.dataset?.id || ""); if (id && !this._openingCard) await this.openReviewCard(id); },
 
   async openReviewCard(reviewId: string, opts: { silentLoading?: boolean } = {}) {
     if (!reviewId || this._openingCard) return;
@@ -205,10 +214,10 @@ createWeaverPage({
   onPhotoError(e: WxEvent) { const k = String(e?.currentTarget?.dataset?.key || ""); if (k) this.setData({ [`photoFailed.${k}`]: true, hasPhotoError: true }); },
   async onRetryCardPhotos() { const c = this.data.activeCard as ActiveReviewCardView | null; if (c && !this._openingCard) await this.openReviewCard(c._id); },
 
-  onPreviewPhoto(e: WxEvent) {
+  onPreviewPhoto(e: WxEvent<{ value?: string }>) {
     const card = this.data.activeCard as ActiveReviewCardView | null;
     if (!card || !wx?.previewImage) return;
-    const key = String(e?.currentTarget?.dataset?.key || "front"), urls = card.photos.map((p) => p.url).filter(Boolean);
+    const key = String(e?.detail?.value || e?.currentTarget?.dataset?.key || "front"), urls = card.photos.map((p) => p.url).filter(Boolean);
     if (!urls.length) return;
     this._previewing = true;
     wx.previewImage({ current: card.photos.find((p) => p.key === key)?.url || urls[0]!, urls });
@@ -217,8 +226,8 @@ createWeaverPage({
   onOpenRejectPanel() { this.setData({ rejectPanelOpen: true, inlineError: "" }); },
   onCloseRejectPanel() { this.setData({ rejectPanelOpen: false, inlineError: "" }); },
 
-  onTogglePartTag(e: WxEvent) {
-    const tag = String(e?.currentTarget?.dataset?.tag || ""), options = this.data.partTagOptions as Array<{ label: string; selected: boolean }>;
+  onTogglePartTag(e: WxEvent<{ value?: string }>) {
+    const tag = String(e?.detail?.value || e?.currentTarget?.dataset?.tag || ""), options = this.data.partTagOptions as Array<{ label: string; selected: boolean }>;
     const idx = options.findIndex((o) => o.label === tag);
     if (idx < 0) return;
     const nextSel = !options[idx]!.selected;
