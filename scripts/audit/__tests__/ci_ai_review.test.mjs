@@ -437,3 +437,98 @@ test("runCiAiReview executes chunks with bounded concurrency, preserves determin
   assert.match(errVerdict.reason, /boom/);
   assert.ok(started.length < 6, `expected early stop after failure, started=${started.length}`);
 });
+
+test("invokeOpenAiCompatibleChunk retries once on AbortError, 5xx, and 429, and fails fast on 401", async () => {
+  const mod = await loadCiReview();
+  const baseOpts = {
+    apiBase: "https://api.example.com/v1",
+    apiKey: "sk-transient-retry-key",
+    model: "deepseek-reasoner",
+    maxTokens: 1024,
+    timeoutMs: 5000,
+    retryDelayMs: 0,
+    messages: mod.buildApiMessages(makeDiffContext(1)),
+  };
+  const okResp = () =>
+    new Response(
+      JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: "recovered", findings: [] }) } }] }),
+      { status: 200 },
+    );
+
+  // 1. Exact PR #145 AbortError recovers on single retry
+  let abortCalls = 0;
+  const abortRecovered = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      abortCalls += 1;
+      if (abortCalls === 1) throw new DOMException("This operation was aborted", "AbortError");
+      return okResp();
+    },
+  });
+  assert.equal(abortRecovered.ok, true);
+  assert.equal(abortCalls, 2);
+
+  // 2. HTTP 503 recovers on single retry
+  let s503Calls = 0;
+  const s503Recovered = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      s503Calls += 1;
+      if (s503Calls === 1) return new Response("service unavailable", { status: 503 });
+      return okResp();
+    },
+  });
+  assert.equal(s503Recovered.ok, true);
+  assert.equal(s503Calls, 2);
+
+  // 3. HTTP 429 recovers on single retry
+  let s429Calls = 0;
+  const s429Recovered = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      s429Calls += 1;
+      if (s429Calls === 1) return new Response("rate limited", { status: 429 });
+      return okResp();
+    },
+  });
+  assert.equal(s429Recovered.ok, true);
+  assert.equal(s429Calls, 2);
+
+  // 4. Persistent AbortError / 502 fails closed after exactly 1 retry
+  let persistentAbortCalls = 0;
+  const persistentAbort = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      persistentAbortCalls += 1;
+      throw new DOMException("This operation was aborted", "AbortError");
+    },
+  });
+  assert.equal(persistentAbort.ok, false);
+  assert.equal(persistentAbortCalls, 2);
+  assert.match(persistentAbort.error, /aborted/i);
+
+  let persistent502Calls = 0;
+  const persistent502 = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      persistent502Calls += 1;
+      return new Response("bad gateway", { status: 502 });
+    },
+  });
+  assert.equal(persistent502.ok, false);
+  assert.equal(persistent502Calls, 2);
+  assert.match(persistent502.error, /API HTTP 502/);
+
+  // 5. Non-retryable HTTP 401 fails immediately without retry
+  let authCalls = 0;
+  const authFailed = await mod.invokeOpenAiCompatibleChunk({
+    ...baseOpts,
+    async fetchImpl() {
+      authCalls += 1;
+      return new Response("unauthorized", { status: 401 });
+    },
+  });
+  assert.equal(authFailed.ok, false);
+  assert.equal(authCalls, 1);
+  assert.match(authFailed.error, /API HTTP 401/);
+});

@@ -405,6 +405,181 @@ function findGatedTestRegistrations(scopeNode, isTestLikeCall, rawSrc, relPath, 
   });
 }
 
+const WALL_CLOCK_IDENT_RE = /^(?:elapsed|elapsedMs|durationMs|latencyMs|minAvgMs|avgMs|wallMs|costMs|tookMs)$/i;
+const WALL_CLOCK_PROP_RE = /^(?:elapsedMs|durationMs|latencyMs|wallMs)$/i;
+const SCOPE_NODE_TYPES = new Set([
+  "BlockStatement",
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ArrowFunctionExpression",
+  "ForStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "CatchClause",
+]);
+
+function isNowCallAst(node) {
+  const n = unwrapExpr(node);
+  if (!n || n.type !== "CallExpression" || (n.arguments?.length ?? 0) !== 0) return false;
+  const c = unwrapExpr(n.callee);
+  if (!c || c.type !== "MemberExpression") return false;
+  const obj = unwrapExpr(c.object);
+  const prop = getMemberPropName(c);
+  return obj?.type === "Identifier" && (obj.name === "Date" || obj.name === "performance") && prop === "now";
+}
+
+function isWallClockExprAst(node) {
+  const n = unwrapExpr(node);
+  if (!n) return false;
+  if (n.type === "BinaryExpression") {
+    if (n.operator === "-" && isNowCallAst(n.left)) return true;
+    if (n.operator === "/" && isWallClockExprAst(n.left)) return true;
+    return false;
+  }
+  if (n.type === "Identifier") return WALL_CLOCK_IDENT_RE.test(n.name);
+  if (n.type === "MemberExpression") {
+    const prop = getMemberPropName(n);
+    return prop !== null && WALL_CLOCK_PROP_RE.test(prop);
+  }
+  return false;
+}
+
+function isProcessEnvCiMemberAst(node) {
+  const n = unwrapExpr(node);
+  if (!n || n.type !== "MemberExpression") return false;
+  if (getMemberPropName(n) !== "CI") return false;
+  const env = unwrapExpr(n.object);
+  if (!env || env.type !== "MemberExpression" || getMemberPropName(env) !== "env") return false;
+  const proc = unwrapExpr(env.object);
+  return proc?.type === "Identifier" && proc.name === "process";
+}
+
+function exprReferencesProcessEnvCiAst(node) {
+  let found = false;
+  walkAst(node, (n) => {
+    if (found) return;
+    if (isProcessEnvCiMemberAst(n)) found = true;
+  });
+  return found;
+}
+
+function isCiGatedExprAst(node) {
+  const n = unwrapExpr(node);
+  if (!n) return false;
+  if (n.type === "ConditionalExpression") return exprReferencesProcessEnvCiAst(n.test);
+  if (n.type === "BinaryExpression") return isCiGatedExprAst(n.left) || isCiGatedExprAst(n.right);
+  if (n.type === "CallExpression") return (n.arguments ?? []).some((a) => isCiGatedExprAst(a));
+  return false;
+}
+
+function isBareNumericLiteralAst(node) {
+  const n = unwrapExpr(node);
+  if (!n) return false;
+  if (n.type === "Literal" && typeof n.value === "number") return true;
+  if (
+    n.type === "UnaryExpression" &&
+    (n.operator === "+" || n.operator === "-") &&
+    n.argument?.type === "Literal" &&
+    typeof n.argument.value === "number"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyBindingInitAst(initNode) {
+  if (!initNode) return "other";
+  if (isCiGatedExprAst(initNode)) return "ci_gated";
+  if (isBareNumericLiteralAst(initNode)) return "bare_number";
+  return "other";
+}
+
+function isAssertOkCallAst(callNode) {
+  const callee = unwrapExpr(callNode.callee);
+  if (!callee) return false;
+  if (callee.type === "Identifier") return callee.name === "assert";
+  if (callee.type !== "MemberExpression") return false;
+  const prop = getMemberPropName(callee);
+  if (prop !== "ok") return false;
+  const obj = unwrapExpr(callee.object);
+  if (obj?.type === "Identifier" && obj.name === "assert") return true;
+  if (obj?.type === "MemberExpression" && getMemberPropName(obj) === "strict") {
+    const root = unwrapExpr(obj.object);
+    return root?.type === "Identifier" && root.name === "assert";
+  }
+  return false;
+}
+
+function extractBareWallClockComparisonsAst(expr, lookupBinding) {
+  const n = unwrapExpr(expr);
+  if (!n) return [];
+  if (n.type === "LogicalExpression" && (n.operator === "&&" || n.operator === "||")) {
+    return [
+      ...extractBareWallClockComparisonsAst(n.left, lookupBinding),
+      ...extractBareWallClockComparisonsAst(n.right, lookupBinding),
+    ];
+  }
+  if (n.type !== "BinaryExpression") return [];
+  let measured = null;
+  let bound = null;
+  if (n.operator === "<" || n.operator === "<=") {
+    measured = n.left;
+    bound = n.right;
+  } else if (n.operator === ">" || n.operator === ">=") {
+    measured = n.right;
+    bound = n.left;
+  } else {
+    return [];
+  }
+  if (!isWallClockExprAst(measured)) return [];
+  const b = unwrapExpr(bound);
+  if (!b || isCiGatedExprAst(b)) return [];
+  if (isBareNumericLiteralAst(b)) return [n];
+  if (b.type === "Identifier" && lookupBinding(b.name) === "bare_number") return [n];
+  return [];
+}
+
+function findBareWallClockAssertionsAst(program, rawSrc, relPath, violations) {
+  const scopes = [new Map()];
+  const lookupBinding = (name) => {
+    for (let i = scopes.length - 1; i >= 0; i -= 1) {
+      if (scopes[i].has(name)) return scopes[i].get(name);
+    }
+    return undefined;
+  };
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node.type !== "string") return;
+
+    const pushScope = SCOPE_NODE_TYPES.has(node.type);
+    if (pushScope) scopes.push(new Map());
+
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      scopes[scopes.length - 1].set(node.id.name, classifyBindingInitAst(node.init));
+    } else if (node.type === "CallExpression" && isAssertOkCallAst(node) && (node.arguments?.length ?? 0) >= 1) {
+      for (const hit of extractBareWallClockComparisonsAst(node.arguments[0], lookupBinding)) {
+        const line = lineNumberAtOffset(rawSrc, hit.start);
+        const snippet = rawSrc.slice(hit.start, hit.end).replace(/\s+/g, " ").slice(0, 70);
+        violations.push(
+          `${relPath}:${line}: bare wall-clock timing assertion (${snippet}) is CI-flaky — gate threshold with \`const maxMs = process.env.CI ? <ciMs> : <localMs>\` (or assert behavior instead of wall-clock ms)`,
+        );
+      }
+    }
+
+    for (const key of Object.keys(node)) {
+      if (key === "type" || key === "start" || key === "end" || key === "loc" || key === "range") continue;
+      visit(node[key]);
+    }
+
+    if (pushScope) scopes.pop();
+  };
+  visit(program);
+}
+
 export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
   const violations = [];
   const parsed = parseJsTsAst(rawSrc, relPath, { sourceType: "module" });
@@ -532,6 +707,8 @@ export function scanTestFileHygiene(rawSrc, relPath = "<memory>") {
     const hit = matchTestCallTarget(node, testFns, suiteFns, namespaceIds);
     if (hit) inspectTestCall(node, hit.label, hit.isSuite);
   });
+
+  findBareWallClockAssertionsAst(program, rawSrc, relPath, violations);
 
   if (relPath !== EXACT_SELF_TEST_FILE) {
     for (const rule of BAD_STATUS_QUO_PATTERNS) {

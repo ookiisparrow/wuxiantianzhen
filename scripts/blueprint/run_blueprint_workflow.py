@@ -46,10 +46,13 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
     )
     return f"""你是蓝图流水线的只读 Preflight 探针，严格禁止修改、新建或删除任何文件，禁止 checkout 分支。
 {fetch_line}
-2. 运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
-3. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
-4. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
-5. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""
+2. 先运行 `./scripts/with-node.sh gh auth status` 校验 GitHub CLI 鉴权与 TLS 连通性（严禁用 `curl` 等绕过 `gh` 来掩盖失败）：
+   - 退出码为 0 时记 `ghAuthOk: true`、`ghAuthError: null`；
+   - 退出码非 0 时记 `ghAuthOk: false`、`ghAuthError` 填真实 stderr 摘要，可直接令 `openPrs: []` 并继续收集其余只读字段后立刻 `finish`。
+3. 仅当 `ghAuthOk` 为 `true` 时，运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
+4. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
+5. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
+6. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""
 
 
 def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
@@ -110,9 +113,12 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
         manifest_path=cfg["manifestPath"],
         persisted_growth_streak=persisted["consecutiveNetLineGrowth"],
         repo_root=_REPO_ROOT,
+        gh_auth_ok=bool(preflight.get("ghAuthOk", True)),
+        gh_auth_error=preflight.get("ghAuthError"),
     )
     log(f"origin/main SHA: {preflight['originMainSha']}")
     log(f"isCloudDevbox: {preflight['isCloudDevbox']}")
+    log(f"ghAuthOk: {preflight.get('ghAuthOk', True)}")
     log(f"openPrs: {len(preflight['openPrs'])} (owned={len(owned_prs)}, foreign={len(foreign_prs)})")
     log(f"persistedState: attempts={persisted['cardAttempts']}, growthStreak={persisted['consecutiveNetLineGrowth']}")
     log(
@@ -390,6 +396,20 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
         if post_preflight_brake is not None:
             brake = post_preflight_brake
             break
+        if preflight.get("ghAuthOk") is False:
+            brake = planner.evaluate_brakes(
+                manifest=active_manifest,
+                open_prs=preflight.get("openPrs") or [],
+                completed_receipts=completed_receipts,
+                card_attempts=card_attempts,
+                gh_auth_ok=False,
+                gh_auth_error=preflight.get("ghAuthError"),
+                max_cards_override=max_cards,
+                manifest_path=cfg["manifestPath"],
+                persisted_growth_streak=persisted_growth_streak,
+                repo_root=_REPO_ROOT,
+            )
+            break
         remote_manifest, remote_err = planner.parse_remote_manifest_json(preflight.get("manifestJson"))
         if remote_err is not None:
             brake = {
@@ -423,6 +443,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 manifest_path=cfg["manifestPath"],
                 persisted_growth_streak=persisted_growth_streak,
                 repo_root=_REPO_ROOT,
+                gh_auth_ok=bool(preflight.get("ghAuthOk", True)),
+                gh_auth_error=preflight.get("ghAuthError"),
             )
             if not brake.get("stop"):
                 pr_nums = [str(p.get("number", "?")) for p in foreign_prs]
@@ -498,6 +520,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 persisted_growth_streak=persisted_growth_streak,
                 allow_merge_resume_ids={card["id"]} if action == "merge" else None,
                 repo_root=_REPO_ROOT,
+                gh_auth_ok=bool(preflight.get("ghAuthOk", True)),
+                gh_auth_error=preflight.get("ghAuthError"),
             )
             if resume_brake["stop"]:
                 brake = resume_brake
@@ -618,6 +642,8 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             manifest_path=cfg["manifestPath"],
             persisted_growth_streak=persisted_growth_streak,
             repo_root=_REPO_ROOT,
+            gh_auth_ok=bool(preflight.get("ghAuthOk", True)),
+            gh_auth_error=preflight.get("ghAuthError"),
         )
         if brake["stop"] or not next_wave:
             break

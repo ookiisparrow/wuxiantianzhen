@@ -38,3 +38,34 @@ test("test-hygiene allows real observable assertions and ignores literal strings
     assert.deepEqual(violations, [], `Unexpected violation for: ${snippet}`);
   }
 });
+
+test("scanTestFileHygiene rejects bare wall-clock timing assertions and allows CI-gated or contract-constant bounds", () => {
+  const badSnippets = [
+    `test("bp10 elapsedMs", () => { const elapsedMs = 10; assert.ok(elapsedMs < 20_000); });`,
+    `test("bp10 minAvgMs", () => { const minAvgMs = 1; assert.ok(minAvgMs < 3); });`,
+    `test("date now diff", () => { const t0 = Date.now(); assert.ok(Date.now() - t0 < 5000); });`,
+    `test("compound and", () => { const a = true; const elapsed = 10; assert.ok(a && elapsed < 400); });`,
+    `test("bare const limit", () => { const t0 = Date.now(); const limit = 2000; assert.ok(Date.now() - t0 < limit); });`,
+    `test("reversed bound", () => { const tStart = performance.now(); assert.ok(200 > performance.now() - tStart); });`,
+    `test("member durationMs", () => { const parsed = { durationMs: 10 }; assert.ok(parsed.durationMs < 3000); });`,
+  ];
+  for (const snippet of badSnippets) {
+    const violations = scanTestFileHygiene(snippet, "bad-wall-clock.test.ts");
+    assert.ok(
+      violations.some((v) => v.includes("bare wall-clock timing assertion")),
+      `Expected bare wall-clock violation for: ${snippet}; got: ${JSON.stringify(violations)}`,
+    );
+  }
+
+  const goodSnippets = [
+    `test("ci gated var", () => { const parsed = { durationMs: 10 }; const maxMs = process.env.CI ? 15_000 : 3000; assert.ok(parsed.durationMs < maxMs); });`,
+    `test("ci gated inline", () => { const t0 = Date.now(); assert.ok(Date.now() - t0 < (process.env.CI ? 15_000 : 5000)); });`,
+    `test("contract constant", () => { const probeMod = { DEFAULT_PROBE_TIMEOUT_MS: 5000 }; const res = { durationMs: 10 }; assert.ok(res.durationMs <= probeMod.DEFAULT_PROBE_TIMEOUT_MS); });`,
+    `test("lower bound ok", () => { const elapsedMs = 0; assert.ok(elapsedMs >= 0); });`,
+    `test("non wall clock", () => { const count = 10; assert.ok(count < 50); });`,
+  ];
+  for (const snippet of goodSnippets) {
+    const violations = scanTestFileHygiene(snippet, "good-wall-clock.test.ts");
+    assert.deepEqual(violations, [], `Unexpected violation for: ${snippet}`);
+  }
+});
