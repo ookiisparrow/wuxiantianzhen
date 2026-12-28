@@ -1,5 +1,8 @@
 {
   "navigationBarTitleText": "交成品照",
   "navigationBarBackgroundColor": "#F5F6F8",
-  "navigationBarTextStyle": "black"
+  "navigationBarTextStyle": "black",
+  "usingComponents": {
+    "form-field": "/components/form-field/index"
+  }
 }
