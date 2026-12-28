@@ -30,10 +30,12 @@ function isDispatchWaveCompletedCleanly(
   opts?: { dryRunReset?: boolean },
 ): boolean {
   const { st } = ctx;
+  const hasAwaitingConfirm = Boolean(res?.awaitingConfirmWeaverIds?.length || res?.awaitingConfirmWeaverId);
   return Boolean(res)
     && !opts?.dryRunReset
     && !res!.haltedEarly
     && !(res!.unresolvedWaybillOrderIds?.length)
+    && (!hasAwaitingConfirm || res!.dispatchedWeavers > 0)
     && !st.lastRunAborted
     && !st.abortRequested
     && !st.manualStopped

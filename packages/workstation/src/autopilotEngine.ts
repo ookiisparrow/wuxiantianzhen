@@ -62,12 +62,12 @@ import {
   type WorkstationLogEntry,
   type WorkstationStateSnapshot,
 } from "./engine/autopilotTypes.ts";
+import * as blastOps from "./engine/blastBreaker.ts";
 import * as cruiseOps from "./engine/cruiseAndStockOps.ts";
 import { isBrowserDisconnectError, isCriticalHaltException } from "./engine/livenessGuard.ts";
 import * as riskOps from "./engine/riskAndHeartbeatOps.ts";
 import * as schedOps from "./engine/scheduleAndDispatchOps.ts";
 import { errMsg } from "./fsUtils.ts";
-import { getActiveDriftBreakerEntry } from "./edgePackLoader.ts";
 import { collectExpiredCooldownKeys } from "./kernel/dispatchReship.kernel.ts";
 import { generateProductImportXlsx, writeFallbackXlsxToDisk } from "./xlsxFallback.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
@@ -903,16 +903,11 @@ export class WorkstationAutopilotEngine {
   tickDailySchedule(nowMs?: number, opts?: { requireInitialCruise?: boolean }): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> { return schedOps.tickDailyScheduleOp(this.ctx, nowMs, opts); }
   runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> { return riskOps.runReadonlySixPageSweepOp(this.ctx); }
   runOrdersAndStockCruise(opts?: { pullOnly?: boolean; forceFull?: boolean }): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> { return cruiseOps.runOrdersAndStockCruiseOp(this.ctx, opts); }
+  setBlastBreakerPersistence(persistence: blastOps.WorkstationBlastPersistence): void {
+    blastOps.setEngineBlastBreakerStore(this.st, persistence);
+  }
   private findProdDriftDegrade(...modules: DriftModuleKey[]): DoudianDriftBreakerModuleEntry | null {
-    if (this.st.riskPaused || this.st.config.channelDriver !== "ego_cdp") return null;
-    const origin = this.doudianOrigin?.trim();
-    if (origin && isLoopbackHttpUrl(origin)) return null;
-    if (resolveDoudianShopRole(this.st.config.doudianShopId, this.getShopProfiles()) !== "prod_shop") return null;
-    for (const mod of modules) {
-      const hit = getActiveDriftBreakerEntry(mod);
-      if (hit) return hit;
-    }
-    return null;
+    return blastOps.findProdDriftDegrade(this.ctx, ...modules);
   }
 
   runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> {
@@ -967,14 +962,8 @@ export class WorkstationAutopilotEngine {
     return schedOps.reconcileParcelsAndBillsOp(this.ctx);
   }
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
-    const hit = action.kind === "prefill_new" ? this.findProdDriftDegrade("addressModal") : null;
-    if (hit) {
-      const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已暂停自动预填新地址等待规则包修复`;
-      this.log("warn", detail);
-      this.pushException({ kind: "system_error", severity: "warn", title: "抖店结构漂移：地址预填已暂停", detail });
-      this.emit();
-      return Promise.resolve({ driver: this.st.config.channelDriver, readyForSmsInput: false, blockReason: detail });
-    }
+    const blocked = blastOps.guardAddressPrefillDrift(this.ctx, action);
+    if (blocked) return Promise.resolve(blocked);
     return schedOps.prepareWeaverAddressSyncOp(this.ctx, action);
   }
   runSelfCheck(opts?: { mode?: SelfCheckMode; force?: boolean; queueSnapshot?: TaskQueueSnapshot; healedNotes?: string[]; nowFn?: () => number }): Promise<SelfCheckReport> { return riskOps.runSelfCheckOp(this.ctx, opts); }

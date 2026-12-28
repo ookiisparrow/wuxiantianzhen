@@ -1,4 +1,13 @@
 import {
+  resolveDoudianShopRole,
+  type DoudianDriftBreakerModuleEntry,
+  type DriftModuleKey,
+  type WeaverAddressSyncAction,
+  type WeaverAddressSyncResult,
+} from "@wxtz/shared";
+import { getActiveDriftBreakerEntry } from "../edgePackLoader.ts";
+import { isLoopbackHttpUrl } from "../ego/riskForensics.ts";
+import {
   loadWorkstationState,
   saveWorkstationState,
   type PersistedWorkstationBlastQuotaEvent,
@@ -189,13 +198,15 @@ export function evaluateStockCliffProtection(input: StockCliffEvaluationInput): 
   if (input.taxBrakeHit) {
     return { blocked: false, eligibleCount: 0, droppedCount: 0, zeroedCount: 0, droppedSkus: [] };
   }
-  const readPrev = (sku: string): number => {
-    if (input.prevTargetBySku instanceof Map) {
-      return input.prevTargetBySku.get(sku) ?? input.prevTargetBySku.get(sku.toUpperCase()) ?? 0;
-    }
-    const rec = input.prevTargetBySku as Readonly<Record<string, number>>;
-    return rec[sku] ?? rec[sku.toUpperCase()] ?? 0;
-  };
+  const normalizedPrev = new Map<string, number>();
+  const prevEntries = input.prevTargetBySku instanceof Map
+    ? input.prevTargetBySku.entries()
+    : Object.entries(input.prevTargetBySku);
+  for (const [rawKey, val] of prevEntries) {
+    const key = String(rawKey ?? "").trim().toUpperCase();
+    if (!key || !Number.isFinite(val)) continue;
+    normalizedPrev.set(key, Math.max(normalizedPrev.get(key) ?? 0, val));
+  }
   const seen = new Set<string>();
   let eligibleCount = 0;
   let droppedCount = 0;
@@ -205,8 +216,8 @@ export function evaluateStockCliffProtection(input: StockCliffEvaluationInput): 
     const sku = String(t.skuCode ?? "").trim().toUpperCase();
     if (!sku || seen.has(sku)) continue;
     seen.add(sku);
-    const prev = readPrev(sku);
-    if (!Number.isFinite(prev) || prev <= 0) continue;
+    const prev = normalizedPrev.get(sku) ?? 0;
+    if (prev <= 0) continue;
     eligibleCount++;
     const next = Number.isFinite(t.targetStock) ? t.targetStock : 0;
     if (next <= 0) {
@@ -337,4 +348,26 @@ export function recordEngineReadbackOutcome(
     return true;
   }
   return false;
+}
+
+export function findProdDriftDegrade(ctx: EngineContext, ...modules: DriftModuleKey[]): DoudianDriftBreakerModuleEntry | null {
+  if (ctx.st.riskPaused || ctx.st.config.channelDriver !== "ego_cdp") return null;
+  const origin = ctx.deps.doudianOrigin?.trim();
+  if (origin && isLoopbackHttpUrl(origin)) return null;
+  if (resolveDoudianShopRole(ctx.st.config.doudianShopId, ctx.getShopProfiles()) !== "prod_shop") return null;
+  for (const mod of modules) {
+    const hit = getActiveDriftBreakerEntry(mod);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function guardAddressPrefillDrift(ctx: EngineContext, action: WeaverAddressSyncAction): WeaverAddressSyncResult | null {
+  const hit = action.kind === "prefill_new" ? findProdDriftDegrade(ctx, "addressModal") : null;
+  if (!hit) return null;
+  const detail = `备店哨兵检出抖店 ${hit.module} 结构漂移（${hit.reason}），已暂停自动预填新地址等待规则包修复`;
+  ctx.log("warn", detail);
+  ctx.pushException({ kind: "system_error", severity: "warn", title: "抖店结构漂移：地址预填已暂停", detail });
+  ctx.emit();
+  return { driver: ctx.st.config.channelDriver, readyForSmsInput: false, blockReason: detail };
 }

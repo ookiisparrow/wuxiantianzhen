@@ -28,7 +28,7 @@ import {
   type EgoDriverWithR3Extensions, type EngineContext, type EngineMutableState, type WorkstationAutopilotMode,
 } from "./autopilotTypes.ts";
 import { isBrowserDisconnectError } from "./livenessGuard.ts";
-import { consumeEngineBlastQuota, evaluateStockCliffProtection, recordEngineReadbackOutcome, recordEngineStockCliffBlocked, WorkstationBlastBreakerError } from "./blastBreaker.ts";
+import { consumeEngineBlastQuota, evaluateStockCliffProtection, guardAddressPrefillDrift, recordEngineReadbackOutcome, recordEngineStockCliffBlocked, WorkstationBlastBreakerError } from "./blastBreaker.ts";
 import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./poisonOrderAlerts.ts";
 import {
   buildHotFolderErrorAlert, computeExportWindowSec, computeSafeStockCruiseTargets,
@@ -416,8 +416,17 @@ export async function hasCloudSafeStockDropOp(ctx: EngineContext): Promise<boole
   } catch (err) { ctx.log("warn", `检测云端安全库存下降异常：${errMsg(err)}`); return false; }
 }
 
+function handleReshipBlastBreakerError(ctx: EngineContext, blastErr: WorkstationBlastBreakerError): null {
+  ctx.log("warn", blastErr.message);
+  ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "自动换快递出站配额熔断", detail: blastErr.message, sourcePhase: "auto_reship" });
+  ctx.notifyHumanAlert("reship_blast_breaker", "无限天真 · 自动换快递熔断", blastErr.message, "critical");
+  ctx.emit();
+  return null;
+}
+
 export async function runAutoReshipIfEligibleOp(
   ctx: EngineContext, effectiveMode: WorkstationAutopilotMode = ctx.st.config.autopilotMode, lockToken?: BrowserLockToken,
+  opts?: { waveUsed?: number },
 ): Promise<AutoReshipTasksResult | null> {
   const { st, deps } = ctx;
   const elig = decideAutoReshipEligibility({
@@ -428,17 +437,15 @@ export async function runAutoReshipIfEligibleOp(
   if (elig.kind !== "eligible") return null;
   const driver = deps.opts.egoDriver as EgoDriverWithR3Extensions;
   if (typeof driver?.executeAutoReshipTasks !== "function") return null;
+  let waveUsed = Math.max(0, Math.floor(opts?.waveUsed ?? 0));
   try {
-    consumeEngineBlastQuota(ctx, { kind: "reship", count: 1 });
+    consumeEngineBlastQuota(ctx, { kind: "reship", count: 1, waveUsed });
+    waveUsed += 1;
   } catch (blastErr) {
-    if (blastErr instanceof WorkstationBlastBreakerError) {
-      ctx.log("warn", blastErr.message);
-      ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "自动换快递出站配额熔断", detail: blastErr.message, sourcePhase: "auto_reship" });
-      ctx.notifyHumanAlert("reship_blast_breaker", "无限天真 · 自动换快递熔断", blastErr.message, "critical");
-      return null;
-    }
+    if (blastErr instanceof WorkstationBlastBreakerError) return handleReshipBlastBreakerError(ctx, blastErr);
     throw blastErr;
   }
+  let reshipTasksInCall = 0;
   try {
     await ctx.ensureCloudEnvStageResolved();
     await ctx.ensureLiveShopIdentity("自动换快递", lockToken);
@@ -452,6 +459,13 @@ export async function runAutoReshipIfEligibleOp(
       shouldAbort: () => ctx.isAborting() || !checkSameCloudEnv(), checkSameCloudEnv, ...(lockToken ? { lockToken } : {}),
       assertWriteAllowed: (action, weaverNo) => {
         ctx.assertEngineWriteAllowed(action, { sourceCloudEndpointUrl: srcEndpoint, sourceEnvStage: srcStage, ...(weaverNo ? { target: { weaverNos: [weaverNo] } } : {}) });
+        if (action === "cancel_pickup") {
+          if (reshipTasksInCall > 0) {
+            consumeEngineBlastQuota(ctx, { kind: "reship", count: 1, waveUsed, ...(weaverNo ? { ref: weaverNo } : {}) });
+            waveUsed += 1;
+          }
+          reshipTasksInCall += 1;
+        }
       },
     });
     if (res.attempted > 0) ctx.log(res.failed > 0 ? "warn" : "ok", `自动改派重发执行完成：尝试 ${res.attempted} 笔，成功改派 ${res.reshipped} 笔，已实揽跳过 ${res.alreadyPickedUp} 笔，失败 ${res.failed} 笔`);
@@ -477,6 +491,7 @@ export async function runAutoReshipIfEligibleOp(
     }
     return res;
   } catch (err) {
+    if (err instanceof WorkstationBlastBreakerError) return handleReshipBlastBreakerError(ctx, err);
     const msg = errMsg(err), rk = classifyRiskOrAuthError(err);
     if (err instanceof DispatchWalStuckError) {
       for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
@@ -896,7 +911,10 @@ export async function runOrdersAndStockCruiseOp(
       if (!opts?.pullOnly && st.config.autopilotEnabled && st.cloud && !st.riskPaused && !ctx.isAborting() && st.config.cloudEndpointUrl.trim() === runStartEndpoint) {
         await maybeAutoSyncPendingWeaverAddresses({
           cloud: st.cloud, now: deps.nowFn(), channelDriver: st.config.channelDriver, shopId: st.config.doudianShopId, state: st.addressAutoSyncState,
-          prepare: (a) => deps.opts.adapter.prepareWeaverAddressSync(a, { lockToken: token }),
+          prepare: (a) => {
+            const blocked = guardAddressPrefillDrift(ctx, a);
+            return blocked ? Promise.resolve(blocked) : deps.opts.adapter.prepareWeaverAddressSync(a, { lockToken: token });
+          },
           onAlert: (title, detail, key) => { ctx.pushException({ kind: "system_error", severity: "warn", title, detail, sourcePhase: "address_sync" }); ctx.notifyHumanAlert("address_sync", title, detail, "warn", key); },
         });
       }

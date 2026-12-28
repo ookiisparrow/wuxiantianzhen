@@ -313,3 +313,60 @@ test("BP10-04.4: cloud persistent outbound blast breaker enforces 15m/24h count 
   assert.equal((await sweepOverdueMpPickups(kdDb, undefined, T0)).checkedCount, 0);
   assert.equal(asPackageId("pkg_kd_blast"), kdPkg._id);
 });
+
+test("BP11-04 (#154 F02/F03): in-tx sendDedupAdminUrgentSms preserves inner blast budget check and sub-threshold DB IO errors log structured warn", async () => {
+  // F02: inside db.transaction(), consumeOutboundBlastBudget is skipped by sendDedupAdminUrgentSms,
+  // so it MUST NOT wrap sendUrgentSms in runWithOutboundBlastChecked("urgent_sms", ...).
+  const db = new InMemoryDb();
+  const innerDedupedResults: boolean[] = [];
+  let sentCount = 0;
+  const wrappedPort = {
+    sendUrgentSms: async () => {
+      const check = await consumeOutboundBlastBudget(db, { channel: "urgent_sms", nowUtcMs: T0 });
+      innerDedupedResults.push(check.deduped);
+      sentCount++;
+      return { delivered: true, messageId: `msg_${sentCount}` };
+    },
+  };
+  for (let i = 0; i < DEFAULT_OUTBOUND_BLAST_RULES.urgent_sms.maxCount15m; i++) {
+    const ok = await db.transaction((tx) =>
+      sendDedupAdminUrgentSms(tx, {
+        dedupId: `tx_sms_${i}`, scene: "tx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
+      }),
+    );
+    assert.equal(ok, true);
+  }
+  assert.equal(innerDedupedResults.length, 10);
+  assert.ok(innerDedupedResults.every((d) => d === false), "in-tx SMS must not suppress inner outbound blast budget check");
+
+  const blocked11th = await db.transaction((tx) =>
+    sendDedupAdminUrgentSms(tx, {
+      dedupId: "tx_sms_11", scene: "tx_test", payload: {}, phone: "13800009999", templateCode: "SMS_TEST", smsParams: {}, notifyPort: wrappedPort, nowUtcMs: T0,
+    }),
+  );
+  assert.equal(blocked11th, false, "11th in-tx SMS must be blocked by inner blast breaker");
+  assert.equal(sentCount, 10);
+
+  // F03: sub-threshold systemic DB IO errors (1..threshold-1) emit structured console.warn
+  const warns: string[] = [];
+  const prevWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" ")); };
+  try {
+    const tracker = new BatchSystemicFaultTracker();
+    for (let i = 1; i < SYSTEMIC_DB_IO_FAILURE_THRESHOLD; i++) {
+      const r = await runQuarantinedEntityStep(
+        { db, service: "testSvc", operation: "testOp", entityId: `ent_${i}`, tracker },
+        async () => { throw Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" }); },
+      );
+      assert.equal(r.status, "cas_skipped");
+    }
+    const parsed = warns
+      .map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+      .filter((o): o is Record<string, unknown> => o !== null && o.action === "runQuarantinedEntityStep.systemicDbErrorSkipped");
+    assert.equal(parsed.length, SYSTEMIC_DB_IO_FAILURE_THRESHOLD - 1);
+    assert.deepEqual(parsed.map((o) => o.consecutiveFailures), [1, 2, 3, 4]);
+    assert.ok(parsed.every((o) => o.threshold === SYSTEMIC_DB_IO_FAILURE_THRESHOLD && o.level === "warn" && o.stepService === "testSvc" && o.operation === "testOp"));
+  } finally {
+    console.warn = prevWarn;
+  }
+});
