@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { performance } from "node:perf_hooks";
 import {
   COLLECTIONS,
   DAY_MS,
@@ -165,8 +164,7 @@ test("listBuyerCatalog collapses sequential DB waterfalls and avoids double-fetc
   // Remove enrollment product first to test the 2-hop active-weaver catalog case
   await baseDb.remove(COLLECTIONS.PRODUCTS, prodEnroll._id);
 
-  const probe = new InstrumentedDb(baseDb, 20);
-  const tStart = performance.now();
+  const probe = new InstrumentedDb(baseDb);
   const res = await listBuyerCatalog(probe, {
     includeSellability: true,
     app: "mp-buyer",
@@ -174,7 +172,6 @@ test("listBuyerCatalog collapses sequential DB waterfalls and avoids double-fetc
     nowUtcMs: T0,
     isSellableWeaver: isMpSellableStockWeaver,
   });
-  const elapsedMs = performance.now() - tStart;
 
   assert.equal(res.products.length, 2);
   assert.equal(res.sellabilityByProductId?.[prodMto._id]?.sellable, true);
@@ -182,8 +179,7 @@ test("listBuyerCatalog collapses sequential DB waterfalls and avoids double-fetc
   // Active stock weaver is already in Batch 1 approved weaver list -> 2 sequential hops, no getManyByIds on USERS
   assert.ok(probe.waves <= 2, `Expected <=2 sequential DB hops for listBuyerCatalog (no enrollments/missing weavers), got ${probe.waves}`);
   assert.equal(probe.usersGetIds().includes(wActive._id), false, "Active stock weaver must not be re-fetched via USERS getManyByIds");
-  // Under 20 ms/hop, 2 waves should finish well below the 5-hop baseline (~100+ ms)
-  assert.ok(elapsedMs < 85, `Expected 2-hop simulated latency < 85ms (vs 5-hop >=100ms), got ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(probe.usersReadCount(), 2, `Expected 2 USERS reads (buyer lookup + approved weavers), got ${probe.usersReadCount()}`);
 
   // With an enrollment-gated product present, STYLE_ENROLLMENTS runs in Batch 3 -> <=3 hops total
   await seedDoc(baseDb, COLLECTIONS.PRODUCTS, prodEnroll);
@@ -198,22 +194,21 @@ test("listBuyerCatalog collapses sequential DB waterfalls and avoids double-fetc
   assert.equal(resWithEnroll.sellabilityByProductId?.[prodEnroll._id]?.sellable, true);
   assert.ok(probe.waves <= 3, `Expected <=3 sequential DB hops for listBuyerCatalog with enrollments, got ${probe.waves}`);
   assert.equal(probe.usersGetIds().includes(wActive._id), false, "Active stock weaver must not be re-fetched via USERS getManyByIds");
+  assert.equal(probe.usersReadCount(), 2, `Expected 2 USERS reads with enrollments (no active-weaver refetch), got ${probe.usersReadCount()}`);
 });
 
 test("buyer.checkSellability collapses caller and helper hops to 2-3 sequential hops and deduplicates USERS reads", async () => {
   const baseDb = new InMemoryDb();
   const { prodMto, prodEnroll, prodReady, wActive } = await seedBuyerPerfWorld(baseDb, T0);
-  const probe = new InstrumentedDb(baseDb, 20);
+  const probe = new InstrumentedDb(baseDb);
   const ports = createMockExternalPorts();
 
   // MTO without enrollment: 1 caller hop (buyer+horizon+product) + 1 helper hop = 2 hops
-  const tStart = performance.now();
   const mtoRes = await dispatchCloudAction(
     { db: probe, ports, adminJwtSecret: TEST_SECRET, app: "mp-buyer", openid: "oid_perf_buyer", nowUtcMs: T0 },
     "buyer.checkSellability",
     { productId: prodMto._id, qty: 1 },
   );
-  const mtoElapsedMs = performance.now() - tStart;
   assert.equal(mtoRes.ok, true);
   if (mtoRes.ok) {
     assert.equal((mtoRes.data as { sellable: boolean; availableReadyUnits: number }).sellable, true);
@@ -221,7 +216,7 @@ test("buyer.checkSellability collapses caller and helper hops to 2-3 sequential 
   }
   assert.ok(probe.waves <= 2, `Expected <=2 sequential DB hops for MTO buyer.checkSellability, got ${probe.waves}`);
   assert.equal(probe.usersGetIds().includes(wActive._id), false, "Active stock weaver must not be double-fetched from USERS");
-  assert.ok(mtoElapsedMs < 85, `Expected 2-hop simulated latency < 85ms (vs 6-hop >=120ms), got ${mtoElapsedMs.toFixed(1)}ms`);
+  assert.equal(probe.usersReadCount(), 2, `Expected 2 USERS reads for MTO buyer.checkSellability, got ${probe.usersReadCount()}`);
 
   // MTO with enrollment: 1 caller hop + 2 helper hops = 3 hops
   probe.reset();
@@ -252,9 +247,8 @@ test("buyer.checkSellability collapses caller and helper hops to 2-3 sequential 
 test("createMpBuyerOrder batches preferredWeaverShortCode lookup and collapses evaluateProductSellability hops", async () => {
   const baseDb = new InMemoryDb();
   const { prodMto, wActive, buyer } = await seedBuyerPerfWorld(baseDb, T0);
-  const probe = new InstrumentedDb(baseDb, 20);
+  const probe = new InstrumentedDb(baseDb);
 
-  const tStart = performance.now();
   const created = await createMpBuyerOrder(probe, {
     buyerUserId: buyer._id,
     productId: prodMto._id,
@@ -265,7 +259,6 @@ test("createMpBuyerOrder batches preferredWeaverShortCode lookup and collapses e
     mpHorizonDays: 3,
     nowUtcMs: T0,
   });
-  const elapsedMs = performance.now() - tStart;
 
   assert.equal(created.order.preferredWeaverId, wActive._id);
   assert.equal(created.order.preferredWeaverShortCode, "ZJ26101");
@@ -277,8 +270,8 @@ test("createMpBuyerOrder batches preferredWeaverShortCode lookup and collapses e
   assert.ok(prefLookup && prodGet, "Expected both preferredWeaver lookup and product get");
   assert.equal(prefLookup.wave, prodGet.wave, "preferredWeaverShortCode lookup must run in the same parallel batch as [prod, addr, buyerUser]");
   assert.equal(probe.usersGetIds().includes(wActive._id), false, "Active stock weaver must not be double-fetched from USERS");
+  assert.equal(probe.usersReadCount(), 3, `Expected 3 USERS reads (buyerUser + preferredWeaver + approved weavers), got ${probe.usersReadCount()}`);
   assert.ok(probe.waves <= 3, `Expected <=3 outer DB waves for createMpBuyerOrder, got ${probe.waves}`);
-  assert.ok(elapsedMs < 110, `Expected collapsed createMpBuyerOrder latency < 110ms, got ${elapsedMs.toFixed(1)}ms`);
 
   // Also verify full buyer.createOrder route via dispatchCloudAction stays within budget and avoids active stock weaver double-fetch
   probe.reset();
