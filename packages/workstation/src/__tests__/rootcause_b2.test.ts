@@ -851,7 +851,7 @@ test("L2-02 / L1-08: read-path rate_limit/http_429/biz_code_400013 does not set 
         assert.equal(snap.riskPaused?.kind, "captcha");
         assert.notEqual(snap.riskPaused?.manualOnly, true, `read-path "${errText}" must NOT set manualOnly=true`);
         assert.ok(
-          (engine as unknown as { riskRecoveryTimer?: unknown }).riskRecoveryTimer !== undefined,
+          (engine as unknown as { st: { riskRecoveryTimer?: unknown } }).st.riskRecoveryTimer !== undefined,
           `read-path "${errText}" must schedule backoff auto-recovery probe`,
         );
         const probeRes = await engine.probeRiskRecovery();

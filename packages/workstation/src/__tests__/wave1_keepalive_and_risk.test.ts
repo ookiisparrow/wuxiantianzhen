@@ -122,11 +122,13 @@ test("Wave 1 [M7-02 / M7-05 / M6-02]: browser recovery resets consecutiveBrowser
     async ({ engine }) => {
       // M7-05: Even when autopilotEnabled=false, heartbeatTimer stays scheduled when cloud credentials exist.
       const intern = engine as unknown as {
-        heartbeatTimer?: unknown;
-        consecutiveBrowserFailures: number;
-        exceptions: Array<{ kind: string; severity: string; title: string; detail: string; createdAt: number }>;
+        st: {
+          heartbeatTimer?: unknown;
+          consecutiveBrowserFailures: number;
+          exceptions: Array<{ kind: string; severity: string; title: string; detail: string; createdAt: number }>;
+        };
       };
-      assert.ok(intern.heartbeatTimer, "Standby workstation with cloud credentials must keep heartbeatTimer alive");
+      assert.ok(intern.st.heartbeatTimer, "Standby workstation with cloud credentials must keep heartbeatTimer alive");
 
       // M7-02: 3 consecutive browser failures trigger recovery; successful recovery must reset consecutiveBrowserFailures to 0.
       engine.updateConfig({ autopilotEnabled: true });
@@ -135,7 +137,7 @@ test("Wave 1 [M7-02 / M7-05 / M6-02]: browser recovery resets consecutiveBrowser
       }
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(recoverCalls, 1);
-      assert.equal(intern.consecutiveBrowserFailures, 0, "Successful browser recovery must reset consecutiveBrowserFailures to 0");
+      assert.equal(intern.st.consecutiveBrowserFailures, 0, "Successful browser recovery must reset consecutiveBrowserFailures to 0");
 
       // M6-02: Stale daily_slot_exhausted from previous CST day and old restart_storm auto-clear on heartbeat/midnight.
       engine.recordStartupWarning("工作站短时重启风暴告警", "10 分钟内重启 5 次", {
@@ -143,7 +145,7 @@ test("Wave 1 [M7-02 / M7-05 / M6-02]: browser recovery resets consecutiveBrowser
         severity: "critical",
         entityKey: "restart_storm",
       });
-      intern.exceptions.push({
+      intern.st.exceptions.push({
         kind: "daily_slot_exhausted",
         severity: "critical",
         title: "2026-12-15 定时发件连续失败 3 次，当日已停跑",

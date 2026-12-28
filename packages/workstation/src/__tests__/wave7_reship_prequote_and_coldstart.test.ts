@@ -130,7 +130,7 @@ test("Wave 7 [M5-07 & M6-04 & M6-05]: per-package cancel cooldown, cold-start cr
   });
   try {
     // Seed 1 unrelated old package in cooldown; heartbeat reports pkg_new_refund_2 -> must STILL trigger auto-cancel!
-    (engine as any).cancelPickupCooldownUntil.set("pkg_old_cooldown_1", nowMs + 60_000);
+    (engine as any).st.cancelPickupCooldownUntil.set("pkg_old_cooldown_1", nowMs + 60_000);
     (engine as any).runPendingAutoCancelsExclusive = async () => { cancelRuns++; };
     await engine.sendCloudHeartbeat();
     assert.equal(cancelRuns, 1, "cooldown on pkg_old_cooldown_1 must NOT suppress wakeup for pkg_new_refund_2");

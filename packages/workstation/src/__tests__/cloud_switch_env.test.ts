@@ -124,15 +124,17 @@ test("2. switch-env target=prod refreshes via refreshSession, persists rotated t
       { statePath, queuePath: null, transport: makeHealthyTransport(), cloudClient: cloud },
       async ({ ws, req }) => {
         const engineInternals = ws.engine as unknown as {
-          exceptions: WorkstationExceptionCard[];
-          dailySlotFailures: Record<string, { dateKey: string; failures: number; nextRetryAt: number }>;
+          st: {
+            exceptions: WorkstationExceptionCard[];
+            dailySlotFailures: Record<string, { dateKey: string; failures: number; nextRetryAt: number }>;
+          };
         };
-        engineInternals.dailySlotFailures.reconcile = {
+        engineInternals.st.dailySlotFailures.reconcile = {
           dateKey: "2026-12-13",
           failures: 3,
           nextRetryAt: Date.now() + 60_000,
         };
-        engineInternals.exceptions.push(
+        engineInternals.st.exceptions.push(
           {
             id: "exc_fetch_failed",
             kind: "system_error",
@@ -233,7 +235,7 @@ test("2. switch-env target=prod refreshes via refreshSession, persists rotated t
 
         const remainingKinds = json.data.snapshot.exceptions.map((e) => e.kind).sort();
         assert.deepEqual(remainingKinds, ["dispatch_ready", "dispatch_wal_stuck"]);
-        assert.deepEqual(engineInternals.dailySlotFailures, {});
+        assert.deepEqual(engineInternals.st.dailySlotFailures, {});
 
         assert.ok(calledActions.some((c) => c.action === "admin.refreshSession"));
         assert.ok(calledActions.some((c) => c.action === "admin.workstationHeartbeat"));
@@ -575,8 +577,8 @@ test("6. Live Doudian switch-env pauses live autopilot & stashes prod alerts on 
         },
       },
       async ({ ws, req }) => {
-        const engineInternals = ws.engine as unknown as { exceptions: WorkstationExceptionCard[] };
-        engineInternals.exceptions.push({
+        const engineInternals = ws.engine as unknown as { st: { exceptions: WorkstationExceptionCard[] } };
+        engineInternals.st.exceptions.push({
           id: "exc_prod_refund_01",
           kind: "making_refund_alert",
           severity: "critical",
@@ -611,7 +613,7 @@ test("6. Live Doudian switch-env pauses live autopilot & stashes prod alerts on 
         assert.equal(diskOnLocal.prodProfile?.autopilotEnabled, true);
         assert.equal(diskOnLocal.prodProfile?.autopilotMode, "confirm_once");
 
-        engineInternals.exceptions.push({
+        engineInternals.st.exceptions.push({
           id: "exc_local_fake_01",
           kind: "dispatch_ready",
           severity: "warn",
@@ -957,7 +959,7 @@ test("11. envSlots isolates cloudSettings & processedCsvHashes and switch-env(pr
     await withWorkstationServer(
       { statePath, queuePath: null, transport: makeHealthyTransport(), cloudClient: cloud },
       async ({ ws, req }) => {
-        const cards = (ws.engine as unknown as { exceptions: WorkstationExceptionCard[] }).exceptions;
+        const cards = (ws.engine as unknown as { st: { exceptions: WorkstationExceptionCard[] } }).st.exceptions;
         cards.push({
           id: "ex_doudian_captcha",
           kind: "captcha",

@@ -428,7 +428,7 @@ test("M6-02 & M6-04: isCloudAuthRejection spares business FORBIDDEN, concurrent 
 
           // Verify business FORBIDDEN does NOT rotate token or trip riskPaused
           const prevRefresh = refreshCalls;
-          const cloudClient = (ws.engine as unknown as { cloud: { invoke: (a: string, p?: Record<string, unknown>) => Promise<unknown> } }).cloud;
+          const cloudClient = (ws.engine as unknown as { st: { cloud: { invoke: (a: string, p?: Record<string, unknown>) => Promise<unknown> } } }).st.cloud;
           let caughtErr: (Error & { authScope?: string }) | undefined;
           try {
             await cloudClient.invoke("admin.bizDenied", {});

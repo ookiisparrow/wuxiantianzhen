@@ -83,7 +83,7 @@
       "id": "BP11-03",
       "title": "工作站 autopilotEngine.ts 减负破顶",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "standard",
       "allowNetGrowth": false,
       "dependsOn": ["BP11-01"],
@@ -105,7 +105,10 @@
       "branch": "refactor/bp11-03-autopilot-engine-slim",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-03",
-      "acceptanceSummary": "消除 autopilotEngine.ts 内单用私有 this.st.* getter/setter 样板与薄透传包装（直接读写 this.st.* 或并入既有 riskAndHeartbeatOps.ts/scheduleAndDispatchOps.ts），不新增文件、不压单行凑行数，将 autopilotEngine.ts 从 1,188 行压至 <= 1,030 行且 netProdLines < 0。"
+      "acceptanceSummary": "消除 autopilotEngine.ts 内单用私有 this.st.* getter/setter 样板与薄透传包装（直接读写 this.st.* 或并入既有 riskAndHeartbeatOps.ts/scheduleAndDispatchOps.ts），不新增文件、不压单行凑行数，将 autopilotEngine.ts 从 1,188 行压至 <= 1,030 行且 netProdLines < 0。",
+      "netProdLines": -56,
+      "cloudBundleBytes": 1004717,
+      "note": "autopilotEngine.ts 1,188 -> 981 lines (-207), scheduleAndDispatchOps.ts 667 -> 818 lines (+151), riskAndHeartbeatOps.ts unchanged (766). Total netProdLines=-56. dist/cloud/wxtz-api unchanged at 1,004,717 B (981.17 KiB)."
     },
     {
       "id": "BP11-04",

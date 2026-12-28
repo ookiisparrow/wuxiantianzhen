@@ -1,19 +1,23 @@
 import {
   classifyWorkstationFault, extractWeaverShortCode, formatCstHm, formatCstYmd, normalizeDoudianShopId,
-  type DispatchWaveResult, type DoudianDispatchGroupItem, type DoudianListingDraftSpec,
+  type DispatchWaveResult, type DoudianDispatchGroupItem, type DoudianExportReportKind, type DoudianListingDraftSpec,
   type DoudianListingResult, type ParcelsReconcileResult,
   type WeaverAddressSyncAction, type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { filterDispatchGroups } from "../domainHelpers.ts";
 import { buildWalStuckExceptionPayloads } from "../drivers/dispatchWalReconciler.ts";
 import { errMsg } from "../fsUtils.ts";
-import { DispatchWalStuckError, sanitizeCloudSettings, type PersistedDailySlotFailure } from "../stateStore.ts";
+import {
+  DispatchWalStuckError, sanitizeCloudSettings,
+  type PersistedDailySchedule, type PersistedDailySlotFailure, type PersistedEnvRuntimeSlot,
+} from "../stateStore.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import {
   CLOUD_SETTINGS_REFRESH_MS, DAILY_RETRY_BACKOFF_MS, DAILY_SCHEDULE_SLOTS,
   MAX_DAILY_SLOT_FAILURES, URGENT_RELAY_CHECK_INTERVAL_MS,
   classifyRiskOrAuthError, isNotFoundErr, isPosNum,
-  type CloudWorkstationSettings, type DailyScheduleSlot, type DailySlotFailureState, type EngineContext,
+  type CloudWorkstationSettings, type DailyScheduleSlot, type DailySlotFailureState,
+  type EngineContext, type EngineMutableState, type WorkstationExceptionCard,
 } from "./autopilotTypes.ts";
 import { assertEnginePullAllowed } from "./cruiseAndStockOps.ts";
 import { consumeEngineBlastQuota, getEngineRemainingWaveAndHourQuota, recordEngineReadbackOutcome } from "./blastBreaker.ts";
@@ -322,7 +326,7 @@ export async function tickDailyScheduleOp(
             const dRes = await ctx.executeDispatchWave();
             const clean = Boolean(dRes) && !dRes.haltedEarly && (isAssistFill || !(dRes.unresolvedWaybillOrderIds?.length)) && !st.lastRunAborted && !st.abortRequested && !st.manualStopped && !st.riskPaused;
             if (clean) {
-              st.missedDispatchCatchupNextRetryAt = 0; st.missedDispatchCatchupFailures = { dateKey: "", count: 0 }; st.missedCatchupExhaustedDateKey = undefined;
+              resetMissedCatchupState(st);
               if (isAssistFill) { st.lastMissedDispatchAnnouncedDateKey = dateKey; announceDispatchReadyOp(ctx, catchupLabel, nowMs, "assist_fill"); }
               else {
                 st.lastMissedDispatchCatchupDateKey = dateKey;
@@ -547,7 +551,7 @@ export async function executeDispatchWaveOp(ctx: EngineContext, opts?: Workstati
         if (doneHm >= dispatchTime) {
           if (st.dailySuccessDateKeys.dispatch !== doneDateKey) { st.dailySuccessDateKeys.dispatch = doneDateKey; schedChanged = true; }
           if (st.dailySlotFailures.dispatch) { delete st.dailySlotFailures.dispatch; slotFailuresChanged = true; }
-          st.missedDispatchCatchupNextRetryAt = 0; st.missedDispatchCatchupFailures = { dateKey: "", count: 0 }; st.missedCatchupExhaustedDateKey = undefined;
+          resetMissedCatchupState(st);
         } else if (shipPolicy === "dual" && doneHm >= morningTime) {
           if (st.dailySuccessDateKeys.morning_dispatch !== doneDateKey) { st.dailySuccessDateKeys.morning_dispatch = doneDateKey; schedChanged = true; }
           if (st.dailySlotFailures.morning_dispatch) { delete st.dailySlotFailures.morning_dispatch; slotFailuresChanged = true; }
@@ -664,4 +668,151 @@ export async function prepareWeaverAddressSyncOp(ctx: EngineContext, action: Wea
       return res;
     },
   );
+}
+
+export type EnvRuntimeSlotExtra = {
+  exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+  pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
+  pendingExportTaskMeta?: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>;
+};
+
+export function buildDailySuccessDateKeys(sched?: PersistedDailySchedule): EngineMutableState["dailySuccessDateKeys"] {
+  return {
+    ...(sched?.lastReconcileDateKey ? { reconcile: sched.lastReconcileDateKey } : {}),
+    ...(sched?.lastMorningDispatchDateKey ? { morning_dispatch: sched.lastMorningDispatchDateKey } : {}),
+    ...(sched?.lastDispatchDateKey ? { dispatch: sched.lastDispatchDateKey } : {}),
+  };
+}
+
+export function hydrateSyncedTargetStock(target: Map<string, number>, raw?: Record<string, number>): void {
+  if (!raw) return;
+  for (const [sku, qty] of Object.entries(raw)) {
+    const cleanSku = String(sku ?? "").trim().toUpperCase();
+    if (cleanSku && typeof qty === "number" && Number.isFinite(qty) && qty >= 0) target.set(cleanSku, Math.floor(qty));
+  }
+}
+
+export function resetMissedCatchupState(st: EngineMutableState, clearKeys = false): void {
+  st.missedDispatchCatchupNextRetryAt = 0;
+  st.missedDispatchCatchupFailures = { dateKey: "", count: 0 };
+  st.missedCatchupExhaustedDateKey = undefined;
+  if (clearKeys) {
+    st.lastMissedDispatchCatchupDateKey = undefined;
+    st.lastMissedDispatchAnnouncedDateKey = undefined;
+  }
+}
+
+export function resetUrgentRelayState(st: EngineMutableState, scope: "failures" | "check" | "all"): void {
+  if (scope === "check" || scope === "all") {
+    st.lastUrgentRelayCheckAt = 0;
+    st.lastUrgentAnnouncedSignature = undefined;
+  }
+  if (scope === "failures" || scope === "all") {
+    st.urgentBlockedWeaverDateById.clear();
+    st.urgentRelayFailures = { dateKey: "", count: 0, nextRetryAt: 0 };
+    st.urgentRelayExhaustedDateKey = undefined;
+  }
+}
+
+export function resetEnvironmentTransientStateOp(
+  ctx: EngineContext,
+  targetStage: "prod" | "local",
+  opts?: { fromStage?: "prod" | "local"; deferScheduleWake?: boolean },
+): { clearedExceptionsCount: number; resetDailySlots: boolean } {
+  const { st } = ctx;
+  const hadSlotFailures = Object.keys(st.dailySlotFailures).length > 0;
+  st.dailySlotFailures = {};
+  if (hadSlotFailures) ctx.persistDailySlotFailures();
+  resetMissedCatchupState(st);
+  const isDoudianOnlyPause = st.riskPaused?.source === "doudian";
+  const beforeCount = st.exceptions.length;
+  st.exceptions = st.exceptions.filter((e) => {
+    if (e.kind === "daily_slot_exhausted") return false;
+    if (e.kind === "auth_expired" && !isDoudianOnlyPause) return false;
+    if (
+      e.kind === "system_error" &&
+      (e.sourcePhase === "sync_orders" || e.sourcePhase === "reconciling" || e.sourcePhase === "sync_stock" ||
+        /fetch failed|ECONNREFUSED|Cloud HTTP|127\.0\.0\.1|localhost/i.test(e.detail))
+    ) return false;
+    return true;
+  });
+  let clearedExceptionsCount = beforeCount - st.exceptions.length;
+  const envScopedBizKinds = new Set<WorkstationExceptionCard["kind"]>([
+    "making_refund_alert", "dispatch_ready", "awaiting_confirm", "freight_over_limit", "dispatch_blocked",
+  ]);
+  if (targetStage === "local" && opts?.fromStage === "prod") {
+    st.stashedProdExceptions = st.exceptions.filter((e) => envScopedBizKinds.has(e.kind)).map((e) => ({ ...e }));
+    st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
+  } else if (targetStage === "prod" && st.stashedProdExceptions !== null) {
+    if (opts?.fromStage !== "prod") {
+      const beforeLocalPrune = st.exceptions.length;
+      st.exceptions = st.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
+      clearedExceptionsCount += beforeLocalPrune - st.exceptions.length;
+    }
+    const existingIds = new Set(st.exceptions.map((e) => e.id));
+    for (const saved of st.stashedProdExceptions) {
+      if (!existingIds.has(saved.id)) { st.exceptions.push({ ...saved }); existingIds.add(saved.id); }
+    }
+    st.stashedProdExceptions = null;
+  }
+  if (st.riskPaused?.source === "cloud") {
+    const preservedCaptchas = st.exceptions.filter((e) => e.kind === "captcha");
+    ctx.clearRiskPause("manual_resume", { deferWake: opts?.deferScheduleWake === true });
+    const existingIds = new Set(st.exceptions.map((e) => e.id));
+    for (const cap of preservedCaptchas) {
+      if (!existingIds.has(cap.id)) st.exceptions.push(cap);
+    }
+  }
+  ctx.log("info", `已切换云端环境至 ${targetStage}，清理 ${clearedExceptionsCount} 条瞬态异常并重置当日槽位锁`);
+  ctx.emit();
+  return { clearedExceptionsCount, resetDailySlots: true };
+}
+
+export function exportEnvironmentRuntimeSlotOp(ctx: EngineContext): Omit<PersistedEnvRuntimeSlot, "syncCursors"> & EnvRuntimeSlotExtra {
+  const { st } = ctx;
+  const slotFailures = serializeDailySlotFailuresOp(ctx);
+  const dailySchedule: NonNullable<PersistedEnvRuntimeSlot["dailySchedule"]> = {
+    ...(st.dailySuccessDateKeys.reconcile ? { lastReconcileDateKey: st.dailySuccessDateKeys.reconcile } : {}),
+    ...(st.dailySuccessDateKeys.morning_dispatch ? { lastMorningDispatchDateKey: st.dailySuccessDateKeys.morning_dispatch } : {}),
+    ...(st.dailySuccessDateKeys.dispatch ? { lastDispatchDateKey: st.dailySuccessDateKeys.dispatch } : {}),
+  };
+  const syncedStock = Object.fromEntries(st.lastSyncedTargetStockBySku.entries());
+  return {
+    ...(Object.keys(dailySchedule).length > 0 ? { dailySchedule } : {}),
+    ...(slotFailures ? { dailySlotFailures: slotFailures } : {}),
+    ...(st.lastDeltaProbe ? { lastDeltaProbe: { ...st.lastDeltaProbe } } : {}),
+    ...(st.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: st.lastAutoStockCruiseAt } : {}),
+    ...(Object.keys(syncedStock).length > 0 ? { lastSyncedTargetStockBySku: syncedStock } : {}),
+    ...(st.cloudSettings ? { cloudSettings: { ...st.cloudSettings } } : {}),
+    ...(Object.keys(st.processedCsvHashes).length > 0 ? { processedCsvHashes: { ...st.processedCsvHashes } } : {}),
+    ...(Object.keys(st.exportCooldownUntil).length > 0 ? { exportCooldownUntil: { ...st.exportCooldownUntil } } : {}),
+    ...(Object.keys(st.pendingExportTasks).length > 0 ? { pendingExportTasks: { ...st.pendingExportTasks } } : {}),
+    ...(Object.keys(st.pendingExportTaskMeta).length > 0 ? { pendingExportTaskMeta: { ...st.pendingExportTaskMeta } } : {}),
+  };
+}
+
+export function swapEnvironmentRuntimeSlotOp(ctx: EngineContext, slot?: PersistedEnvRuntimeSlot & EnvRuntimeSlotExtra): void {
+  const { st } = ctx;
+  st.dailySuccessDateKeys = buildDailySuccessDateKeys(slot?.dailySchedule);
+  hydrateDailySlotFailuresOp(ctx, slot?.dailySlotFailures);
+  st.dailyAnnouncedDateKeys = {};
+  resetMissedCatchupState(st, true);
+  resetUrgentRelayState(st, "all");
+  st.cancelPickupCooldownUntil.clear();
+  st.cloudHasPendingCancelPickup = false;
+  st.hasPendingAutoCancelRetry = false;
+  st.cloudSettings = slot?.cloudSettings ? sanitizeCloudSettings(slot.cloudSettings) : undefined;
+  st.lastCloudSettingsSyncedAt = 0;
+  st.processedCsvHashes = { ...(slot?.processedCsvHashes ?? {}) };
+  st.exportCooldownUntil = { ...(slot?.exportCooldownUntil ?? {}) };
+  st.pendingExportTasks = { ...(slot?.pendingExportTasks ?? {}) };
+  st.pendingExportTaskMeta = { ...(slot?.pendingExportTaskMeta ?? {}) };
+  st.lastHotFolderScan = undefined;
+  st.lastDeltaProbe = slot?.lastDeltaProbe ? { ...slot.lastDeltaProbe } : undefined;
+  st.lastSyncedDeltaProbe = undefined;
+  st.lastAutoStockCruiseAt = typeof slot?.lastAutoStockCruiseAt === "number" && slot.lastAutoStockCruiseAt > 0 ? slot.lastAutoStockCruiseAt : 0;
+  st.nextAutoStockCruiseAt = st.lastAutoStockCruiseAt > 0 ? st.lastAutoStockCruiseAt + 60 * 60_000 : 0;
+  st.lastSyncedTargetStockBySku.clear();
+  hydrateSyncedTargetStock(st.lastSyncedTargetStockBySku, slot?.lastSyncedTargetStockBySku);
+  ctx.emit();
 }
