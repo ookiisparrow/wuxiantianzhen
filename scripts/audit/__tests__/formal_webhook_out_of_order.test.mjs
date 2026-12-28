@@ -319,8 +319,8 @@ test("WebhookOutOfOrder dual-tier guards: zero false drift on benign/peripheral 
         "kuaidi100_webhook_verifies_signature_and_normalizes",
       ],
       [
-        "db.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
-        "packages/cloud/src/kit/db.ts",
+        "inMemoryDb.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
+        "packages/cloud/src/kit/inMemoryDb.ts",
         "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
         "void guard;",
         "in_memory_db_insert_and_atomic_update_cas",

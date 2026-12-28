@@ -69,6 +69,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
     "fast-check": "^4.11.0",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "^7.0.2009",

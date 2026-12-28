@@ -241,7 +241,7 @@ export function buildRtProbes() {
         subId: "rt02_inMemoryDb_put_orders",
         relPath: "packages/cloud/src/services/__b20_mem_db_probe.ts",
         content:
-          'import { COLLECTIONS, type OrderDoc } from "@wxtz/shared";\nimport type { InMemoryDb } from "../kit/db.ts";\nexport async function p(mem: InMemoryDb, ord: OrderDoc) {\n  await mem.put(COLLECTIONS.ORDERS, ord);\n}\n',
+          'import { COLLECTIONS, type OrderDoc } from "@wxtz/shared";\nimport type { InMemoryDb } from "../kit/inMemoryDb.ts";\nexport async function p(mem: InMemoryDb, ord: OrderDoc) {\n  await mem.put(COLLECTIONS.ORDERS, ord);\n}\n',
       },
       {
         caseId: "B20",
@@ -385,7 +385,8 @@ export function buildCombinedRuntimeScript(onlyKeys = null) {
   const extSnippets = exts.flatMap((e) => e.snippets ?? []);
   return [
     'import { AppError, COLLECTIONS, ERROR_CODES, LEDGER_ACCOUNT_CODES, ZERO_FEN, asAuditLogId, asFen, asLedgerEntryId, asOrderId, asPackageId, asShipmentId, asUserId, asWeaverAccountId, parseEntityId } from "@wxtz/shared";',
-    'import { InMemoryDb, atomicPatchStateDoc, atomicTransitionStateDoc } from "./packages/cloud/src/kit/db.ts";',
+    'import { atomicPatchStateDoc, atomicTransitionStateDoc } from "./packages/cloud/src/kit/db.ts";',
+    'import { InMemoryDb } from "./packages/cloud/src/kit/inMemoryDb.ts";',
     'import { checkWorldInvariants, checkWorldInvariantsSync } from "./packages/cloud/src/kit/worldInvariants.ts";',
     'import { WxCloudDbAdapter } from "./packages/cloud/src/runtime/wxCloudAdapter.ts";',
     'import { requirePlainObject } from "./packages/cloud/src/kit/parse.ts";',
@@ -393,7 +394,7 @@ export function buildCombinedRuntimeScript(onlyKeys = null) {
     'import { dispatchCloudAction } from "./packages/cloud/src/runtime/router.ts";',
     'import { signAdminJwt } from "./packages/cloud/src/runtime/adminJwt.ts";',
     'import { computePasscodeFingerprint } from "./packages/cloud/src/runtime/routes/guards.ts";',
-    'import { createMockExternalPorts } from "./packages/cloud/src/ports/index.ts";',
+    'import { createMockExternalPorts } from "./packages/cloud/src/ports/mockPorts.ts";',
     'import { html } from "./packages/admin/src/safeHtml.js";',
     'import { BrowserSession } from "./packages/workstation/src/browserSession.ts";',
     'import { createEgoCliTransport } from "./packages/workstation/src/egoDriver.ts";',

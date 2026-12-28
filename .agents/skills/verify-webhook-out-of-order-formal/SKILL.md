@@ -38,7 +38,7 @@ description: "对「微信支付/快递100 乱序与重放回调 × 过期 _rN/t
 - `packages/cloud/src/services/buyerMall/helpers.ts`（`executeWxRefundWithRevert` 明确失败转 `failed` 并告警、`resolvePendingRefundByAdmin` 覆盖 `refunding`/`failed` 核销与查单、幂等记账、标订单 `refunded` 与退款 `succeeded`）
 - `packages/cloud/src/runtime/routes/system.ts`（`webhook.wxpay` 与 `webhook.kuaidi100` 拒绝小程序端直调并接入验签与服务处理器、`cron.fiveMinuteWatchdog` 接入未付关单与卡滞退款巡检）
 - `packages/cloud/src/services/systemOpsService.ts`（`handleWxPayWebhookRoute` 验签/金额/商户号校验并转发支付与退款事件、`verifyAndNormalizeKuaidi100Webhook` 验签并标准化快递回调）
-- `packages/cloud/src/kit/db.ts`（`MemoryDocBase` 的 `insertDoc` 判重与 `atomicUpdateDoc` 冻结快照守卫语义）
+- `packages/cloud/src/kit/inMemoryDb.ts`（`MemoryDocBase` 的 `insertDoc` 判重与 `atomicUpdateDoc` 冻结快照守卫语义）
 
 `--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <sourceCoveredFiles>`（仅针对 Tier-1 非模型源码，过滤 `.tla` / `.cfg` / `.mmd` / `README.md`）。
 

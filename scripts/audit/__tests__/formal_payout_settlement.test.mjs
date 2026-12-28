@@ -369,8 +369,8 @@ test("PayoutSettlement dual-tier guards: zero false drift on benign/peripheral e
         "law1_checks_double_entry_replay_and_active_batch_uniqueness",
       ],
       [
-        "db.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
-        "packages/cloud/src/kit/db.ts",
+        "inMemoryDb.ts bypass guard in MemoryDocBase.atomicUpdateDoc",
+        "packages/cloud/src/kit/inMemoryDb.ts",
         "if (!guard(deepFreeze(structuredClone(existing)))) return { updated: false, doc: structuredClone(existing) };",
         "void guard;",
         "in_memory_db_insert_and_atomic_update_cas",

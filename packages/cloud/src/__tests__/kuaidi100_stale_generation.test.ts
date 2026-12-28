@@ -4,7 +4,7 @@ import {
   COLLECTIONS, asAddressId, asFen, asNotificationId, asOrderId, asPackageId, asSkuCode, asTicketId, asTrackingNo, asUserId,
   type LedgerEntryDoc, type NotificationDoc, type OrderPackageDoc, type ShipmentDoc, type TicketDoc, type UserDoc,
 } from "@wxtz/shared";
-import { InMemoryDb } from "../kit/db.ts";
+import { InMemoryDb } from "../kit/inMemoryDb.ts";
 import { shipmentId } from "../kit/ids.ts";
 import { casPatchDoc } from "../kit/orderLifecycle.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";

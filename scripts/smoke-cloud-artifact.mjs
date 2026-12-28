@@ -18,6 +18,7 @@ import { scanJsTsModuleSpecifiers } from "./audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
+const BLACKLISTED_ARTIFACT_RE = /(?:inMemoryDb|worldInvariants|mockPorts|csvParsers|worktreePorts|workstation)/i;
 
 function collectMjsFiles(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -49,6 +50,13 @@ export async function smokeCloudArtifact(outDir = DEFAULT_OUT_DIR, opts = {}) {
     const mjsFiles = collectMjsFiles(absOutDir);
     if (mjsFiles.length === 0) {
       throw new Error(`No .mjs files found under ${absOutDir}`);
+    }
+
+    const blacklistedFiles = mjsFiles
+      .map((f) => path.relative(absOutDir, f).replace(/\\/g, "/"))
+      .filter((rel) => BLACKLISTED_ARTIFACT_RE.test(rel));
+    if (blacklistedFiles.length > 0) {
+      throw new Error(`Cloud artifact contains blacklisted non-production module(s):\n  - ${blacklistedFiles.join("\n  - ")}`);
     }
 
     const importStart = performance.now();

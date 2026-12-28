@@ -37,7 +37,7 @@ description: "对「14 天网银结款批次 × 5 分钟核销租约 × 作废/�
 - `packages/cloud/src/runtime/routes/system.ts`（`runDailySettle` 绑定 `sweepSettleEligiblePackages`、`cron.dailySettleAndReconcile` 经 `cronRoute + runTrackedCronJob` 挂接结算失败与对账差异上报告警）
 - `packages/cloud/src/services/systemOpsService.ts`（`executeDailySettleAndReconcile` 顺序执行 7 天到期结算与 `reconcileAllWeaverAccounts` 并在异常时告警）
 - `packages/cloud/src/kit/worldInvariants.ts`（Law 1 校验复式借贷平衡、织女账户快照与账本重放一致、且同包禁入多个有效结款批次）
-- `packages/cloud/src/kit/db.ts`（`MemoryDocBase.insertDoc` 重复键拒绝与 `atomicUpdateDoc` 冻结快照守卫 CAS）
+- `packages/cloud/src/kit/inMemoryDb.ts`（`MemoryDocBase.insertDoc` 重复键拒绝与 `atomicUpdateDoc` 冻结快照守卫 CAS）
 
 `--drift-only` 同时执行 `git rev-list <SYNC_COMMIT>..HEAD -- <tier1SourceFiles>`（过滤 `.tla` / `.cfg` / `.mmd` / `README.md`）。
 

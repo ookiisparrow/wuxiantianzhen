@@ -1,5 +1,6 @@
 export interface BuildCloudArtifactOptions {
   outDir?: string;
+  entryFile?: string;
   maxColdStartMs?: number;
 }
 
@@ -8,6 +9,10 @@ export interface CloudBundleDirBreakdownItem {
   bytes: number;
   kb: number;
 }
+
+export const CLOUD_BUNDLE_BLACKLIST_PATTERNS: readonly RegExp[];
+export const CLOUD_ARTIFACT_BLACKLIST_FILENAMES: readonly RegExp[];
+export const EXPECTED_ROUTE_CHUNK_NAMES: readonly string[];
 
 export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   ok: boolean;
@@ -19,11 +24,10 @@ export function buildCloudArtifact(opts?: BuildCloudArtifactOptions): {
   headroomBytes: number;
   headroomKb: number;
   coldStartMs: number;
+  routeChunks: string[];
   prunedFiles: string[];
   dirBreakdown: CloudBundleDirBreakdownItem[];
 };
 
-export function collectBarrelNamedImports(outDir: string, reachableFiles: Iterable<string>): Set<string> | null;
-export function pruneUnreachableCloudModules(outDir: string, entryFile: string): string[];
+export function assertNoBlacklistedBundleInputs(metafile: unknown, rootDir?: string): void;
 export function assertNoUndeclaredBareImports(outDir: string, declaredDeps: Record<string, string>): void;
-export function rewriteImports(jsCode: string, depthFromOutRoot: number): string;
