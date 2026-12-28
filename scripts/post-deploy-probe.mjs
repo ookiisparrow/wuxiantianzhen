@@ -134,8 +134,12 @@ export async function runPostDeployProbe(opts = {}) {
     : DEFAULT_PROBE_TIMEOUT_MS;
   const deadlineMs = startedAtMs + budgetMs;
 
-  const apiUrl = trimSlash(opts.apiUrl ?? env.WXTZ_CLOUD_ENDPOINT_URL ?? DEFAULT_PROD_API_URL);
-  const adminUrl = trimSlash(opts.adminUrl ?? env.WXTZ_ADMIN_PUBLIC_URL ?? DEFAULT_PROD_ADMIN_URL);
+  const envId = String(opts.envId ?? env.WXTZ_TCB_ENV_ID ?? DEFAULT_PROD_ENV_ID).trim() || DEFAULT_PROD_ENV_ID;
+  const explicitApiUrl = trimSlash(opts.apiUrl ?? env.WXTZ_CLOUD_ENDPOINT_URL ?? "");
+  const explicitAdminUrl = trimSlash(opts.adminUrl ?? env.WXTZ_ADMIN_PUBLIC_URL ?? "");
+  const isCustomEnv = envId !== DEFAULT_PROD_ENV_ID;
+  const apiUrl = explicitApiUrl || (isCustomEnv ? `https://${envId}.service.tcloudbase.com/wxtz-api` : DEFAULT_PROD_API_URL);
+  const adminUrl = explicitAdminUrl || (isCustomEnv ? "" : DEFAULT_PROD_ADMIN_URL);
   const wsUrl = trimSlash(opts.wsUrl ?? env.WXTZ_WORKSTATION_URL ?? DEFAULT_WORKSTATION_URL);
   const expectedGitSha = normalizeSha(opts.expectedGitSha ?? "");
   const checkHosting = opts.checkHosting !== false;
@@ -209,17 +213,21 @@ export async function runPostDeployProbe(opts = {}) {
     }
     const ledgerStatus = String(hcChecks.ledgerReconcile?.status ?? "missing");
     const cronsStatus = String(hcChecks.cloudCrons?.status ?? "missing");
-    if (ledgerStatus === "red") {
-      return fail("admin_system_health", `ledgerReconcile 状态为 red（${hcChecks.ledgerReconcile?.summary ?? "账本对账异常"}）`, { ledgerStatus, cronsStatus });
+    const isOkHealthStatus = (s) => s === "green" || s === "yellow";
+    if (!isOkHealthStatus(ledgerStatus)) {
+      return fail("admin_system_health", `ledgerReconcile 状态异常为 ${ledgerStatus}（${hcChecks.ledgerReconcile?.summary ?? "账本对账异常或缺失"}）`, { ledgerStatus, cronsStatus });
     }
-    if (cronsStatus === "red") {
-      return fail("admin_system_health", `cloudCrons 状态为 red（${hcChecks.cloudCrons?.summary ?? "定时任务异常"}）`, { ledgerStatus, cronsStatus });
+    if (!isOkHealthStatus(cronsStatus)) {
+      return fail("admin_system_health", `cloudCrons 状态异常为 ${cronsStatus}（${hcChecks.cloudCrons?.summary ?? "定时任务异常或缺失"}）`, { ledgerStatus, cronsStatus });
     }
     checks.push({ name: "admin_system_health", ok: true, status: hcRes.status, ledgerStatus, cronsStatus });
   }
 
   if (phase === "edge" || phase === "all") {
     if (checkHosting) {
+      if (!adminUrl) {
+        return fail("hosting_release_sha", `非默认 envId (${envId}) 必须显式指定 --admin-url`);
+      }
       if (!expectedGitSha) {
         return fail("hosting_release_sha", "缺少 expectedGitSha（无法核验 /admin/release.json 一致性）");
       }

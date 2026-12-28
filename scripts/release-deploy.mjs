@@ -430,6 +430,14 @@ export async function runReleaseDeploy(opts = {}) {
     };
   };
 
+  const runProbeSafe = async (fn) => {
+    try {
+      return await fn();
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   for (const item of plan) {
     if (item.name === "deploy_fn" || item.name === "deploy_hosting_release" || item.name === "deploy_workstation") {
       const archErr = runArchiveIfReady();
@@ -444,13 +452,13 @@ export async function runReleaseDeploy(opts = {}) {
     steps.push({ name: item.name, status: "passed" });
 
     if (item.name === "deploy_fn" && (afterFnDeployHook || probeFn)) {
-      const probeRes = afterFnDeployHook
-        ? await afterFnDeployHook({ envId, releaseMeta, target, dryRun })
-        : await probeFn({
+      const probeRes = await runProbeSafe(() => afterFnDeployHook
+        ? afterFnDeployHook({ envId, releaseMeta, target, dryRun })
+        : probeFn({
           phase: "fn",
           envId,
           expectedGitSha: releaseMeta.gitSha,
-        });
+        }));
       if (probeRes && probeRes.ok === false) {
         steps.push({ name: "post_fn_probe", status: "failed" });
         return await triggerAutoRollback("post_fn_probe", "fn", probeRes.error);
@@ -459,13 +467,13 @@ export async function runReleaseDeploy(opts = {}) {
     }
 
     if (item.name === "deploy_hosting_entry" && probeFn) {
-      const probeRes = await probeFn({
+      const probeRes = await runProbeSafe(() => probeFn({
         phase: "edge",
         envId,
         expectedGitSha: releaseMeta.gitSha,
         checkHosting: true,
         checkWorkstation: false,
-      });
+      }));
       if (probeRes && probeRes.ok === false) {
         steps.push({ name: "post_hosting_probe", status: "failed" });
         return await triggerAutoRollback("post_hosting_probe", "hosting", probeRes.error);
@@ -474,13 +482,13 @@ export async function runReleaseDeploy(opts = {}) {
     }
 
     if (item.name === "deploy_workstation" && probeFn) {
-      const probeRes = await probeFn({
+      const probeRes = await runProbeSafe(() => probeFn({
         phase: "edge",
         envId,
         expectedGitSha: releaseMeta.gitSha,
         checkHosting: false,
         checkWorkstation: true,
-      });
+      }));
       if (probeRes && probeRes.ok === false) {
         steps.push({ name: "post_workstation_probe", status: "failed" });
         return await triggerAutoRollback("post_workstation_probe", "workstation", probeRes.error);

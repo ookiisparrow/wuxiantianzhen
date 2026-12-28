@@ -208,12 +208,63 @@ test("BP10-08: release-deploy enforces 10:00-16:00 CST window, audits emergency 
     nowUtcMs: night0130,
     emergencyWindowReason: "urgent prod fix",
     recordWindowAuditFn: (_dir: string, entry: Record<string, unknown>) => { auditEntries.push(entry); },
+    probeFn: async () => ({ ok: true }),
     runCmd: runCmdOk,
     checkDeployConfigExists: () => true,
   });
   assert.equal(override.ok, true);
   assert.equal(auditEntries.length, 1);
   assert.equal(auditEntries[0]?.reason, "urgent prod fix");
+
+  // Missing ledgerReconcile/cloudCrons statuses must fail closed (not silently pass)
+  const probeMod = (await import(pathToFileURL(PROBE_SCRIPT).href)) as ProbeModule;
+  const fMissing = makeStubFetch({
+    "#admin.systemHealthCheck": { body: { ok: true, data: { checks: {} } } },
+  });
+  const rMissing = await probeMod.runPostDeployProbe({
+    phase: "fn",
+    apiUrl: "https://api.example.com/wxtz-api",
+    adminToken: "adm-tok",
+    readLocalState: false,
+    fetchFn: fMissing.fetchFn,
+  });
+  assert.equal(rMissing.ok, false);
+  assert.equal(rMissing.failedCheck, "admin_system_health");
+
+  // Custom non-default envId derives apiUrl and fails closed if adminUrl missing for hosting check
+  const rCustomEnv = await probeMod.runPostDeployProbe({
+    phase: "edge",
+    envId: "staging-env-123",
+    expectedGitSha: "abc1234567890",
+    checkHosting: true,
+    checkWorkstation: false,
+    readLocalState: false,
+    fetchFn: makeStubFetch().fetchFn,
+  });
+  assert.equal(rCustomEnv.ok, false);
+  assert.equal(rCustomEnv.failedCheck, "hosting_release_sha");
+
+  // Probe exception still triggers auto-rollback and blocks downstream stages
+  const throwRbTargets: string[] = [];
+  const throwProbe = await releaseMod.runReleaseDeploy({
+    rootDir: ROOT,
+    target: "all",
+    confirmProdRelease: true,
+    nowUtcMs: day1000,
+    releaseMeta: { version: "1.1.0", gitSha: "abc1234", releaseId: "1.1.0-abc1234" },
+    checkDeployConfigExists: () => true,
+    runCmd: runCmdOk,
+    probeFn: async () => { throw new Error("network boom"); },
+    rollbackFn: async (ctx: { target: string }) => {
+      throwRbTargets.push(ctx.target);
+      return { ok: true };
+    },
+  });
+  assert.equal(throwProbe.ok, false);
+  assert.equal(throwProbe.blockedAt, "post_fn_probe");
+  assert.equal(throwProbe.rolledBack, true);
+  assert.deepEqual(throwRbTargets, ["fn"]);
+  assert.equal(throwProbe.executed.some((e) => e.name === "deploy_hosting_release"), false);
 
   // Probe failure at hosting blocks workstation and auto-rolls back hosting
   const rolledBackTargets: string[] = [];

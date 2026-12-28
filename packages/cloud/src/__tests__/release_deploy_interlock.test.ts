@@ -481,13 +481,13 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
   assert.throws(() => releaseMod.parseCliArgs(["--allow-unverified-ci"]));
   assert.throws(() => releaseMod.parseCliArgs(["--emergency-window-reason"]));
   assert.throws(() => releaseMod.parseCliArgs(["--unknown-flag"]));
-  assert.deepEqual(releaseMod.parseCliArgs(["--target", "hosting", "--dry-run", "--env-id", "env-1"]), {
+  assert.deepEqual(releaseMod.parseCliArgs(["--target", "hosting", "--dry-run", "--env-id", "env-1", "--emergency-window-reason", "P0 incident"]), {
     target: "hosting",
     dryRun: true,
     confirmProdRelease: false,
     envId: "env-1",
     allowUnverifiedCi: null,
-    emergencyWindowReason: null,
+    emergencyWindowReason: "P0 incident",
     help: false,
   });
 
