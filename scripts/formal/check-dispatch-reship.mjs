@@ -16,6 +16,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { findJavaInDir, parseJavaMajorVersion, resolveFormalJava } from "./java-locator.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_DIR = path.join(ROOT, "formal/dispatch-reship");
@@ -403,40 +404,6 @@ function parseCliArgs(argv) {
   };
 }
 
-function parseJavaMajorVersion(javaBin) {
-  const res = spawnSync(javaBin, ["-version"], { encoding: "utf8", timeout: 10_000 });
-  if (res.status !== 0) return null;
-  const text = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-  const m = text.match(/version\s+"(\d+)(?:\.(\d+))?/);
-  if (!m) return null;
-  const major = Number(m[1]);
-  if (major === 1 && m[2]) return Number(m[2]);
-  return Number.isFinite(major) ? major : null;
-}
-
-function findJavaInDir(dir) {
-  if (!fs.existsSync(dir)) return null;
-  const candidates = [
-    path.join(dir, "bin", process.platform === "win32" ? "java.exe" : "java"),
-    path.join(dir, "Contents/Home/bin/java"),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const sub = path.join(dir, entry.name);
-    for (const rel of [
-      path.join("bin", process.platform === "win32" ? "java.exe" : "java"),
-      "Contents/Home/bin/java",
-    ]) {
-      const p = path.join(sub, rel);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
 async function downloadFile(url, destPath) {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const tmpPath = `${destPath}.part-${process.pid}`;
@@ -471,19 +438,9 @@ function mapAdoptiumPlatform() {
 }
 
 async function ensureJava() {
-  if (process.env.JAVA_HOME) {
-    const candidate = findJavaInDir(process.env.JAVA_HOME);
-    const ver = candidate ? parseJavaMajorVersion(candidate) : null;
-    if (candidate && ver !== null && ver >= 11) return { bin: candidate, source: `JAVA_HOME (JDK ${ver})` };
-  }
-  const pathVer = parseJavaMajorVersion("java");
-  if (pathVer !== null && pathVer >= 11) {
-    return { bin: "java", source: `PATH (JDK ${pathVer})` };
-  }
-  const localJava = findJavaInDir(JDK_DIR);
-  const localVer = localJava ? parseJavaMajorVersion(localJava) : null;
-  if (localJava && localVer !== null && localVer >= 11) {
-    return { bin: localJava, source: `.tools/formal/jdk (JDK ${localVer})` };
+  const existing = resolveFormalJava(ROOT);
+  if (existing.ok && existing.bin) {
+    return { bin: existing.bin, source: existing.source ?? `JDK ${existing.major}` };
   }
 
   const { adoptOs, adoptArch } = mapAdoptiumPlatform();

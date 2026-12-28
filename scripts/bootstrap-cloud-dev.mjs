@@ -14,10 +14,15 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { installGitHooks } from "./install-hooks.mjs";
+import {
+  TLA_JAR_REL_PATH,
+  TLA_JAR_SHA256,
+  findFormalToolchain,
+  resolveFormalJava,
+} from "./formal/java-locator.mjs";
 import { ROOT, isMainModule } from "./verify-receipt.mjs";
 
-export const TLA_JAR_REL_PATH = ".tools/formal/tla2tools.jar";
-export const TLA_JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
+export { TLA_JAR_REL_PATH, TLA_JAR_SHA256 };
 
 export function parseBootstrapArgs(argv) {
   const opts = {
@@ -57,43 +62,39 @@ function defaultRunText(cmd, args, cwd) {
   };
 }
 
-function parseJavaMajor(text) {
-  const m = String(text ?? "").match(/version\s+"(\d+)(?:\.(\d+))?/);
-  if (!m) return null;
-  const major = Number(m[1]);
-  if (major === 1 && m[2]) return Number(m[2]);
-  return Number.isFinite(major) ? major : null;
-}
-
-function sha256File(filePath) {
-  const hash = crypto.createHash("sha256");
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest("hex");
-}
-
-function defaultCheckJava(cwd, env = process.env) {
-  const candidates = [];
-  if (env.JAVA_HOME) {
-    candidates.push(path.join(env.JAVA_HOME, "bin", process.platform === "win32" ? "java.exe" : "java"));
-  }
-  candidates.push("java");
-  for (const bin of candidates) {
-    const res = defaultRunText(bin, ["-version"], cwd);
-    const ver = parseJavaMajor(`${res.stderr}\n${res.stdout}`);
-    if (res.ok && ver !== null && ver >= 11) {
-      return { ok: true, major: ver, bin };
-    }
-  }
-  return { ok: false, major: null, bin: null };
+function defaultCheckJava(cwd, env = process.env, opts = {}) {
+  return resolveFormalJava(cwd, {
+    env,
+    fsExists: opts.fsExists,
+    readDir: opts.readDir,
+    runText: opts.runText,
+    toolsDirs: opts.toolsDirs,
+    skipWorktreeFallback: opts.skipWorktreeFallback,
+    platform: opts.platform,
+  });
 }
 
 export function inspectCloudDevReadiness(rootDir = ROOT, deps = {}) {
   const env = deps.env ?? process.env;
   const runText = deps.runText ?? defaultRunText;
   const fsExists = deps.fsExists ?? fs.existsSync;
-  const computeSha256 = deps.computeSha256 ?? sha256File;
+  const isCustomFsExists = typeof deps.fsExists === "function" && deps.fsExists !== fs.existsSync;
+  const effectiveSkipWorktreeFallback = deps.skipWorktreeFallback ?? isCustomFsExists;
+  const computeSha256 = deps.computeSha256 ?? ((filePath) => {
+    const hash = crypto.createHash("sha256");
+    hash.update(fs.readFileSync(filePath));
+    return hash.digest("hex");
+  });
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
-  const checkJava = deps.checkJava ?? ((cwd) => defaultCheckJava(cwd, env));
+  const checkJava =
+    deps.checkJava ??
+    ((cwd) =>
+      defaultCheckJava(cwd, env, {
+        ...deps,
+        fsExists,
+        runText,
+        skipWorktreeFallback: effectiveSkipWorktreeFallback,
+      }));
 
   const [major = 0, minor = 0] = String(nodeVersion).split(".").map(Number);
   const nodeOk = major > 22 || (major === 22 && minor >= 9);
@@ -114,18 +115,23 @@ export function inspectCloudDevReadiness(rootDir = ROOT, deps = {}) {
   const hooksPath = hooksRes.ok ? hooksRes.stdout : "";
   const hooksOk = hooksPath === ".githooks";
 
-  const javaInfo = checkJava(rootDir);
-  const jarPath = path.join(rootDir, TLA_JAR_REL_PATH);
-  let jarSha256 = null;
-  let jarOk = false;
-  if (fsExists(jarPath)) {
-    try {
-      jarSha256 = computeSha256(jarPath);
-      jarOk = jarSha256 === TLA_JAR_SHA256;
-    } catch (_err) {
-      jarOk = false;
-    }
-  }
+  const toolchain = findFormalToolchain(rootDir, {
+    env,
+    fsExists,
+    runText,
+    computeSha256,
+    checkJava,
+    toolsDirs: deps.toolsDirs,
+    skipWorktreeFallback: effectiveSkipWorktreeFallback,
+  });
+  const javaInfo = {
+    ok: Boolean(toolchain.javaBin && toolchain.javaMajor !== null),
+    major: toolchain.javaMajor,
+    bin: toolchain.javaBin,
+    source: toolchain.javaSource,
+  };
+  const jarSha256 = toolchain.jarSha256;
+  const jarOk = toolchain.jarValid;
 
   const checks = [
     {
