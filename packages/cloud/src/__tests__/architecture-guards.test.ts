@@ -1509,6 +1509,7 @@ test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks s
     "packages/cloud/src/services/douyinCsv/shared.ts",
     "packages/cloud/src/kit/inMemoryDb.ts",
     "packages/cloud/src/kit/worldInvariants.ts",
+    "packages/cloud/src/kit/txInvariantCage.ts",
     "packages/cloud/src/runtime/wxCloudAdapter.ts",
   ]);
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
@@ -1524,7 +1525,7 @@ test("Architecture guard: EXTERNAL_ORDER_INDEX reads/writes and purpose checks s
       if (rel !== "packages/cloud/src/runtime/wxCloudAdapter.ts" && RAW_SDK_EXT_MUT_RE.test(clean)) {
         out.push(`${rel}: raw SDK access on EXTERNAL_ORDER_INDEX forbidden`);
       }
-      if (rel !== "packages/cloud/src/kit/orderLifecycle.ts" && PURPOSE_FIELD_RE.test(clean)) {
+      if (rel !== "packages/cloud/src/kit/orderLifecycle.ts" && rel !== "packages/cloud/src/kit/txInvariantCage.ts" && PURPOSE_FIELD_RE.test(clean)) {
         out.push(`${rel}: scattered returnStationResale / indexPurpose access forbidden outside kit/orderLifecycle.ts`);
       }
     }
@@ -1570,6 +1571,8 @@ test("Architecture guard: SETTLEMENT_BATCHES writes, transitions, and settlement
     "packages/cloud/src/kit/resilience.ts",
     "packages/cloud/src/kit/stateWatch.ts",
     "packages/cloud/src/kit/worldInvariants.ts",
+    "packages/cloud/src/kit/txInvariantCage.ts",
+    "packages/cloud/src/runtime/wxCloudAdapter.ts",
     "packages/cloud/src/services/adminConsoleService.ts",
   ]);
   const LOCK_OWNERS = new Set([SUPPLY_OWNER, "packages/cloud/src/kit/config.ts"]);

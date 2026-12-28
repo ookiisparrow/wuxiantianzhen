@@ -1,9 +1,10 @@
-import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type OrderPackageDoc, type ShipmentDoc, type WeaverStockDoc, type AcceptEntityId } from "@wxtz/shared";
-import { shipmentId, weaverStockId } from "../kit/ids.ts";
+import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, assertSafeDocId, type CollectionIdBrandMap, type CollectionName, type DispatchOfferDoc, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type WeaverStockDoc, type AcceptEntityId } from "@wxtz/shared";
+import { bagStickerId, dispatchOfferId, shipmentId, weaverStockId } from "../kit/ids.ts";
+import { CAGE_CONTROLLED_COLLECTIONS, assertTxCommitInvariants } from "../kit/txInvariantCage.ts";
 import {
   APPEND_ONLY_COLLECTIONS, STATE_MACHINE_COLLECTIONS, TX_QUERY_FORBIDDEN_MSG, assertConfigLeaseWriteAllowed, assertIndexedFindWhere,
   assertStateMachineAtomicUpdateAllowed, assertUniversalSingleDocInvariant, assertWeaverStockWriteAllowed, compareByOrderField,
-  deepFreeze, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
+  deepFreeze, getOrCreateMap, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type CollectionDocMap, type CollectionForDoc,
   type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive,
   type DbRangeCondition, type DbWriteDoc, type DbWriteId, type ExactTypedDbFilter, type PuttableCollectionForDoc, type PuttableCollectionName,
   type TxDbAdapter, type TypedDbFilter
@@ -80,47 +81,27 @@ export class WxCloudDbAdapter implements DbAdapter {
   private readonly db: CloudDatabaseLike;
   private readonly sdkFlavor: CloudSdkFlavor;
   private txChain: Promise<unknown> = Promise.resolve();
-  private readonly txTouchedPkgIds = new Set<string>();
-  private readonly txWrittenPkgs = new Map<string, OrderPackageDoc>();
-  private readonly txWrittenShips = new Map<string, ShipmentDoc>();
-  private readonly txWrittenShipsById = new Map<string, ShipmentDoc>();
-  private readonly txDeletedPkgs = new Set<string>();
-  private readonly txDeletedShips = new Set<string>();
+  private readonly txPreDocs = new Map<CollectionName, Map<string, BaseDoc | null>>();
+  private readonly txPostDocs = new Map<CollectionName, Map<string, BaseDoc | null>>();
   constructor(db: CloudDatabaseLike, inTransaction = false, sdkFlavor: CloudSdkFlavor = "wx") {
     this.db = db; this.isTransaction = inTransaction; this.sdkFlavor = sdkFlavor;
   }
-  private trackTxWrite(col: CollectionName, id: string, doc: Record<string, unknown>): void {
-    if (!this.isTransaction) return;
-    if (col === COLLECTIONS.ORDER_PACKAGES) {
-      this.txDeletedPkgs.delete(id);
-      this.txTouchedPkgIds.add(id);
-      this.txWrittenPkgs.set(id, { ...doc, _id: id } as unknown as OrderPackageDoc);
-    } else if (col === COLLECTIONS.SHIPMENTS) {
-      const ship = { ...doc, _id: id } as unknown as ShipmentDoc;
-      this.txWrittenShipsById.set(id, ship);
-      const pid = ship.packageId || (id.startsWith("ship_") ? id.slice(5) : "");
-      if (pid) {
-        this.txDeletedShips.delete(pid);
-        this.txTouchedPkgIds.add(pid);
-        this.txWrittenShips.set(pid, ship);
-      }
-    }
+  private recordTxPre(col: CollectionName, id: string, doc: BaseDoc | null): void {
+    if (!this.isTransaction || !CAGE_CONTROLLED_COLLECTIONS.has(col)) return;
+    if (this.txPostDocs.get(col)?.has(id)) return;
+    const bucket = getOrCreateMap(this.txPreDocs, col);
+    if (!bucket.has(id)) bucket.set(id, doc ? structuredClone(doc) : null);
   }
-  private trackTxRemove(col: CollectionName, id: string): void {
-    if (!this.isTransaction) return;
-    if (col === COLLECTIONS.ORDER_PACKAGES) {
-      this.txWrittenPkgs.delete(id);
-      this.txDeletedPkgs.add(id);
-      this.txTouchedPkgIds.add(id);
-    } else if (col === COLLECTIONS.SHIPMENTS) {
-      this.txWrittenShipsById.delete(id);
-      const pid = id.startsWith("ship_") ? id.slice(5) : "";
-      if (pid) {
-        this.txWrittenShips.delete(pid);
-        this.txDeletedShips.add(pid);
-        this.txTouchedPkgIds.add(pid);
-      }
-    }
+  private recordTxPost(col: CollectionName, id: string, doc: BaseDoc | null): void {
+    if (!this.isTransaction || !CAGE_CONTROLLED_COLLECTIONS.has(col)) return;
+    getOrCreateMap(this.txPostDocs, col).set(id, doc ? structuredClone(doc) : null);
+  }
+  private hasTxDoc(col: CollectionName, id: string): boolean {
+    return Boolean(this.txPostDocs.get(col)?.has(id) || this.txPreDocs.get(col)?.has(id));
+  }
+  private async ensureTxPreRead(col: CollectionName, id: string): Promise<void> {
+    if (!this.isTransaction || !CAGE_CONTROLLED_COLLECTIONS.has(col) || this.hasTxDoc(col, id)) return;
+    await this.getRaw(col, id);
   }
   private async verifyShipmentWriteStandalone(targetDb: CloudDatabaseLike, rawDoc: BaseDoc): Promise<void> {
     const ship = rawDoc as ShipmentDoc;
@@ -148,64 +129,123 @@ export class WxCloudDbAdapter implements DbAdapter {
     }
     assertPackageShipmentInvariant(pkg, ship);
   }
-  private async verifyTxProductInvariants(): Promise<void> {
-    if (!this.isTransaction) return;
-    for (const [shipId, ship] of this.txWrittenShipsById) {
-      if (typeof ship.packageId !== "string" || ship.packageId.length === 0) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Shipment ${shipId} missing packageId`, { shipmentId: shipId });
-      }
-      assertSafeDocId(ship.packageId, COLLECTIONS.ORDER_PACKAGES);
-      const expectedId = shipmentId(ship.packageId);
-      if (shipId !== expectedId) {
-        throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Non-canonical ShipmentId "${shipId}" for package "${ship.packageId}" (expected "${expectedId}")`,
-          { shipmentId: shipId, packageId: ship.packageId, expectedId },
+  private isSafeCageRefId(id: unknown): id is string {
+    return typeof id === "string" && id.length > 0 && id === id.trim() && !/[/\\]|^\.\.?$|^(__proto__|constructor|prototype)$/.test(id);
+  }
+  private async verifyTxCommitInvariants(): Promise<void> {
+    if (!this.isTransaction || this.txPostDocs.size === 0) return;
+    const shipCheckPkgIds = new Set<string>();
+    const postPkgs = this.txPostDocs.get(COLLECTIONS.ORDER_PACKAGES);
+    const postShips = this.txPostDocs.get(COLLECTIONS.SHIPMENTS);
+    const postOrders = this.txPostDocs.get(COLLECTIONS.ORDERS);
+    const postStocks = this.txPostDocs.get(COLLECTIONS.WEAVER_STOCK);
+    const postIndices = this.txPostDocs.get(COLLECTIONS.EXTERNAL_ORDER_INDEX);
+    const postOffers = this.txPostDocs.get(COLLECTIONS.DISPATCH_OFFERS);
+    const postStickers = this.txPostDocs.get(COLLECTIONS.BAG_STICKERS);
+    if (postPkgs) {
+      for (const [pkgId, raw] of postPkgs) {
+        if (raw === null) { shipCheckPkgIds.add(pkgId); continue; }
+        const pkg = raw as OrderPackageDoc;
+        if (this.isSafeCageRefId(pkg.settledBatchId)) await this.ensureTxPreRead(COLLECTIONS.SETTLEMENT_BATCHES, pkg.settledBatchId);
+        const pre = this.txPreDocs.get(COLLECTIONS.ORDER_PACKAGES)?.get(pkgId) as OrderPackageDoc | null | undefined;
+        const isPurePostPickupStep = Boolean(
+          pre &&
+          (pre.status === "settled_ready" || pre.status === "settled") &&
+          (pkg.status === "settled_ready" || pkg.status === "settled") &&
+          pre.aftersaleState === pkg.aftersaleState,
         );
-      }
-      const pkg = this.txDeletedPkgs.has(ship.packageId) ? null : (this.txWrittenPkgs.get(ship.packageId) ?? await this.getRaw<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ship.packageId));
-      if (!pkg) {
-        throw new AppError(
-          ERROR_CODES.INVALID_STATE_TRANSITION,
-          `Orphan shipment "${shipId}" references missing package "${ship.packageId}"`,
-          { shipmentId: shipId, packageId: ship.packageId },
-        );
-      }
-    }
-    if (this.txTouchedPkgIds.size === 0) return;
-    for (const pkgId of this.txTouchedPkgIds) {
-      const pkg = this.txDeletedPkgs.has(pkgId) ? null : (this.txWrittenPkgs.get(pkgId) ?? await this.getRaw<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId));
-      if (!pkg) continue;
-      const expectedShipId = shipmentId(pkgId);
-      const ship = this.txDeletedShips.has(pkgId) ? null : (this.txWrittenShips.get(pkgId) ?? await this.getRaw<ShipmentDoc>(COLLECTIONS.SHIPMENTS, expectedShipId));
-      if (ship && ship._id !== expectedShipId) {
-        throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Non-canonical ShipmentId "${ship._id}" for package "${pkgId}" (expected "${expectedShipId}")`,
-          { shipmentId: ship._id, packageId: pkgId, expectedId: expectedShipId },
-        );
-      }
-      if (!ship && typeof this.db.collection === "function") {
-        const q = this.db.collection(COLLECTIONS.SHIPMENTS).where({ packageId: pkgId });
-        if (q && typeof q.limit === "function") {
-          const rows = (await q.limit(5).get()).data ?? [];
-          for (const raw of rows) {
-            if (raw && typeof raw === "object") {
-              const decoded = decodeTcbDoc(raw as Record<string, unknown>);
-              const foundId = typeof decoded._id === "string" ? decoded._id : "";
-              if (foundId && foundId !== expectedShipId) {
-                throw new AppError(
-                  ERROR_CODES.VALIDATION_ERROR,
-                  `Non-canonical ShipmentId "${foundId}" for package "${pkgId}" (expected "${expectedShipId}")`,
-                  { shipmentId: foundId, packageId: pkgId, expectedId: expectedShipId },
-                );
-              }
-            }
+        if (!isPurePostPickupStep) shipCheckPkgIds.add(pkgId);
+        if (pre) {
+          const postSet = new Set(Array.isArray(pkg.orderIds) ? pkg.orderIds : []);
+          for (const oid of Array.isArray(pre.orderIds) ? pre.orderIds : []) {
+            if (!postSet.has(oid) && this.isSafeCageRefId(oid)) await this.ensureTxPreRead(COLLECTIONS.ORDERS, oid);
+          }
+          if (pre.status === "offered" && (pkg.status !== "offered" || pkg.attemptCount !== pre.attemptCount || pkg.assignedWeaverId !== pre.assignedWeaverId) && pre.attemptCount >= 1) {
+            await this.ensureTxPreRead(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkg._id, pre.attemptCount));
+          }
+          if (pre.bagQrCode && pre.bagQrCode !== pkg.bagQrCode && this.isSafeCageRefId(pre.bagQrCode)) {
+            await this.ensureTxPreRead(COLLECTIONS.BAG_STICKERS, bagStickerId(pre.bagQrCode));
           }
         }
+        if (pkg.status === "offered" && (!pre || pre.status !== "offered" || pre.attemptCount !== pkg.attemptCount || pre.assignedWeaverId !== pkg.assignedWeaverId) && pkg.attemptCount >= 1) {
+          await this.ensureTxPreRead(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkg._id, pkg.attemptCount));
+        }
+        if (pkg.bagQrCode && (!pre || pre.bagQrCode !== pkg.bagQrCode) && this.isSafeCageRefId(pkg.bagQrCode)) {
+          await this.ensureTxPreRead(COLLECTIONS.BAG_STICKERS, bagStickerId(pkg.bagQrCode));
+        }
       }
-      assertPackageShipmentInvariant(pkg, ship);
     }
+    if (postShips) {
+      for (const [shipId, raw] of postShips) {
+        if (raw === null) {
+          if (shipId.startsWith("ship_")) shipCheckPkgIds.add(shipId.slice(5));
+          continue;
+        }
+        const ship = raw as ShipmentDoc;
+        if (this.isSafeCageRefId(ship.packageId)) shipCheckPkgIds.add(ship.packageId);
+      }
+    }
+    for (const pkgId of shipCheckPkgIds) {
+      if (!this.isSafeCageRefId(pkgId)) continue;
+      await this.ensureTxPreRead(COLLECTIONS.ORDER_PACKAGES, pkgId);
+      await this.ensureTxPreRead(COLLECTIONS.SHIPMENTS, shipmentId(pkgId));
+    }
+    if (postStocks) {
+      for (const [stockId, raw] of postStocks) {
+        if (raw === null) continue;
+        const stock = raw as WeaverStockDoc;
+        if (!Array.isArray(stock.reservations)) continue;
+        const pre = this.txPreDocs.get(COLLECTIONS.WEAVER_STOCK)?.get(stockId) as WeaverStockDoc | null | undefined;
+        const preResMap = new Map<string, number>();
+        if (pre && Array.isArray(pre.reservations)) {
+          for (const pr of pre.reservations) {
+            if (pr && typeof pr === "object" && typeof pr.orderId === "string") preResMap.set(pr.orderId, pr.qty);
+          }
+        }
+        for (const r of stock.reservations) {
+          if (!r || typeof r !== "object" || !this.isSafeCageRefId(r.orderId)) continue;
+          if (preResMap.get(r.orderId) !== r.qty) await this.ensureTxPreRead(COLLECTIONS.ORDERS, r.orderId);
+        }
+      }
+    }
+    if (postOrders) {
+      for (const [ordId, raw] of postOrders) {
+        if (raw === null) continue;
+        const ord = raw as OrderDoc;
+        if (ord.status === "closed" || ord.status === "refunded" || ord.status === "fulfilled") {
+          const pre = this.txPreDocs.get(COLLECTIONS.ORDERS)?.get(ordId) as OrderDoc | null | undefined;
+          const stockId = ord.reservedStockDocId ?? pre?.reservedStockDocId;
+          if (this.isSafeCageRefId(stockId)) await this.ensureTxPreRead(COLLECTIONS.WEAVER_STOCK, stockId);
+        }
+      }
+    }
+    if (postIndices) {
+      for (const raw of postIndices.values()) {
+        if (raw === null) continue;
+        const idx = raw as ExternalOrderIndexDoc;
+        if (this.isSafeCageRefId(idx.packageId)) await this.ensureTxPreRead(COLLECTIONS.ORDER_PACKAGES, idx.packageId);
+      }
+    }
+    if (postOffers) {
+      for (const raw of postOffers.values()) {
+        if (raw === null) continue;
+        const offer = raw as DispatchOfferDoc;
+        if (this.isSafeCageRefId(offer.packageId)) await this.ensureTxPreRead(COLLECTIONS.ORDER_PACKAGES, offer.packageId);
+      }
+    }
+    if (postStickers) {
+      for (const [stkId, raw] of postStickers) {
+        if (raw === null) continue;
+        const stk = raw as { status?: string; boundPackageId?: string };
+        const preStk = this.txPreDocs.get(COLLECTIONS.BAG_STICKERS)?.get(stkId) as { status?: string; boundPackageId?: string } | null | undefined;
+        if (stk.status === "bound" && this.isSafeCageRefId(stk.boundPackageId)) {
+          await this.ensureTxPreRead(COLLECTIONS.ORDER_PACKAGES, stk.boundPackageId);
+        } else if (preStk?.status === "bound" && this.isSafeCageRefId(preStk.boundPackageId)) {
+          await this.ensureTxPreRead(COLLECTIONS.ORDER_PACKAGES, preStk.boundPackageId);
+        }
+      }
+    }
+    assertTxCommitInvariants({ preDocs: this.txPreDocs, postDocs: this.txPostDocs });
   }
   private serializeIfTx<T>(op: () => Promise<T>): Promise<T> {
     if (!this.isTransaction) return op();
@@ -236,8 +276,18 @@ export class WxCloudDbAdapter implements DbAdapter {
   private async getRaw<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
     assertSafeDocId(id, col);
     return this.serializeIfTx(async () => {
-      try { return extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id); }
-      catch (err: unknown) { if (isDocNotFoundError(err)) return null; throw err; }
+      try {
+        const doc = extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id);
+        this.recordTxPre(col, id, doc);
+        return doc;
+      }
+      catch (err: unknown) {
+        if (isDocNotFoundError(err)) {
+          this.recordTxPre(col, id, null);
+          return null;
+        }
+        throw err;
+      }
     });
   }
   get<T extends BaseDoc = never, C extends CollectionName = CollectionName>(
@@ -360,6 +410,9 @@ export class WxCloudDbAdapter implements DbAdapter {
     assertConfigLeaseWriteAllowed(col, doc._id);
     assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
+    if (!this.isTransaction && (col === COLLECTIONS.LEDGER_ENTRIES || col === COLLECTIONS.WEAVER_ACCOUNTS)) {
+      throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct insert to "${col}" outside transaction is forbidden`, { col, id: doc._id });
+    }
     if (!this.isTransaction) {
       if (col === COLLECTIONS.ORDER_PACKAGES) {
         let ship: ShipmentDoc | null = null;
@@ -373,7 +426,8 @@ export class WxCloudDbAdapter implements DbAdapter {
     return this.serializeIfTx(async () => {
       try {
         await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>);
-        this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
+        this.recordTxPre(col, doc._id, null);
+        this.recordTxPost(col, doc._id, doc);
         return { inserted: true };
       }
       catch (err: unknown) { if (isDuplicateKeyError(err)) return { inserted: false }; throw err; }
@@ -393,9 +447,15 @@ export class WxCloudDbAdapter implements DbAdapter {
     assertWeaverStockWriteAllowed(col, "put");
     assertCanonicalWeaverStockDoc(col, doc);
     assertUniversalSingleDocInvariant(col, doc);
+    if (!this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
+      throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct put to "${col}" outside transaction is forbidden`, { col, id: doc._id });
+    }
+    if (this.isTransaction && CAGE_CONTROLLED_COLLECTIONS.has(col)) {
+      await this.ensureTxPreRead(col, doc._id);
+    }
     return this.serializeIfTx(async () => {
       await this.writeDoc(this.db, col, stripId(doc), doc._id);
-      this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
+      this.recordTxPost(col, doc._id, doc);
     });
   }
   put<T extends BaseDoc = never, C extends PuttableCollectionName = PuttableCollectionName, Id extends string = string>(
@@ -420,6 +480,9 @@ export class WxCloudDbAdapter implements DbAdapter {
       assertStateMachineAtomicUpdateAllowed(col, frozenCurrent, next);
       assertCanonicalWeaverStockDoc(col, next);
       assertUniversalSingleDocInvariant(col, next, frozenCurrent);
+      if (!this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
+        throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct atomicUpdate on "${col}" outside transaction is forbidden`, { col, id });
+      }
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {
           let ship: ShipmentDoc | null = null;
@@ -431,7 +494,10 @@ export class WxCloudDbAdapter implements DbAdapter {
         }
       }
       await this.writeDoc(txDb, col, stripId(next), id);
-      if (this.isTransaction) this.trackTxWrite(col, id, next as unknown as Record<string, unknown>);
+      if (this.isTransaction) {
+        this.recordTxPre(col, id, current);
+        this.recordTxPost(col, id, next);
+      }
       return { updated: true, doc: next };
     };
     return this.isTransaction ? this.serializeIfTx(() => exec(this.db)) : this.runTransactionWithRetry(exec);
@@ -450,11 +516,17 @@ export class WxCloudDbAdapter implements DbAdapter {
     assertSafeDocId(id, col);
     assertConfigLeaseWriteAllowed(col, id);
     assertWeaverStockWriteAllowed(col, "remove");
+    if (!this.isTransaction && col === COLLECTIONS.WEAVER_ACCOUNTS) {
+      throw new AppError(ERROR_CODES.INVARIANT_CAGE_TRIPPED, `Direct remove on "${col}" outside transaction is forbidden`, { col, id });
+    }
+    if (this.isTransaction && CAGE_CONTROLLED_COLLECTIONS.has(col)) {
+      await this.ensureTxPreRead(col, id);
+    }
     return this.serializeIfTx(async () => {
       try {
         const res = await this.db.collection(col).doc(id).remove();
         const removed = (typeof res?.deleted === "number" ? res.deleted : (res?.stats?.removed ?? 0)) > 0;
-        if (removed) this.trackTxRemove(col, id);
+        if (removed) this.recordTxPost(col, id, null);
         return removed;
       }
       catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
@@ -471,7 +543,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     return this.runTransactionWithRetry(async (tx) => {
       const adapter = new WxCloudDbAdapter(tx, true, this.sdkFlavor);
       const res = await fn(adapter as unknown as TxDbAdapter);
-      await adapter.verifyTxProductInvariants();
+      await adapter.verifyTxCommitInvariants();
       return res;
     });
   }
