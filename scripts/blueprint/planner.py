@@ -1240,6 +1240,8 @@ def render_card_prompt(
     is_cloud_devbox: bool = False,
     resume_pr: dict[str, Any] | None = None,
     resume_reason: str | None = None,
+    runtime_mode: str = "workflow",
+    worktree_path: str | None = None,
 ) -> str:
     merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox)
     profile = get_card_profile(card)
@@ -1264,6 +1266,7 @@ def render_card_prompt(
         if ref_files
         else ""
     )
+    is_cloud_cli = runtime_mode == "cloud_cli"
     if resume_pr is not None:
         pr_num = resume_pr.get("number")
         pr_url = resume_pr.get("url") or ""
@@ -1280,9 +1283,38 @@ def render_card_prompt(
             f"   基准 SHA 参考：`{base_sha}`（若远端已前进以最新 `origin/main` 为准）。"
         )
 
-    return f"""先读取 `~/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。
+    if is_cloud_cli:
+        opening_line = (
+            f"先调用 `lookup_skill(\"poteto-mode\")` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。"
+        )
+        wt_hint = f"独立 git worktree 目录 `{worktree_path}`" if worktree_path else "当前独立 git worktree"
+        isolation_header = (
+            f"重要前置与隔离约束（你运行在 {wt_hint} 中，严禁修改主仓根目录文件或切主仓分支；所有文件编辑与命令 `Cwd` 必须在该 worktree 目录内执行）："
+        )
+        false_positive_return = (
+            "先在 PR 评论贴出 `decisions.tsv` 反证，再在最终回执 JSON 中返回 `status: \"needs_human_merge\"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。"
+        )
+        receipt_footer = (
+            "最终回复末尾必须输出唯一一个 ```json ... ``` 代码块（符合 `CARD_RECEIPT_SCHEMA`，不含注释与多余字段，"
+            f"`cardId: \"{card['id']}\"`，`status` 仅取 `merged`/`needs_human_merge`/`needs_human_decision`/`failed`，"
+            "准确填报实测 `prNumber`/`prUrl`/`headSha`/`mergedSha`/`netProdLines`/`cloudBundleBytes`/`blockedReason`/`decisionsTsv` 与简短中文 `summary`），"
+            "供主会话直接传入 `scripts/blueprint/cli.py record` 核验落盘。"
+        )
+    else:
+        opening_line = (
+            f"先读取 `~/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md` 并按 `/poteto-mode` 执行蓝图卡片 {card['id']}（{card['title']}），并在验收通过后直接完成合入。"
+        )
+        isolation_header = "重要前置与隔离约束（你运行在临时 share 工作区，退出后会被自动删除）："
+        false_positive_return = (
+            "先在 PR 评论贴出 `decisions.tsv` 反证，再通过 `finish` 返回 `status: \"needs_human_merge\"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。"
+        )
+        receipt_footer = (
+            f"最终必须调用 `finish` 工具返回符合 schema 的 JSON 回执（`cardId: \"{card['id']}\"`，准确填报实测 `prNumber`/`prUrl`/`headSha`/`mergedSha`/`netProdLines`/`cloudBundleBytes` 与简短中文 `summary`）。"
+        )
 
-重要前置与隔离约束（你运行在临时 share 工作区，退出后会被自动删除）：
+    return f"""{opening_line}
+
+{isolation_header}
 {branch_step}
 2. 先确认隔离工作区依赖就绪：
    - 云端 Devbox：`./scripts/with-node.sh npm run bootstrap:cloud:check`（缺项跑 `bootstrap:cloud`）。
@@ -1309,9 +1341,9 @@ def render_card_prompt(
 - 创建或查询 PR 时统一运行 `./scripts/with-node.sh gh ...`（自动优先 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`，避免本机插件 shim 触发 TLS 证书报错）。
 - {review_line}
 - 全部通过后执行 `{merge_cmd}` 合入 `main`（推进 `SYNC_COMMIT` 时严禁 Squash）。
-- 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，先在 PR 评论贴出 `decisions.tsv` 反证，再通过 `finish` 返回 `status: "needs_human_merge"`、`prNumber`、`prUrl`、`decisionsTsv` 与 `blockedReason`。
+- 如核实为远端 DeepSeek 分片盲区误报导致 `pr:merge` fail-closed：严禁放水绕过，{false_positive_return}
 
-最终必须调用 `finish` 工具返回符合 schema 的 JSON 回执（`cardId: "{card['id']}"`，准确填报实测 `prNumber`/`prUrl`/`headSha`/`mergedSha`/`netProdLines`/`cloudBundleBytes` 与简短中文 `summary`）。"""
+{receipt_footer}"""
 
 
 def render_merge_owned_pr_prompt(
@@ -1320,14 +1352,30 @@ def render_merge_owned_pr_prompt(
     pr: dict[str, Any],
     *,
     is_cloud_devbox: bool = False,
+    runtime_mode: str = "workflow",
 ) -> str:
     pr_num = pr.get("number")
     merge_cmd = resolve_merge_command(manifest["mergeMode"], is_cloud_devbox).replace("<pr>", str(pr_num))
+    if runtime_mode == "cloud_cli":
+        step2 = (
+            f"2. 如合入成功，运行 `./scripts/with-node.sh gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，"
+            f"在回复末尾输出唯一一个 ```json ... ``` 回执块（`cardId: \"{card['id']}\"`、`status: \"merged\"`、`prNumber: {pr_num}` 及上述实测字段与中文 `summary`）。"
+        )
+        step3 = (
+            "3. 如 `pr:merge` 拒绝（fail-closed），不要绕过，输出 `status: \"needs_human_merge\"` 或 `\"failed\"` 的 JSON 回执块并写清真实 `blockedReason`。"
+        )
+    else:
+        step2 = (
+            f"2. 如合入成功，运行 `./scripts/with-node.sh gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，立刻调用 `finish` 返回 `status: \"merged\"`。"
+        )
+        step3 = (
+            "3. 如 `pr:merge` 拒绝（fail-closed），不要绕过，调用 `finish` 返回 `status: \"needs_human_merge\"` 或 `\"failed\"` 并写清真实报错。"
+        )
     return f"""蓝图卡片 {card['id']} 的自有分支 Open PR #{pr_num}（`{card['branch']}`）经预检确认远端门禁与审查已全绿。
 禁止修改任何代码或创建新分支，直接执行幂等收尾：
 1. 运行 `{merge_cmd}` 完成合入（严禁跳过门禁或使用 `--admin`）。
-2. 如合入成功，运行 `./scripts/with-node.sh gh pr view {pr_num} --json state,url,headRefOid,mergeCommit` 读取真实 `mergedSha`/`headSha`/`url`，立刻调用 `finish` 返回 `status: "merged"`。
-3. 如 `pr:merge` 拒绝（fail-closed），不要绕过，调用 `finish` 返回 `status: "needs_human_merge"` 或 `"failed"` 并写清真实报错。"""
+{step2}
+{step3}"""
 
 
 def _sanitize_tsv_cell(value: Any) -> str:
