@@ -18,6 +18,11 @@ import {
   resolveGhBinary,
 } from "./check-remote-ci.mjs";
 import {
+  classifyPrActorAndBranch,
+  evaluateStitchTerritoryDiff,
+  loadStitchTerritoryConfig,
+} from "./check-stitch-territory.mjs";
+import {
   detectFormalSyncCommitAdvance,
   evaluateDeepseekPrComment,
 } from "./pr-merge.mjs";
@@ -27,6 +32,10 @@ const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const EXPECTED_VERIFY_JOB_COUNT = 3;
 const DEFAULT_MERGEABLE_RETRIES = 3;
 const DEFAULT_MERGEABLE_WAIT_MS = 2000;
+const STALE_CONFLICT_CLOSE_MS = 24 * 3600 * 1000;
+const MAX_BEHIND_SYNC_ATTEMPTS = 3;
+const STITCH_SYNC_MARKER = "<!-- wxtz-stitch-sync -->";
+const STITCH_CONFLICT_MARKER_RE = /<!-- wxtz-stitch-conflict:sha=([0-9a-f]{40}):ts=([^>\s]+) -->/i;
 
 export const PROTECTED_PREFIXES = Object.freeze([
   ".github/workflows/",
@@ -257,13 +266,103 @@ export function flattenPaginatedCheckRuns(raw) {
   return Array.isArray(raw?.check_runs) ? raw.check_runs : [];
 }
 
-function defaultExec(cmd, args, cwd) {
+function defaultExec(cmd, args, cwd, extraEnv = null) {
   return execFileSync(cmd, args, {
     cwd,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
+}
+
+export function deleteRemoteStitchBranch({ execGh, ownerRepo, headRef, config }) {
+  const branch = String(headRef ?? "").trim();
+  const prefix = String(config?.stitchBranchPrefix ?? "stitch/");
+  const preserved = Array.isArray(config?.preservedStitchBranches) ? config.preservedStitchBranches : [];
+  if (!branch || !branch.startsWith(prefix) || preserved.includes(branch)) {
+    return { deleted: false, reason: "not-deletable-stitch-branch" };
+  }
+  try {
+    execGh(["api", "-X", "DELETE", `repos/${ownerRepo}/git/refs/heads/${encodeURIComponent(branch)}`]);
+    return { deleted: true, branch };
+  } catch (err) {
+    return { deleted: false, branch, reason: String(err) };
+  }
+}
+
+function postCommentAndClosePr({ execGh, ownerRepo, prNumber, comment, headRef, config }) {
+  try {
+    execGh(["api", "-X", "POST", `repos/${ownerRepo}/issues/${prNumber}/comments`, "-f", `body=${comment}`]);
+  } catch {
+    // Best-effort audit comment before closing out-of-bounds Stitch PR.
+  }
+  let closed = false;
+  try {
+    execGh(["api", "-X", "PATCH", `repos/${ownerRepo}/pulls/${prNumber}`, "-f", "state=closed"]);
+    closed = true;
+  } catch (err) {
+    return { closed: false, deletedBranch: false, error: String(err) };
+  }
+  const delRes = deleteRemoteStitchBranch({ execGh, ownerRepo, headRef, config });
+  return { closed, deletedBranch: delRes.deleted, branchError: delRes.deleted ? null : delRes.reason };
+}
+
+export function maybeSyncOldestBehindStitchPr({
+  ownerRepo,
+  behindCandidates = [],
+  openPrimaryPrs = [],
+  execGh,
+  execSyncGh,
+  dryRun = false,
+}) {
+  if (!execSyncGh) return { synced: false, reason: "no-sync-token" };
+  if (Array.isArray(openPrimaryPrs) && openPrimaryPrs.length > 0) {
+    return { synced: false, reason: "yield-to-primary" };
+  }
+  if (!Array.isArray(behindCandidates) || behindCandidates.length === 0) {
+    return { synced: false, reason: "no-behind-candidates" };
+  }
+  const sorted = [...behindCandidates].sort((a, b) => a.prNumber - b.prNumber);
+  for (const cand of sorted) {
+    let comments = [];
+    try {
+      const raw = parseJsonOrFail(
+        execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${cand.prNumber}/comments?per_page=100`]),
+        "sync PR comments",
+      );
+      comments = flattenPaginatedArray(raw);
+    } catch {
+      continue;
+    }
+    const count = comments.filter((c) => typeof c?.body === "string" && c.body.includes(STITCH_SYNC_MARKER)).length;
+    if (count >= MAX_BEHIND_SYNC_ATTEMPTS) continue;
+    if (dryRun) {
+      return { synced: false, dryRun: true, prNumber: cand.prNumber, attempt: count + 1, reason: "dry-run-sync" };
+    }
+    try {
+      execGh([
+        "api",
+        "-X",
+        "POST",
+        `repos/${ownerRepo}/issues/${cand.prNumber}/comments`,
+        "-f",
+        `body=${STITCH_SYNC_MARKER}\nAuto-syncing behind branch with latest main (attempt ${count + 1}/${MAX_BEHIND_SYNC_ATTEMPTS}).`,
+      ]);
+      execSyncGh([
+        "api",
+        "-X",
+        "PUT",
+        `repos/${ownerRepo}/pulls/${cand.prNumber}/update-branch`,
+        "-f",
+        `expected_head_sha=${cand.headSha}`,
+      ]);
+      return { synced: true, prNumber: cand.prNumber, attempt: count + 1, headSha: cand.headSha };
+    } catch (err) {
+      return { synced: false, prNumber: cand.prNumber, reason: String(err) };
+    }
+  }
+  return { synced: false, reason: "sync-attempts-exhausted" };
 }
 
 function parseJsonOrFail(raw, label) {
@@ -296,11 +395,11 @@ export function resolveCandidatePrNumbers({
     if (!wfRun) {
       return { ok: true, prNumbers: [], skipReason: "workflow_run payload 缺失，跳过" };
     }
-    if (wfRun.conclusion !== "success") {
+    if (wfRun.conclusion !== "success" && wfRun.conclusion !== "failure") {
       return {
         ok: true,
         prNumbers: [],
-        skipReason: `触发工作流 ${String(wfRun.name ?? "unknown")} 结论为 ${String(wfRun.conclusion)}（非 success），跳过`,
+        skipReason: `触发工作流 ${String(wfRun.name ?? "unknown")} 结论为 ${String(wfRun.conclusion)}（非 success/failure），跳过`,
       };
     }
     if (wfRun.event !== "pull_request") {
@@ -435,11 +534,200 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     return skip("pr-base", `PR #${prNumber} 目标分支为 ${baseRef || "(empty)"}（仅自动合入指向 ${defaultBranch} 的 PR）`);
   }
 
+  let territoryConfig = opts.territoryConfig;
+  if (!territoryConfig) {
+    try {
+      territoryConfig = loadStitchTerritoryConfig(rootDir);
+    } catch (err) {
+      return skip("territory-config", `读取 stitch-territory.json 失败：${String(err)}`);
+    }
+  }
+  const authorLogin = String(pr?.user?.login ?? "").trim();
+  const headRef = String(pr?.head?.ref ?? "").trim();
+  const actorRes = classifyPrActorAndBranch({ authorLogin, headRef, config: territoryConfig });
+  if (actorRes.mode === "non-stitch") {
+    return skip("not-stitch-pr", `PR #${prNumber} 非 Stitch PR（author=${authorLogin || "(empty)"}, head=${headRef || "(empty)"}），跳过`);
+  }
+  if (!actorRes.ok) {
+    const closeMsg = `Closing PR #${prNumber} automatically under Strict Territory Hard-Wall policy: ${actorRes.reason}.`;
+    if (dryRun) {
+      return {
+        ok: true,
+        action: "dry-run-close",
+        merged: false,
+        prNumber,
+        ownerRepo,
+        stage: "stitch-identity",
+        reason: actorRes.reason,
+      };
+    }
+    const closeRes = postCommentAndClosePr({ execGh, ownerRepo, prNumber, comment: closeMsg, headRef, config: territoryConfig });
+    return {
+      ok: true,
+      action: closeRes.closed ? "closed-violation" : "skip",
+      merged: false,
+      prNumber,
+      ownerRepo,
+      stage: "stitch-identity",
+      deletedBranch: closeRes.deletedBranch,
+      reason: closeRes.closed ? `身份/分支越界已自动关单：${actorRes.reason}` : `关单失败：${closeRes.error}`,
+    };
+  }
+
+  const headSha = String(pr?.head?.sha ?? "").trim();
+  if (!FULL_SHA_RE.test(headSha)) {
+    return skip("pr-state", `PR #${prNumber} 缺少有效的 40 位 HEAD SHA`);
+  }
+
+  let files = [];
+  try {
+    const rawFiles = parseJsonOrFail(
+      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls/${prNumber}/files?per_page=100`]),
+      "PR files",
+    );
+    files = flattenPaginatedArray(rawFiles);
+  } catch (err) {
+    return skip("pr-files", `读取 PR #${prNumber} 变更文件失败：${String(err)}`, { headSha });
+  }
+
+  const territoryRes = evaluateStitchTerritoryDiff({
+    rootDir,
+    title: pr.title ?? "",
+    authorLogin,
+    headRef,
+    files,
+    changedFilesCount: Number.isInteger(pr?.changed_files) ? pr.changed_files : undefined,
+    config: territoryConfig,
+  });
+  const protectionRes = evaluateProtectedChanges({
+    rootDir,
+    files,
+    changedFilesCount: Number.isInteger(pr?.changed_files) ? pr.changed_files : undefined,
+    codeownersText: opts.codeownersText,
+  });
+  if (!territoryRes.ok || !protectionRes.ok) {
+    const stage = !territoryRes.ok ? "territory-violation" : "protected-path";
+    const summary = !territoryRes.ok ? territoryRes.summary : protectionRes.summary;
+    const comment = [
+      `Closing Stitch PR #${prNumber} automatically under Strict Territory Hard-Wall policy (${stage}).`,
+      "",
+      `- Reason: ${summary}`,
+      "- Stitch auto-PRs are restricted to Territory S (`scripts/stitch-territory.json`).",
+      "- For cloud/shared/workstation security or entropy ideas, emit a Suggestion/Insight via Loop 2 instead of opening a PR.",
+    ].join("\n");
+    if (dryRun) {
+      return {
+        ok: true,
+        action: "dry-run-close",
+        merged: false,
+        prNumber,
+        ownerRepo,
+        headSha,
+        stage,
+        violations: !territoryRes.ok ? territoryRes.violations : protectionRes.violations,
+        reason: summary,
+      };
+    }
+    const closeRes = postCommentAndClosePr({ execGh, ownerRepo, prNumber, comment, headRef, config: territoryConfig });
+    return {
+      ok: true,
+      action: closeRes.closed ? "closed-violation" : "skip",
+      merged: false,
+      prNumber,
+      ownerRepo,
+      headSha,
+      stage,
+      deletedBranch: closeRes.deletedBranch,
+      violations: !territoryRes.ok ? territoryRes.violations : protectionRes.violations,
+      reason: closeRes.closed ? `越界已自动关单并清理分支（${summary}）` : `越界关单失败：${closeRes.error}`,
+    };
+  }
+
+  const openPrimaryPrs = Array.isArray(opts.openPrimaryPrs) ? opts.openPrimaryPrs : [];
+  if (openPrimaryPrs.length > 0) {
+    return skip(
+      "yield-to-primary",
+      `主线存在 ${openPrimaryPrs.length} 个在途非 Draft PR（#${openPrimaryPrs.map((p) => p.number).join(", #")}），Stitch 暂停抢占 ${defaultBranch}`,
+      { headSha },
+    );
+  }
+
   if (pr?.mergeable === false || pr?.mergeable_state === "dirty") {
-    return skip("pr-conflict", `PR #${prNumber} 与 ${defaultBranch} 存在合并冲突`);
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    let firstConflictMs = NaN;
+    try {
+      const rawComments = parseJsonOrFail(
+        execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${prNumber}/comments?per_page=100`]),
+        "conflict marker comments",
+      );
+      const prComments = flattenPaginatedArray(rawComments);
+      for (const c of prComments) {
+        const login = String(c?.user?.login ?? "").toLowerCase();
+        if (login !== "github-actions[bot]" && login !== "app/github-actions") continue;
+        const m = typeof c?.body === "string" ? STITCH_CONFLICT_MARKER_RE.exec(c.body) : null;
+        if (m && m[1].toLowerCase() === headSha.toLowerCase()) {
+          const parsed = Date.parse(m[2]);
+          if (Number.isFinite(parsed) && (!Number.isFinite(firstConflictMs) || parsed < firstConflictMs)) {
+            firstConflictMs = parsed;
+          }
+        }
+      }
+    } catch {
+      firstConflictMs = NaN;
+    }
+    if (!Number.isFinite(firstConflictMs)) {
+      if (!dryRun) {
+        const isoNow = new Date(nowMs).toISOString();
+        try {
+          execGh([
+            "api",
+            "-X",
+            "POST",
+            `repos/${ownerRepo}/issues/${prNumber}/comments`,
+            "-f",
+            `body=<!-- wxtz-stitch-conflict:sha=${headSha}:ts=${isoNow} -->\nMerge conflict detected against \`${defaultBranch}\`. Will auto-close if still conflicting after 24h.`,
+          ]);
+        } catch {
+          // Best-effort marker comment.
+        }
+      }
+      return skip("pr-conflict", `PR #${prNumber} 与 ${defaultBranch} 存在合并冲突（已记录首次冲突时间）`, { headSha });
+    }
+    if (nowMs - firstConflictMs >= STALE_CONFLICT_CLOSE_MS) {
+      const comment = `Closing stale conflicting Stitch PR #${prNumber} (>24h dirty against ${defaultBranch}) so the next loop run starts cleanly from latest ${defaultBranch}.`;
+      if (dryRun) {
+        return {
+          ok: true,
+          action: "dry-run-close",
+          merged: false,
+          prNumber,
+          ownerRepo,
+          headSha,
+          stage: "pr-conflict",
+          reason: `PR #${prNumber} 冲突超 24h，dry-run 将自动关闭`,
+        };
+      }
+      const closeRes = postCommentAndClosePr({ execGh, ownerRepo, prNumber, comment, headRef, config: territoryConfig });
+      return {
+        ok: true,
+        action: closeRes.closed ? "closed-stale-conflict" : "skip",
+        merged: false,
+        prNumber,
+        ownerRepo,
+        headSha,
+        stage: "pr-conflict",
+        deletedBranch: closeRes.deletedBranch,
+        reason: closeRes.closed ? `PR #${prNumber} 与 ${defaultBranch} 冲突超 24h，已自动关闭并清理分支` : `冲突关单失败：${closeRes.error}`,
+      };
+    }
+    return skip("pr-conflict", `PR #${prNumber} 与 ${defaultBranch} 存在合并冲突`, { headSha });
   }
   if (pr?.mergeable_state === "behind") {
-    return skip("pr-behind", `PR #${prNumber} 分支落后于 ${defaultBranch}，需先同步后再合入`);
+    return skip("pr-behind", `PR #${prNumber} 分支落后于 ${defaultBranch}，需先同步后再合入`, {
+      headSha,
+      headRef,
+      eligibleForSync: true,
+    });
   }
   if (pr?.mergeable !== true) {
     return skip(
@@ -448,10 +736,6 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     );
   }
 
-  const headSha = String(pr?.head?.sha ?? "").trim();
-  if (!FULL_SHA_RE.test(headSha)) {
-    return skip("pr-state", `PR #${prNumber} 缺少有效的 40 位 HEAD SHA`);
-  }
   const expectedHeadSha = String(opts.expectedHeadSha ?? "").trim().toLowerCase();
   if (expectedHeadSha && headSha.toLowerCase() !== expectedHeadSha) {
     return skip(
@@ -466,30 +750,6 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
   const metaRes = validatePrMetadata({ title: pr.title ?? "", body: pr.body ?? "", templateText });
   if (!metaRes.ok) {
     return skip("pr-metadata", `PR 元数据校验未通过：${metaRes.errors.join("；")}`, { headSha });
-  }
-
-  let files = [];
-  try {
-    const rawFiles = parseJsonOrFail(
-      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls/${prNumber}/files?per_page=100`]),
-      "PR files",
-    );
-    files = flattenPaginatedArray(rawFiles);
-  } catch (err) {
-    return skip("pr-files", `读取 PR #${prNumber} 变更文件失败：${String(err)}`, { headSha });
-  }
-
-  const protectionRes = evaluateProtectedChanges({
-    rootDir,
-    files,
-    changedFilesCount: Number.isInteger(pr?.changed_files) ? pr.changed_files : undefined,
-    codeownersText: opts.codeownersText,
-  });
-  if (!protectionRes.ok) {
-    return skip("protected-path", protectionRes.summary, {
-      headSha,
-      violations: protectionRes.violations,
-    });
   }
 
   let requiredChecks;
@@ -573,6 +833,7 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     return skip("merge-exec", `gh pr merge 未执行成功（已跳过，未强行合入）：${String(err)}`, { headSha });
   }
 
+  const delRes = deleteRemoteStitchBranch({ execGh, ownerRepo, headRef, config: territoryConfig });
   return {
     ok: true,
     action: "merged",
@@ -580,9 +841,10 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
     prNumber,
     ownerRepo,
     headSha,
+    deletedBranch: delRes.deleted,
     mergeMethod: "squash",
     deepseek: deepseekRes,
-    reason: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过 Verify ${ciRes.passed.length}/${requiredChecks.length} 与 DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}，并完成 --squash 自动合入`,
+    reason: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过 Verify ${ciRes.passed.length}/${requiredChecks.length} 与 DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}，完成 --squash 自动合入${delRes.deleted ? "并清理远端分支" : ""}`,
   };
 }
 
@@ -734,7 +996,43 @@ function main() {
     eventName === "workflow_run" && !opts.prNumber
       ? String(eventPayload?.workflow_run?.head_sha ?? "").trim()
       : "";
+  let territoryConfig;
+  try {
+    territoryConfig = loadStitchTerritoryConfig(rootDir);
+  } catch (err) {
+    const msg = `读取 stitch-territory.json 失败：${String(err)}`;
+    console.log(`[stitch-auto-merge] SKIP (territory-config) — ${msg}`);
+    appendStepSummary([`- **SKIP** (territory-config): ${msg}`]);
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: true, results: [], skipReason: msg }, null, 2));
+    }
+    process.exit(0);
+  }
+  const syncToken = String(process.env.STITCH_SYNC_TOKEN ?? "").trim();
+  const execSyncGh = syncToken ? (args) => defaultExec(ghBin, args, rootDir, { GH_TOKEN: syncToken }) : null;
+
+  let openPrimaryPrs = [];
+  try {
+    const rawOpen = parseJsonOrFail(
+      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`]),
+      "open pulls for yield guard",
+    );
+    openPrimaryPrs = flattenPaginatedArray(rawOpen).filter((p) => {
+      if (p?.draft) return false;
+      if (String(p?.head?.repo?.full_name ?? "").toLowerCase() !== ownerRepo.toLowerCase()) return false;
+      if (p?.head?.repo?.fork === true) return false;
+      return classifyPrActorAndBranch({
+        authorLogin: p?.user?.login,
+        headRef: p?.head?.ref,
+        config: territoryConfig,
+      }).mode === "non-stitch";
+    });
+  } catch {
+    openPrimaryPrs = [];
+  }
+
   const results = [];
+  const behindCandidates = [];
   const summaryLines = ["### Stitch Auto Merge"];
   for (const prNumber of candidateRes.prNumbers) {
     const res = evaluateAndMaybeMergePr(rootDir, {
@@ -744,9 +1042,21 @@ function main() {
       expectedHeadSha,
       dryRun: opts.dryRun,
       execGh,
+      openPrimaryPrs,
+      territoryConfig,
     });
     results.push(res);
-    const badge = res.action === "merged" ? "MERGED" : res.action === "dry-run-merge" ? "DRY-RUN" : "SKIP";
+    if (res.eligibleForSync && res.headSha) {
+      behindCandidates.push({ prNumber, headSha: res.headSha, headRef: res.headRef });
+    }
+    const badge =
+      res.action === "merged"
+        ? "MERGED"
+        : res.action === "closed-violation" || res.action === "closed-stale-conflict"
+          ? "CLOSED"
+          : res.action === "dry-run-merge" || res.action === "dry-run-close"
+            ? "DRY-RUN"
+            : "SKIP";
     const stagePart = res.stage ? ` (${res.stage})` : "";
     if (!opts.json) {
       console.log(`[stitch-auto-merge] ${badge} PR #${prNumber}${stagePart} — ${res.reason}`);
@@ -754,8 +1064,24 @@ function main() {
     summaryLines.push(`- **${badge}** PR #${prNumber}${stagePart}: ${res.reason}`);
   }
 
+  const syncRes = maybeSyncOldestBehindStitchPr({
+    ownerRepo,
+    behindCandidates,
+    openPrimaryPrs,
+    execGh,
+    execSyncGh,
+    dryRun: opts.dryRun,
+  });
+  if (syncRes.synced || syncRes.dryRun) {
+    const label = syncRes.dryRun ? "DRY-RUN-SYNC" : "SYNC";
+    if (!opts.json) {
+      console.log(`[stitch-auto-merge] ${label} PR #${syncRes.prNumber} — attempt ${syncRes.attempt}/${MAX_BEHIND_SYNC_ATTEMPTS}`);
+    }
+    summaryLines.push(`- **${label}** PR #${syncRes.prNumber}: attempt ${syncRes.attempt}/${MAX_BEHIND_SYNC_ATTEMPTS}`);
+  }
+
   if (opts.json) {
-    console.log(JSON.stringify({ ok: true, results }, null, 2));
+    console.log(JSON.stringify({ ok: true, results, sync: syncRes }, null, 2));
   }
   appendStepSummary(summaryLines);
   process.exit(0);

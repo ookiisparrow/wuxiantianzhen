@@ -15,6 +15,11 @@ import {
   resolveGhBinary,
 } from "./check-remote-ci.mjs";
 import { PR_COMMENT_MARKER } from "./ci-ai-review.mjs";
+import {
+  classifyPrActorAndBranch,
+  isTerritorySAllowedPath,
+  loadStitchTerritoryConfig,
+} from "./check-stitch-territory.mjs";
 import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-receipt.mjs";
 
 export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
@@ -542,13 +547,66 @@ export function runPrMerge(rootDir, opts = {}) {
   }
 
   const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
+  const stitchDrain = maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch: baseRef, execGh });
   const mergedReviewLabel = reviewPolicy === "dual-llm" ? "双第三方大模型审查" : "远端 DeepSeek 审查（本地 Claude 按需可选）";
   return {
     ...payload,
     merged: true,
     localSync,
+    stitchDrain,
     summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过${mergedReviewLabel}与远端 CI，并完成 --${mergeMethod} 合入`,
   };
+}
+
+export function maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch = "main", execGh }) {
+  try {
+    const config = loadStitchTerritoryConfig(rootDir);
+    const rawOpen = parseJsonOrFail(
+      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`]),
+      "open pulls",
+    );
+    const openPrs = Array.isArray(rawOpen) && Array.isArray(rawOpen[0]) ? rawOpen.flat() : rawOpen;
+    const sameRepoOpen = openPrs.filter(
+      (p) =>
+        !p?.draft &&
+        String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
+        p?.head?.repo?.fork !== true,
+    );
+    const hasPrimaryOpen = sameRepoOpen.some(
+      (p) => classifyPrActorAndBranch({ authorLogin: p?.user?.login, headRef: p?.head?.ref, config }).mode === "non-stitch",
+    );
+    if (hasPrimaryOpen) return { advanced: false, reason: "primary-open" };
+
+    const stitchOpen = sameRepoOpen
+      .filter((p) => classifyPrActorAndBranch({ authorLogin: p?.user?.login, headRef: p?.head?.ref, config }).mode === "stitch")
+      .sort((a, b) => Number(a.number) - Number(b.number));
+    for (const item of stitchOpen) {
+      const prDetail = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${item.number}`]), "stitch PR detail");
+      if (prDetail?.mergeable_state !== "behind") continue;
+      const rawFiles = parseJsonOrFail(
+        execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/pulls/${item.number}/files?per_page=100`]),
+        "stitch PR files",
+      );
+      const files = Array.isArray(rawFiles) && Array.isArray(rawFiles[0]) ? rawFiles.flat() : rawFiles;
+      if (!Array.isArray(files) || files.length === 0) continue;
+      if (files.some((f) => !isTerritorySAllowedPath(f?.filename, config) || (f?.previous_filename && !isTerritorySAllowedPath(f.previous_filename, config)))) {
+        continue;
+      }
+      const headSha = String(prDetail?.head?.sha ?? "").trim();
+      execGh([
+        "api",
+        "-X",
+        "PUT",
+        `repos/${ownerRepo}/pulls/${item.number}/update-branch`,
+        "-f",
+        `expected_head_sha=${headSha}`,
+      ]);
+      return { advanced: true, prNumber: item.number, headSha };
+    }
+    return { advanced: false, reason: "no-eligible-behind" };
+  } catch (err) {
+    return { advanced: false, reason: String(err) };
+  }
 }
 
 function printHelp() {

@@ -242,7 +242,7 @@ def run_preflight(
         pr_res = _run_with_node(
             repo_root,
             runner,
-            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName,isCrossRepository"],
+            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,changedFiles,files"],
         )
         if not pr_res.ok:
             preflight_error = f"gh pr list 失败：{pr_res.stderr.strip() or pr_res.stdout.strip()}"
@@ -790,10 +790,14 @@ def plan_next_step(
         active_manifest,
         max_parallel=1,
         only_ids=effective_only_ids,
+        open_prs=preflight["openPrs"],
+        repo_root=repo_root,
     )
     same_repo_prs = [p for p in preflight["openPrs"] if not (isinstance(p, dict) and p.get("isCrossRepository") is True)]
     cross_repo_prs = [p for p in preflight["openPrs"] if isinstance(p, dict) and p.get("isCrossRepository") is True]
-    owned_prs, same_repo_foreign = planner.classify_open_prs(same_repo_prs, next_wave_all)
+    owned_prs, _, same_repo_foreign = planner.classify_open_prs_for_brakes(
+        same_repo_prs, next_wave_all, repo_root=repo_root
+    )
     foreign_prs = [*same_repo_foreign, *cross_repo_prs]
 
     def _clear_last_brake() -> None:
@@ -963,6 +967,8 @@ def plan_next_step(
         max_parallel=1,
         only_ids=effective_only_ids,
         exclude_ids=set(exhausted_ids),
+        open_prs=preflight["openPrs"],
+        repo_root=repo_root,
     )
     brake = _eval_brakes(open_prs=preflight["openPrs"], next_cards=next_wave)
     if brake["stop"]:
