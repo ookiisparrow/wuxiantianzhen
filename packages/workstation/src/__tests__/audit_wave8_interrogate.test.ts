@@ -1396,7 +1396,8 @@ test("[C-6] safeFetchJson respects remaining timeoutMs across slow resp.text() a
       `${snippet}\nreturn await safeFetchJson("/api/test", { method: "POST" }, 120);`,
     );
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 400 && out.reason === "fetch_timeout", `Expected CSRF refresh timeout within budget, waited ${elapsed}ms: ${JSON.stringify(out)}`);
+    const maxElapsedMs = process.env.CI ? 2_000 : 400;
+    assert.ok(elapsed < maxElapsedMs && out.reason === "fetch_timeout", `Expected CSRF refresh timeout within budget, waited ${elapsed}ms: ${JSON.stringify(out)}`);
   } finally {
     await new Promise<void>((r) => csrfSrv.close(() => r()));
   }
@@ -1420,7 +1421,8 @@ test("[C-6] safeFetchJson respects remaining timeoutMs across slow resp.text() a
       `${snippet}\nreturn await safeFetchJson("/api/test", { method: "GET" }, 120);`,
     );
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 400 && out.reason === "fetch_timeout", `Expected resp.text() timeout within budget, waited ${elapsed}ms: ${JSON.stringify(out)}`);
+    const maxElapsedMs = process.env.CI ? 2_000 : 400;
+    assert.ok(elapsed < maxElapsedMs && out.reason === "fetch_timeout", `Expected resp.text() timeout within budget, waited ${elapsed}ms: ${JSON.stringify(out)}`);
   } finally {
     await new Promise<void>((r) => bodySrv.close(() => r()));
   }

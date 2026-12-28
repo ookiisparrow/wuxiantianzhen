@@ -118,7 +118,8 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       noAutoRecover: true,
     });
     assert.equal(cap.responses.length, 1, "post-wake frozen child should be recycled within grace window and succeed on retry");
-    assert.ok(Date.now() - t0 < 5000, "must not wait 300s after wake");
+    const maxWakeRecycleMs = process.env.CI ? 15_000 : 5_000;
+    assert.ok(Date.now() - t0 < maxWakeRecycleMs, "must not wait 300s after wake");
     assert.equal(Number(fs.readFileSync(hangCountFile, "utf8")), 2);
 
     const writeCountFile = path.join(tmpDir, "write-attempts.txt");

@@ -21,6 +21,7 @@ export const DEFAULT_REASONER_MAX_TOKENS = 16384;
 export const DEFAULT_REASONER_MAX_DIFF_BYTES = 24000;
 export const MAX_REASONER_RETRY_TOKENS = 32768;
 export const DEFAULT_TIMEOUT_MS = 180_000;
+export const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_500;
 export const DEFAULT_MAX_CHUNKS = 16;
 export const DEFAULT_CONCURRENCY = 4;
 
@@ -304,12 +305,17 @@ export async function invokeOpenAiCompatibleChunk(opts) {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const apiKey = String(opts.apiKey ?? "");
   const url = buildChatCompletionsUrl(opts.apiBase);
+  const retryDelayMs =
+    typeof opts.retryDelayMs === "number" && Number.isFinite(opts.retryDelayMs) && opts.retryDelayMs >= 0
+      ? opts.retryDelayMs
+      : DEFAULT_TRANSIENT_RETRY_DELAY_MS;
   let useResponseFormat = true;
   let currentMaxTokens = opts.maxTokens ?? resolveDefaultMaxTokens(opts.model);
   let messages = opts.messages;
   let retriedSchema = false;
+  let retriedTransient = false;
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     const body = {
       model: opts.model,
       messages,
@@ -321,6 +327,11 @@ export async function invokeOpenAiCompatibleChunk(opts) {
     try {
       httpRes = await postChatCompletion({ url, apiKey, body, timeoutMs: opts.timeoutMs, fetchImpl });
     } catch (err) {
+      if (!retriedTransient) {
+        retriedTransient = true;
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        continue;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, error: redactSecrets(`API request failed: ${msg}`, apiKey) };
     }
@@ -329,6 +340,11 @@ export async function invokeOpenAiCompatibleChunk(opts) {
       const snippet = redactSecrets(httpRes.text.slice(0, 400), apiKey);
       if (useResponseFormat && httpRes.status === 400 && /response_format|json_object/i.test(httpRes.text)) {
         useResponseFormat = false;
+        continue;
+      }
+      if (!retriedTransient && (httpRes.status === 429 || (httpRes.status >= 500 && httpRes.status < 600))) {
+        retriedTransient = true;
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
         continue;
       }
       return { ok: false, error: `API HTTP ${httpRes.status}: ${snippet}` };
@@ -436,6 +452,7 @@ export async function runCiAiReview(diffContext, opts) {
       model: chunkModel,
       maxTokens: opts.maxTokens ?? resolveDefaultMaxTokens(opts.model),
       timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      retryDelayMs: opts.retryDelayMs,
       messages,
       fetchImpl: opts.fetchImpl,
     });
@@ -451,6 +468,7 @@ export async function runCiAiReview(diffContext, opts) {
         model: chunkModel,
         maxTokens: DEFAULT_MAX_TOKENS,
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        retryDelayMs: opts.retryDelayMs,
         messages,
         fetchImpl: opts.fetchImpl,
       });

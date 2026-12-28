@@ -187,7 +187,7 @@ test("inspectCloudDevReadiness resolves managed .tools/formal/jdk macOS bundle w
     assert.match(src, /from\s+["']\.\/java-locator\.mjs["']/);
   }
 
-  // Linked worktree fallback: doctor passes default fs.existsSync, so main-worktree .tools/formal must still resolve
+  // Linked worktree auto-discovery: omit toolsDirs so --git-common-dir resolves main-worktree .tools/formal
   const wtRoot = "/tmp/fake-linked-wt";
   const mainToolsDir = "/tmp/fake-main-repo/.tools/formal";
   const mainJdkDir = path.join(mainToolsDir, "jdk");
@@ -201,23 +201,43 @@ test("inspectCloudDevReadiness resolves managed .tools/formal/jdk macOS bundle w
     mainJava,
     mainJar,
   ]);
+  const wtRunText = (cmd, args) => {
+    if (cmd === mainJava && args[0] === "-version") {
+      return { ok: true, status: 0, stdout: "", stderr: 'openjdk version "21.0.5" 2024-10-15 LTS' };
+    }
+    if (cmd === "pnpm" && args[0] === "--version") return { ok: true, status: 0, stdout: "11.21.0", stderr: "" };
+    if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+      return { ok: true, status: 0, stdout: "false", stderr: "" };
+    }
+    if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+      return { ok: true, status: 0, stdout: "/tmp/fake-main-repo/.git", stderr: "" };
+    }
+    if (cmd === "git" && args[0] === "config") return { ok: true, status: 0, stdout: ".githooks", stderr: "" };
+    return { ok: false, status: 1, stdout: "", stderr: "" };
+  };
   const wtRes = inspectCloudDevReadiness(wtRoot, {
     nodeVersion: "22.23.1",
     env: {},
     platform: "darwin",
-    toolsDirs: [path.join(wtRoot, ".tools/formal"), mainToolsDir],
+    skipWorktreeFallback: false,
     fsExists: (p) => wtPaths.has(String(p)),
     readDir: (d) => (String(d) === mainJdkDir ? [{ name: "jdk-21.0.5+11", isDirectory: () => true }] : []),
     computeSha256: () => TLA_JAR_SHA256,
-    runText: (cmd, args) => {
-      if (cmd === mainJava && args[0] === "-version") {
-        return { ok: true, status: 0, stdout: "", stderr: 'openjdk version "21.0.5" 2024-10-15 LTS' };
-      }
-      if (cmd === "pnpm" && args[0] === "--version") return { ok: true, status: 0, stdout: "11.21.0", stderr: "" };
-      if (cmd === "git" && args[0] === "rev-parse") return { ok: true, status: 0, stdout: "false", stderr: "" };
-      if (cmd === "git" && args[0] === "config") return { ok: true, status: 0, stdout: ".githooks", stderr: "" };
-      return { ok: false, status: 1, stdout: "", stderr: "" };
-    },
+    runText: wtRunText,
   });
   assert.equal(wtRes.byId["formal-toolchain"].ok, true, JSON.stringify(wtRes.byId["formal-toolchain"]));
+  assert.match(wtRes.byId["formal-toolchain"].detail, /JDK 21 \+ tla2tools\.jar v1\.7\.4/);
+
+  // Hermetic mock guard: custom fsExists without explicit skipWorktreeFallback suppresses worktree fallback for BOTH Java and jar
+  const hermeticRes = inspectCloudDevReadiness(wtRoot, {
+    nodeVersion: "22.23.1",
+    env: {},
+    platform: "darwin",
+    fsExists: (p) => wtPaths.has(String(p)),
+    readDir: (d) => (String(d) === mainJdkDir ? [{ name: "jdk-21.0.5+11", isDirectory: () => true }] : []),
+    computeSha256: () => TLA_JAR_SHA256,
+    runText: wtRunText,
+  });
+  assert.equal(hermeticRes.byId["formal-toolchain"].ok, false);
+  assert.match(hermeticRes.byId["formal-toolchain"].detail, /Java >= 11 not found/);
 });

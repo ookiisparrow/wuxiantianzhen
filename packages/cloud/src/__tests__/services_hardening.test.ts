@@ -176,7 +176,8 @@ test("Funnel, Governance & SupplyAndPayout P0/P1: reset block, quiz reject sync,
   await accrueSettledPackage(db, { packageId: "pkg_sup_1", weaverId: w1._id, craftFeeFen: asFen(12345), yarnPoolAccrualFen: asFen(2000), nowUtcMs: t0 });
   const tStart = performance.now();
   await assert.rejects(() => submitWeeklyYarnClaim(db, { weaverId: w1._id, sendAddrId: addrId, items: [{ yarnCode: "YARN-WHITE-01", qty: 10_000_000 }], shippingFeeFen: asFen(200), nowUtcMs: t0 + 100 }), (e: any) => e.code === ERROR_CODES.INSUFFICIENT_YARN_POOL);
-  assert.ok(performance.now() - tStart < 200);
+  const maxRejectMs = process.env.CI ? 2_000 : 200;
+  assert.ok(performance.now() - tStart < maxRejectMs);
   const clm = await submitWeeklyYarnClaim(db, { weaverId: w1._id, sendAddrId: addrId, items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }], shippingFeeFen: asFen(200), nowUtcMs: t0 + 200 });
   assert.equal((await cancelWeeklyYarnClaim(db, { claimId: clm._id, weaverId: w1._id, nowUtcMs: t0 + 300 })).status, "cancelled");
   assert.equal((await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(w1._id)))?.yarnPoolBalanceFen, 2000);

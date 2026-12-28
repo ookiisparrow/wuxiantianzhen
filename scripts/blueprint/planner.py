@@ -99,6 +99,8 @@ PREFLIGHT_SCHEMA: dict[str, Any] = {
             },
         },
         "manifestJson": {"type": ["string", "null"]},
+        "ghAuthOk": {"type": "boolean"},
+        "ghAuthError": {"type": ["string", "null"]},
     },
     "additionalProperties": False,
 }
@@ -973,7 +975,21 @@ def evaluate_brakes(
     persisted_growth_streak: int = 0,
     allow_merge_resume_ids: set[str] | None = None,
     repo_root: Path | None = None,
+    gh_auth_ok: bool = True,
+    gh_auth_error: str | None = None,
 ) -> dict[str, Any]:
+    if gh_auth_ok is False:
+        err_detail = str(gh_auth_error or "gh auth status failed").strip()
+        return {
+            "stop": True,
+            "code": "HUMAN_GATE_REQUIRED",
+            "reason": (
+                f"Preflight 第 0 秒鉴权探针失败（./scripts/with-node.sh gh auth status 异常）："
+                f"{err_detail}。已立即停机，避免烧卡后在建 PR 阶段才失败。"
+            ),
+            "details": {"ghAuthOk": False, "ghAuthError": err_detail},
+        }
+
     brakes = {**DEFAULT_BRAKES, **(manifest.get("brakes") or {})}
     max_cards = max_cards_override if max_cards_override is not None else int(brakes["maxCardsPerRun"])
     max_attempts = int(brakes["maxAttemptsPerCard"])

@@ -78,13 +78,23 @@ export function inspectCloudDevReadiness(rootDir = ROOT, deps = {}) {
   const env = deps.env ?? process.env;
   const runText = deps.runText ?? defaultRunText;
   const fsExists = deps.fsExists ?? fs.existsSync;
+  const isCustomFsExists = typeof deps.fsExists === "function" && deps.fsExists !== fs.existsSync;
+  const effectiveSkipWorktreeFallback = deps.skipWorktreeFallback ?? isCustomFsExists;
   const computeSha256 = deps.computeSha256 ?? ((filePath) => {
     const hash = crypto.createHash("sha256");
     hash.update(fs.readFileSync(filePath));
     return hash.digest("hex");
   });
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
-  const checkJava = deps.checkJava ?? ((cwd) => defaultCheckJava(cwd, env, deps));
+  const checkJava =
+    deps.checkJava ??
+    ((cwd) =>
+      defaultCheckJava(cwd, env, {
+        ...deps,
+        fsExists,
+        runText,
+        skipWorktreeFallback: effectiveSkipWorktreeFallback,
+      }));
 
   const [major = 0, minor = 0] = String(nodeVersion).split(".").map(Number);
   const nodeOk = major > 22 || (major === 22 && minor >= 9);
@@ -105,14 +115,14 @@ export function inspectCloudDevReadiness(rootDir = ROOT, deps = {}) {
   const hooksPath = hooksRes.ok ? hooksRes.stdout : "";
   const hooksOk = hooksPath === ".githooks";
 
-  const isCustomFsExists = typeof deps.fsExists === "function" && deps.fsExists !== fs.existsSync;
   const toolchain = findFormalToolchain(rootDir, {
     env,
     fsExists,
+    runText,
     computeSha256,
     checkJava,
     toolsDirs: deps.toolsDirs,
-    skipWorktreeFallback: deps.skipWorktreeFallback ?? isCustomFsExists,
+    skipWorktreeFallback: effectiveSkipWorktreeFallback,
   });
   const javaInfo = {
     ok: Boolean(toolchain.javaBin && toolchain.javaMajor !== null),

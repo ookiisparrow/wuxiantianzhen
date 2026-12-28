@@ -1766,6 +1766,73 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             self.assertIn("\tLEGACY-01\t", lines[1])
             self.assertIn("\tNEW-01\t", lines[2])
 
+    def test_preflight_gh_auth_probe_fails_fast_before_card_execution(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        x509_err = 'Get "https://api.github.com/user": x509: "api.github.com" certificate is not trusted'
+        m = _make_manifest([_make_card("A", profile="light")])
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        exec_calls = 0
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            nonlocal exec_calls
+            if role.startswith("Preflight"):
+                return {
+                    "originMainSha": "1111111",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m),
+                    "ghAuthOk": False,
+                    "ghAuthError": x509_err,
+                }
+            exec_calls += 1
+            raise AssertionError(f"Card execution must not start when gh auth fails: {role}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            prompt = ns["_preflight_prompt"]("docs/blueprints/test.manifest.json", False)
+            auth_idx = prompt.find("./scripts/with-node.sh gh auth status")
+            list_idx = prompt.find("./scripts/with-node.sh gh pr list")
+            self.assertGreaterEqual(auth_idx, 0)
+            self.assertGreater(list_idx, auth_idx)
+            self.assertIn("curl", prompt)
+
+            direct_brake = planner.evaluate_brakes(
+                manifest=m,
+                open_prs=[],
+                completed_receipts=[],
+                card_attempts={},
+                gh_auth_ok=False,
+                gh_auth_error=x509_err,
+            )
+            self.assertTrue(direct_brake["stop"])
+            self.assertEqual(direct_brake["code"], "HUMAN_GATE_REQUIRED")
+            self.assertIn("x509", direct_brake["reason"])
+
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 1,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertIn("HUMAN_GATE_REQUIRED", summary)
+            self.assertIn("x509", summary)
+            self.assertEqual(exec_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

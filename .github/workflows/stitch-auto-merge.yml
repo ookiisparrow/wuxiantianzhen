@@ -1,0 +1,70 @@
+name: Stitch Auto Merge
+
+on:
+  workflow_run:
+    workflows:
+      - Verify
+      - AI PR Review
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number to evaluate (blank scans open same-repo PRs targeting main)"
+        required: false
+        type: string
+      dry_run:
+        description: "Evaluate gates without merging"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  issues: read
+
+concurrency:
+  group: stitch-auto-merge-${{ github.event.workflow_run.head_sha || github.event.inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Stitch 低风险 PR 自动合入检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    steps:
+      - name: Checkout trusted default branch (never PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Setup Node.js (.nvmrc)
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Evaluate gates and squash-merge eligible PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --base-branch "$DEFAULT_BRANCH")
+          if [ -n "$INPUT_PR_NUMBER" ]; then
+            args+=(--pr "$INPUT_PR_NUMBER")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          node scripts/stitch-auto-merge.mjs "${args[@]}"

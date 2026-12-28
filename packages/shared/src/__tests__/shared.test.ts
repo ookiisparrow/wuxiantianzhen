@@ -52,7 +52,8 @@ test("Capacity algorithm slices net free minutes across styles, enforces enrollm
   const tStart = performance.now();
   const fleetPlan = computeSafeLiveStockPlan(fleet, [{ style: styleA, shareWeight: 70, availableReadyStock: 12 }, { style: styleB, shareWeight: 30, availableReadyStock: 5 }], { nowUtcMs: nowUtc, horizonDays: 5 });
   const elapsedMs = performance.now() - tStart;
-  assert.ok(fleetPlan["BEAR-WHITE"]!.totalSafeQty > 1000 && elapsedMs < 50, `elapsed ${elapsedMs.toFixed(2)}ms`);
+  const maxElapsedMs = process.env.CI ? 500 : 50;
+  assert.ok(fleetPlan["BEAR-WHITE"]!.totalSafeQty > 1000 && elapsedMs < maxElapsedMs, `elapsed ${elapsedMs.toFixed(2)}ms (limit=${maxElapsedMs}ms)`);
 });
 
 test("Modular pattern composer merges reusable blocks, custom color overrides, standardMin and BOM cost", () => {

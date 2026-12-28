@@ -66,11 +66,17 @@ export function candidateFormalToolsDirs(rootDir, opts = {}) {
   const dirs = [path.join(rootDir, ".tools/formal")];
   if (opts.skipWorktreeFallback) return dirs;
   try {
-    const commonGit = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    let commonGit = "";
+    if (typeof opts.runText === "function") {
+      const res = opts.runText("git", ["rev-parse", "--git-common-dir"], rootDir);
+      if (res?.ok && typeof res.stdout === "string") commonGit = res.stdout.trim();
+    } else {
+      commonGit = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: rootDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    }
     if (commonGit) {
       const commonRoot = path.resolve(rootDir, commonGit, "..");
       const fallback = path.join(commonRoot, ".tools/formal");
