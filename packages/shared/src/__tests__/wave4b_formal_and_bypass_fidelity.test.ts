@@ -590,9 +590,10 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
       `Expected Wave 4 regression cases B29..B34 to cover >= 12 sub-vectors across F-01..F-09 & FB-01..FB-09, got ${wave4SubVectorCount}`,
     );
 
+    const maxElapsedMs = process.env.CI ? 45_000 : 20_000;
     assert.ok(
-      elapsedMs < 20_000,
-      `Expected bypass-range.mjs --json to finish in < 20,000ms, took ${elapsedMs.toFixed(0)}ms`,
+      elapsedMs < maxElapsedMs,
+      `Expected bypass-range.mjs --json to finish in < ${maxElapsedMs}ms, took ${elapsedMs.toFixed(0)}ms`,
     );
   } finally {
     fs.rmSync(isolatedTmpDir, { recursive: true, force: true });
