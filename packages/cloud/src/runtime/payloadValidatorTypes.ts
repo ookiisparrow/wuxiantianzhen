@@ -99,9 +99,13 @@ type MapValuesClause<T extends object> = [MapValueKeys<T>] extends [never]
       };
     };
 
+export type PayloadUpcastFn = (raw: Record<string, unknown>, clientEpoch: number) => Record<string, unknown>;
+
 export type ActionPayloadSpec<T extends object = object> = {
   readonly fields: PayloadFieldsSpec<T>;
   readonly nullable?: readonly NullableKeys<T>[];
+  readonly deprecatedFields?: readonly string[];
+  readonly upcast?: PayloadUpcastFn;
   readonly enums?: {
     readonly [K in ExplicitReqKeys<T>]?: readonly (NonNullable<T[K]> & string)[];
   };

@@ -1,6 +1,10 @@
 import {
+  CLOUD_ACTION_META,
+  CONTRACT_EPOCH,
+  ERROR_CODES,
   isCloudAuthRejection,
   isTrustedWorkstationOrigin,
+  type ClientProtocolMeta,
   type CloudActionOutput,
   type CloudCallArgs,
   type CloudCallPayload,
@@ -56,10 +60,11 @@ export async function callCloudEndpointOnce<T = unknown>(
   action: string,
   payload: unknown,
 ): Promise<CloudEndpointCallResult<T>> {
+  const clientMeta: ClientProtocolMeta = { epoch: CONTRACT_EPOCH, clientApp: "workstation" };
   const res = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify({ action, adminToken: token, payload }),
+    body: JSON.stringify({ action, adminToken: token, clientMeta, payload }),
     signal: AbortSignal.timeout(25_000),
   });
   const rawText = await res.text();
@@ -178,8 +183,22 @@ export function createHttpCloudClient(opts: {
   getRefreshToken: () => string;
   runSharedRefreshSession: RunSharedRefreshSessionFn;
   onTokenRefreshed: (next: { token: string; refreshToken?: string; deviceId?: string }) => void;
-}): WorkstationCloudClient & { waitForIdle(timeoutMs?: number): Promise<void> } {
+}): WorkstationCloudClient & { waitForIdle(timeoutMs?: number): Promise<void>; isUpgradeRequiredPaused(): boolean } {
   const inflightCalls = new Set<Promise<unknown>>();
+  let upgradeRequiredPaused = false;
+  let upgradeRequiredWarned = false;
+  const markUpgradeRequired = (msg?: string): Error & { code: string; faultCode: string } => {
+    upgradeRequiredPaused = true;
+    const detail = msg || "云端协议版本已升级，请升级本机工作站守护进程后再恢复写入";
+    if (!upgradeRequiredWarned) {
+      upgradeRequiredWarned = true;
+      console.warn(`[workstation] UPGRADE_REQUIRED — ${detail}；已暂停非紧急写重试。`);
+    }
+    return Object.assign(new Error(`[${ERROR_CODES.UPGRADE_REQUIRED}] ${detail}`), {
+      code: ERROR_CODES.UPGRADE_REQUIRED,
+      faultCode: ERROR_CODES.UPGRADE_REQUIRED,
+    });
+  };
   const track = <T>(p: Promise<T>): Promise<T> => {
     inflightCalls.add(p);
     return p.finally(() => { inflightCalls.delete(p); });
@@ -257,11 +276,18 @@ export function createHttpCloudClient(opts: {
       ...args: CloudCallArgs<A>
     ): Promise<CloudActionOutput<A>> {
       const payload = args[0] ?? {};
+      const isReadOnly = Boolean(CLOUD_ACTION_META[action]?.readOnly);
+      if (upgradeRequiredPaused && !isReadOnly) {
+        throw markUpgradeRequired("云端协议版本已升级，请先升级守护进程再恢复写操作");
+      }
       return track((async () => {
         const endpoint = opts.getEndpoint().trim();
         if (!endpoint) throw new Error("工作站尚未绑定云端后台地址");
         const sentToken = opts.getToken().trim();
         let json = await callCloudEndpointOnce<CloudActionOutput<A>>(endpoint, sentToken, action, payload);
+        if (!json.ok && json.code === ERROR_CODES.UPGRADE_REQUIRED) {
+          throw markUpgradeRequired(json.message);
+        }
         if (!json.ok && action !== "admin.refreshSession" && isCloudAuthRejection(json.code, json.message ?? "")) {
           const refreshRes = await refreshSingleFlight(endpoint, sentToken);
           if (refreshRes.kind === "refreshed") {
@@ -288,6 +314,9 @@ export function createHttpCloudClient(opts: {
         }
         return json.data as CloudActionOutput<A>;
       })());
+    },
+    isUpgradeRequiredPaused(): boolean {
+      return upgradeRequiredPaused;
     },
     async waitForIdle(timeoutMs = 5_000): Promise<void> {
       if (inflightCalls.size === 0) return;

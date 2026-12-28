@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import {
-  AppError, CLOUD_ACTION_META, ERROR_CODES, type CloudActionAuthLevel, type CloudActionInput, type CloudActionOutput, type ProductDoc, type SharedCloudActionName,
+  AppError, CLOUD_ACTION_META, CONTRACT_EPOCH, ERROR_CODES, MIN_SUPPORTED_CONTRACT_EPOCH,
+  buildServerProtocolMeta, parseClientProtocolMeta,
+  type CloudActionAuthLevel, type CloudActionInput, type CloudActionOutput, type ProductDoc, type ServerProtocolMeta, type SharedCloudActionName,
 } from "@wxtz/shared";
 import { parseAdminJwtExtraClaims } from "../kit/routeAuth.ts";
 import { validateCloudActionPayload } from "./payloadValidator.ts";
@@ -148,11 +150,28 @@ async function assertRouterAuthLevel(
     }
   }
 }
-export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, unknown> = {}): Promise<ApiResponse> {
+export async function dispatchCloudAction(
+  ctx: CloudRequestContext,
+  action: string,
+  payload: Record<string, unknown> = {},
+  opts?: { clientMeta?: unknown },
+): Promise<ApiResponse & { serverMeta?: ServerProtocolMeta }> {
   const now = ctx.nowUtcMs ?? Date.now();
   const requestId = `req_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
   const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY;
+  let parsedClientMeta: ReturnType<typeof parseClientProtocolMeta>;
   try {
+    parsedClientMeta = parseClientProtocolMeta(opts?.clientMeta);
+    const serverMeta = parsedClientMeta !== undefined ? buildServerProtocolMeta(parsedClientMeta.epoch) : undefined;
+    if (parsedClientMeta !== undefined && parsedClientMeta.epoch < MIN_SUPPORTED_CONTRACT_EPOCH) {
+      return {
+        ok: false,
+        code: ERROR_CODES.UPGRADE_REQUIRED,
+        message: "当前客户端版本过旧，请更新后再试",
+        requestId,
+        ...(serverMeta ? { serverMeta } : {}),
+      };
+    }
     const loader = Object.hasOwn(ACTION_CHUNK_LOADERS, action) ? ACTION_CHUNK_LOADERS[action] : undefined;
     if (!loader) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
     if (payload !== undefined && payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
@@ -161,28 +180,31 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     const normalizedPayload = (payload ?? {}) as Record<string, unknown>;
     const typedAction = action as CloudActionName;
     await assertRouterAuthLevel(typedAction, ctx, normalizedPayload, now);
-    validateCloudActionPayload(typedAction, normalizedPayload);
+    const validatedPayload = validateCloudActionPayload(typedAction, normalizedPayload, parsedClientMeta?.epoch ?? CONTRACT_EPOCH);
     const routes = await loader();
     const handler = Object.hasOwn(routes, action) ? routes[action] : undefined;
     if (!handler) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, normalizedPayload) };
+    const data = await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, validatedPayload);
+    return serverMeta ? { ok: true, data, serverMeta } : { ok: true, data };
   } catch (err: unknown) {
+    const serverMeta = parsedClientMeta !== undefined ? buildServerProtocolMeta(parsedClientMeta.epoch) : undefined;
     if (err instanceof AppError) {
       if (ctx.invocationSource === "timer") {
         console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: "timer", code: err.code, message: err.message }));
       }
       const authLvl = Object.hasOwn(CLOUD_ACTION_META, action) ? CLOUD_ACTION_META[action as CloudActionName].authLevel : undefined;
       const safeDetails = err.details !== undefined ? sanitizeErrorDetails(err.details, authLvl !== "admin_only" && authLvl !== "admin_or_workstation") : undefined;
-      return { ok: false, code: err.code, message: err.message, ...(safeDetails !== undefined ? { details: safeDetails } : {}), requestId };
+      return { ok: false, code: err.code, message: err.message, ...(safeDetails !== undefined ? { details: safeDetails } : {}), requestId, ...(serverMeta ? { serverMeta } : {}) };
     }
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
-    return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId };
+    return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId, ...(serverMeta ? { serverMeta } : {}) };
   }
 }
 export async function dispatchTypedCloudAction<A extends CloudActionName>(
   ctx: CloudRequestContext,
   action: A,
   payload: CloudActionInput<A>,
-): Promise<ApiResponse<CloudActionOutput<A>>> {
-  return (await dispatchCloudAction(ctx, action, payload as Record<string, unknown>)) as ApiResponse<CloudActionOutput<A>>;
+  opts?: { clientMeta?: unknown },
+): Promise<ApiResponse<CloudActionOutput<A>> & { serverMeta?: ServerProtocolMeta }> {
+  return (await dispatchCloudAction(ctx, action, payload as Record<string, unknown>, opts)) as ApiResponse<CloudActionOutput<A>> & { serverMeta?: ServerProtocolMeta };
 }

@@ -56,10 +56,35 @@ function decodeTcbDoc(doc: Record<string, unknown>): Record<string, unknown> {
   const { [TCB_ESCAPED_CODE_KEY]: escaped, ...rest } = doc;
   return Object.prototype.hasOwnProperty.call(rest, "code") ? rest : { ...rest, code: escaped };
 }
-function extractSingleDoc<T extends BaseDoc>(res: { data?: unknown } | null | undefined, id: string): T | null {
+const LEGACY_COLLECTION_NORMALIZERS: Partial<Record<CollectionName, (doc: Record<string, unknown>) => Record<string, unknown>>> = Object.freeze({
+  [COLLECTIONS.ORDER_PACKAGES]: (doc) => {
+    let out = doc;
+    if (!Array.isArray(out.orderIds)) out = { ...out, orderIds: [] };
+    if (!Array.isArray(out.externalOrderIds)) out = { ...out, externalOrderIds: [] };
+    if (!Array.isArray(out.itemsSnapshot)) out = { ...out, itemsSnapshot: [] };
+    if (typeof out.version !== "number" || !Number.isFinite(out.version)) out = { ...out, version: 1 };
+    return out;
+  },
+  [COLLECTIONS.ORDERS]: (doc) => (typeof doc.qty === "number" && Number.isFinite(doc.qty) ? doc : { ...doc, qty: 1 }),
+  [COLLECTIONS.WEAVER_STOCK]: (doc) => {
+    let out = doc;
+    if (!Array.isArray(out.reservations)) out = { ...out, reservations: [] };
+    if (!Array.isArray(out.items)) out = { ...out, items: [] };
+    if (typeof out.version !== "number" || !Number.isFinite(out.version)) out = { ...out, version: 1 };
+    return out;
+  },
+});
+export function normalizeLegacyCloudDoc(col: CollectionName, doc: Record<string, unknown>): Record<string, unknown> {
+  const normalizer = LEGACY_COLLECTION_NORMALIZERS[col];
+  return normalizer ? normalizer(doc) : doc;
+}
+function extractSingleDoc<T extends BaseDoc>(res: { data?: unknown } | null | undefined, id: string, col?: CollectionName): T | null {
   if (!res || res.data === undefined || res.data === null) return null;
   const first = Array.isArray(res.data) ? res.data[0] : res.data;
-  return first && typeof first === "object" ? ({ ...decodeTcbDoc(first as Record<string, unknown>), _id: id } as T) : null;
+  if (!first || typeof first !== "object") return null;
+  const decoded = decodeTcbDoc(first as Record<string, unknown>);
+  const normalized = col ? normalizeLegacyCloudDoc(col, decoded) : decoded;
+  return { ...normalized, _id: id } as T;
 }
 function assertCanonicalWeaverStockDoc(col: CollectionName, doc: BaseDoc): void {
   if (col !== COLLECTIONS.WEAVER_STOCK) return;
@@ -118,7 +143,7 @@ export class WxCloudDbAdapter implements DbAdapter {
       );
     }
     let pkg: OrderPackageDoc | null = null;
-    try { pkg = extractSingleDoc<OrderPackageDoc>(await targetDb.collection(COLLECTIONS.ORDER_PACKAGES).doc(ship.packageId).get(), ship.packageId); }
+    try { pkg = extractSingleDoc<OrderPackageDoc>(await targetDb.collection(COLLECTIONS.ORDER_PACKAGES).doc(ship.packageId).get(), ship.packageId, COLLECTIONS.ORDER_PACKAGES); }
     catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
     if (!pkg) {
       throw new AppError(
@@ -277,7 +302,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     assertSafeDocId(id, col);
     return this.serializeIfTx(async () => {
       try {
-        const doc = extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id);
+        const doc = extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id, col);
         this.recordTxPre(col, id, doc);
         return doc;
       }
@@ -327,7 +352,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     const collectBatch = (batch: unknown[]): { hitLimit: boolean; pageLastId?: string } => {
       let pageLastId: string | undefined;
       for (const raw of batch) {
-        const doc = (raw && typeof raw === "object" ? decodeTcbDoc(raw as Record<string, unknown>) : raw) as T;
+        const doc = (raw && typeof raw === "object" ? normalizeLegacyCloudDoc(col, decodeTcbDoc(raw as Record<string, unknown>)) : raw) as T;
         if (typeof doc?._id === "string") pageLastId = doc._id;
         if (!predicate || predicate(doc)) { out.push(doc); if (canShortCircuit && out.length >= limit!) return { hitLimit: true, pageLastId }; }
       }
@@ -416,7 +441,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     if (!this.isTransaction) {
       if (col === COLLECTIONS.ORDER_PACKAGES) {
         let ship: ShipmentDoc | null = null;
-        try { ship = extractSingleDoc<ShipmentDoc>(await this.db.collection(COLLECTIONS.SHIPMENTS).doc(shipmentId(doc._id)).get(), shipmentId(doc._id)); }
+        try { ship = extractSingleDoc<ShipmentDoc>(await this.db.collection(COLLECTIONS.SHIPMENTS).doc(shipmentId(doc._id)).get(), shipmentId(doc._id), COLLECTIONS.SHIPMENTS); }
         catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
         assertPackageShipmentInvariant(doc as OrderPackageDoc, ship);
       } else if (col === COLLECTIONS.SHIPMENTS) {
@@ -471,7 +496,7 @@ export class WxCloudDbAdapter implements DbAdapter {
     assertWeaverStockWriteAllowed(col, "atomicUpdate");
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
-      try { current = extractSingleDoc<T>(await txDb.collection(col).doc(id).get(), id); } catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
+      try { current = extractSingleDoc<T>(await txDb.collection(col).doc(id).get(), id, col); } catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
       if (!current) return { updated: false, doc: null };
       const frozenCurrent = deepFreeze(structuredClone(current));
       if (!guard(frozenCurrent)) return { updated: false, doc: structuredClone(current) };
@@ -486,7 +511,7 @@ export class WxCloudDbAdapter implements DbAdapter {
       if (!this.isTransaction) {
         if (col === COLLECTIONS.ORDER_PACKAGES) {
           let ship: ShipmentDoc | null = null;
-          try { ship = extractSingleDoc<ShipmentDoc>(await txDb.collection(COLLECTIONS.SHIPMENTS).doc(shipmentId(id)).get(), shipmentId(id)); }
+          try { ship = extractSingleDoc<ShipmentDoc>(await txDb.collection(COLLECTIONS.SHIPMENTS).doc(shipmentId(id)).get(), shipmentId(id), COLLECTIONS.SHIPMENTS); }
           catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
           assertPackageShipmentInvariant(next as unknown as OrderPackageDoc, ship);
         } else if (col === COLLECTIONS.SHIPMENTS) {

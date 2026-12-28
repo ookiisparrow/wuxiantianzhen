@@ -29,6 +29,7 @@ import {
   matchesExpectedCode,
   matchesExpectedToken,
   normalizeRuleCode,
+  runContractCompatSubVectors,
   runFormalDriftScriptAsync,
   runNode,
   runNodeAsync,
@@ -195,7 +196,15 @@ function createSandbox(rootDir) {
 }
 
 function buildAllCases(waveFilter = null) {
-  return [...buildLegacyCases(waveFilter), ...buildRtCases(), ...buildW4Cases(), ...buildP0Cases()];
+  const b38 = {
+    id: "B38", wave: "P0", title: "Contract compat gate (BP10-05) blocks breaking API/schema mutations",
+    run(sandboxDir) {
+      const subVectors = runContractCompatSubVectors(sandboxDir).map((r) => ({ id: r.id, wave: "P0", status: r.blocked ? "PASS" : "RED", detail: r.detail }));
+      const ok = subVectors.every((v) => v.status === "PASS");
+      return { status: ok ? "PASS" : "RED", subVectors, detail: ok ? `all ${subVectors.length} sub-vectors intercepted` : "contract compat leak" };
+    },
+  };
+  return [...buildLegacyCases(waveFilter), ...buildRtCases(), ...buildW4Cases(), ...buildP0Cases(), b38];
 }
 
 function normalizeRel(filePath) {
@@ -755,6 +764,9 @@ async function runPhaseP4(sandboxDir, threadCap, legacyProbes, rtProbes, w4Probe
       );
     });
   }
+  for (const r of runContractCompatSubVectors(sandboxDir)) {
+    recordResult(bucket, "B38", r.id, r.blocked, r.detail, "P0");
+  }
   await withSandboxMutationsAsync(sandboxDir, [{ kind: "remove", relPath: ".tools" }], async () => {
     const res = await runNodeAsync(
       sandboxDir,
@@ -824,7 +836,7 @@ async function runFullBatchedC2D(rootDir, baseCommit, allCases) {
     B16: "P3", B26: "P3",
     B08: "P3_guards", B09: "P3_guards", B31: "P3_guards",
     B13: "P3_runtime", B17: "P3_runtime", B24: "P3_runtime", B25: "P3_runtime", B29: "P3_runtime", B35: "P3_runtime", B37: "P3_runtime",
-    B18: "P4", B19: "P4", B21: "P4", B34: "P4", B36: "P4",
+    B18: "P4", B19: "P4", B21: "P4", B34: "P4", B36: "P4", B38: "P4",
   };
   const results = allCases.map((c) => {
     const subMap = bucket.get(c.id) ?? new Map();
