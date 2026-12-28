@@ -134,10 +134,17 @@ test("[BP10-06] declarative edge pack passes safe-regex2 and blocks ReDoS, JS ve
 
   // 7) DeepSeek F01: safe non-capturing/named/lookahead groups pass hasObviousReDoS
   const safeGroups = structuredClone(baseRaw) as { presaleRules: Record<string, string> };
-  for (const pat of ["(?:foo|bar)+", "(?<id>\\d+)", "(?=预售)预售", "(?:全款预售|预售)+"]) {
+  for (const pat of ["(?:foo|bar)+", "(?<id>\\d+)", "(?=预售)预售", "(?:全款预售|预售)+", "a+?b*?c??"]) {
     safeGroups.presaleRules.mixedExcludeRegex = pat;
     assert.equal(validateDoudianEdgePack(safeGroups).ok, true, `safe group pattern should pass: ${pat}`);
   }
+
+  // 8) Built-in repetition budget (> 25) matches safe-regex2 even when isSafeRegex is omitted at runtime
+  const budgetRedos = structuredClone(baseRaw) as { presaleRules: Record<string, string> };
+  const exponentialRepBudget = `${"a?".repeat(26)}${"a".repeat(26)}`;
+  assert.equal(safeRegex(exponentialRepBudget), false);
+  budgetRedos.presaleRules.mixedExcludeRegex = exponentialRepBudget;
+  assert.equal(validateDoudianEdgePack(budgetRedos).ok, false, "built-in hasObviousReDoS must reject > 25 repetitions without safe-regex2");
 });
 
 test("[BP10-06] ariaHealer rejects executable JS, ReDoS regex, proto section, and overlong overrides", async () => {
@@ -145,6 +152,10 @@ test("[BP10-06] ariaHealer rejects executable JS, ReDoS regex, proto section, an
     const overridePath = path.join(dir, "locators.override.json");
     assert.throws(
       () => persistLocatorOverride(overridePath, "onlinePost", "submitButtonRegex", "((a)+)+"),
+      /回溯风险/,
+    );
+    assert.throws(
+      () => persistLocatorOverride(overridePath, "onlinePost", "submitButtonRegex", `${"a?".repeat(26)}${"a".repeat(26)}`),
       /回溯风险/,
     );
     assert.throws(

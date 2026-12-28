@@ -391,6 +391,43 @@ test("wxtz/package-boundary (B03) rejects createRequire, require(), and non-lite
   assert.equal(good.status, 0, good.output);
 });
 
+test("wxtz/package-boundary rejects external npm imports in packages/workstation and packages/shared production code while allowing tests", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/badNpmImport.ts": [
+        'import safeRegex from "safe-regex2";',
+        "export const check = (p: string) => safeRegex(p);",
+      ].join("\n"),
+      "packages/shared/src/badSharedNpm.ts": [
+        'import safeRegex from "safe-regex2";',
+        "export const check = (p: string) => safeRegex(p);",
+      ].join("\n"),
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.output, /badNpmImport\.ts:1:.*cannot import external npm package "safe-regex2"/);
+  assert.match(bad.output, /badSharedNpm\.ts:1:.*cannot import external npm package "safe-regex2"/);
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/workstation/src/goodWs.ts": [
+        'import fs from "node:fs";',
+        'import { hasObviousReDoS } from "@wxtz/shared";',
+        "export const ok = (p: string) => Boolean(fs) && !hasObviousReDoS(p);",
+      ].join("\n"),
+      "packages/workstation/src/__tests__/goodTest.test.ts": [
+        'import safeRegex from "safe-regex2";',
+        "export const ok = (p: string) => safeRegex(p);",
+      ].join("\n"),
+    },
+    { "wxtz/package-boundary": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
 test("wxtz/no-discarded-cas (B04) rejects atomicUpdate, aliases, chains, Promise.all, and unused bindings while allowing checked results", () => {
   const bad = runOxlintOnFixtures(
     {

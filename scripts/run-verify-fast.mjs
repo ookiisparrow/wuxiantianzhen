@@ -6,6 +6,7 @@ import { ROOT, isMainModule } from "./verify-receipt.mjs";
 
 export const FAST_VERIFY_STEPS = Object.freeze([
   "guard:env",
+  "check:contract-compat",
   "lint",
   "typecheck",
   "check:formal-drift",

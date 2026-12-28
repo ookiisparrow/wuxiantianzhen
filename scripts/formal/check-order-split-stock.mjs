@@ -15,6 +15,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { findFormalToolchain } from "./java-locator.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_REL_DIR = "formal/order-split-stock";
@@ -335,80 +336,8 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
-function parseJavaMajorVersion(javaBin) {
-  const res = spawnSync(javaBin, ["-version"], { encoding: "utf8", timeout: 10_000 });
-  if (res.status !== 0) return null;
-  const text = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-  const m = text.match(/version\s+"(\d+)(?:\.(\d+))?/);
-  if (!m) return null;
-  const major = Number(m[1]);
-  if (major === 1 && m[2]) return Number(m[2]);
-  return Number.isFinite(major) ? major : null;
-}
-
-function findJavaInDir(dir) {
-  if (!fs.existsSync(dir)) return null;
-  const exe = process.platform === "win32" ? "java.exe" : "java";
-  const direct = [path.join(dir, "bin", exe), path.join(dir, "Contents/Home/bin/java")];
-  for (const c of direct) {
-    if (fs.existsSync(c)) return c;
-  }
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const sub = path.join(dir, entry.name);
-    for (const rel of [path.join("bin", exe), "Contents/Home/bin/java"]) {
-      const p = path.join(sub, rel);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
 export function findToolchain(rootDir = ROOT) {
-  const toolsDir = path.join(rootDir, ".tools/formal");
-  const jdkDir = path.join(toolsDir, "jdk");
-  const tlaJar = path.join(toolsDir, "tla2tools.jar");
-
-  let javaBin = null;
-  let javaSource = null;
-
-  const localJava = findJavaInDir(jdkDir);
-  const localVer = localJava ? parseJavaMajorVersion(localJava) : null;
-  if (localJava && localVer !== null && localVer >= 11) {
-    javaBin = localJava;
-    javaSource = `.tools/formal/jdk (JDK ${localVer})`;
-  } else if (process.env.JAVA_HOME) {
-    const envJava = findJavaInDir(process.env.JAVA_HOME);
-    const envVer = envJava ? parseJavaMajorVersion(envJava) : null;
-    if (envJava && envVer !== null && envVer >= 11) {
-      javaBin = envJava;
-      javaSource = `JAVA_HOME (JDK ${envVer})`;
-    }
-  }
-  if (!javaBin) {
-    const pathVer = parseJavaMajorVersion("java");
-    if (pathVer !== null && pathVer >= 11) {
-      javaBin = "java";
-      javaSource = `PATH (JDK ${pathVer})`;
-    }
-  }
-
-  const jarExists = fs.existsSync(tlaJar) && fs.statSync(tlaJar).isFile();
-  let jarSha256 = null;
-  let jarValid = false;
-  if (jarExists) {
-    jarSha256 = sha256File(tlaJar);
-    jarValid = jarSha256 === TLA_SHA256;
-  }
-
-  return {
-    available: Boolean(javaBin && jarValid),
-    javaBin,
-    javaSource,
-    tlaJar: jarExists ? tlaJar : null,
-    jarSha256,
-    jarValid,
-  };
+  return findFormalToolchain(rootDir, { expectedSha256: TLA_SHA256 });
 }
 
 export function readInvariantsFromCfg(cfgPath) {
