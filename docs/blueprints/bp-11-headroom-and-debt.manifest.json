@@ -179,7 +179,7 @@
       "id": "BP11-06",
       "title": "微信渠道硬隔离、重新封袋取件世代单调递增与替换单号作废登记",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": ["BP11-01", "BP11-05"],
@@ -210,7 +210,10 @@
       "branch": "fix/bp11-06-mp-channel-isolation-and-pickup-generation",
       "requiresHumanGate": false,
       "specRef": "docs/11-容量破顶与核心债务清零蓝图.md §2 BP11-06",
-      "acceptanceSummary": "Closes #121, Closes #123, Closes #71：未支付超时巡检、快递100 回调/超时巡检/报未上门与 listBuyerOrders 强隔离 mp_wechat（并从 listBuyerOrders 剥离 reservedStockDocId）；解耦取件世代与重试上限使 reseal 后世代单调递增不复用 _r0；kuaidi100Webhook settled_fee 与元数据替换单号记入 voidedTrackingNos。补齐先红后绿回归单测，同步 4 套 TLA+ 模型并以 Merge commit 合入。"
+      "acceptanceSummary": "Closes #121, Closes #123, Closes #71：未支付超时巡检、快递100 回调/超时巡检/报未上门与 listBuyerOrders 强隔离 mp_wechat（并从 listBuyerOrders 剥离 reservedStockDocId）；解耦取件世代与重试上限使 reseal 后世代单调递增不复用 _r0；kuaidi100Webhook settled_fee 与元数据替换单号记入 voidedTrackingNos。补齐先红后绿回归单测，同步 4 套 TLA+ 模型并以 Merge commit 合入。",
+      "netProdLines": 15,
+      "cloudBundleBytes": 1005614,
+      "note": "netProdLines +15 (orderLifecycle.ts +4, buyerMall/helpers.ts +5, buyerMall/sweeps.ts 0, fulfillment.ts +3, kuaidi100Webhook.ts +3, pickupOps.ts 0, fulfillment/sweeps.ts 0, schemas.ts 0). dist/cloud/wxtz-api 1,005,180 B -> 1,005,614 B (+434 B, 982.04 KiB, 17.96 KiB headroom vs 1,024,000 B). Optional pickupGenerationOffset?: number keeps generation monotonic across reseals and untouched douyinAftersaleOps.ts. Formal TLC: order-split-stock (5/5 + 4/4, SYNC_COMMIT=cc4c995), webhook-out-of-order (5/5 + 6/6, SYNC_COMMIT=cc4c995), blind-qc-sla (5/5 + 4/4, SYNC_COMMIT=cc4c995), payout-settlement (5/5 + 5/5 zero drift, SYNC_COMMIT=d3fe314). Follow-up issue #204 tracks pre-existing findings."
     },
     {
       "id": "BP11-07",
