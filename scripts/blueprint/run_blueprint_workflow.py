@@ -555,6 +555,21 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             if wave_brake["stop"]:
                 brake = wave_brake
                 break
+            if action == "merge" and verified_receipts[0].get("status") != "merged":
+                brake = {
+                    "stop": True,
+                    "code": "HUMAN_GATE_REQUIRED",
+                    "reason": (
+                        f"自有 PR #{pr_num} 幂等收尾未完成，已停机防无限重试："
+                        f"{verified_receipts[0].get('blockedReason') or verified_receipts[0].get('summary') or 'merge failed'}"
+                    ),
+                    "details": {
+                        "cardId": card["id"],
+                        "prNumber": pr_num,
+                        "prUrl": owned_pr.get("url"),
+                    },
+                }
+                break
             continue
 
         exhausted_ids = planner.find_exhausted_cards(

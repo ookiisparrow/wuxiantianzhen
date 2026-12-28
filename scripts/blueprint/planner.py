@@ -347,6 +347,8 @@ def save_run_event(
 
 
 def export_run_tsv(db_path: Path, blueprint_id: str, tsv_path: Path) -> None:
+    if not db_path.is_file():
+        return
     state = load_blueprint_state(db_path, blueprint_id, create_if_missing=False)
     tsv_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = tsv_path.with_suffix(f"{tsv_path.suffix}.tmp")

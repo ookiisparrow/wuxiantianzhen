@@ -1125,6 +1125,12 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             )
             self.assertFalse(brake_1["stop"])
 
+            # Guard F02: missing DB must not overwrite existing legacy TSV
+            legacy_tsv = Path(tmp) / "legacy.tsv"
+            legacy_tsv.write_text("header\nrow1\n", encoding="utf-8")
+            planner.export_run_tsv(Path(tmp) / "missing.sqlite", m["blueprintId"], legacy_tsv)
+            self.assertEqual(legacy_tsv.read_text(encoding="utf-8"), "header\nrow1\n")
+
             # Simulate restart: delete TSV and reload from SQLite only
             tsv.unlink()
             reloaded = planner.load_blueprint_state(db, m["blueprintId"], create_if_missing=False)
@@ -1465,6 +1471,132 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             summary = asyncio.run(ns["_run_live"](cfg, m_todo))
             self.assertIn("OPEN_PR_EXISTS", summary)
             self.assertIn("#803", summary)
+
+        # Case 4 (F04): failed merge-resume stops immediately instead of looping infinitely
+        with tempfile.TemporaryDirectory() as tmp:
+            merge_calls = 0
+
+            async def fake_agent_merge_fail(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+                nonlocal merge_calls
+                if role.startswith("Preflight"):
+                    return {
+                        "originMainSha": "aaaa111",
+                        "isCloudDevbox": False,
+                        "openPrs": [{"number": 804, "title": "feat: A", "url": "https://example/804", "headRefName": "refactor/a"}],
+                        "manifestJson": json.dumps(m_todo),
+                    }
+                if role == "Inspect PR #804":
+                    return {
+                        "prNumber": 804,
+                        "headSha": "ffff666",
+                        "readyToMerge": True,
+                        "ciState": "success",
+                        "reviewState": "clean",
+                        "reason": "all green",
+                    }
+                if role == "Merge A PR #804":
+                    merge_calls += 1
+                    return {
+                        "cardId": "A",
+                        "status": "failed",
+                        "prNumber": 804,
+                        "prUrl": "https://example/804",
+                        "headSha": "ffff666",
+                        "mergedSha": None,
+                        "netProdLines": None,
+                        "cloudBundleBytes": None,
+                        "changedFiles": None,
+                        "blockedReason": "gh pr merge rejected",
+                        "decisionsTsv": None,
+                        "summary": "merge failed",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent_merge_fail,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            summary = asyncio.run(ns["_run_live"](cfg, m_todo))
+            self.assertEqual(merge_calls, 1)
+            self.assertIn("HUMAN_GATE_REQUIRED", summary)
+            self.assertIn("804", summary)
+
+    def test_workflow_live_accumulates_intra_run_growth_without_double_counting(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        m_states = [
+            _make_manifest([_make_card("A", profile="light"), _make_card("B", profile="light"), _make_card("C", profile="light")]),
+            _make_manifest([_make_card("A", status="done", profile="light"), _make_card("B", profile="light"), _make_card("C", profile="light")]),
+            _make_manifest([_make_card("A", status="done", profile="light"), _make_card("B", status="done", profile="light"), _make_card("C", profile="light")]),
+        ]
+        merged_count = 0
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            nonlocal merged_count
+            if role.startswith("Preflight"):
+                return {
+                    "originMainSha": f"aaa{merged_count:04d}",
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(m_states[min(merged_count, 2)]),
+                }
+            if role.startswith("A ") or role.startswith("B ") or role.startswith("C "):
+                cid = role.split()[0]
+                return {
+                    "cardId": cid,
+                    "status": "merged",
+                    "prNumber": 900 + merged_count,
+                    "prUrl": f"https://example/{900 + merged_count}",
+                    "headSha": "1111111",
+                    "mergedSha": f"bbb{merged_count:04d}",
+                    "netProdLines": 5,
+                    "cloudBundleBytes": 1000 * 1024,
+                    "changedFiles": [f"packages/cloud/src/services/{cid.lower()}.ts"],
+                    "summary": "merged +5",
+                }
+            if role.startswith("Verify PR #"):
+                merged_count += 1
+                cid = "a" if merged_count == 1 else "b"
+                return {
+                    "verified": True,
+                    "prState": "MERGED",
+                    "mergeCommitSha": f"bbb{merged_count - 1:04d}",
+                    "originMainSha": f"bbb{merged_count:04d}",
+                    "changedFiles": [f"packages/cloud/src/services/{cid}.ts"],
+                    "reason": "ok",
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        async def fake_with_budget(fn: Any, **_kw: Any) -> Any:
+            return await fn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / ".local-dev" / "blueprint-runs" / "test-bp.sqlite"
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_with_budget,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 5,
+                "maxParallel": 1,
+                "onlyCardIds": None,
+                "dryRun": False,
+                "maxWallSeconds": 3600,
+                "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m_states[0]))
+            self.assertEqual(merged_count, 2)
+            self.assertIn("CONSECUTIVE_NET_LINE_GROWTH", summary)
+            state = planner.load_blueprint_state(db, "test-bp", create_if_missing=False)
+            self.assertEqual(state["consecutiveNetLineGrowth"], 2)
 
 
 if __name__ == "__main__":
