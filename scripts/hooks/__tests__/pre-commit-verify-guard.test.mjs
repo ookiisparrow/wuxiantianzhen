@@ -225,9 +225,11 @@ test("pre-commit-verify-guard blocks bare tcb/cloudbase deploy commands and poin
 
     const symlinkDenied = [
       "ln -sfn /tmp/evil ~/.wxtz-workstation/current",
+      "ln -sfn /tmp/evil ~/.wxtz-workstation/./current",
       "rm -rf /Users/sparrow/.wxtz-workstation/current",
+      "rm -rf ~/.wxtz-workstation//current",
       "unlink /Users/sparrow/.wxtz-workstation/current",
-      "mv ~/.wxtz-workstation/current /tmp/old",
+      "mv ~/.wxtz-workstation/./current /tmp/old",
     ];
     for (const cmd of symlinkDenied) {
       const dec = inspectCommandForHookBypass(cmd, guarded);

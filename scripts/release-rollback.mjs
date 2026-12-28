@@ -123,8 +123,15 @@ export function archiveReleaseArtifacts({
       files,
     };
     fs.writeFileSync(path.join(tmpDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    fs.rmSync(archiveDir, { recursive: true, force: true });
-    fs.renameSync(tmpDir, archiveDir);
+    const prevBackup = fs.existsSync(archiveDir) ? `${archiveDir}.prev-${process.pid}-${Date.now()}` : null;
+    if (prevBackup) fs.renameSync(archiveDir, prevBackup);
+    try {
+      fs.renameSync(tmpDir, archiveDir);
+    } catch (err) {
+      if (prevBackup && fs.existsSync(prevBackup) && !fs.existsSync(archiveDir)) fs.renameSync(prevBackup, archiveDir);
+      throw err;
+    }
+    if (prevBackup) fs.rmSync(prevBackup, { recursive: true, force: true });
     return { archiveDir, manifest };
   } catch (err) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -369,6 +376,9 @@ export function runReleaseRollback(opts = {}) {
     if (part === "hosting" && reuploadRelease && !fs.existsSync(path.join(archiveDir, "admin-release"))) {
       return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含 admin-release 子目录` };
     }
+    if (part === "workstation" && !manifest.workstationReleaseId) {
+      return { ok: false, blockedAt: "archive_missing_target", releaseId, target, envId, dryRun, confirmed, steps, plan: [], executed: [], error: `归档 ${releaseId} 不包含 workstationReleaseId 目标快照` };
+    }
   }
 
   const wsReleaseId = manifest.workstationReleaseId || releaseId;
@@ -390,28 +400,34 @@ export function runReleaseRollback(opts = {}) {
 
   const executed = [];
   for (const item of plan) {
-    let cloudBackupDir = null;
+    let res;
     if (item.name === "rollback_fn") {
       const parent = path.dirname(cloudDistDir);
-      fs.mkdirSync(parent, { recursive: true });
-      if (fs.existsSync(cloudDistDir)) {
-        cloudBackupDir = path.join(parent, `.wxtz-api.pre-rollback-${process.pid}-${Date.now()}`);
-        fs.renameSync(cloudDistDir, cloudBackupDir);
+      let cloudBackupDir = null;
+      try {
+        fs.mkdirSync(parent, { recursive: true });
+        if (fs.existsSync(cloudDistDir)) {
+          cloudBackupDir = path.join(parent, `.wxtz-api.pre-rollback-${process.pid}-${Date.now()}`);
+          fs.renameSync(cloudDistDir, cloudBackupDir);
+        }
+        copyDirDereference(path.join(archiveDir, "cloud"), cloudDistDir);
+        res = runCmd(item.cmd, item.args, { cwd: rootDir });
+      } catch (err) {
+        fs.rmSync(cloudDistDir, { recursive: true, force: true });
+        if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
+        steps.push({ name: item.name, status: "failed" });
+        return { ok: false, blockedAt: item.name, releaseId, archiveDir, target, envId, dryRun: false, confirmed: true, steps, plan, executed, error: `回滚云包切换异常：${err instanceof Error ? err.message : String(err)}` };
       }
-      copyDirDereference(path.join(archiveDir, "cloud"), cloudDistDir);
-    }
-
-    const res = runCmd(item.cmd, item.args, { cwd: rootDir });
-    executed.push({ name: item.name, cmd: item.cmd, args: item.args, status: res.status });
-
-    if (item.name === "rollback_fn") {
       if (res.status !== 0) {
         fs.rmSync(cloudDistDir, { recursive: true, force: true });
         if (cloudBackupDir && fs.existsSync(cloudBackupDir)) fs.renameSync(cloudBackupDir, cloudDistDir);
       } else if (cloudBackupDir) {
         fs.rmSync(cloudBackupDir, { recursive: true, force: true });
       }
+    } else {
+      res = runCmd(item.cmd, item.args, { cwd: rootDir });
     }
+    executed.push({ name: item.name, cmd: item.cmd, args: item.args, status: res.status });
     if (item.name === "rollback_hosting_entry" && res.status === 0 && fs.existsSync(adminDistDir)) {
       fs.copyFileSync(path.join(archiveDir, "admin-entry/index.html"), path.join(adminDistDir, "index.html"));
       fs.copyFileSync(path.join(archiveDir, "admin-entry/release.json"), path.join(adminDistDir, "release.json"));

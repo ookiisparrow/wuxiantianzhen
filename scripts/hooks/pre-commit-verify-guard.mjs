@@ -937,7 +937,7 @@ function parseBareWorkstationSymlinkMutation(tokens) {
   const cmdBase = path.basename(tokens[idx]).toLowerCase();
   if (!SYMLINK_MUTATION_CMDS.has(cmdBase)) return null;
   for (let i = idx + 1; i < tokens.length; i += 1) {
-    const norm = tokens[i].replace(/\\/g, "/").replace(/\/+$/, "");
+    const norm = path.posix.normalize(tokens[i].replace(/\\/g, "/")).replace(/\/+$/, "");
     if (/(?:^|\/)\.wxtz-workstation\/current$/.test(norm)) {
       return cmdBase;
     }

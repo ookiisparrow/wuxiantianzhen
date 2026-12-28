@@ -212,7 +212,7 @@ function readWorkstationToken(statePath, explicitToken) {
   return "";
 }
 
-async function checkWorkstationDrain({ statePath, walPath, token, statusUrl, fetchFn = fetch, forceDrainCheck = false }) {
+async function checkWorkstationDrain({ statePath, walPath, token, statusUrl, fetchFn = fetch, forceDrainCheck = false, portCheckFn = getListeningPidsOnPort }) {
   const wal = readWalCheck(walPath);
   if (wal.walError) return evaluateWorkstationDrainSafety({ walError: wal.walError, statusHttpOk: false });
   const earlyWal = evaluateWorkstationDrainSafety({ walEntries: wal.walEntries, statusHttpOk: true, statusPayload: { running: false } });
@@ -227,8 +227,19 @@ async function checkWorkstationDrain({ statePath, walPath, token, statusUrl, fet
     }
     const payload = await res.json();
     return evaluateWorkstationDrainSafety({ walEntries: wal.walEntries, statusHttpOk: true, statusPayload: payload });
-  } catch {
-    return evaluateWorkstationDrainSafety({ walEntries: wal.walEntries, statusHttpOk: false, allowOffline: !forceDrainCheck });
+  } catch (err) {
+    const errCode = err && typeof err === "object"
+      ? (err.code ?? (err.cause && typeof err.cause === "object" ? err.cause.code : undefined))
+      : undefined;
+    const isConnRefused = errCode === "ECONNREFUSED";
+    const parsedPort = (() => { try { return Number(new URL(statusUrl).port) || null; } catch { return null; } })();
+    const listening = parsedPort ? portCheckFn(parsedPort) : null;
+    const definitelyOffline = isConnRefused && (!Array.isArray(listening) || listening.length === 0);
+    return evaluateWorkstationDrainSafety({
+      walEntries: wal.walEntries,
+      statusHttpOk: false,
+      allowOffline: !forceDrainCheck && definitelyOffline,
+    });
   }
 }
 
@@ -326,9 +337,11 @@ export async function deployWorkstationRelease(opts = {}) {
   const releaseDir = path.join(releasesDir, releaseId);
   const previousTarget = readCurrentLinkTarget(currentLink);
 
+  const previousLink = path.join(wsHome, "previous");
   const drain = await checkWorkstationDrain({
     statePath, walPath, token: opts.token, statusUrl,
     fetchFn: opts.fetchFn, forceDrainCheck: Boolean(opts.forceDrainCheck),
+    ...(opts.portCheckFn ? { portCheckFn: opts.portCheckFn } : {}),
   });
   if (!drain.ok) {
     throw new Error(`WORKSTATION_NOT_DRAINED: ${drain.reason}`);
@@ -352,6 +365,9 @@ export async function deployWorkstationRelease(opts = {}) {
     }
   }
   atomicSwitchSymlink(currentLink, releaseDir);
+  if (previousTarget && path.resolve(previousTarget) !== path.resolve(releaseDir) && fs.existsSync(previousTarget)) {
+    atomicSwitchSymlink(previousLink, previousTarget);
+  }
 
   if (!skipRestart) {
     const restartFn = opts.restartFn ?? (() => cmdRestart([SERVICES.workstation]));
@@ -376,19 +392,16 @@ export async function rollbackWorkstationRelease(opts = {}) {
   const statePath = opts.statePath ?? path.join(wsHome, "workstation-state.json");
   const walPath = opts.walPath ?? `${statePath}.dispatch-wal.json`;
   const statusUrl = opts.statusUrl ?? SERVICES.workstation.statusUrl;
+  const previousLink = path.join(wsHome, "previous");
   const previousTarget = readCurrentLinkTarget(currentLink);
 
   let targetReleaseId = opts.to ? sanitizeReleaseId(opts.to) : "";
   if (!targetReleaseId) {
-    const dirs = fs.existsSync(releasesDir)
-      ? fs.readdirSync(releasesDir, { withFileTypes: true })
-          .filter((d) => d.isDirectory())
-          .map((d) => ({ name: d.name, abs: path.resolve(releasesDir, d.name), mtimeMs: fs.statSync(path.join(releasesDir, d.name)).mtimeMs }))
-          .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name))
-      : [];
-    const candidate = dirs.find((d) => d.abs !== previousTarget);
-    if (!candidate) throw new Error(`未找到可回滚的历史工作站快照（${releasesDir}）`);
-    targetReleaseId = candidate.name;
+    const recordedPrev = readCurrentLinkTarget(previousLink);
+    if (!recordedPrev || recordedPrev === previousTarget || !fs.existsSync(recordedPrev)) {
+      throw new Error(`未记录可回滚的 previous 工作站快照（请显式传 --to <releaseId>）：${previousLink}`);
+    }
+    targetReleaseId = sanitizeReleaseId(path.basename(recordedPrev));
   }
   const targetDir = path.join(releasesDir, targetReleaseId);
   if (!fs.existsSync(targetDir)) throw new Error(`目标工作站快照不存在：${targetDir}`);
@@ -396,6 +409,7 @@ export async function rollbackWorkstationRelease(opts = {}) {
   const drain = await checkWorkstationDrain({
     statePath, walPath, token: opts.token, statusUrl,
     fetchFn: opts.fetchFn, forceDrainCheck: Boolean(opts.forceDrainCheck),
+    ...(opts.portCheckFn ? { portCheckFn: opts.portCheckFn } : {}),
   });
   if (!drain.ok) throw new Error(`WORKSTATION_NOT_DRAINED: ${drain.reason}`);
   if (opts.dryRun) {
@@ -414,6 +428,9 @@ export async function rollbackWorkstationRelease(opts = {}) {
       }
       throw err;
     }
+  }
+  if (!opts.to && fs.existsSync(previousLink)) {
+    try { fs.unlinkSync(previousLink); } catch {}
   }
   return { ok: true, dryRun: false, releaseId: targetReleaseId, targetDir, currentLink, previousTarget, drain };
 }
@@ -463,9 +480,18 @@ async function cmdInstall(targets) {
   fs.mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
   fs.mkdirSync(LOG_DIR, { recursive: true });
   for (const svc of targets) {
-    if (svc.isolatedRelease && !readCurrentLinkTarget(WORKSTATION_CURRENT_LINK)) {
-      await deployWorkstationRelease({ skipRestart: true });
-    } else if (!svc.isolatedRelease) {
+    if (svc.isolatedRelease) {
+      const repoEnvFile = path.join(REPO_ROOT, ".env.local");
+      const wsEnvFile = path.join(WORKSTATION_HOME, ".env.local");
+      if (!fs.existsSync(wsEnvFile) && fs.existsSync(repoEnvFile)) {
+        fs.mkdirSync(WORKSTATION_HOME, { recursive: true });
+        fs.copyFileSync(repoEnvFile, wsEnvFile);
+        fs.chmodSync(wsEnvFile, 0o600);
+      }
+      if (!readCurrentLinkTarget(WORKSTATION_CURRENT_LINK)) {
+        await deployWorkstationRelease({ skipRestart: true });
+      }
+    } else {
       execFileSync(NODE_BIN, [path.join(REPO_ROOT, "scripts", "link-workspaces.mjs")], { stdio: "inherit" });
     }
     const p = plistPathFor(svc);
@@ -539,6 +565,12 @@ async function cmdUninstall(targets) {
   }
 }
 
+function requireFlagValue(args, idx, flag) {
+  const next = args[idx + 1];
+  if (!next || next.startsWith("--")) throw new Error(`参数 ${flag} 缺少有效值`);
+  return next;
+}
+
 function parseReleaseFlags(args) {
   const out = { ref: "HEAD", releaseId: undefined, to: undefined, dryRun: false, skipRestart: false, keep: 5, forceDrainCheck: false };
   for (let i = 0; i < args.length; i += 1) {
@@ -546,11 +578,16 @@ function parseReleaseFlags(args) {
     if (a === "--dry-run") out.dryRun = true;
     else if (a === "--skip-restart") out.skipRestart = true;
     else if (a === "--force-drain-check") out.forceDrainCheck = true;
-    else if (a === "--ref" && args[i + 1]) out.ref = args[++i];
-    else if (a === "--release-id" && args[i + 1]) out.releaseId = args[++i];
-    else if (a === "--to" && args[i + 1]) out.to = args[++i];
-    else if (a === "--keep" && args[i + 1]) out.keep = Number(args[++i]);
-    else throw new Error(`未知参数: ${a}`);
+    else if (a === "--ref") { out.ref = requireFlagValue(args, i, a); i += 1; }
+    else if (a === "--release-id") { out.releaseId = requireFlagValue(args, i, a); i += 1; }
+    else if (a === "--to") { out.to = requireFlagValue(args, i, a); i += 1; }
+    else if (a === "--keep") {
+      const rawKeep = requireFlagValue(args, i, a);
+      const n = Number(rawKeep);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`无效的 --keep 值: "${rawKeep}"（须为 >= 1 的整数）`);
+      out.keep = n;
+      i += 1;
+    } else throw new Error(`未知参数: ${a}`);
   }
   return out;
 }

@@ -272,6 +272,15 @@ export function runReleaseDeploy(opts = {}) {
 
   const releasesRoot = path.join(rootDir, RELEASES_ROOT_REL);
   const archiveTargets = target === "all" ? ["fn", "hosting", "workstation"] : [target];
+  const resolvePrevWorkstationId = (hist) => {
+    const nonRollback = hist.filter((h) => h && h.kind !== "rollback");
+    for (let i = nonRollback.length - 1; i >= 0; i -= 1) {
+      if (typeof nonRollback[i].workstationReleaseId === "string" && nonRollback[i].workstationReleaseId.trim()) {
+        return nonRollback[i].workstationReleaseId.trim();
+      }
+    }
+    return null;
+  };
   let archiveDone = false;
   const runArchiveIfReady = () => {
     if (archiveDone || !archiveReleaseFn) return null;
@@ -279,14 +288,14 @@ export function runReleaseDeploy(opts = {}) {
     archiveDone = true;
     try {
       const history = readReleaseHistory(releasesRoot);
-      const prev = history.filter((h) => h && h.kind !== "rollback").at(-1);
+      const prevWorkstationId = resolvePrevWorkstationId(history);
       archiveReleaseFn({
         rootDir,
         releaseMeta,
         targets: archiveTargets,
         envId,
-        workstationPrevReleaseId: prev?.workstationReleaseId ?? null,
-        workstationReleaseId: archiveTargets.includes("workstation") ? releaseMeta.releaseId : null,
+        workstationPrevReleaseId: prevWorkstationId,
+        workstationReleaseId: archiveTargets.includes("workstation") ? releaseMeta.releaseId : prevWorkstationId,
         releasesRoot,
       });
       steps.push({ name: "archive_release", status: "passed" });
@@ -322,6 +331,7 @@ export function runReleaseDeploy(opts = {}) {
   if (recordHistoryFn) {
     const history = readReleaseHistory(releasesRoot);
     const prev = history.filter((h) => h && h.kind !== "rollback" && h.releaseId !== releaseMeta.releaseId).at(-1);
+    const prevWorkstationId = resolvePrevWorkstationId(history);
     recordHistoryFn(releasesRoot, {
       kind: "deploy",
       releaseId: releaseMeta.releaseId,
@@ -331,7 +341,8 @@ export function runReleaseDeploy(opts = {}) {
       targets: archiveTargets,
       envId,
       previousReleaseId: prev?.releaseId ?? null,
-      workstationReleaseId: archiveTargets.includes("workstation") ? releaseMeta.releaseId : null,
+      workstationPrevReleaseId: prevWorkstationId,
+      workstationReleaseId: archiveTargets.includes("workstation") ? releaseMeta.releaseId : prevWorkstationId,
       deployedAt: new Date().toISOString(),
     });
   }

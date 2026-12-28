@@ -58,6 +58,8 @@ type ReleaseDeployModule = {
     tcbBin?: string;
     releaseMeta?: { version: string; gitSha: string; releaseId: string };
     afterFnDeployHook?: (ctx: { envId: string; target: string }) => { ok: boolean; error?: string };
+    archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
+    recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
   }) => ReleaseDeployResult;
@@ -88,6 +90,8 @@ type RollbackModule = {
     adminDistDir?: string;
     nodeBin?: string;
     tcbBin?: string;
+    archiveReleaseFn?: (opts: Record<string, unknown>) => unknown;
+    recordHistoryFn?: (releasesRoot: string, entry: Record<string, unknown>) => unknown;
     checkDeployConfigExists?: (dir: string) => boolean;
     runCmd?: (cmd: string, args: string[], ctx: { cwd: string }) => CmdResult;
   }) => ReleaseDeployResult & { releaseId?: string };
@@ -393,6 +397,43 @@ test("release-deploy executes ordered indexes->fn->hosting->workstation deploy c
   assert.equal(probeRunner.calls.some((c) => c.args.includes("hosting")), false);
   assert.equal(probeRunner.calls.some((c) => c.args.includes("deploy-release")), false);
 
+  // Non-workstation deploy carries forward workstationReleaseId across A -> fn(B) -> workstation(C)
+  const histTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ws-carry-"));
+  try {
+    const history: Array<Record<string, unknown>> = [];
+    const archiveCalls: Array<Record<string, unknown>> = [];
+    const stepMeta = [
+      { target: "workstation", meta: { version: "1.1.0", gitSha: "aaa1111", releaseId: "1.1.0-aaa1111" } },
+      { target: "fn", meta: { version: "1.1.0", gitSha: "bbb2222", releaseId: "1.1.0-bbb2222" } },
+      { target: "workstation", meta: { version: "1.1.0", gitSha: "ccc3333", releaseId: "1.1.0-ccc3333" } },
+    ];
+    for (const s of stepMeta) {
+      const r = releaseMod.runReleaseDeploy({
+        rootDir: histTmp,
+        target: s.target,
+        confirmProdRelease: true,
+        envId: "cloud1-d8g0zdtwsc86f0ed8",
+        releaseMeta: s.meta,
+        nodeBin: "node",
+        tcbBin: "tcb",
+        checkDeployConfigExists: () => true,
+        runCmd: makeFakeRunner().runCmd,
+        archiveReleaseFn: (a) => { archiveCalls.push(a); },
+        recordHistoryFn: (dir, entry) => {
+          history.push(entry);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.appendFileSync(path.join(dir, "history.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
+        },
+      });
+      assert.equal(r.ok, true);
+    }
+    assert.equal(history[1]?.workstationReleaseId, "1.1.0-aaa1111");
+    assert.equal(history[2]?.workstationPrevReleaseId, "1.1.0-aaa1111");
+    assert.equal(archiveCalls[2]?.workstationPrevReleaseId, "1.1.0-aaa1111");
+  } finally {
+    fs.rmSync(histTmp, { recursive: true, force: true });
+  }
+
   assert.throws(() => releaseMod.parseCliArgs(["--target", "bogus"]));
   assert.throws(() => releaseMod.parseCliArgs(["--allow-unverified-ci"]));
   assert.throws(() => releaseMod.parseCliArgs(["--unknown-flag"]));
@@ -471,6 +512,34 @@ test("release-rollback verifies archive SHA-256, rejects tampering, and restores
     assert.equal(failedRb.ok, false);
     assert.equal(failedRb.blockedAt, "rollback_fn");
     assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'new';\n");
+
+    // Thrown error during rollback_fn restores original liveCloud directory
+    const throwRb = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-aaaa111", target: "fn", confirmRollback: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+      checkDeployConfigExists: () => true,
+      runCmd: () => { throw new Error("disk error"); },
+    });
+    assert.equal(throwRb.ok, false);
+    assert.equal(throwRb.blockedAt, "rollback_fn");
+    assert.equal(fs.readFileSync(path.join(liveCloud, "index.js"), "utf8"), "export const v = 'new';\n");
+
+    // Archive missing workstation target is rejected before running plan
+    rollbackMod.archiveReleaseArtifacts({
+      rootDir: tmp,
+      releaseMeta: { version: "1.1.0", gitSha: "ffff0000000", releaseId: "1.1.0-ffff000" },
+      targets: ["fn"],
+      envId: "cloud1-d8g0zdtwsc86f0ed8",
+      workstationReleaseId: null,
+      cloudDistDir: cloudSrc,
+      releasesRoot,
+    });
+    const noWs = rollbackMod.runReleaseRollback({
+      rootDir: tmp, releasesRoot, to: "1.1.0-ffff000", target: "workstation", confirmRollback: true,
+      cloudDistDir: liveCloud, adminDistDir: adminDist, nodeBin: "node", tcbBin: "tcb",
+    });
+    assert.equal(noWs.ok, false);
+    assert.equal(noWs.blockedAt, "archive_missing_target");
 
     // Successful rollback executes hosting entry -> fn -> workstation
     const okRunner = makeFakeRunner();
@@ -561,17 +630,30 @@ test("manage-daemons decouples workstation plist, blocks unsafe WAL/busy switche
     );
     assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d1.releaseDir));
 
-    // Clear WAL -> deploy v2 -> rollback to v1
+    // Clear WAL -> timeout fetch fails closed -> deploy v2 -> bare rollback uses previous once and refuses toggle back to R2
     fs.writeFileSync(walPath, "[]", "utf8");
+    const timeoutFetch = async () => { throw Object.assign(new Error("aborted"), { name: "TimeoutError" }); };
+    await assert.rejects(
+      () => daemonMod.deployWorkstationRelease({ repoRoot: repo, workstationHome: wsHome, ref: sha2, walPath, fetchFn: timeoutFetch, skipRestart: true }),
+      /WORKSTATION_NOT_DRAINED/,
+    );
     const d2 = await daemonMod.deployWorkstationRelease({
       repoRoot: repo, workstationHome: wsHome, ref: sha2, walPath, fetchFn: idleFetch, skipRestart: true,
     });
     assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d2.releaseDir));
     const rb = await daemonMod.rollbackWorkstationRelease({
-      workstationHome: wsHome, to: d1.releaseId, walPath, fetchFn: idleFetch, skipRestart: true,
+      workstationHome: wsHome, walPath, fetchFn: idleFetch, skipRestart: true,
     });
     assert.equal(rb.releaseId, d1.releaseId);
     assert.equal(fs.realpathSync(path.join(wsHome, "current")), fs.realpathSync(d1.releaseDir));
+    await assert.rejects(
+      () => daemonMod.rollbackWorkstationRelease({ workstationHome: wsHome, walPath, fetchFn: idleFetch, skipRestart: true }),
+      /previous/,
+    );
+    for (const badArgs of [["deploy-release", "--keep", "abc"], ["deploy-release", "--keep", "-1"], ["deploy-release", "--keep", "--dry-run"]]) {
+      const cli = spawnSync(process.execPath, [DAEMON_SCRIPT, ...badArgs], { encoding: "utf8" });
+      assert.notEqual(cli.status, 0);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
