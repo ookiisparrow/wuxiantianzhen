@@ -27,6 +27,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .fx-e, .modal-foot { justify-content: flex-end; }
 .col, .fld, .card, .sub-panel, .field, .task-card, .task-cards-stack, .details-body { display: flex; flex-direction: column; gap: 8px; }
 .fld, .field { gap: 4px; min-width: 0; }
+.inline-fld { display: inline-flex; flex-direction: column; gap: 3px; min-width: 0; }
+.inline-fld-lbl { font-size: 11px; font-weight: 500; color: var(--ink-sub); line-height: 1.25; }
+.inline-fld-row { align-items: flex-end; }
 .g4 { gap: 4px; } .g6 { gap: 6px; } .g10 { gap: 10px; } .g12 { gap: 12px; } .g16 { gap: 16px; }
 .p16 { padding: 16px; } .p14 { padding: 14px 16px; }
 .f1 { flex: 1; } .min0 { min-width: 0; } .shrink0 { flex-shrink: 0; } .w100 { width: 100%; }

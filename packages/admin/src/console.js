@@ -443,9 +443,6 @@ const CHANGE_BY_ID = /** @type {Record<string, (el: HTMLInputElement | HTMLSelec
   selBagQty: (el) => { STATE.bagBindQty = Number(el.value || 50); renderAll(); },
   selProdShip: (el) => { STATE.prod.shipMode = el.value; saveProductDraftLocally(); patchProductDerivedUI(); },
   selProdPubMode: (el) => { STATE.prod.publishMode = el.value; saveProductDraftLocally(); },
-  chkProdZeroProfit: (el) => { STATE.prod.isZeroProfitSku = isChk(el); commitProd(); },
-  chkProdCustom: (el) => { STATE.prod.enableCustom = isChk(el); commitProd(); },
-  chkProdAutoSyncStock: (el) => { STATE.prod.autoSyncDoudianStock = isChk(el); commitProd(); },
   chkProdCreator: (el) => { STATE.prod.isCreatorCollab = isChk(el); commitProd(); },
   chkAuthPersist30d: (el) => { STATE.authIssue30dDevice = isChk(el); },
 });
