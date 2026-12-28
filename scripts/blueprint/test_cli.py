@@ -583,6 +583,170 @@ class TestBlueprintCloudCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             cli.extract_receipt_json('{"cardId": "C1", "status": "bogus", "summary": "bad"}')
 
+    def test_verify_merged_receipt_overwrites_spoofed_sha_url_and_fails_closed_without_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def auth_runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if "view" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "state": "MERGED",
+                        "url": "https://github.com/real/repo/pull/77",
+                        "headRefOid": "realhead1111",
+                        "mergeCommit": {"oid": "realmerge2222"},
+                        "files": [{"path": "scripts/blueprint/c1.py"}],
+                    }), "")
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "realmerge2222\n", "")
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return cli.CmdResult(0, "", "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            ver = cli.verify_merged_receipt(
+                root,
+                {
+                    "cardId": "C1",
+                    "status": "merged",
+                    "prNumber": 77,
+                    "prUrl": "https://evil.example/fake/77",
+                    "headSha": "fakehead",
+                    "mergedSha": "fakemerge",
+                    "summary": "spoofed",
+                },
+                prev_origin_main_sha=None,
+                runner=auth_runner,
+            )
+            self.assertEqual(ver["status"], "merged")
+            self.assertEqual(ver["prUrl"], "https://github.com/real/repo/pull/77")
+            self.assertEqual(ver["headSha"], "realhead1111")
+            self.assertEqual(ver["mergedSha"], "realmerge2222")
+
+            def missing_anchor_runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if "view" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "state": "MERGED",
+                        "mergeCommit": None,
+                        "files": [{"path": "scripts/blueprint/c1.py"}],
+                    }), "")
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "aaaa1111\n", "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            ver_fail = cli.verify_merged_receipt(
+                root,
+                {"cardId": "C1", "status": "merged", "prNumber": 78, "summary": "missing merge oid and prev sha"},
+                prev_origin_main_sha=None,
+                runner=missing_anchor_runner,
+            )
+            self.assertEqual(ver_fail["status"], "failed")
+            self.assertIn("未落入最新 origin/main", ver_fail["blockedReason"])
+
+    def test_cross_repo_fork_pr_is_blocked_in_plan_and_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = _make_manifest([_make_card("C1", branch="feat/c1")])
+            _setup_fake_repo(root, manifest)
+            fork_pr = [
+                {
+                    "number": 88,
+                    "title": "fork pr with same branch",
+                    "url": "https://github.com/o/r/pull/88",
+                    "headRefName": "feat/c1",
+                    "isCrossRepository": True,
+                }
+            ]
+
+            def runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "aaaa1111\n", "")
+                if cmd[-3:] == ["gh", "auth", "status"]:
+                    return cli.CmdResult(0, "ok\n", "")
+                if "list" in cmd:
+                    return cli.CmdResult(0, json.dumps(fork_pr), "")
+                if cmd[:2] == ["git", "show"]:
+                    return cli.CmdResult(0, json.dumps(manifest), "")
+                if "view" in cmd and "88" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "number": 88,
+                        "headRefOid": "bbbb2222",
+                        "headRefName": "feat/c1",
+                        "isCrossRepository": True,
+                        "isDraft": False,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                    }), "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            res = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=True,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(res["action"], "stop")
+            self.assertEqual(res["brake"]["code"], "OPEN_PR_EXISTS")
+
+            inspected = cli.inspect_owned_pr(root, 88, "feat/c1", runner=runner)
+            self.assertFalse(inspected["readyToMerge"])
+            self.assertIn("isCrossRepository=true", inspected["reason"])
+
+    def test_plan_resume_clears_stale_last_brake_for_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = _make_manifest([_make_card("C1")])
+            _setup_fake_repo(root, manifest)
+            state: dict[str, Any] = {
+                "open_prs": [
+                    {"number": 99, "title": "foreign", "url": "https://github.com/o/r/pull/99", "headRefName": "fix/other"}
+                ]
+            }
+
+            def runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "aaaa1111\n", "")
+                if cmd[-3:] == ["gh", "auth", "status"]:
+                    return cli.CmdResult(0, "ok\n", "")
+                if "list" in cmd:
+                    return cli.CmdResult(0, json.dumps(state["open_prs"]), "")
+                if cmd[:2] == ["git", "show"]:
+                    return cli.CmdResult(0, json.dumps(manifest), "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            stopped = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=True,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(stopped["brake"]["code"], "OPEN_PR_EXISTS")
+
+            state["open_prs"] = []
+            resumed = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(resumed["action"], "execute_card")
+
+            summary = cli.render_session_summary(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                runner=runner,
+            )
+            self.assertFalse(summary["brake"]["stop"])
+            self.assertNotIn("OPEN_PR_EXISTS", summary["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

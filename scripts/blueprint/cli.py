@@ -242,7 +242,7 @@ def run_preflight(
         pr_res = _run_with_node(
             repo_root,
             runner,
-            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName"],
+            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName,isCrossRepository"],
         )
         if not pr_res.ok:
             preflight_error = f"gh pr list 失败：{pr_res.stderr.strip() or pr_res.stdout.strip()}"
@@ -285,7 +285,7 @@ def inspect_owned_pr(
             "view",
             str(pr_number),
             "--json",
-            "number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus",
+            "number,headRefOid,headRefName,isCrossRepository,isDraft,mergeable,mergeStateStatus",
         ],
     )
     if not view_res.ok:
@@ -310,6 +310,15 @@ def inspect_owned_pr(
         }
 
     head_sha = pr_info.get("headRefOid")
+    if pr_info.get("isCrossRepository") is True:
+        return {
+            "prNumber": pr_number,
+            "headSha": head_sha,
+            "readyToMerge": False,
+            "ciState": "unknown",
+            "reviewState": "unknown",
+            "reason": f"PR #{pr_number} 来自跨仓库 Fork（isCrossRepository=true），拒绝按自有分支 PR 自动续接",
+        }
     actual_branch = str(pr_info.get("headRefName") or "")
     if actual_branch != expected_branch:
         return {
@@ -594,12 +603,12 @@ def verify_merged_receipt(
         ]
 
     merge_commit = pr_data.get("mergeCommit") if isinstance(pr_data.get("mergeCommit"), dict) else {}
-    merge_oid = merge_commit.get("oid") if isinstance(merge_commit.get("oid"), str) else None
-    if merge_oid and not updated.get("mergedSha"):
+    merge_oid = merge_commit.get("oid") if isinstance(merge_commit.get("oid"), str) and merge_commit["oid"].strip() else None
+    if merge_oid:
         updated["mergedSha"] = merge_oid
-    if isinstance(pr_data.get("url"), str) and not updated.get("prUrl"):
+    if isinstance(pr_data.get("url"), str) and pr_data["url"].strip():
         updated["prUrl"] = pr_data["url"]
-    if isinstance(pr_data.get("headRefOid"), str) and not updated.get("headSha"):
+    if isinstance(pr_data.get("headRefOid"), str) and pr_data["headRefOid"].strip():
         updated["headSha"] = pr_data["headRefOid"]
 
     pr_state = str(pr_data.get("state") or "")
@@ -629,7 +638,7 @@ def verify_merged_receipt(
     elif prev_origin_main_sha:
         advanced = bool(new_origin_main and new_origin_main != prev_origin_main_sha)
     else:
-        advanced = True
+        advanced = False
 
     if not advanced:
         updated["status"] = "failed"
@@ -782,7 +791,15 @@ def plan_next_step(
         max_parallel=1,
         only_ids=effective_only_ids,
     )
-    owned_prs, foreign_prs = planner.classify_open_prs(preflight["openPrs"], next_wave_all)
+    same_repo_prs = [p for p in preflight["openPrs"] if not (isinstance(p, dict) and p.get("isCrossRepository") is True)]
+    cross_repo_prs = [p for p in preflight["openPrs"] if isinstance(p, dict) and p.get("isCrossRepository") is True]
+    owned_prs, same_repo_foreign = planner.classify_open_prs(same_repo_prs, next_wave_all)
+    foreign_prs = [*same_repo_foreign, *cross_repo_prs]
+
+    def _clear_last_brake() -> None:
+        if not dry_run:
+            session["lastBrake"] = {"stop": False, "code": None, "reason": "ok", "details": {}}
+            _save_session(_session_path(repo_root, blueprint_id), session)
 
     if dry_run:
         brake = _eval_brakes(
@@ -793,6 +810,14 @@ def plan_next_step(
             gh_auth_ok=bool(preflight.get("ghAuthOk", True)),
             gh_auth_error=preflight.get("ghAuthError"),
         )
+        if not brake.get("stop") and cross_repo_prs:
+            pr_nums = [str(p.get("number", "?")) for p in cross_repo_prs]
+            brake = {
+                "stop": True,
+                "code": "OPEN_PR_EXISTS",
+                "reason": f"检测到跨仓库 Fork Open PR（#{', #'.join(pr_nums)}），已拦截防止误接。",
+                "details": {"openPrs": cross_repo_prs},
+            }
         payload = _stop_payload(brake, next_wave=next_wave_all)
         payload["ownedPrs"] = [
             {"cardId": c["id"], "prNumber": p.get("number"), "url": p.get("url")} for c, p in owned_prs
@@ -852,6 +877,7 @@ def plan_next_step(
             return _stop_payload(resume_brake)
 
         if action_kind == "merge":
+            _clear_last_brake()
             prompt = planner.render_merge_owned_pr_prompt(
                 card,
                 active_manifest,
@@ -887,6 +913,7 @@ def plan_next_step(
             pr_url=owned_pr.get("url"),
             blocked_reason=str(pr_status.get("reason") or ""),
         )
+        _clear_last_brake()
         prompt = planner.render_card_prompt(
             card,
             active_manifest,
@@ -941,6 +968,7 @@ def plan_next_step(
     if brake["stop"]:
         return _stop_payload(brake, next_wave=next_wave)
     if not next_wave:
+        _clear_last_brake()
         if db_path.is_file():
             planner.export_run_tsv(db_path, blueprint_id, tsv_path)
         return {
@@ -968,6 +996,7 @@ def plan_next_step(
         next_attempt,
         status="running",
     )
+    _clear_last_brake()
     prompt = planner.render_card_prompt(
         card,
         active_manifest,
