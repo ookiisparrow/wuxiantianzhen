@@ -7,9 +7,9 @@ import {
 } from "./f3b3Core.js";
 import {
   badge, btn, btnSet, byId, cardBox, copyPill, emptyRow, fldGrid, fldIn, foldBox, fx6, getActivePart,
-  getSelectedYarns, getSettingsDefaults, getWsScheduleDefaults, grpRow, isPackageEligibleForManualHold, optList,
-  popBtn, readyStats, renderUnauthedCard, renderWorkstationExceptionActionsSafe, ri, segBar,
-  selBox, subBox, swBtn, taskCard,
+  getSelectedYarns, getSettingsDefaults, getWsScheduleDefaults, grpRow, isPackageEligibleForManualHold,
+  labeledInput, optList, popBtn, readyStats, renderUnauthedCard, renderWorkstationExceptionActionsSafe,
+  ri, segBar, selBox, subBox, swBtn, taskCard,
 } from "./views/viewHelpers.js";
 import { renderCsvView, renderSettingsHub } from "./views/settingsViews.js";
 
@@ -316,7 +316,12 @@ function renderAftersaleKanbanView() {
         <div class="q-sub">外部单号：${(c.externalOrderIds || []).join(" / ") || pid}${contact ? ` · ${contact}` : ""}</div>
         ${c.aftersaleNote ? html`<div class="q-sub c-mid">说明：${c.aftersaleNote}</div>` : ""}
         <div class="fx g6">
-          <input id="asTrack_${pid}" class="grouped-input fs-xs" style="width:210px;height:30px;padding:4px 8px;border-radius:6px" placeholder="登记买家退回运单号…" value="${c.aftersaleReturnTrackingNo || ""}" />
+          ${labeledInput(
+            `asTrack_${pid}`,
+            "买家退回运单号",
+            html`<input id="asTrack_${pid}" class="grouped-input fs-xs" style="width:210px;height:30px;padding:4px 8px;border-radius:6px" placeholder="登记买家退回运单号…" value="${c.aftersaleReturnTrackingNo || ""}" />`,
+            { srOnlyLabel: true },
+          )}
           ${btn("btn-ghost btn-xs", "保存退回单号", html`data-as-save-track="${pid}"`)}
           ${c.safeProofText ? btn("btn-soft btn-xs", "复制无敏话术", html`data-copy-txt="${c.safeProofText}" data-copy-lbl="无敏举证话术"`) : ""}</div>
         <div class="fx g6 bt" style="padding-top:6px">${btnSet(mkBtns(pid))}</div>`);
@@ -389,7 +394,12 @@ function renderCsView() {
     </section>
     <aside class="pane-box col" style="padding:11px 12px" aria-label="订单履约透视卡">
       <div class="sec-lbl"><span>抖店订单 X 光履约透视</span>${badge("b-muted", "只读无敏")}</div>
-      <div class="filter-bar"><input id="inpCsLookupOrder" class="f1" value="${STATE.csLookupQuery || ""}" placeholder="输入抖店订单号查询…" />${btn("btn-soft btn-xs", "透视", html`id="btnCsLookupOrder"`)}</div>
+      <div class="filter-bar">${labeledInput(
+        "inpCsLookupOrder",
+        "抖店订单号",
+        html`<input id="inpCsLookupOrder" class="f1" value="${STATE.csLookupQuery || ""}" placeholder="输入抖店订单号查询…" />`,
+        { srOnlyLabel: true },
+      )}${btn("btn-soft btn-xs", "透视", html`id="btnCsLookupOrder"`)}</div>
       ${card ? html`${csRow("查询结果", html`<strong>${card.found ? (card.externalOrderId || "命中") : "未找到对应订单"}</strong>`)}${card.found ? html`${csRow("包裹状态", html`<strong class="c-brand">${card.packageStatus || "-"}</strong>`)}
           ${csRow("匿名手艺人（无敏）", html`<strong>${[card.weaverRegion, card.weaverNo].filter(Boolean).join(" · ") || "待派单"}</strong>`)}
           ${btn("btn-soft btn-sm", "一键复制无敏举证", html`data-copy-txt="${card.safeProofText || `订单 ${card.externalOrderId || ""} 当前状态：${card.packageStatus || ""}`}" data-copy-lbl="无敏举证话术"`)}
@@ -484,7 +494,7 @@ function renderProductStudioView() {
             </div>
           </div>
           ${prodSwitches.map(([lid, lbl, cid, on]) => grpRow(
-            html`<span id="${lid}" class="grouped-row-label">${lbl}</span><input type="checkbox" id="${cid}" class="sr-only"${on ? html` checked` : ""} />`,
+            html`<span id="${lid}" class="grouped-row-label">${lbl}</span>`,
             swBtn(on, html`aria-labelledby="${lid}" data-prod-switch="${cid}"`),
           ))}
         </div>

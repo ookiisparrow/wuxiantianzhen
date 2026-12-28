@@ -40,6 +40,21 @@ export const dlgFld = (id, lbl, ctrl) =>
 export const fldIn = (id, lbl, val, extra = null) =>
   html`<label class="fld"><span class="q-sub">${lbl}</span><input id="${id}" class="grouped-input tabular" value="${val}"${extra ? html` ${extra}` : ""} /></label>`;
 
+/**
+ * @typedef {{
+ *   srOnlyLabel?: boolean;
+ *   wrapCls?: string;
+ * }} LabeledInputOpts
+ */
+
+/** @param {string} id @param {HtmlInterpolant} label @param {HtmlInterpolant} ctrl @param {LabeledInputOpts} [opts] @returns {SafeHtml} */
+export const labeledInput = (id, label, ctrl, { srOnlyLabel = false, wrapCls = "" } = {}) => {
+  if (srOnlyLabel) {
+    return html`<label for="${id}" class="sr-only">${label}</label>${ctrl}`;
+  }
+  return html`<div class="inline-fld${wrapCls ? ` ${wrapCls}` : ""}"><label for="${id}" class="inline-fld-lbl">${label}</label>${ctrl}</div>`;
+};
+
 /** @param {ReadonlyArray<readonly [string, HtmlInterpolant, string | number] | readonly [string, HtmlInterpolant, string | number, SafeHtml]>} rows @returns {SafeHtml} */
 export const fldGrid = (rows) => html`${rows.map(([id, l, v, ex]) => fldIn(id, l, v, ex ?? null))}`;
 
