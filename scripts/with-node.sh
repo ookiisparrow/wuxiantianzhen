@@ -97,4 +97,20 @@ if [ "$1" = "node" ]; then
   exec "$NODE_BIN" "$@"
 fi
 
+if [ "$1" = "gh" ]; then
+  shift
+  GH_BIN=""
+  if [ -n "${WXTZ_GH_BIN:-}" ] && [ -x "${WXTZ_GH_BIN}" ] && [ ! -d "${WXTZ_GH_BIN}" ]; then
+    GH_BIN="${WXTZ_GH_BIN}"
+  elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/node/bin/gh" ] && [ ! -d "${HOME}/.local/node/bin/gh" ]; then
+    GH_BIN="${HOME}/.local/node/bin/gh"
+  elif command -v gh >/dev/null 2>&1; then
+    GH_BIN="$(command -v gh)"
+  else
+    echo "[with-node] ERROR: no executable gh binary found (set WXTZ_GH_BIN or install ~/.local/node/bin/gh)." >&2
+    exit 1
+  fi
+  exec "$GH_BIN" "$@"
+fi
+
 exec "$@"

@@ -46,7 +46,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
     )
     return f"""你是蓝图流水线的只读 Preflight 探针，严格禁止修改、新建或删除任何文件，禁止 checkout 分支。
 {fetch_line}
-2. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行，与 `scripts/check-remote-ci.mjs` 的 `resolveGhBinary` 一致；否则回退 `gh`），运行 `gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表。
+2. 运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
 3. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
 4. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
 5. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""
@@ -54,7 +54,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
 
 def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
     return f"""你是蓝图流水线的独立只读合入复核探针，禁止修改任何文件或 checkout 分支。
-1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `gh pr view {pr_number} --json state,mergeCommit,files`。
+1. 运行 `./scripts/with-node.sh gh pr view {pr_number} --json state,mergeCommit,files`（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`）。
 2. 运行 `git fetch origin main && git rev-parse origin/main`。
 3. 核验：PR 的 `state` 是否严格等于 `"MERGED"`，且最新 `origin/main` SHA 是否不同于 `{prev_sha}`（或已包含 `mergeCommit.oid`）。
 4. 立刻调用 `finish` 返回 verified/prState/mergeCommitSha/originMainSha/changedFiles/reason（其中 `changedFiles` 为 `files[].path` 字符串数组）。"""
@@ -62,7 +62,7 @@ def _verify_merge_prompt(pr_number: int, prev_sha: str) -> str:
 
 def _inspect_owned_pr_prompt(pr_number: int, branch: str) -> str:
     return f"""你是蓝图流水线的只读 Open PR 状态探针，禁止修改任何文件、禁止合并或关闭 PR。
-1. 优先使用 `$WXTZ_GH_BIN` 或 `$HOME/.local/node/bin/gh`（若可执行；否则回退 `gh`），运行 `gh pr view {pr_number} --json number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,comments`。
+1. 运行 `./scripts/with-node.sh gh pr view {pr_number} --json number,headRefOid,headRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup,comments`（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`）。
 2. 核对 `headRefName` 是否为 `{branch}`，并汇总：
    - `ciState`: 全部必需检查（含远端 3 项 Verify）已完成且通过为 `"success"`，仍在运行为 `"pending"`，有失败为 `"failure"`，否则 `"unknown"`。
    - `reviewState`: 针对当前 `headRefOid` 存在 `github-actions[bot]` `deepseek-*` 完整评论且 0 introduced blocker（`PASS` 或 `WARN`）为 `"clean"`，有 blocker/截断为 `"blocked"`，暂无对应评论为 `"pending"`，否则 `"unknown"`。
@@ -109,6 +109,7 @@ async def _run_dry(cfg: dict[str, Any], local_manifest: dict[str, Any]) -> str:
         max_cards_override=cfg["maxCards"],
         manifest_path=cfg["manifestPath"],
         persisted_growth_streak=persisted["consecutiveNetLineGrowth"],
+        repo_root=_REPO_ROOT,
     )
     log(f"origin/main SHA: {preflight['originMainSha']}")
     log(f"isCloudDevbox: {preflight['isCloudDevbox']}")
@@ -421,7 +422,16 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 max_cards_override=max_cards,
                 manifest_path=cfg["manifestPath"],
                 persisted_growth_streak=persisted_growth_streak,
+                repo_root=_REPO_ROOT,
             )
+            if not brake.get("stop"):
+                pr_nums = [str(p.get("number", "?")) for p in foreign_prs]
+                brake = {
+                    "stop": True,
+                    "code": "OPEN_PR_EXISTS",
+                    "reason": f"检测到远端存在非当前待跑卡的未合 Open PR（#{', #'.join(pr_nums)}），已停机防止分支碰撞。",
+                    "details": {"openPrs": foreign_prs},
+                }
             break
 
         if owned_prs:
@@ -487,6 +497,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 manifest_path=cfg["manifestPath"],
                 persisted_growth_streak=persisted_growth_streak,
                 allow_merge_resume_ids={card["id"]} if action == "merge" else None,
+                repo_root=_REPO_ROOT,
             )
             if resume_brake["stop"]:
                 brake = resume_brake
@@ -551,6 +562,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
                 persisted_growth_streak=persisted_growth_streak,
                 max_cards_override=max_cards,
                 manifest_path=cfg["manifestPath"],
+                repo_root=_REPO_ROOT,
             )
             if wave_brake["stop"]:
                 brake = wave_brake
@@ -605,6 +617,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             max_cards_override=max_cards,
             manifest_path=cfg["manifestPath"],
             persisted_growth_streak=persisted_growth_streak,
+            repo_root=_REPO_ROOT,
         )
         if brake["stop"] or not next_wave:
             break
@@ -656,6 +669,7 @@ async def _run_live(cfg: dict[str, Any], initial_manifest: dict[str, Any]) -> st
             persisted_growth_streak=persisted_growth_streak,
             max_cards_override=max_cards,
             manifest_path=cfg["manifestPath"],
+            repo_root=_REPO_ROOT,
         )
         if wave_brake["stop"]:
             brake = wave_brake
