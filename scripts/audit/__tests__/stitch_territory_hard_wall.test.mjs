@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -283,6 +284,57 @@ test("stitch-intake-insights infers formalModels and sets allowNetGrowth=false f
 test("verify.yml and ai-review.yml wire Gate 0 before install/review while keeping Ruleset job names stable", () => {
   const verifyYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
   assert.equal((verifyYaml.match(/node scripts\/check-stitch-territory\.mjs/g) ?? []).length, 3);
+  assert.doesNotMatch(verifyYaml, /fetch-depth:\s*\$\{\{[^}]*&&\s*0\s*\|\|/);
   const aiYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/ai-review.yml"), "utf8");
   assert.equal((aiYaml.match(/node scripts\/check-stitch-territory\.mjs/g) ?? []).length, 1);
+});
+
+test("directory-boundary prefix matching, counterpart denials, and rename numstat accounting hold", () => {
+  const config = loadStitchTerritoryConfig(ROOT);
+  assert.equal(isTerritorySAllowedPath("packages/admin/src/douyinCsvParse.js", config), false);
+  assert.equal(isTerritorySAllowedPath("packages/admin/src/workstationClient.d.ts", config), false);
+  assert.equal(
+    isTerritorySAllowedPath("packages/admin/src-evil/x.js", {
+      ...config,
+      allowedPrefixes: ["packages/admin/src"],
+      deniedPrefixes: [],
+    }),
+    false,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-stitch-rename-"));
+  try {
+    const git = (...args) => execFileSync("git", args, { cwd: tmpDir, encoding: "utf8" });
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    fs.mkdirSync(path.join(tmpDir, "packages/admin/src/views"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, "packages/admin/src/views/a.js"),
+      Array.from({ length: 12 }, (_, i) => `export const line${i} = ${i};`).join("\n") + "\n",
+    );
+    git("add", ".");
+    git("commit", "-m", "base");
+    const baseSha = git("rev-parse", "HEAD").trim();
+
+    git("checkout", "-b", "stitch/rename-test");
+    git("mv", "packages/admin/src/views/a.js", "packages/admin/src/views/b.js");
+    fs.appendFileSync(
+      path.join(tmpDir, "packages/admin/src/views/b.js"),
+      Array.from({ length: 10 }, (_, i) => `export const added${i} = ${i};`).join("\n") + "\n",
+    );
+    git("add", ".");
+    git("commit", "-m", "rename with additions");
+    const headSha = git("rev-parse", "HEAD").trim();
+
+    const files = territoryMod.buildFilesFromGitRange(tmpDir, baseSha, headSha);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].status, "renamed");
+    assert.equal(files[0].previous_filename, "packages/admin/src/views/a.js");
+    assert.equal(files[0].filename, "packages/admin/src/views/b.js");
+    assert.equal(files[0].additions, 10);
+    assert.equal(files[0].deletions, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -49,7 +49,7 @@ def _preflight_prompt(manifest_rel: str, dry_run: bool) -> str:
 2. 先运行 `./scripts/with-node.sh gh auth status` 校验 GitHub CLI 鉴权与 TLS 连通性（严禁用 `curl` 等绕过 `gh` 来掩盖失败）：
    - 退出码为 0 时记 `ghAuthOk: true`、`ghAuthError: null`；
    - 退出码非 0 时记 `ghAuthOk: false`、`ghAuthError` 填真实 stderr 摘要，可直接令 `openPrs: []` 并继续收集其余只读字段后立刻 `finish`。
-3. 仅当 `ghAuthOk` 为 `true` 时，运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,files` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错）。
+3. 仅当 `ghAuthOk` 为 `true` 时，运行 `./scripts/with-node.sh gh pr list --state open --json number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,changedFiles,files` 获取远端未合 PR 列表（自动优先 `$WXTZ_GH_BIN` / `$HOME/.local/node/bin/gh`，绕开本机插件 shim TLS 报错），并将 `author.login` 填入 `authorLogin`、整数 `changedFiles` 填入 `changedFilesCount`、`[f.path for f in files]` 填入 `changedFiles`。
 4. 运行 `git show origin/main:{manifest_rel}` 读取 origin/main 上的最新清单 JSON 字符串（不存在或失败则返回 null）。
 5. 运行 `uname -s` 判断当前是否运行在 Linux 云端 Devbox（Linux 且存在 `/workspace` 或环境变量表明 devbox 才算 True；macOS 一定是 False）。
 6. 立刻调用 `finish` 返回符合 schema 的对象，不要做任何多余动作。"""

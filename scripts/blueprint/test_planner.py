@@ -1847,9 +1847,32 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
             "baseRefName": "main",
             "isDraft": False,
             "isCrossRepository": False,
-            "author": {"login": "google-labs-stitch[bot]"},
-            "files": [{"path": "packages/admin/src/views/settingsViews.js"}],
+            "authorLogin": "google-labs-stitch[bot]",
+            "changedFilesCount": 1,
+            "changedFiles": ["packages/admin/src/views/settingsViews.js"],
         }
+
+        # Truncated file list (changedFilesCount != len(changedFiles)) fails closed
+        truncated_stitch_pr = {**valid_stitch_pr, "changedFilesCount": 2}
+        brake_truncated = planner.evaluate_brakes(
+            manifest=manifest,
+            open_prs=[truncated_stitch_pr],
+            completed_receipts=[],
+            card_attempts={},
+            next_cards=[card_cloud],
+            repo_root=repo_root,
+        )
+        self.assertTrue(brake_truncated["stop"])
+        self.assertEqual(brake_truncated["code"], "OPEN_PR_EXISTS")
+
+        # Sibling directory prefix confusion is rejected
+        territory = planner.load_stitch_territory(repo_root)
+        self.assertFalse(
+            planner.is_territory_s_allowed_path(
+                "packages/admin/src-evil/x.js",
+                {**(territory or {}), "allowedPrefixes": ["packages/admin/src"], "deniedPrefixes": []},
+            )
+        )
 
         # Valid Territory-S Stitch PR causes select_next_wave to route around C-ADMIN and pick C-CLOUD
         picked = planner.select_next_wave(
@@ -1893,7 +1916,8 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         bad_stitch_pr = {
             **valid_stitch_pr,
             "number": 178,
-            "files": [{"path": "packages/cloud/src/services/buyerMall.ts"}],
+            "changedFilesCount": 1,
+            "changedFiles": ["packages/cloud/src/services/buyerMall.ts"],
         }
         brake_bad = planner.evaluate_brakes(
             manifest=manifest,

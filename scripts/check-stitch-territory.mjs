@@ -81,24 +81,29 @@ export function classifyPrActorAndBranch({ authorLogin, headRef, config }) {
   return { mode: "stitch", isStitch: true, ok: true, reason: null };
 }
 
+function matchesDirPrefix(rel, prefix) {
+  const norm = String(prefix ?? "").replace(/\/+$/, "");
+  return Boolean(norm) && (rel === norm || rel.startsWith(`${norm}/`));
+}
+
 export function isTerritorySAllowedPath(rawPath, config) {
   const rel = normalizeTerritoryPath(rawPath);
   if (!rel) return false;
   const deniedExact = Array.isArray(config?.deniedExactPaths) ? config.deniedExactPaths : [];
   const deniedPrefixes = Array.isArray(config?.deniedPrefixes) ? config.deniedPrefixes : [];
-  if (deniedExact.includes(rel) || deniedPrefixes.some((p) => rel.startsWith(p))) {
+  if (deniedExact.includes(rel) || deniedPrefixes.some((p) => matchesDirPrefix(rel, p))) {
     return false;
   }
   const allowedExact = Array.isArray(config?.allowedExactPaths) ? config.allowedExactPaths : [];
   const allowedPrefixes = Array.isArray(config?.allowedPrefixes) ? config.allowedPrefixes : [];
-  return allowedExact.includes(rel) || allowedPrefixes.some((p) => rel.startsWith(p));
+  return allowedExact.includes(rel) || allowedPrefixes.some((p) => matchesDirPrefix(rel, p));
 }
 
 export function isTerritoryTestFile(rawPath, config) {
   const rel = normalizeTerritoryPath(rawPath);
   if (!rel) return false;
   const testPrefixes = Array.isArray(config?.testDirPrefixes) ? config.testDirPrefixes : [];
-  return testPrefixes.some((p) => rel.startsWith(p)) || TEST_FILE_RE.test(rel);
+  return testPrefixes.some((p) => matchesDirPrefix(rel, p)) || TEST_FILE_RE.test(rel);
 }
 
 export function scanForbiddenStitchPatchAdditions(patchText) {
@@ -298,17 +303,29 @@ function parseUnifiedPatchesByFile(diffText) {
 
 export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
   const range = `${baseRef}...${headRef}`;
-  const nameStatusRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--name-status", "-M", range]).trim();
-  const numstatRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--numstat", "-M", range]).trim();
+  const nameStatusRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--name-status", "-M", "-z", range]);
+  const numstatRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "--numstat", "-M", "-z", range]);
   const patchRaw = runGit(rootDir, ["-c", "core.quotepath=false", "diff", "-M", "-U0", range]);
 
   const statByFile = new Map();
-  for (const line of numstatRaw ? numstatRaw.split(/\r?\n/) : []) {
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
-    const addRaw = parts[0];
-    const delRaw = parts[1];
-    const targetPath = parts[parts.length - 1];
+  const numTokens = numstatRaw.split("\0");
+  for (let i = 0; i < numTokens.length; i += 1) {
+    const tok = numTokens[i];
+    if (!tok) continue;
+    const firstTab = tok.indexOf("\t");
+    if (firstTab < 0) continue;
+    const secondTab = tok.indexOf("\t", firstTab + 1);
+    if (secondTab < 0) continue;
+    const addRaw = tok.slice(0, firstTab);
+    const delRaw = tok.slice(firstTab + 1, secondTab);
+    const rest = tok.slice(secondTab + 1);
+    let targetPath = rest;
+    if (rest === "") {
+      i += 1; // old path token
+      i += 1; // new path token
+      targetPath = numTokens[i] ?? "";
+    }
+    if (!targetPath) continue;
     statByFile.set(targetPath, {
       additions: addRaw === "-" ? null : Number.parseInt(addRaw, 10) || 0,
       deletions: delRaw === "-" ? null : Number.parseInt(delRaw, 10) || 0,
@@ -317,16 +334,21 @@ export function buildFilesFromGitRange(rootDir, baseRef, headRef) {
 
   const patchesByFile = parseUnifiedPatchesByFile(patchRaw);
   const files = [];
-  for (const line of nameStatusRaw ? nameStatusRaw.split(/\r?\n/) : []) {
-    const parts = line.split("\t");
-    if (parts.length < 2) continue;
-    const code = parts[0][0];
+  const nsTokens = nameStatusRaw.split("\0");
+  for (let i = 0; i < nsTokens.length; i += 1) {
+    const statusTok = nsTokens[i];
+    if (!statusTok) continue;
+    const code = statusTok[0];
     const isRenameOrCopy = code === "R" || code === "C";
-    const previous_filename = isRenameOrCopy ? parts[1] : undefined;
-    const filename = isRenameOrCopy ? parts[2] : parts[1];
+    const previous_filename = isRenameOrCopy ? (nsTokens[++i] ?? "") : undefined;
+    const filename = nsTokens[++i] ?? "";
+    if (!filename) continue;
     const statusMap = { A: "added", M: "modified", D: "removed", R: "renamed", C: "copied" };
-    const stat = statByFile.get(filename) ?? { additions: 0, deletions: 0 };
-    const keyCandidates = [filename, `${parts[1]} => ${filename}`];
+    if (!statByFile.has(filename)) {
+      throw new Error(`Missing git numstat entry for ${filename}`);
+    }
+    const stat = statByFile.get(filename);
+    const keyCandidates = previous_filename ? [filename, `${previous_filename} => ${filename}`] : [filename];
     let patch = "";
     for (const key of keyCandidates) {
       if (patchesByFile.has(key)) {

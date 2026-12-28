@@ -560,4 +560,39 @@ test("evaluateAndMaybeMergePr enforces Stitch identity, auto-closes violations, 
   assert.equal(syncCalls.length, 1);
   assert.ok(syncCalls[0][3].includes("/pulls/204/update-branch"));
   assert.ok(baseCalls.some((c) => c[1] === "-X" && c[2] === "POST"));
+
+  // Conflict timer ignores spoofed non-bot markers, records first conflict marker, and closes after 24h
+  const nowMs = Date.parse("2026-12-30T00:00:00.000Z");
+  const firstConflictMock = createMockGh({
+    prResponses: makePr({ mergeable: false, mergeable_state: "dirty", updated_at: "2026-12-20T00:00:00.000Z" }),
+    comments: [
+      { id: 901, user: { login: "evil-user", type: "User" }, body: `<!-- wxtz-stitch-conflict:sha=${HEAD_SHA}:ts=2026-12-20T00:00:00.000Z -->` },
+    ],
+  });
+  const firstConflictRes = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    nowMs,
+    execGh: firstConflictMock.execGh,
+    sleep: () => {},
+  });
+  assert.equal(firstConflictRes.action, "skip");
+  assert.equal(firstConflictRes.stage, "pr-conflict");
+  assert.ok(firstConflictMock.calls.some((c) => c[1] === "-X" && c[2] === "POST" && String(c[5]).includes(`sha=${HEAD_SHA}`)));
+
+  const staleConflictMock = createMockGh({
+    prResponses: makePr({ mergeable: false, mergeable_state: "dirty" }),
+    comments: [
+      { id: 902, user: { login: "github-actions[bot]", type: "Bot" }, body: `<!-- wxtz-stitch-conflict:sha=${HEAD_SHA}:ts=2026-12-28T23:00:00.000Z -->` },
+    ],
+  });
+  const staleConflictRes = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    nowMs,
+    execGh: staleConflictMock.execGh,
+    sleep: () => {},
+  });
+  assert.equal(staleConflictRes.action, "closed-stale-conflict");
+  assert.equal(staleConflictRes.deletedBranch, true);
 });

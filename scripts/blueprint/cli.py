@@ -242,7 +242,7 @@ def run_preflight(
         pr_res = _run_with_node(
             repo_root,
             runner,
-            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,files"],
+            ["gh", "pr", "list", "--state", "open", "--json", "number,title,url,headRefName,baseRefName,isDraft,isCrossRepository,author,changedFiles,files"],
         )
         if not pr_res.ok:
             preflight_error = f"gh pr list 失败：{pr_res.stderr.strip() or pr_res.stdout.strip()}"

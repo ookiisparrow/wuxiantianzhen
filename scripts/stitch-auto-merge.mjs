@@ -35,6 +35,7 @@ const DEFAULT_MERGEABLE_WAIT_MS = 2000;
 const STALE_CONFLICT_CLOSE_MS = 24 * 3600 * 1000;
 const MAX_BEHIND_SYNC_ATTEMPTS = 3;
 const STITCH_SYNC_MARKER = "<!-- wxtz-stitch-sync -->";
+const STITCH_CONFLICT_MARKER_RE = /<!-- wxtz-stitch-conflict:sha=([0-9a-f]{40}):ts=([^>\s]+) -->/i;
 
 export const PROTECTED_PREFIXES = Object.freeze([
   ".github/workflows/",
@@ -652,9 +653,47 @@ export function evaluateAndMaybeMergePr(rootDir, opts = {}) {
   }
 
   if (pr?.mergeable === false || pr?.mergeable_state === "dirty") {
-    const updatedAtMs = Date.parse(pr?.updated_at ?? pr?.created_at ?? "");
     const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
-    if (Number.isFinite(updatedAtMs) && nowMs - updatedAtMs >= STALE_CONFLICT_CLOSE_MS) {
+    let firstConflictMs = NaN;
+    try {
+      const rawComments = parseJsonOrFail(
+        execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${prNumber}/comments?per_page=100`]),
+        "conflict marker comments",
+      );
+      const prComments = flattenPaginatedArray(rawComments);
+      for (const c of prComments) {
+        const login = String(c?.user?.login ?? "").toLowerCase();
+        if (login !== "github-actions[bot]" && login !== "app/github-actions") continue;
+        const m = typeof c?.body === "string" ? STITCH_CONFLICT_MARKER_RE.exec(c.body) : null;
+        if (m && m[1].toLowerCase() === headSha.toLowerCase()) {
+          const parsed = Date.parse(m[2]);
+          if (Number.isFinite(parsed) && (!Number.isFinite(firstConflictMs) || parsed < firstConflictMs)) {
+            firstConflictMs = parsed;
+          }
+        }
+      }
+    } catch {
+      firstConflictMs = NaN;
+    }
+    if (!Number.isFinite(firstConflictMs)) {
+      if (!dryRun) {
+        const isoNow = new Date(nowMs).toISOString();
+        try {
+          execGh([
+            "api",
+            "-X",
+            "POST",
+            `repos/${ownerRepo}/issues/${prNumber}/comments`,
+            "-f",
+            `body=<!-- wxtz-stitch-conflict:sha=${headSha}:ts=${isoNow} -->\nMerge conflict detected against \`${defaultBranch}\`. Will auto-close if still conflicting after 24h.`,
+          ]);
+        } catch {
+          // Best-effort marker comment.
+        }
+      }
+      return skip("pr-conflict", `PR #${prNumber} 与 ${defaultBranch} 存在合并冲突（已记录首次冲突时间）`, { headSha });
+    }
+    if (nowMs - firstConflictMs >= STALE_CONFLICT_CLOSE_MS) {
       const comment = `Closing stale conflicting Stitch PR #${prNumber} (>24h dirty against ${defaultBranch}) so the next loop run starts cleanly from latest ${defaultBranch}.`;
       if (dryRun) {
         return {
@@ -957,7 +996,18 @@ function main() {
     eventName === "workflow_run" && !opts.prNumber
       ? String(eventPayload?.workflow_run?.head_sha ?? "").trim()
       : "";
-  const territoryConfig = loadStitchTerritoryConfig(rootDir);
+  let territoryConfig;
+  try {
+    territoryConfig = loadStitchTerritoryConfig(rootDir);
+  } catch (err) {
+    const msg = `读取 stitch-territory.json 失败：${String(err)}`;
+    console.log(`[stitch-auto-merge] SKIP (territory-config) — ${msg}`);
+    appendStepSummary([`- **SKIP** (territory-config): ${msg}`]);
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: true, results: [], skipReason: msg }, null, 2));
+    }
+    process.exit(0);
+  }
   const syncToken = String(process.env.STITCH_SYNC_TOKEN ?? "").trim();
   const execSyncGh = syncToken ? (args) => defaultExec(ghBin, args, rootDir, { GH_TOKEN: syncToken }) : null;
 

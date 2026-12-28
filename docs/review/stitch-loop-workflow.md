@@ -4,7 +4,7 @@
 
 ## Loop 1：`wxtz-frontend-auto`（开启自动 PR，分支固定 `stitch/*`）
 - **允许写入范围（Territory S）**：
-  - `packages/admin/index.html`、`packages/admin/src/`（排除 `safeHtml.*`、`workstationClient.js`、`adminTypes.d.ts`、`douyinCsvParse.d.ts`、`sharedDoudian*`、`controllers/workstationBridgeController.js`）
+  - `packages/admin/index.html`、`packages/admin/src/`（排除 `safeHtml.*`、`workstationClient.*`、`adminTypes.d.ts`、`douyinCsvParse.*`、`sharedDoudian*`、`controllers/workstationBridgeController.js`）
   - `packages/mp-weaver/pages/`、`components/`、`assets/`、`app.wxss`、`utils/{format,pageKit}.ts`、`__tests__/`
   - `packages/mp-buyer/pages/`、`components/`、`app.wxss`、`__tests__/`
 - **硬约束**：

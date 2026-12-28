@@ -94,26 +94,15 @@ PREFLIGHT_SCHEMA: dict[str, Any] = {
                     "number": {"type": "integer"},
                     "title": {"type": "string"},
                     "url": {"type": "string"},
-                    "headRefName": {"type": "string"},
-                    "baseRefName": {"type": "string"},
-                    "isDraft": {"type": "boolean"},
-                    "isCrossRepository": {"type": "boolean"},
-                    "authorLogin": {"type": "string"},
-                    "author": {
-                        "type": "object",
-                        "properties": {
-                            "login": {"type": "string"},
-                        },
-                    },
+                    "headRefName": {"type": ["string", "null"]},
+                    "baseRefName": {"type": ["string", "null"]},
+                    "isDraft": {"type": ["boolean", "null"]},
+                    "isCrossRepository": {"type": ["boolean", "null"]},
+                    "authorLogin": {"type": ["string", "null"]},
+                    "changedFilesCount": {"type": ["integer", "null"]},
                     "changedFiles": {
-                        "type": "array",
+                        "type": ["array", "null"],
                         "items": {"type": "string"},
-                    },
-                    "files": {
-                        "type": "array",
-                        "items": {
-                            "type": ["object", "string"],
-                        },
                     },
                 },
             },
@@ -452,6 +441,11 @@ def _normalize_territory_path(raw_path: Any) -> str:
     return cleaned
 
 
+def _matches_dir_prefix(rel: str, prefix: str) -> bool:
+    norm_p = prefix.rstrip("/")
+    return bool(norm_p) and (rel == norm_p or rel.startswith(f"{norm_p}/"))
+
+
 def is_territory_s_allowed_path(raw_path: Any, territory: dict[str, Any] | None) -> bool:
     if not territory:
         return False
@@ -460,11 +454,11 @@ def is_territory_s_allowed_path(raw_path: Any, territory: dict[str, Any] | None)
         return False
     denied_exact = territory.get("deniedExactPaths") or []
     denied_prefixes = territory.get("deniedPrefixes") or []
-    if rel in denied_exact or any(rel.startswith(p) for p in denied_prefixes):
+    if rel in denied_exact or any(_matches_dir_prefix(rel, p) for p in denied_prefixes):
         return False
     allowed_exact = territory.get("allowedExactPaths") or []
     allowed_prefixes = territory.get("allowedPrefixes") or []
-    return rel in allowed_exact or any(rel.startswith(p) for p in allowed_prefixes)
+    return rel in allowed_exact or any(_matches_dir_prefix(rel, p) for p in allowed_prefixes)
 
 
 def _extract_pr_file_paths(pr: dict[str, Any]) -> list[str] | None:
@@ -508,6 +502,11 @@ def is_verified_territory_s_stitch_pr(pr: Any, territory: dict[str, Any] | None)
     files = _extract_pr_file_paths(pr)
     max_files = int((territory.get("budgets") or {}).get("maxChangedFiles", 8))
     if not files or len(files) > max_files:
+        return False
+    reported_count = pr.get("changedFilesCount")
+    if reported_count is None and _is_int(pr.get("changedFiles")):
+        reported_count = pr.get("changedFiles")
+    if not _is_int(reported_count) or reported_count != len(files):
         return False
     return all(is_territory_s_allowed_path(p, territory) for p in files)
 
