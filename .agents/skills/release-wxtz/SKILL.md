@@ -41,17 +41,18 @@ git tag vX.Y.Z
 
 确认 `tcb env list` 可见 `cloud1-d8g0zdtwsc86f0ed8`（否则 `tcb logout && tcb login` 扫码 `wx54503a5b14130683`）。
 
-1. **云端与总控台**（`release:deploy` 自动校验干净工作区、`guard:env --release`、`check:remote-ci`、`ensure-indexes --dry-run` 及 `--confirm-prod-release`；按变动选 `hosting` / `fn` / `indexes` / `all`）：
+1. **云端、总控台与本机工作站**（`release:deploy` 自动校验干净工作区、`guard:env --release`、`check:remote-ci`、`ensure-indexes --dry-run` 及 `--confirm-prod-release`；`--target all` 先冻结 SHA-256 归档至 `.local-dev/releases/<ver>-<sha>/`，再按 **`apply_indexes → deploy_fn → deploy_hosting_release → deploy_hosting_entry → deploy_workstation`** 顺序切流）：
    ```bash
    ./scripts/with-node.sh npm run release:deploy -- --target all --dry-run
    # 确认计划与模块清单后执行：
    ./scripts/with-node.sh npm run release:deploy -- --target all --confirm-prod-release
    ```
-   仅改总控台传 `--target hosting`（`release:bump` 后必发）；仅改云端传 `--target fn`（先确认 `.local-dev/cloudbaserc.prod.deploy.json` 与 [cloudbaserc.prod.json](../../../cloudbaserc.prod.json) 的 `runtime`/`triggers` 一致）；改集合/索引追加 `--target indexes`。
-2. **本机工作站**（改 `packages/workstation`、`packages/shared` 或 `scripts/dev-server.ts`）：
+   仅改总控台传 `--target hosting`（`release:bump` 后必发，先传不可变 `/admin/releases/<ver>-<sha>/` 子目录，最后覆盖 2 KiB 顶层 `index.html` 与 `release.json`）；仅改云端传 `--target fn`（先确认 `.local-dev/cloudbaserc.prod.deploy.json` 与 [cloudbaserc.prod.json](../../../cloudbaserc.prod.json) 的 `runtime`/`triggers` 一致）；改集合/索引传 `--target indexes`；仅更新本机工作站分离快照传 `--target workstation`。
+2. **本机工作站（独立只读快照 `~/.wxtz-workstation/current`）**：
    ```bash
-   ./scripts/with-node.sh npm run daemon:restart && ./scripts/with-node.sh npm run daemon:status
+   ./scripts/with-node.sh npm run daemon:deploy-release && ./scripts/with-node.sh npm run daemon:status
    ```
+   `com.wxtz.workstation` 固定从 `~/.wxtz-workstation/current` 分离工作树启动（与开发目录解耦，显式读取 `~/.wxtz-workstation/.env.local`）；切链前自动校验 `/api/workstation/status` 空闲且无 `submitting` / `pending_waybill_upload` WAL 检查点。
 3. **织女端小程序**（改 `packages/mp-weaver` 或同步发版）：按 `wechatide-skill` 核对 `appid`/`cloudEnvId` 上传 `X.Y.Z`，先体验版验收再提审正式版（`mp-buyer` 仍为测试号，暂不发版）。
 
 ## 阶段 3. 线上 4 大盲区验收
@@ -61,8 +62,15 @@ git tag vX.Y.Z
 3. **织女端真机云通道**：体验版「关于」页底部为 `无限天真 · vX.Y.Z · 正式版`，实测加载与拍照上传。
 4. **真店首波盯跑**：涉抖店抓单/改库存/发件时，保持工作站 `confirm_once` 人工盯跑 1–2 波。
 
-## 紧急回滚
+## 紧急回滚（10 秒零编译）
 
-- 云端与总控台：`git switch -c rollback-v<旧版本> v<旧版本>` 后走阶段 2 `release:deploy`（已写库记录不自动回滚）。
+- 云端、总控台与工作站（零 Git 切换、零重编译，直接校验 `.local-dev/releases/<ver>-<sha>/manifest.json` SHA-256 并回推上一版冻结云包、2 KiB `/admin` 入口与工作站软链）：
+  ```bash
+  ./scripts/with-node.sh npm run release:rollback -- --dry-run
+  ./scripts/with-node.sh npm run release:rollback -- --confirm-rollback
+  # 指定版本或单端回滚：
+  ./scripts/with-node.sh npm run release:rollback -- --to <ver>-<sha> --target <fn|hosting|workstation|all> --confirm-rollback
+  ```
+  （已写库记录不自动回滚；若工作站存在未决 `submitting` / `pending_waybill_upload` WAL，切链会自动 Fail-Closed 拦截。）
 - 小程序：微信公众平台版本管理回退。
-- 本机工作站：总控台紧急停止，或 `./scripts/with-node.sh npm run daemon:uninstall`。
+- 本机工作站紧急停止：总控台紧急停止，或 `./scripts/with-node.sh npm run daemon:uninstall`。

@@ -16,8 +16,29 @@ import {
 } from "../safeHtml.js";
 import type { InnerHtmlSink, OuterHtmlSink, SafeHtml } from "../safeHtml.d.ts";
 
+interface BuildAdminDistResult {
+  ok: boolean;
+  outDir: string;
+  releaseId: string;
+  releaseDir: string;
+  version: string;
+  gitSha: string;
+  contractEpoch: number;
+  entryPath: string;
+  entryBytes: number;
+  keptReleases: string[];
+  prunedReleases: string[];
+  files: number;
+  totalBytes: number;
+  totalKb: number;
+}
+
 interface BuildAdminDistModule {
-  buildAdminDist: (outDir?: string) => { ok: boolean; outDir: string; files: number; totalBytes: number; totalKb: number };
+  buildAdminDist: (
+    outDir?:
+      | string
+      | { outDir: string; version?: string; gitSha?: string; releaseId?: string; keepReleases?: number; builtAt?: string },
+  ) => BuildAdminDistResult;
 }
 
 test("html auto-escapes untrusted XSS payloads in text and attribute interpolations", () => {
@@ -132,22 +153,47 @@ test("setHtml and setOuterHtml no-op on null elements, write SafeHtml, and rejec
   assert.equal(outerEl.outerHTML, "<section>x &gt; y</section>");
 });
 
-test("buildAdminDist copies src/safeHtml.js and excludes .d.ts files", async () => {
+test("buildAdminDist outputs versioned immutable release dir, <=2KiB entry, release.json, and prunes beyond 5 releases", async () => {
   const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../scripts/build-admin-dist.mjs");
   const { buildAdminDist } = (await import(pathToFileURL(scriptPath).href)) as BuildAdminDistModule;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-admin-dist-safehtml-"));
   try {
-    const res = buildAdminDist(tmpDir);
+    const res = buildAdminDist({ outDir: tmpDir, version: "1.1.0", gitSha: "abc1234def5678" });
     assert.equal(res.ok, true);
-    const copiedSafeHtml = path.join(tmpDir, "src/safeHtml.js");
-    assert.equal(fs.existsSync(copiedSafeHtml), true, "dist must include src/safeHtml.js");
-    assert.equal(fs.existsSync(path.join(tmpDir, "src/safeHtml.d.ts")), false, "dist must exclude .d.ts");
-    assert.equal(fs.existsSync(path.join(tmpDir, "src/adminTypes.d.ts")), false, "dist must exclude .d.ts");
+    assert.equal(res.releaseId, "1.1.0-abc1234");
+    assert.ok(res.entryBytes > 0 && res.entryBytes <= 2048, `top entry must be <= 2048B, got ${res.entryBytes}`);
+    assert.equal(fs.existsSync(path.join(tmpDir, "src")), false, "top-level src/ must not exist");
+
+    const topIndex = fs.readFileSync(path.join(tmpDir, "index.html"), "utf8");
+    assert.match(topIndex, /\.\/releases\/1\.1\.0-abc1234\/index\.html/);
+    assert.match(topIndex, /no-cache/);
+    const relMeta = JSON.parse(fs.readFileSync(path.join(tmpDir, "release.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(relMeta.version, "1.1.0");
+    assert.equal(relMeta.gitSha, "abc1234def5678");
+    assert.equal(typeof relMeta.contractEpoch, "number");
+    assert.equal(relMeta.releaseId, "1.1.0-abc1234");
+
+    const copiedSafeHtml = path.join(res.releaseDir, "src/safeHtml.js");
+    assert.equal(fs.existsSync(copiedSafeHtml), true, "versioned dist must include src/safeHtml.js");
+    assert.equal(fs.existsSync(path.join(res.releaseDir, "src/safeHtml.d.ts")), false, "dist must exclude .d.ts");
+    assert.equal(fs.existsSync(path.join(res.releaseDir, "src/adminTypes.d.ts")), false, "dist must exclude .d.ts");
+    assert.equal(fs.existsSync(path.join(res.releaseDir, "index.html")), true, "versioned dist must include index.html");
     const copiedMod = (await import(pathToFileURL(copiedSafeHtml).href)) as Record<string, unknown>;
     assert.equal(typeof copiedMod.setHtml, "function");
     assert.equal(typeof copiedMod.html, "function");
     assert.equal(typeof copiedMod.setDictEntry, "function");
     assert.equal("trustedHtml" in copiedMod, false);
+
+    // Build 5 more releases to verify pruning keeps at most 5 historical dirs
+    for (let i = 1; i <= 5; i += 1) {
+      const sha = `000000${i}`;
+      const r = buildAdminDist({ outDir: tmpDir, version: "1.1.0", gitSha: sha, keepReleases: 5 });
+      const dirTime = new Date(Date.now() + i * 2000);
+      fs.utimesSync(r.releaseDir, dirTime, dirTime);
+    }
+    const remaining = fs.readdirSync(path.join(tmpDir, "releases")).filter((n) => !n.startsWith("."));
+    assert.equal(remaining.length, 5);
+    assert.equal(remaining.includes("1.1.0-abc1234"), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
