@@ -969,4 +969,31 @@ test("evalSelectShipMode & evalFillAndReadbackCloneSkus support Doudian 2026 「
     presaleText: "全款预售", spotText: "现货",
   })) as { shipModeKind?: string };
   assert.equal(mixedRb.shipModeKind, undefined, "Mixed spot+presale radio must never match spot or presale");
+
+  // Case 4: #143 enabled 「预售」 reveals disabled 「全款预售」 sub-radio (sync & async ~120ms render)
+  for (const delayMs of [0, 120]) {
+    const rootSubDis = new ShipEl("div");
+    const preEl = new ShipEl("label", { className: "ecom-g-radio-wrapper", text: "预售" });
+    const preInput = new ShipEl("input", { type: "radio", checked: false });
+    preEl.append(preInput);
+    const subDisabledEl = new ShipEl("label", { className: "ecom-g-radio-wrapper ecom-g-radio-wrapper-disabled", text: "全款预售" });
+    subDisabledEl.append(new ShipEl("input", { type: "radio", checked: false, disabled: true }));
+    preEl.onClick = () => {
+      preInput.checked = true;
+      preEl.className = "ecom-g-radio-wrapper ecom-g-radio-wrapper-checked";
+      if (delayMs === 0) rootSubDis.append(subDisabledEl);
+      else setTimeout(() => { rootSubDis.append(subDisabledEl); }, delayMs);
+    };
+    rootSubDis.append(preEl);
+
+    const subDisRes = (await runVm(evalSelectShipMode(DOM_HELPERS_JS, "ARG"), rootSubDis, {
+      kind: "presale",
+      presaleText: "全款预售",
+      spotText: "现货",
+    })) as { ok: boolean; disabled?: boolean; matchedLabel?: string };
+    assert.equal(subDisRes.ok, false, `delay=${delayMs}ms: disabled sub-radio must return ok=false`);
+    assert.equal(subDisRes.disabled, true, `delay=${delayMs}ms: disabled sub-radio must propagate disabled=true`);
+    assert.equal(subDisRes.matchedLabel, "全款预售", `delay=${delayMs}ms: matchedLabel must be 全款预售`);
+    assert.equal(subDisabledEl.clicked, 0, `delay=${delayMs}ms: must never click disabled sub-radio`);
+  }
 });

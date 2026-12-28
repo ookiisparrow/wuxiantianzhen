@@ -27,7 +27,7 @@ import {
 } from "../ego/in-page/listingAndAddressDom.ts";
 import { buildReadPageShopIdEval } from "../ego/riskForensics.ts";
 import { renderDigitalTwinPage } from "../../../../scripts/sim/digitalTwinHtml.ts";
-import { makeTransport, withTempDir } from "./_helpers.ts";
+import { makeMockCloud, makeTransport, withTempDir } from "./_helpers.ts";
 
 interface CanaryPackResult {
   ok: boolean;
@@ -595,6 +595,123 @@ test("[BP10-06] D1 prod_shop engine automatically degrades on active drift break
       const listHtml = renderDigitalTwinPage({ pathname: "/ffa/g/list", csrfToken: "c" });
       assert.match(listHtml, /补充库存/);
       assert.match(listHtml, /auxo-drawer-content/);
+    } finally {
+      engine.dispose();
+      if (prevEnv === undefined) delete process.env.WXTZ_DRIFT_BREAKER_PATH;
+      else process.env.WXTZ_DRIFT_BREAKER_PATH = prevEnv;
+    }
+  });
+});
+
+test("[BP11-04 #161] cruise auto address sync respects addressModal drift breaker and awaitingConfirm waves do not mark day complete", async () => {
+  await withTempDir("wxtz-bp11-04-addr-", async (dir) => {
+    const breakerPath = path.join(dir, "doudian-drift-breaker.json");
+    const prevEnv = process.env.WXTZ_DRIFT_BREAKER_PATH;
+    process.env.WXTZ_DRIFT_BREAKER_PATH = breakerPath;
+    writeDriftBreakerState(
+      createDriftBreakerState({
+        source: "flever_sentinel",
+        shopSlot: "FLEVER",
+        driftedModules: [{ module: "addressModal", reason: "addressModal selector drifted" }],
+      }),
+      breakerPath,
+    );
+    const prepareKinds: string[] = [];
+    const persistedSchedules: Array<Record<string, string | undefined>> = [];
+    const nowMs = Date.parse("2026-12-28T15:35:00+08:00");
+    const egoDriver = new DoudianEgoCdpDriver({ transport: makeTransport() });
+    const adapter = new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver });
+    adapter.pullOrdersAndAftersales = async () => ({
+      driver: "ego_cdp",
+      ordersCount: 0,
+      aftersalesCount: 0,
+      skippedClosedAftersales: 0,
+      highRiskMakingRefunds: [],
+      committedSummary: { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 },
+    });
+    adapter.prepareWeaverAddressSync = async (action) => {
+      prepareKinds.push(action.kind);
+      return { driver: "ego_cdp", readyForSmsInput: true };
+    };
+    let dispatchReturn: {
+      driver: "ego_cdp";
+      dispatchedWeavers: number;
+      capturedWaybills: number;
+      blockedExceptions: number;
+      awaitingConfirmWeaverId?: string;
+      awaitingConfirmWeaverIds?: string[];
+      details: [];
+    } = {
+      driver: "ego_cdp",
+      dispatchedWeavers: 0,
+      capturedWaybills: 0,
+      blockedExceptions: 0,
+      awaitingConfirmWeaverIds: ["usr_wait_1"],
+      details: [],
+    };
+    adapter.executeDispatchWave = async () => dispatchReturn;
+
+    const cloud = makeMockCloud({
+      "admin.overview": () => ({ envStage: "prod", aftersaleCases: [] }),
+      "admin.getSettingsSnapshot": () => ({ doudian: { shipPolicy: "single" }, dispatch: { douyinHorizonDays: 5 } }),
+      "admin.getCopilotStateSnapshot": () => ({
+        addressTodos: [
+          {
+            userId: "usr_addr_1",
+            weaverNo: "ZJ26088",
+            doudianShopId: "D1",
+            doudianAddrSyncState: "pending_sync",
+            address: { contactName: "林姨", contactPhone: "13800000088", province: "浙江省", city: "杭州市", district: "西湖区", detail: "测试路88号" },
+          },
+        ],
+        addressDeletionTodos: [
+          { userId: "usr_del_1", weaverNo: "ZJ26077", doudianAddrSyncState: "cold_evicted" },
+        ],
+      }),
+    });
+    const engine = new WorkstationAutopilotEngine({
+      adapter,
+      egoDriver,
+      cloud,
+      doudianOrigin: "https://fxg.jinritemai.com",
+      nowFn: () => nowMs,
+      deferAutostart: true,
+      initialCloudSettings: { doudian: { shipPolicy: "single" } },
+      initialConfig: {
+        doudianShopId: "D1",
+        autopilotEnabled: true,
+        autopilotMode: "full_auto",
+        enableAutoStockCruise: false,
+        enableFrontierPush: false,
+        autoCancelUnpickedRefunds: false,
+        cloudEndpointUrl: DEFAULT_PROD_API_URL,
+        cloudAdminToken: "tok_prod_test",
+        dispatchTimeCst: "15:30",
+        morningDispatchTimeCst: "10:30",
+        reconcileTimeCst: "09:30",
+      },
+      onDailySchedulePersist: (sched) => { persistedSchedules.push({ ...sched }); },
+    });
+    try {
+      await engine.runOrdersAndStockCruise();
+      assert.equal(prepareKinds.includes("prefill_new"), false, "addressModal drift breaker must block auto prefill_new");
+      assert.equal(prepareKinds.includes("verify_delete_3locks"), true, "verify_delete_3locks must stay allowed");
+      assert.ok(engine.getSnapshot().exceptions.some((e) => e.title.includes("地址预填已暂停")));
+
+      // Non-drift full_auto wave returning awaitingConfirmWeaverIds must NOT mark lastDispatchDateKey complete
+      await engine.executeDispatchWave({ mode: "full_auto" });
+      assert.equal(persistedSchedules.some((s) => Boolean(s.lastDispatchDateKey)), false, "executeDispatchWave must not mark day complete when awaitingConfirmWeaverIds is non-empty");
+
+      dispatchReturn = {
+        driver: "ego_cdp",
+        dispatchedWeavers: 0,
+        capturedWaybills: 0,
+        blockedExceptions: 0,
+        awaitingConfirmWeaverId: "usr_wait_2",
+        details: [],
+      };
+      await engine.tickDailySchedule(nowMs);
+      assert.equal(persistedSchedules.some((s) => Boolean(s.lastDispatchDateKey)), false, "tickDailySchedule must not mark day complete when awaitingConfirmWeaverId is set");
     } finally {
       engine.dispose();
       if (prevEnv === undefined) delete process.env.WXTZ_DRIFT_BREAKER_PATH;

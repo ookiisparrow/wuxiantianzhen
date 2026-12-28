@@ -83,10 +83,13 @@ export async function sendDedupAdminUrgentSms(
   const dedupNotifId = asNotificationId(p.dedupId);
   if (!(await insertAdminNotice(db, dedupNotifId, "sms", p.scene, "queued", p.payload, p.nowUtcMs)).inserted) return false;
   try {
+    const sendSms = () => p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams });
+    let budgetConsumed = false;
     if (!db.isTransaction) {
       await consumeOutboundBlastBudget(db as DbAdapter, { channel: "urgent_sms", dedupKey: p.dedupId, nowUtcMs: p.nowUtcMs });
+      budgetConsumed = true;
     }
-    const res = await runWithOutboundBlastChecked("urgent_sms", () => p.notifyPort.sendUrgentSms({ phone: p.phone, templateCode: p.templateCode, params: p.smsParams }));
+    const res = budgetConsumed ? await runWithOutboundBlastChecked("urgent_sms", sendSms) : await sendSms();
     if (res.delivered !== false) {
       const upd = await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dedupNotifId, () => true, (n) => ({
         ...n, status: "sent", payload: { ...(n.payload ?? {}), messageId: res.messageId }, updatedAt: p.nowUtcMs,

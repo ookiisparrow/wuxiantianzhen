@@ -69,6 +69,7 @@ import {
   type EnvSlotFieldKey,
   type ExtendedEnvRuntimeSlot,
 } from "./server/stateMigrationAndLock.ts";
+import { createFileBlastBreakerPersistence } from "./engine/blastBreaker.ts";
 import { DEFAULT_HOT_FOLDER_STABILITY_MS } from "./engine/cruiseAndStockOps.ts";
 import {
   DEFAULT_PROD_CLOUD_ENDPOINT_URL,
@@ -81,6 +82,7 @@ import {
   type PersistedEnvRuntimeSlot,
   type PersistedProdCloudProfile,
   type PersistedRiskPauseState,
+  type PersistedWorkstationBlastState,
 } from "./stateStore.ts";
 import { WorkstationTaskQueue } from "./taskQueue.ts";
 import { MinimalWsHub } from "./wsServer.ts";
@@ -263,8 +265,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
     lastAutoStockCruiseAt: undefined as number | undefined,
     lastSyncedTargetStockBySku: undefined as Record<string, number> | undefined,
+    blastBreaker: undefined as PersistedWorkstationBlastState | undefined,
     bootTimestamps: persisted.bootTimestamps ? [...persisted.bootTimestamps] : ([] as number[]),
   };
+  const blastBreakerPersistence = resolvedStatePath ? createFileBlastBreakerPersistence(resolvedStatePath) : undefined;
+  const loadedBlastBreaker = blastBreakerPersistence?.load();
+  if (loadedBlastBreaker && Object.keys(loadedBlastBreaker).length > 0) state.blastBreaker = loadedBlastBreaker;
   const nowFn = opts.nowFn ?? Date.now;
   const restartStormCheck = resolvedStatePath ? recordBootAndCheckRestartStorm(persisted.bootTimestamps, nowFn()) : undefined;
   if (restartStormCheck) state.bootTimestamps = restartStormCheck.bootTimestamps;
@@ -332,6 +338,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(Object.keys(state.pendingExportTasks).length ? { pendingExportTasks: state.pendingExportTasks } : {}),
       ...(Object.keys(state.pendingExportTaskMeta).length ? { pendingExportTaskMeta: state.pendingExportTaskMeta } : {}),
       ...(state.riskPaused ? { riskPaused: state.riskPaused } : {}),
+      ...(state.blastBreaker && Object.keys(state.blastBreaker).length > 0 ? { blastBreaker: state.blastBreaker } : {}),
       ...(state.bootTimestamps.length ? { bootTimestamps: state.bootTimestamps } : {}),
     }, {
       onWriteError: (info) => {
@@ -560,6 +567,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     initialRiskPaused: state.riskPaused,
     ...(typeof state.lastAutoStockCruiseAt === "number" ? { initialLastAutoStockCruiseAt: state.lastAutoStockCruiseAt } : {}),
     ...(state.lastSyncedTargetStockBySku ? { initialLastSyncedTargetStockBySku: state.lastSyncedTargetStockBySku } : {}),
+    ...(state.blastBreaker ? { initialBlastBreakerState: state.blastBreaker } : {}),
     ...(opts.deferAutostart ? { deferAutostart: true } : {}),
     defaultHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
     initialConfig: {
@@ -577,6 +585,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onConfigPersist: (cfg) => {
       syncProdProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
       persistNow(cfg);
+    },
+    onBlastBreakerStatePersist: (next) => {
+      state.blastBreaker = Object.keys(next).length > 0 ? { ...next } : undefined;
     },
     onShopProfilesPersist: (profiles) => patchState("shopProfiles", Object.keys(profiles).length ? { ...profiles } : undefined),
     onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
@@ -621,6 +632,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onStateChange: (snap) => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
   });
   engineRef = engine;
+  if (blastBreakerPersistence) engine.setBlastBreakerPersistence(blastBreakerPersistence);
   engine.setHotFolderPolicy({ scopeByEnv: true, minFileStabilityMs: DEFAULT_HOT_FOLDER_STABILITY_MS });
   openApiDriver?.setShouldAbort(() => engine.isAborting());
   for (const errInfo of pendingStateSaveErrors.splice(0)) {

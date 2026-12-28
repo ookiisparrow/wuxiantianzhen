@@ -729,6 +729,17 @@ export async function runQuarantinedEntityStep<T>(
     if (isSystemicDbIoError(err)) {
       if (opts.tracker) {
         opts.tracker.recordDbIoFailure(err);
+        console.warn(JSON.stringify({
+          level: "warn",
+          service: "wxtz-api",
+          action: "runQuarantinedEntityStep.systemicDbErrorSkipped",
+          stepService: opts.service,
+          operation: opts.operation,
+          entityId: opts.entityId,
+          consecutiveFailures: opts.tracker.getConsecutiveDbIoFailures(),
+          threshold: opts.tracker.threshold,
+          message: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+        }));
         return { status: "cas_skipped", error: err };
       }
       throw err;

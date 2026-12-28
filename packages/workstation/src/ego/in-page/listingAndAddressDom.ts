@@ -150,20 +150,48 @@ export function evalSelectShipMode(domHelpersJs: string, argExpr: string, presal
     const hit = findRadio(kind);
     if (!hit) return { ok: false };
     if (hit.disabled) return { ok: false, disabled: true, matchedLabel: hit.txt };
+    const findSubPresaleRadio = () => {
+      const subHosts = [...document.querySelectorAll("label, [class*='radio-wrapper'], [role='radio']")].filter((el) => isVis(el));
+      return subHosts.find((el) => el !== hit.host && preSubRe.test(norm(el, true))) || null;
+    };
     if (!hit.checked && hit.host instanceof HTMLElement) {
       hit.host.scrollIntoView({ block: "center" });
       hit.host.click();
-      await sleepIn(300);
+      if (kind === "presale" && preParentRe.test(hit.txt)) {
+        for (let i = 0; i < 10; i++) {
+          await sleepIn(60);
+          if (findSubPresaleRadio()) break;
+        }
+      } else {
+        await sleepIn(300);
+      }
     }
     if (kind === "presale" && preParentRe.test(hit.txt)) {
-      const subHosts = [...document.querySelectorAll("label, [class*='radio-wrapper'], [role='radio']")].filter((el) => isVis(el));
-      const subHit = subHosts.find((el) => el !== hit.host && preSubRe.test(norm(el, true)));
+      let subHit = findSubPresaleRadio();
+      if (!subHit && hit.checked) {
+        for (let i = 0; i < 5; i++) {
+          await sleepIn(60);
+          subHit = findSubPresaleRadio();
+          if (subHit) break;
+        }
+      }
       if (subHit instanceof HTMLElement) {
         const subInp = subHit.querySelector("input[type='radio']");
         const subCls = String(subHit.className || "") + " " + String(subInp?.parentElement?.className || "");
-        const subDisabled = Boolean((subInp instanceof HTMLInputElement && subInp.disabled) || disClsRe.test(subCls));
-        const subChecked = Boolean((subInp instanceof HTMLInputElement && subInp.checked) || chkClsRe.test(subCls));
-        if (!subDisabled && !subChecked) {
+        const subDisabled = Boolean(
+          (subInp instanceof HTMLInputElement && subInp.disabled)
+          || subHit.getAttribute("aria-disabled") === "true"
+          || disClsRe.test(subCls),
+        );
+        if (subDisabled) {
+          return { ok: false, disabled: true, matchedLabel: norm(subHit, true) || "全款预售" };
+        }
+        const subChecked = Boolean(
+          (subInp instanceof HTMLInputElement && subInp.checked)
+          || subHit.getAttribute("aria-checked") === "true"
+          || chkClsRe.test(subCls),
+        );
+        if (!subChecked) {
           subHit.click();
           await sleepIn(250);
         }
