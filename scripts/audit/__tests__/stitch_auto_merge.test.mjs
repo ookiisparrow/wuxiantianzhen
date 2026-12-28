@@ -1,0 +1,465 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const SCRIPT_PATH = path.join(ROOT, "scripts/stitch-auto-merge.mjs");
+const WORKFLOW_PATH = path.join(ROOT, ".github/workflows/stitch-auto-merge.yml");
+
+const autoMergeMod = await import(pathToFileURL(SCRIPT_PATH).href);
+const remoteCiMod = await import(pathToFileURL(path.join(ROOT, "scripts/check-remote-ci.mjs")).href);
+const prMergeMod = await import(pathToFileURL(path.join(ROOT, "scripts/pr-merge.mjs")).href);
+
+const {
+  CORE_DOMAIN_PROTECTED_FILES,
+  evaluateAndMaybeMergePr,
+  evaluateProtectedChanges,
+  parseCodeownersPatterns,
+  parseStitchAutoMergeArgs,
+  resolveCandidatePrNumbers,
+} = autoMergeMod;
+const { loadRequiredCiChecks } = remoteCiMod;
+const { DEEPSEEK_CHECK_RUN_NAME } = prMergeMod;
+
+const HEAD_SHA = "a".repeat(40);
+const BASE_SHA = "b".repeat(40);
+const OWNER_REPO = "ookiisparrow/wuxiantianzhen";
+const REQUIRED_VERIFY_CHECKS = loadRequiredCiChecks(ROOT);
+
+function makeValidPrBody() {
+  return [
+    "## Why",
+    "Routine UI fix from Stitch Loop.",
+    "- Related issue: N/A",
+    "",
+    "## What changed",
+    "- Updated admin console label formatting.",
+    "",
+    "## Scope",
+    "- `packages/admin/src/views/demo.js` only.",
+    "",
+    "## Blast Radius",
+    "- Risk level & affected callers/contracts/schemas: low",
+    "- Rollback: `git revert <sha>`",
+    "",
+    "## Verification",
+    "- [x] `./scripts/with-node.sh npm run verify` (all 12 gates green)",
+    "- [x] Evidence / logs: unit tests green.",
+  ].join("\n");
+}
+
+function makePr(overrides = {}) {
+  return {
+    number: 201,
+    state: "open",
+    draft: false,
+    title: "feat(admin): polish table spacing",
+    body: makeValidPrBody(),
+    mergeable: true,
+    mergeable_state: "clean",
+    changed_files: 1,
+    head: {
+      sha: HEAD_SHA,
+      ref: "feat/stitch-polish-table",
+      repo: { full_name: OWNER_REPO, fork: false },
+    },
+    base: {
+      sha: BASE_SHA,
+      ref: "main",
+      repo: { full_name: OWNER_REPO, fork: false },
+    },
+    ...overrides,
+  };
+}
+
+function makeAllGreenCheckRuns(overrides = {}) {
+  const runs = REQUIRED_VERIFY_CHECKS.map((name, idx) => ({
+    id: idx + 1,
+    name,
+    status: "completed",
+    conclusion: "success",
+  }));
+  runs.push({
+    id: 100,
+    name: DEEPSEEK_CHECK_RUN_NAME,
+    status: "completed",
+    conclusion: "success",
+    ...overrides.deepseekRun,
+  });
+  return runs;
+}
+
+function makeDeepseekComment(headSha = HEAD_SHA, overrides = {}) {
+  const verdict = overrides.verdict ?? "PASS";
+  const model = overrides.model ?? "deepseek-reasoner";
+  const chunks = overrides.chunks ?? "2/2";
+  const truncatedBytes = overrides.truncatedBytes ?? 0;
+  const blockers = overrides.blockers ?? 0;
+  const warnings = overrides.warnings ?? (verdict === "WARN" ? 1 : 0);
+  const downgraded = overrides.downgraded ?? 0;
+  const commit = overrides.commit ?? headSha.slice(0, 7);
+  const extra = overrides.extra ?? "";
+  return {
+    id: overrides.id ?? 501,
+    user: overrides.user ?? { login: "github-actions[bot]", type: "Bot" },
+    body: [
+      "<!-- wxtz-ci-ai-review -->",
+      `### AI PR Review — ${verdict}`,
+      "",
+      `- model=\`${model}\` | chunks=${chunks} | truncatedBytes=${truncatedBytes} | blockers=${blockers} | warnings=${warnings} | downgraded=${downgraded} | commit=\`${commit}\``,
+      extra,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
+
+function createMockGh({
+  prResponses,
+  files = [{ filename: "packages/admin/src/views/demo.js", patch: "+const x = 1;" }],
+  checkRuns = makeAllGreenCheckRuns(),
+  comments = [makeDeepseekComment()],
+  mergeError = null,
+} = {}) {
+  const calls = [];
+  let prCallCount = 0;
+  const prList = Array.isArray(prResponses) ? prResponses : [prResponses ?? makePr()];
+
+  const execGh = (args) => {
+    calls.push(args);
+    if (args[0] === "pr" && args[1] === "merge") {
+      if (mergeError) throw mergeError;
+      return "Merged";
+    }
+    const endpoint = args[args.length - 1];
+    if (endpoint.includes("/pulls/") && endpoint.includes("/files")) {
+      return JSON.stringify([files]);
+    }
+    if (endpoint.includes("/pulls/")) {
+      const idx = Math.min(prCallCount, prList.length - 1);
+      prCallCount += 1;
+      return JSON.stringify(prList[idx]);
+    }
+    if (endpoint.includes("/check-runs")) {
+      return JSON.stringify([{ check_runs: checkRuns }]);
+    }
+    if (endpoint.includes("/comments")) {
+      return JSON.stringify([comments]);
+    }
+    throw new Error(`Unexpected gh invocation: ${args.join(" ")}`);
+  };
+  return { execGh, calls };
+}
+
+test("stitch-auto-merge workflow contract: triggers, trusted checkout, permissions, and no --admin/--rebase", () => {
+  assert.equal(fs.existsSync(WORKFLOW_PATH), true, "Expected .github/workflows/stitch-auto-merge.yml to exist");
+  const wfText = fs.readFileSync(WORKFLOW_PATH, "utf8");
+  assert.match(wfText, /workflow_run:/);
+  assert.match(wfText, /-\s*Verify\b/);
+  assert.match(wfText, /-\s*AI PR Review\b/);
+  assert.match(wfText, /types:\s*\n\s*-\s*completed/);
+  assert.match(wfText, /github\.event\.workflow_run\.conclusion\s*==\s*'success'/);
+  assert.match(wfText, /github\.event\.workflow_run\.event\s*==\s*'pull_request'/);
+  assert.match(wfText, /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/);
+  assert.match(wfText, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
+  assert.match(wfText, /node scripts\/stitch-auto-merge\.mjs/);
+  assert.doesNotMatch(wfText, /--admin\b/);
+  assert.doesNotMatch(wfText, /--rebase\b/);
+  assert.equal(REQUIRED_VERIFY_CHECKS.length, 3);
+});
+
+test("stitch-auto-merge CLI parser forbids --admin and --rebase", () => {
+  assert.throws(() => parseStitchAutoMergeArgs(["--pr", "12", "--admin"]), /严禁使用 --admin/);
+  assert.throws(() => parseStitchAutoMergeArgs(["--pr", "12", "--rebase"]), /严禁使用 --rebase/);
+  const parsed = parseStitchAutoMergeArgs(["--pr=42", "--repo=a/b", "--dry-run", "--json"]);
+  assert.deepEqual(parsed, {
+    prNumber: 42,
+    ownerRepo: "a/b",
+    defaultBranch: null,
+    dryRun: true,
+    json: true,
+    help: false,
+  });
+});
+
+test("evaluateProtectedChanges blocks all CODEOWNERS paths, archive, ratchet baseline, SYNC_COMMIT, and core domain files", () => {
+  const codeownersText = fs.readFileSync(path.join(ROOT, ".github/CODEOWNERS"), "utf8");
+  const patterns = parseCodeownersPatterns(codeownersText);
+  assert.ok(patterns.length >= 18, `Expected >= 18 CODEOWNERS patterns, got ${patterns.length}`);
+
+  const mustBlockSamples = [
+    ".oxlintrc.json",
+    "packages/admin/.oxlintrc.json",
+    "scripts/audit/ratchet-baseline.json",
+    "scripts/audit/ratchet.mjs",
+    "scripts/lint/wxtz-oxlint-plugin.mjs",
+    "scripts/formal/check-payout-settlement.mjs",
+    "formal/payout-settlement/PayoutSettlement.tla",
+    "scripts/run-verify.mjs",
+    "scripts/verify-receipt.mjs",
+    "scripts/pre-commit-guard.mjs",
+    "scripts/pre-push-guard.mjs",
+    "scripts/pr-merge.mjs",
+    "scripts/stitch-auto-merge.mjs",
+    "scripts/check-remote-ci.mjs",
+    "scripts/check-pr-metadata.mjs",
+    "scripts/ai-review-receipt.mjs",
+    ".github/workflows/verify.yml",
+    ".github/workflows/ai-review.yml",
+    ".github/workflows/stitch-auto-merge.yml",
+    ".github/CODEOWNERS",
+    ".githooks/pre-push",
+    ".agents/hooks.json",
+    "scripts/ai-review.mjs",
+    "scripts/ai-review-gate.mjs",
+    "scripts/ci-ai-review.mjs",
+    "scripts/ai-review-schema.json",
+    "archive/2026-11-22-pre-project/legacy.js",
+    ...CORE_DOMAIN_PROTECTED_FILES,
+  ];
+
+  for (const samplePath of mustBlockSamples) {
+    const res = evaluateProtectedChanges({
+      rootDir: ROOT,
+      files: [{ filename: samplePath, patch: "+// edit" }],
+      changedFilesCount: 1,
+    });
+    assert.equal(res.ok, false, `Expected protected path to be blocked: ${samplePath}`);
+  }
+
+  // Renamed away from protected path must still be blocked
+  const renamedRes = evaluateProtectedChanges({
+    rootDir: ROOT,
+    files: [{ filename: "packages/admin/src/innocent.ts", previous_filename: "packages/cloud/src/kit/ledger.ts", patch: "" }],
+    changedFilesCount: 1,
+  });
+  assert.equal(renamedRes.ok, false);
+
+  // SYNC_COMMIT diff must be blocked even on unexpected path
+  const syncCommitRes = evaluateProtectedChanges({
+    rootDir: ROOT,
+    files: [{ filename: "scripts/custom.mjs", patch: '+export const SYNC_COMMIT = "abcdef1";' }],
+    changedFilesCount: 1,
+  });
+  assert.equal(syncCommitRes.ok, false);
+  assert.ok(syncCommitRes.violations.some((v) => v.rule === "formal-sync-commit"));
+
+  // Truncated or empty file list fails closed
+  assert.equal(
+    evaluateProtectedChanges({ rootDir: ROOT, files: [], changedFilesCount: 0 }).ok,
+    false,
+  );
+  assert.equal(
+    evaluateProtectedChanges({
+      rootDir: ROOT,
+      files: [{ filename: "packages/admin/src/views/demo.js", patch: "+1" }],
+      changedFilesCount: 2,
+    }).ok,
+    false,
+  );
+
+  // Regular low-risk files pass
+  const okRes = evaluateProtectedChanges({
+    rootDir: ROOT,
+    files: [
+      { filename: "packages/admin/src/views/demo.js", patch: "+export const ok = true;" },
+      { filename: "packages/mp-weaver/pages/home/index.ts", patch: "+export const label = 'ok';" },
+      { filename: "scripts/audit-prepaid-yarn.ts", patch: "+// sibling file outside scripts/audit/" },
+    ],
+    changedFilesCount: 3,
+  });
+  assert.equal(okRes.ok, true, JSON.stringify(okRes));
+});
+
+test("resolveCandidatePrNumbers skips forks/non-success/non-PR events and falls back to pulls API when pull_requests is empty", () => {
+  const failedRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "Verify",
+        conclusion: "failure",
+        event: "pull_request",
+        head_sha: HEAD_SHA,
+        head_repository: { full_name: OWNER_REPO },
+      },
+    },
+    execGh: () => {
+      throw new Error("should not call gh");
+    },
+  });
+  assert.deepEqual(failedRun.prNumbers, []);
+  assert.match(failedRun.skipReason ?? "", /非 success/);
+
+  const forkRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "Verify",
+        conclusion: "success",
+        event: "pull_request",
+        head_sha: HEAD_SHA,
+        head_repository: { full_name: "attacker/wuxiantianzhen" },
+      },
+    },
+    execGh: () => {
+      throw new Error("should not call gh");
+    },
+  });
+  assert.deepEqual(forkRun.prNumbers, []);
+  assert.match(forkRun.skipReason ?? "", /Fork/);
+
+  const fallbackCalls = [];
+  const fallbackRes = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "AI PR Review",
+        conclusion: "success",
+        event: "pull_request",
+        head_sha: HEAD_SHA,
+        head_branch: "feat/stitch-ui",
+        head_repository: { full_name: OWNER_REPO },
+        pull_requests: [],
+      },
+    },
+    execGh: (args) => {
+      fallbackCalls.push(args);
+      return JSON.stringify([
+        [
+          { number: 301, head: { sha: HEAD_SHA, repo: { full_name: OWNER_REPO, fork: false } } },
+          { number: 302, head: { sha: "c".repeat(40), repo: { full_name: OWNER_REPO, fork: false } } },
+        ],
+      ]);
+    },
+  });
+  assert.deepEqual(fallbackRes.prNumbers, [301]);
+  assert.equal(fallbackCalls.length, 1);
+  assert.match(fallbackCalls[0][3], /head=ookiisparrow:feat%2Fstitch-ui/);
+});
+
+test("evaluateAndMaybeMergePr squash-merges eligible PR with --match-head-commit and retries lazy mergeable=null", () => {
+  const { execGh, calls } = createMockGh({
+    prResponses: [
+      makePr({ mergeable: null, mergeable_state: "unknown" }),
+      makePr({ mergeable: true, mergeable_state: "clean" }),
+    ],
+    comments: [makeDeepseekComment(HEAD_SHA, { verdict: "WARN", warnings: 1, blockers: 0 })],
+  });
+
+  const res = evaluateAndMaybeMergePr(ROOT, {
+    ownerRepo: OWNER_REPO,
+    prNumber: 201,
+    expectedHeadSha: HEAD_SHA,
+    execGh,
+    sleep: () => {},
+  });
+
+  assert.equal(res.action, "merged");
+  assert.equal(res.merged, true);
+  assert.equal(res.mergeMethod, "squash");
+  const mergeCall = calls.find((c) => c[0] === "pr" && c[1] === "merge");
+  assert.deepEqual(mergeCall, [
+    "pr",
+    "merge",
+    "201",
+    "--squash",
+    "--match-head-commit",
+    HEAD_SHA,
+    "--repo",
+    OWNER_REPO,
+  ]);
+  assert.equal(mergeCall.includes("--admin"), false);
+  assert.equal(mergeCall.includes("--rebase"), false);
+});
+
+test("evaluateAndMaybeMergePr skips cleanly on draft, fork, conflict, pending Verify, failing DeepSeek, protected paths, and merge error", () => {
+  const cases = [
+    {
+      label: "draft PR",
+      mock: { prResponses: makePr({ draft: true }) },
+      expectedStage: "pr-state",
+    },
+    {
+      label: "fork PR",
+      mock: { prResponses: makePr({ head: { sha: HEAD_SHA, ref: "feat/x", repo: { full_name: "other/repo", fork: true } } }) },
+      expectedStage: "pr-fork",
+    },
+    {
+      label: "conflicting PR",
+      mock: { prResponses: makePr({ mergeable: false, mergeable_state: "dirty" }) },
+      expectedStage: "pr-conflict",
+    },
+    {
+      label: "behind main PR",
+      mock: { prResponses: makePr({ mergeable: true, mergeable_state: "behind" }) },
+      expectedStage: "pr-behind",
+    },
+    {
+      label: "stale workflow_run head_sha",
+      mock: { prResponses: makePr() },
+      extraOpts: { expectedHeadSha: "d".repeat(40) },
+      expectedStage: "stale-event",
+    },
+    {
+      label: "protected core ledger file",
+      mock: { files: [{ filename: "packages/cloud/src/kit/ledger.ts", patch: "+// touch" }] },
+      expectedStage: "protected-path",
+    },
+    {
+      label: "incomplete Verify jobs (2/3)",
+      mock: { checkRuns: makeAllGreenCheckRuns().filter((r) => r.name !== REQUIRED_VERIFY_CHECKS[2]) },
+      expectedStage: "verify-ci",
+    },
+    {
+      label: "DeepSeek blockers > 0",
+      mock: { comments: [makeDeepseekComment(HEAD_SHA, { blockers: 1 })] },
+      expectedStage: "deepseek-review",
+    },
+    {
+      label: "DeepSeek truncatedBytes > 0",
+      mock: { comments: [makeDeepseekComment(HEAD_SHA, { truncatedBytes: 128 })] },
+      expectedStage: "deepseek-review",
+    },
+    {
+      label: "DeepSeek spoofed non-bot comment",
+      mock: { comments: [makeDeepseekComment(HEAD_SHA, { user: { login: "evil-user", type: "User" } })] },
+      expectedStage: "deepseek-review",
+    },
+    {
+      label: "DeepSeek commit mismatch",
+      mock: { comments: [makeDeepseekComment(HEAD_SHA, { commit: "1234567" })] },
+      expectedStage: "deepseek-review",
+    },
+    {
+      label: "gh pr merge error does not force merge",
+      mock: { mergeError: new Error("Head branch was modified") },
+      expectedStage: "merge-exec",
+    },
+  ];
+
+  for (const tc of cases) {
+    const { execGh, calls } = createMockGh(tc.mock);
+    const res = evaluateAndMaybeMergePr(ROOT, {
+      ownerRepo: OWNER_REPO,
+      prNumber: 201,
+      execGh,
+      sleep: () => {},
+      ...tc.extraOpts,
+    });
+    assert.equal(res.action, "skip", `Case "${tc.label}" should skip, got ${JSON.stringify(res)}`);
+    assert.equal(res.merged, false);
+    assert.equal(res.stage, tc.expectedStage, `Case "${tc.label}" stage mismatch`);
+    if (tc.expectedStage !== "merge-exec") {
+      assert.equal(
+        calls.some((c) => c[0] === "pr" && c[1] === "merge"),
+        false,
+        `Case "${tc.label}" must not call gh pr merge`,
+      );
+    }
+  }
+});
