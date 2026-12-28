@@ -1,148 +1,150 @@
 import { BUYER_REFUND_TRIGGERS, type CloudActionInput, type SharedCloudActionName } from "@wxtz/shared";
-import type { ActionPayloadSpec } from "./payloadValidatorTypes.ts";
+import type { ActionPayloadSpec, NestedObjectPayloadSpec } from "./payloadValidatorTypes.ts";
+
+export const S = "string" as const;
+export const N = "number" as const;
+export const B = "boolean" as const;
+export const A = "array" as const;
+export const O = "object" as const;
+
+export const objItem = <const T extends NestedObjectPayloadSpec>(objectSpec: T) =>
+  ({ kind: O, objectSpec }) as const;
 
 export const EMPTY_SPEC = { fields: {} } as const;
-export const STR_ITEM = { kind: "string" } as const;
+export const STR_ITEM = { kind: S } as const;
 export const E_SHIP_MODE = ["auto_pickup", "self_dropoff"] as const;
 export const E_FLAG_COLOR = ["none", "yellow", "red", "green"] as const;
 export const E_AFTERSALE_STAGE = ["pending_review", "confirmed"] as const;
 
-const ADDRESS_SPEC = {
-  fields: { addressId: "string", contactName: "string", contactPhone: "string", province: "string", city: "string", district: "string", detail: "string", isDefault: "boolean" },
-  required: ["contactName", "province", "city", "detail"],
-} as const;
+type FieldKindOf<Tok extends string> =
+  Tok extends `#${string}` ? "number"
+  : Tok extends `?${string}` ? "boolean"
+  : Tok extends `@${string}` ? "array"
+  : Tok extends `$${string}` ? "object"
+  : "string";
+type FieldKeyOf<Tok extends string> =
+  Tok extends `#${infer K}` | `?${infer K}` | `@${infer K}` | `$${infer K}` ? K : Tok;
+type SplitSpace<Str extends string> =
+  Str extends "" ? never
+  : Str extends `${infer H} ${infer T}` ? H | SplitSpace<T>
+  : Str;
+type ParsedFields<Spec extends string> = {
+  readonly [Tok in SplitSpace<Spec> as FieldKeyOf<Tok>]: FieldKindOf<Tok>;
+};
 
-const TICKET_SPEC = {
-  fields: { type: "string", relatedId: "string", content: "string", photoFileIds: "array", voiceFileId: "string" },
-  required: ["content"],
-  arrayItems: { photoFileIds: STR_ITEM },
-} as const;
+const PREFIX_KIND = { "#": N, "?": B, "@": A, $: O } as const;
 
-export const YARN_QTY_ITEM = {
-  kind: "object",
-  objectSpec: { fields: { yarnCode: "string", qty: "number" }, required: ["yarnCode", "qty"] },
-} as const;
+export function f<const Spec extends string>(spec: Spec): { readonly fields: ParsedFields<Spec> };
+export function f<const Spec extends string, const K extends string>(
+  spec: Spec,
+  strArrKeys: K,
+): { readonly fields: ParsedFields<Spec>; readonly arrayItems: { readonly [P in SplitSpace<K>]: typeof STR_ITEM } };
+export function f(spec: string, strArrKeys?: string) {
+  const fields: Record<string, string> = {};
+  if (spec) {
+    for (const tok of spec.split(" ")) {
+      const k = PREFIX_KIND[tok[0] as keyof typeof PREFIX_KIND];
+      if (k) fields[tok.slice(1)] = k;
+      else fields[tok] = S;
+    }
+  }
+  if (!strArrKeys) return { fields };
+  const arrayItems: Record<string, typeof STR_ITEM> = {};
+  for (const key of strArrKeys.split(" ")) arrayItems[key] = STR_ITEM;
+  return { fields, arrayItems };
+}
 
-export const LIMIT_SPEC = { fields: { limit: "number" } } as const;
-const REV_LIMIT_SPEC = { fields: { limit: "number", reviewerToken: "string" } } as const;
-const PKG_SKU_SPEC = { fields: { packageId: "string", skuCode: "string" }, required: ["packageId"] } as const;
-export const PKG_REASON_SPEC = { fields: { packageId: "string", reason: "string" }, required: ["packageId"] } as const;
+export const REQ_PKG = ["packageId"] as const;
+const REQ_CLAIM = ["claimId"] as const;
+const REQ_PROD = ["productId"] as const;
+export const REQ_ITEMS = ["items"] as const;
 
-const PHOTO_SLOTS_SPEC = {
-  fields: { frontOnScaleCard: "string", sidePlumpness: "string" },
-  required: ["frontOnScaleCard", "sidePlumpness"],
-} as const;
+export const F_ADDR = "contactName contactPhone province city district detail";
+export const F_TRACK = "trackingNo carrierCode";
+const F_PICKUP = "pickupWindow selfDropoffTrackingNo selfDropoffCarrierCode";
+
+const ADDRESS_SPEC = { ...f(`addressId ${F_ADDR} ?isDefault`), required: ["contactName", "province", "city", "detail"] } as const;
+const TICKET_SPEC = { ...f("type relatedId content @photoFileIds voiceFileId", "photoFileIds"), required: ["content"] } as const;
+
+export const YARN_QTY_ITEM = objItem({ ...f("yarnCode #qty"), required: ["yarnCode", "qty"] });
+
+export const LIMIT_SPEC = f("#limit");
+const REV_LIMIT_SPEC = f("#limit reviewerToken");
+const PKG_SKU_SPEC = { ...f("packageId skuCode"), required: REQ_PKG } as const;
+export const PKG_REASON_SPEC = { ...f("packageId reason"), required: REQ_PKG } as const;
+
+const PHOTO_SLOTS_SPEC = { ...f("frontOnScaleCard sidePlumpness"), required: ["frontOnScaleCard", "sidePlumpness"] } as const;
 
 type ClientAction = Exclude<SharedCloudActionName, `admin.${string}`>;
 
 export const CLIENT_ACTION_PAYLOAD_SPECS = {
-  "auth.login": { fields: { phoneCode: "string", phone: "string", nickname: "string" } },
+  "auth.login": f("phoneCode phone nickname"),
   "weaver.funnelStep1": {
-    fields: { province: "string", city: "string", ageConfirmed: "boolean", quizCorrectCount: "number", portfolioPhotoFileIds: "array" },
+    ...f("province city ?ageConfirmed #quizCorrectCount @portfolioPhotoFileIds", "portfolioPhotoFileIds"),
     required: ["province", "city", "quizCorrectCount", "portfolioPhotoFileIds"],
-    arrayItems: { portfolioPhotoFileIds: STR_ITEM },
   },
   "weaver.unlockExamSample": EMPTY_SPEC,
-  "weaver.submitTrialPhotos": {
-    fields: { frontPhotoFileId: "string", sidePhotoFileId: "string" },
-    required: ["frontPhotoFileId", "sidePhotoFileId"],
-  },
-  "weaver.scheduleSampleShipment": {
-    fields: { mode: "string", pickupWindow: "string", trackingNo: "string", addressId: "string", contactName: "string", contactPhone: "string", province: "string", city: "string", district: "string", detail: "string" },
-    required: ["mode"],
-    enums: { mode: E_SHIP_MODE },
-  },
-  "weaver.signContract": { fields: { contractVersion: "string", dailyCapacityMin: "number" } },
+  "weaver.submitTrialPhotos": { ...f("frontPhotoFileId sidePhotoFileId"), required: ["frontPhotoFileId", "sidePhotoFileId"] },
+  "weaver.scheduleSampleShipment": { ...f(`mode pickupWindow trackingNo addressId ${F_ADDR}`), required: ["mode"], enums: { mode: E_SHIP_MODE } },
+  "weaver.signContract": f("contractVersion #dailyCapacityMin"),
   "weaver.confirmStarterKitReceived": EMPTY_SPEC,
   "weaver.dashboard": EMPTY_SPEC,
-  "weaver.saveBankCard": {
-    fields: { realName: "string", bankName: "string", bankCardNo: "string" },
-    required: ["realName", "bankName", "bankCardNo"],
-  },
+  "weaver.saveBankCard": { ...f("realName bankName bankCardNo"), required: ["realName", "bankName", "bankCardNo"] },
   "weaver.saveAddress": ADDRESS_SPEC,
-  "weaver.reportTrackingNo": {
-    fields: { packageId: "string", trackingNo: "string", carrierCode: "string" },
-    required: ["packageId", "trackingNo"],
-  },
-  "weaver.verifyWaybillByTrackingNo": {
-    fields: { trackingNo: "string", carrierCode: "string" },
-    required: ["trackingNo"],
-  },
+  "weaver.reportTrackingNo": { ...f(`packageId ${F_TRACK}`), required: ["packageId", "trackingNo"] },
+  "weaver.verifyWaybillByTrackingNo": { ...f(F_TRACK), required: ["trackingNo"] },
   "weaver.reportCourierNoShow": PKG_REASON_SPEC,
-  "weaver.resolveEarlyRefundChoice": {
-    fields: { packageId: "string", choice: "string" },
-    required: ["packageId", "choice"],
-    enums: { choice: ["release_new", "keep_as_stock"] },
-  },
-  "weaver.respondOffer": {
-    fields: { packageId: "string", decision: "string" },
-    required: ["packageId", "decision"],
-    enums: { decision: ["accept", "reject"] },
-  },
+  "weaver.resolveEarlyRefundChoice": { ...f("packageId choice"), required: ["packageId", "choice"], enums: { choice: ["release_new", "keep_as_stock"] } },
+  "weaver.respondOffer": { ...f("packageId decision"), required: ["packageId", "decision"], enums: { decision: ["accept", "reject"] } },
   "weaver.getHeadPattern": PKG_SKU_SPEC,
   "weaver.getPatternSignedUrl": PKG_SKU_SPEC,
   "weaver.releaseOrder": PKG_REASON_SPEC,
   "weaver.submitFinishedWork": {
-    fields: { packageId: "string", photoSlots: "object", sealedPhotoFileId: "string", imageHashes: "array", bagStickerCode: "string", pickupWindow: "string", selfDropoffTrackingNo: "string", selfDropoffCarrierCode: "string" },
+    ...f(`packageId $photoSlots sealedPhotoFileId @imageHashes bagStickerCode ${F_PICKUP}`, "imageHashes"),
     required: ["packageId", "photoSlots"],
     nestedObjects: { photoSlots: PHOTO_SLOTS_SPEC },
-    arrayItems: { imageHashes: STR_ITEM },
   },
   "weaver.sealAndSubmit": {
-    fields: { packageId: "string", bagStickerCode: "string", sealedPhotoFileId: "string", pickupWindow: "string", selfDropoffTrackingNo: "string", selfDropoffCarrierCode: "string" },
+    ...f(`packageId bagStickerCode sealedPhotoFileId ${F_PICKUP}`),
     required: ["packageId", "bagStickerCode", "sealedPhotoFileId"],
   },
-  "weaver.saveYarnDraft": { fields: { items: "array" }, required: ["items"], arrayItems: { items: YARN_QTY_ITEM } },
-  "weaver.submitYarnClaim": { fields: { sendAddrId: "string", items: "array" }, required: ["sendAddrId", "items"], arrayItems: { items: YARN_QTY_ITEM } },
-  "weaver.cancelYarnClaim": { fields: { claimId: "string" }, required: ["claimId"] },
-  "weaver.confirmYarnReceived": { fields: { claimId: "string", confirmPhotoFileId: "string" }, required: ["claimId"] },
-  "weaver.setAcceptingOrders": {
-    fields: { acceptingOrders: "boolean", pauseUntil: "number", restDays: "array" },
-    required: ["acceptingOrders"],
-    arrayItems: { restDays: STR_ITEM },
-  },
+  "weaver.saveYarnDraft": { ...f("@items"), required: REQ_ITEMS, arrayItems: { items: YARN_QTY_ITEM } },
+  "weaver.submitYarnClaim": { ...f("sendAddrId @items"), required: ["sendAddrId", "items"], arrayItems: { items: YARN_QTY_ITEM } },
+  "weaver.cancelYarnClaim": { ...f("claimId"), required: REQ_CLAIM },
+  "weaver.confirmYarnReceived": { ...f("claimId confirmPhotoFileId"), required: REQ_CLAIM },
+  "weaver.setAcceptingOrders": { ...f("?acceptingOrders #pauseUntil @restDays", "restDays"), required: ["acceptingOrders"] },
   "weaver.requestExit": EMPTY_SPEC,
   "weaver.submitTicket": TICKET_SPEC,
   "weaver.myTickets": LIMIT_SPEC,
-  "reviewer.login": { fields: { username: "string", password: "string" }, required: ["username", "password"] },
+  "reviewer.login": { ...f("username password"), required: ["username", "password"] },
   "reviewer.listPending": REV_LIMIT_SPEC,
-  "reviewer.getCard": { fields: { reviewId: "string", reviewerToken: "string" }, required: ["reviewId"] },
+  "reviewer.getCard": { ...f("reviewId reviewerToken"), required: ["reviewId"] },
   "reviewer.decide": {
-    fields: { reviewId: "string", verdict: "string", partTags: "array", dwellMs: "number", reviewerToken: "string" },
+    ...f("reviewId verdict @partTags #dwellMs reviewerToken", "partTags"),
     required: ["reviewId", "verdict", "dwellMs"],
     enums: { verdict: ["exquisite", "pass", "reject"] },
-    arrayItems: { partTags: STR_ITEM },
   },
   "reviewer.listHistory": REV_LIMIT_SPEC,
-  "buyer.listCatalog": { fields: { includeSellability: "boolean" } },
+  "buyer.listCatalog": f("?includeSellability"),
   "buyer.saveAddress": ADDRESS_SPEC,
-  "buyer.checkSellability": { fields: { productId: "string", qty: "number" }, required: ["productId"] },
+  "buyer.checkSellability": { ...f("productId #qty"), required: REQ_PROD },
   "buyer.createOrder": {
-    fields: { productId: "string", receiverAddrId: "string", qty: "number", referrerCreatorId: "string", preferredWeaverShortCode: "string", idempotencyKey: "string" },
+    ...f("productId receiverAddrId #qty referrerCreatorId preferredWeaverShortCode idempotencyKey"),
     required: ["productId", "receiverAddrId"],
   },
   "buyer.listOrders": LIMIT_SPEC,
-  "buyer.confirmReceipt": { fields: { packageId: "string", orderId: "string" }, required: ["packageId"] },
-  "buyer.requestRefund": {
-    fields: { orderId: "string", reason: "string", trigger: "string" },
-    required: ["orderId"],
-    enums: { trigger: BUYER_REFUND_TRIGGERS },
-  },
-  "buyer.subscribeRestock": { fields: { productId: "string" }, required: ["productId"] },
+  "buyer.confirmReceipt": { ...f("packageId orderId"), required: REQ_PKG },
+  "buyer.requestRefund": { ...f("orderId reason trigger"), required: ["orderId"], enums: { trigger: BUYER_REFUND_TRIGGERS } },
+  "buyer.subscribeRestock": { ...f("productId"), required: REQ_PROD },
   "buyer.submitTicket": TICKET_SPEC,
   "buyer.myTickets": LIMIT_SPEC,
   "buyer.claimPassport": { fields: { bagQrCode: "string" }, required: ["bagQrCode"] },
   "system.health": EMPTY_SPEC,
-  "webhook.wxpay": {
-    fields: { headers: "object", rawBody: "string", orderId: "string", wxTransactionId: "string" },
-    mapValues: { headers: "string" },
-  },
-  "webhook.kuaidi100": {
-    fields: { paramRaw: "string", param: "string", sign: "string", packageId: "string", thirdOrderId: "string", taskId: "string", orderId: "string", state: "string", trackingNo: "string", carrierCode: "string", courierName: "string", courierPhone: "string", pickupCode: "string", shippingCostFen: "number" },
-  },
-  "cron.dispatchTick": { fields: { maxWaitingPerTick: "number" } },
+  "webhook.wxpay": { ...f("$headers rawBody orderId wxTransactionId"), mapValues: { headers: S } },
+  "webhook.kuaidi100": f(`paramRaw param sign packageId thirdOrderId taskId orderId state ${F_TRACK} courierName courierPhone pickupCode #shippingCostFen`),
+  "cron.dispatchTick": f("#maxWaitingPerTick"),
   "cron.fiveMinuteWatchdog": EMPTY_SPEC,
-  "cron.dailySettleAndReconcile": { fields: { forceFullScan: "boolean" } },
+  "cron.dailySettleAndReconcile": f("?forceFullScan"),
   "cron.dailyDueAndStockAlert": EMPTY_SPEC,
   "cron.weeklyGovernance": EMPTY_SPEC,
 } as const satisfies { readonly [A in ClientAction]: ActionPayloadSpec<CloudActionInput<A>> };
