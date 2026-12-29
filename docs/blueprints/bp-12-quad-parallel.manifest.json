@@ -97,7 +97,7 @@
       "id": "BP12-D1",
       "title": "买家目录、可售校验与下单前置只读查询并发化",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "heavy",
       "allowNetGrowth": true,
       "dependsOn": [],
@@ -116,7 +116,10 @@
       "branch": "perf/bp12-d1-buyer-mall-query-parallelization",
       "requiresHumanGate": false,
       "specRef": "docs/12-四赛道并行清淤与架构收口蓝图.md §3 BP12-D1",
-      "acceptanceSummary": "Closes #192：在 buyerPortalService.ts 与 buyerMall.ts 将 buyer.listCatalog、buyer.checkSellability、buyer.createOrder 事务外相互独立的只读 DB 查询折叠为 Promise.all 波次并复用预加载 product/weaver 映射；严守确定性错误优先级、buyerUserId 防自买排除与 isMpSellableStockWeaver 语义，严禁并发化事务内写/锁库；保持 dist/cloud/wxtz-api <= 1,020,000 B；实跑 formal:order-split-stock 与 formal:webhook-out-of-order 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。"
+      "acceptanceSummary": "Closes #192：在 buyerPortalService.ts 与 buyerMall.ts 将 buyer.listCatalog、buyer.checkSellability、buyer.createOrder 事务外相互独立的只读 DB 查询折叠为 Promise.all 波次并复用预加载 product/weaver 映射；严守确定性错误优先级、buyerUserId 防自买排除与 isMpSellableStockWeaver 语义，严禁并发化事务内写/锁库；保持 dist/cloud/wxtz-api <= 1,020,000 B；实跑 formal:order-split-stock 与 formal:webhook-out-of-order 并 2 提交推进 SYNC_COMMIT，Merge commit 合入。",
+      "netProdLines": 68,
+      "cloudBundleBytes": 1008363,
+      "note": "Commit f0e3a28: buyerMall.ts +40 (96/-56), buyerPortalService.ts +28 (45/-17). dist/cloud/wxtz-api 1,006,345 B -> 1,008,363 B (+2,018 B, 984.73 KiB, 15.27 KiB headroom vs 1,024,000 B). Used Promise.allSettled with precedence-ordered unwrapping and qty preload guard after adversarial review (500-seed fuzz 0 semantic diffs; 3 error-precedence/fault-isolation findings fixed). Formal TLC: order-split-stock (5/5 + 4/4 mutants, SYNC_COMMIT=f0e3a28, sha256=02a9bb0c3bdf), webhook-out-of-order (5/5 + 6/6 mutants, SYNC_COMMIT=f0e3a28, sha256=3c4ab0fb1da7)."
     },
     {
       "id": "BP12-A2",
