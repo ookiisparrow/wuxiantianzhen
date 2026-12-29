@@ -124,20 +124,12 @@ function emitQuarantinedCsvAlert(ctx: EngineContext, scan: CsvHotFolderScanResul
 
 function emitHotFolderPoisonSkuAlerts(ctx: EngineContext, scan: CsvHotFolderScanResult): void {
   if (!scan.skippedOrderErrors?.length) return;
-  const syntheticOrders: OrdersPullResult = {
-    driver: ctx.st.config.channelDriver,
-    ordersCount: scan.committedOrders,
-    aftersalesCount: scan.committedRefunds,
-    skippedClosedAftersales: 0,
-    highRiskMakingRefunds: [],
-    committedSummary: {
-      createdPackages: scan.committedOrders,
-      mergedOrders: 0,
-      cancelledPreMake: 0,
-      skippedOrderErrors: scan.skippedOrderErrors,
-    },
+  const synthetic: OrdersPullResult = {
+    driver: ctx.st.config.channelDriver, ordersCount: scan.committedOrders, aftersalesCount: scan.committedRefunds,
+    skippedClosedAftersales: 0, highRiskMakingRefunds: [],
+    committedSummary: { createdPackages: scan.committedOrders, mergedOrders: 0, cancelledPreMake: 0, skippedOrderErrors: scan.skippedOrderErrors },
   };
-  for (const sp of buildPoisonOrderAlertSpecs(syntheticOrders)) {
+  for (const sp of buildPoisonOrderAlertSpecs(synthetic)) {
     ctx.log("warn", sp.detail);
     ctx.pushException({ kind: "system_error", severity: "critical", title: sp.cardTitle, detail: sp.detail });
     ctx.notifyHumanAlert(sp.alertType, sp.alertTitle, sp.detail, "critical", sp.dedupeKey);
@@ -296,28 +288,22 @@ export async function runExportAndIngestInternalOp(
     ...(policy?.scopeByEnv !== undefined ? { scopeByEnv: policy.scopeByEnv } : {}),
   });
   const res = await deps.opts.egoDriver.triggerExportReport({ reportKind, startSec, endSec, saveDir, ...(resumeTaskId ? { resumeTaskId } : {}), lockToken: token });
-  const cooldownMs = res.status !== "failed" && (reportKind === "orders" || reportKind === "aftersales") ? 5 * 60_000 : 3 * 60_000;
-  if (res.status === "downloaded" || res.status === "queued" || res.status === "cooldown" || res.status === "failed") {
-    st.exportCooldownUntil = { ...st.exportCooldownUntil, [reportKind]: deps.nowFn() + cooldownMs };
+  const setCooldown = (ms: number) => {
+    st.exportCooldownUntil = { ...st.exportCooldownUntil, [reportKind]: deps.nowFn() + ms };
     deps.opts.onExportCooldownsPersist?.({ ...st.exportCooldownUntil });
-  }
+  };
+  const cooldownMs = res.status !== "failed" && (reportKind === "orders" || reportKind === "aftersales") ? 5 * 60_000 : 3 * 60_000;
+  if (["downloaded", "queued", "cooldown", "failed"].includes(res.status)) setCooldown(cooldownMs);
   if (res.status === "queued" && res.taskId?.trim()) setPendingExportTaskOp(ctx, reportKind, res.taskId.trim());
   else if (res.status === "downloaded" || res.status === "failed") setPendingExportTaskOp(ctx, reportKind, undefined);
   if (res.status === "needs_human_verify") {
     if (res.verifyType === "password_zip" || res.verifyType === "not_allowed") setPendingExportTaskOp(ctx, reportKind, undefined);
     const kind: "captcha" | "auth_expired" = res.verifyType === "auth_expired" ? "auth_expired" : "captcha";
     if (opts?.degradeOnlyOnVerify && kind !== "auth_expired") {
-      st.exportCooldownUntil = { ...st.exportCooldownUntil, [reportKind]: deps.nowFn() + 10 * 60_000 };
-      deps.opts.onExportCooldownsPersist?.({ ...st.exportCooldownUntil });
+      setCooldown(10 * 60_000);
       const detail = res.reason || `抖店 ${reportKind} 后台导出触发安全验证，已仅降级导出通道并保持自动巡航继续运行`;
       ctx.log("warn", detail);
-      ctx.pushException({
-        kind: "system_error",
-        severity: "warn",
-        title: `抖店导出通道（${reportKind}）触发验证已降级`,
-        detail,
-        sourcePhase: "sync_orders",
-      });
+      ctx.pushException({ kind: "system_error", severity: "warn", title: `抖店导出通道（${reportKind}）触发验证已降级`, detail, sourcePhase: "sync_orders" });
       ctx.notifyHumanAlert("export_verify_degraded", `无限天真 · 导出通道（${reportKind}）降级提醒`, detail, "warn", reportKind);
       ctx.emit();
       return res;
@@ -416,6 +402,15 @@ export async function hasCloudSafeStockDropOp(ctx: EngineContext): Promise<boole
   } catch (err) { ctx.log("warn", `检测云端安全库存下降异常：${errMsg(err)}`); return false; }
 }
 
+function emitWalStuckAlert(ctx: EngineContext, entries: Parameters<typeof buildWalStuckExceptionPayloads>[0], title: string, detail: string): void {
+  for (const card of buildWalStuckExceptionPayloads(entries)) ctx.pushException(card);
+  ctx.notifyHumanAlert("dispatch_wal_stuck", title, detail, "critical");
+}
+
+function tripRiskFromClassified(ctx: EngineContext, rk: NonNullable<ReturnType<typeof classifyRiskOrAuthError>>, msg: string): void {
+  ctx.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
+}
+
 function handleReshipBlastBreakerError(ctx: EngineContext, blastErr: WorkstationBlastBreakerError): null {
   ctx.log("warn", blastErr.message);
   ctx.pushException({ kind: "dispatch_blocked", severity: "critical", title: "自动换快递出站配额熔断", detail: blastErr.message, sourcePhase: "auto_reship" });
@@ -470,8 +465,7 @@ export async function runAutoReshipIfEligibleOp(
     });
     if (res.attempted > 0) ctx.log(res.failed > 0 ? "warn" : "ok", `自动改派重发执行完成：尝试 ${res.attempted} 笔，成功改派 ${res.reshipped} 笔，已实揽跳过 ${res.alreadyPickedUp} 笔，失败 ${res.failed} 笔`);
     if (res.pendingWalEntries?.length) {
-      for (const card of buildWalStuckExceptionPayloads(res.pendingWalEntries)) ctx.pushException(card);
-      ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动换发 WAL 卡单阻断", `自动换发遗留 ${res.pendingWalEntries.length} 条未落库 WAL 检查点，已 Fail-Closed 锁止发件`, "critical");
+      emitWalStuckAlert(ctx, res.pendingWalEntries, "无限天真 · 自动换发 WAL 卡单阻断", `自动换发遗留 ${res.pendingWalEntries.length} 条未落库 WAL 检查点，已 Fail-Closed 锁止发件`);
     } else {
       ctx.clearResolvedDispatchWalCardsIfDiskClean();
     }
@@ -494,11 +488,10 @@ export async function runAutoReshipIfEligibleOp(
     if (err instanceof WorkstationBlastBreakerError) return handleReshipBlastBreakerError(ctx, err);
     const msg = errMsg(err), rk = classifyRiskOrAuthError(err);
     if (err instanceof DispatchWalStuckError) {
-      for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
-      ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动换发 WAL 卡单阻断", err.message, "critical");
+      emitWalStuckAlert(ctx, err.entries, "无限天真 · 自动换发 WAL 卡单阻断", err.message);
       ctx.emit();
     } else if (rk) {
-      ctx.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
+      tripRiskFromClassified(ctx, rk, msg);
     } else {
       ctx.log("warn", `自动改派重发执行异常：${msg}`);
       ctx.pushException({ kind: "dispatch_blocked", severity: "warn", title: "自动改派重发执行异常", detail: msg, sourcePhase: "auto_reship" });
@@ -622,7 +615,7 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
       } catch (itemErr) {
         anyRemainingOrFailed = true;
         const itemMsg = errMsg(itemErr), rk = classifyRiskOrAuthError(itemErr);
-        if (rk) { ctx.tripRisk(rk.kind, itemMsg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined); break; }
+        if (rk) { tripRiskFromClassified(ctx, rk, itemMsg); break; }
         const n = deps.nowFn();
         ctx.pruneCancelPickupCooldowns(n);
         st.cancelPickupCooldownUntil.set(item.packageId, n + AUTO_CANCEL_COOLDOWN_MS);
@@ -637,16 +630,102 @@ export async function processPendingAutoCancelsOp(ctx: EngineContext, _token: Br
     st.hasPendingAutoCancelRetry = true;
     const msg = errMsg(err), rk = classifyRiskOrAuthError(err);
     if (err instanceof DispatchWalStuckError) {
-      for (const card of buildWalStuckExceptionPayloads(err.entries)) ctx.pushException(card);
-      ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动撤件前发件 WAL 卡单阻断", err.message, "critical");
+      emitWalStuckAlert(ctx, err.entries, "无限天真 · 自动撤件前发件 WAL 卡单阻断", err.message);
       ctx.emit();
-    } else if (rk) ctx.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
+    } else if (rk) tripRiskFromClassified(ctx, rk, msg);
     else {
       ctx.log("warn", `自动取消未揽收寄件单巡检异常（待处理项仍在后台收件箱）：${msg}`);
       ctx.notifyHumanAlert("auto_cancel_cruise_error", "无限天真 · 自动撤件巡检异常", `自动取消未揽收寄件单巡检异常（${msg.slice(0, 120)}），待处理项仍在后台收件箱，请尽快核查`, "critical");
     }
   }
 }
+
+async function pullOrdersViaDriverOrAdapter(
+  ctx: EngineContext, token: BrowserLockToken, opts: { forceFull?: boolean } | undefined,
+  extra: { skipAftersalePull?: boolean; onSyncedDeltaProbe?: (s: NonNullable<EngineMutableState["lastSyncedDeltaProbe"]>) => void },
+): Promise<OrdersPullResult> {
+  const { st, deps } = ctx;
+  if (st.config.channelDriver !== "ego_cdp" || Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
+    return deps.opts.adapter.pullOrdersAndAftersales({ lockToken: token });
+  }
+  await ctx.ensureLiveShopIdentity("订单售后抓单", token);
+  assertEnginePullAllowed(ctx, "pull_orders");
+  let preWalOk = false;
+  if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
+    try {
+      await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false);
+      preWalOk = true;
+    } catch (walErr) {
+      if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
+      emitWalStuckAlert(ctx, walErr.entries, "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message);
+      preWalOk = true;
+    }
+  }
+  return deps.opts.egoDriver.pullOrdersAndAftersales({
+    forceFull: opts?.forceFull,
+    priorDeltaProbe: st.lastSyncedDeltaProbe,
+    skipPrePullWalReconcile: preWalOk,
+    ...(extra.skipAftersalePull ? { skipAftersalePull: true } : {}),
+    onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
+    ...(extra.onSyncedDeltaProbe ? { onSyncedDeltaProbe: extra.onSyncedDeltaProbe } : {}),
+    lockToken: token,
+  });
+}
+
+function createHotFolderBatchMerger(ctx: EngineContext, token: BrowserLockToken) {
+  let totalOrders = 0, totalRefunds = 0, anyCsvCommitted = false;
+  const refundExtIds = new Set<string>(), cancelPickupIds = new Set<string>();
+  const refundParents: Record<string, string> = {};
+  const toCombined = (scan: CsvHotFolderScanResult): CsvHotFolderScanResult => ({
+    ...scan, committedOrders: totalOrders, committedRefunds: totalRefunds, committedRefundExternalIds: [...refundExtIds],
+    ...(Object.keys(refundParents).length > 0 ? { committedRefundParentByExternalId: refundParents } : {}),
+    cancelPickupPendingPackageIds: [...cancelPickupIds],
+  });
+  const absorb = async (scan: CsvHotFolderScanResult, errLabel: string, dedupeKey: string): Promise<void> => {
+    totalOrders += scan.committedOrders;
+    totalRefunds += scan.committedRefunds;
+    if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) {
+      anyCsvCommitted = true;
+    }
+    for (const id of scan.committedRefundExternalIds) refundExtIds.add(id);
+    if (scan.committedRefundParentByExternalId) Object.assign(refundParents, scan.committedRefundParentByExternalId);
+    for (const id of scan.cancelPickupPendingPackageIds) cancelPickupIds.add(id);
+    emitQuarantinedCsvAlert(ctx, scan);
+    if (scan.errors.length === 0) return;
+    if (refundExtIds.size > 0) await handleCsvHotFolderPostIngestOp(ctx, token, toCombined(scan), { skipAutoCancel: true });
+    const errText = `${errLabel}：${scan.errors.slice(0, 3).join("；")}`;
+    ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", dedupeKey);
+    throw new Error(errText);
+  };
+  return {
+    absorb, toCombined, cancelPickupIds,
+    totals: () => ({ totalOrders, totalRefunds, anyCsvCommitted }),
+  };
+}
+
+async function runExportStep(
+  ctx: EngineContext, token: BrowserLockToken, kind: "orders" | "aftersales", lookbackDays: number, degradeOnlyOnVerify: boolean,
+): Promise<DoudianExportTriggerResult> {
+  const resumeTaskId = ctx.getValidPendingExportTaskId(kind);
+  const res = await runExportAndIngestInternalOp(ctx, token, kind, lookbackDays, {
+    skipHotFolderScan: true,
+    ...(degradeOnlyOnVerify ? { degradeOnlyOnVerify: true } : {}),
+    ...(resumeTaskId ? { resumeTaskId } : {}),
+  });
+  if (res.status === "needs_human_verify" && (!degradeOnlyOnVerify || res.verifyType === "auth_expired")) {
+    const prefix = res.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED";
+    const fallback = degradeOnlyOnVerify ? `抖店 ${kind} 导出登录失效` : `抖店 ${kind} 导出触发人工验证`;
+    throw new Error(`${prefix}: ${res.reason ?? fallback}`);
+  }
+  if (res.status === "failed") {
+    const errText = `抖店 ${kind} 导出失败：${res.reason ?? "未知原因"}`;
+    ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", kind);
+    throw new Error(errText);
+  }
+  return res;
+}
+
+const hasCsvKind = (scan: CsvHotFolderScanResult, kind: "orders" | "refunds") => scan.ingestedFiles.some((f) => f.kind === kind);
 
 export async function runOrdersAndStockCruiseOp(
   ctx: EngineContext, opts?: { pullOnly?: boolean; forceFull?: boolean },
@@ -660,177 +739,53 @@ export async function runOrdersAndStockCruiseOp(
     const isAutoOverflow = !isExplicitScheduledCsv && st.config.syncMode !== "page_json" &&
       (Boolean(st.lastOrderPull?.overflowWarning?.overflow) || (st.lastOverflowAt > 0 && startedAt - st.lastOverflowAt < AUTO_OVERFLOW_STICKY_MS));
     let res: OrdersPullResult, csvPostIngestHandled = false;
-    if (isExplicitScheduledCsv) {
+    if (isExplicitScheduledCsv || isAutoOverflow) {
+      const batch = createHotFolderBatchMerger(ctx, token);
       let scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
-      emitQuarantinedCsvAlert(ctx, scan);
-      if (scan.errors.length > 0) {
-        if (scan.committedRefundExternalIds.length > 0) await handleCsvHotFolderPostIngestOp(ctx, token, scan, { skipAutoCancel: true });
-        const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
-        ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
-        throw new Error(errText);
-      }
-      let totalCommittedOrders = scan.committedOrders, totalCommittedRefunds = scan.committedRefunds;
-      let anyCsvCommitted = scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0;
-      const mergedRefundExternalIds = new Set<string>(scan.committedRefundExternalIds);
-      const mergedRefundParents: Record<string, string> = { ...(scan.committedRefundParentByExternalId ?? {}) };
-      const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
-      if (!(scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds")) && !st.riskPaused) {
-        const validOrdResume = ctx.getValidPendingExportTaskId("orders");
-        const ordRes = await runExportAndIngestInternalOp(ctx, token, "orders", 15, { skipHotFolderScan: true, ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}) });
-        if (ordRes.status === "needs_human_verify") throw new Error(`${ordRes.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"}: ${ordRes.reason ?? "抖店 orders 导出触发人工验证"}`);
-        if (ordRes.status === "failed") { const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`; ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders"); throw new Error(errText); }
-        const validAfterResume = ctx.getValidPendingExportTaskId("aftersales");
-        const afterRes = !st.riskPaused ? await runExportAndIngestInternalOp(ctx, token, "aftersales", 30, { skipHotFolderScan: true, ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}) }) : undefined;
-        if (afterRes?.status === "needs_human_verify") throw new Error(`${afterRes.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"}: ${afterRes.reason ?? "抖店 aftersales 导出触发人工验证"}`);
-        if (afterRes?.status === "failed") { const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`; ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales"); throw new Error(errText); }
-        const waitingQueuedOrders = ordRes.status === "queued" && scan.deferredUnpairedOrders.length === 0 && !scan.ingestedFiles.some((f) => f.kind === "orders");
-        const waitingQueuedAftersales = afterRes?.status === "queued" && !scan.ingestedFiles.some((f) => f.kind === "refunds");
-        const downloadedPaths = new Set<string>();
-        if (ordRes.status === "downloaded" && ordRes.savedPath) downloadedPaths.add(path.resolve(ordRes.savedPath));
-        if (afterRes?.status === "downloaded" && afterRes.savedPath) downloadedPaths.add(path.resolve(afterRes.savedPath));
-        if ((ordRes.status === "downloaded" || afterRes?.status === "downloaded") && !waitingQueuedOrders && !waitingQueuedAftersales && !st.riskPaused) {
-          scan = await executeHotFolderScanWithLockOp(ctx, token, {
-            deferPostIngest: true,
-            ...(downloadedPaths.size > 0 ? { skipStabilityPaths: downloadedPaths } : {}),
-          });
-          totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
-          if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
-          for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
-          if (scan.committedRefundParentByExternalId) Object.assign(mergedRefundParents, scan.committedRefundParentByExternalId);
-          for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
-          emitQuarantinedCsvAlert(ctx, scan);
-          if (scan.errors.length > 0) {
-            if (mergedRefundExternalIds.size > 0) {
-              await handleCsvHotFolderPostIngestOp(ctx, token, {
-                ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
-                ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
-              }, { skipAutoCancel: true });
-            }
-            const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
-            ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
-            throw new Error(errText);
-          }
-        }
-      }
-      const combinedScan: CsvHotFolderScanResult = {
-        ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
-        ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
-      };
-      const { highRiskMakingRefunds, highRiskMakingRefundCards } = await handleCsvHotFolderPostIngestOp(ctx, token, combinedScan, { skipAutoCancel: true });
-      csvPostIngestHandled = true;
-      res = {
-        driver: st.config.channelDriver, ordersCount: totalCommittedOrders, aftersalesCount: totalCommittedRefunds, skippedClosedAftersales: 0,
-        highRiskMakingRefunds, ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
-        captureMetrics: { orderPagesCaptured: 0, orderCaptureMethod: "scheduled_csv", aftersalePagesCaptured: 0, aftersaleCaptureMethod: "scheduled_csv", durationMs: Math.max(0, deps.nowFn() - startedAt) },
-        committedSummary: { createdPackages: totalCommittedOrders, mergedOrders: 0, cancelledPreMake: 0, ...(anyCsvCommitted || mergedCancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] } : {}) },
-      };
-    } else if (isAutoOverflow) {
-      let scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true });
-      emitQuarantinedCsvAlert(ctx, scan);
-      if (scan.errors.length > 0) {
-        if (scan.committedRefundExternalIds.length > 0) await handleCsvHotFolderPostIngestOp(ctx, token, scan, { skipAutoCancel: true });
-        const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
-        ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
-        throw new Error(errText);
-      }
-      const hasPairedCsvAlready = scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds");
-      let totalCommittedOrders = scan.committedOrders, totalCommittedRefunds = scan.committedRefunds;
-      let anyCsvCommitted = scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0;
-      const mergedRefundExternalIds = new Set<string>(scan.committedRefundExternalIds);
-      const mergedRefundParents: Record<string, string> = { ...(scan.committedRefundParentByExternalId ?? {}) };
-      const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
+      await batch.absorb(scan, "热文件夹 CSV 解析或入库失败", "hotfolder_scan");
+      const hasPairedCsvAlready = hasCsvKind(scan, "orders") && hasCsvKind(scan, "refunds");
       let orderPullFromPage: OrdersPullResult | undefined;
-      let aftersalesCsvSynced = scan.ingestedFiles.some((f) => f.kind === "refunds");
-
-      if (!hasPairedCsvAlready && !st.riskPaused) {
-        if (isBackgroundAutoExportAllowed("aftersales") && !aftersalesCsvSynced) {
-          const validAfterResume = ctx.getValidPendingExportTaskId("aftersales");
-          const afterRes = await runExportAndIngestInternalOp(ctx, token, "aftersales", 30, {
-            skipHotFolderScan: true,
-            degradeOnlyOnVerify: true,
-            ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}),
-          });
-          if (afterRes.status === "needs_human_verify" && afterRes.verifyType === "auth_expired") {
-            throw new Error(`AUTH_EXPIRED: ${afterRes.reason ?? "抖店 aftersales 导出登录失效"}`);
-          }
-          if (afterRes.status === "failed") {
-            const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`;
-            ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales");
-            throw new Error(errText);
-          }
-          if (afterRes.status === "downloaded" && !st.riskPaused) {
-            const downloadedPaths = afterRes.savedPath ? new Set([path.resolve(afterRes.savedPath)]) : undefined;
-            scan = await executeHotFolderScanWithLockOp(ctx, token, {
-              deferPostIngest: true,
-              ...(downloadedPaths ? { skipStabilityPaths: downloadedPaths } : {}),
-            });
-            totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
-            if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
-            for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
-            if (scan.committedRefundParentByExternalId) Object.assign(mergedRefundParents, scan.committedRefundParentByExternalId);
-            for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
-            emitQuarantinedCsvAlert(ctx, scan);
-            if (scan.errors.length > 0) {
-              if (mergedRefundExternalIds.size > 0) {
-                await handleCsvHotFolderPostIngestOp(ctx, token, {
-                  ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
-                  ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
-                }, { skipAutoCancel: true });
-              }
-              const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
-              ctx.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
-              throw new Error(errText);
-            }
-            const downloadedName = afterRes.savedPath ? path.basename(afterRes.savedPath) : (afterRes.fileName ?? "");
-            const wasQuarantined = Boolean(downloadedName && scan.quarantinedFiles?.some((q) => q.fileName === downloadedName));
-            if (!wasQuarantined && (scan.ingestedFiles.some((f) => f.kind === "refunds") || scan.skippedDuplicateFiles > 0)) {
-              aftersalesCsvSynced = true;
-            }
+      let aftersalesCsvSynced = hasCsvKind(scan, "refunds");
+      if (isExplicitScheduledCsv) {
+        if (!hasPairedCsvAlready && !st.riskPaused) {
+          const ordRes = await runExportStep(ctx, token, "orders", 15, false);
+          const afterRes = !st.riskPaused ? await runExportStep(ctx, token, "aftersales", 30, false) : undefined;
+          const waitingOrd = ordRes.status === "queued" && scan.deferredUnpairedOrders.length === 0 && !hasCsvKind(scan, "orders");
+          const waitingAfter = afterRes?.status === "queued" && !hasCsvKind(scan, "refunds");
+          const dlPaths = new Set([ordRes, afterRes].filter((r) => r?.status === "downloaded" && r.savedPath).map((r) => path.resolve(r!.savedPath!)));
+          if ((ordRes.status === "downloaded" || afterRes?.status === "downloaded") && !waitingOrd && !waitingAfter && !st.riskPaused) {
+            scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true, ...(dlPaths.size > 0 ? { skipStabilityPaths: dlPaths } : {}) });
+            await batch.absorb(scan, "导出后热文件夹扫描入库失败", "post_export_scan");
           }
         }
+      } else if (!hasPairedCsvAlready && !st.riskPaused && isBackgroundAutoExportAllowed("aftersales") && !aftersalesCsvSynced) {
+        const afterRes = await runExportStep(ctx, token, "aftersales", 30, true);
+        if (afterRes.status === "downloaded" && !st.riskPaused) {
+          const dlPaths = afterRes.savedPath ? new Set([path.resolve(afterRes.savedPath)]) : undefined;
+          scan = await executeHotFolderScanWithLockOp(ctx, token, { deferPostIngest: true, ...(dlPaths ? { skipStabilityPaths: dlPaths } : {}) });
+          await batch.absorb(scan, "导出后热文件夹扫描入库失败", "post_export_scan");
+          const dlName = afterRes.savedPath ? path.basename(afterRes.savedPath) : (afterRes.fileName ?? "");
+          const wasQuarantined = Boolean(dlName && scan.quarantinedFiles?.some((q) => q.fileName === dlName));
+          if (!wasQuarantined && (hasCsvKind(scan, "refunds") || scan.skippedDuplicateFiles > 0)) aftersalesCsvSynced = true;
+        }
       }
-      const combinedScan: CsvHotFolderScanResult = {
-        ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds],
-        ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
-      };
-      const { highRiskMakingRefunds, highRiskMakingRefundCards } = await handleCsvHotFolderPostIngestOp(ctx, token, combinedScan, { skipAutoCancel: true });
-      if (!hasPairedCsvAlready && !st.riskPaused && !scan.ingestedFiles.some((f) => f.kind === "orders")) {
+      const { highRiskMakingRefunds, highRiskMakingRefundCards } = await handleCsvHotFolderPostIngestOp(ctx, token, batch.toCombined(scan), { skipAutoCancel: true });
+      if (isAutoOverflow && !hasPairedCsvAlready && !st.riskPaused && !hasCsvKind(scan, "orders")) {
         if (!aftersalesCsvSynced) {
           ctx.log("warn", "售后导出通道本轮未完成同步（排队/冷却/验证降级），按 Fail-Closed 暂缓本轮订单分页入库防漏拦退单");
-        } else if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
-          await ctx.ensureLiveShopIdentity("订单售后抓单", token);
-          assertEnginePullAllowed(ctx, "pull_orders");
-          let preWalOk = false;
-          if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
-            try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
-              if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
-              for (const card of buildWalStuckExceptionPayloads(walErr.entries)) ctx.pushException(card);
-              ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
-            }
-          }
-          orderPullFromPage = await deps.opts.egoDriver.pullOrdersAndAftersales({
-            forceFull: opts?.forceFull,
-            priorDeltaProbe: st.lastSyncedDeltaProbe,
-            skipPrePullWalReconcile: preWalOk,
-            skipAftersalePull: true,
-            onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
-            lockToken: token,
-          });
         } else {
-          orderPullFromPage = await deps.opts.adapter.pullOrdersAndAftersales({ lockToken: token });
+          orderPullFromPage = await pullOrdersViaDriverOrAdapter(ctx, token, opts, { skipAftersalePull: true });
+          for (const id of orderPullFromPage.committedSummary?.cancelPickupPendingPackageIds ?? []) batch.cancelPickupIds.add(id);
         }
-        for (const id of orderPullFromPage?.committedSummary?.cancelPickupPendingPackageIds ?? []) mergedCancelPickupIds.add(id);
       }
+      const { totalOrders, totalRefunds, anyCsvCommitted } = batch.totals();
       const allHighRisk = [...new Set([...highRiskMakingRefunds, ...(orderPullFromPage?.highRiskMakingRefunds ?? [])])];
-      const allHighRiskCards: Record<string, OrderFulfillmentCard> = {
-        ...(orderPullFromPage?.highRiskMakingRefundCards ?? {}),
-        ...highRiskMakingRefundCards,
-      };
+      const allHighRiskCards: Record<string, OrderFulfillmentCard> = { ...(orderPullFromPage?.highRiskMakingRefundCards ?? {}), ...highRiskMakingRefundCards };
       csvPostIngestHandled = true;
       res = {
         driver: st.config.channelDriver,
-        ordersCount: totalCommittedOrders + (orderPullFromPage?.ordersCount ?? 0),
-        aftersalesCount: totalCommittedRefunds + (orderPullFromPage?.aftersalesCount ?? 0),
+        ordersCount: totalOrders + (orderPullFromPage?.ordersCount ?? 0),
+        aftersalesCount: totalRefunds + (orderPullFromPage?.aftersalesCount ?? 0),
         skippedClosedAftersales: orderPullFromPage?.skippedClosedAftersales ?? 0,
         highRiskMakingRefunds: allHighRisk,
         ...(orderPullFromPage?.missingSkuOrderIds?.length ? { missingSkuOrderIds: orderPullFromPage.missingSkuOrderIds } : {}),
@@ -838,39 +793,22 @@ export async function runOrdersAndStockCruiseOp(
         ...(Object.keys(allHighRiskCards).length > 0 ? { highRiskMakingRefundCards: allHighRiskCards } : {}),
         captureMetrics: {
           orderPagesCaptured: orderPullFromPage?.captureMetrics?.orderPagesCaptured ?? 0,
-          orderCaptureMethod: hasPairedCsvAlready || !orderPullFromPage ? "scheduled_csv" : (orderPullFromPage.captureMetrics?.orderCaptureMethod ?? "direct_fetch"),
-          aftersalePagesCaptured: 0,
-          aftersaleCaptureMethod: "scheduled_csv",
-          durationMs: Math.max(0, deps.nowFn() - startedAt),
+          orderCaptureMethod: isExplicitScheduledCsv || hasPairedCsvAlready || !orderPullFromPage ? "scheduled_csv" : (orderPullFromPage.captureMetrics?.orderCaptureMethod ?? "direct_fetch"),
+          aftersalePagesCaptured: 0, aftersaleCaptureMethod: "scheduled_csv", durationMs: Math.max(0, deps.nowFn() - startedAt),
         },
         committedSummary: {
-          createdPackages: totalCommittedOrders + (orderPullFromPage?.committedSummary?.createdPackages ?? 0),
+          createdPackages: totalOrders + (orderPullFromPage?.committedSummary?.createdPackages ?? 0),
           mergedOrders: orderPullFromPage?.committedSummary?.mergedOrders ?? 0,
           cancelledPreMake: orderPullFromPage?.committedSummary?.cancelledPreMake ?? 0,
           ...(orderPullFromPage?.committedSummary?.skippedOrderErrors?.length ? { skippedOrderErrors: orderPullFromPage.committedSummary.skippedOrderErrors } : {}),
-          ...(anyCsvCommitted || mergedCancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] } : {}),
+          ...(anyCsvCommitted || batch.cancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...batch.cancelPickupIds] } : {}),
         },
       };
     } else {
       try {
-        if (st.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(deps.opts.adapter, "pullOrdersAndAftersales")) {
-          await ctx.ensureLiveShopIdentity("订单售后抓单", token);
-          assertEnginePullAllowed(ctx, "pull_orders");
-          let preWalOk = false;
-          if (deps.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
-            try { await deps.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
-              if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
-              for (const card of buildWalStuckExceptionPayloads(walErr.entries)) ctx.pushException(card);
-              ctx.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
-            }
-          }
-          res = await deps.opts.egoDriver.pullOrdersAndAftersales({
-            forceFull: opts?.forceFull, priorDeltaProbe: st.lastSyncedDeltaProbe, skipPrePullWalReconcile: preWalOk,
-            onDeltaProbe: (s) => { st.lastDeltaProbe = s; },
-            onSyncedDeltaProbe: (s) => { st.lastSyncedDeltaProbe = s; ctx.saveDeltaProbe(s); },
-            lockToken: token,
-          });
-        } else res = await deps.opts.adapter.pullOrdersAndAftersales({ lockToken: token });
+        res = await pullOrdersViaDriverOrAdapter(ctx, token, opts, {
+          onSyncedDeltaProbe: (s) => { st.lastSyncedDeltaProbe = s; ctx.saveDeltaProbe(s); },
+        });
       } catch (err) {
         if ((st.config.syncMode ?? "auto") === "auto" && /truncated|截断/i.test(errMsg(err))) {
           st.lastOverflowAt = deps.nowFn();
@@ -932,9 +870,11 @@ export async function runOrdersAndStockCruiseOp(
   if (opts?.pullOnly) return { orders };
   if (!st.config.enableAutoStockCruise || !st.cloud || st.riskPaused || st.manualStopped || ctx.isRunning()) { ctx.fireOnIdleIfReady(); return { orders }; }
   const nowStockMs = deps.nowFn(), stockElapsedDue = st.lastAutoStockCruiseAt === 0 || nowStockMs >= st.nextAutoStockCruiseAt;
-  if (orders.captureMetrics?.deltaProbeShortCircuited) {
-    if (!stockElapsedDue && !(await hasCloudSafeStockDropOp(ctx))) { ctx.log("info", "订单售后零增量，本轮跳过自动库存巡航（降低抖店商品接口频次防风控）"); ctx.fireOnIdleIfReady(); return { orders }; }
-  } else if (!stockElapsedDue && !(await hasCloudSafeStockDropOp(ctx))) { ctx.fireOnIdleIfReady(); return { orders }; }
+  if (!stockElapsedDue && !(await hasCloudSafeStockDropOp(ctx))) {
+    if (orders.captureMetrics?.deltaProbeShortCircuited) ctx.log("info", "订单售后零增量，本轮跳过自动库存巡航（降低抖店商品接口频次防风控）");
+    ctx.fireOnIdleIfReady();
+    return { orders };
+  }
   return { orders, stock: await ctx.runSafeStockCruise() };
 }
 

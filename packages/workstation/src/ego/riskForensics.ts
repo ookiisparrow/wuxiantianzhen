@@ -2,25 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  CST_OFFSET_MS,
-  DOUDIAN_API_ENDPOINTS,
-  DOUDIAN_ORIGIN,
-  formatCstYmd,
-  inferEnvStageFromUrl,
-  isVerifiedTestShopTarget,
-  loadDoudianShopProfilesFromEnv,
-  normalizeDoudianPlatformShopId,
-  normalizeDoudianShopSlot,
-  parseDoudianShopRole,
-  redactSensitiveText as sharedRedactSensitiveText,
-  resolveDoudianGoldenTemplate,
-  resolveDoudianShopRole,
-  type DoudianGoldenTemplateTarget,
-  type DoudianShopProfile,
-  type DoudianShopRole,
-  type EnvStage,
-  type ShopIdExtractRules,
-  type WorkstationRuntimeMode,
+  CST_OFFSET_MS, DOUDIAN_API_ENDPOINTS, DOUDIAN_ORIGIN, formatCstYmd, inferEnvStageFromUrl,
+  isVerifiedTestShopTarget, loadDoudianShopProfilesFromEnv, normalizeDoudianPlatformShopId,
+  normalizeDoudianShopSlot, parseDoudianShopRole, redactSensitiveText as sharedRedactSensitiveText,
+  resolveDoudianGoldenTemplate, resolveDoudianShopRole,
+  type DoudianGoldenTemplateTarget, type DoudianShopProfile, type DoudianShopRole,
+  type EnvStage, type ShopIdExtractRules, type WorkstationRuntimeMode,
 } from "@wxtz/shared";
 import { loadValidatedEdgePack } from "../edgePackLoader.ts";
 import { asNonNegInt, asPosInt, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
@@ -272,11 +259,16 @@ function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
   return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bare);
 }
 
-export function isLoopbackHttpUrl(url: string): boolean {
-  const clean = String(url ?? "").trim();
-  if (!clean || !URL.canParse(clean)) return false;
+function parseHttpUrl(rawUrl: string): URL | null {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean || !URL.canParse(clean)) return null;
   const parsed = new URL(clean);
-  return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackOrUnspecifiedHostname(parsed.hostname);
+  return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+}
+
+export function isLoopbackHttpUrl(url: string): boolean {
+  const parsed = parseHttpUrl(url);
+  return Boolean(parsed && isLoopbackOrUnspecifiedHostname(parsed.hostname));
 }
 
 export interface LiveDoudianWriteTarget { readonly productIds?: readonly string[]; readonly skuCodes?: readonly string[]; readonly weaverNos?: readonly string[]; }
@@ -298,7 +290,7 @@ export function findDoudianShopProfile(logicalShopId: string | undefined, profil
     const keySlot = rawKey.trim() ? normalizeDoudianShopSlot(rawKey) : "";
     const profSlot = typeof profile.logicalShopId === "string" && profile.logicalShopId.trim() ? normalizeDoudianShopSlot(profile.logicalShopId) : keySlot;
     if (keySlot !== targetSlot && profSlot !== targetSlot) continue;
-    if ((parseDoudianShopRole(profile.role) ?? "prod_shop") === "prod_shop") return profile;
+    if (isProdRole(profile)) return profile;
     matched ??= profile;
   }
   return matched;
@@ -308,7 +300,7 @@ export function collectProdShopPlatformIds(profiles?: Readonly<Record<string, Do
   const prodIds = new Set<string>();
   for (const profile of Object.values(profiles ?? {})) {
     const pid = profile ? normalizeDoudianPlatformShopId(profile.platformShopId) : undefined;
-    if (profile && (parseDoudianShopRole(profile.role) ?? "prod_shop") === "prod_shop" && pid) prodIds.add(pid);
+    if (profile && isProdRole(profile) && pid) prodIds.add(pid);
   }
   for (const [rawSlot, rawPid] of Object.entries(shopBindings ?? {})) {
     const pid = normalizeDoudianPlatformShopId(rawPid);
@@ -326,12 +318,27 @@ function findRegisteredTestShopByPlatformId(observedShopId: string, profiles?: R
   return undefined;
 }
 
+const isProdRole = (p: DoudianShopProfile) => (parseDoudianShopRole(p.role) ?? "prod_shop") === "prod_shop";
+const getShopProfiles = (profiles?: Readonly<Record<string, DoudianShopProfile>>) =>
+  profiles ?? loadDoudianShopProfilesFromEnv(process.env);
+function collectProfileShopBindings(profiles: Readonly<Record<string, DoudianShopProfile>>, base?: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base ?? {})) {
+    const pid = normalizePlatformShopId(v);
+    if (pid) out[normalizeLogicalShopSlot(k)] = pid;
+  }
+  for (const [k, profile] of Object.entries(profiles)) {
+    const pid = profile ? normalizePlatformShopId(profile.platformShopId) : undefined;
+    if (profile && pid) out[normalizeLogicalShopSlot(profile.logicalShopId || k)] ??= pid;
+  }
+  return out;
+}
+
 export function resolveWorkstationRuntimeMode(input: { cloudEnvStage: EnvStage; doudianOrigin?: string; logicalShopId?: string; shopProfiles?: Readonly<Record<string, DoudianShopProfile>> }): WorkstationRuntimeMode {
   if (input.cloudEnvStage === "prod") return "prod";
   const origin = String(input.doudianOrigin ?? "").trim();
   if (origin && isLoopbackHttpUrl(origin)) return "dev_sim";
-  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
-  return resolveDoudianShopRole(input.logicalShopId, profiles, origin ? { doudianOrigin: origin } : undefined) === "test_shop" ? "test_shop" : "dev_sim";
+  return resolveDoudianShopRole(input.logicalShopId, getShopProfiles(input.shopProfiles), origin ? { doudianOrigin: origin } : undefined) === "test_shop" ? "test_shop" : "dev_sim";
 }
 
 export function buildActiveShopProfileSnapshot(input: {
@@ -339,8 +346,7 @@ export function buildActiveShopProfileSnapshot(input: {
   shopBindings?: Readonly<Record<string, string>>; templateFallback?: Partial<DoudianGoldenTemplateTarget>;
 }): ActiveShopProfileSnapshot {
   const logicalShopId = normalizeDoudianShopSlot(input.logicalShopId), origin = String(input.doudianOrigin ?? "").trim();
-  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
-  const profile = findDoudianShopProfile(logicalShopId, profiles);
+  const profiles = getShopProfiles(input.shopProfiles), profile = findDoudianShopProfile(logicalShopId, profiles);
   const role = resolveDoudianShopRole(logicalShopId, profiles, origin ? { doudianOrigin: origin } : undefined);
   const boundPid = normalizeDoudianPlatformShopId(profile?.platformShopId ?? input.shopBindings?.[logicalShopId]);
   const template = resolveDoudianGoldenTemplate(profile, input.templateFallback);
@@ -348,46 +354,35 @@ export function buildActiveShopProfileSnapshot(input: {
   return { logicalShopId, role, label: profile?.label?.trim() || defaultLabel, platformShopIdBound: Boolean(boundPid), templateProductId: template.templateProductId, leafCategoryId: template.leafCategoryId };
 }
 
-function isValidHttpsUrl(rawUrl: string): boolean {
-  const clean = String(rawUrl ?? "").trim();
-  if (!clean || !URL.canParse(clean)) return false;
-  const parsed = new URL(clean);
-  return parsed.protocol === "https:" && Boolean(parsed.hostname);
-}
+const isProdHttpsUrl = (rawUrl: string): boolean => {
+  const parsed = parseHttpUrl(rawUrl);
+  return Boolean(parsed && parsed.protocol === "https:" && parsed.hostname && inferEnvStageFromUrl(rawUrl) === "prod" && !isLoopbackOrUnspecifiedHostname(parsed.hostname));
+};
 
 export function resolveEffectiveWriteStage(input: {
-  cloudEndpointUrl: string;
-  sourceCloudEndpointUrl?: string;
-  envStage?: EnvStage;
-  sourceEnvStage?: EnvStage;
+  cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; envStage?: EnvStage; sourceEnvStage?: EnvStage;
 }): "local" | "prod" {
-  const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
-  const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
-  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl);
-  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl) : undefined;
-  if (
-    !isValidHttpsUrl(cloudUrl) ||
-    cloudUrlStage !== "prod" ||
-    isLoopbackHttpUrl(cloudUrl) ||
-    (Boolean(sourceUrl) && (!isValidHttpsUrl(sourceUrl) || sourceUrlStage !== "prod" || isLoopbackHttpUrl(sourceUrl))) ||
-    (input.envStage !== undefined && input.envStage !== "prod") ||
-    (input.sourceEnvStage !== undefined && input.sourceEnvStage !== "prod")
-  ) {
-    return "local";
-  }
+  const cloudUrl = String(input.cloudEndpointUrl ?? "").trim(), sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
+  if (!isProdHttpsUrl(cloudUrl) || (sourceUrl && !isProdHttpsUrl(sourceUrl))) return "local";
+  if ((input.envStage !== undefined && input.envStage !== "prod") || (input.sourceEnvStage !== undefined && input.sourceEnvStage !== "prod")) return "local";
   return "prod";
 }
 
-function assertProdNotTargetingTestShop(action: string, input: LiveDoudianShopGuardInput, profiles: Readonly<Record<string, DoudianShopProfile>>): void {
-  const rawSlot = typeof input.logicalShopId === "string" ? input.logicalShopId.trim() : "";
+function prodTestShopError(
+  rawSlot: string, observed: string | undefined, profiles: Readonly<Record<string, DoudianShopProfile>>,
+  guardContextLabel?: string, action?: string,
+): string | null {
   if (rawSlot && resolveDoudianShopRole(rawSlot, profiles) === "test_shop") {
-    throw new Error(`SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），严禁操作测试备店 ${normalizeDoudianShopSlot(rawSlot)}（role=test_shop），请切回正式主店（如 D1）或改连本机测试库`);
+    const slot = normalizeDoudianShopSlot(rawSlot);
+    return guardContextLabel
+      ? `SHOP_MISMATCH: ${guardContextLabel}检测到线上正式库（prod）配置了测试备店 ${slot}（role=test_shop），已立即阻断防止测试备店串入正式云库`
+      : `SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），严禁操作测试备店 ${slot}（role=test_shop），请切回正式主店（如 D1）或改连本机测试库`;
   }
-  const observed = normalizeDoudianPlatformShopId(input.observedShopId);
   const hitTest = observed ? findRegisteredTestShopByPlatformId(observed, profiles) : undefined;
-  if (hitTest) {
-    throw new Error(`SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），但浏览器实测 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防测试备店串入正式云库`);
-  }
+  if (!hitTest) return null;
+  return guardContextLabel
+    ? `SHOP_MISMATCH: ${guardContextLabel}检测到线上正式库（prod）连接的浏览器页面 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防止测试备店串入正式云库`
+    : `SHOP_MISMATCH: 安全红线拦截（${action}）：当前连接线上正式库（prod），但浏览器实测 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防测试备店串入正式云库`;
 }
 
 function isLocalVerifiedTestShopAllowed(input: LiveDoudianShopGuardInput, profiles: Readonly<Record<string, DoudianShopProfile>>): { allowed: boolean; detail?: string } {
@@ -405,66 +400,60 @@ function isLocalVerifiedTestShopAllowed(input: LiveDoudianShopGuardInput, profil
   return { allowed: false };
 }
 
-export function assertLiveDoudianPullAllowed(input: {
-  cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; doudianOrigin: string; action: DoudianOutboundReadAction;
+interface LiveDoudianOpGuardBase extends LiveDoudianShopGuardInput {
+  cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; doudianOrigin: string;
   allowOverride?: boolean; envStage?: EnvStage; sourceEnvStage?: EnvStage;
-} & LiveDoudianShopGuardInput): void {
-  const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
-  if (isLoopbackHttpUrl(origin)) return;
+}
+
+function assertLiveDoudianOpAllowed(
+  input: LiveDoudianOpGuardBase & { action: DoudianOutboundReadAction | DoudianOutboundWriteAction },
+  overrideEnv: string, errorCode: string, localLabel: string, verb: string,
+): void {
+  if (isLoopbackHttpUrl(String(input.doudianOrigin || DOUDIAN_ORIGIN).trim())) return;
   const effectiveStage = resolveEffectiveWriteStage({
     cloudEndpointUrl: input.cloudEndpointUrl, ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
     ...(input.envStage ? { envStage: input.envStage } : {}), ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
   });
-  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
-  if (effectiveStage === "prod") { assertProdNotTargetingTestShop(input.action, input, profiles); return; }
-  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL === "1") return;
+  const profiles = getShopProfiles(input.shopProfiles);
+  if (effectiveStage === "prod") {
+    const msg = prodTestShopError(typeof input.logicalShopId === "string" ? input.logicalShopId.trim() : "", normalizeDoudianPlatformShopId(input.observedShopId), profiles, undefined, input.action);
+    if (msg) throw new Error(msg);
+    return;
+  }
+  if (input.allowOverride === true || process.env[overrideEnv] === "1") return;
   const check = isLocalVerifiedTestShopAllowed(input, profiles);
-  if (check.allowed) return;
-  throw new Error(`LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库（local）${check.detail ? `，${check.detail}` : ""}，严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库，请先确认已实测锁定测试备店或切回正式库/仿真抖店`);
+  if (!check.allowed) throw new Error(`${errorCode}: 安全红线拦截（${input.action}）：当前连接${localLabel}${check.detail ? `，${check.detail}` : ""}，${verb}，请先确认已实测锁定测试备店或切回正式库/仿真抖店`);
+}
+
+export function assertLiveDoudianPullAllowed(input: LiveDoudianOpGuardBase & { action: DoudianOutboundReadAction }): void {
+  assertLiveDoudianOpAllowed(input, "WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_PULL", "LIVE_DOUDIAN_PULL_BLOCKED_ON_LOCAL_DB", "本机测试库（local）", "严禁从真实抖店拉取订单/售后/包裹或下载真实报表写入测试库");
 }
 
 export const normalizeLogicalShopSlot = (raw?: string): string => normalizeDoudianShopSlot(raw);
 export const normalizePlatformShopId = (raw: unknown): string | undefined => normalizeDoudianPlatformShopId(raw);
-export function loadDoudianShopBindingsFromEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [slot, profile] of Object.entries(loadDoudianShopProfilesFromEnv(env))) {
-    const pid = normalizePlatformShopId(profile.platformShopId);
-    if (pid) out[normalizeLogicalShopSlot(slot)] = pid;
-  }
-  return out;
-}
+export const loadDoudianShopBindingsFromEnv = (env: NodeJS.ProcessEnv = process.env): Record<string, string> =>
+  collectProfileShopBindings(loadDoudianShopProfilesFromEnv(env));
 
 export function extractPlatformShopIdFromUrl(rawUrl: string): string | undefined {
   const clean = String(rawUrl ?? "").trim();
   if (!clean || !URL.canParse(clean, DOUDIAN_ORIGIN)) return undefined;
-  const parsed = new URL(clean, DOUDIAN_ORIGIN);
-  return normalizePlatformShopId(
-    parsed.searchParams.get("shop_id") ??
-    parsed.searchParams.get("shopId") ??
-    parsed.searchParams.get("seller_shop_id"),
-  );
+  const sp = new URL(clean, DOUDIAN_ORIGIN).searchParams;
+  return normalizePlatformShopId(sp.get("shop_id") ?? sp.get("shopId") ?? sp.get("seller_shop_id"));
 }
 
 export function extractPlatformShopIdFromPayload(body: unknown, maxDepth = 4): string | undefined {
   const walk = (node: unknown, depth: number): string | undefined => {
     if (!node || depth > maxDepth) return undefined;
     if (Array.isArray(node)) {
-      for (let i = 0; i < Math.min(node.length, 3); i++) {
-        const hit = walk(node[i], depth + 1);
-        if (hit) return hit;
-      }
+      for (const item of node.slice(0, 3)) { const hit = walk(item, depth + 1); if (hit) return hit; }
       return undefined;
     }
     if (!isRecord(node)) return undefined;
     for (const k of ["shop_id", "shopId", "seller_shop_id", "sellerShopId", "observedShopId", "platformShopId"]) {
-      const pid = normalizePlatformShopId(node[k]);
-      if (pid) return pid;
+      const pid = normalizePlatformShopId(node[k]); if (pid) return pid;
     }
     for (const nest of ["shop_info", "shopInfo", "user_info", "userInfo", "order_info", "after_sale_info", "data", "list", "items", "extra"]) {
-      if (nest in node) {
-        const hit = walk(node[nest], depth + 1);
-        if (hit) return hit;
-      }
+      if (nest in node) { const hit = walk(node[nest], depth + 1); if (hit) return hit; }
     }
     return undefined;
   };
@@ -478,36 +467,24 @@ export function evaluateShopIdentityGuard(input: {
   | { ok: true; learned?: { logicalShopId: string; platformShopId: string } }
   | { ok: false; code: "SHOP_MISMATCH"; message: string } {
   const mismatch = (message: string) => ({ ok: false as const, code: "SHOP_MISMATCH" as const, message });
-  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
+  const profiles = getShopProfiles(input.shopProfiles);
   const slot = normalizeLogicalShopSlot(input.logicalShopId), slotRole = resolveDoudianShopRole(slot, profiles);
   const observed = normalizePlatformShopId(input.observedShopId);
-
   if (input.envStage === "prod") {
-    if (slotRole === "test_shop") return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到线上正式库（prod）配置了测试备店 ${slot}（role=test_shop），已立即阻断防止测试备店串入正式云库`);
-    const hitTest = observed ? findRegisteredTestShopByPlatformId(observed, profiles) : undefined;
-    if (hitTest) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到线上正式库（prod）连接的浏览器页面 shop_id=${observed} 属于已登记测试备店 ${hitTest.logicalShopId}，已立即阻断防止测试备店串入正式云库`);
+    const err = prodTestShopError(slot, observed, profiles, input.contextLabel);
+    if (err) return mismatch(err);
   }
   if (!observed) return { ok: true };
-
-  const effectiveBindings: Record<string, string> = {};
-  for (const [k, v] of Object.entries(input.bindings)) {
-    const pid = normalizePlatformShopId(v);
-    if (pid) effectiveBindings[normalizeLogicalShopSlot(k)] = pid;
-  }
-  for (const [k, profile] of Object.entries(profiles)) {
-    const pid = profile ? normalizePlatformShopId(profile.platformShopId) : undefined;
-    if (profile && pid) effectiveBindings[normalizeLogicalShopSlot(profile.logicalShopId || k)] ??= pid;
-  }
-
+  const effectiveBindings = collectProfileShopBindings(profiles, input.bindings);
   if (slotRole === "test_shop") {
     const boundForTest = normalizePlatformShopId(findDoudianShopProfile(slot, profiles)?.platformShopId ?? effectiveBindings[slot]);
     const prodIds = collectProdShopPlatformIds(profiles, input.bindings);
     if (!boundForTest) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到测试备店 ${slot} 未锁定 platformShopId，禁止自动学习或放行（observed=${observed}）`);
     if (prodIds.has(boundForTest) || prodIds.has(observed)) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到测试备店 ${slot}（platformShopId=${boundForTest} / observed=${observed}）与正式店铺 ID 碰撞，已立即阻断`);
-    if (boundForTest !== observed) return mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 测试备店 ${slot} 已锁定 platformShopId=${boundForTest}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断`);
-    return { ok: true };
+    return boundForTest === observed
+      ? { ok: true }
+      : mismatch(`SHOP_MISMATCH: ${input.contextLabel}检测到抖店店铺身份不匹配 — 测试备店 ${slot} 已锁定 platformShopId=${boundForTest}，但浏览器页面/接口返回 shop_id=${observed}，已立即阻断`);
   }
-
   const boundForSlot = effectiveBindings[slot];
   if (boundForSlot) {
     return boundForSlot === observed
@@ -522,38 +499,8 @@ export function evaluateShopIdentityGuard(input: {
   return { ok: true, learned: { logicalShopId: slot, platformShopId: observed } };
 }
 
-export function assertLiveDoudianWriteAllowed(input: {
-  cloudEndpointUrl: string;
-  sourceCloudEndpointUrl?: string;
-  doudianOrigin: string;
-  action: DoudianOutboundWriteAction;
-  allowOverride?: boolean;
-  envStage?: EnvStage;
-  sourceEnvStage?: EnvStage;
-  target?: LiveDoudianWriteTarget;
-} & LiveDoudianShopGuardInput): void {
-  const origin = String(input.doudianOrigin || DOUDIAN_ORIGIN).trim();
-  if (isLoopbackHttpUrl(origin)) return;
-
-  const effectiveStage = resolveEffectiveWriteStage({
-    cloudEndpointUrl: input.cloudEndpointUrl,
-    ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
-    ...(input.envStage ? { envStage: input.envStage } : {}),
-    ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
-  });
-  const profiles = input.shopProfiles ?? loadDoudianShopProfilesFromEnv(process.env);
-
-  if (effectiveStage === "prod") {
-    assertProdNotTargetingTestShop(input.action, input, profiles);
-    return;
-  }
-  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
-
-  const check = isLocalVerifiedTestShopAllowed(input, profiles);
-  if (check.allowed) return;
-  throw new Error(
-    `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库${check.detail ? `（${check.detail}）` : ""}，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先确认已实测锁定测试备店或切回正式库/仿真抖店`,
-  );
+export function assertLiveDoudianWriteAllowed(input: LiveDoudianOpGuardBase & { action: DoudianOutboundWriteAction; target?: LiveDoudianWriteTarget }): void {
+  assertLiveDoudianOpAllowed(input, "WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE", "LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB", "本机测试库", "严禁向真实抖店发起真实发件/改库存/撤件/建品写操作");
 }
 
 export function redactSensitiveText(input: string): string {
@@ -585,41 +532,29 @@ function isSensitiveQueryKey(key: string): boolean {
 export function sanitizeDoudianUrlPath(rawUrl: string): string {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
+  const joinQ = (base: string, kept: string[]) => (kept.length > 0 ? `${base}?${kept.join("&")}` : base);
   try {
     const parsed = new URL(trimmed, DOUDIAN_ORIGIN);
     const cleanPath = parsed.pathname.split("/").map((seg) => (seg ? redactSensitiveText(decodeSafe(seg)) : seg)).join("/");
-    const kept = [...parsed.searchParams.entries()]
-      .filter(([k]) => !isSensitiveQueryKey(k))
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(redactSensitiveText(v))}`);
-    return kept.length > 0 ? `${cleanPath}?${kept.join("&")}` : cleanPath;
+    return joinQ(cleanPath, [...parsed.searchParams.entries()].filter(([k]) => !isSensitiveQueryKey(k)).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(redactSensitiveText(v))}`));
   } catch {
-    const [base, query] = trimmed.split("?", 2);
-    const cleanBase = redactSensitiveText(decodeSafe(base ?? trimmed));
+    const [base, query] = trimmed.split("?", 2), cleanBase = redactSensitiveText(decodeSafe(base ?? trimmed));
     if (!query) return cleanBase;
-    const kept = query.split("&").map((pair) => {
+    return joinQ(cleanBase, query.split("&").map((pair) => {
       const eq = pair.indexOf("=");
       return isSensitiveQueryKey(decodeSafe(eq >= 0 ? pair.slice(0, eq) : pair)) ? null : redactSensitiveText(decodeSafe(pair));
-    }).filter((p): p is string => Boolean(p));
-    return kept.length > 0 ? `${cleanBase}?${kept.join("&")}` : cleanBase;
+    }).filter((p): p is string => Boolean(p)));
   }
 }
 
 export function sanitizeExportPageUrl(rawUrl: string): string {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
-  if (URL.canParse(trimmed)) {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return `${parsed.origin}${sanitizeDoudianUrlPath(trimmed)}`;
-    }
-  }
-  return sanitizeDoudianUrlPath(trimmed);
+  const parsed = parseHttpUrl(trimmed);
+  return parsed ? `${parsed.origin}${sanitizeDoudianUrlPath(trimmed)}` : sanitizeDoudianUrlPath(trimmed);
 }
 
-export function isHeavyGoodsDoudianPath(
-  rawPath: string,
-  prefixes: readonly string[] = DEFAULT_OUTBOUND_RATE_BUDGET.heavyPathPrefixes ?? [],
-): boolean {
+export function isHeavyGoodsDoudianPath(rawPath: string, prefixes: readonly string[] = DEFAULT_OUTBOUND_RATE_BUDGET.heavyPathPrefixes ?? []): boolean {
   const clean = String(rawPath ?? "").trim();
   if (!clean) return false;
   let pathname = clean;
@@ -669,13 +604,10 @@ export class DoudianOutboundLimiter {
     };
     for (let guard = 0; guard < 2000; guard++) {
       if (opts?.shouldAbort?.()) return { waitedMs, aborted: true };
-      const now = this.nowFn();
-      const delay = this.checkDelayMs(rawPath, now);
+      const now = this.nowFn(), delay = this.checkDelayMs(rawPath, now);
       if (delay <= 0) return commit(now);
-      const stepMs = opts?.shouldAbort ? Math.min(delay, 250) : delay;
-      const before = this.nowFn();
-      await this.sleepFn(stepMs);
-      waitedMs += stepMs;
+      const stepMs = opts?.shouldAbort ? Math.min(delay, 250) : delay, before = this.nowFn();
+      await this.sleepFn(stepMs); waitedMs += stepMs;
       if (opts?.shouldAbort?.()) return { waitedMs, aborted: true };
       if (this.nowFn() <= before && stepMs > 0) break;
     }
@@ -694,25 +626,20 @@ export class DoudianOutboundLimiter {
   ): void {
     const clean = (a?: readonly number[]) => (Array.isArray(a) ? a.filter((t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0) : []);
     const cleanTs = clean(delta?.timestamps), cleanHeavy = clean(delta?.heavyTimestamps);
-    if (cleanTs.length === 0 && cleanHeavy.length === 0) return;
+    if (!cleanTs.length && !cleanHeavy.length) return;
     if (placeholder?.tokenTs !== undefined) {
       const rm = (arr: number[], v: number) => { const i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); };
       rm(this.timestamps, placeholder.tokenTs);
       if (placeholder.heavy) rm(this.heavyTimestamps, placeholder.tokenTs);
     }
-    this.timestamps.push(...cleanTs);
-    this.heavyTimestamps.push(...cleanHeavy);
-    this.timestamps.sort((a, b) => a - b);
-    this.heavyTimestamps.sort((a, b) => a - b);
+    const mergeSorted = (dst: number[], src: number[]) => { dst.push(...src); dst.sort((a, b) => a - b); };
+    mergeSorted(this.timestamps, cleanTs); mergeSorted(this.heavyTimestamps, cleanHeavy);
     this.prune(nowMs);
   }
 
   getWindowCounts(nowMs: number = this.nowFn()): { reqLast10s: number; reqLast60s: number; heavyGoodsLast60s: number } {
-    return {
-      reqLast10s: this.timestamps.filter((t) => t > nowMs - 10_000 && t <= nowMs).length,
-      reqLast60s: this.timestamps.filter((t) => t > nowMs - 60_000 && t <= nowMs).length,
-      heavyGoodsLast60s: this.heavyTimestamps.filter((t) => t > nowMs - 60_000 && t <= nowMs).length,
-    };
+    const count = (arr: number[], winMs: number) => arr.filter((t) => t > nowMs - winMs && t <= nowMs).length;
+    return { reqLast10s: count(this.timestamps, 10_000), reqLast60s: count(this.timestamps, 60_000), heavyGoodsLast60s: count(this.heavyTimestamps, 60_000) };
   }
 
   private prune(nowMs: number): void {
@@ -739,8 +666,17 @@ function toIncidentSummary(rec: RiskIncidentRecord): RiskIncidentSummary {
   return summary;
 }
 
-const optStr = (v: unknown, fn: (s: string) => string = redactSensitiveText): string | undefined =>
-  typeof v === "string" && v ? fn(v) : undefined;
+const optStr = (v: unknown, fn: (s: string) => string = redactSensitiveText): string | undefined => (typeof v === "string" && v ? fn(v) : undefined);
+const pickOpt = <K extends string>(key: K, v: unknown, fn?: (s: string) => string) => {
+  const out = optStr(v, fn);
+  return (out ? { [key]: out } : {}) as Partial<Record<K, string>>;
+};
+const clipRedacted = (max: number) => (s: string): string => redactSensitiveText(s).slice(0, max);
+const strOr = (v: unknown, fb: string): string => (typeof v === "string" && v ? v : fb);
+const arrOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const normalizeRiskKind = (v: unknown): "ok" | "captcha" | "auth_expired" => (v === "captcha" || v === "auth_expired" ? v : "ok");
+const flightKey = (ts: number, p: string, status: number): string => `${ts}|${p}|${status}`;
+const warnForensics = (op: string, err: unknown): void => console.warn(`[forensics] ${op}:`, redactSensitiveText(errMsg(err)));
 
 function normalizeIncidentRecord(raw: unknown): RiskIncidentRecord | null {
   if (!isRecord(raw) || typeof raw.incidentId !== "string" || !raw.incidentId.trim()) return null;
@@ -755,37 +691,29 @@ function normalizeIncidentRecord(raw: unknown): RiskIncidentRecord | null {
   const stats: RiskIncidentStats = {
     reqLast10s: finNum(rs.reqLast10s), reqLast60s: finNum(rs.reqLast60s),
     reqLast10m: finNum(rs.reqLast10m), heavyGoodsLast60s: finNum(rs.heavyGoodsLast60s),
-    topPaths: (Array.isArray(rs.topPaths) ? rs.topPaths : [])
+    topPaths: arrOf(rs.topPaths)
       .filter((tp): tp is { path: string; count: number } => isRecord(tp) && typeof tp.path === "string" && typeof tp.count === "number")
       .map((tp) => ({ path: sanitizeDoudianUrlPath(tp.path), count: tp.count })),
   };
-  const recentRequests: FlightRecordEntry[] = (Array.isArray(raw.recentRequests) ? raw.recentRequests : []).filter(isRecord).map((i) => ({
+  const recentRequests: FlightRecordEntry[] = arrOf(raw.recentRequests).filter(isRecord).map((i) => ({
     ts: finNum(i.ts, triggeredAt), method: typeof i.method === "string" ? i.method : "GET",
     path: sanitizeDoudianUrlPath(typeof i.path === "string" ? i.path : ""),
     status: finNum(i.status), durationMs: finNum(i.durationMs),
-    ...(optStr(i.bizCode) ? { bizCode: optStr(i.bizCode)! } : {}),
-    riskKind: i.riskKind === "captcha" || i.riskKind === "auth_expired" ? i.riskKind : "ok",
-    ...(optStr(i.verifyType) ? { verifyType: optStr(i.verifyType)! } : {}),
+    ...pickOpt("bizCode", i.bizCode), riskKind: normalizeRiskKind(i.riskKind), ...pickOpt("verifyType", i.verifyType),
     gapSincePrevMs: optNum(i.gapSincePrevMs) ?? null, heavyGoods: i.heavyGoods === true,
   }));
-  const recentLogs = (Array.isArray(raw.recentLogs) ? raw.recentLogs : []).filter(isRecord).map((i) => ({
+  const recentLogs = arrOf(raw.recentLogs).filter(isRecord).map((i) => ({
     ts: finNum(i.ts, triggeredAt), level: typeof i.level === "string" ? i.level : "info",
     text: redactSensitiveText(typeof i.text === "string" ? i.text : ""),
   }));
   const resolvedAt = optNum(raw.resolvedAt), durationMs = optNum(raw.durationMs);
   return {
-    incidentId: raw.incidentId.trim(), kind: raw.kind,
-    reason: redactSensitiveText(typeof raw.reason === "string" ? raw.reason : ""),
-    ...(optStr(raw.verifyType) ? { verifyType: optStr(raw.verifyType)! } : {}),
-    triggeredAt, triggerPhase: typeof raw.triggerPhase === "string" && raw.triggerPhase ? raw.triggerPhase : "idle",
-    ...(optStr(raw.triggerSource) ? { triggerSource: optStr(raw.triggerSource)! } : {}),
-    ...(optStr(raw.triggerPath, sanitizeDoudianUrlPath) ? { triggerPath: optStr(raw.triggerPath, sanitizeDoudianUrlPath)! } : {}),
-    ...(optStr(raw.pageUrl, sanitizeDoudianUrlPath) ? { pageUrl: optStr(raw.pageUrl, sanitizeDoudianUrlPath)! } : {}),
-    ...(typeof raw.screenshotPath === "string" && raw.screenshotPath ? { screenshotPath: raw.screenshotPath } : {}),
-    stats, recentRequests, recentLogs,
-    configSnapshot: sanitizeConfigSnapshot(isRecord(raw.configSnapshot) ? raw.configSnapshot : {}),
-    ...(resolvedAt !== undefined ? { resolvedAt } : {}),
-    ...(durationMs !== undefined ? { durationMs } : {}),
+    incidentId: raw.incidentId.trim(), kind: raw.kind, reason: redactSensitiveText(typeof raw.reason === "string" ? raw.reason : ""),
+    ...pickOpt("verifyType", raw.verifyType), triggeredAt, triggerPhase: strOr(raw.triggerPhase, "idle"),
+    ...pickOpt("triggerSource", raw.triggerSource), ...pickOpt("triggerPath", raw.triggerPath, sanitizeDoudianUrlPath),
+    ...pickOpt("pageUrl", raw.pageUrl, sanitizeDoudianUrlPath), ...pickOpt("screenshotPath", raw.screenshotPath, (s) => s),
+    stats, recentRequests, recentLogs, configSnapshot: sanitizeConfigSnapshot(isRecord(raw.configSnapshot) ? raw.configSnapshot : {}),
+    ...(resolvedAt !== undefined ? { resolvedAt } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
     ...(raw.recoveryMethod === "auto_probe" || raw.recoveryMethod === "manual_resume" ? { recoveryMethod: raw.recoveryMethod } : {}),
   };
 }
@@ -810,61 +738,46 @@ export class RiskForensicsStore {
   }
 
   getIncidentsDir(): string | null { return this.incidentsDir; }
-
+  private isFreshTs(ts: number, maxAgeMs: number): boolean { return Math.abs(this.nowFn() - ts) <= maxAgeMs; }
+  private pushRecentIncident(rec: RiskIncidentRecord): void {
+    this.recentIncidents.unshift(rec); if (this.recentIncidents.length > 30) this.recentIncidents.length = 30;
+  }
   recordObservedShopId(rawShopId: unknown, ts?: number): void {
     const pid = normalizePlatformShopId(rawShopId);
-    if (!pid) return;
-    this.lastObservedShop = { shopId: pid, ts: asPosInt(ts) ?? this.nowFn() };
+    if (pid) this.lastObservedShop = { shopId: pid, ts: asPosInt(ts) ?? this.nowFn() };
   }
-
   getRecentObservedShopId(maxAgeMs = 120_000): string | undefined {
-    const cur = this.lastObservedShop;
-    if (!cur) return undefined;
-    return Math.abs(this.nowFn() - cur.ts) <= maxAgeMs ? cur.shopId : undefined;
+    const cur = this.lastObservedShop; return cur && this.isFreshTs(cur.ts, maxAgeMs) ? cur.shopId : undefined;
   }
-
-  clearObservedShopId(): void {
-    this.lastObservedShop = undefined;
-  }
+  clearObservedShopId(): void { this.lastObservedShop = undefined; }
 
   recordLastRiskContext(ctx: Omit<TransientRiskContext, "ts"> & { ts?: number }): void {
-    const cleanPath = ctx.triggerPath ? sanitizeDoudianUrlPath(ctx.triggerPath) : undefined;
-    const cleanPage = ctx.pageUrl ? sanitizeDoudianUrlPath(ctx.pageUrl) : undefined;
     this.lastRiskContext = {
-      kind: ctx.kind,
-      ...(ctx.reason ? { reason: redactSensitiveText(ctx.reason).slice(0, 300) } : {}),
-      ...(ctx.triggerSource ? { triggerSource: ctx.triggerSource } : {}),
-      ...(cleanPath ? { triggerPath: cleanPath } : {}),
-      ...(cleanPage ? { pageUrl: cleanPage } : {}),
-      ...(ctx.verifyType ? { verifyType: ctx.verifyType } : {}),
-      ...(ctx.screenshotPath ? { screenshotPath: ctx.screenshotPath } : {}),
-      ts: asPosInt(ctx.ts) ?? this.nowFn(),
+      kind: ctx.kind, ...pickOpt("reason", ctx.reason, clipRedacted(300)),
+      ...pickOpt("triggerSource", ctx.triggerSource, (s) => s), ...pickOpt("triggerPath", ctx.triggerPath, sanitizeDoudianUrlPath),
+      ...pickOpt("pageUrl", ctx.pageUrl, sanitizeDoudianUrlPath), ...pickOpt("verifyType", ctx.verifyType, (s) => s),
+      ...pickOpt("screenshotPath", ctx.screenshotPath, (s) => s), ts: asPosInt(ctx.ts) ?? this.nowFn(),
     };
   }
-
   consumeRecentRiskContext(maxAgeMs = 30_000): TransientRiskContext | undefined {
-    const ctx = this.lastRiskContext;
-    this.lastRiskContext = undefined;
-    return ctx && Math.abs(this.nowFn() - ctx.ts) <= maxAgeMs ? ctx : undefined;
+    const ctx = this.lastRiskContext; this.lastRiskContext = undefined;
+    return ctx && this.isFreshTs(ctx.ts, maxAgeMs) ? ctx : undefined;
   }
 
   recordFlight(entry: Omit<FlightRecordEntry, "gapSincePrevMs" | "heavyGoods"> & { rawUrl?: string }): FlightRecordEntry {
-    const ts = asPosInt(entry.ts) ?? this.nowFn();
-    const sanitizedPath = sanitizeDoudianUrlPath(entry.rawUrl ?? entry.path);
+    const ts = asPosInt(entry.ts) ?? this.nowFn(), sanitizedPath = sanitizeDoudianUrlPath(entry.rawUrl ?? entry.path);
     const prev = this.flightBuffer[this.flightBuffer.length - 1];
     const full: FlightRecordEntry = {
       ts, method: String(entry.method || "GET").trim().toUpperCase().slice(0, 16) || "GET",
       path: sanitizedPath, status: Math.floor(finNum(entry.status)), durationMs: asNonNegInt(entry.durationMs) ?? 0,
-      ...(entry.bizCode ? { bizCode: redactSensitiveText(String(entry.bizCode)).slice(0, 64) } : {}),
-      riskKind: entry.riskKind === "captcha" || entry.riskKind === "auth_expired" ? entry.riskKind : "ok",
-      ...(entry.verifyType ? { verifyType: redactSensitiveText(String(entry.verifyType)).slice(0, 64) } : {}),
+      ...pickOpt("bizCode", entry.bizCode, clipRedacted(64)), riskKind: normalizeRiskKind(entry.riskKind),
+      ...pickOpt("verifyType", entry.verifyType, clipRedacted(64)),
       gapSincePrevMs: prev ? Math.max(0, ts - prev.ts) : null, heavyGoods: isHeavyGoodsDoudianPath(sanitizedPath),
     };
-    this.flightBuffer.push(full);
-    this.flightDedupeKeys.add(`${full.ts}|${full.path}|${full.status}`);
+    this.flightBuffer.push(full); this.flightDedupeKeys.add(flightKey(full.ts, full.path, full.status));
     if (this.flightBuffer.length > this.maxEntries) {
       this.flightBuffer.splice(0, this.flightBuffer.length - this.maxEntries);
-      this.flightDedupeKeys = new Set(this.flightBuffer.map((e) => `${e.ts}|${e.path}|${e.status}`));
+      this.flightDedupeKeys = new Set(this.flightBuffer.map((e) => flightKey(e.ts, e.path, e.status)));
     }
     this.history10m.push({ ts: full.ts, path: full.path, heavyGoods: full.heavyGoods });
     this.pruneHistory10m(Math.max(ts, this.nowFn()));
@@ -873,37 +786,30 @@ export class RiskForensicsStore {
 
   ingestFlightBatch(entries: ReadonlyArray<Record<string, unknown>>): void {
     if (!Array.isArray(entries) || entries.length === 0) return;
-    const parsed: Array<Omit<FlightRecordEntry, "gapSincePrevMs" | "heavyGoods">> = [];
-    const batchSeen = new Set<string>();
+    const parsed: Array<Omit<FlightRecordEntry, "gapSincePrevMs" | "heavyGoods">> = [], batchSeen = new Set<string>();
     for (const raw of entries) {
       if (!isRecord(raw)) continue;
       const ts = asPosInt(raw.ts) ?? 0;
       const cleanPath = sanitizeDoudianUrlPath(typeof raw.path === "string" ? raw.path : typeof raw.url === "string" ? raw.url : "");
       if (!ts || !cleanPath) continue;
-      const status = Math.floor(finNum(raw.status));
-      const key = `${ts}|${cleanPath}|${status}`;
+      const status = Math.floor(finNum(raw.status)), key = flightKey(ts, cleanPath, status);
       if (this.flightDedupeKeys.has(key) || batchSeen.has(key)) continue;
       batchSeen.add(key);
       const bizCode = raw.bizCode !== undefined && raw.bizCode !== null ? String(raw.bizCode).trim() : "";
       const verifyType = typeof raw.verifyType === "string" ? raw.verifyType.trim() : "";
       parsed.push({
-        ts, method: typeof raw.method === "string" && raw.method.trim() ? raw.method.trim().toUpperCase() : "GET",
-        path: cleanPath, status, durationMs: asNonNegInt(raw.durationMs) ?? 0,
+        ts, method: typeof raw.method === "string" ? raw.method : "GET", path: cleanPath,
+        status, durationMs: finNum(raw.durationMs), riskKind: normalizeRiskKind(raw.riskKind),
         ...(bizCode ? { bizCode } : {}), ...(verifyType ? { verifyType } : {}),
-        riskKind: raw.riskKind === "captcha" || raw.riskKind === "auth_expired" ? raw.riskKind : "ok",
       });
     }
     for (const item of parsed.sort((a, b) => a.ts - b.ts)) this.recordFlight(item);
   }
 
   getFlightBuffer(): FlightRecordEntry[] { return this.flightBuffer.map((e) => ({ ...e })); }
-
-  private incidentPath(triggeredAt: number, incidentId: string): string {
-    return path.join(this.incidentsDir!, formatCstYmd(triggeredAt), `${incidentId}.json`);
-  }
-  private readIndexLines(indexPath: string): string[] {
-    return fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8").split("\n").filter((l) => l.trim().length > 0) : [];
-  }
+  private incidentPath = (triggeredAt: number, id: string) => path.join(this.incidentsDir!, formatCstYmd(triggeredAt), `${id}.json`);
+  private readIndexLines = (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8").split("\n").filter((l) => l.trim().length > 0) : []);
+  private writeIndexLines = (p: string, lines: string[]) => writeFileAtomic0600(p, `${(lines.length > this.maxFiles ? lines.slice(-this.maxFiles) : lines).join("\n")}\n`);
 
   recordIncident(input: {
     kind: "captcha" | "auth_expired"; reason: string; verifyType?: string; triggerPhase: string;
@@ -912,31 +818,22 @@ export class RiskForensicsStore {
   }): RiskIncidentRecord {
     const triggeredAt = this.nowFn(), incidentId = `inc_${triggeredAt}_${crypto.randomBytes(3).toString("hex")}`;
     const record: RiskIncidentRecord = {
-      incidentId, kind: input.kind, reason: redactSensitiveText(input.reason || "未知风控或登录异常").slice(0, 500),
-      ...(input.verifyType ? { verifyType: redactSensitiveText(input.verifyType).slice(0, 80) } : {}),
-      triggeredAt, triggerPhase: String(input.triggerPhase || "idle"),
-      ...(input.triggerSource ? { triggerSource: redactSensitiveText(input.triggerSource).slice(0, 80) } : {}),
-      ...(input.triggerPath ? { triggerPath: sanitizeDoudianUrlPath(input.triggerPath) } : {}),
-      ...(input.pageUrl ? { pageUrl: sanitizeDoudianUrlPath(input.pageUrl) } : {}),
-      ...(input.screenshotPath ? { screenshotPath: input.screenshotPath } : {}),
-      stats: this.computeStats(triggeredAt),
-      recentRequests: this.flightBuffer.slice(-this.maxEntries).map((r) => ({ ...r })),
-      recentLogs: (input.recentLogs ?? []).slice(0, 30).map((l) => ({
-        ts: finNum(l.ts, triggeredAt), level: String(l.level || "info"), text: redactSensitiveText(String(l.text ?? "")).slice(0, 500),
-      })),
+      incidentId, kind: input.kind, reason: clipRedacted(500)(input.reason || "未知风控或登录异常"),
+      ...pickOpt("verifyType", input.verifyType, clipRedacted(80)), triggeredAt, triggerPhase: String(input.triggerPhase || "idle"),
+      ...pickOpt("triggerSource", input.triggerSource, clipRedacted(80)), ...pickOpt("triggerPath", input.triggerPath, sanitizeDoudianUrlPath),
+      ...pickOpt("pageUrl", input.pageUrl, sanitizeDoudianUrlPath), ...pickOpt("screenshotPath", input.screenshotPath, (s) => s),
+      stats: this.computeStats(triggeredAt), recentRequests: this.flightBuffer.slice(-this.maxEntries).map((r) => ({ ...r })),
+      recentLogs: (input.recentLogs ?? []).slice(0, 30).map((l) => ({ ts: finNum(l.ts, triggeredAt), level: String(l.level || "info"), text: clipRedacted(500)(String(l.text ?? "")) })),
       configSnapshot: sanitizeConfigSnapshot(input.config ?? {}),
     };
-    this.recentIncidents.unshift(record);
-    if (this.recentIncidents.length > 30) this.recentIncidents.length = 30;
+    this.pushRecentIncident(record);
     if (this.incidentsDir) {
       try {
         writeFileAtomic0600(this.incidentPath(triggeredAt, incidentId), JSON.stringify(record, null, 2), { throwOnError: true });
         fs.mkdirSync(this.incidentsDir, { recursive: true });
         fs.appendFileSync(path.join(this.incidentsDir, "index.jsonl"), `${JSON.stringify(toIncidentSummary(record))}\n`, { encoding: "utf8", mode: 0o600 });
         this.pruneDiskFiles();
-      } catch (err) {
-        console.warn("[forensics] persist incident failed:", redactSensitiveText(errMsg(err)));
-      }
+      } catch (err) { warnForensics("persist incident failed", err); }
     }
     return record;
   }
@@ -945,28 +842,20 @@ export class RiskForensicsStore {
     const cleanId = String(incidentId ?? "").trim();
     if (!cleanId) return null;
     let rec = this.recentIncidents.find((r) => r.incidentId === cleanId) ?? null;
-    if (!rec && this.incidentsDir) {
-      rec = this.loadIncidentFromDiskById(cleanId);
-      if (rec) { this.recentIncidents.unshift(rec); if (this.recentIncidents.length > 30) this.recentIncidents.length = 30; }
-    }
+    if (!rec && this.incidentsDir) { rec = this.loadIncidentFromDiskById(cleanId); if (rec) this.pushRecentIncident(rec); }
     if (!rec) return null;
     rec.resolvedAt = this.nowFn();
     rec.durationMs = Math.max(0, rec.resolvedAt - rec.triggeredAt);
     rec.recoveryMethod = recoveryMethod;
     if (this.incidentsDir) {
-      try {
-        writeFileAtomic0600(this.incidentPath(rec.triggeredAt, rec.incidentId), JSON.stringify(rec, null, 2));
-        this.updateIndexJsonlLine(rec);
-      } catch (err) {
-        console.warn("[forensics] persist resolved incident failed:", redactSensitiveText(errMsg(err)));
-      }
+      try { writeFileAtomic0600(this.incidentPath(rec.triggeredAt, rec.incidentId), JSON.stringify(rec, null, 2)); this.updateIndexJsonlLine(rec); }
+      catch (err) { warnForensics("persist resolved incident failed", err); }
     }
     return { ...rec };
   }
 
   listRecentIncidents(limit = 20): RiskIncidentRecord[] {
-    const clamped = Math.max(1, Math.min(50, Math.floor(finNum(limit, 20))));
-    const byId = new Map<string, RiskIncidentRecord>();
+    const clamped = Math.max(1, Math.min(50, Math.floor(finNum(limit, 20)))), byId = new Map<string, RiskIncidentRecord>();
     for (const rec of this.readDiskIncidents(clamped * 2)) byId.set(rec.incidentId, rec);
     for (const mem of this.recentIncidents) byId.set(mem.incidentId, mem);
     return [...byId.values()].sort((a, b) => b.triggeredAt - a.triggeredAt).slice(0, clamped).map((rec) => normalizeIncidentRecord(rec) ?? rec);
@@ -997,15 +886,20 @@ export class RiskForensicsStore {
 
   private listDateDirsDesc(): string[] {
     if (!this.incidentsDir || !fs.existsSync(this.incidentsDir)) return [];
+    try { return fs.readdirSync(this.incidentsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(e.name)).map((e) => e.name).sort().reverse(); }
+    catch (err) { warnForensics("list date dirs failed", err); return []; }
+  }
+  private readDirFiles(dirName: string, pred: (name: string) => boolean, desc: boolean, errOp?: string): string[] {
     try {
-      return fs.readdirSync(this.incidentsDir, { withFileTypes: true })
-        .filter((e) => e.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(e.name)).map((e) => e.name).sort().reverse();
+      const dirPath = path.join(this.incidentsDir!, dirName), names = fs.readdirSync(dirPath).filter(pred);
+      if (desc) names.sort().reverse();
+      return names.map((name) => path.join(dirPath, name));
     } catch (err) {
-      console.warn("[forensics] list date dirs failed:", redactSensitiveText(errMsg(err)));
+      if (!errOp) throw err;
+      warnForensics(errOp, err);
       return [];
     }
   }
-
   private loadIncidentFromDiskById(incidentId: string): RiskIncidentRecord | null {
     for (const dirName of this.listDateDirsDesc()) {
       const norm = normalizeIncidentRecord(readJsonSafe(path.join(this.incidentsDir!, dirName, `${incidentId}.json`)));
@@ -1013,15 +907,11 @@ export class RiskForensicsStore {
     }
     return null;
   }
-
   private readDiskIncidents(maxToRead: number): RiskIncidentRecord[] {
     const results: RiskIncidentRecord[] = [];
     for (const dirName of this.listDateDirsDesc()) {
-      const dirPath = path.join(this.incidentsDir!, dirName);
-      let files: string[];
-      try { files = fs.readdirSync(dirPath).filter((f) => f.endsWith(".json")).sort().reverse(); } catch (err) { console.warn("[forensics] read incident dir failed:", redactSensitiveText(errMsg(err))); continue; }
-      for (const f of files) {
-        const norm = normalizeIncidentRecord(readJsonSafe(path.join(dirPath, f)));
+      for (const filePath of this.readDirFiles(dirName, (f) => f.endsWith(".json"), true, "read incident dir failed")) {
+        const norm = normalizeIncidentRecord(readJsonSafe(filePath));
         if (norm) results.push(norm);
         if (results.length >= maxToRead) return results;
       }
@@ -1037,14 +927,13 @@ export class RiskForensicsStore {
       const summaryLine = JSON.stringify(toIncidentSummary(rec));
       let replaced = false;
       const updated = this.readIndexLines(indexPath).map((line) => {
-        try { const p = JSON.parse(line) as unknown; if (isRecord(p) && p.incidentId === rec.incidentId) { replaced = true; return summaryLine; } } catch (err) { console.warn("[forensics] skip corrupt index line:", redactSensitiveText(errMsg(err))); }
+        try { const p = JSON.parse(line) as unknown; if (isRecord(p) && p.incidentId === rec.incidentId) { replaced = true; return summaryLine; } }
+        catch (err) { warnForensics("skip corrupt index line", err); }
         return line;
       });
       if (!replaced) updated.push(summaryLine);
-      writeFileAtomic0600(indexPath, `${(updated.length > this.maxFiles ? updated.slice(-this.maxFiles) : updated).join("\n")}\n`);
-    } catch (err) {
-      console.warn("[forensics] update index.jsonl failed:", redactSensitiveText(errMsg(err)));
-    }
+      this.writeIndexLines(indexPath, updated);
+    } catch (err) { warnForensics("update index.jsonl failed", err); }
   }
 
   private pruneDiskFiles(): void {
@@ -1052,21 +941,18 @@ export class RiskForensicsStore {
     try {
       const allFiles: Array<{ filePath: string; mtimeMs: number }> = [];
       for (const dirName of this.listDateDirsDesc()) {
-        const dirPath = path.join(this.incidentsDir, dirName);
-        for (const name of fs.readdirSync(dirPath)) {
-          if (!name.endsWith(".json") && !name.endsWith(".png")) continue;
-          const filePath = path.join(dirPath, name);
-          try { allFiles.push({ filePath, mtimeMs: fs.statSync(filePath).mtimeMs }); } catch (err) { console.warn("[forensics] stat file during prune failed:", redactSensitiveText(errMsg(err))); }
+        for (const filePath of this.readDirFiles(dirName, (n) => n.endsWith(".json") || n.endsWith(".png"), false)) {
+          try { allFiles.push({ filePath, mtimeMs: fs.statSync(filePath).mtimeMs }); } catch (err) { warnForensics("stat file during prune failed", err); }
         }
       }
       if (allFiles.length > this.maxFiles) {
         allFiles.sort((a, b) => a.mtimeMs - b.mtimeMs || a.filePath.localeCompare(b.filePath));
-        for (let i = 0; i < allFiles.length - this.maxFiles; i++) try { fs.rmSync(allFiles[i]!.filePath, { force: true }); } catch (err) { console.warn("[forensics] prune remove file failed:", redactSensitiveText(errMsg(err))); }
+        for (const f of allFiles.slice(0, allFiles.length - this.maxFiles)) {
+          try { fs.rmSync(f.filePath, { force: true }); } catch (err) { warnForensics("prune remove file failed", err); }
+        }
       }
       const indexPath = path.join(this.incidentsDir, "index.jsonl"), lines = this.readIndexLines(indexPath);
-      if (lines.length > this.maxFiles) writeFileAtomic0600(indexPath, `${lines.slice(-this.maxFiles).join("\n")}\n`);
-    } catch (err) {
-      console.warn("[forensics] prune disk files failed:", redactSensitiveText(errMsg(err)));
-    }
+      if (lines.length > this.maxFiles) this.writeIndexLines(indexPath, lines);
+    } catch (err) { warnForensics("prune disk files failed", err); }
   }
 }
