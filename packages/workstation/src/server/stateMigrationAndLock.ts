@@ -433,74 +433,347 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+const REAP_LOCK_SUFFIX = ".reap.lock";
+const REAP_LOCK_CORRUPT_GRACE_MS = 2_000;
+const REAP_LOCK_DEFAULT_WAIT_MS = 2_000;
+const REAP_LOCK_DEFAULT_POLL_MS = 10;
+const REAP_LOCK_MAX_FAST_RETRIES = 8;
+const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const ACTIVE_REAP_LOCKS = new Set<string>();
+const OPEN_LOCK_FLAGS = fs.constants.O_RDONLY
+  | (fs.constants.O_NOFOLLOW ?? 0)
+  | (fs.constants.O_NONBLOCK ?? 0);
+
+type LockStaleDecision = { reapable: true } | { reapable: false; holderPid: number | null };
+
+interface InspectedLockFile {
+  exists: boolean;
+  stat: fs.Stats | null;
+  isSymlink: boolean;
+  raw: string;
+  inspectError: unknown;
+}
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === code;
+}
+
+function finiteOrDefault(value: unknown, fallback: number, min = 0): number {
+  if (value === null || value === undefined || value === "") return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.max(min, num) : fallback;
+}
+
+function sleepSyncMs(ms: number): void {
+  if (Number.isFinite(ms) && ms > 0) Atomics.wait(LOCK_SLEEP_BUF, 0, 0, Math.trunc(ms));
+}
+
+function parseReapLockPayload(raw: string): { valid: boolean; pid: number | null; nonce: string | null } {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return { valid: false, pid: null, nonce: null };
+    const pid = parsed.pid;
+    const nonce = typeof parsed.nonce === "string" ? parsed.nonce : null;
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0
+      ? { valid: true, pid, nonce }
+      : { valid: false, pid: null, nonce: null };
+  } catch (err) {
+    if (raw.trim().length > 0 && !(err instanceof SyntaxError)) {
+      console.warn("[workstation] parse reap lock payload failed:", errMsg(err));
+    }
+    return { valid: false, pid: null, nonce: null };
+  }
+}
+
+function inspectLockFile(targetPath: string): InspectedLockFile {
+  if (!fs.constants.O_NOFOLLOW) {
+    try {
+      const lst = fs.lstatSync(targetPath);
+      if (lst.isSymbolicLink()) return { exists: true, stat: lst, isSymlink: true, raw: "", inspectError: null };
+      if (!lst.isFile()) return { exists: true, stat: lst, isSymlink: false, raw: "", inspectError: null };
+    } catch (err) {
+      if (isErrnoCode(err, "ENOENT")) return { exists: false, stat: null, isSymlink: false, raw: "", inspectError: null };
+      console.warn(`[workstation] inspect lock ${targetPath} failed:`, errMsg(err));
+      return { exists: true, stat: null, isSymlink: false, raw: "", inspectError: err };
+    }
+  }
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(targetPath, OPEN_LOCK_FLAGS);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return { exists: true, stat, isSymlink: false, raw: "", inspectError: null };
+    }
+    const raw = fs.readFileSync(fd, "utf8");
+    return { exists: true, stat, isSymlink: false, raw, inspectError: null };
+  } catch (err) {
+    if (isErrnoCode(err, "ENOENT")) return { exists: false, stat: null, isSymlink: false, raw: "", inspectError: null };
+    if (isErrnoCode(err, "ELOOP")) return { exists: true, stat: null, isSymlink: true, raw: "", inspectError: null };
+    if (isErrnoCode(err, "EISDIR")) return { exists: true, stat: null, isSymlink: false, raw: "", inspectError: null };
+    console.warn(`[workstation] inspect lock ${targetPath} failed:`, errMsg(err));
+    return { exists: true, stat: null, isSymlink: false, raw: "", inspectError: err };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (closeErr) { warnIfNotEnoent(closeErr, `close lock fd ${targetPath} failed`); }
+    }
+  }
+}
+
+function evaluateTargetDecision(
+  inspected: InspectedLockFile,
+  evaluate: (st: fs.Stats, raw: string) => LockStaleDecision,
+): LockStaleDecision {
+  if (inspected.isSymlink) return { reapable: true };
+  if (!inspected.stat || !inspected.stat.isFile()) return { reapable: false, holderPid: null };
+  return evaluate(inspected.stat, inspected.raw);
+}
+
+function unlinkOwnedLockFile(
+  lockPath: string,
+  myStat: fs.Stats,
+  matchesOwner: (raw: string) => boolean,
+): void {
+  const inspected = inspectLockFile(lockPath);
+  if (!inspected.exists || inspected.isSymlink) return;
+  if (inspected.inspectError) throw inspected.inspectError;
+  if (!inspected.stat || !inspected.stat.isFile()) return;
+  if (inspected.stat.dev === myStat.dev && inspected.stat.ino === myStat.ino && matchesOwner(inspected.raw)) {
+    fs.unlinkSync(lockPath);
+  }
+}
+
+function createIdempotentLockRelease(
+  lockPath: string,
+  myStat: fs.Stats,
+  matchesOwner: (raw: string) => boolean,
+  opts?: { useReapMutex?: boolean; onReleased?: () => void },
+): () => void {
+  const useReapMutex = opts?.useReapMutex === true;
+  const onReleased = opts?.onReleased;
+  let released = false;
+  return () => {
+    if (released) return;
+    if (useReapMutex) {
+      const reapLock = acquireInstanceReapMutex(lockPath, REAP_LOCK_DEFAULT_WAIT_MS);
+      if (!reapLock.acquired) {
+        console.warn(`[workstation] release instance lock ${lockPath} deferred: reap mutex busy`);
+        return;
+      }
+      try {
+        try {
+          unlinkOwnedLockFile(lockPath, myStat, matchesOwner);
+          released = true;
+        } catch (err) {
+          warnIfNotEnoent(err, `release instance lock ${lockPath} failed`);
+        }
+      } finally {
+        reapLock.release();
+      }
+      return;
+    }
+    released = true;
+    try {
+      unlinkOwnedLockFile(lockPath, myStat, matchesOwner);
+    } catch (err) {
+      warnIfNotEnoent(err, `release instance lock ${lockPath} failed`);
+    } finally {
+      if (onReleased) onReleased();
+    }
+  };
+}
+
+function reapLockIfStillStale(
+  targetPath: string,
+  evaluate: (st: fs.Stats, raw: string) => LockStaleDecision,
+): { reaped: boolean; holderPid: number | null; preservedReapPath?: string } {
+  const reapPath = `${targetPath}.reap-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.renameSync(targetPath, reapPath);
+  } catch (err) {
+    if (isErrnoCode(err, "ENOENT")) return { reaped: true, holderPid: null };
+    console.warn(`[workstation] move stale lock ${targetPath} to ${reapPath} failed:`, errMsg(err));
+    return { reaped: false, holderPid: null };
+  }
+  let shouldUnlinkReap = false;
+  try {
+    const inspected = inspectLockFile(reapPath);
+    if (!inspected.exists) return { reaped: true, holderPid: null };
+    if (inspected.inspectError || (!inspected.isSymlink && !inspected.stat)) {
+      console.warn(`[workstation] could not verify reaped lock ${reapPath}; preserving file for diagnostics`);
+      return { reaped: false, holderPid: null, preservedReapPath: reapPath };
+    }
+    const decision = evaluateTargetDecision(inspected, evaluate);
+    if (decision.reapable) {
+      shouldUnlinkReap = true;
+      return { reaped: true, holderPid: null };
+    }
+    if (!inspected.stat || !inspected.stat.isFile()) {
+      if (!fs.existsSync(targetPath)) {
+        try {
+          fs.renameSync(reapPath, targetPath);
+          console.warn(`[workstation] restored displaced non-file lock ${targetPath}`);
+          return { reaped: false, holderPid: decision.holderPid };
+        } catch (restoreErr) {
+          console.warn(`[workstation] failed to restore non-file lock ${targetPath}; preserving ${reapPath}:`, errMsg(restoreErr));
+          return { reaped: false, holderPid: decision.holderPid, preservedReapPath: reapPath };
+        }
+      }
+      console.warn(`[workstation] reaped non-file lock ${targetPath}; preserving ${reapPath} for diagnostics`);
+      return { reaped: false, holderPid: decision.holderPid, preservedReapPath: reapPath };
+    }
+    try {
+      fs.linkSync(reapPath, targetPath);
+      shouldUnlinkReap = true;
+      return { reaped: false, holderPid: decision.holderPid };
+    } catch (restoreErr) {
+      console.warn(`[workstation] failed to restore live lock ${targetPath}; preserving ${reapPath}:`, errMsg(restoreErr));
+      return { reaped: false, holderPid: decision.holderPid, preservedReapPath: reapPath };
+    }
+  } catch (err) {
+    console.warn(`[workstation] error rechecking reaped lock ${reapPath}; preserving file:`, errMsg(err));
+    return { reaped: false, holderPid: null, preservedReapPath: reapPath };
+  } finally {
+    if (shouldUnlinkReap) {
+      try {
+        fs.unlinkSync(reapPath);
+      } catch (err) {
+        warnIfNotEnoent(err, `remove reaped lock ${reapPath} failed`);
+      }
+    }
+  }
+}
+
+function acquireInstanceReapMutex(
+  lockPath: string,
+  maxReapWaitMs = REAP_LOCK_DEFAULT_WAIT_MS,
+): { acquired: true; release: () => void } | { acquired: false } {
+  const reapLockPath = `${lockPath}${REAP_LOCK_SUFFIX}`;
+  const resolvedReapKey = path.resolve(reapLockPath);
+  if (ACTIVE_REAP_LOCKS.has(resolvedReapKey)) return { acquired: false };
+  const waitMs = finiteOrDefault(maxReapWaitMs, REAP_LOCK_DEFAULT_WAIT_MS, 0);
+  const startedAt = Date.now();
+  const deadlineMs = startedAt + waitMs;
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, nonce, startedAtMs: startedAt });
+  const tmpReapPath = `${reapLockPath}.tmp-${process.pid}-${startedAt}-${nonce}`;
+  const evaluateReapLock = (st: fs.Stats, raw: string): LockStaleDecision => {
+    const parsed = parseReapLockPayload(raw);
+    if (parsed.valid && parsed.pid !== null && !isPidAlive(parsed.pid)) return { reapable: true };
+    if (!parsed.valid && Math.max(0, Date.now() - st.mtimeMs) >= REAP_LOCK_CORRUPT_GRACE_MS) return { reapable: true };
+    return { reapable: false, holderPid: parsed.pid };
+  };
+  const matchesOwner = (raw: string): boolean => {
+    const parsed = parseReapLockPayload(raw);
+    return parsed.valid && parsed.pid === process.pid && parsed.nonce === nonce;
+  };
+
+  fs.writeFileSync(tmpReapPath, payload, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    const myStat = fs.statSync(tmpReapPath);
+    let fastRetries = 0;
+    for (;;) {
+      try {
+        fs.linkSync(tmpReapPath, reapLockPath);
+        ACTIVE_REAP_LOCKS.add(resolvedReapKey);
+        return {
+          acquired: true,
+          release: createIdempotentLockRelease(reapLockPath, myStat, matchesOwner, {
+            useReapMutex: false,
+            onReleased: () => ACTIVE_REAP_LOCKS.delete(resolvedReapKey),
+          }),
+        };
+      } catch (err) {
+        if (!isErrnoCode(err, "EEXIST")) throw err;
+      }
+      const inspected = inspectLockFile(reapLockPath);
+      if (!inspected.exists) {
+        const allowFast = fastRetries < (waitMs === 0 ? 1 : REAP_LOCK_MAX_FAST_RETRIES);
+        if (allowFast && (Date.now() < deadlineMs || fastRetries === 0)) {
+          fastRetries += 1;
+          continue;
+        }
+      } else if (!inspected.inspectError && (inspected.isSymlink || inspected.stat)) {
+        const decision = evaluateTargetDecision(inspected, evaluateReapLock);
+        if (decision.reapable && reapLockIfStillStale(reapLockPath, evaluateReapLock).reaped) {
+          const allowFast = fastRetries < (waitMs === 0 ? 1 : REAP_LOCK_MAX_FAST_RETRIES);
+          if (allowFast && (Date.now() < deadlineMs || fastRetries === 0)) {
+            fastRetries += 1;
+            continue;
+          }
+        }
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) return { acquired: false };
+      sleepSyncMs(Math.max(1, Math.min(REAP_LOCK_DEFAULT_POLL_MS, remainingMs)));
+    }
+  } finally {
+    try {
+      fs.unlinkSync(tmpReapPath);
+    } catch (err) {
+      warnIfNotEnoent(err, `remove temp reap lock ${tmpReapPath} failed`);
+    }
+  }
+}
+
 export function acquireWorkstationInstanceLock(
   statePath: string,
   pid = process.pid,
   nowFn: () => number = Date.now,
+  opts?: { isPidAlive?: (p: number) => boolean; maxReapWaitMs?: number },
 ): { acquired: true; lockPath: string; release: () => void } | { acquired: false; lockPath: string; holderPid: number } {
   const lockPath = `${statePath}.lock`;
+  const isPidAliveFn = opts?.isPidAlive ?? isPidAlive;
+  const evaluateLock = (st: fs.Stats, raw: string): LockStaleDecision => {
+    const rawPid = raw.trim();
+    const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
+    if (Number.isInteger(existingPid) && existingPid > 0 && isPidAliveFn(existingPid)) {
+      return { reapable: false, holderPid: existingPid };
+    }
+    if (!rawPid && st.mtimeMs > 0 && nowFn() - st.mtimeMs < 2_000) {
+      return { reapable: false, holderPid: 0 };
+    }
+    return { reapable: true };
+  };
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const tempPath = `${lockPath}.tmp.${pid}.${crypto.randomBytes(6).toString("hex")}`;
+  fs.writeFileSync(tempPath, `${pid}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
   try {
-    fs.writeFileSync(tempPath, `${pid}\n`, { encoding: "utf8", mode: 0o600 });
     const myStat = fs.statSync(tempPath);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        fs.linkSync(tempPath, lockPath);
-        const release = () => {
-          try {
-            const curStat = fs.lstatSync(lockPath);
-            if (curStat.dev === myStat.dev && curStat.ino === myStat.ino) {
-              const cur = fs.readFileSync(lockPath, "utf8").trim();
-              if (cur === String(pid)) fs.unlinkSync(lockPath);
-            }
-          } catch (err) {
-            warnIfNotEnoent(err, `release instance lock ${lockPath} failed`);
-          }
-        };
-        return { acquired: true, lockPath, release };
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException | null)?.code;
-        if (code !== "EEXIST") throw err;
-        let rawPid = "";
-        let staleStat: fs.Stats | null = null;
+    const reapLock = acquireInstanceReapMutex(lockPath, opts?.maxReapWaitMs);
+    if (!reapLock.acquired) {
+      return { acquired: false, lockPath, holderPid: 0 };
+    }
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const st = fs.lstatSync(lockPath);
-          staleStat = st;
-          if (st.isSymbolicLink()) {
-            try {
-              const check = fs.lstatSync(lockPath);
-              if (check.dev === st.dev && check.ino === st.ino) fs.unlinkSync(lockPath);
-            } catch (unlinkErr) {
-              warnIfNotEnoent(unlinkErr, `remove symlink lock ${lockPath} failed`);
-            }
-            continue;
-          }
-          if (st.isFile()) {
-            rawPid = fs.readFileSync(lockPath, "utf8").trim();
-          }
-        } catch (statErr) {
-          warnIfNotEnoent(statErr, `inspect instance lock ${lockPath} failed`);
-          continue;
+          fs.linkSync(tempPath, lockPath);
+          return {
+            acquired: true,
+            lockPath,
+            release: createIdempotentLockRelease(lockPath, myStat, (raw) => raw.trim() === String(pid), {
+              useReapMutex: true,
+            }),
+          };
+        } catch (err) {
+          if (!isErrnoCode(err, "EEXIST")) throw err;
         }
-        const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
-        if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
-          return { acquired: false, lockPath, holderPid: existingPid };
-        }
-        if (!rawPid && staleStat && staleStat.mtimeMs > 0 && nowFn() - staleStat.mtimeMs < 2_000) {
+        const inspected = inspectLockFile(lockPath);
+        if (!inspected.exists) continue;
+        if (inspected.inspectError || (!inspected.isSymlink && !inspected.stat)) {
           return { acquired: false, lockPath, holderPid: 0 };
         }
-        try {
-          if (staleStat) {
-            const cur = fs.lstatSync(lockPath);
-            if (cur.dev === staleStat.dev && cur.ino === staleStat.ino) fs.unlinkSync(lockPath);
-          }
-        } catch (staleErr) {
-          warnIfNotEnoent(staleErr, `remove stale lock ${lockPath} failed`);
+        const decision = evaluateTargetDecision(inspected, evaluateLock);
+        if (!decision.reapable) {
+          return { acquired: false, lockPath, holderPid: decision.holderPid ?? 0 };
         }
+        const reapRes = reapLockIfStillStale(lockPath, evaluateLock);
+        if (reapRes.reaped) continue;
+        return { acquired: false, lockPath, holderPid: reapRes.holderPid ?? 0 };
       }
+      return { acquired: false, lockPath, holderPid: 0 };
+    } finally {
+      reapLock.release();
     }
-    return { acquired: false, lockPath, holderPid: 0 };
   } finally {
     try {
       fs.unlinkSync(tempPath);

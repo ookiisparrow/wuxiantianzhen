@@ -16,7 +16,7 @@
       "id": "BP14-A1",
       "title": "审计门禁去重（8x checkRatchet / 2x checkTestHygiene 记忆化）与 ratchet opts.packages 透传",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
       "profile": "light",
       "allowNetGrowth": false,
       "dependsOn": [],
@@ -39,7 +39,9 @@
       "branch": "perf/bp14-a1-memoize-arch-ratchet",
       "requiresHumanGate": false,
       "specRef": "docs/14-全仓降熵防漂移与边界收口并行蓝图.md §8 BP14-A1",
-      "acceptanceSummary": "对应 D1-02：在 cloud 与 workstation 的 architecture-guards.test.ts 内按文件级记忆化 1 次 live checkRatchet({ checkR6: true })（消除 8x 重复全仓扫描，并保留合成负向断言），将全仓 live checkTestHygiene 交由第 6 道 check:test-hygiene 门禁承担（消除 2x 全仓扫描），在 ratchet.mjs:822 将 opts.packages 透传给 checkSuppressionGuard()；实测节约 ~36.8s，且注入 catch {} 突变必须被拦停（exit=1）。"
+      "acceptanceSummary": "对应 D1-02：在 cloud 与 workstation 的 architecture-guards.test.ts 内按文件级记忆化 1 次 live checkRatchet({ checkR6: true })（消除 8x 重复全仓扫描，并保留合成负向断言），将全仓 live checkTestHygiene 交由第 6 道 check:test-hygiene 门禁承担（消除 2x 全仓扫描），在 ratchet.mjs:822 将 opts.packages 透传给 checkSuppressionGuard()；实测节约 ~36.8s，且注入 catch {} 突变必须被拦停（exit=1）。",
+      "netProdLines": 0,
+      "cloudBundleBytes": 1001608
     },
     {
       "id": "BP14-A2",
@@ -100,7 +102,9 @@
       "id": "BP14-C1",
       "title": "统一 linkSync 文件锁 .reap.lock 互斥防 TOCTOU 竞态与幂等释放闩（Closes #224）",
       "mode": "required",
-      "status": "todo",
+      "status": "done",
+      "netProdLines": 578,
+      "cloudBundleBytes": 1001608,
       "profile": "standard",
       "allowNetGrowth": true,
       "dependsOn": [],
