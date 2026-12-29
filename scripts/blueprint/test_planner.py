@@ -1960,6 +1960,145 @@ class TestSqliteResumeAndOwnedPrUnblock(unittest.TestCase):
         for variant in invalid_variants:
             self.assertFalse(planner.is_verified_territory_s_stitch_pr(variant, territory), variant)
 
+    def test_discover_formal_model_coverage_expands_blind_qc_transitive_files(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        coverage = planner.discover_formal_model_coverage(repo_root)
+        blind_qc = coverage.get("blind-qc-sla", set())
+        for rel in (
+            "packages/cloud/src/kit/alerts.ts",
+            "packages/cloud/src/kit/db.ts",
+            "packages/cloud/src/kit/funnelTransition.ts",
+            "packages/cloud/src/kit/transition.ts",
+            "packages/cloud/src/services/fulfillment/keptStock.ts",
+            "packages/shared/src/index.ts",
+            "packages/shared/src/schemas.ts",
+            "packages/shared/src/status.ts",
+        ):
+            self.assertIn(rel, blind_qc)
+
+        card = _make_card("QC-TEST", touch_paths=["packages/cloud/src/kit/alerts.ts"])
+        inferred = planner.infer_formal_models_for_card(card, repo_root, formal_coverage=coverage)
+        self.assertIn("blind-qc-sla", inferred)
+
+    def test_cloud_cli_prompt_includes_auto_update_behind_and_merge_numstat_guidance(self) -> None:
+        m = _make_manifest([_make_card("A", touch_paths=["packages/cloud/src/a.ts"])])
+        card = m["cards"][0]
+        exec_prompt = planner.render_card_prompt(
+            card,
+            m,
+            manifest_path="docs/blueprints/test.manifest.json",
+            base_sha="aaaa1111",
+            is_cloud_devbox=True,
+            runtime_mode="cloud_cli",
+            worktree_path="/tmp/wt-a",
+        )
+        self.assertIn("--auto-update-behind", exec_prompt)
+        self.assertIn("git merge origin/main", exec_prompt)
+        merge_prompt = planner.render_merge_owned_pr_prompt(
+            card,
+            m,
+            {"number": 99, "url": "https://example/99"},
+            is_cloud_devbox=True,
+            runtime_mode="cloud_cli",
+        )
+        self.assertIn("--auto-update-behind", merge_prompt)
+        self.assertIn("netProdLines", merge_prompt)
+
+    def test_workflow_budget_floor_and_in_loop_streak_refresh(self) -> None:
+        class FakeBudgetExceeded(Exception):
+            pass
+
+        class FakeBudgetScope:
+            pass
+
+        spent = {"total": 0}
+        m = _make_manifest(
+            [
+                _make_card("A", touch_paths=["packages/cloud/src/a.ts"]),
+                _make_card("B", depends_on=["A"], touch_paths=["packages/cloud/src/b.ts"]),
+                _make_card("C", depends_on=["B"], touch_paths=["packages/cloud/src/c.ts"]),
+            ],
+            brakes={"maxConsecutiveNetLineGrowth": 2, "maxCardsPerRun": 5},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=lambda *a, **kw: None,
+                with_budget_fn=lambda fn, **kw: fn(),
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": spent["total"]},
+            )
+            brake, _, _ = ns["_check_run_budget"](0.0, 100_000.0, 1_500_000)
+            self.assertIsNone(brake)
+            spent["total"] = 600_000
+            brake_low_tok, _, _ = ns["_check_run_budget"](0.0, 100_000.0, 1_500_000)
+            self.assertIsNotNone(brake_low_tok)
+            self.assertEqual(brake_low_tok["code"], "RUN_BUDGET_REACHED")
+
+        # Verify two consecutive +1 merges trigger brake, while one +1 followed by one 0 does not double-count
+        state = {"done": set(), "sha": "base000"}
+
+        async def fake_agent(prompt: str, *, schema: Any, role: str, model: str, workspace: str) -> dict[str, Any]:
+            if role.startswith("Preflight"):
+                cur_m = json.loads(json.dumps(m))
+                for c in cur_m["cards"]:
+                    if c["id"] in state["done"]:
+                        c["status"] = "done"
+                return {
+                    "originMainSha": state["sha"],
+                    "isCloudDevbox": False,
+                    "openPrs": [],
+                    "manifestJson": json.dumps(cur_m),
+                }
+            if role.startswith("A "):
+                state["done"].add("A")
+                state["sha"] = "shaA111"
+                return {
+                    "cardId": "A", "status": "merged", "prNumber": 11, "prUrl": "https://example/11",
+                    "headSha": "h11", "mergedSha": "shaA111", "netProdLines": 5, "cloudBundleBytes": 1000000, "summary": "A",
+                }
+            if role.startswith("B "):
+                state["done"].add("B")
+                state["sha"] = "shaB222"
+                return {
+                    "cardId": "B", "status": "merged", "prNumber": 12, "prUrl": "https://example/12",
+                    "headSha": "h12", "mergedSha": "shaB222", "netProdLines": 0, "cloudBundleBytes": 1000000, "summary": "B",
+                }
+            if role.startswith("C "):
+                state["done"].add("C")
+                state["sha"] = "shaC333"
+                return {
+                    "cardId": "C", "status": "merged", "prNumber": 13, "prUrl": "https://example/13",
+                    "headSha": "h13", "mergedSha": "shaC333", "netProdLines": 5, "cloudBundleBytes": 1000000, "summary": "C",
+                }
+            if role == "Verify PR #11":
+                return {"verified": True, "prState": "MERGED", "mergeCommitSha": "shaA111", "originMainSha": "shaA111", "changedFiles": ["packages/cloud/src/a.ts"], "reason": "ok"}
+            if role == "Verify PR #12":
+                return {"verified": True, "prState": "MERGED", "mergeCommitSha": "shaB222", "originMainSha": "shaB222", "changedFiles": ["packages/cloud/src/b.ts"], "reason": "ok"}
+            if role == "Verify PR #13":
+                return {"verified": True, "prState": "MERGED", "mergeCommitSha": "shaC333", "originMainSha": "shaC333", "changedFiles": ["packages/cloud/src/c.ts"], "reason": "ok"}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        async def fake_wb(fn: Any, **_kw: Any) -> Any:
+            return await (fn(FakeBudgetScope()) if len(inspect.signature(fn).parameters) == 1 else fn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_workflow_namespace(
+                repo_root=Path(tmp),
+                agent_fn=fake_agent,
+                with_budget_fn=fake_wb,
+                budget_exc_cls=FakeBudgetExceeded,
+                tokens_fn=lambda: {"total_tokens": 0},
+            )
+            cfg = {
+                "manifestPath": "docs/blueprints/test.manifest.json",
+                "maxCards": 5, "maxParallel": 1, "onlyCardIds": None, "dryRun": False,
+                "maxWallSeconds": 14400, "maxTotalTokens": 150_000_000,
+            }
+            summary = asyncio.run(ns["_run_live"](cfg, m))
+            self.assertNotIn("CONSECUTIVE_NET_LINE_GROWTH", summary)
+            self.assertIn("3 / 3", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

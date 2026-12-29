@@ -888,6 +888,110 @@ class TestBlueprintCloudCli(unittest.TestCase):
             self.assertTrue(wt_path.is_dir())
             cli.cleanup_worktree(repo, "bp-wt", card_id="C2")
 
+    def test_max_parallel_emits_execute_wave_for_fresh_and_owned_prs_and_respects_wall_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = _make_manifest(
+                [
+                    _make_card("A", branch="feat/a", touch_paths=["packages/cloud/src/a.ts"]),
+                    _make_card("B", branch="feat/b", touch_paths=["packages/admin/src/b.js"]),
+                    _make_card("C", branch="feat/c", touch_paths=["packages/workstation/src/c.ts"]),
+                ],
+                brakes={"maxCardsPerRun": 2, "maxAttemptsPerCard": 5},
+            )
+            _setup_fake_repo(root, manifest)
+            state: dict[str, Any] = {"open_prs": []}
+
+            def runner(cmd: list[str], _cwd: Path) -> cli.CmdResult:
+                if cmd[:2] == ["git", "fetch"]:
+                    return cli.CmdResult(0, "", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return cli.CmdResult(0, "aaaa1111\n", "")
+                if cmd[-3:] == ["gh", "auth", "status"]:
+                    return cli.CmdResult(0, "ok\n", "")
+                if "list" in cmd and "pr" in cmd:
+                    return cli.CmdResult(0, json.dumps(state["open_prs"]), "")
+                if cmd[:2] == ["git", "show"]:
+                    return cli.CmdResult(0, json.dumps(manifest), "")
+                if "view" in cmd and "201" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "number": 201, "headRefOid": "h201", "headRefName": "feat/a",
+                        "isCrossRepository": False, "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                    }), "")
+                if "view" in cmd and "202" in cmd:
+                    return cli.CmdResult(0, json.dumps({
+                        "number": 202, "headRefOid": "h202", "headRefName": "feat/b",
+                        "isCrossRepository": False, "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                    }), "")
+                if "scripts/pr-merge.mjs" in cmd and "201" in cmd:
+                    return cli.CmdResult(0, json.dumps({"ok": True, "headSha": "h201", "summary": "ready"}), "")
+                if "scripts/pr-merge.mjs" in cmd and "202" in cmd:
+                    return cli.CmdResult(1, json.dumps({"ok": False, "stage": "remote-ci", "headSha": "h202", "summary": "failed"}), "")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            # dry_run honors max_parallel capped by maxCardsPerRun=2
+            dry = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                dry_run=True,
+                max_parallel=4,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(dry["nextWave"], ["A", "B"])
+
+            # Fresh parallel wave returns execute_wave with 2 waveItems
+            fresh_wave = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=True,
+                max_parallel=4,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(fresh_wave["action"], "execute_wave")
+            self.assertEqual([item["card"]["id"] for item in fresh_wave["waveItems"]], ["A", "B"])
+            self.assertIn("--auto-update-behind", fresh_wave["waveItems"][0]["prompt"])
+
+            # Owned PRs parallel wave mixes merge_owned_pr and resume_repair execute_card
+            state["open_prs"] = [
+                {"number": 201, "title": "A", "url": "https://example/201", "headRefName": "feat/a"},
+                {"number": 202, "title": "B", "url": "https://example/202", "headRefName": "feat/b"},
+            ]
+            owned_wave = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(owned_wave["action"], "execute_wave")
+            actions = {item["card"]["id"]: item["action"] for item in owned_wave["waveItems"]}
+            self.assertEqual(actions, {"A": "merge_owned_pr", "B": "execute_card"})
+
+            # max_parallel=1 keeps single-card backward-compatible action
+            state["open_prs"] = []
+            single = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=True,
+                max_parallel=1,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(single["action"], "execute_card")
+
+            # Wall budget floor (< 120s remaining stops safely)
+            wall_stop = cli.plan_next_step(
+                repo_root=root,
+                manifest_rel="docs/blueprints/test.manifest.json",
+                new_run=True,
+                max_wall_seconds=100,
+                runner=runner,
+                is_cloud_devbox=True,
+            )
+            self.assertEqual(wall_stop["action"], "stop")
+            self.assertEqual(wall_stop["brake"]["code"], "RUN_BUDGET_REACHED")
+
 
 if __name__ == "__main__":
     unittest.main()

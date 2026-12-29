@@ -842,3 +842,112 @@ test("unified default gate and --require-claude work identically across macOS an
   }
 });
 
+test("syncLocalMainAfterMerge matches worktree branch names exactly and does not treat fix/ab as fix/a", () => {
+  const calls = [];
+  const execGit = (args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return "fix/a";
+    if (args[0] === "status") return "";
+    if (args[0] === "rev-parse" && args[1] === "refs/heads/fix/a") return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    if (args[0] === "fetch") return "";
+    if (args[0] === "merge-base") return "";
+    if (args[0] === "checkout") return "";
+    if (args[0] === "merge") return "";
+    if (args[0] === "worktree" && args[1] === "list") {
+      return "worktree /tmp/wt-ab\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/fix/ab\n\n";
+    }
+    if (args[0] === "branch" && args[1] === "-D") return "";
+    throw new Error(`Unexpected git args: ${args.join(" ")}`);
+  };
+
+  const res = syncLocalMainAfterMerge("/tmp/repo", {
+    baseRef: "main",
+    headRef: "fix/a",
+    headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    execGit,
+  });
+  assert.equal(res.synced, true);
+  assert.equal(res.deletedBranch, "fix/a");
+  assert.ok(calls.includes("branch -D fix/a"));
+});
+
+test("parsePrMergeArgs supports --auto-update-behind and runPrMerge updates behind PR then merges on new SHA", () => {
+  const parsed = parsePrMergeArgs(["88", "--auto-update-behind"]);
+  assert.equal(parsed.prNumber, 88);
+  assert.equal(parsed.autoUpdateBehind, true);
+
+  const { dir, base1, featSha } = initTempRepo();
+  const requiredChecks = ["check-a"];
+  try {
+    runGit(dir, ["checkout", "feat/sample"]);
+    fs.writeFileSync(path.join(dir, "update-behind.txt"), "new head\n", "utf8");
+    runGit(dir, ["add", "update-behind.txt"]);
+    runGit(dir, ["commit", "--no-gpg-sign", "-m", "chore: updated behind head"]);
+    const newSha = runGit(dir, ["rev-parse", "HEAD"]);
+    runGit(dir, ["checkout", "main"]);
+
+    let prFetchCount = 0;
+    let updatedCalled = false;
+    let waitedSha = null;
+    const calls = [];
+    const execGh = (args) => {
+      calls.push(args);
+      if (args[0] === "api" && args[1] === "repos/ookiisparrow/wuxiantianzhen/pulls/88") {
+        prFetchCount += 1;
+        const isBehind = !updatedCalled || prFetchCount === 1;
+        const currentSha = updatedCalled ? newSha : featSha;
+        return JSON.stringify({
+          number: 88,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: isBehind ? "behind" : "clean",
+          title: "chore(ci): auto update behind test",
+          body: makeValidPrBody(),
+          head: { sha: currentSha, ref: "feat/sample" },
+          base: { sha: base1, ref: "main" },
+        });
+      }
+      if (args[0] === "api" && args[1] === "-X" && args[2] === "PUT" && String(args[3]).endsWith("/update-branch")) {
+        updatedCalled = true;
+        return JSON.stringify({ message: "Updating pull request branch." });
+      }
+      if (args[0] === "api" && String(args[1]).includes("/check-runs")) {
+        return JSON.stringify({ check_runs: makeGreenCheckRuns(requiredChecks) });
+      }
+      if (args[0] === "api" && args[1] === "--paginate") {
+        return JSON.stringify([[makeDeepseekComment(newSha, { verdict: "PASS", warnings: 0 })]]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Merged PR #88";
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    const res = runPrMerge(dir, {
+      prNumber: 88,
+      ownerRepo: "ookiisparrow/wuxiantianzhen",
+      requiredChecks,
+      autoUpdateBehind: true,
+      sleepFn: () => {},
+      pollIntervalMs: 1,
+      headPollTimeoutMs: 10,
+      reviewPollMs: 1,
+      reviewTimeoutMs: 10,
+      waitForChecksFn: (_prNum, sha) => {
+        waitedSha = sha;
+      },
+      execGh,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.merged, true);
+    assert.equal(res.updatedBranchCount, 1);
+    assert.equal(res.headSha, newSha);
+    assert.equal(waitedSha, newSha);
+    const mergeCall = calls.find((c) => c[0] === "pr" && c[1] === "merge");
+    assert.ok(mergeCall?.includes(newSha));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

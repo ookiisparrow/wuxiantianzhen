@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { DOUDIAN_API_ENDPOINTS, WorkstationFaultError, assertOutboundDoudianOrderId, classifyWorkstationFault } from "@wxtz/shared";
@@ -406,12 +407,14 @@ process.kill(process.pid, "SIGKILL");
       },
     );
 
-    const hangBin = createFakeEgoBin(
-      dir,
-      "fake-ego-hang",
-      `process.stderr.write("HANG_STDERR_DETAIL\\n");
-setInterval(() => {}, 60_000);
+    const hangBin = path.join(dir, "fake-ego-hang");
+    fs.writeFileSync(
+      hangBin,
+      `#!/bin/sh
+printf 'HANG_STDERR_DETAIL\\n' >&2
+exec sleep 60
 `,
+      { encoding: "utf8", mode: 0o755 },
     );
     let fakeNow = 10_000;
     let ticks = 0;
@@ -424,7 +427,7 @@ setInterval(() => {}, 60_000);
           clock: {
             now: () => {
               ticks++;
-              fakeNow += ticks <= 4 ? 100 : 2500;
+              fakeNow += ticks <= 20 ? 25 : 2500;
               return fakeNow;
             },
             tickMs: 60,

@@ -20,6 +20,7 @@ import {
   isTerritorySAllowedPath,
   loadStitchTerritoryConfig,
 } from "./check-stitch-territory.mjs";
+import { resolveGitCommonLockPath, withCrossWorktreeLock } from "./run-verify.mjs";
 import { isMainModule, resolveCommitSha, resolveGitToplevel } from "./verify-receipt.mjs";
 
 export const DEEPSEEK_CHECK_RUN_NAME = "AI PR 自动审查（Advisory）";
@@ -181,6 +182,7 @@ export function parsePrMergeArgs(argv) {
     claudeReceiptPath: null,
     requireClaude: false,
     cloudDeepseekOnly: false,
+    autoUpdateBehind: false,
     help: false,
   };
 
@@ -200,6 +202,8 @@ export function parsePrMergeArgs(argv) {
       opts.requireClaude = true;
     } else if (arg === "--cloud-deepseek-only") {
       opts.cloudDeepseekOnly = true;
+    } else if (arg === "--auto-update-behind") {
+      opts.autoUpdateBehind = true;
     } else if (arg === "--merge") {
       opts.requestedMethod = "merge";
     } else if (arg === "--squash") {
@@ -230,6 +234,13 @@ export function parsePrMergeArgs(argv) {
     }
   }
   return opts;
+}
+
+const MERGE_LOCK_FILENAME = "wxtz-pr-merge.lock";
+const MERGE_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function defaultSleepSyncMs(ms) {
+  if (ms > 0) Atomics.wait(MERGE_SLEEP_BUF, 0, 0, ms);
 }
 
 function defaultExec(cmd, args, cwd) {
@@ -301,7 +312,10 @@ export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, ex
   let deleteNote = null;
   try {
     const wtList = runGit(["worktree", "list", "--porcelain"]);
-    const inOtherWorktree = wtList.includes(`branch refs/heads/${cleanHead}`);
+    const targetRefLine = `branch refs/heads/${cleanHead}`;
+    const inOtherWorktree = wtList
+      .split(/\r?\n/)
+      .some((line) => line.trim() === targetRefLine);
     let isBaseAncestor = false;
     try {
       runGit(["merge-base", "--is-ancestor", localHeadSha, `origin/${cleanBase}`]);
@@ -324,7 +338,17 @@ export function syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, ex
   return { synced: true, baseRef: cleanBase, deletedBranch, ...(deleteNote ? { skippedReason: deleteNote } : {}) };
 }
 
-export function runPrMerge(rootDir, opts = {}) {
+function isDeepseekPendingReason(reason) {
+  const text = String(reason ?? "");
+  return /仍在运行中|未找到|缺少远端 DeepSeek|与当前 PR HEAD .* 不一致/.test(text);
+}
+
+function isCiPendingReason(summary) {
+  const text = String(summary ?? "").toLowerCase();
+  return /in_progress|queued|pending|运行中|未完成|缺少|尚未/.test(text);
+}
+
+function runPrMergeUnlocked(rootDir, opts = {}) {
   const prNumber = Number(opts.prNumber);
   if (!Number.isInteger(prNumber) || prNumber < 1) {
     return { ok: false, stage: "args", summary: `非法 PR 编号：${String(opts.prNumber)}` };
@@ -333,6 +357,13 @@ export function runPrMerge(rootDir, opts = {}) {
   const ghBin = resolveGhBinary(opts.env ?? process.env);
   const execGh = opts.execGh ?? ((args) => defaultExec(ghBin, args, rootDir));
   const execGit = opts.execGit ?? ((args) => defaultExec("git", ["-c", "core.quotepath=false", ...args], rootDir));
+  const sleepFn = opts.sleepFn ?? defaultSleepSyncMs;
+  const pollIntervalMs = Number(opts.pollIntervalMs ?? 3_000);
+  const headPollTimeoutMs = Number(opts.headPollTimeoutMs ?? 60_000);
+  const reviewPollMs = Number(opts.reviewPollMs ?? 10_000);
+  const reviewTimeoutMs = Number(opts.reviewTimeoutMs ?? 180_000);
+  const autoUpdateBehind = Boolean(!opts.dryRun && opts.autoUpdateBehind);
+  const maxBehindUpdates = autoUpdateBehind ? 2 : 0;
 
   let ownerRepo = opts.ownerRepo ?? null;
   if (!ownerRepo) {
@@ -346,216 +377,327 @@ export function runPrMerge(rootDir, opts = {}) {
     return { ok: false, stage: "repo", summary: "无法从 origin 解析 GitHub owner/repo" };
   }
 
-  let pr;
-  try {
-    pr = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${prNumber}`]), "PR metadata");
-  } catch (err) {
-    return { ok: false, stage: "pr-fetch", summary: `读取 PR #${prNumber} 信息失败：${String(err)}` };
-  }
-
-  if (pr?.state !== "open") {
-    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 不是 open 状态（实得：${String(pr?.state)}）` };
-  }
-  if (pr?.draft) {
-    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 仍是 Draft 状态，禁止合并` };
-  }
-  if (pr?.mergeable === false || pr?.mergeable_state === "dirty") {
-    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 与目标分支存在合并冲突` };
-  }
-
-  const headSha = String(pr?.head?.sha ?? "").trim();
-  const headRef = String(pr?.head?.ref ?? "").trim();
-  const baseSha = String(pr?.base?.sha ?? "").trim();
-  const baseRef = String(pr?.base?.ref ?? "main").trim() || "main";
-  if (!FULL_SHA_RE.test(headSha) || !FULL_SHA_RE.test(baseSha)) {
-    return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 缺少有效的 head/base commit SHA` };
-  }
-
-  const templatePath = path.join(rootDir, ".github/PULL_REQUEST_TEMPLATE.md");
-  const templateText = fs.existsSync(templatePath) ? fs.readFileSync(templatePath, "utf8") : undefined;
-  const metaRes = validatePrMetadata({ title: pr.title ?? "", body: pr.body ?? "", templateText });
-  if (!metaRes.ok) {
-    return { ok: false, stage: "pr-metadata", summary: metaRes.errors.join("；") };
-  }
-
-  if (!resolveCommitSha(rootDir, headSha) || !resolveCommitSha(rootDir, baseSha)) {
+  const waitForChecksFn = opts.waitForChecksFn ?? ((prNum) => {
     try {
-      execGit(["fetch", "--no-tags", "origin", baseRef, `pull/${prNumber}/head`]);
+      execGh(["pr", "checks", String(prNum), "--watch", "--interval", "15", "--repo", ownerRepo]);
+    } catch {
+      // Re-evaluation via check-runs API below reports the authoritative failure reason.
+    }
+  });
+
+  const performUpdateBranchAndWait = (oldHeadSha) => {
+    try {
+      execGh([
+        "api",
+        "-X",
+        "PUT",
+        `repos/${ownerRepo}/pulls/${prNumber}/update-branch`,
+        "-f",
+        `expected_head_sha=${oldHeadSha}`,
+      ]);
     } catch (err) {
-      return { ok: false, stage: "git-fetch", summary: `拉取 PR #${prNumber} 提交对象失败：${String(err)}` };
+      return { ok: false, summary: `自动 update-branch 失败：${String(err)}` };
     }
-  }
 
-  let checkRuns = [];
-  try {
-    const checkJson = parseJsonOrFail(
-      execGh(["api", `repos/${ownerRepo}/commits/${headSha}/check-runs?per_page=100`]),
-      "check-runs",
-    );
-    checkRuns = Array.isArray(checkJson?.check_runs) ? checkJson.check_runs : [];
-  } catch (err) {
-    return { ok: false, stage: "remote-ci", summary: `读取 PR #${prNumber} check-runs 失败：${String(err)}` };
-  }
-
-  const requiredChecks = opts.requiredChecks ?? loadRequiredCiChecks(rootDir);
-  const ciRes = evaluateRemoteCheckRuns({
-    requiredChecks,
-    checkRuns,
-    commitSha: headSha,
-    pushedToOrigin: true,
-    allowReason: null,
-  });
-  if (!ciRes.ok || ciRes.bypassed) {
-    return { ok: false, stage: "remote-ci", summary: ciRes.summary };
-  }
-
-  const requireClaude = Boolean(opts.requireClaude || opts.claudeReceiptPath);
-  const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
-  const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
-    headCommit: headSha,
-    baseCommit: baseSha,
-    receiptPath: opts.claudeReceiptPath ?? null,
-  });
-  let claudePayload = null;
-  let claudeWarnings = 0;
-  let reviewPolicy = "deepseek-only";
-
-  if (requireClaude) {
-    if (!claudeEval.ok) {
-      return {
-        ok: false,
-        stage: "claude-review",
-        summary: `${claudeEval.reason}（${claudeEval.status}）。${remediation}`,
-      };
+    const maxPolls = Math.max(1, Math.ceil(headPollTimeoutMs / Math.max(1, pollIntervalMs)));
+    let newHeadSha = "";
+    for (let i = 0; i < maxPolls; i += 1) {
+      sleepFn(pollIntervalMs);
+      try {
+        const refreshed = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${prNumber}`]), "PR metadata");
+        const candidate = String(refreshed?.head?.sha ?? "").trim();
+        if (FULL_SHA_RE.test(candidate) && candidate !== oldHeadSha) {
+          newHeadSha = candidate;
+          break;
+        }
+      } catch {
+        // Retry poll until timeout
+      }
     }
-    if (!isGenuineClaudePassReceipt(claudeEval.receipt)) {
-      const r = claudeEval.receipt;
-      return {
-        ok: false,
-        stage: "claude-review",
-        summary: `本地审查回执未满足 Claude 零 blocker 直合要求（status=${r?.status}, blockers=${r?.blockerCount}, vendor=${r?.reviewerVendor}, model=${r?.reviewerModel}）。${remediation}`,
-      };
+    if (!newHeadSha) {
+      return { ok: false, summary: `自动 update-branch 后 ${Math.round(headPollTimeoutMs / 1000)}s 内 PR #${prNumber} HEAD 未推进` };
     }
-    claudeWarnings = claudeEval.receipt.warningCount;
-    reviewPolicy = "dual-llm";
-    claudePayload = {
-      status: claudeEval.receipt.status,
-      vendor: claudeEval.receipt.reviewerVendor,
-      model: claudeEval.receipt.reviewerModel,
-      warnings: claudeEval.receipt.warningCount,
-      receiptPath: claudeEval.receiptPath,
-    };
-  } else if (claudeEval.ok) {
-    const r = claudeEval.receipt;
-    if (r?.status === "block" || (r?.blockerCount ?? 0) > 0) {
-      return {
-        ok: false,
-        stage: "claude-review",
-        summary: `检测到当前 HEAD 的本地审查回执报告 blocker（status=${r?.status}, blockers=${r?.blockerCount}, model=${r?.reviewerModel}），拒绝合入。修复后请重跑或清理过期回执。${remediation}`,
-      };
+    sleepFn(Math.min(5_000, pollIntervalMs));
+    waitForChecksFn(prNumber, newHeadSha);
+    return { ok: true, newHeadSha };
+  };
+
+  let didUpdateBranch = false;
+  let updatedBranchCount = 0;
+
+  for (let attempt = 0; attempt <= maxBehindUpdates; attempt += 1) {
+    let pr;
+    try {
+      pr = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${prNumber}`]), "PR metadata");
+    } catch (err) {
+      return { ok: false, stage: "pr-fetch", summary: `读取 PR #${prNumber} 信息失败：${String(err)}` };
     }
-    if (isGenuineClaudePassReceipt(r)) {
-      claudeWarnings = r.warningCount;
+
+    if (pr?.state !== "open") {
+      return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 不是 open 状态（实得：${String(pr?.state)}）` };
+    }
+    if (pr?.draft) {
+      return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 仍是 Draft 状态，禁止合并` };
+    }
+    if (pr?.mergeable === false || pr?.mergeable_state === "dirty") {
+      return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 与目标分支存在合并冲突` };
+    }
+
+    const headSha = String(pr?.head?.sha ?? "").trim();
+    const headRef = String(pr?.head?.ref ?? "").trim();
+    const baseSha = String(pr?.base?.sha ?? "").trim();
+    const baseRef = String(pr?.base?.ref ?? "main").trim() || "main";
+    if (!FULL_SHA_RE.test(headSha) || !FULL_SHA_RE.test(baseSha)) {
+      return { ok: false, stage: "pr-state", summary: `PR #${prNumber} 缺少有效的 head/base commit SHA` };
+    }
+
+    const templatePath = path.join(rootDir, ".github/PULL_REQUEST_TEMPLATE.md");
+    const templateText = fs.existsSync(templatePath) ? fs.readFileSync(templatePath, "utf8") : undefined;
+    const metaRes = validatePrMetadata({ title: pr.title ?? "", body: pr.body ?? "", templateText });
+    if (!metaRes.ok) {
+      return { ok: false, stage: "pr-metadata", summary: metaRes.errors.join("；") };
+    }
+
+    if (autoUpdateBehind && pr?.mergeable_state === "behind" && attempt < maxBehindUpdates) {
+      const updRes = performUpdateBranchAndWait(headSha);
+      if (!updRes.ok) {
+        return { ok: false, stage: "auto-update-behind", summary: updRes.summary };
+      }
+      didUpdateBranch = true;
+      updatedBranchCount += 1;
+      continue;
+    }
+
+    if (!resolveCommitSha(rootDir, headSha) || !resolveCommitSha(rootDir, baseSha)) {
+      try {
+        execGit(["fetch", "--no-tags", "origin", baseRef, `pull/${prNumber}/head`]);
+      } catch (err) {
+        return { ok: false, stage: "git-fetch", summary: `拉取 PR #${prNumber} 提交对象失败：${String(err)}` };
+      }
+    }
+
+    const requiredChecks = opts.requiredChecks ?? loadRequiredCiChecks(rootDir);
+    const maxCiPolls = didUpdateBranch ? Math.max(1, Math.ceil(reviewTimeoutMs / Math.max(1, reviewPollMs))) : 1;
+    let checkRuns = [];
+    let ciRes = null;
+    for (let i = 0; i < maxCiPolls; i += 1) {
+      try {
+        const checkJson = parseJsonOrFail(
+          execGh(["api", `repos/${ownerRepo}/commits/${headSha}/check-runs?per_page=100`]),
+          "check-runs",
+        );
+        checkRuns = Array.isArray(checkJson?.check_runs) ? checkJson.check_runs : [];
+      } catch (err) {
+        return { ok: false, stage: "remote-ci", summary: `读取 PR #${prNumber} check-runs 失败：${String(err)}` };
+      }
+      ciRes = evaluateRemoteCheckRuns({
+        requiredChecks,
+        checkRuns,
+        commitSha: headSha,
+        pushedToOrigin: true,
+        allowReason: null,
+      });
+      if (ciRes.ok || !didUpdateBranch || !isCiPendingReason(ciRes.summary) || i + 1 >= maxCiPolls) {
+        break;
+      }
+      sleepFn(reviewPollMs);
+    }
+    if (!ciRes.ok || ciRes.bypassed) {
+      return { ok: false, stage: "remote-ci", summary: ciRes.summary };
+    }
+
+    const requireClaude = Boolean(opts.requireClaude || opts.claudeReceiptPath);
+    const remediation = `请先执行 ./scripts/with-node.sh npm run review:ai -- --base origin/${baseRef} --model ${DEFAULT_CLAUDE_REVIEW_MODEL} --no-fallback`;
+    const claudeEval = evaluateAiReviewReceiptForCommit(rootDir, {
+      headCommit: headSha,
+      baseCommit: baseSha,
+      receiptPath: opts.claudeReceiptPath ?? null,
+    });
+    let claudePayload = null;
+    let claudeWarnings = 0;
+    let reviewPolicy = "deepseek-only";
+
+    if (requireClaude) {
+      if (!claudeEval.ok) {
+        return {
+          ok: false,
+          stage: "claude-review",
+          summary: `${claudeEval.reason}（${claudeEval.status}）。${remediation}`,
+        };
+      }
+      if (!isGenuineClaudePassReceipt(claudeEval.receipt)) {
+        const r = claudeEval.receipt;
+        return {
+          ok: false,
+          stage: "claude-review",
+          summary: `本地审查回执未满足 Claude 零 blocker 直合要求（status=${r?.status}, blockers=${r?.blockerCount}, vendor=${r?.reviewerVendor}, model=${r?.reviewerModel}）。${remediation}`,
+        };
+      }
+      claudeWarnings = claudeEval.receipt.warningCount;
       reviewPolicy = "dual-llm";
       claudePayload = {
-        status: r.status,
-        vendor: r.reviewerVendor,
-        model: r.reviewerModel,
-        warnings: r.warningCount,
+        status: claudeEval.receipt.status,
+        vendor: claudeEval.receipt.reviewerVendor,
+        model: claudeEval.receipt.reviewerModel,
+        warnings: claudeEval.receipt.warningCount,
         receiptPath: claudeEval.receiptPath,
       };
+    } else if (claudeEval.ok) {
+      const r = claudeEval.receipt;
+      if (r?.status === "block" || (r?.blockerCount ?? 0) > 0) {
+        return {
+          ok: false,
+          stage: "claude-review",
+          summary: `检测到当前 HEAD 的本地审查回执报告 blocker（status=${r?.status}, blockers=${r?.blockerCount}, model=${r?.reviewerModel}），拒绝合入。修复后请重跑或清理过期回执。${remediation}`,
+        };
+      }
+      if (isGenuineClaudePassReceipt(r)) {
+        claudeWarnings = r.warningCount;
+        reviewPolicy = "dual-llm";
+        claudePayload = {
+          status: r.status,
+          vendor: r.reviewerVendor,
+          model: r.reviewerModel,
+          warnings: r.warningCount,
+          receiptPath: claudeEval.receiptPath,
+        };
+      } else {
+        claudePayload = {
+          skipped: true,
+          reason: "optional_claude_skipped",
+        };
+      }
     } else {
       claudePayload = {
         skipped: true,
         reason: "optional_claude_skipped",
       };
     }
-  } else {
-    claudePayload = {
-      skipped: true,
-      reason: "optional_claude_skipped",
+
+    const maxReviewPolls = didUpdateBranch ? Math.max(1, Math.ceil(reviewTimeoutMs / Math.max(1, reviewPollMs))) : 1;
+    let deepseekRes = null;
+    for (let i = 0; i < maxReviewPolls; i += 1) {
+      let comments = [];
+      try {
+        const rawComments = parseJsonOrFail(
+          execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${prNumber}/comments`]),
+          "PR comments",
+        );
+        comments = Array.isArray(rawComments) && Array.isArray(rawComments[0]) ? rawComments.flat() : rawComments;
+      } catch (err) {
+        return { ok: false, stage: "deepseek-review", summary: `读取 PR #${prNumber} 评论失败：${String(err)}` };
+      }
+      if (i > 0) {
+        try {
+          const checkJson = parseJsonOrFail(
+            execGh(["api", `repos/${ownerRepo}/commits/${headSha}/check-runs?per_page=100`]),
+            "check-runs",
+          );
+          checkRuns = Array.isArray(checkJson?.check_runs) ? checkJson.check_runs : checkRuns;
+        } catch {
+          // Retain previous checkRuns snapshot on transient poll failure
+        }
+      }
+      deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns });
+      if (deepseekRes.ok || !didUpdateBranch || !isDeepseekPendingReason(deepseekRes.reason) || i + 1 >= maxReviewPolls) {
+        break;
+      }
+      sleepFn(reviewPollMs);
+    }
+    if (!deepseekRes.ok) {
+      return { ok: false, stage: "deepseek-review", summary: deepseekRes.reason };
+    }
+
+    let formalDiff = "";
+    try {
+      formalDiff = execGit(["diff", `${baseSha}...${headSha}`, "--", "scripts/formal/"]);
+    } catch (err) {
+      return { ok: false, stage: "merge-method", summary: `检查 SYNC_COMMIT diff 失败：${String(err)}` };
+    }
+    const advancesSyncCommit = detectFormalSyncCommitAdvance(formalDiff);
+    if (advancesSyncCommit && opts.requestedMethod === "squash") {
+      return {
+        ok: false,
+        stage: "merge-method",
+        summary: "推进 TLA+ SYNC_COMMIT 的 PR 禁止 Squash，必须使用 --merge 以保留 git merge-base --is-ancestor 祖先链",
+      };
+    }
+    const mergeMethod = advancesSyncCommit ? "merge" : (opts.requestedMethod ?? "squash");
+
+    const warningTriageHint = buildWarningTriageHint({
+      claudeWarnings,
+      deepseekWarnings: deepseekRes.warnings,
+    });
+
+    const payload = {
+      ok: true,
+      dryRun: Boolean(opts.dryRun),
+      merged: false,
+      prNumber,
+      ownerRepo,
+      headSha,
+      baseRef,
+      mergeMethod,
+      advancesSyncCommit,
+      updatedBranchCount,
+      reviewPolicy,
+      warningTriageHint,
+      claude: claudePayload,
+      deepseek: deepseekRes,
     };
-  }
 
-  let comments = [];
-  try {
-    const rawComments = parseJsonOrFail(
-      execGh(["api", "--paginate", "--slurp", `repos/${ownerRepo}/issues/${prNumber}/comments`]),
-      "PR comments",
-    );
-    comments = Array.isArray(rawComments) && Array.isArray(rawComments[0]) ? rawComments.flat() : rawComments;
-  } catch (err) {
-    return { ok: false, stage: "deepseek-review", summary: `读取 PR #${prNumber} 评论失败：${String(err)}` };
-  }
+    if (opts.dryRun) {
+      const reviewSummary = reviewPolicy === "dual-llm"
+        ? `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
+        : `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}（本地 Claude 按需可选）`;
+      return {
+        ...payload,
+        summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、${reviewSummary}），将使用 --${mergeMethod} 合入`,
+      };
+    }
 
-  const deepseekRes = evaluateDeepseekPrComment({ comments, headSha, checkRuns });
-  if (!deepseekRes.ok) {
-    return { ok: false, stage: "deepseek-review", summary: deepseekRes.reason };
-  }
+    try {
+      execGh(["pr", "merge", String(prNumber), `--${mergeMethod}`, "--match-head-commit", headSha, "--repo", ownerRepo]);
+    } catch (err) {
+      if (autoUpdateBehind && attempt < maxBehindUpdates) {
+        let refetchedBehind = false;
+        try {
+          const refreshed = parseJsonOrFail(execGh(["api", `repos/${ownerRepo}/pulls/${prNumber}`]), "PR metadata");
+          refetchedBehind = refreshed?.mergeable_state === "behind";
+        } catch {
+          refetchedBehind = false;
+        }
+        if (refetchedBehind || /out of date|base branch was modified|not up to date/i.test(String(err))) {
+          const updRes = performUpdateBranchAndWait(headSha);
+          if (!updRes.ok) {
+            return { ok: false, stage: "auto-update-behind", summary: updRes.summary };
+          }
+          didUpdateBranch = true;
+          updatedBranchCount += 1;
+          continue;
+        }
+      }
+      return { ok: false, stage: "merge-exec", summary: `执行 gh pr merge 失败：${String(err)}` };
+    }
 
-  let formalDiff = "";
-  try {
-    formalDiff = execGit(["diff", `${baseSha}...${headSha}`, "--", "scripts/formal/"]);
-  } catch (err) {
-    return { ok: false, stage: "merge-method", summary: `检查 SYNC_COMMIT diff 失败：${String(err)}` };
-  }
-  const advancesSyncCommit = detectFormalSyncCommitAdvance(formalDiff);
-  if (advancesSyncCommit && opts.requestedMethod === "squash") {
-    return {
-      ok: false,
-      stage: "merge-method",
-      summary: "推进 TLA+ SYNC_COMMIT 的 PR 禁止 Squash，必须使用 --merge 以保留 git merge-base --is-ancestor 祖先链",
-    };
-  }
-  const mergeMethod = advancesSyncCommit ? "merge" : (opts.requestedMethod ?? "squash");
-
-  const warningTriageHint = buildWarningTriageHint({
-    claudeWarnings,
-    deepseekWarnings: deepseekRes.warnings,
-  });
-
-  const payload = {
-    ok: true,
-    dryRun: Boolean(opts.dryRun),
-    merged: false,
-    prNumber,
-    ownerRepo,
-    headSha,
-    baseRef,
-    mergeMethod,
-    advancesSyncCommit,
-    reviewPolicy,
-    warningTriageHint,
-    claude: claudePayload,
-    deepseek: deepseekRes,
-  };
-
-  if (opts.dryRun) {
-    const reviewSummary = reviewPolicy === "dual-llm"
-      ? `Claude ${claudePayload.model} ${claudePayload.status.toUpperCase()}、DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}`
-      : `DeepSeek ${deepseekRes.model} ${deepseekRes.status.toUpperCase()}（本地 Claude 按需可选）`;
+    const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
+    const stitchDrain = maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch: baseRef, execGh });
+    const mergedReviewLabel = reviewPolicy === "dual-llm" ? "双第三方大模型审查" : "远端 DeepSeek 审查（本地 Claude 按需可选）";
     return {
       ...payload,
-      summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过全部直合门禁（Verify ${ciRes.passed.length}/${requiredChecks.length}、${reviewSummary}），将使用 --${mergeMethod} 合入`,
+      merged: true,
+      localSync,
+      stitchDrain,
+      summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过${mergedReviewLabel}与远端 CI，并完成 --${mergeMethod} 合入`,
     };
   }
+  return { ok: false, stage: "auto-update-behind", summary: `PR #${prNumber} 多次自动 update-branch 后仍落后于目标分支，已停机` };
+}
 
-  try {
-    execGh(["pr", "merge", String(prNumber), `--${mergeMethod}`, "--match-head-commit", headSha, "--repo", ownerRepo]);
-  } catch (err) {
-    return { ok: false, stage: "merge-exec", summary: `执行 gh pr merge 失败：${String(err)}` };
-  }
-
-  const localSync = syncLocalMainAfterMerge(rootDir, { baseRef, headRef, headSha, execGit });
-  const stitchDrain = maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch: baseRef, execGh });
-  const mergedReviewLabel = reviewPolicy === "dual-llm" ? "双第三方大模型审查" : "远端 DeepSeek 审查（本地 Claude 按需可选）";
-  return {
-    ...payload,
-    merged: true,
-    localSync,
-    stitchDrain,
-    summary: `PR #${prNumber} (${headSha.slice(0, 7)}) 已通过${mergedReviewLabel}与远端 CI，并完成 --${mergeMethod} 合入`,
-  };
+export function runPrMerge(rootDir, opts = {}) {
+  const shouldLock = !opts.dryRun && !opts.execGh;
+  const lockPath = shouldLock ? resolveGitCommonLockPath(rootDir, MERGE_LOCK_FILENAME) : null;
+  return withCrossWorktreeLock(lockPath, () => runPrMergeUnlocked(rootDir, opts), { label: "pr-merge-lock" });
 }
 
 export function maybeAdvanceNextBehindStitchPr(rootDir, { ownerRepo, defaultBranch = "main", execGh }) {
@@ -616,6 +758,7 @@ Options:
   --dry-run                Validate all gates without merging
   --merge                  Merge with merge commit (forced automatically for SYNC_COMMIT PRs)
   --squash                 Merge with squash commit (default for non-SYNC_COMMIT PRs)
+  --auto-update-behind     When behind main, call update-branch, wait for CI + DeepSeek, and retry merge (up to 2x)
   --require-claude         Enforce local genuine Claude v4 receipt (dual-LLM mode)
   --claude-receipt <path>  Explicit local Claude v4 receipt path (implies --require-claude)
   --cloud-deepseek-only    Backward-compatible alias for default Verify + remote DeepSeek gate

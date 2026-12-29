@@ -31,6 +31,7 @@ WORKSPACE_PACKAGES = ("shared", "cloud", "admin", "mp-buyer", "mp-weaver", "work
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S | re.I)
 VALID_RECEIPT_STATUSES = frozenset({"merged", "needs_human_merge", "needs_human_decision", "failed"})
+MIN_WAVE_WALL_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -142,6 +143,14 @@ def _save_session(path: Path, session: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _validate_max_parallel(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"max_parallel must be an integer >= 1 (got {value!r})")
+    return value
+
+
 def _init_or_load_session(
     *,
     repo_root: Path,
@@ -150,10 +159,12 @@ def _init_or_load_session(
     persisted_growth_streak: int,
     max_cards: int | None,
     max_wall_seconds: int | None,
+    max_parallel: int | None = None,
     only_ids: set[str] | None,
     new_run: bool,
     dry_run: bool,
 ) -> dict[str, Any]:
+    validated_parallel = _validate_max_parallel(max_parallel)
     sess_file = _session_path(repo_root, blueprint_id)
     existing = None if new_run else _load_session(sess_file)
     if existing is not None and existing.get("blueprintId") == blueprint_id:
@@ -161,6 +172,10 @@ def _init_or_load_session(
             existing["maxCards"] = max_cards
         if max_wall_seconds is not None:
             existing["maxWallSeconds"] = max_wall_seconds
+        if validated_parallel is not None:
+            existing["maxParallel"] = validated_parallel
+        elif not isinstance(existing.get("maxParallel"), int) or isinstance(existing.get("maxParallel"), bool) or existing["maxParallel"] < 1:
+            existing["maxParallel"] = 1
         if only_ids is not None:
             existing["onlyCardIds"] = sorted(only_ids)
         return existing
@@ -171,6 +186,7 @@ def _init_or_load_session(
         "startedAt": _utc_now_iso(),
         "maxCards": max_cards,
         "maxWallSeconds": max_wall_seconds,
+        "maxParallel": validated_parallel if validated_parallel is not None else 1,
         "onlyCardIds": sorted(only_ids) if only_ids is not None else None,
         "initialGrowthStreak": int(persisted_growth_streak),
         "completedReceipts": [],
@@ -191,12 +207,21 @@ def _check_wall_budget(session: dict[str, Any], default_max_wall: int) -> dict[s
     if started is None:
         return None
     elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
-    if elapsed >= max_wall:
+    remaining = max_wall - elapsed
+    if elapsed >= max_wall or remaining < MIN_WAVE_WALL_SECONDS:
         return {
             "stop": True,
             "code": "RUN_BUDGET_REACHED",
-            "reason": f"已达整轮墙钟预算上限（已用 {elapsed}s / {max_wall}s），安全收尾不中断已完成记账。",
-            "details": {"elapsedSeconds": elapsed, "maxWallSeconds": max_wall},
+            "reason": (
+                f"已达整轮墙钟预算上限或不足以安全开新波（已用 {elapsed}s / {max_wall}s，"
+                f"剩余 {max(0, remaining)}s < 最小波次预留 {MIN_WAVE_WALL_SECONDS}s），安全收尾不中断已完成记账。"
+            ),
+            "details": {
+                "elapsedSeconds": elapsed,
+                "remainingSeconds": max(0, remaining),
+                "maxWallSeconds": max_wall,
+                "minWaveWallSeconds": MIN_WAVE_WALL_SECONDS,
+            },
         }
     return None
 
@@ -681,6 +706,7 @@ def plan_next_step(
     dry_run: bool = False,
     max_cards: int | None = None,
     max_wall_seconds: int | None = None,
+    max_parallel: int | None = None,
     only_ids: set[str] | None = None,
     new_run: bool = False,
     prepare_wt: bool = False,
@@ -688,6 +714,7 @@ def plan_next_step(
     is_cloud_devbox: bool | None = None,
 ) -> dict[str, Any]:
     manifest_rel = _validate_manifest_rel(manifest_rel)
+    _validate_max_parallel(max_parallel)
     local_manifest = planner.load_manifest(repo_root / manifest_rel)
     errors = planner.validate_manifest(local_manifest, repo_root)
     if errors:
@@ -726,6 +753,7 @@ def plan_next_step(
         persisted_growth_streak=persisted["consecutiveNetLineGrowth"],
         max_cards=max_cards,
         max_wall_seconds=max_wall_seconds,
+        max_parallel=max_parallel,
         only_ids=only_ids,
         new_run=new_run,
         dry_run=dry_run,
@@ -736,8 +764,18 @@ def plan_next_step(
         if isinstance(session.get("maxCards"), int) and not isinstance(session.get("maxCards"), bool)
         else int(brakes_cfg["maxCardsPerRun"])
     )
+    effective_max_parallel = (
+        int(session["maxParallel"])
+        if isinstance(session.get("maxParallel"), int)
+        and not isinstance(session.get("maxParallel"), bool)
+        and session["maxParallel"] >= 1
+        else 1
+    )
     effective_only_ids = set(session["onlyCardIds"]) if isinstance(session.get("onlyCardIds"), list) else only_ids
     completed_receipts: list[dict[str, Any]] = list(session.get("completedReceipts") or [])
+    merged_required_count = sum(1 for r in completed_receipts if r.get("status") == "merged")
+    remaining_slots = max(1, effective_max_cards - merged_required_count)
+    wave_width = min(effective_max_parallel, remaining_slots)
     initial_growth_streak = int(session.get("initialGrowthStreak", persisted["consecutiveNetLineGrowth"]))
     card_attempts: dict[str, int] = dict(persisted["cardAttempts"])
     active_max_attempts = int(brakes_cfg["maxAttemptsPerCard"])
@@ -814,7 +852,7 @@ def plan_next_step(
 
     next_wave_all = planner.select_next_wave(
         active_manifest,
-        max_parallel=1,
+        max_parallel=wave_width,
         only_ids=effective_only_ids,
         open_prs=preflight["openPrs"],
         repo_root=repo_root,
@@ -872,101 +910,214 @@ def plan_next_step(
         return _stop_payload(brake)
 
     if owned_prs:
-        card, owned_pr = owned_prs[0]
-        pr_num = int(owned_pr["number"])
-        pr_status = inspect_owned_pr(repo_root, pr_num, card["branch"], runner=runner)
-        action_kind = planner.decide_owned_pr_action(
-            pr_status,
-            attempts=card_attempts.get(card["id"], 0),
-            max_attempts=active_max_attempts,
-        )
-        if action_kind == "stop_exhausted":
-            return _stop_payload(
-                {
-                    "stop": True,
-                    "code": "CARD_RETRY_EXHAUSTED",
-                    "reason": (
-                        f"自有 PR #{pr_num}（{card['id']}）未全绿且已达重试上限"
-                        f"（{card_attempts.get(card['id'], 0)} / {active_max_attempts} 次），已停机。"
-                    ),
-                    "details": {
-                        "cardId": card["id"],
-                        "prNumber": pr_num,
-                        "prUrl": owned_pr.get("url"),
-                        "reason": pr_status.get("reason"),
-                    },
-                }
+        if effective_max_parallel == 1:
+            card, owned_pr = owned_prs[0]
+            pr_num = int(owned_pr["number"])
+            pr_status = inspect_owned_pr(repo_root, pr_num, card["branch"], runner=runner)
+            action_kind = planner.decide_owned_pr_action(
+                pr_status,
+                attempts=card_attempts.get(card["id"], 0),
+                max_attempts=active_max_attempts,
             )
+            if action_kind == "stop_exhausted":
+                return _stop_payload(
+                    {
+                        "stop": True,
+                        "code": "CARD_RETRY_EXHAUSTED",
+                        "reason": (
+                            f"自有 PR #{pr_num}（{card['id']}）未全绿且已达重试上限"
+                            f"（{card_attempts.get(card['id'], 0)} / {active_max_attempts} 次），已停机。"
+                        ),
+                        "details": {
+                            "cardId": card["id"],
+                            "prNumber": pr_num,
+                            "prUrl": owned_pr.get("url"),
+                            "reason": pr_status.get("reason"),
+                        },
+                    }
+                )
 
-        resume_brake = _eval_brakes(
-            open_prs=preflight["openPrs"],
-            next_cards=[card],
-            allow_merge_resume_ids={card["id"]} if action_kind == "merge" else None,
-        )
-        if resume_brake["stop"]:
-            return _stop_payload(resume_brake)
+            resume_brake = _eval_brakes(
+                open_prs=preflight["openPrs"],
+                next_cards=[card],
+                allow_merge_resume_ids={card["id"]} if action_kind == "merge" else None,
+            )
+            if resume_brake["stop"]:
+                return _stop_payload(resume_brake)
 
-        if action_kind == "merge":
+            if action_kind == "merge":
+                _clear_last_brake()
+                prompt = planner.render_merge_owned_pr_prompt(
+                    card,
+                    active_manifest,
+                    owned_pr,
+                    is_cloud_devbox=preflight["isCloudDevbox"],
+                    runtime_mode="cloud_cli",
+                )
+                return {
+                    "action": "merge_owned_pr",
+                    "card": card,
+                    "pr": owned_pr,
+                    "prStatus": pr_status,
+                    "originMainSha": preflight["originMainSha"],
+                    "isCloudDevbox": preflight["isCloudDevbox"],
+                    "prompt": prompt,
+                    "brake": {"stop": False, "code": None, "reason": "ok", "details": {}},
+                }
+
+            wt_path_str: str | None = None
+            if prepare_wt:
+                wt_path_str = str(
+                    prepare_worktree(repo_root, blueprint_id, card, resume_branch=True, runner=runner)
+                )
+            next_attempt = card_attempts.get(card["id"], 0) + 1
+            card_attempts[card["id"]] = next_attempt
+            planner.record_card_attempt(
+                db_path,
+                blueprint_id,
+                card["id"],
+                next_attempt,
+                status="resuming_pr",
+                pr_number=pr_num,
+                pr_url=owned_pr.get("url"),
+                blocked_reason=str(pr_status.get("reason") or ""),
+            )
             _clear_last_brake()
-            prompt = planner.render_merge_owned_pr_prompt(
+            prompt = planner.render_card_prompt(
                 card,
                 active_manifest,
-                owned_pr,
+                manifest_path=manifest_rel,
+                base_sha=preflight["originMainSha"],
                 is_cloud_devbox=preflight["isCloudDevbox"],
+                resume_pr=owned_pr,
+                resume_reason=str(pr_status.get("reason") or ""),
                 runtime_mode="cloud_cli",
+                worktree_path=wt_path_str,
             )
             return {
-                "action": "merge_owned_pr",
+                "action": "execute_card",
+                "mode": "resume_repair",
                 "card": card,
+                "attempt": next_attempt,
                 "pr": owned_pr,
                 "prStatus": pr_status,
+                "worktreePath": wt_path_str,
                 "originMainSha": preflight["originMainSha"],
                 "isCloudDevbox": preflight["isCloudDevbox"],
+                "budget": planner.resolve_card_budget(card),
                 "prompt": prompt,
                 "brake": {"stop": False, "code": None, "reason": "ok", "details": {}},
             }
 
-        wt_path_str: str | None = None
-        if prepare_wt:
-            wt_path_str = str(
-                prepare_worktree(repo_root, blueprint_id, card, resume_branch=True, runner=runner)
+        inspected_owned: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]] = []
+        for card, owned_pr in owned_prs:
+            pr_num = int(owned_pr["number"])
+            pr_status = inspect_owned_pr(repo_root, pr_num, card["branch"], runner=runner)
+            action_kind = planner.decide_owned_pr_action(
+                pr_status,
+                attempts=card_attempts.get(card["id"], 0),
+                max_attempts=active_max_attempts,
             )
-        next_attempt = card_attempts.get(card["id"], 0) + 1
-        card_attempts[card["id"]] = next_attempt
-        planner.record_card_attempt(
-            db_path,
-            blueprint_id,
-            card["id"],
-            next_attempt,
-            status="resuming_pr",
-            pr_number=pr_num,
-            pr_url=owned_pr.get("url"),
-            blocked_reason=str(pr_status.get("reason") or ""),
+            if action_kind == "stop_exhausted":
+                return _stop_payload(
+                    {
+                        "stop": True,
+                        "code": "CARD_RETRY_EXHAUSTED",
+                        "reason": (
+                            f"自有 PR #{pr_num}（{card['id']}）未全绿且已达重试上限"
+                            f"（{card_attempts.get(card['id'], 0)} / {active_max_attempts} 次），已停机。"
+                        ),
+                        "details": {
+                            "cardId": card["id"],
+                            "prNumber": pr_num,
+                            "prUrl": owned_pr.get("url"),
+                            "reason": pr_status.get("reason"),
+                        },
+                    }
+                )
+            inspected_owned.append((card, owned_pr, pr_status, action_kind))
+
+        resume_brake = _eval_brakes(
+            open_prs=preflight["openPrs"],
+            next_cards=[c for c, _, _, _ in inspected_owned],
+            allow_merge_resume_ids={c["id"] for c, _, _, kind in inspected_owned if kind == "merge"},
         )
+        if resume_brake["stop"]:
+            return _stop_payload(resume_brake)
+
+        wt_paths_by_id: dict[str, str | None] = {}
+        for card, _, _, action_kind in inspected_owned:
+            if action_kind != "merge" and prepare_wt:
+                wt_paths_by_id[card["id"]] = str(
+                    prepare_worktree(repo_root, blueprint_id, card, resume_branch=True, runner=runner)
+                )
+            else:
+                wt_paths_by_id[card["id"]] = None
+
+        wave_items: list[dict[str, Any]] = []
+        for card, owned_pr, pr_status, action_kind in inspected_owned:
+            if action_kind == "merge":
+                prompt = planner.render_merge_owned_pr_prompt(
+                    card,
+                    active_manifest,
+                    owned_pr,
+                    is_cloud_devbox=preflight["isCloudDevbox"],
+                    runtime_mode="cloud_cli",
+                )
+                wave_items.append(
+                    {
+                        "action": "merge_owned_pr",
+                        "card": card,
+                        "pr": owned_pr,
+                        "prStatus": pr_status,
+                        "prompt": prompt,
+                    }
+                )
+            else:
+                pr_num = int(owned_pr["number"])
+                next_attempt = card_attempts.get(card["id"], 0) + 1
+                card_attempts[card["id"]] = next_attempt
+                planner.record_card_attempt(
+                    db_path,
+                    blueprint_id,
+                    card["id"],
+                    next_attempt,
+                    status="resuming_pr",
+                    pr_number=pr_num,
+                    pr_url=owned_pr.get("url"),
+                    blocked_reason=str(pr_status.get("reason") or ""),
+                )
+                wt_path_str = wt_paths_by_id[card["id"]]
+                prompt = planner.render_card_prompt(
+                    card,
+                    active_manifest,
+                    manifest_path=manifest_rel,
+                    base_sha=preflight["originMainSha"],
+                    is_cloud_devbox=preflight["isCloudDevbox"],
+                    resume_pr=owned_pr,
+                    resume_reason=str(pr_status.get("reason") or ""),
+                    runtime_mode="cloud_cli",
+                    worktree_path=wt_path_str,
+                )
+                wave_items.append(
+                    {
+                        "action": "execute_card",
+                        "mode": "resume_repair",
+                        "card": card,
+                        "attempt": next_attempt,
+                        "pr": owned_pr,
+                        "prStatus": pr_status,
+                        "worktreePath": wt_path_str,
+                        "budget": planner.resolve_card_budget(card),
+                        "prompt": prompt,
+                    }
+                )
         _clear_last_brake()
-        prompt = planner.render_card_prompt(
-            card,
-            active_manifest,
-            manifest_path=manifest_rel,
-            base_sha=preflight["originMainSha"],
-            is_cloud_devbox=preflight["isCloudDevbox"],
-            resume_pr=owned_pr,
-            resume_reason=str(pr_status.get("reason") or ""),
-            runtime_mode="cloud_cli",
-            worktree_path=wt_path_str,
-        )
         return {
-            "action": "execute_card",
-            "mode": "resume_repair",
-            "card": card,
-            "attempt": next_attempt,
-            "pr": owned_pr,
-            "prStatus": pr_status,
-            "worktreePath": wt_path_str,
+            "action": "execute_wave",
+            "waveItems": wave_items,
             "originMainSha": preflight["originMainSha"],
             "isCloudDevbox": preflight["isCloudDevbox"],
-            "budget": planner.resolve_card_budget(card),
-            "prompt": prompt,
             "brake": {"stop": False, "code": None, "reason": "ok", "details": {}},
         }
 
@@ -990,7 +1141,7 @@ def plan_next_step(
 
     next_wave = planner.select_next_wave(
         active_manifest,
-        max_parallel=1,
+        max_parallel=wave_width,
         only_ids=effective_only_ids,
         exclude_ids=set(exhausted_ids),
         open_prs=preflight["openPrs"],
@@ -1013,41 +1164,91 @@ def plan_next_step(
             ),
         }
 
-    card = next_wave[0]
-    wt_path_str = None
-    if prepare_wt:
-        wt_path_str = str(
-            prepare_worktree(repo_root, blueprint_id, card, resume_branch=False, runner=runner)
+    if effective_max_parallel == 1:
+        card = next_wave[0]
+        wt_path_str = None
+        if prepare_wt:
+            wt_path_str = str(
+                prepare_worktree(repo_root, blueprint_id, card, resume_branch=False, runner=runner)
+            )
+        next_attempt = card_attempts.get(card["id"], 0) + 1
+        card_attempts[card["id"]] = next_attempt
+        planner.record_card_attempt(
+            db_path,
+            blueprint_id,
+            card["id"],
+            next_attempt,
+            status="running",
         )
-    next_attempt = card_attempts.get(card["id"], 0) + 1
-    card_attempts[card["id"]] = next_attempt
-    planner.record_card_attempt(
-        db_path,
-        blueprint_id,
-        card["id"],
-        next_attempt,
-        status="running",
-    )
+        _clear_last_brake()
+        prompt = planner.render_card_prompt(
+            card,
+            active_manifest,
+            manifest_path=manifest_rel,
+            base_sha=preflight["originMainSha"],
+            is_cloud_devbox=preflight["isCloudDevbox"],
+            runtime_mode="cloud_cli",
+            worktree_path=wt_path_str,
+        )
+        return {
+            "action": "execute_card",
+            "mode": "fresh",
+            "card": card,
+            "attempt": next_attempt,
+            "worktreePath": wt_path_str,
+            "originMainSha": preflight["originMainSha"],
+            "isCloudDevbox": preflight["isCloudDevbox"],
+            "budget": planner.resolve_card_budget(card),
+            "prompt": prompt,
+            "brake": {"stop": False, "code": None, "reason": "ok", "details": {}},
+        }
+
+    wt_paths_by_id = {}
+    for card in next_wave:
+        wt_paths_by_id[card["id"]] = (
+            str(prepare_worktree(repo_root, blueprint_id, card, resume_branch=False, runner=runner))
+            if prepare_wt
+            else None
+        )
+
+    wave_items = []
+    for card in next_wave:
+        next_attempt = card_attempts.get(card["id"], 0) + 1
+        card_attempts[card["id"]] = next_attempt
+        planner.record_card_attempt(
+            db_path,
+            blueprint_id,
+            card["id"],
+            next_attempt,
+            status="running",
+        )
+        wt_path_str = wt_paths_by_id[card["id"]]
+        prompt = planner.render_card_prompt(
+            card,
+            active_manifest,
+            manifest_path=manifest_rel,
+            base_sha=preflight["originMainSha"],
+            is_cloud_devbox=preflight["isCloudDevbox"],
+            runtime_mode="cloud_cli",
+            worktree_path=wt_path_str,
+        )
+        wave_items.append(
+            {
+                "action": "execute_card",
+                "mode": "fresh",
+                "card": card,
+                "attempt": next_attempt,
+                "worktreePath": wt_path_str,
+                "budget": planner.resolve_card_budget(card),
+                "prompt": prompt,
+            }
+        )
     _clear_last_brake()
-    prompt = planner.render_card_prompt(
-        card,
-        active_manifest,
-        manifest_path=manifest_rel,
-        base_sha=preflight["originMainSha"],
-        is_cloud_devbox=preflight["isCloudDevbox"],
-        runtime_mode="cloud_cli",
-        worktree_path=wt_path_str,
-    )
     return {
-        "action": "execute_card",
-        "mode": "fresh",
-        "card": card,
-        "attempt": next_attempt,
-        "worktreePath": wt_path_str,
+        "action": "execute_wave",
+        "waveItems": wave_items,
         "originMainSha": preflight["originMainSha"],
         "isCloudDevbox": preflight["isCloudDevbox"],
-        "budget": planner.resolve_card_budget(card),
-        "prompt": prompt,
         "brake": {"stop": False, "code": None, "reason": "ok", "details": {}},
     }
 
@@ -1210,6 +1411,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--new-run", action="store_true", help="Reset current run session counters")
     p_plan.add_argument("--max-cards", type=int, default=None, help="Override maxCardsPerRun")
     p_plan.add_argument("--max-wall-seconds", type=int, default=None, help="Override maxWallSeconds")
+    p_plan.add_argument("--max-parallel", type=int, default=None, help="Override maxParallel wave width (default: 1)")
     p_plan.add_argument("--only", default=None, help="Comma-separated card IDs filter")
     p_plan.add_argument(
         "--prepare-worktree",
@@ -1253,6 +1455,7 @@ def main(argv: list[str] | None = None, *, repo_root: Path = _DEFAULT_REPO_ROOT)
                 dry_run=args.dry_run,
                 max_cards=args.max_cards,
                 max_wall_seconds=args.max_wall_seconds,
+                max_parallel=args.max_parallel,
                 only_ids=_parse_only_ids(args.only),
                 new_run=args.new_run,
                 prepare_wt=args.prepare_worktree,

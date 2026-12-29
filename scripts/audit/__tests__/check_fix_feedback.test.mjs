@@ -182,3 +182,51 @@ test("CI workflow runs scripts/check-fix-feedback.mjs on pull_request events", (
   assert.match(workflow, /node scripts\/check-fix-feedback\.mjs/);
   assert.match(workflow, /PR_TITLE:\s*\$\{\{\s*github\.event\.pull_request\.title\s*\}\}/);
 });
+
+test("check-fix-feedback fails closed on malformed GITHUB_EVENT_PATH JSON or missing CI pull_request title", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-fixfb-env-"));
+  try {
+    const badJsonPath = path.join(dir, "bad-event.json");
+    fs.writeFileSync(badJsonPath, "{not valid json", "utf8");
+    const badRes = spawnSync(
+      process.execPath,
+      [path.join(ROOT, "scripts/check-fix-feedback.mjs")],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          CI: "true",
+          GITHUB_ACTIONS: "true",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_EVENT_PATH: badJsonPath,
+          PR_TITLE: "",
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(badRes.status, 0);
+
+    const missingTitlePath = path.join(dir, "empty-event.json");
+    fs.writeFileSync(missingTitlePath, JSON.stringify({ pull_request: {} }), "utf8");
+    const missingRes = spawnSync(
+      process.execPath,
+      [path.join(ROOT, "scripts/check-fix-feedback.mjs")],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          CI: "true",
+          GITHUB_ACTIONS: "true",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_EVENT_PATH: missingTitlePath,
+          PR_TITLE: "",
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(missingRes.status, 0);
+    assert.match(`${missingRes.stderr}${missingRes.stdout}`, /title/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
