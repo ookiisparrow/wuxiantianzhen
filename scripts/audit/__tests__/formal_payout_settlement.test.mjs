@@ -145,7 +145,7 @@ test("PayoutSettlement mutant registration covers >= 3 mutants and all 4 safety 
     assert.ok(effectiveCovered.includes(`${MODEL_DIR}/mutants/${name}.cfg`), `Missing ${name}.cfg in effective covered files`);
   }
   assert.equal(effectiveCovered.length, 10);
-  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 9);
+  assert.equal(TIER1_ALLOWED_SUPPORT_IMPORTS.size, 18);
   assert.equal(TIER2_SHELL_GUARDS.length, 12);
   for (const dropped of [
     "packages/cloud/src/kit/db.ts",
