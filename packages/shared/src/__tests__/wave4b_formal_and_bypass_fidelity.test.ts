@@ -599,3 +599,161 @@ test("T16.3 (FB-06): bypass-range enforces expectedCode & expectedToken fidelity
     fs.rmSync(isolatedTmpDir, { recursive: true, force: true });
   }
 });
+
+test("#58 bare @wxtz/shared barrel audit resolves real defining modules via index.ts and fails closed on unlisted, transitive, ambiguous, unresolvable, or non-named forms", async () => {
+  const commonMod = (await import(
+    pathToFileURL(path.join(ROOT, "scripts/formal/formal-runner-common.mjs")).href
+  )) as {
+    buildSharedBarrelExportMap: (rootDir: string) => {
+      ok: boolean;
+      map: Map<string, Set<string>>;
+      errors: string[];
+    };
+  };
+  const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as {
+    checkTier1RelativeSidecars: (
+      rootDir?: string,
+      rootFiles?: readonly string[],
+      allowedImports?: Set<string>,
+    ) => string[];
+  };
+  const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as {
+    checkTier1RelativeSidecars: (
+      rootDir?: string,
+      rootFiles?: readonly string[],
+      allowedImports?: Set<string>,
+    ) => string[];
+  };
+
+  const liveBarrel = commonMod.buildSharedBarrelExportMap(ROOT);
+  assert.equal(liveBarrel.ok, true, `Expected clean live barrel map, got ${JSON.stringify(liveBarrel.errors)}`);
+  assert.ok(liveBarrel.map.size >= 600, `Expected >= 600 exported shared symbols, got ${liveBarrel.map.size}`);
+  for (const [sym, origins] of liveBarrel.map.entries()) {
+    assert.equal(origins.size, 1, `Expected unique defining module for ${sym}, got ${[...origins].join(", ")}`);
+  }
+  assert.deepEqual([...(liveBarrel.map.get("isCorruptedExcelOrderId") ?? [])], [
+    "packages/shared/src/doudian/rulesCore.ts",
+  ]);
+  assert.deepEqual([...(liveBarrel.map.get("addAwakeHoursCst") ?? [])], [
+    "packages/shared/src/cst.ts",
+  ]);
+  assert.deepEqual(orderSplitMod.checkTier1RelativeSidecars(ROOT), []);
+  assert.deepEqual(dispatchMod.checkTier1RelativeSidecars(ROOT), []);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-issue58-barrel-"));
+  try {
+    const sharedDir = path.join(tmpRoot, "packages/shared/src");
+    const cloudDir = path.join(tmpRoot, "packages/cloud/src");
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.mkdirSync(cloudDir, { recursive: true });
+
+    fs.writeFileSync(path.join(sharedDir, "allowed.ts"), "export const allowedVal = 1;\n", "utf8");
+    fs.writeFileSync(path.join(sharedDir, "unlisted.ts"), "export const secretHelper = 2;\n", "utf8");
+    fs.writeFileSync(
+      path.join(sharedDir, "forwarder.ts"),
+      'import { secretHelper } from "./unlisted.ts";\nexport { secretHelper as forwardedSecret };\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(sharedDir, "index.ts"),
+      [
+        'export * from "./allowed.ts";',
+        'export * from "./unlisted.ts";',
+        'export * from "./forwarder.ts";',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const tier1Rel = "packages/cloud/src/tier1.ts";
+    const tier1Abs = path.join(tmpRoot, tier1Rel);
+    const allowed = new Set(["packages/shared/src/allowed.ts", "packages/shared/src/forwarder.ts"]);
+
+    fs.writeFileSync(
+      tier1Abs,
+      'import { allowedVal } from "@wxtz/shared";\nexport { allowedVal };\n',
+      "utf8",
+    );
+    assert.deepEqual(orderSplitMod.checkTier1RelativeSidecars(tmpRoot, [tier1Rel], allowed), []);
+
+    const cases: ReadonlyArray<readonly [string, string, RegExp]> = [
+      [
+        "direct unlisted barrel import",
+        'import { secretHelper } from "@wxtz/shared";\nvoid secretHelper;\n',
+        /packages\/shared\/src\/unlisted\.ts.*secretHelper/,
+      ],
+      [
+        "transitive re-export through allowlisted forwarder",
+        'import { forwardedSecret } from "@wxtz/shared";\nvoid forwardedSecret;\n',
+        /packages\/shared\/src\/unlisted\.ts.*forwardedSecret/,
+      ],
+      [
+        "named re-export from unlisted module via barrel",
+        'export { secretHelper } from "@wxtz/shared";\n',
+        /packages\/shared\/src\/unlisted\.ts.*secretHelper/,
+      ],
+      [
+        "unresolvable symbol",
+        'import { doesNotExist } from "@wxtz/shared";\nvoid doesNotExist;\n',
+        /unresolvable symbol "doesNotExist"/,
+      ],
+      [
+        "namespace import",
+        'import * as shared from "@wxtz/shared";\nvoid shared;\n',
+        /non-named bare "@wxtz\/shared"/,
+      ],
+      [
+        "side-effect import",
+        'import "@wxtz/shared";\n',
+        /side-effect import/,
+      ],
+      [
+        "export star from barrel",
+        'export * from "@wxtz/shared";\n',
+        /unsupported bare "@wxtz\/shared" export_star/,
+      ],
+      [
+        "dynamic import of barrel",
+        'export const load = () => import("@wxtz/shared");\n',
+        /unsupported bare "@wxtz\/shared" dynamic/,
+      ],
+      [
+        "query string bypass on bare specifier",
+        'import { allowedVal } from "@wxtz/shared?raw";\nvoid allowedVal;\n',
+        /non-canonical bare "@wxtz\/shared\?raw"/,
+      ],
+      [
+        "unicode-escaped bare specifier with unlisted symbol",
+        'import { secretHelper } from "@wxtz/\\u0073hared";\nvoid secretHelper;\n',
+        /packages\/shared\/src\/unlisted\.ts.*secretHelper/,
+      ],
+    ];
+    for (const [label, source, pattern] of cases) {
+      fs.writeFileSync(tier1Abs, source, "utf8");
+      const errs = orderSplitMod.checkTier1RelativeSidecars(tmpRoot, [tier1Rel], allowed);
+      assert.ok(
+        errs.some((e) => pattern.test(e)),
+        `Expected [${label}] to match ${String(pattern)}, got ${JSON.stringify(errs)}`,
+      );
+    }
+
+    fs.writeFileSync(
+      path.join(sharedDir, "dup.ts"),
+      "export const allowedVal = 99;\n",
+      "utf8",
+    );
+    fs.appendFileSync(path.join(sharedDir, "index.ts"), 'export * from "./dup.ts";\n', "utf8");
+    fs.writeFileSync(tier1Abs, 'import { allowedVal } from "@wxtz/shared";\nvoid allowedVal;\n', "utf8");
+    const dupErrs = orderSplitMod.checkTier1RelativeSidecars(tmpRoot, [tier1Rel], allowed);
+    assert.ok(dupErrs.some((e) => /ambiguous symbol "allowedVal"/.test(e)), JSON.stringify(dupErrs));
+
+    fs.unlinkSync(path.join(sharedDir, "index.ts"));
+    const missingBarrelErrs = orderSplitMod.checkTier1RelativeSidecars(tmpRoot, [tier1Rel], allowed);
+    assert.ok(
+      missingBarrelErrs.some((e) => /Missing shared barrel packages\/shared\/src\/index\.ts/.test(e)),
+      JSON.stringify(missingBarrelErrs),
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
