@@ -3,8 +3,11 @@ name: AI PR Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows:
+      - Verify
+    types:
+      - requested
 
 permissions:
   contents: read
@@ -12,15 +15,17 @@ permissions:
   checks: write
 
 concurrency:
-  group: ai-review-${{ github.event_name }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ai-review-${{ github.event_name }}-${{ github.event.workflow_run.head_branch || github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'issue_comment' }}
 
 jobs:
   ai-review:
     name: AI PR 自动审查（Advisory）
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: ${{ !github.event.pull_request.draft && (github.event_name == 'pull_request' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+    if: >-
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository)
     steps:
       - name: Check API key configuration
         id: check-secret
@@ -35,54 +40,107 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Start PR head check run
+      - name: Resolve PR context and start head check run
         id: start-check
-        if: steps.check-secret.outputs.skip != 'true' && github.event_name == 'pull_request_target'
+        if: steps.check-secret.outputs.skip != 'true'
         uses: actions/github-script@v7
         with:
           script: |
             const { owner, repo } = context.repo;
-            const head_sha = context.payload.pull_request.head.sha;
-            const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            const { data } = await github.rest.checks.create({
-              owner,
-              repo,
-              name: "AI PR 自动审查（Advisory）",
-              head_sha,
-              details_url,
-              status: "in_progress",
-              started_at: new Date().toISOString(),
-            });
-            core.setOutput("check_run_id", String(data.id));
+            const repoFullName = `${owner}/${repo}`;
+            let pr = context.payload.pull_request || null;
+            if (context.eventName === "workflow_run") {
+              const wf = context.payload.workflow_run;
+              const wfHeadSha = String(wf?.head_sha || "").trim();
+              const wfHeadBranch = String(wf?.head_branch || "").trim();
+              const prNum = wf?.pull_requests?.[0]?.number;
+              if (prNum) {
+                try {
+                  const { data } = await github.rest.pulls.get({ owner, repo, pull_number: prNum });
+                  pr = data;
+                } catch {
+                  pr = null;
+                }
+              }
+              if (!pr || pr.state !== "open" || pr.head?.repo?.full_name !== repoFullName) {
+                pr = null;
+                if (wfHeadBranch) {
+                  const { data: openPrs } = await github.rest.pulls.list({
+                    owner,
+                    repo,
+                    state: "open",
+                    head: `${owner}:${wfHeadBranch}`,
+                    per_page: 10,
+                  });
+                  const sameRepo = openPrs.filter(
+                    (item) => item.head?.repo?.fork !== true && item.head?.repo?.full_name === repoFullName,
+                  );
+                  pr = (wfHeadSha && sameRepo.find((item) => item.head?.sha === wfHeadSha)) || sameRepo[0] || null;
+                }
+              }
+            }
+            if (!pr || pr.state !== "open" || pr.head?.repo?.fork === true || pr.head?.repo?.full_name !== repoFullName) {
+              core.info("No matching open same-repository PR found; skipping.");
+              core.setOutput("skip_no_pr", "true");
+              return;
+            }
+            const head_sha = String(pr.head.sha);
+            if (context.eventName !== "pull_request") {
+              const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+              const { data: checkRun } = await github.rest.checks.create({
+                owner,
+                repo,
+                name: "AI PR 自动审查（Advisory）",
+                head_sha,
+                details_url,
+                status: "in_progress",
+                started_at: new Date().toISOString(),
+              });
+              core.setOutput("check_run_id", String(checkRun.id));
+            }
+            core.setOutput("skip_no_pr", "false");
+            core.setOutput("pr_number", String(pr.number));
+            core.setOutput("pr_base_sha", String(pr.base.sha));
+            core.setOutput("pr_head_sha", head_sha);
+            core.setOutput("pr_head_ref", String(pr.head.ref || "unknown"));
+            core.setOutput("pr_author", String(pr.user?.login || "unknown"));
+            core.setOutput("pr_title", String(pr.title || "(untitled)").replace(/[\r\n]+/g, " "));
 
-      - name: Checkout repository
-        if: steps.check-secret.outputs.skip != 'true'
+      - name: Checkout trusted default branch
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.repository.default_branch || '' }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           fetch-depth: 0
 
       - name: Fetch PR base and head commits
-        if: steps.check-secret.outputs.skip != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ steps.start-check.outputs.pr_base_sha }}
+          PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
         run: git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA"
 
       - name: Setup Node.js (.nvmrc)
-        if: steps.check-secret.outputs.skip != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
 
       - name: Enforce Stitch Loop territory hard-wall (Gate 0)
-        if: steps.check-secret.outputs.skip != 'true'
-        run: node scripts/check-stitch-territory.mjs
+        id: gate-zero
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
+        env:
+          PR_AUTHOR: ${{ steps.start-check.outputs.pr_author }}
+          PR_HEAD_REF: ${{ steps.start-check.outputs.pr_head_ref }}
+          PR_TITLE: ${{ steps.start-check.outputs.pr_title }}
+          PR_BASE_SHA: ${{ steps.start-check.outputs.pr_base_sha }}
+          PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
+        run: node scripts/check-stitch-territory.mjs --author "$PR_AUTHOR" --head-ref "$PR_HEAD_REF" --title "$PR_TITLE" --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA"
 
       - name: Run AI PR review
         id: run-review
-        if: steps.check-secret.outputs.skip != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         continue-on-error: true
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
@@ -92,8 +150,8 @@ jobs:
           AI_REVIEW_API_MAX_TOKENS: ${{ vars.AI_REVIEW_API_MAX_TOKENS }}
           AI_REVIEW_API_MAX_CHUNKS: ${{ vars.AI_REVIEW_API_MAX_CHUNKS }}
           AI_REVIEW_API_CONCURRENCY: ${{ vars.AI_REVIEW_API_CONCURRENCY }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ steps.start-check.outputs.pr_base_sha }}
+          PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
         run: |
           node scripts/ci-ai-review.mjs --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --advisory --comment-out "$COMMENT_PATH"
@@ -102,22 +160,23 @@ jobs:
           fi
 
       - name: Post or update PR comment
-        if: always() && steps.check-secret.outputs.skip != 'true'
+        if: always() && steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/github-script@v7
         env:
+          PR_NUMBER: ${{ steps.start-check.outputs.pr_number }}
           COMMENT_PATH: ${{ runner.temp }}/wxtz-ai-review-comment.md
         with:
           script: |
             const fs = require("node:fs");
             const commentPath = process.env.COMMENT_PATH;
-            if (!commentPath || !fs.existsSync(commentPath)) {
+            const issue_number = Number(process.env.PR_NUMBER);
+            if (!commentPath || !fs.existsSync(commentPath) || !Number.isInteger(issue_number) || issue_number < 1) {
               core.info("No AI review comment generated; skipping comment step.");
               return;
             }
             const body = fs.readFileSync(commentPath, "utf8");
             const marker = "<!-- wxtz-ci-ai-review -->";
             const { owner, repo } = context.repo;
-            const issue_number = context.payload.pull_request.number;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
@@ -138,13 +197,18 @@ jobs:
         uses: actions/github-script@v7
         env:
           CHECK_RUN_ID: ${{ steps.start-check.outputs.check_run_id }}
+          GATE_OUTCOME: ${{ steps.gate-zero.outcome }}
           REVIEW_OUTCOME: ${{ steps.run-review.outcome }}
         with:
           script: |
+            const gateOutcome = process.env.GATE_OUTCOME || "skipped";
+            const reviewOutcome = process.env.REVIEW_OUTCOME;
+            const ok = (gateOutcome === "success" || gateOutcome === "skipped") && reviewOutcome === "success";
+            const cancelled = gateOutcome === "cancelled" || reviewOutcome === "cancelled";
             await github.rest.checks.update({
               ...context.repo,
               check_run_id: Number(process.env.CHECK_RUN_ID),
               status: "completed",
               completed_at: new Date().toISOString(),
-              conclusion: process.env.REVIEW_OUTCOME === "success" ? "success" : "failure",
+              conclusion: cancelled ? "cancelled" : ok ? "success" : "failure",
             });

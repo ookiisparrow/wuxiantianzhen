@@ -207,20 +207,23 @@ test("runCiAiReview fails closed on API error and redacts secrets from errors an
   assert.match(comment, /<!-- wxtz-ci-ai-review -->/);
 });
 
-test("ai-review.yml workflow stages pull_request_target safely without checking out PR code and never logs secrets", () => {
+test("ai-review.yml workflow stages parallel workflow_run (Verify requested) safely without checking out PR code and never logs secrets", () => {
   const yaml = fs.readFileSync(WORKFLOW_FILE, "utf8");
   for (const pattern of [
     /^\s*pull_request:/m,
-    /^\s*pull_request_target:/m,
-    /github\.event\.pull_request\.head\.repo\.full_name\s*==\s*github\.repository/,
-    /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.pull_request\.number\s*\}\}/,
-    /cancel-in-progress:\s*true/,
+    /^\s*workflow_run:/m,
+    /-\s*Verify\b/,
+    /-\s*requested\b/,
+    /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
+    /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.workflow_run\.head_branch\s*\|\|\s*github\.event\.issue\.number\s*\|\|\s*github\.event\.pull_request\.number\s*\|\|\s*github\.run_id\s*\}\}/,
+    /cancel-in-progress:\s*\$\{\{\s*github\.event_name\s*!=\s*'issue_comment'\s*\}\}/,
     /contents:\s*read/,
     /pull-requests:\s*write/,
     /checks:\s*write/,
+    /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/,
     /persist-credentials:\s*false/,
-    /github\.event_name\s*==\s*'pull_request_target'\s*&&\s*github\.event\.repository\.default_branch/,
     /git fetch --no-tags origin "\$PR_BASE_SHA" "\$PR_HEAD_SHA"/,
+    /node scripts\/check-stitch-territory\.mjs --author "\$PR_AUTHOR" --head-ref "\$PR_HEAD_REF" --title "\$PR_TITLE" --base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA"/,
     /github\.rest\.checks\.create/,
     /github\.rest\.checks\.update/,
     /DEEPSEEK_API_KEY/,
@@ -234,6 +237,7 @@ test("ai-review.yml workflow stages pull_request_target safely without checking 
   ]) {
     assert.match(yaml, pattern);
   }
+  assert.doesNotMatch(yaml, /^\s*pull_request_target:/m);
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
   assert.doesNotMatch(yaml, /printenv\s+.*API_KEY/);
 });
