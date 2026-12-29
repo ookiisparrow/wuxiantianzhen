@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { registerHooks } from "node:module";
@@ -154,50 +155,203 @@ test("BP10-05: wxCloudAdapter fills synthetic missing defaults for legacy docs o
   assert.equal(foundOrders[0]?.qty, 1);
 });
 
-test("BP10-05: mp-weaver & mp-buyer send clientMeta and show elder-friendly single-button upgrade prompt", async () => {
+test("BP10-05: mp-weaver & mp-buyer send clientMeta, gate applyUpdate on onUpdateReady, reset modal latch, and separate CTA/fallback copy", async () => {
   ensureMpHooks();
   const uxGuardMod = (await import(pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href)) as {
     findWeaverCopyLeaks: (t: string) => unknown[];
     findWeaverLogicContradictions: (t: string) => unknown[];
+    findWeaverMetricUnitLeaks: (t: string) => unknown[];
   };
-  const modals: Array<{ title?: string; content?: string; showCancel?: boolean; confirmText?: string }> = [];
-  const sentData: Array<Record<string, unknown>> = [];
-  let applied = 0;
+  const origGetApp = (globalThis as unknown as { getApp?: unknown }).getApp;
+  const origWx = (globalThis as unknown as { wx?: unknown }).wx;
 
-  (globalThis as unknown as { getApp: () => unknown }).getApp = () => ({ globalData: { localDev: { enabled: false } } });
-  (globalThis as unknown as { wx: Record<string, unknown> }).wx = {
-    showModal: (o: { title?: string; content?: string; showCancel?: boolean; confirmText?: string; success?: (r: { confirm: boolean }) => void }) => {
-      modals.push(o);
-      o.success?.({ confirm: true });
-    },
-    showToast: () => {},
-    getUpdateManager: () => ({ onCheckForUpdate: () => {}, onUpdateReady: () => {}, onUpdateFailed: () => {}, applyUpdate: () => { applied += 1; } }),
-    cloud: {
-      callFunction: async ({ data }: { data: Record<string, unknown> }) => {
-        sentData.push(data);
-        return { result: { ok: false, code: "UPGRADE_REQUIRED", message: "client too old" } };
-      },
-    },
-  };
+  try {
+    type ModalOpts = { title?: string; content?: string; showCancel?: boolean; confirmText?: string; success?: (r: { confirm: boolean }) => void; fail?: () => void };
+    type ToastOpts = { title?: string; icon?: string; duration?: number };
+    type UpdateMock = {
+      readyHandlers: Array<() => void>;
+      failedHandlers: Array<() => void>;
+      readyRegCount: number;
+      applied: number;
+      um: { onCheckForUpdate: () => void; onUpdateReady: (cb: () => void) => void; onUpdateFailed: (cb: () => void) => void; applyUpdate: () => void };
+    };
+    const makeUm = (): UpdateMock => {
+      const state: UpdateMock = {
+        readyHandlers: [],
+        failedHandlers: [],
+        readyRegCount: 0,
+        applied: 0,
+        um: {
+          onCheckForUpdate: () => {},
+          onUpdateReady: (cb) => {
+            state.readyRegCount += 1;
+            state.readyHandlers.push(cb);
+          },
+          onUpdateFailed: (cb) => {
+            state.failedHandlers.push(cb);
+          },
+          applyUpdate: () => {
+            state.applied += 1;
+          },
+        },
+      };
+      return state;
+    };
 
-  const wCloudUrl = `${pathToFileURL(path.join(ROOT, "packages/mp-weaver/utils/cloud.ts")).href}?t=${++mpSeq}`;
-  const bCloudUrl = `${pathToFileURL(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts")).href}?t=${++mpSeq}`;
-  const wCloud = (await import(wCloudUrl)) as { UPGRADE_PROMPT_COPY: string; callWeaverCloud: (a: string, p?: Record<string, unknown>) => Promise<unknown> };
-  const bCloud = (await import(bCloudUrl)) as { callBuyerCloud: (a: string, p?: Record<string, unknown>) => Promise<unknown> };
+    const runClientSuite = async (opts: {
+      clientApp: "mp-weaver" | "mp-buyer";
+      fileRel: string;
+      callFnName: "callWeaverCloud" | "callBuyerCloud";
+      registerFnName: "registerWeaverUpdateManager" | "registerBuyerUpdateManager";
+      action: string;
+    }) => {
+      const modals: ModalOpts[] = [];
+      const toasts: ToastOpts[] = [];
+      const sentData: Array<Record<string, unknown>> = [];
+      const mockUm = makeUm();
+      let nextModalConfirm: boolean | "hold" = false;
 
-  assert.deepEqual(uxGuardMod.findWeaverCopyLeaks(wCloud.UPGRADE_PROMPT_COPY), []);
-  assert.deepEqual(uxGuardMod.findWeaverLogicContradictions(wCloud.UPGRADE_PROMPT_COPY), []);
+      (globalThis as unknown as { getApp: () => unknown }).getApp = () => ({ globalData: { localDev: { enabled: false } } });
+      (globalThis as unknown as { wx: Record<string, unknown> }).wx = {
+        showModal: (o: ModalOpts) => {
+          modals.push(o);
+          if (nextModalConfirm !== "hold") o.success?.({ confirm: nextModalConfirm });
+        },
+        showToast: (t: ToastOpts) => { toasts.push(t); },
+        getUpdateManager: () => mockUm.um,
+        cloud: {
+          callFunction: async ({ data }: { data: Record<string, unknown> }) => {
+            sentData.push(data);
+            return { result: { ok: false, code: "UPGRADE_REQUIRED", message: "client too old" } };
+          },
+        },
+      };
 
-  await assert.rejects(() => wCloud.callWeaverCloud("weaver.dashboard", {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
-  assert.deepEqual(sentData[0]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: "mp-weaver" });
-  assert.equal(modals[0]?.showCancel, false);
-  assert.equal(modals[0]?.content, "小程序有新功能啦，点一下马上更新");
-  assert.equal(applied, 1);
+      const mod = (await import(`${pathToFileURL(path.join(ROOT, opts.fileRel)).href}?t=${++mpSeq}`)) as Record<string, unknown> & {
+        UPGRADE_PROMPT_COPY: string;
+        UPGRADE_FALLBACK_COPY: string;
+      };
+      const register = mod[opts.registerFnName] as () => void;
+      const callFn = mod[opts.callFnName] as (a: string, p?: Record<string, unknown>) => Promise<unknown>;
 
-  await assert.rejects(() => bCloud.callBuyerCloud("buyer.listCatalog", {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
-  assert.deepEqual(sentData[1]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: "mp-buyer" });
-  assert.equal(modals[1]?.showCancel, false);
-  assert.equal(applied, 2);
+      assert.equal(mod.UPGRADE_PROMPT_COPY, "小程序有新功能啦，点一下马上更新");
+      assert.notEqual(mod.UPGRADE_FALLBACK_COPY, mod.UPGRADE_PROMPT_COPY);
+      assert.equal(mod.UPGRADE_FALLBACK_COPY.includes("点一下"), false);
+      for (const copy of [mod.UPGRADE_PROMPT_COPY, mod.UPGRADE_FALLBACK_COPY]) {
+        assert.deepEqual(uxGuardMod.findWeaverCopyLeaks(copy), []);
+        assert.deepEqual(uxGuardMod.findWeaverLogicContradictions(copy), []);
+        assert.deepEqual(uxGuardMod.findWeaverMetricUnitLeaks(copy), []);
+      }
+
+      register();
+      assert.equal(mockUm.readyRegCount, 1);
+
+      // Before onUpdateReady: never call applyUpdate, never show misleading CTA modal, emit non-CTA fallback copy.
+      await assert.rejects(
+        () => callFn(opts.action, {}),
+        (err: unknown) => (err as { code?: string; message?: string })?.code === "UPGRADE_REQUIRED" && (err as { message?: string })?.message === mod.UPGRADE_FALLBACK_COPY,
+      );
+      assert.deepEqual(sentData[0]?.clientMeta, { epoch: CONTRACT_EPOCH, clientApp: opts.clientApp });
+      assert.equal(mockUm.applied, 0);
+      assert.equal(modals.length, 0);
+      assert.equal(toasts.at(-1)?.title, mod.UPGRADE_FALLBACK_COPY);
+      assert.equal(mockUm.readyRegCount, 1);
+
+      // Once onUpdateReady fires: modal opens without re-registering onUpdateReady.
+      nextModalConfirm = false;
+      mockUm.readyHandlers[0]!();
+      assert.equal(mockUm.readyRegCount, 1);
+      assert.equal(modals.length, 1);
+      assert.equal(modals[0]?.showCancel, false);
+      assert.equal(modals[0]?.content, mod.UPGRADE_PROMPT_COPY);
+      assert.equal(mockUm.applied, 0);
+
+      // Non-confirm in showModal.success must reset upgradeModalShowing so next prompt can open.
+      nextModalConfirm = true;
+      await assert.rejects(() => callFn(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(modals.length, 2);
+      assert.equal(mockUm.applied, 1);
+
+      // No-op applyUpdate() returning from showModal.success must also reset upgradeModalShowing.
+      nextModalConfirm = "hold";
+      await assert.rejects(() => callFn(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(modals.length, 3);
+      assert.equal(mockUm.applied, 1);
+
+      // While modal is open, another UPGRADE_REQUIRED is deduplicated.
+      await assert.rejects(() => callFn(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(modals.length, 3);
+      modals[2]!.success?.({ confirm: false });
+
+      // onUpdateFailed clears updateReady so stale applyUpdate/modal does not re-trigger.
+      mockUm.failedHandlers[0]!();
+      await assert.rejects(() => callFn(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(modals.length, 3);
+      assert.equal(mockUm.applied, 1);
+      assert.equal(toasts.at(-1)?.title, mod.UPGRADE_FALLBACK_COPY);
+      assert.equal(mockUm.readyRegCount, 1);
+
+      // no-showModal fallback before and after onUpdateReady must never re-register onUpdateReady.
+      const noModalUm = makeUm();
+      const noModalToasts: ToastOpts[] = [];
+      (globalThis as unknown as { wx: Record<string, unknown> }).wx = {
+        showToast: (t: ToastOpts) => { noModalToasts.push(t); },
+        getUpdateManager: () => noModalUm.um,
+        cloud: {
+          callFunction: async () => ({ result: { ok: false, code: "UPGRADE_REQUIRED", message: "client too old" } }),
+        },
+      };
+      const noModalMod = (await import(`${pathToFileURL(path.join(ROOT, opts.fileRel)).href}?t=${++mpSeq}`)) as Record<string, unknown> & {
+        UPGRADE_FALLBACK_COPY: string;
+      };
+      const noModalCall = noModalMod[opts.callFnName] as (a: string, p?: Record<string, unknown>) => Promise<unknown>;
+      await assert.rejects(() => noModalCall(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(noModalUm.applied, 0);
+      assert.equal(noModalUm.readyRegCount, 1);
+      assert.equal(noModalToasts.at(-1)?.title, noModalMod.UPGRADE_FALLBACK_COPY);
+      noModalUm.readyHandlers[0]!();
+      assert.equal(noModalUm.applied, 1);
+      assert.equal(noModalUm.readyRegCount, 1);
+      await assert.rejects(() => noModalCall(opts.action, {}), (err: unknown) => (err as { code?: string })?.code === "UPGRADE_REQUIRED");
+      assert.equal(noModalUm.applied, 2);
+      assert.equal(noModalUm.readyRegCount, 1);
+
+      // Missing wx.getUpdateManager surfaces non-CTA fallback copy.
+      const noUmToasts: ToastOpts[] = [];
+      (globalThis as unknown as { wx: Record<string, unknown> }).wx = {
+        showToast: (t: ToastOpts) => { noUmToasts.push(t); },
+        cloud: {
+          callFunction: async () => ({ result: { ok: false, code: "UPGRADE_REQUIRED", message: "client too old" } }),
+        },
+      };
+      const noUmMod = (await import(`${pathToFileURL(path.join(ROOT, opts.fileRel)).href}?t=${++mpSeq}`)) as Record<string, unknown> & {
+        UPGRADE_FALLBACK_COPY: string;
+      };
+      const noUmCall = noUmMod[opts.callFnName] as (a: string, p?: Record<string, unknown>) => Promise<unknown>;
+      await assert.rejects(() => noUmCall(opts.action, {}), (err: unknown) => (err as { message?: string })?.message === noUmMod.UPGRADE_FALLBACK_COPY);
+      assert.equal(noUmToasts.at(-1)?.title, noUmMod.UPGRADE_FALLBACK_COPY);
+    };
+
+    await runClientSuite({
+      clientApp: "mp-weaver",
+      fileRel: "packages/mp-weaver/utils/cloud.ts",
+      callFnName: "callWeaverCloud",
+      registerFnName: "registerWeaverUpdateManager",
+      action: "weaver.dashboard",
+    });
+    await runClientSuite({
+      clientApp: "mp-buyer",
+      fileRel: "packages/mp-buyer/utils/cloud.ts",
+      callFnName: "callBuyerCloud",
+      registerFnName: "registerBuyerUpdateManager",
+      action: "buyer.listCatalog",
+    });
+  } finally {
+    if (origGetApp === undefined) delete (globalThis as unknown as { getApp?: unknown }).getApp;
+    else (globalThis as unknown as { getApp?: unknown }).getApp = origGetApp;
+    if (origWx === undefined) delete (globalThis as unknown as { wx?: unknown }).wx;
+    else (globalThis as unknown as { wx?: unknown }).wx = origWx;
+  }
 });
 
 test("BP10-05: workstation pauses non-read-only writes on UPGRADE_REQUIRED and check-contract-compat enforces strict flags", async () => {
@@ -254,4 +408,110 @@ test("BP10-05: workstation pauses non-read-only writes on UPGRADE_REQUIRED and c
   assert.equal(parsed.ok, true);
   const maxDurationMs = process.env.CI ? 15_000 : 3000;
   assert.ok(parsed.durationMs < maxDurationMs, `Expected <${maxDurationMs}ms, got ${parsed.durationMs}ms`);
+});
+
+test("BP12-B2: check-contract-compat expands SpreadElement, resolves named *ContractMap aliases, and fails closed in CI on tagless shallow clones", async () => {
+  const compatMod = (await import(pathToFileURL(path.join(ROOT, "scripts/check-contract-compat.mjs")).href)) as {
+    checkContractCompat: (opts?: Record<string, unknown>) => {
+      ok: boolean;
+      skipped: boolean;
+      shallow?: boolean;
+      warning?: string;
+      violations: Array<{ kind: string; action: string; field?: string; message: string }>;
+    };
+  };
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-bp12-b2-compat-"));
+  const writeSnapshot = (dir: string, files: Record<string, string>) => {
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, "utf8");
+    }
+  };
+
+  try {
+    // 1. SpreadElement in CLOUD_ACTION_META and CLIENT_ACTION_PAYLOAD_SPECS + named *ContractMap aliases & Readonly<T>.
+    const baseDir = path.join(tmpRoot, "base");
+    const headDir = path.join(tmpRoot, "head");
+    writeSnapshot(baseDir, {
+      "packages/shared/src/contracts/metaContracts.ts": [
+        'const BASE_META = { "demo.fromSpread": { domain: "buyer", readOnly: true, authLevel: "public" } } as const;',
+        'export const CLOUD_ACTION_META = { ...BASE_META, "demo.aliased": { domain: "buyer", readOnly: true, authLevel: "public" } } as const;',
+      ].join("\n"),
+      "packages/shared/src/contracts/demoContracts.ts": [
+        "export interface DemoContractMap {",
+        '  "demo.aliased": { req: { opt?: string }; res: { kept: string; dropped: number } };',
+        '  "demo.fromSpread": { req: {}; res: { ok: boolean } };',
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts": [
+        'const SPREAD_SPECS = { "demo.fromSpread": { fields: {}, required: [] } } as const;',
+        'export const CLIENT_ACTION_PAYLOAD_SPECS = { ...SPREAD_SPECS, "demo.aliased": { fields: { opt: "string" }, required: [] } } as const;',
+      ].join("\n"),
+    });
+    writeSnapshot(headDir, {
+      "packages/shared/src/contracts/metaContracts.ts": [
+        "const BASE_META = {} as const;",
+        'export const CLOUD_ACTION_META = { ...BASE_META, "demo.aliased": { domain: "buyer", readOnly: true, authLevel: "public" } } as const;',
+      ].join("\n"),
+      "packages/shared/src/contracts/demoContracts.ts": [
+        "type AliasedReq = { opt: string };",
+        "type AliasedResBody = { kept: string };",
+        "type AliasedEntry = { req: AliasedReq; res: Readonly<AliasedResBody> };",
+        'export type DemoContractMap = { "demo.aliased": AliasedEntry };',
+      ].join("\n"),
+      "packages/cloud/src/runtime/payloadValidatorSpecsClient.ts": [
+        'export const CLIENT_ACTION_PAYLOAD_SPECS = { "demo.aliased": { fields: { opt: "string" }, required: [] } } as const;',
+      ].join("\n"),
+    });
+
+    const diffReport = compatMod.checkContractCompat({ baselineDir: baseDir, headDir });
+    assert.equal(diffReport.ok, false);
+    assert.ok(diffReport.violations.some((v) => v.kind === "action_removed" && v.action === "demo.fromSpread"), JSON.stringify(diffReport.violations));
+    assert.ok(diffReport.violations.some((v) => v.kind === "required_field_added" && v.action === "demo.aliased" && v.field === "opt"), JSON.stringify(diffReport.violations));
+    assert.ok(diffReport.violations.some((v) => v.kind === "response_field_removed" && v.action === "demo.aliased" && v.field === "dropped"), JSON.stringify(diffReport.violations));
+
+    // 2. Shallow git clone with no SemVer tag: CI fails closed, non-CI warns explicitly, --strict-no-tag fails closed outside CI.
+    const originDir = path.join(tmpRoot, "origin");
+    const shallowDir = path.join(tmpRoot, "shallow");
+    fs.mkdirSync(originDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: originDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: originDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: originDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(originDir, "README.md"), "seed\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: originDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "chore: seed"], { cwd: originDir, stdio: "ignore" });
+    execFileSync("git", ["clone", "--depth", "1", `file://${originDir}`, shallowDir], { stdio: "ignore" });
+
+    const shallowScript = path.join(shallowDir, "scripts/check-contract-compat.mjs");
+    fs.mkdirSync(path.dirname(shallowScript), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, "scripts/check-contract-compat.mjs"), shallowScript);
+    fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(shallowDir, "node_modules"), "dir");
+
+    const baseEnv = { ...process.env };
+    delete baseEnv.CI;
+
+    const ciRes = spawnSync(process.execPath, [shallowScript], { cwd: shallowDir, env: { ...baseEnv, CI: "true" }, encoding: "utf8" });
+    assert.equal(ciRes.status, 1, ciRes.stdout || ciRes.stderr);
+    assert.match(ciRes.stderr, /missing_tag/);
+    assert.match(ciRes.stderr, /shallow/i);
+
+    const localRes = spawnSync(process.execPath, [shallowScript], { cwd: shallowDir, env: baseEnv, encoding: "utf8" });
+    assert.equal(localRes.status, 0, localRes.stdout || localRes.stderr);
+    assert.match(localRes.stderr, /WARN\/SKIP/);
+    assert.match(localRes.stderr, /git fetch --tags/);
+
+    const localJson = spawnSync(process.execPath, [shallowScript, "--json"], { cwd: shallowDir, env: baseEnv, encoding: "utf8" });
+    assert.equal(localJson.status, 0, localJson.stderr);
+    const localParsed = JSON.parse(localJson.stdout) as { ok: boolean; skipped: boolean; shallow: boolean; warning: string };
+    assert.equal(localParsed.skipped, true);
+    assert.equal(localParsed.shallow, true);
+    assert.match(localParsed.warning, /Shallow git clone/i);
+
+    const strictRes = spawnSync(process.execPath, [shallowScript, "--strict-no-tag"], { cwd: shallowDir, env: baseEnv, encoding: "utf8" });
+    assert.equal(strictRes.status, 1, strictRes.stdout || strictRes.stderr);
+    assert.match(strictRes.stderr, /missing_tag/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
