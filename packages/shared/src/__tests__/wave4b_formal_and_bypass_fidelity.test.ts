@@ -235,6 +235,21 @@ test("T16.1 (F-07a): check-dispatch-reship.mjs enforces structural AST boundary,
     } finally {
       fs.writeFileSync(kernelPath, origKernel, "utf8");
     }
+
+    const schedPath = path.join(tmpRoot, "packages/shared/src/shippingSchedule.ts");
+    const origSched = fs.readFileSync(schedPath, "utf8");
+    try {
+      fs.writeFileSync(
+        schedPath,
+        `const __spoof = "export const AUTO_RESHIP_MAX_COUNT = 2;";\n${origSched.replace("export const AUTO_RESHIP_MAX_COUNT = 2;", "export const AUTO_RESHIP_MAX_COUNT = 5;")}`,
+        "utf8",
+      );
+      const constDrift = mod.evaluateFormalDrift({ rootDir: tmpRoot, skipSany: true });
+      assert.equal(constDrift.ok, false);
+      assert.ok(constDrift.constantMismatches.some((m) => m.includes("AUTO_RESHIP_MAX_COUNT mismatch")));
+    } finally {
+      fs.writeFileSync(schedPath, origSched, "utf8");
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

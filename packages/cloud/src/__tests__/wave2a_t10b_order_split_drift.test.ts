@@ -84,7 +84,7 @@ test("T10b.1: check-order-split-stock.mjs retires SYNC_COMMIT/SYNC_COVERED_SHA25
   assert.equal("SYNC_COVERED_SHA256" in mod, false);
   assert.equal("TIER2_SHELL_GUARDS" in mod, false);
   assert.equal("UNRELATED_HUB_IMPORTS" in mod, false);
-  assert.equal(/\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256|TIER2_SHELL_GUARDS)\b/.test(codeNoComments), false);
+  assert.equal(/\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256|TIER2_SHELL_GUARDS|UNRELATED_HUB_IMPORTS)\b/.test(codeNoComments), false);
 
   const live = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT, skipSany: true });
   assert.equal(live.ok, true, `Expected clean ROOT OrderSplitStock drift check, got: ${JSON.stringify(live)}`);

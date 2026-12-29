@@ -18,8 +18,14 @@ export const DEFAULT_TLA_DOWNLOAD_URL = `https://github.com/tlaplus/tlaplus/rele
 export const DEFAULT_TLA_SHA256 = TLA_JAR_SHA256;
 export const SHARED_BARREL_REL = "packages/shared/src/index.ts";
 
-const CFG_SECTION_RE =
-  /^\s*(?:SPECIFICATION|INIT|NEXT|CONSTANTS?|PROPERTIES|PROPERTY|SYMMETRY|VIEW|CONSTRAINTS?|ACTION_CONSTRAINTS?|CHECK_DEADLOCK|POSTCONDITION|ALIAS|INVARIANT|INVARIANTS)\b/;
+const TLA_MODULE_HEADER_RE = /^[ \t]*-{4,}[ \t]*MODULE[ \t]+([A-Za-z_]\w*)[ \t]*-{4,}/m;
+const CFG_KEYWORDS = new Set([
+  "SPECIFICATION", "INIT", "NEXT", "CONSTANT", "CONSTANTS",
+  "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES",
+  "SYMMETRY", "VIEW", "CONSTRAINT", "CONSTRAINTS",
+  "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS", "CHECK_DEADLOCK",
+  "POSTCONDITION", "ALIAS", "TYPE", "TYPE_CONSTRAINT",
+]);
 const QUERY_OR_HASH_RE = /[?#][\s\S]*$/;
 const MODULE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/;
 const SANY_ERROR_RE =
@@ -30,6 +36,7 @@ const RETIRED_SKILL_SYNC_RE = /\b(?:SYNC_COMMIT|SYNC_COVERED_SHA256)\b/;
 
 export function lexTlaComments(src) {
   let out = "";
+  let codeOut = "";
   let i = 0;
   let depth = 0;
   let inString = false;
@@ -38,32 +45,74 @@ export function lexTlaComments(src) {
     const next = src[i + 1];
     if (depth === 0) {
       if (inString) {
-        if (ch === "\\" && i + 1 < src.length) { out += `${ch}${next}`; i += 2; continue; }
-        if (ch === '"' || ch === "\n" || ch === "\r") inString = false;
+        if (ch === "\\" && i + 1 < src.length) {
+          out += `${ch}${next}`;
+          codeOut += "  ";
+          i += 2;
+          continue;
+        }
+        if (ch === '"' || ch === "\n" || ch === "\r") {
+          inString = false;
+          out += ch;
+          codeOut += ch;
+          i += 1;
+          continue;
+        }
         out += ch;
+        codeOut += " ";
         i += 1;
         continue;
       }
-      if (ch === '"') { inString = true; out += ch; i += 1; continue; }
+      if (ch === '"') { inString = true; out += ch; codeOut += ch; i += 1; continue; }
       if (ch === "\\" && next === "*") {
-        i += 2;
-        while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i += 1;
+        while (i < src.length && src[i] !== "\n" && src[i] !== "\r") {
+          out += " ";
+          codeOut += " ";
+          i += 1;
+        }
         continue;
       }
-      if (ch === "(" && next === "*") { depth = 1; out += "  "; i += 2; continue; }
+      if (ch === "(" && next === "*") { depth = 1; out += "  "; codeOut += "  "; i += 2; continue; }
       out += ch;
+      codeOut += ch;
       i += 1;
       continue;
     }
-    if (ch === "(" && next === "*") { depth += 1; out += "  "; i += 2; }
-    else if (ch === "*" && next === ")") { depth -= 1; out += "  "; i += 2; }
-    else { out += ch === "\n" || ch === "\r" ? ch : " "; i += 1; }
+    if (ch === "(" && next === "*") { depth += 1; out += "  "; codeOut += "  "; i += 2; }
+    else if (ch === "*" && next === ")") { depth -= 1; out += "  "; codeOut += "  "; i += 2; }
+    else {
+      const ws = ch === "\n" || ch === "\r" ? ch : " ";
+      out += ws;
+      codeOut += ws;
+      i += 1;
+    }
   }
-  return { stripped: out, unclosedBlockComment: depth > 0 };
+  return { stripped: out, strippedCode: codeOut, unclosedBlockComment: depth > 0 };
+}
+
+function lexTlaModule(rawSrc) {
+  const headerM = TLA_MODULE_HEADER_RE.exec(rawSrc);
+  const startIdx = headerM ? headerM.index : 0;
+  const preBlank = startIdx > 0 ? rawSrc.slice(0, startIdx).replace(/[^\r\n]/g, " ") : "";
+  const bodyLex = lexTlaComments(rawSrc.slice(startIdx));
+  const fullStripped = `${preBlank}${bodyLex.stripped}`;
+  const fullCode = `${preBlank}${bodyLex.strippedCode}`;
+  const searchOffset = headerM ? headerM.index + headerM[0].length : 0;
+  const relEndM = /={4,}/.exec(fullCode.slice(searchOffset));
+  const endIdx = relEndM ? searchOffset + relEndM.index : -1;
+  const endLen = relEndM ? relEndM[0].length : 0;
+  return {
+    headerMatch: headerM,
+    stripped: endIdx >= 0 ? fullStripped.slice(0, endIdx) : fullStripped,
+    fullCode,
+    unclosedBlockComment: bodyLex.unclosedBlockComment,
+    endIdx,
+    endLen,
+  };
 }
 
 export function stripTlaComments(src) {
-  return lexTlaComments(src).stripped;
+  return lexTlaModule(src).stripped;
 }
 
 function sha256File(filePath) {
@@ -93,27 +142,16 @@ function formatTlcStats(run) {
 
 export function checkTlaClosingDelimiter(filePath, displayName) {
   const rawSrc = fs.readFileSync(filePath, "utf8");
-  const { stripped, unclosedBlockComment } = lexTlaComments(rawSrc);
-  if (unclosedBlockComment) {
+  const mod = lexTlaModule(rawSrc);
+  if (mod.unclosedBlockComment) {
     return [`${displayName} contains unclosed (* ... *) block comment`];
   }
-  const rawLines = rawSrc.split(/\r?\n/);
-  const strippedLines = stripped.split(/\r?\n/);
-  let closingIdx = -1;
-  let sameLineTrailing = "";
-  for (let i = 0; i < strippedLines.length; i += 1) {
-    const m = (strippedLines[i] ?? "").match(/^\s*={4,}(.*)$/);
-    if (m) {
-      closingIdx = i;
-      sameLineTrailing = (m[1] ?? "").trim();
-      break;
-    }
+  if (mod.endIdx < 0) return [`${displayName} missing closing ==== module delimiter`];
+  const beforeOnLine = mod.fullCode.slice(0, mod.endIdx).split(/\r?\n/).pop()?.trim() ?? "";
+  if (beforeOnLine.length > 0) {
+    return [`${displayName} contains inline closing ==== module delimiter after code: ${beforeOnLine.slice(0, 80)}`];
   }
-  if (closingIdx < 0) return [`${displayName} missing closing ==== module delimiter`];
-  if (sameLineTrailing.length > 0) {
-    return [`${displayName} contains trailing content after closing ====: ${sameLineTrailing.slice(0, 80)}`];
-  }
-  const trailing = rawLines.slice(closingIdx + 1).join("\n").trim();
+  const trailing = rawSrc.slice(mod.endIdx + mod.endLen).trim();
   if (trailing.length > 0) {
     return [`${displayName} contains trailing content after closing ====: ${trailing.slice(0, 80)}`];
   }
@@ -190,43 +228,118 @@ export async function bootstrapFormalToolchain(rootDir, opts = {}) {
   return { javaBin, javaSource, tlaJar, jarSha256: actualHash };
 }
 
-export function readInvariantsFromCfg(cfgPath) {
-  if (!fs.existsSync(cfgPath)) return [];
-  const { stripped, unclosedBlockComment } = lexTlaComments(fs.readFileSync(cfgPath, "utf8"));
-  if (unclosedBlockComment) return [];
-  const invs = [];
-  let inBlock = false;
-  for (const line of stripped.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const singleM = trimmed.match(/^INVARIANT\s+(\w+)$/);
-    if (singleM) { invs.push(singleM[1]); inBlock = false; continue; }
-    const blockM = trimmed.match(/^INVARIANTS(?:\s+(.*))?$/);
-    if (blockM) {
-      inBlock = true;
-      for (const tok of (blockM[1] ?? "").trim().split(/\s+/)) if (/^\w+$/.test(tok)) invs.push(tok);
+function tokenizeTlcCfg(stripped) {
+  const tokens = [];
+  let i = 0;
+  while (i < stripped.length) {
+    const ch = stripped[i];
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < stripped.length && stripped[j] !== '"' && stripped[j] !== "\n" && stripped[j] !== "\r") {
+        j += stripped[j] === "\\" && j + 1 < stripped.length ? 2 : 1;
+      }
+      if (stripped[j] === '"') j += 1;
+      tokens.push(stripped.slice(i, j));
+      i = j;
       continue;
     }
-    if (CFG_SECTION_RE.test(trimmed)) { inBlock = false; continue; }
-    if (inBlock) for (const tok of trimmed.split(/\s+/)) if (/^\w+$/.test(tok)) invs.push(tok);
+    if (ch === "{" || ch === "[") {
+      const closeCh = ch === "{" ? "}" : "]";
+      let depth = 1;
+      let j = i + 1;
+      while (j < stripped.length && depth > 0) {
+        if (stripped[j] === ch) depth += 1;
+        else if (stripped[j] === closeCh) depth -= 1;
+        j += 1;
+      }
+      tokens.push(stripped.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (ch === "<" && stripped[i + 1] === "-") { tokens.push("<-"); i += 2; continue; }
+    if (ch === "=") { tokens.push("="); i += 1; continue; }
+    let j = i;
+    while (j < stripped.length && !/[\s"={[]/.test(stripped[j]) && !(stripped[j] === "<" && stripped[j + 1] === "-")) {
+      j += 1;
+    }
+    tokens.push(stripped.slice(i, j));
+    i = j;
   }
-  return [...new Set(invs)];
+  return tokens;
 }
 
-function readSpecFromCfg(cfgPath) {
-  if (!fs.existsSync(cfgPath)) return null;
+export function parseTlcCfg(cfgPath) {
+  const empty = {
+    ok: false, unclosedBlockComment: false, sections: new Set(), invariants: [],
+    specifications: [], inits: [], nexts: [], checkDeadlock: [], constraints: [], overrides: new Set(),
+  };
+  if (!fs.existsSync(cfgPath)) return empty;
   const { stripped, unclosedBlockComment } = lexTlaComments(fs.readFileSync(cfgPath, "utf8"));
-  if (unclosedBlockComment) return null;
-  for (const line of stripped.split(/\r?\n/)) {
-    const m = line.trim().match(/^SPECIFICATION\s+(\w+)$/);
-    if (m) return m[1];
+  if (unclosedBlockComment) return { ...empty, unclosedBlockComment: true };
+  const tokens = tokenizeTlcCfg(stripped);
+  const sections = new Set();
+  const invariants = [];
+  const specifications = [];
+  const inits = [];
+  const nexts = [];
+  const checkDeadlock = [];
+  const constraints = [];
+  const overrides = new Set();
+  let section = null;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    if (CFG_KEYWORDS.has(tok) && prev !== "=" && prev !== "<-") {
+      section = tok;
+      sections.add(tok);
+      continue;
+    }
+    if ((section === "INVARIANT" || section === "INVARIANTS") && /^\w+$/.test(tok)) invariants.push(tok);
+    else if (section === "SPECIFICATION" && /^\w+$/.test(tok)) specifications.push(tok);
+    else if (section === "INIT" && /^\w+$/.test(tok)) inits.push(tok);
+    else if (section === "NEXT" && /^\w+$/.test(tok)) nexts.push(tok);
+    else if (section === "CHECK_DEADLOCK") checkDeadlock.push(tok);
+    else if (section === "CONSTRAINT" || section === "CONSTRAINTS" || section === "ACTION_CONSTRAINT" || section === "ACTION_CONSTRAINTS") {
+      constraints.push(tok);
+    } else if ((section === "CONSTANT" || section === "CONSTANTS") && /^\w+$/.test(tok)) {
+      if (tokens[i + 1] === "<-" || tokens[i + 1] === "=") overrides.add(tok);
+    }
   }
-  return null;
+  return {
+    ok: true, unclosedBlockComment: false, sections, invariants: [...new Set(invariants)],
+    specifications, inits, nexts, checkDeadlock, constraints, overrides,
+  };
+}
+
+export function readInvariantsFromCfg(cfgPath) {
+  return parseTlcCfg(cfgPath).invariants;
+}
+
+function validateParsedCfgPolicy(cfgDisplay, parsed, protectedNames) {
+  const errors = [];
+  if (parsed.unclosedBlockComment) errors.push(`${cfgDisplay} contains unclosed (* ... *) block comment`);
+  if (parsed.checkDeadlock.some((v) => v.toUpperCase() === "FALSE")) {
+    errors.push(`${cfgDisplay} disables deadlock checking via CHECK_DEADLOCK FALSE`);
+  }
+  if (
+    parsed.sections.has("CONSTRAINT") || parsed.sections.has("CONSTRAINTS") ||
+    parsed.sections.has("ACTION_CONSTRAINT") || parsed.sections.has("ACTION_CONSTRAINTS")
+  ) {
+    errors.push(`${cfgDisplay} declares unauthorized state/action CONSTRAINT pruning`);
+  }
+  for (const name of protectedNames) {
+    if (name && parsed.overrides.has(name)) {
+      errors.push(`${cfgDisplay} overrides protected invariant/spec operator '${name}' in CONSTANTS`);
+    }
+  }
+  return errors;
 }
 
 function collectDefinedTlaOperators(specPath) {
   if (!specPath || !isFile(specPath)) return null;
   const stripped = stripTlaComments(fs.readFileSync(specPath, "utf8"));
+  if (!TLA_MODULE_HEADER_RE.test(stripped)) return null;
   const defs = new Set();
   for (const m of stripped.matchAll(/^\s*([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*==/gm)) {
     defs.add(m[1]);
@@ -255,30 +368,27 @@ export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMuta
   const entries = fs.readdirSync(mutantsDir).sort();
   const allCfgFiles = entries.filter((f) => f.endsWith(".cfg"));
   const allTlaFiles = entries.filter((f) => f.endsWith(".tla"));
+  let matched = null;
   if (targetMutant !== null && targetMutant !== undefined) {
     const cleanTarget = String(targetMutant).trim();
     if (!cleanTarget) {
       errors.push("--mutant requires a non-empty mutant config name");
       return { ok: false, files: [], errors };
     }
-    const matched = allCfgFiles.filter((f) => f === `${cleanTarget}.cfg` || f === cleanTarget);
+    matched = allCfgFiles.filter((f) => f === `${cleanTarget}.cfg` || f === cleanTarget);
     if (matched.length === 0) errors.push(`--mutant '${cleanTarget}' matched 0 mutant configs in ${displayDir}`);
-    for (const cfgFile of matched) {
-      const name = cfgFile.replace(/\.cfg$/, "");
-      const mutantTla = path.join(mutantsDir, `${name}.tla`);
-      if (isFile(mutantTla)) errors.push(...checkTlaClosingDelimiter(mutantTla, `Mutant spec '${name}.tla'`));
-    }
-    if (!opts.validateAll) {
-      return { ok: errors.length === 0, files: matched, errors };
-    }
   }
-  for (const cfgFile of allCfgFiles) {
+  const cfgsToCheck = opts.validateAll || matched === null ? allCfgFiles : matched;
+  const tlasToCheck = opts.validateAll || matched === null
+    ? allTlaFiles
+    : allTlaFiles.filter((t) => matched.includes(`${t.replace(/\.tla$/, "")}.cfg`));
+  for (const cfgFile of cfgsToCheck) {
     const name = cfgFile.replace(/\.cfg$/, "");
     if (!Object.hasOwn(mutantExpectations, name)) {
       errors.push(`Unregistered mutant config '${cfgFile}' in ${displayDir}`);
     }
   }
-  for (const tlaFile of allTlaFiles) {
+  for (const tlaFile of tlasToCheck) {
     const name = tlaFile.replace(/\.tla$/, "");
     if (!Object.hasOwn(mutantExpectations, name)) {
       errors.push(`Orphan mutant spec '${tlaFile}' without registered mutant expectation in ${displayDir}`);
@@ -286,7 +396,13 @@ export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMuta
     errors.push(...checkTlaClosingDelimiter(path.join(mutantsDir, tlaFile), `Mutant spec '${tlaFile}'`));
   }
   const presentNames = new Set(allCfgFiles.map((f) => f.replace(/\.cfg$/, "")));
-  for (const [expectedName, expectedInvs] of Object.entries(mutantExpectations)) {
+  const expectationEntries = opts.validateAll || matched === null
+    ? Object.entries(mutantExpectations)
+    : matched
+      .map((f) => f.replace(/\.cfg$/, ""))
+      .filter((name) => Object.hasOwn(mutantExpectations, name))
+      .map((name) => [name, mutantExpectations[name]]);
+  for (const [expectedName, expectedInvs] of expectationEntries) {
     if (!presentNames.has(expectedName)) {
       errors.push(`Missing required mutant config '${expectedName}.cfg' in ${displayDir}`);
       continue;
@@ -296,20 +412,43 @@ export function validateMutantConfigs(mutantsDir, mutantExpectations, targetMuta
       continue;
     }
     const cfgAbs = path.join(mutantsDir, `${expectedName}.cfg`);
-    if (lexTlaComments(fs.readFileSync(cfgAbs, "utf8")).unclosedBlockComment) {
-      errors.push(`Mutant config '${expectedName}.cfg' contains unclosed (* ... *) block comment`);
-    }
-    const mutantInvs = readInvariantsFromCfg(cfgAbs);
+    const parsedCfg = parseTlcCfg(cfgAbs);
+    errors.push(
+      ...validateParsedCfgPolicy(`Mutant config '${expectedName}.cfg'`, parsedCfg, [
+        ...expectedInvs, ...parsedCfg.invariants, ...parsedCfg.specifications,
+      ]),
+    );
     for (const inv of expectedInvs) {
-      if (!mutantInvs.includes(inv)) errors.push(`Mutant config '${expectedName}.cfg' missing expected invariant '${inv}'`);
+      if (!parsedCfg.invariants.includes(inv)) {
+        errors.push(`Mutant config '${expectedName}.cfg' missing expected invariant '${inv}'`);
+      }
     }
-    const specIdent = readSpecFromCfg(cfgAbs);
-    if (specIdent && mainDefs && !mainDefs.has(specIdent) && !isFile(path.join(mutantsDir, `${expectedName}.tla`))) {
-      errors.push(`Mutant config '${expectedName}.cfg' declares SPECIFICATION ${specIdent} absent from main spec, but '${expectedName}.tla' is missing`);
+    const hasSpec = parsedCfg.specifications.length === 1 || (parsedCfg.inits.length === 1 && parsedCfg.nexts.length === 1);
+    if (!hasSpec) {
+      errors.push(`Mutant config '${expectedName}.cfg' must declare SPECIFICATION (or INIT + NEXT)`);
+      continue;
+    }
+    const specIdent = parsedCfg.specifications[0] ?? null;
+    const mutantTlaAbs = path.join(mutantsDir, `${expectedName}.tla`);
+    const hasMutantTla = isFile(mutantTlaAbs);
+    const mutantDefs = hasMutantTla ? collectDefinedTlaOperators(mutantTlaAbs) : null;
+    if (specIdent) {
+      if (!hasMutantTla && mainDefs && !mainDefs.has(specIdent)) {
+        errors.push(`Mutant config '${expectedName}.cfg' declares SPECIFICATION ${specIdent} absent from main spec, but '${expectedName}.tla' is missing`);
+      } else if (hasMutantTla && mutantDefs && !mutantDefs.has(specIdent) && (!mainDefs || !mainDefs.has(specIdent))) {
+        errors.push(`Mutant config '${expectedName}.cfg' declares SPECIFICATION ${specIdent} absent from '${expectedName}.tla' and main spec`);
+      }
+    }
+    if (mainDefs) {
+      for (const inv of expectedInvs) {
+        if (!mainDefs.has(inv) && (!mutantDefs || !mutantDefs.has(inv))) {
+          errors.push(`Mutant config '${expectedName}.cfg' references undefined invariant '${inv}'`);
+        }
+      }
     }
   }
   if (allCfgFiles.length === 0) errors.push(`No mutant .cfg files found in ${displayDir}`);
-  return { ok: errors.length === 0, files: allCfgFiles, errors };
+  return { ok: errors.length === 0, files: matched ?? allCfgFiles, errors };
 }
 
 export function validateFormalConfigs(rootDir, config, opts = {}) {
@@ -319,20 +458,36 @@ export function validateFormalConfigs(rootDir, config, opts = {}) {
   const mutantsDir = path.join(modelDir, "mutants");
   const coveredFiles = opts.coveredFiles ?? config.coveredFiles ?? [];
   const errors = [];
+  let mainDefs = null;
   if (!isFile(specPath)) {
     errors.push(`Missing TLA+ spec: ${toPosixRel(rootDir, specPath)}`);
   } else {
     errors.push(...checkTlaClosingDelimiter(specPath, config.specFilename));
+    mainDefs = collectDefinedTlaOperators(specPath);
+    if (mainDefs) {
+      for (const req of config.requiredMainInvariants) {
+        if (!mainDefs.has(req)) errors.push(`${config.specFilename} missing required invariant operator '${req}'`);
+      }
+    }
   }
   let mainInvariants = [];
   if (!isFile(mainCfgPath)) {
     errors.push(`Missing main config: ${toPosixRel(rootDir, mainCfgPath)}`);
   } else {
-    if (lexTlaComments(fs.readFileSync(mainCfgPath, "utf8")).unclosedBlockComment) {
-      errors.push(`${config.mainCfgFilename} contains unclosed (* ... *) block comment`);
-    }
-    mainInvariants = readInvariantsFromCfg(mainCfgPath);
+    const parsedMain = parseTlcCfg(mainCfgPath);
+    mainInvariants = parsedMain.invariants;
+    errors.push(
+      ...validateParsedCfgPolicy(config.mainCfgFilename, parsedMain, [
+        ...config.requiredMainInvariants, ...mainInvariants, ...parsedMain.specifications,
+      ]),
+    );
     errors.push(...validateMainInvariants(config.mainCfgFilename, config.requiredMainInvariants, mainInvariants));
+    const hasSpec = parsedMain.specifications.length === 1 || (parsedMain.inits.length === 1 && parsedMain.nexts.length === 1);
+    if (!hasSpec) {
+      errors.push(`${config.mainCfgFilename} must declare SPECIFICATION (or INIT + NEXT)`);
+    } else if (mainDefs && parsedMain.specifications[0] && !mainDefs.has(parsedMain.specifications[0])) {
+      errors.push(`${config.mainCfgFilename} declares SPECIFICATION ${parsedMain.specifications[0]} absent from ${config.specFilename}`);
+    }
   }
   for (const rel of coveredFiles) {
     if (!isFile(path.join(rootDir, rel))) {
@@ -341,6 +496,7 @@ export function validateFormalConfigs(rootDir, config, opts = {}) {
   }
   const mutantValidation = validateMutantConfigs(mutantsDir, config.mutantExpectations, opts.targetMutant ?? null, {
     displayDir: toPosixRel(rootDir, mutantsDir),
+    mainSpecDefs: mainDefs,
     mainSpecPath: specPath,
     validateAll: true,
   });
@@ -424,13 +580,27 @@ export function runTlcIsolated({
 }
 
 export function resolveLocalModule(rootDir, fromAbs, spec) {
-  const base = spec === "@wxtz/shared"
-    ? path.join(rootDir, SHARED_BARREL_REL)
-    : spec.startsWith("@wxtz/shared/")
-      ? path.join(rootDir, "packages/shared/src", spec.slice("@wxtz/shared/".length))
-      : path.resolve(path.dirname(fromAbs), spec);
-  if (spec !== "@wxtz/shared" && spec.endsWith("/")) {
-    return [path.join(base, "index.ts"), path.join(base, "index.mts"), path.join(base, "index.js")].find(isFile) ?? null;
+  if (spec.includes("\\")) return null;
+  let base;
+  if (spec === "@wxtz/shared") {
+    base = path.join(rootDir, SHARED_BARREL_REL);
+  } else if (spec.startsWith("@wxtz/shared/")) {
+    const sub = spec.slice("@wxtz/shared/".length);
+    const sharedRoot = path.resolve(rootDir, "packages/shared/src");
+    base = path.resolve(sharedRoot, sub);
+    const relToShared = toPosixRel(sharedRoot, base);
+    if (!sub || !relToShared || relToShared.startsWith("..") || path.isAbsolute(relToShared)) return null;
+  } else {
+    base = path.resolve(path.dirname(fromAbs), spec);
+  }
+  const isDirIntent = spec !== "@wxtz/shared" && (
+    spec === "." || spec === ".." || spec.endsWith("/") || spec.endsWith("/.") || spec.endsWith("/..")
+  );
+  if (isDirIntent) {
+    return [
+      path.join(base, "index.ts"), path.join(base, "index.mts"), path.join(base, "index.cts"),
+      path.join(base, "index.js"), path.join(base, "index.mjs"), path.join(base, "index.cjs"),
+    ].find(isFile) ?? null;
   }
   const candidates = [base];
   if (/\.[cm]?js$/.test(base)) {
@@ -458,27 +628,61 @@ function collectPatternBindings(pattern, addBinding) {
   else if (pattern.type === "RestElement") collectPatternBindings(pattern.argument, addBinding);
 }
 
+function workspaceOwnerOfRel(rel) {
+  const m = /^packages\/([^/]+)\//.exec(rel);
+  return m ? `packages/${m[1]}` : null;
+}
+
 function isBareDirectoryRelative(spec) {
   if (spec === "." || spec === "..") return true;
   if (!spec.startsWith("./") && !spec.startsWith("../")) return false;
-  const parts = spec.split("/").filter((p) => p.length > 0);
+  if (spec.endsWith("/.") || spec.endsWith("/..")) return true;
+  const norm = path.posix.normalize(spec);
+  if (norm === "." || norm === ".." || norm === "./" || norm === "../") return true;
+  const parts = norm.split("/").filter((p) => p.length > 0);
   return parts.length === 0 || parts.every((p) => p === "." || p === "..");
+}
+
+function isEscapingSharedSubpath(spec) {
+  if (!spec.startsWith("@wxtz/shared/")) return false;
+  const sub = spec.slice("@wxtz/shared/".length);
+  if (!sub || sub.startsWith("/") || sub.includes("\\")) return true;
+  const norm = path.posix.normalize(sub);
+  return norm === "." || norm === ".." || norm.startsWith("../");
 }
 
 function isCrossWorkspaceNonShared(spec) {
   return spec === "@wxtz" || (spec.startsWith("@wxtz/") && spec !== "@wxtz/shared" && !spec.startsWith("@wxtz/shared/"));
 }
 
+function isForbiddenSchemeOrPathSpec(spec) {
+  if (spec.startsWith("/") || spec.includes("\\") || /^[A-Za-z]:/.test(spec)) return true;
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(spec) && !/^node:[a-z0-9_/-]+$/.test(spec);
+}
+
 function hasForbiddenQueryOrHash(rawSpec) {
   return rawSpec.startsWith("#") || rawSpec.includes("?") || rawSpec.includes("#");
 }
 
-function collectLocalImportBindings(rootDir, absPath, rel, body, errors) {
+function validateBarrelTargetRel(rootDir, tgt, barrelDir, barrelRel, rel, rawSpec, errors) {
+  const tgtRel = toPosixRel(rootDir, tgt);
+  if (tgtRel.startsWith("..") || path.isAbsolute(tgtRel) || (barrelDir && tgtRel !== barrelDir && !tgtRel.startsWith(`${barrelDir}/`))) {
+    errors.push(`Shared barrel module ${rel} import "${rawSpec}" escapes ${barrelDir || "repository root"}: ${tgtRel} (fail-closed)`);
+    return false;
+  }
+  if (tgtRel === barrelRel) {
+    errors.push(`Shared barrel module ${rel} circularly references barrel ${barrelRel} via "${rawSpec}" (fail-closed)`);
+    return false;
+  }
+  return true;
+}
+
+function collectLocalImportBindings(rootDir, absPath, rel, body, barrelCtx, errors) {
   const localImports = new Map();
   for (const stmt of body) {
     if (stmt.type !== "ImportDeclaration" || !stmt.source) continue;
     const rawSpec = String(stmt.source.value ?? "");
-    if (hasForbiddenQueryOrHash(rawSpec)) {
+    if (hasForbiddenQueryOrHash(rawSpec) || isForbiddenSchemeOrPathSpec(rawSpec) || isEscapingSharedSubpath(rawSpec)) {
       errors.push(`Shared barrel module ${rel} uses forbidden module specifier "${rawSpec}" (fail-closed)`);
       continue;
     }
@@ -495,12 +699,17 @@ function collectLocalImportBindings(rootDir, absPath, rel, body, errors) {
       errors.push(`Shared barrel module ${rel} imports cross-workspace package "${spec}" (fail-closed)`);
       continue;
     }
+    if ((stmt.specifiers ?? []).length === 0) {
+      errors.push(`Shared barrel module ${rel} uses side-effect import "${rawSpec}" (fail-closed)`);
+      continue;
+    }
     if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
     const tgt = resolveLocalModule(rootDir, absPath, spec);
     if (!tgt) {
       errors.push(`Shared barrel module ${rel} has unresolved import from "${spec}" (fail-closed)`);
       continue;
     }
+    if (!validateBarrelTargetRel(rootDir, tgt, barrelCtx.barrelDir, barrelCtx.barrelRel, rel, rawSpec, errors)) continue;
     for (const sp of stmt.specifiers ?? []) {
       if (sp.type === "ImportSpecifier") localImports.set(sp.local.name, { tgt, name: getModuleExportName(sp.imported) });
       else if (sp.type === "ImportDefaultSpecifier") localImports.set(sp.local.name, { tgt, name: "default" });
@@ -511,46 +720,73 @@ function collectLocalImportBindings(rootDir, absPath, rel, body, errors) {
 }
 
 export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_REL) {
-  const barrelAbs = path.resolve(rootDir, barrelRel);
-  if (!isFile(barrelAbs)) return { ok: false, map: new Map(), errors: [`Missing shared barrel ${barrelRel} (fail-closed)`] };
+  const cleanBarrelRel = barrelRel.replace(/\\/g, "/");
+  const barrelDir = path.posix.dirname(cleanBarrelRel);
+  const barrelAbs = path.resolve(rootDir, cleanBarrelRel);
+  if (!isFile(barrelAbs)) {
+    return { ok: false, map: new Map(), nsMap: new Map(), errors: [`Missing shared barrel ${cleanBarrelRel} (fail-closed)`] };
+  }
 
   const errors = [];
   const memo = new Map();
+  const barrelCtx = { barrelDir: barrelDir === "." ? "" : barrelDir, barrelRel: cleanBarrelRel };
   const addOrigin = (map, name, origin) => {
     if (!name) return;
     if (!map.has(name)) map.set(name, new Set());
     map.get(name).add(origin);
   };
+  const collectAllTransitiveOrigins = (entry, tgtRel) => {
+    const all = new Set([tgtRel]);
+    for (const set of entry.exportsMap.values()) for (const o of set) all.add(o);
+    for (const set of entry.nsMap.values()) for (const o of set) all.add(o);
+    return all;
+  };
 
   const collectExports = (absPath, visiting) => {
+    const emptyEntry = { exportsMap: new Map(), nsMap: new Map() };
     const rel = toPosixRel(rootDir, absPath);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      errors.push(`Shared barrel target escapes repository root: ${rel} (fail-closed)`);
-      return new Map();
+    if (rel.startsWith("..") || path.isAbsolute(rel) || (barrelCtx.barrelDir && rel !== barrelCtx.barrelDir && !rel.startsWith(`${barrelCtx.barrelDir}/`))) {
+      errors.push(`Shared barrel target escapes ${barrelCtx.barrelDir || "repository root"}: ${rel} (fail-closed)`);
+      return emptyEntry;
     }
-    if (visiting.has(rel)) return new Map();
+    if (visiting.has(rel)) {
+      errors.push(`Shared barrel cycle detected at ${rel} (fail-closed)`);
+      return emptyEntry;
+    }
     if (memo.has(rel)) return memo.get(rel);
     if (!isFile(absPath)) {
       errors.push(`Missing shared barrel module ${rel} (fail-closed)`);
-      return new Map();
+      return emptyEntry;
     }
     const nextVisiting = new Set(visiting);
     nextVisiting.add(rel);
-    const parsed = parseJsTsAst(fs.readFileSync(absPath, "utf8"), absPath, { sourceType: "module" });
+    const rawSrc = fs.readFileSync(absPath, "utf8");
+    const scan = scanJsTsModuleSpecifiers(rawSrc, { includeRequire: true, includeTypeOnly: true });
+    if (scan.unresolvableDynamicCount > 0) errors.push(`Shared barrel module ${rel} has unresolvable dynamic import(...) (fail-closed)`);
+    if (scan.hasLexAnomaly) errors.push(`Shared barrel module ${rel} has syntax/parse error preventing specifier audit (fail-closed)`);
+    for (const s of scan.specifiers) {
+      if (s.hasEscape || s.isTemplate) errors.push(`Shared barrel module ${rel} uses escaped or template specifier "${s.cleanSpec}" (fail-closed)`);
+      if (s.kind === "dynamic" || s.kind === "require") errors.push(`Shared barrel module ${rel} uses forbidden ${s.kind} import "${s.cleanSpec}" (fail-closed)`);
+      if (isForbiddenSchemeOrPathSpec(s.cleanSpec)) errors.push(`Shared barrel module ${rel} uses forbidden module specifier "${s.cleanSpec}" (fail-closed)`);
+    }
+    const parsed = parseJsTsAst(rawSrc, absPath, { sourceType: "module" });
     if (parsed.errors.length > 0) {
       errors.push(`Failed to parse shared barrel module ${rel} (fail-closed)`);
-      return new Map();
+      return emptyEntry;
     }
 
     const exportsMap = new Map();
-    const localImports = collectLocalImportBindings(rootDir, absPath, rel, parsed.program.body, errors);
+    const nsMap = new Map();
+    const localImports = collectLocalImportBindings(rootDir, absPath, rel, parsed.program.body, barrelCtx, errors);
     const resolveLocalOrigin = (localName) => {
       const imp = localImports.get(localName);
-      if (!imp) return [rel];
+      if (!imp) return { origins: [rel], nsOrigins: null };
       const tgtRel = toPosixRel(rootDir, imp.tgt);
-      if (imp.name === "*") return [tgtRel];
-      const origins = imp.name ? collectExports(imp.tgt, nextVisiting).get(imp.name) : null;
-      return origins && origins.size > 0 ? [...origins] : [tgtRel];
+      const sub = collectExports(imp.tgt, nextVisiting);
+      if (imp.name === "*") return { origins: [tgtRel], nsOrigins: collectAllTransitiveOrigins(sub, tgtRel) };
+      const origins = imp.name ? sub.exportsMap.get(imp.name) : null;
+      const subNs = imp.name ? sub.nsMap.get(imp.name) : null;
+      return { origins: origins && origins.size > 0 ? [...origins] : [tgtRel], nsOrigins: subNs ?? null };
     };
 
     for (const stmt of parsed.program.body) {
@@ -559,7 +795,10 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
       } else if (stmt.type === "ExportAllDeclaration" && stmt.source) {
         const rawSpec = String(stmt.source.value ?? "");
         const spec = stripQueryHash(rawSpec);
-        if (hasForbiddenQueryOrHash(rawSpec) || spec === "@wxtz/shared" || isBareDirectoryRelative(spec) || isCrossWorkspaceNonShared(spec)) {
+        if (
+          hasForbiddenQueryOrHash(rawSpec) || isForbiddenSchemeOrPathSpec(rawSpec) || isEscapingSharedSubpath(rawSpec) ||
+          spec === "@wxtz/shared" || isBareDirectoryRelative(spec) || isCrossWorkspaceNonShared(spec)
+        ) {
           errors.push(`Shared barrel module ${rel} has forbidden export * from "${rawSpec}" (fail-closed)`);
           continue;
         }
@@ -568,18 +807,26 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
           errors.push(`Shared barrel module ${rel} has unresolved export * from "${spec}" (fail-closed)`);
           continue;
         }
+        if (!validateBarrelTargetRel(rootDir, tgt, barrelCtx.barrelDir, barrelCtx.barrelRel, rel, rawSpec, errors)) continue;
+        const sub = collectExports(tgt, nextVisiting);
         const exportedName = getModuleExportName(stmt.exported);
-        if (exportedName) addOrigin(exportsMap, exportedName, toPosixRel(rootDir, tgt));
-        else {
-          for (const [name, origins] of collectExports(tgt, nextVisiting)) {
+        if (exportedName) {
+          const tgtRel = toPosixRel(rootDir, tgt);
+          addOrigin(exportsMap, exportedName, tgtRel);
+          nsMap.set(exportedName, collectAllTransitiveOrigins(sub, tgtRel));
+        } else {
+          for (const [name, origins] of sub.exportsMap) {
             if (name !== "default") for (const origin of origins) addOrigin(exportsMap, name, origin);
+          }
+          for (const [name, nsOrigins] of sub.nsMap) {
+            if (name !== "default") nsMap.set(name, new Set([...(nsMap.get(name) ?? []), ...nsOrigins]));
           }
         }
       } else if (stmt.type === "ExportNamedDeclaration") {
         if (stmt.source) {
           const rawSpec = String(stmt.source.value ?? "");
           const spec = stripQueryHash(rawSpec);
-          if (hasForbiddenQueryOrHash(rawSpec)) {
+          if (hasForbiddenQueryOrHash(rawSpec) || isForbiddenSchemeOrPathSpec(rawSpec) || isEscapingSharedSubpath(rawSpec)) {
             errors.push(`Shared barrel module ${rel} has forbidden re-export from "${rawSpec}" (fail-closed)`);
             continue;
           }
@@ -591,15 +838,19 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
             errors.push(`Shared barrel module ${rel} has unresolved re-export from "${spec}" (fail-closed)`);
             continue;
           }
+          if (!validateBarrelTargetRel(rootDir, tgt, barrelCtx.barrelDir, barrelCtx.barrelRel, rel, rawSpec, errors)) continue;
           const sub = collectExports(tgt, nextVisiting);
           for (const sp of stmt.specifiers ?? []) {
             const localName = getModuleExportName(sp.local);
-            const origins = localName ? sub.get(localName) : null;
+            const exportedName = getModuleExportName(sp.exported);
+            const origins = localName ? sub.exportsMap.get(localName) : null;
             if (!origins || origins.size === 0) {
               errors.push(`Shared barrel module ${rel} re-exports unresolvable symbol "${String(localName ?? "")}" from "${spec}" (fail-closed)`);
               continue;
             }
-            for (const origin of origins) addOrigin(exportsMap, getModuleExportName(sp.exported), origin);
+            for (const origin of origins) addOrigin(exportsMap, exportedName, origin);
+            const subNs = localName ? sub.nsMap.get(localName) : null;
+            if (subNs && exportedName) nsMap.set(exportedName, new Set([...(nsMap.get(exportedName) ?? []), ...subNs]));
           }
         } else {
           const decl = stmt.declaration;
@@ -608,19 +859,43 @@ export function buildSharedBarrelExportMap(rootDir, barrelRel = SHARED_BARREL_RE
           } else if (decl?.id?.name) addOrigin(exportsMap, decl.id.name, rel);
           else if (decl) errors.push(`Shared barrel module ${rel} has unsupported export declaration "${decl.type}" (fail-closed)`);
           for (const sp of stmt.specifiers ?? []) {
-            for (const origin of resolveLocalOrigin(getModuleExportName(sp.local))) {
-              addOrigin(exportsMap, getModuleExportName(sp.exported), origin);
+            const exportedName = getModuleExportName(sp.exported);
+            const resolved = resolveLocalOrigin(getModuleExportName(sp.local));
+            for (const origin of resolved.origins) addOrigin(exportsMap, exportedName, origin);
+            if (resolved.nsOrigins && exportedName) {
+              nsMap.set(exportedName, new Set([...(nsMap.get(exportedName) ?? []), ...resolved.nsOrigins]));
             }
           }
         }
       }
     }
-    memo.set(rel, exportsMap);
-    return exportsMap;
+    const result = { exportsMap, nsMap };
+    memo.set(rel, result);
+    return result;
   };
 
-  const map = collectExports(barrelAbs, new Set());
-  return { ok: errors.length === 0, map, errors };
+  const rootEntry = collectExports(barrelAbs, new Set());
+  return { ok: errors.length === 0, map: rootEntry.exportsMap, nsMap: rootEntry.nsMap, errors: [...new Set(errors)] };
+}
+
+function collectReferencedBareSharedOrigins(abs, src, barrelMap, barrelNsMap) {
+  const parsed = parseJsTsAst(src, abs, { sourceType: "module" });
+  if (parsed.errors.length > 0) return [];
+  const referenced = new Set();
+  for (const stmt of parsed.program.body) {
+    const isImp = stmt.type === "ImportDeclaration" && stmt.source;
+    const isExp = stmt.type === "ExportNamedDeclaration" && stmt.source;
+    if (!isImp && !isExp) continue;
+    if (stripQueryHash(String(stmt.source.value ?? "")) !== "@wxtz/shared") continue;
+    for (const sp of stmt.specifiers ?? []) {
+      const symName = isImp && sp.type === "ImportSpecifier"
+        ? getModuleExportName(sp.imported)
+        : isExp && sp.type === "ExportSpecifier" ? getModuleExportName(sp.local) : null;
+      if (!symName) continue;
+      for (const o of barrelNsMap.get(symName) ?? barrelMap.get(symName) ?? []) referenced.add(o);
+    }
+  }
+  return [...referenced];
 }
 
 function auditBareSharedImports(rel, abs, src, scan, barrelState, tier1Set, allowedImports, errors) {
@@ -630,6 +905,7 @@ function auditBareSharedImports(rel, abs, src, scan, barrelState, tier1Set, allo
     barrelState.loaded = true;
     const built = buildSharedBarrelExportMap(barrelState.rootDir, barrelState.barrelRel);
     barrelState.map = built.map;
+    barrelState.nsMap = built.nsMap;
     barrelState.errors = built.errors;
   }
   if (barrelState.errors.length > 0) errors.push(...barrelState.errors);
@@ -673,9 +949,11 @@ function auditBareSharedImports(rel, abs, src, scan, barrelState, tier1Set, allo
       } else if (origins.size > 1) {
         errors.push(`Tier-1 file ${rel} imports ambiguous symbol "${symName}" from bare "@wxtz/shared" barrel (${[...origins].sort().join(", ")}) (fail-closed)`);
       } else {
-        const targetRel = [...origins][0];
-        if (!tier1Set.has(targetRel) && !allowedImports.has(targetRel)) {
-          errors.push(`Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} via bare "@wxtz/shared" (${symName}) — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`);
+        const toVerify = barrelState.nsMap.get(symName) ?? origins;
+        for (const targetRel of [...toVerify].sort()) {
+          if (!tier1Set.has(targetRel) && !allowedImports.has(targetRel)) {
+            errors.push(`Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} via bare "@wxtz/shared" (${symName}) — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`);
+          }
         }
       }
     }
@@ -684,12 +962,18 @@ function auditBareSharedImports(rel, abs, src, scan, barrelState, tier1Set, allo
     if (!auditedSourceStarts.has(s.tokenStart)) {
       errors.push(`Tier-1 file ${rel} uses unsupported bare "@wxtz/shared" ${s.kind} import (fail-closed)`);
     }
+    if (s.hasEscape || s.isTemplate) {
+      errors.push(`Tier-1 file ${rel} uses escaped or template bare "@wxtz/shared" specifier (fail-closed)`);
+    }
   }
 }
 
 export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(), opts = {}) {
   const scanModuleSpecifiers = opts.scanModuleSpecifiers ?? scanJsTsModuleSpecifiers;
-  const barrelState = { rootDir, barrelRel: opts.sharedBarrelRel ?? SHARED_BARREL_REL, loaded: false, map: new Map(), errors: [] };
+  const barrelState = {
+    rootDir, barrelRel: opts.sharedBarrelRel ?? SHARED_BARREL_REL,
+    loaded: false, map: new Map(), nsMap: new Map(), errors: [],
+  };
   const errors = [];
   const tier1Set = new Set(rootFiles);
   const filesToScan = opts.filesToScan ?? rootFiles;
@@ -700,6 +984,7 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
       errors.push(`Missing Tier-1 covered file: ${rel} (fail-closed)`);
       continue;
     }
+    const fromWs = workspaceOwnerOfRel(rel);
     const src = fs.readFileSync(abs, "utf8");
     const scan = scanModuleSpecifiers(src, { includeRequire: true, includeTypeOnly: true });
     if (scan.unresolvableDynamicCount > 0) errors.push(`Tier-1 file ${rel} has unresolvable dynamic import(...) (fail-closed)`);
@@ -708,8 +993,16 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
       const rawSpec = String(s.cookedSpec ?? s.cleanSpec ?? "");
       const spec = s.cleanSpec;
       if (spec === "@wxtz/shared") continue;
+      if (s.hasEscape || s.isTemplate) {
+        errors.push(`Tier-1 file ${rel} uses escaped or template module specifier "${rawSpec}" (fail-closed)`);
+        continue;
+      }
       if (rawSpec !== spec || hasForbiddenQueryOrHash(rawSpec)) {
         errors.push(`Tier-1 file ${rel} uses forbidden module specifier "${rawSpec}" (fail-closed)`);
+        continue;
+      }
+      if (isEscapingSharedSubpath(spec)) {
+        errors.push(`Tier-1 file ${rel} uses escaping "@wxtz/shared" subpath "${spec}" (fail-closed)`);
         continue;
       }
       if (isBareDirectoryRelative(spec)) {
@@ -720,7 +1013,7 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
         errors.push(`Tier-1 file ${rel} imports cross-workspace package "${spec}" outside "@wxtz/shared" (fail-closed)`);
         continue;
       }
-      if (spec.startsWith("/") || spec.startsWith("file:") || spec.startsWith(".\\") || spec.startsWith("..\\")) {
+      if (isForbiddenSchemeOrPathSpec(spec)) {
         errors.push(`Tier-1 file ${rel} uses forbidden module specifier "${spec}" (fail-closed)`);
         continue;
       }
@@ -735,6 +1028,10 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
         errors.push(`Tier-1 file ${rel} import "${spec}" escapes repository root: ${targetRel} (fail-closed)`);
         continue;
       }
+      if ((spec.startsWith("./") || spec.startsWith("../")) && fromWs && workspaceOwnerOfRel(targetRel) !== fromWs) {
+        errors.push(`Tier-1 file ${rel} relative import "${spec}" crosses workspace boundary (${fromWs} -> ${targetRel}) (fail-closed)`);
+        continue;
+      }
       if (!tier1Set.has(targetRel) && !allowedImports.has(targetRel)) {
         errors.push(`Tier-1 file ${rel} imports unlisted local sidecar ${targetRel} — audit it into COVERED_FILES or TIER1_ALLOWED_SUPPORT_IMPORTS`);
       }
@@ -742,6 +1039,46 @@ export function checkTier1Sidecars(rootDir, rootFiles, allowedImports = new Set(
     auditBareSharedImports(rel, abs, src, scan, barrelState, tier1Set, allowedImports, errors);
   }
   return [...new Set(errors)];
+}
+
+export function collectSidecarScanFiles(rootDir, rootFiles, opts = {}) {
+  const transitivePrefixes = opts.transitivePrefixes ?? [];
+  if (transitivePrefixes.length === 0) return [...rootFiles];
+  const unrelated = opts.unrelatedHubImports ?? new Set();
+  const scanModuleSpecifiers = opts.scanModuleSpecifiers ?? scanJsTsModuleSpecifiers;
+  let barrelBuilt = null;
+  const seen = new Set(rootFiles);
+  const queue = [...rootFiles];
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    if (!MODULE_FILE_RE.test(rel) || rel === SHARED_BARREL_REL) continue;
+    const abs = path.join(rootDir, rel);
+    if (!isFile(abs)) continue;
+    const src = fs.readFileSync(abs, "utf8");
+    const { specifiers } = scanModuleSpecifiers(src, { includeRequire: true, includeTypeOnly: true });
+    let hasBareShared = false;
+    const candidateRels = [];
+    for (const s of specifiers) {
+      const spec = s.cleanSpec;
+      if (spec === "@wxtz/shared") { hasBareShared = true; continue; }
+      if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("@wxtz/shared/")) continue;
+      const resolved = resolveLocalModule(rootDir, abs, spec);
+      if (resolved) candidateRels.push(toPosixRel(rootDir, resolved));
+    }
+    if (hasBareShared) {
+      if (!barrelBuilt) barrelBuilt = buildSharedBarrelExportMap(rootDir, opts.sharedBarrelRel ?? SHARED_BARREL_REL);
+      candidateRels.push(...collectReferencedBareSharedOrigins(abs, src, barrelBuilt.map, barrelBuilt.nsMap));
+    }
+    for (const targetRel of candidateRels) {
+      if (seen.has(targetRel) || targetRel === SHARED_BARREL_REL || targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
+      if (unrelated.has(targetRel)) continue;
+      if (transitivePrefixes.some((prefix) => targetRel.startsWith(prefix))) {
+        seen.add(targetRel);
+        queue.push(targetRel);
+      }
+    }
+  }
+  return [...seen].sort();
 }
 
 export function collectEffectiveCoveredFiles(rootDir, modelRelDir, rootFiles, opts = {}) {
@@ -857,10 +1194,11 @@ export function evaluateFormalDrift(config, opts = {}) {
     scanModuleSpecifiers: config.scanModuleSpecifiers,
   });
   const allowedImports = config.tier1AllowedSupportImports ?? new Set();
-  const filesToScan =
-    config.transitiveCoveredPrefixes && config.transitiveCoveredPrefixes.length > 0
-      ? [...rootFiles, ...effectiveCoveredFiles.filter((rel) => rel !== SHARED_BARREL_REL)]
-      : rootFiles;
+  const filesToScan = collectSidecarScanFiles(rootDir, rootFiles, {
+    transitivePrefixes: config.transitiveCoveredPrefixes,
+    unrelatedHubImports: config.unrelatedHubImports,
+    scanModuleSpecifiers: config.scanModuleSpecifiers,
+  });
   const sidecarMismatches = checkTier1Sidecars(rootDir, rootFiles, allowedImports, {
     scanModuleSpecifiers: config.scanModuleSpecifiers,
     filesToScan,
@@ -926,7 +1264,8 @@ function evaluateMainModel(config, toolchain, validation, opts, log, logErr, err
   const run = runTlcIsolated({ ...commonTlcRunOpts(config, toolchain, validation), cfgPath: validation.mainCfgPath, label: `${config.slug}-main` });
   const { violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed } = run.parsed;
   const statsStr = formatTlcStats(run);
-  const mainPassed = Boolean(run.status === 0 && modelCompletedOk && !deadlock && !syntaxOrSemanticErr && violatedInvs.length === 0);
+  const vacuous = Boolean(states && states.distinct === 0);
+  const mainPassed = Boolean(run.status === 0 && modelCompletedOk && !deadlock && !syntaxOrSemanticErr && violatedInvs.length === 0 && states && states.distinct > 0);
   const mainResult = { passed: mainPassed, status: run.status, violatedInvs, deadlock, syntaxOrSemanticErr, modelCompletedOk, states, elapsed, output: run.output };
   if (mainPassed) {
     log(`  [PASS] All ${validation.mainInvariants.length} invariants hold, 0 deadlocks [${statsStr}]`);
@@ -935,7 +1274,9 @@ function evaluateMainModel(config, toolchain, validation, opts, log, logErr, err
       ? `TLA+ syntax/semantic/config error (exit=${run.status})`
       : deadlock || run.status === 11
         ? "Deadlock reached"
-        : violatedInvs.length > 0 ? `violated ${violatedInvs.join(", ")}` : `unexpected TLC termination (exit=${run.status})`;
+        : vacuous
+          ? "Vacuous state space (0 distinct states)"
+          : violatedInvs.length > 0 ? `violated ${violatedInvs.join(", ")}` : `unexpected TLC termination (exit=${run.status})`;
     logErr(`  [FAIL] ${config.mainCfgFilename}: ${reason} [${statsStr}]`);
     if (opts.showTrace || syntaxOrSemanticErr) logErr(run.output);
     errors.push(`Main model failed: ${reason}`);

@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { lexJsTs, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
+import { parseJsTsAst, scanJsTsModuleSpecifiers } from "../audit/js-lexer.mjs";
 import { TLA_JAR_SHA256, findFormalToolchain } from "./java-locator.mjs";
 import {
   checkSkillSyncParity as checkSkillSyncParityCommon,
@@ -99,6 +99,25 @@ export const MUTANT_EXPECTATIONS = Object.freeze({
   no_skip_voided_track_on_active: ["NoSilentLiveBooking"],
 });
 
+function readExportedIntConstant(filePath, constName) {
+  const parsed = parseJsTsAst(fs.readFileSync(filePath, "utf8"), filePath, { sourceType: "module" });
+  if (parsed.errors.length > 0) return null;
+  for (const stmt of parsed.program.body) {
+    if (stmt.type !== "ExportNamedDeclaration" || stmt.declaration?.type !== "VariableDeclaration") continue;
+    for (const decl of stmt.declaration.declarations ?? []) {
+      if (decl.id?.type !== "Identifier" || decl.id.name !== constName) continue;
+      let init = decl.init;
+      while (init && (init.type === "TSAsExpression" || init.type === "TSSatisfiesExpression" || init.type === "ParenthesizedExpression")) {
+        init = init.expression;
+      }
+      if (init?.type === "Literal" && typeof init.value === "number" && Number.isInteger(init.value)) {
+        return init.value;
+      }
+    }
+  }
+  return null;
+}
+
 export function checkModelConstantParity(rootDir = ROOT) {
   const mismatches = [];
   const schedPath = path.join(rootDir, "packages/shared/src/shippingSchedule.ts");
@@ -107,21 +126,27 @@ export function checkModelConstantParity(rootDir = ROOT) {
     mismatches.push("Missing shippingSchedule.ts or DispatchReship.tla for constant parity check");
     return mismatches;
   }
-  const schedCode = lexJsTs(fs.readFileSync(schedPath, "utf8")).codeNoComments;
+  const codeVal = readExportedIntConstant(schedPath, "AUTO_RESHIP_MAX_COUNT");
   const tlaCode = stripTlaComments(fs.readFileSync(tlaPath, "utf8"));
-  const codeMatch = schedCode.match(/export\s+const\s+AUTO_RESHIP_MAX_COUNT(?:\s*:\s*[^=]+)?\s*=\s*(\d+)(?:\s+as\s+const)?\s*;/);
   const tlaRangeMatches = [...tlaCode.matchAll(/reshipCount\s*\\in\s*0\.\.(\d+)/g)].map((m) => Number(m[1]));
   const tlaGuardMatches = [...tlaCode.matchAll(/reshipCount\s*<\s*(\d+)/g)].map((m) => Number(m[1]));
+  const inQueueBlock = tlaCode.match(/^\s*InAutoReshipQueue\s*==([\s\S]*?)(?=^\s*[A-Za-z_]\w*\s*(?:\([^)]*\))?\s*==|(?![\s\S]))/m)?.[1] ?? "";
+  const inQueueMatches = [...inQueueBlock.matchAll(/reshipCount\s*<\s*(\d+)/g)].map((m) => Number(m[1]));
+  const inQueueOtherCmp = /\breshipCount\s*(?:<=|>=|>|=)\s*\d+/.test(inQueueBlock);
 
-  if (!codeMatch) {
+  if (codeVal === null) {
     mismatches.push("Could not parse AUTO_RESHIP_MAX_COUNT from packages/shared/src/shippingSchedule.ts");
   } else {
-    const codeVal = Number(codeMatch[1]);
     const rangeOk = tlaRangeMatches.length > 0 && tlaRangeMatches.every((v) => v === codeVal);
-    const guardOk = tlaGuardMatches.length > 0 && tlaGuardMatches.every((v) => v === codeVal);
+    const guardOk =
+      tlaGuardMatches.length > 0 &&
+      tlaGuardMatches.every((v) => v === codeVal) &&
+      inQueueMatches.length === 1 &&
+      inQueueMatches[0] === codeVal &&
+      !inQueueOtherCmp;
     if (!rangeOk || !guardOk) {
       mismatches.push(
-        `AUTO_RESHIP_MAX_COUNT mismatch: packages/shared/src/shippingSchedule.ts=${codeVal}, DispatchReship.tla has TypeOK 0..[${tlaRangeMatches.join(",")}] and InAutoReshipQueue <[${tlaGuardMatches.join(",")}] — update DispatchReship.tla and rerun npm run formal:dispatch-reship`,
+        `AUTO_RESHIP_MAX_COUNT mismatch: packages/shared/src/shippingSchedule.ts=${codeVal}, DispatchReship.tla has TypeOK 0..[${tlaRangeMatches.join(",")}] and InAutoReshipQueue <[${inQueueMatches.join(",") || "missing"}] (all guards: [${tlaGuardMatches.join(",")}]) — update DispatchReship.tla and rerun npm run formal:dispatch-reship`,
       );
     }
     if (codeVal > 1 && /\breshipCount'\s*=\s*1\b/.test(tlaCode)) {
@@ -188,7 +213,9 @@ export function validateMainInvariants(mainInvs) {
 }
 
 export function validateMutantConfigs(mutantsDir, targetMutant = null) {
-  return validateMutantConfigsCommon(mutantsDir, MUTANT_EXPECTATIONS, targetMutant);
+  return validateMutantConfigsCommon(mutantsDir, MUTANT_EXPECTATIONS, targetMutant, {
+    mainSpecPath: path.join(ROOT, MODEL_REL_DIR, SPEC_FILENAME),
+  });
 }
 
 export function evaluateFormalDrift(opts = {}) {

@@ -382,6 +382,9 @@ test("Unified formal engine covers all 6 runners, rejects SANY/deadlock/wrong-in
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/db.ts"), false);
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/config.ts"), false);
   assert.equal(payoutEffective.includes("packages/cloud/src/kit/transition.ts"), false);
+  assert.equal(payoutEffective.includes("packages/cloud/src/kit/worldInvariants.ts"), false);
+  assert.equal(payoutEffective.includes("packages/shared/src/schemas.ts"), false);
+  assert.equal(payoutEffective.includes("packages/shared/src/crochetValidator.ts"), false);
 
   const blindQcEffective = blindQcMod.collectEffectiveBlindQcSlaCoveredFiles(ROOT);
   assert.ok(blindQcMod.TRANSITIVE_COVERED_PREFIXES.includes("packages/cloud/src/"));
@@ -605,4 +608,211 @@ test("Formal engine closes BlindQcSla sidecar/barrel boundaries, nested TLA+ com
   assert.deepEqual(parsedInit.violatedInvs, ["InitialSafety"]);
   const caughtInit = commonMod.evaluateMutantTlcRun({ status: 12, output: initOut, parsed: parsedInit }, ["InitialSafety"]);
   assert.equal(caughtInit.caught, true);
+});
+
+test("Formal engine closes SANY preamble/inline-==== lexing, cfg CONSTRAINT/CHECK_DEADLOCK/override smuggling, AST traversal/scheme/escape/barrel laundering, and BlindQcSla helper parity", async () => {
+  const commonMod = (await import(pathToFileURL(FORMAL_COMMON_PATH).href)) as FormalCommonModule & {
+    buildSharedBarrelExportMap: (rootDir: string) => { ok: boolean; errors: string[] };
+  };
+  const blindQcMod = (await import(pathToFileURL(BLIND_QC_SLA_SCRIPT_PATH).href)) as BlindQcSlaModule & {
+    checkTier1RelativeSidecars: (rootDir?: string) => string[];
+  };
+  const dispatchMod = (await import(pathToFileURL(DISPATCH_SCRIPT_PATH).href)) as DispatchReshipModule & {
+    checkModelConstantParity: (rootDir?: string) => string[];
+    validateMutantConfigs: (mutantsDir: string, targetMutant?: string | null) => { ok: boolean; files: string[]; errors: string[] };
+  };
+  const orderSplitMod = (await import(pathToFileURL(ORDER_SPLIT_SCRIPT_PATH).href)) as OrderSplitModule;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-interrogate-tla-"));
+  try {
+    const preTla = path.join(tmpDir, "Preamble.tla");
+    fs.writeFileSync(
+      preTla,
+      "Preamble (*\n---- MODULE Preamble ----\nX == 1\n====\n*)\nRogue == @@@\n====\n",
+      "utf8",
+    );
+    assert.ok(commonMod.checkTlaClosingDelimiter(preTla, "Preamble.tla").some((e) => e.includes("trailing content after closing ====")));
+
+    const inlineTla = path.join(tmpDir, "InlineEnd.tla");
+    fs.writeFileSync(inlineTla, "---- MODULE InlineEnd ----\nSpec == TRUE ====\nRogue == @@@\n", "utf8");
+    assert.ok(commonMod.checkTlaClosingDelimiter(inlineTla, "InlineEnd.tla").some((e) => e.includes("inline closing ====")));
+
+    const smuggledCfg = path.join(tmpDir, "smuggled.cfg");
+    fs.writeFileSync(smuggledCfg, "SPECIFICATION Spec\nINVARIANTS TypeOK CONSTRAINT\n  HiddenInv\n", "utf8");
+    assert.deepEqual(commonMod.readInvariantsFromCfg(smuggledCfg), ["TypeOK"]);
+
+    const multiCfg = path.join(tmpDir, "multi.cfg");
+    fs.writeFileSync(multiCfg, "SPECIFICATION Spec\nINVARIANT\n  TypeOK\n  SecondInv\n", "utf8");
+    assert.deepEqual(commonMod.readInvariantsFromCfg(multiCfg), ["TypeOK", "SecondInv"]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const singleTargetRes = blindQcMod.runBlindQcSlaCheck({ cfgOnly: true, onlyMutant: "allow_self_review", silent: true }) as {
+    ok: boolean;
+    validation?: { mutantFiles: string[] };
+  };
+  assert.equal(singleTargetRes.ok, true);
+  assert.deepEqual(singleTargetRes.validation?.mutantFiles, ["allow_self_review.cfg"]);
+
+  const mutCopyDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-mut-target-"));
+  try {
+    fs.cpSync(path.join(ROOT, "formal/dispatch-reship/mutants"), mutCopyDir, { recursive: true });
+    fs.writeFileSync(path.join(mutCopyDir, "no_wal_stuck_fail_closed.cfg"), "SPECIFICATION Spec\n(* unclosed\n", "utf8");
+    fs.writeFileSync(path.join(mutCopyDir, "rogue_unregistered.cfg"), "SPECIFICATION Spec\n", "utf8");
+    assert.equal(dispatchMod.validateMutantConfigs(mutCopyDir, "no_wal_stuck_fail_closed").ok, false);
+    assert.equal(dispatchMod.validateMutantConfigs(mutCopyDir, "rogue_unregistered").ok, false);
+  } finally {
+    fs.rmSync(mutCopyDir, { recursive: true, force: true });
+  }
+
+  const tmpBlind = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-blindqc-interrogate-"));
+  try {
+    for (const relDir of [
+      "packages/cloud/src",
+      "packages/shared/src",
+      "formal/blind-qc-sla",
+      ".agents/skills/verify-blind-qc-sla-formal",
+    ]) {
+      fs.cpSync(path.join(ROOT, relDir), path.join(tmpBlind, relDir), {
+        recursive: true,
+        filter: (src) => !src.includes(`${path.sep}__tests__`) && !src.includes(`${path.sep}__repro__`),
+      });
+    }
+    const baseCfgPath = path.join(tmpBlind, "formal/blind-qc-sla/BlindQcSla.cfg");
+    const baseTlaPath = path.join(tmpBlind, "formal/blind-qc-sla/BlindQcSla.tla");
+    const origCfg = fs.readFileSync(baseCfgPath, "utf8");
+    const origTla = fs.readFileSync(baseTlaPath, "utf8");
+    try {
+      fs.writeFileSync(baseCfgPath, `${origCfg}\nCHECK_DEADLOCK FALSE\n`, "utf8");
+      const dlOff = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true });
+      assert.equal(dlOff.ok, false);
+      assert.ok(dlOff.cfgMismatches.some((e) => e.includes("CHECK_DEADLOCK FALSE")));
+
+      fs.writeFileSync(baseCfgPath, `${origCfg}\nCONSTRAINT TypeOK\n`, "utf8");
+      const cPrune = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true });
+      assert.equal(cPrune.ok, false);
+      assert.ok(cPrune.cfgMismatches.some((e) => e.includes("CONSTRAINT pruning")));
+
+      fs.writeFileSync(
+        baseCfgPath,
+        origCfg.replace("G_BlockSelfReview = TRUE", "G_BlockSelfReview = FALSE\n  NoSelfReviewEverDecides <- TypeOK"),
+        "utf8",
+      );
+      const ovRes = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true });
+      assert.equal(ovRes.ok, false);
+      assert.ok(ovRes.cfgMismatches.some((e) => e.includes("overrides protected invariant/spec operator 'NoSelfReviewEverDecides'")));
+
+      fs.writeFileSync(baseCfgPath, origCfg.replace("SPECIFICATION Spec", "SPECIFICATION MissingMainSpec"), "utf8");
+      fs.writeFileSync(baseTlaPath, origTla.replace(/NoSelfReviewEverDecides\s*==[\s\S]*?(?=\nSlaTimeoutNeverAutoApproves\s*==)/, "\n"), "utf8");
+      const gutted = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true });
+      assert.equal(gutted.ok, false);
+      assert.ok(gutted.cfgMismatches.some((e) => e.includes("SPECIFICATION MissingMainSpec")));
+      assert.ok(gutted.cfgMismatches.some((e) => e.includes("missing required invariant operator 'NoSelfReviewEverDecides'")));
+    } finally {
+      fs.writeFileSync(baseCfgPath, origCfg, "utf8");
+      fs.writeFileSync(baseTlaPath, origTla, "utf8");
+    }
+
+    const opsAbs = path.join(tmpBlind, "packages/cloud/src/services/fulfillment/photoReviewOps.ts");
+    const origOps = fs.readFileSync(opsAbs, "utf8");
+    try {
+      fs.writeFileSync(
+        opsAbs,
+        [
+          'import "./nonexistent/..";',
+          'import "../fulfillment/.";',
+          'import "FILE:///tmp/outside.mjs";',
+          'import "data:text/javascript,export%20const%20x=1";',
+          'import "C:/Windows/Temp/rogue.ts";',
+          'import "./\\u006beptStock.ts";',
+          origOps,
+        ].join("\n"),
+        "utf8",
+      );
+      const specErrs = blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true }).sidecarMismatches;
+      assert.ok(specErrs.some((e) => e.includes('"./nonexistent/.."')));
+      assert.ok(specErrs.some((e) => e.includes('"../fulfillment/."')));
+      assert.ok(specErrs.some((e) => e.includes('"FILE:///tmp/outside.mjs"')));
+      assert.ok(specErrs.some((e) => e.includes('"data:text/javascript,export%20const%20x=1"')));
+      assert.ok(specErrs.some((e) => e.includes('"C:/Windows/Temp/rogue.ts"')));
+      assert.ok(specErrs.some((e) => e.includes("escaped or template module specifier")));
+    } finally {
+      fs.writeFileSync(opsAbs, origOps, "utf8");
+    }
+
+    const barrelAbs = path.join(tmpBlind, "packages/shared/src/index.ts");
+    const origBarrel = fs.readFileSync(barrelAbs, "utf8");
+    const newHelperAbs = path.join(tmpBlind, "packages/shared/src/newBuyerHelper.ts");
+    try {
+      fs.writeFileSync(newHelperAbs, 'import { REGION_LABELS } from "./regions.ts";\nexport const h = REGION_LABELS;\n', "utf8");
+      fs.writeFileSync(barrelAbs, `${origBarrel}\nexport * from "./newBuyerHelper.ts";\n`, "utf8");
+      assert.equal(blindQcMod.evaluateBlindQcSlaDrift({ rootDir: tmpBlind, skipSany: true }).ok, true);
+    } finally {
+      fs.writeFileSync(barrelAbs, origBarrel, "utf8");
+      fs.rmSync(newHelperAbs, { force: true });
+    }
+
+    const keptAbs = path.join(tmpBlind, "packages/cloud/src/services/fulfillment/keptStock.ts");
+    const origKept = fs.readFileSync(keptAbs, "utf8");
+    try {
+      fs.writeFileSync(keptAbs, `import ".";\n${origKept}`, "utf8");
+      assert.ok(blindQcMod.checkTier1RelativeSidecars(tmpBlind).some((e) => e.includes("keptStock.ts") && e.includes('"."')));
+    } finally {
+      fs.writeFileSync(keptAbs, origKept, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpBlind, { recursive: true, force: true });
+  }
+
+  const tmpDisp = createTempDispatchRepoCopy();
+  try {
+    const kernelAbs = path.join(tmpDisp, "packages/workstation/src/kernel/dispatchReship.kernel.ts");
+    const origKernel = fs.readFileSync(kernelAbs, "utf8");
+    try {
+      fs.writeFileSync(
+        kernelAbs,
+        `import "@wxtz/shared/../../cloud/src/services/douyinCsv.ts";\nimport "../../../cloud/src/kit/db.ts";\n${origKernel}`,
+        "utf8",
+      );
+      const xws = dispatchMod.evaluateFormalDrift({ rootDir: tmpDisp, skipSany: true });
+      assert.equal(xws.ok, false);
+      assert.ok(xws.sidecarMismatches.some((e) => e.includes('escaping "@wxtz/shared" subpath')));
+      assert.ok(xws.sidecarMismatches.some((e) => e.includes("crosses workspace boundary")));
+    } finally {
+      fs.writeFileSync(kernelAbs, origKernel, "utf8");
+    }
+
+    const dispTlaAbs = path.join(tmpDisp, "formal/dispatch-reship/DispatchReship.tla");
+    const origDispTla = fs.readFileSync(dispTlaAbs, "utf8");
+    try {
+      fs.writeFileSync(dispTlaAbs, origDispTla.replace("  /\\ reshipCount < 2\n  /\\ overdue", "  /\\ reshipCount <= 0\n  /\\ overdue"), "utf8");
+      assert.ok(dispatchMod.checkModelConstantParity(tmpDisp).some((e) => e.includes("InAutoReshipQueue")));
+    } finally {
+      fs.writeFileSync(dispTlaAbs, origDispTla, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpDisp, { recursive: true, force: true });
+  }
+
+  const tmpOrder = createTempOrderSplitRepoCopy();
+  try {
+    const barrelAbs = path.join(tmpOrder, "packages/shared/src/index.ts");
+    const colAbs = path.join(tmpOrder, "packages/shared/src/collections.ts");
+    const stockAbs = path.join(tmpOrder, "packages/cloud/src/kit/stockLock.ts");
+    fs.appendFileSync(colAbs, '\nexport * from "./crochetValidator.ts";\n', "utf8");
+    fs.writeFileSync(
+      barrelAbs,
+      `import "./crochetValidator.ts";\nexport * as launderedCollections from "./collections.ts";\n${fs.readFileSync(barrelAbs, "utf8")}`,
+      "utf8",
+    );
+    fs.writeFileSync(stockAbs, `import { launderedCollections } from "@wxtz/shared";\nvoid launderedCollections;\n${fs.readFileSync(stockAbs, "utf8")}`, "utf8");
+    const built = commonMod.buildSharedBarrelExportMap(tmpOrder);
+    assert.equal(built.ok, false);
+    const ordDrift = orderSplitMod.evaluateOrderSplitStockDrift({ rootDir: tmpOrder, skipSany: true });
+    assert.equal(ordDrift.ok, false);
+    assert.ok(ordDrift.sidecarMismatches.some((e) => e.includes("crochetValidator.ts") && e.includes("launderedCollections")));
+  } finally {
+    fs.rmSync(tmpOrder, { recursive: true, force: true });
+  }
 });

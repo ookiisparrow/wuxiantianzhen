@@ -8,6 +8,7 @@ import {
   checkSkillSyncParity as checkSkillSyncParityCommon,
   checkTier1Sidecars,
   collectEffectiveCoveredFiles,
+  collectSidecarScanFiles,
   evaluateFormalDrift as evaluateFormalDriftCommon,
   isMainModule,
   readInvariantsFromCfg,
@@ -201,7 +202,15 @@ export function checkTier1RelativeSidecars(
   rootFiles = COVERED_FILES,
   allowedImports = TIER1_ALLOWED_SUPPORT_IMPORTS,
 ) {
-  return checkTier1Sidecars(rootDir, rootFiles, allowedImports, { scanModuleSpecifiers: scanJsTsModuleSpecifiers });
+  const filesToScan = collectSidecarScanFiles(rootDir, rootFiles, {
+    transitivePrefixes: TRANSITIVE_COVERED_PREFIXES,
+    unrelatedHubImports: UNRELATED_HUB_IMPORTS,
+    scanModuleSpecifiers: scanJsTsModuleSpecifiers,
+  });
+  return checkTier1Sidecars(rootDir, rootFiles, allowedImports, {
+    scanModuleSpecifiers: scanJsTsModuleSpecifiers,
+    filesToScan,
+  });
 }
 
 export function runSanySyntaxCheck(rootDir = ROOT, opts = {}) {
