@@ -90,7 +90,7 @@ function extractExportNamesFromAst(program, label) {
   return { valueNames, typeNames };
 }
 
-function stripAllowedImports(source, program, allowedSources, label) {
+export function stripAllowedImports(source, program, allowedSources, label) {
   const ranges = [];
   const valueImports = [];
   for (const stmt of program.body) {
@@ -99,6 +99,9 @@ function stripAllowedImports(source, program, allowedSources, label) {
     }
     if (stmt.type !== "ImportDeclaration") continue;
     const specSource = stmt.source.value;
+    if (stmt.attributes?.length) {
+      throw new Error(`${label} may not use import attributes from "${specSource}" for browser generation`);
+    }
     if (!allowedSources.has(specSource)) {
       const allowedList = [...allowedSources].sort().join(", ");
       throw new Error(allowedList
@@ -142,7 +145,7 @@ function stripAllowedImports(source, program, allowedSources, label) {
   return { code: out + source.slice(cursor), valueImports };
 }
 
-function buildCsvRuleImports(valueImports, availableRuleValues) {
+export function buildCsvRuleImports(valueImports, availableRuleValues) {
   const specs = new Map();
   for (const imp of valueImports) {
     if (imp.source === "./extractors.ts" && INLINED_EXTRACTOR_FUNCTIONS.has(imp.imported)) {
