@@ -441,11 +441,12 @@ export function resolveCandidatePrNumbers({
         skipReason: `触发工作流 ${String(wfRun.name ?? "unknown")} 结论为 ${String(wfRun.conclusion)}（非 success/failure），跳过`,
       };
     }
-    if (wfRun.event !== "pull_request" && wfRun.event !== "pull_request_target") {
+    const isIndirectPrEvent = wfRun.event === "pull_request_target" || wfRun.event === "workflow_run";
+    if (wfRun.event !== "pull_request" && !isIndirectPrEvent) {
       return {
         ok: true,
         prNumbers: [],
-        skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request/pull_request_target），跳过`,
+        skipReason: `触发事件为 ${String(wfRun.event)}（非 pull_request/pull_request_target/workflow_run），跳过`,
       };
     }
     const headRepoFull = String(wfRun.head_repository?.full_name ?? "").trim();
@@ -466,7 +467,7 @@ export function resolveCandidatePrNumbers({
     const fromEvent =
       exactShaMatches.length > 0
         ? exactShaMatches
-        : wfRun.event === "pull_request_target"
+        : isIndirectPrEvent
           ? rawEventPrs.filter((p) => Number.isInteger(p?.number)).map((p) => p.number)
           : [];
 
@@ -474,7 +475,7 @@ export function resolveCandidatePrNumbers({
       return { ok: true, prNumbers: [...new Set(fromEvent)], skipReason: null };
     }
 
-    if (wfRun.event === "pull_request_target" && (!headBranch || headBranch === defaultBranch)) {
+    if (isIndirectPrEvent && (!headBranch || headBranch === defaultBranch)) {
       const baseQuery = `repos/${ownerRepo}/pulls?state=open&base=${encodeURIComponent(defaultBranch)}&per_page=100`;
       const basePulls = flattenPaginatedArray(
         parseJsonOrFail(execGh(["api", "--paginate", "--slurp", baseQuery]), "open pulls by base"),
@@ -504,7 +505,7 @@ export function resolveCandidatePrNumbers({
       .filter(
         (p) =>
           Number.isInteger(p?.number) &&
-          (wfRun.event === "pull_request_target" || String(p?.head?.sha ?? "").toLowerCase() === headSha) &&
+          (isIndirectPrEvent || String(p?.head?.sha ?? "").toLowerCase() === headSha) &&
           String(p?.head?.repo?.full_name ?? "").toLowerCase() === ownerRepo.toLowerCase() &&
           p?.head?.repo?.fork !== true,
       )
@@ -1114,7 +1115,7 @@ function main() {
     if (eventName !== "workflow_run" || opts.prNumber) return "";
     const wfRun = eventPayload?.workflow_run;
     if (!wfRun) return "";
-    if (wfRun.event === "pull_request_target") {
+    if (wfRun.event === "pull_request_target" || wfRun.event === "workflow_run") {
       const matched = (Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : []).find(
         (p) => Number(p?.number) === Number(prNum) && FULL_SHA_RE.test(String(p?.head?.sha ?? "").trim()),
       );

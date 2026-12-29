@@ -483,11 +483,11 @@ function parseCliArgs(argv) {
   const opts = { author: null, headRef: null, title: null, base: null, head: null, json: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--author" && argv[i + 1]) opts.author = argv[++i];
-    else if (a === "--head-ref" && argv[i + 1]) opts.headRef = argv[++i];
-    else if (a === "--title" && argv[i + 1]) opts.title = argv[++i];
-    else if (a === "--base" && argv[i + 1]) opts.base = argv[++i];
-    else if (a === "--head" && argv[i + 1]) opts.head = argv[++i];
+    if (a === "--author" && argv[i + 1] !== undefined) opts.author = argv[++i];
+    else if (a === "--head-ref" && argv[i + 1] !== undefined) opts.headRef = argv[++i];
+    else if (a === "--title" && argv[i + 1] !== undefined) opts.title = argv[++i];
+    else if (a === "--base" && argv[i + 1] !== undefined) opts.base = argv[++i];
+    else if (a === "--head" && argv[i + 1] !== undefined) opts.head = argv[++i];
     else if (a === "--json") opts.json = true;
     else throw new Error(`Unknown CLI argument: ${a}`);
   }

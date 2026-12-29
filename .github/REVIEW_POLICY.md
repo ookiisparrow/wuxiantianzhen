@@ -40,7 +40,7 @@ Do not emit formatting, lint, or TypeScript compile blockers that these gates al
 
 ## 6. Remote DeepSeek Direct-Merge Gate (`npm run pr:merge`)
 
-`.github/workflows/ai-review.yml` runs in parallel via `pull_request_target` (same-repo non-draft PRs) and `OWNER`-only `issue_comment` (`/wxtz-arbitrate`). The workflow checks out only the trusted default branch (`persist-credentials: false`, zero PR code execution), fetches PR commit objects for read-only `git diff` analysis (excluding `pnpm-lock.yaml`, `package-lock.json`, and synced generated artifacts by default), and publishes the `AI PR 自动审查（Advisory）` Check Run directly on `HEAD`.
+`.github/workflows/ai-review.yml` runs in parallel via `workflow_run` (`workflows: ["Verify"]`, `types: [requested]`, starting at second 0 on open same-repo PRs without triggering GitHub's public-repository default `pull_request_target` restriction) and `OWNER`-only `issue_comment` (`/wxtz-arbitrate`). The workflow checks out only the trusted default branch (`persist-credentials: false`, zero PR code execution), fetches PR commit objects for read-only `git diff` analysis (excluding `pnpm-lock.yaml`, `package-lock.json`, and synced generated artifacts by default), and publishes the `AI PR 自动审查（Advisory）` Check Run directly on `HEAD`.
 
 A PR may be merged directly into `main` (including paths in `.github/CODEOWNERS`, unless the user explicitly instructed not to merge) only through `npm run pr:merge -- <pr>` (`scripts/pr-merge.mjs`), which requires all checks below on the PR's current `HEAD`:
 

@@ -1,8 +1,11 @@
 name: AI PR Review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows:
+      - Verify
+    types:
+      - requested
   issue_comment:
     types: [created]
 
@@ -12,8 +15,8 @@ permissions:
   checks: write
 
 concurrency:
-  group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
+  group: ai-review-${{ github.event_name }}-${{ github.event.workflow_run.head_branch || github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'issue_comment' }}
 
 jobs:
   ai-review:
@@ -21,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     if: >-
-      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.author_association == 'OWNER' && contains(github.event.comment.body, '/wxtz-arbitrate'))
     steps:
       - name: Check API key configuration
@@ -31,7 +34,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request_target" ] && [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$AI_REVIEW_API_KEY" ]; then
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$AI_REVIEW_API_KEY" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "AI PR Review skipped: add DEEPSEEK_API_KEY (or AI_REVIEW_API_KEY) in repository Actions secrets to enable automated PR review." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -49,21 +52,44 @@ jobs:
             const fs = require("node:fs");
             const { owner, repo } = context.repo;
             const repoFullName = `${owner}/${repo}`;
-            let pr = context.payload.pull_request;
+            let pr = null;
             if (context.eventName === "issue_comment") {
               const pull_number = context.payload.issue.number;
               const { data } = await github.rest.pulls.get({ owner, repo, pull_number });
               pr = data;
+            } else if (context.eventName === "workflow_run") {
+              const wf = context.payload.workflow_run;
+              const wfHeadSha = String(wf?.head_sha || "").trim();
+              const wfHeadBranch = String(wf?.head_branch || "").trim();
+              const prNum = wf?.pull_requests?.[0]?.number;
+              if (prNum) {
+                try {
+                  const { data } = await github.rest.pulls.get({ owner, repo, pull_number: prNum });
+                  pr = data;
+                } catch {
+                  pr = null;
+                }
+              }
+              if (!pr || pr.state !== "open" || pr.head?.repo?.full_name !== repoFullName) {
+                pr = null;
+                if (wfHeadBranch) {
+                  const { data: openPrs } = await github.rest.pulls.list({
+                    owner,
+                    repo,
+                    state: "open",
+                    head: `${owner}:${wfHeadBranch}`,
+                    per_page: 10,
+                  });
+                  const sameRepo = openPrs.filter(
+                    (item) => item.head?.repo?.fork !== true && item.head?.repo?.full_name === repoFullName,
+                  );
+                  pr = (wfHeadSha && sameRepo.find((item) => item.head?.sha === wfHeadSha)) || sameRepo[0] || null;
+                }
+              }
             }
-            if (
-              !pr ||
-              pr.state !== "open" ||
-              pr.draft ||
-              pr.head?.repo?.fork === true ||
-              pr.head?.repo?.full_name !== repoFullName
-            ) {
-              core.info("Skipping non-open, draft, or cross-repository PR.");
-              core.setOutput("skip_pr", "true");
+            if (!pr || pr.state !== "open" || pr.head?.repo?.fork === true || pr.head?.repo?.full_name !== repoFullName) {
+              core.info("No matching open same-repository PR found; skipping.");
+              core.setOutput("skip_no_pr", "true");
               return;
             }
             const comments = await github.paginate(github.rest.issues.listComments, {
@@ -74,7 +100,7 @@ jobs:
             });
             fs.writeFileSync(process.env.COMMENTS_PATH, JSON.stringify(comments), "utf8");
 
-            const head_sha = pr.head.sha;
+            const head_sha = String(pr.head.sha);
             const details_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const { data: checkRun } = await github.rest.checks.create({
               owner,
@@ -85,17 +111,17 @@ jobs:
               status: "in_progress",
               started_at: new Date().toISOString(),
             });
-            core.setOutput("skip_pr", "false");
+            core.setOutput("skip_no_pr", "false");
             core.setOutput("pr_number", String(pr.number));
             core.setOutput("pr_base_sha", String(pr.base.sha));
-            core.setOutput("pr_head_sha", String(head_sha));
-            core.setOutput("pr_head_ref", String(pr.head.ref || ""));
-            core.setOutput("pr_author", String(pr.user?.login || ""));
-            core.setOutput("pr_title", String(pr.title || ""));
+            core.setOutput("pr_head_sha", head_sha);
+            core.setOutput("pr_head_ref", String(pr.head.ref || "unknown"));
+            core.setOutput("pr_author", String(pr.user?.login || "unknown"));
+            core.setOutput("pr_title", String(pr.title || "(untitled)").replace(/[\r\n]+/g, " "));
             core.setOutput("check_run_id", String(checkRun.id));
 
       - name: Checkout trusted default branch
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -103,26 +129,32 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch PR base and head commits
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         env:
           PR_BASE_SHA: ${{ steps.start-check.outputs.pr_base_sha }}
           PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
         run: git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA"
 
       - name: Setup Node.js (.nvmrc)
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
 
       - name: Enforce Stitch Loop territory hard-wall (Gate 0)
         id: gate-zero
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true' && github.event_name == 'pull_request_target'
-        run: node scripts/check-stitch-territory.mjs
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true' && github.event_name == 'workflow_run'
+        env:
+          PR_AUTHOR: ${{ steps.start-check.outputs.pr_author }}
+          PR_HEAD_REF: ${{ steps.start-check.outputs.pr_head_ref }}
+          PR_TITLE: ${{ steps.start-check.outputs.pr_title }}
+          PR_BASE_SHA: ${{ steps.start-check.outputs.pr_base_sha }}
+          PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
+        run: node scripts/check-stitch-territory.mjs --author "$PR_AUTHOR" --head-ref "$PR_HEAD_REF" --title "$PR_TITLE" --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA"
 
       - name: Run AI PR review
         id: run-review
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true' && github.event_name == 'pull_request_target'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true' && github.event_name == 'workflow_run'
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
@@ -145,7 +177,7 @@ jobs:
 
       - name: Evaluate Owner arbitration (zero API rerun)
         id: run-arbitrate
-        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true' && github.event_name == 'issue_comment'
+        if: steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true' && github.event_name == 'issue_comment'
         env:
           PR_HEAD_SHA: ${{ steps.start-check.outputs.pr_head_sha }}
           COMMENTS_PATH: ${{ runner.temp }}/wxtz-pr-comments.json
@@ -159,7 +191,7 @@ jobs:
           exit "$rc"
 
       - name: Post or update PR comment
-        if: always() && steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_pr != 'true'
+        if: always() && steps.check-secret.outputs.skip != 'true' && steps.start-check.outputs.skip_no_pr != 'true'
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ steps.start-check.outputs.pr_number }}

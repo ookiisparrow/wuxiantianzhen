@@ -2460,11 +2460,13 @@ test("Architecture guard: PR-20d enforces explicit allowlist projections across 
   }
 });
 
-test("Architecture guard: BP13-03 isolates ai-review.yml to trusted pull_request_target + OWNER /wxtz-arbitrate and locks Stitch Territory S shell exclusions", () => {
+test("Architecture guard: BP13-03 isolates ai-review.yml to trusted parallel workflow_run + OWNER /wxtz-arbitrate and locks Stitch Territory S shell exclusions", () => {
   const aiReviewYaml = fs.readFileSync(path.join(ROOT, ".github/workflows/ai-review.yml"), "utf8");
   assert.doesNotMatch(aiReviewYaml, /^\s*pull_request:\s*$/m, "ai-review.yml must not expose secrets on pull_request");
+  assert.doesNotMatch(aiReviewYaml, /^\s*pull_request_target:\s*$/m, "ai-review.yml must not rely on pull_request_target blocked on public repos");
   assert.doesNotMatch(aiReviewYaml, /continue-on-error:\s*true/, "ai-review.yml must propagate real Check Run conclusions");
   assert.doesNotMatch(aiReviewYaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/, "ai-review.yml must never run package install hooks");
+  assert.match(aiReviewYaml, /^\s*workflow_run:\s*$/m);
   assert.match(aiReviewYaml, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
   assert.match(aiReviewYaml, /persist-credentials:\s*false/);
   assert.match(aiReviewYaml, /github\.event\.comment\.author_association\s*==\s*'OWNER'/);

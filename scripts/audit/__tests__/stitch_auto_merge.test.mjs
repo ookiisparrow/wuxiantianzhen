@@ -170,7 +170,7 @@ test("stitch-auto-merge workflow contract: triggers, trusted checkout, permissio
   assert.match(wfText, /github\.event\.workflow_run\.conclusion\s*==\s*'success'/);
   assert.match(
     wfText,
-    /\(github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*\|\|\s*github\.event\.workflow_run\.event\s*==\s*'pull_request_target'\)/,
+    /\(github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*\|\|\s*github\.event\.workflow_run\.event\s*==\s*'pull_request_target'\s*\|\|\s*github\.event\.workflow_run\.event\s*==\s*'workflow_run'\)/,
   );
   assert.match(wfText, /github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/);
   assert.match(wfText, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/);
@@ -397,6 +397,30 @@ test("resolveCandidatePrNumbers accepts success/failure workflow_run, skips fork
     },
   });
   assert.deepEqual(prtRun.prNumbers, [412]);
+
+  const wfrRun = resolveCandidatePrNumbers({
+    ownerRepo: OWNER_REPO,
+    eventName: "workflow_run",
+    eventPayload: {
+      workflow_run: {
+        name: "AI PR Review",
+        conclusion: "success",
+        event: "workflow_run",
+        head_sha: BASE_SHA,
+        head_branch: "main",
+        head_repository: { full_name: OWNER_REPO },
+        pull_requests: [],
+      },
+    },
+    execGh: () =>
+      JSON.stringify([
+        [
+          { number: 418, draft: false, head: { sha: HEAD_SHA, repo: { full_name: OWNER_REPO, fork: false } } },
+          { number: 419, draft: true, head: { sha: HEAD_SHA, repo: { full_name: OWNER_REPO, fork: false } } },
+        ],
+      ]),
+  });
+  assert.deepEqual(wfrRun.prNumbers, [418]);
 });
 
 test("evaluateAndMaybeMergePr squash-merges eligible PR with --match-head-commit and retries lazy mergeable=null", () => {

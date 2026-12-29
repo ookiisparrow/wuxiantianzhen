@@ -207,15 +207,17 @@ test("runCiAiReview fails closed on API error and redacts secrets from errors an
   assert.match(comment, /<!-- wxtz-ci-ai-review -->/);
 });
 
-test("ai-review.yml enforces trusted pull_request_target + OWNER issue_comment isolation without checking out PR code", () => {
+test("ai-review.yml enforces trusted parallel workflow_run (Verify requested) + OWNER issue_comment isolation without checking out PR code", async () => {
   const yaml = fs.readFileSync(WORKFLOW_FILE, "utf8");
   for (const pattern of [
-    /^\s*pull_request_target:/m,
+    /^\s*workflow_run:/m,
     /^\s*issue_comment:/m,
-    /github\.event_name\s*==\s*'pull_request_target'\s*&&\s*!github\.event\.pull_request\.draft\s*&&\s*github\.event\.pull_request\.head\.repo\.full_name\s*==\s*github\.repository/,
+    /-\s*Verify\b/,
+    /-\s*requested\b/,
+    /github\.event_name\s*==\s*'workflow_run'\s*&&\s*github\.event\.workflow_run\.event\s*==\s*'pull_request'\s*&&\s*github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository/,
     /github\.event_name\s*==\s*'issue_comment'\s*&&\s*github\.event\.issue\.pull_request\s*&&\s*github\.event\.comment\.author_association\s*==\s*'OWNER'\s*&&\s*contains\(github\.event\.comment\.body,\s*'\/wxtz-arbitrate'\)/,
-    /group:\s*ai-review-\$\{\{\s*github\.event\.pull_request\.number\s*\|\|\s*github\.event\.issue\.number\s*\}\}/,
-    /cancel-in-progress:\s*true/,
+    /group:\s*ai-review-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.workflow_run\.head_branch\s*\|\|\s*github\.event\.issue\.number\s*\|\|\s*github\.event\.pull_request\.number\s*\|\|\s*github\.run_id\s*\}\}/,
+    /cancel-in-progress:\s*\$\{\{\s*github\.event_name\s*!=\s*'issue_comment'\s*\}\}/,
     /contents:\s*read/,
     /pull-requests:\s*write/,
     /checks:\s*write/,
@@ -223,6 +225,7 @@ test("ai-review.yml enforces trusted pull_request_target + OWNER issue_comment i
     /persist-credentials:\s*false/,
     /fetch-depth:\s*0/,
     /git fetch --no-tags origin "\$PR_BASE_SHA" "\$PR_HEAD_SHA"/,
+    /node scripts\/check-stitch-territory\.mjs --author "\$PR_AUTHOR" --head-ref "\$PR_HEAD_REF" --title "\$PR_TITLE" --base "\$PR_BASE_SHA" --head "\$PR_HEAD_SHA"/,
     /github\.rest\.checks\.create/,
     /github\.rest\.checks\.update/,
     /DEEPSEEK_API_KEY/,
@@ -238,6 +241,7 @@ test("ai-review.yml enforces trusted pull_request_target + OWNER issue_comment i
     assert.match(yaml, pattern);
   }
   assert.doesNotMatch(yaml, /^\s*pull_request:\s*$/m);
+  assert.doesNotMatch(yaml, /^\s*pull_request_target:\s*$/m);
   assert.doesNotMatch(yaml, /continue-on-error:\s*true/);
   assert.doesNotMatch(yaml, /\bpnpm\s+install\b|\bnpm\s+(?:ci|install)\b/);
   assert.doesNotMatch(yaml, /echo\s+.*\$(\{)?(DEEPSEEK|AI_REVIEW)_API_KEY\b/);
@@ -245,6 +249,145 @@ test("ai-review.yml enforces trusted pull_request_target + OWNER issue_comment i
   const arbStepSlice = yaml.slice(yaml.indexOf("- name: Evaluate Owner arbitration"));
   const postStepIdx = arbStepSlice.indexOf("- name: Post or update PR comment");
   assert.doesNotMatch(arbStepSlice.slice(0, postStepIdx), /DEEPSEEK_API_KEY|AI_REVIEW_API_KEY/);
+
+  const startStepIdx = yaml.indexOf("id: start-check");
+  const nextStepIdx = yaml.indexOf("- name: Checkout trusted default branch", startStepIdx);
+  const startStepBlock = yaml.slice(startStepIdx, nextStepIdx);
+  const scriptMarker = "script: |\n";
+  const scriptStart = startStepBlock.indexOf(scriptMarker);
+  assert.ok(scriptStart >= 0, "Expected start-check script block in ai-review.yml");
+  const scriptBody = startStepBlock
+    .slice(scriptStart + scriptMarker.length)
+    .split("\n")
+    .map((line) => (line.startsWith("            ") ? line.slice(12) : line))
+    .join("\n");
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runStartCheck = new AsyncFunction("github", "context", "core", "require", scriptBody);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-start-check-"));
+  const prevCommentsPath = process.env.COMMENTS_PATH;
+  try {
+    const commentsOut = path.join(tmpDir, "comments.json");
+    process.env.COMMENTS_PATH = commentsOut;
+
+    const invokeStartCheck = async ({ eventName, payload, getPr, listPrs = [], comments = [] }) => {
+      const outputs = {};
+      const createdChecks = [];
+      const github = {
+        paginate: async () => comments,
+        rest: {
+          pulls: {
+            get: async ({ pull_number }) => {
+              if (typeof getPr === "function") return { data: getPr(pull_number) };
+              if (!getPr) throw new Error("not found");
+              return { data: getPr };
+            },
+            list: async () => ({ data: listPrs }),
+          },
+          issues: { listComments: {} },
+          checks: {
+            create: async (params) => {
+              createdChecks.push(params);
+              return { data: { id: 98765 } };
+            },
+          },
+        },
+      };
+      const context = {
+        repo: { owner: "ookiisparrow", repo: "wuxiantianzhen" },
+        eventName,
+        serverUrl: "https://github.com",
+        runId: 777,
+        payload,
+      };
+      const core = {
+        info: () => {},
+        setOutput: (k, v) => {
+          outputs[k] = v;
+        },
+      };
+      await runStartCheck(github, context, core, (modName) => {
+        if (modName === "node:fs") return fs;
+        throw new Error(`Unexpected require: ${modName}`);
+      });
+      return { outputs, createdChecks };
+    };
+
+    const samplePr = (overrides = {}) => ({
+      number: 251,
+      state: "open",
+      draft: true,
+      title: "feat(ci): draft allowed\non workflow_run",
+      user: { login: "ookiisparrow" },
+      base: { sha: "b".repeat(40) },
+      head: {
+        sha: "a".repeat(40),
+        ref: "feat/bp13-03",
+        repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" },
+      },
+      ...overrides,
+    });
+
+    const draftOk = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "a".repeat(40), head_branch: "feat/bp13-03", pull_requests: [{ number: 251 }] } },
+      getPr: samplePr({ draft: true }),
+      comments: [{ id: 1, body: "hi" }],
+    });
+    assert.equal(draftOk.outputs.skip_no_pr, "false");
+    assert.equal(draftOk.outputs.pr_number, "251");
+    assert.equal(draftOk.outputs.pr_head_sha, "a".repeat(40));
+    assert.equal(draftOk.outputs.pr_title, "feat(ci): draft allowed on workflow_run");
+    assert.equal(draftOk.outputs.check_run_id, "98765");
+    assert.equal(draftOk.createdChecks.length, 1);
+    assert.equal(draftOk.createdChecks[0].head_sha, "a".repeat(40));
+    assert.equal(JSON.parse(fs.readFileSync(commentsOut, "utf8")).length, 1);
+
+    const fallbackOk = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "c".repeat(40), head_branch: "feat/fallback", pull_requests: [] } },
+      getPr: null,
+      listPrs: [
+        samplePr({ number: 260, head: { sha: "d".repeat(40), ref: "feat/fallback", repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" } } }),
+        samplePr({ number: 261, head: { sha: "c".repeat(40), ref: "feat/fallback", repo: { fork: false, full_name: "ookiisparrow/wuxiantianzhen" } } }),
+      ],
+    });
+    assert.equal(fallbackOk.outputs.skip_no_pr, "false");
+    assert.equal(fallbackOk.outputs.pr_number, "261");
+    assert.equal(fallbackOk.outputs.pr_head_sha, "c".repeat(40));
+
+    const forkSkip = await invokeStartCheck({
+      eventName: "workflow_run",
+      payload: { workflow_run: { head_sha: "a".repeat(40), head_branch: "feat/fork", pull_requests: [{ number: 270 }] } },
+      getPr: samplePr({
+        number: 270,
+        head: { sha: "a".repeat(40), ref: "feat/fork", repo: { fork: true, full_name: "attacker/wuxiantianzhen" } },
+      }),
+    });
+    assert.equal(forkSkip.outputs.skip_no_pr, "true");
+    assert.equal(forkSkip.createdChecks.length, 0);
+
+    const closedSkip = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: { issue: { number: 271 } },
+      getPr: samplePr({ number: 271, state: "closed" }),
+    });
+    assert.equal(closedSkip.outputs.skip_no_pr, "true");
+    assert.equal(closedSkip.createdChecks.length, 0);
+
+    const issueCommentOk = await invokeStartCheck({
+      eventName: "issue_comment",
+      payload: { issue: { number: 272 } },
+      getPr: samplePr({ number: 272, draft: false }),
+    });
+    assert.equal(issueCommentOk.outputs.skip_no_pr, "false");
+    assert.equal(issueCommentOk.outputs.pr_number, "272");
+    assert.equal(issueCommentOk.createdChecks.length, 1);
+  } finally {
+    if (prevCommentsPath === undefined) delete process.env.COMMENTS_PATH;
+    else process.env.COMMENTS_PATH = prevCommentsPath;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("DEFAULT_MAX_CHUNKS is 32, parseCiReviewArgs honors AI_REVIEW_API_MAX_CHUNKS and --head, and collectDiffContext diffs commits without dirty tree", async () => {
